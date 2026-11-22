@@ -153,6 +153,33 @@ describe('MemoryService', () => {
     })
   })
 
+  it('extracts confirmed preview_items from Personal Profile V3 SnapshotView', async () => {
+    const { runtime } = fakeRuntime(async path => {
+      if (path === '/api/v1/memory/list') return { items: [] }
+      return {
+        state: 'ready',
+        snapshot: {
+          snapshot_id: 'snap-1',
+          sections: [{
+            section_id: 'identity',
+            title: '身份',
+            preview_items: [
+              { predicate_label: '职业', value: 'AI 产品架构师', state: 'active' },
+              { predicate_label: '待确认', value: '跳过项', state: 'pending_confirm' },
+              { predicate_label: '长期记忆', value: '每天早上喝手冲咖啡', state: 'active' },
+            ],
+          }],
+        },
+      }
+    })
+    const service = new MemoryService(runtime)
+    const snap = await service.memorySummarySnapshot()
+    expect(snap).toEqual({
+      facts: [],
+      profileOverview: '职业：AI 产品架构师；每天早上喝手冲咖啡',
+    })
+  })
+
   it('rethrows when every summary source fails so callers keep last known state', async () => {
     const { runtime } = fakeRuntime(async () => { throw new Error('network down') })
     const service = new MemoryService(runtime)

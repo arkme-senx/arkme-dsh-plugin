@@ -106,9 +106,24 @@ function extractOverviewFromV3Home(raw: Record<string, unknown>): string | undef
   const highlights: string[] = []
   for (const rawSection of sections) {
     const section = objectValue(rawSection)
-    const text = cleanFactText(section.summary ?? section.preview ?? section.headline)
-    if (text !== '') highlights.push(text)
-    if (highlights.length >= 2) break
+    const direct = cleanFactText(section.summary ?? section.preview ?? section.headline)
+    if (direct !== '') {
+      highlights.push(direct)
+      if (highlights.length >= 4) break
+      continue
+    }
+    const previewItems = listValue(section.preview_items)
+    for (const rawItem of previewItems) {
+      const item = objectValue(rawItem)
+      const state = stringValue(item.state).trim().toLowerCase()
+      if (state === 'deleted' || state === 'retracted' || state === 'pending_confirm') continue
+      const value = cleanFactText(item.value)
+      if (value === '') continue
+      const label = cleanFactText(item.predicate_label)
+      highlights.push(label !== '' && label !== '长期记忆' ? `${label}：${value}` : value)
+      if (highlights.length >= 4) break
+    }
+    if (highlights.length >= 4) break
   }
   return highlights.length > 0 ? highlights.join('；') : undefined
 }
