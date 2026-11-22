@@ -314,4 +314,62 @@ describe('ArkoService', () => {
     })
     expect(oldSession?.messageActionConversationRef).not.toBe(currentSession?.messageActionConversationRef)
   })
+
+  it('isolates delegated arkoAsk into a per-DSH-session thread with origin extra without touching latest-session', async () => {
+    let activeUserId = 10001
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: activeUserId, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }
+    const runtime = new ServiceRuntime(
+      config,
+      sessions,
+      testStateStore(),
+      async () => new Response('data: {"tail":{"status":"completed"}}\n\n', { headers: { 'Content-Type': 'text/event-stream' } }),
+    )
+    let nextThreadId = 500
+    const calls = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path.endsWith('/qa/new-session')) return { session_id: ++nextThreadId }
+      if (path.endsWith('/qa/new-msg-v2')) return { session_id: body.session_id, user_msg_id: 201, assistant_msg_id: 202, run_uid: 'run-delegated' }
+      if (path.endsWith('/qa/latest-session')) return { id: 88, name: 'Arko' }
+      if (path.endsWith('/qa/message-list')) return { message_ls: [{ id: 202, session_id: body.session_id ?? 88, role: 3, content: '已回复', status: 1 }] }
+      throw new Error(`Unexpected ${path}`)
+    })
+    runtime.authenticatedIntelligentPost = calls as never
+    const service = new ArkoService(runtime, new ProfileService(runtime))
+
+    const first = await service.arkoAsk('帮我查主题', { delegated: { scope: 'dsh-sess-A', name: '本机协同' } })
+    const second = await service.arkoAsk('继续调一下', { delegated: { scope: 'dsh-sess-A', name: '本机协同' } })
+    const otherDesktopSession = await service.arkoAsk('另一个桌面任务', { delegated: { scope: 'dsh-sess-B', name: '本机协同' } })
+
+    expect(first.sessionId).toBe(501)
+    expect(second.sessionId).toBe(501)
+    expect(otherDesktopSession.sessionId).toBe(502)
+    expect(calls.mock.calls.some(([path]) => path.endsWith('/qa/latest-session'))).toBe(false)
+
+    const newSessionCalls = calls.mock.calls.filter(([path]) => path.endsWith('/qa/new-session'))
+    expect(newSessionCalls).toHaveLength(2)
+    expect(newSessionCalls[0]?.[1]).toEqual({ name: '本机协同', type: 2, lane: 'thread' })
+
+    const msgCalls = calls.mock.calls.filter(([path]) => path.endsWith('/qa/new-msg-v2'))
+    expect(JSON.parse(String(msgCalls[0]?.[1]?.extra))).toEqual({ source: 'dsh_agent', dsh_session_id: 'dsh-sess-A' })
+    expect(JSON.parse(String(msgCalls[2]?.[1]?.extra))).toEqual({ source: 'dsh_agent', dsh_session_id: 'dsh-sess-B' })
+
+    // Switching account must not reuse the previous user's cached thread session.
+    activeUserId = 20002
+    const otherAccount = await service.arkoAsk('另一个账号', { delegated: { scope: 'dsh-sess-A', name: '本机协同' } })
+    expect(otherAccount.sessionId).toBe(503)
+
+    // Non-delegated calls (desktop human Arko UI) still target latest-session and keep extra="{}".
+    const direct = await service.arkoAsk('人类直接发的消息')
+    expect(direct.sessionId).toBe(88)
+    const directMsg = calls.mock.calls.filter(([path]) => path.endsWith('/qa/new-msg-v2')).at(-1)
+    expect(directMsg?.[1]?.extra).toBe('{}')
+
+    // Session-scoped history page passes session_id so delegated thread recovery works.
+    await service.arkoHistoryPage(20, 0, undefined, 501)
+    const historyCall = calls.mock.calls.filter(([path]) => path.endsWith('/qa/message-list')).at(-1)
+    expect(historyCall?.[1]).toMatchObject({ session_id: 501, session_type: 2 })
+  })
 })
