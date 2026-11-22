@@ -41,6 +41,8 @@ function fakeService(): ArkmeCoreToolPorts & {
   arkoRunStatus: ReturnType<typeof vi.fn>
   memorySearch: ReturnType<typeof vi.fn>
   memoryWriteFacts: ReturnType<typeof vi.fn>
+  memoryDelete: ReturnType<typeof vi.fn>
+  memoryCorrect: ReturnType<typeof vi.fn>
   requestOutgoingCall: ReturnType<typeof vi.fn>
   listCallHistory: ReturnType<typeof vi.fn>
   callDetail: ReturnType<typeof vi.fn>
@@ -257,6 +259,8 @@ function fakeService(): ArkmeCoreToolPorts & {
         snapshotTs: 1_786_000_000,
       })),
     })),
+    memoryDelete: vi.fn(async (memoryId: string) => ({ memoryId, status: 'deleted' })),
+    memoryCorrect: vi.fn(async (memoryId: string) => ({ memoryId, status: 'corrected' })),
     listSources: vi.fn(async (directory: 'root' | 'send_to_self') => ({ directory, items: [], hasMore: false })),
     readSource: vi.fn(async (sourceRef: string) => ({
       source: { sourceRef, kind: 'private_chat' as const, displayName: '小林', activeAtMillis: 0, unreadCount: 0 },
@@ -273,6 +277,8 @@ function fakeService(): ArkmeCoreToolPorts & {
         status: 'read' as const,
       })),
     })),
+    memoryDelete: vi.fn(async (memoryId: string) => ({ memoryId, status: 'deleted' })),
+    memoryCorrect: vi.fn(async (memoryId: string) => ({ memoryId, status: 'corrected' })),
     messageReadReceiptDetail: vi.fn(async (sourceRef: string, itemUid: string, sequence: number) => ({
       sourceRef,
       itemUid,

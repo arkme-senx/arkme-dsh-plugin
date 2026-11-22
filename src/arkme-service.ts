@@ -154,6 +154,7 @@ import { ArkoService } from './services/arko-service.js'
 import {
   MemoryService,
   type ArkmeMemoryLayer,
+  type ArkmeMemoryMutateResult,
   type ArkmeMemorySearchResult,
   type ArkmeMemorySummarySnapshot,
   type ArkmeMemoryWriteFactsResult,
@@ -2116,6 +2117,20 @@ recordingAnalysisV1: true,
     if (result.created > 0 || result.updated > 0) {
       for (const listener of this.memoryChangedListeners) listener(userId)
     }
+    return result
+  }
+
+  async memoryDelete(memoryId: string, signal?: AbortSignal): Promise<ArkmeMemoryMutateResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryDelete(memoryId, signal)
+    for (const listener of this.memoryChangedListeners) listener(userId)
+    return result
+  }
+
+  async memoryCorrect(memoryId: string, reason: string, signal?: AbortSignal): Promise<ArkmeMemoryMutateResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryCorrect(memoryId, reason, signal)
+    for (const listener of this.memoryChangedListeners) listener(userId)
     return result
   }
 

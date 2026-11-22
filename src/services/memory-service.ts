@@ -17,6 +17,11 @@ export interface ArkmeMemoryWriteFactsResult {
   items: ArkmeMemorySearchItem[]
 }
 
+export interface ArkmeMemoryMutateResult {
+  memoryId: string
+  status: string
+}
+
 export interface ArkmeMemorySearchItem {
   memoryId: string
   layer: string
@@ -219,6 +224,48 @@ export class MemoryService {
       created: numberValue(data.created),
       updated: numberValue(data.updated),
       items,
+    }
+  }
+
+  async memoryDelete(memoryId: string, signal?: AbortSignal): Promise<ArkmeMemoryMutateResult> {
+    const normalizedId = memoryId.trim()
+    if (normalizedId === '' || [...normalizedId].length > 128) {
+      throw new ArkmePluginError('memory-forget-invalid', '请提供有效的 memory_id', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    const data = await this.runtime.authenticatedMemoryCorePost<Record<string, unknown>>(
+      '/api/v1/memory/delete',
+      { memory_id: normalizedId },
+      session,
+      signal,
+      true,
+    )
+    return {
+      memoryId: stringValue(data.memory_id).trim() || normalizedId,
+      status: stringValue(data.status).trim() || 'deleted',
+    }
+  }
+
+  async memoryCorrect(memoryId: string, reason: string, signal?: AbortSignal): Promise<ArkmeMemoryMutateResult> {
+    const normalizedId = memoryId.trim()
+    if (normalizedId === '' || [...normalizedId].length > 128) {
+      throw new ArkmePluginError('memory-forget-invalid', '请提供有效的 memory_id', false, 400)
+    }
+    const normalizedReason = cleanFactText(reason)
+    if (normalizedReason === '' || [...normalizedReason].length > 200) {
+      throw new ArkmePluginError('memory-forget-invalid', '标记纠正时请提供 1 到 200 字的 reason', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    const data = await this.runtime.authenticatedMemoryCorePost<Record<string, unknown>>(
+      '/api/v1/memory/correct',
+      { memory_id: normalizedId, reason: normalizedReason },
+      session,
+      signal,
+      true,
+    )
+    return {
+      memoryId: stringValue(data.memory_id).trim() || normalizedId,
+      status: stringValue(data.status).trim() || 'corrected',
     }
   }
 

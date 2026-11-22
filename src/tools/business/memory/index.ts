@@ -111,6 +111,51 @@ export function createArkmeMemorySaveToolDefinition(service: ArkmeMemoryToolPort
   })
 }
 
+export function createArkmeMemoryForgetToolDefinition(service: ArkmeMemoryToolPort): ToolDefinition {
+  return defineTool({
+    name: 'arkme_memory_forget',
+    description: 'Delete (forget) or mark corrected one specific long-term memory item in 即我 (Arkme) memory-core. Only call after the human explicitly asks to forget, delete, or correct a stored fact in the current conversation. Always obtain the exact memory_id from arkme_memory_search first; never guess a memory_id.',
+    parameters: {
+      memory_id: {
+        type: 'string',
+        required: true,
+        description: 'Exact memory_id returned by arkme_memory_search.',
+      },
+      action: {
+        type: 'string',
+        enum: ['delete', 'correct'],
+        description: 'delete=forget/remove (default), correct=mark corrected with a reason.',
+      },
+      reason: {
+        type: 'string',
+        description: 'Correction reason (1-200 chars), required when action=correct.',
+      },
+    },
+    output: MEMORY_OUTPUT,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const memoryId = (args.memory_id ?? '').trim()
+      if (memoryId === '' || [...memoryId].length > 128) {
+        throw new Error('请提供由 arkme_memory_search 返回的有效 memory_id')
+      }
+      const action = (args.action?.trim() || 'delete') as 'delete' | 'correct'
+      if (action !== 'delete' && action !== 'correct') {
+        throw new Error('action 仅支持 delete 或 correct')
+      }
+      if (action === 'correct') {
+        const reason = (args.reason ?? '').trim()
+        if (reason === '' || [...reason].length > 200) {
+          throw new Error('标记纠正时请提供 1 到 200 字的 reason')
+        }
+        const result = await service.memoryCorrect(memoryId, reason, exec.signal)
+        return JSON.stringify({ ok: true, action: 'correct', memory_id: result.memoryId, status: result.status }, undefined, 2)
+      }
+      const result = await service.memoryDelete(memoryId, exec.signal)
+      return JSON.stringify({ ok: true, action: 'delete', memory_id: result.memoryId, status: result.status }, undefined, 2)
+    },
+  })
+}
+
 export const memorySearchToolModule = defineArkmeCoreToolModule({
   meta: {
     id: 'business.memory.search.v1',
@@ -136,4 +181,17 @@ export const memorySaveToolModule = defineArkmeCoreToolModule({
   create: createArkmeMemorySaveToolDefinition,
 })
 
-export const memoryToolModules = [memorySearchToolModule, memorySaveToolModule] as const
+export const memoryForgetToolModule = defineArkmeCoreToolModule({
+  meta: {
+    id: 'business.memory.forget.v1',
+    toolName: 'arkme_memory_forget',
+    kind: 'business',
+    phase: 'core',
+    effect: 'write',
+    grant: 'explicit-user-write',
+    profiles: ['business', 'hybrid'],
+  },
+  create: createArkmeMemoryForgetToolDefinition,
+})
+
+export const memoryToolModules = [memorySearchToolModule, memorySaveToolModule, memoryForgetToolModule] as const

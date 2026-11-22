@@ -16,6 +16,7 @@ import {
 } from '../src/arko-memory-context.js'
 import { MemoryService, type ArkmeMemorySummarySnapshot } from '../src/services/memory-service.js'
 import {
+  createArkmeMemoryForgetToolDefinition,
   createArkmeMemorySaveToolDefinition,
   createArkmeMemorySearchToolDefinition,
 } from '../src/tools/business/memory/index.js'
@@ -314,7 +315,12 @@ describe('arkme_memory_search tool', () => {
         snapshotTs: 1700000000,
       }],
     }))
-    const tool = createArkmeMemorySearchToolDefinition({ memorySearch, memoryWriteFacts: vi.fn() })
+    const tool = createArkmeMemorySearchToolDefinition({
+      memorySearch,
+      memoryWriteFacts: vi.fn(),
+      memoryDelete: vi.fn(),
+      memoryCorrect: vi.fn(),
+    })
     expect(tool.isConcurrencySafe?.({ query: '偏好' })).toBe(true)
     const raw = await tool.execute({ query: '  饮食偏好 ', top_k: 3, layer: 'long_term' }, { signal: new AbortController().signal } as never)
     expect(memorySearch).toHaveBeenCalledWith('饮食偏好', {
@@ -341,6 +347,8 @@ describe('arkme_memory_save tool and live prompt refresh', () => {
     const tool = createArkmeMemorySaveToolDefinition({
       memorySearch: vi.fn(),
       memoryWriteFacts,
+      memoryDelete: vi.fn(),
+      memoryCorrect: vi.fn(),
     })
     expect(tool.isConcurrencySafe?.({ facts: ['喜欢手冲咖啡'] })).toBe(false)
 
@@ -377,5 +385,32 @@ describe('arkme_memory_save tool and live prompt refresh', () => {
     expect(fake.sections[0]!.text()).toContain('喜欢手冲咖啡')
     fake.dispose()
     expect(memoryListeners.size).toBe(0)
+  })
+
+  it('forgets and corrects a specific memory_id through arkme_memory_forget', async () => {
+    const memoryDelete = vi.fn(async (memoryId: string) => ({ memoryId, status: 'deleted' }))
+    const memoryCorrect = vi.fn(async (memoryId: string) => ({ memoryId, status: 'corrected' }))
+    const tool = createArkmeMemoryForgetToolDefinition({
+      memorySearch: vi.fn(),
+      memoryWriteFacts: vi.fn(),
+      memoryDelete,
+      memoryCorrect,
+    })
+    expect(tool.isConcurrencySafe?.({ memory_id: 'mem-1' })).toBe(false)
+
+    const delRaw = await tool.execute({ memory_id: ' mem-1 ' }, { signal: new AbortController().signal } as never)
+    expect(memoryDelete).toHaveBeenCalledWith('mem-1', expect.any(AbortSignal))
+    expect(JSON.parse(delRaw as string)).toEqual({ ok: true, action: 'delete', memory_id: 'mem-1', status: 'deleted' })
+
+    const corRaw = await tool.execute(
+      { memory_id: 'mem-2', action: 'correct', reason: '改喝美式了' },
+      { signal: new AbortController().signal } as never,
+    )
+    expect(memoryCorrect).toHaveBeenCalledWith('mem-2', '改喝美式了', expect.any(AbortSignal))
+    expect(JSON.parse(corRaw as string)).toEqual({ ok: true, action: 'correct', memory_id: 'mem-2', status: 'corrected' })
+
+    await expect(
+      tool.execute({ memory_id: 'mem-2', action: 'correct' }, { signal: new AbortController().signal } as never),
+    ).rejects.toThrow('reason')
   })
 })
