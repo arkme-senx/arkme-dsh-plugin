@@ -39,6 +39,7 @@ function fakeService(): ArkmeCoreToolPorts & {
   arkoHistoryPage: ReturnType<typeof vi.fn>
   arkoProfile: ReturnType<typeof vi.fn>
   arkoRunStatus: ReturnType<typeof vi.fn>
+  memorySearch: ReturnType<typeof vi.fn>
   requestOutgoingCall: ReturnType<typeof vi.fn>
   listCallHistory: ReturnType<typeof vi.fn>
   callDetail: ReturnType<typeof vi.fn>
@@ -233,6 +234,16 @@ function fakeService(): ArkmeCoreToolPorts & {
       assistantMsgId,
       runUid,
       status: 'cancel_requested',
+    })),
+    memorySearch: vi.fn(async () => ({
+      items: [{
+        memoryId: 'mem-1',
+        layer: 'long_term',
+        fact: '用户习惯用 Go 写后端服务',
+        confidence: 0.92,
+        snapshotTs: 1_786_000_000,
+      }],
+      searchMode: 'hybrid',
     })),
     listSources: vi.fn(async (directory: 'root' | 'send_to_self') => ({ directory, items: [], hasMore: false })),
     readSource: vi.fn(async (sourceRef: string) => ({

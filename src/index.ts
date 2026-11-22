@@ -110,6 +110,7 @@ import { DshRemoteSessionOwnershipStore } from './dsh-remote/session-ownership-s
 import { DshRemoteTurnUploadOutbox } from './dsh-remote/turn-upload-outbox.js'
 import type { DshRemoteHostFacade } from './dsh-remote/types.js'
 import { registerArkoIdentity } from './arko-identity.js'
+import { registerArkoMemoryContext } from './arko-memory-context.js'
 
 export interface Config {
   environment: ArkmeEnvironment
@@ -510,13 +511,19 @@ export function apply(ctx: Context, config: Config): void {
     })
   })
   registerDSHAgentInputRecordSync(ctx, service)
+  const currentAccountUserId = async () => {
+    await service.accountScope.start()
+    return (await service.accountScope.scopedSession())?.userId
+  }
   registerArkoIdentity(ctx as never, {
-    currentUserId: async () => {
-      await service.accountScope.start()
-      return (await service.accountScope.scopedSession())?.userId
-    },
+    currentUserId: currentAccountUserId,
     readPersona: signal => service.arkoPersona(signal),
     onProfile: listener => service.onArkoProfile(listener),
+    onAccountChange: listener => service.accountScope.subscribe(listener),
+  })
+  registerArkoMemoryContext(ctx as never, {
+    currentUserId: currentAccountUserId,
+    readSummary: signal => service.memorySummarySnapshot(signal),
     onAccountChange: listener => service.accountScope.subscribe(listener),
   })
   registerArkmeTools(ctx, service, config.toolProfile, {

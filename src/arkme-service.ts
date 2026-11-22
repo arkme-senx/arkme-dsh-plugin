@@ -151,6 +151,11 @@ import { AiVideoService } from './services/ai-video-service.js'
 import { AiLetterService } from './services/ai-letter-service.js'
 import { ArkoTimelineService } from './services/arko-timeline-service.js'
 import { ArkoService } from './services/arko-service.js'
+import {
+  MemoryService,
+  type ArkmeMemorySearchResult,
+  type ArkmeMemorySummarySnapshot,
+} from './services/memory-service.js'
 import { ArrangementSourceService } from './services/arrangement-source-service.js'
 import { ArrangementService } from './services/arrangement-service.js'
 import { AuthService, jiwoScanLoginAvailable } from './services/auth-service.js'
@@ -556,6 +561,7 @@ export class ArkmeService {
   private readonly recordExport: RecordExportService
   private readonly arkoTimeline: ArkoTimelineService
   private readonly arko: ArkoService
+  private readonly memory: MemoryService
   private readonly group: GroupService
   private readonly publicSocial: PublicSocialService
   private readonly privateGroupCreate: PrivateGroupCreateService
@@ -963,6 +969,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       upload: (refs, signal) => this.filesOwner().uploadRefs(refs, signal),
       project: (raw, userId) => this.media.richContentBlocks(raw, userId),
     })
+    this.memory = new MemoryService(this.runtime)
     this.commonGroups = new CommonGroupService(this.runtime, this.source)
     this.group = new GroupService(this.runtime, this.source, this.profile, {
       sendPrivateText: async (sourceRef, chatSessionUid, text, recordUid, relationUid, session, signal) => {
@@ -2082,6 +2089,17 @@ recordingAnalysisV1: true,
     signal?: AbortSignal,
   ): Promise<ArkmeArkoCancelResult> {
     return await this.arko.arkoCancel(sessionId, assistantMsgId, runUid, signal)
+  }
+
+  async memorySearch(
+    query: string,
+    options: { topK?: number; layer?: string; scope?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeMemorySearchResult> {
+    return await this.memory.memorySearch(query, options)
+  }
+
+  async memorySummarySnapshot(signal?: AbortSignal): Promise<ArkmeMemorySummarySnapshot> {
+    return await this.memory.memorySummarySnapshot(signal)
   }
 
   async aiVideoResolveSelection(recordingUid: string, utterances: readonly ArkmeRecordingMaterialUtterance[], signal?: AbortSignal): Promise<ArkmeAiVideoSegmentSelector[]> {
