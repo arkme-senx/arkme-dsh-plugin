@@ -642,11 +642,29 @@ describe('Arkme conversation tools', () => {
       sessionId: 88,
       waitMillis: 2000,
       clientTurnUid: stableUidForToolCall('arko-turn', callId),
+      delegated: { name: '本机协同' },
     }))
     expect(output).toContain('"status": "completed"')
     expect(output).toContain('"display_name": "Arko"')
     expect(output).toContain('"created_record_uids"')
     expect(output).toContain('已经帮你处理好了')
+  })
+
+  it('passes the current DSH session id as delegated scope when arkme_arko_ask omits session_id', async () => {
+    const service = fakeService()
+    const tool = createArkmeCoreToolDefinitions(service).find(definition => definition.name === 'arkme_arko_ask')!
+    const signal = new AbortController().signal
+    await tool.execute({ text: '帮我创建一个Arko主题' }, {
+      callId: 'arko-delegated-call',
+      agent: { id: 'dsh-session-xyz' },
+      signal,
+    } as never)
+
+    expect(service.arkoAsk).toHaveBeenCalledWith('帮我创建一个Arko主题', expect.objectContaining({
+      delegated: { scope: 'dsh-session-xyz', name: '本机协同' },
+    }))
+    const passedOptions = service.arkoAsk.mock.calls[0]?.[1] as Record<string, unknown>
+    expect(passedOptions).not.toHaveProperty('sessionId')
   })
 
   it('continues the exact waiting Arko run and exposes the next continuation identity', async () => {
@@ -701,7 +719,7 @@ describe('Arkme conversation tools', () => {
       session_id: 88,
       run_uid: '11111111-1111-4111-8111-111111111111',
     }, { signal } as never)).resolves.toEqual(expect.stringContaining('"text": "已经帮你处理好了"'))
-    expect(service.arkoHistoryPage).toHaveBeenCalledWith(50, 0, signal)
+    expect(service.arkoHistoryPage).toHaveBeenCalledWith(50, 0, signal, 88)
     await expect(cancel.execute({
       session_id: 88,
       assistant_msg_id: 1002,
