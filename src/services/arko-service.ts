@@ -43,6 +43,8 @@ interface CacheEntry<T> { value: T; expiresAtMillis: number }
 
 const ARKO_AGENT_DIRECT_SESSION_TYPE = 2
 const ARKO_DEFAULT_SESSION_NAME = 'Arko'
+const ARKO_DELEGATED_SESSION_NAME = '本机协同'
+const ARKO_DELEGATED_SESSION_CACHE_LIMIT = 200
 const ARKO_COMPLETED_STATUS = 'completed'
 const ARKO_STREAM_TIMEOUT_STATUS = 'stream_timeout'
 const ARKO_HISTORY_PAGE_LIMIT = 50
@@ -243,6 +245,7 @@ export class ArkoService {
   readonly lifecycle: ArkoLifecycle
   readonly localMarks: ArkoLocalMarks
   private readonly arkoProfileDisplayNameCache = new Map<number, { displayName: string; expiresAtMillis: number }>()
+  private readonly delegatedSessions = new Map<string, number>()
 
   constructor(
     private readonly runtime: ServiceRuntime,
@@ -263,6 +266,7 @@ export class ArkoService {
 
   dispose(): void {
     this.arkoProfileDisplayNameCache.clear()
+    this.delegatedSessions.clear()
   }
 
   async arkoProfile(signal?: AbortSignal): Promise<ArkmeArkoProfile> {
@@ -326,6 +330,51 @@ export class ArkoService {
     return { sessionId: createdSessionId, created: true, name: ARKO_DEFAULT_SESSION_NAME }
   }
 
+  /**
+   * Opens or reuses an isolated thread session (`lane: "thread"`) for desktop
+   * agent delegations so `arkme_arko_ask` never pollutes the user's main Arko
+   * conversation or pulls its 128K main history.
+   */
+  private async arkoEnsureDelegatedSession(
+    session: ArkmeSessionCredentials,
+    scope: string | undefined,
+    name: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    const normalizedScope = scope?.trim()
+    const cacheKey = normalizedScope ? `${session.userId}:${normalizedScope}` : undefined
+    if (cacheKey !== undefined) {
+      const cached = this.delegatedSessions.get(cacheKey)
+      if (cached !== undefined) {
+        this.delegatedSessions.delete(cacheKey)
+        this.delegatedSessions.set(cacheKey, cached)
+        return cached
+      }
+    }
+    const sessionName = name?.trim() || ARKO_DELEGATED_SESSION_NAME
+    const created = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+      '/api/v1/qa/new-session',
+      { name: sessionName, type: ARKO_AGENT_DIRECT_SESSION_TYPE, lane: 'thread' },
+      session,
+      signal,
+    )
+    const createdSessionId = numberValue(created.session_id)
+    if (!Number.isSafeInteger(createdSessionId) || createdSessionId <= 0) {
+      throw new ArkmePluginError('arko-session-contract-invalid', 'Arko 会话响应不完整', true, 502)
+    }
+    if (cacheKey !== undefined) {
+      const current = await this.runtime.requireSession().catch(() => undefined)
+      if (current?.userId === session.userId) {
+        if (this.delegatedSessions.size >= ARKO_DELEGATED_SESSION_CACHE_LIMIT) {
+          const oldest = this.delegatedSessions.keys().next().value
+          if (oldest !== undefined) this.delegatedSessions.delete(oldest)
+        }
+        this.delegatedSessions.set(cacheKey, createdSessionId)
+      }
+    }
+    return createdSessionId
+  }
+
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
     const session = await this.runtime.requireSession()
     const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
@@ -356,13 +405,23 @@ export class ArkoService {
     limit = ARKO_HISTORY_PAGE_LIMIT,
     offset = 0,
     signal?: AbortSignal,
+    sessionId?: number,
   ): Promise<ArkmeArkoHistoryPage> {
     const normalizedLimit = Math.min(ARKO_HISTORY_PAGE_LIMIT, Math.max(1, Math.trunc(limit)))
     const normalizedOffset = Math.max(0, Math.trunc(offset))
     const session = await this.runtime.requireSession()
+    const payload: Record<string, unknown> = {
+      limit: normalizedLimit,
+      offset: normalizedOffset,
+      session_type: ARKO_AGENT_DIRECT_SESSION_TYPE,
+      client_capabilities: ['dsh.arko.images.v1'],
+    }
+    if (sessionId !== undefined && Number.isSafeInteger(sessionId) && sessionId > 0) {
+      payload.session_id = sessionId
+    }
     const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
       '/api/v1/qa/message-list',
-      { limit: normalizedLimit, offset: normalizedOffset, session_type: ARKO_AGENT_DIRECT_SESSION_TYPE, client_capabilities: ['dsh.arko.images.v1'] },
+      payload,
       session,
       signal,
       { lane: 'interactive-read', bypassCache: true, cacheMs: 0 },
@@ -546,6 +605,10 @@ export class ArkoService {
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
       expectedUserId?: number
+      delegated?: {
+        scope?: string
+        name?: string
+      }
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
@@ -566,7 +629,11 @@ export class ArkoService {
       }
       if (previous.request!==undefined) return this.postArkoTurn(session,previous,options.waitMillis,options.signal)
     }
-    const sessionId=previous?.turn.sessionId ?? options.sessionId ?? (await this.arkoEnsureSession(options.signal)).sessionId
+    const sessionId = previous?.turn.sessionId
+      ?? options.sessionId
+      ?? (options.delegated !== undefined
+        ? await this.arkoEnsureDelegatedSession(session, options.delegated.scope, options.delegated.name, options.signal)
+        : (await this.arkoEnsureSession(options.signal)).sessionId)
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
     const replyToRunUid = options.replyToRunUid?.trim() ?? ''
     const replyToAssistantMsgId = options.replyToAssistantMsgId
@@ -612,11 +679,18 @@ export class ArkoService {
       if (attachments.length !== imageFileRefs.length) throw new ArkmePluginError('arko-image-upload-incomplete', '图片上传未完成，请重试', true)
       if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('arko-account-changed', '账号已切换，本次发送已取消', false)
     }
+    const delegatedScope = options.delegated?.scope?.trim()
+    const extra = options.delegated === undefined
+      ? '{}'
+      : JSON.stringify({
+          source: 'dsh_agent',
+          ...(delegatedScope ? { dsh_session_id: delegatedScope } : {}),
+        })
     const body: Record<string, unknown> = {
       model: 2,
       session_id: sessionId,
       content: text,
-      extra: '{}',
+      extra,
       ...(timezone === undefined || timezone.trim() === '' ? {} : { tz_inna: timezone.trim() }),
       client_turn_uid:clientTurnUid,
       ...(hasContinuationRun ? {

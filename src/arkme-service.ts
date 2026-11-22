@@ -2044,10 +2044,11 @@ recordingAnalysisV1: true,
     limit = 50,
     offset = 0,
     signal?: AbortSignal,
+    sessionId?: number,
   ): Promise<ArkmeArkoHistoryPage> {
     const { userId } = await this.runtime.requireSession()
-    const page = await this.arko.arkoHistoryPage(limit, offset, signal)
-    if (offset === 0) {
+    const page = await this.arko.arkoHistoryPage(limit, offset, signal, sessionId)
+    if (offset === 0 && sessionId === undefined) {
       const latest = [...page.items].filter(item => item.text.trim() !== '' || item.contentBlocks?.length).sort((a, b) => b.createdAtMillis - a.createdAtMillis || b.messageId - a.messageId)[0]
       if (latest !== undefined) void this.directory.rememberSpecial({ arkoPreview: { text: latest.text.trim() || '[图片]', createdAtMillis: latest.createdAtMillis } }, userId).catch(() => undefined)
     }
@@ -2065,6 +2066,10 @@ recordingAnalysisV1: true,
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
       expectedUserId?: number
+      delegated?: {
+        scope?: string
+        name?: string
+      }
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
