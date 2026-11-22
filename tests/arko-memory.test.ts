@@ -410,6 +410,20 @@ describe('arkme_memory_save tool and live prompt refresh', () => {
     for (const listener of memoryListeners) listener(7)
     await settle()
     expect(fake.sections[0]!.text()).toContain('喜欢手冲咖啡')
+
+    // Memory-change notification for another user leaves active cache intact.
+    port.value.readSummary = async () => { throw new Error('temporary failure') }
+    for (const listener of memoryListeners) listener(999)
+    await settle()
+    expect(fake.sections[0]!.text()).toContain('喜欢手冲咖啡')
+
+    // Memory-change notification for the active user clears stale cached summary
+    // immediately so forgotten/corrected facts are never retained if refresh fails.
+    for (const listener of memoryListeners) listener(7)
+    expect(fake.sections[0]!.text()).toBe('')
+    await settle()
+    expect(fake.sections[0]!.text()).toBe('')
+
     fake.dispose()
     expect(memoryListeners.size).toBe(0)
   })

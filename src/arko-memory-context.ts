@@ -80,6 +80,12 @@ export class ArkoMemoryHolder {
     this.rendered = arkoMemoryPrompt(snapshot)
     return true
   }
+
+  invalidate(userId: number): boolean {
+    if (userId !== this.userId) return false
+    this.rendered = ''
+    return true
+  }
 }
 
 export interface ArkoMemoryPorts {
@@ -148,7 +154,10 @@ export function registerArkoMemoryContext(
     }
 
     const stopAccount = ports.onAccountChange(() => { void refresh() })
-    const stopMemory = ports.onMemoryChanged?.(() => { void refresh() }) ?? (() => undefined)
+    const stopMemory = ports.onMemoryChanged?.((changedUserId) => {
+      holder.invalidate(changedUserId)
+      void refresh()
+    }) ?? (() => undefined)
     const timer = setInterval(() => { void refresh() }, refreshMillis)
     ;(timer as { unref?: () => void }).unref?.()
     void refresh()
