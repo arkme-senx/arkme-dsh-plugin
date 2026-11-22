@@ -113,7 +113,7 @@ const expectedPublicMethods = [
   'arkoEnsureSession', 'arkoCreateSession', 'arkoModelCatalog', 'arkoActivateModel', 'arkoHistoryPage', 'arkoInteractions', 'arkoInteractionOpen', 'arkoTimelineCache', 'arkoMessages', 'arkoSearch', 'arkoContext', 'arkoExport',
   'arkoPendingTurns', 'arkoPrepareTurn', 'arkoAcknowledgeTurn',
   'arkoLocalMarkCapabilities', 'arkoLocalMarks', 'changeArkoLocalMark',
-  'arkoAsk', 'arkoRunStatus', 'arkoCancel', 'memorySearch', 'memorySummarySnapshot', 'aiLetterUnread', 'listAiLetters', 'markAiLettersRead', 'aiVideoResolveSelection', 'aiVideoPreflight', 'aiVideoCreate', 'aiVideoStatus',
+  'arkoAsk', 'arkoRunStatus', 'arkoCancel', 'onMemoryChanged', 'memorySearch', 'memoryWriteFacts', 'memorySummarySnapshot', 'aiLetterUnread', 'listAiLetters', 'markAiLettersRead', 'aiVideoResolveSelection', 'aiVideoPreflight', 'aiVideoCreate', 'aiVideoStatus',
   'aiVideoList', 'queryFileAssets', 'textAiVideoPreflight', 'textAiVideoCreate',
   'checkArkmeIdAvailability', 'setArkmeIdOnce', 'createTopic', 'renameTopic', 'dissolveTopic', 'topicDissolveStatus', 'activeTopicDissolve', 'moveTopicHierarchy', 'listSources', 'setBotDirectoryPin', 'setChatDirectoryPin', 'conversationDirectoryVisibilitySnapshot', 'setConversationDirectoryVisibility', 'cachedSourceMembers', 'pageSourceMembers', 'sourceMembersPresentation', 'listSourceMembers', 'sourceMemberRecords',
   'dshBetaCommunityEntryState', 'dshRemoteGet', 'dshRemotePost', 'editArrangement', 'privateInteractionSummary', 'queryPrivateInteractions', 'privateInteractionDirectory', 'interwovenMoments', 'interwovenMomentDetail',

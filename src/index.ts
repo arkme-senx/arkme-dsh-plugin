@@ -525,6 +525,7 @@ export function apply(ctx: Context, config: Config): void {
     currentUserId: currentAccountUserId,
     readSummary: signal => service.memorySummarySnapshot(signal),
     onAccountChange: listener => service.accountScope.subscribe(listener),
+    onMemoryChanged: listener => service.onMemoryChanged(listener),
   })
   registerArkmeTools(ctx, service, config.toolProfile, {
     currentAccount: async () => (await sessionStore.read())?.userId,

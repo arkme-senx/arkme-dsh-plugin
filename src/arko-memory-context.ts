@@ -86,6 +86,7 @@ export interface ArkoMemoryPorts {
   currentUserId(): Promise<number | undefined>
   readSummary(signal: AbortSignal): Promise<ArkmeMemorySummarySnapshot>
   onAccountChange(listener: () => void): () => void
+  onMemoryChanged?: (listener: (userId: number) => void) => () => void
 }
 
 interface ArkoMemorySection {
@@ -147,6 +148,7 @@ export function registerArkoMemoryContext(
     }
 
     const stopAccount = ports.onAccountChange(() => { void refresh() })
+    const stopMemory = ports.onMemoryChanged?.(() => { void refresh() }) ?? (() => undefined)
     const timer = setInterval(() => { void refresh() }, refreshMillis)
     ;(timer as { unref?: () => void }).unref?.()
     void refresh()
@@ -155,6 +157,7 @@ export function registerArkoMemoryContext(
       generation++
       controller?.abort()
       clearInterval(timer)
+      stopMemory()
       stopAccount()
     }
   }, 'dsh-arkme: arko memory context')

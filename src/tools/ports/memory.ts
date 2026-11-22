@@ -1,4 +1,8 @@
-import type { ArkmeMemorySearchResult } from '../../services/memory-service.js'
+import type {
+  ArkmeMemoryLayer,
+  ArkmeMemorySearchResult,
+  ArkmeMemoryWriteFactsResult,
+} from '../../services/memory-service.js'
 
 export interface ArkmeMemoryToolPort {
   memorySearch(
@@ -10,4 +14,12 @@ export interface ArkmeMemoryToolPort {
       signal?: AbortSignal
     },
   ): Promise<ArkmeMemorySearchResult>
+  memoryWriteFacts(
+    facts: readonly string[],
+    options?: {
+      layer?: ArkmeMemoryLayer
+      sourceEventId?: string
+      signal?: AbortSignal
+    },
+  ): Promise<ArkmeMemoryWriteFactsResult>
 }

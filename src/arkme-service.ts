@@ -153,8 +153,10 @@ import { ArkoTimelineService } from './services/arko-timeline-service.js'
 import { ArkoService } from './services/arko-service.js'
 import {
   MemoryService,
+  type ArkmeMemoryLayer,
   type ArkmeMemorySearchResult,
   type ArkmeMemorySummarySnapshot,
+  type ArkmeMemoryWriteFactsResult,
 } from './services/memory-service.js'
 import { ArrangementSourceService } from './services/arrangement-source-service.js'
 import { ArrangementService } from './services/arrangement-service.js'
@@ -2091,11 +2093,30 @@ recordingAnalysisV1: true,
     return await this.arko.arkoCancel(sessionId, assistantMsgId, runUid, signal)
   }
 
+  private readonly memoryChangedListeners = new Set<(userId: number) => void>()
+
+  onMemoryChanged(listener: (userId: number) => void): () => void {
+    this.memoryChangedListeners.add(listener)
+    return () => { this.memoryChangedListeners.delete(listener) }
+  }
+
   async memorySearch(
     query: string,
     options: { topK?: number; layer?: string; scope?: string; signal?: AbortSignal } = {},
   ): Promise<ArkmeMemorySearchResult> {
     return await this.memory.memorySearch(query, options)
+  }
+
+  async memoryWriteFacts(
+    facts: readonly string[],
+    options: { layer?: ArkmeMemoryLayer; sourceEventId?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeMemoryWriteFactsResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryWriteFacts(facts, options)
+    if (result.created > 0 || result.updated > 0) {
+      for (const listener of this.memoryChangedListeners) listener(userId)
+    }
+    return result
   }
 
   async memorySummarySnapshot(signal?: AbortSignal): Promise<ArkmeMemorySummarySnapshot> {

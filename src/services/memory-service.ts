@@ -4,8 +4,18 @@ import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './se
 const MEMORY_SEARCH_MAX_QUERY_CHARS = 500
 const MEMORY_SEARCH_DEFAULT_TOP_K = 8
 const MEMORY_SEARCH_MAX_TOP_K = 8
+const MEMORY_WRITE_MAX_FACTS = 5
+const MEMORY_WRITE_MAX_FACT_CHARS = 200
 const MEMORY_SUMMARY_LIST_LIMIT = 12
 const MEMORY_SUMMARY_MAX_FACTS = 8
+
+export type ArkmeMemoryLayer = 'long_term' | 'life_phase'
+
+export interface ArkmeMemoryWriteFactsResult {
+  created: number
+  updated: number
+  items: ArkmeMemorySearchItem[]
+}
 
 export interface ArkmeMemorySearchItem {
   memoryId: string
@@ -142,6 +152,73 @@ export class MemoryService {
     return {
       items,
       searchMode: stringValue(data.search_mode).trim() || 'hybrid',
+    }
+  }
+
+  async memoryWriteFacts(
+    rawFacts: readonly string[],
+    options: {
+      layer?: ArkmeMemoryLayer
+      sourceEventId?: string
+      signal?: AbortSignal
+    } = {},
+  ): Promise<ArkmeMemoryWriteFactsResult> {
+    if (!Array.isArray(rawFacts) || rawFacts.length === 0 || rawFacts.length > MEMORY_WRITE_MAX_FACTS) {
+      throw new ArkmePluginError('memory-write-invalid', '请提供 1 到 5 条有效长期记忆事实', false, 400)
+    }
+    const layer = (options.layer ?? 'long_term').trim()
+    if (layer !== 'long_term' && layer !== 'life_phase') {
+      throw new ArkmePluginError('memory-write-invalid', 'layer 仅支持 long_term 或 life_phase', false, 400)
+    }
+    const seen = new Set<string>()
+    const facts: string[] = []
+    for (const raw of rawFacts) {
+      if (typeof raw !== 'string') {
+        throw new ArkmePluginError('memory-write-invalid', '长期记忆事实必须是字符串', false, 400)
+      }
+      const cleaned = cleanFactText(raw)
+      if (cleaned === '' || [...cleaned].length > MEMORY_WRITE_MAX_FACT_CHARS) {
+        throw new ArkmePluginError('memory-write-invalid', '每条长期记忆事实不能为空且不超过 200 字', false, 400)
+      }
+      const key = cleaned.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      facts.push(cleaned)
+    }
+    if (facts.length === 0) {
+      throw new ArkmePluginError('memory-write-invalid', '请提供至少 1 条有效长期记忆事实', false, 400)
+    }
+
+    const session = await this.runtime.requireSession()
+    const baseEventId = options.sourceEventId?.trim() ?? ''
+    const snapshotTs = Date.now()
+    const payload = {
+      scope: 'user',
+      layer,
+      facts: facts.map((fact, index) => ({
+        fact,
+        confidence: 0.85,
+        snapshot_ts: snapshotTs,
+        from_self: true,
+        ...(baseEventId === ''
+          ? {}
+          : { source_event_id: facts.length > 1 ? `${baseEventId}:${index + 1}` : baseEventId }),
+      })),
+    }
+    const data = await this.runtime.authenticatedMemoryCorePost<Record<string, unknown>>(
+      '/api/v1/memory/write-facts',
+      payload,
+      session,
+      options.signal,
+      true,
+    )
+    const items = listValue(data.items)
+      .map(searchItemFromData)
+      .filter((item): item is ArkmeMemorySearchItem => item !== undefined)
+    return {
+      created: numberValue(data.created),
+      updated: numberValue(data.updated),
+      items,
     }
   }
 

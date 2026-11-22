@@ -40,6 +40,7 @@ function fakeService(): ArkmeCoreToolPorts & {
   arkoProfile: ReturnType<typeof vi.fn>
   arkoRunStatus: ReturnType<typeof vi.fn>
   memorySearch: ReturnType<typeof vi.fn>
+  memoryWriteFacts: ReturnType<typeof vi.fn>
   requestOutgoingCall: ReturnType<typeof vi.fn>
   listCallHistory: ReturnType<typeof vi.fn>
   callDetail: ReturnType<typeof vi.fn>
@@ -244,6 +245,17 @@ function fakeService(): ArkmeCoreToolPorts & {
         snapshotTs: 1_786_000_000,
       }],
       searchMode: 'hybrid',
+    })),
+    memoryWriteFacts: vi.fn(async (facts: readonly string[]) => ({
+      created: facts.length,
+      updated: 0,
+      items: facts.map((fact, index) => ({
+        memoryId: `mem-save-${index + 1}`,
+        layer: 'long_term',
+        fact,
+        confidence: 0.85,
+        snapshotTs: 1_786_000_000,
+      })),
     })),
     listSources: vi.fn(async (directory: 'root' | 'send_to_self') => ({ directory, items: [], hasMore: false })),
     readSource: vi.fn(async (sourceRef: string) => ({

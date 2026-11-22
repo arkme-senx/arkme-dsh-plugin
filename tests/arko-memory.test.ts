@@ -15,7 +15,10 @@ import {
   type ArkoMemoryPorts,
 } from '../src/arko-memory-context.js'
 import { MemoryService, type ArkmeMemorySummarySnapshot } from '../src/services/memory-service.js'
-import { createArkmeMemorySearchToolDefinition } from '../src/tools/business/memory/index.js'
+import {
+  createArkmeMemorySaveToolDefinition,
+  createArkmeMemorySearchToolDefinition,
+} from '../src/tools/business/memory/index.js'
 import type { ServiceRuntime } from '../src/services/service.js'
 
 interface Section { name: string; order: number; interpolate?: boolean; text: () => string }
@@ -154,6 +157,42 @@ describe('MemoryService', () => {
     const service = new MemoryService(runtime)
     await expect(service.memorySummarySnapshot()).rejects.toThrow('network down')
   })
+
+  it('writes normalized, deduplicated user facts with write=true and idempotent source_event_id', async () => {
+    const { runtime, calls } = fakeRuntime(async () => ({
+      created: 2,
+      updated: 0,
+      items: [
+        { memory_id: 'm-new-1', layer: 'long_term', fact: '习惯用 Go 写后端', confidence: 0.85, snapshot_ts: 1700000000 },
+        { memory_id: 'm-new-2', layer: 'long_term', fact: '每天喝手冲咖啡', confidence: 0.85, snapshot_ts: 1700000000 },
+      ],
+    }))
+    const service = new MemoryService(runtime)
+    const result = await service.memoryWriteFacts(
+      ['习惯用 Go\n写后端', ' 习惯用 go 写后端 ', '每天喝手冲咖啡'],
+      { sourceEventId: 'dsh:call-1' },
+    )
+    expect(result.created).toBe(2)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.path).toBe('/api/v1/memory/write-facts')
+    expect(calls[0]!.write).toBe(true)
+    const facts = calls[0]!.body.facts as Array<Record<string, unknown>>
+    expect(facts).toHaveLength(2)
+    expect(facts[0]).toMatchObject({
+      fact: '习惯用 Go 写后端',
+      confidence: 0.85,
+      from_self: true,
+      source_event_id: 'dsh:call-1:1',
+    })
+    expect(facts[1]).toMatchObject({
+      fact: '每天喝手冲咖啡',
+      source_event_id: 'dsh:call-1:2',
+    })
+
+    await expect(service.memoryWriteFacts([])).rejects.toThrow('1 到 5 条')
+    await expect(service.memoryWriteFacts(['   '])).rejects.toThrow('不能为空')
+    await expect(service.memoryWriteFacts(['ok'], { layer: 'session' as never })).rejects.toThrow('layer')
+  })
 })
 
 describe('Arko memory context prompt section', () => {
@@ -275,7 +314,7 @@ describe('arkme_memory_search tool', () => {
         snapshotTs: 1700000000,
       }],
     }))
-    const tool = createArkmeMemorySearchToolDefinition({ memorySearch })
+    const tool = createArkmeMemorySearchToolDefinition({ memorySearch, memoryWriteFacts: vi.fn() })
     expect(tool.isConcurrencySafe?.({ query: '偏好' })).toBe(true)
     const raw = await tool.execute({ query: '  饮食偏好 ', top_k: 3, layer: 'long_term' }, { signal: new AbortController().signal } as never)
     expect(memorySearch).toHaveBeenCalledWith('饮食偏好', {
@@ -293,5 +332,50 @@ describe('arkme_memory_search tool', () => {
     expect(text.startsWith('<data_from_arkme_memory>\n')).toBe(true)
     expect(text.endsWith('\n</data_from_arkme_memory>')).toBe(true)
     expect(text).toContain('<\\/data_from_arkme_memory>')
+  })
+})
+
+describe('arkme_memory_save tool and live prompt refresh', () => {
+  it('writes facts with stable call-derived sourceEventId and refreshes prompt on memory change', async () => {
+    const memoryWriteFacts = vi.fn(async () => ({ created: 1, updated: 0, items: [] }))
+    const tool = createArkmeMemorySaveToolDefinition({
+      memorySearch: vi.fn(),
+      memoryWriteFacts,
+    })
+    expect(tool.isConcurrencySafe?.({ facts: ['喜欢手冲咖啡'] })).toBe(false)
+
+    const raw = await tool.execute(
+      { facts: ['喜欢手冲咖啡'], layer: 'long_term' },
+      { callId: 'call-abc-123', signal: new AbortController().signal } as never,
+    )
+    expect(memoryWriteFacts).toHaveBeenCalledTimes(1)
+    const [, options] = memoryWriteFacts.mock.calls[0]! as unknown as [string[], { layer: string; sourceEventId: string }]
+    expect(options.layer).toBe('long_term')
+    expect(options.sourceEventId.startsWith('dsh:')).toBe(true)
+
+    // Replaying the same callId yields the exact same idempotent sourceEventId.
+    await tool.execute(
+      { facts: ['喜欢手冲咖啡'] },
+      { callId: 'call-abc-123', signal: new AbortController().signal } as never,
+    )
+    const [, secondOptions] = memoryWriteFacts.mock.calls[1]! as unknown as [string[], { sourceEventId: string }]
+    expect(secondOptions.sourceEventId).toBe(options.sourceEventId)
+    expect(JSON.parse(raw as string)).toMatchObject({ ok: true, created: 1, saved_count: 1 })
+
+    // Verify registerArkoMemoryContext refreshes immediately when onMemoryChanged fires.
+    const fake = fakeContext(-1000)
+    const memoryListeners = new Set<(userId: number) => void>()
+    const port = ports({
+      onMemoryChanged: listener => { memoryListeners.add(listener); return () => { memoryListeners.delete(listener) } },
+    })
+    registerArkoMemoryContext(fake.ctx, port.value, 60 * 60_000)
+    await settle()
+    expect(fake.sections[0]!.text()).not.toContain('喜欢手冲咖啡')
+    port.setSnapshot({ facts: ['喜欢手冲咖啡'] })
+    for (const listener of memoryListeners) listener(7)
+    await settle()
+    expect(fake.sections[0]!.text()).toContain('喜欢手冲咖啡')
+    fake.dispose()
+    expect(memoryListeners.size).toBe(0)
   })
 })
