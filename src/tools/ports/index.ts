@@ -17,6 +17,7 @@ import type { ArkmeSelfRolePort } from '../../self-role-contract.js'
 import type { ArkmeArchivePort } from '../../archive-contract.js'
 import type { ArkmeAiVideoToolPort } from './ai-video.js'
 import type { ArkmeArkoToolPort } from './arko.js'
+import type { ArkmeMemoryToolPort } from './memory.js'
 import type { ArkmeArrangementToolPort } from './arrangements.js'
 import type { ArkmeBotToolPort } from './bots.js'
 import type { ArkmeCalendarToolPort } from './calendar.js'
@@ -58,6 +59,7 @@ export interface ArkmeCoreToolPorts extends
   ArkmeFileToolPort,
   ArkmeAiVideoToolPort,
   ArkmeArkoToolPort,
+  ArkmeMemoryToolPort,
   ArkmeArrangementToolPort,
   ArkmeBotToolPort,
   ArkmeCalendarToolPort,
@@ -86,7 +88,7 @@ export interface ArkmeCoreToolPorts extends
 export interface ArkmeToolPorts extends ArkmeCoreToolPorts, ArkmeMediaToolPort {}
 
 export type {
-  ArkmeAiVideoToolPort, ArkmeArkoToolPort, ArkmeBotToolPort, ArkmeCalendarToolPort, ArkmeConversationToolPort, ArkmeMediaToolPort, ArkmeProfileToolPort,
+  ArkmeAiVideoToolPort, ArkmeArkoToolPort, ArkmeMemoryToolPort, ArkmeBotToolPort, ArkmeCalendarToolPort, ArkmeConversationToolPort, ArkmeMediaToolPort, ArkmeProfileToolPort,
   ArkmeContactToolPort,
   ArkmeOpenClawToolPort, ArkmeOutgoingCallToolPort, ArkmeCallHistoryToolPort, ArkmeRecordingToolPort, ArkmeRecordToolPort,
   ArkmeWorldToolPort, ArkmeWechatToolPort,

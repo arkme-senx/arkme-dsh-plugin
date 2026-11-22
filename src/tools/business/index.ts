@@ -33,6 +33,7 @@ import { privateInteractionSummaryToolModule, privateInteractionsQueryToolModule
 import { archiveToolModules } from './conversation/archive.js'
 import { memberPageToolModules } from './conversation/member-pages.js'
 import { arkoToolModules } from './arko/index.js'
+import { memoryToolModules } from './memory/index.js'
 import { readReactionsToolModule, writeReactionsToolModule } from './conversation/reactions.js'
 import { botToolModules } from './bots/index.js'
 import { callHistoryToolModules } from './calls/index.js'
@@ -108,6 +109,7 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   ...contactToolModules,
   ...groupToolModules,
   ...arkoToolModules,
+  ...memoryToolModules,
   searchRecordsToolModule,
   ...recordCalendarToolModules,
   dayReviewReadTool, dayReviewWriteTool,

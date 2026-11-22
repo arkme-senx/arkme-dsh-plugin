@@ -25,11 +25,15 @@ export interface ArkmeArkoToolPort extends ArkmeArkoTimelinePort, ArkmeArkoHisto
       modelRouteKey?: string
       replyToRunUid?: string
       replyToAssistantMsgId?: number
+      delegated?: {
+        scope?: string
+        name?: string
+      }
       signal?: AbortSignal
     },
   ): Promise<ArkmeArkoAskResult>
   arkoRunStatus(sessionId: number, runUid: string, signal?: AbortSignal): Promise<ArkmeArkoRunStatus>
-  arkoHistoryPage(limit?: number, offset?: number, signal?: AbortSignal): Promise<ArkmeArkoHistoryPage>
+  arkoHistoryPage(limit?: number, offset?: number, signal?: AbortSignal, sessionId?: number): Promise<ArkmeArkoHistoryPage>
   arkoCancel(
     sessionId: number,
     assistantMsgId: number,

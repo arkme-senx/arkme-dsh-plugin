@@ -151,6 +151,14 @@ import { AiVideoService } from './services/ai-video-service.js'
 import { AiLetterService } from './services/ai-letter-service.js'
 import { ArkoTimelineService } from './services/arko-timeline-service.js'
 import { ArkoService } from './services/arko-service.js'
+import {
+  MemoryService,
+  type ArkmeMemoryLayer,
+  type ArkmeMemoryMutateResult,
+  type ArkmeMemorySearchResult,
+  type ArkmeMemorySummarySnapshot,
+  type ArkmeMemoryWriteFactsResult,
+} from './services/memory-service.js'
 import { ArrangementSourceService } from './services/arrangement-source-service.js'
 import { ArrangementService } from './services/arrangement-service.js'
 import { AuthService, jiwoScanLoginAvailable } from './services/auth-service.js'
@@ -556,6 +564,7 @@ export class ArkmeService {
   private readonly recordExport: RecordExportService
   private readonly arkoTimeline: ArkoTimelineService
   private readonly arko: ArkoService
+  private readonly memory: MemoryService
   private readonly group: GroupService
   private readonly publicSocial: PublicSocialService
   private readonly privateGroupCreate: PrivateGroupCreateService
@@ -963,6 +972,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       upload: (refs, signal) => this.filesOwner().uploadRefs(refs, signal),
       project: (raw, userId) => this.media.richContentBlocks(raw, userId),
     })
+    this.memory = new MemoryService(this.runtime)
     this.commonGroups = new CommonGroupService(this.runtime, this.source)
     this.group = new GroupService(this.runtime, this.source, this.profile, {
       sendPrivateText: async (sourceRef, chatSessionUid, text, recordUid, relationUid, session, signal) => {
@@ -2034,10 +2044,11 @@ recordingAnalysisV1: true,
     limit = 50,
     offset = 0,
     signal?: AbortSignal,
+    sessionId?: number,
   ): Promise<ArkmeArkoHistoryPage> {
     const { userId } = await this.runtime.requireSession()
-    const page = await this.arko.arkoHistoryPage(limit, offset, signal)
-    if (offset === 0) {
+    const page = await this.arko.arkoHistoryPage(limit, offset, signal, sessionId)
+    if (offset === 0 && sessionId === undefined) {
       const latest = [...page.items].filter(item => item.text.trim() !== '' || item.contentBlocks?.length).sort((a, b) => b.createdAtMillis - a.createdAtMillis || b.messageId - a.messageId)[0]
       if (latest !== undefined) void this.directory.rememberSpecial({ arkoPreview: { text: latest.text.trim() || '[图片]', createdAtMillis: latest.createdAtMillis } }, userId).catch(() => undefined)
     }
@@ -2055,6 +2066,10 @@ recordingAnalysisV1: true,
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
       expectedUserId?: number
+      delegated?: {
+        scope?: string
+        name?: string
+      }
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
@@ -2082,6 +2097,50 @@ recordingAnalysisV1: true,
     signal?: AbortSignal,
   ): Promise<ArkmeArkoCancelResult> {
     return await this.arko.arkoCancel(sessionId, assistantMsgId, runUid, signal)
+  }
+
+  private readonly memoryChangedListeners = new Set<(userId: number) => void>()
+
+  onMemoryChanged(listener: (userId: number) => void): () => void {
+    this.memoryChangedListeners.add(listener)
+    return () => { this.memoryChangedListeners.delete(listener) }
+  }
+
+  async memorySearch(
+    query: string,
+    options: { topK?: number; layer?: string; scope?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeMemorySearchResult> {
+    return await this.memory.memorySearch(query, options)
+  }
+
+  async memoryWriteFacts(
+    facts: readonly string[],
+    options: { layer?: ArkmeMemoryLayer; sourceEventId?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeMemoryWriteFactsResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryWriteFacts(facts, options)
+    if (result.created > 0 || result.updated > 0) {
+      for (const listener of this.memoryChangedListeners) listener(userId)
+    }
+    return result
+  }
+
+  async memoryDelete(memoryId: string, signal?: AbortSignal): Promise<ArkmeMemoryMutateResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryDelete(memoryId, signal)
+    for (const listener of this.memoryChangedListeners) listener(userId)
+    return result
+  }
+
+  async memoryCorrect(memoryId: string, reason: string, signal?: AbortSignal): Promise<ArkmeMemoryMutateResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryCorrect(memoryId, reason, signal)
+    for (const listener of this.memoryChangedListeners) listener(userId)
+    return result
+  }
+
+  async memorySummarySnapshot(signal?: AbortSignal): Promise<ArkmeMemorySummarySnapshot> {
+    return await this.memory.memorySummarySnapshot(signal)
   }
 
   async aiVideoResolveSelection(recordingUid: string, utterances: readonly ArkmeRecordingMaterialUtterance[], signal?: AbortSignal): Promise<ArkmeAiVideoSegmentSelector[]> {
