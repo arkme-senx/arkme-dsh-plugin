@@ -1,3 +1,5 @@
+import { ArkmeRecalledMessage } from './ArkmeConversationRecall.js'
+import { ArkmeConversationMessageBubble } from './ArkmeConversationMessageBubble.js'
 import { TeamSourceReadScope } from './TeamSourceReadScope.js'
 import {Toast,IconCheckOutlineMedium} from '@deepseek-ai/dsh-client-ui-primitives'
 import {ArkmeMessageReportDialog} from './ArkmeMessageReportDialog.js'
@@ -26,7 +28,7 @@ import { arkmeConversationMessageLayout as layout } from './conversation-message
 import { teamText as tr } from './team-messaging-i18n.js'
 import type { ReactNode } from 'react'
 
-export function TeamConversationMessage({ message, conversationRef, avatar, writable, showReceipts, receiptStore, busy, onEdit, onRecall, onReceipts, onError, selecting = false, selected = false, onSelect, onToggle, onDetail, onReply, onOpenReply, accountKey, conversationKey, onAsk, askBusy, onCopyLink, onForward, located = false, followedByRecall = false, onSnapshot, reactionSelfName, reactionSelfAvatarRef, resolveReactionActor,attachmentNavigationKey, onOpenPerson }: {
+export function TeamConversationMessage({ message, conversationRef, avatar, writable, showReceipts, receiptStore, busy, onEdit, onRecall, onRecallDetail, onReceipts, onError, selecting = false, selected = false, onSelect, onToggle, onDetail, onReply, onOpenReply, accountKey, conversationKey, onAsk, askBusy, onCopyLink, onForward, located = false, onSnapshot, reactionSelfName, reactionSelfAvatarRef, resolveReactionActor,attachmentNavigationKey, onOpenPerson }: {
   message: TeamMessage; avatar: ReactNode; writable: boolean; showReceipts: boolean; receiptStore: TeamReceiptStore; busy: boolean
   selecting?: boolean; selected?: boolean; onSelect?(): void; onToggle?(): void; onDetail?(): void
   accountKey?:string;conversationKey?:string
@@ -34,13 +36,14 @@ export function TeamConversationMessage({ message, conversationRef, avatar, writ
   attachmentNavigationKey?:string|undefined
   reactionSelfName?: string | undefined; reactionSelfAvatarRef?: string | undefined
   resolveReactionActor?: ((actor: ReactionActor) => ReactionActor | undefined) | undefined
-  located?: boolean; followedByRecall?: boolean; onSnapshot?(): void
+  located?: boolean; onSnapshot?(): void
   conversationRef?: string | undefined
   onAsk?: (()=>void) | undefined;askBusy?:boolean
  onCopyLink?():void
  onForward?():void
   onReply?(): void; onOpenReply?(): void
   onRecall?(): void
+  onRecallDetail?(): void
   onEdit(): void; onReceipts(anchor: HTMLElement | null): void; onError(error: string): void
 }) {
   const [reporting,setReporting]=useState(false)
@@ -73,14 +76,15 @@ export function TeamConversationMessage({ message, conversationRef, avatar, writ
   const reactionTarget:ReactionPreviewTarget|undefined=accountKey&&conversationRef&&conversationKey&&published&&available?{id:`team:${conversationKey}:${message.key}`,teamConversationRef:conversationRef,teamMessageRef:message.ref,source:'团队会话',text:message.content?.text_content ?? message.content?.title ?? '',...(resolveReactionActor?{resolveActor:resolveReactionActor}:{})}:undefined
   const copyMessage = () => copy(arkmeMessageCopyText(teamMessagePresentation(message)))
   const recallAction = { id:'withdraw' as const, disabled:busy || !onRecall, onSelect:()=>select(()=>onRecall?.()) }
+  const rowStyle = { ...layout.row, ...(message.own ? layout.rowMe : layout.rowOther) }
+  const senderHeader = !message.own && <div style={layout.messageHeader}><strong style={layout.sender}>{message.sender.nickname}</strong></div>
+  const messageAvatar = <div style={layout.messageAvatar}>{avatar}</div>
   if (message.state === 'recalled') {
-    const notice = tr(message.own ? '你撤回了一条消息' : '{v0}撤回了一条消息', { v0: message.sender.nickname })
-    return <article data-arkme-conversation-row={`message:${message.key}`} data-team-message-key={message.key}
-      data-arkme-message-item-uid={message.key} data-arkme-message-version={message.version} data-arkme-message-sequence={message.seq}
-      style={layout.notice}>
-      {onDetail ? <button type="button" onClick={selecting ? undefined : onDetail}
-        aria-disabled={selecting || undefined} tabIndex={selecting ? -1 : undefined}
-        style={{ padding: 0, border: 0, background: 'transparent', color: 'inherit', font: 'inherit', cursor: selecting ? 'default' : 'pointer' }}>{notice}</button> : notice}
+    return <article data-arkme-conversation-row={`message:${message.key}`} data-team-message-key={message.key} style={rowStyle}
+      data-arkme-message-item-uid={message.key} data-arkme-message-version={message.version} data-arkme-message-sequence={message.seq}>
+      <ArkmeRecalledMessage own={message.own} avatar={messageAvatar} header={senderHeader} sentAt={message.createdAt}
+        senderLabel={message.own ? undefined : tr('{v0}撤回了一条消息', { v0: message.sender.nickname })}
+        onDetail={message.own && !selecting ? onRecallDetail : undefined} />
     </article>
   }
   const openMessage = () => { if (available && !selecting) onDetail?.() }
@@ -88,16 +92,16 @@ export function TeamConversationMessage({ message, conversationRef, avatar, writ
     data-team-selectable={teamMessageSelectable(message) ? message.key : undefined}
     data-arkme-read-sequence={published && available && message.version > 0 && !selecting ? message.seq : undefined}
     onClickCapture={event => { if (selecting) { event.preventDefault(); event.stopPropagation(); if (!busy) onToggle?.() } }}
-    data-arkme-conversation-row={`message:${message.key}`} data-team-message-key={message.key} style={{ ...layout.row, ...(message.own ? layout.rowMe : layout.rowOther), ...(selecting ? { ...messageSelectionStyles.rowSelectAvatarMode, marginBottom: 0 } : {}), ...(selected ? messageSelectionStyles.rowSelectedForAction : {}) }}>
+    data-arkme-conversation-row={`message:${message.key}`} data-team-message-key={message.key} style={{ ...rowStyle, ...(selecting ? { ...messageSelectionStyles.rowSelectAvatarMode, marginBottom: 0 } : {}), ...(selected ? messageSelectionStyles.rowSelectedForAction : {}) }}>
     {selecting && <ArkmeMessageSelectionControl anchor="avatar" checked={selected} disabled={busy || !teamMessageSelectable(message)} onToggle={() => onToggle?.()} />}
     <div data-arkme-extension-message-cluster={available && message.reply ? 'true' : undefined} style={{minWidth:0,maxWidth:'100%',display:'flex',flexDirection:'column',alignItems:message.own?'flex-end':'flex-start'}}>
       {available && message.reply && <TeamMessageMediaScope conversationRef={conversationRef} conversationKey={conversationKey} message={{...message,ref:message.reply.ref,key:message.reply.key,revision:0,version:message.reply.version,media:message.reply.media ?? []}}>
         {message.state === 'sending' || message.version === 0 ? <TeamSourceReadScope accountKey={accountKey} conversationRef={conversationRef} messageRef={message.reply.ref} messageKey={message.reply.key} conversationKey={conversationKey} version={message.reply.version}>{authorized=><ArkmeExtensionParentPreview parent={authorized ? teamReplyPresentation(message)! : {itemUid:message.reply!.key,senderName:'',title:'',textContent:'',quoteState:'unavailable'}} isMe={message.own} onSelect={authorized && !selecting ? onOpenReply : undefined} />}</TeamSourceReadScope> : <ArkmeExtensionParentPreview parent={teamReplyPresentation(message)!} isMe={message.own} onSelect={selecting ? undefined : onOpenReply} />}
       </TeamMessageMediaScope>}
-    <div style={{ ...layout.messageLine, ...(message.own ? layout.messageLineMe : {}), ...(followedByRecall ? { marginBottom: 0 } : {}) }}>
-      <div style={layout.messageAvatar}>{avatar}</div>
+    <div style={{ ...layout.messageLine, ...(message.own ? layout.messageLineMe : {}) }}>
+      {messageAvatar}
       <div style={{ ...layout.messageBody, ...(message.own ? layout.messageBodyMe : {}) }}>
-        {!message.own && <div style={layout.messageHeader}><strong style={layout.sender}>{message.sender.nickname}</strong></div>}
+        {senderHeader}
         <ArkmeReactionPreview scope={accountKey??''} target={reactionTarget??{id:message.key,teamConversationRef:'',teamMessageRef:'',source:'团队会话',text:''}} isMe={message.own} enabled={!!reactionTarget&&!selecting} openRequested={reactionRequest!==undefined} toggleRequested={reactionRequest==='toggle'} onOpenHandled={()=>setReactionRequest(undefined)}>
         <div style={{ ...readReceiptLineStyle, justifyContent: message.own ? 'flex-end' : 'flex-start' }}>
         {showReceipts && message.own && published && available && <TeamReceiptBadge message={message} store={receiptStore} onClick={onReceipts} />}
@@ -105,7 +109,7 @@ export function TeamConversationMessage({ message, conversationRef, avatar, writ
           state={recipientRead === undefined ? 'error' : 'unread'}
           label={tr(recipientRead === undefined ? '已读状态同步中' : showReceipts ? '未读，查看阅读状态' : '团队尚未查阅')}
           {...(showReceipts ? { onClick: () => onReceipts(receiptButton.current) } : {})} />}
-        <div ref={bubble} className="arkme-timed-bubble" data-arkme-message-direction={message.own?'self':'other'} data-team-message-located={located || undefined} style={{ ...layout.bubble, ...(checking && checkedSize.current ? {width:checkedSize.current.width,minHeight:checkedSize.current.height} : {}), ...(message.own ? layout.bubbleMe : layout.bubbleOther), ...(message.forwardRecords ? layout.forwardBubble : {}), cursor: selecting ? 'pointer' : 'text', ...(selecting ? { userSelect: 'none' } : {}), ...(located ? { outline: '2px solid var(--dsw-alias-state-business-primary, #8295e8)', outlineOffset: 3 } : {}) }} role={available && !selecting ? 'button' : undefined} tabIndex={0}
+        <ArkmeConversationMessageBubble ref={bubble} direction={message.own ? 'self' : 'other'} data-team-message-located={located || undefined} style={{ ...(checking && checkedSize.current ? {width:checkedSize.current.width,minHeight:checkedSize.current.height} : {}), ...(message.forwardRecords ? layout.forwardBubble : {}), cursor: selecting ? 'pointer' : 'text', ...(selecting ? { userSelect: 'none' } : {}), ...(located ? { outline: '2px solid var(--dsw-alias-state-business-primary, #8295e8)', outlineOffset: 3 } : {}) }} role={available && !selecting ? 'button' : undefined} tabIndex={0}
           aria-label={tr('消息操作')} aria-busy={checking || undefined}
           onClick={event => {
             if (!available || selecting || captureMessageTextSelection(bubble.current ?? undefined)
@@ -130,7 +134,7 @@ export function TeamConversationMessage({ message, conversationRef, avatar, writ
             actorName={reactionSelfName || (message.own ? message.sender.nickname : '') || '我'} actorAvatarRef={reactionSelfAvatarRef}
             onAdd={()=>setReactionRequest('toggle')} />}
           <ArkmeMessageTimestamp at={message.createdAt} />
-        </div>
+        </ArkmeConversationMessageBubble>
         {showReceipts && !message.own && published && available && <TeamReceiptBadge message={message} store={receiptStore} onClick={onReceipts} />}
         </div>
         </ArkmeReactionPreview>

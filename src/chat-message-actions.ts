@@ -4,4 +4,5 @@ export interface TeamMessageDeletionResult {
 
 export interface ChatMessageActionResult extends TeamMessageDeletionResult {
   timelineItemKey: string
+  snapshotRef?: string
 }

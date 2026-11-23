@@ -2772,6 +2772,19 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
     }
+    case 'conversation.recall-policy.query':
+    case 'conversation.recall-policy.change':
+    case 'conversation.recall-snapshot': {
+      const chat = typeof params.sourceRef === 'string' && params.sourceRef.length > 0
+      const team = typeof params.conversationRef === 'string' && params.conversationRef.length > 0
+      if (chat === team) throw new ArkmePluginError('recall-request-invalid', '请选择一个对话', false, 400)
+      const target = chat ? { sourceRef: stringParam(params, 'sourceRef') } : { conversationRef: stringParam(params, 'conversationRef') }
+      if (operation === 'conversation.recall-snapshot') return await service.recallSnapshot('sourceRef' in target
+        ? { sourceRef: target.sourceRef!, snapshotRef: stringParam(params, 'snapshotRef') }
+        : { conversationRef: target.conversationRef, messageRef: stringParam(params, 'messageRef') }, requestSignal)
+      if (operation === 'conversation.recall-policy.query') return await service.recallPolicy(target, requestSignal)
+      return await service.changeRecallPolicy(target, params.command as import('./conversation-recall.js').RecallCommand, requestSignal)
+    }
     case 'source.chat-message-action': {
       const action = stringParam(params, 'action')
       const ref = messageActionRefsParam({ actionRefs: [stringParam(params, 'actionRef')] })[0]

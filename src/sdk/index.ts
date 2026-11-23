@@ -32,6 +32,8 @@ import type { ArkmeRecordExportOptions, ArkmeRecordExport, ArkmeRecordExportProg
 export type * from '../data-management.js'
 export type { ArkmeRecordingPlayback, ArkmeRecordingTranscriptVersionPage } from '../types.js'
 export type { RecordingEvidenceSelection, RecordingEvidenceQuery, RecordingEvidenceResult, RecordingEvidenceGroup } from '../recording-evidence-contract.js'
+import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from '../conversation-recall.js'
+export type { RecallCommand, RecallMode, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from '../conversation-recall.js'
 export type { TeamRecallResult } from '../team-message-contract.js'
 export type {TeamMemberManagementRequest, TeamMemberManagementResult, TeamMemberCandidatePage, TeamMemberAddResult, TeamMemberAdditionRecovery} from '../team-member-add-contract.js'
 export type { TeamHistoryAction, TeamHistoryOptions, TeamHistoryResponse, TeamHistoryExportChunk, TeamHistoryPort, TeamHistoryWord, TeamHistoryDay } from '../team-history-contract.js'
@@ -2690,6 +2692,27 @@ export class ArkmeSdk {
       ...(reason === '' ? {} : { reason }),
       requestUid,
     }, options.signal)
+  }
+
+  private async requireConversationRecall(signal?: AbortSignal): Promise<void> {
+    if ((await this.capabilities(signal)).features.conversationRecallV1 !== true) {
+      throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Arkme Host 不支持撤回规则与详情', retryable: false })
+    }
+  }
+
+  async recallPolicy(target: RecallTarget, signal?: AbortSignal): Promise<RecallPolicyState> {
+    await this.requireConversationRecall(signal)
+    return this.call('conversation.recall-policy.query', { ...target }, signal)
+  }
+
+  async changeRecallPolicy(target: RecallTarget, command: RecallCommand, signal?: AbortSignal): Promise<RecallPolicyEvent> {
+    await this.requireConversationRecall(signal)
+    return this.call('conversation.recall-policy.change', { ...target, command }, signal)
+  }
+
+  async recallSnapshot(target: RecallSnapshotTarget, signal?: AbortSignal): Promise<RecallSnapshot> {
+    await this.requireConversationRecall(signal)
+    return this.call('conversation.recall-snapshot', { ...target }, signal)
   }
 
   async changeChatMessage(sourceRef: string, actionRef: string, action: 'delete' | 'recall', signal?: AbortSignal) {

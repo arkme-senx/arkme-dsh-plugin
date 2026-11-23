@@ -1,3 +1,4 @@
+import { recallPolicyMenuItem } from './ArkmeConversationRecall.js'
 import { arkmeDayKey, arkmeWallClockIso } from './display-time-zone.js'
 import {useGroupTeamMentions} from './use-group-team-mentions.js'
 import {GroupTeamsSection} from './GroupTeamsSection.js'
@@ -41,6 +42,7 @@ import type {
   ArkmeGroupMemberCandidate,
   ArkmeGroupMemberCandidateGroup,
   ArkmeGroupMemberCandidateList,
+  ArkmeGroupMemberRole,
   ArkmeGroupInvitePreview,
   ArkmeGroupJoinRestrictionMutationResult,
   ArkmeGroupJoinRestrictionPage,
@@ -1199,6 +1201,7 @@ function GroupAiPolishPanel(props: {
 function GroupSettingsMenu(props: {
   accountScope: string | undefined
   source: ArkmeSourceItem
+  selfRole?: ArkmeGroupMemberRole | undefined
   open: boolean
   buttonRef: RefObject<HTMLButtonElement>
   onOpenChange: (open: boolean) => void
@@ -1219,6 +1222,7 @@ function GroupSettingsMenu(props: {
   onExport: () => void
   onLocation?: () => void
   onOfflineContext?: () => void
+  onRecallPolicy?: () => void
   exportBusy: boolean
   exportProcessed: number
 }) {
@@ -1399,6 +1403,8 @@ function GroupSettingsMenu(props: {
     icon: <MagicWandIcon />,
   })
   const canManage = effective.selfRole === 'owner' && effective.selfStatus === 'active'
+  const canManageRecall = props.source.accessKind !== 'team_delegation' && (snapshot ? canManage
+    : props.selfRole && props.selfRole !== 'unknown' ? props.selfRole === 'owner' : props.source.viewerIsGroupOwner === true)
   entries.push(
     { type: 'separator', id: 'management-separator' },
     { id: 'management', label: <span ref={managementFocusRef} style={{ display: 'flex', alignItems: 'center' }}>{tr('群管理')}<CaretRight size={12} color={colors.secondary} style={{ marginLeft: 'auto' }} aria-hidden /></span>,
@@ -1414,6 +1420,7 @@ function GroupSettingsMenu(props: {
   entries.push(
     { type: 'separator', id: 'export-separator' },
     { type: 'label', id: 'export-label', text: '聊天记录' },
+    ...(props.onRecallPolicy && canManageRecall ? [recallPolicyMenuItem(props.onRecallPolicy)] : []),
     ...(props.onOfflineContext ? [{ id: 'offline-context', label: tr('线下交流'), icon: <Waveform size={20} aria-hidden /> }] : []),
     ...(props.onLocation ? [{ id: 'location', label: tr('位置'), icon: <MapPin size={20} aria-hidden /> }] : []),
     { id: 'export', label: props.exportBusy
@@ -1447,6 +1454,7 @@ function GroupSettingsMenu(props: {
       if (id === 'management') { if (effective.canRename || canManage) setManagementOpen(true); return }
       if (id === 'back') { setManagementOpen(false); return }
       if (id === 'export') { close(); props.onExport(); return }
+      if (id === 'recall-policy') { close(); props.onRecallPolicy?.(); return }
       if (id === 'offline-context') { close(); props.onOfflineContext?.(); return }
       if (id === 'location') { close(); props.onLocation?.(); return }
       if (id === 'self-nickname') { close(); props.onSelfNickname(); return }
@@ -1715,6 +1723,7 @@ function RenameDialog(props: {
 
 export function ArkmeGroupChatControls(props: {
   accountScope: string | undefined
+  selfRole?: ArkmeGroupMemberRole | undefined
   membersOpen?: boolean
   onMembersOpenChange?: (open: boolean) => void
   source: ArkmeSourceItem
@@ -1732,6 +1741,7 @@ export function ArkmeGroupChatControls(props: {
   onExport?: () => void
   onLocation?: () => void
   onOfflineContext?: () => void
+  onRecallPolicy?: () => void
   exportBusy?: boolean
   exportProcessed?: number
 } & GroupBotActions) {
@@ -1805,6 +1815,7 @@ export function ArkmeGroupChatControls(props: {
       <ArkmeConversationHeaderIconButton label={tr("查看群成员")} onClick={openMembers}><ClientIcon src={icons.members} size={24} /></ArkmeConversationHeaderIconButton>
       <GroupSettingsMenu
         accountScope={props.accountScope}
+        selfRole={props.selfRole}
         key={JSON.stringify([props.accountScope, props.source.sourceRef])}
         source={props.source}
         open={settingsOpen}
@@ -1830,6 +1841,7 @@ export function ArkmeGroupChatControls(props: {
         onExport={() => { props.onExport?.() }}
         {...(props.onLocation ? { onLocation: props.onLocation } : {})}
         {...(props.onOfflineContext ? { onOfflineContext: props.onOfflineContext } : {})}
+        {...(props.onRecallPolicy ? { onRecallPolicy: props.onRecallPolicy } : {})}
         exportBusy={props.exportBusy === true}
         exportProcessed={props.exportProcessed ?? 0}
       />

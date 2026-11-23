@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { UnifiedChatTimelineService } from '../src/services/unified-chat-timeline-service.js'
+import { chatTimelineEventId } from '../src/services/timeline-event-id.js'
 import { UnifiedTimelineCache } from '../src/unified-timeline-cache.js'
 import { CHAT_TIMELINE_SOURCES } from '../src/unified-chat-timeline.js'
 import type { TimelineCachePort, TimelineCacheCommand } from '../src/timeline-cache-port.js'
@@ -40,7 +41,8 @@ function setup(unavailable = false, readbackMissing = false, createPort?: (port:
   }, close() {} }
   const owner = new UnifiedChatTimelineService({ config: { environment: 'test', fileStateDirectory: directory },
     stateStore: { uniqueCode: async () => 'secret' }, requireSession: async () => ({ userId }), authenticatedChatPost: post } as never,
-    { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ sourceRef: 'ref', sourceKey: 'source-key', kind: 'private_chat' }) } as never,
+    { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ sourceRef: 'ref', sourceKey: 'source-key', kind: 'private_chat' }),
+      chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation } as never,
     { projectChatTimelineItems: async () => [] } as never, {} as never, () => createPort?.(port) ?? port)
   cleanup.push(() => { owner.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }) })
   return { owner, post, writes, port, store, changeAccount: () => { userId = 2; owner.reset() } }
@@ -105,8 +107,11 @@ it.each([2, 4])('continues honoring authoritative unavailable hydration status %
 it('keeps authoritative recall notices even when their record hydration is pending', async () => {
   const { owner, post } = setup()
   post.mockResolvedValueOnce(response('unused', { timeline_items: [{ event_id: 'recall', kind: 'message_recalled', source: 'messages',
-    occurred_at: 1, order_tie: 'recall', content_status: 'unavailable', payload: { own: true, record: { status: 3 } } }] }))
-  expect((await owner.read('ref')).unified?.events[0]).toMatchObject({ kind: 'notice', text: '你撤回了一条消息' })
+    occurred_at: 1, order_tie: 'relation', content_status: 'unavailable', payload: { own: true, rel_uid: 'relation', record: { status: 3 } } }] }))
+  expect((await owner.read('ref')).unified?.events[0]).toMatchObject({
+    eventId: chatTimelineEventId('secret', 1, 'test', 'chat', 'message:chat:relation'),
+    kind: 'notice', text: '你撤回了一条消息',
+  })
 })
 
 it('keeps network data available with an explicit persistence failure', async () => {

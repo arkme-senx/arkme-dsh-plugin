@@ -8,6 +8,7 @@ import { TimelineTokenCodec } from './timeline-token.js'
 import { chatTimelineEventId } from './timeline-event-id.js'
 import { createHmac } from 'node:crypto'
 import type { ChatSyncCommand, ChatSyncLocalPage } from '../chat-message-sync.js'
+import { recallChatCodec, recallPolicyEvent } from './conversation-recall-service.js'
 import { recordOwnerId } from '../record-owner-id.js'
 import type { ArkmeTimelinePage } from '../types.js'
 import { CHAT_TIMELINE_SOURCES, compareUnifiedTimelineEvents, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineQuery, type ArkmeUnifiedTimelineWindow, type ArkmeTimelineSourceStatus } from '../unified-chat-timeline.js'
@@ -323,7 +324,8 @@ export class UnifiedChatTimelineService {
       ...(mode === 'around' && pageQuery.contextRef ? { anchor_source: 'offline_context', anchor_id: await this.offlineContexts?.timelineAnchor(pageQuery.contextRef, source.ownerRef) } : {}),
       ...(mode === 'around' && pageQuery.messageRef ? await this.offlineContexts?.messageAnchor(pageQuery.messageRef, source.ownerRef) : {}),
       ...(mode === 'around' && !pageQuery.systemRef && !pageQuery.contextRef && !pageQuery.messageRef ? { record_uid: pageQuery.itemUid, record_owner_user_id: recordOwnerId(pageQuery.recordOwnerUserId) } : {}) }
-    const post = () => measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(route(protocol), body, session, signal, {
+    const post = () => measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(route(protocol),
+      protocol === 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, signal, {
       ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
       chatMessageActionsV2: true,
       lane: background || mode === 'refresh' ? 'background-read' : 'interactive-read',
@@ -356,7 +358,7 @@ export class UnifiedChatTimelineService {
       throw new ArkmePluginError('chat-timeline-content-pending', '消息加载失败，请重试', true, 503)
     }
     const eventId = (value: string) => chatTimelineEventId(key, session.userId, this.runtime.config.environment, source.ownerRef, value)
-    const native = events.filter(event => event.source === 'messages' && event.content_status === 'available')
+    const native = events.filter(event => event.source === 'messages' && event.kind !== 'message_recalled' && event.content_status === 'available')
     const groups = events.filter(event => event.source === 'interwoven' && event.content_status === 'available')
     const joins = events.filter(event => event.source === 'group_metadata' && event.kind === 'member_join' && event.content_status === 'available')
     const [messages, moments, joinPresentations] = await measureConversationReadPhase('network-projection', () => Promise.all([
@@ -372,11 +374,15 @@ export class UnifiedChatTimelineService {
     const joinByEvent = new Map(joins.map((event, index) => [event.event_id, joinPresentations[index]!]))
     const systemAnchor = systemTimelineAnchorCodec(key, this.runtime.config.environment, session.userId,
       source.ownerRef, source.groupDelegation ? sourceItem.sourceKey : undefined)
+    const recallScope = { kind: source.kind as 'private_chat' | 'group_chat', uid: source.ownerRef }
+    const recallCodec = !source.groupDelegation ? recallChatCodec(key, this.runtime.config.environment, session.userId, source.ownerRef) : undefined
     const projected: ArkmeUnifiedTimelineEvent[] = []
     for (const event of events) {
       signal?.throwIfAborted()
       const payload = objectValue(event.payload)
-      const id = String(event.event_id)
+      const recallRelation = event.source === 'messages' && event.kind === 'message_recalled' ? stringValue(payload.rel_uid) : ''
+      // A recall and its original message occupy the same row identity.
+      const id = recallRelation ? `message:${source.ownerRef}:${recallRelation}` : String(event.event_id)
       const order = { eventId: eventId(id), source: event.source as ArkmeTimelineSourceStatus['source'],
         occurredAtMillis: Number(event.occurred_at), orderTie: String(event.order_tie),
         contentStatus: event.content_status as 'available' | 'unavailable', windowToken: seal(String(data.window_token), 'window'),
@@ -389,10 +395,18 @@ export class UnifiedChatTimelineService {
           revision: String(payload.revision), title: stringValue(payload.title), summary: stringValue(payload.summary) })
       } else if (event.source === 'messages' && event.kind === 'message_recalled') {
         const recallSender = source.kind === 'group_chat' && recordOwnerId(payload.sender_user_id)
-          ? await this.chat.projectChatRecallSender(payload, source, session) : undefined
+          ? await this.chat.projectChatRecallSender(payload, source, session, key) : undefined
+        const own = payload.own === true
+        const timelineItemKey = recallRelation ? await this.source.chatTimelineItemKey(session.userId, source.ownerRef, recallRelation, key) : undefined
+        const snapshotRef = own && payload.can_view_snapshot === true && recallRelation && recallCodec
+          && String(recordOwnerId(payload.sender_user_id)) === String(session.userId) ? recallCodec.seal(recallRelation, 'snapshot') : undefined
         projected.push({ ...order, kind: 'notice',
+          recall: { own, ...(timelineItemKey ? { timelineItemKey } : {}), ...(snapshotRef ? { snapshotRef } : {}) },
           text: payload.own === true ? '你撤回了一条消息' : recallSender ? `${recallSender.senderName}撤回了一条消息` : '对方撤回了一条消息',
           ...(recallSender ? { recallSender } : {}) })
+      } else if (event.source === 'group_metadata' && event.kind === 'recall_policy') {
+        if (recallCodec) projected.push({ ...order, kind: 'notice', text: '',
+          recallPolicy: recallPolicyEvent(payload, recallScope, session.userId, recallCodec) })
       } else if (order.contentStatus === 'unavailable') {
         const relation = objectValue(payload.relation)
         const uid = stringValue(relation.record_uid)
@@ -409,7 +423,7 @@ export class UnifiedChatTimelineService {
         if (event.source === 'messages' && uid) {
           projected.push({ ...order, kind: 'message', item: {
             itemUid: uid, timelineEventId: order.eventId,
-            timelineItemKey: await this.source.chatTimelineItemKey(session.userId, source.ownerRef, stringValue(relation.rel_uid)),
+            timelineItemKey: await this.source.chatTimelineItemKey(session.userId, source.ownerRef, stringValue(relation.rel_uid), key),
             senderName: '', isMe: false, sendAtMillis: order.occurredAtMillis, title: '', textContent: text,
             status: 0, quickNoteDetailsSupported: false,
             ...(Number.isSafeInteger(relation.seq) ? { sequence: Number(relation.seq) } : {}),
@@ -417,7 +431,7 @@ export class UnifiedChatTimelineService {
         } else projected.push({ ...order, kind: 'notice', text, hidden: true })
       } else if (event.source === 'messages') {
         const relation = objectValue(payload.relation)
-        const item = messageByRelation.get(await this.source.chatTimelineItemKey(session.userId, source.ownerRef, stringValue(relation.rel_uid)))
+        const item = messageByRelation.get(await this.source.chatTimelineItemKey(session.userId, source.ownerRef, stringValue(relation.rel_uid), key))
         if (!item) throw invalid()
         const owner = recordOwnerId(relation.record_owner_user_id)
         const offlineContextMessageRef = owner && this.offlineContexts
@@ -461,7 +475,8 @@ export class UnifiedChatTimelineService {
       }
     }
     signal?.throwIfAborted()
-    const unified: ArkmeUnifiedTimelineWindow = { protocolVersion: 2, events: projected.sort(compareUnifiedTimelineEvents), sources,
+    const unified: ArkmeUnifiedTimelineWindow = { protocolVersion: 2,
+      ...(data.recall_policy_v1 === true && recallCodec ? { recallPolicyV1: true } : {}), events: projected.sort(compareUnifiedTimelineEvents), sources,
       complete: data.complete === true && sources.every(source => source.status !== 'gap'), windowTokens: [seal(String(data.window_token), 'window')],
       ...(stringValue(data.older_cursor) ? { olderCursor: seal(String(data.older_cursor), 'older') } : {}),
       ...(stringValue(data.newer_cursor) ? { newerCursor: seal(String(data.newer_cursor), 'newer') } : {}),

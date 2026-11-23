@@ -1395,6 +1395,17 @@ it.each([false,true])('recalls one opaque occurrence and reconciles a lost respo
  expect(f.requests.some(r=>r.path.endsWith('/delete')||r.path.endsWith('/cancel'))).toBe(false)
 })
 
+it('reports a definitive recall-policy denial without probing send status', async () => {
+ const f = fixture(path => path.endsWith('/messages/recall')
+  ? new Response(JSON.stringify({code:1001,message:'参数错误',data:{reason:'recall_expired'}}))
+  : {channel,conversation,messages:[{...message,own:true,can_recall:true}]})
+ const conversationRef = (await open(f)).conversation!.ref
+ const page = await f.service.execute('team.app.timeline', {conversationRef}) as TeamTimeline
+ await expect(f.service.execute('team.app.recall', {conversationRef,messageRef:page.messages[0]!.ref}))
+  .rejects.toMatchObject({code:'recall-unavailable',retryable:false})
+ expect(f.requests.some(r => r.path.endsWith('/messages/send-status'))).toBe(false)
+})
+
 it('preserves an explicitly classified large visitor across person refs, remarks and actual private-open target',async()=>{
  const peer='9007199254740993';const f=fixture(()=>({channel,conversation:{...conversation,side:'team',external_user_id:peer,visitor:{nickname:'客户',kind:'person',account_state:'active',member_type:'svip'}},messages:[]}))
  const opened=(await open(f)).conversation!
