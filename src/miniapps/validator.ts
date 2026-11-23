@@ -227,6 +227,7 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
   let extractedBytes = 0
   const detectedScopes = new Set<MiniAppPermissionScope>()
   const relativeFiles: string[] = []
+  const seenLowerPaths = new Set<string>()
 
   if (options?.archiveBytes !== undefined && options.archiveBytes > ARKME_MINIAPP_LIMITS.maxArchiveBytes) {
     errors.push({
@@ -256,6 +257,17 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
         errors.push(issue)
         continue
       }
+      const folded = rel.toLowerCase()
+      if (seenLowerPaths.has(folded)) {
+        errors.push({
+          severity: 'error',
+          code: 'archive_duplicate_path',
+          path: rel,
+          message: `存在重名或仅大小写不同的文件路径（APFS 不兼容）: ${rel}`,
+        })
+        continue
+      }
+      seenLowerPaths.add(folded)
       if (isDir) {
         walk(full, rel)
       } else {
