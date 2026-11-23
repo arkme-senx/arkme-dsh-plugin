@@ -322,9 +322,14 @@ export class MemoryService {
     const rows = listValue(data.items)
       .map(raw => objectValue(raw))
       .filter(item => {
+        // memory-core now returns each fact's status: only active facts go into the prompt
+        // (pending_confirm waits for the user; superseded / expired / corrected / deleted are out).
+        // An empty status means an older server that only listed live facts.
         const status = stringValue(item.status).trim().toLowerCase()
-        if (status === 'deleted' || status === 'retracted') return false
-        // Only inject facts attributable to the user or confirmed without third-party flag.
+        if (status !== '' && status !== 'active') return false
+        // Sensitive facts (health, finances …) stay out of the always-on summary.
+        if (stringValue(item.sensitivity).trim().toLowerCase() === 'sensitive') return false
+        // Only facts about the user themself; facts about other people belong to search, not the summary.
         if (item.from_self === false) return false
         return cleanFactText(item.fact) !== ''
       })
