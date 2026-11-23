@@ -154,7 +154,25 @@ export interface ArkmeMiniAppSDK {
     getTheme(): Promise<ArkmeThemeTokensV1>
     /** Zero-payload share: host shares fixed #miniapp card only. */
     shareMiniApp(): Promise<{ shared: boolean; extension_id: string }>
+    /** Save or share a frontend-rendered PNG/JPEG data URL via native iOS sheet. */
+    saveImage(params: { data_url: string; filename?: string }): Promise<{ saved: boolean }>
     close(): Promise<{ closed: boolean }>
+  }
+  ai: {
+    /** Controlled managed-AI completion (requires ai:complete; 10/min, 60/day). */
+    complete(params: {
+      system?: string
+      prompt?: string
+      messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+      max_tokens?: number
+      temperature?: number
+      response_format?: 'text' | 'json_object'
+    }): Promise<{
+      content: string
+      model: string
+      finish_reason?: string
+      usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+    }>
   }
   storage: {
     get(params: { keys: string[] }): Promise<{ items: Record<string, string | null>; stored_schema_version?: number }>
@@ -175,6 +193,16 @@ export interface ArkmeMiniAppSDK {
       update(params: UpdateArrangementsInput): Promise<{ items: ArrangementWriteResult[] }>
       transition(params: TransitionArrangementsInput): Promise<{ items: ArrangementWriteResult[] }>
       delete(params: DeleteArrangementsInput): Promise<{ items: ArrangementWriteResult[] }>
+    }
+    topic: {
+      list(params?: { limit?: number; page_cursor?: string }): Promise<{ items: Array<{ container: { kind: 'topic'; topic_uid: string }; parent_topic_uid?: string; title: string; display_path: string; created_at?: number }>; has_more: boolean; next_page_cursor?: string }>
+      resolve(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ container: { kind: 'topic'; topic_uid: string }; title: string; display_path: string }>; has_more: boolean; next_page_cursor?: string }> }>
+    }
+    record: {
+      query(params?: { limit?: number; page_cursor?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string }; order?: 'asc' | 'desc'; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number; container?: { kind: string; topic_uid?: string } }>; has_more: boolean; next_page_cursor?: string }>
+      search(params: { query: string; limit?: number; page_cursor?: string; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record: { record_uid: string; state: string; title?: string; text_content?: string }; snippet: string }>; has_more: boolean; next_page_cursor?: string; refinement_required: boolean }>
+      batchGet(params: { record_uids: string[] }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number }> }>
+      create(params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }): Promise<{ items: Array<{ item_id: string; record_uid: string; container: { kind: string; topic_uid?: string } }> }>
     }
   }
   onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background', listener: (payload: unknown) => void): () => void

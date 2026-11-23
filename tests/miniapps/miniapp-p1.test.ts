@@ -104,7 +104,8 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
     expect(dts).toMatch(/interface CreateArrangementsInput[\s\S]*items: Array<\{\s*item_id: string\s*idempotency_key: string/)
     expect(dts).toMatch(/interface TransitionArrangementsInput[\s\S]*expected_status: ArrangementStatus/)
     expect(dts).toMatch(/interface DeleteArrangementsInput[\s\S]*expected_status: ArrangementStatus/)
-    expect(dts).not.toMatch(/interface DeleteArrangementsInput[\s\S]*title\?:/)
+    const deleteBlock = /interface DeleteArrangementsInput \{([\s\S]*?)\n\}/.exec(dts)?.[1] ?? ''
+    expect(deleteBlock).not.toContain('title?:')
 
     expect(ARRANGEMENT_OPENAPI_V1_CONTRACT.operations).toHaveLength(6)
     expect(ARRANGEMENT_OPENAPI_V1_CONTRACT.limits.queryLimitMax).toBe(50)

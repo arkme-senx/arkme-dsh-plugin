@@ -47,14 +47,56 @@ export interface ArkmeMemorySearchItem {
   scoreReason?: string
 }
 
+export interface ArkmeMemoryDocView {
+  path: string
+  title: string
+  nodeType: string
+  detailTier: string
+  sensitivity: string
+  version: string
+  content: string
+  truncated?: boolean
+}
+
 export interface ArkmeMemorySearchResult {
   items: ArkmeMemorySearchItem[]
   searchMode: string
+  doc?: ArkmeMemoryDocView
 }
 
 export interface ArkmeMemorySummarySnapshot {
   facts: string[]
   profileOverview?: string
+  l0Content?: string
+  l0Version?: string
+}
+
+export interface ArkmeMemoryContextTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface ArkmeMemoryContextL1Item {
+  memoryId: string
+  path: string
+  detailTier: string
+  subjectKey?: string
+  subjectDisplayName?: string
+  domain?: string
+  inferred: boolean
+  latestEvidenceAt?: number
+  dateLabel?: string
+  content: string
+  score: number
+  tokens: number
+}
+
+export interface ArkmeMemoryContextResult {
+  l0Version?: string
+  l0Content?: string
+  l1Header?: string
+  l1Items: ArkmeMemoryContextL1Item[]
+  degraded: boolean
 }
 
 function numberValue(value: unknown): number {
@@ -103,6 +145,23 @@ function searchItemFromData(raw: unknown): ArkmeMemorySearchItem | undefined {
     ...(scope === undefined ? {} : { scope }),
     ...(score === undefined ? {} : { score }),
     ...(scoreReason === undefined ? {} : { scoreReason }),
+  }
+}
+
+function docViewFromData(raw: unknown): ArkmeMemoryDocView | undefined {
+  const doc = objectValue(raw)
+  const path = stringValue(doc.path).trim()
+  const content = stringValue(doc.content).trim()
+  if (path === '' || content === '') return undefined
+  return {
+    path,
+    title: stringValue(doc.title).trim(),
+    nodeType: stringValue(doc.node_type).trim(),
+    detailTier: stringValue(doc.detail_tier).trim(),
+    sensitivity: stringValue(doc.sensitivity).trim(),
+    version: stringValue(doc.version).trim(),
+    content,
+    ...(doc.truncated === true ? { truncated: true } : {}),
   }
 }
 
@@ -186,9 +245,11 @@ export class MemoryService {
       .map(searchItemFromData)
       .filter((item): item is ArkmeMemorySearchItem => item !== undefined)
       .slice(0, rawTopK)
+    const doc = docViewFromData(data.doc)
     return {
       items,
       searchMode: stringValue(data.search_mode).trim() || 'hybrid',
+      ...(doc === undefined ? {} : { doc }),
     }
   }
 
@@ -310,6 +371,14 @@ export class MemoryService {
    */
   async memorySummarySnapshot(signal?: AbortSignal): Promise<ArkmeMemorySummarySnapshot> {
     const session = await this.runtime.requireSession()
+    try {
+      const l0 = await this.readContextL0(session, signal)
+      if (l0 !== undefined) {
+        return l0
+      }
+    } catch {
+      // Fallback to legacy /memory/list + V3 home when memory-core does not serve /memory/context yet.
+    }
     const [factsResult, overviewResult] = await Promise.allSettled([
       this.readTopDurableFacts(session, signal),
       this.readProfileV3Overview(session, signal),
@@ -322,6 +391,105 @@ export class MemoryService {
     return {
       facts,
       ...(profileOverview === undefined ? {} : { profileOverview }),
+    }
+  }
+
+  /**
+   * Wave 3 R2-3: Per-turn dynamic L1 memory context recall via C1 /api/v1/memory/context.
+   */
+  async memoryContext(options: {
+    sessionId?: string
+    purpose?: 'chat' | 'coding'
+    currentMessage: string
+    recentTurns?: readonly ArkmeMemoryContextTurn[]
+    l1MaxTokens?: number
+    signal?: AbortSignal
+  }): Promise<ArkmeMemoryContextResult> {
+    const currentMessage = cleanFactText(options.currentMessage)
+    if (currentMessage === '') {
+      return { l1Items: [], degraded: false }
+    }
+    const session = await this.runtime.requireSession()
+    const recentTurns = (options.recentTurns ?? [])
+      .map(turn => ({
+        role: turn.role,
+        content: cleanFactText(turn.content).slice(0, 240),
+      }))
+      .filter(turn => turn.content !== '')
+      .slice(-4)
+    const payload: Record<string, unknown> = {
+      scene: 'direct_self',
+      purpose: options.purpose ?? 'coding',
+      source_app: 'arko_desktop',
+      current_message: currentMessage.slice(0, 500),
+      ...(options.sessionId ? { session_id: options.sessionId } : {}),
+      ...(recentTurns.length > 0 ? { recent_turns: recentTurns } : {}),
+      token_budget: { l1_max_tokens: options.l1MaxTokens ?? 450 },
+    }
+    const data = await this.runtime.authenticatedMemoryCorePost<Record<string, unknown>>(
+      '/api/v1/memory/context',
+      payload,
+      session,
+      options.signal,
+      false,
+    )
+    const l0 = objectValue(data.l0)
+    const l0Content = stringValue(l0.content).trim()
+    const l0Version = optionalString(l0.version)
+    const l1Header = optionalString(data.l1_header)
+    const l1Items: ArkmeMemoryContextL1Item[] = []
+    for (const raw of listValue(data.l1_items)) {
+      const item = objectValue(raw)
+      const content = cleanFactText(item.content)
+      if (content === '') continue
+      const subjectKey = optionalString(item.subject_key)
+      const subjectDisplayName = optionalString(item.subject_display_name)
+      const domain = optionalString(item.domain)
+      const dateLabel = optionalString(item.date_label)
+      const latestEvidenceAt = numberValue(item.latest_evidence_at)
+      l1Items.push({
+        memoryId: stringValue(item.memory_id).trim(),
+        path: stringValue(item.path).trim(),
+        detailTier: stringValue(item.detail_tier).trim() || 'overview',
+        ...(subjectKey === undefined ? {} : { subjectKey }),
+        ...(subjectDisplayName === undefined ? {} : { subjectDisplayName }),
+        ...(domain === undefined ? {} : { domain }),
+        inferred: item.inferred === true,
+        ...(latestEvidenceAt > 0 ? { latestEvidenceAt } : {}),
+        ...(dateLabel === undefined ? {} : { dateLabel }),
+        content,
+        score: numberValue(item.score),
+        tokens: numberValue(item.tokens),
+      })
+    }
+    return {
+      ...(l0Version === undefined ? {} : { l0Version }),
+      ...(l0Content === '' ? {} : { l0Content }),
+      ...(l1Header === undefined ? {} : { l1Header }),
+      l1Items,
+      degraded: data.degraded === true,
+    }
+  }
+
+  private async readContextL0(
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<ArkmeMemorySummarySnapshot | undefined> {
+    const data = await this.runtime.authenticatedMemoryCorePost<Record<string, unknown>>(
+      '/api/v1/memory/context',
+      { scene: 'direct_self', purpose: 'coding' },
+      session,
+      signal,
+      false,
+    )
+    const l0 = objectValue(data.l0)
+    const content = stringValue(l0.content).trim()
+    if (content === '') return undefined
+    const version = optionalString(l0.version)
+    return {
+      facts: [],
+      l0Content: content,
+      ...(version === undefined ? {} : { l0Version: version }),
     }
   }
 

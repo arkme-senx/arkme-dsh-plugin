@@ -2146,6 +2146,10 @@ recordingAnalysisV1: true,
     return await this.memory.memorySummarySnapshot(signal)
   }
 
+  async memoryContext(options: Parameters<MemoryService['memoryContext']>[0]) {
+    return await this.memory.memoryContext(options)
+  }
+
   async aiVideoResolveSelection(recordingUid: string, utterances: readonly ArkmeRecordingMaterialUtterance[], signal?: AbortSignal): Promise<ArkmeAiVideoSegmentSelector[]> {
     return await this.aiVideo.aiVideoResolveSelection(recordingUid, utterances, signal)
   }

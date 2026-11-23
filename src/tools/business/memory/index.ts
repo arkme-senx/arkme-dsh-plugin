@@ -27,9 +27,9 @@ function normalizeTopK(value: number | undefined): number {
 export function createArkmeMemorySearchToolDefinition(service: ArkmeMemoryToolPort): ToolDefinition {
   return defineTool({
     name: 'arkme_memory_search',
-    description: 'Search the signed-in user\'s long-term memory facts stored in 即我 (Arkme) memory-core (personal background, preferences, relationships, plans). Use this for personalized background context shared across phone and computer; do not treat it as a replacement for authoritative records, chats, recordings, or arrangements. Empty results do not prove no memory exists.',
+    description: 'Search the signed-in user\'s long-term memory facts stored in 即我 (Arkme) memory-core, or pass a directory path (e.g. `self/preferences.md`, `people/person_<id>.md`, `timeline/milestones.md`) to open a full memory page. Use this for personalized background context shared across phone and computer; do not treat it as a replacement for authoritative records, chats, recordings, or arrangements. Empty results do not prove no memory exists.',
     parameters: {
-      query: { type: 'string', required: true, description: 'What to look up in the user\'s long-term memory (1-500 chars), e.g., preferences, people, habits, or background.' },
+      query: { type: 'string', required: true, description: 'What to look up in the user\'s long-term memory (1-500 chars), or a directory path such as `self/preferences.md`.' },
       top_k: { type: 'integer', description: 'Maximum number of memory facts to return (1-8, default 8).' },
       layer: { type: 'string', description: 'Optional memory layer filter (e.g. long_term or life_phase).' },
     },
@@ -52,6 +52,7 @@ export function createArkmeMemorySearchToolDefinition(service: ArkmeMemoryToolPo
         search_mode: result.searchMode,
         coverage: 'bounded_retrieval',
         guidance: '这是有界的长期记忆检索结果；仅作个性化背景参考，不替代快记、聊天、录音或安排等权威业务数据；空结果不能证明不存在相关记忆。',
+        ...(result.doc === undefined ? {} : { doc: result.doc }),
         items: result.items.map(item => ({
           memory_id: item.memoryId,
           layer: item.layer,

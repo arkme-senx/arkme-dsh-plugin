@@ -44,8 +44,14 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - iOS WebView uses \`nonPersistent\` storage; NEVER rely on \`localStorage\` or cookies.
    - Persist state via \`mp.storage.get\` / \`set\` / \`remove\` / \`listKeys\` (≤ ${ARKME_MINIAPP_LIMITS.maxStorageValueBytes / 1024} KiB per value, ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchKeys} keys and ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes / 1024} KiB per batch, ≤ 1 MiB / 500 keys total).
    - Always handle \`storage_schema_outdated\` cleanly.
-7. **Zero-Payload Share**:
+7. **Zero-Payload Share & Image Card Export**:
    - \`mp.ui.shareMiniApp()\` takes NO arguments; never attempt to pass custom text or URLs.
+   - \`mp.ui.saveImage({ data_url, filename? })\` accepts a frontend-rendered PNG/JPEG base64 data URL (≤ 200 KiB) and opens the native iOS save/share sheet — ideal for exporting daily recaps, check-in posters, or charts.
+8. **Controlled Managed AI (\`ai:complete\`)**:
+   - Declare \`{ scope: "ai:complete", required: true, default_range: "created_by_app", reason: "..." }\` to call \`mp.ai.complete({ system?, prompt?, messages?, max_tokens?, temperature?, response_format? })\` (max 16,000 input chars, \`max_tokens\` 1..2048, 10 calls/min, 60 calls/day). Handle \`ai_budget_exceeded\` and \`rate_limited\` gracefully.
+9. **Personal Topics & Records (\`topic:read\`, \`record:read\`, \`record:write\`)**:
+   - Locked records and private topics are ALWAYS excluded server-side.
+   - \`mp.data.topic.list\` / \`resolve\` (\`topic:read\`), \`mp.data.record.query\` / \`search\` / \`batchGet\` (\`record:read\`), \`mp.data.record.create\` (\`record:write\`; each item requires \`item_id\`, \`idempotency_key\`, \`text_content\`, \`send_at\` in Unix ms; > 5 items triggers native confirmation).
 
 ## Verification & Self-Heal Loop
 After every build, run \`npm run verify\` (\`verify-bundle\`). Fix every reported error code until \`ok: true\` before publishing via \`private\` push.
