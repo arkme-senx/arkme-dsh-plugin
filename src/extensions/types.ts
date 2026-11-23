@@ -116,8 +116,8 @@ export interface ArkmeExtensionCatalogItem {
   update_available?: boolean
   package_name?: string
   artifact_contract_version?: 2 | 3
-  artifact_kind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz'
-  execution_model?: 'arkme-sandboxed' | 'dsh-native'
+  artifact_kind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz' | 'arkme-miniapp'
+  execution_model?: 'arkme-sandboxed' | 'dsh-native' | 'arkme-miniapp-webview'
   native_capabilities?: ArkmeNativeCapability[]
   icon_ref?: string
   preview_cover_ref?: string

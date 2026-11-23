@@ -1,0 +1,173 @@
+export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
+export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
+export const ARKME_MINIAPP_SCHEME = 'arkme-mp' as const
+
+export const ARKME_MINIAPP_LIMITS = {
+  maxArchiveBytes: 2 * 1024 * 1024,
+  maxExtractedBytes: 6 * 1024 * 1024,
+  maxExtractedFiles: 200,
+  maxStorageBytesPerApp: 1 * 1024 * 1024,
+  maxStorageKeysPerApp: 500,
+  maxStorageValueBytes: 64 * 1024,
+  maxStorageBatchKeys: 20,
+  maxStorageBatchPayloadBytes: 192 * 1024,
+  maxBridgePayloadBytes: 256 * 1024,
+  maxQueryPageSize: 100,
+  maxWriteBatchItems: 50,
+  batchUpdateConfirmThreshold: 5,
+  readRatePerMinute: 60,
+  writeRatePerMinute: 15,
+  aiRatePerMinute: 5,
+  migrationClientTimeoutMs: 5_000,
+  migrationServerStagingTtlMs: 30_000,
+} as const
+
+export const ARKME_MINIAPP_ALLOWED_EXTENSIONS = new Set([
+  'html',
+  'js',
+  'mjs',
+  'css',
+  'json',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'svg',
+])
+
+export type MiniAppPermissionScope =
+  | 'arrangement:read'
+  | 'arrangement:write'
+  | 'arrangement:delete'
+  | 'storage:private'
+  | 'media:pick'
+  | 'ai:complete'
+  | 'quick_note:read'
+  | 'quick_note:write'
+  | 'person:read'
+
+export type MiniAppPermissionRange = 'created_by_app' | 'topics' | 'all'
+
+export interface MiniAppPermissionDeclaration {
+  scope: MiniAppPermissionScope
+  required: boolean
+  default_range?: MiniAppPermissionRange
+  reason: string
+}
+
+export interface MiniAppPageDeclaration {
+  path: string
+  title: string
+}
+
+/**
+ * Manifest v0 for `arkme-miniapp`.
+ * Deliberately omits `id`: authoritative `extension_id` is allocated by
+ * `jotmo-extension-publish` (lowercase RFC 1123 hostname characters only).
+ */
+export interface MiniAppManifestV0 {
+  format: typeof ARKME_MINIAPP_FORMAT
+  format_version: typeof ARKME_MINIAPP_FORMAT_VERSION
+  name: string
+  version: string
+  min_bridge_version: string
+  description: string
+  entry: 'index.html'
+  icon: string
+  pages?: MiniAppPageDeclaration[]
+  display?: {
+    theme?: 'auto' | 'light' | 'dark'
+    navigation_title?: string
+  }
+  storage?: {
+    schema_version: number
+  }
+  permissions: MiniAppPermissionDeclaration[]
+  allowed_external_urls: []
+}
+
+export type MiniAppBridgeErrorCode =
+  | 'duplicate_request'
+  | 'rate_limited'
+  | 'forbidden'
+  | 'method_not_found'
+  | 'handler_error'
+  | 'payload_too_large'
+  | 'owner_invalidated'
+  | 'offline'
+  | 'permission_denied'
+  | 'invalid_request'
+  | 'upstream_unavailable'
+  | 'confirmation_rejected'
+  | 'user_cancelled'
+  | 'version_conflict'
+  | 'quota_exceeded'
+  | 'storage_schema_outdated'
+  | 'ai_budget_exceeded'
+  | 'migration_timeout'
+  | 'app_revoked'
+  | 'bridge_unsupported'
+
+export interface MiniAppBridgeRequestEnvelope {
+  v: 1
+  type: 'request' | 'ready'
+  id?: string
+  source: 'web'
+  target?: 'host'
+  method?: string
+  params?: Record<string, unknown>
+}
+
+export interface MiniAppBridgeResponseEnvelope<T = unknown> {
+  v: 1
+  type: 'response' | 'capabilities'
+  id?: string
+  source: 'host'
+  target: 'web'
+  method: string
+  params?: T
+  result?: {
+    ok: boolean
+    data: T | null
+    error: { code: MiniAppBridgeErrorCode; message: string } | null
+    meta: Record<string, unknown>
+  }
+}
+
+export interface MiniAppArrangementItem {
+  arrangement_uid: string
+  version: string
+  title: string
+  description?: string
+  status: 'pending' | 'completed' | 'cancelled'
+  start_at?: string
+  end_at?: string
+  due_at?: string
+  all_day?: boolean
+  priority?: number
+  tags?: string[]
+  source_app?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface MiniAppThemeTokensV1 {
+  schema: 'arkme.theme.v1'
+  mode: 'light' | 'dark'
+  page: string
+  surface: string
+  primary_text: string
+  secondary_text: string
+  tertiary_text: string
+  chip: string
+  border: string
+  accent: string
+  corner_radius: number
+}
+
+export interface MiniAppStorageMigrationState {
+  stored_schema_version: number
+  target_schema_version: number
+  migration_required: boolean
+  migration_timeout_ms: number
+}
