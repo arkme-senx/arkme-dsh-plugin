@@ -292,6 +292,45 @@ export async function storageSet(params: { items: Record<string, string> }): Pro
 export function onHostEvent(eventName: string, listener: EventListener): () => void {
   return defaultClient.onEvent(eventName, listener)
 }
+
+export function uiSaveImage(params: { data_url: string; filename?: string }): Promise<{ saved: boolean }> {
+  return defaultClient.call('mp.ui.saveImage', params)
+}
+
+export function aiComplete(params: {
+  system?: string
+  prompt?: string
+  messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  max_tokens?: number
+  temperature?: number
+  response_format?: 'text' | 'json_object'
+}): Promise<{ content: string; model: string; finish_reason?: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
+  return defaultClient.call('mp.ai.complete', params)
+}
+
+export function topicList(params?: { limit?: number; page_cursor?: string }): Promise<{ items: Array<{ container: { kind: 'topic'; topic_uid: string }; parent_topic_uid?: string; title: string; display_path: string; created_at?: number }>; has_more: boolean; next_page_cursor?: string }> {
+  return defaultClient.call('mp.data.topic.list', params ?? {})
+}
+
+export function topicResolve(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ container: { kind: 'topic'; topic_uid: string }; title: string; display_path: string }>; has_more: boolean; next_page_cursor?: string }> }> {
+  return defaultClient.call('mp.data.topic.resolve', params)
+}
+
+export function recordQuery(params?: { limit?: number; page_cursor?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string }; order?: 'asc' | 'desc'; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number; container?: { kind: string; topic_uid?: string } }>; has_more: boolean; next_page_cursor?: string }> {
+  return defaultClient.call('mp.data.record.query', params ?? {})
+}
+
+export function recordSearch(params: { query: string; limit?: number; page_cursor?: string; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record: { record_uid: string; state: string; title?: string; text_content?: string }; snippet: string }>; has_more: boolean; next_page_cursor?: string; refinement_required: boolean }> {
+  return defaultClient.call('mp.data.record.search', params)
+}
+
+export function recordBatchGet(params: { record_uids: string[] }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number }> }> {
+  return defaultClient.call('mp.data.record.batchGet', params)
+}
+
+export function recordCreate(params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }): Promise<{ items: Array<{ item_id: string; record_uid: string; container: { kind: string; topic_uid?: string } }> }> {
+  return defaultClient.call('mp.data.record.create', params)
+}
 `
 
 const TEMPLATE_VERIFY_BUNDLE_MJS = `#!/usr/bin/env node

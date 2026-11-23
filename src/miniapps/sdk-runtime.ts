@@ -439,7 +439,23 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       setTitle: (params: { title: string }) => uiSetTitle(client, params),
       getTheme: () => uiGetTheme(client),
       shareMiniApp: () => uiShareMiniApp(client),
+      saveImage: (params: { data_url: string; filename?: string }) => client.request<{ saved: boolean }>('mp.ui.saveImage', params),
       close: () => uiClose(client),
+    },
+    ai: {
+      complete: (params: {
+        system?: string
+        prompt?: string
+        messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+        max_tokens?: number
+        temperature?: number
+        response_format?: 'text' | 'json_object'
+      }) => client.request<{
+        content: string
+        model: string
+        finish_reason?: string
+        usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+      }>('mp.ai.complete', params),
     },
     storage: {
       get: (params: { keys: string[] }) => storageGet(client, params),
@@ -457,6 +473,16 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         update: (params: Parameters<typeof updateArrangements>[1]) => updateArrangements(client, params),
         transition: (params: Parameters<typeof transitionArrangements>[1]) => transitionArrangements(client, params),
         delete: (params: Parameters<typeof deleteArrangements>[1]) => deleteArrangements(client, params),
+      },
+      topic: {
+        list: (params?: { limit?: number; page_cursor?: string }) => client.request('mp.data.topic.list', params ?? {}),
+        resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }) => client.request('mp.data.topic.resolve', params),
+      },
+      record: {
+        query: (params?: { limit?: number; page_cursor?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string }; order?: 'asc' | 'desc'; start_date?: string; end_date?: string; timezone?: string }) => client.request('mp.data.record.query', params ?? {}),
+        search: (params: { query: string; limit?: number; page_cursor?: string; start_date?: string; end_date?: string; timezone?: string }) => client.request('mp.data.record.search', params),
+        batchGet: (params: { record_uids: string[] }) => client.request('mp.data.record.batchGet', params),
+        create: (params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }) => client.request('mp.data.record.create', params),
       },
     },
   }
