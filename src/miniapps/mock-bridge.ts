@@ -1,0 +1,579 @@
+import {
+  ARKME_MINIAPP_LIMITS,
+  type MiniAppArrangementItem,
+  type MiniAppBridgeErrorCode,
+  type MiniAppBridgeRequestEnvelope,
+  type MiniAppBridgeResponseEnvelope,
+  type MiniAppPermissionRange,
+  type MiniAppPermissionScope,
+  type MiniAppStorageMigrationState,
+  type MiniAppThemeTokensV1,
+} from './types.js'
+
+export type MockMiniAppScenario = 'default' | 'empty' | 'stress_1000' | 'edge_text' | 'fault_inject'
+
+export interface MockMiniAppBridgeOptions {
+  extensionId?: string
+  appVersion?: string
+  scenario?: MockMiniAppScenario
+  grantedPermissions?: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange }>
+  storedSchemaVersion?: number
+  targetSchemaVersion?: number
+  now?: () => number
+  confirmAction?: (action: 'delete' | 'batch_update', summary: { count: number; titles: string[] }) => boolean
+}
+
+const DEFAULT_THEME: MiniAppThemeTokensV1 = {
+  schema: 'arkme.theme.v1',
+  mode: 'light',
+  page: '#FFFFFF',
+  surface: '#F6F7F9',
+  primary_text: '#2B2B2B',
+  secondary_text: '#616161',
+  tertiary_text: '#A4A4A4',
+  chip: '#EEF0F3',
+  border: '#E5E7EB',
+  accent: '#09B83E',
+  corner_radius: 12,
+}
+
+function buildScenarioArrangements(scenario: MockMiniAppScenario, extensionId: string): MiniAppArrangementItem[] {
+  const now = 1763888400000
+  if (scenario === 'empty') return []
+  if (scenario === 'stress_1000') {
+    return Array.from({ length: 1200 }, (_, i) => ({
+      arrangement_uid: `arr_${String(i + 1).padStart(4, '0')}`,
+      version: 1,
+      title: `批量压力安排 #${i + 1}`,
+      status: i % 5 === 0 ? 'completed' : i % 2 === 0 ? 'following' : 'identified',
+      reminder_enabled: false,
+      ...(i % 3 === 0 ? { source_app: extensionId } : {}),
+      created_at: now,
+      updated_at: now,
+    }))
+  }
+  if (scenario === 'edge_text') {
+    return [
+      {
+        arrangement_uid: 'arr_edge_long',
+        version: 1,
+        title: '超长中英混排标题 '.repeat(12) + '🚀🔥 [边界验证]',
+        description: '没有截止时间且包含多行文本的安排\n第二行内容用于测试布局不撑破。',
+        status: 'following',
+        reminder_enabled: false,
+        source_app: extensionId,
+        created_at: now,
+        updated_at: now,
+      },
+      {
+        arrangement_uid: 'arr_edge_official',
+        version: 2,
+        title: '官方创建的安排（用于测试 created_by_app 范围保护）',
+        status: 'following',
+        reminder_enabled: false,
+        created_at: now,
+        updated_at: now,
+      },
+    ]
+  }
+  return Array.from({ length: 15 }, (_, i) => ({
+    arrangement_uid: `arr_default_${i + 1}`,
+    version: 1,
+    title: i === 0 ? '明天上午 10 点约牙医' : `日常安排示例 ${i + 1}`,
+    status: i % 4 === 0 ? 'completed' : 'following',
+    due_at: now + (i % 5) * 86_400_000,
+    reminder_enabled: i === 0,
+    ...(i === 0 ? { reminder_state: 'pending' as const } : {}),
+    ...(i < 5 ? { source_app: extensionId } : {}),
+    created_at: now,
+    updated_at: now,
+  }))
+}
+
+export class MockMiniAppBridge {
+  private readonly extensionId: string
+  private readonly appVersion: string
+  private readonly scenario: MockMiniAppScenario
+  private readonly granted: Map<MiniAppPermissionScope, MiniAppPermissionRange | undefined>
+  private readonly confirmAction: (action: 'delete' | 'batch_update', summary: { count: number; titles: string[] }) => boolean
+  private readonly now: () => number
+
+  private arrangements: Map<string, MiniAppArrangementItem>
+  private liveStorage = new Map<string, string>()
+  private storedSchemaVersion: number
+  private readonly targetSchemaVersion: number
+
+  // Copy-on-write migration staging overlay
+  private snapshotStorage: Map<string, string> | null = null
+  private stagingWrites: Map<string, string | null> | null = null
+  private migrationStartedAtMs: number | null = null
+  private requestIds = new Set<string>()
+  private writeTimestamps: number[] = []
+
+  constructor(options: MockMiniAppBridgeOptions = {}) {
+    this.extensionId = options.extensionId ?? 'mock-quadrant-app'
+    this.appVersion = options.appVersion ?? '1.0.0'
+    this.scenario = options.scenario ?? 'default'
+    this.storedSchemaVersion = options.storedSchemaVersion ?? 1
+    this.targetSchemaVersion = options.targetSchemaVersion ?? this.storedSchemaVersion
+    this.now = options.now ?? (() => Date.now())
+    this.confirmAction = options.confirmAction ?? (() => this.scenario !== 'fault_inject')
+
+    const defaultGrants: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange }> =
+      options.grantedPermissions ??
+      (this.scenario === 'fault_inject'
+        ? [
+            { scope: 'arrangement:read', range: 'all' },
+            { scope: 'arrangement:write', range: 'created_by_app' },
+            { scope: 'storage:private' },
+          ]
+        : [
+            { scope: 'arrangement:read', range: 'all' },
+            { scope: 'arrangement:write', range: 'all' },
+            { scope: 'arrangement:delete', range: 'created_by_app' },
+            { scope: 'storage:private' },
+          ])
+
+    this.granted = new Map(defaultGrants.map((g) => [g.scope, g.range]))
+    this.arrangements = new Map(buildScenarioArrangements(this.scenario, this.extensionId).map((item) => [item.arrangement_uid, item]))
+
+    if (this.targetSchemaVersion > this.storedSchemaVersion) {
+      this.beginMigrationOverlay()
+    }
+  }
+
+  private beginMigrationOverlay(): void {
+    this.snapshotStorage = new Map(this.liveStorage)
+    this.stagingWrites = new Map()
+    this.migrationStartedAtMs = this.now()
+  }
+
+  /**
+   * Simulates page navigation/reload generation bump (matches iOS `WebBridgeCore.invalidateDocument()`).
+   */
+  public resetDocumentGeneration(): void {
+    this.requestIds.clear()
+  }
+
+  private consumeWriteRateLimit(): number | null {
+    const currentNow = this.now()
+    const windowMs = 60_000
+    this.writeTimestamps = this.writeTimestamps.filter((ts) => currentNow - ts < windowMs)
+    if (this.writeTimestamps.length >= ARKME_MINIAPP_LIMITS.writeRatePerMinute) {
+      const oldest = this.writeTimestamps[0] ?? currentNow
+      return Math.max(1, oldest + windowMs - currentNow)
+    }
+    this.writeTimestamps.push(currentNow)
+    return null
+  }
+
+  public seedLiveStorage(entries: Record<string, string>): void {
+    for (const [k, v] of Object.entries(entries)) {
+      this.liveStorage.set(k, v)
+    }
+    if (this.stagingWrites !== null) {
+      this.snapshotStorage = new Map(this.liveStorage)
+    }
+  }
+
+  public getStoredSchemaVersion(): number {
+    return this.storedSchemaVersion
+  }
+
+  public setStoredSchemaVersion(version: number): void {
+    this.storedSchemaVersion = version
+  }
+
+  public receive(req: MiniAppBridgeRequestEnvelope): MiniAppBridgeResponseEnvelope {
+    if (req.v !== 1 || req.source !== 'web') {
+      return this.err(req.id ?? '', req.method ?? '', 'invalid_request', 'Invalid bridge envelope')
+    }
+    if (req.type === 'ready') {
+      return {
+        v: 1,
+        type: 'capabilities',
+        source: 'host',
+        target: 'web',
+        method: 'capabilities.changed',
+        params: this.buildCapabilities(),
+      }
+    }
+    const id = req.id?.trim() ?? ''
+    const method = req.method ?? ''
+    if (!id || !method) {
+      return this.err(id, method, 'invalid_request', 'Missing id or method')
+    }
+    if (this.requestIds.has(id)) {
+      return this.err(id, method, 'duplicate_request', 'Duplicate Bridge request.')
+    }
+    this.requestIds.add(id)
+
+    const params = req.params ?? {}
+    if (method === '__bridge.capabilities.get') {
+      return this.ok(id, method, this.buildCapabilities())
+    }
+    if (method === 'mp.ui.toast' || method === 'mp.ui.setTitle' || method === 'mp.ui.close') {
+      return this.ok(id, method, { ok: true })
+    }
+    if (method === 'mp.ui.getTheme') {
+      return this.ok(id, method, DEFAULT_THEME)
+    }
+    if (method === 'mp.ui.shareMiniApp') {
+      // Strictly zero custom payload: always shares fixed card only.
+      return this.ok(id, method, { shared: true, extension_id: this.extensionId, card: `#miniapp:${this.extensionId}` })
+    }
+
+    if (method.startsWith('mp.storage.')) {
+      return this.handleStorage(id, method, params)
+    }
+    if (method.startsWith('mp.data.arrangement.')) {
+      return this.handleArrangement(id, method, params)
+    }
+    if (method === 'mp.ai.complete') {
+      return this.err(id, method, 'bridge_unsupported', 'mp.ai.complete opens in P2')
+    }
+    return this.err(id, method, 'method_not_found', `Native capability is not available: ${method}`)
+  }
+
+  private buildCapabilities(): Record<string, unknown> {
+    const migration: MiniAppStorageMigrationState = {
+      stored_schema_version: this.storedSchemaVersion,
+      target_schema_version: this.targetSchemaVersion,
+      migration_required: this.targetSchemaVersion > this.storedSchemaVersion,
+      migration_timeout_ms: ARKME_MINIAPP_LIMITS.migrationClientTimeoutMs,
+    }
+    return {
+      platform: 'ios',
+      bridgeVersion: '1.0.0',
+      extension_id: this.extensionId,
+      app_version: this.appVersion,
+      theme: DEFAULT_THEME,
+      storage_migration: migration,
+      granted_permissions: [...this.granted.entries()].map(([scope, range]) => ({ scope, ...(range ? { range } : {}) })),
+    }
+  }
+
+  private handleStorage(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    if (!this.granted.has('storage:private')) {
+      return this.err(id, method, 'permission_denied', 'Missing storage:private permission')
+    }
+
+    // Check migration client timeout (5s)
+    if (this.migrationStartedAtMs !== null && this.now() - this.migrationStartedAtMs > ARKME_MINIAPP_LIMITS.migrationClientTimeoutMs) {
+      this.rollbackMigration()
+      return this.err(id, method, 'migration_timeout', 'Storage migration exceeded 5s timeout and was rolled back')
+    }
+
+    if (method === 'mp.storage.getMeta') {
+      const merged = this.currentStorageView()
+      const bytesUsed = [...merged.values()].reduce((acc, v) => acc + Buffer.byteLength(v, 'utf8'), 0)
+      return this.ok(id, method, {
+        schema_version: this.storedSchemaVersion,
+        bytes_used: bytesUsed,
+        bytes_limit: ARKME_MINIAPP_LIMITS.maxStorageBytesPerApp,
+        key_count: merged.size,
+        key_limit: ARKME_MINIAPP_LIMITS.maxStorageKeysPerApp,
+      })
+    }
+
+    if (method === 'mp.storage.get') {
+      const keys = Array.isArray(params.keys) ? (params.keys as string[]) : []
+      if (keys.length > ARKME_MINIAPP_LIMITS.maxStorageBatchKeys) {
+        return this.err(id, method, 'invalid_request', `单次最多读取 ${ARKME_MINIAPP_LIMITS.maxStorageBatchKeys} 个 key`)
+      }
+      const view = this.currentStorageView()
+      const items: Record<string, string | null> = {}
+      for (const k of keys) {
+        items[k] = view.has(k) ? (view.get(k) ?? null) : null
+      }
+      const payloadBytes = Buffer.byteLength(JSON.stringify(items), 'utf8')
+      if (payloadBytes > ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes) {
+        return this.err(id, method, 'payload_too_large', '单次读取响应超过 192 KiB 限制，请分批读取')
+      }
+      return this.ok(id, method, { items })
+    }
+
+    if (method === 'mp.storage.listKeys') {
+      const prefix = typeof params.prefix === 'string' ? params.prefix : ''
+      const keys = [...this.currentStorageView().keys()].filter((k) => k.startsWith(prefix)).sort()
+      return this.ok(id, method, { keys })
+    }
+
+    if (method === 'mp.storage.set' || method === 'mp.storage.remove') {
+      // Cross-device storage schema version fence
+      if (this.targetSchemaVersion < this.storedSchemaVersion) {
+        return this.err(id, method, 'storage_schema_outdated', '当前小程序版本过旧，请更新后再写入', {
+          stored_schema_version: this.storedSchemaVersion,
+        })
+      }
+
+      if (method === 'mp.storage.set') {
+        const items = (params.items && typeof params.items === 'object' ? params.items : {}) as Record<string, string>
+        const entries = Object.entries(items)
+        if (entries.length > ARKME_MINIAPP_LIMITS.maxStorageBatchKeys) {
+          return this.err(id, method, 'invalid_request', `单次最多写入 ${ARKME_MINIAPP_LIMITS.maxStorageBatchKeys} 个 key`)
+        }
+        if (Buffer.byteLength(JSON.stringify(items), 'utf8') > ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes) {
+          return this.err(id, method, 'payload_too_large', '单次写入载荷超过 192 KiB 限制，请分批写入')
+        }
+        const nextView = this.currentStorageView()
+        for (const [k, v] of entries) {
+          if (Buffer.byteLength(v, 'utf8') > ARKME_MINIAPP_LIMITS.maxStorageValueBytes) {
+            return this.err(id, method, 'quota_exceeded', `单值超过 ${ARKME_MINIAPP_LIMITS.maxStorageValueBytes} bytes 上限`)
+          }
+          nextView.set(k, v)
+        }
+        const totalBytes = [...nextView.values()].reduce((acc, v) => acc + Buffer.byteLength(v, 'utf8'), 0)
+        if (nextView.size > ARKME_MINIAPP_LIMITS.maxStorageKeysPerApp || totalBytes > ARKME_MINIAPP_LIMITS.maxStorageBytesPerApp) {
+          return this.err(id, method, 'quota_exceeded', '私有存储超出容量或 key 数量配额')
+        }
+        for (const [k, v] of entries) {
+          if (this.stagingWrites !== null) this.stagingWrites.set(k, v)
+          else this.liveStorage.set(k, v)
+        }
+        return this.ok(id, method, { bytes_used: totalBytes, key_count: nextView.size })
+      } else {
+        const keys = Array.isArray(params.keys) ? (params.keys as string[]) : []
+        for (const k of keys) {
+          if (this.stagingWrites !== null) this.stagingWrites.set(k, null)
+          else this.liveStorage.delete(k)
+        }
+        const view = this.currentStorageView()
+        const totalBytes = [...view.values()].reduce((acc, v) => acc + Buffer.byteLength(v, 'utf8'), 0)
+        return this.ok(id, method, { bytes_used: totalBytes, key_count: view.size })
+      }
+    }
+
+    if (method === 'mp.storage.commitMigration') {
+      const fromVersion = Number(params.from_version)
+      const toVersion = Number(params.to_version)
+      if (this.stagingWrites === null || fromVersion !== this.storedSchemaVersion || toVersion !== this.targetSchemaVersion) {
+        this.rollbackMigration()
+        return this.err(id, method, 'version_conflict', 'Storage migration CAS mismatch')
+      }
+      this.liveStorage = this.currentStorageView()
+      this.storedSchemaVersion = toVersion
+      this.stagingWrites = null
+      this.migrationStartedAtMs = null
+      return this.ok(id, method, { committed: true, stored_schema_version: this.storedSchemaVersion })
+    }
+
+    return this.err(id, method, 'method_not_found', `Unknown storage method: ${method}`)
+  }
+
+  private currentStorageView(): Map<string, string> {
+    if (this.stagingWrites === null) return new Map(this.liveStorage)
+    const view = new Map(this.snapshotStorage ?? this.liveStorage)
+    for (const [k, v] of this.stagingWrites.entries()) {
+      if (v === null) view.delete(k)
+      else view.set(k, v)
+    }
+    return view
+  }
+
+  private rollbackMigration(): void {
+    if (this.snapshotStorage !== null) {
+      this.liveStorage = new Map(this.snapshotStorage)
+    }
+    this.stagingWrites = null
+    this.migrationStartedAtMs = null
+  }
+
+  private handleArrangement(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    if (method === 'mp.data.arrangement.query') {
+      if (!this.granted.has('arrangement:read')) return this.err(id, method, 'permission_denied', 'Missing arrangement:read')
+      const limit = params.limit === undefined ? ARKME_MINIAPP_LIMITS.defaultQueryPageSize : Number(params.limit)
+      if (!Number.isInteger(limit) || limit < 1 || limit > ARKME_MINIAPP_LIMITS.maxQueryPageSize) {
+        return this.err(id, method, 'invalid_request', `limit 必须在 1..${ARKME_MINIAPP_LIMITS.maxQueryPageSize} 之间`)
+      }
+      const offset = params.page_cursor ? Number(params.page_cursor) : 0
+      const range = this.granted.get('arrangement:read') ?? 'created_by_app'
+      const all = [...this.arrangements.values()].filter((it) => range === 'all' || it.source_app === this.extensionId)
+      const page = all.slice(offset, offset + limit)
+      const nextOffset = offset + page.length
+      return this.ok(id, method, {
+        items: page,
+        has_more: nextOffset < all.length,
+        ...(nextOffset < all.length ? { next_page_cursor: String(nextOffset) } : {}),
+      })
+    }
+
+    if (method === 'mp.data.arrangement.batchGet') {
+      if (!this.granted.has('arrangement:read')) return this.err(id, method, 'permission_denied', 'Missing arrangement:read')
+      const uids = Array.isArray(params.arrangement_uids) ? (params.arrangement_uids as string[]) : []
+      if (uids.length < 1 || uids.length > ARKME_MINIAPP_LIMITS.maxWriteBatchItems) {
+        return this.err(id, method, 'invalid_request', `arrangement_uids 长度必须在 1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}`)
+      }
+      const range = this.granted.get('arrangement:read') ?? 'created_by_app'
+      const items = uids.map((uid) => {
+        const candidate = this.arrangements.get(uid)
+        const visible = candidate && (range === 'all' || candidate.source_app === this.extensionId) ? candidate : undefined
+        return { arrangement_uid: uid, found: Boolean(visible), ...(visible ? { arrangement: visible } : {}) }
+      })
+      return this.ok(id, method, { items })
+    }
+
+    if (method === 'mp.data.arrangement.create' || method === 'mp.data.arrangement.update' || method === 'mp.data.arrangement.transition') {
+      if (!this.granted.has('arrangement:write')) return this.err(id, method, 'permission_denied', 'Missing arrangement:write')
+      const retryAfterMs = this.consumeWriteRateLimit()
+      if (retryAfterMs !== null) {
+        return this.err(id, method, 'rate_limited', '写入频率超限', { retry_after_ms: retryAfterMs })
+      }
+      const rawItems = Array.isArray(params.items) ? (params.items as Array<Record<string, unknown>>) : []
+      if (rawItems.length < 1 || rawItems.length > ARKME_MINIAPP_LIMITS.maxWriteBatchItems) {
+        return this.err(id, method, 'invalid_request', `单次批量写入条数必须在 1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}`)
+      }
+
+      if (method === 'mp.data.arrangement.create') {
+        const now = Date.now()
+        const results = rawItems.map((it, idx) => {
+          const uid = `arr_new_${now}_${idx}`
+          const record: MiniAppArrangementItem = {
+            arrangement_uid: uid,
+            version: 1,
+            title: String(it.title ?? ''),
+            status: 'following',
+            reminder_enabled: false,
+            source_app: this.extensionId,
+            created_at: now,
+            updated_at: now,
+          }
+          this.arrangements.set(uid, record)
+          return { item_id: String(it.item_id ?? `i_${idx}`), status: 'succeeded', arrangement: record }
+        })
+        return this.ok(id, method, { items: results })
+      }
+
+      const range = this.granted.get('arrangement:write') ?? 'created_by_app'
+      if (rawItems.length > ARKME_MINIAPP_LIMITS.batchUpdateConfirmThreshold) {
+        const confirmed = this.confirmAction('batch_update', {
+          count: rawItems.length,
+          titles: rawItems.slice(0, 3).map((it) => this.arrangements.get(String(it.arrangement_uid ?? ''))?.title ?? ''),
+        })
+        if (!confirmed) return this.err(id, method, 'confirmation_rejected', '用户取消了大批量修改')
+      }
+
+      const results: Array<Record<string, unknown>> = []
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const it = rawItems[idx]!
+        const itemId = String(it.item_id ?? `i_${idx}`)
+        const uid = String(it.arrangement_uid ?? '')
+        const existing = this.arrangements.get(uid)
+        if (!existing) return this.err(id, method, 'invalid_request', `Arrangement not found: ${uid}`)
+        if (range === 'created_by_app' && existing.source_app !== this.extensionId) {
+          return this.err(id, method, 'permission_denied', '仅允许修改本小程序创建的安排')
+        }
+        if (method === 'mp.data.arrangement.update') {
+          if (Number(it.expected_version) !== existing.version) {
+            return this.err(id, method, 'version_conflict', 'Arrangement version conflict', { current_version: existing.version })
+          }
+          const next: MiniAppArrangementItem = {
+            ...existing,
+            ...(typeof it.title === 'string' ? { title: it.title } : {}),
+            ...(typeof it.description === 'string' ? { description: it.description } : {}),
+            ...(typeof it.due_at === 'number' ? { due_at: it.due_at } : {}),
+            version: existing.version + 1,
+            updated_at: Date.now(),
+          }
+          this.arrangements.set(uid, next)
+          results.push({ item_id: itemId, status: 'succeeded', arrangement: next })
+        } else {
+          if (it.expected_status !== existing.status) {
+            return this.err(id, method, 'version_conflict', 'Arrangement status changed', { current_status: existing.status })
+          }
+          const targetStatus = it.target_status
+          if (targetStatus !== 'identified' && targetStatus !== 'following' && targetStatus !== 'completed') {
+            return this.err(id, method, 'invalid_request', `Invalid target_status: ${String(targetStatus)}`)
+          }
+          const next: MiniAppArrangementItem = {
+            ...existing,
+            status: targetStatus,
+            version: existing.version + 1,
+            updated_at: Date.now(),
+          }
+          this.arrangements.set(uid, next)
+          results.push({ item_id: itemId, status: 'succeeded', arrangement: next })
+        }
+      }
+      return this.ok(id, method, { items: results })
+    }
+
+    if (method === 'mp.data.arrangement.delete') {
+      if (!this.granted.has('arrangement:delete')) return this.err(id, method, 'permission_denied', 'Missing arrangement:delete')
+      const retryAfterMs = this.consumeWriteRateLimit()
+      if (retryAfterMs !== null) {
+        return this.err(id, method, 'rate_limited', '写入频率超限', { retry_after_ms: retryAfterMs })
+      }
+      const rawItems = Array.isArray(params.items) ? (params.items as Array<Record<string, unknown>>) : []
+      if (rawItems.length < 1 || rawItems.length > ARKME_MINIAPP_LIMITS.maxWriteBatchItems) {
+        return this.err(id, method, 'invalid_request', `删除条数必须在 1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}`)
+      }
+      const confirmed = this.confirmAction('delete', {
+        count: rawItems.length,
+        titles: rawItems.slice(0, 3).map((it) => this.arrangements.get(String(it.arrangement_uid ?? ''))?.title ?? String(it.arrangement_uid ?? '')),
+      })
+      if (!confirmed) return this.err(id, method, 'confirmation_rejected', '用户取消了删除操作')
+      const range = this.granted.get('arrangement:delete') ?? 'created_by_app'
+      const results: Array<Record<string, unknown>> = []
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const it = rawItems[idx]!
+        const itemId = String(it.item_id ?? `i_${idx}`)
+        const uid = String(it.arrangement_uid ?? '')
+        const existing = this.arrangements.get(uid)
+        if (!existing) {
+          results.push({ item_id: itemId, status: 'rejected', reason: 'not_found' })
+          continue
+        }
+        if (range === 'created_by_app' && existing.source_app !== this.extensionId) {
+          return this.err(id, method, 'permission_denied', '仅允许删除本小程序创建的安排')
+        }
+        if (it.expected_status !== existing.status) {
+          return this.err(id, method, 'version_conflict', 'Arrangement status changed', { current_status: existing.status })
+        }
+        const deleted: MiniAppArrangementItem = { ...existing, status: 'deleted', version: existing.version + 1, updated_at: Date.now() }
+        this.arrangements.delete(uid)
+        results.push({ item_id: itemId, status: 'succeeded', arrangement: deleted })
+      }
+      return this.ok(id, method, { items: results })
+    }
+
+    return this.err(id, method, 'method_not_found', `Unknown arrangement method: ${method}`)
+  }
+
+  private ok(id: string, method: string, data: unknown): MiniAppBridgeResponseEnvelope {
+    return { v: 1, type: 'response', id, source: 'host', target: 'web', method, result: { ok: true, data, error: null, meta: {} } }
+  }
+
+  private err(id: string, method: string, code: MiniAppBridgeErrorCode, message: string, meta: Record<string, unknown> = {}): MiniAppBridgeResponseEnvelope {
+    return { v: 1, type: 'response', id, source: 'host', target: 'web', method, result: { ok: false, data: null, error: { code, message }, meta } }
+  }
+}
+
+/**
+ * SDK helper wrapping `mp.storage.set` with automatic chunking so callers never
+ * exceed the 20-key / 192 KiB bridge batch guardrail.
+ */
+export function chunkStorageSetBatches(items: Record<string, string>): Array<Record<string, string>> {
+  const batches: Array<Record<string, string>> = []
+  let current: Record<string, string> = {}
+  let currentKeys = 0
+  let currentBytes = 2 // "{}"
+
+  for (const [key, value] of Object.entries(items)) {
+    const entryBytes = Buffer.byteLength(JSON.stringify(key), 'utf8') + Buffer.byteLength(JSON.stringify(value), 'utf8') + 2
+    if (
+      currentKeys > 0 &&
+      (currentKeys >= ARKME_MINIAPP_LIMITS.maxStorageBatchKeys || currentBytes + entryBytes > ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes)
+    ) {
+      batches.push(current)
+      current = {}
+      currentKeys = 0
+      currentBytes = 2
+    }
+    current[key] = value
+    currentKeys += 1
+    currentBytes += entryBytes
+  }
+  if (currentKeys > 0) batches.push(current)
+  return batches
+}
