@@ -56,14 +56,14 @@ const TEMPLATE_SDK_MP_TS = `/**
 export interface MiniAppArrangementItem {
   arrangement_uid: string
   version: number
-  title: string
+  title?: string
   description?: string
   status: 'identified' | 'following' | 'completed' | 'deleted'
   due_at?: number
   reminder_enabled: boolean
   reminder_state?: 'pending' | 'delivered' | 'cancelled'
   source_app?: string
-  created_at: number
+  created_at?: number
   updated_at: number
 }
 
@@ -609,7 +609,7 @@ function App() {
         <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'grid', gap: '8px' }}>
           {items.map((item) => (
             <li key={item.arrangement_uid} style={{ padding: '12px', borderRadius: 'var(--arkme-corner-radius)', background: 'var(--arkme-surface)', border: '1px solid var(--arkme-border)' }}>
-              {item.title}
+              {item.title || '未命名安排'}
             </li>
           ))}
         </ul>
