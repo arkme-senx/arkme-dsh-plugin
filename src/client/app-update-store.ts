@@ -26,7 +26,20 @@ export interface ArkmeAppUpdateSnapshot {
 
 export interface ArkmeAppUpdateStoreSnapshot {
   status?: ArkmeAppUpdateSnapshot
+  runtime?: ArkmeRuntimeUpdateSnapshot
   error: string
+}
+
+export interface ArkmeRuntimeUpdateSnapshot {
+  schemaVersion: 1
+  messageId: string
+  kind: 'installing' | 'installed' | 'failed'
+  visible: boolean
+}
+
+export function hasPendingDesktopUpdate(snapshot: ArkmeAppUpdateStoreSnapshot): boolean {
+  // Dismissal hides the notice, not the pending runtime update.
+  return hasPendingAppUpdate(snapshot.status) || snapshot.runtime !== undefined
 }
 
 // Match the desktop notice eligibility; closing it only changes expanded,
@@ -47,7 +60,18 @@ interface ArkmeDesktopScope {
   arkmeDesktop?: {
     appUpdateUi?: boolean
     update?: ArkmeDesktopUpdateBridge
+    runtimeUpdate?: {
+      snapshot: () => Promise<ArkmeRuntimeUpdateSnapshot | null>
+      onChanged: (listener: (state: ArkmeRuntimeUpdateSnapshot | null) => void) => () => void
+      open: (messageId: string) => Promise<boolean>
+    }
   }
+}
+
+function runtimeUpdateBridge(): NonNullable<NonNullable<ArkmeDesktopScope['arkmeDesktop']>['runtimeUpdate']> | undefined {
+  const bridge = (globalThis as unknown as ArkmeDesktopScope).arkmeDesktop?.runtimeUpdate
+  return bridge !== undefined && typeof bridge.snapshot === 'function'
+    && typeof bridge.onChanged === 'function' && typeof bridge.open === 'function' ? bridge : undefined
 }
 
 function updateBridge(): ArkmeDesktopUpdateBridge | undefined {
@@ -81,16 +105,32 @@ export class ArkmeAppUpdateStore {
     }
 
     let active = true
+    const runtimeBridge = runtimeUpdateBridge()
+    let runtimeRevision = 0
+    const acceptRuntime = (runtime: ArkmeRuntimeUpdateSnapshot | null) => {
+      const { runtime: _old, ...previous } = this.snapshot
+      this.setSnapshot({ ...previous, ...(runtime === null ? {} : { runtime }) })
+    }
+    const stopRuntime = runtimeBridge?.onChanged(runtime => {
+      if (!active) return
+      runtimeRevision += 1
+      acceptRuntime(runtime)
+    })
+    const initialRuntimeRevision = runtimeRevision
+    if (runtimeBridge === undefined) acceptRuntime(null)
+    else void runtimeBridge.snapshot().then(runtime => {
+      if (active && runtimeRevision === initialRuntimeRevision) acceptRuntime(runtime)
+    }).catch(() => { /* Keep app updates and any newer runtime event usable. */ })
     let changeRevision = 0
     const initialRevision = changeRevision
     const unsubscribe = bridge.onChanged(status => {
       if (!active) return
       changeRevision += 1
-      this.setSnapshot({ ...(status === null ? {} : { status }), error: '' })
+      this.acceptAppStatus(status)
     })
     void bridge.status().then(status => {
       if (!active || changeRevision !== initialRevision) return
-      this.setSnapshot({ ...(status === null ? {} : { status }), error: '' })
+      this.acceptAppStatus(status)
     }).catch(error => {
       if (!active || changeRevision !== initialRevision) return
       this.setSnapshot({ ...this.snapshot, error: error instanceof Error ? error.message : String(error) })
@@ -100,6 +140,7 @@ export class ArkmeAppUpdateStore {
       if (!active) return
       active = false
       unsubscribe()
+      stopRuntime?.()
     }
   }
 
@@ -110,13 +151,22 @@ export class ArkmeAppUpdateStore {
       return false
     }
     try {
-      const opened = await bridge.open()
+      const runtime = this.snapshot.runtime
+      const runtimeBridge = runtimeUpdateBridge()
+      const opened = !hasPendingAppUpdate(this.snapshot.status) && runtime !== undefined && runtimeBridge !== undefined
+        ? await runtimeBridge.open(runtime.messageId)
+        : await bridge.open()
       this.setSnapshot({ ...this.snapshot, error: opened ? '' : '无法打开 APP 更新' })
       return opened
     } catch (error) {
       this.setSnapshot({ ...this.snapshot, error: error instanceof Error ? error.message : String(error) })
       return false
     }
+  }
+
+  private acceptAppStatus(status: ArkmeAppUpdateSnapshot | null): void {
+    const { status: _old, ...previous } = this.snapshot
+    this.setSnapshot({ ...previous, ...(status === null ? {} : { status }), error: '' })
   }
 
   private setSnapshot(snapshot: ArkmeAppUpdateStoreSnapshot): void {
