@@ -71,6 +71,34 @@ export interface ArkmeMemorySummarySnapshot {
   l0Version?: string
 }
 
+export interface ArkmeMemoryContextTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface ArkmeMemoryContextL1Item {
+  memoryId: string
+  path: string
+  detailTier: string
+  subjectKey?: string
+  subjectDisplayName?: string
+  domain?: string
+  inferred: boolean
+  latestEvidenceAt?: number
+  dateLabel?: string
+  content: string
+  score: number
+  tokens: number
+}
+
+export interface ArkmeMemoryContextResult {
+  l0Version?: string
+  l0Content?: string
+  l1Header?: string
+  l1Items: ArkmeMemoryContextL1Item[]
+  degraded: boolean
+}
+
 function numberValue(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
@@ -363,6 +391,83 @@ export class MemoryService {
     return {
       facts,
       ...(profileOverview === undefined ? {} : { profileOverview }),
+    }
+  }
+
+  /**
+   * Wave 3 R2-3: Per-turn dynamic L1 memory context recall via C1 /api/v1/memory/context.
+   */
+  async memoryContext(options: {
+    sessionId?: string
+    purpose?: 'chat' | 'coding'
+    currentMessage: string
+    recentTurns?: readonly ArkmeMemoryContextTurn[]
+    l1MaxTokens?: number
+    signal?: AbortSignal
+  }): Promise<ArkmeMemoryContextResult> {
+    const currentMessage = cleanFactText(options.currentMessage)
+    if (currentMessage === '') {
+      return { l1Items: [], degraded: false }
+    }
+    const session = await this.runtime.requireSession()
+    const recentTurns = (options.recentTurns ?? [])
+      .map(turn => ({
+        role: turn.role,
+        content: cleanFactText(turn.content).slice(0, 240),
+      }))
+      .filter(turn => turn.content !== '')
+      .slice(-4)
+    const payload: Record<string, unknown> = {
+      scene: 'direct_self',
+      purpose: options.purpose ?? 'coding',
+      source_app: 'arko_desktop',
+      current_message: currentMessage.slice(0, 500),
+      ...(options.sessionId ? { session_id: options.sessionId } : {}),
+      ...(recentTurns.length > 0 ? { recent_turns: recentTurns } : {}),
+      token_budget: { l1_max_tokens: options.l1MaxTokens ?? 450 },
+    }
+    const data = await this.runtime.authenticatedMemoryCorePost<Record<string, unknown>>(
+      '/api/v1/memory/context',
+      payload,
+      session,
+      options.signal,
+      false,
+    )
+    const l0 = objectValue(data.l0)
+    const l0Content = stringValue(l0.content).trim()
+    const l0Version = optionalString(l0.version)
+    const l1Header = optionalString(data.l1_header)
+    const l1Items: ArkmeMemoryContextL1Item[] = []
+    for (const raw of listValue(data.l1_items)) {
+      const item = objectValue(raw)
+      const content = cleanFactText(item.content)
+      if (content === '') continue
+      const subjectKey = optionalString(item.subject_key)
+      const subjectDisplayName = optionalString(item.subject_display_name)
+      const domain = optionalString(item.domain)
+      const dateLabel = optionalString(item.date_label)
+      const latestEvidenceAt = numberValue(item.latest_evidence_at)
+      l1Items.push({
+        memoryId: stringValue(item.memory_id).trim(),
+        path: stringValue(item.path).trim(),
+        detailTier: stringValue(item.detail_tier).trim() || 'overview',
+        ...(subjectKey === undefined ? {} : { subjectKey }),
+        ...(subjectDisplayName === undefined ? {} : { subjectDisplayName }),
+        ...(domain === undefined ? {} : { domain }),
+        inferred: item.inferred === true,
+        ...(latestEvidenceAt > 0 ? { latestEvidenceAt } : {}),
+        ...(dateLabel === undefined ? {} : { dateLabel }),
+        content,
+        score: numberValue(item.score),
+        tokens: numberValue(item.tokens),
+      })
+    }
+    return {
+      ...(l0Version === undefined ? {} : { l0Version }),
+      ...(l0Content === '' ? {} : { l0Content }),
+      ...(l1Header === undefined ? {} : { l1Header }),
+      l1Items,
+      degraded: data.degraded === true,
     }
   }
 

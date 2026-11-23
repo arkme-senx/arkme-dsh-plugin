@@ -527,6 +527,13 @@ export function apply(ctx: Context, config: Config): void {
   registerArkoMemoryContext(ctx as never, {
     currentUserId: currentAccountUserId,
     readSummary: signal => service.memorySummarySnapshot(signal),
+    readTurnContext: input => service.memoryContext({
+      ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+      purpose: 'coding',
+      currentMessage: input.currentMessage,
+      recentTurns: input.recentTurns,
+      signal: input.signal,
+    }),
     onAccountChange: listener => service.accountScope.subscribe(listener),
     onMemoryChanged: listener => service.onMemoryChanged(listener),
   })
