@@ -8,6 +8,7 @@ import {
 import {
   ARKO_MEMORY_FALLBACK_ORDER,
   ARKO_MEMORY_MAX_BODY_CHARS,
+  ARKO_MEMORY_REFRESH_MILLIS,
   ARKO_MEMORY_SECTION,
   ArkoMemoryHolder,
   arkoMemoryPrompt,
@@ -266,6 +267,75 @@ describe('MemoryService', () => {
     await expect(service.memoryWriteFacts([])).rejects.toThrow('1 到 5 条')
     await expect(service.memoryWriteFacts(['   '])).rejects.toThrow('不能为空')
     await expect(service.memoryWriteFacts(['ok'], { layer: 'session' as never })).rejects.toThrow('layer')
+  })
+
+  it('uses /api/v1/memory/context L0, avoids 10-min cache bust, and supports Scheme B doc path open (R1-5)', async () => {
+    expect(ARKO_MEMORY_REFRESH_MILLIS).toBe(6 * 60 * 60_000)
+
+    const { runtime, calls } = fakeRuntime(async path => {
+      if (path === '/api/v1/memory/context') {
+        return {
+          l0: {
+            version: '2026-11-23',
+            content: '# 核心底牌\n- 常驻城市：杭州\n## 目录\n- self/preferences.md',
+            tokens: 28,
+          },
+          l1_items: [],
+          directory_index: [{ path: 'self/preferences.md', title: '偏好与习惯', has_data: true }],
+        }
+      }
+      if (path === '/api/v1/memory/search') {
+        return {
+          search_mode: 'doc_path',
+          items: [],
+          doc: {
+            path: 'self/preferences.md',
+            title: '偏好与习惯',
+            node_type: 'dir_page',
+            detail_tier: 'overview',
+            sensitivity: 'normal',
+            version: '2026-11-23',
+            content: '# 偏好与习惯\n- [2026-11] 冰美式',
+          },
+        }
+      }
+      throw new Error(`unexpected path: ${path}`)
+    })
+    const service = new MemoryService(runtime)
+    const snap = await service.memorySummarySnapshot()
+    expect(calls[0]!.path).toBe('/api/v1/memory/context')
+    expect(calls[0]!.body).toEqual({ scene: 'direct_self', purpose: 'coding' })
+    expect(snap).toEqual({
+      facts: [],
+      l0Content: '# 核心底牌\n- 常驻城市：杭州\n## 目录\n- self/preferences.md',
+      l0Version: '2026-11-23',
+    })
+
+    // Same l0Version keeps rendered prompt byte-identical without churning cache.
+    const holder = new ArkoMemoryHolder()
+    holder.activate(7)
+    holder.accept(7, snap)
+    const initial = holder.prompt()
+    expect(initial).toContain('day-stable L0 core card')
+    expect(initial).toContain('常驻城市：杭州')
+    holder.accept(7, { facts: [], l0Content: 'drifted body with same version', l0Version: '2026-11-23' })
+    expect(holder.prompt()).toBe(initial)
+
+    // Scheme B path open returns doc payload through arkme_memory_search.
+    const searchRes = await service.memorySearch('self/preferences.md')
+    expect(searchRes.searchMode).toBe('doc_path')
+    expect(searchRes.doc?.path).toBe('self/preferences.md')
+    const tool = createArkmeMemorySearchToolDefinition({
+      memorySearch: async q => service.memorySearch(q),
+      memoryWriteFacts: vi.fn(),
+      memoryDelete: vi.fn(),
+      memoryCorrect: vi.fn(),
+    })
+    const raw = await tool.execute({ query: 'self/preferences.md' }, { signal: new AbortController().signal } as never)
+    const parsed = JSON.parse(raw as string) as { search_mode: string; doc?: { path: string; content: string } }
+    expect(parsed.search_mode).toBe('doc_path')
+    expect(parsed.doc?.path).toBe('self/preferences.md')
+    expect(parsed.doc?.content).toContain('冰美式')
   })
 })
 

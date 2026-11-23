@@ -47,14 +47,28 @@ export interface ArkmeMemorySearchItem {
   scoreReason?: string
 }
 
+export interface ArkmeMemoryDocView {
+  path: string
+  title: string
+  nodeType: string
+  detailTier: string
+  sensitivity: string
+  version: string
+  content: string
+  truncated?: boolean
+}
+
 export interface ArkmeMemorySearchResult {
   items: ArkmeMemorySearchItem[]
   searchMode: string
+  doc?: ArkmeMemoryDocView
 }
 
 export interface ArkmeMemorySummarySnapshot {
   facts: string[]
   profileOverview?: string
+  l0Content?: string
+  l0Version?: string
 }
 
 function numberValue(value: unknown): number {
@@ -103,6 +117,23 @@ function searchItemFromData(raw: unknown): ArkmeMemorySearchItem | undefined {
     ...(scope === undefined ? {} : { scope }),
     ...(score === undefined ? {} : { score }),
     ...(scoreReason === undefined ? {} : { scoreReason }),
+  }
+}
+
+function docViewFromData(raw: unknown): ArkmeMemoryDocView | undefined {
+  const doc = objectValue(raw)
+  const path = stringValue(doc.path).trim()
+  const content = stringValue(doc.content).trim()
+  if (path === '' || content === '') return undefined
+  return {
+    path,
+    title: stringValue(doc.title).trim(),
+    nodeType: stringValue(doc.node_type).trim(),
+    detailTier: stringValue(doc.detail_tier).trim(),
+    sensitivity: stringValue(doc.sensitivity).trim(),
+    version: stringValue(doc.version).trim(),
+    content,
+    ...(doc.truncated === true ? { truncated: true } : {}),
   }
 }
 
@@ -186,9 +217,11 @@ export class MemoryService {
       .map(searchItemFromData)
       .filter((item): item is ArkmeMemorySearchItem => item !== undefined)
       .slice(0, rawTopK)
+    const doc = docViewFromData(data.doc)
     return {
       items,
       searchMode: stringValue(data.search_mode).trim() || 'hybrid',
+      ...(doc === undefined ? {} : { doc }),
     }
   }
 
@@ -310,6 +343,14 @@ export class MemoryService {
    */
   async memorySummarySnapshot(signal?: AbortSignal): Promise<ArkmeMemorySummarySnapshot> {
     const session = await this.runtime.requireSession()
+    try {
+      const l0 = await this.readContextL0(session, signal)
+      if (l0 !== undefined) {
+        return l0
+      }
+    } catch {
+      // Fallback to legacy /memory/list + V3 home when memory-core does not serve /memory/context yet.
+    }
     const [factsResult, overviewResult] = await Promise.allSettled([
       this.readTopDurableFacts(session, signal),
       this.readProfileV3Overview(session, signal),
@@ -322,6 +363,28 @@ export class MemoryService {
     return {
       facts,
       ...(profileOverview === undefined ? {} : { profileOverview }),
+    }
+  }
+
+  private async readContextL0(
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<ArkmeMemorySummarySnapshot | undefined> {
+    const data = await this.runtime.authenticatedMemoryCorePost<Record<string, unknown>>(
+      '/api/v1/memory/context',
+      { scene: 'direct_self', purpose: 'coding' },
+      session,
+      signal,
+      false,
+    )
+    const l0 = objectValue(data.l0)
+    const content = stringValue(l0.content).trim()
+    if (content === '') return undefined
+    const version = optionalString(l0.version)
+    return {
+      facts: [],
+      l0Content: content,
+      ...(version === undefined ? {} : { l0Version: version }),
     }
   }
 
