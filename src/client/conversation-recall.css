@@ -1,0 +1,60 @@
+.arkme-recall-rule-content { padding:16px }
+.arkme-recall-rule-content h2 { margin:0; font-size:18px }
+.arkme-recall-rule-content p,.arkme-recall-card p,.arkme-recall-option small {
+  color:var(--dsw-alias-label-secondary, #60666e);
+  font-size:12px;
+}
+.arkme-recall-rule-content p { margin:8px 0 12px }
+.arkme-recall-rule-content p:last-child { margin-bottom:0 }
+.arkme-recall-options {
+  padding:0 12px;
+  border:1px solid var(--dsw-alias-border-l2, #0002);
+  border-radius:10px;
+  background:var(--dsw-alias-bg-base, white);
+}
+.arkme-recall-option {
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  width:100%;
+  padding:10px 0;
+  border:0;
+  background:transparent;
+  color:inherit;
+  font:inherit;
+  text-align:left;
+  cursor:pointer;
+}
+.arkme-recall-option + .arkme-recall-option { border-top:1px solid var(--dsw-alias-border-l1, #0001) }
+.arkme-recall-option:disabled { opacity:.67;cursor:default }
+.arkme-recall-option svg,.arkme-recall-option > small { flex:none }
+.arkme-recall-option span small { display:block;margin-top:4px }
+.arkme-recall-option:focus-visible,.arkme-recalled-bubble:focus-visible {
+  outline:2px solid var(--dsw-alias-label-secondary, #60666e);outline-offset:2px;
+}
+.arkme-recall-card {
+  box-sizing:border-box;width:min(320px,100%);
+  margin:4px auto 14px 0;padding:9px 12px;
+  border:1px solid var(--dsw-alias-border-l2, #0002);border-radius:6px 12px 12px 12px;
+  background:var(--dsw-alias-bg-base, white);color:var(--dsw-alias-label-primary, #17191c);
+  font-size:13px;line-height:1.4;
+}
+.arkme-recall-card.own { margin:4px 0 14px auto;border-radius:12px 6px 12px 12px }
+.arkme-recall-card > strong { display:flex;gap:6px;align-items:center }
+.arkme-recall-card p { margin:4px 0 0 }
+.arkme-recall-card-mode {
+  background:var(--dsw-alias-bg-layer-1, #f5f6f7);
+  border-radius:7px;padding:5px 8px;margin-top:5px;
+}
+.arkme-recall-card-mode p { margin-top:3px }
+.arkme-recall-card-actions { display:flex;gap:8px;margin-top:6px }
+.arkme-recall-card-actions button,.arkme-recall-error button {
+  flex:1;
+  padding:5px 9px;
+  border:1px solid var(--dsw-alias-border-l2, #0002);border-radius:7px;
+  color:inherit;background:transparent;cursor:pointer;font:inherit;
+}
+.arkme-recall-card-actions button:last-child {
+  background:var(--dsw-alias-label-primary, #202225);color:var(--dsw-alias-bg-base, white);
+}
+.arkme-recall-card-actions button:disabled { opacity:.65;cursor:default }
+.arkme-recall-error { font-size:12px;margin-top:10px }
+.arkme-recall-error button { margin-left:6px }

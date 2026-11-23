@@ -153,6 +153,28 @@ describe('MemoryService', () => {
     })
   })
 
+  it('keeps only active, non-sensitive facts about the user in the summary', async () => {
+    const { runtime } = fakeRuntime(async path => {
+      if (path === '/api/v1/memory/list') {
+        return {
+          items: [
+            { memory_id: 'a', fact: '住在杭州', status: 'active', from_self: true, confidence: 0.9 },
+            { memory_id: 'b', fact: '可能在学日语', status: 'pending_confirm', from_self: true, confidence: 0.6 },
+            { memory_id: 'c', fact: '住在上海', status: 'superseded', from_self: true, confidence: 0.9 },
+            { memory_id: 'd', fact: '下周去成都', status: 'expired', from_self: true, confidence: 0.9 },
+            { memory_id: 'e', fact: '对花生过敏', status: 'active', from_self: true, sensitivity: 'sensitive', confidence: 0.9 },
+            { memory_id: 'f', fact: '老王是同事', status: 'active', from_self: false, subject_key: 'person:老王', confidence: 0.9 },
+            { memory_id: 'g', fact: '旧服务器的事实', confidence: 0.5 },
+          ],
+        }
+      }
+      throw new Error('v3 profile not generated yet')
+    })
+    const service = new MemoryService(runtime)
+    const snap = await service.memorySummarySnapshot()
+    expect(snap).toEqual({ facts: ['住在杭州', '旧服务器的事实'] })
+  })
+
   it('extracts confirmed preview_items from Personal Profile V3 SnapshotView', async () => {
     const { runtime } = fakeRuntime(async path => {
       if (path === '/api/v1/memory/list') return { items: [] }

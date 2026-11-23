@@ -92,7 +92,7 @@ describe('record re-edit attachment UI', () => {
   const strip = () => renderer!.root.findByType(ArkmeAttachmentStrip)
   const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() }
   const open = async (index = 0) => {
-    const bubble = renderer!.root.findAllByProps({ 'aria-label': '打开快记详情' })[index]!
+    const bubble = renderer!.root.findAll(node => node.type === 'div' && node.props['aria-label'] === '打开快记详情')[index]!
     act(() => bubble.props.onContextMenu({ preventDefault: vi.fn(), stopPropagation: vi.fn(), clientX: 120, clientY: 180 }))
     const entry = renderer!.root.findByProps({ 'aria-label': '消息操作' }).findAllByProps({ role: 'menuitem' })
       .find(button => button.findAllByType('span').some(span => span.children.includes('重新编辑')))!

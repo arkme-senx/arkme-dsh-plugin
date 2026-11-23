@@ -4,6 +4,11 @@ import { formatConversationDate } from './conversation-date-format.js'
 import { arkmeDayDelta, arkmeDayKey } from './display-time-zone.js'
 import { tr } from './locale.js'
 
+export const arkmeConversationMessageText = {
+  width: 'max-content', maxWidth: '100%', margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
+  wordBreak: 'break-word', fontSize: 14, lineHeight: 1.62,
+} satisfies CSSProperties
+
 /** Shared conversation geometry; business state and permissions stay with each owner. */
 export const arkmeConversationMessageLayout = {
   header: {

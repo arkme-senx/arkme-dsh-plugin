@@ -2937,6 +2937,7 @@ describe('ArkmeService', () => {
               last_active_at: 190,
               rm_subject_id: 88010,
             },
+            current_member: { user_id: 10001, role: 1, status: 1 },
             current_policy: { mute_state: 2, notify_state: 2 },
             sort_active_at: 195, unread_snapshot: { unread_count: 1, has_unread_attention: '1', unread_attention_count: 1 },
           },
@@ -3093,6 +3094,7 @@ describe('ArkmeService', () => {
         kind: 'group_chat',
         sourceKey: expect.stringMatching(/^arkme-chat-source-v1\./),
         displayName: '项目群',
+        viewerIsGroupOwner: true,
         isMuted: true,
         unreadCount: 1,
         hasUnreadMention: true,
@@ -6721,6 +6723,9 @@ describe('chat deletion capabilities from hydrated Record payloads', () => {
         }), message_actions_v2: true } })
       }
       if (url.endsWith('/api/v1/records/delete')) throw new Error('Unexpected Record deletion')
+      if (url.endsWith('/api/v1/chats/messages/recall')) {
+        return json({ code: 1001, message: '参数错误', data: { reason: 'recall_expired' } })
+      }
       if (url.endsWith('/api/v1/chats/messages/delete/v2')) {
         const body = JSON.parse(String(init?.body))
         deleteBodies.push(body)
@@ -6742,6 +6747,8 @@ describe('chat deletion capabilities from hydrated Record payloads', () => {
     }
     const own = page.items.find(item => item.itemUid === 'own')!
     expect(own.messageActionsV2).toBe(true)
+    await expect(service.changeChatMessage(sourceRef, own.messageActionRef!, 'recall'))
+      .rejects.toMatchObject({ code: 'recall-unavailable', message: '这条消息已无法撤回', retryable: false })
     await expect(service.changeChatMessage(sourceRef, own.messageActionRef!, 'delete'))
       .resolves.toMatchObject({ timelineItemKey: own.timelineItemKey, changedAtMillis: 120 })
     await expect(service.deleteSourceRecords(sourceRef, ['old-record-ref'])).rejects.toThrow('请使用会话消息删除')

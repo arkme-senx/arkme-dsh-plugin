@@ -91,14 +91,36 @@ function SnapshotBackgroundWaveform({ amplitudes }: { amplitudes: readonly numbe
   </span>
 }
 
-export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, metadataUnavailable, createdAtMillis, historical = false, loading = false, loadError, backgroundSoundEnabled = false, backgroundSoundSupported = true, backgroundSoundEligibilityReason = 'eligible', onEnableBackgroundSound, onRetry }: { item: ArkmeTimelineItem; detail?: ArkmeMessageSnapshotDetail; previewText?: string; metadataUnavailable?: string | undefined; createdAtMillis?: number | undefined; historical?: boolean; loading?: boolean; loadError?: string; backgroundSoundEnabled?: boolean; backgroundSoundSupported?: boolean; backgroundSoundEligibilityReason?: ArkmeBackgroundSoundEligibilityReason; onRetry?: () => void; onEnableBackgroundSound?: () => void }) {
-  const recordedText = detail?.textContent.trim() || item.textContent.trim() || item.title.trim()
-  const text = recordedText || '暂无内容'
+type SnapshotContentProps = {
+  item?: ArkmeTimelineItem
+  detail?: ArkmeMessageSnapshotDetail
+  previewText?: string
+  metadataUnavailable?: string | undefined
+  createdAtMillis?: number | undefined
+  recalledAtMillis?: number | undefined
+  historical?: boolean
+  loading?: boolean
+  loadError?: string
+  backgroundSoundEnabled?: boolean
+  backgroundSoundSupported?: boolean
+  backgroundSoundEligibilityReason?: ArkmeBackgroundSoundEligibilityReason
+  onEnableBackgroundSound?: () => void
+  onRetry?: () => void
+}
+
+export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, metadataUnavailable, createdAtMillis, recalledAtMillis,
+  historical = false, loading = false, loadError, backgroundSoundEnabled = false, backgroundSoundSupported = true,
+  backgroundSoundEligibilityReason = 'eligible', onEnableBackgroundSound, onRetry }: SnapshotContentProps) {
+  const recordedText = detail?.textContent.trim() || item?.textContent.trim() || item?.title.trim() || ''
+  const text = recordedText || tr('暂无内容')
   const error = loadError?.trim()
   if (error !== undefined && error !== '') return <>
-    <p style={styles.preview}><ArkmeRichText text={previewText ?? text} presentation="preview" /></p>
+    {(item || previewText) && <p style={styles.preview}><ArkmeRichText text={previewText ?? text} presentation="preview" /></p>}
     <div role="alert" style={styles.error}>{tr("快记详情未加载成功：")}{error}{onRetry && <button type="button" onClick={onRetry}>{tr("重试")}</button>}</div>
   </>
+  if (!item) return <p role="status" style={styles.preview}>
+    {loading ? tr('正在读取快记') : metadataUnavailable ?? tr('原消息详情暂不可用')}
+  </p>
   const durationMillis = Math.max(0, detail?.recordDurationMillis ?? item.recordDurationMillis ?? 0) + Math.max(0, detail?.editDurationMillis ?? item.editDurationMillis ?? 0)
   const context = detail?.captureContext ?? item.captureContext
   const locationCapture = detail?.locationCapture ?? item.locationCapture
@@ -138,6 +160,8 @@ export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, m
     { icon: <CalendarBlank size={19} weight="light" />, label: '归属日期', value: detail?.belongDate, visible: !!detail?.belongDate?.trim() },
     { icon: <Clock size={19} weight="light" />, label: '开始时间', value: detailTimeLabel(detail?.startAtMillis), visible: recordedTime(detail?.startAtMillis) },
     { icon: <Clock size={19} weight="light" />, label: '完成时间', value: detailTimeLabel(detail?.completeAtMillis), visible: recordedTime(detail?.completeAtMillis) },
+    { icon: <Clock size={19} weight="light" />, label: tr('发送时间'), value: detailTimeLabel(item.sendAtMillis), visible: recordedTime(recalledAtMillis) && recordedTime(item.sendAtMillis) },
+    { icon: <Clock size={19} weight="light" />, label: tr('撤回时间'), value: detailTimeLabel(recalledAtMillis), visible: recordedTime(recalledAtMillis) },
     { icon: <CloudArrowUp size={19} weight="light" />, label: '同步时间', value: detail?.syncedAtMillis === undefined ? (detail?.syncState === 'syncing' ? '同步中' : detail?.syncState === 'failed' ? '同步失败' : '已同步') : detailTimeLabel(detail.syncedAtMillis), visible: recordedTime(detail?.syncedAtMillis) || ['syncing', 'failed', 'synced'].includes(detail?.syncState ?? '') },
   ].filter(row => row.visible || historical && ['背景音', '终端', '设备电量', '网络', '开始时间', '完成时间'].includes(row.label))
   const hasDuration = detail?.durationState !== 'not-recorded' && [detail?.recordDurationMillis, item.recordDurationMillis, detail?.editDurationMillis, item.editDurationMillis].some(recordedNumber)
@@ -161,7 +185,7 @@ export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, m
   </>
 }
 
-export function ArkmeMessageSnapshotDialog({ item, detail, previewText, metadataUnavailable, createdAtMillis, historical = false, loading = false, loadError, backgroundSoundEnabled = false, backgroundSoundSupported = true, backgroundSoundEligibilityReason = 'eligible', onEnableBackgroundSound, onRetry, onClose }: { item: ArkmeTimelineItem; detail?: ArkmeMessageSnapshotDetail; previewText?: string; metadataUnavailable?: string | undefined; createdAtMillis?: number | undefined; historical?: boolean; loading?: boolean; loadError?: string; backgroundSoundEnabled?: boolean; backgroundSoundSupported?: boolean; backgroundSoundEligibilityReason?: ArkmeBackgroundSoundEligibilityReason; onRetry?: () => void; onEnableBackgroundSound?: () => void; onClose: () => void }) {
+export function ArkmeMessageSnapshotDialog({ onClose, ...content }: SnapshotContentProps & { onClose: () => void }) {
   useArkmeLocale()
   const closeRef = useRef<HTMLButtonElement>(null)
   const triggerRef = useRef<HTMLElement>()
@@ -176,7 +200,7 @@ export function ArkmeMessageSnapshotDialog({ item, detail, previewText, metadata
     <div style={styles.backdrop} role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
       <section role="dialog" aria-modal="true" aria-label={tr("快记详情")} style={styles.dialog}>
         <ArkmeCloseButton data-arkme-feedback="neutral" ref={closeRef} type="button" aria-label={tr("关闭快记详情")} style={styles.close} onClick={onClose} />
-        <div style={styles.body}><ArkmeMessageSnapshotDialogContent {...(onRetry?{onRetry}:{})} item={item} historical={historical} {...(previewText === undefined ? {} : { previewText })} metadataUnavailable={metadataUnavailable} createdAtMillis={createdAtMillis} {...(detail === undefined ? {} : { detail })} loading={loading} {...(loadError === undefined ? {} : { loadError })} backgroundSoundEnabled={backgroundSoundEnabled} backgroundSoundSupported={backgroundSoundSupported} backgroundSoundEligibilityReason={backgroundSoundEligibilityReason} {...(onEnableBackgroundSound === undefined ? {} : { onEnableBackgroundSound })} /></div>
+        <div style={styles.body}><ArkmeMessageSnapshotDialogContent {...content} /></div>
       </section>
     </div>,
     document.body,

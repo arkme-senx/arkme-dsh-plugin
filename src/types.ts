@@ -1675,6 +1675,7 @@ arkoImagesV1?:true
     teamMessageExtensions?: 1
     teamHistoryV1?: true
     personalMessageActionsV2?: true
+    conversationRecallV1?: true
     teamMessageInteractions?: 1
     teamMessageRecall?: 1
     teamMessageSnapshot?: 1
@@ -1963,6 +1964,8 @@ export interface ArkmeGroupAvatarPresentation {
 export interface ArkmeSourceItem {
   accessKind?:'personal_membership'|'team_delegation'
   teamWorkspace?:{ref:string;jotmoId:string}
+  /** The directory's current member is the active group owner. Omitted when membership is unknown. */
+  viewerIsGroupOwner?: boolean
   /** Viewer-visible private counterpart nickname, independent of the preferred remark. */
   privateNickname?: string
   /** Record-owned topic container kind; never a chat kind or creation source. */
@@ -2818,6 +2821,7 @@ export interface ArkmeMessageReportResult {
 }
 
 export interface ArkmeMessageWithdrawalResult {
+  snapshotRef?: string
   messageWithdrawalRef: string
   timelineItemKey: string
   withdrawnAtMillis: number
@@ -4460,6 +4464,10 @@ export type ArkmeChatClientEvent = {
   clear?: boolean
   stream?: import('./record-thought-contract.js').ArkmeThoughtStreamUpdate
 } | {
+  type: 'recall-policy-changed'
+  revision: number
+  sourceKey: string
+} | {
   type: 'timeline-changed'
   revision: number
   sourceKey: string
@@ -4971,6 +4979,7 @@ export type ArkmePluginOperation =
   | 'source.read-receipts.detail'
   | 'source.message-report'
   | 'source.message-withdraw' | 'source.chat-message-action' | 'team.messages.delete'
+  | 'conversation.recall-policy.query' | 'conversation.recall-policy.change' | 'conversation.recall-snapshot'
   | 'source.message-copy-link'
   | 'source.message-copy-link.resolve'
   | 'source.message-copy-link.extend'

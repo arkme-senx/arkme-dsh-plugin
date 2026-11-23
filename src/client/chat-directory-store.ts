@@ -168,6 +168,8 @@ function retainRealtimeSourceMetadata(
   const avatarRef = source.avatarRef?.trim()
   return {
     ...source,
+    ...(source.kind === 'group_chat' && source.accessKind !== 'team_delegation' && source.viewerIsGroupOwner === undefined
+      && existing.viewerIsGroupOwner !== undefined ? { viewerIsGroupOwner: existing.viewerIsGroupOwner } : {}),
     ...(source.kind === 'private_chat' && existing.kind === 'private_chat'
       && source.peerMemberType === undefined
       && (source.peerUserId === undefined || source.peerUserId === existing.peerUserId)
@@ -255,6 +257,7 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   sourceKey: true,
   peerUserId: true,
   peerMemberType: true,
+  viewerIsGroupOwner: true,
   parentSourceRef: true,
   topicHierarchyKey: true,
   parentTopicHierarchyKey: true,

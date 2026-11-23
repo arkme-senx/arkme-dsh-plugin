@@ -1843,7 +1843,7 @@ describe('conversation send directory projection', () => {
       await Promise.resolve()
     })
 
-    const bubbles = renderer!.root.findAllByProps({ 'aria-label': '打开快记详情' })
+    const bubbles = renderer!.root.findAll(node => node.type === 'div' && node.props['aria-label'] === '打开快记详情')
     const chooseReedit = async (bubble: (typeof bubbles)[number]) => {
       act(() => bubble.props.onContextMenu({ preventDefault: vi.fn(), stopPropagation: vi.fn(), clientX: 120, clientY: 180 }))
       const reedit = renderer!.root.findByProps({ 'aria-label': '消息操作' }).findAllByProps({ role: 'menuitem' })
@@ -8156,7 +8156,7 @@ describe('conversation send directory projection', () => {
       await Promise.resolve()
     })
     const line = renderer!.root.findByProps({ 'data-arkme-message-content-line': 'forward-receipt' })
-    const bubble = line.findByProps({ 'aria-label': '打开快记详情' })
+    const bubble = line.find(node => node.type === 'div' && node.props['aria-label'] === '打开快记详情')
     expect(bubble.props['data-arkme-message-direction']).toBe('self')
     expect(typeof bubble.props.onContextMenu).toBe('function')
     const preventContextDefault = vi.fn()

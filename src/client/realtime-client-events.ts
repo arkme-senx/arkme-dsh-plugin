@@ -415,6 +415,10 @@ export function useArkmeRealtimeClientEvents(
           arkmeChatTimelineDelta.publish([{ source: update.source, items: update.items }])
           return
         }
+        if (update.type === 'recall-policy-changed') {
+          arkmeInterwovenInvalidation.invalidate(update.sourceKey, [], false, 'recall-policy-changed')
+          return
+        }
         if (update.type === 'timeline-changed') {
           if (!arkmeChatTimelineDelta.applyTimelineChange(update)) return
           publishThoughtInvalidation({ accountScope: authenticatedAccountScope, sourceKey: update.sourceKey, timelineItemKey: update.timelineItemKey, clear: update.changeKind !== 'extended' })

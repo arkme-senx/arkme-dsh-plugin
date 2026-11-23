@@ -508,6 +508,7 @@ describe('registerArkmeTools', () => {
       'arkme_conversation_mark_read',
       'arkme_message_report',
       'arkme_message_withdraw', 'arkme_chat_message_action',
+      'arkme_recall_policy', 'arkme_recall_policy_change', 'arkme_recall_snapshot',
       'arkme_related_recordings_read',
       'arkme_shared_recording_read',
       'arkme_user_ban_status',

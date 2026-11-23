@@ -362,6 +362,14 @@ export class ChatRealtimeService {
     if (notice.cause === 'team-invalidation') {
       void this.runtime.accountScopedSession().then(async session => {
         if (!session || session.userId !== notice.connectionUserId || notice.connectionSignal?.aborted) return
+        if (notice.teamChange?.kind === 'chat.recall-policy.changed' && notice.teamChange.groupUid) {
+          const sourceKey = await this.source.chatDirectorySourceKey(session.userId, notice.teamChange.groupUid)
+          const current = await this.runtime.accountScopedSession()
+          if (current?.userId === session.userId && current.refreshToken === session.refreshToken && !notice.connectionSignal?.aborted) {
+            this.emitChatClientEvent({ type: 'recall-policy-changed', revision: this.nextChatClientRevision(), sourceKey })
+          }
+          return
+        }
         if(notice.teamChange?.kind==='team.group.changed'&&notice.teamChange.groupUid) {
           const sourceKey=await this.source.chatDirectorySourceKey(session.userId,notice.teamChange.groupUid)
           if(notice.connectionSignal?.aborted)return

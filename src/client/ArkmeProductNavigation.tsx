@@ -32,7 +32,7 @@ import { callArkme } from './api.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { ArkmePersonalDayCalendar } from './ArkmePersonalDayCalendar.js'
 import { arkmeAuthStore } from './auth-store.js'
-import { arkmeAppUpdateStore, hasPendingAppUpdate } from './app-update-store.js'
+import { arkmeAppUpdateStore, hasPendingDesktopUpdate } from './app-update-store.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { ARKME_NAVIGATION_WIDTH, ARKME_PROFILE_AVATAR_SIZE } from './arkme-layout.js'
@@ -414,7 +414,7 @@ export function ArkmeProductNavigation({
             <button data-arkme-feedback="neutral" type="button" onClick={() => { setProfileOpen(false); arkmeUi.openDshSettings() }}><GearSix size={19} /><span><strong>{tr("设置")}</strong></span><CaretRight size={15} /></button>
           </div>
         </div>, document.body)}
-        {hasPendingAppUpdate(appUpdate.status) && <button
+        {hasPendingDesktopUpdate(appUpdate) && <button
           type="button"
           aria-label={tr('版本更新')}
           aria-describedby={navigationHint.describedBy('app-update')}
