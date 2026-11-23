@@ -148,7 +148,7 @@ export type MiniAppReminderState = 'pending' | 'delivered' | 'cancelled' | 'disa
 export interface MiniAppArrangementItem {
   arrangement_uid: string
   version: number
-  title: string
+  title?: string
   description?: string
   status: MiniAppArrangementStatus
   topic_uid?: string
@@ -157,7 +157,7 @@ export interface MiniAppArrangementItem {
   reminder_enabled: boolean
   reminder_state?: MiniAppReminderState
   source_app?: string
-  created_at: number
+  created_at?: number
   updated_at: number
 }
 

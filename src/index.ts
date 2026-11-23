@@ -1,4 +1,5 @@
 import { createGameAssetHandler } from './game-assets.js'
+import { resolveExtensionTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { AccountModelConnector } from './account-model-connector.js'
@@ -170,6 +171,7 @@ export interface Config {
   dshRemoteRealtimeBaseUrl: string
 }
 
+export { ARKME_TEST_TRUSTED_SIGNING_KEYS, resolveExtensionTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
 export const ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS = '{"prod-ed25519-20260819-1":"m1MKKU16hyu1b1KKIXMG+zKEr/GmhmvyUEreJzthTxs="}'
 export const Config: Schema<Config> = Schema.object({
   environment: Schema.union(['test', 'prod']).default('test'),
@@ -541,7 +543,7 @@ export function apply(ctx: Context, config: Config): void {
       runner,
       {
         artifactDirectory: extensionDirectory,
-        trustedSigningKeys: config.extensionTrustedSigningKeys,
+        trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
         profileDirectory: extensionProfileDirectory,
         profileInstaller: extensionProfileInstaller,
         clientApiPath: config.routePath,

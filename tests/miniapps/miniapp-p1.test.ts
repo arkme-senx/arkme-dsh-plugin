@@ -1,11 +1,11 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ARKME_MINIAPP_ARKO_SKILL_MD,
   ARRANGEMENT_OPENAPI_V1_CONTRACT,
-  CHECKED_IN_SDK_TYPES_PATH,
   MINIAPP_EXECUTION_MODEL,
   MINIAPP_PUBLISH_CONTRACT_VERSION,
   MiniAppPublishClient,
@@ -13,7 +13,9 @@ import {
   buildServerContractManifest,
   diagnoseMiniAppIssues,
   generateMiniAppSDKTypesDTS,
+  loadOpenAPIV1ArrangementSnapshot,
   packMiniAppDirectoryToZip,
+  resolveCheckedInSDKTypesPath,
   runMiniAppSelfHealLoop,
   verifyMiniAppDirectory,
   verifyMiniAppSDKTypesUpToDate,
@@ -86,7 +88,7 @@ function writeBuiltBundle(dir: string, options: {
 
 describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private Publish', () => {
   it('T-P1-13: verifies checked-in SDK types against OpenAPI V1 snapshot (real drift detection) and Arko skill', () => {
-    const checkedIn = readFileSync(CHECKED_IN_SDK_TYPES_PATH, 'utf8')
+    const checkedIn = readFileSync(resolveCheckedInSDKTypesPath(), 'utf8')
     expect(verifyMiniAppSDKTypesUpToDate(checkedIn).ok).toBe(true)
     expect(verifyMiniAppSDKTypesUpToDate().ok).toBe(true)
     expect(verifyMiniAppSDKTypesUpToDate(`${checkedIn}\n// drift`).ok).toBe(false)
@@ -114,6 +116,74 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
     expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('15 writes/minute')
     expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('256 KiB')
     expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('data.changed')
+  })
+
+  it('T-P1-13: SDK interfaces are generated from the snapshot field tables (not hand-written)', () => {
+    const snap = loadOpenAPIV1ArrangementSnapshot()
+    // The bundled JSON module must equal the checked-in file byte-for-byte after parsing.
+    const snapshotFile = fileURLToPath(new URL('../../src/miniapps/openapi-v1-arrangement.snapshot.json', import.meta.url))
+    expect(snap).toEqual(JSON.parse(readFileSync(snapshotFile, 'utf8')))
+
+    const dts = generateMiniAppSDKTypesDTS()
+    const itemBlock = /export interface ArrangementItem \{([\s\S]*?)\n\}/.exec(dts)?.[1] ?? ''
+    expect(itemBlock).toContain('title?: string')
+    expect(itemBlock).toContain('created_at?: number')
+    expect(itemBlock).toContain('updated_at: number')
+    expect(itemBlock).not.toContain('record_uid')
+    expect(itemBlock).not.toContain('source_app')
+
+    // Adding a field to a table must change the generated interface.
+    const mutated = structuredClone(snap)
+    const create = mutated.operations.find((op) => op.operation_id === 'createArrangements')!
+    create.item_optional_fields = [...(create.item_optional_fields ?? []), 'remind_at']
+    expect(generateMiniAppSDKTypesDTS(mutated)).toMatch(/interface CreateArrangementsInput[\s\S]*remind_at\?: number[\s\S]*interface UpdateArrangementsInput/)
+    expect(generateMiniAppSDKTypesDTS(mutated)).not.toEqual(dts)
+
+    // A field with no TS mapping fails loudly instead of silently disappearing.
+    const unknownField = structuredClone(snap)
+    unknownField.operations.find((op) => op.operation_id === 'deleteArrangements')!.item_required_fields!.push('brand_new_field')
+    expect(() => generateMiniAppSDKTypesDTS(unknownField)).toThrow(/brand_new_field/)
+  })
+
+  const openapiDir = process.env.JOTMO_OPENAPI_DIR
+    ?? fileURLToPath(new URL('../../../jotmo-openapi', import.meta.url))
+  const modelsGo = path.join(openapiDir, 'internal', 'arrangementcap', 'models.go')
+  it.skipIf(!existsSync(modelsGo))('T-P1-13: snapshot field tables match jotmo-openapi models.go json tags (independent drift check)', () => {
+    const source = readFileSync(modelsGo, 'utf8')
+    const structFields = (name: string): { required: string[]; optional: string[] } => {
+      const body = new RegExp(`type ${name} struct \\{([\\s\\S]*?)\\n\\}`).exec(source)?.[1]
+      if (body === undefined) throw new Error(`struct ${name} not found in models.go`)
+      const required: string[] = []
+      const optional: string[] = []
+      for (const match of body.matchAll(/json:"([a-z0-9_]+)(,omitempty)?"/g)) {
+        ;(match[2] ? optional : required).push(match[1]!)
+      }
+      return { required, optional }
+    }
+    const enumValues = (typeName: string): string[] =>
+      [...source.matchAll(new RegExp(`\\w+\\s+${typeName}\\s*=\\s*"([a-z_]+)"`, 'g'))].map((m) => m[1]!)
+    const sorted = (values: readonly string[]): string[] => [...values].sort()
+
+    const snap = loadOpenAPIV1ArrangementSnapshot()
+    expect(snap.statuses).toEqual(enumValues('Status'))
+    expect(snap.reminder_states).toEqual(enumValues('ReminderState'))
+    expect(snap.write_statuses).toEqual(enumValues('WriteStatus'))
+    expect(snap.write_rejection_reasons).toEqual(enumValues('WriteReason'))
+
+    const arrangement = structFields(snap.arrangement_fields.go_struct)
+    expect(sorted(snap.arrangement_fields.required)).toEqual(sorted(arrangement.required))
+    expect(sorted(snap.arrangement_fields.optional)).toEqual(sorted(arrangement.optional))
+
+    for (const op of snap.operations) {
+      const input = structFields(op.input_go_struct)
+      expect(sorted(op.input_fields), `${op.operation_id} input_fields`).toEqual(sorted([...input.required, ...input.optional]))
+      expect(sorted(op.input_required_fields), `${op.operation_id} input_required_fields`).toEqual(sorted(input.required))
+      if (op.item_go_struct !== undefined) {
+        const item = structFields(op.item_go_struct)
+        expect(sorted(op.item_required_fields ?? []), `${op.operation_id} item_required_fields`).toEqual(sorted(item.required))
+        expect(sorted(op.item_optional_fields ?? []), `${op.operation_id} item_optional_fields`).toEqual(sorted(item.optional))
+      }
+    }
   })
 
   it('T-P1-14: self-heal loop auto-fixes safe manifest issues while refusing to auto-add high-risk scopes', async () => {
