@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.75",
+  "version": "3.0.76",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.75 更新",
-      "summary": "feat(miniapps): merge dev (MiniApp P0/P1 & TEST signing key trust) into master",
-      "publishedAt": "2026-11-23T19:08:39.030Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.75"
+      "title": "Arkme 插件 3.0.76 更新",
+      "summary": "feat(miniapps): merge dev (#1396 MiniApp authoring tools & skill wiring) into master",
+      "publishedAt": "2026-11-23T20:03:40.977Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.76"
     },
     "localHistory": {
       "version": 1
