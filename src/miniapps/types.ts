@@ -12,8 +12,9 @@ export const ARKME_MINIAPP_LIMITS = {
   maxStorageBatchKeys: 20,
   maxStorageBatchPayloadBytes: 192 * 1024,
   maxBridgePayloadBytes: 256 * 1024,
-  maxQueryPageSize: 100,
-  maxWriteBatchItems: 50,
+  maxQueryPageSize: 50,
+  defaultQueryPageSize: 20,
+  maxWriteBatchItems: 10,
   batchUpdateConfirmThreshold: 5,
   readRatePerMinute: 60,
   writeRatePerMinute: 15,
@@ -134,21 +135,24 @@ export interface MiniAppBridgeResponseEnvelope<T = unknown> {
   }
 }
 
+export type MiniAppArrangementStatus = 'identified' | 'following' | 'completed' | 'deleted'
+export type MiniAppReminderState = 'pending' | 'delivered' | 'cancelled' | 'disabled'
+
+/** Exact projection aligned with `jotmo-openapi/internal/arrangementcap/models.go`. */
 export interface MiniAppArrangementItem {
   arrangement_uid: string
-  version: string
+  version: number
   title: string
   description?: string
-  status: 'pending' | 'completed' | 'cancelled'
-  start_at?: string
-  end_at?: string
-  due_at?: string
-  all_day?: boolean
-  priority?: number
-  tags?: string[]
+  status: MiniAppArrangementStatus
+  topic_uid?: string
+  due_at?: number
+  remind_at?: number
+  reminder_enabled: boolean
+  reminder_state?: MiniAppReminderState
   source_app?: string
-  created_at: string
-  updated_at: string
+  created_at: number
+  updated_at: number
 }
 
 export interface MiniAppThemeTokensV1 {

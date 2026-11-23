@@ -37,15 +37,15 @@ const DEFAULT_THEME: MiniAppThemeTokensV1 = {
 }
 
 function buildScenarioArrangements(scenario: MockMiniAppScenario, extensionId: string): MiniAppArrangementItem[] {
-  const now = '2026-11-23T09:00:00.000Z'
+  const now = 1763888400000
   if (scenario === 'empty') return []
   if (scenario === 'stress_1000') {
     return Array.from({ length: 1200 }, (_, i) => ({
       arrangement_uid: `arr_${String(i + 1).padStart(4, '0')}`,
-      version: 'v1',
+      version: 1,
       title: `批量压力安排 #${i + 1}`,
-      status: i % 5 === 0 ? 'completed' : 'pending',
-      priority: (i % 4) + 1,
+      status: i % 5 === 0 ? 'completed' : i % 2 === 0 ? 'following' : 'identified',
+      reminder_enabled: false,
       ...(i % 3 === 0 ? { source_app: extensionId } : {}),
       created_at: now,
       updated_at: now,
@@ -55,19 +55,21 @@ function buildScenarioArrangements(scenario: MockMiniAppScenario, extensionId: s
     return [
       {
         arrangement_uid: 'arr_edge_long',
-        version: 'v1',
+        version: 1,
         title: '超长中英混排标题 '.repeat(12) + '🚀🔥 [边界验证]',
         description: '没有截止时间且包含多行文本的安排\n第二行内容用于测试布局不撑破。',
-        status: 'pending',
+        status: 'following',
+        reminder_enabled: false,
         source_app: extensionId,
         created_at: now,
         updated_at: now,
       },
       {
         arrangement_uid: 'arr_edge_official',
-        version: 'v2',
+        version: 2,
         title: '官方创建的安排（用于测试 created_by_app 范围保护）',
-        status: 'pending',
+        status: 'following',
+        reminder_enabled: false,
         created_at: now,
         updated_at: now,
       },
@@ -75,11 +77,12 @@ function buildScenarioArrangements(scenario: MockMiniAppScenario, extensionId: s
   }
   return Array.from({ length: 15 }, (_, i) => ({
     arrangement_uid: `arr_default_${i + 1}`,
-    version: 'v1',
+    version: 1,
     title: i === 0 ? '明天上午 10 点约牙医' : `日常安排示例 ${i + 1}`,
-    status: i % 4 === 0 ? 'completed' : 'pending',
-    due_at: `2026-11-${String(23 + (i % 5)).padStart(2, '0')}T10:00:00.000Z`,
-    priority: (i % 4) + 1,
+    status: i % 4 === 0 ? 'completed' : 'following',
+    due_at: now + (i % 5) * 86_400_000,
+    reminder_enabled: i === 0,
+    ...(i === 0 ? { reminder_state: 'pending' as const } : {}),
     ...(i < 5 ? { source_app: extensionId } : {}),
     created_at: now,
     updated_at: now,
@@ -357,11 +360,11 @@ export class MockMiniAppBridge {
   private handleArrangement(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
     if (method === 'mp.data.arrangement.query') {
       if (!this.granted.has('arrangement:read')) return this.err(id, method, 'permission_denied', 'Missing arrangement:read')
-      const limit = params.limit === undefined ? 50 : Number(params.limit)
+      const limit = params.limit === undefined ? ARKME_MINIAPP_LIMITS.defaultQueryPageSize : Number(params.limit)
       if (!Number.isInteger(limit) || limit < 1 || limit > ARKME_MINIAPP_LIMITS.maxQueryPageSize) {
         return this.err(id, method, 'invalid_request', `limit 必须在 1..${ARKME_MINIAPP_LIMITS.maxQueryPageSize} 之间`)
       }
-      const offset = params.cursor ? Number(params.cursor) : 0
+      const offset = params.page_cursor ? Number(params.page_cursor) : 0
       const range = this.granted.get('arrangement:read') ?? 'created_by_app'
       const all = [...this.arrangements.values()].filter((it) => range === 'all' || it.source_app === this.extensionId)
       const page = all.slice(offset, offset + limit)
@@ -369,14 +372,20 @@ export class MockMiniAppBridge {
       return this.ok(id, method, {
         items: page,
         has_more: nextOffset < all.length,
-        ...(nextOffset < all.length ? { next_cursor: String(nextOffset) } : {}),
+        ...(nextOffset < all.length ? { next_page_cursor: String(nextOffset) } : {}),
       })
     }
 
     if (method === 'mp.data.arrangement.batchGet') {
       if (!this.granted.has('arrangement:read')) return this.err(id, method, 'permission_denied', 'Missing arrangement:read')
       const uids = Array.isArray(params.arrangement_uids) ? (params.arrangement_uids as string[]) : []
-      const items = uids.map((uid) => this.arrangements.get(uid)).filter((x): x is MiniAppArrangementItem => Boolean(x))
+      if (uids.length < 1 || uids.length > ARKME_MINIAPP_LIMITS.maxWriteBatchItems) {
+        return this.err(id, method, 'invalid_request', `arrangement_uids 长度必须在 1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}`)
+      }
+      const items = uids.map((uid) => {
+        const found = this.arrangements.get(uid)
+        return { arrangement_uid: uid, found: Boolean(found), ...(found ? { arrangement: found } : {}) }
+      })
       return this.ok(id, method, { items })
     }
 
@@ -392,22 +401,23 @@ export class MockMiniAppBridge {
       }
 
       if (method === 'mp.data.arrangement.create') {
-        const now = new Date().toISOString()
-        const created: MiniAppArrangementItem[] = rawItems.map((it, idx) => {
-          const uid = `arr_new_${Date.now()}_${idx}`
+        const now = Date.now()
+        const results = rawItems.map((it, idx) => {
+          const uid = `arr_new_${now}_${idx}`
           const record: MiniAppArrangementItem = {
             arrangement_uid: uid,
-            version: 'v1',
+            version: 1,
             title: String(it.title ?? ''),
-            status: 'pending',
+            status: 'following',
+            reminder_enabled: false,
             source_app: this.extensionId,
             created_at: now,
             updated_at: now,
           }
           this.arrangements.set(uid, record)
-          return record
+          return { item_id: String(it.item_id ?? `i_${idx}`), status: 'succeeded', arrangement: record }
         })
-        return this.ok(id, method, { items: created })
+        return this.ok(id, method, { items: results })
       }
 
       const range = this.granted.get('arrangement:write') ?? 'created_by_app'
@@ -419,51 +429,84 @@ export class MockMiniAppBridge {
         if (!confirmed) return this.err(id, method, 'confirmation_rejected', '用户取消了大批量修改')
       }
 
-      const updated: MiniAppArrangementItem[] = []
-      for (const it of rawItems) {
+      const results: Array<Record<string, unknown>> = []
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const it = rawItems[idx]!
+        const itemId = String(it.item_id ?? `i_${idx}`)
         const uid = String(it.arrangement_uid ?? '')
         const existing = this.arrangements.get(uid)
         if (!existing) return this.err(id, method, 'invalid_request', `Arrangement not found: ${uid}`)
         if (range === 'created_by_app' && existing.source_app !== this.extensionId) {
           return this.err(id, method, 'permission_denied', '仅允许修改本小程序创建的安排')
         }
-        if (it.version !== existing.version) {
-          return this.err(id, method, 'version_conflict', 'Arrangement version conflict', { current_version: existing.version })
+        if (method === 'mp.data.arrangement.update') {
+          if (Number(it.expected_version) !== existing.version) {
+            return this.err(id, method, 'version_conflict', 'Arrangement version conflict', { current_version: existing.version })
+          }
+          const next: MiniAppArrangementItem = {
+            ...existing,
+            ...(typeof it.title === 'string' ? { title: it.title } : {}),
+            ...(typeof it.description === 'string' ? { description: it.description } : {}),
+            ...(typeof it.due_at === 'number' ? { due_at: it.due_at } : {}),
+            version: existing.version + 1,
+            updated_at: Date.now(),
+          }
+          this.arrangements.set(uid, next)
+          results.push({ item_id: itemId, status: 'succeeded', arrangement: next })
+        } else {
+          if (it.expected_status !== existing.status) {
+            return this.err(id, method, 'version_conflict', 'Arrangement status changed', { current_status: existing.status })
+          }
+          const targetStatus = it.target_status
+          if (targetStatus !== 'identified' && targetStatus !== 'following' && targetStatus !== 'completed') {
+            return this.err(id, method, 'invalid_request', `Invalid target_status: ${String(targetStatus)}`)
+          }
+          const next: MiniAppArrangementItem = {
+            ...existing,
+            status: targetStatus,
+            version: existing.version + 1,
+            updated_at: Date.now(),
+          }
+          this.arrangements.set(uid, next)
+          results.push({ item_id: itemId, status: 'succeeded', arrangement: next })
         }
-        const nextVer = `v${Number(existing.version.replace(/^v/, '')) + 1}`
-        const next: MiniAppArrangementItem = {
-          ...existing,
-          ...(typeof it.title === 'string' ? { title: it.title } : {}),
-          ...(it.status === 'pending' || it.status === 'completed' || it.status === 'cancelled' ? { status: it.status } : {}),
-          version: nextVer,
-          updated_at: new Date().toISOString(),
-        }
-        this.arrangements.set(uid, next)
-        updated.push(next)
       }
-      return this.ok(id, method, { items: updated })
+      return this.ok(id, method, { items: results })
     }
 
     if (method === 'mp.data.arrangement.delete') {
       if (!this.granted.has('arrangement:delete')) return this.err(id, method, 'permission_denied', 'Missing arrangement:delete')
-      const uids = Array.isArray(params.arrangement_uids) ? (params.arrangement_uids as string[]) : []
+      const rawItems = Array.isArray(params.items) ? (params.items as Array<Record<string, unknown>>) : []
+      if (rawItems.length < 1 || rawItems.length > ARKME_MINIAPP_LIMITS.maxWriteBatchItems) {
+        return this.err(id, method, 'invalid_request', `删除条数必须在 1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}`)
+      }
       const confirmed = this.confirmAction('delete', {
-        count: uids.length,
-        titles: uids.slice(0, 3).map((u) => this.arrangements.get(u)?.title ?? u),
+        count: rawItems.length,
+        titles: rawItems.slice(0, 3).map((it) => this.arrangements.get(String(it.arrangement_uid ?? ''))?.title ?? String(it.arrangement_uid ?? '')),
       })
       if (!confirmed) return this.err(id, method, 'confirmation_rejected', '用户取消了删除操作')
       const range = this.granted.get('arrangement:delete') ?? 'created_by_app'
-      const deleted: string[] = []
-      for (const uid of uids) {
+      const results: Array<Record<string, unknown>> = []
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const it = rawItems[idx]!
+        const itemId = String(it.item_id ?? `i_${idx}`)
+        const uid = String(it.arrangement_uid ?? '')
         const existing = this.arrangements.get(uid)
-        if (!existing) continue
+        if (!existing) {
+          results.push({ item_id: itemId, status: 'rejected', reason: 'not_found' })
+          continue
+        }
         if (range === 'created_by_app' && existing.source_app !== this.extensionId) {
           return this.err(id, method, 'permission_denied', '仅允许删除本小程序创建的安排')
         }
+        if (it.expected_status !== existing.status) {
+          return this.err(id, method, 'version_conflict', 'Arrangement status changed', { current_status: existing.status })
+        }
+        const deleted: MiniAppArrangementItem = { ...existing, status: 'deleted', version: existing.version + 1, updated_at: Date.now() }
         this.arrangements.delete(uid)
-        deleted.push(uid)
+        results.push({ item_id: itemId, status: 'succeeded', arrangement: deleted })
       }
-      return this.ok(id, method, { deleted_uids: deleted })
+      return this.ok(id, method, { items: results })
     }
 
     return this.err(id, method, 'method_not_found', `Unknown arrangement method: ${method}`)

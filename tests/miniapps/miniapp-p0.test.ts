@@ -162,7 +162,7 @@ describe('MiniApp P0 manifest, archive, SVG & verifier', () => {
 })
 
 describe('MiniApp P0 Mock Bridge boundary scenarios (B14/B17/B-MSG-01/B-CAS-01/B-MIG-01)', () => {
-  it('supports empty (B14) and 1200-item 100/page pagination (B17) with limit enforcement', () => {
+  it('supports empty (B14) and 1200-item 50/page pagination (B17) aligned with OpenAPI V1 QueryInput.Limit', () => {
     const emptyBridge = new MockMiniAppBridge({ scenario: 'empty' })
     const emptyResp = emptyBridge.receive({
       v: 1,
@@ -170,7 +170,7 @@ describe('MiniApp P0 Mock Bridge boundary scenarios (B14/B17/B-MSG-01/B-CAS-01/B
       id: 'q1',
       source: 'web',
       method: 'mp.data.arrangement.query',
-      params: { limit: 50 },
+      params: { limit: 20 },
     })
     expect(emptyResp.result?.ok).toBe(true)
     expect((emptyResp.result?.data as { items: unknown[] }).items).toHaveLength(0)
@@ -182,7 +182,7 @@ describe('MiniApp P0 Mock Bridge boundary scenarios (B14/B17/B-MSG-01/B-CAS-01/B
       id: 'q-over',
       source: 'web',
       method: 'mp.data.arrangement.query',
-      params: { limit: 101 },
+      params: { limit: 51 },
     })
     expect(overLimit.result?.ok).toBe(false)
     expect(overLimit.result?.error?.code).toBe('invalid_request')
@@ -198,18 +198,18 @@ describe('MiniApp P0 Mock Bridge boundary scenarios (B14/B17/B-MSG-01/B-CAS-01/B
         id: `p-${pages}`,
         source: 'web',
         method: 'mp.data.arrangement.query',
-        params: { limit: 100, ...(cursor ? { cursor } : {}) },
+        params: { limit: 50, ...(cursor ? { page_cursor: cursor } : {}) },
       })
       expect(page.result?.ok).toBe(true)
-      const data = page.result?.data as { items: Array<{ arrangement_uid: string }>; next_cursor?: string; has_more: boolean }
+      const data = page.result?.data as { items: Array<{ arrangement_uid: string }>; next_page_cursor?: string; has_more: boolean }
       for (const item of data.items) seen.add(item.arrangement_uid)
-      cursor = data.has_more ? data.next_cursor : undefined
+      cursor = data.has_more ? data.next_page_cursor : undefined
     } while (cursor)
-    expect(pages).toBe(12)
+    expect(pages).toBe(24)
     expect(seen.size).toBe(1200)
   })
 
-  it('enforces zero-payload shareMiniApp, created_by_app scope, CAS conflict, and native confirmation', () => {
+  it('enforces zero-payload shareMiniApp, created_by_app scope, int64 CAS conflict, and native confirmation', () => {
     let confirmCalls = 0
     const bridge = new MockMiniAppBridge({
       scenario: 'edge_text',
@@ -242,30 +242,30 @@ describe('MiniApp P0 Mock Bridge boundary scenarios (B14/B17/B-MSG-01/B-CAS-01/B
       id: 'u1',
       source: 'web',
       method: 'mp.data.arrangement.update',
-      params: { items: [{ arrangement_uid: 'arr_edge_official', version: 'v2', title: 'hijack' }] },
+      params: { items: [{ item_id: 'i1', arrangement_uid: 'arr_edge_official', expected_version: 2, title: 'hijack' }] },
     })
     expect(officialDeny.result?.error?.code).toBe('permission_denied')
 
-    // Stale CAS version returns version_conflict with current_version
+    // Stale int64 CAS version returns version_conflict with current_version
     const conflict = bridge.receive({
       v: 1,
       type: 'request',
       id: 'u2',
       source: 'web',
       method: 'mp.data.arrangement.update',
-      params: { items: [{ arrangement_uid: 'arr_edge_long', version: 'v999', title: 'stale' }] },
+      params: { items: [{ item_id: 'i2', arrangement_uid: 'arr_edge_long', expected_version: 999, title: 'stale' }] },
     })
     expect(conflict.result?.error?.code).toBe('version_conflict')
-    expect(conflict.result?.meta.current_version).toBe('v1')
+    expect(conflict.result?.meta.current_version).toBe(1)
 
-    // Delete triggers native confirm -> rejected returns confirmation_rejected
+    // Delete requires expected_status and triggers native confirm -> rejected returns confirmation_rejected
     const del = bridge.receive({
       v: 1,
       type: 'request',
       id: 'd1',
       source: 'web',
       method: 'mp.data.arrangement.delete',
-      params: { arrangement_uids: ['arr_edge_long'] },
+      params: { items: [{ item_id: 'd1', arrangement_uid: 'arr_edge_long', expected_status: 'following' }] },
     })
     expect(confirmCalls).toBe(1)
     expect(del.result?.error?.code).toBe('confirmation_rejected')
