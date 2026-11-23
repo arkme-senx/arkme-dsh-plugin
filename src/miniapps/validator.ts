@@ -195,20 +195,24 @@ export function validateMiniAppSVG(svgText: string, filePath: string): MiniAppVa
 /**
  * Extracts referenced `mp.*` capabilities from built JS code for bidirectional
  * alignment with `manifest.json#permissions`.
+ *
+ * Uses strict `\b` word boundaries and requires `mp` namespace (or literal
+ * `'mp....'` bridge method names) so identifiers like `openai.complete` or
+ * `localStorage.get` never cause false positives.
  */
 export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionScope[] {
   const scopes = new Set<MiniAppPermissionScope>()
   const dot = String.raw`(?:\?\.)|\.`
   const rules: Array<[RegExp, MiniAppPermissionScope]> = [
-    [new RegExp(String.raw`(?:mp(?:${dot})data(?:${dot}))?arrangement(?:${dot})(?:query|batchGet)\b|['"]mp\.data\.arrangement\.(?:query|batchGet)['"]`, 'g'), 'arrangement:read'],
-    [new RegExp(String.raw`(?:mp(?:${dot})data(?:${dot}))?arrangement(?:${dot})(?:create|update|transition)\b|['"]mp\.data\.arrangement\.(?:create|update|transition)['"]`, 'g'), 'arrangement:write'],
-    [new RegExp(String.raw`(?:mp(?:${dot})data(?:${dot}))?arrangement(?:${dot})delete\b|['"]mp\.data\.arrangement\.delete['"]`, 'g'), 'arrangement:delete'],
-    [new RegExp(String.raw`(?:mp(?:${dot}))?storage(?:${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\b|['"]mp\.storage\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]`, 'g'), 'storage:private'],
-    [new RegExp(String.raw`(?:mp(?:${dot}))?media(?:${dot})pickImage\b|['"]mp\.media\.pickImage['"]`, 'g'), 'media:pick'],
-    [new RegExp(String.raw`(?:mp(?:${dot}))?ai(?:${dot})complete\b|['"]mp\.ai\.complete['"]`, 'g'), 'ai:complete'],
-    [new RegExp(String.raw`(?:mp(?:${dot})data(?:${dot}))?quickNote(?:${dot})(?:query|batchGet|search)\b|['"]mp\.data\.quickNote\.(?:query|batchGet|search)['"]`, 'g'), 'quick_note:read'],
-    [new RegExp(String.raw`(?:mp(?:${dot})data(?:${dot}))?quickNote(?:${dot})(?:create|update|move)\b|['"]mp\.data\.quickNote\.(?:create|update|move)['"]`, 'g'), 'quick_note:write'],
-    [new RegExp(String.raw`(?:mp(?:${dot})data(?:${dot}))?person(?:${dot})resolve\b|['"]mp\.data\.person\.resolve['"]`, 'g'), 'person:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})(?:query|batchGet)\b|['"]mp\.data\.arrangement\.(?:query|batchGet)['"]`, 'g'), 'arrangement:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})(?:create|update|transition)\b|['"]mp\.data\.arrangement\.(?:create|update|transition)['"]`, 'g'), 'arrangement:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})delete\b|['"]mp\.data\.arrangement\.delete['"]`, 'g'), 'arrangement:delete'],
+    [new RegExp(String.raw`\bmp(?:${dot})storage(?:${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\b|['"]mp\.storage\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]`, 'g'), 'storage:private'],
+    [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})pickImage\b|['"]mp\.media\.pickImage['"]`, 'g'), 'media:pick'],
+    [new RegExp(String.raw`\bmp(?:${dot})ai(?:${dot})complete\b|['"]mp\.ai\.complete['"]`, 'g'), 'ai:complete'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:query|batchGet|search)\b|['"]mp\.data\.quickNote\.(?:query|batchGet|search)['"]`, 'g'), 'quick_note:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:create|update|move)\b|['"]mp\.data\.quickNote\.(?:create|update|move)['"]`, 'g'), 'quick_note:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})person(?:${dot})resolve\b|['"]mp\.data\.person\.resolve['"]`, 'g'), 'person:read'],
   ]
   for (const [re, scope] of rules) {
     if (re.test(source)) scopes.add(scope)

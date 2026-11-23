@@ -19,6 +19,7 @@ export interface MockMiniAppBridgeOptions {
   grantedPermissions?: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange }>
   storedSchemaVersion?: number
   targetSchemaVersion?: number
+  now?: () => number
   confirmAction?: (action: 'delete' | 'batch_update', summary: { count: number; titles: string[] }) => boolean
 }
 
@@ -95,6 +96,7 @@ export class MockMiniAppBridge {
   private readonly scenario: MockMiniAppScenario
   private readonly granted: Map<MiniAppPermissionScope, MiniAppPermissionRange | undefined>
   private readonly confirmAction: (action: 'delete' | 'batch_update', summary: { count: number; titles: string[] }) => boolean
+  private readonly now: () => number
 
   private arrangements: Map<string, MiniAppArrangementItem>
   private liveStorage = new Map<string, string>()
@@ -106,7 +108,7 @@ export class MockMiniAppBridge {
   private stagingWrites: Map<string, string | null> | null = null
   private migrationStartedAtMs: number | null = null
   private requestIds = new Set<string>()
-  private writeCount = 0
+  private writeTimestamps: number[] = []
 
   constructor(options: MockMiniAppBridgeOptions = {}) {
     this.extensionId = options.extensionId ?? 'mock-quadrant-app'
@@ -114,6 +116,7 @@ export class MockMiniAppBridge {
     this.scenario = options.scenario ?? 'default'
     this.storedSchemaVersion = options.storedSchemaVersion ?? 1
     this.targetSchemaVersion = options.targetSchemaVersion ?? this.storedSchemaVersion
+    this.now = options.now ?? (() => Date.now())
     this.confirmAction = options.confirmAction ?? (() => this.scenario !== 'fault_inject')
 
     const defaultGrants: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange }> =
@@ -142,7 +145,26 @@ export class MockMiniAppBridge {
   private beginMigrationOverlay(): void {
     this.snapshotStorage = new Map(this.liveStorage)
     this.stagingWrites = new Map()
-    this.migrationStartedAtMs = Date.now()
+    this.migrationStartedAtMs = this.now()
+  }
+
+  /**
+   * Simulates page navigation/reload generation bump (matches iOS `WebBridgeCore.invalidateDocument()`).
+   */
+  public resetDocumentGeneration(): void {
+    this.requestIds.clear()
+  }
+
+  private consumeWriteRateLimit(): number | null {
+    const currentNow = this.now()
+    const windowMs = 60_000
+    this.writeTimestamps = this.writeTimestamps.filter((ts) => currentNow - ts < windowMs)
+    if (this.writeTimestamps.length >= ARKME_MINIAPP_LIMITS.writeRatePerMinute) {
+      const oldest = this.writeTimestamps[0] ?? currentNow
+      return Math.max(1, oldest + windowMs - currentNow)
+    }
+    this.writeTimestamps.push(currentNow)
+    return null
   }
 
   public seedLiveStorage(entries: Record<string, string>): void {
@@ -237,7 +259,7 @@ export class MockMiniAppBridge {
     }
 
     // Check migration client timeout (5s)
-    if (this.migrationStartedAtMs !== null && Date.now() - this.migrationStartedAtMs > ARKME_MINIAPP_LIMITS.migrationClientTimeoutMs) {
+    if (this.migrationStartedAtMs !== null && this.now() - this.migrationStartedAtMs > ARKME_MINIAPP_LIMITS.migrationClientTimeoutMs) {
       this.rollbackMigration()
       return this.err(id, method, 'migration_timeout', 'Storage migration exceeded 5s timeout and was rolled back')
     }
@@ -382,18 +404,20 @@ export class MockMiniAppBridge {
       if (uids.length < 1 || uids.length > ARKME_MINIAPP_LIMITS.maxWriteBatchItems) {
         return this.err(id, method, 'invalid_request', `arrangement_uids 长度必须在 1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}`)
       }
+      const range = this.granted.get('arrangement:read') ?? 'created_by_app'
       const items = uids.map((uid) => {
-        const found = this.arrangements.get(uid)
-        return { arrangement_uid: uid, found: Boolean(found), ...(found ? { arrangement: found } : {}) }
+        const candidate = this.arrangements.get(uid)
+        const visible = candidate && (range === 'all' || candidate.source_app === this.extensionId) ? candidate : undefined
+        return { arrangement_uid: uid, found: Boolean(visible), ...(visible ? { arrangement: visible } : {}) }
       })
       return this.ok(id, method, { items })
     }
 
     if (method === 'mp.data.arrangement.create' || method === 'mp.data.arrangement.update' || method === 'mp.data.arrangement.transition') {
       if (!this.granted.has('arrangement:write')) return this.err(id, method, 'permission_denied', 'Missing arrangement:write')
-      this.writeCount += 1
-      if (this.writeCount > ARKME_MINIAPP_LIMITS.writeRatePerMinute) {
-        return this.err(id, method, 'rate_limited', '写入频率超限', { retry_after_ms: 60_000 })
+      const retryAfterMs = this.consumeWriteRateLimit()
+      if (retryAfterMs !== null) {
+        return this.err(id, method, 'rate_limited', '写入频率超限', { retry_after_ms: retryAfterMs })
       }
       const rawItems = Array.isArray(params.items) ? (params.items as Array<Record<string, unknown>>) : []
       if (rawItems.length < 1 || rawItems.length > ARKME_MINIAPP_LIMITS.maxWriteBatchItems) {
@@ -476,6 +500,10 @@ export class MockMiniAppBridge {
 
     if (method === 'mp.data.arrangement.delete') {
       if (!this.granted.has('arrangement:delete')) return this.err(id, method, 'permission_denied', 'Missing arrangement:delete')
+      const retryAfterMs = this.consumeWriteRateLimit()
+      if (retryAfterMs !== null) {
+        return this.err(id, method, 'rate_limited', '写入频率超限', { retry_after_ms: retryAfterMs })
+      }
       const rawItems = Array.isArray(params.items) ? (params.items as Array<Record<string, unknown>>) : []
       if (rawItems.length < 1 || rawItems.length > ARKME_MINIAPP_LIMITS.maxWriteBatchItems) {
         return this.err(id, method, 'invalid_request', `删除条数必须在 1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}`)

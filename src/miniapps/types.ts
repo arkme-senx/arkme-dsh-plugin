@@ -121,7 +121,7 @@ export interface MiniAppBridgeRequestEnvelope {
 
 export interface MiniAppBridgeResponseEnvelope<T = unknown> {
   v: 1
-  type: 'response' | 'capabilities'
+  type: 'response' | 'capabilities' | 'event'
   id?: string
   source: 'host'
   target: 'web'
