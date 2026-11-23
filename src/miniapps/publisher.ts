@@ -1,21 +1,22 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import {
   ARKME_MINIAPP_FORMAT,
+  ARKME_MINIAPP_FORMAT_VERSION,
   ARKME_MINIAPP_LIMITS,
   type MiniAppManifestV0,
-  type MiniAppPermissionScope,
 } from './types.js'
 import {
-  isValidMiniAppExtensionID,
   verifyMiniAppDirectory,
   type MiniAppVerificationReport,
 } from './validator.js'
 
 export const MINIAPP_PUBLISH_CONTRACT_VERSION = 4 as const
 export const MINIAPP_EXECUTION_MODEL = 'arkme-miniapp-webview' as const
+
+const SERVER_ALLOCATED_MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 
 export interface MiniAppPackedArtifact {
   zipBytes: Uint8Array
@@ -33,6 +34,7 @@ export interface MiniAppPublishSessionResponse {
   extension_id: string
   version: string
   upload_url: string
+  upload_method?: string
   upload_headers?: Record<string, string>
 }
 
@@ -49,57 +51,34 @@ export interface MiniAppPrivatePublishResult {
 
 export type MiniAppAuthedPost = <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<T>
 
-function toServerDotPermission(scope: MiniAppPermissionScope): string | null {
-  switch (scope) {
-    case 'arrangement:read': return 'arrangement.read'
-    case 'arrangement:write':
-    case 'arrangement:delete': return 'arrangement.write'
-    case 'storage:private': return 'storage.private'
-    case 'media:pick': return 'media.pickImage'
-    case 'ai:complete': return 'ai.complete'
-    case 'quick_note:read': return 'record.read'
-    case 'person:read': return 'people.read'
-    default: return null
-  }
-}
-
 /**
- * Translates a validated DSH `MiniAppManifestV0` into the Contract v4 wire manifest
- * validated by `jotmo-extension-publish` (`internal/extension/miniapp_models.go`).
+ * Produces the canonical OpenSpec §4.1 `manifest.json` object packaged inside the
+ * Contract v4 ZIP archive for `jotmo-extension-publish` and iOS (zero lossy translation:
+ * preserves colon-notation permissions, per-permission `default_range`, `reason`, `display`,
+ * `storage`, and independent `arrangement:delete`).
  */
 export function buildServerContractManifest(manifest: MiniAppManifestV0): Record<string, unknown> {
-  const required = new Set<string>()
-  const optional = new Set<string>()
-  let defaultScope = 'created_by_app'
-
-  for (const entry of manifest.permissions) {
-    const token = toServerDotPermission(entry.scope)
-    if (!token) continue
-    if (entry.required) {
-      required.add(token)
-    } else if (!required.has(token)) {
-      optional.add(token)
-    }
-    if (entry.default_range && defaultScope === 'created_by_app') {
-      defaultScope = entry.default_range === 'all' ? 'all' : 'created_by_app'
-    }
-  }
-
   return {
-    schema_version: 1,
+    format: ARKME_MINIAPP_FORMAT,
+    format_version: ARKME_MINIAPP_FORMAT_VERSION,
     name: manifest.name,
     version: manifest.version,
+    min_bridge_version: manifest.min_bridge_version,
     description: manifest.description,
     entry: manifest.entry,
     icon: manifest.icon,
-    min_host_version: manifest.min_bridge_version,
     age_rating: '4+',
-    storage_schema_version: manifest.storage?.schema_version ?? 1,
-    permissions: {
-      required: [...required].sort(),
-      ...(optional.size > 0 ? { optional: [...optional].sort() } : {}),
-      default_scope: defaultScope,
+    ...(manifest.display ? { display: manifest.display } : {}),
+    storage: {
+      schema_version: manifest.storage?.schema_version ?? 1,
     },
+    permissions: manifest.permissions.map((entry) => ({
+      scope: entry.scope,
+      required: entry.required,
+      default_range: entry.default_range ?? 'created_by_app',
+      reason: entry.reason,
+    })),
+    allowed_external_urls: [],
   }
 }
 
@@ -124,11 +103,22 @@ function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0
 }
 
+function hasNonASCII(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return true
+  }
+  return false
+}
+
 function buildDeterministicZip(entries: Array<{ name: string; data: Uint8Array }>): Uint8Array {
-  const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name))
+  // Deterministic locale-independent UTF-8 code-unit order
+  const sorted = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   const localParts: Buffer[] = []
   const centralParts: Buffer[] = []
   let offset = 0
+  // Valid DOS date 1980-01-01 (0x0021) and time 00:00:00 (0x0000) for reproducible builds
+  const dosTime = 0x0000
+  const dosDate = 0x0021
 
   for (const entry of sorted) {
     const nameBuf = Buffer.from(entry.name, 'utf8')
@@ -138,14 +128,15 @@ function buildDeterministicZip(entries: Array<{ name: string; data: Uint8Array }
     const method = useDeflate ? 8 : 0
     const payload = useDeflate ? compressed : rawBuf
     const checksum = crc32(rawBuf)
+    const gpFlags = hasNonASCII(entry.name) ? 0x0800 : 0x0000
 
     const localHeader = Buffer.alloc(30)
     localHeader.writeUInt32LE(0x04034b50, 0)
     localHeader.writeUInt16LE(20, 4)
-    localHeader.writeUInt16LE(0, 6)
+    localHeader.writeUInt16LE(gpFlags, 6)
     localHeader.writeUInt16LE(method, 8)
-    localHeader.writeUInt16LE(0, 10)
-    localHeader.writeUInt16LE(0, 12)
+    localHeader.writeUInt16LE(dosTime, 10)
+    localHeader.writeUInt16LE(dosDate, 12)
     localHeader.writeUInt32LE(checksum, 14)
     localHeader.writeUInt32LE(payload.length, 18)
     localHeader.writeUInt32LE(rawBuf.length, 22)
@@ -158,10 +149,10 @@ function buildDeterministicZip(entries: Array<{ name: string; data: Uint8Array }
     cdHeader.writeUInt32LE(0x02014b50, 0)
     cdHeader.writeUInt16LE((3 << 8) | 20, 4) // Unix host OS
     cdHeader.writeUInt16LE(20, 6)
-    cdHeader.writeUInt16LE(0, 8)
+    cdHeader.writeUInt16LE(gpFlags, 8)
     cdHeader.writeUInt16LE(method, 10)
-    cdHeader.writeUInt16LE(0, 12)
-    cdHeader.writeUInt16LE(0, 14)
+    cdHeader.writeUInt16LE(dosTime, 12)
+    cdHeader.writeUInt16LE(dosDate, 14)
     cdHeader.writeUInt32LE(checksum, 16)
     cdHeader.writeUInt32LE(payload.length, 20)
     cdHeader.writeUInt32LE(rawBuf.length, 24)
@@ -193,6 +184,15 @@ function buildDeterministicZip(entries: Array<{ name: string; data: Uint8Array }
 
 function sha256Hex(data: Uint8Array | string): string {
   return createHash('sha256').update(data).digest('hex')
+}
+
+function validateUploadURL(rawUrl: string): URL {
+  const parsed = new URL(rawUrl)
+  const isLocal = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost'
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
+    throw new Error(`Refusing insecure upload URL protocol: ${parsed.protocol}`)
+  }
+  return parsed
 }
 
 /**
@@ -249,8 +249,7 @@ export function packMiniAppDirectoryToZip(distDir: string): MiniAppPackedArtifac
 }
 
 /**
- * One-click `private` (or `unlisted`/`public`) MiniApp publisher targeting
- * `jotmo-extension-publish` Contract v4 (`T-P1-15`).
+ * One-click `private` MiniApp publisher targeting `jotmo-extension-publish` Contract v4 (`T-P1-15`).
  */
 export class MiniAppPublishClient {
   constructor(
@@ -268,7 +267,9 @@ export class MiniAppPublishClient {
   }): Promise<MiniAppPrivatePublishResult> {
     const packed = packMiniAppDirectoryToZip(options.distDir)
     const visibility = options.visibility ?? 'private'
-    const idempotencyKey = options.idempotencyKey ?? `miniapp-${randomUUID()}`
+    // Deterministic idempotency key so retries after transient failures resume the exact same session.
+    const defaultIdempotencyKey = `miniapp-${sha256Hex(`${options.extensionId ?? 'new'}|${packed.sourceManifest.version}|${packed.artifactSha256}`).slice(0, 32)}`
+    const idempotencyKey = options.idempotencyKey ?? defaultIdempotencyKey
 
     const session = await this.post<MiniAppPublishSessionResponse>(
       '/api/v1/extensions/publish-session/create',
@@ -290,18 +291,20 @@ export class MiniAppPublishClient {
       options.signal,
     )
 
-    if (!isValidMiniAppExtensionID(session.extension_id)) {
-      throw new Error(`Publish service returned invalid RFC 1123 extension_id: ${session.extension_id}`)
+    if (!SERVER_ALLOCATED_MINIAPP_ID_RE.test(session.extension_id)) {
+      throw new Error(`Publish service returned invalid miniapp extension_id (expected mp-<32hex>): ${session.extension_id}`)
     }
 
+    validateUploadURL(session.upload_url)
+    const uploadMethod = (session.upload_method ?? 'PUT').toUpperCase()
     const uploadResp = await this.fetchImpl(session.upload_url, {
-      method: 'PUT',
+      method: uploadMethod,
       headers: {
         'Content-Type': 'application/zip',
         ...(session.upload_headers ?? {}),
       },
       body: packed.zipBytes as unknown as BodyInit,
-      signal: options.signal,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
     })
     if (!uploadResp.ok) {
       throw new Error(`MiniApp ZIP upload failed with HTTP ${uploadResp.status}`)

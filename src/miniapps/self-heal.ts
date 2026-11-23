@@ -27,6 +27,9 @@ export interface MiniAppSelfHealResult {
   finalReport: MiniAppVerificationReport
 }
 
+/** High-risk scopes must NEVER be silently auto-added to manifest.json without explicit author/agent confirmation. */
+const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>(['arrangement:delete', 'ai:complete'])
+
 const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'arrangement:read': '展示您的个人安排列表与详情',
   'arrangement:write': '创建或修改您的个人安排',
@@ -39,6 +42,10 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'person:read': '读取关联联系人展示名称',
 }
 
+function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {
+  return issue.path !== undefined ? { path: issue.path } : {}
+}
+
 /**
  * Translates a `verifyMiniAppDirectory` report into structured repair instructions
  * suitable for both deterministic auto-patching and Arko AI self-healing (`T-P1-14`).
@@ -48,39 +55,44 @@ export function diagnoseMiniAppIssues(report: MiniAppVerificationReport): MiniAp
 }
 
 function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
+  const pathField = withOptionalPath(issue)
   switch (issue.code) {
     case 'manifest_forbids_self_id':
       return {
         code: issue.code,
-        path: issue.path,
+        ...pathField,
         autoFixable: true,
         instruction: 'Remove "id" and "extension_id" from manifest.json; authoritative ID is server-allocated.',
       }
     case 'manifest_external_urls_forbidden':
       return {
         code: issue.code,
-        path: issue.path,
+        ...pathField,
         autoFixable: true,
         instruction: 'Set "allowed_external_urls": [] in manifest.json.',
       }
-    case 'undeclared_permission':
+    case 'undeclared_permission': {
+      const isHighRisk = [...HIGH_RISK_SCOPES].some((scope) => issue.message.includes(scope))
       return {
         code: issue.code,
-        path: issue.path,
-        autoFixable: true,
-        instruction: `Declare the missing permission in manifest.json#permissions with default_range="created_by_app": ${issue.message}`,
+        ...pathField,
+        autoFixable: !isHighRisk,
+        instruction: isHighRisk
+          ? `High-risk permission requires explicit confirmation before declaring in manifest.json#permissions: ${issue.message}`
+          : `Declare the missing permission in manifest.json#permissions with default_range="created_by_app": ${issue.message}`,
       }
+    }
     case 'html_inline_script_forbidden':
       return {
         code: issue.code,
-        path: issue.path,
+        ...pathField,
         autoFixable: false,
         instruction: 'Move all inline <script> logic into external bundled JS modules referenced via <script type="module" src="./assets/..."></script>.',
       }
     case 'html_inline_handler_forbidden':
       return {
         code: issue.code,
-        path: issue.path,
+        ...pathField,
         autoFixable: false,
         instruction: 'Remove inline HTML event attributes (onclick/onload/etc.) and attach listeners in JS/Preact.',
       }
@@ -90,28 +102,28 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
     case 'js_network_api_forbidden':
       return {
         code: issue.code,
-        path: issue.path,
+        ...pathField,
         autoFixable: false,
         instruction: 'Remove all external http(s)/ws(s) URLs and network APIs; bundle static assets locally or use window.mp.* bridge APIs.',
       }
     case 'js_eval_forbidden':
       return {
         code: issue.code,
-        path: issue.path,
+        ...pathField,
         autoFixable: false,
         instruction: 'Eliminate eval() and new Function() calls to comply with strict CSP.',
       }
     case 'archive_disallowed_extension':
       return {
         code: issue.code,
-        path: issue.path,
+        ...pathField,
         autoFixable: false,
         instruction: 'Remove disallowed file types (e.g. .woff/.ttf/.wasm) and use system fonts only.',
       }
     default:
       return {
         code: issue.code,
-        path: issue.path,
+        ...pathField,
         autoFixable: false,
         instruction: issue.message,
       }
@@ -121,6 +133,7 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
 /**
  * Applies safe, deterministic manifest repairs directly to `manifestPath`
  * (e.g., `public/manifest.json` or `dist/manifest.json`) without weakening security.
+ * High-risk scopes (`arrangement:delete`, `ai:complete`) are deliberately never auto-added.
  */
 export function applyDeterministicManifestFixes(
   manifestPath: string,
@@ -130,9 +143,12 @@ export function applyDeterministicManifestFixes(
   const parsed = JSON.parse(rawText) as Record<string, unknown>
   const fixedCodes: string[] = []
 
-  if ('id' in parsed || 'extension_id' in parsed) {
-    delete parsed.id
-    delete parsed.extension_id
+  const forbiddenIdKeys = Object.keys(parsed).filter((k) => {
+    const lower = k.toLowerCase()
+    return lower === 'id' || lower === 'extension_id'
+  })
+  if (forbiddenIdKeys.length > 0) {
+    for (const k of forbiddenIdKeys) delete parsed[k]
     fixedCodes.push('manifest_forbids_self_id')
   }
 
@@ -148,6 +164,7 @@ export function applyDeterministicManifestFixes(
     const declaredSet = new Set(existing.map((p) => String(p?.scope ?? '')))
     let added = false
     for (const scope of report.stats.detectedScopes) {
+      if (HIGH_RISK_SCOPES.has(scope)) continue
       if (!declaredSet.has(scope)) {
         existing.push({
           scope,
@@ -211,7 +228,9 @@ export async function runMiniAppSelfHealLoop(options: {
     }
 
     let repairedByAgent = false
-    const remainingNonAuto = diagnoseMiniAppIssues(report).filter((a) => !autoFixedCodes.includes(a.code))
+    const remainingNonAuto = diagnoseMiniAppIssues(report).filter(
+      (a) => !a.autoFixable || !autoFixedCodes.includes(a.code),
+    )
     if (remainingNonAuto.length > 0 && attempt < maxAttempts && options.agentRepair) {
       const prompt = [
         `verify-bundle failed on attempt ${attempt}/${maxAttempts} with ${remainingNonAuto.length} error(s):`,

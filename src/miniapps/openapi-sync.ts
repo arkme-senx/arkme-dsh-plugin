@@ -1,53 +1,107 @@
-import { ARKME_MINIAPP_LIMITS } from './types.js'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+interface OpenAPIOperationSnapshot {
+  bridge_method: string
+  operation_id: string
+  delegate_path: string
+  scope: string
+  requires_confirm: 'never' | 'gt_5_items' | 'always'
+  input_fields: string[]
+  item_required_fields?: string[]
+  item_optional_fields?: string[]
+  output_fields: string[]
+}
+
+export interface OpenAPIArrangementV1Snapshot {
+  source: string
+  version: string
+  entity_id_field: string
+  statuses: string[]
+  reminder_states: string[]
+  write_statuses: string[]
+  write_rejection_reasons: string[]
+  limits: {
+    query_limit_min: number
+    query_limit_max: number
+    query_limit_default: number
+    max_batch_items: number
+    batch_confirm_threshold: number
+    write_rate_per_minute: number
+    bridge_max_payload_bytes: number
+    storage_max_batch_keys: number
+    storage_max_batch_bytes: number
+    storage_max_value_bytes: number
+    storage_max_total_bytes: number
+    storage_max_keys: number
+  }
+  operations: OpenAPIOperationSnapshot[]
+}
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url))
+export const OPENAPI_V1_SNAPSHOT_PATH = path.join(THIS_DIR, 'openapi-v1-arrangement.snapshot.json')
+export const CHECKED_IN_SDK_TYPES_PATH = path.join(THIS_DIR, 'sdk-types.generated.d.ts')
+
+export function loadOpenAPIV1ArrangementSnapshot(snapshotPath = OPENAPI_V1_SNAPSHOT_PATH): OpenAPIArrangementV1Snapshot {
+  return JSON.parse(readFileSync(snapshotPath, 'utf8')) as OpenAPIArrangementV1Snapshot
+}
+
+const snapshot = loadOpenAPIV1ArrangementSnapshot()
 
 /**
- * Authoritative projection of `jotmo-openapi V1` arrangement capabilities
- * (`jotmo-openapi/internal/arrangementcap/models.go` + OpenSpec c20261123).
- *
- * Used by DSH to generate deterministic `@arkme/miniapp-sdk` TypeScript types
- * and verify zero schema drift (`T-P1-13`).
+ * Authoritative projection loaded directly from `openapi-v1-arrangement.snapshot.json`
+ * (synced with `jotmo-openapi/internal/arrangementcap/models.go` + OpenSpec c20261123).
  */
 export const ARRANGEMENT_OPENAPI_V1_CONTRACT = {
-  version: '1.0.0',
-  entityIdField: 'arrangement_uid',
-  statusValues: ['identified', 'following', 'completed', 'deleted'] as const,
-  reminderStateValues: ['pending', 'delivered', 'cancelled', 'disabled'] as const,
+  source: snapshot.source,
+  version: snapshot.version,
+  entityIdField: snapshot.entity_id_field,
+  statusValues: snapshot.statuses,
+  reminderStateValues: snapshot.reminder_states,
+  writeStatuses: snapshot.write_statuses,
+  writeRejectionReasons: snapshot.write_rejection_reasons,
   limits: {
-    queryLimitMin: 1,
-    queryLimitMax: ARKME_MINIAPP_LIMITS.maxQueryPageSize,
-    queryLimitDefault: ARKME_MINIAPP_LIMITS.defaultQueryPageSize,
-    maxBatchItems: ARKME_MINIAPP_LIMITS.maxWriteBatchItems,
-    batchConfirmThreshold: ARKME_MINIAPP_LIMITS.batchUpdateConfirmThreshold,
-    storageMaxBatchKeys: ARKME_MINIAPP_LIMITS.maxStorageBatchKeys,
-    storageMaxBatchBytes: ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes,
-    storageMaxValueBytes: ARKME_MINIAPP_LIMITS.maxStorageValueBytes,
-    storageMaxTotalBytes: ARKME_MINIAPP_LIMITS.maxStorageBytesPerApp,
-    storageMaxKeys: ARKME_MINIAPP_LIMITS.maxStorageKeysPerApp,
+    queryLimitMin: snapshot.limits.query_limit_min,
+    queryLimitMax: snapshot.limits.query_limit_max,
+    queryLimitDefault: snapshot.limits.query_limit_default,
+    maxBatchItems: snapshot.limits.max_batch_items,
+    batchConfirmThreshold: snapshot.limits.batch_confirm_threshold,
+    writeRatePerMinute: snapshot.limits.write_rate_per_minute,
+    bridgeMaxPayloadBytes: snapshot.limits.bridge_max_payload_bytes,
+    storageMaxBatchKeys: snapshot.limits.storage_max_batch_keys,
+    storageMaxBatchBytes: snapshot.limits.storage_max_batch_bytes,
+    storageMaxValueBytes: snapshot.limits.storage_max_value_bytes,
+    storageMaxTotalBytes: snapshot.limits.storage_max_total_bytes,
+    storageMaxKeys: snapshot.limits.storage_max_keys,
   },
-  operations: [
-    { bridgeMethod: 'mp.data.arrangement.query', operationId: 'queryArrangements', scope: 'arrangement:read', requiresConfirm: 'never' },
-    { bridgeMethod: 'mp.data.arrangement.batchGet', operationId: 'batchGetArrangements', scope: 'arrangement:read', requiresConfirm: 'never' },
-    { bridgeMethod: 'mp.data.arrangement.create', operationId: 'createArrangements', scope: 'arrangement:write', requiresConfirm: 'never' },
-    { bridgeMethod: 'mp.data.arrangement.update', operationId: 'updateArrangements', scope: 'arrangement:write', requiresConfirm: 'gt_5_items' },
-    { bridgeMethod: 'mp.data.arrangement.transition', operationId: 'transitionArrangements', scope: 'arrangement:write', requiresConfirm: 'gt_5_items' },
-    { bridgeMethod: 'mp.data.arrangement.delete', operationId: 'deleteArrangements', scope: 'arrangement:delete', requiresConfirm: 'always' },
-  ] as const,
+  operations: snapshot.operations.map((op) => ({
+    bridgeMethod: op.bridge_method,
+    operationId: op.operation_id,
+    delegatePath: op.delegate_path,
+    scope: op.scope,
+    requiresConfirm: op.requires_confirm,
+  })),
 } as const
 
 /**
  * Generates deterministic TypeScript declarations for `@arkme/miniapp-sdk`
- * synchronized with `jotmo-openapi V1` (`T-P1-13`).
+ * directly from the committed `openapi-v1-arrangement.snapshot.json` (`T-P1-13`).
  */
-export function generateMiniAppSDKTypesDTS(): string {
-  const lim = ARRANGEMENT_OPENAPI_V1_CONTRACT.limits
-  const statuses = ARRANGEMENT_OPENAPI_V1_CONTRACT.statusValues.map((s) => `'${s}'`).join(' | ')
-  const reminderStates = ARRANGEMENT_OPENAPI_V1_CONTRACT.reminderStateValues.map((s) => `'${s}'`).join(' | ')
+export function generateMiniAppSDKTypesDTS(snap: OpenAPIArrangementV1Snapshot = snapshot): string {
+  const lim = snap.limits
+  const statuses = snap.statuses.map((s) => `'${s}'`).join(' | ')
+  const reminderStates = snap.reminder_states.map((s) => `'${s}'`).join(' | ')
+  const writeStatuses = snap.write_statuses.map((s) => `'${s}'`).join(' | ')
+  const rejectReasons = snap.write_rejection_reasons.map((s) => `'${s}'`).join(' | ')
 
-  return `// AUTO-GENERATED from jotmo-openapi V1 (${ARRANGEMENT_OPENAPI_V1_CONTRACT.version}) — DO NOT EDIT MANUALLY.
-// Limits: query.limit=${lim.queryLimitMin}..${lim.queryLimitMax} (default ${lim.queryLimitDefault}), maxBatch=${lim.maxBatchItems}, storageChunk=${lim.storageMaxBatchKeys} keys / ${lim.storageMaxBatchBytes} bytes.
+  return `// AUTO-GENERATED from ${snap.source} (${snap.version}) — DO NOT EDIT MANUALLY.
+// Limits: query.limit=${lim.query_limit_min}..${lim.query_limit_max} (default ${lim.query_limit_default}), maxBatch=${lim.max_batch_items}, writeRate=${lim.write_rate_per_minute}/min, bridgeCap=${lim.bridge_max_payload_bytes}B, storageChunk=${lim.storage_max_batch_keys} keys / ${lim.storage_max_batch_bytes}B.
 
 export type ArrangementStatus = ${statuses}
 export type ArrangementReminderState = ${reminderStates}
+export type ArrangementWriteStatus = ${writeStatuses}
+export type ArrangementWriteRejectionReason = ${rejectReasons}
 
 export type MiniAppErrorCode =
   | 'duplicate_request'
@@ -78,6 +132,7 @@ export interface ArrangementItem {
   description?: string
   status: ArrangementStatus
   topic_uid?: string
+  record_uid?: string
   due_at?: number
   remind_at?: number
   reminder_enabled: boolean
@@ -87,25 +142,35 @@ export interface ArrangementItem {
   updated_at: number
 }
 
+export interface ArrangementWriteResult {
+  item_id: string
+  status: ArrangementWriteStatus
+  reason?: ArrangementWriteRejectionReason
+  arrangement?: ArrangementItem
+}
+
 export interface QueryArrangementsInput {
-  /** Page size: ${lim.queryLimitMin}..${lim.queryLimitMax} (default ${lim.queryLimitDefault}). */
-  limit?: number
-  cursor?: string
   statuses?: ArrangementStatus[]
+  arrangement_uids?: string[]
   topic_uid?: string
-  due_before?: number
-  due_after?: number
-  search?: string
+  record_uid?: string
+  due_start_at?: number
+  due_end_at?: number
+  updated_start_at?: number
+  updated_end_at?: number
+  /** Page size: ${lim.query_limit_min}..${lim.query_limit_max} (default ${lim.query_limit_default}). */
+  limit?: number
+  page_cursor?: string
 }
 
 export interface QueryArrangementsOutput {
   items: ArrangementItem[]
-  next_cursor?: string
   has_more: boolean
+  next_page_cursor?: string
 }
 
 export interface BatchGetArrangementsInput {
-  /** Up to ${lim.maxBatchItems} arrangement UIDs per call. */
+  /** 1..${lim.max_batch_items} arrangement UIDs per call. */
   arrangement_uids: string[]
 }
 
@@ -114,48 +179,45 @@ export interface BatchGetArrangementsOutput {
 }
 
 export interface CreateArrangementsInput {
-  /** Required idempotency key for safe retries. */
-  idempotency_key: string
-  /** 1..${lim.maxBatchItems} items per batch. */
+  /** 1..${lim.max_batch_items} items per batch; OpenAPI V1 requires per-item item_id and idempotency_key. */
   items: Array<{
-    item_id?: string
+    item_id: string
+    idempotency_key: string
     title: string
     description?: string
     topic_uid?: string
     due_at?: number
-    remind_at?: number
-    reminder_enabled?: boolean
   }>
 }
 
 export interface UpdateArrangementsInput {
-  /** 1..${lim.maxBatchItems} items per batch (> ${lim.batchConfirmThreshold} triggers native confirmation). */
+  /** 1..${lim.max_batch_items} items per batch (> ${lim.batch_confirm_threshold} triggers native confirmation). */
   items: Array<{
+    item_id: string
     arrangement_uid: string
     expected_version: number
     title?: string
     description?: string
-    due_at?: number | null
-    remind_at?: number | null
-    reminder_enabled?: boolean
+    due_at?: number
   }>
 }
 
 export interface TransitionArrangementsInput {
-  /** 1..${lim.maxBatchItems} items per batch (> ${lim.batchConfirmThreshold} triggers native confirmation). */
+  /** 1..${lim.max_batch_items} items per batch (> ${lim.batch_confirm_threshold} triggers native confirmation). */
   items: Array<{
+    item_id: string
     arrangement_uid: string
-    expected_version: number
+    expected_status: ArrangementStatus
     target_status: ArrangementStatus
   }>
 }
 
 export interface DeleteArrangementsInput {
-  /** 1..${lim.maxBatchItems} items per batch (ALWAYS triggers native confirmation). */
+  /** 1..${lim.max_batch_items} items per batch (ALWAYS triggers native confirmation). */
   items: Array<{
+    item_id: string
     arrangement_uid: string
-    expected_version?: number
-    title?: string
+    expected_status: ArrangementStatus
   }>
 }
 
@@ -208,10 +270,10 @@ export interface ArkmeMiniAppSDK {
     arrangement: {
       query(params?: QueryArrangementsInput): Promise<QueryArrangementsOutput>
       batchGet(params: BatchGetArrangementsInput): Promise<BatchGetArrangementsOutput>
-      create(params: CreateArrangementsInput): Promise<{ items: Array<{ item_id?: string; status: string; arrangement?: ArrangementItem }> }>
-      update(params: UpdateArrangementsInput): Promise<{ items: Array<{ arrangement_uid: string; status: string; arrangement?: ArrangementItem }> }>
-      transition(params: TransitionArrangementsInput): Promise<{ items: Array<{ arrangement_uid: string; status: string; arrangement?: ArrangementItem }> }>
-      delete(params: DeleteArrangementsInput): Promise<{ items: Array<{ arrangement_uid: string; status: string }> }>
+      create(params: CreateArrangementsInput): Promise<{ items: ArrangementWriteResult[] }>
+      update(params: UpdateArrangementsInput): Promise<{ items: ArrangementWriteResult[] }>
+      transition(params: TransitionArrangementsInput): Promise<{ items: ArrangementWriteResult[] }>
+      delete(params: DeleteArrangementsInput): Promise<{ items: ArrangementWriteResult[] }>
     }
   }
   onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background', listener: (payload: unknown) => void): () => void
@@ -219,7 +281,8 @@ export interface ArkmeMiniAppSDK {
 `
 }
 
-export function verifyMiniAppSDKTypesUpToDate(actualContent: string): { ok: boolean; expected: string } {
+export function verifyMiniAppSDKTypesUpToDate(actualContent?: string): { ok: boolean; expected: string } {
+  const actual = actualContent ?? readFileSync(CHECKED_IN_SDK_TYPES_PATH, 'utf8')
   const expected = generateMiniAppSDKTypesDTS()
-  return { ok: actualContent.trim() === expected.trim(), expected }
+  return { ok: actual.trim() === expected.trim(), expected }
 }

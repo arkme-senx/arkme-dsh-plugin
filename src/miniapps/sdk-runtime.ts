@@ -189,13 +189,19 @@ export class MiniAppBridgeClient {
     if (!message || message.v !== 1 || message.source !== 'host') return
 
     if (message.type === 'event' || message.type === 'capabilities') {
-      const eventName = message.method ?? (message.type === 'capabilities' ? 'capabilities.changed' : '')
+      // Canonical iOS/OpenSpec event envelope uses `event` + `payload`;
+      // fall back to `method` + `params` for capabilities envelopes & legacy mock events.
+      const eventName =
+        message.type === 'event'
+          ? (message.event ?? message.method ?? '')
+          : (message.method ?? 'capabilities.changed')
       if (!eventName) return
       const handlers = this.eventListeners.get(eventName)
       if (!handlers) return
+      const rawData = message.type === 'event' ? (message.payload ?? message.params) : message.params
       const params =
-        message.params && typeof message.params === 'object' && !Array.isArray(message.params)
-          ? (message.params as Record<string, unknown>)
+        rawData && typeof rawData === 'object' && !Array.isArray(rawData)
+          ? (rawData as Record<string, unknown>)
           : {}
       for (const handler of handlers) {
         try {
@@ -228,7 +234,18 @@ export class MiniAppBridgeClient {
 
 export function queryArrangements(
   client: MiniAppBridgeClient,
-  params: { limit?: number; page_cursor?: string; status?: string } = {},
+  params: {
+    statuses?: Array<'identified' | 'following' | 'completed' | 'deleted'>
+    arrangement_uids?: string[]
+    topic_uid?: string
+    record_uid?: string
+    due_start_at?: number
+    due_end_at?: number
+    updated_start_at?: number
+    updated_end_at?: number
+    limit?: number
+    page_cursor?: string
+  } = {},
 ): Promise<{ items: MiniAppArrangementItem[]; has_more: boolean; next_page_cursor?: string }> {
   return client.request('mp.data.arrangement.query', params)
 }
@@ -242,29 +259,29 @@ export function batchGetArrangements(
 
 export function createArrangements(
   client: MiniAppBridgeClient,
-  params: { items: Array<{ item_id?: string; title: string; description?: string; due_at?: number }> },
-): Promise<{ items: Array<{ item_id: string; status: string; arrangement?: MiniAppArrangementItem }> }> {
+  params: { items: Array<{ item_id: string; idempotency_key: string; title: string; description?: string; topic_uid?: string; due_at?: number }> },
+): Promise<{ items: Array<{ item_id: string; status: 'succeeded' | 'rejected'; reason?: 'not_found' | 'state_changed' | 'version_changed'; arrangement?: MiniAppArrangementItem }> }> {
   return client.request('mp.data.arrangement.create', params)
 }
 
 export function updateArrangements(
   client: MiniAppBridgeClient,
-  params: { items: Array<{ item_id?: string; arrangement_uid: string; expected_version: number; title?: string; description?: string; due_at?: number }> },
-): Promise<{ items: Array<{ item_id: string; status: string; arrangement?: MiniAppArrangementItem }> }> {
+  params: { items: Array<{ item_id: string; arrangement_uid: string; expected_version: number; title?: string; description?: string; due_at?: number }> },
+): Promise<{ items: Array<{ item_id: string; status: 'succeeded' | 'rejected'; reason?: 'not_found' | 'state_changed' | 'version_changed'; arrangement?: MiniAppArrangementItem }> }> {
   return client.request('mp.data.arrangement.update', params)
 }
 
 export function transitionArrangements(
   client: MiniAppBridgeClient,
-  params: { items: Array<{ item_id?: string; arrangement_uid: string; expected_status: string; target_status: string }> },
-): Promise<{ items: Array<{ item_id: string; status: string; arrangement?: MiniAppArrangementItem }> }> {
+  params: { items: Array<{ item_id: string; arrangement_uid: string; expected_status: string; target_status: string }> },
+): Promise<{ items: Array<{ item_id: string; status: 'succeeded' | 'rejected'; reason?: 'not_found' | 'state_changed' | 'version_changed'; arrangement?: MiniAppArrangementItem }> }> {
   return client.request('mp.data.arrangement.transition', params)
 }
 
 export function deleteArrangements(
   client: MiniAppBridgeClient,
-  params: { items: Array<{ item_id?: string; arrangement_uid: string; expected_status: string }> },
-): Promise<{ items: Array<{ item_id: string; status: string; arrangement?: MiniAppArrangementItem }> }> {
+  params: { items: Array<{ item_id: string; arrangement_uid: string; expected_status: string }> },
+): Promise<{ items: Array<{ item_id: string; status: 'succeeded' | 'rejected'; reason?: 'not_found' | 'state_changed' | 'version_changed'; arrangement?: MiniAppArrangementItem }> }> {
   return client.request('mp.data.arrangement.delete', params)
 }
 
@@ -386,14 +403,15 @@ export function createNodeMockTransport(bridge: MockMiniAppBridge): MiniAppBridg
         listeners.delete(listener)
       }
     },
-    emitHostEvent(method: string, params: Record<string, unknown>): void {
+    emitHostEvent(eventName: string, payload: Record<string, unknown>): void {
+      // Emit canonical OpenSpec / iOS host event envelope (`event` + `payload`).
       const event: MiniAppBridgeResponseEnvelope = {
         v: 1,
         type: 'event',
         source: 'host',
         target: 'web',
-        method,
-        params,
+        event: eventName,
+        payload,
       }
       for (const listener of listeners) {
         listener(event)
@@ -433,12 +451,12 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
     },
     data: {
       arrangement: {
-        query: (params?: { limit?: number; page_cursor?: string; status?: string }) => queryArrangements(client, params),
+        query: (params?: Parameters<typeof queryArrangements>[1]) => queryArrangements(client, params),
         batchGet: (params: { arrangement_uids: string[] }) => batchGetArrangements(client, params),
-        create: (params: { items: Array<{ item_id?: string; title: string; description?: string; due_at?: number }> }) => createArrangements(client, params),
-        update: (params: { items: Array<{ item_id?: string; arrangement_uid: string; expected_version: number; title?: string; description?: string; due_at?: number }> }) => updateArrangements(client, params),
-        transition: (params: { items: Array<{ item_id?: string; arrangement_uid: string; expected_status: string; target_status: string }> }) => transitionArrangements(client, params),
-        delete: (params: { items: Array<{ item_id?: string; arrangement_uid: string; expected_status: string }> }) => deleteArrangements(client, params),
+        create: (params: Parameters<typeof createArrangements>[1]) => createArrangements(client, params),
+        update: (params: Parameters<typeof updateArrangements>[1]) => updateArrangements(client, params),
+        transition: (params: Parameters<typeof transitionArrangements>[1]) => transitionArrangements(client, params),
+        delete: (params: Parameters<typeof deleteArrangements>[1]) => deleteArrangements(client, params),
       },
     },
   }

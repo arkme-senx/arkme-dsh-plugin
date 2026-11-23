@@ -5,9 +5,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   ARKME_MINIAPP_ARKO_SKILL_MD,
   ARRANGEMENT_OPENAPI_V1_CONTRACT,
+  CHECKED_IN_SDK_TYPES_PATH,
   MINIAPP_EXECUTION_MODEL,
   MINIAPP_PUBLISH_CONTRACT_VERSION,
   MiniAppPublishClient,
+  applyDeterministicManifestFixes,
   buildServerContractManifest,
   diagnoseMiniAppIssues,
   generateMiniAppSDKTypesDTS,
@@ -59,8 +61,9 @@ function writeBuiltBundle(dir: string, options: {
     icon: 'icon.png',
     storage: { schema_version: 1 },
     permissions: [
-      { scope: 'arrangement:read', required: true, default_range: 'created_by_app', reason: '展示个人安排列表' },
+      { scope: 'arrangement:read', required: true, default_range: 'all', reason: '展示个人安排列表' },
       { scope: 'arrangement:write', required: true, default_range: 'created_by_app', reason: '创建与更新个人安排' },
+      { scope: 'arrangement:delete', required: false, default_range: 'created_by_app', reason: '删除用户确认移除的安排' },
       { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '保存个人视图偏好' },
     ],
     allowed_external_urls: [],
@@ -77,20 +80,30 @@ function writeBuiltBundle(dir: string, options: {
   )
   writeFileSync(
     path.join(dir, 'assets', 'app.js'),
-    options.js ?? 'export async function boot(mp){ await mp.storage.get({ keys: ["mode"] }); await mp.data.arrangement.query({ limit: 20 }); await mp.data.arrangement.update({ items: [] }); }',
+    options.js ?? 'export async function boot(mp){ await mp.storage.get({ keys: ["mode"] }); await mp.data.arrangement.query({ limit: 20 }); await mp.data.arrangement.update({ items: [] }); await mp.data.arrangement.delete({ items: [] }); await mp.ui.toast({ message: "ok" }); }',
   )
 }
 
 describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private Publish', () => {
-  it('T-P1-13: generates deterministic OpenAPI V1 SDK types and Arko constraint skill', () => {
+  it('T-P1-13: verifies checked-in SDK types against OpenAPI V1 snapshot (real drift detection) and Arko skill', () => {
+    const checkedIn = readFileSync(CHECKED_IN_SDK_TYPES_PATH, 'utf8')
+    expect(verifyMiniAppSDKTypesUpToDate(checkedIn).ok).toBe(true)
+    expect(verifyMiniAppSDKTypesUpToDate().ok).toBe(true)
+    expect(verifyMiniAppSDKTypesUpToDate(`${checkedIn}\n// drift`).ok).toBe(false)
+
     const dts = generateMiniAppSDKTypesDTS()
-    expect(verifyMiniAppSDKTypesUpToDate(dts).ok).toBe(true)
     expect(dts).toContain("export type ArrangementStatus = 'identified' | 'following' | 'completed' | 'deleted'")
-    expect(dts).toContain('arrangement_uid: string')
-    expect(dts).toContain('idempotency_key: string')
-    expect(dts).toContain('storage_schema_outdated')
-    expect(dts).toContain('confirmation_rejected')
-    expect(dts).toContain('shareMiniApp(): Promise<{ shared: boolean; extension_id: string }>')
+    expect(dts).toContain("export type ArrangementWriteRejectionReason = 'not_found' | 'state_changed' | 'version_changed'")
+    expect(dts).toContain('page_cursor?: string')
+    expect(dts).toContain('next_page_cursor?: string')
+    expect(dts).toContain('due_start_at?: number')
+    expect(dts).toContain('updated_end_at?: number')
+    // OpenAPI V1 requires per-item item_id + idempotency_key (never top-level idempotency_key)
+    expect(dts).toMatch(/interface CreateArrangementsInput[\s\S]*items: Array<\{\s*item_id: string\s*idempotency_key: string/)
+    expect(dts).toMatch(/interface TransitionArrangementsInput[\s\S]*expected_status: ArrangementStatus/)
+    expect(dts).toMatch(/interface DeleteArrangementsInput[\s\S]*expected_status: ArrangementStatus/)
+    expect(dts).not.toMatch(/interface DeleteArrangementsInput[\s\S]*title\?:/)
+
     expect(ARRANGEMENT_OPENAPI_V1_CONTRACT.operations).toHaveLength(6)
     expect(ARRANGEMENT_OPENAPI_V1_CONTRACT.limits.queryLimitMax).toBe(50)
     expect(ARRANGEMENT_OPENAPI_V1_CONTRACT.limits.maxBatchItems).toBe(10)
@@ -98,10 +111,12 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
     expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('--arkme-page')
     expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('nonPersistent')
     expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('idempotency_key')
+    expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('15 writes/minute')
+    expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('256 KiB')
     expect(ARKME_MINIAPP_ARKO_SKILL_MD).toContain('data.changed')
   })
 
-  it('T-P1-14: self-heal loop auto-fixes forbidden manifest id, external urls, and undeclared permissions', async () => {
+  it('T-P1-14: self-heal loop auto-fixes safe manifest issues while refusing to auto-add high-risk scopes', async () => {
     const projectDir = makeTempDir('miniapp-heal-manifest-')
     const publicDir = path.join(projectDir, 'public')
     const distDir = path.join(projectDir, 'dist')
@@ -141,6 +156,7 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
           name: '今日安排',
           description: '极简今日安排面板',
           manifestOverride: currentManifest,
+          js: 'export async function boot(mp){ await mp.storage.get({ keys: ["mode"] }); await mp.data.arrangement.query({ limit: 20 }); await mp.data.arrangement.update({ items: [] }); }',
         })
       },
     })
@@ -151,12 +167,41 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
       expect.arrayContaining(['manifest_forbids_self_id', 'manifest_external_urls_forbidden', 'undeclared_permission']),
     )
     expect(result.finalReport.errors).toEqual([])
+
+    // High-risk scopes (`arrangement:delete`, `ai:complete`) MUST NOT be silently auto-added
+    const highRiskDir = makeTempDir('miniapp-heal-highrisk-')
+    writeBuiltBundle(highRiskDir, {
+      name: '高危检测',
+      description: '验证高危权限不会静默自动添加',
+      manifestOverride: {
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name: '高危检测',
+        version: '1.0.0',
+        min_bridge_version: '1.0.0',
+        description: '验证高危权限不会静默自动添加',
+        entry: 'index.html',
+        icon: 'icon.png',
+        storage: { schema_version: 1 },
+        permissions: [
+          { scope: 'arrangement:read', required: true, default_range: 'created_by_app', reason: '展示安排' },
+        ],
+        allowed_external_urls: [],
+      },
+      js: 'export async function boot(mp){ await mp.data.arrangement.query({}); await mp.data.arrangement.delete({ items: [] }); await mp.ai.complete({}); }',
+    })
+    const highRiskReport = verifyMiniAppDirectory(highRiskDir)
+    expect(highRiskReport.ok).toBe(false)
+    const actions = diagnoseMiniAppIssues(highRiskReport)
+    expect(actions.every((a) => !a.autoFixable)).toBe(true)
+    const fixed = applyDeterministicManifestFixes(path.join(highRiskDir, 'manifest.json'), highRiskReport)
+    expect(fixed).toEqual([])
   })
 
   it('T-P1-14: self-heal loop invokes agentRepair for non-manifest code violations (inline script)', async () => {
     const projectDir = makeTempDir('miniapp-heal-code-')
     const distDir = path.join(projectDir, 'dist')
-    let htmlContent = '<!DOCTYPE html><html><body><script>console.log("inline")</script><script type="module" src="./assets/app.js"></script></body></html>'
+    let htmlContent = '<!DOCTYPE html><html><body><script data-src="./assets/app.js">console.log("inline")</script><script type="module" src="./assets/app.js"></script></body></html>'
 
     const seenPrompts: string[] = []
     const result = await runMiniAppSelfHealLoop({
@@ -184,19 +229,19 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
     expect(seenPrompts[0]).toContain('html_inline_script_forbidden')
   })
 
-  it('T-P1-15: packs two distinct arrangement MiniApps to deterministic Contract v4 ZIPs and publishes privately', async () => {
+  it('T-P1-15: packs OpenSpec §4.1 manifest losslessly into deterministic ZIPs and publishes privately', async () => {
     const app1Dir = makeTempDir('miniapp-style1-')
     const app2Dir = makeTempDir('miniapp-style2-')
 
     writeBuiltBundle(app1Dir, {
       name: '极简今日安排',
       description: '单列聚焦式今日待办与完成流转视图',
-      js: 'export async function run(mp){ mp.onEvent("data.changed", ()=>{}); await mp.storage.get({ keys: ["filter"] }); await mp.data.arrangement.query({ limit: 20 }); await mp.data.arrangement.transition({ items: [] }); }',
+      js: 'export async function run(mp){ mp.events.on("data.changed", ()=>{}); await mp.ui.toast({ message: "ok" }); await mp.ui.shareMiniApp(); await mp.storage.get({ keys: ["filter"] }); await mp.data.arrangement.query({ limit: 20 }); await mp.data.arrangement.transition({ items: [] }); await mp.data.arrangement.delete({ items: [] }); }',
     })
     writeBuiltBundle(app2Dir, {
       name: '本周日程看板',
       description: '三栏状态看板支持分页与快速创建安排',
-      js: 'export async function run(mp){ mp.onEvent("data.changed", ()=>{}); await mp.storage.set({ items: { col: "following" } }); await mp.data.arrangement.query({ limit: 50 }); await mp.data.arrangement.create({ idempotency_key: "k1", items: [] }); }',
+      js: 'export async function run(mp){ mp.events.on("data.changed", ()=>{}); await mp.storage.set({ items: { col: "following" } }); await mp.data.arrangement.query({ limit: 50 }); await mp.data.arrangement.create({ items: [{ item_id: "1", idempotency_key: "k1", title: "测试" }] }); await mp.data.arrangement.delete({ items: [] }); }',
     })
 
     for (const dir of [app1Dir, app2Dir]) {
@@ -206,16 +251,24 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
       const packed = packMiniAppDirectoryToZip(dir)
       expect(packed.zipBytes[0]).toBe(0x50) // 'P'
       expect(packed.zipBytes[1]).toBe(0x4b) // 'K'
+      // Verify valid DOS date 0x0021 (1980-01-01) at local header offset 12
+      expect(packed.zipBytes[12]).toBe(0x21)
+      expect(packed.zipBytes[13]).toBe(0x00)
       expect(packed.artifactSize).toBeLessThan(2 * 1024 * 1024)
       expect(packed.artifactSha256).toMatch(/^[a-f0-9]{64}$/)
       expect(packed.manifestSha256).toMatch(/^[a-f0-9]{64}$/)
 
+      // Zero lossy translation: server manifest preserves OpenSpec §4.1 colon scopes, per-permission default_range, reason, and independent arrangement:delete!
       const serverManifest = buildServerContractManifest(packed.sourceManifest)
-      expect(serverManifest.schema_version).toBe(1)
-      expect(serverManifest.storage_schema_version).toBe(1)
-      expect((serverManifest.permissions as { required: string[] }).required).toEqual(
-        expect.arrayContaining(['arrangement.read', 'arrangement.write', 'storage.private']),
-      )
+      expect(serverManifest.format).toBe('arkme-miniapp')
+      expect(serverManifest.format_version).toBe(1)
+      expect((serverManifest.storage as { schema_version: number }).schema_version).toBe(1)
+      expect(serverManifest.allowed_external_urls).toEqual([])
+      const perms = serverManifest.permissions as Array<{ scope: string; required: boolean; default_range: string; reason: string }>
+      expect(perms.map((p) => p.scope)).toEqual(['arrangement:read', 'arrangement:write', 'arrangement:delete', 'storage:private'])
+      expect(perms[0]?.default_range).toBe('all')
+      expect(perms[1]?.default_range).toBe('created_by_app')
+      expect(perms[2]?.scope).toBe('arrangement:delete')
       expect('id' in serverManifest).toBe(false)
 
       const calls: Array<{ path: string; body: Record<string, unknown> }> = []
@@ -229,6 +282,7 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
               extension_id: 'mp-11223344556677889900aabbccddeeff',
               version: String(body.version),
               upload_url: 'https://upload.example.invalid/miniapp.zip',
+              upload_method: 'PUT',
               upload_headers: { 'X-Signed': '1' },
             } as T
           }
@@ -247,7 +301,6 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
       const published = await client.publishDirectory({
         distDir: dir,
         visibility: 'private',
-        idempotencyKey: 'idem-p1-test',
       })
 
       expect(published.extension_id).toBe('mp-11223344556677889900aabbccddeeff')
@@ -259,8 +312,19 @@ describe('MiniApp P1 — OpenAPI V1 SDK Types, Arko Skill, Self-Heal & Private P
       expect(calls[0]!.body.artifact_kind).toBe('arkme-miniapp')
       expect(calls[0]!.body.execution_model).toBe(MINIAPP_EXECUTION_MODEL)
       expect(calls[0]!.body.visibility).toBe('private')
+      // Deterministic idempotency key derived from content hash
+      expect(String(calls[0]!.body.idempotency_key)).toMatch(/^miniapp-[a-f0-9]{32}$/)
       expect(calls[1]!.path).toBe('/api/v1/extensions/publish-session/complete')
     }
+
+    // Reject invalid non-mp-<32hex> server ID or insecure http:// upload URL
+    const badClient = new MiniAppPublishClient(async <T>(): Promise<T> => ({
+      publish_session_id: 'pub_bad',
+      extension_id: 'ext_not_miniapp',
+      version: '1.0.0',
+      upload_url: 'http://evil.example/upload.zip',
+    } as T))
+    await expect(badClient.publishDirectory({ distDir: app1Dir })).rejects.toThrow(/mp-<32hex>/)
 
     // Ensure scaffolded template still stays cleanly compatible
     const tplDir = makeTempDir('miniapp-tpl-check-')

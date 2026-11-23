@@ -18,7 +18,7 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - \`index.html\` MUST NOT contain inline \`<script>\`, inline \`on*=\` handlers, or \`dns-prefetch\`/\`preconnect\`.
    - NEVER bundle \`.ttf\` / \`.otf\` / \`.woff\` / \`.woff2\` / \`.wasm\`. Use system fonts only.
    - Total ZIP archive MUST be ≤ ${ARKME_MINIAPP_LIMITS.maxArchiveBytes / (1024 * 1024)} MiB; extracted total ≤ ${ARKME_MINIAPP_LIMITS.maxExtractedBytes / (1024 * 1024)} MiB; ≤ ${ARKME_MINIAPP_LIMITS.maxExtractedFiles} files.
-   - SVG files MUST NOT contain \`<script>\`, \`<foreignObject>\`, \`on*=\`, \`javascript:\`, or external \`href\`/\`url()\`.
+   - SVG files MUST NOT contain \`<script>\`, \`<foreignObject>\`, \`<animate>\`, \`@import\`, \`on*=\`, \`javascript:\`, or external \`href\`/\`url()\`.
 3. **Server-Allocated Authoritative ID**:
    - \`manifest.json\` MUST NOT include \`id\` or \`extension_id\`.
    - \`allowed_external_urls\` MUST be \`[]\`.
@@ -26,10 +26,17 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - Style surfaces and text using injected CSS variables:
      \`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`.
 5. **Bridge & OpenAPI V1 Data Contract**:
-   - Always call named literal SDK methods (\`window.mp.data.arrangement.query\`, \`window.mp.storage.get\`, etc.) so static permission extraction aligns with \`manifest.json#permissions\`. NEVER construct method strings dynamically.
+   - Always call named literal SDK methods (\`window.mp.data.arrangement.query\`, \`window.mp.storage.get\`, etc.) so static permission extraction aligns with \`manifest.json#permissions\`. NEVER construct method strings dynamically. Note \`mp.ui.*\` methods require NO permission declaration.
    - Arrangements use \`arrangement_uid\`, integer \`version\` (CAS optimistic lock), string status (\`'identified' | 'following' | 'completed' | 'deleted'\`), and millisecond timestamps.
-   - Pagination \`limit\`: **1..${ARKME_MINIAPP_LIMITS.maxQueryPageSize}** (default ${ARKME_MINIAPP_LIMITS.defaultQueryPageSize}). Batch writes/reads: **1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}**.
-   - Every \`create\` MUST supply a unique \`idempotency_key\`.
+   - Pagination \`limit\`: **1..${ARKME_MINIAPP_LIMITS.maxQueryPageSize}** (default ${ARKME_MINIAPP_LIMITS.defaultQueryPageSize}), cursor field \`page_cursor\` / \`next_page_cursor\`, time filters \`due_start_at\` / \`due_end_at\` / \`updated_start_at\` / \`updated_end_at\`.
+   - Batch reads (\`arrangement_uids\`) and batch writes (\`items\`): **1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}**.
+   - **Per-Item Idempotency & CAS (OpenAPI V1)**:
+     - \`create\`: every item in \`items[]\` MUST carry \`item_id\`, unique \`idempotency_key\`, and \`title\` (NEVER put \`idempotency_key\` at the top level).
+     - \`update\`: every item MUST carry \`item_id\`, \`arrangement_uid\`, and \`expected_version\`.
+     - \`transition\`: every item MUST carry \`item_id\`, \`arrangement_uid\`, \`expected_status\`, and \`target_status\`.
+     - \`delete\`: every item MUST carry \`item_id\`, \`arrangement_uid\`, and \`expected_status\` (no extra fields).
+   - **Partial-Success Write Results**: batch writes return HTTP 200 with per-item \`{ item_id, status: 'succeeded' | 'rejected', reason?: 'not_found' | 'state_changed' | 'version_changed', arrangement? }\`; ALWAYS inspect each item's \`status\` and \`reason\`.
+   - **Rate Limits & Bridge Cap**: write operations are capped at **${ARKME_MINIAPP_LIMITS.writeRatePerMinute} writes/minute** per MiniApp; single bridge messages MUST stay ≤ **${ARKME_MINIAPP_LIMITS.maxBridgePayloadBytes / 1024} KiB**.
    - Every \`delete\` and any \`update\`/\`transition\` with **> ${ARKME_MINIAPP_LIMITS.batchUpdateConfirmThreshold} items** triggers a native confirmation sheet; handle \`confirmation_rejected\` gracefully without crashing.
    - Handle \`version_conflict\` by refreshing via \`query\` / \`batchGet\`; handle \`rate_limited\` by waiting \`meta.retry_after_ms\`; handle \`offline\` with a retry button.
    - Subscribe to \`data.changed\` via \`mp.onEvent('data.changed', ...)\` to refresh arrangements created in the main app.
