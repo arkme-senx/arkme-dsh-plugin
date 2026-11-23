@@ -1,6 +1,6 @@
 import type { ChatSyncProjection } from '../chat-message-sync.js'
 import type { ArkmeTimelineItem } from '../types.js'
-import { compareUnifiedTimelineEvents, type ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
+import { compareUnifiedTimelineEvents, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
 import { MAX_ACTIVE_TIMELINE_EVENTS } from './unified-timeline-window.js'
 
 /** Revocations apply to visible canonical rows as well as the uncommitted tail. */
@@ -8,6 +8,24 @@ export function removeUnifiedTimelineItems(window: ArkmeUnifiedTimelineWindow, k
   if (!keys.size) return window
   const events = window.events.filter(event => event.kind !== 'message' || !keys.has(event.item.timelineItemKey ?? ''))
   return events.length === window.events.length ? window : { ...window, events }
+}
+
+export type ChatRecallNotice = Extract<ArkmeUnifiedTimelineEvent, { kind: 'notice' }>
+
+/** Replace a mounted occurrence even if a revocation has already removed its body. */
+export function projectChatRecall(window: ArkmeUnifiedTimelineWindow, notice: ChatRecallNotice,
+  keepLiveMessage = false): ArkmeUnifiedTimelineWindow {
+  const key = notice.recall?.timelineItemKey
+  if (!key || window.events.some(event => event.kind === 'notice' && event.recall?.timelineItemKey === key)) return window
+  const index = window.events.findIndex(event => event.kind === 'message' && event.item.timelineItemKey === key)
+  if (index >= 0 && keepLiveMessage) return window
+  const events = [...window.events]
+  if (index >= 0) events[index] = notice
+  else {
+    const after = events.findIndex(event => compareUnifiedTimelineEvents(notice, event) < 0)
+    events.splice(after < 0 ? events.length : after, 0, notice)
+  }
+  return { ...window, events }
 }
 
 // A committed body may omit capabilities confirmed by the canonical read.

@@ -1,7 +1,8 @@
 import { tr, useArkmeLocale } from './locale.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ArkmeGroupMemberRole, ArkmeMessageWithdrawalResult, ArkmeSourceItem, ArkmeTimelineItem } from '../types.js'
-import { callArkme } from './api.js'
+import { RECALL_UNAVAILABLE_CODE } from '../conversation-recall.js'
+import { ArkmeClientError, callArkme } from './api.js'
 import { ArkmeConfirmDialog, ArkmeConfirmDialogPreview } from './ArkmeConfirmDialog.js'
 
 export function arkmeCanWithdrawTimelineMessage(
@@ -18,6 +19,8 @@ export function ArkmeMessageWithdrawalDialog(props: {
   item: ArkmeTimelineItem
   sourceRef?:string
   onClose: () => void
+  onSubmitting: (submitting: boolean) => void
+  onUnavailable: () => void
   onWithdrawn: (result: ArkmeMessageWithdrawalResult) => void
 }) {
   useArkmeLocale()
@@ -38,13 +41,15 @@ export function ArkmeMessageWithdrawalDialog(props: {
     requestRef.current = controller
     submittingRef.current = true
     setSubmitting(true)
+    props.onSubmitting(true)
     setError('')
     try {
       if (props.item.isMe && props.sourceRef && props.item.messageActionRef) {
         const action = await callArkme<import('../chat-message-actions.js').ChatMessageActionResult>('source.chat-message-action', {
           sourceRef: props.sourceRef, actionRef: props.item.messageActionRef, action: 'recall',
         }, controller.signal)
-        if (mountedRef.current) props.onWithdrawn({ messageWithdrawalRef: '', timelineItemKey: action.timelineItemKey, withdrawnAtMillis: action.changedAtMillis, alreadyWithdrawn: false })
+        if (mountedRef.current) props.onWithdrawn({ messageWithdrawalRef: '', timelineItemKey: action.timelineItemKey, withdrawnAtMillis: action.changedAtMillis, alreadyWithdrawn: false,
+          ...(action.snapshotRef ? { snapshotRef: action.snapshotRef } : {}) })
         return
       }
       const result = await callArkme<ArkmeMessageWithdrawalResult>('source.message-withdraw', {
@@ -53,13 +58,19 @@ export function ArkmeMessageWithdrawalDialog(props: {
       }, controller.signal)
       if (mountedRef.current) props.onWithdrawn(result)
     } catch (caught) {
-      if (mountedRef.current && !controller.signal.aborted) setError(caught instanceof Error && caught.message.trim() !== '' ? caught.message : '撤回失败，请稍后重试')
+      if (mountedRef.current && !controller.signal.aborted) {
+        if (caught instanceof ArkmeClientError && caught.body.code === RECALL_UNAVAILABLE_CODE) props.onUnavailable()
+        else setError(tr('撤回失败，请稍后重试'))
+      }
     } finally {
       if (requestRef.current === controller) requestRef.current = undefined
       submittingRef.current = false
-      if (mountedRef.current) setSubmitting(false)
+      if (mountedRef.current) {
+        props.onSubmitting(false)
+        setSubmitting(false)
+      }
     }
-  }, [props.item, props.onWithdrawn, props.sourceRef])
+  }, [props.item, props.onSubmitting, props.onUnavailable, props.onWithdrawn, props.sourceRef])
 
   const preview = props.item.textContent.trim() || props.item.title.trim() || '非文本消息'
   return <ArkmeConfirmDialog

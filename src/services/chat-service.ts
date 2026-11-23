@@ -1,3 +1,5 @@
+import { ConversationRecallOwner, recallChatCodec, recallUnavailableError } from './conversation-recall-service.js'
+import type { RecallCommand } from '../conversation-recall.js'
 import { projectRecordingShare } from './recording-share.js'
 import { isBackendRouteUnavailable } from './service-error.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
@@ -2933,6 +2935,48 @@ export class ChatService {
     return {messageRef,reportUid,status:numberValue(report.status)}
   }
 
+  private async withChatRecall<T>(sourceRef: string, signal: AbortSignal | undefined,
+    run: (owner: ConversationRecallOwner, chatUid: string, userId: number) => Promise<T>): Promise<T> {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef, session.userId)
+    if ((source.kind !== 'private_chat' && source.kind !== 'group_chat') || source.groupDelegation) {
+      throw new ArkmePluginError('recall-source-invalid', '此对话不支持查看或修改撤回设置', false, 403)
+    }
+    const assertCurrent = async () => {
+      signal?.throwIfAborted()
+      const current = await this.runtime.accountScopedSession()
+      if (current?.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+        throw new ArkmePluginError('account-changed', '登录账号已变化，请重新打开对话', false, 409)
+      }
+    }
+    const codec = recallChatCodec(await this.runtime.stateStore.uniqueCode(), this.runtime.config.environment, session.userId, source.ownerRef)
+    const owner = new ConversationRecallOwner({ kind: source.kind, uid: source.ownerRef }, session.userId, async (path, body, read) => {
+      await assertCurrent()
+      const value = await this.sourceChatPost(source, '/api/v1/chats/messages/' + path, body, session, signal,
+        read ? { lane: 'interactive-read', bypassCache: true, cancelWhenUnobserved: true, stringIdFields: ['actor_user_id'] }
+          : { trackWriteOutcome: true, stringIdFields: ['actor_user_id'] })
+      await assertCurrent()
+      return value
+    }, codec)
+    return run(owner, source.ownerRef, session.userId)
+  }
+
+  async recallPolicy(sourceRef: string, signal?: AbortSignal) {
+    return this.withChatRecall(sourceRef, signal, owner => owner.policy())
+  }
+
+  async changeRecallPolicy(sourceRef: string, command: RecallCommand, signal?: AbortSignal) {
+    return this.withChatRecall(sourceRef, signal, async (owner, chatUid, userId) => {
+      const sourceKey = await this.source.chatDirectorySourceKey(userId, chatUid)
+      const event = await owner.change(command)
+      return { event, sourceKey }
+    })
+  }
+
+  async recallSnapshot(sourceRef: string, snapshotRef: string, signal?: AbortSignal) {
+    return this.withChatRecall(sourceRef, signal, owner => owner.snapshot(snapshotRef))
+  }
+
   async changeChatMessage(sourceRef: string, actionRef: string, action: 'delete' | 'recall', signal?: AbortSignal) {
     if (action !== 'delete' && action !== 'recall') throw new TypeError('Unsupported message action')
     const session = await this.runtime.requireSession()
@@ -2946,6 +2990,7 @@ export class ChatService {
     const path = action === 'delete' ? '/api/v1/chats/messages/delete/v2' : '/api/v1/chats/messages/recall'
     const data = await this.sourceChatPost<Record<string, unknown>>(source, path,
       { chat_session_uid: reference.chatSessionUid, rel_uid: reference.relationUid }, session, signal, { trackWriteOutcome: true })
+      .catch(error => { throw (action === 'recall' ? recallUnavailableError(error) : undefined) ?? error })
     const changedAtMillis = numberValue(action === 'delete' ? data.deleted_at : data.withdrawn_at)
     if (data.chat_session_uid !== reference.chatSessionUid || data.rel_uid !== reference.relationUid || !Number.isSafeInteger(changedAtMillis) || changedAtMillis <= 0) {
       throw new ArkmePluginError('chat-message-action-unconfirmed', '无法确认消息操作结果', true, 502)
@@ -2956,6 +3001,10 @@ export class ChatService {
       sourceKey: await this.source.chatDirectorySourceKey(session.userId, reference.chatSessionUid),
       throughSequence: reference.sourceSequence,
       changedAtMillis,
+      ...(action === 'recall' && !source.groupDelegation ? {
+        snapshotRef: recallChatCodec(await this.runtime.stateStore.uniqueCode(), this.runtime.config.environment,
+          session.userId, source.ownerRef).seal(reference.relationUid, 'snapshot'),
+      } : {}),
     }
   }
 
@@ -7221,11 +7270,11 @@ nextPublic = next
     return results
   }
 
-  async projectChatRecallSender(payload: Record<string, unknown>, source: ArkmeSourceRefPayload, session: ArkmeSessionCredentials) {
+  async projectChatRecallSender(payload: Record<string, unknown>, source: ArkmeSourceRefPayload, session: ArkmeSessionCredentials, signingKey?: string) {
     const senderUserId = recordOwnerId(payload.sender_user_id)
     return {
       senderName: this.timelineSenderName(payload, new Map()), isMe: payload.own === true,
-      ...(senderUserId ? { memberRef: await this.sealChatMemberRef(session.userId, source.ownerRef, senderUserId) } : {}),
+      ...(senderUserId ? { memberRef: await this.sealChatMemberRef(session.userId, source.ownerRef, senderUserId, signingKey) } : {}),
     }
   }
 
@@ -7321,7 +7370,7 @@ nextPublic = next
         ...(Number.isSafeInteger(Number(recordOwnerUserId))&&Number(recordOwnerUserId)>0?{excerptSource:{kind:'record' as const,record_uid:uid,owner_user_id:Number(recordOwnerUserId),...(relationUid?{chat_session_uid:source.ownerRef,relation_uid:relationUid}:{})}}:{}),
         ...(options.basicPresentation && recordOwnerUserId !== 0 ? { recordOwnerUserId } : {}),
         ...(relationUid === '' ? {} : {
-          timelineItemKey: await this.source.chatTimelineItemKey(session.userId, source.ownerRef, relationUid),
+          timelineItemKey: await this.source.chatTimelineItemKey(session.userId, source.ownerRef, relationUid, signingKey),
         }),
         ...(source.kind !== 'group_chat' || relationUid === '' || isMe ? {} : {
           messageRef: this.sealMessageRef(session.userId, source.ownerRef, relationUid, signingKey,audienceKey),
@@ -7569,6 +7618,7 @@ nextPublic = next
     viewerUserId: number,
     chatSessionUid: string,
     targetUserId: RecordOwnerId,
+    signingKey?: string,
   ): Promise<string> {
     const encoded = encodeOpaqueJson({
       version: 1,
@@ -7576,7 +7626,7 @@ nextPublic = next
       chatSessionUid,
       targetUserId,
     } satisfies ArkmeChatMemberRefPayload)
-    const signature = createHmac('sha256', await this.runtime.stateStore.uniqueCode()).update(encoded).digest('base64url')
+    const signature = createHmac('sha256', signingKey ?? await this.runtime.stateStore.uniqueCode()).update(encoded).digest('base64url')
     return `${CHAT_MEMBER_REF_PREFIX}.${encoded}.${signature}`
   }
 

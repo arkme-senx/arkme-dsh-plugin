@@ -50,6 +50,7 @@ import { copyLinkExtendToolModule } from './conversation/copy-link-extend.js'
 import { messageReadReceiptToolModules } from './conversation/read-receipts.js'
 import { personRecordsToolModule, sourceMemberRecordsToolModule, sourceMembersToolModule } from './conversation/member-records.js'
 import { reportMessageToolModule } from './conversation/report-message.js'
+import { recallPolicyToolModules } from './conversation/recall-policy.js'
 import { chatMessageActionToolModule, withdrawMessageToolModule } from './conversation/withdraw-message.js'
 import { relatedRecordingsToolModule } from './conversation/related-recordings.js'
 import { sharedRecordingDetailToolModule } from './conversation/shared-recording-detail.js'
@@ -156,6 +157,7 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   reportMessageToolModule,
   withdrawMessageToolModule,
   chatMessageActionToolModule,
+  ...recallPolicyToolModules,
   relatedRecordingsToolModule,
   sharedRecordingDetailToolModule,
   ...userBanToolModules,

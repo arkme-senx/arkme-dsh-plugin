@@ -7,6 +7,7 @@ export const ARKME_RUNTIME_INSTANCE_ID_HEADER = 'X-Jotmo-Runtime-Instance-Id'
 export const ARKME_SSE_IDENTITY_VERSION_HEADER = 'X-Jotmo-SSE-Identity-Version'
 export const ARKME_SSE_IDENTITY_VERSION = '2'
 export const ARKME_TEAM_HINT_VERSION_HEADER = 'X-Jotmo-Team-Hint-Version'
+export const ARKME_RECALL_POLICY_VERSION_HEADER = 'X-Jotmo-Recall-Policy-Version'
 export const ARKME_CHAT_RECEIVE_BIZ_TYPE = 17
 export const ARKME_CHAT_READ_CURSOR_ADVANCED_BIZ_TYPE = 18
 export const ARKME_CHAT_POLICY_UPDATED_BIZ_TYPE = 19
@@ -206,12 +207,12 @@ export function decodeArkmeTeamNotificationDataLine(line: string): { eventUid: s
   const v = decodeDataLine(line)
   if (!v || positiveInteger(v.t) !== ARKME_TEAM_NOTIFICATION_BIZ_TYPE) return undefined
   if (Object.keys(v).some(key => !['t','event_uid','kind','team_id','conversation_uid','message_uid','revision','event_at','seq','published_at','expires_at','message_revision','reconcile','chat_session_uid','principal_id'].includes(key))) return undefined
-  if (!['team.group.timeline.changed','team.group.changed','team.group.source.changed','team.reaction.changed','team.annotation.changed','team.message.changed','team.receipt.changed','team.access.changed','team.channel.changed','team.profile.changed','team.notification-policy.changed','team.entry-preference.changed','team.message.published'].includes(String(v.kind))) return undefined
+  if (!['team.group.timeline.changed','team.group.changed','team.group.source.changed','team.reaction.changed','team.annotation.changed','team.message.changed','team.receipt.changed','team.access.changed','team.channel.changed','team.profile.changed','team.notification-policy.changed','team.recall-policy.changed','chat.recall-policy.changed','team.entry-preference.changed','team.message.published'].includes(String(v.kind))) return undefined
   const eventUid=nonEmptyString(v.event_uid),eventAtMillis=positiveInteger(v.event_at)
   if(!eventUid||!eventAtMillis||!positiveInteger(v.revision))return undefined
-  if(v.kind==='team.group.timeline.changed') {
+  if(v.kind==='team.group.timeline.changed' || v.kind==='chat.recall-policy.changed') {
     const groupUid=nonEmptyString(v.chat_session_uid)
-    if(!groupUid||groupUid.length>256||v.principal_id!==undefined||v.team_id!==undefined||v.conversation_uid!==undefined||v.message_uid!==undefined||v.seq!==undefined||v.reconcile!==undefined&&v.reconcile!==true||v.published_at!==undefined||v.expires_at!==undefined||v.message_revision!==undefined)return undefined
+    if(!groupUid||groupUid.length>512||v.principal_id!==undefined||v.team_id!==undefined||v.conversation_uid!==undefined||v.message_uid!==undefined||v.seq!==undefined||v.reconcile!==undefined&&v.reconcile!==true||v.published_at!==undefined||v.expires_at!==undefined||v.message_revision!==undefined)return undefined
     return v.reconcile===true?{eventUid,eventAtMillis,receiptOnly:false}:{eventUid,eventAtMillis,receiptOnly:false,change:{kind:v.kind,groupUid}}
   }
   if(v.kind==='team.group.changed'||v.kind==='team.group.source.changed') {
@@ -220,6 +221,8 @@ export function decodeArkmeTeamNotificationDataLine(line: string): { eventUid: s
     return v.reconcile===true?{eventUid,eventAtMillis,receiptOnly:false}:{eventUid,eventAtMillis,receiptOnly:false,change:{kind:v.kind,groupUid}}
   }
   if(v.chat_session_uid!==undefined||v.principal_id!==undefined)return undefined
+  if (v.kind === 'team.recall-policy.changed' && (!nonEmptyString(v.conversation_uid) || String(v.conversation_uid).length > 256
+    || v.message_uid !== undefined || v.seq !== undefined || v.published_at !== undefined || v.expires_at !== undefined)) return undefined
   if(v.message_revision!==undefined && (!Number.isSafeInteger(v.message_revision) || Number(v.message_revision)<0 || Number(v.message_revision)>0 && (v.kind!=='team.message.changed'||!nonEmptyString(v.message_uid)||!positiveInteger(v.seq))))return undefined
   if(v.reconcile!==undefined && typeof v.reconcile!=='boolean' || v.reconcile===true && ['team.message.published','team.receipt.changed'].includes(String(v.kind)))return undefined
   if(v.kind==='team.entry-preference.changed' && (!positiveInteger(v.team_id) || v.conversation_uid !== undefined || v.message_uid !== undefined)) return undefined
@@ -675,6 +678,7 @@ export class ArkmeChatRealtimeRuntime {
           'Content-Type': 'application/json',
           [ARKME_RUNTIME_INSTANCE_ID_HEADER]: ARKME_RUNTIME_INSTANCE_ID,
           [ARKME_TEAM_HINT_VERSION_HEADER]: '3',
+          ...(this.options.receiveStream ? {} : { [ARKME_RECALL_POLICY_VERSION_HEADER]: '1' }),
           Usersource: '3',
         },
         ...(this.options.receiveStream ? {} : { body: '{}' }),
@@ -703,6 +707,7 @@ export class ArkmeChatRealtimeRuntime {
       acceptedAtMillis = this.now()
       const responseDateMillis = Date.parse(response.headers.get('date') ?? '')
       const scopedTeamHints = ['2','3'].includes(response.headers.get(ARKME_TEAM_HINT_VERSION_HEADER)??'')
+      const recallPolicyHints = response.headers.get(ARKME_RECALL_POLICY_VERSION_HEADER) === '1'
       const connectionStartedAtMillis = Number.isFinite(responseDateMillis) && responseDateMillis > 0
         ? responseDateMillis : undefined
       this.connected = true
@@ -723,10 +728,10 @@ export class ArkmeChatRealtimeRuntime {
         buffer += decoder.decode(next.value, { stream: true })
         const lines = buffer.split(/\r?\n/)
         buffer = lines.pop() ?? ''
-        for (const line of lines) this.acceptLine(line, session.userId, controller.signal, connectionStartedAtMillis, scopedTeamHints)
+        for (const line of lines) this.acceptLine(line, session.userId, controller.signal, connectionStartedAtMillis, scopedTeamHints, recallPolicyHints)
       }
       buffer += decoder.decode()
-      if (buffer !== '') this.acceptLine(buffer, session.userId, controller.signal, connectionStartedAtMillis, scopedTeamHints)
+      if (buffer !== '') this.acceptLine(buffer, session.userId, controller.signal, connectionStartedAtMillis, scopedTeamHints, recallPolicyHints)
       await reader.cancel().catch(() => undefined)
     } finally {
       controller.abort()
@@ -775,13 +780,15 @@ export class ArkmeChatRealtimeRuntime {
     connectionSignal: AbortSignal,
     connectionStartedAtMillis?: number,
     scopedTeamHints = false,
+    recallPolicyHints = false,
   ): void {
     if (connectionSignal.aborted) return
     const decodedTeam = decodeArkmeTeamNotificationDataLine(line)
     // Legacy IM coalesces general hints across sources. Only an acknowledged
     // v2 connection can claim that its locator covers the complete change.
-    const teamNotification = decodedTeam && !scopedTeamHints && decodedTeam.change
-      ? { ...decodedTeam, change: undefined } : decodedTeam
+    const isRecallPolicy = decodedTeam?.change?.kind === 'chat.recall-policy.changed' || decodedTeam?.change?.kind === 'team.recall-policy.changed'
+    const teamNotification = isRecallPolicy ? recallPolicyHints ? decodedTeam : undefined
+      : decodedTeam && !scopedTeamHints && decodedTeam.change ? { ...decodedTeam, change: undefined } : decodedTeam
     if (this.options.receiveStream) { this.options.receiveStream.onLine(line, connectionUserId, connectionSignal); return }
     const thoughtChanged = decodeArkmeChatThoughtChangedDataLine(line)
     const policyUpdated = decodeArkmeChatPolicyUpdatedDataLine(line)

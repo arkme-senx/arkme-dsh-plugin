@@ -52,6 +52,7 @@ import type { RecordingImportBatch } from './recording-workflow-contract.js'
 import {readProfileImage} from './services/profile-image.js'
 import type {ArkmeTeamProfile,ArkmeTeamProfileUpdate,ArkmeTeamProfileResult} from './team-profile-contract.js'
 import { ChatMessageSyncService } from './services/chat-message-sync-service.js'
+import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from './conversation-recall.js'
 import { UnifiedChatTimelineService } from './services/unified-chat-timeline-service.js'
 import { sendSelectedTextForward } from './services/selected-text-forward.js'
 import { readExcerptOriginal, matchExcerptOriginal } from './services/excerpt-original.js'
@@ -1049,6 +1050,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     })
     this.realtime.subscribeChatRealtime(event => {
       if (event.type === 'timeline-changed') void this.unifiedTimeline.invalidate(event.sourceKey, event.timelineItemKey, event.relationTerminal || event.changeKind === 'deleted')
+      else if (event.type === 'recall-policy-changed') void this.unifiedTimeline.refreshHint(event.sourceKey)
       else if (event.type === 'members-invalidated' || event.type === 'member-events-invalidated') void this.unifiedTimeline.invalidate(event.sourceKey)
       else if (event.type === 'sessions-delta') for (const update of event.updates) {
         if (update.sourceKey) void this.unifiedTimeline.refreshHint(update.sourceKey)
@@ -1559,6 +1561,7 @@ arkoImagesV1:true,
         teamMessageSnapshot: 1,
         teamHistoryV1: true,
         personalMessageActionsV2: true,
+        conversationRecallV1: true,
         teamPersonMentions: 1,
         teamMentionCandidates: 1,
         teamNotificationPoliciesV1: true,
@@ -2951,6 +2954,31 @@ recordingAnalysisV1: true,
   }
   async sharedRecordingDetail(detailRef: string, options: { sourceRef?: string; signal?: AbortSignal } = {}): Promise<ArkmeSharedRecordingPreview> {
     return await this.chat.sharedRecordingDetail(detailRef, options)
+  }
+
+  async recallPolicy(target: RecallTarget, signal?: AbortSignal): Promise<RecallPolicyState> {
+    if ('sourceRef' in target) return this.chat.recallPolicy(target.sourceRef, signal)
+    return await this.teamApp.execute('team.app.recall-policy.query', target, signal) as RecallPolicyState
+  }
+
+  async changeRecallPolicy(target: RecallTarget, command: RecallCommand, signal?: AbortSignal): Promise<RecallPolicyEvent> {
+    if ('sourceRef' in target) {
+      const { event, sourceKey } = await this.chat.changeRecallPolicy(target.sourceRef, command, signal)
+      this.realtime.emitChatClientEvent({ type: 'recall-policy-changed', revision: this.realtime.nextChatClientRevision(), sourceKey })
+      return event
+    }
+    const session = await this.runtime.requireSession()
+    const conversationKey = await this.teamApp.conversationKey(target.conversationRef, session.userId)
+    const result = await this.teamApp.execute('team.app.recall-policy.change', { ...target,
+      expectedAccountKey: this.runtime.config.environment + ':' + session.userId, command }, signal) as RecallPolicyEvent
+    this.realtime.emitChatClientEvent({ type: 'team-invalidated', revision: this.realtime.nextChatClientRevision(),
+      change: { kind: 'team.recall-policy.changed', conversationKeys: [conversationKey] } })
+    return result
+  }
+
+  async recallSnapshot(target: RecallSnapshotTarget, signal?: AbortSignal): Promise<RecallSnapshot> {
+    if ('sourceRef' in target) return this.chat.recallSnapshot(target.sourceRef, target.snapshotRef, signal)
+    return await this.teamApp.execute('team.app.recall-snapshot', target, signal) as RecallSnapshot
   }
 
   async changeChatMessage(sourceRef: string, actionRef: string, action: 'delete' | 'recall', signal?: AbortSignal) {

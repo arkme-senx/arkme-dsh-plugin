@@ -173,6 +173,14 @@ export function arkmeGroupBotBindingBody(
   return { subject_uid: source.ownerRef }
 }
 
+function groupOwnerProjection(kind: ArkmeSourceKind, bundle: Record<string, unknown>, viewer: number): Pick<ArkmeSourceItem, 'viewerIsGroupOwner'> {
+  if (kind !== 'group_chat') return {}
+  if (bundle.access_kind === 'team_delegation' || bundle.current_member === null) return { viewerIsGroupOwner: false }
+  const member = objectValue(bundle.current_member)
+  if (String(recordOwnerId(member.user_id)) !== String(viewer)) return {}
+  return { viewerIsGroupOwner: (member.role === 1 || member.role === 'owner') && (member.status === 1 || member.status === 'active') }
+}
+
 function arkmeChatDirectoryMetadataFromBundle(
   bundle: Record<string, unknown>,
   fallbackSubjectUid = '',
@@ -1837,6 +1845,7 @@ export class SourceService {
         sourceKey: await this.chatDirectorySourceKey(session.userId, uid),
         kind,
         directMessageAdmissionApplicable: sessionKind === 1 && numberValue(counterpart.user_id) > 0,
+        ...groupOwnerProjection(kind, bundle, session.userId),
         displayName,
         ...(kind === 'private_chat' && privateNickname !== '' ? { privateNickname } : {}),
         ...(kind === 'private_chat' && cached?.avatarRef !== undefined
@@ -2152,8 +2161,8 @@ export class SourceService {
     return `arkme-chat-source-v1.${digest}`
   }
 
-  async chatTimelineItemKey(userId: number, chatSessionUid: string, relationUid: string): Promise<string> {
-    const digest = createHmac('sha256', await this.runtime.stateStore.uniqueCode())
+  async chatTimelineItemKey(userId: number, chatSessionUid: string, relationUid: string, signingKey?: string): Promise<string> {
+    const digest = createHmac('sha256', signingKey ?? await this.runtime.stateStore.uniqueCode())
       .update(`chat-timeline-item-key-v1:${String(userId)}:${chatSessionUid.trim()}:${relationUid.trim()}`)
       .digest('base64url')
     return `arkme-chat-timeline-item-v1.${digest}`
@@ -2407,6 +2416,7 @@ export class SourceService {
       sourceKey: await this.chatDirectorySourceKey(session.userId, uid),
       kind,
       directMessageAdmissionApplicable: sessionKind === 1 && numberValue(counterpart.user_id) > 0,
+      ...groupOwnerProjection(kind, bundle, session.userId),
       displayName,
       ...(kind === 'private_chat' && privateNickname !== '' ? { privateNickname } : {}),
       ...(kind === 'private_chat' && Number.isSafeInteger(peerUserId) && peerUserId > 0 ? { peerUserId } : {}),

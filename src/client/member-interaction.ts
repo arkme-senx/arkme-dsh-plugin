@@ -8,7 +8,8 @@ import { tr } from './locale.js'
 export type MemberActionTarget = Pick<ArkmeConversationMemberItem, 'memberRef' | 'displayName' | 'isSelf'>
   & Partial<Omit<ArkmeConversationMemberItem, 'memberRef' | 'displayName' | 'isSelf'>>
 
-export function messageMemberTarget(item: ArkmeTimelineItem, known?: ArkmeConversationMemberItem): MemberActionTarget | undefined {
+export function messageMemberTarget(item: Pick<ArkmeTimelineItem, 'senderKind' | 'memberRef' | 'senderName' | 'isMe' | 'avatarRef'>,
+  known?: ArkmeConversationMemberItem): MemberActionTarget | undefined {
   if (item.senderKind === 'bot') return undefined
   if (known) return known
   if (!item.memberRef) return undefined

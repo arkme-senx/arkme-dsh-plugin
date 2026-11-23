@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { projectCommittedChatMessage, projectCommittedChatWindow, UnifiedTimelineLiveTail } from '../src/client/unified-timeline-live-tail.js'
+import { projectChatRecall, projectCommittedChatMessage, projectCommittedChatWindow, removeUnifiedTimelineItems,
+  UnifiedTimelineLiveTail, type ChatRecallNotice } from '../src/client/unified-timeline-live-tail.js'
 import { ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
 import { ConversationReadAckQueue } from '../src/client/conversation-read-ack-queue.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
@@ -13,6 +14,21 @@ const window = (sequences: number[]): ArkmeUnifiedTimelineWindow => ({ protocolV
     occurredAtMillis: sequence, orderTie: item(sequence).timelineOrderTie!, contentStatus: 'available', item: item(sequence), windowToken: 'confirmed' })),
   sources: CHAT_TIMELINE_SOURCES.map(source => ({ source, status: 'ready', itemCount: 0 })),
   windowTokens: ['confirmed'], olderHasMore: true, newerHasMore: false, hasMore: true, olderCursor: 'older' })
+
+it('keeps the recalled row in place when revocation arrives before the action result', () => {
+  const base = window([1, 2, 3])
+  const notice: ChatRecallNotice = {
+    kind: 'notice', text: '', eventId: 'event-2', source: 'messages', occurredAtMillis: 2, orderTie: '00000002',
+    contentStatus: 'available', recall: { own: false, timelineItemKey: 'relation-2' },
+  }
+  expect(projectChatRecall(base, notice, true)).toBe(base)
+  const revoked = removeUnifiedTimelineItems(base, new Set(['relation-2']))
+  const rows = [base.events[0], notice, base.events[2]]
+  expect(projectChatRecall(revoked, notice, true).events).toEqual(rows)
+  const confirmed = projectChatRecall(revoked, notice)
+  expect(confirmed.events).toEqual(rows)
+  expect(projectChatRecall(confirmed, notice)).toBe(confirmed)
+})
 
 describe('confirmed live tail', () => {
   it.each([2, 3])('recovers an existing image at version %s without advancing the sequence or replacing history', version => {

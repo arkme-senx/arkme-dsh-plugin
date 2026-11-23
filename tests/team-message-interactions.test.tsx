@@ -15,13 +15,13 @@ const message: TeamMessage = { ref: 'team-message-ref', key: 'm1', seq: 1, revis
   state: 'published', createdAt: 1, canEdit: false, canDelete: false, version: 1, contentStatus: 'available', media: [],
   localMarkRef: 'team-mark-ref', content: { text_content: '前缀选中的文字后缀', template_kind: 1 } }
 let root: Root, host: HTMLDivElement
-const openPerson = vi.fn(), recall = vi.fn(), selectMessage = vi.fn(), toggleMessage = vi.fn(), detail = vi.fn(), snapshot = vi.fn(), edit = vi.fn(), remove = vi.fn(), mark = vi.fn(async () => undefined), error = vi.fn()
+const openPerson = vi.fn(), recall = vi.fn(), recallDetail = vi.fn(), selectMessage = vi.fn(), toggleMessage = vi.fn(), detail = vi.fn(), snapshot = vi.fn(), edit = vi.fn(), remove = vi.fn(), mark = vi.fn(async () => undefined), error = vi.fn()
 const toolbar = () => document.querySelector('[role="toolbar"]')
 const labels = (node: Element | null) => [...node?.querySelectorAll('button') ?? []].map(b => b.textContent)
 function Fixture({ msg = message, includeToolbar = true, selecting = false, scopeControl, cloud = false, onReply }: { msg?: TeamMessage; includeToolbar?: boolean; selecting?: boolean; scopeControl?: ReactNode; cloud?: boolean; onReply?: (target: any, quote: any) => void }) {
   return <>{includeToolbar && <ArkmeMessageTextSelectionToolbar replySourceRef="team-conversation" onReply={onReply} onUnderline={mark} markStorage={cloud?'cloud':'local'} markScopeControl={scopeControl} />}
     <div data-arkme-message-selection-scope><TeamConversationMessage message={msg} conversationRef="team-conversation" avatar={<span />}
-      selecting={selecting} selected={selecting} onOpenPerson={openPerson} onSelect={selectMessage} onToggle={toggleMessage} onDetail={detail} onSnapshot={snapshot} writable showReceipts receiptStore={{subscribe:()=>()=>{},get:()=>emptyTeamReceipt,watch:()=>()=>{}} as unknown as TeamReceiptStore} busy={false} onRecall={recall} onEdit={edit} onReceipts={() => {}} onError={error} /></div></>
+      selecting={selecting} selected={selecting} onOpenPerson={openPerson} onSelect={selectMessage} onToggle={toggleMessage} onDetail={detail} onSnapshot={snapshot} writable showReceipts receiptStore={{subscribe:()=>()=>{},get:()=>emptyTeamReceipt,watch:()=>()=>{}} as unknown as TeamReceiptStore} busy={false} onRecall={recall} onRecallDetail={recallDetail} onEdit={edit} onReceipts={() => {}} onError={error} /></div></>
 }
 async function render(msg = message, includeToolbar = true) { await act(async () => root.render(<Fixture msg={msg} includeToolbar={includeToolbar} />)) }
 async function mouse(element: Element, type: string, button = 0) { await act(async () => { element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button })) }) }
@@ -209,25 +209,31 @@ it('recalls by server capability even without readable body, and renders termina
  expect(labels(document.querySelector('[role="menu"]'))).toEqual(['撤回'])
  await act(async()=>{(document.querySelector('[role="menu"] button') as HTMLButtonElement).click()})
  expect(recall).toHaveBeenCalledOnce()
+ const normalBubble = host.querySelector<HTMLElement>('.arkme-timed-bubble')!
+ const bubbleFill = normalBubble.style.background
+ const originalTime = normalBubble.querySelector('time')?.dateTime
  const recalled = {...message,own:true,state:'recalled',canRecall:false,contentStatus:'recalled',media:[]} satisfies TeamMessage
  await render(recalled)
  const notice = host.querySelector<HTMLElement>('article[data-team-message-key="m1"]')!
- expect(notice.textContent).toBe('你撤回了一条消息')
- expect(notice.style.textAlign).toBe('center')
- expect([notice.style.paddingTop, notice.style.paddingBottom]).toEqual(['9px','9px'])
- expect(notice.querySelector('.arkme-timed-bubble, time')).toBeNull()
+ const bubble = notice.querySelector<HTMLElement>('[role="button"]')!
+ expect(bubble.querySelector('[data-arkme-plain-text]')?.textContent).toBe('此消息已撤回')
+ expect(bubble.style.borderRadius).toBe(normalBubble.style.borderRadius)
+ expect(bubble.style.padding).toBe(normalBubble.style.padding)
+ expect(bubble.style.background).toBe(bubbleFill)
+ expect(bubble.querySelector('time')?.dateTime).toBe(originalTime)
+ expect(notice.getAttribute('data-arkme-conversation-row')).toBe('message:m1')
+ expect(notice.hasAttribute('data-arkme-read-sequence')).toBe(false)
  expect(host.textContent).not.toContain(message.content!.text_content)
- await mouse(notice.querySelector('button')!, 'click')
- expect(detail).toHaveBeenCalledOnce()
- const noticeButton = notice.querySelector('button')!
+ await mouse(bubble, 'contextmenu', 2)
+ expect(labels(document.querySelector('[role="menu"]'))).toEqual(['快记详情'])
+ await act(async () => document.querySelector<HTMLButtonElement>('[role="menu"] button')!.click())
+ expect(recallDetail).toHaveBeenCalledOnce()
+ expect(detail).not.toHaveBeenCalled()
  await act(async () => root.render(<Fixture msg={recalled} selecting />))
- expect(notice.querySelector('button')).toBe(noticeButton)
- expect(noticeButton.getAttribute('aria-disabled')).toBe('true')
+ expect(notice.querySelector('[role="button"]')).toBeNull()
  expect(notice.querySelector('[data-arkme-select-check]')).toBeNull()
- await mouse(noticeButton, 'click')
- expect(detail).toHaveBeenCalledOnce()
  await render({...recalled,own:false})
- expect(notice.textContent).toBe('用户撤回了一条消息')
+ expect(notice.querySelector('.arkme-recalled-bubble')?.getAttribute('aria-label')).toBe('用户撤回了一条消息')
 })
 
 it.each(['我的备注', '公开昵称', '昵称 {v0} <b>'])('uses the same resolved sender nickname %s before and after recall', async nickname => {
@@ -236,11 +242,13 @@ it.each(['我的备注', '公开昵称', '昵称 {v0} <b>'])('uses the same reso
  expect(host.querySelector('strong')?.textContent).toBe(nickname)
  await render({ ...named, state: 'recalled', contentStatus: 'recalled' }, false)
  const notice = host.querySelector('article')!
- expect(notice.textContent).toBe(`${nickname}撤回了一条消息`)
+ expect(notice.querySelector('strong')?.textContent).toBe(nickname)
+ expect(notice.querySelector('[data-arkme-plain-text]')?.textContent).toBe('此消息已撤回')
+ expect(notice.querySelector('.arkme-recalled-bubble')?.getAttribute('aria-label')).toBe(`${nickname}撤回了一条消息`)
  expect(notice.querySelector('b')).toBeNull()
  expect(host.textContent).not.toContain(message.content!.text_content)
  await render({ ...named, sender: { ...named.sender, nickname: '更新后的备注' }, state: 'recalled', contentStatus: 'recalled' }, false)
- expect(notice.textContent).toBe('更新后的备注撤回了一条消息')
+ expect(notice.querySelector('.arkme-recalled-bubble')?.getAttribute('aria-label')).toBe('更新后的备注撤回了一条消息')
 })
 
 it('shows a pending authority check separately from a confirmed unavailable or recalled message', async () => {
@@ -258,7 +266,7 @@ it('shows a pending authority check separately from a confirmed unavailable or r
   expect(host.textContent).toContain('内容当前不可用')
   expect(host.textContent).not.toContain('正在确认…')
   await render({...message,state:'recalled'}, false)
-  expect(host.textContent).toContain('用户撤回了一条消息')
+  expect(host.textContent).toContain('此消息已撤回')
   expect(host.textContent).not.toContain(message.content!.text_content)
 })
 

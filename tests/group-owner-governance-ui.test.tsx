@@ -46,7 +46,7 @@ describe('group owner governance UI', () => {
     mocks.callArkme.mockResolvedValue(result)
     const onWithdrawn = vi.fn()
     await act(async () => {
-      renderer = create(<ArkmeMessageWithdrawalDialog item={message} onClose={vi.fn()} onWithdrawn={onWithdrawn} />)
+      renderer = create(<ArkmeMessageWithdrawalDialog onSubmitting={vi.fn()} onUnavailable={vi.fn()} item={message} onClose={vi.fn()} onWithdrawn={onWithdrawn} />)
     })
     const text = JSON.stringify(renderer!.toJSON())
     expect(text).toContain('所有群成员都无法再查看')
@@ -64,7 +64,7 @@ describe('group owner governance UI', () => {
 
   it('preserves the selected team source when submitting owner withdrawal', async () => {
     mocks.callArkme.mockResolvedValue({ withdrawnAtMillis: 123, alreadyWithdrawn: false })
-    await act(async () => { renderer = create(<ArkmeMessageWithdrawalDialog item={message} sourceRef="original-team-source" onClose={vi.fn()} onWithdrawn={vi.fn()} />) })
+    await act(async () => { renderer = create(<ArkmeMessageWithdrawalDialog onSubmitting={vi.fn()} onUnavailable={vi.fn()} item={message} sourceRef="original-team-source" onClose={vi.fn()} onWithdrawn={vi.fn()} />) })
     await act(async () => { renderer!.root.findAllByType('button').find(node => node.children.includes('确认撤回'))!.props.onClick(); await Promise.resolve() })
     expect(mocks.callArkme).toHaveBeenCalledWith('source.message-withdraw', { sourceRef: 'original-team-source', messageWithdrawalRef: message.messageWithdrawalRef }, expect.any(AbortSignal))
   })
