@@ -30,19 +30,17 @@ export type MiniAppErrorCode =
 
 export interface ArrangementItem {
   arrangement_uid: string
-  version: number
-  title: string
-  description?: string
   status: ArrangementStatus
+  reminder_enabled: boolean
+  version: number
+  updated_at: number
+  title?: string
+  description?: string
   topic_uid?: string
-  record_uid?: string
   due_at?: number
   remind_at?: number
-  reminder_enabled: boolean
   reminder_state?: ArrangementReminderState
-  source_app?: string
-  created_at: number
-  updated_at: number
+  created_at?: number
 }
 
 export interface ArrangementWriteResult {
