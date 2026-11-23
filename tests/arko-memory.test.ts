@@ -7,13 +7,17 @@ import {
 } from '../src/arko-identity.js'
 import {
   ARKO_MEMORY_FALLBACK_ORDER,
+  ARKO_MEMORY_L1_SOURCE,
   ARKO_MEMORY_MAX_BODY_CHARS,
   ARKO_MEMORY_REFRESH_MILLIS,
   ARKO_MEMORY_SECTION,
   ArkoMemoryHolder,
   arkoMemoryPrompt,
+  isArkmeMemoryL1Message,
   registerArkoMemoryContext,
   type ArkoMemoryPorts,
+  type ArkoMemoryPreStepDecision,
+  type ArkoMemoryPreStepPayload,
 } from '../src/arko-memory-context.js'
 import { MemoryService, type ArkmeMemorySummarySnapshot } from '../src/services/memory-service.js'
 import {
@@ -569,5 +573,99 @@ describe('arkme_memory_save tool and live prompt refresh', () => {
     await expect(
       tool.execute({ memory_id: 'mem-2', action: 'correct' }, { signal: new AbortController().signal } as never),
     ).rejects.toThrow('reason')
+  })
+
+  it('injects per-turn L1 memory on step=1 via agent/pre-step, freezes on step>=2, and skips prior L1 blocks (R2-3)', async () => {
+    let preStepListener: ((payload: ArkoMemoryPreStepPayload, next: () => Promise<ArkoMemoryPreStepDecision>) => Promise<ArkoMemoryPreStepDecision>) | undefined
+    const fake = fakeContext(-1000)
+    const ctxWithPreStep = {
+      ...fake.ctx,
+      on: (event: 'agent/pre-step', listener: typeof preStepListener) => {
+        expect(event).toBe('agent/pre-step')
+        preStepListener = listener
+        return () => { preStepListener = undefined }
+      },
+    }
+    const readTurnContext = vi.fn(async () => ({
+      l1Items: [{
+        memoryId: 'm-crab',
+        path: 'self/preferences.md',
+        detailTier: 'overview',
+        inferred: false,
+        dateLabel: '2026-11',
+        content: '明确忌口：不吃甲壳类海鲜',
+        score: 0.91,
+        tokens: 20,
+      }],
+      degraded: false,
+    }))
+    const port = ports({ readTurnContext })
+    registerArkoMemoryContext(ctxWithPreStep as never, port.value)
+    await settle()
+    expect(preStepListener).toBeDefined()
+
+    const userMsg = { id: 'u1', role: 'user', content: [{ type: 'text', text: '今晚吃大闸蟹可以吗？' }] }
+    const derivedHistory = [
+      { id: 'old-l1', role: 'user', content: [{ type: 'text', text: 'old l1 should be filtered' }], source: ARKO_MEMORY_L1_SOURCE },
+      { id: 'h1', role: 'user', content: [{ type: 'text', text: '晚上同事聚餐' }] },
+      { id: 'h2', role: 'assistant', content: [{ type: 'text', text: '准备吃什么？' }] },
+    ]
+    const decision1 = await preStepListener!(
+      {
+        agent: { id: 'agent-1', session: { deriveMessages: () => derivedHistory } },
+        messages: [userMsg],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+      },
+      async () => ({ kind: 'enter', messages: [userMsg] }),
+    )
+    expect(readTurnContext).toHaveBeenCalledTimes(1)
+    expect(readTurnContext.mock.calls[0]![0]).toMatchObject({
+      sessionId: 'agent-1',
+      currentMessage: '今晚吃大闸蟹可以吗？',
+      recentTurns: [
+        { role: 'user', content: '晚上同事聚餐' },
+        { role: 'assistant', content: '准备吃什么？' },
+      ],
+    })
+    expect(decision1.kind).toBe('enter')
+    if (decision1.kind === 'enter') {
+      expect(decision1.messages).toHaveLength(2)
+      expect(isArkmeMemoryL1Message(decision1.messages[0])).toBe(true)
+      expect(JSON.stringify(decision1.messages[0]!.content)).toContain('不吃甲壳类海鲜')
+      expect(decision1.messages[1]).toBe(userMsg)
+    }
+
+    // step=2 (tool loop continuation) MUST NOT re-query readTurnContext.
+    const decision2 = await preStepListener!(
+      {
+        agent: { id: 'agent-1' },
+        messages: [userMsg],
+        turn: 1,
+        step: 2,
+        signal: new AbortController().signal,
+      },
+      async () => ({ kind: 'enter', messages: [userMsg] }),
+    )
+    expect(readTurnContext).toHaveBeenCalledTimes(1)
+    expect(decision2).toEqual({ kind: 'enter', messages: [userMsg] })
+
+    // Failure/timeout fails open with original user message.
+    readTurnContext.mockRejectedValueOnce(new Error('timeout'))
+    const decision3 = await preStepListener!(
+      {
+        agent: { id: 'agent-1' },
+        messages: [userMsg],
+        turn: 2,
+        step: 1,
+        signal: new AbortController().signal,
+      },
+      async () => ({ kind: 'enter', messages: [userMsg] }),
+    )
+    expect(decision3).toEqual({ kind: 'enter', messages: [userMsg] })
+
+    fake.dispose()
+    expect(preStepListener).toBeUndefined()
   })
 })
