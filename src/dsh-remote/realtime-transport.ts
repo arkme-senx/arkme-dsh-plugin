@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { DshRemoteError } from './errors.js'
+import { asDshRemoteError, DshRemoteError } from './errors.js'
 import type {
   DshRemoteCapability,
   DshRemotePublishDirection,
@@ -389,7 +389,14 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
             failed(error) // Only logical consumers recover their active data.
             await subscribe()
           }
-        })().catch(error => { if (!controller.signal.aborted) failed(error) }).finally(() => { replaying = false })
+        })().catch(error => {
+          if (controller.signal.aborted) return
+          if (input.target.sessionChannel) {
+            this.failConnection(asDshRemoteError(error), false)
+          } else {
+            failed(error)
+          }
+        }).finally(() => { replaying = false })
       }, receive: (frame: ServerFrame) => {
         const next = frame.seq as number
         if (next <= sequence) return
