@@ -260,6 +260,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   private readonly listeners = new Set<(status: DshRemoteStatus) => void>()
   private runtime: DshRemoteRuntimeProjection | undefined
   private accountGeneration = 0
+  private accountInitialized = false
   private projectionController = new AbortController()
   private accountId: string | undefined
   private clientId = 0
@@ -615,7 +616,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
       return
     }
     const accountId = String(session.userId)
-    if (this.accountId === accountId && this.clientId === session.clientId && this.runtime !== undefined) {
+    if (this.accountInitialized && this.accountId === accountId && this.clientId === session.clientId && this.runtime !== undefined) {
       await this.ensureAutomaticConnection()
       if (this.turnUpload === undefined && this.turnUploadActivationFlight === undefined
         && this.now() >= this.nextTurnUploadActivationAt) {
@@ -633,19 +634,20 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     this.accountGeneration += 1
     this.projectionController = new AbortController()
     await this.adoptExistingSessions(accountId)
+    const accountKey = await this.options.secretBroker.ledgerKey(accountId)
+    this.ledger = await this.options.ledgerForAccount(accountId, accountKey)
+    this.sessionLedger = this.options.sessionChannel?.ledgerForAccount?.(accountId, accountKey)
     this.runtime = await this.options.runtimeStore.activateRuntime({
       accountId,
       profileRef: this.options.profileRef,
       capabilities: this.capabilities(),
       nowMillis: this.now(),
     })
-    const accountKey = await this.options.secretBroker.ledgerKey(accountId)
-    this.ledger = await this.options.ledgerForAccount(accountId, accountKey)
-    this.sessionLedger = this.options.sessionChannel?.ledgerForAccount?.(accountId, accountKey)
     this.sessionLedger?.cleanup({ retentionMillis: 7 * 24 * 60 * 60_000, maxCommands: 10_000 })
     await this.reconcileUnsettled()
     if (this.sessionLedger) await this.reconcileUnsettled(this.sessionLedger)
     this.ledger.cleanup({ retentionMillis: 7 * 24 * 60 * 60_000, maxCommands: 10_000 })
+    this.accountInitialized = true
     await this.ensureAutomaticConnection()
     this.startTurnUploadActivation(accountId, this.runtime, accountKey)
     this.bump()
@@ -965,7 +967,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   }
 
   private async ensureAutomaticConnection(): Promise<void> {
-    if (this.accountId === undefined || this.runtime === undefined) return
+    if (!this.started || !this.accountInitialized || this.accountId === undefined || this.runtime === undefined) return
     if (this.connected) {
       this.scheduleProjectionSnapshot()
       return
@@ -1020,6 +1022,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   }
 
   private async deactivateAccount(): Promise<void> {
+    this.accountInitialized = false
     this.accountGeneration += 1
     this.projectionController.abort()
     this.backgroundProjectionFlight = undefined
@@ -1510,6 +1513,8 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     this.connectionError = remote
     this.connected = false
     this.serviceLeaseGeneration = 0
+    // An ACK already resolved by the transport can still arrive at the Host after disconnect.
+    this.connectionController?.abort(remote)
     this.sessionChannel?.close(); this.sessionChannel = undefined
     if (this.stableConnectionTimer !== undefined) clearTimeout(this.stableConnectionTimer)
     this.stableConnectionTimer = undefined
@@ -1618,6 +1623,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
       },
       onFatal: error => { this.projectionError = asDshRemoteError(error); this.bump() },
     })
+    let sessionChannel: DshSessionChannelHost | undefined
     try {
       // Compatibility listeners share this socket but cannot hold the stable
       // account channel hostage when no legacy subscriber is present.
@@ -1627,7 +1633,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
       else await manager.prepare()
       signal.throwIfAborted()
       if (this.options.sessionChannel) {
-        const sessions = this.sessionChannel = new DshSessionChannelHost({ transport: this.options.realtime,
+        sessionChannel = this.sessionChannel = new DshSessionChannelHost({ transport: this.options.realtime,
           target: { runtimeRef: backendRuntimeRef, hostProfileRef: this.options.profileRef, hostClientRef: this.options.hostClientRef, hostLeaseGeneration: 0 },
           ...this.options.sessionChannel,
           onDiagnostic: (event, fields) => this.diagnostic(event, { user_id: accountId, ...fields }),
@@ -1654,16 +1660,17 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
             { expectedHostGeneration: this.runtime!.hostGeneration, nowMillis: Date.now() })
             return (await this.dispatchWrite(envelope, native)).value
           }, failed: error => { this.projectionError = asDshRemoteError(error); this.bump() } })
-        await sessions.start()
+        await sessionChannel.start()
       }
+      signal.throwIfAborted()
       const registered = await this.options.realtime.registerHost({
         runtimeRef: backendRuntimeRef,
         capabilities: this.runtime.capabilities,
         signal,
       })
-      manager.activate(registered.serviceLeaseGeneration)
-      this.sessionChannel?.activate(registered.serviceLeaseGeneration)
       signal.throwIfAborted()
+      manager.activate(registered.serviceLeaseGeneration)
+      sessionChannel?.activate(registered.serviceLeaseGeneration)
       this.channelManager = manager
       this.serviceLeaseGeneration = registered.serviceLeaseGeneration
       this.connected = true
@@ -1682,7 +1689,10 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
       }
       this.bump()
     } catch (error) {
-      this.sessionChannel?.close(); this.sessionChannel = undefined
+      if (this.sessionChannel === sessionChannel) {
+        this.sessionChannel = undefined
+        sessionChannel?.close()
+      }
       if (!signal.aborted) await this.options.realtime.disconnect()
       await manager.close()
       throw error

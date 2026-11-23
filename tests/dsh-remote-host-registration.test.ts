@@ -1000,6 +1000,62 @@ describe('Host login-only registration lifecycle', () => {
     await host.stop()
   })
 
+  it('reconnects when the socket closes as the Host registration is acknowledged', async () => {
+    vi.useFakeTimers()
+    const { host, realtime, diagnostics } = await fixture()
+    const register = vi.spyOn(realtime, 'registerHost').mockImplementationOnce(async () => {
+      realtime.emitDisconnect(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'socket closed', true))
+      return { serviceLeaseGeneration: 9 }
+    })
+    try {
+      await host.start()
+      expect(host.getStatus().connected).toBe(false)
+      expect(diagnostics.mock.calls.filter(([phase]) => phase === 'host_registered')).toHaveLength(0)
+
+      await vi.advanceTimersByTimeAsync(1_000)
+      vi.useRealTimers()
+      await vi.waitFor(() => { expect(host.getStatus().connected).toBe(true) })
+      expect(register).toHaveBeenCalledTimes(2)
+      expect(diagnostics.mock.calls.filter(([phase]) => phase === 'host_registered')).toHaveLength(1)
+    } finally { await host.stop() }
+  })
+
+  it('keeps the new session channel when an aborted registration finishes late', async () => {
+    vi.useFakeTimers()
+    const { host, realtime, diagnostics } = await fixture({ sessionChannel: { epoch: () => 1, native: vi.fn() } })
+    const registering = Promise.withResolvers<AbortSignal>()
+    const lateAck = Promise.withResolvers<{ serviceLeaseGeneration: number }>()
+    const register = vi.spyOn(realtime, 'registerHost').mockImplementationOnce(async input => {
+      registering.resolve(input.signal)
+      return lateAck.promise
+    })
+    const internal = host as unknown as { sessionChannel?: object }
+    const start = host.start()
+    try {
+      const oldSignal = await registering.promise
+      realtime.emitDisconnect(new DshRemoteError('REMOTE_TRANSPORT_FAILED', 'socket closed', true))
+      expect(oldSignal.aborted).toBe(true)
+      await start
+
+      await vi.advanceTimersByTimeAsync(1_000)
+      vi.useRealTimers()
+      await vi.waitFor(() => { expect(host.getStatus().connected).toBe(true) })
+      const currentChannel = internal.sessionChannel
+      expect(currentChannel).toBeDefined()
+
+      lateAck.resolve({ serviceLeaseGeneration: 8 })
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(internal.sessionChannel).toBe(currentChannel)
+      expect(host.getStatus().connected).toBe(true)
+      expect(register).toHaveBeenCalledTimes(2)
+      expect(diagnostics.mock.calls.filter(([phase]) => phase === 'host_registered')).toHaveLength(1)
+    } finally {
+      lateAck.resolve({ serviceLeaseGeneration: 8 })
+      await start
+      await host.stop()
+    }
+  })
+
   it('does not reconnect a non-retryable transport failure', async () => {
     vi.useFakeTimers()
     const { host, realtime } = await fixture()
@@ -1707,3 +1763,34 @@ for (const dshRejected of [false, true]) {
     } finally { await f.host.stop() }
   })
 }
+
+it('retries the command ledger before registering a partially initialized account', async () => {
+  const getKey = vi.spyOn(DshRemoteRuntimeSecretBroker.prototype, 'ledgerKey')
+    .mockRejectedValueOnce(new Error('simulated temporary Keychain read failure'))
+  const { host, realtime, adapter } = await fixture()
+  const prompt = vi.spyOn(adapter, 'prompt').mockResolvedValue({ accepted: true })
+  const capabilities = adapter.capabilities()
+  vi.spyOn(adapter, 'capabilities').mockReturnValue([...capabilities, 'session.prompt'])
+  const internal = host as unknown as { ledger?: DshRemoteCommandLedger; syncSession(): Promise<void> }
+  try {
+    await host.start()
+    expect(host.getStatus()).toMatchObject({ connected: false, unavailableReason: 'simulated temporary Keychain read failure' })
+    expect(realtime.calls).not.toContain('register')
+    await internal.syncSession()
+    expect(realtime.calls).toContain('register')
+    expect(host.getStatus().connected).toBe(true)
+    expect(internal.ledger?.isOpen).toBe(true)
+    const reply = await host.dispatchAuthorizedRequest({
+      protocol: 'dsh.remote', protocol_major: 1, kind: 'request', request_ref: 'analysis-prompt',
+      host_generation: 1, issued_at: 2_000, execute_before: 12_000,
+      operation: 'session.prompt', body: { session_ref: 'session-01', mode: 'queue', content: { type: 'text', text: 'test' } },
+    }, {
+      serviceLeaseGeneration: 9, metadata: { senderRole: 'controller', runtimeRef: 'runtime-01', targetHostLeaseGeneration: 9, acceptedAtMillis: 2_000 },
+    })
+    expect(reply).toMatchObject({ status: 'completed', result: { accepted: true } })
+    expect(prompt).toHaveBeenCalledOnce()
+  } finally {
+    getKey.mockRestore()
+    await host.stop()
+  }
+})
