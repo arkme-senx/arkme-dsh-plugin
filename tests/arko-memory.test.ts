@@ -175,6 +175,30 @@ describe('MemoryService', () => {
     expect(snap).toEqual({ facts: ['住在杭州', '旧服务器的事实'] })
   })
 
+  it('attaches [YYYY-MM] latest_evidence_at date anchors and excludes expired facts in summary', async () => {
+    const nov2026 = Date.UTC(2026, 10, 10, 10, 0, 0)
+    const oct2025 = Date.UTC(2025, 9, 1, 10, 0, 0)
+    const { runtime } = fakeRuntime(async path => {
+      if (path === '/api/v1/memory/list') {
+        return {
+          items: [
+            { memory_id: 'a', fact: '住在武汉', status: 'active', from_self: true, confidence: 0.95, latest_evidence_at: nov2026, first_evidence_at: oct2025 },
+            { memory_id: 'b', fact: '住在武汉', status: 'active', from_self: true, confidence: 0.90, latest_evidence_at: oct2025 },
+            { memory_id: 'c', fact: '以前住深圳', status: 'active', from_self: true, confidence: 0.90, first_evidence_at: oct2025 },
+            { memory_id: 'd', fact: '过期出差计划', status: 'active', from_self: true, confidence: 0.99, valid_until: Date.now() - 1000, latest_evidence_at: nov2026 },
+            { memory_id: 'e', fact: '无依据时间的事实', status: 'active', from_self: true, confidence: 0.80, snapshot_ts: nov2026 },
+          ],
+        }
+      }
+      throw new Error('v3 profile not generated yet')
+    })
+    const service = new MemoryService(runtime)
+    const snap = await service.memorySummarySnapshot()
+    expect(snap).toEqual({
+      facts: ['[2026-11] 住在武汉', '[2025-10] 以前住深圳', '无依据时间的事实'],
+    })
+  })
+
   it('extracts confirmed preview_items from Personal Profile V3 SnapshotView', async () => {
     const { runtime } = fakeRuntime(async path => {
       if (path === '/api/v1/memory/list') return { items: [] }

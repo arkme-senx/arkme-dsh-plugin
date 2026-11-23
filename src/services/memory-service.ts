@@ -8,6 +8,17 @@ const MEMORY_WRITE_MAX_FACTS = 5
 const MEMORY_WRITE_MAX_FACT_CHARS = 200
 const MEMORY_SUMMARY_LIST_LIMIT = 12
 const MEMORY_SUMMARY_MAX_FACTS = 8
+const MEMORY_EVIDENCE_ANCHOR_MIN_MS = 946_684_800_000 // 2000-01-01T00:00:00Z
+const MEMORY_ANCHOR_TZ_OFFSET_MS = 8 * 3600_000 // Asia/Shanghai (UTC+8)
+
+function formatEvidenceDateAnchor(latestEvidenceAt: number, firstEvidenceAt: number): string {
+  const anchor = latestEvidenceAt > 0 ? latestEvidenceAt : firstEvidenceAt
+  if (!Number.isFinite(anchor) || anchor < MEMORY_EVIDENCE_ANCHOR_MIN_MS) return ''
+  const date = new Date(anchor + MEMORY_ANCHOR_TZ_OFFSET_MS)
+  const year = date.getUTCFullYear()
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0')
+  return `[${year}-${month}]`
+}
 
 export type ArkmeMemoryLayer = 'long_term' | 'life_phase'
 
@@ -28,6 +39,8 @@ export interface ArkmeMemorySearchItem {
   fact: string
   confidence: number
   snapshotTs: number
+  firstEvidenceAt?: number
+  latestEvidenceAt?: number
   sourceType?: string
   scope?: string
   score?: number
@@ -72,6 +85,8 @@ function searchItemFromData(raw: unknown): ArkmeMemorySearchItem | undefined {
   const layer = stringValue(item.layer).trim() || 'long_term'
   const confidence = numberValue(item.confidence)
   const snapshotTs = numberValue(item.snapshot_ts)
+  const firstEvidenceAt = numberValue(item.first_evidence_at)
+  const latestEvidenceAt = numberValue(item.latest_evidence_at)
   const sourceType = optionalString(item.source_type)
   const scope = optionalString(item.scope)
   const score = typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : undefined
@@ -82,6 +97,8 @@ function searchItemFromData(raw: unknown): ArkmeMemorySearchItem | undefined {
     fact,
     confidence,
     snapshotTs,
+    ...(firstEvidenceAt > 0 ? { firstEvidenceAt } : {}),
+    ...(latestEvidenceAt > 0 ? { latestEvidenceAt } : {}),
     ...(sourceType === undefined ? {} : { sourceType }),
     ...(scope === undefined ? {} : { scope }),
     ...(score === undefined ? {} : { score }),
@@ -319,6 +336,7 @@ export class MemoryService {
       signal,
       false,
     )
+    const nowMs = Date.now()
     const rows = listValue(data.items)
       .map(raw => objectValue(raw))
       .filter(item => {
@@ -329,6 +347,9 @@ export class MemoryService {
         if (status !== '' && status !== 'active') return false
         // Sensitive facts (health, finances …) stay out of the always-on summary.
         if (stringValue(item.sensitivity).trim().toLowerCase() === 'sensitive') return false
+        // Expired facts must not enter the prompt even before background status transition runs.
+        const validUntil = numberValue(item.valid_until)
+        if (validUntil > 0 && validUntil <= nowMs) return false
         // Only facts about the user themself; facts about other people belong to search, not the summary.
         if (item.from_self === false) return false
         return cleanFactText(item.fact) !== ''
@@ -336,8 +357,8 @@ export class MemoryService {
       .sort((a, b) => {
         const confDiff = numberValue(b.confidence) - numberValue(a.confidence)
         if (Math.abs(confDiff) > 0.001) return confDiff
-        const timeA = Math.max(numberValue(a.last_seen_at), numberValue(a.snapshot_ts))
-        const timeB = Math.max(numberValue(b.last_seen_at), numberValue(b.snapshot_ts))
+        const timeA = Math.max(numberValue(a.latest_evidence_at), numberValue(a.last_seen_at), numberValue(a.snapshot_ts))
+        const timeB = Math.max(numberValue(b.latest_evidence_at), numberValue(b.last_seen_at), numberValue(b.snapshot_ts))
         return timeB - timeA
       })
 
@@ -348,7 +369,11 @@ export class MemoryService {
       const dedupeKey = fact.toLowerCase()
       if (seen.has(dedupeKey)) continue
       seen.add(dedupeKey)
-      facts.push(fact)
+      const anchor = formatEvidenceDateAnchor(
+        numberValue(row.latest_evidence_at),
+        numberValue(row.first_evidence_at),
+      )
+      facts.push(anchor === '' ? fact : `${anchor} ${fact}`)
       if (facts.length >= MEMORY_SUMMARY_MAX_FACTS) break
     }
     return facts
