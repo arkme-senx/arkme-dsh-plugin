@@ -412,20 +412,20 @@ describe('MiniApp P0 Mock Bridge & SDK Runtime (B14/B17/B-MSG-01/B-CAS-01/B-MIG-
 
     // 3. Automatic retry on rate_limited honoring retry_after_ms
     for (let i = 0; i < ARKME_MINIAPP_LIMITS.writeRatePerMinute; i++) {
-      await sdk.data.arrangement.create({ items: [{ title: `w-${i}` }] })
+      await sdk.data.arrangement.create({ items: [{ item_id: `i-${i}`, idempotency_key: `idem-${i}`, title: `w-${i}` }] })
     }
-    const retried = await sdk.data.arrangement.create({ items: [{ title: 'after-backoff' }] })
+    const retried = await sdk.data.arrangement.create({ items: [{ item_id: 'i-retry', idempotency_key: 'idem-retry', title: 'after-backoff' }] })
     expect(retried.items[0]?.status).toBe('succeeded')
     expect(sleptMs.length).toBe(1)
     expect(sleptMs[0]).toBeGreaterThan(0)
 
-    // 4. Host event subscription
+    // 4. Canonical iOS/OpenSpec host event envelope (`event` + `payload`) subscription
     const events: Array<Record<string, unknown>> = []
     const unsub = sdk.events.on('data.changed', (p) => events.push(p))
-    transport.emitHostEvent('data.changed', { domain: 'arrangement' })
+    transport.emitHostEvent('data.changed', { category: 'arrangement', entity_uids: ['arr_1'] })
     unsub()
-    transport.emitHostEvent('data.changed', { domain: 'ignored_after_unsub' })
-    expect(events).toEqual([{ domain: 'arrangement' }])
+    transport.emitHostEvent('data.changed', { category: 'ignored_after_unsub' })
+    expect(events).toEqual([{ category: 'arrangement', entity_uids: ['arr_1'] }])
 
     // 5. Timeout when host drops response (e.g., generation invalidated)
     const silentSdk = createMiniAppSDK(

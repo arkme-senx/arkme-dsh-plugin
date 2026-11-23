@@ -55,8 +55,8 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
   }
   const obj = raw as Record<string, unknown>
 
-  // Hard security rule: authors MUST NOT self-assign `id` / `extension_id`.
-  if ('id' in obj || 'extension_id' in obj) {
+  // Hard security rule: authors MUST NOT self-assign `id` / `extension_id` (case-insensitive).
+  if (Object.keys(obj).some((k) => { const l = k.toLowerCase(); return l === 'id' || l === 'extension_id' })) {
     errors.push({
       severity: 'error',
       code: 'manifest_forbids_self_id',
@@ -174,18 +174,36 @@ export function validateMiniAppArchiveEntry(params: {
   return null
 }
 
+function unescapeSVGEntities(text: string): string {
+  return text
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;/gi, '\t')
+    .replace(/&newline;/gi, '\n')
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
+      const cp = Number.parseInt(hex, 16)
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+    .replace(/&#([0-9]+);?/g, (_, dec: string) => {
+      const cp = Number.parseInt(dec, 10)
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+}
+
 export function validateMiniAppSVG(svgText: string, filePath: string): MiniAppValidationIssue[] {
   const issues: MiniAppValidationIssue[] = []
+  const decoded = unescapeSVGEntities(unescapeSVGEntities(svgText))
   const checks: Array<[string, RegExp, string]> = [
     ['svg_script_tag', /<\s*script\b/i, 'SVG 禁止包含 <script> 标签'],
     ['svg_foreign_object', /<\s*foreignObject\b/i, 'SVG 禁止包含 <foreignObject>'],
+    ['svg_animate_tag', /<\s*(?:animate|set|animateTransform|animateMotion)\b/i, 'SVG 禁止包含 SMIL 动画标签'],
+    ['svg_css_import', /@import\b/i, 'SVG 禁止包含 CSS @import'],
     ['svg_inline_event', /\bon[a-z]+\s*=/i, 'SVG 禁止包含内联事件属性 (on*=)'],
     ['svg_javascript_uri', /javascript\s*:/i, 'SVG 禁止包含 javascript: URI'],
     ['svg_external_href', /\b(?:xlink:)?href\s*=\s*["']\s*(?:https?:|\/\/|data:text\/html)/i, 'SVG 禁止引用外部 href'],
     ['svg_external_url', /url\s*\(\s*["']?\s*(?:https?:|\/\/)/i, 'SVG 禁止引用外部 CSS url()'],
   ]
   for (const [code, regex, message] of checks) {
-    if (regex.test(svgText)) {
+    if (regex.test(svgText) || regex.test(decoded)) {
       issues.push({ severity: 'error', code, path: filePath, message })
     }
   }
@@ -227,6 +245,7 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
   let extractedBytes = 0
   const detectedScopes = new Set<MiniAppPermissionScope>()
   const relativeFiles: string[] = []
+  const seenLowerPaths = new Set<string>()
 
   if (options?.archiveBytes !== undefined && options.archiveBytes > ARKME_MINIAPP_LIMITS.maxArchiveBytes) {
     errors.push({
@@ -256,6 +275,17 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
         errors.push(issue)
         continue
       }
+      const folded = rel.normalize('NFC').toLowerCase()
+      if (seenLowerPaths.has(folded)) {
+        errors.push({
+          severity: 'error',
+          code: 'archive_duplicate_path',
+          path: rel,
+          message: `存在重名、仅大小写或 Unicode 规范化不同的文件路径（APFS 不兼容）: ${rel}`,
+        })
+        continue
+      }
+      seenLowerPaths.add(folded)
       if (isDir) {
         walk(full, rel)
       } else {
@@ -296,7 +326,7 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       const html = readFileSync(full, 'utf8')
       const scriptTags = html.match(/<script\b[^>]*>/gi) ?? []
       for (const tag of scriptTags) {
-        if (!/\bsrc\s*=/i.test(tag)) {
+        if (!/(?:^|\s)src\s*=/i.test(tag)) {
           errors.push({ severity: 'error', code: 'html_inline_script_forbidden', path: rel, message: 'index.html 禁止包含内联 <script>（严格 CSP 不允许 unsafe-inline）' })
         }
       }

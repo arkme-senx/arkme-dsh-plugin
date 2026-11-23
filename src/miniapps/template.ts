@@ -75,6 +75,8 @@ export interface BridgeEnvelopeResponse {
   target: 'web'
   method?: string
   params?: Record<string, unknown>
+  event?: string
+  payload?: Record<string, unknown>
   result?: {
     ok: boolean
     data: unknown
@@ -197,12 +199,13 @@ export class MiniAppRuntimeClient {
   private handleIncoming(msg: BridgeEnvelopeResponse): void {
     if (!msg || msg.v !== 1 || msg.source !== 'host') return
     if (msg.type === 'event' || msg.type === 'capabilities') {
-      const name = msg.method ?? (msg.type === 'capabilities' ? 'capabilities.changed' : '')
+      const name = msg.type === 'event' ? (msg.event ?? msg.method ?? '') : (msg.method ?? 'capabilities.changed')
       const set = this.listeners.get(name)
       if (!set) return
+      const data = msg.type === 'event' ? (msg.payload ?? msg.params ?? {}) : (msg.params ?? {})
       for (const fn of set) {
         try {
-          fn(msg.params ?? {})
+          fn(data)
         } catch {
           // ignore
         }

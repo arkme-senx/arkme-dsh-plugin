@@ -125,8 +125,14 @@ export interface MiniAppBridgeResponseEnvelope<T = unknown> {
   id?: string
   source: 'host'
   target: 'web'
-  method: string
+  /** Set on `response` and `capabilities` envelopes. */
+  method?: string
+  /** Set on `capabilities` envelopes (and legacy mock events). */
   params?: T
+  /** Canonical event name on `event` envelopes (`data.changed`, `theme.changed`, `storage.migration_required`, `lifecycle.*`). */
+  event?: string
+  /** Canonical event payload on `event` envelopes. */
+  payload?: T
   result?: {
     ok: boolean
     data: T | null
