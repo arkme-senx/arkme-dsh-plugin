@@ -182,8 +182,9 @@ export function formatArkoMemoryL1Block(result: ArkmeMemoryContextResult | undef
     if (remaining < 16) break
     const body = sanitizeLine(item.content)
     if (body === '') continue
-    const datePrefix = item.dateLabel ? `[${sanitizeLine(item.dateLabel)}] ` : ''
-    const inferredPrefix = item.inferred ? '[推断] ' : ''
+    const dateLabel = item.dateLabel ? sanitizeLine(item.dateLabel) : ''
+    const datePrefix = dateLabel !== '' && !body.includes(dateLabel) ? `[${dateLabel}] ` : ''
+    const inferredPrefix = item.inferred && !body.includes('推断') ? '[推断] ' : ''
     const pathSuffix = item.path ? ` (path=${sanitizeLine(item.path)})` : ''
     const fullLine = `- ${datePrefix}${inferredPrefix}${clipChars(body, 140)}${pathSuffix}`
     const lineChars = [...fullLine].length + 1
