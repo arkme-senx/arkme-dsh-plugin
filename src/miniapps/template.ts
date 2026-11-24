@@ -117,6 +117,8 @@ interface HostGlobals {
 const MAX_STORAGE_BATCH_KEYS = 20
 const MAX_STORAGE_BATCH_BYTES = 192 * 1024
 const DEFAULT_TIMEOUT_MS = 10_000
+const AI_TIMEOUT_MS = 70_000
+const MODAL_TIMEOUT_MS = 120_000
 const MAX_RATE_LIMIT_RETRIES = 2
 const encoder = new TextEncoder()
 
@@ -305,7 +307,7 @@ export function aiComplete(params: {
   temperature?: number
   response_format?: 'text' | 'json_object'
 }): Promise<{ content: string; model: string; finish_reason?: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
-  return defaultClient.call('mp.ai.complete', params)
+  return defaultClient.call('mp.ai.complete', params, AI_TIMEOUT_MS)
 }
 
 export function topicList(params?: { limit?: number; page_cursor?: string }): Promise<{ items: Array<{ container: { kind: 'topic'; topic_uid: string }; parent_topic_uid?: string; title: string; display_path: string; created_at?: number }>; has_more: boolean; next_page_cursor?: string }> {
@@ -329,7 +331,7 @@ export function recordBatchGet(params: { record_uids: string[] }): Promise<{ ite
 }
 
 export function recordCreate(params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }): Promise<{ items: Array<{ item_id: string; record_uid: string; container: { kind: string; topic_uid?: string } }> }> {
-  return defaultClient.call('mp.data.record.create', params)
+  return defaultClient.call('mp.data.record.create', params, MODAL_TIMEOUT_MS)
 }
 `
 

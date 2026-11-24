@@ -274,6 +274,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     return init
   })
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState>()
+  const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
   const [confirmBusy, setConfirmBusy] = useState(false)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
@@ -290,6 +291,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     setTitle(session.name)
     setDiagEntries([])
     setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
     setGrantError('')
     const next: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
     for (const p of session.permissions) {
@@ -328,7 +330,24 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         ...(confirmationToken ? { confirmationToken } : {}),
       })
       if (res.requiresConfirmation && res.confirmation) {
-        setPendingConfirm({ prompt: res.confirmation, envelope, method, startedAt })
+        if (pendingConfirmRef.current !== undefined) {
+          pushDiag({ method, ok: false, code: 'confirmation_rejected', message: '已有待确认的高危操作', durationMs: Math.max(0, Date.now() - startedAt) })
+          if (typeof envelope.id === 'string') {
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: envelope.id,
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'confirmation_rejected', message: '已有待确认的高危操作' }, meta: {} },
+            })
+          }
+          return
+        }
+        const nextConfirm: PendingConfirmState = { prompt: res.confirmation, envelope, method, startedAt }
+        pendingConfirmRef.current = nextConfirm
+        setPendingConfirm(nextConfirm)
         return
       }
       if (res.reply) {
@@ -456,6 +475,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     if (!pendingConfirm) return
     const { envelope, method, startedAt } = pendingConfirm
     setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
     pushDiag({ method, ok: false, code: 'confirmation_rejected', message: '用户已取消高危操作', durationMs: Math.max(0, Date.now() - startedAt) })
     if (typeof envelope.id === 'string') {
       postReplyToIframe({
@@ -475,6 +495,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     const current = pendingConfirm
     setConfirmBusy(true)
     setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
     try {
       await executeHostBridge(current.envelope, current.method, current.startedAt, current.prompt.token)
     } finally {
