@@ -73,6 +73,7 @@ import { parseArkmeRecordReeditAttachments } from './record-reedit-contract.js'
 import type { ManagedOpenApiMcpController } from './openapi-mcp/controller.js'
 import type { TeamServicePort } from './services/team-service.js'
 import type { TeamCodexService } from './team-codex-service.js'
+import type { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
 
 const MAX_STANDARD_REQUEST_BYTES = 128 * 1024
 const MAX_MESSAGE_ACTION_REF_CHARS = 1024 * 1024
@@ -947,6 +948,7 @@ export interface ArkmeHostApiOptions {
   openApiMcpController?: Pick<ManagedOpenApiMcpController, 'status' | 'retry'>
   teamService?: TeamServicePort
   teamCodex?: TeamCodexService
+  miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime
 }
 
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {
@@ -1152,6 +1154,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         options.accountSessions?.(),
         options.teamCodex,
         options.migrationManager,
+        options.miniAppDesktopRuntime,
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1208,6 +1211,7 @@ export async function dispatchArkmeHostOperation(
   accountSessions?: DshAccountSessions,
   teamCodex?: TeamCodexService,
   migrationManager?: AppMigrationManager,
+  miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime,
 ): Promise<unknown> {
   if (operation.startsWith('device.lock.') && Object.keys(params).length !== 0) throw new ArkmePluginError('invalid-params', '锁定操作不接受验证结果或额外参数', false, 400)
   if (operation === 'explore.settings') return service.exploreSettings(params.module, requestSignal, {part:params.part,expectedAccountScope:params.expectedAccountScope})
@@ -3516,6 +3520,35 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       service,
       await requireExtensionManager(extensionManager).myList(),
     )
+    case 'miniapps.desktop.latest': {
+      return miniAppDesktopRuntime?.getLatestSession() ?? null
+    }
+    case 'miniapps.desktop.open': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const extensionId = stringParam(params, 'extensionId').trim()
+      const shareRef = stringParam(params, 'shareRef').trim()
+      if (extensionId === '') {
+        throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID', false, 400)
+      }
+      try {
+        return await miniAppDesktopRuntime.openCloud({
+          extensionId,
+          ...(shareRef === '' ? {} : { shareRef }),
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+      } catch (error) {
+        if (error instanceof ArkmePluginError) throw error
+        throw new ArkmePluginError(
+          'miniapp-desktop-open-failed',
+          error instanceof Error ? error.message : '打开小程序桌面体验失败',
+          true,
+          502,
+          { cause: error },
+        )
+      }
+    }
     case 'extensions.metadata.update': return await requireExtensionManager(extensionManager).updateMetadata({
       extensionId: stringParam(params, 'extensionId'),
       name: stringParam(params, 'name'),
