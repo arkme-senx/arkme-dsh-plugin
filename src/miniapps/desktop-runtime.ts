@@ -143,6 +143,11 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.collection.beginMigration': 'storage:private',
   'mp.collection.commitMigration': 'storage:private',
   'mp.collection.abortMigration': 'storage:private',
+  'mp.media.pickImage': 'media:pick',
+  'mp.media.pickVideo': 'media:pick',
+  'mp.media.takePhoto': 'media:camera',
+  'mp.media.scanCode': 'media:camera',
+  'mp.media.recordAudio': 'media:microphone',
   'mp.ai.complete': 'ai:complete',
   'mp.data.topic.list': 'topic:read',
   'mp.data.topic.resolve': 'topic:read',
@@ -632,7 +637,13 @@ function buildDesktopBridgeScript(sessionId: string): string {
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
       },
-      media: { pickImage: function () { return call('mp.media.pickImage', {}); } },
+      media: {
+        pickImage: function () { return call('mp.media.pickImage', {}); },
+        takePhoto: function () { return call('mp.media.takePhoto', {}); },
+        recordAudio: function (p) { return call('mp.media.recordAudio', p || {}); },
+        scanCode: function () { return call('mp.media.scanCode', {}); },
+        pickVideo: function (p) { return call('mp.media.pickVideo', p || {}); }
+      },
       storage: {
         get: storageGet,
         set: storageSet,

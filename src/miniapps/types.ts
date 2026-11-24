@@ -42,6 +42,8 @@ export type MiniAppPermissionScope =
   | 'arrangement:delete'
   | 'storage:private'
   | 'media:pick'
+  | 'media:camera'
+  | 'media:microphone'
   | 'ai:complete'
   | 'topic:read'
   | 'record:read'
