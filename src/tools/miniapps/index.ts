@@ -12,6 +12,7 @@ import {
   applyDeterministicManifestFixes,
   verifyMiniAppDirectory,
   writeMiniAppTemplateProject,
+  type ArkmeDesktopMiniAppRuntime,
   type MiniAppAuthedPost,
 } from '../../miniapps/index.js'
 
@@ -21,8 +22,9 @@ export const ARKME_MINIAPP_AUTHORING_PROMPT = [
   'When the user asks to create, edit, validate, or publish a Jiwo/Arkme mobile MiniApp (即我小程序), use the dedicated `arkme_miniapp_*` tools rather than the desktop Cordis extension tools:',
   '- `arkme_miniapp_scaffold`: create a buildable MiniApp template project inside the current workspace (relative `project_dir`). You may also author a zero-build static bundle directory directly containing `manifest.json`, `index.html`, `icon.png`, and local `./assets/*` files.',
   '- `arkme_miniapp_verify`: statically validate a built bundle directory (`manifest.json`, zero external URLs, no inline scripts, icon, size limits). Set `auto_fix_manifest=true` to apply safe deterministic manifest fixes.',
+  '- `arkme_miniapp_preview`: launch a live desktop experience session for either a local built bundle directory (`dist_dir`) or a published MiniApp (`extension_id`), returning a local `preview_url` with real `window.mp` bridge so the user can test UI and data immediately on Desktop.',
   '- `arkme_miniapp_list_mine`: list the signed-in user\'s existing MiniApps (`artifact_kind="arkme-miniapp"`) to obtain the exact `extension_id` (`mp-...`) when publishing an update.',
-  '- `arkme_miniapp_publish`: deterministically pack a verified bundle directory into a Contract v4 ZIP and publish it privately (`visibility="private"`) to Jiwo. Once published, tell the user to open Jiwo App → 探索 → 小程序 → 更多 to install and run it.',
+  '- `arkme_miniapp_publish`: deterministically pack a verified bundle directory into a Contract v4 ZIP and publish it privately (`visibility="private"`) to Jiwo. It automatically creates a live desktop experience session as well; tell the user they can click「市集 → 我的 → 体验」on Desktop immediately OR open Jiwo iOS App → 探索/下拉 → 小程序 to run it.',
   '',
   ARKME_MINIAPP_ARKO_SKILL_MD,
 ].join('\n')
@@ -101,6 +103,7 @@ export function registerArkmeMiniAppTools(
   post: MiniAppAuthedPost,
   profile: ArkmeToolProfile,
   fetchImpl: typeof fetch = fetch,
+  desktopRuntime?: ArkmeDesktopMiniAppRuntime,
 ): void {
   if (profile === 'disabled') return
 
@@ -196,6 +199,50 @@ export function registerArkmeMiniAppTools(
   }))
 
   ctx.tools.register(defineTool({
+    name: 'arkme_miniapp_preview',
+    description: 'Launch an immediate live Desktop experience session for a local built MiniApp bundle directory (dist_dir) or a published MiniApp (extension_id). Returns a local preview_url with real window.mp bridge so the user can test UI and data immediately on Desktop.',
+    parameters: {
+      dist_dir: { type: 'string', description: 'Relative path inside the current workspace to a built MiniApp bundle directory.' },
+      extension_id: { type: 'string', description: 'Optional published MiniApp ID (mp-<32hex>). When omitted with dist_dir, runs local preview; when provided alone, downloads and runs the published cloud package.' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      if (!desktopRuntime) {
+        throw new Error('桌面端小程序实时体验运行时暂不可用')
+      }
+      const extId = args.extension_id?.trim()
+      if (extId && !MINIAPP_ID_RE.test(extId)) {
+        throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${extId}`)
+      }
+      if (args.dist_dir?.trim()) {
+        const workspace = requireAgentWorkspace(exec as { agent?: Agent })
+        const targetDir = resolveWorkspaceMiniAppDir(workspace, args.dist_dir.trim(), { mustExist: true })
+        const session = await desktopRuntime.openLocal({
+          distDir: targetDir,
+          ...(extId ? { extensionId: extId } : {}),
+        })
+        return JSON.stringify({
+          ok: true,
+          ...session,
+          desktop_hint: '桌面端体验会话已就绪：可直接在桌面端市集 → 我的 → 体验中打开，或在浏览器访问 previewUrl 实时验证界面与接口数据。',
+        }, null, 2)
+      }
+      if (extId) {
+        const session = await desktopRuntime.openCloud({
+          extensionId: extId,
+          ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+        })
+        return JSON.stringify({
+          ok: true,
+          ...session,
+          desktop_hint: '桌面端体验会话已就绪：可直接在桌面端市集 → 体验中打开，或在浏览器访问 previewUrl 实时验证。',
+        }, null, 2)
+      }
+      throw new Error('请至少提供 dist_dir 或 extension_id 之一')
+    },
+  }))
+
+  ctx.tools.register(defineTool({
     name: 'arkme_miniapp_publish',
     description: 'Pack a verified Jiwo/Arkme MiniApp bundle directory into a deterministic Contract v4 ZIP and publish it privately (visibility="private") to the signed-in user\'s Jiwo account. Pass extension_id (mp-...) only when publishing a new version of an existing MiniApp.',
     parameters: {
@@ -218,10 +265,24 @@ export function registerArkmeMiniAppTools(
         ...(args.changelog?.trim() ? { changelog: args.changelog.trim() } : {}),
         ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
       })
+      let desktopPreview: { session_id: string; preview_url: string } | undefined
+      if (desktopRuntime) {
+        try {
+          const session = await desktopRuntime.openLocal({
+            distDir: targetDir,
+            extensionId: result.extension_id,
+            version: result.version,
+          })
+          desktopPreview = { session_id: session.sessionId, preview_url: session.previewUrl }
+        } catch {
+          // Non-fatal: publish already succeeded
+        }
+      }
       return JSON.stringify({
         ok: true,
         ...result,
-        install_hint: '已私有上架。现在打开即我 App → 探索 → 小程序 → 更多 → 我的小程序，即可一键安装使用。',
+        ...(desktopPreview ? { desktop_preview: desktopPreview } : {}),
+        install_hint: '已私有上架！现在可在桌面端「市集 → 我的」点击「体验」立即验证数据与界面，也可在即我移动端 App → 探索/下拉 → 小程序安装使用。',
       }, null, 2)
     },
   }))

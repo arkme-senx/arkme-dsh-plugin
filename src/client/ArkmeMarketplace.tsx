@@ -24,6 +24,8 @@ import { ArkmeExtensionAvatar } from './ArkmeExtensionAvatar.js'
 import { ArkmeExtensionPreviewGallery } from './ArkmeExtensionPreviewGallery.js'
 import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
 import { ArkmeExtensionEditDialog, type ArkmeExtensionEditFormValue } from './ArkmeExtensionEditDialog.js'
+import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
+import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 import {
   applyEditedMyExtension, nextExtensionEditMutation, saveExtensionEdit, type ExtensionEditMutation,
 } from './extension-edit-flow.js'
@@ -1299,6 +1301,15 @@ export function ArkmeExtensionAuthorPopover({
   </div>
 }
 
+export function isMiniAppArtifact(item: { artifact_kind?: string; extension_id?: string } | undefined): boolean {
+  if (!item) return false
+  return item.artifact_kind === 'arkme-miniapp' || (typeof item.extension_id === 'string' && item.extension_id.startsWith('mp-'))
+}
+
+export function extensionScopeLabel(item: { artifact_kind?: string; extension_id?: string } | undefined): '移动端小程序' | '桌面端插件' {
+  return isMiniAppArtifact(item) ? '移动端小程序' : '桌面端插件'
+}
+
 export function ExtensionCard({ item, installed, actionLabel, status, statusColor, installTask, actionBusy, onClick, onAction, onToggle, onPause, onResume, presentation = 'list' }: {
   item: ArkmeExtensionCatalogItem
   installed?: ArkmeInstalledExtensionView | undefined
@@ -1316,10 +1327,12 @@ export function ExtensionCard({ item, installed, actionLabel, status, statusColo
   presentation?: 'list' | 'community'
 }) {
   const metadata = extensionCardMetadata(item)
+  const miniApp = isMiniAppArtifact(item)
   if (presentation === 'community') {
     return <article
       style={styles.communityCard}
       data-extension-community-card="true"
+      data-extension-scope={miniApp ? 'miniapp' : 'desktop'}
       onMouseEnter={event => {
         event.currentTarget.style.background = colors.hover
         event.currentTarget.style.boxShadow = '0 6px 18px rgba(20, 24, 31, .07)'
@@ -1332,7 +1345,10 @@ export function ExtensionCard({ item, installed, actionLabel, status, statusColo
       <button type="button" style={styles.communityPrimary} title={item.name} aria-label={tr("查看扩展：{v0}", { v0: item.name })} onClick={onClick}>
         <ArkmeExtensionAvatar extensionId={item.extension_id} iconRef={item.icon_ref} size={34} />
         <span style={styles.communityTitleRow} data-extension-title-row="true">
-          <span style={styles.communityTitle}>{item.name}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <span style={styles.communityTitle}>{item.name}</span>
+            {miniApp && <span style={{ ...styles.stateBadge, background: colors.accentSoft, color: colors.accent, flex: 'none' }}>{tr("移动端小程序")}</span>}
+          </span>
           <ArkmeExtensionAuthorIdentity item={item} />
         </span>
       </button>
@@ -1340,13 +1356,17 @@ export function ExtensionCard({ item, installed, actionLabel, status, statusColo
   }
   return <div
     style={styles.card}
+    data-extension-scope={miniApp ? 'miniapp' : 'desktop'}
     onMouseEnter={event => { event.currentTarget.style.background = colors.hover }}
     onMouseLeave={event => { event.currentTarget.style.background = 'transparent' }}
   >
     <button type="button" style={styles.cardPrimary} onClick={onClick}>
       <ArkmeExtensionAvatar extensionId={item.extension_id} iconRef={item.icon_ref} />
       <span style={styles.cardBody}>
-        <span style={styles.name}>{item.name}</span>
+        <span style={styles.titleRow}>
+          <span style={styles.name}>{item.name}</span>
+          {miniApp && <span style={{ ...styles.stateBadge, background: colors.accentSoft, color: colors.accent }}>{tr("移动端小程序")}</span>}
+        </span>
         <span style={styles.description}>{item.description || '这个扩展还没有填写说明。'}</span>
         {metadata !== '' && <span style={styles.meta}>{metadata}</span>}
         {item.rating_summary !== undefined && <span style={styles.meta}>★ {extensionRatingLabel(item.rating_summary)}</span>}
@@ -1431,19 +1451,26 @@ export function ArkmeExtensionLifecycleRow({
   </article>
 }
 
-export function MyExtensionCard({ item, installed, toggleBusy = false, onPublish, onEdit, onOpen, onToggle }: {
+export function MyExtensionCard({ item, installed, toggleBusy = false, experienceBusy = false, onPublish, onEdit, onOpen, onExperience, onToggle }: {
   item: ArkmeMyExtensionItem
   installed?: ArkmeInstalledExtensionView | undefined
   toggleBusy?: boolean | undefined
+  experienceBusy?: boolean | undefined
   onPublish?(): void
   onEdit?(): void
 	onOpen?(): void
+  onExperience?(): void
   onToggle?(enabled: boolean): void
 }) {
   const action = myExtensionPrimaryAction(item)
   const version = displayVersion(item.published?.version ?? item.persisted?.version)
+  const miniApp = isMiniAppArtifact({
+    ...(item.published?.artifactKind === undefined ? {} : { artifact_kind: item.published.artifactKind }),
+    ...(item.published?.extensionId === undefined ? {} : { extension_id: item.published.extensionId }),
+  })
   return <div
     style={styles.card}
+    data-extension-scope={miniApp ? 'miniapp' : 'desktop'}
     onMouseEnter={event => { event.currentTarget.style.background = colors.hover }}
     onMouseLeave={event => { event.currentTarget.style.background = 'transparent' }}
   >
@@ -1452,6 +1479,10 @@ export function MyExtensionCard({ item, installed, toggleBusy = false, onPublish
       <span style={styles.titleRow}>
         <span style={styles.name}>{item.name}</span>
         <span style={styles.stateBadges}>
+          <span style={{
+            ...styles.stateBadge,
+            ...(miniApp ? { background: colors.accentSoft, color: colors.accent } : {}),
+          }}>{miniApp ? tr("移动端小程序") : tr("桌面端插件")}</span>
           {myExtensionBadges(item.states).map(label => <span key={label} style={styles.stateBadge}>{label}</span>)}
           {item.persisted?.artifactContractVersion === 3 && <span style={styles.stateBadge}>{tr("V3 原生")}</span>}
         </span>
@@ -1460,6 +1491,7 @@ export function MyExtensionCard({ item, installed, toggleBusy = false, onPublish
       {version !== '' && <span style={styles.meta}>{version}</span>}
     </span>
     <span style={styles.actionGroup}>
+		{miniApp && item.published !== undefined && onExperience !== undefined && <button data-arkme-feedback="primary" type="button" style={{ ...styles.installSmall, background: ARKME_EXTENSION_PRIMARY_ACTION_BG, color: ARKME_EXTENSION_PRIMARY_ACTION_FG }} disabled={experienceBusy} onClick={onExperience}>{experienceBusy ? tr("启动中…") : tr("体验")}</button>}
 		{item.published !== undefined && <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={onOpen}>{tr("详情")}</button>}
       {action !== undefined && <button data-arkme-feedback="neutral"
         type="button"
@@ -1743,6 +1775,10 @@ export function ArkmeMarketplace({
   const [loadingMoreDiscover, setLoadingMoreDiscover] = useState(false)
   const [loadMoreDiscoverError, setLoadMoreDiscoverError] = useState('')
   const [authorFilter, setAuthorFilter] = useState<MarketplaceAuthorFilter | undefined>(() => initialAuthorFilter)
+  const [scopeFilter, setScopeFilter] = useState<'all' | 'desktop' | 'miniapp'>('all')
+  const [miniAppPlayer, setMiniAppPlayer] = useState<{ session: DesktopMiniAppSessionSummary; shareUrl?: string }>()
+  const [miniAppOpeningId, setMiniAppOpeningId] = useState<string>()
+  const [latestMiniAppSession, setLatestMiniAppSession] = useState<DesktopMiniAppSessionSummary>()
   const [authorCardOpen, setAuthorCardOpen] = useState(false)
   const [authorActionBusy, setAuthorActionBusy] = useState(false)
   const [authorActionError, setAuthorActionError] = useState('')
@@ -2593,6 +2629,31 @@ export function ArkmeMarketplace({
     ? mergeExtensionDiscoverItems(discoverItems, publishedItems)
     : discoverItems)
     .filter(item => matchesQuery(item.name, item.description))
+    .filter(item => {
+      if (scopeFilter === 'all') return true
+      const miniApp = isMiniAppArtifact(item)
+      return scopeFilter === 'miniapp' ? miniApp : !miniApp
+    })
+  const openMiniAppExperience = async (extensionId: string, shareUrl?: string) => {
+    setInstallError('')
+    setMiniAppOpeningId(extensionId)
+    try {
+      const session = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', { extensionId })
+      setLatestMiniAppSession(session)
+      setMiniAppPlayer({ session, ...(shareUrl === undefined ? {} : { shareUrl }) })
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : '打开移动端小程序桌面体验失败')
+    } finally {
+      setMiniAppOpeningId(undefined)
+    }
+  }
+  useEffect(() => {
+    let active = true
+    void callArkme<DesktopMiniAppSessionSummary | null>('miniapps.desktop.latest')
+      .then((session) => { if (active && session) setLatestMiniAppSession(session) })
+      .catch(() => undefined)
+    return () => { active = false }
+  }, [tab])
   const visibleInstalled = installed.filter(item => matchesQuery(item.manifest.name, item.manifest.description))
   const visibleUpdates = actionableExtensionUpdates(updates).filter(item => {
     const local = installed.find(installedItem => installedItem.extensionId === item.extension_id)
@@ -2723,6 +2784,33 @@ export function ArkmeMarketplace({
         >×</button>
       </span>}
       <div style={styles.discoverControls}>
+        <div role="group" aria-label={tr("使用范围筛选")} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: 2, borderRadius: 9, border: `1px solid ${colors.border}`, background: colors.surface }}>
+          {([
+            ['all', tr('全部')],
+            ['desktop', tr('桌面端')],
+            ['miniapp', tr('移动端小程序')],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              data-marketplace-scope-filter={value}
+              aria-pressed={scopeFilter === value}
+              onClick={() => setScopeFilter(value)}
+              style={{
+                height: 28,
+                padding: '0 10px',
+                border: 0,
+                borderRadius: 7,
+                cursor: 'pointer',
+                font: 'inherit',
+                fontSize: 12,
+                fontWeight: scopeFilter === value ? 600 : 500,
+                background: scopeFilter === value ? colors.accentSoft : 'transparent',
+                color: scopeFilter === value ? colors.accent : colors.secondary,
+              }}
+            >{label}</button>
+          ))}
+        </div>
         <MarketplaceMenu
           ariaLabel={tr("扩展分类")}
           triggerLabel={tr("分类：{v0}", { v0: selectedCategoryName })}
@@ -2785,20 +2873,25 @@ export function ArkmeMarketplace({
       {!busy && error === '' && sharedDetail === undefined && (displayMode === 'page' || detail === undefined) && tab === 'discover' && <>
         <div style={displayMode === 'page' ? styles.communityGrid : undefined} data-extension-grid={displayMode === 'page' ? 'compact-auto-fill-directory' : undefined}>
         {visibleItems.map(item => {
-          const local = installed.find(installedItem => installedItem.extensionId === item.extension_id)
-          const action = extensionCatalogAction(item, local?.installedVersion)
+          const miniApp = isMiniAppArtifact(item)
+          const local = miniApp ? undefined : installed.find(installedItem => installedItem.extensionId === item.extension_id)
+          const action = miniApp
+            ? { label: miniAppOpeningId === item.extension_id ? '启动中…' : '体验', disabled: miniAppOpeningId === item.extension_id }
+            : extensionCatalogAction(item, local?.installedVersion)
           return <ExtensionCard
             key={item.extension_id}
             item={item}
             presentation={displayMode === 'page' ? 'community' : 'list'}
             {...(local === undefined || action.label === '更新' ? { actionLabel: action.label } : {})}
             {...(local === undefined ? {} : { installed: local })}
-            installTask={installTask?.extensionId === item.extension_id ? installTask : undefined}
-            actionBusy={actionBusyExtensionId === item.extension_id}
+            installTask={miniApp ? undefined : (installTask?.extensionId === item.extension_id ? installTask : undefined)}
+            actionBusy={miniApp ? miniAppOpeningId === item.extension_id : actionBusyExtensionId === item.extension_id}
             onClick={() => { void inspect(item.extension_id) }}
-            {...(action.disabled || (installTask !== undefined && !installTask.done)
-              ? {}
-              : { onAction: () => { void startInstall(extensionDirectInstallTarget(item)) } })}
+            {...(miniApp
+              ? { onAction: () => { void openMiniAppExperience(item.extension_id, item.share?.url) } }
+              : (action.disabled || (installTask !== undefined && !installTask.done)
+                ? {}
+                : { onAction: () => { void startInstall(extensionDirectInstallTarget(item)) } }))}
             {...(local === undefined ? {} : { onToggle: (enabled: boolean) => { void toggleEnabled(item.extension_id, enabled) } })}
             onPause={() => { void controlInstall('extensions.install.pause') }}
             onResume={() => { void controlInstall('extensions.install.resume') }}
@@ -2820,18 +2913,51 @@ export function ArkmeMarketplace({
             </div>)}
       </>}
       {!busy && error === '' && sharedDetail === undefined && (displayMode === 'page' || detail === undefined) && tab === 'mine' && <>
+        {latestMiniAppSession !== undefined && (
+          <div
+            data-latest-miniapp-banner="true"
+            style={{
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
+              marginBottom: 12, padding: '12px 14px', borderRadius: 12,
+              border: `1px solid ${colors.border}`, background: colors.accentSoft,
+            }}
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 13, fontWeight: 650, color: colors.text }}>
+                {tr('刚生成的移动端小程序「{v0}」已就绪', { v0: latestMiniAppSession.name })}
+              </div>
+              <div style={{ fontSize: 12, color: colors.secondary, marginTop: 2 }}>
+                v{latestMiniAppSession.version} · {tr('可直接在桌面端体验并实时查看 window.mp 接口诊断')}
+              </div>
+            </div>
+            <button
+              type="button"
+              data-arkme-feedback="primary"
+              style={{ ...styles.installSmall, background: ARKME_EXTENSION_PRIMARY_ACTION_BG, color: ARKME_EXTENSION_PRIMARY_ACTION_FG }}
+              onClick={() => setMiniAppPlayer({ session: latestMiniAppSession })}
+            >{tr('立即体验')}</button>
+          </div>
+        )}
         <ArkmeExtensionPublishHistory sdk={extensionSdk} onPublished={() => { setRestartNotice('扩展已发布。'); void load('mine', 'refresh') }} />
         {myExtensions.map(item => {
           const extensionId = item.published?.extensionId
-          const local = extensionId === undefined ? undefined : installed.find(candidate => candidate.extensionId === extensionId)
+          const miniApp = isMiniAppArtifact({
+            ...(item.published?.artifactKind === undefined ? {} : { artifact_kind: item.published.artifactKind }),
+            ...(extensionId === undefined ? {} : { extension_id: extensionId }),
+          })
+          const local = !miniApp && extensionId !== undefined ? installed.find(candidate => candidate.extensionId === extensionId) : undefined
           return <MyExtensionCard
             key={item.ownedRef}
             item={item}
+            experienceBusy={extensionId !== undefined && miniAppOpeningId === extensionId}
             {...(local === undefined ? {} : {
               installed: local,
               toggleBusy: actionBusyExtensionId === extensionId,
               onToggle: (enabled: boolean) => { void toggleEnabled(extensionId!, enabled) },
             })}
+            {...(miniApp && extensionId !== undefined ? {
+              onExperience: () => { void openMiniAppExperience(extensionId, item.published?.share?.url) },
+            } : {})}
             onPublish={() => { publishMutation.current = undefined; setPublishError(''); setPublishItem(item) }}
             onEdit={() => {
               editMutation.current = undefined; setEditError('')
@@ -2847,6 +2973,7 @@ export function ArkmeMarketplace({
 					name: item.name,
 					description: item.description,
 					visibility: published.visibility,
+					...(published.artifactKind === undefined ? {} : { artifact_kind: published.artifactKind }),
 					...(published.version === undefined ? {} : { version: published.version, latest_stable_version: published.version }),
 					...(published.iconRef === undefined ? {} : { icon_ref: published.iconRef }),
 					...(published.previewImages === undefined ? {} : { preview_images: published.previewImages }),
@@ -2979,7 +3106,21 @@ export function ArkmeMarketplace({
                   <div style={styles.cardBody}>
                     <div style={styles.detailTitleRow}>
                       <h3 style={styles.detailName}>{detail.name}</h3>
-                      {(detailInstalled !== undefined || detailPrimaryActionVisible) && <div
+                      <span style={{
+                        ...styles.stateBadge,
+                        ...(isMiniAppArtifact(detail) ? { background: colors.accentSoft, color: colors.accent } : {}),
+                      }}>{tr(extensionScopeLabel(detail))}</span>
+                      {isMiniAppArtifact(detail) ? (
+                        <div style={styles.detailTitleActions} data-extension-lifecycle-actions="title">
+                          <button
+                            data-arkme-feedback="primary"
+                            type="button"
+                            style={styles.primaryButton}
+                            disabled={miniAppOpeningId === detail.extension_id}
+                            onClick={() => { void openMiniAppExperience(detail.extension_id, detail.share?.url) }}
+                          >{miniAppOpeningId === detail.extension_id ? tr("启动中…") : tr("立即体验")}</button>
+                        </div>
+                      ) : ((detailInstalled !== undefined || detailPrimaryActionVisible) && <div
                         style={styles.detailTitleActions}
                         data-extension-lifecycle-actions="title"
                       >
@@ -3006,7 +3147,7 @@ export function ArkmeMarketplace({
                             onChange={enabled => { void toggleEnabled(detail.extension_id, enabled) }}
                           />
                         </div>}
-                      </div>}
+                      </div>)}
                     </div>
                     <ArkmeExtensionDetailMetrics item={detail} />
                     <ArkmeExtensionAuthorPopover
@@ -3021,7 +3162,7 @@ export function ArkmeMarketplace({
                       onOtherExtensions={openAuthorExtensions}
                       onWorld={openAuthorWorld}
                     />
-                    {detailPrimaryActionVisible && <div style={styles.detailAuditAction}>
+                    {!isMiniAppArtifact(detail) && detailPrimaryActionVisible && <div style={styles.detailAuditAction}>
                       <ArkmeExtensionAuditAction
                         extensionId={detail.extension_id}
                         busyExtensionId={auditBusyExtensionId}
@@ -3030,7 +3171,7 @@ export function ArkmeMarketplace({
                     </div>}
                   </div>
                 </div>
-                {detailInstallAction.disabled && detailInstalled === undefined && <div style={styles.detailHint}>{tr("该扩展的制品上传或发布尚未完成，目前没有可安装版本。")}</div>}
+                {!isMiniAppArtifact(detail) && detailInstallAction.disabled && detailInstalled === undefined && <div style={styles.detailHint}>{tr("该扩展的制品上传或发布尚未完成，目前没有可安装版本。")}</div>}
               </div>
               {detailHasPreviews && <div style={styles.detailPreview}>
                 <ArkmeExtensionPreviewGallery
@@ -3052,6 +3193,10 @@ export function ArkmeMarketplace({
               </div>
               <aside style={styles.detailFacts} aria-label={tr("扩展详细信息")}>
                 <h3 style={styles.detailSectionTitle}>{tr("详情")}</h3>
+                <section style={styles.detailSection}>
+                  <div style={styles.detailLabel}>{tr("使用范围")}</div>
+                  <div style={styles.detailValue}>{isMiniAppArtifact(detail) ? tr("移动端小程序（支持桌面端实时体验）") : tr("桌面端插件")}</div>
+                </section>
                 {detailInstalled !== undefined && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("已安装版本")}</div><div style={styles.detailValue}>{displayVersion(detailInstalled.installedVersion)}</div></section>}
                 {(detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version) !== undefined && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("市场最新版本")}</div><div style={styles.detailValue}>{displayVersion(detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version)}</div></section>}
                 {detail.created_at !== undefined && formatMarketplaceDate(detail.created_at) !== '' && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("创建时间")}</div><div style={styles.detailValue}>{formatMarketplaceDate(detail.created_at)}</div></section>}
@@ -3113,6 +3258,11 @@ export function ArkmeMarketplace({
       error={editError}
       onCancel={() => { if (!editBusy) { editMutation.current = undefined; setEditItem(undefined) } }}
       onSubmit={value => { void saveMyExtensionEdit(editItem, value) }}
+    />}
+    {miniAppPlayer !== undefined && <ArkmeMiniAppPlayerModal
+      session={miniAppPlayer.session}
+      {...(miniAppPlayer.shareUrl === undefined ? {} : { shareUrl: miniAppPlayer.shareUrl })}
+      onClose={() => { setMiniAppPlayer(undefined) }}
     />}
   </div>
   </section>

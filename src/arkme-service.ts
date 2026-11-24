@@ -4270,4 +4270,12 @@ recordingAnalysisV1: true,
   ): Promise<T> {
     return await this.runtime.extensionPost<T>(path, body, signal, options)
   }
+
+  /** Authenticated MiniApp runtime invoke against jotmo-backend `/api/v1/extensions/runtime/openapi/invoke`. */
+  async extensionRuntimeInvoke(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; result: unknown } | { ok: false; code: string; message: string; retry_after_ms?: number }> {
+    return await this.runtime.extensionRuntimeInvoke(body, signal)
+  }
 }
