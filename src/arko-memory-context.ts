@@ -212,6 +212,12 @@ export interface ArkoMemoryPorts {
     recentTurns: ArkmeMemoryContextTurn[]
     signal: AbortSignal
   }): Promise<ArkmeMemoryContextResult>
+  /**
+   * DSH `agent/pre-step` `enter.messages` adds durable request material that becomes retained
+   * session history. Keep disabled (default false) until DSH exposes a transient per-step prompt hook
+   * so L1 memory blocks never accumulate inside persistent chat history (Claude audit P1-9).
+   */
+  perTurnDurableL1Enabled?: boolean
   onAccountChange(listener: () => void): () => void
   onMemoryChanged?: (listener: (userId: number) => void) => () => void
 }
@@ -286,7 +292,7 @@ export function registerArkoMemoryContext(
       holder.invalidate(changedUserId)
       void refresh()
     }) ?? (() => undefined)
-    const stopPreStep = ctx.on && ports.readTurnContext
+    const stopPreStep = ports.perTurnDurableL1Enabled === true && ctx.on && ports.readTurnContext
       ? ctx.on('agent/pre-step', async (payload, next) => {
         // Wave 3 R2-3: Only inject per-turn L1 on step === 1; step >= 2 reuses the frozen turn context.
         if (payload.step !== 1 || payload.messages.length === 0 || payload.messages.some(isArkmeMemoryL1Message)) {
