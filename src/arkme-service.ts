@@ -4273,7 +4273,7 @@ recordingAnalysisV1: true,
     return await this.runtime.extensionPost<T>(path, body, signal, options)
   }
 
-  /** Authenticated MiniApp runtime invoke against jotmo-backend `/api/v1/extensions/runtime/openapi/invoke`. */
+  /** Authenticated MiniApp runtime invoke forwarded to the runtime client. */
   async extensionRuntimeInvoke(
     body: Record<string, unknown>,
     signal?: AbortSignal,

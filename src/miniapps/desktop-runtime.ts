@@ -80,7 +80,7 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.ai.complete': 'aiComplete',
   'mp.data.topic.list': 'listRecordContainers',
   'mp.data.topic.resolve': 'resolveRecordContainers',
-  'mp.data.record.query': 'queryRecordTimeline',
+  'mp.data.record.query': 'queryRecordsTimeline',
   'mp.data.record.search': 'searchRecords',
   'mp.data.record.batchGet': 'batchGetRecords',
   'mp.data.record.create': 'createRecords',
