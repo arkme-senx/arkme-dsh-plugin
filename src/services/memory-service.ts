@@ -228,6 +228,7 @@ export class MemoryService {
     const scope = options.scope?.trim()
     const session = await this.runtime.requireSession()
     const payload: Record<string, unknown> = {
+      scene: 'direct_self',
       query: normalizedQuery,
       top_k: rawTopK,
       intent: 'agent_grounding',

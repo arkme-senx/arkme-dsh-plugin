@@ -115,7 +115,7 @@ describe('MemoryService', () => {
     const result = await service.memorySearch('  咖啡偏好  ', { topK: 4, layer: 'long_term' })
     expect(calls).toEqual([{
       path: '/api/v1/memory/search',
-      body: { query: '咖啡偏好', top_k: 4, intent: 'agent_grounding', layer: 'long_term' },
+      body: { scene: 'direct_self', query: '咖啡偏好', top_k: 4, intent: 'agent_grounding', layer: 'long_term' },
       write: false,
     }])
     expect(result).toEqual({
@@ -292,7 +292,7 @@ describe('MemoryService', () => {
       }
       if (path === '/api/v1/memory/search') {
         return {
-          search_mode: 'doc_path',
+          search_mode: 'doc_open',
           items: [],
           doc: {
             path: 'self/preferences.md',
@@ -329,7 +329,7 @@ describe('MemoryService', () => {
 
     // Scheme B path open returns doc payload through arkme_memory_search.
     const searchRes = await service.memorySearch('self/preferences.md')
-    expect(searchRes.searchMode).toBe('doc_path')
+    expect(searchRes.searchMode).toBe('doc_open')
     expect(searchRes.doc?.path).toBe('self/preferences.md')
     const tool = createArkmeMemorySearchToolDefinition({
       memorySearch: async q => service.memorySearch(q),
@@ -339,7 +339,7 @@ describe('MemoryService', () => {
     })
     const raw = await tool.execute({ query: 'self/preferences.md' }, { signal: new AbortController().signal } as never)
     const parsed = JSON.parse(raw as string) as { search_mode: string; doc?: { path: string; content: string } }
-    expect(parsed.search_mode).toBe('doc_path')
+    expect(parsed.search_mode).toBe('doc_open')
     expect(parsed.doc?.path).toBe('self/preferences.md')
     expect(parsed.doc?.content).toContain('冰美式')
   })
@@ -601,7 +601,15 @@ describe('arkme_memory_save tool and live prompt refresh', () => {
       }],
       degraded: false,
     }))
-    const port = ports({ readTurnContext })
+    // Default production mode MUST NOT register agent/pre-step durable L1 injection (P1-9).
+    const defaultPort = ports({ readTurnContext })
+    registerArkoMemoryContext(ctxWithPreStep as never, defaultPort.value)
+    await settle()
+    expect(preStepListener).toBeUndefined()
+    fake.dispose()
+
+    // Explicit opt-in still exercises step=1 injection & step>=2 freeze.
+    const port = ports({ readTurnContext, perTurnDurableL1Enabled: true })
     registerArkoMemoryContext(ctxWithPreStep as never, port.value)
     await settle()
     expect(preStepListener).toBeDefined()
