@@ -52,6 +52,11 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
 9. **Personal Topics & Records (\`topic:read\`, \`record:read\`, \`record:write\`)**:
    - Locked records and private topics are ALWAYS excluded server-side.
    - \`mp.data.topic.list\` / \`resolve\` (\`topic:read\`), \`mp.data.record.query\` / \`search\` / \`batchGet\` (\`record:read\`), \`mp.data.record.create\` (\`record:write\`; each item requires \`item_id\`, \`idempotency_key\`, \`text_content\`, \`send_at\` in Unix ms; > 5 items triggers native confirmation).
+10. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
+   - Arkme Desktop has a built-in sandboxed MiniApp Player with real \`window.mp\` bridge, permission consent UI, high-risk confirmation modal, and live API diagnostic drawer.
+   - **NEVER** start an ad-hoc Node/Python/Vite HTTP server (\`http.createServer\`, \`127.0.0.1:xxxxx\`, \`vite preview\`) or export fake \`data.json\` snapshots when the user asks to preview or experience a MiniApp on Desktop.
+   - Instead, ALWAYS call \`arkme_miniapp_preview\` (with \`dist_dir\` or \`extension_id\`) or \`arkme_miniapp_publish\`, and instruct the user directly:
+     **「已准备好桌面端实时体验，请打开即我桌面端「市集 → 我的」，点击顶部「立即体验」快捷条或该小程序卡片上的「体验」按钮，即可在内置手机沙箱中确认权限、运行真实数据并展开底部「接口诊断」面板排查任何接口问题。」**
 
 ## Verification & Self-Heal Loop
 After every build, run \`npm run verify\` (\`verify-bundle\`). Fix every reported error code until \`ok: true\` before publishing via \`private\` push.
