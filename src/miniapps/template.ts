@@ -412,6 +412,9 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})pickImage\\\\b|['"]mp\\\\.media\\\\.pickImage['"]\`, 'g'), 'media:pick'],
   [new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete\\\\b|['"]mp\\\\.ai\\\\.complete['"]\`, 'g'), 'ai:complete'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})topic(?:\${dot})(?:list|resolve)\\\\b|['"]mp\\\\.data\\\\.topic\\\\.(?:list|resolve)['"]\`, 'g'), 'topic:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})(?:query|search|batchGet)\\\\b|['"]mp\\\\.data\\\\.record\\\\.(?:query|search|batchGet)['"]\`, 'g'), 'record:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})create\\\\b|['"]mp\\\\.data\\\\.record\\\\.create['"]\`, 'g'), 'record:write'],
 ]
 
 const detected = new Set()
