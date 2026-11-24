@@ -1,0 +1,464 @@
+export type ModelHubPlatformId = 'tencent-tokenhub' | 'aliyun-bailian' | 'volcengine-ark'
+
+export interface ModelHubCategory {
+  key: string
+  label: string
+  description: string
+  sort_order: number
+}
+
+export interface ModelHubSlot {
+  key: string
+  label: string
+  description: string
+  category: string
+  required_tags?: string[]
+  sort_order: number
+}
+
+export interface ModelHubPlatform {
+  platform: ModelHubPlatformId
+  display_name: string
+  short_name: string
+  docs_url: string
+  default_region: string
+  regions: string[]
+  supports_workspace?: boolean
+  setup_hint: string
+  connected: boolean
+  enabled: boolean
+  region: string
+  workspace_id?: string
+  key_fingerprint?: string
+  verified_at?: number
+  unlocked_model_count: number
+}
+
+export interface ModelHubChannelView {
+  platform: string
+  upstream_model: string
+  driver: string
+  submit_path?: string
+  poll_path?: string
+  payload_profile?: string
+  official_public_code?: string
+  official_points_enabled: boolean
+  official_status: 'available' | 'coming_soon'
+  pricing_hint?: string
+  route: string
+  available: boolean
+  billing_source: 'official_points' | 'user_platform_key'
+}
+
+export interface ModelHubModel {
+  canonical_id: string
+  display_name: string
+  vendor: string
+  summary: string
+  primary_category: string
+  categories: string[]
+  capability_tags: string[]
+  input_modalities: string[]
+  output_modalities: string[]
+  context_tokens?: number
+  max_output_tokens?: number
+  max_duration_sec?: number
+  supports_streaming?: boolean
+  supports_tools?: boolean
+  supports_json?: boolean
+  available: boolean
+  channels_view: ModelHubChannelView[]
+}
+
+export interface ModelHubCustomModel {
+  uid: string
+  route: string
+  name: string
+  category: string
+  platform: string
+  driver: string
+  base_url?: string
+  upstream_model: string
+  submit_path?: string
+  poll_path?: string
+  payload_profile?: string
+  capability_tags?: string[]
+  key_configured: boolean
+  key_fingerprint?: string
+  disabled: boolean
+  available: boolean
+}
+
+export interface ModelHubPreferences {
+  capability_slots: Record<string, string>
+  skip_byok_video_check: boolean
+}
+
+export interface CatalogQueryResponse {
+  accountScope?: string
+  revision: number
+  categories: ModelHubCategory[]
+  slots: ModelHubSlot[]
+  platforms: ModelHubPlatform[]
+  models: ModelHubModel[]
+  custom_models: ModelHubCustomModel[]
+  preferences: ModelHubPreferences
+  official_enabled: boolean
+}
+
+export interface ModelHubPlatformSaveRequest {
+  expected_revision: number
+  platform: ModelHubPlatformId
+  region?: string
+  workspace_id?: string
+  api_key?: string
+  enabled?: boolean
+}
+
+export interface ModelHubPlatformTestRequest {
+  platform: ModelHubPlatformId
+  region?: string
+  workspace_id?: string
+  api_key?: string
+}
+
+export interface ModelHubPlatformTestResponse {
+  platform: string
+  reachable: boolean
+  status_code?: number
+  latency_ms: number
+  models_detected?: number
+  message: string
+}
+
+export interface ModelHubPlatformDeleteRequest {
+  expected_revision: number
+  platform: ModelHubPlatformId
+}
+
+export interface ModelHubCustomModelSaveRequest {
+  expected_revision: number
+  uid?: string
+  name: string
+  category: string
+  platform: string
+  driver: string
+  base_url?: string
+  upstream_model: string
+  submit_path?: string
+  poll_path?: string
+  payload_profile?: string
+  capability_tags?: string[]
+  api_key?: string
+  disabled?: boolean
+}
+
+export interface ModelHubCustomModelDeleteRequest {
+  expected_revision: number
+  uid: string
+}
+
+export interface ModelHubPreferencesSaveRequest {
+  expected_revision: number
+  preferences: ModelHubPreferences
+}
+
+export type ModelHubMediaAction =
+  | 'analyze_media'
+  | 'generate_image'
+  | 'generate_video'
+  | 'generate_music'
+  | 'synthesize_speech'
+  | 'transcribe_audio'
+
+export interface ModelHubMediaExecuteRequest {
+  job_uid?: string
+  operation_uid?: string
+  action: ModelHubMediaAction | string
+  route?: string
+  model_hint?: string
+  confirmed?: boolean
+  prompt?: string
+  negative_prompt?: string
+  question?: string
+  text?: string
+  lyrics?: string
+  style?: string
+  voice_id?: string
+  language?: string
+  format?: string
+  speed?: number
+  aspect_ratio?: string
+  resolution?: string
+  count?: number
+  duration_sec?: number
+  with_audio?: boolean
+  instrumental?: boolean
+  first_frame_image?: string
+  last_frame_image?: string
+  ref_images?: string[]
+  asset_refs?: string[]
+  audio_asset?: string
+}
+
+export interface ModelHubMediaJob {
+  job_uid: string
+  operation_uid?: string
+  action: string
+  route?: string
+  platform?: string
+  canonical_id?: string
+  upstream_model?: string
+  model_name?: string
+  billing_source?: string
+  title?: string
+  status: string
+  progress?: number
+  progress_pct?: number
+  result_text?: string
+  output_urls?: string[]
+  outputs?: Array<Record<string, unknown>>
+  assets?: Array<Record<string, unknown>>
+  error_message?: string
+  error_code?: string
+  created_at?: number
+  updated_at?: number
+  finished_at?: number
+  [key: string]: unknown
+}
+
+export interface ModelHubMediaConfirmation {
+  required?: boolean
+  reason?: string
+  summary?: string
+  message?: string
+  route?: string
+  model_name?: string
+  platform?: string
+  estimated_cost?: string
+  [key: string]: unknown
+}
+
+export interface ModelHubMediaGuidance {
+  message?: string
+  recommended_platforms?: string[]
+  settings_path?: string
+  [key: string]: unknown
+}
+
+export interface ModelHubMediaExecuteResponse {
+  status: string
+  async: boolean
+  job?: ModelHubMediaJob
+  confirmation?: ModelHubMediaConfirmation
+  guidance?: ModelHubMediaGuidance
+}
+
+export interface ModelHubMediaJobsQueryRequest {
+  job_uid?: string
+  refresh?: boolean
+  limit?: number
+}
+
+export interface ModelHubMediaJobsQueryResponse {
+  job?: ModelHubMediaJob
+  jobs?: ModelHubMediaJob[]
+}
+
+export interface ModelHubMediaJobCancelRequest {
+  job_uid: string
+}
+
+export interface ModelHubMediaJobCancelResponse {
+  job: ModelHubMediaJob
+}
+
+export interface ModelHubArkoCapability {
+  slot?: string
+  action?: string
+  label?: string
+  available?: boolean
+  route?: string
+  model_name?: string
+  platform?: string
+  billing_source?: string
+  [key: string]: unknown
+}
+
+export interface ModelHubArkoCapabilitiesResponse {
+  capabilities: ModelHubArkoCapability[]
+  prompt_block: string
+  connected_count: number
+}
+
+export const MODEL_HUB_CUSTOM_PLATFORM = 'custom-openai'
+
+export const MODEL_HUB_DEFAULT_CATEGORIES: readonly ModelHubCategory[] = [
+  { key: 'text', label: '文本对话', description: '通用对话、推理与工具调用模型', sort_order: 10 },
+  { key: 'multimodal_understand', label: '多模态理解', description: '图片、视频、音频与文档综合理解', sort_order: 20 },
+  { key: 'image_gen', label: '图片生成', description: '文生图、图生图与视觉创作', sort_order: 30 },
+  { key: 'video_gen', label: '视频生成', description: '文生视频、首尾帧生视频与音画同出', sort_order: 40 },
+  { key: 'speech', label: '语音模型', description: '语音合成（TTS）与语音识别（ASR）', sort_order: 50 },
+  { key: 'music_gen', label: '音乐生成', description: '作词作曲、人声歌曲与配乐生成', sort_order: 60 },
+]
+
+export const MODEL_HUB_DEFAULT_SLOTS: readonly ModelHubSlot[] = [
+  { key: 'slot.chat.main', label: '主对话 / Arko 主脑', description: '桌面端 Arko 与主对话默认使用的模型', category: 'text', required_tags: ['tools'], sort_order: 10 },
+  { key: 'slot.text.fast', label: '轻量后台文本', description: '标题生成、快记摘要与轻量后台任务', category: 'text', sort_order: 20 },
+  { key: 'slot.text.deep', label: '深度写作与分析', description: '长文写作、深度洞察与复杂分析任务', category: 'text', sort_order: 30 },
+  { key: 'slot.multimodal.understand', label: '多模态理解', description: '识图、视频内容分析与多模态问答', category: 'multimodal_understand', sort_order: 40 },
+  { key: 'slot.image.gen', label: '图片生成', description: '文生图与图像编辑', category: 'image_gen', sort_order: 50 },
+  { key: 'slot.video.gen', label: '视频生成', description: '文生视频与图生视频', category: 'video_gen', sort_order: 60 },
+  { key: 'slot.speech.tts', label: '语音合成', description: '文本转自然语音（TTS）', category: 'speech', required_tags: ['tts'], sort_order: 70 },
+  { key: 'slot.speech.asr', label: '语音识别', description: '音频转文字（ASR）', category: 'speech', required_tags: ['asr'], sort_order: 80 },
+  { key: 'slot.music.gen', label: '音乐生成', description: '歌曲与背景配乐生成', category: 'music_gen', sort_order: 90 },
+]
+
+export const MODEL_HUB_PLATFORM_LABELS: Record<string, string> = {
+  'tencent-tokenhub': '腾讯云 TokenHub',
+  'aliyun-bailian': '阿里云百炼',
+  'volcengine-ark': '火山方舟',
+  'custom-openai': '自定义 OpenAI 兼容端点',
+}
+
+export function defaultDriverForCategoryPlatform(category: string, platform: string): string {
+  if (category === 'text' || category === 'multimodal_understand') {
+    return 'openai_chat_compat'
+  }
+  if (category === 'image_gen') {
+    if (platform === 'volcengine-ark') return 'ark_images_sync'
+    if (platform === 'aliyun-bailian') return 'dashscope_multimodal_gen'
+    if (platform === 'tencent-tokenhub') return 'tokenhub_wand_async'
+    return 'openai_media_compat'
+  }
+  if (category === 'video_gen') {
+    if (platform === 'volcengine-ark') return 'ark_video_async'
+    if (platform === 'aliyun-bailian') return 'dashscope_aigc_async'
+    if (platform === 'tencent-tokenhub') return 'tokenhub_wand_async'
+    return 'ark_video_async'
+  }
+  if (category === 'speech') {
+    if (platform === 'aliyun-bailian') return 'dashscope_multimodal_gen'
+    if (platform === 'tencent-tokenhub') return 'tokenhub_audio_sync'
+    return 'openai_media_compat'
+  }
+  if (category === 'music_gen') {
+    return 'tokenhub_audio_sync'
+  }
+  return 'openai_chat_compat'
+}
+
+export function isPlatformKeyRoute(route: string): boolean {
+  return route.startsWith('platform-key/')
+}
+
+export function parsePlatformKeyRoute(route: string): { platform: string; canonicalId: string } | undefined {
+  if (!route.startsWith('platform-key/')) return undefined
+  const rest = route.slice('platform-key/'.length)
+  const slash = rest.indexOf('/')
+  if (slash <= 0 || slash >= rest.length - 1) return undefined
+  return { platform: rest.slice(0, slash), canonicalId: rest.slice(slash + 1) }
+}
+
+export function modelHubModelMatchesCategory(model: ModelHubModel, categoryKey: string): boolean {
+  if (!categoryKey) return true
+  if (model.primary_category === categoryKey) return true
+  return model.categories.includes(categoryKey)
+}
+
+function normalizedTagSet(tags: readonly string[] | undefined): Set<string> {
+  return new Set((tags ?? []).map(tag => tag.trim().toLowerCase()).filter(Boolean))
+}
+
+export function modelHubModelMatchesSlot(model: ModelHubModel, slot: ModelHubSlot): boolean {
+  if (!modelHubModelMatchesCategory(model, slot.category)) return false
+  if (!slot.required_tags || slot.required_tags.length === 0) return true
+  const modelTags = normalizedTagSet([
+    ...model.capability_tags,
+    ...model.input_modalities,
+    ...model.output_modalities,
+    ...(model.supports_tools ? ['tools'] : []),
+  ])
+  return slot.required_tags.every(tag => modelTags.has(tag.trim().toLowerCase()))
+}
+
+export function modelHubCustomMatchesSlot(custom: ModelHubCustomModel, slot: ModelHubSlot): boolean {
+  if (custom.category !== slot.category) return false
+  if (!slot.required_tags || slot.required_tags.length === 0) return true
+  const tags = normalizedTagSet([
+    ...(custom.capability_tags ?? []),
+    custom.driver,
+  ])
+  if (custom.driver.includes('tts')) tags.add('tts')
+  if (custom.driver.includes('asr')) tags.add('asr')
+  return slot.required_tags.every(tag => tags.has(tag.trim().toLowerCase()))
+}
+
+export function modelHubSlotForModel(
+  model: ModelHubModel,
+  slots: readonly ModelHubSlot[],
+  activeCategory?: string,
+): ModelHubSlot | undefined {
+  const ordered = [...slots].sort((a, b) => a.sort_order - b.sort_order)
+  if (activeCategory) {
+    const inActive = ordered.find(slot => slot.category === activeCategory && modelHubModelMatchesSlot(model, slot))
+    if (inActive) return inActive
+  }
+  const inPrimary = ordered.find(slot => slot.category === model.primary_category && modelHubModelMatchesSlot(model, slot))
+  if (inPrimary) return inPrimary
+  return ordered.find(slot => modelHubModelMatchesSlot(model, slot))
+    ?? ordered.find(slot => slot.category === (activeCategory || model.primary_category))
+}
+
+export function modelHubSlotForCustomModel(
+  custom: ModelHubCustomModel,
+  slots: readonly ModelHubSlot[],
+): ModelHubSlot | undefined {
+  const ordered = [...slots].sort((a, b) => a.sort_order - b.sort_order)
+  return ordered.find(slot => modelHubCustomMatchesSlot(custom, slot))
+    ?? ordered.find(slot => slot.category === custom.category)
+}
+
+export function modelHubPreferredRoute(model: ModelHubModel): string | undefined {
+  const availableChannels = model.channels_view.filter(channel => channel.available && channel.route)
+  if (availableChannels.length === 0) return undefined
+  const userKey = availableChannels.find(channel => channel.billing_source === 'user_platform_key')
+  return (userKey ?? availableChannels[0])?.route
+}
+
+export function modelHubPlatformForSetup(
+  model: ModelHubModel,
+  platforms: readonly ModelHubPlatform[],
+): ModelHubPlatform | undefined {
+  const byId = new Map(platforms.map(item => [item.platform as string, item]))
+  for (const channel of model.channels_view) {
+    if (channel.billing_source === 'user_platform_key' && !channel.available) {
+      const found = byId.get(channel.platform)
+      if (found) return found
+    }
+  }
+  for (const channel of model.channels_view) {
+    const found = byId.get(channel.platform)
+    if (found) return found
+  }
+  return platforms[0]
+}
+
+export function modelHubChannelSupportsDshChat(model: ModelHubModel, channel: ModelHubChannelView): boolean {
+  if (!channel.available || !channel.route) return false
+  if (channel.billing_source !== 'user_platform_key' || !isPlatformKeyRoute(channel.route)) return false
+  if (model.supports_streaming === false) return false
+  const isChatCategory = model.primary_category === 'text'
+    || model.primary_category === 'multimodal_understand'
+    || model.categories.includes('text')
+    || model.categories.includes('multimodal_understand')
+  if (!isChatCategory) return false
+  return !channel.driver || channel.driver === 'openai_chat_compat'
+}
+
+export function modelHubCustomSupportsDshChat(custom: ModelHubCustomModel): boolean {
+  if (custom.disabled || !custom.available || !custom.route) return false
+  const isChatCategory = custom.category === 'text' || custom.category === 'multimodal_understand'
+  if (!isChatCategory) return false
+  return custom.driver === 'openai_chat_compat'
+}

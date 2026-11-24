@@ -1631,6 +1631,7 @@ export interface ArkmeProviderCapabilities {
   environment: ArkmeEnvironment
   features: {
  accountModelsV1?:boolean
+ modelHubV1?:boolean
  aiPointsStatisticsV1?:boolean
 
     authStatus: true
@@ -4740,6 +4741,17 @@ export type ArkmePluginOperation =
   | 'models.usage.query'
   | 'models.connector.enroll'
   | 'models.directory'
+  | 'models.hub.catalog'
+  | 'models.hub.platform.save'
+  | 'models.hub.platform.test'
+  | 'models.hub.platform.delete'
+  | 'models.hub.custom.save'
+  | 'models.hub.custom.delete'
+  | 'models.hub.preferences.save'
+  | 'models.hub.media.execute'
+  | 'models.hub.media.jobs'
+  | 'models.hub.media.cancel'
+  | 'models.hub.arkoCapabilities'
   | 'billing.products'
   | 'membership.current'
   | 'membership.catalog'

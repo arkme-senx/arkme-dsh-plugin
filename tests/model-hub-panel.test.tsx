@@ -1,0 +1,627 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { CatalogQueryResponse } from '../src/model-hub.js'
+
+const mocks = vi.hoisted(() => ({ call: vi.fn() }))
+vi.mock('../src/client/api.js', () => ({ callArkme: mocks.call }))
+
+import { ModelHubPanel } from '../src/client/ModelHubPanel.js'
+import { ModelHubMediaCard } from '../src/client/ModelHubMediaCard.js'
+
+function makeCatalog(overrides: Partial<CatalogQueryResponse> = {}): CatalogQueryResponse {
+  return {
+    accountScope: 'prod:11',
+    revision: 1,
+    categories: [
+      { key: 'text', label: '文本对话', description: '通用文本对话', sort_order: 10 },
+      { key: 'multimodal_understand', label: '多模态理解', description: '识图理解', sort_order: 20 },
+      { key: 'image_gen', label: '图片生成', description: '画图', sort_order: 30 },
+      { key: 'video_gen', label: '视频生成', description: '生成视频', sort_order: 40 },
+      { key: 'speech', label: '语音模型', description: '语音合成与识别', sort_order: 50 },
+      { key: 'music_gen', label: '音乐生成', description: '歌曲生成', sort_order: 60 },
+    ],
+    slots: [
+      { key: 'slot.chat.main', label: '主对话 / Arko 主脑', description: '主对话模型', category: 'text', required_tags: ['tools'], sort_order: 10 },
+      { key: 'slot.text.fast', label: '轻量后台文本', description: '后台任务', category: 'text', sort_order: 20 },
+      { key: 'slot.text.deep', label: '深度写作与分析', description: '长文分析', category: 'text', sort_order: 30 },
+      { key: 'slot.multimodal.understand', label: '多模态理解', description: '多模态问答', category: 'multimodal_understand', sort_order: 40 },
+      { key: 'slot.image.gen', label: '图片生成', description: '文生图', category: 'image_gen', sort_order: 50 },
+      { key: 'slot.video.gen', label: '视频生成', description: '文生视频', category: 'video_gen', sort_order: 60 },
+      { key: 'slot.speech.tts', label: '语音合成', description: 'TTS', category: 'speech', required_tags: ['tts'], sort_order: 70 },
+      { key: 'slot.speech.asr', label: '语音识别', description: 'ASR', category: 'speech', required_tags: ['asr'], sort_order: 80 },
+      { key: 'slot.music.gen', label: '音乐生成', description: '配乐', category: 'music_gen', sort_order: 90 },
+    ],
+    platforms: [
+      {
+        platform: 'tencent-tokenhub',
+        display_name: '腾讯云 TokenHub',
+        short_name: 'TokenHub',
+        docs_url: 'https://cloud.tencent.com/tokenhub',
+        default_region: 'ap-beijing',
+        regions: ['ap-beijing', 'ap-shanghai'],
+        setup_hint: '在腾讯云 TokenHub 获取 API Key',
+        connected: true,
+        enabled: true,
+        region: 'ap-beijing',
+        key_fingerprint: 'sk-th...88aa',
+        unlocked_model_count: 9,
+      },
+      {
+        platform: 'aliyun-bailian',
+        display_name: '阿里云百炼',
+        short_name: '百炼',
+        docs_url: 'https://bailian.console.aliyun.com',
+        default_region: 'cn-beijing',
+        regions: ['cn-beijing', 'ap-southeast-1'],
+        supports_workspace: true,
+        setup_hint: '在百炼控制台创建 API Key',
+        connected: false,
+        enabled: false,
+        region: 'cn-beijing',
+        unlocked_model_count: 0,
+      },
+      {
+        platform: 'volcengine-ark',
+        display_name: '火山方舟',
+        short_name: '方舟',
+        docs_url: 'https://console.volcengine.com/ark',
+        default_region: 'cn-beijing',
+        regions: ['cn-beijing'],
+        setup_hint: '在火山方舟控制台创建 API Key',
+        connected: false,
+        enabled: false,
+        region: 'cn-beijing',
+        unlocked_model_count: 0,
+      },
+    ],
+    models: [
+      {
+        canonical_id: 'deepseek-v3',
+        display_name: 'DeepSeek V3',
+        vendor: 'DeepSeek',
+        summary: '主力对话模型',
+        primary_category: 'text',
+        categories: ['text'],
+        capability_tags: ['chat', 'tools'],
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        context_tokens: 128000,
+        supports_streaming: true,
+        supports_tools: true,
+        available: true,
+        channels_view: [
+          {
+            platform: 'official',
+            upstream_model: 'deepseek-v3',
+            driver: 'openai_chat_compat',
+            official_public_code: 'deepseek-v3',
+            official_points_enabled: true,
+            official_status: 'available',
+            pricing_hint: '2 积分/千字',
+            route: 'official/deepseek-v3',
+            available: true,
+            billing_source: 'official_points',
+          },
+          {
+            platform: 'tencent-tokenhub',
+            upstream_model: 'deepseek-v3',
+            driver: 'openai_chat_compat',
+            official_points_enabled: false,
+            official_status: 'coming_soon',
+            route: 'platform-key/tencent-tokenhub/deepseek-v3',
+            available: true,
+            billing_source: 'user_platform_key',
+          },
+        ],
+      },
+      {
+        canonical_id: 'qwen-max',
+        display_name: '通义千问 Max',
+        vendor: 'Alibaba',
+        summary: '深度推理与中文写作旗舰',
+        primary_category: 'text',
+        categories: ['text'],
+        capability_tags: ['writing'],
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        context_tokens: 128000,
+        available: false,
+        channels_view: [
+          {
+            platform: 'official',
+            upstream_model: 'qwen-max',
+            driver: 'openai_chat_compat',
+            official_points_enabled: false,
+            official_status: 'coming_soon',
+            route: 'official/qwen-max',
+            available: false,
+            billing_source: 'official_points',
+          },
+          {
+            platform: 'aliyun-bailian',
+            upstream_model: 'qwen-max',
+            driver: 'openai_chat_compat',
+            official_points_enabled: false,
+            official_status: 'coming_soon',
+            route: 'platform-key/aliyun-bailian/qwen-max',
+            available: false,
+            billing_source: 'user_platform_key',
+          },
+        ],
+      },
+      {
+        canonical_id: 'seedance-pro',
+        display_name: 'Seedance 1.0 Pro',
+        vendor: 'ByteDance',
+        summary: '高质量电影视频生成',
+        primary_category: 'video_gen',
+        categories: ['video_gen'],
+        capability_tags: ['video', 't2v'],
+        input_modalities: ['text', 'image'],
+        output_modalities: ['video'],
+        max_duration_sec: 10,
+        available: false,
+        channels_view: [
+          {
+            platform: 'volcengine-ark',
+            upstream_model: 'seedance-1-0-pro',
+            driver: 'ark_video_async',
+            official_points_enabled: false,
+            official_status: 'coming_soon',
+            route: 'platform-key/volcengine-ark/seedance-pro',
+            available: false,
+            billing_source: 'user_platform_key',
+          },
+        ],
+      },
+    ],
+    custom_models: [],
+    preferences: {
+      capability_slots: {},
+      skip_byok_video_check: false,
+    },
+    official_enabled: true,
+    ...overrides,
+  }
+}
+
+let root: Root
+let host: HTMLDivElement
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  mocks.call.mockReset()
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+})
+
+afterEach(async () => {
+  await act(async () => root.unmount())
+  host.remove()
+  vi.unstubAllGlobals()
+})
+
+function setInputValue(input: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string) {
+  const proto = input instanceof HTMLSelectElement
+    ? HTMLSelectElement.prototype
+    : input instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
+  setter?.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  input.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+it('renders 3-platform bar, tests & saves Bailian API key, and updates model availability', async () => {
+  let state = makeCatalog()
+  mocks.call.mockImplementation(async (operation: string, params: Record<string, unknown>) => {
+    if (operation === 'models.hub.catalog') return state
+    if (operation === 'models.hub.platform.test') {
+      return {
+        platform: 'aliyun-bailian',
+        reachable: true,
+        status_code: 200,
+        latency_ms: 95,
+        models_detected: 15,
+        message: '验证成功',
+      }
+    }
+    if (operation === 'models.hub.platform.save') {
+      state = {
+        ...state,
+        revision: 2,
+        platforms: state.platforms.map(p => p.platform === 'aliyun-bailian'
+          ? { ...p, connected: true, enabled: true, workspace_id: 'ws-alpha', key_fingerprint: 'sk-bl...0011', unlocked_model_count: 15 }
+          : p),
+      }
+      return state
+    }
+    return state
+  })
+
+  await act(async () => root.render(<ModelHubPanel scope="prod:11" />))
+
+  expect(host.textContent).toContain('已连接 · 已点亮 9 个模型')
+  const bailianCard = host.querySelector<HTMLElement>('[data-platform="aliyun-bailian"]')!
+  const connectBtn = bailianCard.querySelector<HTMLButtonElement>('button')!
+  expect(connectBtn.textContent).toBe('填入 API Key')
+
+  await act(async () => connectBtn.click())
+  const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(dialog.textContent).toContain('阿里云百炼')
+  expect(dialog.textContent).toContain('业务空间 ID')
+
+  const keyInput = dialog.querySelector<HTMLInputElement>('input[type="password"]')!
+  const wsInput = dialog.querySelector<HTMLInputElement>('input[type="text"]')!
+  await act(async () => {
+    setInputValue(keyInput, 'sk-bailian-live-key')
+    setInputValue(wsInput, 'ws-alpha')
+  })
+
+  const testBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '测试连接')!
+  await act(async () => testBtn.click())
+  expect(dialog.textContent).toContain('连接成功')
+  expect(dialog.textContent).toContain('95 ms')
+  expect(dialog.textContent).toContain('检测到 15 个模型')
+
+  const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '保存')!
+  await act(async () => saveBtn.click())
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.platform.save',
+    expect.objectContaining({
+      expectedAccountScope: 'prod:11',
+      input: expect.objectContaining({
+        expected_revision: 1,
+        platform: 'aliyun-bailian',
+        workspace_id: 'ws-alpha',
+        api_key: 'sk-bailian-live-key',
+      }),
+    }),
+    expect.anything(),
+  )
+  expect(host.textContent).toContain('已连接 · 已点亮 15 个模型')
+})
+
+it('filters across 6 categories, sets slot defaults in 1 click, opens key modal on locked models, and saves custom model + video check toggle', async () => {
+  let state = makeCatalog()
+  mocks.call.mockImplementation(async (operation: string, params: Record<string, unknown>) => {
+    if (operation === 'models.hub.catalog') return state
+    if (operation === 'models.hub.preferences.save') {
+      const input = params.input as { preferences: CatalogQueryResponse['preferences'] }
+      state = { ...state, revision: state.revision + 1, preferences: input.preferences }
+      return state
+    }
+    if (operation === 'models.hub.custom.save') {
+      const input = params.input as { name: string; category: string; platform: string; driver: string; upstream_model: string }
+      state = {
+        ...state,
+        revision: state.revision + 1,
+        custom_models: [
+          ...state.custom_models,
+          {
+            uid: 'cm-new',
+            route: 'custom-model/cm-new',
+            name: input.name,
+            category: input.category,
+            platform: input.platform,
+            driver: input.driver,
+            upstream_model: input.upstream_model,
+            key_configured: true,
+            disabled: false,
+            available: true,
+          },
+        ],
+      }
+      return state
+    }
+    return state
+  })
+
+  await act(async () => root.render(<ModelHubPanel scope="prod:11" />))
+
+  // All 6 category tabs & 9 capability slots rendered
+  expect(host.querySelectorAll('[role="tab"]')).toHaveLength(6)
+  const slotSelects = host.querySelectorAll('.arkme-model-hub-slots select')
+  expect(slotSelects).toHaveLength(9)
+
+  // Availability filter: 立即可用 hides locked qwen-max
+  const readyFilter = [...host.querySelectorAll<HTMLButtonElement>('.arkme-model-hub-filters button')].find(b => b.textContent === '立即可用')!
+  await act(async () => readyFilter.click())
+  expect(host.querySelector('[data-canonical-id="deepseek-v3"]')).not.toBeNull()
+  expect(host.querySelector('[data-canonical-id="qwen-max"]')).toBeNull()
+
+  // 1-click "设为该类默认" on DeepSeek V3 updates slot.chat.main slot
+  const dsCard = host.querySelector<HTMLElement>('[data-canonical-id="deepseek-v3"]')!
+  const setDefaultBtn = [...dsCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '设为该类默认')!
+  await act(async () => setDefaultBtn.click())
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.preferences.save',
+    expect.objectContaining({
+      input: {
+        expected_revision: 1,
+        preferences: {
+          capability_slots: { 'slot.chat.main': 'platform-key/tencent-tokenhub/deepseek-v3' },
+          skip_byok_video_check: false,
+        },
+      },
+    }),
+    expect.anything(),
+  )
+  expect(host.querySelector<HTMLElement>('[data-canonical-id="deepseek-v3"]')?.textContent).toContain('当前默认')
+
+  // Switch back to 全部, switch to 视频生成 tab, click 去填 Key -> opens 火山方舟 modal
+  const allFilter = [...host.querySelectorAll<HTMLButtonElement>('.arkme-model-hub-filters button')].find(b => b.textContent === '全部')!
+  await act(async () => allFilter.click())
+  const videoTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.includes('视频生成'))!
+  await act(async () => videoTab.click())
+  const seedanceCard = host.querySelector<HTMLElement>('[data-canonical-id="seedance-pro"]')!
+  const goKeyBtn = [...seedanceCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '去填 Key')!
+  await act(async () => goKeyBtn.click())
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain('火山方舟')
+  const cancelBtn = [...host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '取消')!
+  await act(async () => cancelBtn.click())
+
+  // Toggle skip_byok_video_check checkbox
+  const videoCheck = host.querySelector<HTMLInputElement>('.arkme-model-hub-slots input[type="checkbox"]')!
+  await act(async () => videoCheck.click())
+  expect(mocks.call).toHaveBeenLastCalledWith(
+    'models.hub.preferences.save',
+    expect.objectContaining({
+      input: {
+        expected_revision: 2,
+        preferences: {
+          capability_slots: { 'slot.chat.main': 'platform-key/tencent-tokenhub/deepseek-v3' },
+          skip_byok_video_check: true,
+        },
+      },
+    }),
+    expect.anything(),
+  )
+
+  // Add custom model modal (video_gen on tencent-tokenhub defaults to tokenhub_wand_async)
+  const addCustomBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('手动添加新模型 ID'))!
+  await act(async () => addCustomBtn.click())
+  const customDialog = host.querySelector<HTMLElement>('[role="dialog"]')!
+  const textInputs = customDialog.querySelectorAll<HTMLInputElement>('input')
+  await act(async () => {
+    setInputValue(textInputs[0]!, 'My New Video')
+    setInputValue(textInputs[1]!, 'seedance-2-0')
+  })
+  const saveCustomBtn = [...customDialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '保存自定义模型')!
+  await act(async () => saveCustomBtn.click())
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.custom.save',
+    expect.objectContaining({
+      input: expect.objectContaining({
+        name: 'My New Video',
+        category: 'video_gen',
+        platform: 'tencent-tokenhub',
+        driver: 'tokenhub_wand_async',
+        upstream_model: 'seedance-2-0',
+      }),
+    }),
+    expect.anything(),
+  )
+  expect(host.querySelector('[data-custom-model-uid="cm-new"]')).not.toBeNull()
+})
+
+it('runs quick-try flow across confirmation_required -> confirmed: true -> running -> succeeded (video) and unconfigured -> platform key modal jump', async () => {
+  const catalog = makeCatalog({
+    models: makeCatalog().models.map(m => m.canonical_id === 'seedance-pro'
+      ? {
+        ...m,
+        available: true,
+        channels_view: m.channels_view.map(ch => ({ ...ch, available: true })),
+      }
+      : m),
+  })
+  let executeCalls = 0
+  mocks.call.mockImplementation(async (operation: string, params: Record<string, unknown>) => {
+    if (operation === 'models.hub.catalog') return catalog
+    if (operation === 'models.hub.media.execute') {
+      executeCalls += 1
+      const input = params.input as { confirmed?: boolean; prompt?: string }
+      if (executeCalls === 1) {
+        return {
+          status: 'confirmation_required',
+          async: false,
+          confirmation: {
+            required: true,
+            summary: '将使用火山方舟 Seedance 1.0 Pro 生成 10 秒竖屏视频，预计消耗自有平台额度。',
+            model_name: 'Seedance 1.0 Pro',
+            platform: 'volcengine-ark',
+            estimated_cost: '约 ¥4.0',
+          },
+        }
+      }
+      if (input.confirmed === true) {
+        return {
+          status: 'running',
+          async: true,
+          job: {
+            job_uid: 'vid-quick-9',
+            action: 'generate_video',
+            model_name: 'Seedance 1.0 Pro',
+            platform: 'volcengine-ark',
+            billing_source: 'user_platform_key',
+            status: 'running',
+            progress_pct: 40,
+          },
+        }
+      }
+      return {
+        status: 'unconfigured',
+        async: false,
+        guidance: {
+          message: '请先配置阿里云百炼 API Key 以体验该能力。',
+          recommended_platforms: ['aliyun-bailian'],
+        },
+      }
+    }
+    if (operation === 'models.hub.media.jobs') {
+      return {
+        job: {
+          job_uid: 'vid-quick-9',
+          action: 'generate_video',
+          model_name: 'Seedance 1.0 Pro',
+          platform: 'volcengine-ark',
+          billing_source: 'user_platform_key',
+          status: 'succeeded',
+          progress_pct: 100,
+          output_urls: ['https://cdn.example/demo.mp4'],
+        },
+      }
+    }
+    return catalog
+  })
+
+  await act(async () => root.render(<ModelHubPanel scope="prod:11" />))
+
+  // Text card does NOT have 快速试用 button
+  const dsCard = host.querySelector<HTMLElement>('[data-canonical-id="deepseek-v3"]')!
+  expect([...dsCard.querySelectorAll('button')].some(b => b.textContent === '快速试用')).toBe(false)
+
+  // Switch to 视频生成 tab -> available Seedance card has 快速试用
+  const videoTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.includes('视频生成'))!
+  await act(async () => videoTab.click())
+  const seedanceCard = host.querySelector<HTMLElement>('[data-canonical-id="seedance-pro"]')!
+  const quickTryBtn = [...seedanceCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '快速试用')!
+  await act(async () => quickTryBtn.click())
+
+  const dialog = host.querySelector<HTMLElement>('[data-quick-try-modal]')!
+  const promptArea = dialog.querySelector<HTMLTextAreaElement>('textarea')!
+  const ratioSelect = dialog.querySelector<HTMLSelectElement>('select[aria-label="画面比例"]')!
+  const durationSelect = dialog.querySelector<HTMLSelectElement>('select[aria-label="视频时长"]')!
+  await act(async () => {
+    setInputValue(promptArea, '航拍日出雪山')
+    setInputValue(ratioSelect, '9:16')
+    setInputValue(durationSelect, '10')
+  })
+
+  // Step 1: submit -> confirmation_required
+  const runBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '开始生成')!
+  await act(async () => runBtn.click())
+  expect(dialog.querySelector('[data-media-card-status="confirmation_required"]')?.textContent)
+    .toContain('将使用火山方舟 Seedance 1.0 Pro 生成 10 秒竖屏视频')
+
+  // Step 2: click 确认生成 -> sends confirmed: true -> running with progress_pct 40
+  const confirmBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '确认生成')!
+  await act(async () => confirmBtn.click())
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.media.execute',
+    expect.objectContaining({
+      expectedAccountScope: 'prod:11',
+      input: expect.objectContaining({
+        action: 'generate_video',
+        route: 'platform-key/volcengine-ark/seedance-pro',
+        prompt: '航拍日出雪山',
+        aspect_ratio: '9:16',
+        duration_sec: 10,
+        confirmed: true,
+      }),
+    }),
+  )
+  const progressBar = dialog.querySelector<HTMLElement>('[role="progressbar"]')!
+  expect(progressBar.getAttribute('aria-valuenow')).toBe('40')
+
+  // Step 3: click 刷新状态 -> calls models.hub.media.jobs refresh:true -> succeeded <video controls>
+  const refreshBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '刷新状态')!
+  await act(async () => refreshBtn.click())
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.media.jobs',
+    expect.objectContaining({
+      expectedAccountScope: 'prod:11',
+      input: { job_uid: 'vid-quick-9', refresh: true },
+    }),
+  )
+  const videoEl = dialog.querySelector<HTMLVideoElement>('video')!
+  expect(videoEl).not.toBeNull()
+  expect(videoEl.getAttribute('src')).toBe('https://cdn.example/demo.mp4')
+  expect(videoEl.hasAttribute('controls')).toBe(true)
+
+  // Step 4: trigger unconfigured response -> click 去填 API Key jumps directly to 阿里云百炼 platform modal
+  await act(async () => runBtn.click())
+  const unconfiguredCard = dialog.querySelector<HTMLElement>('[data-media-card-status="unconfigured"]')!
+  expect(unconfiguredCard.textContent).toContain('请先配置阿里云百炼 API Key')
+  expect(unconfiguredCard.textContent).toContain('阿里云百炼')
+  const jumpBtn = [...unconfiguredCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '去填 API Key')!
+  await act(async () => jumpBtn.click())
+  expect(host.querySelector('[data-quick-try-modal]')).toBeNull()
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain('阿里云百炼')
+})
+
+it('renders ModelHubMediaCard standalone across image gallery, audio/music with title, text output, and cancel job', async () => {
+  const onUpdate = vi.fn()
+  mocks.call.mockImplementation(async (operation: string) => {
+    if (operation === 'models.hub.media.cancel') {
+      return {
+        job: {
+          job_uid: 'job-audio-1',
+          action: 'generate_music',
+          status: 'canceled',
+        },
+      }
+    }
+    return {}
+  })
+
+  // Image gallery + audio + text succeeded
+  await act(async () => root.render(
+    <ModelHubMediaCard
+      scope="prod:11"
+      modelLabel="全能创作模型"
+      billingSource="official_points"
+      response={{
+        status: 'succeeded',
+        async: false,
+        job: {
+          job_uid: 'job-all-1',
+          action: 'generate_image',
+          status: 'succeeded',
+          result_text: '画面描述：金色日落映照海面。',
+          outputs: [
+            { kind: 'image', url: 'https://cdn.example/pic-1.png', title: 'Sunset 1' },
+            { kind: 'audio', url: 'https://cdn.example/song-1.mp3', title: '海边微风 BGM' },
+          ],
+        },
+      }}
+    />,
+  ))
+  expect(host.textContent).toContain('全能创作模型')
+  expect(host.textContent).toContain('即我官方积分')
+  expect(host.querySelector<HTMLImageElement>('img')?.getAttribute('src')).toBe('https://cdn.example/pic-1.png')
+  expect(host.querySelector<HTMLAudioElement>('audio')?.getAttribute('src')).toBe('https://cdn.example/song-1.mp3')
+  expect(host.textContent).toContain('海边微风 BGM')
+  expect(host.textContent).toContain('画面描述：金色日落映照海面。')
+
+  // Queued state + 取消任务 button
+  await act(async () => root.render(
+    <ModelHubMediaCard
+      scope="prod:11"
+      modelLabel="音乐模型"
+      response={{
+        status: 'queued',
+        async: true,
+        job: {
+          job_uid: 'job-audio-1',
+          action: 'generate_music',
+          status: 'queued',
+          progress_pct: 15,
+        },
+      }}
+      onUpdate={onUpdate}
+    />,
+  ))
+  expect(host.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('15')
+  const cancelJobBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '取消任务')!
+  await act(async () => cancelJobBtn.click())
+  expect(mocks.call).toHaveBeenCalledWith('models.hub.media.cancel', {
+    expectedAccountScope: 'prod:11',
+    input: { job_uid: 'job-audio-1' },
+  })
+  expect(onUpdate).toHaveBeenCalledWith(expect.objectContaining({ status: 'canceled', async: false }))
+})

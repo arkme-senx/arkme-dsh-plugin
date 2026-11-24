@@ -1,0 +1,374 @@
+import type {
+  CatalogQueryResponse,
+  ModelHubArkoCapabilitiesResponse,
+  ModelHubCategory,
+  ModelHubChannelView,
+  ModelHubCustomModel,
+  ModelHubCustomModelDeleteRequest,
+  ModelHubCustomModelSaveRequest,
+  ModelHubMediaExecuteRequest,
+  ModelHubMediaExecuteResponse,
+  ModelHubMediaJobCancelRequest,
+  ModelHubMediaJobCancelResponse,
+  ModelHubMediaJobsQueryRequest,
+  ModelHubMediaJobsQueryResponse,
+  ModelHubModel,
+  ModelHubPlatform,
+  ModelHubPlatformDeleteRequest,
+  ModelHubPlatformId,
+  ModelHubPlatformSaveRequest,
+  ModelHubPlatformTestRequest,
+  ModelHubPlatformTestResponse,
+  ModelHubPreferencesSaveRequest,
+  ModelHubSlot,
+} from '../model-hub.js'
+import { ArkmePluginError, type ServiceRuntime } from './service.js'
+
+const VALID_PLATFORMS = new Set<string>(['tencent-tokenhub', 'aliyun-bailian', 'volcengine-ark'])
+
+function cleanStringArray(value: unknown, limit = 64): string[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((item): item is string => typeof item === 'string' && item.length <= 256)
+    .slice(0, limit)
+}
+
+function sanitizeCategory(raw: unknown): ModelHubCategory | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.key !== 'string' || typeof item.label !== 'string') return undefined
+  return {
+    key: item.key,
+    label: item.label,
+    description: typeof item.description === 'string' ? item.description : '',
+    sort_order: typeof item.sort_order === 'number' && Number.isFinite(item.sort_order) ? item.sort_order : 0,
+  }
+}
+
+function sanitizeSlot(raw: unknown): ModelHubSlot | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.key !== 'string' || typeof item.label !== 'string' || typeof item.category !== 'string') return undefined
+  const requiredTags = cleanStringArray(item.required_tags, 32)
+  return {
+    key: item.key,
+    label: item.label,
+    description: typeof item.description === 'string' ? item.description : '',
+    category: item.category,
+    ...(requiredTags.length > 0 ? { required_tags: requiredTags } : {}),
+    sort_order: typeof item.sort_order === 'number' && Number.isFinite(item.sort_order) ? item.sort_order : 0,
+  }
+}
+
+function sanitizePlatform(raw: unknown): ModelHubPlatform | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.platform !== 'string' || !VALID_PLATFORMS.has(item.platform)) return undefined
+  return {
+    platform: item.platform as ModelHubPlatformId,
+    display_name: typeof item.display_name === 'string' ? item.display_name : item.platform,
+    short_name: typeof item.short_name === 'string' ? item.short_name : item.platform,
+    docs_url: typeof item.docs_url === 'string' ? item.docs_url : '',
+    default_region: typeof item.default_region === 'string' ? item.default_region : '',
+    regions: cleanStringArray(item.regions, 32),
+    ...(item.supports_workspace === true ? { supports_workspace: true } : {}),
+    setup_hint: typeof item.setup_hint === 'string' ? item.setup_hint : '',
+    connected: item.connected === true,
+    enabled: item.enabled === true,
+    region: typeof item.region === 'string' ? item.region : '',
+    ...(typeof item.workspace_id === 'string' && item.workspace_id !== '' ? { workspace_id: item.workspace_id } : {}),
+    ...(typeof item.key_fingerprint === 'string' && item.key_fingerprint !== '' ? { key_fingerprint: item.key_fingerprint } : {}),
+    ...(typeof item.verified_at === 'number' && Number.isFinite(item.verified_at) ? { verified_at: item.verified_at } : {}),
+    unlocked_model_count: typeof item.unlocked_model_count === 'number' && Number.isFinite(item.unlocked_model_count) ? item.unlocked_model_count : 0,
+  }
+}
+
+function sanitizeChannel(raw: unknown): ModelHubChannelView | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.platform !== 'string' || typeof item.route !== 'string') return undefined
+  return {
+    platform: item.platform,
+    upstream_model: typeof item.upstream_model === 'string' ? item.upstream_model : '',
+    driver: typeof item.driver === 'string' ? item.driver : '',
+    ...(typeof item.submit_path === 'string' && item.submit_path !== '' ? { submit_path: item.submit_path } : {}),
+    ...(typeof item.poll_path === 'string' && item.poll_path !== '' ? { poll_path: item.poll_path } : {}),
+    ...(typeof item.payload_profile === 'string' && item.payload_profile !== '' ? { payload_profile: item.payload_profile } : {}),
+    ...(typeof item.official_public_code === 'string' && item.official_public_code !== '' ? { official_public_code: item.official_public_code } : {}),
+    official_points_enabled: item.official_points_enabled === true,
+    official_status: item.official_status === 'available' ? 'available' : 'coming_soon',
+    ...(typeof item.pricing_hint === 'string' && item.pricing_hint !== '' ? { pricing_hint: item.pricing_hint } : {}),
+    route: item.route,
+    available: item.available === true,
+    billing_source: item.billing_source === 'official_points' ? 'official_points' : 'user_platform_key',
+  }
+}
+
+function sanitizeModel(raw: unknown): ModelHubModel | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.canonical_id !== 'string' || typeof item.display_name !== 'string') return undefined
+  const channels = Array.isArray(item.channels_view)
+    ? item.channels_view.map(sanitizeChannel).filter((v): v is ModelHubChannelView => v !== undefined)
+    : []
+  return {
+    canonical_id: item.canonical_id,
+    display_name: item.display_name,
+    vendor: typeof item.vendor === 'string' ? item.vendor : '',
+    summary: typeof item.summary === 'string' ? item.summary : '',
+    primary_category: typeof item.primary_category === 'string' ? item.primary_category : 'text',
+    categories: cleanStringArray(item.categories, 16),
+    capability_tags: cleanStringArray(item.capability_tags, 32),
+    input_modalities: cleanStringArray(item.input_modalities, 16),
+    output_modalities: cleanStringArray(item.output_modalities, 16),
+    ...(typeof item.context_tokens === 'number' && Number.isFinite(item.context_tokens) ? { context_tokens: item.context_tokens } : {}),
+    ...(typeof item.max_output_tokens === 'number' && Number.isFinite(item.max_output_tokens) ? { max_output_tokens: item.max_output_tokens } : {}),
+    ...(typeof item.max_duration_sec === 'number' && Number.isFinite(item.max_duration_sec) ? { max_duration_sec: item.max_duration_sec } : {}),
+    ...(typeof item.supports_streaming === 'boolean' ? { supports_streaming: item.supports_streaming } : {}),
+    ...(typeof item.supports_tools === 'boolean' ? { supports_tools: item.supports_tools } : {}),
+    ...(typeof item.supports_json === 'boolean' ? { supports_json: item.supports_json } : {}),
+    available: item.available === true,
+    channels_view: channels,
+  }
+}
+
+function sanitizeCustomModel(raw: unknown): ModelHubCustomModel | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.uid !== 'string' || typeof item.name !== 'string' || typeof item.upstream_model !== 'string') return undefined
+  const tags = cleanStringArray(item.capability_tags, 32)
+  return {
+    uid: item.uid,
+    route: typeof item.route === 'string' ? item.route : '',
+    name: item.name,
+    category: typeof item.category === 'string' ? item.category : 'text',
+    platform: typeof item.platform === 'string' ? item.platform : 'custom-openai',
+    driver: typeof item.driver === 'string' ? item.driver : 'openai_chat_compat',
+    ...(typeof item.base_url === 'string' && item.base_url !== '' ? { base_url: item.base_url } : {}),
+    upstream_model: item.upstream_model,
+    ...(typeof item.submit_path === 'string' && item.submit_path !== '' ? { submit_path: item.submit_path } : {}),
+    ...(typeof item.poll_path === 'string' && item.poll_path !== '' ? { poll_path: item.poll_path } : {}),
+    ...(typeof item.payload_profile === 'string' && item.payload_profile !== '' ? { payload_profile: item.payload_profile } : {}),
+    ...(tags.length > 0 ? { capability_tags: tags } : {}),
+    key_configured: item.key_configured === true,
+    ...(typeof item.key_fingerprint === 'string' && item.key_fingerprint !== '' ? { key_fingerprint: item.key_fingerprint } : {}),
+    disabled: item.disabled === true,
+    available: item.available === true,
+  }
+}
+
+function sanitizeCatalog(raw: unknown, scope: string): CatalogQueryResponse {
+  if (!raw || typeof raw !== 'object') {
+    throw new ArkmePluginError('model-hub-invalid', '模型广场数据未完整返回，请刷新', true, 502)
+  }
+  const data = raw as Record<string, unknown>
+  if (
+    !Number.isSafeInteger(data.revision)
+    || (data.revision as number) < 0
+    || !Array.isArray(data.platforms)
+    || !Array.isArray(data.models)
+  ) {
+    throw new ArkmePluginError('model-hub-invalid', '模型广场数据未完整返回，请刷新', true, 502)
+  }
+  const rawPrefs = data.preferences && typeof data.preferences === 'object'
+    ? data.preferences as Record<string, unknown>
+    : {}
+  const rawSlots = rawPrefs.capability_slots && typeof rawPrefs.capability_slots === 'object'
+    ? rawPrefs.capability_slots as Record<string, unknown>
+    : {}
+  const capabilitySlots: Record<string, string> = {}
+  for (const [key, value] of Object.entries(rawSlots)) {
+    if (key.length <= 96 && typeof value === 'string' && value.length <= 256) {
+      capabilitySlots[key] = value
+    }
+  }
+  return {
+    accountScope: scope,
+    revision: data.revision as number,
+    categories: Array.isArray(data.categories)
+      ? data.categories.map(sanitizeCategory).filter((v): v is ModelHubCategory => v !== undefined)
+      : [],
+    slots: Array.isArray(data.slots)
+      ? data.slots.map(sanitizeSlot).filter((v): v is ModelHubSlot => v !== undefined)
+      : [],
+    platforms: data.platforms.map(sanitizePlatform).filter((v): v is ModelHubPlatform => v !== undefined),
+    models: data.models.map(sanitizeModel).filter((v): v is ModelHubModel => v !== undefined),
+    custom_models: Array.isArray(data.custom_models)
+      ? data.custom_models.map(sanitizeCustomModel).filter((v): v is ModelHubCustomModel => v !== undefined)
+      : [],
+    preferences: {
+      capability_slots: capabilitySlots,
+      skip_byok_video_check: rawPrefs.skip_byok_video_check === true,
+    },
+    official_enabled: data.official_enabled === true,
+  }
+}
+
+export class ModelHubService {
+  constructor(private readonly runtime: ServiceRuntime) {}
+
+  async request<T>(
+    scope: string | undefined,
+    path: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ scope: string; data: T }> {
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    const refreshToken = session.refreshToken
+    const resolvedScope = `${this.runtime.config.environment}:${session.userId}`
+    if (scope !== undefined && scope !== '' && resolvedScope !== scope) {
+      throw new ArkmePluginError('model-account-changed', '账号已切换，请重新打开模型设置', false, 409)
+    }
+    const data = await this.runtime.authenticatedIntelligentPost<T>(
+      `/api/v1/model-hub/${path}`,
+      body,
+      session,
+      signal,
+    )
+    signal?.throwIfAborted()
+    const current = await this.runtime.requireSession()
+    if (`${this.runtime.config.environment}:${current.userId}` !== resolvedScope || current.refreshToken !== refreshToken) {
+      throw new ArkmePluginError('model-account-changed', '账号已切换，请重新打开模型设置', false, 409)
+    }
+    return { scope: resolvedScope, data }
+  }
+
+  async catalog(scope?: string, signal?: AbortSignal): Promise<CatalogQueryResponse> {
+    const { scope: resolvedScope, data } = await this.request<unknown>(scope, 'catalog/query', {}, signal)
+    return sanitizeCatalog(data, resolvedScope)
+  }
+
+  async savePlatform(scope: string, input: ModelHubPlatformSaveRequest, signal?: AbortSignal): Promise<CatalogQueryResponse> {
+    const body: Record<string, unknown> = {
+      expected_revision: input.expected_revision,
+      platform: input.platform,
+      ...(input.region !== undefined ? { region: input.region } : {}),
+      ...(input.workspace_id !== undefined ? { workspace_id: input.workspace_id } : {}),
+      ...(input.api_key !== undefined ? { api_key: input.api_key } : {}),
+      ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    }
+    const { scope: resolvedScope, data } = await this.request<unknown>(scope, 'platforms/save', body, signal)
+    return sanitizeCatalog(data, resolvedScope)
+  }
+
+  async testPlatform(scope: string, input: ModelHubPlatformTestRequest, signal?: AbortSignal): Promise<ModelHubPlatformTestResponse> {
+    const body: Record<string, unknown> = {
+      platform: input.platform,
+      ...(input.region !== undefined ? { region: input.region } : {}),
+      ...(input.workspace_id !== undefined ? { workspace_id: input.workspace_id } : {}),
+      ...(input.api_key !== undefined ? { api_key: input.api_key } : {}),
+    }
+    const { data } = await this.request<ModelHubPlatformTestResponse>(scope, 'platforms/test', body, signal)
+    return {
+      platform: typeof data?.platform === 'string' ? data.platform : input.platform,
+      reachable: data?.reachable === true,
+      ...(typeof data?.status_code === 'number' ? { status_code: data.status_code } : {}),
+      latency_ms: typeof data?.latency_ms === 'number' && Number.isFinite(data.latency_ms) ? data.latency_ms : 0,
+      ...(typeof data?.models_detected === 'number' ? { models_detected: data.models_detected } : {}),
+      message: typeof data?.message === 'string' ? data.message : '',
+    }
+  }
+
+  async deletePlatform(scope: string, input: ModelHubPlatformDeleteRequest, signal?: AbortSignal): Promise<CatalogQueryResponse> {
+    const { scope: resolvedScope, data } = await this.request<unknown>(scope, 'platforms/delete', {
+      expected_revision: input.expected_revision,
+      platform: input.platform,
+    }, signal)
+    return sanitizeCatalog(data, resolvedScope)
+  }
+
+  async saveCustomModel(scope: string, input: ModelHubCustomModelSaveRequest, signal?: AbortSignal): Promise<CatalogQueryResponse> {
+    const body: Record<string, unknown> = {
+      expected_revision: input.expected_revision,
+      ...(input.uid !== undefined && input.uid !== '' ? { uid: input.uid } : {}),
+      name: input.name,
+      category: input.category,
+      platform: input.platform,
+      driver: input.driver,
+      ...(input.base_url !== undefined ? { base_url: input.base_url } : {}),
+      upstream_model: input.upstream_model,
+      ...(input.submit_path !== undefined ? { submit_path: input.submit_path } : {}),
+      ...(input.poll_path !== undefined ? { poll_path: input.poll_path } : {}),
+      ...(input.payload_profile !== undefined ? { payload_profile: input.payload_profile } : {}),
+      ...(input.capability_tags !== undefined ? { capability_tags: input.capability_tags } : {}),
+      ...(input.api_key !== undefined ? { api_key: input.api_key } : {}),
+      ...(input.disabled !== undefined ? { disabled: input.disabled } : {}),
+    }
+    const { scope: resolvedScope, data } = await this.request<unknown>(scope, 'custom-models/save', body, signal)
+    return sanitizeCatalog(data, resolvedScope)
+  }
+
+  async deleteCustomModel(scope: string, input: ModelHubCustomModelDeleteRequest, signal?: AbortSignal): Promise<CatalogQueryResponse> {
+    const { scope: resolvedScope, data } = await this.request<unknown>(scope, 'custom-models/delete', {
+      expected_revision: input.expected_revision,
+      uid: input.uid,
+    }, signal)
+    return sanitizeCatalog(data, resolvedScope)
+  }
+
+  async savePreferences(scope: string, input: ModelHubPreferencesSaveRequest, signal?: AbortSignal): Promise<CatalogQueryResponse> {
+    const { scope: resolvedScope, data } = await this.request<unknown>(scope, 'preferences/save', {
+      expected_revision: input.expected_revision,
+      preferences: {
+        capability_slots: input.preferences.capability_slots,
+        skip_byok_video_check: input.preferences.skip_byok_video_check === true,
+      },
+    }, signal)
+    return sanitizeCatalog(data, resolvedScope)
+  }
+
+  async executeMedia(
+    scope: string | undefined,
+    input: ModelHubMediaExecuteRequest,
+    signal?: AbortSignal,
+  ): Promise<ModelHubMediaExecuteResponse> {
+    const body: Record<string, unknown> = { action: input.action }
+    const optionalKeys: (keyof ModelHubMediaExecuteRequest)[] = [
+      'job_uid', 'operation_uid', 'route', 'model_hint', 'confirmed',
+      'prompt', 'negative_prompt', 'question', 'text', 'lyrics', 'style',
+      'voice_id', 'language', 'format', 'speed', 'aspect_ratio', 'resolution',
+      'count', 'duration_sec', 'with_audio', 'instrumental',
+      'first_frame_image', 'last_frame_image', 'ref_images', 'asset_refs', 'audio_asset',
+    ]
+    for (const key of optionalKeys) {
+      if (input[key] !== undefined) body[key] = input[key]
+    }
+    const { data } = await this.request<ModelHubMediaExecuteResponse>(scope, 'media/execute', body, signal)
+    return data
+  }
+
+  async queryMediaJobs(
+    scope: string | undefined,
+    input: ModelHubMediaJobsQueryRequest,
+    signal?: AbortSignal,
+  ): Promise<ModelHubMediaJobsQueryResponse> {
+    const body: Record<string, unknown> = {
+      ...(input.job_uid !== undefined ? { job_uid: input.job_uid } : {}),
+      ...(input.refresh !== undefined ? { refresh: input.refresh } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    }
+    const { data } = await this.request<ModelHubMediaJobsQueryResponse>(scope, 'media/jobs/query', body, signal)
+    return data
+  }
+
+  async cancelMediaJob(
+    scope: string | undefined,
+    input: ModelHubMediaJobCancelRequest,
+    signal?: AbortSignal,
+  ): Promise<ModelHubMediaJobCancelResponse> {
+    const { data } = await this.request<ModelHubMediaJobCancelResponse>(scope, 'media/jobs/cancel', {
+      job_uid: input.job_uid,
+    }, signal)
+    return data
+  }
+
+  async arkoCapabilities(scope?: string, signal?: AbortSignal): Promise<ModelHubArkoCapabilitiesResponse> {
+    const { data } = await this.request<ModelHubArkoCapabilitiesResponse>(scope, 'arko-capabilities/query', {}, signal)
+    return {
+      capabilities: Array.isArray(data?.capabilities) ? data.capabilities : [],
+      prompt_block: typeof data?.prompt_block === 'string' ? data.prompt_block : '',
+      connected_count: typeof data?.connected_count === 'number' && Number.isFinite(data.connected_count) ? data.connected_count : 0,
+    }
+  }
+}

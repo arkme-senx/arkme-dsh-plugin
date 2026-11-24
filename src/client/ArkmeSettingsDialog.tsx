@@ -70,7 +70,7 @@ function CommonPreferences({ preferences }: { preferences: Preferences }) {
   </div>
 }
 
-export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, modelTab = 'official' }: {
+export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, modelTab = 'hub' }: {
   section: Section; preferences: Preferences; onClose(): void; onSelect(section: Section): void; modelTab?: ModelSettingsTab
 }) {
   useArkmeLocale()
@@ -102,11 +102,11 @@ export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, m
 
 function SettingsHost({ preferences }: { preferences: Preferences }) {
   const [section, setSection] = useState<Section>()
-  const [modelTab, setModelTab] = useState<ModelSettingsTab>('official')
+  const [modelTab, setModelTab] = useState<ModelSettingsTab>('hub')
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
   const account = auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : undefined
   const timeZone = useArkmeEffectiveTimeZone()
-  useEffect(() => arkmeUi.bindSettingsOpener(next => { setModelTab('official'); setSection(next ?? 'arkme-account') }), [])
+  useEffect(() => arkmeUi.bindSettingsOpener(next => { setModelTab('hub'); setSection(next ?? 'arkme-account') }), [])
   useEffect(() => {
     const open = (event: Event) => {
       if ((event as CustomEvent<{accountScope?: string}>).detail?.accountScope !== account || !account) return
@@ -135,7 +135,7 @@ function SettingsHost({ preferences }: { preferences: Preferences }) {
     return () => controller.abort()
   }, [account, timeZone])
   return section === undefined ? null : <ArkmeSettingsDialog section={section} preferences={preferences}
-    modelTab={modelTab} onSelect={next => { setModelTab('official'); setSection(next) }} onClose={() => setSection(undefined)} />
+    modelTab={modelTab} onSelect={next => { setModelTab('hub'); setSection(next) }} onClose={() => setSection(undefined)} />
 }
 
 export function installArkmeSettingsDialog(ctx: Context): () => void {
