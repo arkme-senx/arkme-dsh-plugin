@@ -193,3 +193,24 @@ describe('recording import client gateway', () => {
     await rejection
   })
 })
+
+it('transmits audio immediately while location permission is hung and does not join location completion', async () => {
+  const { arkmeAuthStore } = await import('../src/client/auth-store.js')
+  vi.useFakeTimers()
+  const values = new Map<string, string>()
+  vi.stubGlobal('localStorage', { get length() { return values.size }, key: (i: number) => [...values.keys()][i] ?? null, getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) })
+  vi.stubGlobal('navigator', { locks: { request: async (_name: string, _options: unknown, operation: (lock: object) => Promise<unknown>) => operation({}) }, geolocation: { getCurrentPosition: vi.fn() }, permissions: { query: () => new Promise(() => {}) } })
+  vi.stubGlobal('XMLHttpRequest', FakeUploadRequest)
+  const auth = vi.spyOn(arkmeAuthStore, 'getSnapshot').mockReturnValue({ auth: { status: 'authenticated', environment: 'test', userId: 42 } } as any)
+  try {
+    const file = new File(['audio'], 'snapshot.wav')
+    const pending = uploadArkmeRecording('/import', file, 1000, 42)
+    expect(FakeUploadRequest.current?.body).toBe(file)
+    expect(JSON.parse([...values.values()][0]!).pending).toBe(true)
+    // Browser transfer completion is independent of location, even if a legacy response has no ref.
+    FakeUploadRequest.current?.respond(202, JSON.stringify({ ok: true, value: { phase: 'prepared' } }))
+    await expect(pending).resolves.toMatchObject({ phase: 'prepared' })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect([...values.entries()].filter(([key]) => key.startsWith('arkme.recording-snapshot.v2:')).map(([, value]) => JSON.parse(value))[0].location.status).toBe('timeout')
+  } finally { auth.mockRestore(); vi.clearAllTimers(); vi.useRealTimers() }
+})

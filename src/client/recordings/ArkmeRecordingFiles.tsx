@@ -1,3 +1,4 @@
+import { RecordingSnapshotDialog } from './RecordingSnapshotDialog.js'
 import type { ArkmeRecordingWindow } from '../../types.js'
 import { useArkmeDisplayTimeZone } from '../display-time-zone.js'
 import { recordingDisplayName } from './recording-display-name.js'
@@ -66,7 +67,7 @@ export function ArkmeRecordingFiles(props: Props) {
   return props.accountKey ? <RecordingFiles key={props.accountKey} {...props} /> : <p style={note}>{tr('登录后查看音频文件')}</p>
 }
 
-function RecordingFiles({ mediaPath, dateStamp, dayWindow, active, refreshRevision, onChanged, onCountChange }: Props) {
+function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, refreshRevision, onChanged, onCountChange }: Props) {
   const timeZone = useArkmeDisplayTimeZone()
   const [comparison, setComparison] = useState<{sessionRef: string; fileName: string}>()
   const [current, setCurrent] = useState<RecordingFile[]>([])
@@ -84,6 +85,8 @@ function RecordingFiles({ mediaPath, dateStamp, dayWindow, active, refreshRevisi
   const [notice, setNotice] = useState('')
   const [start, setStart] = useState('')
   const [ownership, setOwnership] = useState<'self' | 'other'>('self')
+  const snapshotTrigger = useRef<HTMLButtonElement>()
+  const [snapshotFile, setSnapshotFile] = useState<RecordingFile>()
   const [menu, setMenu] = useState<{ file: RecordingFile; anchor: HTMLButtonElement; left: number; top: number }>()
   const comparisonSession = menu && 'sessionRef' in menu.file ? menu.file.sessionRef : undefined
   const comparisonAvailability = useRecordingComparisonAvailability(dateStamp, active && !!comparisonSession, refreshRevision, comparisonSession)
@@ -115,14 +118,14 @@ function RecordingFiles({ mediaPath, dateStamp, dayWindow, active, refreshRevisi
       while (!context.controller.signal.aborted) {
         const readRevision = context.revision
         const page = await withArkmeReadDeadline(signal => callArkme<PublicRecordingImportHistoryPage>('recordings.import.history', {
-          toMillis: context.toMillis, limit: PAGE_SIZE, offset: context.offset,
+          toMillis: context.toMillis, limit: PAGE_SIZE, offset: context.offset, includeLongRecordings: true,
         }, signal), context.controller.signal)
         if (context.controller.signal.aborted) return
         // A deletion can shift offset pagination while this page is in flight.
         // Discard that page and continue from the adjusted cursor.
         if (deleting.current || readRevision !== context.revision) { context.resume = true; return }
-        if (page.hasMore && !page.items.some(file => !context.seen.has(recordingFileKey(file)))) throw new Error(tr('文件列表未能继续加载，请重试'))
-        context.offset += page.items.length
+        if (page.hasMore && !(page.nextOffset !== undefined && page.nextOffset > context.offset) && !page.items.some(file => !context.seen.has(recordingFileKey(file)))) throw new Error(tr('文件列表未能继续加载，请重试'))
+        context.offset = page.nextOffset ?? context.offset + page.items.length
         const pageItems = withoutDeleted(page.items)
         context.items = mergeRecordingFiles(context.items, pageItems)
         for (const file of pageItems) context.seen.add(recordingFileKey(file))
@@ -158,7 +161,7 @@ function RecordingFiles({ mediaPath, dateStamp, dayWindow, active, refreshRevisi
       while (!context.controller.signal.aborted) {
         const readRevision = context.revision
         const snapshot = await withArkmeReadDeadline(signal => callArkme<PublicRecordingImportCurrentSnapshot>('recordings.import.list', {
-          toMillis, limit: PAGE_SIZE, offset,
+          toMillis, limit: PAGE_SIZE, offset, includeLongRecordings: true,
         }, signal), context.controller.signal)
         if (context.controller.signal.aborted) return
         if (deleting.current || readRevision !== context.revision) { context.resumeCurrent = true; return }
@@ -359,6 +362,7 @@ function RecordingFiles({ mediaPath, dateStamp, dayWindow, active, refreshRevisi
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
       buttons[next]?.focus()
     }}>
+      <button role="menuitem" type="button" style={{ ...button, display: 'block', width: '100%', textAlign: 'left', border: 0 }} onClick={() => { snapshotTrigger.current = menu.anchor; setSnapshotFile(menu.file); setMenu(undefined) }}>{tr('录音详情')}</button>
       {'sessionRef' in menu.file && menu.file.sessionRef && comparisonAvailability.availability.strategy === 'available' && <button role="menuitem" type="button" style={button} onClick={() => { const file = menu.file; if ('sessionRef' in file && file.sessionRef) setComparison({ sessionRef: file.sessionRef, fileName: recordingDisplayName(file) }); setMenu(undefined) }}>策略对比</button>}
       {comparisonSession && comparisonAvailability.loading && <button role="menuitem" type="button" disabled style={button}>正在检查策略对比…</button>}
       {comparisonSession && !comparisonAvailability.loading && comparisonAvailability.availability.strategy === 'unknown' && <button role="menuitem" type="button" style={button} onClick={comparisonAvailability.retry}>重试检查策略对比</button>}
@@ -374,6 +378,7 @@ function RecordingFiles({ mediaPath, dateStamp, dayWindow, active, refreshRevisi
       {mutationError && <p role="alert" style={{ ...note, color: theme.danger }}>{mutationError}</p>}
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}><button type="button" style={button} disabled={busy} onClick={() => setAction(undefined)}>{tr('取消')}</button><button type="button" style={{ ...button, color: action.kind === 'delete' ? theme.danger : theme.text }} disabled={busy} onClick={() => { void mutate() }}>{tr(busy ? '处理中…' : action.kind === 'delete' ? '确认删除' : '保存')}</button></div>
     </dialog>}
+    {active && snapshotFile && accountKey && <RecordingSnapshotDialog file={snapshotFile} accountKey={accountKey} onClose={() => { setSnapshotFile(undefined); snapshotTrigger.current?.focus() }} />}
     {active && comparison && <RecordingStrategyComparison {...comparison} mediaPath={mediaPath ?? '/arkme-self/api/media'} onClose={() => setComparison(undefined)} />}
   </section>
 }

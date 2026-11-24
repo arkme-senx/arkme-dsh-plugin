@@ -12,7 +12,11 @@ export interface LocationMapSession {
 let retained: LocationMapSession | undefined
 function dispose(session: LocationMapSession) {
   if (session.disposed) return
-  session.disposed = true; clearTimeout(session.timer); session.map?.destroy(); session.element.remove(); session.points.clear()
+  session.disposed = true; clearTimeout(session.timer)
+  // Baidu JSAPI 4 may throw from clearCache while its optional tile layer is absent.
+  // SDK teardown must not crash the surrounding workspace or skip local cleanup.
+  try { session.map?.destroy() } catch { /* Always detach our canvas below. */ }
+  session.element.remove(); session.points.clear()
   if (retained === session) retained = undefined
 }
 /** Retain one detached Baidu canvas for five minutes; never move an actively displayed map. */

@@ -67,3 +67,7 @@ body[data-ds-dark-theme] .arkme-location-pin[aria-pressed=true]{color:var(--dsw-
 
 /* Keep the SDK’s default light canvas hidden until the themed tiles are ready. */
 .arkme-location-canvas[data-map-ready=false]{opacity:0}
+
+.arkme-location-pin.arkme-location-pin-icon{width:36px;height:44px;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;transform:translate(-50%,-100%);color:#2ec653!important}
+.arkme-location-pin-icon svg{display:block;filter:drop-shadow(0 2px 2px #0003)}
+body[data-ds-dark-theme] .arkme-location-pin.arkme-location-pin-icon[aria-pressed=true]{color:#2ec653!important}

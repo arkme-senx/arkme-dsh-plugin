@@ -1,3 +1,5 @@
+import { enrichRecordingUploadAddress } from './recordings/recording-upload-address.js'
+import { RecordingSnapshotOutbox, captureRecordingUploadLocation } from './recordings/recording-snapshot-outbox.js'
 import { groupInteractionTrace } from '../group-interaction-diagnostics.js'
 export { connectRealtimeDictation } from '../realtime-dictation-client.js'
 import type { RecordingImportBatch } from '../recording-workflow-contract.js'
@@ -22,6 +24,7 @@ export interface RecordingImportUploadProgress {
 }
 
 export interface RecordingImportUploadOptions {
+  recordingDevice?: import('../recording-snapshot.js').RecordingDevice
   clientTaskId?: string
   batch?: RecordingImportBatch
   signal?: AbortSignal
@@ -103,6 +106,18 @@ export async function uploadArkmeRecording(
     }
     options.signal?.addEventListener('abort', abort, { once: true })
     options.onProgress?.({ uploadedBytes: 0, totalBytes: file.size })
+    const auth = arkmeAuthStore.getSnapshot().auth
+    const accountKey = auth?.status === 'authenticated' && (belongUserId === 0 || auth.userId === belongUserId) ? `${auth.environment}:${auth.userId}` : undefined
+    const snapshotKey = options.clientTaskId ?? `${file.name}:${file.size}:${startAtMillis}`
+    const outbox = accountKey ? recordingSnapshotOutbox() : undefined
+    if (accountKey) outbox?.begin(snapshotKey, accountKey, options.recordingDevice)
+    const originalLoad = request.onload
+    request.onload = event => {
+      originalLoad?.call(request, event)
+      if (accountKey && request.status >= 200 && request.status < 300) {
+        try { const payload = JSON.parse(request.responseText); if (payload.ok && payload.value?.importRef) outbox?.accepted(snapshotKey, accountKey, payload.value.importRef) } catch { /* Audio response owns its errors. */ }
+      }
+    }
     request.send(file)
   })
 }
@@ -114,6 +129,10 @@ export async function lookupArkmeRecordingImport(importPath: string, taskId: str
   } })
   const result = await response.json() as { ok: boolean; value: PublicRecordingImportJob | null; error?: { message?: string } }
   if (!response.ok || !result.ok) throw new Error(result.error?.message ?? '导入状态核对失败，请重试')
+  if (result.value?.importRef) {
+    const auth = arkmeAuthStore.getSnapshot().auth
+    if (auth?.status === 'authenticated') recordingSnapshotOutbox()?.accepted(taskId, `${auth.environment}:${auth.userId}`, result.value.importRef)
+  }
   return result.value
 }
 
@@ -479,4 +498,30 @@ export async function callArkme<T>(
   } finally {
     cleanupBackground?.()
   }
+}
+
+let snapshotOutbox: RecordingSnapshotOutbox | undefined
+function recordingSnapshotOutbox(): RecordingSnapshotOutbox | undefined {
+  if (snapshotOutbox) return snapshotOutbox
+  try {
+    snapshotOutbox = new RecordingSnapshotOutbox({ storage: localStorage,
+      account: () => { const auth = arkmeAuthStore.getSnapshot().auth; return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined },
+      capture: async checkpoint => {
+        const observed = await captureRecordingUploadLocation()
+        await checkpoint(observed)
+        return enrichRecordingUploadAddress(observed, arkmeAuthStore.getSnapshot().config?.baiduMapBrowserAk ?? '')
+      },
+      send: value => callArkme('recordings.snapshot.save', value, AbortSignal.timeout(15_000)),
+    })
+    arkmeAuthStore.subscribe(() => { void snapshotOutbox?.flush() })
+    setInterval(() => { void snapshotOutbox?.flush() }, 30_000)
+    void snapshotOutbox.flush()
+  } catch { return undefined }
+  return snapshotOutbox
+}
+// Restore metadata independently of whether another recording is uploaded.
+if (typeof window !== 'undefined') setTimeout(() => { recordingSnapshotOutbox() }, 0)
+
+export function localRecordingSnapshot(importRef: string, accountKey: string): import('../recording-snapshot.js').RecordingSnapshot | undefined {
+  return recordingSnapshotOutbox()?.snapshot(importRef, accountKey)
 }
