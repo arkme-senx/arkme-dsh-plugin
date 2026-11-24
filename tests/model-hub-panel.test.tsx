@@ -625,3 +625,53 @@ it('renders ModelHubMediaCard standalone across image gallery, audio/music with 
   })
   expect(onUpdate).toHaveBeenCalledWith(expect.objectContaining({ status: 'canceled', async: false }))
 })
+
+it('renders jotmo-intelligent wire output_assets, text_output, and official estimated_points_hint', async () => {
+  await act(async () => root.render(
+    <ModelHubMediaCard
+      scope="prod:11"
+      response={{
+        status: 'confirmation_required',
+        async: false,
+        confirmation: {
+          action: 'generate_music',
+          model_name: 'Mureka Music V9',
+          route: 'managed-ai/mureka-music-v9',
+          platform: 'tencent-tokenhub',
+          billing_source: 'official_points',
+          summary: '将调用「Mureka Music V9」执行本次任务，预计消耗 88 积分（即我官方积分），是否继续？',
+          estimated_points_hint: '88 积分',
+          estimated_nano_cny: 880_000_000,
+          can_remember: false,
+        },
+      }}
+      onConfirm={() => {}}
+    />,
+  ))
+  expect(host.textContent).toContain('Mureka Music V9')
+  expect(host.textContent).toContain('88 积分')
+  expect(host.textContent).toContain('预计消耗 88 积分')
+
+  await act(async () => root.render(
+    <ModelHubMediaCard
+      scope="prod:11"
+      response={{
+        status: 'succeeded',
+        async: false,
+        job: {
+          job_uid: 'job-go-wire-1',
+          action: 'generate_image',
+          status: 'succeeded',
+          model_name: '混元生图 3.5',
+          billing_source: 'official_points',
+          text_output: '来自后端 text_output 字段的说明',
+          output_assets: [
+            { asset_ref: 'oss://bucket/k1', url: 'https://cdn.example/go-wire-img.png', mime_type: 'image/png', title: '官方海报' },
+          ],
+        },
+      }}
+    />,
+  ))
+  expect(host.querySelector<HTMLImageElement>('img')?.getAttribute('src')).toBe('https://cdn.example/go-wire-img.png')
+  expect(host.textContent).toContain('来自后端 text_output 字段的说明')
+})

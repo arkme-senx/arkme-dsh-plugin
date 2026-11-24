@@ -99,6 +99,7 @@ function extractMediaOutputs(job: ModelHubMediaJob | undefined): {
     }
   }
 
+  collectObjects(job.output_assets)
   collectObjects(job.outputs)
   collectObjects(job.assets)
 
@@ -110,8 +111,13 @@ function extractMediaOutputs(job: ModelHubMediaJob | undefined): {
     }
   }
 
-  if (typeof job.result_text === 'string' && job.result_text.trim() !== '') {
-    textParts.unshift(job.result_text.trim())
+  const primaryText = typeof job.text_output === 'string' && job.text_output.trim() !== ''
+    ? job.text_output.trim()
+    : typeof job.result_text === 'string' && job.result_text.trim() !== ''
+      ? job.result_text.trim()
+      : ''
+  if (primaryText !== '') {
+    textParts.unshift(primaryText)
   }
 
   return {
@@ -222,8 +228,10 @@ export function ModelHubMediaCard({
           <div className="arkme-model-hub-media-title">
             <strong>{displayModel}</strong>
             {billing && <span className="arkme-model-hub-media-badge">{billing}</span>}
-            {confirmation?.estimated_cost && (
-              <span className="arkme-model-hub-media-badge">{confirmation.estimated_cost}</span>
+            {(confirmation?.estimated_points_hint || confirmation?.estimated_cost) && (
+              <span className="arkme-model-hub-media-badge">
+                {confirmation.estimated_points_hint ?? confirmation.estimated_cost}
+              </span>
             )}
           </div>
           <span className="arkme-model-hub-media-badge warn">{tr('需要确认')}</span>

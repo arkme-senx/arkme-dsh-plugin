@@ -114,8 +114,9 @@ export function formatMediaExecuteToolResult(
 
   if (status === 'confirmation_required') {
     const confirmation = response.confirmation ?? { required: true }
-    const message = confirmation.message
-      || '本次视频生成将消耗自有平台 API 额度并可能产生较高费用，请向用户说明并确认后再继续。'
+    const message = confirmation.summary
+      || confirmation.message
+      || '本次媒体生成将消耗自有平台 API 额度或即我官方积分，请向用户说明并确认后再继续。'
     return JSON.stringify({
       ok: false,
       status: 'confirmation_required',

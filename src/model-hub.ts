@@ -211,11 +211,17 @@ export interface ModelHubMediaJob {
   upstream_model?: string
   model_name?: string
   billing_source?: string
+  pricing_mode?: string
+  pricing_hint?: string
+  estimated_nano_cny?: number
+  charged_nano_cny?: number
   title?: string
   status: string
   progress?: number
   progress_pct?: number
+  text_output?: string
   result_text?: string
+  output_assets?: Array<Record<string, unknown>>
   output_urls?: string[]
   outputs?: Array<Record<string, unknown>>
   assets?: Array<Record<string, unknown>>
@@ -223,6 +229,7 @@ export interface ModelHubMediaJob {
   error_code?: string
   created_at?: number
   updated_at?: number
+  completed_at?: number
   finished_at?: number
   [key: string]: unknown
 }
@@ -232,9 +239,14 @@ export interface ModelHubMediaConfirmation {
   reason?: string
   summary?: string
   message?: string
+  action?: string
   route?: string
   model_name?: string
   platform?: string
+  billing_source?: string
+  can_remember?: boolean
+  estimated_points_hint?: string
+  estimated_nano_cny?: number
   estimated_cost?: string
   [key: string]: unknown
 }
