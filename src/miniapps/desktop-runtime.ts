@@ -707,6 +707,7 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly fetchImpl: typeof fetch
   private readonly trustedKeys: ReadonlyMap<string, string>
   private server: http.Server | undefined
+  private serverInitPromise: Promise<number> | undefined
   private isolatedPort = 0
 
   constructor(private readonly options: ArkmeDesktopMiniAppRuntimeOptions) {
@@ -717,23 +718,37 @@ export class ArkmeDesktopMiniAppRuntime {
 
   async ensureIsolatedServer(): Promise<number> {
     if (this.server && this.isolatedPort > 0) return this.isolatedPort
-    const server = http.createServer((req, res) => {
-      void this.handleIsolatedAssetRequest(req, res)
-    })
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(0, '127.0.0.1', () => {
-        server.off('error', reject)
-        resolve()
+    if (this.serverInitPromise) return await this.serverInitPromise
+    this.serverInitPromise = (async () => {
+      const server = http.createServer((req, res) => {
+        void this.handleIsolatedAssetRequest(req, res)
       })
-    })
-    const addr = server.address()
-    this.isolatedPort = typeof addr === 'object' && addr ? addr.port : 0
-    this.server = server
-    return this.isolatedPort
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject)
+          server.listen(0, '127.0.0.1', () => {
+            server.off('error', reject)
+            resolve()
+          })
+        })
+        const addr = server.address()
+        this.isolatedPort = typeof addr === 'object' && addr ? addr.port : 0
+        this.server = server
+        return this.isolatedPort
+      } catch (error) {
+        this.serverInitPromise = undefined
+        throw error
+      }
+    })()
+    return await this.serverInitPromise
   }
 
   async close(): Promise<void> {
+    const init = this.serverInitPromise
+    this.serverInitPromise = undefined
+    if (init) {
+      await init.catch(() => undefined)
+    }
     const s = this.server
     this.server = undefined
     this.isolatedPort = 0
