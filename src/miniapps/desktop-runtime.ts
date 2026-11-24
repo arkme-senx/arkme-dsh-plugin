@@ -662,46 +662,59 @@ function buildDesktopBridgeScript(sessionId: string): string {
         abortMigration: function (p) { return call('mp.collection.abortMigration', p || {}); },
         resync: function (p) {
           var opts = p || {};
-          var col = opts.collection || '';
+          var col = typeof opts.collection === 'string' ? opts.collection.trim() : '';
+          if (!col) {
+            return Promise.reject({ code: 'invalid_request', message: 'collection is required for mp.collection.resync()' });
+          }
           var limit = opts.limit || 100;
-          var anchorSeq = typeof opts.anchor_seq === 'number' ? opts.anchor_seq : null;
-          var byId = Object.create(null);
-          var storedSchemaVersion = 0;
-          var initPromise = anchorSeq !== null
-            ? Promise.resolve({ latest_seq: anchorSeq })
-            : call('mp.collection.sync', { collection: col || undefined, since_seq: 0, limit: 1 });
-          return initPromise.then(function (headRes) {
-            var anchor = (headRes && typeof headRes.latest_seq === 'number') ? headRes.latest_seq : 0;
-            storedSchemaVersion = (headRes && typeof headRes.stored_schema_version === 'number') ? headRes.stored_schema_version : 0;
-            function pullQuery(cursor) {
-              var q = { collection: col, limit: limit };
-              if (cursor) q.cursor = cursor;
-              return call('mp.collection.query', q).then(function (qRes) {
-                if (qRes && typeof qRes.stored_schema_version === 'number') storedSchemaVersion = qRes.stored_schema_version;
-                var items = (qRes && Array.isArray(qRes.items)) ? qRes.items : [];
-                for (var i = 0; i < items.length; i++) byId[items[i].doc_id] = items[i];
-                if (qRes && qRes.has_more && qRes.next_cursor) return pullQuery(qRes.next_cursor);
-                return anchor;
-              });
-            }
-            function catchUp(sinceSeq) {
-              return call('mp.collection.sync', { collection: col || undefined, since_seq: sinceSeq, limit: limit }).then(function (sRes) {
-                var items = (sRes && Array.isArray(sRes.items)) ? sRes.items : [];
-                var nextSince = sinceSeq;
-                for (var i = 0; i < items.length; i++) {
-                  var doc = items[i];
-                  if (doc.deleted) delete byId[doc.doc_id]; else byId[doc.doc_id] = doc;
-                  if (typeof doc.seq === 'number' && doc.seq > nextSince) nextSince = doc.seq;
-                }
-                if (sRes && sRes.has_more && nextSince > sinceSeq) return catchUp(nextSince);
-                var finalSeq = (sRes && typeof sRes.latest_seq === 'number') ? sRes.latest_seq : nextSince;
-                var list = [];
-                for (var k in byId) if (Object.prototype.hasOwnProperty.call(byId, k)) list.push(byId[k]);
-                return { items: list, latest_seq: finalSeq, stored_schema_version: storedSchemaVersion };
-              });
-            }
-            return pullQuery('').then(function (a) { return catchUp(a); });
-          });
+          var initialAnchor = typeof opts.anchor_seq === 'number' ? opts.anchor_seq : null;
+          function runPass(attempt, explicitAnchor) {
+            var byId = Object.create(null);
+            var storedSchemaVersion = 0;
+            var initPromise = explicitAnchor !== null
+              ? Promise.resolve({ latest_seq: explicitAnchor })
+              : call('mp.collection.sync', { collection: col, since_seq: 0, limit: 1 });
+            return initPromise.then(function (headRes) {
+              var anchor = (headRes && typeof headRes.latest_seq === 'number') ? headRes.latest_seq : 0;
+              storedSchemaVersion = (headRes && typeof headRes.stored_schema_version === 'number') ? headRes.stored_schema_version : 0;
+              function pullQuery(cursor) {
+                var q = { collection: col, limit: limit };
+                if (cursor) q.cursor = cursor;
+                return call('mp.collection.query', q).then(function (qRes) {
+                  if (qRes && typeof qRes.stored_schema_version === 'number') storedSchemaVersion = qRes.stored_schema_version;
+                  var items = (qRes && Array.isArray(qRes.items)) ? qRes.items : [];
+                  for (var i = 0; i < items.length; i++) byId[items[i].doc_id] = items[i];
+                  if (qRes && qRes.has_more && qRes.next_cursor) return pullQuery(qRes.next_cursor);
+                  return anchor;
+                });
+              }
+              function catchUp(sinceSeq) {
+                return call('mp.collection.sync', { collection: col, since_seq: sinceSeq, limit: limit }).then(function (sRes) {
+                  if (sRes && sRes.full_resync_required) {
+                    if (attempt < 2) {
+                      var nextAnchor = (typeof sRes.latest_seq === 'number') ? sRes.latest_seq : null;
+                      return runPass(attempt + 1, nextAnchor);
+                    }
+                    return Promise.reject({ code: 'full_resync_required', message: 'collection reset during resync; please retry' });
+                  }
+                  var items = (sRes && Array.isArray(sRes.items)) ? sRes.items : [];
+                  var nextSince = sinceSeq;
+                  for (var i = 0; i < items.length; i++) {
+                    var doc = items[i];
+                    if (doc.deleted) delete byId[doc.doc_id]; else byId[doc.doc_id] = doc;
+                    if (typeof doc.seq === 'number' && doc.seq > nextSince) nextSince = doc.seq;
+                  }
+                  if (sRes && sRes.has_more && nextSince > sinceSeq) return catchUp(nextSince);
+                  var finalSeq = (sRes && typeof sRes.latest_seq === 'number') ? sRes.latest_seq : nextSince;
+                  var list = [];
+                  for (var k in byId) if (Object.prototype.hasOwnProperty.call(byId, k)) list.push(byId[k]);
+                  return { items: list, latest_seq: finalSeq, stored_schema_version: storedSchemaVersion };
+                });
+              }
+              return pullQuery('').then(function (a) { return catchUp(a); });
+            });
+          }
+          return runPass(0, initialAnchor);
         }
       },
       ai: { complete: function (p) { return call('mp.ai.complete', p || {}); } },
