@@ -5304,6 +5304,8 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'extensions.my-list'
   | 'miniapps.desktop.open'
   | 'miniapps.desktop.latest'
+  | 'miniapps.desktop.grant'
+  | 'miniapps.desktop.bridge'
   | 'extensions.delete'
   | 'extensions.updates'
   | 'extensions.install.preview'

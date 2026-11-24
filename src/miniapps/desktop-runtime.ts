@@ -1,6 +1,6 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { inflateRawSync } from 'node:zlib'
@@ -9,9 +9,11 @@ import type { MiniAppAuthedPost } from './publisher.js'
 
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 const SESSION_ID_RE = /^[a-f0-9]{24,64}$/
+const SHA256_RE = /^[a-f0-9]{64}$/
 const MAX_ZIP_FILES = 200
 const MAX_ZIP_EXTRACTED_BYTES = 6 * 1024 * 1024
-const MAX_BRIDGE_BODY_BYTES = 256 * 1024
+const BATCH_CONFIRM_THRESHOLD = 5
+const CONFIRMATION_TTL_MS = 60_000
 
 export interface DesktopMiniAppRuntimeInvokeResult {
   ok: true
@@ -30,6 +32,27 @@ export type DesktopMiniAppRuntimeInvoke = (
   signal?: AbortSignal,
 ) => Promise<DesktopMiniAppRuntimeInvokeResult | DesktopMiniAppRuntimeInvokeError>
 
+export interface DesktopMiniAppGrantInput {
+  scope: string
+  range: 'created_by_app' | 'all' | 'topics'
+  allowed_topic_uids?: string[]
+}
+
+export interface DesktopMiniAppConfirmationPrompt {
+  token: string
+  operation: string
+  title: string
+  summary: string
+  itemCount: number
+  isDestructive: boolean
+}
+
+export interface DesktopMiniAppBridgeCallResult {
+  requiresConfirmation?: true
+  confirmation?: DesktopMiniAppConfirmationPrompt
+  reply?: Record<string, unknown>
+}
+
 export interface DesktopMiniAppSessionSummary {
   sessionId: string
   sourceKind: 'local' | 'cloud'
@@ -38,17 +61,27 @@ export interface DesktopMiniAppSessionSummary {
   description: string
   version: string
   entry: string
-  previewPath: string
-  bridgePath: string
   previewUrl: string
+  storageSchemaVersion: number
+  grantsConfirmed: boolean
+  grantedPermissions: DesktopMiniAppGrantInput[]
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
   createdAt: number
+}
+
+interface PendingConfirmation {
+  token: string
+  sessionId: string
+  method: string
+  payloadHash: string
+  expiresAt: number
 }
 
 interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   rootDir: string
   webSha256: string
   installationId: string
+  shareRef?: string
   localKV: Map<string, string>
 }
 
@@ -56,8 +89,10 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   extensionPost: MiniAppAuthedPost
   runtimeInvoke: DesktopMiniAppRuntimeInvoke
   currentUserId: () => Promise<number | undefined>
-  routePrefix: string
+  /** DSH host web port — used ONLY for CSP `frame-ancestors`; preview server ALWAYS binds its own isolated port. */
   webPort: number
+  /** JSON map or Record of trusted Ed25519 public keys (`signing_key_id -> base64/PEM`). */
+  trustedSigningKeys?: string | Readonly<Record<string, string>>
   cacheDirectory?: string
   fetchImpl?: typeof fetch
 }
@@ -92,14 +127,39 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.arrangement.delete': 'deleteArrangements',
 }
 
+const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
+  'mp.storage.get': 'storage:private',
+  'mp.storage.set': 'storage:private',
+  'mp.storage.remove': 'storage:private',
+  'mp.storage.listKeys': 'storage:private',
+  'mp.storage.getMeta': 'storage:private',
+  'mp.storage.commitMigration': 'storage:private',
+  'mp.ai.complete': 'ai:complete',
+  'mp.data.topic.list': 'topic:read',
+  'mp.data.topic.resolve': 'topic:read',
+  'mp.data.record.query': 'record:read',
+  'mp.data.record.search': 'record:read',
+  'mp.data.record.batchGet': 'record:read',
+  'mp.data.record.create': 'record:write',
+  'mp.data.arrangement.query': 'arrangement:read',
+  'mp.data.arrangement.batchGet': 'arrangement:read',
+  'mp.data.arrangement.create': 'arrangement:write',
+  'mp.data.arrangement.update': 'arrangement:write',
+  'mp.data.arrangement.transition': 'arrangement:write',
+  'mp.data.arrangement.delete': 'arrangement:delete',
+}
+
+/** Aligned with `arkme.theme.v1` (`MiniAppThemeBridge.swift`). */
 const DEFAULT_THEME_TOKENS = {
-  bg: '#F7F8FA',
+  page: '#F7F8FA',
   surface: '#FFFFFF',
-  text_primary: '#181A1F',
-  text_secondary: '#6B7280',
-  accent: '#5B6FE6',
+  primary_text: '#181A1F',
+  secondary_text: '#6B7280',
+  tertiary_text: '#9CA3AF',
+  chip: '#EEF0F6',
   border: '#E5E7EB',
-  danger: '#E5484D',
+  accent: '#5B6FE6',
+  corner_radius: 12,
   is_dark: false,
 }
 
@@ -123,12 +183,102 @@ function sanitizeRelativeEntryPath(rawPath: string): string {
   return normalized
 }
 
+function parseTrustedKeys(input: string | Readonly<Record<string, string>> | undefined): ReadonlyMap<string, string> {
+  const out = new Map<string, string>()
+  if (!input) return out
+  let obj: Record<string, unknown>
+  if (typeof input === 'string') {
+    if (input.trim() === '') return out
+    const parsed = JSON.parse(input) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out
+    obj = parsed as Record<string, unknown>
+  } else {
+    obj = input as Record<string, unknown>
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string' && v.trim() !== '') {
+      out.set(k.trim(), v.trim())
+    }
+  }
+  return out
+}
+
+function decodeEd25519PublicKey(value: string) {
+  if (value.includes('BEGIN PUBLIC KEY')) return createPublicKey(value)
+  const decoded = Buffer.from(value, 'base64')
+  if (decoded.byteLength === 32) {
+    return createPublicKey({
+      key: { kty: 'OKP', crv: 'Ed25519', x: decoded.toString('base64url') },
+      format: 'jwk',
+    })
+  }
+  return createPublicKey({ key: decoded, format: 'der', type: 'spki' })
+}
+
+/**
+ * Verifies Contract v4 Ed25519 signature for `arkme-miniapp` cloud packages,
+ * matching iOS `MiniAppSignatureVerifier` and `jotmo-extension-publish` signer.
+ */
+export function verifyMiniAppResolutionSignature(
+  resolution: {
+    extension_id: string
+    version: string
+    artifact_sha256: string
+    manifest_sha256: string
+    published_at: number
+    signing_key_id: string
+    signature: string
+  },
+  trustedKeys: ReadonlyMap<string, string>,
+): void {
+  if (
+    !MINIAPP_ID_RE.test(resolution.extension_id) ||
+    resolution.version.trim() === '' ||
+    !SHA256_RE.test(resolution.artifact_sha256) ||
+    !SHA256_RE.test(resolution.manifest_sha256) ||
+    !Number.isSafeInteger(resolution.published_at) ||
+    resolution.published_at <= 0 ||
+    resolution.signing_key_id.trim() === '' ||
+    resolution.signature.trim() === ''
+  ) {
+    throw new Error('小程序签名信封字段不完整或格式无效')
+  }
+  const keyMaterial = trustedKeys.get(resolution.signing_key_id)
+  if (!keyMaterial) {
+    throw new Error(`不信任的小程序签名密钥：${resolution.signing_key_id}`)
+  }
+  const canonical = JSON.stringify({
+    format_version: 4,
+    artifact_kind: ARKME_MINIAPP_FORMAT,
+    extension_id: resolution.extension_id,
+    version: resolution.version,
+    execution_model: 'arkme-miniapp-webview',
+    artifact_sha256: resolution.artifact_sha256,
+    manifest_sha256: resolution.manifest_sha256,
+    published_at: resolution.published_at,
+    signing_key_id: resolution.signing_key_id,
+  })
+  let valid = false
+  try {
+    valid = verifySignature(
+      null,
+      Buffer.from(canonical, 'utf8'),
+      decodeEd25519PublicKey(keyMaterial),
+      Buffer.from(resolution.signature, 'base64'),
+    )
+  } catch {
+    valid = false
+  }
+  if (!valid) {
+    throw new Error('小程序安装包 Ed25519 签名校验失败')
+  }
+}
+
 /**
  * Pure Node.js safe ZIP extractor (STORED + DEFLATED) with zip-slip, symlink,
  * file-count, and uncompressed-size limits.
  */
 export function extractMiniAppZipSafely(zipBuffer: Buffer, destDir: string): string[] {
-  // Locate End of Central Directory (EOCD) record (signature 0x06054b50)
   let eocdOffset = -1
   const minOffset = Math.max(0, zipBuffer.length - 65557)
   for (let i = zipBuffer.length - 22; i >= minOffset; i -= 1) {
@@ -167,7 +317,6 @@ export function extractMiniAppZipSafely(zipBuffer: Buffer, destDir: string): str
     const rawName = zipBuffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8')
     cursor += 46 + nameLen + extraLen + commentLen
 
-    // Reject symlinks
     const unixMode = (externalAttr >>> 16) & 0o170000
     if (unixMode === 0o120000) {
       throw new Error(`小程序安装包禁止包含符号链接: ${rawName}`)
@@ -210,18 +359,18 @@ export function extractMiniAppZipSafely(zipBuffer: Buffer, destDir: string): str
   return extracted
 }
 
-function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): string {
+function buildDesktopBridgeScript(sessionId: string): string {
   return `(function () {
   if (typeof window === 'undefined') return;
   if (window.__ARKME_DESKTOP_MP_INSTALLED__) return;
   window.__ARKME_DESKTOP_MP_INSTALLED__ = true;
 
   var SESSION_ID = ${JSON.stringify(sessionId)};
-  var BRIDGE_URL = ${JSON.stringify(bridgeEndpoint)};
   var MAX_STORAGE_BATCH_KEYS = 20;
   var MAX_STORAGE_BATCH_BYTES = 192 * 1024;
   var DEFAULT_TIMEOUT_MS = 15000;
   var AI_TIMEOUT_MS = 70000;
+  var MODAL_TIMEOUT_MS = 120000;
   var MAX_RATE_LIMIT_RETRIES = 2;
 
   var pending = new Map();
@@ -243,13 +392,6 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
       }
     } catch (_) {}
   }
-
-  window.addEventListener('message', function (event) {
-    if (event.source !== window.parent) return;
-    var data = event.data;
-    if (!data || typeof data !== 'object' || data.__arkme_miniapp_bridge_res__ !== true || data.sessionId !== SESSION_ID) return;
-    if (data.reply) dispatch(data.reply);
-  });
 
   function makeBridgeError(code, message, meta) {
     var err = new Error(message || 'Bridge call failed');
@@ -295,6 +437,13 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
     }
   }
 
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || typeof data !== 'object' || data.__arkme_miniapp_bridge_res__ !== true || data.sessionId !== SESSION_ID) return;
+    if (data.reply) dispatch(data.reply);
+  });
+
   try {
     Object.defineProperty(window, '__ARKME_BRIDGE_RECEIVE__', {
       configurable: true,
@@ -311,7 +460,18 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
     var startedAt = Date.now();
     var method = envelope && envelope.method ? String(envelope.method) : (envelope && envelope.type ? String(envelope.type) : 'unknown');
 
-    // Host UI methods handled directly by Desktop Preview Shell
+    if (!window.parent || window.parent === window) {
+      if (envelope && envelope.id) {
+        Promise.resolve().then(function () {
+          dispatch({
+            v: 1, type: 'response', id: envelope.id, source: 'host', target: 'web', method: method,
+            result: { ok: false, data: null, error: { code: 'upstream_unavailable', message: 'MiniApp must run inside Arkme Desktop Player' }, meta: {} }
+          });
+        });
+      }
+      return;
+    }
+
     if (envelope && envelope.type === 'request' && (
       method === 'mp.ui.toast' ||
       method === 'mp.ui.setTitle' ||
@@ -329,87 +489,42 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
       notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: true, durationMs: Date.now() - startedAt });
       Promise.resolve().then(function () {
         dispatch({
-          v: 1,
-          type: 'response',
-          id: envelope.id,
-          source: 'host',
-          target: 'web',
-          method: method,
+          v: 1, type: 'response', id: envelope.id, source: 'host', target: 'web', method: method,
           result: { ok: true, data: data, error: null, meta: {} }
         });
       });
       return;
     }
 
-    // When embedded inside the sandboxed Desktop Player iframe (opaque origin, no allow-same-origin),
-    // relay bridge calls through window.parent so the MiniApp has zero access to host origin APIs.
-    if (window.parent && window.parent !== window && window.origin === 'null') {
-      notifyParent({
-        __arkme_miniapp_bridge_req__: true,
-        sessionId: SESSION_ID,
-        envelope: envelope,
-        startedAt: startedAt
-      });
-      return;
-    }
-
-    fetch(BRIDGE_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(envelope)
-    }).then(function (res) {
-      return res.json();
-    }).then(function (reply) {
-      var ok = !(reply && reply.result && reply.result.ok === false);
-      var err = reply && reply.result && reply.result.error;
-      notifyParent({
-        __arkme_miniapp_diag__: true,
-        sessionId: SESSION_ID,
-        method: method,
-        ok: ok,
-        code: err && err.code ? String(err.code) : undefined,
-        message: err && err.message ? String(err.message) : undefined,
-        durationMs: Date.now() - startedAt
-      });
-      if (reply) dispatch(reply);
-    }).catch(function (err) {
-      var message = err && err.message ? String(err.message) : 'Desktop preview bridge request failed';
-      notifyParent({
-        __arkme_miniapp_diag__: true,
-        sessionId: SESSION_ID,
-        method: method,
-        ok: false,
-        code: 'upstream_unavailable',
-        message: message,
-        durationMs: Date.now() - startedAt
-      });
-      if (envelope && envelope.id) {
-        dispatch({
-          v: 1,
-          type: 'response',
-          id: envelope.id,
-          source: 'host',
-          target: 'web',
-          method: method,
-          result: { ok: false, data: null, error: { code: 'upstream_unavailable', message: message }, meta: {} }
-        });
-      }
+    notifyParent({
+      __arkme_miniapp_bridge_req__: true,
+      sessionId: SESSION_ID,
+      envelope: envelope,
+      startedAt: startedAt
     });
   }
 
-  // Expose WKWebView-compatible messageHandler so bundled @arkme/miniapp-sdk also works identically to iOS
   window.webkit = window.webkit || {};
   window.webkit.messageHandlers = window.webkit.messageHandlers || {};
   window.webkit.messageHandlers.ArkmeMiniAppBridge = {
     postMessage: function (payload) { postEnvelope(payload); }
   };
 
+  function defaultTimeoutFor(method) {
+    if (method === 'mp.ai.complete') return AI_TIMEOUT_MS;
+    if (
+      method === 'mp.data.arrangement.delete' ||
+      method === 'mp.data.arrangement.update' ||
+      method === 'mp.data.arrangement.transition' ||
+      method === 'mp.data.record.create'
+    ) return MODAL_TIMEOUT_MS;
+    return DEFAULT_TIMEOUT_MS;
+  }
+
   function callOnce(method, params, timeoutMs) {
     seq += 1;
     var id = 'mp_desktop_' + epoch + '_' + seq;
-    var waitMs = typeof timeoutMs === 'number' && timeoutMs > 0
-      ? timeoutMs
-      : (method === 'mp.ai.complete' ? AI_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+    var waitMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : defaultTimeoutFor(method);
     return new Promise(function (resolve, reject) {
       var timer = setTimeout(function () {
         pending.delete(id);
@@ -417,13 +532,8 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
       }, waitMs);
       pending.set(id, { resolve: resolve, reject: reject, timer: timer });
       postEnvelope({
-        v: 1,
-        type: 'request',
-        id: id,
-        source: 'web',
-        target: 'host',
-        method: method,
-        params: params === undefined ? {} : params
+        v: 1, type: 'request', id: id, source: 'web', target: 'host',
+        method: method, params: params === undefined ? {} : params
       });
     });
   }
@@ -452,9 +562,7 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
     return function () { set.delete(listener); };
   }
 
-  function ready() {
-    postEnvelope({ v: 1, type: 'ready', source: 'web', target: 'host' });
-  }
+  function ready() { postEnvelope({ v: 1, type: 'ready', source: 'web', target: 'host' }); }
 
   function storageGet(params) {
     var keys = Array.isArray(params) ? params : (params && Array.isArray(params.keys) ? params.keys : []);
@@ -515,9 +623,7 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
       },
-      media: {
-        pickImage: function () { return call('mp.media.pickImage', {}); }
-      },
+      media: { pickImage: function () { return call('mp.media.pickImage', {}); } },
       storage: {
         get: storageGet,
         set: storageSet,
@@ -526,9 +632,7 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
         getMeta: function () { return call('mp.storage.getMeta', {}); },
         commitMigration: function (p) { return call('mp.storage.commitMigration', p || {}); }
       },
-      ai: {
-        complete: function (p) { return call('mp.ai.complete', p || {}); }
-      },
+      ai: { complete: function (p) { return call('mp.ai.complete', p || {}); } },
       data: {
         topic: {
           list: function (p) { return call('mp.data.topic.list', p || {}); },
@@ -555,7 +659,7 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
 }
 
 function injectDesktopPreviewHead(html: string): string {
-  const themeStyle = `<style data-arkme-theme="v1">:root{--arkme-bg:${DEFAULT_THEME_TOKENS.bg};--arkme-surface:${DEFAULT_THEME_TOKENS.surface};--arkme-text-primary:${DEFAULT_THEME_TOKENS.text_primary};--arkme-text-secondary:${DEFAULT_THEME_TOKENS.text_secondary};--arkme-accent:${DEFAULT_THEME_TOKENS.accent};--arkme-border:${DEFAULT_THEME_TOKENS.border};--arkme-danger:${DEFAULT_THEME_TOKENS.danger};}</style>`
+  const themeStyle = `<style data-arkme-theme="v1">:root{--arkme-page:${DEFAULT_THEME_TOKENS.page};--arkme-surface:${DEFAULT_THEME_TOKENS.surface};--arkme-primary-text:${DEFAULT_THEME_TOKENS.primary_text};--arkme-secondary-text:${DEFAULT_THEME_TOKENS.secondary_text};--arkme-tertiary-text:${DEFAULT_THEME_TOKENS.tertiary_text};--arkme-chip:${DEFAULT_THEME_TOKENS.chip};--arkme-border:${DEFAULT_THEME_TOKENS.border};--arkme-accent:${DEFAULT_THEME_TOKENS.accent};--arkme-corner-radius:${DEFAULT_THEME_TOKENS.corner_radius}px;}</style>`
   const bridgeTag = `<script src="./__arkme_desktop_mp_bridge__.js"></script>`
   const injection = `${themeStyle}${bridgeTag}`
   if (/<head\b[^>]*>/i.test(html)) {
@@ -564,15 +668,78 @@ function injectDesktopPreviewHead(html: string): string {
   return `${injection}${html}`
 }
 
+function highRiskConfirmationInfo(method: string, params: Record<string, unknown>): {
+  title: string
+  summary: string
+  itemCount: number
+  isDestructive: boolean
+} | undefined {
+  if (method === 'mp.data.arrangement.delete') {
+    const items = Array.isArray(params.items) ? params.items : []
+    const count = Math.max(1, items.length)
+    return {
+      title: '确认删除安排',
+      summary: `该小程序请求删除 ${count} 条安排，删除后无法恢复，请确认是否继续。`,
+      itemCount: count,
+      isDestructive: true,
+    }
+  }
+  if (method === 'mp.data.arrangement.update' || method === 'mp.data.arrangement.transition' || method === 'mp.data.record.create') {
+    const items = Array.isArray(params.items) ? params.items : []
+    if (items.length > BATCH_CONFIRM_THRESHOLD) {
+      const label = method === 'mp.data.record.create' ? '批量写入快记' : '批量修改安排'
+      return {
+        title: `确认${label}`,
+        summary: `该小程序请求一次性${label} ${items.length} 条（超过 ${BATCH_CONFIRM_THRESHOLD} 条安全阈值），请确认是否继续。`,
+        itemCount: items.length,
+        isDestructive: false,
+      }
+    }
+  }
+  return undefined
+}
+
 export class ArkmeDesktopMiniAppRuntime {
   private readonly sessions = new Map<string, DesktopMiniAppSessionInternal>()
+  private readonly pendingConfirmations = new Map<string, PendingConfirmation>()
   private latestSessionId: string | undefined
   private readonly cacheDir: string
   private readonly fetchImpl: typeof fetch
+  private readonly trustedKeys: ReadonlyMap<string, string>
+  private server: http.Server | undefined
+  private isolatedPort = 0
 
   constructor(private readonly options: ArkmeDesktopMiniAppRuntimeOptions) {
     this.cacheDir = options.cacheDirectory ?? path.join(os.tmpdir(), 'arkme-miniapp-desktop-preview')
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.trustedKeys = parseTrustedKeys(options.trustedSigningKeys)
+  }
+
+  async ensureIsolatedServer(): Promise<number> {
+    if (this.server && this.isolatedPort > 0) return this.isolatedPort
+    const server = http.createServer((req, res) => {
+      void this.handleIsolatedAssetRequest(req, res)
+    })
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject)
+        resolve()
+      })
+    })
+    const addr = server.address()
+    this.isolatedPort = typeof addr === 'object' && addr ? addr.port : 0
+    this.server = server
+    return this.isolatedPort
+  }
+
+  async close(): Promise<void> {
+    const s = this.server
+    this.server = undefined
+    this.isolatedPort = 0
+    if (s) {
+      await new Promise<void>((resolve) => s.close(() => resolve()))
+    }
   }
 
   getLatestSession(): DesktopMiniAppSessionSummary | undefined {
@@ -598,24 +765,17 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error(`本地小程序缺少入口文件 ${entry}`)
     }
 
+    const port = await this.ensureIsolatedServer()
     const userId = (await this.options.currentUserId()) ?? 0
     const extensionId = input.extensionId?.trim() ?? ''
     const version = input.version?.trim() || (typeof manifest.version === 'string' ? manifest.version : '0.1.0')
     const webSha256 = sha256Hex(readFileSync(entryFullPath))
     const installationId = extensionId ? `dsh-preview-${userId}-${extensionId}` : `dsh-local-${userId}-${randomBytes(4).toString('hex')}`
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
+    const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
 
-    if (MINIAPP_ID_RE.test(extensionId)) {
-      await this.ensureCloudGrant({
-        installationId,
-        extensionId,
-        version,
-        webSha256,
-        permissions,
-      }).catch(() => undefined)
-    }
-
-    return this.registerSession({
+    // Never auto-grant permissions; user must explicitly confirm via `confirmGrants` before iframe loads.
+    return this.registerSession(port, {
       sourceKind: 'local',
       extensionId,
       name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : path.basename(resolvedDir),
@@ -625,6 +785,9 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir: resolvedDir,
       webSha256,
       installationId,
+      storageSchemaVersion,
+      grantsConfirmed: permissions.length === 0,
+      grantedPermissions: [],
       permissions: permissions.map((p) => ({
         scope: String(p.scope ?? ''),
         default_range: String(p.default_range ?? 'created_by_app'),
@@ -651,6 +814,10 @@ export class ArkmeDesktopMiniAppRuntime {
       artifact_url?: string
       artifact_headers?: Record<string, string>
       artifact_sha256?: string
+      manifest_sha256?: string
+      published_at?: number
+      signing_key_id?: string
+      signature?: string
       manifest?: Partial<MiniAppManifestV0>
       revoked?: boolean
     }
@@ -672,8 +839,22 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error('服务端未返回小程序安装包下载地址')
     }
 
-    const version = resolved.version?.trim() || '0.0.0'
-    const shaPrefix = (resolved.artifact_sha256 ?? 'latest').slice(0, 12)
+    // Fail-closed Ed25519 signature verification (parity with iOS MiniAppSignatureVerifier)
+    verifyMiniAppResolutionSignature(
+      {
+        extension_id: resolved.extension_id?.trim() || extensionId,
+        version: resolved.version?.trim() || '',
+        artifact_sha256: (resolved.artifact_sha256 ?? '').toLowerCase(),
+        manifest_sha256: (resolved.manifest_sha256 ?? '').toLowerCase(),
+        published_at: Number(resolved.published_at ?? 0),
+        signing_key_id: resolved.signing_key_id?.trim() || '',
+        signature: resolved.signature?.trim() || '',
+      },
+      this.trustedKeys,
+    )
+
+    const version = resolved.version!.trim()
+    const shaPrefix = resolved.artifact_sha256!.slice(0, 12)
     const extractDir = path.join(this.cacheDir, `${extensionId}-${version}-${shaPrefix}`)
 
     if (!existsSync(path.join(extractDir, 'manifest.json'))) {
@@ -686,36 +867,27 @@ export class ArkmeDesktopMiniAppRuntime {
         throw new Error(`下载小程序安装包失败（HTTP ${response.status}）`)
       }
       const zipBuffer = Buffer.from(await response.arrayBuffer())
-      if (resolved.artifact_sha256) {
-        const actualSha = sha256Hex(zipBuffer)
-        if (actualSha !== resolved.artifact_sha256.toLowerCase()) {
-          throw new Error('小程序安装包 SHA-256 校验失败')
-        }
+      if (sha256Hex(zipBuffer) !== resolved.artifact_sha256!.toLowerCase()) {
+        throw new Error('小程序安装包 SHA-256 校验失败')
       }
       extractMiniAppZipSafely(zipBuffer, extractDir)
     }
 
     const manifestPath = path.join(extractDir, 'manifest.json')
-    const manifest = existsSync(manifestPath)
-      ? JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<MiniAppManifestV0>
-      : (resolved.manifest ?? {})
+    if (!existsSync(manifestPath)) {
+      throw new Error('小程序安装包缺少 manifest.json')
+    }
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<MiniAppManifestV0>
     const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
+    const port = await this.ensureIsolatedServer()
     const userId = (await this.options.currentUserId()) ?? 0
     const installationId = `dsh-preview-${userId}-${extensionId}`
-    const webSha256 = resolved.artifact_sha256?.trim() || sha256Hex(readFileSync(path.join(extractDir, entry)))
+    const webSha256 = resolved.artifact_sha256!.toLowerCase()
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
+    const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
 
-    await this.ensureCloudGrant({
-      installationId,
-      extensionId,
-      version,
-      webSha256,
-      permissions,
-      ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    }).catch(() => undefined)
-
-    return this.registerSession({
+    // Never auto-grant permissions; user must explicitly confirm via `confirmGrants` before iframe loads.
+    return this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
       name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : extensionId,
@@ -725,6 +897,10 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir: realpathSync(extractDir),
       webSha256,
       installationId,
+      storageSchemaVersion,
+      grantsConfirmed: permissions.length === 0,
+      grantedPermissions: [],
+      ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
       permissions: permissions.map((p) => ({
         scope: String(p.scope ?? ''),
         default_range: String(p.default_range ?? 'created_by_app'),
@@ -734,54 +910,227 @@ export class ArkmeDesktopMiniAppRuntime {
     })
   }
 
-  private async ensureCloudGrant(input: {
-    installationId: string
-    extensionId: string
-    version: string
-    webSha256: string
-    permissions: Array<{ scope?: string; default_range?: string }>
-    shareRef?: string
+  /**
+   * Explicitly persists user-approved permissions for a preview session.
+   * Rejects any scope not declared in the MiniApp's manifest.
+   */
+  async confirmGrants(input: {
+    sessionId: string
+    grants: DesktopMiniAppGrantInput[]
     signal?: AbortSignal
-  }): Promise<void> {
-    const grants = input.permissions
-      .filter((p) => typeof p.scope === 'string' && p.scope.trim() !== '')
-      .map((p) => ({
-        scope: p.scope!.trim(),
-        // Downgrade topics without explicit topic UIDs to created_by_app so server grant upsert accepts it cleanly
-        range: p.default_range === 'all' ? 'all' : 'created_by_app',
-      }))
-    await this.options.extensionPost(
-      '/api/v1/miniapps/grants/upsert',
-      {
-        installation_id: input.installationId,
-        extension_id: input.extensionId,
-        version: input.version,
-        web_sha256: input.webSha256,
-        grants,
-        ...(input.shareRef ? { share_ref: input.shareRef } : {}),
-      },
-      input.signal,
-    )
+  }): Promise<DesktopMiniAppSessionSummary> {
+    const session = this.sessions.get(input.sessionId)
+    if (!session) {
+      throw new Error('小程序体验会话不存在或已过期')
+    }
+    const declaredScopes = new Set(session.permissions.map((p) => p.scope))
+    const sanitized: DesktopMiniAppGrantInput[] = []
+    for (const g of input.grants) {
+      const scope = String(g.scope ?? '').trim()
+      if (!declaredScopes.has(scope)) {
+        throw new Error(`权限 ${scope} 未在小程序 manifest.json 中声明`)
+      }
+      const range = g.range === 'all' ? 'all' : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0 ? 'topics' : 'created_by_app'
+      sanitized.push({
+        scope,
+        range,
+        ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+      })
+    }
+
+    if (MINIAPP_ID_RE.test(session.extensionId)) {
+      await this.options.extensionPost(
+        '/api/v1/miniapps/grants/upsert',
+        {
+          installation_id: session.installationId,
+          extension_id: session.extensionId,
+          version: session.version,
+          web_sha256: session.webSha256,
+          grants: sanitized,
+          ...(session.shareRef ? { share_ref: session.shareRef } : {}),
+        },
+        input.signal,
+      )
+    }
+
+    session.grantedPermissions = sanitized
+    session.grantsConfirmed = true
+    return this.toSummary(session)
   }
 
-  private registerSession(input: Omit<DesktopMiniAppSessionInternal, 'sessionId' | 'previewPath' | 'bridgePath' | 'previewUrl' | 'createdAt' | 'localKV'>): DesktopMiniAppSessionSummary {
+  /**
+   * Authenticated DSH host RPC bridge handler (`miniapps.desktop.bridge`).
+   * Enforces explicit user grants and unforgeable native confirmation for delete & >5 batch writes.
+   */
+  async handleBridgeCall(input: {
+    sessionId: string
+    envelope: Record<string, unknown>
+    confirmationToken?: string
+    signal?: AbortSignal
+  }): Promise<DesktopMiniAppBridgeCallResult> {
+    const session = this.sessions.get(input.sessionId)
+    if (!session) {
+      return {
+        reply: {
+          v: 1, type: 'response', id: String(input.envelope.id ?? ''), source: 'host', target: 'web',
+          method: String(input.envelope.method ?? ''),
+          result: { ok: false, data: null, error: { code: 'upstream_unavailable', message: '体验会话已过期' }, meta: {} },
+        },
+      }
+    }
+
+    const envelope = input.envelope
+    const capabilitiesPayload = {
+      platform: 'desktop-preview',
+      bridgeVersion: '1.0.0',
+      capabilities: [
+        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
+        'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
+        'mp.ai.complete',
+        'mp.data.topic.list', 'mp.data.topic.resolve',
+        'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
+        'mp.data.arrangement.query', 'mp.data.arrangement.batchGet', 'mp.data.arrangement.create', 'mp.data.arrangement.update', 'mp.data.arrangement.transition', 'mp.data.arrangement.delete',
+      ].map((method) => ({ method, version: '1.0.0' })),
+      extension_id: session.extensionId,
+      app_version: session.version,
+      granted_permissions: session.grantedPermissions.map((g) => g.scope),
+      grants: session.grantedPermissions,
+      theme: DEFAULT_THEME_TOKENS,
+    }
+
+    if (envelope.type === 'ready') {
+      return {
+        reply: {
+          v: 1, type: 'capabilities', source: 'host', target: 'web',
+          method: 'capabilities.changed', params: capabilitiesPayload,
+        },
+      }
+    }
+
+    const id = typeof envelope.id === 'string' ? envelope.id : ''
+    const method = typeof envelope.method === 'string' ? envelope.method : ''
+    const params = (envelope.params && typeof envelope.params === 'object' ? envelope.params : {}) as Record<string, unknown>
+
+    const okReply = (data: unknown): DesktopMiniAppBridgeCallResult => ({
+      reply: {
+        v: 1, type: 'response', id, source: 'host', target: 'web', method,
+        result: { ok: true, data, error: null, meta: {} },
+      },
+    })
+    const errReply = (code: string, message: string, meta: Record<string, unknown> = {}): DesktopMiniAppBridgeCallResult => ({
+      reply: {
+        v: 1, type: 'response', id, source: 'host', target: 'web', method,
+        result: { ok: false, data: null, error: { code, message }, meta },
+      },
+    })
+
+    if (method === '__bridge.capabilities.get') return okReply(capabilitiesPayload)
+    if (method === 'mp.ui.getTheme') return okReply(DEFAULT_THEME_TOKENS)
+
+    // Enforce explicit user-confirmed grant before any privileged capability executes
+    const requiredScope = METHOD_TO_REQUIRED_SCOPE[method]
+    if (requiredScope) {
+      if (!session.grantsConfirmed || !session.grantedPermissions.some((g) => g.scope === requiredScope)) {
+        return errReply('permission_denied', `用户未授予 ${requiredScope} 权限`)
+      }
+    }
+
+    // Enforce unforgeable native confirmation for delete & >5 batch mutations
+    const highRisk = highRiskConfirmationInfo(method, params)
+    if (highRisk) {
+      const payloadHash = sha256Hex(Buffer.from(JSON.stringify(params), 'utf8'))
+      const token = input.confirmationToken?.trim() ?? ''
+      const pending = token ? this.pendingConfirmations.get(token) : undefined
+      if (
+        !pending ||
+        pending.sessionId !== session.sessionId ||
+        pending.method !== method ||
+        pending.payloadHash !== payloadHash ||
+        pending.expiresAt < Date.now()
+      ) {
+        this.pruneExpiredConfirmations()
+        const newToken = randomBytes(16).toString('hex')
+        this.pendingConfirmations.set(newToken, {
+          token: newToken,
+          sessionId: session.sessionId,
+          method,
+          payloadHash,
+          expiresAt: Date.now() + CONFIRMATION_TTL_MS,
+        })
+        return {
+          requiresConfirmation: true,
+          confirmation: {
+            token: newToken,
+            operation: method,
+            ...highRisk,
+          },
+        }
+      }
+      // Single-use token consumed
+      this.pendingConfirmations.delete(token)
+    }
+
+    if (method.startsWith('mp.storage.')) {
+      try {
+        return okReply(await this.handleStorageMethod(session, method, params, input.signal))
+      } catch (error) {
+        return errReply('upstream_unavailable', error instanceof Error ? error.message : String(error))
+      }
+    }
+
+    const operationId = METHOD_TO_OPERATION_ID[method]
+    if (operationId) {
+      if (!MINIAPP_ID_RE.test(session.extensionId)) {
+        return errReply(
+          'not_published_yet',
+          '当前为未上架本地目录预览，请先调用 arkme_miniapp_publish 私有上架后再联调真实云端数据接口',
+        )
+      }
+      const invokeRes = await this.options.runtimeInvoke(
+        {
+          installation_id: session.installationId,
+          extension_id: session.extensionId,
+          version: session.version,
+          web_sha256: session.webSha256,
+          operation_id: operationId,
+          input: params,
+          request_id: `dsh_${randomBytes(12).toString('hex')}`,
+        },
+        input.signal,
+      )
+      if (invokeRes.ok) return okReply(invokeRes.result)
+      return errReply(
+        invokeRes.code,
+        invokeRes.message,
+        invokeRes.retry_after_ms === undefined ? {} : { retry_after_ms: invokeRes.retry_after_ms },
+      )
+    }
+
+    return errReply('method_not_found', `Desktop preview does not support bridge method: ${method}`)
+  }
+
+  private pruneExpiredConfirmations(): void {
+    const now = Date.now()
+    for (const [k, v] of this.pendingConfirmations.entries()) {
+      if (v.expiresAt < now) this.pendingConfirmations.delete(k)
+    }
+  }
+
+  private registerSession(
+    isolatedPort: number,
+    input: Omit<DesktopMiniAppSessionInternal, 'sessionId' | 'previewUrl' | 'createdAt' | 'localKV'>,
+  ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
-    const prefix = this.options.routePrefix.replace(/\/+$/, '')
-    const previewPath = `${prefix}/${sessionId}/${input.entry}`
-    const bridgePath = `${prefix}/${sessionId}/__arkme_desktop_mp_bridge__`
-    const previewUrl = `http://127.0.0.1:${this.options.webPort}${previewPath}`
+    const previewUrl = `http://127.0.0.1:${isolatedPort}/miniapp-preview/${sessionId}/${input.entry}`
     const session: DesktopMiniAppSessionInternal = {
       ...input,
       sessionId,
-      previewPath,
-      bridgePath,
       previewUrl,
       createdAt: Date.now(),
       localKV: new Map(),
     }
     this.sessions.set(sessionId, session)
     this.latestSessionId = sessionId
-    // Cap session map to most recent 24 sessions
     if (this.sessions.size > 24) {
       const oldestKey = this.sessions.keys().next().value
       if (oldestKey) this.sessions.delete(oldestKey)
@@ -798,262 +1147,148 @@ export class ArkmeDesktopMiniAppRuntime {
       description: s.description,
       version: s.version,
       entry: s.entry,
-      previewPath: s.previewPath,
-      bridgePath: s.bridgePath,
       previewUrl: s.previewUrl,
+      storageSchemaVersion: s.storageSchemaVersion,
+      grantsConfirmed: s.grantsConfirmed,
+      grantedPermissions: s.grantedPermissions,
       permissions: s.permissions,
       createdAt: s.createdAt,
     }
   }
 
-  createRouteHandler(config: { allowNonLoopback: boolean }) {
-    const prefix = this.options.routePrefix.replace(/\/+$/, '')
-    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-      if (!config.allowNonLoopback && !isLoopback(req.socket.remoteAddress)) {
-        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
-        res.end('Loopback access required')
-        return
-      }
-      const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
-      const pathname = parsedUrl.pathname
-      if (!pathname.startsWith(`${prefix}/`)) {
-        res.writeHead(404)
-        res.end('Not Found')
-        return
-      }
-      const rest = pathname.slice(prefix.length + 1)
-      const slashIdx = rest.indexOf('/')
-      const sessionId = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest
-      const relAsset = slashIdx >= 0 ? rest.slice(slashIdx + 1) : ''
+  /**
+   * Serves read-only MiniApp static assets on an isolated loopback port (`127.0.0.1:<isolatedPort>`),
+   * completely separate from the DSH host origin (`webPort`). Rejects direct top-level browser opening.
+   */
+  private async handleIsolatedAssetRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!isLoopback(req.socket.remoteAddress)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Loopback access required')
+      return
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405)
+      res.end('Method Not Allowed')
+      return
+    }
+    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const prefix = '/miniapp-preview'
+    if (!parsedUrl.pathname.startsWith(`${prefix}/`)) {
+      res.writeHead(404)
+      res.end('Not Found')
+      return
+    }
+    const rest = parsedUrl.pathname.slice(prefix.length + 1)
+    const slashIdx = rest.indexOf('/')
+    const sessionId = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest
+    const relAsset = slashIdx >= 0 ? rest.slice(slashIdx + 1) : ''
 
-      if (!SESSION_ID_RE.test(sessionId)) {
-        res.writeHead(404)
-        res.end('Session not found')
-        return
-      }
-      const session = this.sessions.get(sessionId)
-      if (!session) {
-        res.writeHead(404)
-        res.end('Session expired')
-        return
-      }
+    if (!SESSION_ID_RE.test(sessionId)) {
+      res.writeHead(404)
+      res.end('Session not found')
+      return
+    }
+    const session = this.sessions.get(sessionId)
+    if (!session) {
+      res.writeHead(404)
+      res.end('Session expired')
+      return
+    }
 
-      if (relAsset === '__arkme_desktop_mp_bridge__.js' && req.method === 'GET') {
-        const js = buildDesktopBridgeScript(sessionId, `${prefix}/${sessionId}/__arkme_desktop_mp_bridge__`)
-        res.writeHead(200, {
-          'Content-Type': 'application/javascript; charset=utf-8',
-          'Access-Control-Allow-Origin': '*',
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        })
-        res.end(js)
-        return
-      }
-
-      if (relAsset === '__arkme_desktop_mp_bridge__' && req.method === 'POST') {
-        await this.handleBridgePost(session, req, res)
-        return
-      }
-
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        res.writeHead(405)
-        res.end('Method Not Allowed')
-        return
-      }
-
-      let safeRel: string
-      try {
-        safeRel = sanitizeRelativeEntryPath(relAsset === '' ? session.entry : decodeURIComponent(relAsset))
-      } catch {
-        res.writeHead(400)
-        res.end('Invalid asset path')
-        return
-      }
-
-      const fullPath = path.resolve(session.rootDir, safeRel)
-      const relative = path.relative(session.rootDir, fullPath)
-      if (relative.startsWith('..') || path.isAbsolute(relative) || !existsSync(fullPath)) {
-        res.writeHead(404)
-        res.end('Not Found')
-        return
-      }
-      const stat = statSync(fullPath)
-      if (!stat.isFile()) {
-        res.writeHead(404)
-        res.end('Not Found')
-        return
-      }
-      const realAsset = realpathSync(fullPath)
-      const realRel = path.relative(session.rootDir, realAsset)
-      if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
-        res.writeHead(403)
-        res.end('Forbidden')
-        return
-      }
-
-      const ext = path.extname(safeRel).toLowerCase()
-      const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream'
-      const requestHost = req.headers.host || `127.0.0.1:${this.options.webPort}`
-      const sessionBaseOrigin = `http://${requestHost}${prefix}/${sessionId}/`
-      const csp = [
-        `default-src 'self' ${sessionBaseOrigin}`,
-        `script-src 'self' ${sessionBaseOrigin}`,
-        `style-src 'self' 'unsafe-inline' ${sessionBaseOrigin}`,
-        `img-src 'self' data: blob: ${sessionBaseOrigin}`,
-        `font-src 'self' data: ${sessionBaseOrigin}`,
-        `connect-src 'self' ${sessionBaseOrigin}`,
-        "object-src 'none'",
-        `base-uri 'self' ${sessionBaseOrigin}`,
-        `frame-ancestors 'self' http://127.0.0.1:${this.options.webPort} http://localhost:${this.options.webPort}`,
-      ].join('; ')
-
-      if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
-        const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'))
-        res.writeHead(200, {
-          'Content-Type': contentType,
-          'Content-Security-Policy': csp,
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        })
-        res.end(req.method === 'HEAD' ? undefined : html)
-        return
-      }
-
-      const body = readFileSync(realAsset)
+    if (relAsset === '__arkme_desktop_mp_bridge__.js') {
+      const js = buildDesktopBridgeScript(sessionId)
       res.writeHead(200, {
-        'Content-Type': contentType,
-        'Content-Security-Policy': csp,
+        'Content-Type': 'application/javascript; charset=utf-8',
         'Access-Control-Allow-Origin': '*',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       })
-      res.end(req.method === 'HEAD' ? undefined : body)
+      res.end(req.method === 'HEAD' ? undefined : js)
+      return
     }
-  }
 
-  private async handleBridgePost(session: DesktopMiniAppSessionInternal, req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const chunks: Buffer[] = []
-    let bytes = 0
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      bytes += buf.byteLength
-      if (bytes > MAX_BRIDGE_BODY_BYTES) {
-        this.writeJson(res, 413, { ok: false, error: { code: 'payload_too_large', message: 'Bridge payload too large' } })
-        return
-      }
-      chunks.push(buf)
-    }
-    let envelope: Record<string, unknown>
+    let safeRel: string
     try {
-      envelope = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+      safeRel = sanitizeRelativeEntryPath(relAsset === '' ? session.entry : decodeURIComponent(relAsset))
     } catch {
-      this.writeJson(res, 400, { ok: false, error: { code: 'invalid_request', message: 'Invalid JSON envelope' } })
+      res.writeHead(400)
+      res.end('Invalid asset path')
       return
     }
 
-    const capabilitiesPayload = {
-      platform: 'desktop-preview',
-      bridgeVersion: '1.0.0',
-      capabilities: [
-        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
-        'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
-        'mp.ai.complete',
-        'mp.data.topic.list', 'mp.data.topic.resolve',
-        'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
-        'mp.data.arrangement.query', 'mp.data.arrangement.batchGet', 'mp.data.arrangement.create', 'mp.data.arrangement.update', 'mp.data.arrangement.transition', 'mp.data.arrangement.delete',
-      ].map((method) => ({ method, version: '1.0.0' })),
-      extension_id: session.extensionId,
-      app_version: session.version,
-      granted_permissions: session.permissions.map((p) => p.scope),
-      theme: DEFAULT_THEME_TOKENS,
+    // Reject direct top-level browser navigation to the MiniApp HTML entry (must be embedded in Desktop Player iframe).
+    const secFetchDest = String(req.headers['sec-fetch-dest'] ?? '').trim().toLowerCase()
+    if (safeRel === session.entry && secFetchDest !== '' && secFetchDest !== 'iframe') {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('MiniApp preview can only be opened inside the Arkme Desktop Player iframe')
+      return
     }
 
-    if (envelope.type === 'ready') {
-      this.writeJson(res, 200, {
-        v: 1,
-        type: 'capabilities',
-        source: 'host',
-        target: 'web',
-        method: 'capabilities.changed',
-        params: capabilitiesPayload,
+    const fullPath = path.resolve(session.rootDir, safeRel)
+    const relative = path.relative(session.rootDir, fullPath)
+    if (relative.startsWith('..') || path.isAbsolute(relative) || !existsSync(fullPath)) {
+      res.writeHead(404)
+      res.end('Not Found')
+      return
+    }
+    const stat = statSync(fullPath)
+    if (!stat.isFile()) {
+      res.writeHead(404)
+      res.end('Not Found')
+      return
+    }
+    const realAsset = realpathSync(fullPath)
+    const realRel = path.relative(session.rootDir, realAsset)
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      res.writeHead(403)
+      res.end('Forbidden')
+      return
+    }
+
+    const ext = path.extname(safeRel).toLowerCase()
+    const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream'
+    const sessionBase = `http://127.0.0.1:${this.isolatedPort}${prefix}/${sessionId}/`
+    const csp = [
+      `default-src ${sessionBase}`,
+      `script-src ${sessionBase}`,
+      `style-src 'unsafe-inline' ${sessionBase}`,
+      `img-src data: blob: ${sessionBase}`,
+      `font-src data: ${sessionBase}`,
+      `connect-src ${sessionBase}`,
+      "object-src 'none'",
+      "base-uri 'none'",
+      `frame-ancestors http://127.0.0.1:${this.options.webPort} http://localhost:${this.options.webPort}`,
+    ].join('; ')
+
+    if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
+      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'))
+      res.writeHead(200, {
+        'Content-Type': contentType,
+        'Content-Security-Policy': csp,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
       })
+      res.end(req.method === 'HEAD' ? undefined : html)
       return
     }
 
-    const id = typeof envelope.id === 'string' ? envelope.id : ''
-    const method = typeof envelope.method === 'string' ? envelope.method : ''
-    const params = (envelope.params && typeof envelope.params === 'object' ? envelope.params : {}) as Record<string, unknown>
-
-    const respondOk = (data: unknown) => this.writeJson(res, 200, {
-      v: 1, type: 'response', id, source: 'host', target: 'web', method,
-      result: { ok: true, data, error: null, meta: {} },
+    const body = readFileSync(realAsset)
+    res.writeHead(200, {
+      'Content-Type': contentType,
+      'Content-Security-Policy': csp,
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
     })
-    const respondErr = (code: string, message: string, meta: Record<string, unknown> = {}) => this.writeJson(res, 200, {
-      v: 1, type: 'response', id, source: 'host', target: 'web', method,
-      result: { ok: false, data: null, error: { code, message }, meta },
-    })
-
-    if (method === '__bridge.capabilities.get') {
-      respondOk(capabilitiesPayload)
-      return
-    }
-    if (method === 'mp.ui.getTheme') {
-      respondOk(DEFAULT_THEME_TOKENS)
-      return
-    }
-
-    // Storage namespace
-    if (method.startsWith('mp.storage.')) {
-      try {
-        const data = await this.handleStorageMethod(session, method, params)
-        respondOk(data)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        respondErr('upstream_unavailable', message)
-      }
-      return
-    }
-
-    // Backend runtime invoke namespace (mp.ai.complete & mp.data.*)
-    const operationId = METHOD_TO_OPERATION_ID[method]
-    if (operationId) {
-      if (!MINIAPP_ID_RE.test(session.extensionId)) {
-        respondErr(
-          'not_published_yet',
-          '当前为未上架本地目录预览，请先调用 arkme_miniapp_publish 私有上架后再联调真实云端数据接口',
-        )
-        return
-      }
-      const invokeRes = await this.options.runtimeInvoke({
-        installation_id: session.installationId,
-        extension_id: session.extensionId,
-        version: session.version,
-        web_sha256: session.webSha256,
-        operation_id: operationId,
-        input: params,
-        request_id: `dsh_${randomBytes(12).toString('hex')}`,
-      })
-      if (invokeRes.ok) {
-        respondOk(invokeRes.result)
-      } else {
-        respondErr(
-          invokeRes.code,
-          invokeRes.message,
-          invokeRes.retry_after_ms === undefined ? {} : { retry_after_ms: invokeRes.retry_after_ms },
-        )
-      }
-      return
-    }
-
-    respondErr('method_not_found', `Desktop preview does not support bridge method: ${method}`)
+    res.end(req.method === 'HEAD' ? undefined : body)
   }
 
   private async handleStorageMethod(
     session: DesktopMiniAppSessionInternal,
     method: string,
     params: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<unknown> {
-    // Published MiniApp -> use real cloud storage on jotmo-extension-publish
     if (MINIAPP_ID_RE.test(session.extensionId)) {
       const base = { installation_id: session.installationId, extension_id: session.extensionId }
       if (method === 'mp.storage.get') {
@@ -1061,6 +1296,7 @@ export class ArkmeDesktopMiniAppRuntime {
         const res = await this.options.extensionPost<{ values?: Record<string, string>; missing_keys?: string[] }>(
           '/api/v1/miniapps/storage/get',
           { ...base, keys },
+          signal,
         )
         const items: Record<string, string | null> = {}
         for (const k of keys) {
@@ -1073,7 +1309,8 @@ export class ArkmeDesktopMiniAppRuntime {
         const items = Object.entries(rawItems).map(([key, value]) => ({ key, value: String(value) }))
         const res = await this.options.extensionPost<{ key_count?: number; total_bytes?: number }>(
           '/api/v1/miniapps/storage/set',
-          { ...base, client_schema_version: 1, items },
+          { ...base, client_schema_version: session.storageSchemaVersion, items },
+          signal,
         )
         return { bytes_used: res.total_bytes ?? 0, key_count: res.key_count ?? 0 }
       }
@@ -1081,7 +1318,8 @@ export class ArkmeDesktopMiniAppRuntime {
         const keys = Array.isArray(params.keys) ? params.keys.map(String) : []
         const res = await this.options.extensionPost<{ key_count?: number; total_bytes?: number }>(
           '/api/v1/miniapps/storage/delete',
-          { ...base, client_schema_version: 1, keys },
+          { ...base, client_schema_version: session.storageSchemaVersion, keys },
+          signal,
         )
         return { bytes_used: res.total_bytes ?? 0, key_count: res.key_count ?? 0 }
       }
@@ -1090,13 +1328,20 @@ export class ArkmeDesktopMiniAppRuntime {
           ...base,
           ...(typeof params.prefix === 'string' ? { prefix: params.prefix } : {}),
           ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
-        })
+        }, signal)
       }
       if (method === 'mp.storage.getMeta') {
-        return await this.options.extensionPost('/api/v1/miniapps/storage/meta', base)
+        return await this.options.extensionPost('/api/v1/miniapps/storage/meta', base, signal)
       }
       if (method === 'mp.storage.commitMigration') {
-        return { committed: true }
+        const migrationToken = typeof params.migration_token === 'string' ? params.migration_token.trim() : ''
+        if (!migrationToken) {
+          throw new Error('migration_token is required')
+        }
+        return await this.options.extensionPost('/api/v1/miniapps/storage/migration/commit', {
+          ...base,
+          migration_token: migrationToken,
+        }, signal)
       }
     }
 
@@ -1129,19 +1374,8 @@ export class ArkmeDesktopMiniAppRuntime {
     if (method === 'mp.storage.getMeta') {
       let totalBytes = 0
       for (const [k, v] of session.localKV.entries()) totalBytes += Buffer.byteLength(k) + Buffer.byteLength(v)
-      return { stored_schema_version: 1, key_count: session.localKV.size, total_bytes: totalBytes }
+      return { stored_schema_version: session.storageSchemaVersion, key_count: session.localKV.size, total_bytes: totalBytes }
     }
-    return { committed: true }
-  }
-
-  private writeJson(res: ServerResponse, status: number, payload: unknown): void {
-    const encoded = JSON.stringify(payload)
-    res.writeHead(status, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': Buffer.byteLength(encoded),
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    })
-    res.end(encoded)
+    throw new Error('本地未上架预览不支持 commitMigration')
   }
 }

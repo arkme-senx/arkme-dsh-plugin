@@ -3523,6 +3523,50 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'miniapps.desktop.latest': {
       return miniAppDesktopRuntime?.getLatestSession() ?? null
     }
+    case 'miniapps.desktop.grant': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const rawGrants = Array.isArray(params.grants) ? params.grants : []
+      const grants = rawGrants
+        .filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object')
+        .map((g) => ({
+          scope: typeof g.scope === 'string' ? g.scope : '',
+          range: (g.range === 'all' ? 'all' : g.range === 'topics' ? 'topics' : 'created_by_app') as 'created_by_app' | 'all' | 'topics',
+          ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+        }))
+      try {
+        return await miniAppDesktopRuntime.confirmGrants({
+          sessionId,
+          grants,
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+      } catch (error) {
+        if (error instanceof ArkmePluginError) throw error
+        throw new ArkmePluginError(
+          'miniapp-grant-failed',
+          error instanceof Error ? error.message : '小程序权限授权失败',
+          false,
+          400,
+          { cause: error },
+        )
+      }
+    }
+    case 'miniapps.desktop.bridge': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const envelope = params.envelope && typeof params.envelope === 'object' ? params.envelope as Record<string, unknown> : {}
+      const confirmationToken = stringParam(params, 'confirmationToken').trim()
+      return await miniAppDesktopRuntime.handleBridgeCall({
+        sessionId,
+        envelope,
+        ...(confirmationToken === '' ? {} : { confirmationToken }),
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+      })
+    }
     case 'miniapps.desktop.open': {
       if (!miniAppDesktopRuntime) {
         throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
