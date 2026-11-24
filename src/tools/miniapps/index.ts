@@ -223,8 +223,11 @@ export function registerArkmeMiniAppTools(
         })
         return JSON.stringify({
           ok: true,
-          ...session,
-          desktop_hint: '桌面端体验会话已就绪：可直接在桌面端市集 → 我的 → 体验中打开，或在浏览器访问 previewUrl 实时验证界面与接口数据。',
+          session_id: session.sessionId,
+          extension_id: session.extensionId,
+          name: session.name,
+          version: session.version,
+          desktop_hint: '桌面端体验会话已就绪：请直接在桌面端「市集 → 我的」顶部快捷条点击「立即体验」（需完成逐项权限确认后启动）。',
         }, null, 2)
       }
       if (extId) {
@@ -234,8 +237,11 @@ export function registerArkmeMiniAppTools(
         })
         return JSON.stringify({
           ok: true,
-          ...session,
-          desktop_hint: '桌面端体验会话已就绪：可直接在桌面端市集 → 体验中打开，或在浏览器访问 previewUrl 实时验证。',
+          session_id: session.sessionId,
+          extension_id: session.extensionId,
+          name: session.name,
+          version: session.version,
+          desktop_hint: '桌面端体验会话已就绪：请直接在桌面端「市集 → 我的」点击「体验」（需完成逐项权限确认后启动）。',
         }, null, 2)
       }
       throw new Error('请至少提供 dist_dir 或 extension_id 之一')
@@ -265,7 +271,7 @@ export function registerArkmeMiniAppTools(
         ...(args.changelog?.trim() ? { changelog: args.changelog.trim() } : {}),
         ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
       })
-      let desktopPreview: { session_id: string; preview_url: string } | undefined
+      let desktopPreview: { session_id: string } | undefined
       if (desktopRuntime) {
         try {
           const session = await desktopRuntime.openLocal({
@@ -273,7 +279,7 @@ export function registerArkmeMiniAppTools(
             extensionId: result.extension_id,
             version: result.version,
           })
-          desktopPreview = { session_id: session.sessionId, preview_url: session.previewUrl }
+          desktopPreview = { session_id: session.sessionId }
         } catch {
           // Non-fatal: publish already succeeded
         }

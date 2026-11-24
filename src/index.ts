@@ -546,10 +546,11 @@ export function apply(ctx: Context, config: Config): void {
     extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
     runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
     currentUserId: async () => (await sessionStore.read())?.userId,
-    routePrefix: `${config.routePath}/miniapp-preview`,
     webPort,
+    trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
   })
+  ctx.effect(() => () => { void miniAppDesktopRuntime.close() }, 'dsh-arkme: isolated desktop MiniApp preview server lifecycle')
   registerArkmeMiniAppTools(
     ctx,
     async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
@@ -1129,11 +1130,6 @@ export function apply(ctx: Context, config: Config): void {
     path: `${config.routePath}/extension-preview`,
     handler: extensionPreviewReadHandler,
   }), 'dsh-arkme: extension preview read route')
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'prefix',
-    path: `${config.routePath}/miniapp-preview`,
-    handler: miniAppDesktopRuntime.createRouteHandler({ allowNonLoopback: config.allowNonLoopback }),
-  }), 'dsh-arkme: desktop MiniApp live preview & bridge route')
   ctx.effect(() => {
     const disposeRoute = ctx.webServer.registerUpgrade({
       path: `${config.routePath}/events`,
