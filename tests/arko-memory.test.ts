@@ -7,12 +7,14 @@ import {
 } from '../src/arko-identity.js'
 import {
   ARKO_MEMORY_FALLBACK_ORDER,
+  ARKO_MEMORY_L1_MAX_CHARS,
   ARKO_MEMORY_L1_SOURCE,
   ARKO_MEMORY_MAX_BODY_CHARS,
   ARKO_MEMORY_REFRESH_MILLIS,
   ARKO_MEMORY_SECTION,
   ArkoMemoryHolder,
   arkoMemoryPrompt,
+  formatArkoMemoryL1Block,
   isArkmeMemoryL1Message,
   registerArkoMemoryContext,
   type ArkoMemoryPorts,
@@ -667,5 +669,22 @@ describe('arkme_memory_save tool and live prompt refresh', () => {
 
     fake.dispose()
     expect(preStepListener).toBeUndefined()
+  })
+
+  it('preserves closing </arkme_memory_l1_context> tag even when L1 items exceed ARKO_MEMORY_L1_MAX_CHARS', () => {
+    const oversizedItems = Array.from({ length: 16 }, (_, idx) => ({
+      memoryId: `m-${idx}`,
+      path: 'self/preferences.md',
+      detailTier: 'overview',
+      inferred: false,
+      dateLabel: '2026-11',
+      content: `第 ${idx} 条超长个人偏好与长期项目背景记录：${'非常详细的上下文描述信息'.repeat(10)}`,
+      score: 0.9,
+      tokens: 40,
+    }))
+    const block = formatArkoMemoryL1Block({ l1Items: oversizedItems, degraded: false })
+    expect(block.startsWith('<arkme_memory_l1_context>\n')).toBe(true)
+    expect(block.endsWith('\n</arkme_memory_l1_context>')).toBe(true)
+    expect([...block].length).toBeLessThanOrEqual(ARKO_MEMORY_L1_MAX_CHARS)
   })
 })

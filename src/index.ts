@@ -96,6 +96,7 @@ import type { DynamicCordisRunnerLike } from './extensions/types.js'
 import { ArkmeStateStore } from './state-store.js'
 import { registerArkmeExtensionTools } from './tools/extensions/index.js'
 import { registerArkmeMiniAppTools } from './tools/miniapps/index.js'
+import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
 import { registerArkmeTools } from './tools/index.js'
 import type { ArkmeToolProfile } from './tools/index.js'
 import { ARKME_DEFAULT_SHARE_WEBSITE, type ArkmeEnvironment } from './types.js'
@@ -541,10 +542,20 @@ export function apply(ctx: Context, config: Config): void {
     currentAccount: async () => (await sessionStore.read())?.userId,
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
   })
+  const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
+    extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
+    runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
+    currentUserId: async () => (await sessionStore.read())?.userId,
+    routePrefix: `${config.routePath}/miniapp-preview`,
+    webPort,
+    cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
+  })
   registerArkmeMiniAppTools(
     ctx,
     async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
     config.toolProfile,
+    fetch,
+    miniAppDesktopRuntime,
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
   ctx.inject(['dynamicCordisRunner', 'agents'], dynamicCtx => {
@@ -839,6 +850,7 @@ export function apply(ctx: Context, config: Config): void {
     extensionManager: () => extensionManager,
     extensionInstallTasks: () => extensionInstallTasks,
     ownedExtensionInventory: () => ownedExtensionInventory,
+    miniAppDesktopRuntime,
     remoteHost: () => remoteHost,
     accountSessions: () => accountSessions,
     remoteUnavailableReason: () => {
@@ -1117,6 +1129,11 @@ export function apply(ctx: Context, config: Config): void {
     path: `${config.routePath}/extension-preview`,
     handler: extensionPreviewReadHandler,
   }), 'dsh-arkme: extension preview read route')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: `${config.routePath}/miniapp-preview`,
+    handler: miniAppDesktopRuntime.createRouteHandler({ allowNonLoopback: config.allowNonLoopback }),
+  }), 'dsh-arkme: desktop MiniApp live preview & bridge route')
   ctx.effect(() => {
     const disposeRoute = ctx.webServer.registerUpgrade({
       path: `${config.routePath}/events`,

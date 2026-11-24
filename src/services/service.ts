@@ -1988,4 +1988,55 @@ export class ServiceRuntime {
       return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
     }
   }
+
+  /** Direct unwrapped POST to jotmo-backend `/api/v1/extensions/runtime/openapi/invoke` for MiniApp runtime calls. */
+  async extensionRuntimeInvoke(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; result: unknown } | { ok: false; code: string; message: string; retry_after_ms?: number }> {
+    const baseUrl = this.config.authBaseUrl.replace(/\/+$/, '')
+    let session = await this.requireSession()
+    const sendOnce = async (accessToken: string) => await fetch(`${baseUrl}/api/v1/extensions/runtime/openapi/invoke`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify(body),
+      ...(signal === undefined ? {} : { signal }),
+    })
+    let response = await sendOnce(session.accessToken)
+    if (response.status === 401) {
+      session = await this.refreshAccessToken(session)
+      response = await sendOnce(session.accessToken)
+    }
+    const text = await response.text()
+    let parsed: Record<string, unknown> | undefined
+    try { parsed = text ? JSON.parse(text) as Record<string, unknown> : undefined } catch { parsed = undefined }
+    if (response.ok) {
+      return { ok: true, result: parsed && 'result' in parsed ? parsed.result : (parsed ?? {}) }
+    }
+    const errObj = parsed && typeof parsed.error === 'object' && parsed.error !== null
+      ? parsed.error as Record<string, unknown>
+      : undefined
+    const code = typeof errObj?.code === 'string' && errObj.code.trim() !== ''
+      ? errObj.code
+      : response.status === 400 ? 'invalid_request'
+        : response.status === 402 ? 'ai_budget_exceeded'
+          : response.status === 403 || response.status === 401 ? 'permission_denied'
+            : response.status === 409 ? 'version_conflict'
+              : response.status === 429 ? 'rate_limited'
+                : 'upstream_unavailable'
+    const message = typeof errObj?.message === 'string' && errObj.message.trim() !== ''
+      ? errObj.message
+      : `Runtime invoke failed (HTTP ${response.status})`
+    const retryAfterMs = typeof errObj?.retry_after_ms === 'number' ? errObj.retry_after_ms : undefined
+    return {
+      ok: false,
+      code,
+      message,
+      ...(retryAfterMs === undefined ? {} : { retry_after_ms: retryAfterMs }),
+    }
+  }
 }

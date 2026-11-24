@@ -145,11 +145,11 @@ function ownerDisplayStatus(values: readonly number[]): RecordingImportOwnerProg
   return undefined
 }
 
-function ownerSession(value: unknown, viewerUserId: number): RecordingImportOwnerSession | undefined {
+function ownerSession(value: unknown, viewerUserId: number, includeLongRecordings = false): RecordingImportOwnerSession | undefined {
   const owner = objectValue(value)
   const sessionId = stringValue(owner.id).trim()
   const rawStartAtMillis = optionalIntegerValue(owner.start_at)
-  if (optionalIntegerValue(owner.source) !== 2 || sessionId === ''
+  if (!(optionalIntegerValue(owner.source) === 2 || includeLongRecordings && optionalIntegerValue(owner.source) === 1) || sessionId === ''
     || rawStartAtMillis === undefined || rawStartAtMillis < 0) return undefined
   const startAtMillis = rawStartAtMillis
   const durationMillis = optionalIntegerValue(owner.duration)
@@ -290,13 +290,14 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
   }
 
   async listOwnerTasks(input: {
+    includeLongRecordings?: boolean
     viewerUserId: number
     scope: 'active' | 'completed'
     toMillis: number
     limit: number
     offset: number
     signal?: AbortSignal
-  }): Promise<{ tasks: RecordingImportOwnerTaskSnapshot[]; total?: number; hasMore: boolean }> {
+  }): Promise<{ tasks: RecordingImportOwnerTaskSnapshot[]; total?: number; hasMore: boolean; nextOffset?: number }> {
     const offset = Math.max(0, Math.trunc(input.offset))
     const limit = Math.max(0, Math.trunc(input.limit))
     if (limit === 0) return { tasks: [], hasMore: false }
@@ -316,18 +317,20 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
         offset,
         query_new: false,
         task_scope: input.scope,
-        source: 2,
+        source: input.includeLongRecordings ? 0 : 2,
       },
       input.signal,
     )
     const rawSessions = Array.isArray(data.session_ls) ? data.session_ls : []
+    // The file surface includes phone long recordings; voiceprint enrollment never becomes a file.
+    const visibleSessions = input.includeLongRecordings ? rawSessions.filter(raw => optionalIntegerValue(objectValue(raw).source) !== 3) : rawSessions
     const serverTotal = optionalIntegerValue(data.total)
     const total = serverTotal !== undefined && serverTotal >= 0 ? serverTotal : rawSessions.length < limit ? offset + rawSessions.length : undefined
-    if (rawSessions.length > limit || rawSessions.some(raw => ownerSession(raw, input.viewerUserId) === undefined)) {
+    if (rawSessions.length > limit || visibleSessions.some(raw => ownerSession(raw, input.viewerUserId, input.includeLongRecordings) === undefined)) {
       throw new RecordingImportContractError('recording-import-owner-scope-invalid', 'Audio 返回的录音任务范围无效，请稍后重试', true)
     }
-    const ownerSessions = rawSessions
-      .map(raw => ({ raw: objectValue(raw), session: ownerSession(raw, input.viewerUserId) }))
+    const ownerSessions = visibleSessions
+      .map(raw => ({ raw: objectValue(raw), session: ownerSession(raw, input.viewerUserId, input.includeLongRecordings) }))
       .filter((owner): owner is { raw: Record<string, unknown>; session: RecordingImportOwnerSession } =>
         owner.session !== undefined)
     const ownerSnapshots = ownerSessions.map(({ raw, session: owner }) => {
@@ -374,7 +377,8 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
     return {
       tasks,
       ...(total === undefined ? {} : { total }),
-      hasMore: tasks.length === limit && (total === undefined || offset + tasks.length < total),
+      hasMore: rawSessions.length === limit && (total === undefined || offset + rawSessions.length < total),
+      ...(input.includeLongRecordings ? { nextOffset: offset + rawSessions.length } : {}),
     }
   }
 

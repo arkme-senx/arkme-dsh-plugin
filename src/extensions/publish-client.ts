@@ -415,9 +415,9 @@ export class ExtensionPublishClient {
       latest_version?: string | {
         version?: string
         manifest?: ArkmeExtensionCatalogItem['manifest']
-        artifact_contract_version?: 2 | 3
-        artifact_kind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz'
-        execution_model?: 'arkme-sandboxed' | 'dsh-native'
+        artifact_contract_version?: 2 | 3 | 4
+        artifact_kind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz' | 'arkme-miniapp'
+        execution_model?: 'arkme-sandboxed' | 'dsh-native' | 'arkme-miniapp-webview'
         native_capabilities?: import('./types.js').ArkmeNativeCapability[]
       }
     }>('/api/public/v1/extensions/detail', { extension_id: extensionId }, signal)

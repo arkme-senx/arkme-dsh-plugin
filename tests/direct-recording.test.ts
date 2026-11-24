@@ -43,8 +43,25 @@ describe('direct microphone recording lifecycle', () => {
     const h = await setup()
     await h.store.start(); h.chunk()
     expect([...h.journal.records.values()][0]!).not.toHaveProperty('strategy')
+    const capturedDevice = [...h.journal.records.values()][0]!.recordingDevice
+    expect(capturedDevice).toMatchObject({ platform: 'desktop' })
     await h.store.stop()
     expect(h.upload.mock.calls[0]![4]).not.toHaveProperty('strategy')
+    expect(h.upload.mock.calls[0]![4]?.recordingDevice).toEqual(capturedDevice)
+  })
+  it('freezes the local device name when recording starts, not when uploading', async () => {
+    const h = await setup()
+    h.deps.device = vi.fn(async () => ({ platform: 'desktop', name: '录音时的 MacBook' }))
+    await h.store.start(); h.chunk()
+    h.deps.device = vi.fn(async () => ({ platform: 'desktop', name: '后来改名的 MacBook' }))
+    await h.store.stop()
+    expect(h.upload.mock.calls[0]![4]?.recordingDevice).toEqual({ platform: 'desktop', name: '录音时的 MacBook' })
+  })
+  it('still records when native device metadata is unavailable', async () => {
+    const h = await setup()
+    h.deps.device = vi.fn(async () => { throw new Error('bridge unavailable') })
+    await h.store.start(); h.chunk(); await h.store.stop()
+    expect(h.upload.mock.calls[0]![4]?.recordingDevice).toEqual({ platform: 'desktop' })
   })
   it('uses Flutter free/VIP/SVIP duration limits and falls back for expired membership', () => {
     expect([0, 1, 2].map(type => directRecordingLimit(member(type as 0 | 1 | 2), 100))).toEqual([300000, 3600000, 7200000])

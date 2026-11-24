@@ -5131,6 +5131,9 @@ export type ArkmePluginOperation =
   | 'topic.dissolve.status'
   | 'topic.dissolve.active'
 
+  | 'recordings.device.get'
+  | 'recordings.snapshot.get'
+  | 'recordings.snapshot.save'
   | 'recordings.files.storage'
   | 'recordings.delivery.page'
   | 'recordings.import.file'
@@ -5299,6 +5302,8 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'extensions.catalog.detail'
   | 'extensions.audit.check'
   | 'extensions.my-list'
+  | 'miniapps.desktop.open'
+  | 'miniapps.desktop.latest'
   | 'extensions.delete'
   | 'extensions.updates'
   | 'extensions.install.preview'

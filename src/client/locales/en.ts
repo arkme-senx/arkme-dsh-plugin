@@ -2406,4 +2406,27 @@ Arko 对话|Arko conversations
 自提供模型|Custom models
 自提供模型配置|Custom model configuration
 配置保存在当前服务，同一服务的客户端共用；不会自动同步至其他服务。|Configuration is shared by clients connected to this service. It does not sync automatically to other services.
+
+桌面录音|Desktop recording
+iOS 录音|iOS recording
+上传音频|Uploaded audio
+上传地点|Upload location
+完成上传|Upload completed at
+未获得定位权限|Location permission not granted
+系统定位未开启|Location services disabled
+当前环境不支持定位|Location unavailable in this environment
+定位超时|Location timed out
+定位失败|Location failed
+定位已中断|Location interrupted
+读取录音详情失败|Failed to load recording details
+尚未确认上传完成|Upload completion not confirmed
+桌面|Desktop
+录音开始时间|Recording start
+录音结束时间|Recording end
+时长|Duration
+上传完成|Upload complete
+全天候录音|All-day recording
+已采集|Captured
+正在读取…|Loading…
+时区：{timeZone}|Time zone: {timeZone}
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
