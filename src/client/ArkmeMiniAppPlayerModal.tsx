@@ -2,8 +2,14 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { callArkme } from './api.js'
 import { tr } from './locale.js'
-import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
+import type {
+  DesktopMiniAppBridgeCallResult,
+  DesktopMiniAppConfirmationPrompt,
+  DesktopMiniAppGrantInput,
+  DesktopMiniAppSessionSummary,
+} from '../miniapps/desktop-runtime.js'
 
 export interface MiniAppDiagEntry {
   id: number
@@ -21,6 +27,18 @@ export interface ArkmeMiniAppPlayerModalProps {
   onClose: () => void
 }
 
+const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean }> = {
+  'storage:private': { title: '小程序私有存储' },
+  'arrangement:read': { title: '读取安排' },
+  'arrangement:write': { title: '创建或修改安排' },
+  'arrangement:delete': { title: '删除安排（高危）', highRisk: true },
+  'ai:complete': { title: '调用托管 AI 能力' },
+  'topic:read': { title: '读取个人主题列表' },
+  'record:read': { title: '读取快记内容' },
+  'record:write': { title: '创建快记内容' },
+  'media:pick': { title: '选择本地图片' },
+}
+
 const styles: Record<string, CSSProperties> = {
   backdrop: {
     position: 'fixed',
@@ -35,6 +53,7 @@ const styles: Record<string, CSSProperties> = {
     WebkitBackdropFilter: 'blur(4px)',
   },
   shell: {
+    position: 'relative',
     width: 'min(430px, calc(100vw - 32px))',
     height: 'min(820px, calc(100vh - 36px))',
     display: 'flex',
@@ -124,6 +143,57 @@ const styles: Record<string, CSSProperties> = {
     display: 'block',
     background: '#FFFFFF',
   },
+  consentPane: {
+    flex: 1,
+    minHeight: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    padding: '18px 18px 16px',
+    boxSizing: 'border-box',
+    overflowY: 'auto',
+    gap: 12,
+    background: arkmeTheme.base,
+  },
+  consentCard: {
+    padding: '10px 12px',
+    borderRadius: 12,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.layer2,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+  },
+  consentFooter: {
+    flex: 'none',
+    display: 'flex',
+    gap: 10,
+    padding: '12px 18px 16px',
+    borderTop: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.layer2,
+  },
+  confirmOverlay: {
+    position: 'absolute',
+    zIndex: 10,
+    inset: 0,
+    display: 'grid',
+    placeItems: 'center',
+    padding: 20,
+    background: 'rgba(15, 23, 42, 0.52)',
+    backdropFilter: 'blur(2px)',
+  },
+  confirmDialog: {
+    width: '100%',
+    maxWidth: 340,
+    borderRadius: 16,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.layer2,
+    padding: 18,
+    boxSizing: 'border-box',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 12,
+    boxShadow: '0 20px 50px rgba(15, 23, 42, 0.28)',
+  },
   toast: {
     position: 'absolute',
     left: '50%',
@@ -175,13 +245,37 @@ const styles: Record<string, CSSProperties> = {
   },
 }
 
+interface PendingConfirmState {
+  prompt: DesktopMiniAppConfirmationPrompt
+  envelope: Record<string, unknown>
+  method: string
+  startedAt: number
+}
+
 export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMiniAppPlayerModalProps) {
+  const [activeSession, setActiveSession] = useState<DesktopMiniAppSessionSummary>(session)
   const [title, setTitle] = useState(session.name)
   const [toast, setToast] = useState('')
   const [reloadSeq, setReloadSeq] = useState(0)
   const [diagOpen, setDiagOpen] = useState(false)
   const [diagEntries, setDiagEntries] = useState<MiniAppDiagEntry[]>([])
   const [copiedNotice, setCopiedNotice] = useState(false)
+  const [grantBusy, setGrantBusy] = useState(false)
+  const [grantError, setGrantError] = useState('')
+  const [selectedGrants, setSelectedGrants] = useState<Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }>>(() => {
+    const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
+    for (const p of session.permissions) {
+      init[p.scope] = {
+        enabled: true,
+        // Default to narrowest range (`created_by_app`) unless user explicitly widens to `all`
+        range: p.default_range === 'all' ? 'all' : 'created_by_app',
+      }
+    }
+    return init
+  })
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState>()
+  const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
+  const [confirmBusy, setConfirmBusy] = useState(false)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
@@ -193,73 +287,110 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   }
 
   useEffect(() => {
+    setActiveSession(session)
     setTitle(session.name)
     setDiagEntries([])
-  }, [session.sessionId, session.name])
+    setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
+    setGrantError('')
+    const next: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
+    for (const p of session.permissions) {
+      next[p.scope] = {
+        enabled: true,
+        range: p.default_range === 'all' ? 'all' : 'created_by_app',
+      }
+    }
+    setSelectedGrants(next)
+  }, [session])
+
+  const pushDiag = (entry: Omit<MiniAppDiagEntry, 'id' | 'at'>) => {
+    diagSeqRef.current += 1
+    const next: MiniAppDiagEntry = { ...entry, id: diagSeqRef.current, at: Date.now() }
+    setDiagEntries((prev) => [next, ...prev].slice(0, 40))
+    if (!next.ok) setDiagOpen(true)
+  }
+
+  const postReplyToIframe = (reply: Record<string, unknown>) => {
+    iframeRef.current?.contentWindow?.postMessage(
+      { __arkme_miniapp_bridge_res__: true, sessionId: activeSession.sessionId, reply },
+      '*',
+    )
+  }
+
+  const executeHostBridge = async (
+    envelope: Record<string, unknown>,
+    method: string,
+    startedAt: number,
+    confirmationToken?: string,
+  ) => {
+    try {
+      const res = await callArkme<DesktopMiniAppBridgeCallResult>('miniapps.desktop.bridge', {
+        sessionId: activeSession.sessionId,
+        envelope,
+        ...(confirmationToken ? { confirmationToken } : {}),
+      })
+      if (res.requiresConfirmation && res.confirmation) {
+        if (pendingConfirmRef.current !== undefined) {
+          pushDiag({ method, ok: false, code: 'confirmation_rejected', message: '已有待确认的高危操作', durationMs: Math.max(0, Date.now() - startedAt) })
+          if (typeof envelope.id === 'string') {
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: envelope.id,
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'confirmation_rejected', message: '已有待确认的高危操作' }, meta: {} },
+            })
+          }
+          return
+        }
+        const nextConfirm: PendingConfirmState = { prompt: res.confirmation, envelope, method, startedAt }
+        pendingConfirmRef.current = nextConfirm
+        setPendingConfirm(nextConfirm)
+        return
+      }
+      if (res.reply) {
+        const result = res.reply.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
+        const ok = result?.ok !== false
+        const err = result?.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : undefined
+        pushDiag({
+          method,
+          ok,
+          ...(typeof err?.code === 'string' ? { code: err.code } : {}),
+          ...(typeof err?.message === 'string' ? { message: err.message } : {}),
+          durationMs: Math.max(0, Date.now() - startedAt),
+        })
+        postReplyToIframe(res.reply)
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Desktop preview bridge request failed'
+      pushDiag({ method, ok: false, code: 'upstream_unavailable', message, durationMs: Math.max(0, Date.now() - startedAt) })
+      if (typeof envelope.id === 'string') {
+        postReplyToIframe({
+          v: 1,
+          type: 'response',
+          id: envelope.id,
+          source: 'host',
+          target: 'web',
+          method,
+          result: { ok: false, data: null, error: { code: 'upstream_unavailable', message }, meta: {} },
+        })
+      }
+    }
+  }
 
   useEffect(() => {
-    const pushDiag = (entry: Omit<MiniAppDiagEntry, 'id' | 'at'>) => {
-      diagSeqRef.current += 1
-      const next: MiniAppDiagEntry = { ...entry, id: diagSeqRef.current, at: Date.now() }
-      setDiagEntries((prev) => [next, ...prev].slice(0, 40))
-      if (!next.ok) setDiagOpen(true)
-    }
-
     const onMessage = (event: MessageEvent) => {
-      // Sandboxed iframe has an opaque `null` origin (no allow-same-origin), so authenticate by exact Window identity.
       if (iframeRef.current?.contentWindow === null || event.source !== iframeRef.current?.contentWindow) return
       const data = event.data as Record<string, unknown> | null
-      if (!data || typeof data !== 'object' || data.sessionId !== session.sessionId) return
+      if (!data || typeof data !== 'object' || data.sessionId !== activeSession.sessionId) return
 
       if (data.__arkme_miniapp_bridge_req__ === true) {
         const envelope = (data.envelope && typeof data.envelope === 'object' ? data.envelope : {}) as Record<string, unknown>
         const method = typeof envelope.method === 'string' ? envelope.method : (typeof envelope.type === 'string' ? envelope.type : 'unknown')
         const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.now()
-        const bridgeTarget = session.bridgePath || `/arkme/miniapp-preview/${session.sessionId}/__arkme_desktop_mp_bridge__`
-        void fetch(bridgeTarget, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(envelope),
-        })
-          .then(async (res) => await res.json() as Record<string, unknown>)
-          .then((reply) => {
-            const result = reply && typeof reply.result === 'object' && reply.result !== null ? reply.result as Record<string, unknown> : undefined
-            const ok = result?.ok !== false
-            const err = result && typeof result.error === 'object' && result.error !== null ? result.error as Record<string, unknown> : undefined
-            pushDiag({
-              method,
-              ok,
-              ...(typeof err?.code === 'string' ? { code: err.code } : {}),
-              ...(typeof err?.message === 'string' ? { message: err.message } : {}),
-              durationMs: Math.max(0, Date.now() - startedAt),
-            })
-            iframeRef.current?.contentWindow?.postMessage(
-              { __arkme_miniapp_bridge_res__: true, sessionId: session.sessionId, reply },
-              '*',
-            )
-          })
-          .catch((err: unknown) => {
-            const message = err instanceof Error ? err.message : 'Desktop preview bridge request failed'
-            pushDiag({ method, ok: false, code: 'upstream_unavailable', message, durationMs: Math.max(0, Date.now() - startedAt) })
-            if (typeof envelope.id === 'string') {
-              iframeRef.current?.contentWindow?.postMessage(
-                {
-                  __arkme_miniapp_bridge_res__: true,
-                  sessionId: session.sessionId,
-                  reply: {
-                    v: 1,
-                    type: 'response',
-                    id: envelope.id,
-                    source: 'host',
-                    target: 'web',
-                    method,
-                    result: { ok: false, data: null, error: { code: 'upstream_unavailable', message }, meta: {} },
-                  },
-                },
-                '*',
-              )
-            }
-          })
+        void executeHostBridge(envelope, method, startedAt)
         return
       }
 
@@ -300,7 +431,13 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+      if (event.key === 'Escape') {
+        if (pendingConfirm && !confirmBusy) {
+          handleRejectConfirmation()
+        } else {
+          onClose()
+        }
+      }
     }
 
     window.addEventListener('message', onMessage)
@@ -310,17 +447,71 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       document.removeEventListener('keydown', onKeyDown)
       if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
     }
-  }, [onClose, session.bridgePath, session.sessionId, shareUrl])
+  }, [activeSession.sessionId, confirmBusy, onClose, pendingConfirm, shareUrl])
 
+  const handleConfirmGrants = async () => {
+    setGrantError('')
+    setGrantBusy(true)
+    try {
+      const grants: DesktopMiniAppGrantInput[] = activeSession.permissions
+        .filter((p) => p.required || selectedGrants[p.scope]?.enabled !== false)
+        .map((p) => ({
+          scope: p.scope,
+          range: selectedGrants[p.scope]?.range === 'all' ? 'all' : 'created_by_app',
+        }))
+      const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
+        sessionId: activeSession.sessionId,
+        grants,
+      })
+      setActiveSession(updated)
+    } catch (err) {
+      setGrantError(err instanceof Error ? err.message : '权限授权保存失败')
+    } finally {
+      setGrantBusy(false)
+    }
+  }
+
+  const handleRejectConfirmation = () => {
+    if (!pendingConfirm) return
+    const { envelope, method, startedAt } = pendingConfirm
+    setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
+    pushDiag({ method, ok: false, code: 'confirmation_rejected', message: '用户已取消高危操作', durationMs: Math.max(0, Date.now() - startedAt) })
+    if (typeof envelope.id === 'string') {
+      postReplyToIframe({
+        v: 1,
+        type: 'response',
+        id: envelope.id,
+        source: 'host',
+        target: 'web',
+        method,
+        result: { ok: false, data: null, error: { code: 'confirmation_rejected', message: '用户已取消该操作' }, meta: {} },
+      })
+    }
+  }
+
+  const handleApproveConfirmation = async () => {
+    if (!pendingConfirm) return
+    const current = pendingConfirm
+    setConfirmBusy(true)
+    setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
+    try {
+      await executeHostBridge(current.envelope, current.method, current.startedAt, current.prompt.token)
+    } finally {
+      setConfirmBusy(false)
+    }
+  }
+
+  const needsConsent = !activeSession.grantsConfirmed && activeSession.permissions.length > 0
   const failCount = diagEntries.filter((e) => !e.ok).length
-  const basePreview = session.previewPath || session.previewUrl
-  const iframeSrc = `${basePreview}${basePreview.includes('?') ? '&' : '?'}r=${reloadSeq}`
+  const iframeSrc = `${activeSession.previewUrl}${activeSession.previewUrl.includes('?') ? '&' : '?'}r=${reloadSeq}`
 
   const modal = (
     <div
       style={styles.backdrop}
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
+        if (event.target === event.currentTarget && !pendingConfirm) onClose()
       }}
     >
       <section
@@ -337,17 +528,19 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               <span style={styles.scopePill}>{tr('移动端小程序')}</span>
             </div>
             <div style={styles.subMeta}>
-              v{session.version} · {session.sourceKind === 'local' ? tr('桌面本地实时体验') : tr('桌面云端实时体验')}
+              v{activeSession.version} · {activeSession.sourceKind === 'local' ? tr('独立源本地体验') : tr('独立源云端体验')}
             </div>
           </div>
-          <button
-            type="button"
-            style={styles.actionBtn}
-            onClick={() => { setReloadSeq((n) => n + 1) }}
-            title={tr('重新加载小程序')}
-          >
-            {tr('刷新')}
-          </button>
+          {!needsConsent && (
+            <button
+              type="button"
+              style={styles.actionBtn}
+              onClick={() => { setReloadSeq((n) => n + 1) }}
+              title={tr('重新加载小程序')}
+            >
+              {tr('刷新')}
+            </button>
+          )}
           {shareUrl && (
             <button
               type="button"
@@ -369,62 +562,199 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           />
         </header>
 
-        <div style={styles.viewportWrap}>
-          <iframe
-            ref={iframeRef}
-            key={`${session.sessionId}-${reloadSeq}`}
-            src={iframeSrc}
-            title={title}
-            style={styles.iframe}
-            sandbox="allow-scripts allow-forms allow-downloads"
-          />
-          {toast !== '' && <div style={styles.toast} role="status">{toast}</div>}
-        </div>
-
-        <footer style={styles.diagFooter}>
-          <div
-            style={styles.diagHeader}
-            onClick={() => setDiagOpen((open) => !open)}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setDiagOpen((o) => !o) }}
-          >
-            <span>
-              {tr('接口诊断')} · {diagEntries.length} {tr('次调用')}
-              {failCount > 0 && (
-                <span style={{ color: arkmeTheme.danger, fontWeight: 600, marginLeft: 6 }}>
-                  {failCount} {tr('个失败')}
-                </span>
+        {needsConsent ? (
+          <>
+            <div style={styles.consentPane} data-miniapp-consent="true">
+              <div>
+                <div style={{ fontSize: 15, fontWeight: 650, color: arkmeTheme.text }}>{tr('启动前权限确认')}</div>
+                <div style={{ fontSize: 12, color: arkmeTheme.secondary, marginTop: 4, lineHeight: '18px' }}>
+                  {tr('「{v0}」申请以下权限。小程序在独立沙箱中运行，仅能访问你明确同意的权限范围；删除和批量修改操作每次仍会弹出确认。', { v0: activeSession.name })}
+                </div>
+              </div>
+              {grantError !== '' && (
+                <div role="alert" style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(229,72,77,0.1)', color: arkmeTheme.danger, fontSize: 12 }}>
+                  {grantError}
+                </div>
               )}
-            </span>
-            <span>{diagOpen ? tr('收起') : tr('展开')}</span>
-          </div>
-          {diagOpen && (
-            <div style={styles.diagList}>
-              {diagEntries.length === 0 ? (
-                <div style={{ color: arkmeTheme.caption }}>{tr('暂无 window.mp.* 接口调用记录')}</div>
-              ) : (
-                diagEntries.map((item) => (
-                  <div key={item.id} style={styles.diagRow}>
-                    <span style={{
-                      flex: 'none',
-                      fontWeight: 700,
-                      color: item.ok ? '#16A34A' : arkmeTheme.danger,
-                    }}>
-                      {item.ok ? 'OK' : 'ERR'}
-                    </span>
-                    <span style={{ flex: 1, minWidth: 0, wordBreak: 'break-all' }}>
-                      {item.method}
-                      {!item.ok && item.code ? ` [${item.code}]` : ''}
-                      {!item.ok && item.message ? ` ${item.message}` : ''}
-                    </span>
-                    <span style={{ flex: 'none', color: arkmeTheme.caption }}>{item.durationMs}ms</span>
+              {activeSession.permissions.map((perm) => {
+                const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
+                const state = selectedGrants[perm.scope] ?? { enabled: true, range: 'created_by_app' as const }
+                const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:')
+                return (
+                  <div key={perm.scope} style={styles.consentCard}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.text }}>
+                        <input
+                          type="checkbox"
+                          checked={perm.required ? true : state.enabled}
+                          disabled={perm.required}
+                          onChange={(e) => {
+                            const checked = e.target.checked
+                            setSelectedGrants((prev) => ({
+                              ...prev,
+                              [perm.scope]: { ...state, enabled: checked },
+                            }))
+                          }}
+                        />
+                        <span>{info.title}</span>
+                      </label>
+                      <span style={{ fontSize: 11, color: arkmeTheme.caption }}>
+                        {perm.required ? tr('必需') : tr('可选')}
+                      </span>
+                    </div>
+                    {perm.reason && (
+                      <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
+                    )}
+                    {supportsRangeChoice && (perm.required || state.enabled) && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
+                        <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('数据范围：')}</span>
+                        <select
+                          value={state.range}
+                          onChange={(e) => {
+                            const nextRange = e.target.value === 'all' ? 'all' : 'created_by_app'
+                            setSelectedGrants((prev) => ({
+                              ...prev,
+                              [perm.scope]: { ...state, range: nextRange },
+                            }))
+                          }}
+                          style={{
+                            fontSize: 11, padding: '2px 6px', borderRadius: 6,
+                            border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text,
+                          }}
+                        >
+                          <option value="created_by_app">{tr('仅本小程序创建')}</option>
+                          <option value="all">{tr('全部（不含私密）')}</option>
+                        </select>
+                      </div>
+                    )}
                   </div>
-                ))
+                )
+              })}
+            </div>
+            <div style={styles.consentFooter}>
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={grantBusy}
+                style={{
+                  flex: 1, height: 36, borderRadius: 10, border: `1px solid ${arkmeTheme.borderSoft}`,
+                  background: 'transparent', color: arkmeTheme.text, font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                }}
+              >
+                {tr('拒绝并关闭')}
+              </button>
+              <button
+                type="button"
+                data-miniapp-consent-approve="true"
+                onClick={() => { void handleConfirmGrants() }}
+                disabled={grantBusy}
+                style={{
+                  flex: 1, height: 36, borderRadius: 10, border: 0,
+                  background: arkmeTheme.primaryAction, color: arkmeTheme.onPrimaryAction,
+                  font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                }}
+              >
+                {grantBusy ? tr('授权中…') : tr('同意授权并启动')}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div style={styles.viewportWrap}>
+              <iframe
+                ref={iframeRef}
+                key={`${activeSession.sessionId}-${reloadSeq}`}
+                src={iframeSrc}
+                title={title}
+                style={styles.iframe}
+                sandbox="allow-scripts allow-forms allow-downloads"
+              />
+              {toast !== '' && <div style={styles.toast} role="status">{toast}</div>}
+              {pendingConfirm && (
+                <div style={styles.confirmOverlay} data-miniapp-confirm="true">
+                  <div style={styles.confirmDialog} role="alertdialog" aria-modal="true">
+                    <div style={{ fontSize: 15, fontWeight: 650, color: pendingConfirm.prompt.isDestructive ? arkmeTheme.danger : arkmeTheme.text }}>
+                      {pendingConfirm.prompt.title}
+                    </div>
+                    <div style={{ fontSize: 13, lineHeight: '19px', color: arkmeTheme.secondary }}>
+                      {pendingConfirm.prompt.summary}
+                    </div>
+                    <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
+                      <button
+                        type="button"
+                        onClick={handleRejectConfirmation}
+                        disabled={confirmBusy}
+                        style={{
+                          flex: 1, height: 34, borderRadius: 9, border: `1px solid ${arkmeTheme.borderSoft}`,
+                          background: 'transparent', color: arkmeTheme.text, font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                        }}
+                      >
+                        {tr('取消')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { void handleApproveConfirmation() }}
+                        disabled={confirmBusy}
+                        style={{
+                          flex: 1, height: 34, borderRadius: 9, border: 0,
+                          background: pendingConfirm.prompt.isDestructive ? arkmeTheme.danger : arkmeTheme.primaryAction,
+                          color: '#FFFFFF', font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                        }}
+                      >
+                        {confirmBusy ? tr('执行中…') : tr('确认执行')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
               )}
             </div>
-          )}
-        </footer>
+
+            <footer style={styles.diagFooter}>
+              <div
+                style={styles.diagHeader}
+                onClick={() => setDiagOpen((open) => !open)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setDiagOpen((o) => !o) }}
+              >
+                <span>
+                  {tr('接口诊断')} · {diagEntries.length} {tr('次调用')}
+                  {failCount > 0 && (
+                    <span style={{ color: arkmeTheme.danger, fontWeight: 600, marginLeft: 6 }}>
+                      {failCount} {tr('个失败')}
+                    </span>
+                  )}
+                </span>
+                <span>{diagOpen ? tr('收起') : tr('展开')}</span>
+              </div>
+              {diagOpen && (
+                <div style={styles.diagList}>
+                  {diagEntries.length === 0 ? (
+                    <div style={{ color: arkmeTheme.caption }}>{tr('暂无 window.mp.* 接口调用记录')}</div>
+                  ) : (
+                    diagEntries.map((item) => (
+                      <div key={item.id} style={styles.diagRow}>
+                        <span style={{
+                          flex: 'none',
+                          fontWeight: 700,
+                          color: item.ok ? '#16A34A' : arkmeTheme.danger,
+                        }}>
+                          {item.ok ? 'OK' : 'ERR'}
+                        </span>
+                        <span style={{ flex: 1, minWidth: 0, wordBreak: 'break-all' }}>
+                          {item.method}
+                          {!item.ok && item.code ? ` [${item.code}]` : ''}
+                          {!item.ok && item.message ? ` ${item.message}` : ''}
+                        </span>
+                        <span style={{ flex: 'none', color: arkmeTheme.caption }}>{item.durationMs}ms</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </footer>
+          </>
+        )}
       </section>
     </div>
   )

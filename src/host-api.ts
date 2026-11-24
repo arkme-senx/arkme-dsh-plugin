@@ -97,6 +97,7 @@ function requestBytesLimit(operation: string, params?: unknown): number {
   if (operation === 'recordings.transcript.page' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
   if (operation === 'team.world' && params && typeof params === 'object' && (params as Record<string, unknown>).action === 'image-upload') return Math.ceil(ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES / 3) * 4 + 64 * 1024
   if (operation === 'dictation.transcribe') return 600 * 1024
+  if (operation === 'miniapps.desktop.bridge') return 300 * 1024
   if (operation === 'codex.local-mark.list' || operation === 'codex.local-mark.change' || operation === 'native-chat.local-mark.list' || operation === 'native-chat.local-mark.change' || operation === 'arko.local-mark.list' || operation === 'arko.local-mark.change') return 2 * 1024 * 1024
   // A selection contains up to 100 signed item references, not 100 raw IDs.
   if (['recordings.speaker.correction.apply', 'recordings.speaker.correction.preview', 'recordings.speaker.evidence.query'].includes(operation)) return 1024 * 1024
@@ -3522,6 +3523,50 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     )
     case 'miniapps.desktop.latest': {
       return miniAppDesktopRuntime?.getLatestSession() ?? null
+    }
+    case 'miniapps.desktop.grant': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const rawGrants = Array.isArray(params.grants) ? params.grants : []
+      const grants = rawGrants
+        .filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object')
+        .map((g) => ({
+          scope: typeof g.scope === 'string' ? g.scope : '',
+          range: (g.range === 'all' ? 'all' : g.range === 'topics' ? 'topics' : 'created_by_app') as 'created_by_app' | 'all' | 'topics',
+          ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+        }))
+      try {
+        return await miniAppDesktopRuntime.confirmGrants({
+          sessionId,
+          grants,
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+      } catch (error) {
+        if (error instanceof ArkmePluginError) throw error
+        throw new ArkmePluginError(
+          'miniapp-grant-failed',
+          error instanceof Error ? error.message : '小程序权限授权失败',
+          false,
+          400,
+          { cause: error },
+        )
+      }
+    }
+    case 'miniapps.desktop.bridge': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const envelope = params.envelope && typeof params.envelope === 'object' ? params.envelope as Record<string, unknown> : {}
+      const confirmationToken = stringParam(params, 'confirmationToken').trim()
+      return await miniAppDesktopRuntime.handleBridgeCall({
+        sessionId,
+        envelope,
+        ...(confirmationToken === '' ? {} : { confirmationToken }),
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+      })
     }
     case 'miniapps.desktop.open': {
       if (!miniAppDesktopRuntime) {

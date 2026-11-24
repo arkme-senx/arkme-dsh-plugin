@@ -340,6 +340,8 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'extensions.my-list'
   | 'miniapps.desktop.open'
   | 'miniapps.desktop.latest'
+  | 'miniapps.desktop.grant'
+  | 'miniapps.desktop.bridge'
   | 'extensions.delete'
   | 'extensions.installed-list'
   | 'extensions.quarantine.status'

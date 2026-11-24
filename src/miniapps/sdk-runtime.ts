@@ -162,10 +162,22 @@ export class MiniAppBridgeClient {
     this.seq += 1
     const id = `mp_${this.epoch}_${this.seq}`
     return new Promise<T>((resolve, reject) => {
+      const effectiveTimeoutMs =
+        method === 'mp.ai.complete'
+          ? Math.max(this.requestTimeoutMs, 70_000)
+          : (
+              method === 'mp.media.pickImage' ||
+              method === 'mp.data.arrangement.delete' ||
+              method === 'mp.data.arrangement.update' ||
+              method === 'mp.data.arrangement.transition' ||
+              method === 'mp.data.record.create'
+            )
+            ? Math.max(this.requestTimeoutMs, 120_000)
+            : this.requestTimeoutMs
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new MiniAppSDKError('timeout', `Bridge request timed out after ${this.requestTimeoutMs}ms: ${method}`))
-      }, this.requestTimeoutMs)
+        reject(new MiniAppSDKError('timeout', `Bridge request timed out after ${effectiveTimeoutMs}ms: ${method}`))
+      }, effectiveTimeoutMs)
 
       this.pending.set(id, {
         resolve: resolve as (data: unknown) => void,
