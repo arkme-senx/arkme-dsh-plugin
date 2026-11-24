@@ -83,6 +83,8 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   installationId: string
   shareRef?: string
   localKV: Map<string, string>
+  localCollections: Map<string, { collection: string; doc_id: string; version: number; seq: number; sort_key?: string | undefined; tags?: string[] | undefined; summary?: string | undefined; payload?: Record<string, unknown> | undefined; deleted: boolean; updated_at: number }>
+  localCollectionSeq: number
 }
 
 export interface ArkmeDesktopMiniAppRuntimeOptions {
@@ -134,6 +136,13 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.storage.listKeys': 'storage:private',
   'mp.storage.getMeta': 'storage:private',
   'mp.storage.commitMigration': 'storage:private',
+  'mp.collection.upsert': 'storage:private',
+  'mp.collection.delete': 'storage:private',
+  'mp.collection.query': 'storage:private',
+  'mp.collection.sync': 'storage:private',
+  'mp.collection.beginMigration': 'storage:private',
+  'mp.collection.commitMigration': 'storage:private',
+  'mp.collection.abortMigration': 'storage:private',
   'mp.ai.complete': 'ai:complete',
   'mp.data.topic.list': 'topic:read',
   'mp.data.topic.resolve': 'topic:read',
@@ -632,6 +641,58 @@ function buildDesktopBridgeScript(sessionId: string): string {
         getMeta: function () { return call('mp.storage.getMeta', {}); },
         commitMigration: function (p) { return call('mp.storage.commitMigration', p || {}); }
       },
+      collection: {
+        upsert: function (p) { return call('mp.collection.upsert', p || {}); },
+        delete: function (p) { return call('mp.collection.delete', p || {}); },
+        query: function (p) { return call('mp.collection.query', p || {}); },
+        sync: function (p) { return call('mp.collection.sync', p || {}); },
+        beginMigration: function (p) { return call('mp.collection.beginMigration', p || {}); },
+        commitMigration: function (p) { return call('mp.collection.commitMigration', p || {}); },
+        abortMigration: function (p) { return call('mp.collection.abortMigration', p || {}); },
+        resync: function (p) {
+          var opts = p || {};
+          var col = opts.collection || '';
+          var limit = opts.limit || 100;
+          var anchorSeq = typeof opts.anchor_seq === 'number' ? opts.anchor_seq : null;
+          var byId = Object.create(null);
+          var storedSchemaVersion = 0;
+          var initPromise = anchorSeq !== null
+            ? Promise.resolve({ latest_seq: anchorSeq })
+            : call('mp.collection.sync', { collection: col || undefined, since_seq: 0, limit: 1 });
+          return initPromise.then(function (headRes) {
+            var anchor = (headRes && typeof headRes.latest_seq === 'number') ? headRes.latest_seq : 0;
+            storedSchemaVersion = (headRes && typeof headRes.stored_schema_version === 'number') ? headRes.stored_schema_version : 0;
+            function pullQuery(cursor) {
+              var q = { collection: col, limit: limit };
+              if (cursor) q.cursor = cursor;
+              return call('mp.collection.query', q).then(function (qRes) {
+                if (qRes && typeof qRes.stored_schema_version === 'number') storedSchemaVersion = qRes.stored_schema_version;
+                var items = (qRes && Array.isArray(qRes.items)) ? qRes.items : [];
+                for (var i = 0; i < items.length; i++) byId[items[i].doc_id] = items[i];
+                if (qRes && qRes.has_more && qRes.next_cursor) return pullQuery(qRes.next_cursor);
+                return anchor;
+              });
+            }
+            function catchUp(sinceSeq) {
+              return call('mp.collection.sync', { collection: col || undefined, since_seq: sinceSeq, limit: limit }).then(function (sRes) {
+                var items = (sRes && Array.isArray(sRes.items)) ? sRes.items : [];
+                var nextSince = sinceSeq;
+                for (var i = 0; i < items.length; i++) {
+                  var doc = items[i];
+                  if (doc.deleted) delete byId[doc.doc_id]; else byId[doc.doc_id] = doc;
+                  if (typeof doc.seq === 'number' && doc.seq > nextSince) nextSince = doc.seq;
+                }
+                if (sRes && sRes.has_more && nextSince > sinceSeq) return catchUp(nextSince);
+                var finalSeq = (sRes && typeof sRes.latest_seq === 'number') ? sRes.latest_seq : nextSince;
+                var list = [];
+                for (var k in byId) if (Object.prototype.hasOwnProperty.call(byId, k)) list.push(byId[k]);
+                return { items: list, latest_seq: finalSeq, stored_schema_version: storedSchemaVersion };
+              });
+            }
+            return pullQuery('').then(function (a) { return catchUp(a); });
+          });
+        }
+      },
       ai: { complete: function (p) { return call('mp.ai.complete', p || {}); } },
       data: {
         topic: {
@@ -1001,6 +1062,7 @@ export class ArkmeDesktopMiniAppRuntime {
       capabilities: [
         'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
+        'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
         'mp.ai.complete',
         'mp.data.topic.list', 'mp.data.topic.resolve',
         'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
@@ -1093,6 +1155,14 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
+    if (method.startsWith('mp.collection.')) {
+      try {
+        return okReply(await this.handleCollectionMethod(session, method, params, input.signal))
+      } catch (error) {
+        return errReply('upstream_unavailable', error instanceof Error ? error.message : String(error))
+      }
+    }
+
     const operationId = METHOD_TO_OPERATION_ID[method]
     if (operationId) {
       if (!MINIAPP_ID_RE.test(session.extensionId)) {
@@ -1133,7 +1203,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
   private registerSession(
     isolatedPort: number,
-    input: Omit<DesktopMiniAppSessionInternal, 'sessionId' | 'previewUrl' | 'createdAt' | 'localKV'>,
+    input: Omit<DesktopMiniAppSessionInternal, 'sessionId' | 'previewUrl' | 'createdAt' | 'localKV' | 'localCollections' | 'localCollectionSeq'>,
   ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
     const previewUrl = `http://127.0.0.1:${isolatedPort}/miniapp-preview/${sessionId}/${input.entry}`
@@ -1143,6 +1213,8 @@ export class ArkmeDesktopMiniAppRuntime {
       previewUrl,
       createdAt: Date.now(),
       localKV: new Map(),
+      localCollections: new Map(),
+      localCollectionSeq: 0,
     }
     this.sessions.set(sessionId, session)
     this.latestSessionId = sessionId
@@ -1392,5 +1464,143 @@ export class ArkmeDesktopMiniAppRuntime {
       return { stored_schema_version: session.storageSchemaVersion, key_count: session.localKV.size, total_bytes: totalBytes }
     }
     throw new Error('本地未上架预览不支持 commitMigration')
+  }
+
+  private async handleCollectionMethod(
+    session: DesktopMiniAppSessionInternal,
+    method: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const actionMap: Record<string, { path: string; isWrite: boolean }> = {
+      'mp.collection.upsert': { path: '/api/v1/miniapps/collection/upsert', isWrite: true },
+      'mp.collection.delete': { path: '/api/v1/miniapps/collection/delete', isWrite: true },
+      'mp.collection.query': { path: '/api/v1/miniapps/collection/query', isWrite: false },
+      'mp.collection.sync': { path: '/api/v1/miniapps/collection/sync', isWrite: false },
+      'mp.collection.beginMigration': { path: '/api/v1/miniapps/collection/migration/begin', isWrite: false },
+      'mp.collection.commitMigration': { path: '/api/v1/miniapps/collection/migration/commit', isWrite: false },
+      'mp.collection.abortMigration': { path: '/api/v1/miniapps/collection/migration/abort', isWrite: false },
+    }
+    const spec = actionMap[method]
+    if (!spec) {
+      throw new Error(`不支持的 collection 方法: ${method}`)
+    }
+    if (MINIAPP_ID_RE.test(session.extensionId)) {
+      const payload: Record<string, unknown> = {
+        ...params,
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+      }
+      if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
+        payload.client_schema_version = session.storageSchemaVersion
+      }
+      return await this.options.extensionPost(spec.path, payload, signal)
+    }
+
+    // Unpublished local directory preview -> ephemeral in-memory collection store
+    if (method === 'mp.collection.upsert') {
+      const items = Array.isArray(params.items) ? params.items as Array<Record<string, unknown>> : []
+      const results: Array<Record<string, unknown>> = []
+      const now = Date.now()
+      for (const item of items) {
+        const col = String(item.collection ?? '')
+        const docId = String(item.doc_id ?? '')
+        const key = `${col}\0${docId}`
+        const existing = session.localCollections.get(key)
+        const curVer = existing?.version ?? 0
+        const isActive = Boolean(existing && !existing.deleted)
+        const expVer = typeof item.expected_version === 'number' ? item.expected_version : undefined
+        if (expVer !== undefined) {
+          if ((expVer === 0 && isActive) || (expVer > 0 && (!isActive || curVer !== expVer))) {
+            results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'version_changed', current_version: curVer })
+            continue
+          }
+        }
+        session.localCollectionSeq += 1
+        const nextVer = curVer + 1
+        session.localCollections.set(key, {
+          collection: col,
+          doc_id: docId,
+          version: nextVer,
+          seq: session.localCollectionSeq,
+          sort_key: typeof item.sort_key === 'string' ? item.sort_key : undefined,
+          tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+          summary: typeof item.summary === 'string' ? item.summary : undefined,
+          payload: (item.payload && typeof item.payload === 'object' ? item.payload as Record<string, unknown> : {}),
+          deleted: false,
+          updated_at: now,
+        })
+        results.push({ collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: session.localCollectionSeq })
+      }
+      return {
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: session.localCollectionSeq,
+        doc_count: [...session.localCollections.values()].filter((d) => !d.deleted).length,
+        total_bytes: 0,
+        results,
+      }
+    }
+    if (method === 'mp.collection.delete') {
+      const items = Array.isArray(params.items) ? params.items as Array<Record<string, unknown>> : []
+      const results: Array<Record<string, unknown>> = []
+      const now = Date.now()
+      for (const item of items) {
+        const col = String(item.collection ?? '')
+        const docId = String(item.doc_id ?? '')
+        const key = `${col}\0${docId}`
+        const existing = session.localCollections.get(key)
+        if (!existing || existing.deleted) {
+          results.push({ collection: col, doc_id: docId, status: 'applied', version: existing?.version ?? 0, seq: existing?.seq ?? 0 })
+          continue
+        }
+        session.localCollectionSeq += 1
+        const nextVer = existing.version + 1
+        session.localCollections.set(key, { ...existing, version: nextVer, seq: session.localCollectionSeq, payload: undefined, deleted: true, updated_at: now })
+        results.push({ collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: session.localCollectionSeq })
+      }
+      return {
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: session.localCollectionSeq,
+        doc_count: [...session.localCollections.values()].filter((d) => !d.deleted).length,
+        total_bytes: 0,
+        results,
+      }
+    }
+    if (method === 'mp.collection.query') {
+      const col = String(params.collection ?? '')
+      const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(params.limit, 100) : 50
+      const desc = String(params.order ?? '').toLowerCase() === 'desc'
+      const list = [...session.localCollections.values()]
+        .filter((d) => d.collection === col && !d.deleted)
+        .sort((a, b) => {
+          const ka = a.sort_key ?? ''
+          const kb = b.sort_key ?? ''
+          const cmp = ka !== kb ? (ka < kb ? -1 : 1) : (a.doc_id < b.doc_id ? -1 : a.doc_id > b.doc_id ? 1 : 0)
+          return desc ? -cmp : cmp
+        })
+      return {
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: session.localCollectionSeq,
+        items: list.slice(0, limit),
+        has_more: list.length > limit,
+      }
+    }
+    if (method === 'mp.collection.sync') {
+      const col = typeof params.collection === 'string' ? params.collection : ''
+      const sinceSeq = typeof params.since_seq === 'number' ? params.since_seq : 0
+      const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(params.limit, 100) : 100
+      const list = [...session.localCollections.values()]
+        .filter((d) => (!col || d.collection === col) && d.seq > sinceSeq)
+        .sort((a, b) => a.seq - b.seq)
+      return {
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: session.localCollectionSeq,
+        min_available_seq: 1,
+        items: list.slice(0, limit),
+        has_more: list.length > limit,
+        full_resync_required: false,
+      }
+    }
+    throw new Error(`本地未上架预览不支持 ${method}`)
   }
 }

@@ -412,6 +412,7 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})(?:create|update|transition)\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.(?:create|update|transition)['"]\`, 'g'), 'arrangement:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})delete\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.delete['"]\`, 'g'), 'arrangement:delete'],
   [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})pickImage\\\\b|['"]mp\\\\.media\\\\.pickImage['"]\`, 'g'), 'media:pick'],
   [new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete\\\\b|['"]mp\\\\.ai\\\\.complete['"]\`, 'g'), 'ai:complete'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})topic(?:\${dot})(?:list|resolve)\\\\b|['"]mp\\\\.data\\\\.topic\\\\.(?:list|resolve)['"]\`, 'g'), 'topic:read'],
@@ -429,15 +430,20 @@ for (const rel of files) {
     }
     if (/\\bon[a-z]+\\s*=/i.test(content)) errors.push(\`HTML 禁止内联事件属性: \${rel}\`)
     if (/\\b(?:src|href)\\s*=\\s*["']\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`HTML 禁止外链资源: \${rel}\`)
+    if (/<input\\b[^>]*\\btype\\s*=\\s*(?:["']\\s*file\\s*["']|file(?:\\s|>|\\\/))/i.test(content)) errors.push(\`HTML 禁止 <input type="file">（请改用 mp.media.*）: \${rel}\`)
+    if (/<\\s*iframe\\b/i.test(content)) errors.push(\`HTML 禁止 <iframe>: \${rel}\`)
   } else if (ext === 'js' || ext === 'mjs') {
     if (/\\b(?:XMLHttpRequest|WebSocket|sendBeacon)\\b/.test(content)) errors.push(\`JS 禁止使用外网 API: \${rel}\`)
     if (/fetch\\s*\\(\\s*["'\`]\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`JS 禁止 fetch 外链: \${rel}\`)
     if (/\\beval\\s*\\(|\\bnew\\s+Function\\s*\\(/.test(content)) errors.push(\`JS 禁止 eval / new Function: \${rel}\`)
+    if (/\\bnew\\s+(?:Shared)?Worker\\s*\\(|\\bnavigator\\s*\\.\\s*serviceWorker\\b/.test(content)) errors.push(\`JS 禁止 Worker / ServiceWorker: \${rel}\`)
+    if (/\\.type\\s*=\\s*["']file["']|setAttribute\\s*\\(\\s*["']type["']\\s*,\\s*["']file["']\\s*\\)|\\.showPicker\\s*\\(/i.test(content)) errors.push(\`JS 禁止动态创建 file input 或调用 showPicker(): \${rel}\`)
     for (const [re, scope] of scopeRules) {
       if (re.test(content)) detected.add(scope)
     }
   } else if (ext === 'css') {
     if (/url\\s*\\(\\s*["']?\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`CSS 禁止外链 url(): \${rel}\`)
+    if (/@scope\\b|:has\\s*\\(|color-mix\\s*\\(/i.test(content)) errors.push(\`CSS 包含 iOS 15.5 不支持的语法: \${rel}\`)
   } else if (ext === 'svg') {
     if (/<\\s*(?:script|foreignObject)\\b|\\bon[a-z]+\\s*=|javascript\\s*:|(?:xlink:)?href\\s*=\\s*["']\\s*(?:https?:|\\/\\/)/i.test(content)) {
       errors.push(\`SVG 存在安全风险: \${rel}\`)
