@@ -159,7 +159,7 @@ const expectedPublicMethods = [
   'createText', 'createTextForConversation', 'createDSHAgentInputText', 'pendingWrites',
   'saveSelfRoleAvatar', 'listSelfRoles', 'createSelfRole', 'updateSelfRole', 'deleteSelfRole',
   'bindSelfRole', 'unbindSelfRole', 'rebindSelfRole',
-  'retryPending', 'extensionPost',
+  'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
 ].sort()
 
 const expectedServiceFiles = [
