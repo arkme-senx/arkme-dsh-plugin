@@ -381,16 +381,11 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       }
     } else if (ext === 'css') {
       const css = readFileSync(full, 'utf8')
-      if (/url\s*\(\s*["']?\s*(?:https?:|\/\/)/i.test(css)) {
-        errors.push({ severity: 'error', code: 'css_external_url_forbidden', path: rel, message: 'CSS 禁止外链 url()' })
+      if (/url\s*\(\s*["']?\s*(?:https?:|\/\/)/i.test(css) || /@import\s+(?:url\s*\()?\s*["']?\s*(?:https?:|\/\/)/i.test(css)) {
+        errors.push({ severity: 'error', code: 'css_external_url_forbidden', path: rel, message: 'CSS 禁止引用外部 URL 或 @import 外链' })
       }
       if (/@scope\b|:has\s*\(|color-mix\s*\(/i.test(css)) {
         errors.push({ severity: 'error', code: 'miniapp_css_ios15_unsupported', path: rel, message: 'CSS 包含 iOS 15.5 不支持的语法（@scope / :has() / color-mix()）' })
-      }
-    } else if (ext === 'css') {
-      const css = readFileSync(full, 'utf8')
-      if (/url\s*\(\s*["']?\s*(?:https?:|\/\/)/i.test(css) || /@import\s+(?:url\s*\()?\s*["']?\s*(?:https?:|\/\/)/i.test(css)) {
-        errors.push({ severity: 'error', code: 'css_external_url_forbidden', path: rel, message: 'CSS 禁止引用外部 URL 或 @import 外链' })
       }
     } else if (ext === 'svg') {
       const svg = readFileSync(full, 'utf8')
