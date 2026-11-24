@@ -1288,3 +1288,19 @@ it('checks names once then replays a registered single-file task after losing th
   expect(post.mock.calls.filter(call => call[0].endsWith('/check-exist-same-orig'))).toHaveLength(1)
   expect(post.mock.calls.filter(call => call[0].endsWith('/new-session'))).toHaveLength(2)
 })
+
+it('includes phone long recordings only for the file surface and advances across filtered voiceprint rows', async () => {
+  const rows = [2, 3, 1].map((source, index) => ({ id: `source-${source}`, source, orig_name: `file-${source}.wav`, source_size: 1024, size: 1024, duration: 3000, start_at: 1000, end_at: 4000, create_at: 1000 + index, update_at: 4000, belong_usr: 42, has_finish_spk: true, has_done_child: true }))
+  const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+    if (path.endsWith('/get-session-deal-status')) return { item_ls: [] }
+    expect(body.source).toBe(0)
+    return { total: rows.length, session_ls: rows.slice(Number(body.offset), Number(body.offset) + Number(body.limit)) }
+  })
+  const gateway = new AudioRecordingImportGateway({ requireSession: async () => ({ userId: 42 }), authenticatedAudioPost: post } as unknown as ServiceRuntime)
+  const first = await gateway.listOwnerTasks({ viewerUserId: 42, scope: 'completed', toMillis: 10000, offset: 0, limit: 2, includeLongRecordings: true })
+  expect(first.tasks.map(row => row.session.sessionId)).toEqual(['source-2'])
+  expect(first).toMatchObject({ hasMore: true, nextOffset: 2 })
+  const second = await gateway.listOwnerTasks({ viewerUserId: 42, scope: 'completed', toMillis: 10000, offset: first.nextOffset!, limit: 2, includeLongRecordings: true })
+  expect(second.tasks.map(row => row.session.sessionId)).toEqual(['source-1'])
+  expect(second).toMatchObject({ hasMore: false, nextOffset: 3 })
+})

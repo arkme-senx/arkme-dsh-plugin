@@ -17,6 +17,7 @@ export interface BaiduMap {
   destroy(): void
 }
 export interface BaiduMaps {
+  Geocoder?: new () => { getLocation(point: BaiduPoint, callback: (result: { address?: string } | null) => void): void }
   Map: new (element: HTMLElement, options: Record<string, unknown>) => BaiduMap
   Point: new (longitude: number, latitude: number) => BaiduPoint
   Convertor: new () => {

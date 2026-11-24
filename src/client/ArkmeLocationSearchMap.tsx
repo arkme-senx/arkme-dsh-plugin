@@ -20,8 +20,10 @@ function currentLocationError(reason: unknown): string {
   return '暂时无法定位到当前位置，请重试'
 }
 
-export function ArkmeLocationSearchMap({ account, browserAk, markers, initialViewport, selectedKey, onViewport, onSelect, scope = 'all', fitWhileLoading = false, fitBounds }: {
+export function ArkmeLocationSearchMap({ account, browserAk, markers, initialViewport, selectedKey, onViewport, onSelect, scope = 'all', fitWhileLoading = false, fitBounds, allowLocate = true, markerStyle = 'label' }: {
   account: string; browserAk: string; markers: LocationMarker[]; initialViewport: LocationViewport; selectedKey?: string
+  allowLocate?: boolean
+  markerStyle?: 'label' | 'pin'
   scope?: string; fitWhileLoading?: boolean
   fitBounds?: LocationBounds
   onViewport(viewport: LocationViewport): void; onSelect(marker: LocationMarker): void
@@ -88,6 +90,7 @@ export function ArkmeLocationSearchMap({ account, browserAk, markers, initialVie
       themeObserver = new MutationObserver(applyTheme)
       themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
       map.enableScrollWheelZoom()
+      map.checkResize()
       const bounds = initial.current.bounds
       const isWorld = bounds.swLon === -180 && bounds.neLon === 180
       let longitude = (bounds.swLon + bounds.neLon + (bounds.swLon > bounds.neLon ? 360 : 0)) / 2
@@ -103,7 +106,6 @@ export function ArkmeLocationSearchMap({ account, browserAk, markers, initialVie
       map.addEventListener('moveend', viewport); map.addEventListener('zoomend', viewport)
       if (retained.ready) loaded(); else { clearTimeout(timer); timer = setTimeout(failed, 20_000) }
       resize = new ResizeObserver(() => { map?.checkResize(); update() }); resize.observe(canvas.current)
-      map.checkResize()
       setRuntime({ sdk, map })
     }).catch(reason => { if (!disposed) setError(reason instanceof Error ? reason.message : '百度地图加载失败') })
     return () => {
@@ -181,16 +183,18 @@ export function ArkmeLocationSearchMap({ account, browserAk, markers, initialVie
       if (!point) return null
       const pixel = runtime.map.pointToPixel(point)
       if (!Number.isFinite(pixel.x) || !Number.isFinite(pixel.y)) return null
-      return <button key={marker.key} type="button" className="arkme-location-pin" data-source={marker.source} aria-pressed={selectedKey === marker.key}
+      return <button key={marker.key} type="button" className={`arkme-location-pin${markerStyle === 'pin' ? ' arkme-location-pin-icon' : ''}`} data-source={marker.source} aria-pressed={selectedKey === marker.key}
         style={{ left: pixel.x, top: pixel.y }} aria-label={tr('{label}，{count} 条位置记录', { label: marker.label || tr('地点'), count: String(marker.count) })}
-        onClick={() => callbacks.current.onSelect(marker)}><span>{marker.count > 1 ? marker.count : '●'}</span>{marker.count === 1 && <small>{marker.label || marker.preview || tr('位置')}</small>}</button>
+        onClick={() => callbacks.current.onSelect(marker)}>{markerStyle === 'pin'
+          ? <svg width="36" height="44" viewBox="0 0 36 44" aria-hidden="true"><path d="M18 1C8.6 1 1 8.6 1 18c0 12 17 25 17 25s17-13 17-25C35 8.6 27.4 1 18 1Z" fill="currentColor" stroke="white" strokeWidth="2"/><circle cx="18" cy="17" r="6" fill="white"/></svg>
+          : <><span>{marker.count > 1 ? marker.count : '●'}</span>{marker.count === 1 && <small>{marker.label || marker.preview || tr('位置')}</small>}</>}</button>
     })}
     <div className="arkme-location-controls">
       <button type="button" aria-label={tr('放大地图')} disabled={!runtime} onClick={() => { if (session.current) session.current.interacted = true; runtime?.map.setZoom(Math.min(19,runtime.map.getZoom()+1)) }}>＋</button>
       <button type="button" aria-label={tr('缩小地图')} disabled={!runtime} onClick={() => { if (session.current) session.current.interacted = true; runtime?.map.setZoom(Math.max(3,runtime.map.getZoom()-1)) }}>−</button>
-      <button type="button" className="arkme-location-locate" title={tr('定位到当前位置')}
+      {allowLocate && <button type="button" className="arkme-location-locate" title={tr('定位到当前位置')}
         aria-label={tr(locating ? '正在获取当前位置…' : '定位到当前位置')} aria-busy={locating} disabled={!runtime || locating}
-        onClick={() => { void locate() }}>{locating ? <SpinnerGap size={19} aria-hidden className="arkme-location-locate-spinner" /> : <Crosshair size={19} aria-hidden />}</button>
+        onClick={() => { void locate() }}>{locating ? <SpinnerGap size={19} aria-hidden className="arkme-location-locate-spinner" /> : <Crosshair size={19} aria-hidden />}</button>}
     </div>
     {locationError && <div className="arkme-location-locate-error" role="alert">{tr(locationError)}
       <button type="button" onClick={() => { void locate() }}>{tr('重试')}</button>

@@ -5131,6 +5131,9 @@ export type ArkmePluginOperation =
   | 'topic.dissolve.status'
   | 'topic.dissolve.active'
 
+  | 'recordings.device.get'
+  | 'recordings.snapshot.get'
+  | 'recordings.snapshot.save'
   | 'recordings.files.storage'
   | 'recordings.delivery.page'
   | 'recordings.import.file'
