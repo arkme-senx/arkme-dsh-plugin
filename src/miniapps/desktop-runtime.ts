@@ -1614,4 +1614,33 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     throw new Error(`本地未上架预览不支持 ${method}`)
   }
+
+  /**
+   * Waits for lightweight cross-device `data.changed` notifications for a published MiniApp
+   * (`POST /api/v1/miniapps/collection/events/wait`). Never carries private document payloads.
+   */
+  async waitCollectionChanges(input: {
+    sessionId: string
+    lastKnownSeq: number
+    timeoutMs?: number
+    signal?: AbortSignal
+  }): Promise<{ changed: boolean; latest_seq: number; collections?: string[]; full_resync_required?: boolean }> {
+    const session = this.sessions.get(input.sessionId)
+    if (!session || !MINIAPP_ID_RE.test(session.extensionId)) {
+      return { changed: false, latest_seq: input.lastKnownSeq }
+    }
+    if (!session.grantsConfirmed || !session.grantedPermissions.some((g) => g.scope === 'storage:private')) {
+      return { changed: false, latest_seq: input.lastKnownSeq }
+    }
+    return await this.options.extensionPost(
+      '/api/v1/miniapps/collection/events/wait',
+      {
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+        last_known_seq: Math.max(0, input.lastKnownSeq),
+        ...(typeof input.timeoutMs === 'number' ? { timeout_ms: input.timeoutMs } : {}),
+      },
+      input.signal,
+    )
+  }
 }
