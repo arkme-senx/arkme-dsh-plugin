@@ -189,6 +189,11 @@ export function RecordThoughtContent({ item, embedded = false, onReply, selected
               {state.onFill && <button type="button" style={{ ...buttonStyle, marginTop: 5 }} onClick={() => state.onFill?.(text)}>{tr('填入输入框')}</button>}
             </div>)}
           </div>) : thought.content && <ArkmeMarkdownBody text={thought.content} highlightMentions={false} textStyle={{ fontSize: 14, lineHeight: 1.7 }}/>}
+          {thought.status !== 'generating' && (!!thought.display?.suggestions.length || !!thought.content) && (
+            <div data-arkme-thought-ai-badge style={{ marginTop: 6, color: arkmeTheme.caption, fontSize: 11, lineHeight: '15px' }}>
+              {tr('内容由 AI 生成，仅供参考')}
+            </div>
+          )}
         </>}
       </div>
     </div>})}</div>

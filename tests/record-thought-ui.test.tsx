@@ -92,6 +92,7 @@ it('presents a thought as an Arko reply without a second heading or invented mes
   expect(reply.querySelector('[data-arkme-avatar]')).not.toBeNull()
   expect(reply.querySelector('[data-arkme-thought-author]')?.textContent).toBe('Arko')
   expect(reply.querySelector('strong')?.textContent).toBe('建议内容')
+  expect(reply.querySelector('[data-arkme-thought-ai-badge]')?.textContent).toBe('内容由 AI 生成，仅供参考')
   expect(reply.textContent).not.toContain('Arko有想法')
   expect(reply.querySelector('time')).toBeNull()
   expect(host.querySelector('[data-arkme-thought-reply-count]')?.textContent).toBe('共1条延展')

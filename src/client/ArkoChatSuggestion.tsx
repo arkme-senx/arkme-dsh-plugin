@@ -68,7 +68,10 @@ export function ArkoChatSuggestionDialog({ thought, scopeKey, loading, error, an
         {error && <div role="status" style={{ marginTop: 12, color: theme.tertiary, fontSize: 12 }}>{tr('建议暂时无法更新')}
           <button type="button" disabled={loading} onClick={onRetry} style={{ ...action, marginLeft: 8 }}>{tr('重试')}</button>
         </div>}
-        <div style={{ marginTop: 14, textAlign: 'right', color: theme.caption, fontSize: 11 }}>{tr('仅你可见')}</div>
+        <div data-arkme-thought-ai-badge style={{ marginTop: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, color: theme.caption, fontSize: 11 }}>
+          <span>{tr('内容由 AI 生成，仅供参考')}</span>
+          <span>{tr('仅你可见')}</span>
+        </div>
       </div>
     </div>
   </ArkmeConfirmDialog>

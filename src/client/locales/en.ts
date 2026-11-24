@@ -564,6 +564,7 @@ AI 充值余额|AI credit balance
 查看会员权益 ›|View membership benefits ›
 思考过程|Reasoning
 Agent · 内容由 AI 生成，仅供参考|Agent · AI-generated content; verify important information
+内容由 AI 生成，仅供参考|AI-generated content, for reference only
 模型选择|Models
 上一次发送结果尚未确认，请先用原请求标识完成对账。|The previous request is unconfirmed. Check its status before retrying.
 重试确认|Check again
