@@ -412,6 +412,7 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})(?:create|update|transition)\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.(?:create|update|transition)['"]\`, 'g'), 'arrangement:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})delete\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.delete['"]\`, 'g'), 'arrangement:delete'],
   [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})pickImage\\\\b|['"]mp\\\\.media\\\\.pickImage['"]\`, 'g'), 'media:pick'],
   [new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete\\\\b|['"]mp\\\\.ai\\\\.complete['"]\`, 'g'), 'ai:complete'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})topic(?:\${dot})(?:list|resolve)\\\\b|['"]mp\\\\.data\\\\.topic\\\\.(?:list|resolve)['"]\`, 'g'), 'topic:read'],

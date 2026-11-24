@@ -40,10 +40,11 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - Every \`delete\` and any \`update\`/\`transition\` with **> ${ARKME_MINIAPP_LIMITS.batchUpdateConfirmThreshold} items** triggers a native confirmation sheet; handle \`confirmation_rejected\` gracefully without crashing.
    - Handle \`version_conflict\` by refreshing via \`query\` / \`batchGet\`; handle \`rate_limited\` by waiting \`meta.retry_after_ms\`; handle \`offline\` with a retry button.
    - Subscribe to \`data.changed\` via \`mp.onEvent('data.changed', ...)\` to refresh arrangements created in the main app.
-6. **Private Storage (No \`localStorage\`)**:
+6. **Private Storage & Structured Collections (No \`localStorage\`)**:
    - iOS WebView uses \`nonPersistent\` storage; NEVER rely on \`localStorage\` or cookies.
-   - Persist state via \`mp.storage.get\` / \`set\` / \`remove\` / \`listKeys\` (≤ ${ARKME_MINIAPP_LIMITS.maxStorageValueBytes / 1024} KiB per value, ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchKeys} keys and ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes / 1024} KiB per batch, ≤ 1 MiB / 500 keys total).
-   - Always handle \`storage_schema_outdated\` cleanly.
+   - For lightweight app settings/KV, use \`mp.storage.get\` / \`set\` / \`remove\` / \`listKeys\` (≤ ${ARKME_MINIAPP_LIMITS.maxStorageValueBytes / 1024} KiB per value, ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchKeys} keys and ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes / 1024} KiB per batch, ≤ 1 MiB / 500 keys total).
+   - For structured multi-device synced datasets (ledgers, habits, book lists, workout logs, single-player game saves), use \`mp.collection.upsert\` / \`delete\` / \`query\` / \`sync\` / \`resync\` (reuses \`storage:private\`, up to 10,000 docs / 20 MiB per app, 32 KiB per doc). Always pass \`expected_version\` (\`0\` for create-only) and per-item \`idempotency_key\`, and call \`mp.collection.resync({ collection })\` when \`sync\` returns \`full_resync_required: true\`.
+   - Always handle \`storage_schema_outdated\` and \`version_conflict\` cleanly.
 7. **Zero-Payload Share & Image Card Export**:
    - \`mp.ui.shareMiniApp()\` takes NO arguments; never attempt to pass custom text or URLs.
    - \`mp.ui.saveImage({ data_url, filename? })\` accepts a frontend-rendered PNG/JPEG base64 data URL (≤ 200 KiB) and opens the native iOS save/share sheet — ideal for exporting daily recaps, check-in posters, or charts.

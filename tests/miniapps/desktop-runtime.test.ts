@@ -266,4 +266,73 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     expect(batch6.confirmation?.itemCount).toBe(6)
     expect(runtimeInvoke).toHaveBeenCalledTimes(1)
   })
+
+  it('supports mp.collection.* under storage:private and never exposes mp.collection.clear', async () => {
+    const extensionPost = vi.fn(async () => ({
+      stored_schema_version: 2,
+      latest_seq: 1,
+      doc_count: 1,
+      total_bytes: 16,
+      results: [{ collection: 'expenses', doc_id: 'e1', status: 'applied', version: 1, seq: 1 }],
+    }) as never)
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      extensionPost,
+      currentUserId: async () => 1001,
+      webPort: 34568,
+    })
+    activeRuntimes.push(runtime)
+    const distDir = makeTempDir('arkme-mp-col-')
+    writeSampleMiniApp(distDir, 2)
+    const session = await runtime.openLocal({ distDir, extensionId: 'mp-0123456789abcdef0123456789abcdef' })
+
+    // Before grant confirmation -> permission_denied
+    const denied = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'col-1', source: 'web', target: 'host',
+        method: 'mp.collection.upsert',
+        params: { items: [{ collection: 'expenses', doc_id: 'e1', payload: { amount: 42 } }] },
+      },
+    })
+    expect((denied.reply?.result as { ok: boolean; error?: { code: string } })?.ok).toBe(false)
+    expect((denied.reply?.result as { error?: { code: string } })?.error?.code).toBe('permission_denied')
+
+    // Confirm storage:private grant -> upsert forwards to /api/v1/miniapps/collection/upsert
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'arrangement:read', range: 'all' },
+      ],
+    })
+    const ok = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'col-2', source: 'web', target: 'host',
+        method: 'mp.collection.upsert',
+        params: { items: [{ collection: 'expenses', doc_id: 'e1', payload: { amount: 42 } }] },
+      },
+    })
+    expect((ok.reply?.result as { ok: boolean })?.ok).toBe(true)
+    expect(extensionPost).toHaveBeenCalledWith(
+      '/api/v1/miniapps/collection/upsert',
+      expect.objectContaining({
+        extension_id: 'mp-0123456789abcdef0123456789abcdef',
+        client_schema_version: 2,
+      }),
+      undefined,
+    )
+
+    // mp.collection.clear MUST NOT be exposed to MiniApp bridge
+    const clearAttempt = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'col-clear', source: 'web', target: 'host',
+        method: 'mp.collection.clear',
+        params: {},
+      },
+    })
+    expect((clearAttempt.reply?.result as { ok: boolean })?.ok).toBe(false)
+  })
 })
