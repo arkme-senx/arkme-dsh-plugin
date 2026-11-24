@@ -38,6 +38,8 @@ export interface DesktopMiniAppSessionSummary {
   description: string
   version: string
   entry: string
+  previewPath: string
+  bridgePath: string
   previewUrl: string
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
   createdAt: number
@@ -237,10 +239,17 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
   function notifyParent(payload) {
     try {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage(payload, window.location.origin);
+        window.parent.postMessage(payload, '*');
       }
     } catch (_) {}
   }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || typeof data !== 'object' || data.__arkme_miniapp_bridge_res__ !== true || data.sessionId !== SESSION_ID) return;
+    if (data.reply) dispatch(data.reply);
+  });
 
   function makeBridgeError(code, message, meta) {
     var err = new Error(message || 'Bridge call failed');
@@ -328,6 +337,18 @@ function buildDesktopBridgeScript(sessionId: string, bridgeEndpoint: string): st
           method: method,
           result: { ok: true, data: data, error: null, meta: {} }
         });
+      });
+      return;
+    }
+
+    // When embedded inside the sandboxed Desktop Player iframe (opaque origin, no allow-same-origin),
+    // relay bridge calls through window.parent so the MiniApp has zero access to host origin APIs.
+    if (window.parent && window.parent !== window && window.origin === 'null') {
+      notifyParent({
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: SESSION_ID,
+        envelope: envelope,
+        startedAt: startedAt
       });
       return;
     }
@@ -743,13 +764,17 @@ export class ArkmeDesktopMiniAppRuntime {
     )
   }
 
-  private registerSession(input: Omit<DesktopMiniAppSessionInternal, 'sessionId' | 'previewUrl' | 'createdAt' | 'localKV'>): DesktopMiniAppSessionSummary {
+  private registerSession(input: Omit<DesktopMiniAppSessionInternal, 'sessionId' | 'previewPath' | 'bridgePath' | 'previewUrl' | 'createdAt' | 'localKV'>): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
     const prefix = this.options.routePrefix.replace(/\/+$/, '')
-    const previewUrl = `http://127.0.0.1:${this.options.webPort}${prefix}/${sessionId}/${input.entry}`
+    const previewPath = `${prefix}/${sessionId}/${input.entry}`
+    const bridgePath = `${prefix}/${sessionId}/__arkme_desktop_mp_bridge__`
+    const previewUrl = `http://127.0.0.1:${this.options.webPort}${previewPath}`
     const session: DesktopMiniAppSessionInternal = {
       ...input,
       sessionId,
+      previewPath,
+      bridgePath,
       previewUrl,
       createdAt: Date.now(),
       localKV: new Map(),
@@ -773,6 +798,8 @@ export class ArkmeDesktopMiniAppRuntime {
       description: s.description,
       version: s.version,
       entry: s.entry,
+      previewPath: s.previewPath,
+      bridgePath: s.bridgePath,
       previewUrl: s.previewUrl,
       permissions: s.permissions,
       createdAt: s.createdAt,
@@ -815,6 +842,7 @@ export class ArkmeDesktopMiniAppRuntime {
         const js = buildDesktopBridgeScript(sessionId, `${prefix}/${sessionId}/__arkme_desktop_mp_bridge__`)
         res.writeHead(200, {
           'Content-Type': 'application/javascript; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
         })
@@ -865,7 +893,19 @@ export class ArkmeDesktopMiniAppRuntime {
 
       const ext = path.extname(safeRel).toLowerCase()
       const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream'
-      const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+      const requestHost = req.headers.host || `127.0.0.1:${this.options.webPort}`
+      const sessionBaseOrigin = `http://${requestHost}${prefix}/${sessionId}/`
+      const csp = [
+        `default-src 'self' ${sessionBaseOrigin}`,
+        `script-src 'self' ${sessionBaseOrigin}`,
+        `style-src 'self' 'unsafe-inline' ${sessionBaseOrigin}`,
+        `img-src 'self' data: blob: ${sessionBaseOrigin}`,
+        `font-src 'self' data: ${sessionBaseOrigin}`,
+        `connect-src 'self' ${sessionBaseOrigin}`,
+        "object-src 'none'",
+        `base-uri 'self' ${sessionBaseOrigin}`,
+        `frame-ancestors 'self' http://127.0.0.1:${this.options.webPort} http://localhost:${this.options.webPort}`,
+      ].join('; ')
 
       if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
         const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'))
@@ -883,6 +923,7 @@ export class ArkmeDesktopMiniAppRuntime {
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Security-Policy': csp,
+        'Access-Control-Allow-Origin': '*',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       })

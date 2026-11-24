@@ -182,6 +182,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const [diagOpen, setDiagOpen] = useState(false)
   const [diagEntries, setDiagEntries] = useState<MiniAppDiagEntry[]>([])
   const [copiedNotice, setCopiedNotice] = useState(false)
+  const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
 
@@ -197,10 +198,70 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   }, [session.sessionId, session.name])
 
   useEffect(() => {
+    const pushDiag = (entry: Omit<MiniAppDiagEntry, 'id' | 'at'>) => {
+      diagSeqRef.current += 1
+      const next: MiniAppDiagEntry = { ...entry, id: diagSeqRef.current, at: Date.now() }
+      setDiagEntries((prev) => [next, ...prev].slice(0, 40))
+      if (!next.ok) setDiagOpen(true)
+    }
+
     const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return
+      // Sandboxed iframe has an opaque `null` origin (no allow-same-origin), so authenticate by exact Window identity.
+      if (iframeRef.current?.contentWindow === null || event.source !== iframeRef.current?.contentWindow) return
       const data = event.data as Record<string, unknown> | null
       if (!data || typeof data !== 'object' || data.sessionId !== session.sessionId) return
+
+      if (data.__arkme_miniapp_bridge_req__ === true) {
+        const envelope = (data.envelope && typeof data.envelope === 'object' ? data.envelope : {}) as Record<string, unknown>
+        const method = typeof envelope.method === 'string' ? envelope.method : (typeof envelope.type === 'string' ? envelope.type : 'unknown')
+        const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.now()
+        const bridgeTarget = session.bridgePath || `/arkme/miniapp-preview/${session.sessionId}/__arkme_desktop_mp_bridge__`
+        void fetch(bridgeTarget, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(envelope),
+        })
+          .then(async (res) => await res.json() as Record<string, unknown>)
+          .then((reply) => {
+            const result = reply && typeof reply.result === 'object' && reply.result !== null ? reply.result as Record<string, unknown> : undefined
+            const ok = result?.ok !== false
+            const err = result && typeof result.error === 'object' && result.error !== null ? result.error as Record<string, unknown> : undefined
+            pushDiag({
+              method,
+              ok,
+              ...(typeof err?.code === 'string' ? { code: err.code } : {}),
+              ...(typeof err?.message === 'string' ? { message: err.message } : {}),
+              durationMs: Math.max(0, Date.now() - startedAt),
+            })
+            iframeRef.current?.contentWindow?.postMessage(
+              { __arkme_miniapp_bridge_res__: true, sessionId: session.sessionId, reply },
+              '*',
+            )
+          })
+          .catch((err: unknown) => {
+            const message = err instanceof Error ? err.message : 'Desktop preview bridge request failed'
+            pushDiag({ method, ok: false, code: 'upstream_unavailable', message, durationMs: Math.max(0, Date.now() - startedAt) })
+            if (typeof envelope.id === 'string') {
+              iframeRef.current?.contentWindow?.postMessage(
+                {
+                  __arkme_miniapp_bridge_res__: true,
+                  sessionId: session.sessionId,
+                  reply: {
+                    v: 1,
+                    type: 'response',
+                    id: envelope.id,
+                    source: 'host',
+                    target: 'web',
+                    method,
+                    result: { ok: false, data: null, error: { code: 'upstream_unavailable', message }, meta: {} },
+                  },
+                },
+                '*',
+              )
+            }
+          })
+        return
+      }
 
       if (data.__arkme_miniapp_ui__ === true) {
         const method = String(data.method ?? '')
@@ -228,20 +289,13 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       }
 
       if (data.__arkme_miniapp_diag__ === true) {
-        diagSeqRef.current += 1
-        const entry: MiniAppDiagEntry = {
-          id: diagSeqRef.current,
+        pushDiag({
           method: String(data.method ?? 'unknown'),
           ok: data.ok === true,
           ...(typeof data.code === 'string' ? { code: data.code } : {}),
           ...(typeof data.message === 'string' ? { message: data.message } : {}),
           durationMs: typeof data.durationMs === 'number' ? data.durationMs : 0,
-          at: Date.now(),
-        }
-        setDiagEntries((prev) => [entry, ...prev].slice(0, 40))
-        if (!entry.ok) {
-          setDiagOpen(true)
-        }
+        })
       }
     }
 
@@ -256,10 +310,11 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       document.removeEventListener('keydown', onKeyDown)
       if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
     }
-  }, [onClose, session.sessionId, shareUrl])
+  }, [onClose, session.bridgePath, session.sessionId, shareUrl])
 
   const failCount = diagEntries.filter((e) => !e.ok).length
-  const iframeSrc = `${session.previewUrl}${session.previewUrl.includes('?') ? '&' : '?'}r=${reloadSeq}`
+  const basePreview = session.previewPath || session.previewUrl
+  const iframeSrc = `${basePreview}${basePreview.includes('?') ? '&' : '?'}r=${reloadSeq}`
 
   const modal = (
     <div
@@ -316,11 +371,12 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
 
         <div style={styles.viewportWrap}>
           <iframe
+            ref={iframeRef}
             key={`${session.sessionId}-${reloadSeq}`}
             src={iframeSrc}
             title={title}
             style={styles.iframe}
-            sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
+            sandbox="allow-scripts allow-forms allow-downloads"
           />
           {toast !== '' && <div style={styles.toast} role="status">{toast}</div>}
         </div>
