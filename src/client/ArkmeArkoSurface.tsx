@@ -91,6 +91,7 @@ import {
   ArkoHomeDeck,
   ArkoHomeHero,
 } from './ArkmeArkoHomeChrome.js'
+import { getDesktopDshEngineState, startDesktopDshEngine } from './desktop-engine-store.js'
 import {
   ArkoDelegatedHandoffCardView,
   ArkoUnifiedSwitcherDrawer,
@@ -1453,6 +1454,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (effectiveDestination === 'local') {
       if (text === '' || sendInFlightRef.current || localHandoffBusy
         || profileUserId === undefined || accountKey === undefined || composerDraftKey === undefined) return
+      const engine = getDesktopDshEngineState()
+      if (engine.upright && engine.status !== 'ready') {
+        if (engine.status === 'idle') void startDesktopDshEngine()
+        arkmeUi.showHarness()
+        return
+      }
       sendInFlightRef.current = true
       setLocalHandoffBusy(true)
       setLocalHandoffStatus(tr('正在切入本机 DSH 对话…'))
@@ -1961,7 +1968,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       </header>
       <div style={styles.homeCanvas} data-arkme-arko-home-canvas="true">
         <div style={styles.homeColumn}>
-          <ArkoHomeHero displayName={displayName} accountKey={accountKey} localReady={localReady} />
+          <ArkoHomeHero
+            displayName={displayName}
+            accountKey={accountKey}
+            localReady={localReady}
+            onOpenDshEngine={() => { arkmeUi.showHarness() }}
+          />
           {notice !== '' && <div style={styles.notice}>{notice}</div>}
           {error !== '' && <div style={styles.error}>{error}</div>}
           {composerElement}

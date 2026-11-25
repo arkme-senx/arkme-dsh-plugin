@@ -361,11 +361,13 @@ export function apply(ctx: Context, config: Config): void {
     },
   })
   service.setCodexWorkRecords(teamCodex)
-  ctx.effect(() => {
-    const stop = teamCodex.start()
-    const unsubscribe = service.accountScope.subscribe(() => { teamCodex.fence() })
-    return () => { unsubscribe(); stop() }
-  }, 'dsh-arkme: local Codex team activity')
+  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1') {
+    ctx.effect(() => {
+      const stop = teamCodex.start()
+      const unsubscribe = service.accountScope.subscribe(() => { teamCodex.fence() })
+      return () => { unsubscribe(); stop() }
+    }, 'dsh-arkme: local Codex team activity')
+  }
   ctx.provide('arkmeDirectory', { list: (section, options) => readDirectoryPage(service, teamService, section, options) })
   sessionStore.attach(openApiMcpController)
   ctx.effect(
@@ -1026,24 +1028,27 @@ export function apply(ctx: Context, config: Config): void {
     openApiMcpController.start()
     return async () => { await openApiMcpController.dispose() }
   }, 'dsh-arkme: managed OpenAPI credential and MCP lifecycle')
-  ctx.effect(async () => {
-    await service.resumeRecordingPresence().catch(() => undefined)
-    return () => undefined
-  }, 'dsh-arkme: recording presence recovery')
-  ctx.effect(() => service.startChatRealtime(), 'dsh-arkme: Chat SSE receive runtime')
-  ctx.effect(async () => {
-    const protectedRecordingPaths = new Set((await stateStore.listAllRecordingImportJobs())
-      .filter(job => !['accepted', 'cancelled'].includes(job.phase) && job.sourceHandle !== '')
-      .map(job => job.sourceHandle))
-    await scavengeRecordingImportTemporaryFiles(
-      join(stateDirectory, 'recording-imports'),
-      Date.now(),
-      undefined,
-      protectedRecordingPaths,
-    ).catch(() => undefined)
-    await service.resumeRecordingImports().catch(() => undefined)
-    return () => undefined
-  }, 'dsh-arkme: recording import recovery')
+  const engineOnly = process.env.ARKME_DSH_ENGINE_ONLY === '1'
+  if (!engineOnly) {
+    ctx.effect(async () => {
+      await service.resumeRecordingPresence().catch(() => undefined)
+      return () => undefined
+    }, 'dsh-arkme: recording presence recovery')
+    ctx.effect(() => service.startChatRealtime(), 'dsh-arkme: Chat SSE receive runtime')
+    ctx.effect(async () => {
+      const protectedRecordingPaths = new Set((await stateStore.listAllRecordingImportJobs())
+        .filter(job => !['accepted', 'cancelled'].includes(job.phase) && job.sourceHandle !== '')
+        .map(job => job.sourceHandle))
+      await scavengeRecordingImportTemporaryFiles(
+        join(stateDirectory, 'recording-imports'),
+        Date.now(),
+        undefined,
+        protectedRecordingPaths,
+      ).catch(() => undefined)
+      await service.resumeRecordingImports().catch(() => undefined)
+      return () => undefined
+    }, 'dsh-arkme: recording import recovery')
+  }
   ctx.effect(() => () => migrationManager.dispose(), 'dsh-arkme: installer download lifecycle')
   ctx.effect(() => updateManager.start(), 'dsh-arkme: plugin update notification runtime')
   ctx.effect(async () => {

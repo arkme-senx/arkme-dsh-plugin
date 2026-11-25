@@ -32,7 +32,9 @@ import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import { CodexConversationSurface } from './redesign/contacts/CodexConversationSurface.js'
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
+import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
 import { ArkmeHarnessHeaderBar } from './ArkmeHarnessHeaderBar.js'
+import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { openAccountHarnessSessionFromArko, openLocalHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
 import { startupAuthGateEnabled } from './ArkmeStartupAuthGate.js'
 import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
@@ -583,6 +585,13 @@ export function ArkmePersistentWorkspace({
   const contactsMode = ui.mode === 'source' && ui.productMode === 'contacts'
   const webLockedHarness = !startupAuthGateEnabled() && authState.auth?.status !== 'authenticated'
   const harnessVisible = ui.mode === 'harness' || webLockedHarness
+  const desktopEngine = useDesktopDshEngine()
+  const harnessRuntimeReady = !desktopEngine.upright || desktopEngine.status === 'ready'
+  useEffect(() => {
+    if (harnessVisible && desktopEngine.upright && desktopEngine.status === 'idle') {
+      void desktopEngine.start()
+    }
+  }, [harnessVisible, desktopEngine.upright, desktopEngine.status, desktopEngine])
   const codexVisible = ui.mode === 'codex' && ui.calendarOpen !== true && !webLockedHarness
   const teamVisible = ui.mode === 'team' && contactsAccountKey !== undefined && ui.teamIntent !== undefined
   const conversationHidden = harnessVisible || contactsMode || teamVisible || ui.mode === 'codex' && ui.calendarOpen !== true
@@ -636,14 +645,20 @@ export function ArkmePersistentWorkspace({
         onNewDshSession={() => { startNewLocalHarnessSessionFromArko(() => { arkmeUi.showHarness() }) }}
       />}
       <div style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}>
-        <DeepSeekHarnessSurface
+        {harnessRuntimeReady ? <DeepSeekHarnessSurface
           key={contactsAccountKey ?? 'guest'}
           visible={harnessVisible}
           nativeSettings={webLockedHarness}
           accountId={authenticatedUserId}
           accountScope={contactsAccountKey}
           followSession={ui.mode === 'harness'}
-        />
+        /> : harnessVisible ? <ArkmeDshEnginePanel
+          engine={desktopEngine}
+          onStart={desktopEngine.start}
+          onRestart={desktopEngine.restart}
+          onRepairSafeMode={desktopEngine.repairSafeMode}
+          onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
+        /> : null}
       </div>
     </div>
     {contactsAccountKey && authenticatedUserId !== undefined && <div hidden={!codexVisible} style={{...styles.contactsLayer, display:codexVisible ? 'flex' : 'none'}}>

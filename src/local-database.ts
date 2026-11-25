@@ -154,6 +154,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.path = join(directory, 'records.sqlite3')
     this.database = new DatabaseSync(this.path)
     this.database.exec(`
+      PRAGMA busy_timeout = 3000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;

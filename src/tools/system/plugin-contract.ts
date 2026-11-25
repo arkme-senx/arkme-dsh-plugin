@@ -25,6 +25,16 @@ export function consumerPluginContract(capabilities: ArkmeProviderCapabilities):
       inject: ['arkmeData'],
       service: 'ctx.arkmeData',
     },
+    dualTrackExtensions: {
+      shellUiSlots: {
+        bridge: 'window.arkmeShellExtensions',
+        slots: ['home.widgets', 'nav.tabs', 'message.actions', 'composer.tools', 'workspace.panels', 'arkme.topic.actions', 'arkme.send-to-self.entry'],
+        isolation: 'React ErrorBoundary + hot-reload without restarting the desktop app',
+      },
+      dshCordisEngine: {
+        purpose: 'Local Agent tools, MCP servers, local automation, and deep Harness views inside the isolated DSH engine',
+      },
+    },
     features: capabilities.features,
     ...(capabilities.features.passwordLogin === true ? {
       passwordLogin: {

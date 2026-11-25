@@ -31,6 +31,7 @@ export default defineConfig([
     name: '@senguoyun/dsh-arkme',
     entry: {
       index: 'src/index.ts',
+      'standalone-core': 'src/standalone-core.ts',
       'timeline-cache-worker': 'src/timeline-cache-worker.ts',
       'local-session/index': 'src/local-session-profile.ts',
       'local-session-registry': 'src/local-session-registry.ts',
@@ -93,6 +94,30 @@ export default defineConfig([
       banner: 'window.__ModuleLoader__.load({ id: "@senguoyun/dsh-arkme", factory: (require) => {',
       footer: 'return module.exports; } });',
       intro: 'var module = { exports: {} }; var exports = module.exports;',
+    },
+  },
+  {
+    name: '@senguoyun/dsh-arkme/standalone-shell',
+    entry: { 'standalone-shell': 'src/client/standalone-shell.tsx' },
+    outDir: 'lib',
+    format: 'iife',
+    platform: 'browser',
+    inputOptions: { platform: 'browser' },
+    target: 'es2022',
+    minify: true,
+    fixedExtension: false,
+    dts: false,
+    clean: false,
+    loader: { '.svg': 'base64', '.png': 'base64' },
+    deps: { alwaysBundle: () => true },
+    css: { fileName: 'standalone-shell.css' },
+    define: {
+      'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV ?? 'production'),
+      '__ARKME_LOCAL_HISTORY_TIMING__': JSON.stringify(process.env.ARKME_LOCAL_HISTORY_TIMING === '1'),
+    },
+    outputOptions: {
+      codeSplitting: false,
+      entryFileNames: 'standalone-shell.js',
     },
   },
   {

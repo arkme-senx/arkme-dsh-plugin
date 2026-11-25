@@ -9,6 +9,8 @@ import { Sparkle } from '@phosphor-icons/react/dist/icons/Sparkle'
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import type { ArkmeArkoConversation } from '../types.js'
 import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
+import { ArkmeShellSlotOutlet } from './arkme-shell-slots.js'
+import { useDesktopDshEngine } from './desktop-engine-store.js'
 import {
   arkoHomeGreeting,
   arkoHomeSuggestions,
@@ -714,12 +716,15 @@ export function ArkoHomeHero({
   displayName,
   accountKey,
   localReady,
+  onOpenDshEngine,
 }: {
   displayName: string
   accountKey: string | undefined
   localReady: boolean
+  onOpenDshEngine?(): void
 }) {
   useArkmeLocale()
+  const engine = useDesktopDshEngine()
   const recording = useSyncExternalStore(
     directRecordingStore.subscribe,
     directRecordingStore.getSnapshot,
@@ -728,6 +733,19 @@ export function ArkoHomeHero({
   const isRecording = accountKey !== undefined && recording.accountKey === accountKey && recording.phase === 'recording'
   const hour = new Date().getHours()
   const greeting = tr(arkoHomeGreeting(hour))
+  const effectiveReady = engine.upright ? engine.status === 'ready' : localReady
+  const engineDotColor = engine.upright
+    ? engine.status === 'ready' ? '#20c66a'
+      : engine.status === 'failed' ? '#f57c00'
+      : engine.status === 'starting' ? '#5686fe'
+      : '#9aa0a6'
+    : (localReady ? '#20c66a' : '#9aa0a6')
+  const engineLabel = engine.upright
+    ? engine.status === 'ready' ? tr('本机 dsh 就绪')
+      : engine.status === 'failed' ? tr('本机 dsh 异常 · 点击修复')
+      : engine.status === 'starting' ? tr('本机 dsh 后台启动中…')
+      : tr('本机 dsh 按需待机')
+    : (effectiveReady ? tr('本机 dsh 就绪') : tr('本机 dsh 预热中'))
 
   return <div style={styles.hero} data-arkme-arko-home-hero="true">
     <div style={styles.heroHeadingRow}>
@@ -735,8 +753,15 @@ export function ArkoHomeHero({
       <h1 style={styles.heroTitle}>{`${greeting}，${displayName} 在线`}</h1>
     </div>
     <div style={styles.telemetry} data-arkme-arko-telemetry="true">
-      <span style={{ ...styles.statusDot, background: localReady ? '#20c66a' : '#9aa0a6' }} aria-hidden />
-      <span>{localReady ? tr('本机 dsh 就绪') : tr('本机 dsh 预热中')}</span>
+      <span style={{ ...styles.statusDot, background: engineDotColor }} aria-hidden />
+      {engine.upright && engine.status === 'failed' && onOpenDshEngine !== undefined ? <button
+        type="button"
+        data-arkme-dsh-telemetry-repair="true"
+        style={{ border: 0, padding: 0, background: 'transparent', color: '#ea580c', font: 'inherit', fontWeight: 600, cursor: 'pointer' }}
+        onClick={onOpenDshEngine}
+      >
+        {engineLabel}
+      </button> : <span>{engineLabel}</span>}
       {isRecording && <>
         <span aria-hidden>·</span>
         <span style={{ ...styles.statusDot, background: '#ff5f57' }} aria-hidden />
@@ -858,5 +883,6 @@ export function ArkoHomeDeck({
         </span>
       </button>}
     </div>
+    <ArkmeShellSlotOutlet slot="home.widgets" props={{ displayName }} />
   </div>
 }

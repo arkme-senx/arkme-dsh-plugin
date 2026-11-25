@@ -152,6 +152,12 @@ function SettingsHost({ preferences }: { preferences: Preferences }) {
     onClose={() => { setWorkBuddyGrant(undefined); setSection(undefined) }} />
 }
 
+export type ArkmeSettingsPreferences = Preferences
+
+export function ArkmeSettingsHost({ preferences }: { preferences: Preferences }) {
+  return <SettingsHost preferences={preferences} />
+}
+
 export function installArkmeSettingsDialog(ctx: Context): () => void {
   const host = document.createElement('div')
   host.dataset.arkmeOwned = 'settings-host'
