@@ -1,5 +1,4 @@
 import { MapPinIcon as MapPin } from '@phosphor-icons/react/dist/csr/MapPin'
-import { CalendarBlankIcon as CalendarBlank } from '@phosphor-icons/react/dist/csr/CalendarBlank'
 import { MicrophoneIcon as Microphone } from '@phosphor-icons/react/dist/csr/Microphone'
 import { PlayIcon as Play } from '@phosphor-icons/react/dist/csr/Play'
 import { StopIcon as Stop } from '@phosphor-icons/react/dist/csr/Stop'
@@ -63,7 +62,6 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
     : ['preparing', 'paused', 'uploading', 'failed', 'cancelled', 'incomplete'].includes(file.status) ? tr(recordingFileStatusLabel(file)) : tr('尚未确认上传完成')
   const rows = [
     [tr('上传地点'), validPoint ? location?.address || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}` : tr(recordingLocationStatus(location))],
-    [tr('采集时间'), instant(location?.captured_at)],
     [tr('录音设备'), data?.recording_device ? data.recording_device.name?.trim() || tr('未记录') : tr('未记录')],
     [tr('录音开始时间'), instant(startAt)],
     [tr('录音结束时间'), instant(endAt)],
@@ -72,7 +70,7 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
     [tr('来源'), source],
     [tr('上传状态'), uploadStatus],
   ]
-  const rowIcons = [MapPin, CalendarBlank, Microphone, Play, Stop, CloudArrowUp, Clock, Stack, CheckCircle]
+  const rowIcons = [MapPin, Microphone, Play, Stop, CloudArrowUp, Clock, Stack, CheckCircle]
   return createPortal(<dialog ref={dialog} aria-label={tr('录音详情')} onCancel={event => { event.preventDefault(); onClose() }} style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 48px)', boxSizing: 'border-box', overflow: 'auto', padding: 16, borderRadius: 14, border: '0.5px solid #e5e5ea', background: '#ffffff', color: '#1c1c1e', boxShadow: 'none' }}>
     <style>{mapCss}</style>
     <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}><h2 style={{ margin: 0, fontSize: 18 }}>{tr('录音详情')}</h2><button type="button" autoFocus aria-label={tr('关闭录音详情')} onClick={onClose} style={{ color: '#1c1c1e', background: 'transparent', border: 0, cursor: 'pointer', fontSize: 24 }}>×</button></header>
