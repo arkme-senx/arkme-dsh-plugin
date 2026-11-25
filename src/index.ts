@@ -63,7 +63,7 @@ import { HttpOpenApiCapabilityGateway } from './openapi-capability-gateway.js'
 import { TeamService } from './services/team-service.js'
 import { FileOpenApiMcpReconcileLock, managedOpenApiMcpReconcileLockPath } from './openapi-mcp/reconcile-lock.js'
 import { ObservedArkmeSessionStore } from './openapi-mcp/session-observer.js'
-import { registerOpenApiMcpLifecycleTools } from './openapi-mcp/status-tool.js'
+import { registerOpenApiMcpLifecycleTools, registerExternalAiGrantTool } from './openapi-mcp/status-tool.js'
 import { ArkmeLocalDatabase } from './local-database.js'
 import { registerManagedAiProvider } from './managed-ai/adapter.js'
 import {
@@ -559,6 +559,7 @@ export function apply(ctx: Context, config: Config): void {
     miniAppDesktopRuntime,
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
+  registerExternalAiGrantTool(ctx, service)
   ctx.inject(['dynamicCordisRunner', 'agents'], dynamicCtx => {
     const runner = (dynamicCtx as Context & { dynamicCordisRunner: DynamicCordisRunnerLike }).dynamicCordisRunner
     const agents = (dynamicCtx as Context & { agents: ArkmeAgentRegistryLike }).agents

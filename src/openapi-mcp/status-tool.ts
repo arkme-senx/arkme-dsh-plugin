@@ -32,3 +32,20 @@ export function registerOpenApiMcpLifecycleTools(
     execute() { return controller.retry().then(modelSafeStatus) },
   }))
 }
+
+export function registerExternalAiGrantTool(
+  ctx: Context,
+  service: Pick<import('../arkme-service.js').ArkmeService, 'listExternalAiGrants'>,
+): void {
+  ctx.tools.register(defineTool({
+    name: 'arkme_external_ai_connections',
+    description: 'List external AI platforms with grants on the current Arkme account. Cursor is optional. Send users to manageUrl to review or revoke a grant themselves. Returns no credentials or grant IDs except the opaque pagination cursor.',
+    parameters: { cursor: { type: 'string', description: 'Pagination cursor from a previous result.' } },
+    output: TEXT_OUTPUT,
+    isConcurrencySafe: () => true,
+    async execute({ cursor }, exec) {
+      const page = await service.listExternalAiGrants(undefined, cursor, exec.signal)
+      return JSON.stringify({ platforms: [...new Set(page.grants.map(grant => grant.platform))], next: page.next, manageUrl: page.manageUrl })
+    },
+  }))
+}

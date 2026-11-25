@@ -89,6 +89,7 @@ const expectedPublicMethods = [
   'billingQuota', 'billingProducts', 'createBillingOrder', 'billingOrderStatus',
   'membershipCurrent', 'membershipCatalog',
   'providerCapabilities', 'providerState', 'requestOutgoingCall', 'claimOutgoingCallIntent',
+  'listExternalAiGrants', 'revokeExternalAiGrant',
   'resolveOutgoingCallIntent', 'prepareOutgoingCall', 'heartbeatOutgoingCall', 'releaseOutgoingCall',
   'createShareCallLink', 'prepareCallReceiver', 'claimIncomingCall',
   'listCallHistory', 'callDetail', 'callShareLink', 'callShareViewers', 'retryCallSummary',
