@@ -31,7 +31,7 @@ const navigationSteps = [
 const allSteps = [...directorySteps, ...navigationSteps] as const
 type HomeTourStep = (typeof allSteps)[number]
 type HomeTourStepId = HomeTourStep['id']
-const mandatoryDirectoryIds = ['harness', 'arko', 'send-to-self'] as const satisfies readonly HomeTourStepId[]
+const mandatoryDirectoryIds = ['send-to-self'] as const satisfies readonly HomeTourStepId[]
 const navigationIds = navigationSteps.map(step => step.id)
 const stepById = new Map<HomeTourStepId, HomeTourStep>(allSteps.map(step => [step.id, step]))
 
@@ -442,10 +442,12 @@ export function ArkmeHomeTour({ auth, blocked, routeActive, notificationRevision
         return
       }
       if (startedStepIds === undefined) {
-        const hasAuthor = targetWithin(context.directory, 'official-author') !== undefined
-        const nextStepIds = allSteps.filter(step => step.id !== 'official-author' || hasAuthor).map(step => step.id)
+        const nextStepIds = allSteps
+          .filter(step => navigationIds.includes(step.id as (typeof navigationIds)[number])
+            || targetWithin(context.directory, step.id) !== undefined)
+          .map(step => step.id)
         const targets = resolveTargets(context, nextStepIds)
-        if (targets === undefined) { initialStability = undefined; return }
+        if (targets === undefined || nextStepIds.length === 0) { initialStability = undefined; return }
         const nextStability = stabilitySample(context, nextStepIds, targets)
         if (!sameStabilitySample(initialStability, nextStability)) {
           initialStability = nextStability
@@ -455,13 +457,14 @@ export function ArkmeHomeTour({ auth, blocked, routeActive, notificationRevision
         if (!session.tryStart(accountKey)) { stop('session-denied'); return }
         trace('started', { accountKey, steps: nextStepIds, visibility: document.visibilityState })
         startedStepIds = nextStepIds
+        const firstStepId = nextStepIds[0]!
         returnFocusTo = document.activeElement instanceof HTMLElement ? document.activeElement : null
         document.body.setAttribute('data-arkme-home-tour-running', 'true')
         scrollTargetWithinOwner(targets[0]!)
         setPlacement(preferredPlacement(targets[0]!))
-        measure('harness', targets[0]!)
+        measure(firstStepId, targets[0]!)
         restoreFocus.current = false
-        setCurrentStepId('harness')
+        setCurrentStepId(firstStepId)
         setActive({ accountKey, stepIds: nextStepIds, targets, returnFocusTo })
         return
       }

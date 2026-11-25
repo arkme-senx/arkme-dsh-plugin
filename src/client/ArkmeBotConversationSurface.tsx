@@ -13,6 +13,7 @@ import type {
 } from '../types.js'
 import { callArkme } from './api.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeBotSettingsPanel } from './ArkmeBotSettingsPanel.js'
 import { arkmeUi } from './ui-controller.js'
 import { ArkmeLinkText } from './ArkmeLinkText.js'
@@ -240,6 +241,7 @@ export function ArkmeBotConversationSurface({
       <span style={styles.avatar} aria-hidden><RobotIcon size={20} weight="fill" /></span>
       <span data-arkme-window-drag-region="conversation" style={styles.title}><span>{bot.name}</span><span style={styles.badge}>BOT</span></span>
       <button type="button" aria-label={tr("Bot 设置")} title={tr("Bot 设置")} style={styles.settings} onClick={() => { setSettingsOpen(true) }}><GearSix size={20} /></button>
+      <ArkmeCloseButton data-arkme-feedback="neutral" data-arkme-exit-conversation="true" type="button" aria-label={tr('回到 Arko 首页')} title={tr('回到 Arko 首页 (Esc)')} onClick={() => { arkmeUi.showArkoHome({ resetVisit: true }) }} />
     </header>
     <div ref={bodyRef} style={styles.body}>
       {error !== '' && <div role="alert" style={styles.error}>{error}</div>}

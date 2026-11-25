@@ -32,6 +32,8 @@ import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import { CodexConversationSurface } from './redesign/contacts/CodexConversationSurface.js'
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
+import { ArkmeHarnessHeaderBar } from './ArkmeHarnessHeaderBar.js'
+import { openLocalHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
 import { startupAuthGateEnabled } from './ArkmeStartupAuthGate.js'
 import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
@@ -163,7 +165,7 @@ export function ArkmePersistentClientRuntime() {
     ? `${auth.environment}:${String(auth.userId)}`
     : undefined
   const homeTourRouteActive = ui.calendarOpen !== true && (
-    ui.mode === 'harness' || ui.mode === 'arko' || ui.mode === 'bot'
+    ui.mode === 'harness' || ui.mode === 'arko' || ui.mode === 'arko-home' || ui.mode === 'bot'
     || (ui.mode === 'source' && ui.productMode !== 'contacts')
   )
 
@@ -270,7 +272,7 @@ export function ArkmePersistentSidebar({
     source: ArkmeSourceItem
   }>()
   const directoryVisible = !loginMode && ui.calendarOpen !== true
-    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'codex')
+    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'codex' || ui.mode === 'arko-home')
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number | undefined>(() => readPersistentSidebarWidth())
   const sidebarRef = useRef<HTMLElement>(null)
   const frameWidth = usePersistentFrameWidth(sidebarRef)
@@ -536,6 +538,36 @@ export type ArkmePersistentWorkspaceProps = PropsRuntime<'main'>
   & PropsLocale<typeof ARKME_LOGIN_LOCALE_NAMESPACE>
   & { closeDetails(): void }
 
+const ESCAPE_BLOCKING_OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"], dialog[open], [data-arkme-notification-blocking-overlay="true"], [data-arkme-web-login-dialog="true"], [data-arkme-home-tour-panel]'
+
+function isNonEmptyEditableElement(element: Element | null): element is HTMLElement {
+  if (!(element instanceof HTMLElement)) return false
+  if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) {
+    if (element.disabled || element.readOnly) return false
+    return element.value.trim() !== ''
+  }
+  if (element.isContentEditable) {
+    return (element.textContent ?? '').trim() !== ''
+  }
+  return false
+}
+
+export function handleWorkspaceEscapeToArkoHome(event: KeyboardEvent, doc: Document = document): boolean {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing
+    || event.metaKey || event.ctrlKey || event.altKey) return false
+  if (!arkmeUi.isEscapableToArkoHome()) return false
+  if (doc.querySelector(ESCAPE_BLOCKING_OVERLAY_SELECTOR) !== null) return false
+  const active = doc.activeElement
+  if (isNonEmptyEditableElement(active)) {
+    active.blur()
+    event.preventDefault()
+    return false
+  }
+  event.preventDefault()
+  arkmeUi.showArkoHome({ resetVisit: true })
+  return true
+}
+
 /** Arkme keeps the conversation seat and embeds the complete native DSH client inside it. */
 export function ArkmePersistentWorkspace({
   useSessions, closeDetails, t,
@@ -561,6 +593,12 @@ export function ArkmePersistentWorkspace({
   useLayoutEffect(() => {
     arkmeContactsTab.activateAccount(contactsAccountKey)
   }, [contactsAccountKey])
+  useEffect(() => {
+    if (typeof window === 'undefined' || webLockedHarness || ui.mode === 'login' || ui.calendarOpen === true) return
+    const onKeyDown = (event: KeyboardEvent) => { handleWorkspaceEscapeToArkoHome(event, document) }
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('keydown', onKeyDown) }
+  }, [webLockedHarness, ui.mode, ui.calendarOpen])
   return <main
     data-arkme-owned="persistent-workspace"
     data-arkme-workspace
@@ -571,14 +609,34 @@ export function ArkmePersistentWorkspace({
   >
     <ArkmePersistentClientRuntime />
     <ArkmeExtensionRecoveryNotice />
-    <DeepSeekHarnessSurface
-      key={contactsAccountKey ?? 'guest'}
-      visible={harnessVisible}
-      nativeSettings={webLockedHarness}
-      accountId={authenticatedUserId}
-      accountScope={contactsAccountKey}
-      followSession={ui.mode === 'harness'}
-    />
+    <div style={{
+      position: 'absolute',
+      inset: 0,
+      display: 'flex',
+      flexDirection: 'column',
+      minWidth: 0,
+      minHeight: 0,
+      pointerEvents: harnessVisible ? 'auto' : 'none',
+      zIndex: harnessVisible ? 2 : 0,
+    }}>
+      {harnessVisible && !webLockedHarness && <ArkmeHarnessHeaderBar
+        accountScope={contactsAccountKey}
+        onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
+        onOpenFullArko={() => { arkmeUi.showArko() }}
+        onOpenDshSession={targetId => { openLocalHarnessSessionFromArko(targetId, () => { arkmeUi.showHarness() }) }}
+        onNewDshSession={() => { startNewLocalHarnessSessionFromArko(() => { arkmeUi.showHarness() }) }}
+      />}
+      <div style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}>
+        <DeepSeekHarnessSurface
+          key={contactsAccountKey ?? 'guest'}
+          visible={harnessVisible}
+          nativeSettings={webLockedHarness}
+          accountId={authenticatedUserId}
+          accountScope={contactsAccountKey}
+          followSession={ui.mode === 'harness'}
+        />
+      </div>
+    </div>
     {contactsAccountKey && authenticatedUserId !== undefined && <div hidden={!codexVisible} style={{...styles.contactsLayer, display:codexVisible ? 'flex' : 'none'}}>
       <CodexConversationSurface key={contactsAccountKey} accountKey={contactsAccountKey} userId={authenticatedUserId} active={codexVisible}/>
     </div>}
