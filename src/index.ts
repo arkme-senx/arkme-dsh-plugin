@@ -543,7 +543,14 @@ export function apply(ctx: Context, config: Config): void {
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
   })
   const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
-    extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
+    extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
+      path,
+      body,
+      signal,
+      path === '/api/v1/miniapps/collection/events/wait'
+        ? { lane: 'background-read', requestTimeoutMs: 35_000 }
+        : {},
+    ),
     runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
     currentUserId: async () => (await sessionStore.read())?.userId,
     webPort,
