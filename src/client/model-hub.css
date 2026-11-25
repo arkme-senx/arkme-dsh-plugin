@@ -1041,6 +1041,193 @@
   flex-shrink: 0;
 }
 
+/* Dynamic NEW Spotlight strip */
+.arkme-model-hub-spotlight {
+  margin-bottom: 14px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--hub-primary) 24%, var(--hub-border));
+  background: color-mix(in srgb, var(--hub-primary) 4%, var(--hub-bg));
+}
+.arkme-model-hub-spotlight-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.arkme-model-hub-spotlight-head strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.arkme-model-hub-spotlight-head span {
+  font-size: 11px;
+  color: var(--hub-muted);
+}
+.arkme-model-hub-spotlight-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.arkme-model-hub-spotlight-card {
+  flex: 0 0 216px;
+  text-align: left;
+  border: 1px solid var(--hub-border);
+  border-radius: 9px;
+  background: var(--hub-bg);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+}
+.arkme-model-hub-spotlight-card:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--hub-primary) 42%, var(--hub-border));
+  background: var(--hub-bg);
+}
+.arkme-model-hub-spotlight-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--hub-muted);
+}
+.arkme-model-hub-spotlight-card strong {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.arkme-model-hub-spotlight-summary {
+  font-size: 11px;
+  color: var(--hub-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Lifecycle badges (NEW & Deprecation) */
+.arkme-model-hub-status-pill.new,
+.arkme-model-hub-badge-new {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #0ea5e9 15%, var(--hub-bg));
+  color: #0369a1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.arkme-model-hub-status-pill.deprecation {
+  background: var(--hub-warn-bg);
+  color: var(--hub-warn);
+  font-weight: 600;
+}
+.arkme-model-hub-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Targeted Deprecation Alert Banner */
+.arkme-model-hub-deprecation-banner {
+  margin-bottom: 14px;
+  border: 1px solid color-mix(in srgb, var(--hub-warn) 42%, var(--hub-border));
+  background: var(--hub-warn-bg);
+  border-radius: 10px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.arkme-model-hub-deprecation-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.arkme-model-hub-deprecation-item + .arkme-model-hub-deprecation-item {
+  padding-top: 10px;
+  border-top: 1px dashed color-mix(in srgb, var(--hub-warn) 30%, transparent);
+}
+.arkme-model-hub-deprecation-copy {
+  min-width: 0;
+  flex: 1 1 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.arkme-model-hub-deprecation-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.arkme-model-hub-deprecation-head strong {
+  font-size: 13px;
+  color: var(--hub-text);
+}
+.arkme-model-hub-deprecation-copy p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--hub-text);
+  overflow-wrap: anywhere;
+}
+.arkme-model-hub-deprecation-copy a {
+  color: var(--hub-primary);
+  text-decoration: none;
+  margin-left: 6px;
+  font-size: 12px;
+}
+.arkme-model-hub-deprecation-copy a:hover {
+  text-decoration: underline;
+}
+.arkme-model-hub-deprecation-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.arkme-model-hub-detail-banner.deprecation {
+  border-color: color-mix(in srgb, var(--hub-warn) 42%, var(--hub-border));
+  background: var(--hub-warn-bg);
+}
+.arkme-model-hub-detail-banner.deprecation a {
+  color: var(--hub-primary);
+  text-decoration: none;
+  margin-left: 6px;
+}
+.arkme-model-hub-detail-banner.deprecation a:hover {
+  text-decoration: underline;
+}
+
+/* Platform grouping inside Platforms Modal */
+.arkme-model-hub-platform-group {
+  margin-bottom: 14px;
+}
+.arkme-model-hub-platform-group:last-of-type {
+  margin-bottom: 0;
+}
+.arkme-model-hub-platform-group-title {
+  margin: 0 0 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hub-muted);
+}
+.arkme-model-hub-region-inferred {
+  font-size: 11px;
+  color: var(--hub-success);
+  margin-top: 2px;
+}
+
 /* Settings top header alignment for ArkmeModelSettings */
 .arkme-model-settings-top-row {
   display: flex;
@@ -1059,4 +1246,5 @@
   .arkme-model-hub-form-grid { grid-template-columns: 1fr; }
   .arkme-model-hub-media-gallery { grid-template-columns: 1fr; }
   .arkme-model-hub-smart-key-row { flex-direction: column; }
+  .arkme-model-hub-spotlight-card { flex: 0 0 185px; }
 }

@@ -110,7 +110,7 @@ export class ModelHubChatAdapter extends LlmAdapter {
     return {
       id: provider,
       name: '模型广场平台模型',
-      description: '通过三大平台 API Key 点亮的对话模型，可在「即我设置 → 模型 → 模型广场」管理',
+      description: '通过平台与厂商 API Key 点亮的对话模型，可在「即我设置 → 模型 → 模型广场」管理',
     }
   }
 

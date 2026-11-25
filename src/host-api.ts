@@ -1534,6 +1534,11 @@ export async function dispatchArkmeHostOperation(
       modelHubPayload<import('./model-hub.js').ModelHubPreferencesSaveRequest>(params),
       requestSignal,
     )
+    case 'models.hub.migration.apply': return await service.applyModelHubMigration(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubMigrationApplyRequest>(params),
+      requestSignal,
+    )
     case 'models.hub.media.execute': return await service.executeModelHubMedia(
       typeof params.expectedAccountScope === 'string' && params.expectedAccountScope !== '' ? params.expectedAccountScope : undefined,
       modelHubPayload<import('./model-hub.js').ModelHubMediaExecuteRequest>(params),

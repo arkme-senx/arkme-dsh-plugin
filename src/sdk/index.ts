@@ -2835,6 +2835,9 @@ export class ArkmeSdk {
   async saveModelHubPreferences(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPreferencesSaveRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
     return this.call('models.hub.preferences.save', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
   }
+  async applyModelHubMigration(expectedAccountScope: string, input: import('../model-hub.js').ModelHubMigrationApplyRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.migration.apply', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
   async executeModelHubMedia(input: import('../model-hub.js').ModelHubMediaExecuteRequest, expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubMediaExecuteResponse> {
     return this.call('models.hub.media.execute', { ...(expectedAccountScope ? { expectedAccountScope } : {}), input }, this.scopedAccountSignal(signal))
   }

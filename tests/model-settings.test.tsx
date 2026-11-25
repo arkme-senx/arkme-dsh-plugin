@@ -82,10 +82,11 @@ it('defaults to 3 consumer-first tabs (模型广场 / 场景偏好 / 用量与�
   expect(hubEl.getAttribute('data-active-section')).toBe('square')
   expect(host.querySelector('iframe')).toBeNull()
 
-  // Open top-right ··· menu -> 云平台密钥
+  // Open top-right ··· menu -> 平台与厂商密钥
   const moreBtn = host.querySelector<HTMLButtonElement>('[data-model-settings-more]')!
   await act(async () => moreBtn.click())
   const platformsMenuBtn = host.querySelector<HTMLButtonElement>('[data-model-settings-menu-platforms]')!
+  expect(platformsMenuBtn.textContent).toContain('平台与厂商密钥')
   await act(async () => platformsMenuBtn.click())
   expect(hubEl.getAttribute('data-external-modal')).toBe('platforms:1')
 

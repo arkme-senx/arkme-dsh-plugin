@@ -27,7 +27,7 @@ const expectedPublicMethods = [
   'attachModelConnectorEnroller', 'enrollModelConnector', 'onAccountModelsChanged',
   'accountModels', 'saveAccountModel', 'accountModelPreferences', 'disableAccountModel', 'accountModelUsage', 'accountModelHostRequest',
   'onModelHubChanged', 'modelHubCatalog', 'saveModelHubPlatform', 'deleteModelHubPlatform', 'testModelHubPlatform', 'identifyModelHubKey',
-  'saveModelHubCustomModel', 'deleteModelHubCustomModel', 'saveModelHubPreferences', 'modelHubArkoCapabilities',
+  'saveModelHubCustomModel', 'deleteModelHubCustomModel', 'saveModelHubPreferences', 'applyModelHubMigration', 'modelHubArkoCapabilities',
   'executeModelHubMedia', 'queryModelHubMediaJobs', 'cancelModelHubMediaJob',
   'recordingVoiceTriggers', // Included by the latest dev voice-trigger feature.
   'registerRecordingImportStrategies', // Internal native-upload strategy handoff; no SDK method.

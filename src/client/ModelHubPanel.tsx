@@ -5,13 +5,17 @@ import {
   MODEL_HUB_DEFAULT_SLOTS,
   MODEL_HUB_PLATFORM_LABELS,
   defaultDriverForCategoryPlatform,
+  inferModelHubPlatformRegionFromKey,
   modelHubAvailableChannels,
   modelHubCustomMatchesSlot,
+  modelHubDeprecationLabel,
   modelHubHasOfficialPoints,
   modelHubHasUserKey,
+  modelHubIsNew,
   modelHubModelMatchesCategory,
   modelHubModelMatchesSlot,
   modelHubOfficialPricingHint,
+  modelHubPlatformRegionLabel,
   modelHubPreferredRoute,
   modelHubSlotForCustomModel,
   modelHubSlotForModel,
@@ -67,6 +71,7 @@ interface PlatformDraft {
   region: string
   workspaceId: string
   enabled: boolean
+  inferredRegionHint?: string
 }
 
 interface CustomModelDraft {
@@ -389,7 +394,8 @@ export function ModelHubPanel({
       | 'models.hub.platform.delete'
       | 'models.hub.custom.save'
       | 'models.hub.custom.delete'
-      | 'models.hub.preferences.save',
+      | 'models.hub.preferences.save'
+      | 'models.hub.migration.apply',
     input: Record<string, unknown>,
     successMessage: string,
     onSuccess?: (next: CatalogQueryResponse) => void,
@@ -434,6 +440,31 @@ export function ModelHubPanel({
     setIdentifyError('')
     setUnlockBanner(undefined)
     setShowManualFallback(false)
+  }
+
+  const openModelDetailByCanonicalId = (canonicalId: string) => {
+    const found = catalog?.models.find(m => m.canonical_id === canonicalId)
+    if (found) openModelDetail(found)
+  }
+
+  const handleApplyMigration = (
+    fromCanonicalId: string,
+    toCanonicalId: string,
+    fromName: string,
+    toName?: string,
+    onSuccess?: (next: CatalogQueryResponse) => void,
+  ) => {
+    if (!catalog) return
+    void runMutation(
+      'models.hub.migration.apply',
+      {
+        expected_revision: catalog.revision,
+        from_canonical_id: fromCanonicalId,
+        to_canonical_id: toCanonicalId,
+      },
+      tr('已将「{v0}」一键迁移至「{v1}」', { v0: fromName, v1: toName || toCanonicalId }),
+      onSuccess,
+    )
   }
 
   const openPlatformModal = (platform: ModelHubPlatform) => {
@@ -950,7 +981,7 @@ export function ModelHubPanel({
                         data-model-hub-menu-platforms=""
                         onClick={() => { setMoreMenuOpen(false); setPlatformsListOpen(true) }}
                       >
-                        <span>{tr('云平台密钥')}</span>
+                        <span>{tr('平台与厂商密钥')}</span>
                         <span className="arkme-model-hub-more-meta">
                           {totalPlatformCount > 0 ? tr('已连 {v0}/{v1}', { v0: connectedPlatformCount, v1: totalPlatformCount }) : ''}
                         </span>
@@ -987,12 +1018,119 @@ export function ModelHubPanel({
           )}
 
           {loading && !catalog && <p role="status">{tr('正在加载模型广场…')}</p>}
+
+          {/* Targeted Deprecation Alert Banner (only shown when user's active bindings/keys are affected) */}
+          {catalog && (catalog.highlights?.affected_deprecations?.length ?? 0) > 0 && (
+            <section
+              className="arkme-model-hub-deprecation-banner"
+              role="alert"
+              aria-label={tr('模型下架提醒')}
+              data-model-hub-deprecation-banner=""
+            >
+              {catalog.highlights!.affected_deprecations!.map(item => {
+                const badgeText = modelHubDeprecationLabel(item.status, item.sunset_at) ?? tr('即将下架')
+                const affectedSlotLabels = (item.affected_slots ?? [])
+                  .map(slotKey => slots.find(s => s.key === slotKey)?.label ?? slotKey)
+                  .filter(Boolean)
+                const replacementLabel = item.replacement_display_name || item.replacement_canonical_id || ''
+                return (
+                  <div
+                    key={item.canonical_id}
+                    className="arkme-model-hub-deprecation-item"
+                    data-affected-deprecation={item.canonical_id}
+                  >
+                    <div className="arkme-model-hub-deprecation-copy">
+                      <div className="arkme-model-hub-deprecation-head">
+                        <strong>{item.display_name}</strong>
+                        <span className="arkme-model-hub-status-pill deprecation">{badgeText}</span>
+                        {affectedSlotLabels.length > 0 && (
+                          <small className="arkme-model-hub-card-vendor">
+                            {tr('影响槽位：{v0}', { v0: affectedSlotLabels.join('、') })}
+                          </small>
+                        )}
+                      </div>
+                      <p>
+                        {item.deprecation_notice
+                          || (replacementLabel
+                            ? tr('该模型即将停止服务，建议尽快切换至 {v0}。', { v0: replacementLabel })
+                            : tr('该模型即将停止服务，请尽快切换至其他可用模型。'))}
+                        {item.notice_url && (
+                          <a href={item.notice_url} target="_blank" rel="noopener noreferrer">
+                            {tr('官方公告 ↗')}
+                          </a>
+                        )}
+                      </p>
+                    </div>
+                    <div className="arkme-model-hub-deprecation-actions">
+                      {item.can_auto_migrate && item.replacement_canonical_id ? (
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={busy}
+                          data-migrate-from={item.canonical_id}
+                          data-migrate-to={item.replacement_canonical_id}
+                          onClick={() => handleApplyMigration(
+                            item.canonical_id,
+                            item.replacement_canonical_id!,
+                            item.display_name,
+                            item.replacement_display_name,
+                          )}
+                        >
+                          {tr('一键迁移至 {v0}', { v0: replacementLabel })}
+                        </button>
+                      ) : item.replacement_canonical_id ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => openModelDetailByCanonicalId(item.replacement_canonical_id!)}
+                        >
+                          {tr('查看替代模型 {v0}', { v0: replacementLabel })}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                )
+              })}
+            </section>
+          )}
         </>
       )}
 
       {/* 1. Consumer-First Model Square */}
       {catalog && showSquare && (
         <>
+          {(catalog.highlights?.new_models?.length ?? 0) > 0 && (
+            <section
+              className="arkme-model-hub-spotlight"
+              aria-label={tr('最新接入')}
+              data-model-hub-spotlight=""
+            >
+              <div className="arkme-model-hub-spotlight-head">
+                <strong>{tr('最新接入')}</strong>
+                <span>{tr('近期上新模型，点击查看详情或直接绑定')}</span>
+              </div>
+              <div className="arkme-model-hub-spotlight-strip">
+                {catalog.highlights!.new_models!.map(item => (
+                  <button
+                    key={item.canonical_id}
+                    type="button"
+                    className="arkme-model-hub-spotlight-card"
+                    data-spotlight-model={item.canonical_id}
+                    onClick={() => openModelDetailByCanonicalId(item.canonical_id)}
+                  >
+                    <div className="arkme-model-hub-spotlight-top">
+                      <span className="arkme-model-hub-badge-new">NEW</span>
+                      <span>{item.vendor}</span>
+                    </div>
+                    <strong>{item.display_name}</strong>
+                    {item.summary && (
+                      <span className="arkme-model-hub-spotlight-summary">{item.summary}</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
           <div role="tablist" aria-label={tr('模型分类')} className="arkme-model-hub-categories">
             {categories.map(category => (
               <button
@@ -1061,6 +1199,8 @@ export function ModelHubPanel({
                   currentSlotRoute && model.channels_view.some(ch => ch.route === currentSlotRoute),
                 )
                 const pills = compactCapabilityPills(model)
+                const isNewModel = modelHubIsNew(model.lifecycle)
+                const deprecationBadge = modelHubDeprecationLabel(model.lifecycle?.status, model.lifecycle?.sunset_at)
                 const tryCat = isQuickTryCategory(activeCategory)
                   ? activeCategory
                   : isQuickTryCategory(model.primary_category)
@@ -1080,10 +1220,20 @@ export function ModelHubPanel({
                     >
                       <div className="arkme-model-hub-card-head">
                         <div className="arkme-model-hub-card-title">
-                          <strong>{model.display_name}</strong>
+                          <div className="arkme-model-hub-card-title-row">
+                            <strong>{model.display_name}</strong>
+                            {isNewModel && (
+                              <span className="arkme-model-hub-status-pill new" data-badge-new="">NEW</span>
+                            )}
+                          </div>
                           {model.vendor && <span className="arkme-model-hub-card-vendor">{model.vendor}</span>}
                         </div>
                         <div className="arkme-model-hub-card-badges">
+                          {deprecationBadge && (
+                            <span className="arkme-model-hub-status-pill deprecation" data-badge-deprecation="">
+                              {deprecationBadge}
+                            </span>
+                          )}
                           {hasOfficial && (
                             <span className="arkme-model-hub-status-pill official">{tr('即我官方 · 积分')}</span>
                           )}
@@ -1186,7 +1336,7 @@ export function ModelHubPanel({
           )}
 
           <p className="arkme-model-hub-footer-tip">
-            {tr('点击任意模型可查看官方积分支持、粘贴自有 API Key 自动识别平台或调整扣减顺序；右上角「···」可管理云平台密钥与自定义模型。')}
+            {tr('点击任意模型可查看官方积分支持、粘贴自有 API Key 自动识别平台或调整扣减顺序；右上角「···」可管理平台与厂商密钥及自定义模型。')}
           </p>
         </>
       )}
@@ -1295,6 +1445,23 @@ export function ModelHubPanel({
         )
         const targetSlot = modelHubSlotForModel(detailModel, slots, activeCategory)
         const topRoute = availableChannels[0]?.route
+        const detailIsNew = modelHubIsNew(detailModel.lifecycle)
+        const matchedAffected = catalog.highlights?.affected_deprecations?.find(
+          item => item.canonical_id === detailModel.canonical_id,
+        )
+        const detailDeprecationStatus = matchedAffected?.status ?? detailModel.lifecycle?.status
+        const detailSunsetAt = matchedAffected?.sunset_at ?? detailModel.lifecycle?.sunset_at
+        const detailDeprecationBadge = modelHubDeprecationLabel(detailDeprecationStatus, detailSunsetAt)
+        const detailDeprecationNotice = matchedAffected?.deprecation_notice ?? detailModel.lifecycle?.deprecation_notice
+        const detailNoticeUrl = matchedAffected?.notice_url ?? detailModel.lifecycle?.notice_url
+        const detailReplacementId = matchedAffected?.replacement_canonical_id ?? detailModel.lifecycle?.replacement_canonical_id
+        const detailReplacementName = matchedAffected?.replacement_display_name
+          ?? detailModel.lifecycle?.replacement_display_name
+          ?? (detailReplacementId ? catalog.models.find(m => m.canonical_id === detailReplacementId)?.display_name : undefined)
+          ?? detailReplacementId
+        const detailCanMigrate = Boolean(
+          detailReplacementId && (matchedAffected ? matchedAffected.can_auto_migrate : true),
+        )
 
         return (
           <div
@@ -1318,7 +1485,17 @@ export function ModelHubPanel({
             >
               <div className="arkme-model-hub-modal-head">
                 <div>
-                  <h3>{detailModel.display_name}</h3>
+                  <div className="arkme-model-hub-card-title-row">
+                    <h3>{detailModel.display_name}</h3>
+                    {detailIsNew && (
+                      <span className="arkme-model-hub-status-pill new" data-detail-badge-new="">NEW</span>
+                    )}
+                    {detailDeprecationBadge && (
+                      <span className="arkme-model-hub-status-pill deprecation" data-detail-badge-deprecation="">
+                        {detailDeprecationBadge}
+                      </span>
+                    )}
+                  </div>
                   {detailModel.summary && <p className="arkme-model-hub-modal-hint" style={{ marginBottom: 0 }}>{detailModel.summary}</p>}
                 </div>
                 <button
@@ -1330,6 +1507,62 @@ export function ModelHubPanel({
                   ×
                 </button>
               </div>
+
+              {detailDeprecationBadge && (
+                <div className="arkme-model-hub-detail-banner deprecation" data-detail-deprecation="">
+                  <strong>
+                    {detailDeprecationStatus === 'retired'
+                      ? tr('该模型已停止服务（已下架）')
+                      : tr('模型下架提醒 · {v0}', { v0: detailDeprecationBadge })}
+                  </strong>
+                  <span>
+                    {detailDeprecationNotice
+                      || (detailReplacementName
+                        ? tr('建议尽快迁移至新一代模型 {v0}。', { v0: detailReplacementName })
+                        : tr('请尽快切换至其他可用模型以免影响使用。'))}
+                    {detailNoticeUrl && (
+                      <a href={detailNoticeUrl} target="_blank" rel="noopener noreferrer">
+                        {tr('官方公告 ↗')}
+                      </a>
+                    )}
+                  </span>
+                  {detailReplacementId && (
+                    <div className="arkme-model-hub-deprecation-actions" style={{ marginTop: 6 }}>
+                      {detailCanMigrate ? (
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={busy}
+                          data-detail-migrate-to={detailReplacementId}
+                          onClick={() => handleApplyMigration(
+                            detailModel.canonical_id,
+                            detailReplacementId,
+                            detailModel.display_name,
+                            detailReplacementName,
+                            next => {
+                              if (next.models.some(m => m.canonical_id === detailReplacementId)) {
+                                setDetailCanonicalId(detailReplacementId)
+                              } else {
+                                setDetailCanonicalId(undefined)
+                              }
+                            },
+                          )}
+                        >
+                          {tr('一键迁移至 {v0}', { v0: detailReplacementName || detailReplacementId })}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => openModelDetailByCanonicalId(detailReplacementId)}
+                        >
+                          {tr('查看替代模型 {v0}', { v0: detailReplacementName || detailReplacementId })}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className={`arkme-model-hub-detail-banner${hasOfficial ? ' official' : ''}`}>
                 <strong>{hasOfficial ? tr('即我官方已支持（支持即我积分扣除）') : tr('即我官方积分暂未开放')}</strong>
@@ -1395,7 +1628,7 @@ export function ModelHubPanel({
               <form className="arkme-model-hub-smart-key-box" onSubmit={event => void handleSmartIdentifyAndBind(event, detailModel)}>
                 <strong>{tr('输入我的 API Key（自动识别平台）')}</strong>
                 <small className="arkme-model-hub-card-vendor">
-                  {tr('粘贴阿里云百炼、火山方舟、腾讯云 TokenHub 或模型官网 Key，系统将自动识别归属平台并一并提示同平台已解锁模型。')}
+                  {tr('粘贴阿里云百炼、火山方舟、腾讯云 TokenHub、美团 LongCat、小米 MiMo 或其他模型官网 Key，系统将自动识别归属平台并一并提示同平台已解锁模型。')}
                 </small>
                 <div className="arkme-model-hub-smart-key-row">
                   <input
@@ -1469,80 +1702,104 @@ export function ModelHubPanel({
         )
       })()}
 
-      {/* 4. Top-Right "··· -> 云平台密钥" Management Modal */}
-      {catalog && platformsListOpen && !platformDraft && (
-        <div
-          className="arkme-model-hub-modal-backdrop"
-          onClick={event => {
-            if (event.target === event.currentTarget && !busy) setPlatformsListOpen(false)
-          }}
-        >
+      {/* 4. Top-Right "··· -> 平台与厂商密钥" Management Modal */}
+      {catalog && platformsListOpen && !platformDraft && (() => {
+        const aggregatorPlatforms = catalog.platforms.filter(p => p.group !== 'vendor_direct')
+        const vendorDirectPlatforms = catalog.platforms.filter(p => p.group === 'vendor_direct')
+        const renderPlatformRow = (platform: ModelHubPlatform) => {
+          const isConnected = platform.connected && platform.enabled
+          const isPaused = platform.connected && !platform.enabled
+          const activeRegion = platform.region || platform.default_region
+          const regionLabel = activeRegion ? modelHubPlatformRegionLabel(platform.platform, activeRegion) : ''
+          return (
+            <div key={platform.platform} className="arkme-model-hub-list-row" data-platform={platform.platform}>
+              <div className="arkme-model-hub-list-row-info">
+                <strong>
+                  {platform.display_name}
+                  <span className={`arkme-model-hub-platform-badge${isConnected ? ' connected' : isPaused ? ' paused' : ''}`}>
+                    <span className="arkme-model-hub-dot" aria-hidden />
+                    {isConnected ? tr('已连接') : isPaused ? tr('已停用') : tr('未配置')}
+                  </span>
+                </strong>
+                <small>
+                  {platform.connected
+                    ? [
+                      tr('已解锁 {v0} 个模型', { v0: platform.unlocked_model_count }),
+                      regionLabel,
+                      platform.key_fingerprint,
+                    ].filter(Boolean).join(' · ')
+                    : (platform.setup_hint || tr('填写 API Key 一键解锁该平台全部模型'))}
+                </small>
+              </div>
+              <div className="arkme-model-hub-list-row-actions">
+                <button
+                  type="button"
+                  className={platform.connected ? undefined : 'primary'}
+                  disabled={busy}
+                  onClick={() => openPlatformModal(platform)}
+                >
+                  {platform.connected ? tr('管理 Key') : tr('去配置')}
+                </button>
+              </div>
+            </div>
+          )
+        }
+
+        return (
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={tr('云平台密钥')}
-            className="arkme-model-hub-modal"
-            data-platforms-list-modal=""
-            onKeyDown={event => {
-              if (event.key === 'Escape' && !busy) {
-                event.stopPropagation()
-                setPlatformsListOpen(false)
-              }
+            className="arkme-model-hub-modal-backdrop"
+            onClick={event => {
+              if (event.target === event.currentTarget && !busy) setPlatformsListOpen(false)
             }}
           >
-            <div className="arkme-model-hub-modal-head">
-              <h3>{tr('云平台密钥')}</h3>
-              <button type="button" aria-label={tr('关闭')} disabled={busy} onClick={() => setPlatformsListOpen(false)}>×</button>
-            </div>
-            <p className="arkme-model-hub-modal-hint">
-              {tr('填入 1 把云平台 API Key，即可一次性解锁该平台在模型广场中的全部模型，并作为自有 Key 渠道参与扣减排序。')}
-            </p>
-            <div className="arkme-model-hub-list-rows">
-              {catalog.platforms.map(platform => {
-                const isConnected = platform.connected && platform.enabled
-                const isPaused = platform.connected && !platform.enabled
-                return (
-                  <div key={platform.platform} className="arkme-model-hub-list-row" data-platform={platform.platform}>
-                    <div className="arkme-model-hub-list-row-info">
-                      <strong>
-                        {platform.display_name}
-                        <span className={`arkme-model-hub-platform-badge${isConnected ? ' connected' : isPaused ? ' paused' : ''}`}>
-                          <span className="arkme-model-hub-dot" aria-hidden />
-                          {isConnected ? tr('已连接') : isPaused ? tr('已停用') : tr('未配置')}
-                        </span>
-                      </strong>
-                      <small>
-                        {platform.connected
-                          ? [
-                            tr('已解锁 {v0} 个模型', { v0: platform.unlocked_model_count }),
-                            platform.region || platform.default_region,
-                            platform.key_fingerprint,
-                          ].filter(Boolean).join(' · ')
-                          : (platform.setup_hint || tr('填写平台 API Key 一键解锁整平台模型'))}
-                      </small>
-                    </div>
-                    <div className="arkme-model-hub-list-row-actions">
-                      <button
-                        type="button"
-                        className={platform.connected ? undefined : 'primary'}
-                        disabled={busy}
-                        onClick={() => openPlatformModal(platform)}
-                      >
-                        {platform.connected ? tr('管理 Key') : tr('去配置')}
-                      </button>
-                    </div>
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={tr('平台与厂商密钥')}
+              className="arkme-model-hub-modal"
+              data-platforms-list-modal=""
+              onKeyDown={event => {
+                if (event.key === 'Escape' && !busy) {
+                  event.stopPropagation()
+                  setPlatformsListOpen(false)
+                }
+              }}
+            >
+              <div className="arkme-model-hub-modal-head">
+                <h3>{tr('平台与厂商密钥')}</h3>
+                <button type="button" aria-label={tr('关闭')} disabled={busy} onClick={() => setPlatformsListOpen(false)}>×</button>
+              </div>
+              <p className="arkme-model-hub-modal-hint">
+                {tr('填入 1 把聚合云平台或模型官网 API Key，即可一次性解锁该平台在模型广场中的全部模型，并作为自有 Key 渠道参与扣减排序。')}
+              </p>
+
+              {aggregatorPlatforms.length > 0 && (
+                <section className="arkme-model-hub-platform-group" data-platform-group="aggregator">
+                  <h4 className="arkme-model-hub-platform-group-title">{tr('聚合云平台')}</h4>
+                  <div className="arkme-model-hub-list-rows">
+                    {aggregatorPlatforms.map(renderPlatformRow)}
                   </div>
-                )
-              })}
-            </div>
-            <div className="arkme-model-hub-modal-actions">
-              <div className="arkme-model-hub-modal-actions-right">
-                <button type="button" onClick={() => setPlatformsListOpen(false)}>{tr('完成')}</button>
+                </section>
+              )}
+
+              {vendorDirectPlatforms.length > 0 && (
+                <section className="arkme-model-hub-platform-group" data-platform-group="vendor_direct">
+                  <h4 className="arkme-model-hub-platform-group-title">{tr('模型官网直连')}</h4>
+                  <div className="arkme-model-hub-list-rows">
+                    {vendorDirectPlatforms.map(renderPlatformRow)}
+                  </div>
+                </section>
+              )}
+
+              <div className="arkme-model-hub-modal-actions">
+                <div className="arkme-model-hub-modal-actions-right">
+                  <button type="button" onClick={() => setPlatformsListOpen(false)}>{tr('完成')}</button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
 
       {/* 5. Top-Right "··· -> 自定义模型" Management Modal */}
       {catalog && customModelsListOpen && !customDraft && (
@@ -1706,22 +1963,52 @@ export function ModelHubPanel({
                       ? tr('已保存（{v0}），留空则保持原 Key 不变', { v0: platformDraft.platform.key_fingerprint ?? '已加密' })
                       : tr('粘贴平台 API Key')}
                     value={platformDraft.apiKey}
-                    onChange={event => setPlatformDraft({ ...platformDraft, apiKey: event.target.value })}
+                    onChange={event => {
+                      const nextApiKey = event.target.value
+                      const inferred = inferModelHubPlatformRegionFromKey(platformDraft.platform.platform, nextApiKey)
+                      if (inferred && platformDraft.platform.regions.includes(inferred)) {
+                        setPlatformDraft({
+                          ...platformDraft,
+                          apiKey: nextApiKey,
+                          region: inferred,
+                          inferredRegionHint: tr('已根据密钥前缀自动选择：{v0}', {
+                            v0: modelHubPlatformRegionLabel(platformDraft.platform.platform, inferred),
+                          }),
+                        })
+                      } else {
+                        const { inferredRegionHint: _removed, ...rest } = platformDraft
+                        setPlatformDraft({ ...rest, apiKey: nextApiKey })
+                      }
+                    }}
                   />
                 </label>
                 {platformDraft.platform.regions.length > 0 && (
                   <label className={platformDraft.platform.supports_workspace ? undefined : 'wide'}>
-                    <span>{tr('地域 Region')}</span>
+                    <span>
+                      {platformDraft.platform.platform === 'xiaomi-mimo'
+                        ? tr('计费线路 / Region')
+                        : tr('地域 Region')}
+                    </span>
                     <select
-                      aria-label={tr('地域 Region')}
+                      aria-label={platformDraft.platform.platform === 'xiaomi-mimo' ? tr('计费线路 / Region') : tr('地域 Region')}
                       disabled={busy}
                       value={platformDraft.region}
-                      onChange={event => setPlatformDraft({ ...platformDraft, region: event.target.value })}
+                      onChange={event => {
+                        const { inferredRegionHint: _removed, ...rest } = platformDraft
+                        setPlatformDraft({ ...rest, region: event.target.value })
+                      }}
                     >
                       {platformDraft.platform.regions.map(region => (
-                        <option key={region} value={region}>{region}</option>
+                        <option key={region} value={region}>
+                          {modelHubPlatformRegionLabel(platformDraft.platform.platform, region)}
+                        </option>
                       ))}
                     </select>
+                    {platformDraft.inferredRegionHint && (
+                      <small className="arkme-model-hub-region-inferred" data-inferred-region-hint="">
+                        {platformDraft.inferredRegionHint}
+                      </small>
+                    )}
                   </label>
                 )}
                 {platformDraft.platform.supports_workspace && (
@@ -1894,7 +2181,7 @@ export function ModelHubPanel({
                   />
                 </label>
                 <label className="wide">
-                  <span>{tr('Base URL（自定义端点必填，三大平台可留空）')}</span>
+                  <span>{tr('Base URL（自定义端点必填，内置平台可留空）')}</span>
                   <input
                     type="url"
                     disabled={busy}

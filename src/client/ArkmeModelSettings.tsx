@@ -257,7 +257,7 @@ function ModelSettings({
                 data-model-settings-menu-platforms=""
                 onClick={() => openMoreModal('platforms')}
               >
-                <span>{tr('云平台密钥')}</span>
+                <span>{tr('平台与厂商密钥')}</span>
                 <span className="arkme-model-hub-more-meta">
                   {summary.totalPlatforms > 0
                     ? tr('已连 {v0}/{v1}', { v0: summary.connectedPlatforms, v1: summary.totalPlatforms })

@@ -1,4 +1,55 @@
-export type ModelHubPlatformId = 'tencent-tokenhub' | 'aliyun-bailian' | 'volcengine-ark'
+export type ModelHubPlatformId =
+  | 'tencent-tokenhub'
+  | 'aliyun-bailian'
+  | 'volcengine-ark'
+  | 'meituan-longcat'
+  | 'xiaomi-mimo'
+
+export type ModelHubPlatformGroup = 'aggregator' | 'vendor_direct'
+
+export interface ModelHubLifecycleInfo {
+  status?: 'active' | 'deprecated' | 'retired'
+  launched_at?: number
+  new_until?: number
+  deprecated_at?: number
+  sunset_at?: number
+  replacement_canonical_id?: string
+  replacement_display_name?: string
+  replacement_upstream_id?: string
+  deprecation_notice?: string
+  notice_url?: string
+  source?: string
+  manual_lock?: boolean
+}
+
+export interface ModelHubNewModelHighlight {
+  canonical_id: string
+  display_name: string
+  vendor: string
+  summary: string
+  primary_category: string
+  launched_at?: number
+  new_until?: number
+  available: boolean
+}
+
+export interface ModelHubAffectedDeprecation {
+  canonical_id: string
+  display_name: string
+  status: 'deprecated' | 'retired'
+  sunset_at?: number
+  deprecation_notice?: string
+  notice_url?: string
+  replacement_canonical_id?: string
+  replacement_display_name?: string
+  affected_slots?: string[]
+  can_auto_migrate: boolean
+}
+
+export interface ModelHubCatalogHighlights {
+  new_models?: ModelHubNewModelHighlight[]
+  affected_deprecations?: ModelHubAffectedDeprecation[]
+}
 
 export interface ModelHubCategory {
   key: string
@@ -18,6 +69,7 @@ export interface ModelHubSlot {
 
 export interface ModelHubPlatform {
   platform: ModelHubPlatformId
+  group?: ModelHubPlatformGroup
   display_name: string
   short_name: string
   docs_url: string
@@ -50,6 +102,7 @@ export interface ModelHubChannelView {
   billing_source: 'official_points' | 'user_platform_key' | 'user_custom_key'
   priority_rank?: number
   display_label?: string
+  lifecycle?: ModelHubLifecycleInfo
 }
 
 export interface ModelHubModel {
@@ -72,6 +125,7 @@ export interface ModelHubModel {
   official_available?: boolean
   official_pricing_hint?: string
   active_route?: string
+  lifecycle?: ModelHubLifecycleInfo
   channels_view: ModelHubChannelView[]
 }
 
@@ -115,6 +169,13 @@ export interface CatalogQueryResponse {
   custom_models: ModelHubCustomModel[]
   preferences: ModelHubPreferences
   official_enabled: boolean
+  highlights?: ModelHubCatalogHighlights
+}
+
+export interface ModelHubMigrationApplyRequest {
+  expected_revision: number
+  from_canonical_id: string
+  to_canonical_id: string
 }
 
 export interface ModelHubPlatformSaveRequest {
@@ -365,7 +426,64 @@ export const MODEL_HUB_PLATFORM_LABELS: Record<string, string> = {
   'tencent-tokenhub': '腾讯云 TokenHub',
   'aliyun-bailian': '阿里云百炼',
   'volcengine-ark': '火山方舟',
+  'meituan-longcat': '美团 LongCat',
+  'xiaomi-mimo': '小米 MiMo',
   'custom-openai': '自定义 OpenAI 兼容端点',
+}
+
+export function modelHubPlatformRegionLabel(platform: string, region: string): string {
+  if (platform === 'xiaomi-mimo') {
+    if (region === 'payg') return '按量付费 (sk-)'
+    if (region === 'token-plan-cn') return 'Token Plan 订阅 (tp-)'
+  }
+  if (platform === 'meituan-longcat' && region === 'cn') {
+    return '中国大陆 (cn)'
+  }
+  return region
+}
+
+export function inferModelHubPlatformRegionFromKey(platform: string, apiKey: string): string | undefined {
+  const trimmed = apiKey.trim()
+  if (!trimmed) return undefined
+  if (platform === 'xiaomi-mimo') {
+    if (trimmed.startsWith('tp-') || trimmed.startsWith('ttp-')) return 'token-plan-cn'
+    if (trimmed.startsWith('sk-')) return 'payg'
+  }
+  return undefined
+}
+
+const MODEL_HUB_NEW_WINDOW_MS = 14 * 24 * 3_600_000
+
+function normalizeTimestampMs(ts: number | undefined): number | undefined {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return undefined
+  return ts < 1e11 ? ts * 1000 : ts
+}
+
+export function modelHubIsNew(lifecycle?: ModelHubLifecycleInfo, nowMs = Date.now()): boolean {
+  if (!lifecycle) return false
+  if (lifecycle.status === 'retired') return false
+  const sunsetMs = normalizeTimestampMs(lifecycle.sunset_at)
+  if (lifecycle.status === 'deprecated' && sunsetMs !== undefined && sunsetMs <= nowMs) return false
+  const explicitNewUntil = normalizeTimestampMs(lifecycle.new_until)
+  if (explicitNewUntil !== undefined) return explicitNewUntil > nowMs
+  const launchedMs = normalizeTimestampMs(lifecycle.launched_at)
+  if (launchedMs !== undefined) return launchedMs + MODEL_HUB_NEW_WINDOW_MS > nowMs
+  return false
+}
+
+export function modelHubFormatSunsetLabel(sunsetAt?: number): string {
+  if (typeof sunsetAt !== 'number' || !Number.isFinite(sunsetAt) || sunsetAt <= 0) return '即将下架'
+  const ms = sunsetAt < 1e11 ? sunsetAt * 1000 : sunsetAt
+  // Format consistently in Asia/Shanghai (UTC+8) so both UTC-midnight and CST-midnight sunset timestamps show the exact calendar date regardless of host timezone.
+  const date = new Date(ms + 8 * 3_600_000)
+  if (Number.isNaN(date.getTime())) return '即将下架'
+  return `${date.getUTCMonth() + 1}月${date.getUTCDate()}日下架`
+}
+
+export function modelHubDeprecationLabel(status?: string, sunsetAt?: number): string | undefined {
+  if (status === 'retired') return '已下架'
+  if (status === 'deprecated') return modelHubFormatSunsetLabel(sunsetAt)
+  return undefined
 }
 
 export function defaultDriverForCategoryPlatform(category: string, platform: string): string {

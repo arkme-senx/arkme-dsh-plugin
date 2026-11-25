@@ -565,6 +565,12 @@ export class ArkmeService {
     this.notifyAccountModelsChanged()
     return result
   }
+  async applyModelHubMigration(scope: string, input: import('./model-hub.js').ModelHubMigrationApplyRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).applyMigration(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
   async executeModelHubMedia(scope: string | undefined, input: import('./model-hub.js').ModelHubMediaExecuteRequest, signal?: AbortSignal) {
     return await new ModelHubService(this.runtime).executeMedia(scope, input, signal)
   }

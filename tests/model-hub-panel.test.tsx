@@ -790,3 +790,259 @@ it('renders jotmo-intelligent wire output_assets, text_output, and official esti
   expect(host.querySelector<HTMLImageElement>('img')?.getAttribute('src')).toBe('https://cdn.example/go-wire-img.png')
   expect(host.textContent).toContain('来自后端 text_output 字段的说明')
 })
+
+it('renders dynamic NEW Spotlight strip, card/detail lifecycle badges, targeted deprecation banner with 1-click migration, and grouped aggregator/vendor_direct platforms with MiMo auto-region inference', async () => {
+  const now = Date.now()
+  const futureNewUntil = now + 10 * 86_400_000
+  const expiredNewUntil = now - 86_400_000
+  const sunsetMs = Date.parse('2026-12-25T00:00:00+08:00')
+
+  let state = makeCatalog({
+    platforms: [
+      ...makeCatalog().platforms.map(p => ({ ...p, group: 'aggregator' as const })),
+      {
+        platform: 'meituan-longcat',
+        group: 'vendor_direct',
+        display_name: '美团 LongCat',
+        short_name: 'LongCat',
+        docs_url: 'https://longcat.chat/platform',
+        default_region: 'cn',
+        regions: ['cn'],
+        setup_hint: '在美团 LongCat 开放平台获取 API Key',
+        connected: false,
+        enabled: false,
+        region: 'cn',
+        unlocked_model_count: 0,
+      },
+      {
+        platform: 'xiaomi-mimo',
+        group: 'vendor_direct',
+        display_name: '小米 MiMo',
+        short_name: 'MiMo',
+        docs_url: 'https://platform.xiaomimimo.com',
+        default_region: 'payg',
+        regions: ['payg', 'token-plan-cn'],
+        setup_hint: '支持按量付费 (sk-) 与 Token Plan (tp-)',
+        connected: false,
+        enabled: false,
+        region: 'payg',
+        unlocked_model_count: 0,
+      },
+    ],
+    models: [
+      {
+        ...makeCatalog().models[0]!,
+        lifecycle: {
+          status: 'deprecated',
+          sunset_at: sunsetMs,
+          replacement_canonical_id: 'mimo-v2-pro',
+          replacement_display_name: 'MiMo V2 Pro',
+          deprecation_notice: 'DeepSeek V3 旧通道将于 12月25日下架，建议立即迁移。',
+          notice_url: 'https://docs.example/deprecation',
+        },
+      },
+      {
+        canonical_id: 'mimo-v2-pro',
+        display_name: 'MiMo V2 Pro',
+        vendor: 'Xiaomi',
+        summary: '小米新一代旗舰推理与代码模型',
+        primary_category: 'text',
+        categories: ['text'],
+        capability_tags: ['chat', 'tools', 'reasoning'],
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        context_tokens: 256000,
+        supports_streaming: true,
+        supports_tools: true,
+        available: true,
+        lifecycle: {
+          status: 'active',
+          launched_at: now - 86_400_000,
+          new_until: futureNewUntil,
+        },
+        channels_view: [
+          {
+            platform: 'xiaomi-mimo',
+            upstream_model: 'mimo-v2-pro',
+            driver: 'openai_chat_compat',
+            official_points_enabled: false,
+            official_status: 'coming_soon',
+            route: 'platform-key/xiaomi-mimo/mimo-v2-pro',
+            available: true,
+            billing_source: 'user_platform_key',
+          },
+        ],
+      },
+      {
+        ...makeCatalog().models[1]!,
+        lifecycle: {
+          status: 'active',
+          new_until: expiredNewUntil,
+        },
+      },
+    ],
+    highlights: {
+      new_models: [
+        {
+          canonical_id: 'mimo-v2-pro',
+          display_name: 'MiMo V2 Pro',
+          vendor: 'Xiaomi',
+          summary: '小米新一代旗舰推理与代码模型',
+          primary_category: 'text',
+          launched_at: now - 86_400_000,
+          new_until: futureNewUntil,
+          available: true,
+        },
+      ],
+      affected_deprecations: [
+        {
+          canonical_id: 'deepseek-v3',
+          display_name: 'DeepSeek V3',
+          status: 'deprecated',
+          sunset_at: sunsetMs,
+          deprecation_notice: 'DeepSeek V3 旧通道将于 12月25日下架，建议立即迁移。',
+          notice_url: 'https://docs.example/deprecation',
+          replacement_canonical_id: 'mimo-v2-pro',
+          replacement_display_name: 'MiMo V2 Pro',
+          affected_slots: ['slot.chat.main'],
+          can_auto_migrate: true,
+        },
+      ],
+    },
+  })
+
+  mocks.call.mockImplementation(async (operation: string, params: Record<string, unknown>) => {
+    if (operation === 'models.hub.catalog') return state
+    if (operation === 'models.hub.migration.apply') {
+      const { highlights: _old, ...rest } = state
+      state = {
+        ...rest,
+        revision: state.revision + 1,
+        preferences: {
+          ...state.preferences,
+          capability_slots: { 'slot.chat.main': 'platform-key/xiaomi-mimo/mimo-v2-pro' },
+        },
+        highlights: {
+          ...(state.highlights?.new_models ? { new_models: state.highlights.new_models } : {}),
+        },
+      }
+      return state
+    }
+    if (operation === 'models.hub.platform.save') {
+      const input = params.input as { platform: string; region?: string }
+      state = {
+        ...state,
+        revision: state.revision + 1,
+        platforms: state.platforms.map(p => p.platform === input.platform
+          ? { ...p, connected: true, enabled: true, region: input.region ?? p.region, unlocked_model_count: 2 }
+          : p),
+      }
+      return state
+    }
+    return state
+  })
+
+  // 1. Render Preferences section first -> Deprecation banner IS shown, Spotlight strip is NOT shown
+  await act(async () => root.render(<ModelHubPanel scope="prod:11" activeSection="preferences" />))
+  expect(host.querySelector('[data-model-hub-deprecation-banner]')).not.toBeNull()
+  expect(host.querySelector('[data-model-hub-spotlight]')).toBeNull()
+
+  // 2. Render Model Square section -> Spotlight strip + card badges + deprecation banner all shown
+  await act(async () => root.render(<ModelHubPanel scope="prod:11" activeSection="square" />))
+  const spotlight = host.querySelector<HTMLElement>('[data-model-hub-spotlight]')!
+  expect(spotlight.textContent).toContain('最新接入')
+  expect(spotlight.textContent).toContain('NEW')
+  expect(spotlight.textContent).toContain('MiMo V2 Pro')
+
+  // Card badges: MiMo V2 Pro has NEW; qwen-max (expired) has no NEW; DeepSeek V3 has amber 12月25日下架
+  expect(host.querySelector('[data-canonical-id="mimo-v2-pro"] [data-badge-new]')).not.toBeNull()
+  expect(host.querySelector('[data-canonical-id="qwen-max"] [data-badge-new]')).toBeNull()
+  expect(host.querySelector('[data-canonical-id="deepseek-v3"] [data-badge-deprecation]')?.textContent).toBe('12月25日下架')
+
+  // Clicking Spotlight card opens MiMo V2 Pro detail modal with NEW badge
+  const spotlightCard = spotlight.querySelector<HTMLButtonElement>('[data-spotlight-model="mimo-v2-pro"]')!
+  await act(async () => spotlightCard.click())
+  const mimoDetail = host.querySelector<HTMLElement>('[data-model-detail-modal="mimo-v2-pro"]')!
+  expect(mimoDetail.querySelector('[data-detail-badge-new]')).not.toBeNull()
+  const closeMimoBtn = [...mimoDetail.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '完成')!
+  await act(async () => closeMimoBtn.click())
+
+  // Open deprecated DeepSeek V3 detail modal -> shows deprecation callout & 1-click migration button
+  const dsCardMain = host.querySelector<HTMLButtonElement>('[data-canonical-id="deepseek-v3"] .arkme-model-hub-card-main')!
+  await act(async () => dsCardMain.click())
+  const dsDetail = host.querySelector<HTMLElement>('[data-model-detail-modal="deepseek-v3"]')!
+  expect(dsDetail.querySelector('[data-detail-deprecation]')?.textContent).toContain('DeepSeek V3 旧通道将于 12月25日下架')
+  expect(dsDetail.querySelector('[data-detail-migrate-to="mimo-v2-pro"]')?.textContent).toContain('一键迁移至 MiMo V2 Pro')
+  const closeDsBtn = [...dsDetail.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '完成')!
+  await act(async () => closeDsBtn.click())
+
+  // Click targeted Deprecation Banner's 1-click migration button -> calls models.hub.migration.apply and clears banner
+  const banner = host.querySelector<HTMLElement>('[data-model-hub-deprecation-banner]')!
+  expect(banner.textContent).toContain('12月25日下架')
+  expect(banner.textContent).toContain('主对话 / Arko 主脑')
+  expect(banner.querySelector('a')?.getAttribute('href')).toBe('https://docs.example/deprecation')
+  const migrateBtn = banner.querySelector<HTMLButtonElement>('[data-migrate-from="deepseek-v3"]')!
+  expect(migrateBtn.textContent).toBe('一键迁移至 MiMo V2 Pro')
+  await act(async () => migrateBtn.click())
+
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.migration.apply',
+    expect.objectContaining({
+      expectedAccountScope: 'prod:11',
+      input: {
+        expected_revision: 1,
+        from_canonical_id: 'deepseek-v3',
+        to_canonical_id: 'mimo-v2-pro',
+      },
+    }),
+    expect.anything(),
+  )
+  expect(host.querySelector('[data-model-hub-deprecation-banner]')).toBeNull()
+
+  // 3. Open top-right ··· -> 平台与厂商密钥 -> grouped into 聚合云平台 & 模型官网直连 (美团 LongCat + 小米 MiMo)
+  const moreBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-more]')!
+  await act(async () => moreBtn.click())
+  const platformsMenuBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-menu-platforms]')!
+  expect(platformsMenuBtn.textContent).toContain('平台与厂商密钥')
+  await act(async () => platformsMenuBtn.click())
+
+  const listDialog = host.querySelector<HTMLElement>('[data-platforms-list-modal]')!
+  const aggregatorGroup = listDialog.querySelector<HTMLElement>('[data-platform-group="aggregator"]')!
+  const vendorDirectGroup = listDialog.querySelector<HTMLElement>('[data-platform-group="vendor_direct"]')!
+  expect(aggregatorGroup.textContent).toContain('聚合云平台')
+  expect(aggregatorGroup.querySelector('[data-platform="tencent-tokenhub"]')).not.toBeNull()
+  expect(vendorDirectGroup.textContent).toContain('模型官网直连')
+  expect(vendorDirectGroup.querySelector('[data-platform="meituan-longcat"]')).not.toBeNull()
+  expect(vendorDirectGroup.querySelector('[data-platform="xiaomi-mimo"]')).not.toBeNull()
+
+  // Configure 小米 MiMo -> verify Chinese region labels & auto-infer token-plan-cn on tp- key paste
+  const mimoRow = vendorDirectGroup.querySelector<HTMLElement>('[data-platform="xiaomi-mimo"]')!
+  await act(async () => mimoRow.querySelector<HTMLButtonElement>('button')!.click())
+  const mimoEditor = host.querySelector<HTMLElement>('[role="dialog"]')!
+  const regionSelect = mimoEditor.querySelector<HTMLSelectElement>('select')!
+  expect([...regionSelect.options].map(o => [o.value, o.textContent])).toEqual([
+    ['payg', '按量付费 (sk-)'],
+    ['token-plan-cn', 'Token Plan 订阅 (tp-)'],
+  ])
+  expect(regionSelect.value).toBe('payg')
+
+  const keyInput = mimoEditor.querySelector<HTMLInputElement>('input[type="password"]')!
+  await act(async () => setInputValue(keyInput, 'tp-mimo-subscription-key'))
+  expect(regionSelect.value).toBe('token-plan-cn')
+  expect(mimoEditor.querySelector('[data-inferred-region-hint]')?.textContent).toContain('Token Plan 订阅 (tp-)')
+
+  const saveBtn = [...mimoEditor.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '保存')!
+  await act(async () => saveBtn.click())
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.platform.save',
+    expect.objectContaining({
+      expectedAccountScope: 'prod:11',
+      input: expect.objectContaining({
+        platform: 'xiaomi-mimo',
+        region: 'token-plan-cn',
+        api_key: 'tp-mimo-subscription-key',
+      }),
+    }),
+    expect.anything(),
+  )
+})

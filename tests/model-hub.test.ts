@@ -28,6 +28,10 @@ import {
   MODEL_HUB_DEFAULT_CATEGORIES,
   MODEL_HUB_DEFAULT_SLOTS,
   defaultDriverForCategoryPlatform,
+  inferModelHubPlatformRegionFromKey,
+  modelHubDeprecationLabel,
+  modelHubIsNew,
+  modelHubPlatformRegionLabel,
   type CatalogQueryResponse,
 } from '../src/model-hub.js'
 
@@ -431,6 +435,172 @@ it('dispatches all 12 models.hub.* local BFF operations through dispatchArkmeHos
 
   await dispatchArkmeHostOperation(owner as never, 'models.hub.arkoCapabilities', { expectedAccountScope: 'prod:11' })
   expect(owner.modelHubArkoCapabilities).toHaveBeenCalledWith('prod:11', undefined)
+})
+
+it('preserves Meituan LongCat, Xiaomi MiMo, platform group, lifecycle, and highlights while applying migrations', async () => {
+  const f = createServiceFixture()
+  const now = Date.now()
+  const sunsetMs = Date.parse('2026-12-25T00:00:00+08:00')
+  const richCatalog = makeCatalog({
+    platforms: [
+      ...makeCatalog().platforms.map(p => ({ ...p, group: 'aggregator' as const })),
+      {
+        platform: 'meituan-longcat',
+        group: 'vendor_direct',
+        display_name: '美团 LongCat',
+        short_name: 'LongCat',
+        docs_url: 'https://longcat.chat/platform',
+        default_region: 'cn',
+        regions: ['cn'],
+        setup_hint: '前往美团 LongCat 开放平台获取 API Key',
+        connected: false,
+        enabled: false,
+        region: 'cn',
+        unlocked_model_count: 0,
+      },
+      {
+        platform: 'xiaomi-mimo',
+        group: 'vendor_direct',
+        display_name: '小米 MiMo',
+        short_name: 'MiMo',
+        docs_url: 'https://platform.xiaomimimo.com',
+        default_region: 'payg',
+        regions: ['payg', 'token-plan-cn'],
+        setup_hint: '支持按量付费 (sk-) 与 Token Plan (tp-)',
+        connected: true,
+        enabled: true,
+        region: 'token-plan-cn',
+        key_fingerprint: 'tp-mi...7788',
+        unlocked_model_count: 2,
+      },
+    ],
+    models: [
+      {
+        ...makeCatalog().models[0]!,
+        lifecycle: {
+          status: 'deprecated',
+          deprecated_at: now - 86_400_000,
+          sunset_at: sunsetMs,
+          replacement_canonical_id: 'deepseek-v3.2',
+          replacement_display_name: 'DeepSeek V3.2',
+          deprecation_notice: '官方将于 12 月 25 日停止旧版服务',
+          notice_url: 'https://docs.example/sunset',
+          source: 'official_catalog',
+          manual_lock: true,
+        },
+        channels_view: makeCatalog().models[0]!.channels_view.map(ch => ({
+          ...ch,
+          lifecycle: { status: 'deprecated', sunset_at: sunsetMs },
+        })),
+      },
+      {
+        ...makeCatalog().models[1]!,
+        lifecycle: {
+          status: 'active',
+          launched_at: now - 86_400_000,
+          new_until: now + 13 * 86_400_000,
+        },
+      },
+    ],
+    highlights: {
+      new_models: [
+        {
+          canonical_id: 'mimo-v2-pro',
+          display_name: 'MiMo V2 Pro',
+          vendor: 'Xiaomi',
+          summary: '小米新一代旗舰推理模型',
+          primary_category: 'text',
+          launched_at: now - 86_400_000,
+          new_until: now + 13 * 86_400_000,
+          available: true,
+        },
+      ],
+      affected_deprecations: [
+        {
+          canonical_id: 'deepseek-v3',
+          display_name: 'DeepSeek V3',
+          status: 'deprecated',
+          sunset_at: sunsetMs,
+          deprecation_notice: '旧版本即将下架，请一键迁移',
+          notice_url: 'https://docs.example/sunset',
+          replacement_canonical_id: 'deepseek-v3.2',
+          replacement_display_name: 'DeepSeek V3.2',
+          affected_slots: ['slot.chat.main'],
+          can_auto_migrate: true,
+        },
+      ],
+    },
+  })
+  f.post.mockResolvedValueOnce({ ...richCatalog, api_key: 'NEVER_LEAK_MIGRATION' } as never)
+
+  const catalog = await f.service.catalog('production:11')
+  expect(catalog.platforms.map(p => [p.platform, p.group])).toEqual([
+    ['tencent-tokenhub', 'aggregator'],
+    ['aliyun-bailian', 'aggregator'],
+    ['volcengine-ark', 'aggregator'],
+    ['meituan-longcat', 'vendor_direct'],
+    ['xiaomi-mimo', 'vendor_direct'],
+  ])
+  expect(catalog.models[0]!.lifecycle?.replacement_canonical_id).toBe('deepseek-v3.2')
+  expect(catalog.models[0]!.channels_view[0]!.lifecycle?.status).toBe('deprecated')
+  expect(catalog.highlights?.new_models?.[0]?.canonical_id).toBe('mimo-v2-pro')
+  expect(catalog.highlights?.affected_deprecations?.[0]?.can_auto_migrate).toBe(true)
+  expect(JSON.stringify(catalog)).not.toContain('NEVER_LEAK')
+
+  f.post.mockResolvedValueOnce({ ...richCatalog, revision: 4, highlights: {} } as never)
+  const migrated = await f.service.applyMigration('production:11', {
+    expected_revision: 3,
+    from_canonical_id: 'deepseek-v3',
+    to_canonical_id: 'deepseek-v3.2',
+  })
+  expect(f.post).toHaveBeenLastCalledWith(
+    '/api/v1/model-hub/migrations/apply',
+    {
+      expected_revision: 3,
+      from_canonical_id: 'deepseek-v3',
+      to_canonical_id: 'deepseek-v3.2',
+    },
+    f.session,
+    undefined,
+  )
+  expect(migrated.revision).toBe(4)
+
+  const bffOwner = { applyModelHubMigration: vi.fn(async () => migrated) }
+  await dispatchArkmeHostOperation(bffOwner as never, 'models.hub.migration.apply', {
+    expectedAccountScope: 'prod:11',
+    input: { expected_revision: 3, from_canonical_id: 'deepseek-v3', to_canonical_id: 'deepseek-v3.2' },
+  })
+  expect(bffOwner.applyModelHubMigration).toHaveBeenCalledWith(
+    'prod:11',
+    { expected_revision: 3, from_canonical_id: 'deepseek-v3', to_canonical_id: 'deepseek-v3.2' },
+    undefined,
+  )
+
+  expect(modelHubPlatformRegionLabel('xiaomi-mimo', 'payg')).toBe('按量付费 (sk-)')
+  expect(modelHubPlatformRegionLabel('xiaomi-mimo', 'token-plan-cn')).toBe('Token Plan 订阅 (tp-)')
+  expect(inferModelHubPlatformRegionFromKey('xiaomi-mimo', 'tp-12345')).toBe('token-plan-cn')
+  expect(inferModelHubPlatformRegionFromKey('xiaomi-mimo', 'ttp-12345')).toBe('token-plan-cn')
+  expect(inferModelHubPlatformRegionFromKey('xiaomi-mimo', 'sk-12345')).toBe('payg')
+  expect(modelHubIsNew({ new_until: now + 10_000 }, now)).toBe(true)
+  expect(modelHubIsNew({ new_until: now - 10_000 }, now)).toBe(false)
+  expect(modelHubDeprecationLabel('deprecated', sunsetMs)).toBe('12月25日下架')
+  expect(modelHubDeprecationLabel('retired', sunsetMs)).toBe('已下架')
+})
+
+it('falls back to launched_at + 14 days in modelHubIsNew when new_until is absent or 0', () => {
+  const now = 1_760_000_000_000
+  expect(modelHubIsNew({ status: 'active', launched_at: now - 5 * 86_400_000 }, now)).toBe(true)
+  expect(modelHubIsNew({ status: 'active', launched_at: now - 5 * 86_400_000, new_until: 0 }, now)).toBe(true)
+  expect(modelHubIsNew({ status: 'active', launched_at: now - 14 * 86_400_000 }, now)).toBe(false)
+  expect(modelHubIsNew({ status: 'active', launched_at: now - 15 * 86_400_000 }, now)).toBe(false)
+})
+
+it('returns false from modelHubIsNew for retired or past-sunset deprecated models even with future new_until', () => {
+  const now = 1_760_000_000_000
+  expect(modelHubIsNew({ status: 'retired', new_until: now + 10 * 86_400_000 }, now)).toBe(false)
+  expect(modelHubIsNew({ status: 'deprecated', sunset_at: now - 1_000, new_until: now + 10 * 86_400_000 }, now)).toBe(false)
+  expect(modelHubIsNew({ status: 'deprecated', sunset_at: now, new_until: now + 10 * 86_400_000 }, now)).toBe(false)
+  expect(modelHubIsNew({ status: 'deprecated', sunset_at: now + 5 * 86_400_000, new_until: now + 10 * 86_400_000 }, now)).toBe(true)
 })
 
 it('lists available platform-key chat models and sends X-Arkme-Model-Route to /api/v1/model-hub', async () => {

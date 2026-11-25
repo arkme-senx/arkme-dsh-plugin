@@ -4749,6 +4749,7 @@ export type ArkmePluginOperation =
   | 'models.hub.custom.save'
   | 'models.hub.custom.delete'
   | 'models.hub.preferences.save'
+  | 'models.hub.migration.apply'
   | 'models.hub.media.execute'
   | 'models.hub.media.jobs'
   | 'models.hub.media.cancel'

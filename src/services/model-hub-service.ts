@@ -1,6 +1,8 @@
 import type {
   CatalogQueryResponse,
+  ModelHubAffectedDeprecation,
   ModelHubArkoCapabilitiesResponse,
+  ModelHubCatalogHighlights,
   ModelHubCategory,
   ModelHubChannelView,
   ModelHubCustomModel,
@@ -9,13 +11,16 @@ import type {
   ModelHubIdentifyKeyRequest,
   ModelHubIdentifyKeyResponse,
   ModelHubIdentifyKeyUnlockedModel,
+  ModelHubLifecycleInfo,
   ModelHubMediaExecuteRequest,
   ModelHubMediaExecuteResponse,
   ModelHubMediaJobCancelRequest,
   ModelHubMediaJobCancelResponse,
   ModelHubMediaJobsQueryRequest,
   ModelHubMediaJobsQueryResponse,
+  ModelHubMigrationApplyRequest,
   ModelHubModel,
+  ModelHubNewModelHighlight,
   ModelHubPlatform,
   ModelHubPlatformDeleteRequest,
   ModelHubPlatformId,
@@ -27,7 +32,13 @@ import type {
 } from '../model-hub.js'
 import { ArkmePluginError, type ServiceRuntime } from './service.js'
 
-const VALID_PLATFORMS = new Set<string>(['tencent-tokenhub', 'aliyun-bailian', 'volcengine-ark'])
+const VALID_PLATFORMS = new Set<string>([
+  'tencent-tokenhub',
+  'aliyun-bailian',
+  'volcengine-ark',
+  'meituan-longcat',
+  'xiaomi-mimo',
+])
 
 function cleanStringArray(value: unknown, limit = 64): string[] {
   if (!Array.isArray(value)) return []
@@ -63,12 +74,88 @@ function sanitizeSlot(raw: unknown): ModelHubSlot | undefined {
   }
 }
 
+function sanitizeLifecycle(raw: unknown): ModelHubLifecycleInfo | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  const status = item.status === 'active' || item.status === 'deprecated' || item.status === 'retired'
+    ? item.status
+    : undefined
+  const result: ModelHubLifecycleInfo = {
+    ...(status !== undefined ? { status } : {}),
+    ...(typeof item.launched_at === 'number' && Number.isFinite(item.launched_at) ? { launched_at: item.launched_at } : {}),
+    ...(typeof item.new_until === 'number' && Number.isFinite(item.new_until) ? { new_until: item.new_until } : {}),
+    ...(typeof item.deprecated_at === 'number' && Number.isFinite(item.deprecated_at) ? { deprecated_at: item.deprecated_at } : {}),
+    ...(typeof item.sunset_at === 'number' && Number.isFinite(item.sunset_at) ? { sunset_at: item.sunset_at } : {}),
+    ...(typeof item.replacement_canonical_id === 'string' && item.replacement_canonical_id !== '' ? { replacement_canonical_id: item.replacement_canonical_id } : {}),
+    ...(typeof item.replacement_display_name === 'string' && item.replacement_display_name !== '' ? { replacement_display_name: item.replacement_display_name } : {}),
+    ...(typeof item.replacement_upstream_id === 'string' && item.replacement_upstream_id !== '' ? { replacement_upstream_id: item.replacement_upstream_id } : {}),
+    ...(typeof item.deprecation_notice === 'string' && item.deprecation_notice !== '' ? { deprecation_notice: item.deprecation_notice } : {}),
+    ...(typeof item.notice_url === 'string' && item.notice_url !== '' ? { notice_url: item.notice_url } : {}),
+    ...(typeof item.source === 'string' && item.source !== '' ? { source: item.source } : {}),
+    ...(typeof item.manual_lock === 'boolean' ? { manual_lock: item.manual_lock } : {}),
+  }
+  return Object.keys(result).length > 0 ? result : undefined
+}
+
+function sanitizeHighlights(raw: unknown): ModelHubCatalogHighlights | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  const newModels: ModelHubNewModelHighlight[] = []
+  if (Array.isArray(item.new_models)) {
+    for (const entry of item.new_models) {
+      if (!entry || typeof entry !== 'object') continue
+      const row = entry as Record<string, unknown>
+      if (typeof row.canonical_id !== 'string' || typeof row.display_name !== 'string') continue
+      newModels.push({
+        canonical_id: row.canonical_id,
+        display_name: row.display_name,
+        vendor: typeof row.vendor === 'string' ? row.vendor : '',
+        summary: typeof row.summary === 'string' ? row.summary : '',
+        primary_category: typeof row.primary_category === 'string' ? row.primary_category : 'text',
+        ...(typeof row.launched_at === 'number' && Number.isFinite(row.launched_at) ? { launched_at: row.launched_at } : {}),
+        ...(typeof row.new_until === 'number' && Number.isFinite(row.new_until) ? { new_until: row.new_until } : {}),
+        available: row.available === true,
+      })
+    }
+  }
+  const affectedDeprecations: ModelHubAffectedDeprecation[] = []
+  if (Array.isArray(item.affected_deprecations)) {
+    for (const entry of item.affected_deprecations) {
+      if (!entry || typeof entry !== 'object') continue
+      const row = entry as Record<string, unknown>
+      if (typeof row.canonical_id !== 'string' || typeof row.display_name !== 'string') continue
+      const status = row.status === 'retired' ? 'retired' : row.status === 'deprecated' ? 'deprecated' : undefined
+      if (!status) continue
+      const affectedSlots = cleanStringArray(row.affected_slots, 32)
+      affectedDeprecations.push({
+        canonical_id: row.canonical_id,
+        display_name: row.display_name,
+        status,
+        ...(typeof row.sunset_at === 'number' && Number.isFinite(row.sunset_at) ? { sunset_at: row.sunset_at } : {}),
+        ...(typeof row.deprecation_notice === 'string' && row.deprecation_notice !== '' ? { deprecation_notice: row.deprecation_notice } : {}),
+        ...(typeof row.notice_url === 'string' && row.notice_url !== '' ? { notice_url: row.notice_url } : {}),
+        ...(typeof row.replacement_canonical_id === 'string' && row.replacement_canonical_id !== '' ? { replacement_canonical_id: row.replacement_canonical_id } : {}),
+        ...(typeof row.replacement_display_name === 'string' && row.replacement_display_name !== '' ? { replacement_display_name: row.replacement_display_name } : {}),
+        ...(affectedSlots.length > 0 ? { affected_slots: affectedSlots } : {}),
+        can_auto_migrate: row.can_auto_migrate === true,
+      })
+    }
+  }
+  if (newModels.length === 0 && affectedDeprecations.length === 0) return undefined
+  return {
+    ...(newModels.length > 0 ? { new_models: newModels } : {}),
+    ...(affectedDeprecations.length > 0 ? { affected_deprecations: affectedDeprecations } : {}),
+  }
+}
+
 function sanitizePlatform(raw: unknown): ModelHubPlatform | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const item = raw as Record<string, unknown>
   if (typeof item.platform !== 'string' || !VALID_PLATFORMS.has(item.platform)) return undefined
+  const group = item.group === 'aggregator' || item.group === 'vendor_direct' ? item.group : undefined
   return {
     platform: item.platform as ModelHubPlatformId,
+    ...(group !== undefined ? { group } : {}),
     display_name: typeof item.display_name === 'string' ? item.display_name : item.platform,
     short_name: typeof item.short_name === 'string' ? item.short_name : item.platform,
     docs_url: typeof item.docs_url === 'string' ? item.docs_url : '',
@@ -90,6 +177,7 @@ function sanitizeChannel(raw: unknown): ModelHubChannelView | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const item = raw as Record<string, unknown>
   if (typeof item.platform !== 'string' || typeof item.route !== 'string') return undefined
+  const lifecycle = sanitizeLifecycle(item.lifecycle)
   return {
     platform: item.platform,
     upstream_model: typeof item.upstream_model === 'string' ? item.upstream_model : '',
@@ -110,6 +198,7 @@ function sanitizeChannel(raw: unknown): ModelHubChannelView | undefined {
         : 'user_platform_key',
     ...(typeof item.priority_rank === 'number' && Number.isFinite(item.priority_rank) ? { priority_rank: item.priority_rank } : {}),
     ...(typeof item.display_label === 'string' && item.display_label !== '' ? { display_label: item.display_label } : {}),
+    ...(lifecycle !== undefined ? { lifecycle } : {}),
   }
 }
 
@@ -120,6 +209,7 @@ function sanitizeModel(raw: unknown): ModelHubModel | undefined {
   const channels = Array.isArray(item.channels_view)
     ? item.channels_view.map(sanitizeChannel).filter((v): v is ModelHubChannelView => v !== undefined)
     : []
+  const lifecycle = sanitizeLifecycle(item.lifecycle)
   return {
     canonical_id: item.canonical_id,
     display_name: item.display_name,
@@ -140,6 +230,7 @@ function sanitizeModel(raw: unknown): ModelHubModel | undefined {
     ...(typeof item.official_available === 'boolean' ? { official_available: item.official_available } : {}),
     ...(typeof item.official_pricing_hint === 'string' && item.official_pricing_hint !== '' ? { official_pricing_hint: item.official_pricing_hint } : {}),
     ...(typeof item.active_route === 'string' && item.active_route !== '' ? { active_route: item.active_route } : {}),
+    ...(lifecycle !== undefined ? { lifecycle } : {}),
     channels_view: channels,
   }
 }
@@ -210,6 +301,7 @@ function sanitizeCatalog(raw: unknown, scope: string): CatalogQueryResponse {
     : rawPrefs.billing_priority === 'byok_first'
       ? 'byok_first'
       : undefined
+  const highlights = sanitizeHighlights(data.highlights)
   return {
     accountScope: scope,
     revision: data.revision as number,
@@ -232,6 +324,7 @@ function sanitizeCatalog(raw: unknown, scope: string): CatalogQueryResponse {
       ...(Object.keys(modelChannelOrder).length > 0 ? { model_channel_order: modelChannelOrder } : {}),
     },
     official_enabled: data.official_enabled === true,
+    ...(highlights !== undefined ? { highlights } : {}),
   }
 }
 
@@ -380,6 +473,15 @@ export class ModelHubService {
         ...(input.preferences.auto_fallback_enabled !== undefined ? { auto_fallback_enabled: input.preferences.auto_fallback_enabled } : {}),
         ...(input.preferences.model_channel_order !== undefined ? { model_channel_order: input.preferences.model_channel_order } : {}),
       },
+    }, signal)
+    return sanitizeCatalog(data, resolvedScope)
+  }
+
+  async applyMigration(scope: string, input: ModelHubMigrationApplyRequest, signal?: AbortSignal): Promise<CatalogQueryResponse> {
+    const { scope: resolvedScope, data } = await this.request<unknown>(scope, 'migrations/apply', {
+      expected_revision: input.expected_revision,
+      from_canonical_id: input.from_canonical_id,
+      to_canonical_id: input.to_canonical_id,
     }, signal)
     return sanitizeCatalog(data, resolvedScope)
   }
