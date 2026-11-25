@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { accountModelSupportsDsh, accountModelDshIssues, type AccountModel, type AccountModelSettings } from './account-models.js'
 import { readSessionEvents } from './dsh-session-events.js'
 import { turnOperationId } from './managed-ai/operation.js'
+import { MODEL_HUB_PROVIDER, resolveModelHubMainChatRoute } from './model-hub-adapter.js'
 import type { ArkmeService } from './arkme-service.js'
 
 export const ACCOUNT_MODEL_PROVIDER = 'arkme-user-api'
@@ -106,19 +107,41 @@ export function registerAccountModelDefault(ctx: Context, service: ArkmeService,
         const nativeDefault = defaults.get('agentDefaultModel') as import('@deepseek-ai/dsh-agent-default-model').AgentDefaultModelConfig
         const previousScope=await store.read('active-account-default')
         if(previousScope && previousScope!==currentScope){const prior=await store.read(`system-default:${previousScope}`);if(prior&&active&&await scope()===currentScope)await nativeDefault.saveSelection(JSON.parse(prior));await store.delete('active-account-default')}
-        const settings = await service.accountModels(currentScope)
-        if (!active || !settings.enabled || await scope() !== currentScope) return
-        const route = settings.preferences.scenes.dsh || settings.preferences.default_route
-        const model = settings.models.find(model => model.route === route && !model.disabled)
         const key = `system-default:${currentScope}`
+        let hubRoute: string | undefined
+        let hubCatalogFailed = false
+        if (typeof service.modelHubCatalog === 'function') {
+          try {
+            const catalog = await service.modelHubCatalog(currentScope)
+            if (!active || await scope() !== currentScope) return
+            hubRoute = resolveModelHubMainChatRoute(catalog)
+          } catch {
+            hubCatalogFailed = true
+          }
+        }
         const previous = await store.read(key)
+        if (hubRoute) {
+          if (!previous) await store.write(key, JSON.stringify(nativeDefault.currentSelection()))
+          if (await scope() !== currentScope || !active) return
+          await nativeDefault.saveSelection({ provider: MODEL_HUB_PROVIDER, model: hubRoute })
+          await store.write('active-account-default', currentScope)
+          return
+        }
+        if (hubCatalogFailed && nativeDefault.currentSelection()?.provider === MODEL_HUB_PROVIDER) {
+          // Do not roll back an active Model Hub default on a transient catalog fetch failure.
+          return
+        }
+        const settings = await service.accountModels(currentScope)
+        if (!active || await scope() !== currentScope) return
+        const route = settings.enabled ? (settings.preferences.scenes.dsh || settings.preferences.default_route) : ''
+        const model = settings.enabled ? settings.models.find(model => model.route === route && !model.disabled) : undefined
         if (model) {
           if (!previous) await store.write(key, JSON.stringify(nativeDefault.currentSelection()))
           const selected = model.execution === 'cloud' ? { provider: ACCOUNT_MODEL_PROVIDER, model: model.route } : { provider: model.host_provider!, model: model.model_key }
           if (await scope() !== currentScope || !active) return
           await nativeDefault.saveSelection(selected)
           await store.write('active-account-default',currentScope)
-        } else if ((!route || route === 'system-default') && previous) {
+        } else if (previous && (!route || route === 'system-default' || (!hubCatalogFailed && nativeDefault.currentSelection()?.provider === MODEL_HUB_PROVIDER))) {
           if (await scope() !== currentScope || !active) return
           await nativeDefault.saveSelection(JSON.parse(previous) as import('@deepseek-ai/dsh-agent').ModelSelection)
           await store.delete(key)
@@ -128,7 +151,9 @@ export function registerAccountModelDefault(ctx: Context, service: ArkmeService,
       serial = serial.then(update, update).catch(() => undefined)
     }
     sync()
-    const stop = service.onAccountModelsChanged(sync), stopScope = service.accountScope.subscribe(sync)
-    defaults.effect(() => () => { active = false; stop(); stopScope() }, 'dsh-arkme: account model default selection')
+    const stop = service.onAccountModelsChanged(sync)
+    const stopHub = typeof service.onModelHubChanged === 'function' ? service.onModelHubChanged(sync) : () => undefined
+    const stopScope = service.accountScope.subscribe(sync)
+    defaults.effect(() => () => { active = false; stop(); stopHub(); stopScope() }, 'dsh-arkme: account model default selection')
   })
 }

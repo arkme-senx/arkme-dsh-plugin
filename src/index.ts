@@ -4,6 +4,8 @@ import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { AccountModelConnector } from './account-model-connector.js'
 import { registerAccountModelAdapter,registerAccountModelDefault } from './account-model-adapter.js'
+import { registerModelHubChatAdapter } from './model-hub-adapter.js'
+import { registerModelHubCapabilitiesContext, registerModelHubTools } from './model-hub-tools.js'
 import type {} from '@deepseek-ai/dsh-host-directory-picker'
 import {createScreenshotEditorRoutes} from './screenshot-editor-route.js'
 import { RealtimeDictationSocket } from './realtime-dictation-socket.js'
@@ -507,6 +509,7 @@ export function apply(ctx: Context, config: Config): void {
     modelCtx.on('llm/stream',(options,next)=>connector.observe(options,next))
     const funding = registerManagedTurnFunding(modelCtx, config.intelligentBaseUrl)
  registerAccountModelAdapter(modelCtx,service,config.intelligentBaseUrl,scope)
+    registerModelHubChatAdapter(modelCtx, service, config.intelligentBaseUrl, scope)
     registerManagedAiProvider(modelCtx, {
       intelligentBaseUrl: config.intelligentBaseUrl,
       credentialOwner: service,
@@ -541,6 +544,13 @@ export function apply(ctx: Context, config: Config): void {
   registerArkmeTools(ctx, service, config.toolProfile, {
     currentAccount: async () => (await sessionStore.read())?.userId,
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
+  })
+  registerModelHubTools(ctx, service, config.toolProfile)
+  registerModelHubCapabilitiesContext(ctx as never, {
+    currentUserId: currentAccountUserId,
+    readCapabilities: signal => service.modelHubArkoCapabilities(undefined, signal),
+    onAccountChange: listener => service.accountScope.subscribe(listener),
+    onModelHubChanged: listener => service.onModelHubChanged(listener),
   })
   const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
     extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(

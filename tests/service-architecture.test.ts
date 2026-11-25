@@ -26,6 +26,9 @@ const expectedPublicMethods = [
   'attachModelDirectoryReader', 'modelDirectory',
   'attachModelConnectorEnroller', 'enrollModelConnector', 'onAccountModelsChanged',
   'accountModels', 'saveAccountModel', 'accountModelPreferences', 'disableAccountModel', 'accountModelUsage', 'accountModelHostRequest',
+  'onModelHubChanged', 'modelHubCatalog', 'saveModelHubPlatform', 'deleteModelHubPlatform', 'testModelHubPlatform', 'identifyModelHubKey',
+  'saveModelHubCustomModel', 'deleteModelHubCustomModel', 'saveModelHubPreferences', 'applyModelHubMigration', 'modelHubArkoCapabilities',
+  'executeModelHubMedia', 'queryModelHubMediaJobs', 'cancelModelHubMediaJob',
   'recordingVoiceTriggers', // Included by the latest dev voice-trigger feature.
   'registerRecordingImportStrategies', // Internal native-upload strategy handoff; no SDK method.
   'dataExport', 'dataExportRangePreview', 'dataExportSaved',
@@ -176,7 +179,7 @@ const expectedServiceFiles = [
   'private-group-create-service.ts',
   'chat-thought-service.ts', 'record-thought-service.ts', 'thought-realtime-service.ts', 'thought-continuation-service.ts',
   'public-social-service.ts',
-  'model-directory-contract.ts', 'model-directory-service.ts',
+  'model-directory-contract.ts', 'model-directory-service.ts', 'model-hub-service.ts',
   'composer-document.ts',
   'conversation-location-service.ts',
   'recording-voice-trigger-service.ts',

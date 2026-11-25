@@ -71,7 +71,7 @@ function CommonPreferences({ preferences }: { preferences: Preferences }) {
   </div>
 }
 
-export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, workBuddyGrant, modelTab = 'official' }: {
+export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, workBuddyGrant, modelTab = 'hub' }: {
   section: Section; preferences: Preferences; onClose(): void; onSelect(section: Section): void; workBuddyGrant?: WorkBuddyGrantTarget | undefined; modelTab?: ModelSettingsTab
 }) {
   useArkmeLocale()
@@ -90,7 +90,7 @@ export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, w
           data-arkme-feedback="neutral" onClick={onClose} /></div>
         <div className="arkme-settings-dialog-content" ref={content}>
         {section === 'arkme-account' && <ArkmeSettingsSurface workBuddyGrant={workBuddyGrant} />}
-        {section === 'arkme-models' && <ArkmeModelSettings initialTab={modelTab} />}
+        {section === 'arkme-models' && <ArkmeModelSettings initialTab={modelTab} onOpenUsageAndPoints={() => onSelect('arkme-usage')} />}
         {section === 'arkme-usage' && <ArkmeAccountUsageSettings />}
         {section === 'arkme-data' && <ArkmeDataManagementSettings />}
         {section === 'general' && <><CommonPreferences preferences={preferences} /><ArkmeSettingsSurface view="general" /></>}
@@ -104,11 +104,11 @@ export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, w
 function SettingsHost({ preferences }: { preferences: Preferences }) {
   const [section, setSection] = useState<Section>()
   const [workBuddyGrant, setWorkBuddyGrant] = useState<WorkBuddyGrantTarget>()
-  const [modelTab, setModelTab] = useState<ModelSettingsTab>('official')
+  const [modelTab, setModelTab] = useState<ModelSettingsTab>('hub')
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
   const account = auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : undefined
   const timeZone = useArkmeEffectiveTimeZone()
-  useEffect(() => arkmeUi.bindSettingsOpener(next => { setWorkBuddyGrant(undefined); setModelTab('official'); setSection(next ?? 'arkme-account') }), [])
+  useEffect(() => arkmeUi.bindSettingsOpener(next => { setWorkBuddyGrant(undefined); setModelTab('hub'); setSection(next ?? 'arkme-account') }), [])
   useEffect(() => {
     const open = (event: Event) => {
       if ((event as CustomEvent<{accountScope?: string}>).detail?.accountScope !== account || !account) return
@@ -148,7 +148,7 @@ function SettingsHost({ preferences }: { preferences: Preferences }) {
   }, [account, timeZone])
   return section === undefined ? null : <ArkmeSettingsDialog section={section} preferences={preferences}
     modelTab={modelTab} workBuddyGrant={workBuddyGrant}
-    onSelect={next => { setWorkBuddyGrant(undefined); setModelTab('official'); setSection(next) }}
+    onSelect={next => { setWorkBuddyGrant(undefined); setModelTab('hub'); setSection(next) }}
     onClose={() => { setWorkBuddyGrant(undefined); setSection(undefined) }} />
 }
 
