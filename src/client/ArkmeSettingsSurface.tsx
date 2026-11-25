@@ -40,7 +40,7 @@ import { ArkmeAboutProduct, ArkmeAboutDetails } from './ArkmeAboutDetails.js'
 import type { ArkmeAppUpdateSnapshot } from './app-update-store.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { arkmeAuthStore } from './auth-store.js'
-import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
+import { isArkmeWebRuntimeMode, useDesktopDshEngine } from './desktop-engine-store.js'
 import {
   arkmeDesktopNotifications,
   type ArkmeDesktopNotificationPermission,
@@ -1038,6 +1038,37 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
     }
   }
 
+  const dshEngine = useDesktopDshEngine()
+  const [dshEngineBusy, setDshEngineBusy] = useState(false)
+  const [dshEngineFeedback, setDshEngineFeedback] = useState('')
+  const dshEngineStateKey = `${dshEngine.status}:${String(dshEngine.lazy)}:${String(dshEngine.warmupScheduled ?? false)}`
+  useEffect(() => {
+    setDshEngineFeedback('')
+  }, [dshEngineStateKey])
+  const runDshEngineAction = async (action: () => Promise<void>, pendingFeedback?: string, doneFeedback?: string) => {
+    if (dshEngineBusy) return
+    setDshEngineBusy(true)
+    setDshEngineFeedback(pendingFeedback ?? '')
+    try {
+      await action()
+      setDshEngineFeedback(doneFeedback ?? '')
+    } catch (caught) {
+      setDshEngineFeedback(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setDshEngineBusy(false)
+    }
+  }
+  const dshEngineStatusText = (() => {
+    const quarantinedSuffix = dshEngine.quarantinedPackages && dshEngine.quarantinedPackages.length > 0
+      ? tr(' · 已隔离扩展：{v0}', { v0: dshEngine.quarantinedPackages.join('、') })
+      : ''
+    if (dshEngine.status === 'ready') return `${tr('运行中 · 本机文件、终端与创造模式已就绪')}${quarantinedSuffix}`
+    if (dshEngine.status === 'starting') return `${tr('正在后台启动…（不影响云端 Arko 与聊天）')}${quarantinedSuffix}`
+    if (dshEngine.status === 'failed') return `${tr('启动异常 · 已与主程序隔离，日常使用不受影响')}${quarantinedSuffix}`
+    if (dshEngine.warmupScheduled) return `${tr('即将自动后台预热（启动优先保障主界面秒开）')}${quarantinedSuffix}`
+    return `${tr('按需待机 · 当前零内存占用，进入「本机电脑」时自动启动')}${quarantinedSuffix}`
+  })()
+
   return <div ref={surfaceRef} className="arkme-redesign-settings-surface" data-arkme-settings-surface data-arkme-settings-view={view} aria-label={tr("Arkme 设置")}>
     <div className="arkme-redesign-settings-shell">
       {view === 'account' && <>
@@ -1120,6 +1151,47 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
         />
         <ArkmeScreenshotShortcutSetting />
       </SettingsGroup>
+
+      {dshEngine.runtimeMode === 'desktop-upright' && <SettingsGroup title={tr("本机电脑引擎（DSH）")} id="arkme-settings-dsh-engine">
+        <SettingsRow
+          title={tr("引擎状态")}
+          description={dshEngineFeedback !== '' ? `${dshEngineFeedback} · ${dshEngineStatusText}` : dshEngineStatusText}
+        />
+        <ArkmeSettingsToggleRow
+          title={tr("启动时自动后台预热本机引擎")}
+          description={dshEngine.canConfigureLazy === true
+            ? tr("开启后在桌面端首屏渲染完成约 2 秒后静默预热；关闭后仅在进入「本机电脑」或创造模式时按需启动，进一步降低内存占用")
+            : tr("当前桌面端版本暂不支持修改本机引擎预热设置，请更新客户端后重试")}
+          checked={!dshEngine.lazy}
+          busy={dshEngineBusy}
+          disabled={dshEngine.canConfigureLazy !== true}
+          onChange={enabled => {
+            void runDshEngineAction(
+              () => dshEngine.setLazy(!enabled),
+              undefined,
+              enabled ? tr('已开启首屏后静默预热') : tr('已切换为纯按需启动模式'),
+            )
+          }}
+        />
+        {dshEngine.status === 'idle' && <SettingsRow
+          title={tr("立即启动本机电脑引擎")}
+          description={tr("手动启动 DSH 以使用本机文件、终端与 Cordis 创造模式")}
+          disabled={dshEngineBusy}
+          onClick={() => { void runDshEngineAction(dshEngine.start, tr('正在启动本机电脑引擎…')) }}
+        />}
+        {dshEngine.status !== 'idle' && <SettingsRow
+          title={tr("重启本机电脑引擎")}
+          description={tr("仅重启后台 DSH 进程，不影响当前 Arko 对话与聊天窗口")}
+          disabled={dshEngineBusy}
+          onClick={() => { void runDshEngineAction(dshEngine.restart, tr('正在重启本机电脑引擎…')) }}
+        />}
+        {dshEngine.status === 'failed' && <SettingsRow
+          title={tr("安全模式启动（隔离故障插件）")}
+          description={tr("自动隔离引发崩溃的第三方 Cordis 插件并重新启动 DSH")}
+          disabled={dshEngineBusy}
+          onClick={() => { void runDshEngineAction(dshEngine.repairSafeMode, tr('正在以安全模式恢复本机引擎…')) }}
+        />}
+      </SettingsGroup>}
 
       {authenticated && authenticatedUserId !== undefined ? <SettingsGroup title={tr("隐私与权限")}>
         {authenticatedAccountKey && <ArkmeReactionHistoryLock key={authenticatedAccountKey} scope={authenticatedAccountKey} />}

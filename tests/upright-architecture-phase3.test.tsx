@@ -10,9 +10,18 @@ import {
 } from '../src/client/arkme-shell-slots.js'
 import { ArkmeDshEnginePanel } from '../src/client/ArkmeDshEnginePanel.js'
 import { ArkoHomeHero } from '../src/client/ArkmeArkoHomeChrome.js'
-import type { ArkmeDesktopEngineBridge, DesktopDshEngineState } from '../src/client/desktop-engine-store.js'
+import { ArkmeSettingsSurface } from '../src/client/ArkmeSettingsSurface.js'
+import { ArkmeStartupAuthGateView } from '../src/client/ArkmeStartupAuthGate.js'
+import {
+  getDesktopDshEngineState,
+  setDesktopDshEngineLazy,
+  type ArkmeDesktopEngineBridge,
+  type DesktopDshEngineState,
+} from '../src/client/desktop-engine-store.js'
+import { connectArkmeLocale } from '../src/client/locale.js'
 
-;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean; __ARKME_SKIP_STANDALONE_AUTO_MOUNT__?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+;(globalThis as { __ARKME_SKIP_STANDALONE_AUTO_MOUNT__?: boolean }).__ARKME_SKIP_STANDALONE_AUTO_MOUNT__ = true
 
 let mountedRoot: Root | undefined
 let mountedContainer: HTMLDivElement | undefined
@@ -207,5 +216,124 @@ describe('Phase 3 Upright Architecture — DSH Engine Recovery Panel & Home Tele
       for (const listener of listeners) listener(currentState)
     })
     expect(container.textContent).toContain('本机 dsh 就绪')
+  })
+
+  it('surfaces deferred warmup state, quarantined plugins, and setLazy bridge calls', async () => {
+    const setLazySpy = vi.fn(async () => undefined)
+    win.arkmeDesktopEngine = {
+      getState: () => ({ upright: true, status: 'idle', lazy: false, warmupScheduled: true }),
+      onState: () => () => undefined,
+      start: async () => undefined,
+      restart: async () => undefined,
+      repairSafeMode: async () => undefined,
+      setLazy: setLazySpy,
+    }
+    await setDesktopDshEngineLazy(true)
+    expect(setLazySpy).toHaveBeenCalledWith(true)
+
+    const container = mountNode(<ArkmeDshEnginePanel
+      engine={{
+        upright: true,
+        status: 'idle',
+        lazy: false,
+        warmupScheduled: true,
+        quarantinedPackages: ['broken-cordis-plugin'],
+      }}
+      onStart={async () => undefined}
+      onRestart={async () => undefined}
+      onRepairSafeMode={async () => undefined}
+      onReturnHome={() => undefined}
+    />)
+    expect(container.textContent).toContain('即将后台预热本机电脑引擎')
+    expect(container.textContent).toContain('broken-cordis-plugin')
+  })
+
+  it('renders DesktopArkoHomeSkeleton as checkingFallback without layout text flash while preserving status role', async () => {
+    const { DesktopArkoHomeSkeleton } = await import('../src/client/standalone-shell.js')
+    const container = mountNode(<ArkmeStartupAuthGateView
+      screen="checking"
+      error=""
+      busy={false}
+      onRetry={() => undefined}
+      checkingFallback={<DesktopArkoHomeSkeleton statusText="正在确认登录状态…" />}
+    />)
+    expect(container.querySelector('[data-arkme-boot-skeleton="true"]')).not.toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('正在确认登录状态…')
+  })
+
+  it('rejects setLazy and disables warmup toggle on older desktop hosts without setLazy (Codex F1)', async () => {
+    win.arkmeDesktopEngine = {
+      getState: () => ({ upright: true, status: 'idle', lazy: false, warmupScheduled: true }),
+      onState: () => () => undefined,
+      start: async () => undefined,
+      restart: async () => undefined,
+      repairSafeMode: async () => undefined,
+    }
+    expect(getDesktopDshEngineState().canConfigureLazy).toBe(false)
+    await expect(setDesktopDshEngineLazy(true)).rejects.toThrow('暂不支持修改本机引擎预热设置')
+
+    const container = mountNode(<ArkmeSettingsSurface view="general" />)
+    const engineGroup = container.querySelector('#arkme-settings-dsh-engine')
+    expect(engineGroup).not.toBeNull()
+    const toggle = engineGroup!.querySelector<HTMLButtonElement>('button[role="switch"]')
+    expect(toggle?.disabled).toBe(true)
+    expect(engineGroup!.textContent).toContain('请更新客户端后重试')
+  })
+
+  it('renders localized English DSH engine settings and panel copy when locale is en (Codex F2)', () => {
+    let activeLocale = 'en'
+    const listeners = new Set<() => void>()
+    const disconnect = connectArkmeLocale({
+      getLocale: () => ({ active: activeLocale }),
+      subscribe: listener => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    })
+    try {
+      win.arkmeDesktopEngine = {
+        getState: () => ({
+          upright: true,
+          status: 'failed',
+          lazy: false,
+          quarantinedPackages: ['bad-ext'],
+        }),
+        onState: () => () => undefined,
+        start: async () => undefined,
+        restart: async () => undefined,
+        repairSafeMode: async () => undefined,
+        setLazy: async () => undefined,
+      }
+      const settingsContainer = mountNode(<ArkmeSettingsSurface view="general" />)
+      const engineGroup = settingsContainer.querySelector('#arkme-settings-dsh-engine')
+      expect(engineGroup).not.toBeNull()
+      const settingsText = engineGroup!.textContent ?? ''
+      expect(settingsText).toContain('Local computer engine (DSH)')
+      expect(settingsText).toContain('Auto-warm local engine after startup')
+      expect(settingsText).toContain('Restart local computer engine')
+      expect(settingsText).toContain('Start in safe mode (quarantine faulty plugins)')
+      expect(settingsText).toContain('Quarantined extensions: bad-ext')
+      expect(settingsText).not.toMatch(/[\u4e00-\u9fff]/)
+
+      const panelContainer = mountNode(<ArkmeDshEnginePanel
+        engine={{
+          upright: true,
+          status: 'idle',
+          lazy: false,
+          warmupScheduled: true,
+          quarantinedPackages: ['bad-ext'],
+        }}
+        onStart={async () => undefined}
+        onRestart={async () => undefined}
+        onRepairSafeMode={async () => undefined}
+        onReturnHome={() => undefined}
+      />)
+      expect(panelContainer.textContent).toContain('Local computer engine (DSH) warm-up scheduled')
+      expect(panelContainer.textContent).toContain('Safely quarantined faulty extensions: bad-ext')
+    } finally {
+      activeLocale = 'zh-CN'
+      for (const listener of listeners) listener()
+      disconnect()
+    }
   })
 })

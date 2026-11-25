@@ -11,6 +11,7 @@ import { ArkmeAccountSessionOwner } from '../src/account-session-owner.js'
 import { ArkmeChatRealtimeRuntime } from '../src/chat-realtime.js'
 import {
   parseStandaloneCoreCliArgs,
+  resolveDesktopPreloadChunks,
   startArkmeStandaloneCore,
   type StandaloneCoreHandle,
 } from '../src/standalone-core.js'
@@ -903,5 +904,57 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
     }
     expect(healthAfter.activeWebSessions).toBe(0)
     expect(existsSync(join(dir, 'sessions'))).toBe(false)
+  })
+
+  it('emits modulepreload links for core workspace chunks only in desktop mode while keeping boot theme zero-flash in both modes', async () => {
+    expect(resolveDesktopPreloadChunks([
+      'cpp-Dmf-DZZl.js',
+      'arkme-theme-DQKhCpN1.js',
+      'StandaloneAuthenticatedWorkspace-B9WRddwb.js',
+      'arkme-shell-slots-B58uDXXp.js',
+    ])).toEqual([
+      'StandaloneAuthenticatedWorkspace-B9WRddwb.js',
+      'arkme-shell-slots-B58uDXXp.js',
+      'arkme-theme-DQKhCpN1.js',
+    ])
+
+    const dir = mkdtempSync(join(tmpdir(), 'arkme-desktop-preload-'))
+    tempDirs.push(dir)
+    const stubFetch: FetchLike = async () => new Response(JSON.stringify({ code: 0 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+    const desktopHandle = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: dir,
+      stateDirectory: join(dir, 'desktop'),
+      webMode: false,
+      fetchImpl: stubFetch,
+    })
+    activeHandles.push(desktopHandle)
+    const webHandle = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: dir,
+      stateDirectory: join(dir, 'web'),
+      webMode: true,
+      cookieSecret: 'test-preload-secret',
+      fetchImpl: stubFetch,
+    })
+    activeHandles.push(webHandle)
+
+    const desktopHtml = (await rawHttpRequest(desktopHandle.url)).body.toString('utf8')
+    const webHtml = (await rawHttpRequest(webHandle.url)).body.toString('utf8')
+
+    expect(desktopHtml).toContain('data-arkme-boot-theme')
+    expect(desktopHtml).toContain('var(--dsw-alias-bg-base,#15171b)')
+    expect(webHtml).toContain('data-arkme-boot-theme')
+    expect(webHtml).not.toContain('rel="modulepreload"')
+    if (existsSync(join(process.cwd(), 'lib', 'standalone-chunks'))) {
+      expect(desktopHtml).toContain('rel="modulepreload"')
+      expect(desktopHtml).toContain('StandaloneAuthenticatedWorkspace-')
+    }
+    await desktopHandle.close()
+    await webHandle.close()
+    await new Promise(resolve => setTimeout(resolve, 50))
   })
 })

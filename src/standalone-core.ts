@@ -317,16 +317,45 @@ function readOptionalStandaloneChunks(): Map<string, PreparedStaticAsset> {
   return chunks
 }
 
-function renderStandaloneShellHtml(hasCss: boolean, webMode: boolean): string {
+const DESKTOP_PRELOAD_CHUNK_PATTERNS = [
+  /^StandaloneAuthenticatedWorkspace-[A-Za-z0-9._-]+\.js$/,
+  /^arkme-shell-slots-[A-Za-z0-9._-]+\.js$/,
+  /^arkme-theme-[A-Za-z0-9._-]+\.js$/,
+] as const
+
+export function resolveDesktopPreloadChunks(chunkNames: Iterable<string>): string[] {
+  const all = [...chunkNames]
+  const selected: string[] = []
+  for (const pattern of DESKTOP_PRELOAD_CHUNK_PATTERNS) {
+    const match = all.find(name => pattern.test(name))
+    if (match && !selected.includes(match)) selected.push(match)
+  }
+  return selected
+}
+
+function renderStandaloneShellHtml(
+  hasCss: boolean,
+  webMode: boolean,
+  desktopPreloadChunks: readonly string[] = [],
+): string {
   const webModeScript = webMode ? '  <script>window.__ARKME_WEB_MODE__=true;</script>\n' : ''
+  const preloadLinks = !webMode && desktopPreloadChunks.length > 0
+    ? desktopPreloadChunks
+      .map(chunk => `  <link rel="modulepreload" href="/arkme-standalone/standalone-chunks/${chunk}" />`)
+      .join('\n') + '\n'
+    : ''
+  const bootThemeStyle = `<style>html,body,#arkme-standalone-root{margin:0;padding:0;width:100%;height:100%;background:var(--dsw-alias-bg-base,#ffffff);color:var(--dsw-alias-label-primary,#17191c);}@media(prefers-color-scheme:dark){html:not([data-arkme-boot-theme="light"]),html:not([data-arkme-boot-theme="light"]) body,html:not([data-arkme-boot-theme="light"]) #arkme-standalone-root{background:var(--dsw-alias-bg-base,#15171b);color:var(--dsw-alias-label-primary,#eceff4);}}html[data-arkme-boot-theme="dark"],html[data-arkme-boot-theme="dark"] body,html[data-arkme-boot-theme="dark"] #arkme-standalone-root{background:var(--dsw-alias-bg-base,#15171b);color:var(--dsw-alias-label-primary,#eceff4);}</style>`
+  const bootThemeScript = `<script>(function(){try{var p=localStorage.getItem('dsh:theme');var d=p==='dark'||(p!=='light'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-arkme-boot-theme',d?'dark':'light');document.documentElement.style.colorScheme=d?'dark':'light';}catch(e){}})();</script>`
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>即我</title>
+  ${bootThemeStyle}
+  ${bootThemeScript}
   ${hasCss ? '<link rel="stylesheet" href="/arkme-standalone/shell.css" />' : ''}
-</head>
+${preloadLinks}</head>
 <body>
   <div id="arkme-standalone-root"></div>
 ${webModeScript}  <script type="module" src="/arkme-standalone/shell.js"></script>
@@ -882,8 +911,9 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   const shellJsAsset = prepareStaticAsset(shellJsRaw, 'application/javascript; charset=utf-8')
   const shellCssAsset = prepareStaticAsset(shellCssRaw, 'text/css; charset=utf-8')
   const shellChunkAssets = readOptionalStandaloneChunks()
+  const desktopPreloadChunks = webMode ? [] : resolveDesktopPreloadChunks(shellChunkAssets.keys())
   const screenshotEditor = readOptionalAsset('./screenshot-editor.js') ?? readOptionalAsset('../lib/screenshot-editor.js')
-  const htmlBytes = Buffer.from(renderStandaloneShellHtml(shellCssAsset !== undefined, webMode), 'utf8')
+  const htmlBytes = Buffer.from(renderStandaloneShellHtml(shellCssAsset !== undefined, webMode, desktopPreloadChunks), 'utf8')
   const statelessWebRoutes: RegisteredRoute[] = webMode
     ? [
       { kind: 'prefix', path: `${routePath}/game`, handler: createGameAssetHandler(`${routePath}/game`) },

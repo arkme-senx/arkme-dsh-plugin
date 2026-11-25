@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { tr } from './locale.js'
 
 export type DesktopDshEngineStatus = 'idle' | 'starting' | 'ready' | 'failed'
 export type ArkmeClientRuntimeMode = 'desktop-upright' | 'desktop-legacy' | 'web'
@@ -7,6 +8,8 @@ export interface DesktopDshEngineState {
   readonly upright: boolean
   readonly status: DesktopDshEngineStatus
   readonly lazy: boolean
+  readonly warmupScheduled?: boolean
+  readonly canConfigureLazy?: boolean
   readonly runtimeMode?: ArkmeClientRuntimeMode
   readonly localDshSupported?: boolean
   readonly url?: string
@@ -20,6 +23,7 @@ export interface ArkmeDesktopEngineBridge {
   start(): Promise<void>
   restart(): Promise<void>
   repairSafeMode(): Promise<void>
+  setLazy?(lazy: boolean): Promise<DesktopDshEngineState | void>
 }
 
 type EngineWindow = Window & {
@@ -52,13 +56,17 @@ export function isArkmeWebRuntimeMode(win: EngineWindow | undefined = typeof win
   return win.__ARKME_WEB_MODE__ === true && win.arkmeDesktop === undefined
 }
 
-function normalizeEngineState(raw: DesktopDshEngineState): DesktopDshEngineState {
+function normalizeEngineState(
+  raw: DesktopDshEngineState,
+  bridge?: ArkmeDesktopEngineBridge,
+): DesktopDshEngineState {
   const runtimeMode: ArkmeClientRuntimeMode = raw.runtimeMode
     ?? (raw.upright ? 'desktop-upright' : 'desktop-legacy')
   return {
     ...raw,
     runtimeMode,
     localDshSupported: raw.localDshSupported ?? (runtimeMode !== 'web'),
+    canConfigureLazy: raw.canConfigureLazy ?? (typeof bridge?.setLazy === 'function'),
   }
 }
 
@@ -70,7 +78,7 @@ function readBridge(): ArkmeDesktopEngineBridge | undefined {
 export function getDesktopDshEngineState(): DesktopDshEngineState {
   try {
     const bridge = readBridge()
-    if (bridge) return normalizeEngineState(bridge.getState())
+    if (bridge) return normalizeEngineState(bridge.getState(), bridge)
     if (isArkmeWebRuntimeMode()) return WEB_MODE_STATE
     return LEGACY_READY_STATE
   } catch {
@@ -90,18 +98,27 @@ export async function repairDesktopDshEngineSafeMode(): Promise<void> {
   await readBridge()?.repairSafeMode()
 }
 
+export async function setDesktopDshEngineLazy(lazy: boolean): Promise<void> {
+  const bridge = readBridge()
+  if (typeof bridge?.setLazy !== 'function') {
+    throw new Error(tr('当前桌面端版本暂不支持修改本机引擎预热设置，请更新客户端后重试'))
+  }
+  await bridge.setLazy(lazy)
+}
+
 export function useDesktopDshEngine(): DesktopDshEngineState & {
   start(): Promise<void>
   restart(): Promise<void>
   repairSafeMode(): Promise<void>
+  setLazy(lazy: boolean): Promise<void>
 } {
   const [state, setState] = useState<DesktopDshEngineState>(() => getDesktopDshEngineState())
 
   useEffect(() => {
     const bridge = readBridge()
     if (!bridge) return
-    setState(normalizeEngineState(bridge.getState()))
-    return bridge.onState(next => { setState(normalizeEngineState(next)) })
+    setState(normalizeEngineState(bridge.getState(), bridge))
+    return bridge.onState(next => { setState(normalizeEngineState(next, bridge)) })
   }, [])
 
   return {
@@ -109,5 +126,6 @@ export function useDesktopDshEngine(): DesktopDshEngineState & {
     start: startDesktopDshEngine,
     restart: restartDesktopDshEngine,
     repairSafeMode: repairDesktopDshEngineSafeMode,
+    setLazy: setDesktopDshEngineLazy,
   }
 }

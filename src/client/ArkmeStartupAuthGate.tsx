@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ArkmeAuthSnapshot } from '../types.js'
 import { ArkmeAuthChecking, useArkmeAuthFlow, type ArkmeAuthFlowController } from './arkme-auth-flow.js'
@@ -128,6 +128,7 @@ export function ArkmeStartupAuthGateView({
   onLogin = onRetry,
   flow,
   t = defaultArkmeLoginTranslate,
+  checkingFallback,
 }: {
   screen: ArkmeStartupGateScreen
   error: string
@@ -136,6 +137,7 @@ export function ArkmeStartupAuthGateView({
   onLogin?(): void
   flow?: ArkmeAuthFlowController
   t?: ArkmeLoginTranslate
+  checkingFallback?: ReactNode
 }) {
   if (screen === 'authenticated') return null
   if (screen === 'login' && flow !== undefined) return <ArkmeLogin {...flow.loginProps} />
@@ -150,6 +152,7 @@ export function ArkmeStartupAuthGateView({
       </section>
     </div>
   }
+  if (checkingFallback !== undefined) return <>{checkingFallback}</>
   return <ArkmeAuthChecking
     error=""
     busy={busy}
@@ -159,9 +162,11 @@ export function ArkmeStartupAuthGateView({
   />
 }
 
-export type ArkmeStartupAuthGateProps = PropsLocale<typeof ARKME_LOGIN_LOCALE_NAMESPACE>
+export type ArkmeStartupAuthGateProps = PropsLocale<typeof ARKME_LOGIN_LOCALE_NAMESPACE> & {
+  checkingFallback?: ReactNode
+}
 
-export function ArkmeStartupAuthGate({ t }: ArkmeStartupAuthGateProps) {
+export function ArkmeStartupAuthGate({ t, checkingFallback }: ArkmeStartupAuthGateProps) {
   const flow = useArkmeAuthFlow({}, t)
   const [loginRequested, setLoginRequested] = useState(false)
   const screen = startupAuthGateScreen(flow.auth, flow.error, loginRequested)
@@ -204,6 +209,7 @@ export function ArkmeStartupAuthGate({ t }: ArkmeStartupAuthGateProps) {
       onLogin={() => { enterStartupLogin(flow.loginProps, () => { setLoginRequested(true) }) }}
       flow={flow}
       t={t}
+      {...(checkingFallback === undefined ? {} : { checkingFallback })}
     />
   </div>
 }

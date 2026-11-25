@@ -120,7 +120,129 @@ html, body, #arkme-standalone-root {
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
+@keyframes arkme-boot-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.85; }
+}
+.arkme-boot-skeleton {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+}
+.arkme-boot-rail {
+  width: 56px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 46px 0 18px;
+  background: var(--dsw-specific-sidebar-fill);
+  border-right: 1px solid var(--dsw-alias-border-l1);
+  box-sizing: border-box;
+}
+.arkme-boot-rail-dot {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: var(--dsw-alias-fill-secondary);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-list {
+  width: 248px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 14px;
+  background: var(--dsw-alias-bg-layer-1);
+  border-right: 1px solid var(--dsw-alias-border-l1);
+  box-sizing: border-box;
+}
+.arkme-boot-card {
+  height: 56px;
+  border-radius: 14px;
+  background: var(--dsw-alias-bg-layer-2);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-row {
+  height: 44px;
+  border-radius: 11px;
+  background: var(--dsw-alias-fill-secondary);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-stage {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: 32px;
+  box-sizing: border-box;
+}
+.arkme-boot-headline {
+  width: min(260px, 50%);
+  height: 28px;
+  border-radius: 10px;
+  background: var(--dsw-alias-fill-secondary);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-composer {
+  width: min(680px, 92%);
+  height: 116px;
+  border-radius: 20px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-specific-input-major);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .arkme-boot-rail-dot,
+  .arkme-boot-card,
+  .arkme-boot-row,
+  .arkme-boot-headline,
+  .arkme-boot-composer {
+    animation: none;
+  }
+}
 `
+
+export function DesktopArkoHomeSkeleton({ statusText }: { statusText: string }) {
+  return <div className="arkme-boot-skeleton" data-arkme-boot-skeleton="true">
+    <div className="arkme-boot-rail" aria-hidden="true">
+      <span className="arkme-boot-rail-dot" />
+      <span className="arkme-boot-rail-dot" />
+      <span className="arkme-boot-rail-dot" />
+      <span className="arkme-boot-rail-dot" />
+    </div>
+    <div className="arkme-boot-list" aria-hidden="true">
+      <div className="arkme-boot-card" />
+      <div className="arkme-boot-row" />
+      <div className="arkme-boot-row" />
+      <div className="arkme-boot-row" />
+      <div className="arkme-boot-row" />
+    </div>
+    <div className="arkme-boot-stage" aria-hidden="true">
+      <div className="arkme-boot-headline" />
+      <div className="arkme-boot-composer" />
+    </div>
+    <span className="arkme-boot-sr-only" role="status">{statusText}</span>
+  </div>
+}
 
 const loadingFallbackStyle: CSSProperties = {
   width: '100%',
@@ -203,6 +325,7 @@ export function createStandalonePreferences(): {
     if (typeof document === 'undefined') return
     if (resolved === 'dark') document.body.setAttribute('data-ds-dark-theme', 'dark')
     else document.body.removeAttribute('data-ds-dark-theme')
+    document.documentElement.setAttribute('data-arkme-boot-theme', resolved)
     document.documentElement.style.colorScheme = resolved
   }
 
@@ -311,18 +434,29 @@ export function StandaloneApp({
     return startArkmeAuthRevalidation()
   }, [shouldMountWorkspace])
 
+  // In Desktop upright mode, eagerly warm the workspace chunk at t=0 in parallel with auth.status
+  // so signed-in Desktop users never hit a second loading flash after auth resolves.
+  useEffect(() => {
+    if (webMode) return
+    void loadAuthenticatedWorkspace().catch(() => undefined)
+  }, [webMode])
+
   const authResolvedUnauthenticated = gateEnabled && !authenticated && authState.auth !== undefined
   useEffect(() => {
-    if (!authResolvedUnauthenticated || isSaveDataEnabled()) return
+    if (!webMode || !authResolvedUnauthenticated || isSaveDataEnabled()) return
     const timer = window.setTimeout(() => {
       void loadAuthenticatedWorkspace().catch(() => undefined)
     }, 1500)
     return () => { window.clearTimeout(timer) }
-  }, [authResolvedUnauthenticated])
+  }, [webMode, authResolvedUnauthenticated])
 
-  const workspaceFallback = <div style={loadingFallbackStyle} role="status">
-    {locale === 'en' ? 'Loading Arkme workspace…' : '正在加载即我工作台…'}
-  </div>
+  const workspaceLoadingLabel = locale === 'en' ? 'Loading Arkme workspace…' : '正在加载即我工作台…'
+  const workspaceFallback = webMode
+    ? <div style={loadingFallbackStyle} role="status">{workspaceLoadingLabel}</div>
+    : <DesktopArkoHomeSkeleton statusText={workspaceLoadingLabel} />
+  const desktopCheckingFallback = webMode
+    ? undefined
+    : <DesktopArkoHomeSkeleton statusText={loginT('gate.checking')} />
 
   return <div
     data-slot="root"
@@ -346,7 +480,10 @@ export function StandaloneApp({
       />}
 
     {gateEnabled && <div data-shell-overlay="true" style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 1000 }}>
-      <ArkmeStartupAuthGate t={loginT} />
+      <ArkmeStartupAuthGate
+        t={loginT}
+        {...(desktopCheckingFallback === undefined ? {} : { checkingFallback: desktopCheckingFallback })}
+      />
       {webMode && !authenticated && <button
         type="button"
         data-arkme-web-locale-toggle="true"

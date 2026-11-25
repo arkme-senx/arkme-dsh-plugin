@@ -146,6 +146,8 @@ export function ArkmeDshEnginePanel({
   const isWebMode = engine.runtimeMode === 'web'
   const isFailed = !isWebMode && engine.status === 'failed'
   const isStarting = !isWebMode && engine.status === 'starting'
+  const isWarmupScheduled = !isWebMode && engine.status === 'idle' && engine.warmupScheduled === true
+  const quarantinedPackages = engine.quarantinedPackages ?? []
 
   return <div style={styles.root} data-arkme-owned="dsh-engine-panel" data-arkme-dsh-engine-status={isWebMode ? 'web' : engine.status}>
     <section style={styles.card}>
@@ -161,6 +163,8 @@ export function ArkmeDshEnginePanel({
               ? tr('本机电脑引擎（DSH）启动异常')
               : isStarting
               ? tr('正在后台启动本机电脑引擎（DSH）…')
+              : isWarmupScheduled
+              ? tr('即将后台预热本机电脑引擎（DSH）')
               : tr('按需启动本机电脑引擎（DSH）')}
           </h3>
           <p style={styles.subtitle}>
@@ -170,6 +174,8 @@ export function ArkmeDshEnginePanel({
               ? tr('DSH 引擎或第三方 Cordis 插件遇到兼容/加载问题，已自动与即我主程序隔离。')
               : isStarting
               ? tr('本机文件操作、终端与创造模式需要 DSH 引擎，就绪后将自动切入工作台。')
+              : isWarmupScheduled
+              ? tr('即我主壳已优先秒开，本机引擎将在首屏稳定后自动预热；你也可以立刻手动启动。')
               : tr('即我主壳已独立秒开；点击下方按钮即可按需激活本机 DSH 与 Cordis 创造模式。')}
           </p>
         </div>
@@ -177,6 +183,10 @@ export function ArkmeDshEnginePanel({
 
       {isFailed && engine.error && <div style={styles.errorBox} data-arkme-dsh-engine-error="true">
         {engine.error}
+      </div>}
+
+      {!isWebMode && quarantinedPackages.length > 0 && <div style={styles.reassurance} data-arkme-dsh-quarantined="true">
+        {tr('已安全隔离异常扩展：{v0}', { v0: quarantinedPackages.join('、') })}
       </div>}
 
       <div style={styles.reassurance}>
