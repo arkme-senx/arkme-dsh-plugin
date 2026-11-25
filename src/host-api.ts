@@ -1509,6 +1509,11 @@ export async function dispatchArkmeHostOperation(
       modelHubPayload<import('./model-hub.js').ModelHubPlatformTestRequest>(params),
       requestSignal,
     )
+    case 'models.hub.platform.identifyKey': return await service.identifyModelHubKey(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubIdentifyKeyRequest>(params),
+      requestSignal,
+    )
     case 'models.hub.platform.delete': return await service.deleteModelHubPlatform(
       stringParam(params, 'expectedAccountScope'),
       modelHubPayload<import('./model-hub.js').ModelHubPlatformDeleteRequest>(params),

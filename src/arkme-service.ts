@@ -538,6 +538,9 @@ export class ArkmeService {
   async testModelHubPlatform(scope: string, input: import('./model-hub.js').ModelHubPlatformTestRequest, signal?: AbortSignal) {
     return await new ModelHubService(this.runtime).testPlatform(scope, input, signal)
   }
+  async identifyModelHubKey(scope: string, input: import('./model-hub.js').ModelHubIdentifyKeyRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).identifyKey(scope, input, signal)
+  }
   async deleteModelHubPlatform(scope: string, input: import('./model-hub.js').ModelHubPlatformDeleteRequest, signal?: AbortSignal) {
     const result = await new ModelHubService(this.runtime).deletePlatform(scope, input, signal)
     this.notifyModelHubChanged()

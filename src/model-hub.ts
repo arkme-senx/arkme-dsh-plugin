@@ -147,9 +147,33 @@ export interface ModelHubPlatformDeleteRequest {
   platform: ModelHubPlatformId
 }
 
+export interface ModelHubIdentifyKeyRequest {
+  api_key: string
+  canonical_id?: string
+}
+
+export interface ModelHubIdentifyKeyUnlockedModel {
+  canonical_id: string
+  display_name: string
+  primary_category: string
+}
+
+export interface ModelHubIdentifyKeyResponse {
+  matched: boolean
+  match_kind?: 'cloud_platform' | 'model_direct'
+  platform?: string
+  platform_name?: string
+  region?: string
+  direct_base_url?: string
+  direct_upstream_model?: string
+  unlocked_models: ModelHubIdentifyKeyUnlockedModel[]
+  message: string
+}
+
 export interface ModelHubCustomModelSaveRequest {
   expected_revision: number
   uid?: string
+  canonical_id?: string
   name: string
   category: string
   platform: string
@@ -442,10 +466,45 @@ export function modelHubSlotForCustomModel(
     ?? ordered.find(slot => slot.category === custom.category)
 }
 
+export function modelHubHasOfficialPoints(model: ModelHubModel): boolean {
+  if (model.official_available === true) return true
+  return model.channels_view.some(
+    ch => ch.billing_source === 'official_points' && ch.official_points_enabled && ch.available,
+  )
+}
+
+export function modelHubHasUserKey(model: ModelHubModel): boolean {
+  return model.channels_view.some(
+    ch => ch.available && (ch.billing_source === 'user_platform_key' || ch.billing_source === 'user_custom_key'),
+  )
+}
+
+export function modelHubOfficialPricingHint(model: ModelHubModel): string | undefined {
+  if (model.official_pricing_hint) return model.official_pricing_hint
+  return model.channels_view.find(ch => ch.billing_source === 'official_points' && ch.pricing_hint)?.pricing_hint
+}
+
+export function modelHubAvailableChannels(model: ModelHubModel): ModelHubChannelView[] {
+  const available = model.channels_view.filter(channel => channel.available && channel.route)
+  return [...available].sort((lhs, rhs) => {
+    const lRank = typeof lhs.priority_rank === 'number' && lhs.priority_rank > 0 ? lhs.priority_rank : 999
+    const rRank = typeof rhs.priority_rank === 'number' && rhs.priority_rank > 0 ? rhs.priority_rank : 999
+    if (lRank !== rRank) return lRank - rRank
+    return 0
+  })
+}
+
 export function modelHubPreferredRoute(model: ModelHubModel): string | undefined {
-  const availableChannels = model.channels_view.filter(channel => channel.available && channel.route)
+  const availableChannels = modelHubAvailableChannels(model)
   if (availableChannels.length === 0) return undefined
-  const userKey = availableChannels.find(channel => channel.billing_source === 'user_platform_key')
+  if (model.active_route && availableChannels.some(ch => ch.route === model.active_route)) {
+    return model.active_route
+  }
+  const hasExplicitRank = availableChannels.some(ch => typeof ch.priority_rank === 'number' && ch.priority_rank > 0)
+  if (hasExplicitRank) return availableChannels[0]?.route
+  const userKey = availableChannels.find(
+    channel => channel.billing_source === 'user_custom_key' || channel.billing_source === 'user_platform_key',
+  )
   return (userKey ?? availableChannels[0])?.route
 }
 

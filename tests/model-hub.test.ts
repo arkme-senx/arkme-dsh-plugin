@@ -355,11 +355,12 @@ it('calls all Model Hub backend endpoints with exact paths and payload shapes', 
   )
 })
 
-it('dispatches all 11 models.hub.* local BFF operations through dispatchArkmeHostOperation', async () => {
+it('dispatches all 12 models.hub.* local BFF operations through dispatchArkmeHostOperation', async () => {
   const owner = {
     modelHubCatalog: vi.fn(async () => makeCatalog()),
     saveModelHubPlatform: vi.fn(async () => makeCatalog()),
     testModelHubPlatform: vi.fn(async () => ({ platform: 'tencent-tokenhub', reachable: true, latency_ms: 88, message: 'ok' })),
+    identifyModelHubKey: vi.fn(async () => ({ matched: true, match_kind: 'cloud_platform', platform: 'aliyun-bailian', unlocked_models: [], message: 'ok' })),
     deleteModelHubPlatform: vi.fn(async () => makeCatalog()),
     saveModelHubCustomModel: vi.fn(async () => makeCatalog()),
     deleteModelHubCustomModel: vi.fn(async () => makeCatalog()),
@@ -384,6 +385,12 @@ it('dispatches all 11 models.hub.* local BFF operations through dispatchArkmeHos
     platform: 'tencent-tokenhub',
   })
   expect(owner.testModelHubPlatform).toHaveBeenCalledWith('prod:11', { platform: 'tencent-tokenhub' }, undefined)
+
+  await dispatchArkmeHostOperation(owner as never, 'models.hub.platform.identifyKey', {
+    expectedAccountScope: 'prod:11',
+    input: { api_key: 'sk-probe', canonical_id: 'qwen-max' },
+  })
+  expect(owner.identifyModelHubKey).toHaveBeenCalledWith('prod:11', { api_key: 'sk-probe', canonical_id: 'qwen-max' }, undefined)
 
   await dispatchArkmeHostOperation(owner as never, 'models.hub.platform.delete', {
     expectedAccountScope: 'prod:11',

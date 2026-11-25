@@ -6,6 +6,9 @@ import type {
   ModelHubCustomModel,
   ModelHubCustomModelDeleteRequest,
   ModelHubCustomModelSaveRequest,
+  ModelHubIdentifyKeyRequest,
+  ModelHubIdentifyKeyResponse,
+  ModelHubIdentifyKeyUnlockedModel,
   ModelHubMediaExecuteRequest,
   ModelHubMediaExecuteResponse,
   ModelHubMediaJobCancelRequest,
@@ -306,10 +309,42 @@ export class ModelHubService {
     return sanitizeCatalog(data, resolvedScope)
   }
 
+  async identifyKey(scope: string, input: ModelHubIdentifyKeyRequest, signal?: AbortSignal): Promise<ModelHubIdentifyKeyResponse> {
+    const body: Record<string, unknown> = {
+      api_key: input.api_key,
+      ...(input.canonical_id !== undefined && input.canonical_id !== '' ? { canonical_id: input.canonical_id } : {}),
+    }
+    const { data } = await this.request<Record<string, unknown>>(scope, 'platforms/identify-key', body, signal)
+    const unlockedRaw = Array.isArray(data?.unlocked_models) ? data.unlocked_models : []
+    const unlockedModels: ModelHubIdentifyKeyUnlockedModel[] = []
+    for (const entry of unlockedRaw) {
+      if (!entry || typeof entry !== 'object') continue
+      const row = entry as Record<string, unknown>
+      if (typeof row.canonical_id !== 'string' || typeof row.display_name !== 'string') continue
+      unlockedModels.push({
+        canonical_id: row.canonical_id,
+        display_name: row.display_name,
+        primary_category: typeof row.primary_category === 'string' ? row.primary_category : 'text',
+      })
+    }
+    return {
+      matched: data?.matched === true,
+      ...(data?.match_kind === 'cloud_platform' || data?.match_kind === 'model_direct' ? { match_kind: data.match_kind } : {}),
+      ...(typeof data?.platform === 'string' && data.platform !== '' ? { platform: data.platform } : {}),
+      ...(typeof data?.platform_name === 'string' && data.platform_name !== '' ? { platform_name: data.platform_name } : {}),
+      ...(typeof data?.region === 'string' && data.region !== '' ? { region: data.region } : {}),
+      ...(typeof data?.direct_base_url === 'string' && data.direct_base_url !== '' ? { direct_base_url: data.direct_base_url } : {}),
+      ...(typeof data?.direct_upstream_model === 'string' && data.direct_upstream_model !== '' ? { direct_upstream_model: data.direct_upstream_model } : {}),
+      unlocked_models: unlockedModels,
+      message: typeof data?.message === 'string' ? data.message : '',
+    }
+  }
+
   async saveCustomModel(scope: string, input: ModelHubCustomModelSaveRequest, signal?: AbortSignal): Promise<CatalogQueryResponse> {
     const body: Record<string, unknown> = {
       expected_revision: input.expected_revision,
       ...(input.uid !== undefined && input.uid !== '' ? { uid: input.uid } : {}),
+      ...(input.canonical_id !== undefined && input.canonical_id !== '' ? { canonical_id: input.canonical_id } : {}),
       name: input.name,
       category: input.category,
       platform: input.platform,

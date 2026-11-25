@@ -1,20 +1,25 @@
-import { useId, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import { AccountModelsPanel } from './AccountModelsPanel.js'
-import { ArkmeOfficialModels } from './ArkmeModelCatalogDialog.js'
-import { ModelHubPanel } from './ModelHubPanel.js'
+import { ModelHubPanel, type ModelHubPanelExternalModal, type ModelHubPanelSummary } from './ModelHubPanel.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ARKME_HARNESS_EMBED_PATH, HARNESS_MODELS_SETTINGS_QUERY } from '../harness-embed-contract.js'
 
 export type ModelSettingsTab = 'hub' | 'official' | 'custom' | 'preferences' | 'usage'
 
-const MODEL_SETTINGS_TABS: readonly (readonly [ModelSettingsTab, string])[] = [
+type PrimaryModelTab = 'hub' | 'preferences' | 'usage'
+
+const PRIMARY_TABS: readonly (readonly [PrimaryModelTab, string])[] = [
   ['hub', '模型广场'],
-  ['official', '即我官方'],
-  ['custom', '自提供模型'],
-  ['preferences', '使用偏好'],
-  ['usage', '使用记录'],
+  ['preferences', '场景偏好'],
+  ['usage', '用量'],
 ]
+
+function normalizePrimaryTab(initial: ModelSettingsTab): PrimaryModelTab {
+  if (initial === 'preferences') return 'preferences'
+  if (initial === 'usage') return 'usage'
+  return 'hub'
+}
 
 export function ArkmeModelSettings({ initialTab = 'hub' }: { initialTab?: ModelSettingsTab }) {
   useArkmeLocale()
@@ -26,23 +31,55 @@ export function ArkmeModelSettings({ initialTab = 'hub' }: { initialTab?: ModelS
 
 function ModelSettings({ scope, initialTab }: { scope: string; initialTab: ModelSettingsTab }) {
   const id = useId()
-  const [tab, setTab] = useState(initialTab)
-  const [hubVisited, setHubVisited] = useState(initialTab === 'hub')
-  const [officialVisited, setOfficialVisited] = useState(initialTab === 'official')
-  const [accountVisited, setAccountVisited] = useState(initialTab !== 'hub' && initialTab !== 'official')
+  const [tab, setTab] = useState<PrimaryModelTab>(() => normalizePrimaryTab(initialTab))
+  const [accountVisited, setAccountVisited] = useState(
+    initialTab === 'preferences' || initialTab === 'usage' || initialTab === 'custom',
+  )
   const [nativeExpanded, setNativeExpanded] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [summary, setSummary] = useState<ModelHubPanelSummary>({
+    connectedPlatforms: 0,
+    totalPlatforms: 0,
+    customCount: 0,
+  })
+  const [externalModal, setExternalModal] = useState<ModelHubPanelExternalModal | undefined>(() => (
+    initialTab === 'custom' ? { kind: 'custom', seq: 1 } : undefined
+  ))
+  const moreWrapRef = useRef<HTMLDivElement>(null)
 
-  const choose = (next: ModelSettingsTab) => {
+  useEffect(() => {
+    if (!moreMenuOpen) return
+    const handleOutside = (event: MouseEvent) => {
+      if (moreWrapRef.current && !moreWrapRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false)
+      }
+    }
+    const handleKey = (event: KeyboardEvent | globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setMoreMenuOpen(false)
+    }
+    document.addEventListener('mousedown', handleOutside)
+    document.addEventListener('keydown', handleKey)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      document.removeEventListener('keydown', handleKey)
+    }
+  }, [moreMenuOpen])
+
+  const choose = (next: PrimaryModelTab) => {
     setTab(next)
-    if (next === 'hub') setHubVisited(true)
-    else if (next === 'official') setOfficialVisited(true)
-    else setAccountVisited(true)
+    if (next !== 'hub') setAccountVisited(true)
+  }
+
+  const openMoreModal = (kind: 'platforms' | 'custom') => {
+    setMoreMenuOpen(false)
+    if (kind === 'custom') setAccountVisited(true)
+    setExternalModal(prev => ({ kind, seq: (prev?.seq ?? 0) + 1 }))
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
     event.preventDefault()
-    const tabs = MODEL_SETTINGS_TABS.map(([value]) => value)
+    const tabs = PRIMARY_TABS.map(([value]) => value)
     const next = event.key === 'Home'
       ? tabs[0]!
       : event.key === 'End'
@@ -52,16 +89,89 @@ function ModelSettings({ scope, initialTab }: { scope: string; initialTab: Model
     document.getElementById(`${id}-${next}`)?.focus()
   }
 
-  const isAccountTab = tab !== 'hub' && tab !== 'official'
-  const panelIdFor = (value: ModelSettingsTab) =>
-    value === 'hub' ? `${id}-hub-panel` : value === 'official' ? `${id}-official-panel` : `${id}-account-panel`
+  const panelIdFor = (value: PrimaryModelTab) => `${id}-${value}-panel`
+
+  const legacyCustomContent = (
+    <div className="arkme-model-settings-legacy-custom">
+      {accountVisited && <AccountModelsPanel scope={scope} tab="custom" />}
+      <details
+        className="arkme-model-settings-native-disclosure"
+        open={nativeExpanded}
+        onToggle={event => {
+          if (event.currentTarget.open) setNativeExpanded(true)
+        }}
+      >
+        <summary>{tr('高级 / 本机模型配置')}</summary>
+        <p className="arkme-model-settings-scope">
+          {tr('本机高级配置 · 保留原有提供方与密钥；需要跨场景使用时，请在上方绑定本机连接器。')}
+        </p>
+        {nativeExpanded && (
+          <iframe
+            title={tr('自提供模型配置')}
+            src={`${ARKME_HARNESS_EMBED_PATH}?arkme-harness-embed=1&${HARNESS_MODELS_SETTINGS_QUERY}=1`}
+            data-arkme-account-scope={scope}
+            className="arkme-model-settings-frame"
+          />
+        )}
+      </details>
+    </div>
+  )
 
   return (
     <section className="arkme-model-settings" data-arkme-settings-page="models">
-      <h2>{tr('模型')}</h2>
-      <p className="arkme-model-settings-intro">{tr('管理模型，查看各功能可用的模型与费用')}</p>
-      <div role="tablist" aria-label={tr('模型来源')} className="arkme-model-settings-tabs">
-        {MODEL_SETTINGS_TABS.map(([value, label]) => (
+      <div className="arkme-model-settings-top-row">
+        <div>
+          <h2>{tr('AI 模型')}</h2>
+          <p className="arkme-model-settings-intro">
+            {tr('浏览全品类模型与官方积分支持，按需绑定自有 API Key 并管理扣减顺序')}
+          </p>
+        </div>
+
+        <div className="arkme-model-hub-more-wrap" ref={moreWrapRef}>
+          <button
+            type="button"
+            className="arkme-model-hub-more-btn"
+            aria-label={tr('更多')}
+            aria-haspopup="menu"
+            aria-expanded={moreMenuOpen}
+            data-model-settings-more=""
+            onClick={() => setMoreMenuOpen(open => !open)}
+          >
+            ···
+          </button>
+          {moreMenuOpen && (
+            <div role="menu" className="arkme-model-hub-more-menu">
+              <button
+                type="button"
+                role="menuitem"
+                data-model-settings-menu-platforms=""
+                onClick={() => openMoreModal('platforms')}
+              >
+                <span>{tr('云平台密钥')}</span>
+                <span className="arkme-model-hub-more-meta">
+                  {summary.totalPlatforms > 0
+                    ? tr('已连 {v0}/{v1}', { v0: summary.connectedPlatforms, v1: summary.totalPlatforms })
+                    : ''}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-model-settings-menu-custom=""
+                onClick={() => openMoreModal('custom')}
+              >
+                <span>{tr('自定义模型')}</span>
+                <span className="arkme-model-hub-more-meta">
+                  {summary.customCount > 0 ? `${summary.customCount}` : ''}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div role="tablist" aria-label={tr('AI 模型视图')} className="arkme-model-settings-tabs">
+        {PRIMARY_TABS.map(([value, label]) => (
           <button
             key={value}
             type="button"
@@ -78,62 +188,43 @@ function ModelSettings({ scope, initialTab }: { scope: string; initialTab: Model
         ))}
       </div>
 
+      {/* Single persistent ModelHubPanel instance: keeps catalog synced and powers top-right "···" modals from any tab */}
       <div
         role="tabpanel"
-        id={`${id}-hub-panel`}
-        aria-labelledby={`${id}-hub`}
-        hidden={tab !== 'hub'}
+        id={tab === 'preferences' ? panelIdFor('preferences') : panelIdFor('hub')}
+        aria-labelledby={tab === 'preferences' ? `${id}-preferences` : `${id}-hub`}
         className="arkme-model-settings-hub"
       >
-        {hubVisited && <ModelHubPanel scope={scope} />}
+        <ModelHubPanel
+          scope={scope}
+          activeSection={tab === 'hub' ? 'square' : tab === 'preferences' ? 'preferences' : 'none'}
+          initialFilter={initialTab === 'official' ? 'official' : 'all'}
+          hideMoreMenu
+          {...(externalModal ? { externalModal } : {})}
+          extraCustomContent={legacyCustomContent}
+          onSummaryChange={setSummary}
+        />
       </div>
 
       <div
         role="tabpanel"
-        id={`${id}-official-panel`}
-        aria-labelledby={`${id}-official`}
-        hidden={tab !== 'official'}
-        className="arkme-model-settings-official"
+        id={`${id}-account-preferences-panel`}
+        aria-labelledby={`${id}-preferences`}
+        hidden={tab !== 'preferences'}
+        className="arkme-model-settings-account"
+        style={{ marginTop: 18 }}
       >
-        {officialVisited && <ArkmeOfficialModels scope={scope} />}
+        {accountVisited && <AccountModelsPanel scope={scope} tab="preferences" />}
       </div>
 
       <div
         role="tabpanel"
-        id={`${id}-account-panel`}
-        aria-labelledby={`${id}-${isAccountTab ? tab : 'custom'}`}
-        hidden={!isAccountTab}
+        id={panelIdFor('usage')}
+        aria-labelledby={`${id}-usage`}
+        hidden={tab !== 'usage'}
         className="arkme-model-settings-account"
       >
-        {accountVisited && <AccountModelsPanel scope={scope} tab={isAccountTab ? tab : 'custom'} />}
-      </div>
-
-      <div
-        role="tabpanel"
-        id={`${id}-native-panel`}
-        aria-label={tr('本机高级模型配置')}
-        hidden={tab !== 'custom'}
-        className="arkme-model-settings-custom"
-      >
-        <details
-          className="arkme-model-settings-native-disclosure"
-          onToggle={event => {
-            if (event.currentTarget.open) setNativeExpanded(true)
-          }}
-        >
-          <summary>{tr('高级 / 本机模型配置')}</summary>
-          <p className="arkme-model-settings-scope">
-            {tr('本机高级配置 · 保留原有提供方与密钥；需要跨场景使用时，请在上方绑定本机连接器。')}
-          </p>
-          {nativeExpanded && (
-            <iframe
-              title={tr('自提供模型配置')}
-              src={`${ARKME_HARNESS_EMBED_PATH}?arkme-harness-embed=1&${HARNESS_MODELS_SETTINGS_QUERY}=1`}
-              data-arkme-account-scope={scope}
-              className="arkme-model-settings-frame"
-            />
-          )}
-        </details>
+        {accountVisited && <AccountModelsPanel scope={scope} tab="usage" />}
       </div>
     </section>
   )

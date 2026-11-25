@@ -216,9 +216,9 @@ function setInputValue(input: HTMLInputElement | HTMLSelectElement | HTMLTextAre
   input.dispatchEvent(new Event('change', { bubbles: true }))
 }
 
-it('renders 3-platform bar, tests & saves Bailian API key, and updates model availability', async () => {
+it('hides top 3-platform bar into top-right ··· menu, tests & saves Bailian API key, and updates unlocked counts', async () => {
   let state = makeCatalog()
-  mocks.call.mockImplementation(async (operation: string, params: Record<string, unknown>) => {
+  mocks.call.mockImplementation(async (operation: string, _params: Record<string, unknown>) => {
     if (operation === 'models.hub.catalog') return state
     if (operation === 'models.hub.platform.test') {
       return {
@@ -245,10 +245,21 @@ it('renders 3-platform bar, tests & saves Bailian API key, and updates model ava
 
   await act(async () => root.render(<ModelHubPanel scope="prod:11" />))
 
-  expect(host.textContent).toContain('已连接 · 已点亮 9 个模型')
-  const bailianCard = host.querySelector<HTMLElement>('[data-platform="aliyun-bailian"]')!
-  const connectBtn = bailianCard.querySelector<HTMLButtonElement>('button')!
-  expect(connectBtn.textContent).toBe('填入 API Key')
+  // Top 3-platform strip is no longer rendered prominently above Model Square
+  expect(host.querySelector('.arkme-model-hub-platforms')).toBeNull()
+
+  // Open top-right ··· -> 云平台密钥
+  const moreBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-more]')!
+  await act(async () => moreBtn.click())
+  const platformsMenuBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-menu-platforms]')!
+  expect(platformsMenuBtn.textContent).toContain('已连 1/3')
+  await act(async () => platformsMenuBtn.click())
+
+  const listDialog = host.querySelector<HTMLElement>('[data-platforms-list-modal]')!
+  expect(listDialog.textContent).toContain('已解锁 9 个模型')
+  const bailianRow = listDialog.querySelector<HTMLElement>('[data-platform="aliyun-bailian"]')!
+  const connectBtn = bailianRow.querySelector<HTMLButtonElement>('button')!
+  expect(connectBtn.textContent).toBe('去配置')
 
   await act(async () => connectBtn.click())
   const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!
@@ -283,16 +294,45 @@ it('renders 3-platform bar, tests & saves Bailian API key, and updates model ava
     }),
     expect.anything(),
   )
-  expect(host.textContent).toContain('已连接 · 已点亮 15 个模型')
+  // Returns cleanly to Cloud Platform Keys list modal with live updated count
+  expect(host.querySelector('[data-platforms-list-modal]')?.textContent).toContain('已解锁 15 个模型')
 })
 
-it('filters across 6 categories, sets slot defaults in 1 click, opens key modal on locked models, and saves custom model + video check toggle', async () => {
+it('filters across 6 categories, sets slot defaults, smart-identifies keys in model detail with unlock celebration, reorders channels, updates deduction policy, and adds custom model via ··· menu', async () => {
   let state = makeCatalog()
   mocks.call.mockImplementation(async (operation: string, params: Record<string, unknown>) => {
     if (operation === 'models.hub.catalog') return state
     if (operation === 'models.hub.preferences.save') {
       const input = params.input as { preferences: CatalogQueryResponse['preferences'] }
       state = { ...state, revision: state.revision + 1, preferences: input.preferences }
+      return state
+    }
+    if (operation === 'models.hub.platform.identifyKey') {
+      return {
+        matched: true,
+        match_kind: 'cloud_platform',
+        platform: 'volcengine-ark',
+        platform_name: '火山方舟',
+        region: 'cn-beijing',
+        unlocked_models: [
+          { canonical_id: 'seedance-pro', display_name: 'Seedance 1.0 Pro', primary_category: 'video_gen' },
+          { canonical_id: 'doubao-seed-2', display_name: '豆包 Seed 2.1 Pro', primary_category: 'text' },
+          { canonical_id: 'seedream-5', display_name: 'Seedream 5.5', primary_category: 'image_gen' },
+        ],
+        message: '已识别为火山方舟',
+      }
+    }
+    if (operation === 'models.hub.platform.save') {
+      state = {
+        ...state,
+        revision: state.revision + 1,
+        platforms: state.platforms.map(p => p.platform === 'volcengine-ark'
+          ? { ...p, connected: true, enabled: true, unlocked_model_count: 3 }
+          : p),
+        models: state.models.map(m => m.canonical_id === 'seedance-pro'
+          ? { ...m, available: true, channels_view: m.channels_view.map(ch => ({ ...ch, available: true })) }
+          : m),
+      }
       return state
     }
     if (operation === 'models.hub.custom.save') {
@@ -328,15 +368,15 @@ it('filters across 6 categories, sets slot defaults in 1 click, opens key modal 
   const slotSelects = host.querySelectorAll('.arkme-model-hub-slots select')
   expect(slotSelects).toHaveLength(9)
 
-  // Availability filter: 立即可用 hides locked qwen-max
-  const readyFilter = [...host.querySelectorAll<HTMLButtonElement>('.arkme-model-hub-filters button')].find(b => b.textContent === '立即可用')!
-  await act(async () => readyFilter.click())
-  expect(host.querySelector('[data-canonical-id="deepseek-v3"]')).not.toBeNull()
+  // Official points badge rendered natively on DeepSeek V3 card; 官方积分 filter hides locked non-official qwen-max
+  const officialFilter = [...host.querySelectorAll<HTMLButtonElement>('.arkme-model-hub-filters button')].find(b => b.textContent === '官方积分')!
+  await act(async () => officialFilter.click())
+  expect(host.querySelector('[data-canonical-id="deepseek-v3"]')?.textContent).toContain('即我官方 · 积分')
   expect(host.querySelector('[data-canonical-id="qwen-max"]')).toBeNull()
 
-  // 1-click "设为该类默认" on DeepSeek V3 updates slot.chat.main slot
+  // 1-click "设为默认" on DeepSeek V3 updates slot.chat.main slot
   const dsCard = host.querySelector<HTMLElement>('[data-canonical-id="deepseek-v3"]')!
-  const setDefaultBtn = [...dsCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '设为该类默认')!
+  const setDefaultBtn = [...dsCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '设为默认')!
   await act(async () => setDefaultBtn.click())
   expect(mocks.call).toHaveBeenCalledWith(
     'models.hub.preferences.save',
@@ -353,37 +393,112 @@ it('filters across 6 categories, sets slot defaults in 1 click, opens key modal 
   )
   expect(host.querySelector<HTMLElement>('[data-canonical-id="deepseek-v3"]')?.textContent).toContain('当前默认')
 
-  // Switch back to 全部, switch to 视频生成 tab, click 去填 Key -> opens 火山方舟 modal
+  // Open DeepSeek V3 detail modal -> promote second channel to first ("设为首选") -> saves model_channel_order
+  const channelOrderBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-canonical-id="deepseek-v3"] button')].find(b => b.textContent === '渠道/顺序')!
+  await act(async () => channelOrderBtn.click())
+  const dsDetail = host.querySelector<HTMLElement>('[data-model-detail-modal="deepseek-v3"]')!
+  const promoteBtn = [...dsDetail.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '设为首选')!
+  await act(async () => promoteBtn.click())
+  expect(mocks.call).toHaveBeenLastCalledWith(
+    'models.hub.preferences.save',
+    expect.objectContaining({
+      input: expect.objectContaining({
+        preferences: expect.objectContaining({
+          model_channel_order: {
+            'deepseek-v3': ['platform-key/tencent-tokenhub/deepseek-v3', 'official/deepseek-v3'],
+          },
+        }),
+      }),
+    }),
+    expect.anything(),
+  )
+  const closeDetailBtn = [...dsDetail.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '完成')!
+  await act(async () => closeDetailBtn.click())
+
+  // Switch back to 全部, switch to 视频生成 tab, click 输入 API Key -> opens Model Detail -> smart identifyKey + unlock celebration
   const allFilter = [...host.querySelectorAll<HTMLButtonElement>('.arkme-model-hub-filters button')].find(b => b.textContent === '全部')!
   await act(async () => allFilter.click())
   const videoTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.includes('视频生成'))!
   await act(async () => videoTab.click())
   const seedanceCard = host.querySelector<HTMLElement>('[data-canonical-id="seedance-pro"]')!
-  const goKeyBtn = [...seedanceCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '去填 Key')!
-  await act(async () => goKeyBtn.click())
-  expect(host.querySelector('[role="dialog"]')?.textContent).toContain('火山方舟')
-  const cancelBtn = [...host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '取消')!
-  await act(async () => cancelBtn.click())
+  const inputKeyBtn = [...seedanceCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '输入 API Key')!
+  await act(async () => inputKeyBtn.click())
+  const detailDialog = host.querySelector<HTMLElement>('[data-model-detail-modal="seedance-pro"]')!
+  const smartKeyInput = detailDialog.querySelector<HTMLInputElement>('input[type="password"]')!
+  await act(async () => setInputValue(smartKeyInput, 'ark-smart-test-key'))
+  const smartBindBtn = [...detailDialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '自动识别并绑定')!
+  await act(async () => smartBindBtn.click())
 
-  // Toggle skip_byok_video_check checkbox
-  const videoCheck = host.querySelector<HTMLInputElement>('.arkme-model-hub-slots input[type="checkbox"]')!
-  await act(async () => videoCheck.click())
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.platform.identifyKey',
+    expect.objectContaining({
+      expectedAccountScope: 'prod:11',
+      input: { api_key: 'ark-smart-test-key', canonical_id: 'seedance-pro' },
+    }),
+  )
+  const banner = detailDialog.querySelector('[data-unlock-celebration]')!
+  expect(banner.textContent).toContain('火山方舟')
+  expect(banner.textContent).toContain('豆包 Seed 2.1 Pro')
+  expect(banner.textContent).toContain('Seedream 5.5')
+  const finishDetailBtn = [...detailDialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '完成')!
+  await act(async () => finishDetailBtn.click())
+
+  // Global deduction policy: switch to 即我官方积分优先 & toggle auto_fallback_enabled & skip_byok_video_check
+  const policyCard = host.querySelector<HTMLElement>('[data-billing-priority-card]')!
+  const officialFirstBtn = [...policyCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '即我官方积分优先')!
+  await act(async () => officialFirstBtn.click())
   expect(mocks.call).toHaveBeenLastCalledWith(
     'models.hub.preferences.save',
     expect.objectContaining({
-      input: {
-        expected_revision: 2,
-        preferences: {
-          capability_slots: { 'slot.chat.main': 'platform-key/tencent-tokenhub/deepseek-v3' },
-          skip_byok_video_check: true,
-        },
-      },
+      input: expect.objectContaining({
+        preferences: expect.objectContaining({
+          billing_priority: 'official_first',
+          model_channel_order: {
+            'deepseek-v3': ['platform-key/tencent-tokenhub/deepseek-v3', 'official/deepseek-v3'],
+          },
+        }),
+      }),
     }),
     expect.anything(),
   )
 
-  // Add custom model modal (video_gen on tencent-tokenhub defaults to tokenhub_wand_async)
-  const addCustomBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('手动添加新模型 ID'))!
+  const policyCheckboxes = policyCard.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
+  await act(async () => policyCheckboxes[0]!.click())
+  expect(mocks.call).toHaveBeenLastCalledWith(
+    'models.hub.preferences.save',
+    expect.objectContaining({
+      input: expect.objectContaining({
+        preferences: expect.objectContaining({
+          billing_priority: 'official_first',
+          auto_fallback_enabled: true,
+        }),
+      }),
+    }),
+    expect.anything(),
+  )
+
+  await act(async () => policyCheckboxes[1]!.click())
+  expect(mocks.call).toHaveBeenLastCalledWith(
+    'models.hub.preferences.save',
+    expect.objectContaining({
+      input: expect.objectContaining({
+        preferences: expect.objectContaining({
+          billing_priority: 'official_first',
+          auto_fallback_enabled: true,
+          skip_byok_video_check: true,
+        }),
+      }),
+    }),
+    expect.anything(),
+  )
+
+  // Add custom model via top-right ··· -> 自定义模型 -> + 添加自定义模型 / 兼容接口
+  const moreBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-more]')!
+  await act(async () => moreBtn.click())
+  const customMenuBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-menu-custom]')!
+  await act(async () => customMenuBtn.click())
+  const customListDialog = host.querySelector<HTMLElement>('[data-custom-models-list-modal]')!
+  const addCustomBtn = [...customListDialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('添加自定义模型'))!
   await act(async () => addCustomBtn.click())
   const customDialog = host.querySelector<HTMLElement>('[role="dialog"]')!
   const textInputs = customDialog.querySelectorAll<HTMLInputElement>('input')

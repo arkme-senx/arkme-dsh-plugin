@@ -4744,6 +4744,7 @@ export type ArkmePluginOperation =
   | 'models.hub.catalog'
   | 'models.hub.platform.save'
   | 'models.hub.platform.test'
+  | 'models.hub.platform.identifyKey'
   | 'models.hub.platform.delete'
   | 'models.hub.custom.save'
   | 'models.hub.custom.delete'

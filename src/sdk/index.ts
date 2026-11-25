@@ -2820,6 +2820,9 @@ export class ArkmeSdk {
   async testModelHubPlatform(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPlatformTestRequest, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubPlatformTestResponse> {
     return this.call('models.hub.platform.test', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
   }
+  async identifyModelHubKey(expectedAccountScope: string, input: import('../model-hub.js').ModelHubIdentifyKeyRequest, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubIdentifyKeyResponse> {
+    return this.call('models.hub.platform.identifyKey', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
   async deleteModelHubPlatform(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPlatformDeleteRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
     return this.call('models.hub.platform.delete', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
   }
