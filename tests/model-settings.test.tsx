@@ -6,6 +6,23 @@ import { ArkmeModelSettings } from '../src/client/ArkmeModelSettings.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import type { ModelHubPanelExternalModal } from '../src/client/ModelHubPanel.js'
 
+vi.mock('../src/client/api.js', () => ({
+  callArkme: vi.fn(async (op: string, params?: { expectedAccountScope?: string }) => {
+    if (op === 'account.points.query') {
+      return {
+        accountScope: params?.expectedAccountScope ?? 'prod:11',
+        unit: 'ai_points',
+        availablePoints: '250.5',
+        reservedPoints: '0',
+        grantedPoints: '100',
+        purchasedPoints: '150.5',
+        observedAt: 1700000000000,
+        grants: [],
+      }
+    }
+    return {}
+  }),
+}))
 vi.mock('../src/client/AccountModelsPanel.js', () => ({
   AccountModelsPanel: ({ scope, tab }: { scope: string; tab: string }) => (
     <div data-account-panel={`${scope}:${tab}`} />
@@ -54,10 +71,11 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-it('defaults to 3 consumer-first tabs (模型广场 / 场景偏好 / 用量) with top-right ··· menu for Cloud Platform Keys and Custom Models', async () => {
-  await act(async () => root.render(<ArkmeModelSettings />))
+it('defaults to 3 consumer-first tabs (模型广场 / 场景偏好 / 用量与额度) with top-right ··· menu and official points card', async () => {
+  const onOpenUsageAndPoints = vi.fn()
+  await act(async () => root.render(<ArkmeModelSettings onOpenUsageAndPoints={onOpenUsageAndPoints} />))
   const tabs = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map(el => el.textContent)
-  expect(tabs).toEqual(['模型广场', '场景偏好', '用量'])
+  expect(tabs).toEqual(['模型广场', '场景偏好', '用量与额度'])
   expect(tab('模型广场').getAttribute('aria-selected')).toBe('true')
   const hubEl = host.querySelector<HTMLElement>('[data-model-hub]')!
   expect(hubEl.getAttribute('data-model-hub')).toBe('prod:11')
@@ -94,10 +112,16 @@ it('defaults to 3 consumer-first tabs (模型广场 / 场景偏好 / 用量) wit
   expect(hubEl.getAttribute('data-active-section')).toBe('preferences')
   expect(host.querySelector('[data-account-panel="prod:11:preferences"]')).not.toBeNull()
 
-  // Switch to 用量 -> ModelHubPanel stays mounted (activeSection=none) and AccountModelsPanel usage is visible
-  await act(async () => tab('用量').click())
+  // Switch to 用量与额度 -> official AI points card + jump link + AccountModelsPanel usage are rendered
+  await act(async () => tab('用量与额度').click())
   expect(hubEl.getAttribute('data-active-section')).toBe('none')
   expect(host.querySelector('[data-account-panel="prod:11:usage"]')).not.toBeNull()
+  const pointsCard = host.querySelector<HTMLElement>('[data-official-points-card]')!
+  expect(pointsCard.textContent).toContain('250.5 积分')
+  expect(pointsCard.textContent).toContain('赠送 100 积分 · 充值 150.5 积分')
+  const jumpBtn = pointsCard.querySelector<HTMLButtonElement>('[data-open-usage-and-points]')!
+  await act(async () => jumpBtn.click())
+  expect(onOpenUsageAndPoints).toHaveBeenCalledTimes(1)
 })
 
 it('maps legacy initialTab="custom" and "official", supports keyboard navigation, and unmounts on account changes and logout', async () => {
@@ -113,9 +137,9 @@ it('maps legacy initialTab="custom" and "official", supports keyboard navigation
   expect(frame.isConnected).toBe(true)
 
   // Keyboard navigation across the 3 tabs
-  await act(async () => tab('用量').click())
-  tab('用量').focus()
-  await act(async () => tab('用量').dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })))
+  await act(async () => tab('用量与额度').click())
+  tab('用量与额度').focus()
+  await act(async () => tab('用量与额度').dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })))
   expect(document.activeElement).toBe(tab('模型广场'))
   expect(tab('模型广场').getAttribute('aria-selected')).toBe('true')
 

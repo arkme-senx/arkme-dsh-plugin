@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type Keyboard
 import { AccountModelsPanel } from './AccountModelsPanel.js'
 import { ModelHubPanel, type ModelHubPanelExternalModal, type ModelHubPanelSummary } from './ModelHubPanel.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { callArkme } from './api.js'
+import { formatAiPoints, type ArkmeAiPointsAccount } from '../ai-points.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ARKME_HARNESS_EMBED_PATH, HARNESS_MODELS_SETTINGS_QUERY } from '../harness-embed-contract.js'
 
@@ -12,7 +14,7 @@ type PrimaryModelTab = 'hub' | 'preferences' | 'usage'
 const PRIMARY_TABS: readonly (readonly [PrimaryModelTab, string])[] = [
   ['hub', '模型广场'],
   ['preferences', '场景偏好'],
-  ['usage', '用量'],
+  ['usage', '用量与额度'],
 ]
 
 function normalizePrimaryTab(initial: ModelSettingsTab): PrimaryModelTab {
@@ -21,15 +23,123 @@ function normalizePrimaryTab(initial: ModelSettingsTab): PrimaryModelTab {
   return 'hub'
 }
 
-export function ArkmeModelSettings({ initialTab = 'hub' }: { initialTab?: ModelSettingsTab }) {
+export function ArkmeModelSettings({
+  initialTab = 'hub',
+  onOpenUsageAndPoints,
+}: {
+  initialTab?: ModelSettingsTab
+  onOpenUsageAndPoints?: () => void
+}) {
   useArkmeLocale()
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot).auth
   if (auth?.status !== 'authenticated' || auth.userId === undefined) return <p>{tr('登录后查看模型设置')}</p>
   const scope = `${auth.environment}:${auth.userId}`
-  return <ModelSettings key={`${scope}:${initialTab}`} scope={scope} initialTab={initialTab} />
+  return (
+    <ModelSettings
+      key={`${scope}:${initialTab}`}
+      scope={scope}
+      initialTab={initialTab}
+      {...(onOpenUsageAndPoints ? { onOpenUsageAndPoints } : {})}
+    />
+  )
 }
 
-function ModelSettings({ scope, initialTab }: { scope: string; initialTab: ModelSettingsTab }) {
+function OfficialPointsQuotaCard({
+  scope,
+  active,
+  onOpenUsageAndPoints,
+}: {
+  scope: string
+  active: boolean
+  onOpenUsageAndPoints?: () => void
+}) {
+  const [revision, setRevision] = useState(0)
+  const [state, setState] = useState<
+    | { status: 'idle' | 'loading' | 'error' }
+    | { status: 'ready'; value: ArkmeAiPointsAccount }
+  >({ status: 'idle' })
+
+  useEffect(() => {
+    if (!active) return
+    let mounted = true
+    const controller = new AbortController()
+    setState({ status: 'loading' })
+    void callArkme<ArkmeAiPointsAccount>('account.points.query', { expectedAccountScope: scope }, controller.signal)
+      .then(value => {
+        if (!mounted) return
+        if (value && value.accountScope === scope) {
+          setState({ status: 'ready', value })
+        } else {
+          setState({ status: 'error' })
+        }
+      })
+      .catch(() => {
+        if (mounted) setState({ status: 'error' })
+      })
+    return () => {
+      mounted = false
+      controller.abort()
+    }
+  }, [scope, active, revision])
+
+  return (
+    <section className="arkme-model-official-points-card" data-official-points-card="">
+      <div className="arkme-model-official-points-head">
+        <div>
+          <h3>{tr('即我官方 AI 额度')}</h3>
+          <p className="arkme-model-official-points-sub">
+            {tr('模型广场中标注「官方积分」的模型统一消耗此处额度；下方统计你自有 API Key 的 Token 用量。')}
+          </p>
+        </div>
+        {onOpenUsageAndPoints && (
+          <button
+            type="button"
+            className="arkme-model-official-points-link"
+            data-open-usage-and-points=""
+            onClick={onOpenUsageAndPoints}
+          >
+            {tr('积分明细与充值 ›')}
+          </button>
+        )}
+      </div>
+
+      <div className="arkme-model-official-points-body">
+        {state.status === 'ready' ? (
+          <>
+            <strong className="arkme-model-official-points-value">
+              {formatAiPoints(state.value.availablePoints)} {tr('积分')}
+            </strong>
+            <span className="arkme-model-official-points-breakdown">
+              {tr('赠送 {v0} 积分 · 充值 {v1} 积分', {
+                v0: formatAiPoints(state.value.grantedPoints),
+                v1: formatAiPoints(state.value.purchasedPoints),
+              })}
+            </span>
+          </>
+        ) : state.status === 'error' ? (
+          <span className="arkme-model-official-points-muted">
+            {tr('暂时无法读取官方额度')}{' '}
+            <button type="button" onClick={() => setRevision(v => v + 1)}>
+              {tr('重试')}
+            </button>
+          </span>
+        ) : (
+          <span className="arkme-model-official-points-muted">{tr('读取官方额度中…')}</span>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function ModelSettings({
+  scope,
+  initialTab,
+  onOpenUsageAndPoints,
+}: {
+  scope: string
+  initialTab: ModelSettingsTab
+  onOpenUsageAndPoints?: () => void
+}) {
   const id = useId()
   const [tab, setTab] = useState<PrimaryModelTab>(() => normalizePrimaryTab(initialTab))
   const [accountVisited, setAccountVisited] = useState(
@@ -224,6 +334,11 @@ function ModelSettings({ scope, initialTab }: { scope: string; initialTab: Model
         hidden={tab !== 'usage'}
         className="arkme-model-settings-account"
       >
+        <OfficialPointsQuotaCard
+          scope={scope}
+          active={tab === 'usage'}
+          {...(onOpenUsageAndPoints ? { onOpenUsageAndPoints } : {})}
+        />
         {accountVisited && <AccountModelsPanel scope={scope} tab="usage" />}
       </div>
     </section>

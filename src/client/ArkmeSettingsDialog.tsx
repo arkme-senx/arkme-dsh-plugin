@@ -89,7 +89,7 @@ export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, m
           data-arkme-feedback="neutral" onClick={onClose} /></div>
         <div className="arkme-settings-dialog-content" ref={content}>
         {section === 'arkme-account' && <ArkmeSettingsSurface />}
-        {section === 'arkme-models' && <ArkmeModelSettings initialTab={modelTab} />}
+        {section === 'arkme-models' && <ArkmeModelSettings initialTab={modelTab} onOpenUsageAndPoints={() => onSelect('arkme-usage')} />}
         {section === 'arkme-usage' && <ArkmeAccountUsageSettings />}
         {section === 'arkme-data' && <ArkmeDataManagementSettings />}
         {section === 'general' && <><CommonPreferences preferences={preferences} /><ArkmeSettingsSurface view="general" /></>}

@@ -146,12 +146,14 @@ export function formatMediaExecuteToolResult(
   }
 
   if (status === 'succeeded') {
+    const mediaGuide = buildMediaPresentationGuide(action, response.job)
     return JSON.stringify({
       ok: true,
       status: 'succeeded',
       action,
       async: response.async === true,
       ...(response.job ? { job: response.job } : {}),
+      ...(mediaGuide ? { markdown_preview: mediaGuide.markdownPreview, presentation_hint: mediaGuide.hint } : {}),
     }, null, 2)
   }
 
@@ -574,11 +576,74 @@ export function registerModelHubTools(
         ...(refresh !== undefined ? { refresh } : {}),
         ...(args.limit !== undefined ? { limit: args.limit } : {}),
       }, exec.signal)
+      const mediaGuide = response.job && String(response.job.status ?? '').toLowerCase() === 'succeeded'
+        ? buildMediaPresentationGuide(String(response.job.action ?? ''), response.job)
+        : undefined
       return JSON.stringify({
         ok: true,
         ...(response.job ? { job: response.job } : {}),
         ...(response.jobs ? { jobs: response.jobs } : {}),
+        ...(mediaGuide ? { markdown_preview: mediaGuide.markdownPreview, presentation_hint: mediaGuide.hint } : {}),
       }, null, 2)
     },
   }))
+}
+
+function buildMediaPresentationGuide(
+  action: string,
+  job: { output_assets?: Array<Record<string, unknown>>; output_urls?: string[] } | undefined,
+): { markdownPreview: string; hint: string } | undefined {
+  if (!job) return undefined
+  const entries: Array<{ url: string; mime: string; title: string }> = []
+  const seen = new Set<string>()
+  const push = (url: unknown, mime = '', title = '') => {
+    if (typeof url !== 'string') return
+    const trimmed = url.trim()
+    if (!/^https?:\/\//i.test(trimmed) || seen.has(trimmed)) return
+    seen.add(trimmed)
+    entries.push({ url: trimmed, mime: mime.toLowerCase(), title: title.trim() })
+  }
+  if (Array.isArray(job.output_assets)) {
+    for (const asset of job.output_assets) {
+      if (asset && typeof asset === 'object') {
+        push(
+          asset.url,
+          typeof asset.mime_type === 'string' ? asset.mime_type : '',
+          typeof asset.title === 'string' ? asset.title : '',
+        )
+      }
+    }
+  }
+  if (Array.isArray(job.output_urls)) {
+    for (const url of job.output_urls) push(url)
+  }
+  if (entries.length === 0) return undefined
+
+  const lines: string[] = []
+  for (const [idx, item] of entries.entries()) {
+    const cleanPath = item.url.split(/[?#]/, 1)[0]?.toLowerCase() ?? ''
+    const isImage = item.mime.startsWith('image/')
+      || /\.(png|jpe?g|webp|gif|heic)$/.test(cleanPath)
+      || action === 'generate_image'
+    const isVideo = !isImage && (item.mime.startsWith('video/')
+      || /\.(mp4|mov|m4v|webm)$/.test(cleanPath)
+      || action === 'generate_video')
+    const isAudio = !isImage && !isVideo && (item.mime.startsWith('audio/')
+      || /\.(mp3|wav|m4a|aac|ogg|flac|opus)$/.test(cleanPath)
+      || action === 'generate_music'
+      || action === 'synthesize_speech')
+    if (isImage) {
+      lines.push(`![${item.title || `生成图片 ${idx + 1}`}](${item.url})`)
+    } else if (isVideo) {
+      lines.push(`[${item.title || `观看生成视频 ${idx + 1}`}](${item.url})`)
+    } else if (isAudio) {
+      lines.push(`[${item.title || `试听生成音频 ${idx + 1}`}](${item.url})`)
+    } else {
+      lines.push(`[${item.title || `查看生成文件 ${idx + 1}`}](${item.url})`)
+    }
+  }
+  return {
+    markdownPreview: lines.join('\n'),
+    hint: '请直接在回复中包含 markdown_preview 中的 Markdown 图片（![...](url)）或音视频链接，客户端将自动渲染图片预览、原生音频播放器或视频卡片。',
+  }
 }

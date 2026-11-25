@@ -80,6 +80,8 @@ it('executes analyze_media, generate_image, generate_music, synthesize_speech, a
     { callId: 'call-2' },
   ))
   expect(img.ok).toBe(true)
+  expect(img.markdown_preview).toContain('![生成图片 1](https://cdn.example/out.png)')
+  expect(img.presentation_hint).toContain('Markdown')
   expect(executeModelHubMedia).toHaveBeenLastCalledWith(undefined, {
     action: 'generate_image',
     prompt: '海边日落',
