@@ -1,6 +1,6 @@
-# 即我云端网页版（Web BFF）部署指南 v3
+# 即我云端网页版（Web BFF）部署指南 v4
 
-> 最新编辑时间：2026-11-25 07:38 (UTC-08:00)
+> 最新编辑时间：2026-11-25 11:58 (UTC-08:00)
 
 本文档说明如何将同源单代码库的即我网页版部署为独立云端服务（生产域名 `https://web.jiwo.cc`，测试服 `https://jotmo-web.senguo.me`），让未安装桌面端的用户从 `https://jiwo.cc` 点击「网页版登录」后直接在浏览器完成登录与云端访问。
 
@@ -168,3 +168,20 @@ spec:
 * 生产环境（`.env.production`）：`NEXT_PUBLIC_WEB_APP_URL=https://web.jiwo.cc`
 * 测试环境（`.env.test`）：`NEXT_PUBLIC_WEB_APP_URL=https://jotmo-web.senguo.me`
 * 本地联调（`.env.development`）：`NEXT_PUBLIC_WEB_APP_URL=http://127.0.0.1:4173`
+
+---
+
+## 6. CI 自动构建与容器冒烟（GitHub Actions）
+
+仓库已内置 `.github/workflows/build-web-image.yml`：
+* **触发条件**：
+  * `master` 分支涉及 `Dockerfile.web`、`src/**`、`assets/**`、`native/**`、`scripts/**` 或依赖/构建配置变更时自动运行；
+  * 支持在 GitHub Actions 页面手动触发 `workflow_dispatch`（可勾选 `push_image` 并填写自定义 `image_tag`）。
+* **自动化校验项**：
+  1. 使用 `Dockerfile.web` 构建生产镜像（内置静态导入 `standalone-core.js` 快速失败自检）；
+  2. 启动实时容器并依次校验：
+     * `GET /arkme-standalone/health` 返回 `ok: true`、`webMode: true` 且 `shellChunkCount > 0`；
+     * `GET /` 注入 `window.__ARKME_WEB_MODE__` 与 `/arkme-standalone/shell.js`；
+     * `GET /arkme-standalone/shell.js` 支持 Brotli 并返回 `200`；
+     * `POST /arkme-self/api`（`auth.status`）返回 `200`、合法登录态 JSON 并签发 `HttpOnly` `arkme_web_sid_prod` Cookie。
+  3. 冒烟全部通过后自动推送镜像（默认推送至 `ghcr.io/<owner>/arkme-web-bff`；如需推送至私有容器仓库，只需配置仓库变量 `ARKME_WEB_IMAGE_REPO`、`ARKME_WEB_IMAGE_USERNAME` 及密钥 `ARKME_WEB_IMAGE_PASSWORD`）。

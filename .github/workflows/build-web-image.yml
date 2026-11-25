@@ -1,0 +1,189 @@
+name: 构建并校验云端网页版镜像（Web BFF）
+
+on:
+  workflow_dispatch:
+    inputs:
+      push_image:
+        description: 构建并冒烟通过后推送镜像到容器仓库
+        required: false
+        type: boolean
+        default: false
+      image_tag:
+        description: 可选自定义镜像标签（如 v3.0.80 或 staging）
+        required: false
+        type: string
+        default: ''
+  push:
+    branches:
+      - master
+    paths:
+      - Dockerfile.web
+      - .dockerignore
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - tsconfig.json
+      - tsdown.config.ts
+      - cordis.patch.yml
+      - scripts/**
+      - assets/**
+      - native/**
+      - src/**
+      - .github/workflows/build-web-image.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-web-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    name: 构建 Dockerfile.web 并执行实时容器冒烟
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 配置 Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 构建本地验证镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.web
+          load: true
+          tags: arkme-web-bff:ci-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 启动云端 Web BFF 容器并执行端到端冒烟
+        env:
+          SMOKE_CONTAINER: arkme-web-bff-ci-smoke
+        run: |
+          set -euo pipefail
+          SECRET="$(openssl rand -hex 32)"
+          docker run -d \
+            --name "$SMOKE_CONTAINER" \
+            -p 127.0.0.1:4173:3000 \
+            -e ARKME_CORE_ENV=prod \
+            -e ARKME_WEB_MODE=1 \
+            -e ARKME_WEB_SECURE_COOKIES=0 \
+            -e "ARKME_WEB_COOKIE_SECRET=$SECRET" \
+            -e ARKME_WEB_ALLOWED_ORIGINS=http://127.0.0.1:4173 \
+            arkme-web-bff:ci-smoke
+
+          HEALTH_BODY=""
+          for _ in $(seq 1 30); do
+            if HEALTH_BODY="$(curl -fsS http://127.0.0.1:4173/arkme-standalone/health 2>/dev/null)"; then
+              break
+            fi
+            sleep 1
+          done
+          test -n "$HEALTH_BODY"
+          echo "Health: $HEALTH_BODY"
+
+          HEALTH_BODY="$HEALTH_BODY" node -e "
+            const h = JSON.parse(process.env.HEALTH_BODY);
+            if (h.ok !== true || h.webMode !== true || typeof h.shellChunkCount !== 'number' || h.shellChunkCount <= 0) {
+              console.error('Unexpected health payload:', h);
+              process.exit(1);
+            }
+          "
+
+          HTML="$(curl -fsS http://127.0.0.1:4173/)"
+          printf '%s' "$HTML" | grep -q '__ARKME_WEB_MODE__'
+          printf '%s' "$HTML" | grep -q '/arkme-standalone/shell.js'
+
+          SHELL_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' -H 'Accept-Encoding: br' http://127.0.0.1:4173/arkme-standalone/shell.js)"
+          test "$SHELL_STATUS" = "200"
+
+          HEADERS_FILE="$(mktemp)"
+          CALL_BODY_FILE="$(mktemp)"
+          CALL_STATUS="$(curl -sS -D "$HEADERS_FILE" -o "$CALL_BODY_FILE" -w '%{http_code}' \
+            -X POST http://127.0.0.1:4173/arkme-self/api \
+            -H 'Origin: http://127.0.0.1:4173' \
+            -H 'Content-Type: application/json' \
+            -d '{"operation":"auth.status"}')"
+          test "$CALL_STATUS" = "200"
+          CALL_BODY="$(cat "$CALL_BODY_FILE")" node -e "
+            const res = JSON.parse(process.env.CALL_BODY);
+            if (!res || res.ok !== true || !res.value || typeof res.value.status !== 'string') {
+              console.error('Unexpected auth.status payload:', res);
+              process.exit(1);
+            }
+          "
+          grep -qi '^set-cookie:.*arkme_web_sid_prod=.*httponly' "$HEADERS_FILE"
+          rm -f "$HEADERS_FILE" "$CALL_BODY_FILE"
+
+      - name: 清理冒烟容器
+        if: always()
+        env:
+          SMOKE_CONTAINER: arkme-web-bff-ci-smoke
+        run: |
+          docker logs --tail 40 "$SMOKE_CONTAINER" 2>/dev/null || true
+          docker rm -f "$SMOKE_CONTAINER" 2>/dev/null || true
+
+      - name: 解析镜像推送配置
+        id: publish
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/master')
+          || (github.event_name == 'workflow_dispatch' && inputs.push_image == true)
+        env:
+          CUSTOM_REPO: ${{ vars.ARKME_WEB_IMAGE_REPO }}
+          CUSTOM_TAG: ${{ inputs.image_tag }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          GIT_SHA: ${{ github.sha }}
+          IS_MASTER: ${{ github.ref == 'refs/heads/master' }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="${CUSTOM_REPO:-ghcr.io/${OWNER_LOWER}/arkme-web-bff}"
+          if [[ ! "$IMAGE_REPO" =~ ^[a-z0-9][a-z0-9._:/-]*$ ]] || [[ "$IMAGE_REPO" == *".."* ]] || [[ "$IMAGE_REPO" == *"//"* ]]; then
+            echo "Invalid ARKME_WEB_IMAGE_REPO: $IMAGE_REPO" >&2
+            exit 1
+          fi
+          SHORT_SHA="${GIT_SHA:0:12}"
+          TAGS="${IMAGE_REPO}:sha-${SHORT_SHA}"
+          if [[ "$IS_MASTER" == "true" ]]; then
+            TAGS="${TAGS},${IMAGE_REPO}:latest"
+          fi
+          if [[ -n "$CUSTOM_TAG" ]]; then
+            if [[ ! "$CUSTOM_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+              echo "Invalid image_tag: $CUSTOM_TAG" >&2
+              exit 1
+            fi
+            TAGS="${TAGS},${IMAGE_REPO}:${CUSTOM_TAG}"
+          fi
+          REGISTRY="${IMAGE_REPO%%/*}"
+          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+
+      - name: 登录容器镜像仓库
+        if: steps.publish.outputs.tags != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.publish.outputs.registry }}
+          username: ${{ vars.ARKME_WEB_IMAGE_USERNAME || github.actor }}
+          password: ${{ secrets.ARKME_WEB_IMAGE_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: 推送已通过冒烟校验的镜像
+        if: steps.publish.outputs.tags != ''
+        env:
+          PUBLISH_TAGS: ${{ steps.publish.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra TAG_LIST <<< "$PUBLISH_TAGS"
+          for tag in "${TAG_LIST[@]}"; do
+            docker tag arkme-web-bff:ci-smoke "$tag"
+            docker push "$tag"
+          done

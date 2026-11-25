@@ -625,11 +625,13 @@ export function ArkmePersistentWorkspace({
     return () => { document.removeEventListener(HARNESS_NATIVE_OPEN, onNativeOpen) }
   }, [authenticatedUserId, contactsAccountKey])
   const harnessRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
+  const needsLocalDshEngine = (harnessVisible && !activeRemoteSession)
+    || (ui.mode === 'extensions' && !webLockedHarness && ui.calendarOpen !== true)
   useEffect(() => {
-    if (harnessVisible && !activeRemoteSession && desktopEngine.upright && desktopEngine.status === 'idle' && desktopEngine.runtimeMode !== 'web') {
+    if (needsLocalDshEngine && desktopEngine.upright && desktopEngine.status === 'idle' && desktopEngine.runtimeMode !== 'web') {
       void desktopEngine.start()
     }
-  }, [harnessVisible, activeRemoteSession, desktopEngine.upright, desktopEngine.status, desktopEngine.runtimeMode, desktopEngine])
+  }, [needsLocalDshEngine, desktopEngine.upright, desktopEngine.status, desktopEngine.runtimeMode, desktopEngine])
   const codexVisible = ui.mode === 'codex' && ui.calendarOpen !== true && !webLockedHarness
   const teamVisible = ui.mode === 'team' && contactsAccountKey !== undefined && ui.teamIntent !== undefined
   const conversationHidden = harnessVisible || contactsMode || teamVisible || ui.mode === 'codex' && ui.calendarOpen !== true
