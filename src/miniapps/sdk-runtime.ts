@@ -100,6 +100,13 @@ export class MiniAppBridgeClient {
   private readonly sleepFn: (ms: number) => Promise<void>
   private readonly pending = new Map<string, PendingCall>()
   private readonly eventListeners = new Map<string, Set<MiniAppHostEventHandler>>()
+  private pendingDataChanged: {
+    category: string
+    collections: string[]
+    entity_uids: string[]
+    latest_seq: number
+    full_resync_required: boolean
+  } | null = null
   private readonly unsubscribeTransport: () => void
   private seq = 0
   private readonly epoch = Math.random().toString(36).slice(2, 8)
@@ -122,6 +129,7 @@ export class MiniAppBridgeClient {
     }
     this.pending.clear()
     this.eventListeners.clear()
+    this.pendingDataChanged = null
   }
 
   public sendReady(): void {
@@ -135,6 +143,26 @@ export class MiniAppBridgeClient {
       this.eventListeners.set(eventName, set)
     }
     set.add(handler)
+    if (eventName === 'data.changed' && this.pendingDataChanged) {
+      const buffered = this.pendingDataChanged
+      this.pendingDataChanged = null
+      const replay: Record<string, unknown> = {
+        category: buffered.category,
+        collections: buffered.collections.slice(),
+        entity_uids: buffered.entity_uids.slice(),
+        latest_seq: buffered.latest_seq,
+        ...(buffered.full_resync_required ? { full_resync_required: true } : {}),
+      }
+      Promise.resolve().then(() => {
+        if (set?.has(handler)) {
+          try {
+            handler(replay)
+          } catch {
+            // Isolate listener errors
+          }
+        }
+      })
+    }
     return () => {
       set?.delete(handler)
     }
@@ -208,13 +236,18 @@ export class MiniAppBridgeClient {
           ? (message.event ?? message.method ?? '')
           : (message.method ?? 'capabilities.changed')
       if (!eventName) return
-      const handlers = this.eventListeners.get(eventName)
-      if (!handlers) return
       const rawData = message.type === 'event' ? (message.payload ?? message.params) : message.params
       const params =
         rawData && typeof rawData === 'object' && !Array.isArray(rawData)
           ? (rawData as Record<string, unknown>)
           : {}
+      const handlers = this.eventListeners.get(eventName)
+      if (!handlers || handlers.size === 0) {
+        if (message.type === 'event' && eventName === 'data.changed') {
+          this.mergePendingDataChanged(params)
+        }
+        return
+      }
       for (const handler of handlers) {
         try {
           handler(params)
@@ -239,6 +272,32 @@ export class MiniAppBridgeClient {
         pending.reject(new MiniAppSDKError(code, msg, result?.meta ?? {}))
       }
     }
+  }
+
+  private mergePendingDataChanged(next: Record<string, unknown>): void {
+    const nextColsRaw = Array.isArray(next.collections)
+      ? next.collections
+      : Array.isArray(next.entity_uids)
+        ? next.entity_uids
+        : []
+    const nextCols = nextColsRaw.filter((c): c is string => typeof c === 'string')
+    const nextSeq = typeof next.latest_seq === 'number' && Number.isFinite(next.latest_seq) ? next.latest_seq : 0
+    const nextFull = next.full_resync_required === true
+    if (!this.pendingDataChanged) {
+      this.pendingDataChanged = {
+        category: typeof next.category === 'string' && next.category ? next.category : 'collection',
+        collections: nextCols.slice(),
+        entity_uids: nextCols.slice(),
+        latest_seq: nextSeq,
+        full_resync_required: nextFull,
+      }
+      return
+    }
+    const merged = Array.from(new Set([...this.pendingDataChanged.collections, ...nextCols]))
+    this.pendingDataChanged.collections = merged
+    this.pendingDataChanged.entity_uids = merged.slice()
+    this.pendingDataChanged.full_resync_required = this.pendingDataChanged.full_resync_required || nextFull
+    this.pendingDataChanged.latest_seq = nextFull ? nextSeq : Math.max(this.pendingDataChanged.latest_seq, nextSeq)
   }
 }
 

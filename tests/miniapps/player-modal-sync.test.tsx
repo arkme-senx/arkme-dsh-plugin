@@ -365,4 +365,128 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
     expect((flushed2[0].payload as Record<string, unknown>).collections).toEqual(['notes'])
     expect((flushed2[0].payload as Record<string, unknown>).latest_seq).toBe(12)
   })
+
+  it('R2-F1: clicking Refresh while a high-risk confirmation is executing resets confirmBusy so post-refresh confirmations stay interactive', async () => {
+    let confirmCall = 0
+    let resolveConfirm1: ((val: unknown) => void) | undefined
+
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.wait-changes') {
+        return new Promise(() => {})
+      }
+      if (op === 'miniapps.desktop.bridge') {
+        const env = params.envelope as Record<string, unknown>
+        if (env.type === 'ready') {
+          return Promise.resolve({
+            reply: { v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed', params: {} },
+          })
+        }
+        if (params.confirmationToken) {
+          confirmCall += 1
+          if (confirmCall === 1) {
+            return new Promise((resolve) => { resolveConfirm1 = resolve })
+          }
+          return Promise.resolve({
+            reply: {
+              v: 1, type: 'response', id: env.id, source: 'host', target: 'web', method: env.method,
+              result: { ok: true, data: { deleted: 1 }, error: null, meta: {} },
+            },
+          })
+        }
+        return Promise.resolve({
+          requiresConfirmation: true,
+          confirmation: {
+            token: `tok-${Date.now()}`,
+            title: '确认删除',
+            summary: '即将删除 1 条安排',
+            isDestructive: true,
+          },
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    const session = makeSession({ sessionId: 'sess-confirm-refresh' })
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={session} onClose={() => {}} />)
+    })
+    const iframe1 = document.querySelector('iframe')!
+    const { fakeWindow: win1 } = attachMockIframeWindow(iframe1)
+
+    // 1. Trigger high-risk delete -> confirmation modal appears
+    await act(async () => {
+      dispatchFromIframe(win1, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: 'del-1', source: 'web', target: 'host', method: 'mp.data.arrangement.delete', params: {} },
+      })
+    })
+    await flushMicrotasks()
+
+    const approveBtn1 = [...document.querySelectorAll('button')].find((b) => b.textContent === '确认执行')!
+    expect(approveBtn1).toBeDefined()
+
+    // 2. Click "确认执行" (enters confirmBusy=true, hangs in flight), then immediately click "刷新"
+    await act(async () => {
+      approveBtn1.click()
+    })
+    const refreshBtn = [...document.querySelectorAll('button')].find((b) => b.textContent === '刷新')!
+    await act(async () => {
+      refreshBtn.click()
+    })
+    await flushMicrotasks()
+    resolveConfirm1?.({})
+    await flushMicrotasks()
+
+    // 3. After refresh, a new high-risk confirmation MUST be interactive (buttons NOT disabled / stuck in "执行中…")
+    const iframe2 = document.querySelector('iframe')!
+    const { fakeWindow: win2 } = attachMockIframeWindow(iframe2)
+    await act(async () => {
+      dispatchFromIframe(win2, {
+        __arkme_miniapp_bridge_req__: true,
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: 'del-2', source: 'web', target: 'host', method: 'mp.data.arrangement.delete', params: {} },
+      })
+    })
+    await flushMicrotasks()
+
+    const cancelBtn2 = [...document.querySelectorAll('button')].find((b) => b.textContent === '取消') as HTMLButtonElement | undefined
+    const approveBtn2 = [...document.querySelectorAll('button')].find((b) => b.textContent === '确认执行') as HTMLButtonElement | undefined
+    expect(cancelBtn2).toBeDefined()
+    expect(approveBtn2).toBeDefined()
+    expect(cancelBtn2?.disabled).toBe(false)
+    expect(approveBtn2?.disabled).toBe(false)
+  })
+
+  it('R2-F2: MiniAppBridgeClient (bundled SDK) buffers data.changed arriving before onEvent registration and replays merged payload on subscribe', async () => {
+    const { MiniAppBridgeClient } = await import('../../src/miniapps/sdk-runtime.js')
+    let receiveHandler: ((msg: unknown) => void) | undefined
+    const client = new MiniAppBridgeClient({
+      send: () => {},
+      onReceive: (handler) => {
+        receiveHandler = handler as (msg: unknown) => void
+        return () => { receiveHandler = undefined }
+      },
+    })
+
+    // Host delivers two data.changed events AFTER ready but BEFORE SDK subscribes to data.changed
+    receiveHandler?.({
+      v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+      payload: { category: 'collection', collections: ['expenses'], entity_uids: ['expenses'], latest_seq: 10 },
+    })
+    receiveHandler?.({
+      v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+      payload: { category: 'collection', collections: ['notes'], entity_uids: ['notes'], latest_seq: 12 },
+    })
+
+    // Delayed subscription MUST receive merged replay immediately on next microtask
+    const received: Array<Record<string, unknown>> = []
+    client.onEvent('data.changed', (payload) => { received.push(payload) })
+    await flushMicrotasks()
+
+    expect(received).toHaveLength(1)
+    expect(received[0].collections).toEqual(['expenses', 'notes'])
+    expect(received[0].latest_seq).toBe(12)
+    client.dispose()
+  })
 })

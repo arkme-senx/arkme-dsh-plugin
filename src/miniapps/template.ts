@@ -125,6 +125,13 @@ const encoder = new TextEncoder()
 export class MiniAppRuntimeClient {
   private pending = new Map<string, PendingRequest>()
   private listeners = new Map<string, Set<EventListener>>()
+  private pendingDataChanged: {
+    category: string
+    collections: string[]
+    entity_uids: string[]
+    latest_seq: number
+    full_resync_required: boolean
+  } | null = null
   private seq = 0
   private epoch = Math.random().toString(36).slice(2, 8)
 
@@ -147,6 +154,26 @@ export class MiniAppRuntimeClient {
       this.listeners.set(eventName, set)
     }
     set.add(listener)
+    if (eventName === 'data.changed' && this.pendingDataChanged) {
+      const buffered = this.pendingDataChanged
+      this.pendingDataChanged = null
+      const replay: Record<string, unknown> = {
+        category: buffered.category,
+        collections: buffered.collections.slice(),
+        entity_uids: buffered.entity_uids.slice(),
+        latest_seq: buffered.latest_seq,
+        ...(buffered.full_resync_required ? { full_resync_required: true } : {}),
+      }
+      Promise.resolve().then(() => {
+        if (set?.has(listener)) {
+          try {
+            listener(replay)
+          } catch {
+            // ignore
+          }
+        }
+      })
+    }
     return () => {
       set?.delete(listener)
     }
@@ -198,13 +225,44 @@ export class MiniAppRuntimeClient {
     }
   }
 
+  private mergePendingDataChanged(next: Record<string, unknown>): void {
+    const nextColsRaw = Array.isArray(next.collections)
+      ? next.collections
+      : Array.isArray(next.entity_uids)
+        ? next.entity_uids
+        : []
+    const nextCols = nextColsRaw.filter((c): c is string => typeof c === 'string')
+    const nextSeq = typeof next.latest_seq === 'number' && Number.isFinite(next.latest_seq) ? next.latest_seq : 0
+    const nextFull = next.full_resync_required === true
+    if (!this.pendingDataChanged) {
+      this.pendingDataChanged = {
+        category: typeof next.category === 'string' && next.category ? next.category : 'collection',
+        collections: nextCols.slice(),
+        entity_uids: nextCols.slice(),
+        latest_seq: nextSeq,
+        full_resync_required: nextFull,
+      }
+      return
+    }
+    const merged = Array.from(new Set([...this.pendingDataChanged.collections, ...nextCols]))
+    this.pendingDataChanged.collections = merged
+    this.pendingDataChanged.entity_uids = merged.slice()
+    this.pendingDataChanged.full_resync_required = this.pendingDataChanged.full_resync_required || nextFull
+    this.pendingDataChanged.latest_seq = nextFull ? nextSeq : Math.max(this.pendingDataChanged.latest_seq, nextSeq)
+  }
+
   private handleIncoming(msg: BridgeEnvelopeResponse): void {
     if (!msg || msg.v !== 1 || msg.source !== 'host') return
     if (msg.type === 'event' || msg.type === 'capabilities') {
       const name = msg.type === 'event' ? (msg.event ?? msg.method ?? '') : (msg.method ?? 'capabilities.changed')
-      const set = this.listeners.get(name)
-      if (!set) return
       const data = msg.type === 'event' ? (msg.payload ?? msg.params ?? {}) : (msg.params ?? {})
+      const set = this.listeners.get(name)
+      if (!set || set.size === 0) {
+        if (msg.type === 'event' && name === 'data.changed' && data && typeof data === 'object' && !Array.isArray(data)) {
+          this.mergePendingDataChanged(data as Record<string, unknown>)
+        }
+        return
+      }
       for (const fn of set) {
         try {
           fn(data)

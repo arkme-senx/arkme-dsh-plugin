@@ -2,10 +2,12 @@ import { generateKeyPairSync, sign } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import vm from 'node:vm'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeDesktopMiniAppRuntime } from '../../src/miniapps/desktop-runtime.js'
 import { packMiniAppDirectoryToZip } from '../../src/miniapps/publisher.js'
-import { MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
+import { generateMiniAppTemplateFiles, MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
 
 const tempDirs: string[] = []
 const activeRuntimes: ArkmeDesktopMiniAppRuntime[] = []
@@ -464,5 +466,109 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
       }),
       ac.signal,
     )
+  })
+
+  it('replays buffered data.changed events across injected desktop bridge AND bundled template SDK (MiniAppRuntimeClient) on delayed onHostEvent subscription', async () => {
+    const distDir = makeTempDir('arkme-mp-sdk-replay-')
+    writeSampleMiniApp(distDir, 1)
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34571,
+    })
+    activeRuntimes.push(runtime)
+    const session = await runtime.openLocal({ distDir })
+
+    // Fetch real HTML served by desktop preview server and fetch the CSP-compliant external bridge script.
+    const html = await (await fetch(session.previewUrl)).text()
+    const srcMatch = html.match(/<script[^>]+src="([^"]+)"[^>]*><\/script>/)
+    expect(srcMatch?.[1]).toBeTruthy()
+    const injectedBridgeJS = await (await fetch(new URL(srcMatch![1], session.previewUrl))).text()
+    expect(injectedBridgeJS).toContain('__ARKME_BRIDGE_RECEIVE__')
+
+    // Generate real bundled SDK source from generateMiniAppTemplateFiles and transpile to CJS.
+    const templateSdkTS = generateMiniAppTemplateFiles({ name: 'ReplayTest', description: 'test' })['src/sdk/mp.ts']!
+    const templateSdkJS = ts.transpileModule(templateSdkTS, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText
+
+    // Build sandboxed iframe window with message event support.
+    const messageHandlers: Array<(ev: { source: unknown; data: unknown }) => void> = []
+    const parentWindow = { postMessage: vi.fn() }
+    const fakeWindow: Record<string, unknown> = {
+      parent: parentWindow,
+      addEventListener: (name: string, fn: (ev: { source: unknown; data: unknown }) => void) => {
+        if (name === 'message') messageHandlers.push(fn)
+      },
+      setTimeout,
+      clearTimeout,
+      TextEncoder,
+      Promise,
+    }
+    fakeWindow.window = fakeWindow
+    const mod = { exports: {} as Record<string, unknown> }
+    const sandbox: Record<string, unknown> = {
+      window: fakeWindow,
+      self: fakeWindow,
+      document: { documentElement: { style: { setProperty: () => {} } } },
+      setTimeout,
+      clearTimeout,
+      TextEncoder,
+      Promise,
+      console,
+      exports: mod.exports,
+      module: mod,
+    }
+    const ctx = vm.createContext(sandbox)
+
+    // 1. Run injected desktop bridge script first.
+    vm.runInContext(injectedBridgeJS, ctx)
+
+    // 2. Host posts data.changed #1 BEFORE template SDK registers window.__ARKME_BRIDGE_RECEIVE__.
+    for (const fn of messageHandlers) {
+      fn({
+        source: parentWindow,
+        data: {
+          __arkme_miniapp_bridge_res__: true,
+          sessionId: session.sessionId,
+          reply: {
+            v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+            payload: { category: 'collection', collections: ['expenses'], entity_uids: ['expenses'], latest_seq: 10 },
+          },
+        },
+      })
+    }
+
+    // 3. Load bundled template SDK (registers window.__ARKME_BRIDGE_RECEIVE__ setter -> receives #1 into SDK buffer).
+    vm.runInContext(templateSdkJS, ctx)
+    const sdkExports = (sandbox.module as { exports: Record<string, unknown> }).exports as {
+      onHostEvent: (event: string, fn: (payload: Record<string, unknown>) => void) => () => void
+    }
+
+    // 4. Host posts data.changed #2 AFTER SDK loaded (post-ready) but BEFORE app calls onHostEvent('data.changed').
+    for (const fn of messageHandlers) {
+      fn({
+        source: parentWindow,
+        data: {
+          __arkme_miniapp_bridge_res__: true,
+          sessionId: session.sessionId,
+          reply: {
+            v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+            payload: { category: 'collection', collections: ['notes'], entity_uids: ['notes'], latest_seq: 12 },
+          },
+        },
+      })
+    }
+
+    // 5. Delayed subscription via bundled SDK's onHostEvent MUST receive merged replay of #1 + #2!
+    const sdkReceived: Array<Record<string, unknown>> = []
+    sdkExports.onHostEvent('data.changed', (payload) => { sdkReceived.push(payload) })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(sdkReceived).toHaveLength(1)
+    expect(sdkReceived[0].collections).toEqual(['expenses', 'notes'])
+    expect(sdkReceived[0].latest_seq).toBe(12)
   })
 })

@@ -337,6 +337,9 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     const controller = new AbortController()
     bridgeAbortRef.current = controller
     iframeReadyRef.current = false
+    setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
+    setConfirmBusy(false)
     return () => {
       bridgeGenRef.current += 1
       controller.abort()
@@ -763,6 +766,9 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               style={styles.actionBtn}
               onClick={() => {
                 iframeReadyRef.current = false
+                setPendingConfirm(undefined)
+                pendingConfirmRef.current = undefined
+                setConfirmBusy(false)
                 setReloadSeq((n) => n + 1)
               }}
               title={tr('重新加载小程序')}

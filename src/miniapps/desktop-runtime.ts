@@ -508,7 +508,28 @@ function buildDesktopBridgeScript(sessionId: string): string {
       configurable: true,
       enumerable: true,
       get: function () { return dispatch; },
-      set: function (fn) { externalReceiver = typeof fn === 'function' ? fn : null; }
+      set: function (fn) {
+        externalReceiver = typeof fn === 'function' ? fn : null;
+        if (externalReceiver && pendingDataChanged) {
+          var replayForExternal = {
+            category: pendingDataChanged.category || 'collection',
+            collections: (pendingDataChanged.collections || []).slice(),
+            entity_uids: (pendingDataChanged.entity_uids || []).slice(),
+            latest_seq: pendingDataChanged.latest_seq || 0
+          };
+          if (pendingDataChanged.full_resync_required) replayForExternal.full_resync_required = true;
+          try {
+            externalReceiver({
+              v: 1,
+              type: 'event',
+              source: 'host',
+              target: 'web',
+              event: 'data.changed',
+              payload: replayForExternal
+            });
+          } catch (_) {}
+        }
+      }
     });
   } catch (_) {
     window.__ARKME_BRIDGE_RECEIVE__ = dispatch;
