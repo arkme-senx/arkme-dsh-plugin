@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { readFileSync, rmSync } from 'node:fs'
+import { readdirSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -210,12 +210,13 @@ function serveStaticAsset(
   res: ServerResponse,
   asset: PreparedStaticAsset,
   compressEnabled: boolean,
+  immutable = false,
 ): void {
   const encoding = compressEnabled ? negotiateEncoding(req.headers['accept-encoding']) : undefined
   const etag = encoding ? `"${asset.hashTag}-${encoding}"` : `"${asset.hashTag}"`
   const baseHeaders: Record<string, string | number> = {
     'Content-Type': asset.contentType,
-    'Cache-Control': 'public, max-age=0, must-revalidate',
+    'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate',
     ETag: etag,
     Vary: 'Accept-Encoding',
   }
@@ -291,6 +292,31 @@ function readOptionalAsset(relativePath: string): Buffer | undefined {
   }
 }
 
+const SAFE_STANDALONE_CHUNK_FILENAME = /^[A-Za-z0-9._-]+\.(js|css)$/
+
+function readOptionalStandaloneChunks(): Map<string, PreparedStaticAsset> {
+  const chunks = new Map<string, PreparedStaticAsset>()
+  for (const relativeDir of ['./standalone-chunks/', '../lib/standalone-chunks/']) {
+    let dirUrl: URL
+    try {
+      dirUrl = new URL(relativeDir, import.meta.url)
+      const entries = readdirSync(dirUrl, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isFile() || !SAFE_STANDALONE_CHUNK_FILENAME.test(entry.name)) continue
+        const contentType = entry.name.endsWith('.css')
+          ? 'text/css; charset=utf-8'
+          : 'application/javascript; charset=utf-8'
+        const asset = prepareStaticAsset(readFileSync(new URL(entry.name, dirUrl)), contentType)
+        if (asset) chunks.set(entry.name, asset)
+      }
+      if (chunks.size > 0) return chunks
+    } catch {
+      // Directory not built yet or missing; try fallback path.
+    }
+  }
+  return chunks
+}
+
 function renderStandaloneShellHtml(hasCss: boolean, webMode: boolean): string {
   const webModeScript = webMode ? '  <script>window.__ARKME_WEB_MODE__=true;</script>\n' : ''
   return `<!doctype html>
@@ -303,7 +329,7 @@ function renderStandaloneShellHtml(hasCss: boolean, webMode: boolean): string {
 </head>
 <body>
   <div id="arkme-standalone-root"></div>
-${webModeScript}  <script src="/arkme-standalone/shell.js"></script>
+${webModeScript}  <script type="module" src="/arkme-standalone/shell.js"></script>
 </body>
 </html>
 `
@@ -855,6 +881,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     ?? readOptionalAsset('../lib/style.css')
   const shellJsAsset = prepareStaticAsset(shellJsRaw, 'application/javascript; charset=utf-8')
   const shellCssAsset = prepareStaticAsset(shellCssRaw, 'text/css; charset=utf-8')
+  const shellChunkAssets = readOptionalStandaloneChunks()
   const screenshotEditor = readOptionalAsset('./screenshot-editor.js') ?? readOptionalAsset('../lib/screenshot-editor.js')
   const htmlBytes = Buffer.from(renderStandaloneShellHtml(shellCssAsset !== undefined, webMode), 'utf8')
   const statelessWebRoutes: RegisteredRoute[] = webMode
@@ -1060,6 +1087,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
           dshConnected: dshTarget !== undefined,
           hasShellJs: shellJsAsset !== undefined,
           hasShellCss: shellCssAsset !== undefined,
+          shellChunkCount: shellChunkAssets.size,
           compressAssets,
           uptimeSeconds: Math.floor((Date.now() - startedAtMillis) / 1000),
           ...(webMode ? { activeWebSessions: webRuntimes.size } : {}),
@@ -1081,12 +1109,38 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       }
 
       if (pathname === '/arkme-standalone/shell.js' && shellJsAsset) {
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (method !== 'GET' && method !== 'HEAD') {
+          res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' }).end('Method Not Allowed')
+          return
+        }
         serveStaticAsset(req, res, shellJsAsset, compressAssets)
         return
       }
 
       if (pathname === '/arkme-standalone/shell.css' && shellCssAsset) {
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (method !== 'GET' && method !== 'HEAD') {
+          res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' }).end('Method Not Allowed')
+          return
+        }
         serveStaticAsset(req, res, shellCssAsset, compressAssets)
+        return
+      }
+
+      if (pathname.startsWith('/arkme-standalone/standalone-chunks/')) {
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (method !== 'GET' && method !== 'HEAD') {
+          res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' }).end('Method Not Allowed')
+          return
+        }
+        const chunkName = pathname.slice('/arkme-standalone/standalone-chunks/'.length)
+        const chunkAsset = SAFE_STANDALONE_CHUNK_FILENAME.test(chunkName) ? shellChunkAssets.get(chunkName) : undefined
+        if (chunkAsset) {
+          serveStaticAsset(req, res, chunkAsset, compressAssets, true)
+          return
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).end('Not Found')
         return
       }
 

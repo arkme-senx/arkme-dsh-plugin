@@ -40,6 +40,7 @@ import { ArkmeAboutProduct, ArkmeAboutDetails } from './ArkmeAboutDetails.js'
 import type { ArkmeAppUpdateSnapshot } from './app-update-store.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import {
   arkmeDesktopNotifications,
   type ArkmeDesktopNotificationPermission,
@@ -1139,6 +1140,18 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
 
       {view === 'about' && <>
       <ArkmeAboutProduct />
+      {isArkmeWebRuntimeMode() && <SettingsGroup title={tr("云端网页版与桌面端")}>
+        <SettingsRow
+          title={tr("下载即我桌面端")}
+          description={tr("解锁本机电脑 DSH 引擎、系统截图快捷键与离线录音")}
+          href="https://jiwo.cc/download"
+        />
+        <SettingsRow
+          title={tr("访问即我官网")}
+          description="https://jiwo.cc"
+          href="https://jiwo.cc"
+        />
+      </SettingsGroup>}
       <SettingsGroup id="arkme-settings-about">
         <SettingsRow title={tr("用户协议")} description={tr("查看 {v0} 用户协议", { v0: brand.name })} href={brand.userAgreementUrl} />
         <SettingsRow title={tr("隐私条款")} description={tr("查看 {v0} 隐私条款", { v0: brand.name })} href={brand.privacyPolicyUrl} />

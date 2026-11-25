@@ -51,6 +51,10 @@ export function ArkmeOutgoingCallHost() {
   const callFrameUrl = `${snapshot.assetBasePath}/index.html?callRequestId=${encodeURIComponent(snapshot.frameId || snapshot.callRequestId || 'idle')}`
 
   useEffect(() => {
+    if (!nativeCallWindow && (userId === undefined || scope === undefined)) {
+      runtime.configureReceiver(undefined, undefined)
+      return
+    }
     const disconnect = nativeCallWindow && connectNativeCallWindow(runtime, nativeCallWindow)
     runtime.configureReceiver(userId, scope)
     runtime.mount()

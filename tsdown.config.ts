@@ -100,7 +100,7 @@ export default defineConfig([
     name: '@senguoyun/dsh-arkme/standalone-shell',
     entry: { 'standalone-shell': 'src/client/standalone-shell.tsx' },
     outDir: 'lib',
-    format: 'iife',
+    format: 'esm',
     platform: 'browser',
     inputOptions: { platform: 'browser' },
     target: 'es2022',
@@ -116,8 +116,9 @@ export default defineConfig([
       '__ARKME_LOCAL_HISTORY_TIMING__': JSON.stringify(process.env.ARKME_LOCAL_HISTORY_TIMING === '1'),
     },
     outputOptions: {
-      codeSplitting: false,
+      codeSplitting: true,
       entryFileNames: 'standalone-shell.js',
+      chunkFileNames: 'standalone-chunks/[name]-[hash].js',
     },
   },
   {

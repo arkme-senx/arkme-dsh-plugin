@@ -834,4 +834,74 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
     ws1.close()
     ws2.close()
   })
+
+  it('serves ESM standalone-shell entry and immutable compressed standalone-chunks with method/path guards and zero session allocation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'arkme-web-chunks-'))
+    tempDirs.push(dir)
+    const handle = await startArkmeStandaloneCore({
+      environment: 'test',
+      stateDirectory: dir,
+      webMode: true,
+      allowedOrigins: ['https://web.jiwo.cc'],
+      cookieSecret: 'chunks-test-secret',
+    })
+    activeHandles.push(handle)
+
+    const rootRes = await rawHttpRequest(`${handle.url}`)
+    expect(rootRes.status).toBe(200)
+    const html = rootRes.body.toString('utf8')
+    expect(html).toContain('window.__ARKME_WEB_MODE__=true')
+    expect(html).toContain('<script type="module" src="/arkme-standalone/shell.js"></script>')
+
+    const health = JSON.parse((await rawHttpRequest(`${handle.url}arkme-standalone/health`)).body.toString('utf8')) as {
+      hasShellJs: boolean
+      shellChunkCount: number
+      activeWebSessions: number
+    }
+    expect(health.hasShellJs).toBe(true)
+    expect(health.shellChunkCount).toBeGreaterThan(0)
+    expect(health.activeWebSessions).toBe(0)
+
+    const shellJs = await rawHttpRequest(`${handle.url}arkme-standalone/shell.js`, {
+      headers: { 'accept-encoding': 'br' },
+    })
+    expect(shellJs.status).toBe(200)
+    expect(shellJs.headers['cache-control']).toBe('public, max-age=0, must-revalidate')
+    expect(shellJs.headers['content-encoding']).toBe('br')
+    const decodedEntry = brotliDecompressSync(shellJs.body).toString('utf8')
+    const chunkMatch = decodedEntry.match(/\.\/standalone-chunks\/([A-Za-z0-9._-]+\.js)/)
+    expect(chunkMatch?.[1]).toBeTruthy()
+    const chunkName = chunkMatch![1]!
+
+    // Chunk GET returns immutable cache headers + Brotli + ETag/304
+    const chunkRes = await rawHttpRequest(`${handle.url}arkme-standalone/standalone-chunks/${chunkName}`, {
+      headers: { 'accept-encoding': 'br' },
+    })
+    expect(chunkRes.status).toBe(200)
+    expect(chunkRes.headers['cache-control']).toBe('public, max-age=31536000, immutable')
+    expect(chunkRes.headers['content-encoding']).toBe('br')
+    expect(typeof chunkRes.headers.etag).toBe('string')
+    expect(brotliDecompressSync(chunkRes.body).byteLength).toBeGreaterThan(0)
+
+    const chunk304 = await rawHttpRequest(`${handle.url}arkme-standalone/standalone-chunks/${chunkName}`, {
+      headers: { 'accept-encoding': 'br', 'if-none-match': String(chunkRes.headers.etag) },
+    })
+    expect(chunk304.status).toBe(304)
+
+    // Disallowed methods and missing/traversal chunk paths fail cleanly without creating any Web session
+    const chunkPost = await rawHttpRequest(`${handle.url}arkme-standalone/standalone-chunks/${chunkName}`, { method: 'POST' })
+    expect(chunkPost.status).toBe(405)
+    const entryPost = await rawHttpRequest(`${handle.url}arkme-standalone/shell.js`, { method: 'POST' })
+    expect(entryPost.status).toBe(405)
+    const missingChunk = await rawHttpRequest(`${handle.url}arkme-standalone/standalone-chunks/nonexistent.js`)
+    expect(missingChunk.status).toBe(404)
+    const traversalChunk = await rawHttpRequest(`${handle.url}arkme-standalone/standalone-chunks/%2e%2e%2fstandalone-core.js`)
+    expect(traversalChunk.status).toBe(404)
+
+    const healthAfter = JSON.parse((await rawHttpRequest(`${handle.url}arkme-standalone/health`)).body.toString('utf8')) as {
+      activeWebSessions: number
+    }
+    expect(healthAfter.activeWebSessions).toBe(0)
+    expect(existsSync(join(dir, 'sessions'))).toBe(false)
+  })
 })

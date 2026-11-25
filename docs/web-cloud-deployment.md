@@ -1,6 +1,6 @@
-# 即我云端网页版（Web BFF）部署指南 v2
+# 即我云端网页版（Web BFF）部署指南 v3
 
-> 最新编辑时间：2026-11-25 06:40 (UTC-08:00)
+> 最新编辑时间：2026-11-25 07:38 (UTC-08:00)
 
 本文档说明如何将同源单代码库的即我网页版部署为独立云端服务（生产域名 `https://web.jiwo.cc`，测试服 `https://jotmo-web.senguo.me`），让未安装桌面端的用户从 `https://jiwo.cc` 点击「网页版登录」后直接在浏览器完成登录与云端访问。
 
@@ -13,8 +13,9 @@
   ├─ 访问 https://jiwo.cc（官网 Pod：apps/jotmo-official-website）
   │    点击「网页版登录」/「网页版直接使用」
   └─ 跳转 https://web.jiwo.cc（云端 Web BFF Pod：node lib/standalone-core.js --web）
-       ├─ 下发同源 standalone-shell.js（Brotli 2.86 MB，支持 ETag/304）
-       ├─ 注入 window.__ARKME_WEB_MODE__=true，未登录自动弹出全屏即我登录页
+       ├─ 下发 ESM 拆分后的轻量登录入口 /arkme-standalone/shell.js（首屏 JS 约 794 KB Brotli，较整包 2.86 MB 下降 72.2%）
+       ├─ 内容哈希分包 /arkme-standalone/standalone-chunks/* 启用 public, max-age=31536000, immutable + 懒缓存 Brotli/Gzip + ETag/304
+       ├─ 注入 window.__ARKME_WEB_MODE__=true，未登录自动弹出全屏即我登录页且不挂载重型工作台（零 401/503 后台轮询）
        ├─ 为每个浏览器签发 HMAC-SHA256 HttpOnly Cookie (arkme_web_sid_<env>)
        ├─ 按 SID 隔离 ArkmeService / SQLite / 实时 WS / 远程电脑控制会话
        └─ 上游直连即我云端微服务（api/chat/im/intelligent/world/realtime.jotmo.cc）
@@ -40,7 +41,7 @@
 ## 3. 容器构建与本地验证
 
 ```bash
-# 构建镜像（基于 .nvmrc 对齐 Node 24，内置 node:sqlite；自动复制 pnpm-workspace.yaml 与 native 校验源码）
+# 构建镜像（基于 .nvmrc 对齐 Node 24，内置 node:sqlite；已配备 .dockerignore 排除 tests/docs/node_modules 等非构建文件）
 docker build -f Dockerfile.web -t arkme-web-bff:latest .
 
 # 本地模拟云端 HTTPS 反代运行
