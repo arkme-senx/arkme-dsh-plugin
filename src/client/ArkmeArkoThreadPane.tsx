@@ -1,0 +1,700 @@
+import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
+import { GitBranch } from '@phosphor-icons/react/dist/icons/GitBranch'
+import { List } from '@phosphor-icons/react/dist/icons/List'
+import { PaperPlaneRight } from '@phosphor-icons/react/dist/icons/PaperPlaneRight'
+import { StopCircle } from '@phosphor-icons/react/dist/icons/StopCircle'
+import { X } from '@phosphor-icons/react/dist/icons/X'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
+import type {
+  ArkmeArkoAskResult,
+  ArkmeArkoCancelResult,
+  ArkmeArkoHistoryItem,
+  ArkmeArkoHistoryPage,
+  ArkmeArkoRunStatus,
+} from '../types.js'
+import { callArkme } from './api.js'
+import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
+import {
+  ArkoDelegatedHandoffCardView,
+  ArkoSplitPaneHeader,
+  ArkoUnifiedSwitcherDrawer,
+  ArkoWorkroomReportCardView,
+  ArkoWorkroomStrip,
+} from './ArkmeArkoWorkroomUI.js'
+import { arkmeArkoProfileStore, arkoPresentationName } from './arko-profile-store.js'
+import {
+  arkoWorkroomsStore,
+  useArkoThreadPresence,
+  useUnifiedArkoWorkrooms,
+  type ArkmeArkoDesktopWorkroom,
+} from './arko-workrooms-store.js'
+import { arkmeAuthStore } from './auth-store.js'
+import { arkmeTheme } from './arkme-theme.js'
+import { openAccountHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
+import { tr, useArkmeLocale } from './locale.js'
+import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
+import { arkmeUi } from './ui-controller.js'
+import { useHarnessActivity } from './use-harness-activity.js'
+
+const pendingInitialThreadPrompts = new Map<number, string>()
+
+export function stageInitialArkoThreadPrompt(sessionId: number, text: string): void {
+  const trimmed = text.trim()
+  if (sessionId > 0 && trimmed !== '') {
+    pendingInitialThreadPrompts.set(sessionId, trimmed)
+  }
+}
+
+export function consumeInitialArkoThreadPrompt(sessionId: number): string | undefined {
+  const value = pendingInitialThreadPrompts.get(sessionId)
+  if (value !== undefined) pendingInitialThreadPrompts.delete(sessionId)
+  return value
+}
+
+function isRunActive(status: string | undefined): boolean {
+  return status === 'queued' || status === 'running' || status === 'waiting_tool' || status === 'stream_timeout'
+}
+
+interface ThreadMessageItem {
+  id: string
+  messageId?: number
+  sessionId: number
+  role: 'user' | 'assistant'
+  text: string
+  reasoning?: string
+  status: 'done' | 'sending' | 'error'
+  createdAtMillis: number
+  runUid?: string
+  runStatus?: string
+  assistantMsgId?: number
+  workroomReport?: ArkmeArkoHistoryItem['workroomReport']
+  delegatedFromMain?: ArkmeArkoHistoryItem['delegatedFromMain']
+}
+
+function toThreadMessage(item: ArkmeArkoHistoryItem): ThreadMessageItem {
+  const active = item.role === 'assistant' && (isRunActive(item.runStatus) || (item.runStatus === undefined && item.status === 2))
+  return {
+    id: `thread:${item.sessionId}:${item.messageId}`,
+    messageId: item.messageId,
+    sessionId: item.sessionId,
+    role: item.role,
+    text: item.text,
+    ...(item.reasoning ? { reasoning: item.reasoning } : {}),
+    status: active ? 'sending' : item.runStatus === 'failed' || item.status === 3 || item.status === 5 ? 'error' : 'done',
+    createdAtMillis: item.createdAtMillis,
+    ...(item.runUid ? { runUid: item.runUid } : {}),
+    ...(item.runStatus ? { runStatus: item.runStatus } : {}),
+    ...(item.role === 'assistant' ? { assistantMsgId: item.messageId } : {}),
+    ...(item.workroomReport ? { workroomReport: item.workroomReport } : {}),
+    ...(item.delegatedFromMain ? { delegatedFromMain: item.delegatedFromMain } : {}),
+  }
+}
+
+function mergeThreadMessages(existing: ThreadMessageItem[], incoming: ArkmeArkoHistoryItem[]): ThreadMessageItem[] {
+  const byId = new Map<string, ThreadMessageItem>()
+  for (const item of existing) byId.set(item.id, item)
+  for (const raw of incoming) {
+    const mapped = toThreadMessage(raw)
+    byId.set(mapped.id, mapped)
+  }
+  return [...byId.values()].sort((left, right) =>
+    left.createdAtMillis - right.createdAtMillis
+    || (left.messageId ?? Number.MAX_SAFE_INTEGER) - (right.messageId ?? Number.MAX_SAFE_INTEGER),
+  )
+}
+
+const styles: Record<string, CSSProperties> = {
+  root: {
+    position: 'relative',
+    width: '100%',
+    height: '100%',
+    minWidth: 0,
+    minHeight: 0,
+    display: 'flex',
+    background: arkmeTheme.base,
+    color: arkmeTheme.text,
+    overflow: 'hidden',
+  },
+  column: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    background: arkmeTheme.base,
+  },
+  header: {
+    flex: 'none',
+    height: 48,
+    padding: '0 14px',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    borderBottom: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.base,
+    boxSizing: 'border-box',
+  },
+  navBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    height: 30,
+    padding: '0 10px',
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    borderRadius: 9,
+    background: arkmeTheme.input,
+    color: arkmeTheme.text,
+    font: 'inherit',
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: 'pointer',
+    flex: 'none',
+  },
+  titleGroup: {
+    flex: 1,
+    minWidth: 0,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 7,
+  },
+  title: {
+    margin: 0,
+    fontSize: 13.5,
+    fontWeight: 600,
+    color: arkmeTheme.text,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  spawnBadge: {
+    flex: 'none',
+    padding: '2px 7px',
+    borderRadius: 999,
+    background: 'color-mix(in srgb, #3b82f6 12%, transparent)',
+    color: '#2563eb',
+    fontSize: 11,
+    fontWeight: 600,
+  },
+  body: {
+    flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    padding: '18px 20px 20px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 14,
+  },
+  row: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 10,
+    width: '100%',
+  },
+  rowMe: {
+    justifyContent: 'flex-end',
+  },
+  bubble: {
+    maxWidth: '82%',
+    borderRadius: 14,
+    padding: '10px 14px',
+    fontSize: 13.5,
+    lineHeight: '21px',
+    wordBreak: 'break-word',
+  },
+  bubbleMe: {
+    background: arkmeTheme.accent,
+    color: '#fff',
+  },
+  bubbleArko: {
+    background: arkmeTheme.input,
+    color: arkmeTheme.text,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+  },
+  bubbleError: {
+    borderColor: 'color-mix(in srgb, #e5484d 45%, transparent)',
+    background: 'color-mix(in srgb, #e5484d 8%, transparent)',
+  },
+  composerWrap: {
+    flex: 'none',
+    padding: '10px 16px 14px',
+    borderTop: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.base,
+  },
+  composerBox: {
+    display: 'flex',
+    alignItems: 'flex-end',
+    gap: 8,
+    padding: '8px 10px 8px 14px',
+    borderRadius: 14,
+    border: `1px solid ${arkmeTheme.border}`,
+    background: arkmeTheme.input,
+  },
+  textarea: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 24,
+    maxHeight: 140,
+    resize: 'none',
+    border: 0,
+    outline: 'none',
+    background: 'transparent',
+    color: arkmeTheme.text,
+    font: 'inherit',
+    fontSize: 13.5,
+    lineHeight: '21px',
+    padding: '3px 0',
+  },
+  sendBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 999,
+    border: 0,
+    background: arkmeTheme.accent,
+    color: '#fff',
+    display: 'grid',
+    placeItems: 'center',
+    cursor: 'pointer',
+    flex: 'none',
+  },
+  statusBanner: {
+    padding: '8px 12px',
+    borderRadius: 10,
+    background: 'color-mix(in srgb, #e5484d 10%, transparent)',
+    color: '#dc2626',
+    fontSize: 12,
+  },
+}
+
+export interface ArkmeArkoThreadPaneProps {
+  sessionId: number
+  title?: string
+  /** True when rendered inside the 460px right-side split drawer on widescreen. */
+  embeddedSplit?: boolean
+  onCloseSplit?(): void
+  onExpandFull?(): void
+  onOpenRelatedThread?(sessionId: number, title: string): void
+}
+
+export function ArkmeArkoThreadPane({
+  sessionId,
+  title: propTitle,
+  embeddedSplit = false,
+  onCloseSplit,
+  onExpandFull,
+  onOpenRelatedThread,
+}: ArkmeArkoThreadPaneProps) {
+  useArkmeLocale()
+  const authSnapshot = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
+  const ui = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
+  const profileSnapshot = useSyncExternalStore(
+    arkmeArkoProfileStore.subscribe,
+    arkmeArkoProfileStore.getSnapshot,
+    arkmeArkoProfileStore.getSnapshot,
+  )
+  const userId = authSnapshot.auth?.status === 'authenticated' ? authSnapshot.auth.userId : undefined
+  const accountKey = authSnapshot.auth?.status === 'authenticated' && userId !== undefined
+    ? `${authSnapshot.auth.environment}:${String(userId)}` : undefined
+  const displayName = arkoPresentationName(userId !== undefined && profileSnapshot.userId === userId ? profileSnapshot.profile : undefined)
+
+  const harnessActivity = useHarnessActivity(accountKey)
+  const unified = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
+  useArkoThreadPresence(sessionId, accountKey !== undefined)
+
+  const [messages, setMessages] = useState<ThreadMessageItem[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [draft, setDraft] = useState('')
+  const [sending, setSending] = useState(false)
+  const [activeRun, setActiveRun] = useState<{ sessionId: number; assistantMsgId: number; runUid: string }>()
+  const [switcherOpen, setSwitcherOpen] = useState(false)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const sendingRef = useRef(false)
+
+  const cloudMeta = unified.snapshot.cloudItems.find(item => item.sessionId === sessionId)
+  const effectiveTitle = cloudMeta?.title || propTitle || tr('分支对话')
+  const isMainSpawned = cloudMeta?.origin === 'main_spawned'
+  const pinnedSwitcher = !embeddedSplit && ui.arkoSwitcherPinned === true
+
+  const scrollToBottom = useCallback(() => {
+    const node = bodyRef.current
+    if (!node) return
+    requestAnimationFrame(() => { node.scrollTop = node.scrollHeight })
+  }, [])
+
+  const loadThreadMessages = useCallback(async (signal?: AbortSignal) => {
+    setError('')
+    try {
+      const page = await callArkme<ArkmeArkoMessagePage>('arko.messages', {
+        sessionId,
+        lane: 'session',
+        limit: 50,
+      }, signal)
+      if (signal?.aborted) return
+      setMessages(current => mergeThreadMessages(current, page.items))
+      const running = [...page.items].reverse().find(item =>
+        item.role === 'assistant' && item.runUid && isRunActive(item.runStatus),
+      )
+      if (running?.runUid) {
+        setActiveRun({ sessionId: running.sessionId, assistantMsgId: running.messageId, runUid: running.runUid })
+        setSending(true)
+      }
+      scrollToBottom()
+    } catch {
+      if (signal?.aborted) return
+      try {
+        const legacy = await callArkme<ArkmeArkoHistoryPage>('arko.history', { sessionId, limit: 50, offset: 0 }, signal)
+        if (signal?.aborted) return
+        setMessages(current => mergeThreadMessages(current, legacy.items))
+        scrollToBottom()
+      } catch (caught) {
+        if (!signal?.aborted) {
+          setError(caught instanceof Error ? caught.message : tr('加载分支对话失败'))
+        }
+      }
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
+  }, [scrollToBottom, sessionId])
+
+  useEffect(() => {
+    setMessages([])
+    setActiveRun(undefined)
+    setSending(false)
+    setLoading(true)
+    const controller = new AbortController()
+    void loadThreadMessages(controller.signal)
+    return () => { controller.abort() }
+  }, [loadThreadMessages])
+
+  const sendText = useCallback(async (textOverride?: string) => {
+    const text = (textOverride ?? draft).trim()
+    if (text === '' || sendingRef.current || activeRun !== undefined || userId === undefined) return
+    sendingRef.current = true
+    setSending(true)
+    setError('')
+    if (textOverride === undefined) setDraft('')
+    const now = Date.now()
+    const localUserId = `local-u:${now}`
+    const localAssistantId = `local-a:${now}`
+    setMessages(current => [
+      ...current,
+      { id: localUserId, sessionId, role: 'user', text, status: 'done', createdAtMillis: now },
+      { id: localAssistantId, sessionId, role: 'assistant', text: '', status: 'sending', runStatus: 'queued', createdAtMillis: now + 1 },
+    ])
+    scrollToBottom()
+    try {
+      const result = await callArkme<ArkmeArkoAskResult>('arko.ask', {
+        text,
+        sessionId,
+        clientTurnUid: crypto.randomUUID(),
+        waitSeconds: 1,
+        expectedUserId: userId,
+      })
+      const runStatus = result.run?.status ?? result.status
+      const active = isRunActive(runStatus)
+      setMessages(current => current.map(item => {
+        if (item.id === localUserId) {
+          return { ...item, id: `thread:${result.sessionId}:${result.userMsgId}`, messageId: result.userMsgId }
+        }
+        if (item.id === localAssistantId) {
+          return {
+            ...item,
+            id: `thread:${result.sessionId}:${result.assistantMsgId}`,
+            messageId: result.assistantMsgId,
+            assistantMsgId: result.assistantMsgId,
+            text: result.text || (result.errorMessage ?? ''),
+            ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+            status: active ? 'sending' : result.errorMessage ? 'error' : 'done',
+            ...(result.runUid ? { runUid: result.runUid } : {}),
+            runStatus,
+          }
+        }
+        return item
+      }))
+      if (active && result.runUid) {
+        setActiveRun({ sessionId: result.sessionId, assistantMsgId: result.assistantMsgId, runUid: result.runUid })
+      } else {
+        setSending(false)
+      }
+      if (accountKey) void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+      scrollToBottom()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : tr('发送失败'))
+      setMessages(current => current.map(item =>
+        item.id === localAssistantId ? { ...item, status: 'error', text: tr('发送失败') } : item,
+      ))
+      setSending(false)
+    } finally {
+      sendingRef.current = false
+    }
+  }, [accountKey, activeRun, draft, scrollToBottom, sessionId, userId])
+
+  useEffect(() => {
+    const initial = consumeInitialArkoThreadPrompt(sessionId)
+    if (initial !== undefined && userId !== undefined) {
+      void sendText(initial)
+    }
+  }, [sendText, sessionId, userId])
+
+  useEffect(() => {
+    if (!activeRun) return
+    const controller = new AbortController()
+    const poll = async () => {
+      while (!controller.signal.aborted) {
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 1_400)
+          controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+        })
+        if (controller.signal.aborted) return
+        try {
+          const status = await callArkme<ArkmeArkoRunStatus>('arko.run.status', {
+            sessionId: activeRun.sessionId,
+            runUid: activeRun.runUid,
+          }, controller.signal)
+          if (controller.signal.aborted) return
+          if (!isRunActive(status.status)) {
+            setActiveRun(undefined)
+            setSending(false)
+            await loadThreadMessages(controller.signal)
+            if (accountKey) void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+            return
+          }
+        } catch {
+          // Retry on next poll tick.
+        }
+      }
+    }
+    void poll()
+    return () => { controller.abort() }
+  }, [accountKey, activeRun, loadThreadMessages])
+
+  const cancelRun = useCallback(async () => {
+    if (!activeRun) return
+    try {
+      await callArkme<ArkmeArkoCancelResult>('arko.cancel', {
+        sessionId: activeRun.sessionId,
+        assistantMsgId: activeRun.assistantMsgId,
+        runUid: activeRun.runUid,
+      })
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : tr('停止失败'))
+    }
+  }, [activeRun])
+
+  const openDesktopWorkroom = useCallback((desk: ArkmeArkoDesktopWorkroom) => {
+    openAccountHarnessSessionFromArko(
+      { runtimeRef: desk.runtimeRef, sessionRef: desk.sessionRef, local: desk.local },
+      userId,
+      accountKey,
+      () => { arkmeUi.showHarness() },
+    )
+  }, [accountKey, userId])
+
+  const createCloudThread = useCallback(async () => {
+    if (!accountKey) return
+    try {
+      const nextId = await arkoWorkroomsStore.createThread(accountKey)
+      arkmeUi.showArkoThread(nextId)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : tr('新建分支失败'))
+    }
+  }, [accountKey])
+
+  const showSwitcher = !embeddedSplit && (pinnedSwitcher || switcherOpen)
+
+  return <div
+    data-arkme-owned={embeddedSplit ? 'arko-split-workroom' : 'arko-thread-surface'}
+    data-arkme-thread-session-id={sessionId}
+    style={styles.root}
+  >
+    {showSwitcher && <ArkoUnifiedSwitcherDrawer
+      displayName={displayName}
+      floating={!pinnedSwitcher}
+      pinned={pinnedSwitcher}
+      activeHome={false}
+      activeMain={false}
+      activeThreadSessionId={sessionId}
+      entries={unified.switcherEntries}
+      loading={unified.snapshot.cloudLoading}
+      hasMore={unified.snapshot.cloudHasMore}
+      error={unified.snapshot.cloudError}
+      actionError={unified.snapshot.actionError}
+      onTogglePin={() => {
+        const nextPinned = !pinnedSwitcher
+        arkmeUi.setArkoSwitcherPinned(nextPinned)
+        if (!nextPinned) setSwitcherOpen(false)
+      }}
+      onClose={() => {
+        setSwitcherOpen(false)
+        if (pinnedSwitcher) arkmeUi.setArkoSwitcherPinned(false)
+      }}
+      onSelectHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
+      onSelectMain={() => { arkmeUi.showArko() }}
+      onCreateCloudThread={() => { void createCloudThread() }}
+      onCreateLocalDsh={() => { startNewLocalHarnessSessionFromArko(() => { arkmeUi.showHarness() }) }}
+      onSelectCloudThread={conv => { arkmeUi.showArkoThread(conv.sessionId, conv.title) }}
+      onSelectDesktopSession={openDesktopWorkroom}
+      onRenameCloudThread={async (id, nextTitle) => {
+        const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
+        if (saved) arkmeUi.updateArkoThreadTitle(id, saved)
+      }}
+      onDeleteCloudThread={async id => {
+        const ok = await arkoWorkroomsStore.deleteThread(id)
+        if (ok && id === sessionId) arkmeUi.showArko()
+      }}
+      onLoadMore={() => { if (accountKey) void arkoWorkroomsStore.loadMore(accountKey) }}
+      onRefresh={() => { if (accountKey) void arkoWorkroomsStore.refresh(accountKey) }}
+    />}
+
+    <div style={styles.column}>
+      {embeddedSplit ? <ArkoSplitPaneHeader
+        title={effectiveTitle}
+        onExpandFull={() => { onExpandFull?.() }}
+        onClose={() => { onCloseSplit?.() }}
+      /> : <header data-arkme-window-drag-region="conversation" style={styles.header}>
+        <button
+          type="button"
+          data-arkme-feedback="neutral"
+          data-arkme-thread-back-main="true"
+          style={styles.navBtn}
+          onClick={() => { arkmeUi.showArko() }}
+        >
+          <ArrowLeft size={14} weight="bold" aria-hidden />
+          <span>{tr('返回主对话')}</span>
+        </button>
+        <button
+          type="button"
+          data-arkme-feedback="neutral"
+          data-arkme-arko-switcher="true"
+          aria-label={tr('展开对话列表')}
+          style={styles.navBtn}
+          onClick={() => { setSwitcherOpen(value => !value) }}
+        >
+          <List size={14} aria-hidden />
+        </button>
+        <div style={styles.titleGroup}>
+          <GitBranch size={14} style={{ color: '#3b82f6', flex: 'none' }} aria-hidden />
+          <h2 style={styles.title}>{effectiveTitle}</h2>
+          {isMainSpawned && <span style={styles.spawnBadge}>{tr('主对话派发')}</span>}
+        </div>
+        <ArkoWorkroomStrip
+          items={unified.stripItems}
+          onSelectItem={item => {
+            if (item.source === 'cloud' && item.sessionId !== undefined) {
+              arkmeUi.showArkoThread(item.sessionId, item.title)
+            } else if (item.source === 'desktop' && item.sessionRef) {
+              openAccountHarnessSessionFromArko(
+                {
+                  ...(item.runtimeRef === undefined ? {} : { runtimeRef: item.runtimeRef }),
+                  sessionRef: item.sessionRef,
+                  ...(item.local === undefined ? {} : { local: item.local }),
+                },
+                userId,
+                accountKey,
+                () => { arkmeUi.showHarness() },
+              )
+            }
+          }}
+          onCancelCloudItem={item => {
+            if (item.sessionId !== undefined && item.assistantMessageId !== undefined && item.runUid !== undefined) {
+              void arkoWorkroomsStore.cancelCloudRun(item.sessionId, item.assistantMessageId, item.runUid)
+            }
+          }}
+          onMarkAllRead={ids => { void arkoWorkroomsStore.markRead(ids) }}
+        />
+        <button
+          type="button"
+          data-arkme-feedback="neutral"
+          data-arkme-return-arko-home="true"
+          aria-label={tr('回到 Arko 首页')}
+          title={tr('回到 Arko 首页 (Esc)')}
+          style={{ ...styles.navBtn, padding: '0 8px' }}
+          onClick={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
+        >
+          <X size={14} aria-hidden />
+        </button>
+      </header>}
+
+      <div ref={bodyRef} style={styles.body}>
+        {error !== '' && <div role="alert" style={styles.statusBanner}>{error}</div>}
+        {loading && messages.length === 0 && <div style={{ fontSize: 12.5, color: arkmeTheme.tertiary, textAlign: 'center', padding: '24px 0' }}>
+          {tr('正在加载分支对话…')}
+        </div>}
+        {!loading && messages.length === 0 && error === '' && <div style={{ fontSize: 12.5, color: arkmeTheme.tertiary, textAlign: 'center', padding: '28px 0' }}>
+          {tr('这是一个独立云端分支，输入消息即可开始，不会打断主对话脉络。')}
+        </div>}
+        {messages.map(item => {
+          if (item.workroomReport !== undefined) {
+            return <div key={item.id} style={styles.row}>
+              <ArkmeArkoAvatar size={28} />
+              <ArkoWorkroomReportCardView
+                card={item.workroomReport}
+                onOpenTarget={(targetId, targetTitle) => {
+                  if (onOpenRelatedThread) onOpenRelatedThread(targetId, targetTitle)
+                  else arkmeUi.showArkoThread(targetId, targetTitle)
+                }}
+              />
+            </div>
+          }
+          if (item.delegatedFromMain !== undefined) {
+            return <div key={item.id} style={styles.row}>
+              <ArkoDelegatedHandoffCardView meta={item.delegatedFromMain} />
+            </div>
+          }
+          const isUser = item.role === 'user'
+          return <div key={item.id} style={{ ...styles.row, ...(isUser ? styles.rowMe : {}) }}>
+            {!isUser && <ArkmeArkoAvatar size={28} />}
+            <div style={{
+              ...styles.bubble,
+              ...(isUser ? styles.bubbleMe : styles.bubbleArko),
+              ...(item.status === 'error' ? styles.bubbleError : {}),
+            }}>
+              {isUser
+                ? <span style={{ whiteSpace: 'pre-wrap' }}>{item.text}</span>
+                : item.status === 'sending' && item.text.trim() === ''
+                  ? <span style={{ color: arkmeTheme.tertiary }}>{tr('{v0} 正在处理中…', { v0: displayName })}</span>
+                  : <ArkmeMarkdownBody text={item.text} highlightMentions={false} textStyle={{ fontSize: 13.5, lineHeight: 1.62 }} />}
+            </div>
+          </div>
+        })}
+      </div>
+
+      <footer style={styles.composerWrap}>
+        <div style={styles.composerBox}>
+          <textarea
+            aria-label={tr('在分支对话中回复')}
+            placeholder={tr('在此分支继续沟通…')}
+            value={draft}
+            disabled={sending && activeRun === undefined}
+            rows={1}
+            style={styles.textarea}
+            onChange={event => { setDraft(event.target.value) }}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                void sendText()
+              }
+            }}
+          />
+          {activeRun !== undefined ? <button
+            type="button"
+            aria-label={tr('停止当前分支任务')}
+            style={{ ...styles.sendBtn, background: '#e5484d' }}
+            onClick={() => { void cancelRun() }}
+          >
+            <StopCircle size={16} weight="fill" aria-hidden />
+          </button> : <button
+            type="button"
+            aria-label={tr('发送')}
+            disabled={draft.trim() === '' || sending}
+            style={{ ...styles.sendBtn, opacity: draft.trim() === '' || sending ? 0.45 : 1 }}
+            onClick={() => { void sendText() }}
+          >
+            <PaperPlaneRight size={15} weight="fill" aria-hidden />
+          </button>}
+        </div>
+      </footer>
+    </div>
+  </div>
+}

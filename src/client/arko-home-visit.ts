@@ -1,6 +1,6 @@
 export const ARKO_HOME_VISIT_IDLE_MILLIS = 30 * 60 * 1000
 
-export type ArkoHomeDestination = 'cloud' | 'local'
+export type ArkoHomeDestination = 'cloud' | 'cloud-thread' | 'local'
 
 export interface ArkoHomeSuggestion {
   readonly label: string

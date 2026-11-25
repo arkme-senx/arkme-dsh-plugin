@@ -85,13 +85,19 @@ import {
   useArkmeMessageActions,
   type ArkmeMessageActionViewItem,
 } from './ArkmeMessageActions.js'
+import { List } from '@phosphor-icons/react/dist/icons/List'
 import {
   ArkoDestinationPicker,
   ArkoHomeDeck,
   ArkoHomeHero,
-  ArkoLiveTaskStrip,
-  ArkoTopSwitcherMenu,
 } from './ArkmeArkoHomeChrome.js'
+import {
+  ArkoDelegatedHandoffCardView,
+  ArkoUnifiedSwitcherDrawer,
+  ArkoWorkroomReportCardView,
+  ArkoWorkroomStrip,
+} from './ArkmeArkoWorkroomUI.js'
+import { ArkmeArkoThreadPane, stageInitialArkoThreadPrompt } from './ArkmeArkoThreadPane.js'
 import {
   arkoHomeShowsMessage,
   arkoHomeVisitClock,
@@ -99,8 +105,14 @@ import {
   type ArkoHomeSuggestion,
 } from './arko-home-visit.js'
 import {
+  arkoWorkroomsStore,
+  useUnifiedArkoWorkrooms,
+  type ArkmeArkoDesktopWorkroom,
+} from './arko-workrooms-store.js'
+import {
   handoffPromptToLocalHarness,
   isLocalHarnessReady,
+  openAccountHarnessSessionFromArko,
   openLocalHarnessSessionFromArko,
   startNewLocalHarnessSessionFromArko,
 } from './harness-home-handoff.js'
@@ -398,6 +410,8 @@ function historyMessage(item: ArkmeArkoHistoryItem): ArkoMessage {
     ...(item.role !== 'assistant' ? {} : { assistantMsgId: item.messageId }),
     ...(item.runUid === undefined ? {} : { runUid: item.runUid }),
     ...(item.runStatus === undefined ? {} : { runStatus: item.runStatus }),
+    ...(item.workroomReport === undefined ? {} : { workroomReport: item.workroomReport }),
+    ...(item.delegatedFromMain === undefined ? {} : { delegatedFromMain: item.delegatedFromMain }),
     ...(item.messageActionRef === undefined ? {} : {
       messageActionRef: item.messageActionRef,
       ...(item.messageActionConversationRef === undefined ? {} : { messageActionConversationRef: item.messageActionConversationRef }),
@@ -495,6 +509,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [localHandoffBusy, setLocalHandoffBusy] = useState(false)
   const [localHandoffStatus, setLocalHandoffStatus] = useState('')
   const [expandedFullInHome, setExpandedFullInHome] = useState(false)
+  const [switcherOpen, setSwitcherOpen] = useState(false)
+  const uiView = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
   const pendingComposerFocusRef = useRef(false)
   const shortcutFocusOriginRef = useRef<HTMLElement | null>(null)
   const sendInFlightRef = useRef(false)
@@ -521,6 +537,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const accountKey = authSnapshot.auth?.status === 'authenticated' && profileUserId !== undefined
     ? `${authSnapshot.auth.environment}:${String(profileUserId)}` : undefined
   const harnessActivity = useHarnessActivity(accountKey)
+  const unifiedWorkrooms = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
   const [localReady, setLocalReady] = useState(() => typeof document !== 'undefined' && isLocalHarnessReady(profileUserId, accountKey))
   const [visitStartMillis, setVisitStartMillis] = useState(() => (accountKey !== undefined ? arkoHomeVisitClock.start(accountKey) : Date.now()))
   const lastVisitRevisionRef = useRef(visitRevision)
@@ -1411,6 +1428,28 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     const text = (presetText ?? serializeArkmeComposerDraft(currentDraft).text).trim()
     const attachments = presetText === undefined ? currentDraft.attachments : []
 
+    if (effectiveDestination === 'cloud-thread') {
+      if (text === '' || sendInFlightRef.current || localHandoffBusy || accountKey === undefined || composerDraftKey === undefined) return
+      sendInFlightRef.current = true
+      setLocalHandoffBusy(true)
+      setLocalHandoffStatus(tr('正在创建云端分支对话…'))
+      setError('')
+      try {
+        const nextThreadId = await arkoWorkroomsStore.createThread(accountKey)
+        stageInitialArkoThreadPrompt(nextThreadId, text)
+        if (presetText === undefined) arkmeComposerDraftStore.clear(composerDraftKey)
+        setDestination('cloud')
+        arkmeUi.showArkoThread(nextThreadId)
+      } catch (caught) {
+        setError(errorMessage(caught))
+      } finally {
+        sendInFlightRef.current = false
+        setLocalHandoffBusy(false)
+        setLocalHandoffStatus('')
+      }
+      return
+    }
+
     if (effectiveDestination === 'local') {
       if (text === '' || sendInFlightRef.current || localHandoffBusy
         || profileUserId === undefined || accountKey === undefined || composerDraftKey === undefined) return
@@ -1635,9 +1674,47 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     openLocalHarnessSessionFromArko(sessionId, () => { arkmeUi.showHarness() })
   }, [])
 
+  const openDesktopWorkroom = useCallback((desk: ArkmeArkoDesktopWorkroom) => {
+    openAccountHarnessSessionFromArko(
+      { runtimeRef: desk.runtimeRef, sessionRef: desk.sessionRef, local: desk.local },
+      profileUserId,
+      accountKey,
+      () => { arkmeUi.showHarness() },
+    )
+  }, [accountKey, profileUserId])
+
   const createLocalDshSession = useCallback(() => {
     startNewLocalHarnessSessionFromArko(() => { arkmeUi.showHarness() })
   }, [])
+
+  const createCloudThreadSession = useCallback(async () => {
+    if (!accountKey) return
+    try {
+      const nextId = await arkoWorkroomsStore.createThread(accountKey)
+      arkmeUi.showArkoThread(nextId)
+    } catch (caught) {
+      setError(errorMessage(caught))
+    }
+  }, [accountKey])
+
+  const openCloudWorkroomTarget = useCallback((sessionId: number, title?: string, preferSplit = false) => {
+    const shellWidth = shellRef.current?.clientWidth ?? 0
+    if (preferSplit && surfaceStage !== 'home' && shellWidth >= 960) {
+      arkmeUi.openArkoSplitWorkroom(sessionId, title)
+      return
+    }
+    arkmeUi.showArkoThread(sessionId, title)
+  }, [surfaceStage])
+
+  const activeCloudWorkroomForDeck = useMemo(() => (
+    unifiedWorkrooms.snapshot.cloudItems.find(item => item.status === 'waiting_user')
+    ?? unifiedWorkrooms.snapshot.cloudItems.find(item => item.status === 'running')
+    ?? unifiedWorkrooms.snapshot.cloudItems.find(item => item.unreadInMain)
+  ), [unifiedWorkrooms.snapshot.cloudItems])
+
+  const pinnedSwitcher = uiView.arkoSwitcherPinned === true
+  const showSwitcherDrawer = pinnedSwitcher || switcherOpen
+  const splitWorkroom = surfaceStage !== 'home' ? uiView.arkoSplitWorkroom : undefined
 
   const handleSelectSuggestion = useCallback((suggestion: ArkoHomeSuggestion, immediate: boolean) => {
     setDestination(suggestion.destination)
@@ -1710,7 +1787,13 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           destination={destination}
           localReady={localReady}
           disabled={interactionLocked || messageActions.selecting}
+          remoteDesktopTargets={unifiedWorkrooms.snapshot.desktopTargets}
           onChange={next => { setDestination(next); setError('') }}
+          onOpenRemoteDesktop={target => {
+            const match = unifiedWorkrooms.desktopWorkrooms.find(item => item.runtimeRef === target.runtimeRef)
+            if (match) openDesktopWorkroom(match)
+            else arkmeUi.showHarness()
+          }}
         />}
         {!isLocalDestination && <ArkmeComposerToolButton ref={addButtonRef} aria-label={tr('添加内容')} aria-haspopup="menu" aria-expanded={addMenuOpen}
           disabled={inputDisabled || messageActions.selecting} onPointerDown={event => event.stopPropagation()} onClick={() => setAddMenuOpen(value => !value)}>
@@ -1757,7 +1840,110 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     </div></div></footer>
   </div>
 
-  return <div ref={shellRef} data-arkme-arko-stage={surfaceStage} style={styles.shell}>
+  const switcherToggleButton = <button
+    type="button"
+    data-arkme-feedback="neutral"
+    data-arkme-arko-switcher="true"
+    aria-label={tr('切换 Arko 对话')}
+    aria-expanded={showSwitcherDrawer}
+    style={{
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 6,
+      height: 30,
+      padding: '0 10px',
+      border: `1px solid ${arkmeTheme.borderSoft}`,
+      borderRadius: 9,
+      background: showSwitcherDrawer ? arkmeTheme.active : arkmeTheme.input,
+      color: arkmeTheme.text,
+      font: 'inherit',
+      fontSize: 12.5,
+      fontWeight: 500,
+      cursor: 'pointer',
+      flex: 'none',
+    }}
+    onClick={() => {
+      if (pinnedSwitcher) {
+        arkmeUi.setArkoSwitcherPinned(false)
+        setSwitcherOpen(false)
+      } else {
+        setSwitcherOpen(value => !value)
+      }
+    }}
+  >
+    <List size={14} aria-hidden />
+    <span>{displayName}</span>
+  </button>
+
+  const workroomStripNode = <ArkoWorkroomStrip
+    items={unifiedWorkrooms.stripItems}
+    onSelectItem={item => {
+      if (item.source === 'cloud' && item.sessionId !== undefined) {
+        openCloudWorkroomTarget(item.sessionId, item.title, item.group === 'waiting_user')
+      } else if (item.source === 'desktop' && item.sessionRef) {
+        openDesktopWorkroom({
+          key: item.id,
+          runtimeRef: item.runtimeRef ?? '',
+          sessionRef: item.sessionRef,
+          title: item.title,
+          desktopName: item.desktopName ?? tr('本机电脑'),
+          local: item.local !== false,
+          sameDesktop: item.local !== false,
+          online: item.online !== false,
+          status: item.status,
+          unread: item.group === 'unread',
+          updatedAtMillis: item.updatedAtMillis,
+        })
+      }
+    }}
+    onCancelCloudItem={item => {
+      if (item.sessionId !== undefined && item.assistantMessageId !== undefined && item.runUid !== undefined) {
+        void arkoWorkroomsStore.cancelCloudRun(item.sessionId, item.assistantMessageId, item.runUid)
+      }
+    }}
+    onMarkAllRead={ids => { void arkoWorkroomsStore.markRead(ids) }}
+  />
+
+  return <div ref={shellRef} data-arkme-arko-stage={surfaceStage} style={{ ...styles.shell, flexDirection: 'row', position: 'relative' }}>
+    {showSwitcherDrawer && <ArkoUnifiedSwitcherDrawer
+      displayName={displayName}
+      floating={!pinnedSwitcher}
+      pinned={pinnedSwitcher}
+      activeHome={surfaceStage === 'home'}
+      activeMain={surfaceStage !== 'home'}
+      activeThreadSessionId={undefined}
+      entries={unifiedWorkrooms.switcherEntries}
+      loading={unifiedWorkrooms.snapshot.cloudLoading}
+      hasMore={unifiedWorkrooms.snapshot.cloudHasMore}
+      error={unifiedWorkrooms.snapshot.cloudError}
+      actionError={unifiedWorkrooms.snapshot.actionError}
+      onTogglePin={() => {
+        const next = !pinnedSwitcher
+        arkmeUi.setArkoSwitcherPinned(next)
+        if (!next) setSwitcherOpen(false)
+      }}
+      onClose={() => {
+        setSwitcherOpen(false)
+        if (pinnedSwitcher) arkmeUi.setArkoSwitcherPinned(false)
+      }}
+      onSelectHome={openHomeReset}
+      onSelectMain={openFullMainFromHome}
+      onCreateCloudThread={() => { void createCloudThreadSession() }}
+      onCreateLocalDsh={createLocalDshSession}
+      onSelectCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
+      onSelectDesktopSession={openDesktopWorkroom}
+      onRenameCloudThread={async (id, nextTitle) => {
+        const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
+        if (saved) arkmeUi.updateArkoThreadTitle(id, saved)
+      }}
+      onDeleteCloudThread={async id => {
+        const ok = await arkoWorkroomsStore.deleteThread(id)
+        if (ok && uiView.arkoSplitWorkroom?.sessionId === id) arkmeUi.closeArkoSplitWorkroom()
+      }}
+      onLoadMore={() => { if (accountKey) void arkoWorkroomsStore.loadMore(accountKey) }}
+      onRefresh={() => { if (accountKey) void arkoWorkroomsStore.refresh(accountKey) }}
+    />}
+    <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative' }}>
     {messageMarks.layer}
     <ArkmeMessageTextSelectionToolbar key={accountKey ?? 'logged-out'} replySourceRef={markSourceRef} selfNote={{ sourceLabel: displayName || 'Arko', ...(accountKey ? { accountKey } : {}) }}
       markStorage="local" onUnderline={messageMarks.mark} getMarks={messageMarks.getMarks} onRemoveMark={messageMarks.remove} />
@@ -1770,16 +1956,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     `}</style>
     {surfaceStage === 'home' ? <>
       <header data-arkme-owned="arko-home-header" data-arkme-window-drag-region="conversation" style={styles.homeTopBar}>
-        <ArkoTopSwitcherMenu
-          displayName={displayName}
-          currentStage="home"
-          activity={harnessActivity}
-          onSelectHome={openHomeReset}
-          onSelectFullMain={openFullMainFromHome}
-          onNewLocalDsh={createLocalDshSession}
-          onOpenDshSession={openDshSession}
-        />
-        <ArkoLiveTaskStrip activity={harnessActivity} onOpenDshSession={openDshSession} />
+        {switcherToggleButton}
+        {workroomStripNode}
       </header>
       <div style={styles.homeCanvas} data-arkme-arko-home-canvas="true">
         <div style={styles.homeColumn}>
@@ -1792,9 +1970,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             latestEarlierMillis={latestEarlierMessage?.createdAtMillis}
             hasEarlier={hasEarlierHistory}
             activity={harnessActivity}
+            {...(activeCloudWorkroomForDeck === undefined ? {} : { activeCloudWorkroom: activeCloudWorkroomForDeck })}
             onSelectSuggestion={handleSelectSuggestion}
             onOpenFullHistory={openFullMainFromHome}
             onOpenDshSession={openDshSession}
+            onOpenCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
             onExploreCapabilities={trigger => { void send('你能帮我干什么', trigger, 'cloud') }}
           />
         </div>
@@ -1806,16 +1986,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         <h2 style={styles.headerTitle}>{displayName}</h2>
         <span style={styles.aiDisclaimer}>{tr("Agent · 内容由 AI 生成，仅供参考")}</span>
       </span>
-      <ArkoLiveTaskStrip activity={harnessActivity} onOpenDshSession={openDshSession} />
-      {accountKey !== undefined && <ArkoTopSwitcherMenu
-        displayName={displayName}
-        currentStage={surfaceStage}
-        activity={harnessActivity}
-        onSelectHome={openHomeReset}
-        onSelectFullMain={openFullMainFromHome}
-        onNewLocalDsh={createLocalDshSession}
-        onOpenDshSession={openDshSession}
-      />}
+      {workroomStripNode}
+      {accountKey !== undefined && switcherToggleButton}
       <ArkmeArkoHistoryTools key={accountKey} accountScope={accountKey ?? ''} name={displayName} host={shellRef}
         detailOpen={detailMessage !== undefined || linkedRecord !== undefined}
         disabled={sendDisabled || messageActions.selecting} clearDisabled={messageActions.selecting || loading || interactionLocked || clearing || session === undefined}
@@ -1939,7 +2111,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                   {...(item.reasoning === undefined ? {} : { reasoning: item.reasoning })}
                   {...(activity === undefined ? {} : { activity })}
                 />}
-                {(item.text.trim() !== '' || (item.contentBlocks?.length ?? 0) > 0 || item.status === 'error') && <div
+                {item.workroomReport !== undefined ? <ArkoWorkroomReportCardView
+                  card={item.workroomReport}
+                  onOpenTarget={(targetSessionId, targetTitle) => { openCloudWorkroomTarget(targetSessionId, targetTitle, true) }}
+                /> : item.delegatedFromMain !== undefined ? <ArkoDelegatedHandoffCardView
+                  meta={item.delegatedFromMain}
+                /> : (item.text.trim() !== '' || (item.contentBlocks?.length ?? 0) > 0 || item.status === 'error') && <div
                   className="arkme-timed-bubble"
                   role="button"
                   tabIndex={messageActions.selecting ? -1 : 0}
@@ -2068,5 +2245,30 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       anchor={modelAnchor} catalog={catalog} busy={selectingModel} error={modelError}
       onSelect={selectModel} onClose={closeModelMenu} onRefresh={refreshModelMenu}
     />}
+    </div>
+    {splitWorkroom !== undefined && <div
+      data-arkme-owned="arko-split-pane"
+      style={{
+        width: 460,
+        maxWidth: '46%',
+        minWidth: 320,
+        flex: 'none',
+        height: '100%',
+        minHeight: 0,
+        borderLeft: `1px solid ${arkmeTheme.borderSoft}`,
+        display: 'flex',
+        flexDirection: 'column',
+      }}
+    >
+      <ArkmeArkoThreadPane
+        key={`split:${splitWorkroom.sessionId}`}
+        sessionId={splitWorkroom.sessionId}
+        {...(splitWorkroom.title === undefined ? {} : { title: splitWorkroom.title })}
+        embeddedSplit
+        onCloseSplit={() => { arkmeUi.closeArkoSplitWorkroom() }}
+        onExpandFull={() => { arkmeUi.showArkoThread(splitWorkroom.sessionId, splitWorkroom.title) }}
+        onOpenRelatedThread={(nextId, nextTitle) => { arkmeUi.openArkoSplitWorkroom(nextId, nextTitle) }}
+      />
+    </div>}
   </div>
 }

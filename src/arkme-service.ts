@@ -2056,8 +2056,28 @@ recordingAnalysisV1: true,
     return await this.arko.arkoEnsureSession(signal)
   }
 
-  async arkoCreateSession(signal?: AbortSignal): Promise<ArkmeArkoSession> {
-    return await this.arko.arkoCreateSession(signal)
+  async arkoCreateSession(signal?: AbortSignal, options?: { thread?: boolean }): Promise<ArkmeArkoSession> {
+    return await this.arko.arkoCreateSession(signal, options)
+  }
+
+  async arkoConversationsList(offset = 0, limit = 30, signal?: AbortSignal): Promise<import('./types.js').ArkmeArkoConversationPage> {
+    return await this.arko.arkoConversationsList(offset, limit, signal)
+  }
+
+  async arkoConversationRename(sessionId: number, title: string, signal?: AbortSignal): Promise<{ sessionId: number; title: string }> {
+    return await this.arko.arkoConversationRename(sessionId, title, signal)
+  }
+
+  async arkoConversationDelete(sessionId: number, signal?: AbortSignal): Promise<{ sessionId: number; deleted: true }> {
+    return await this.arko.arkoConversationDelete(sessionId, signal)
+  }
+
+  async arkoConversationPresence(sessionId: number, viewing: boolean, signal?: AbortSignal): Promise<{ ok: true }> {
+    return await this.arko.arkoConversationPresence(sessionId, viewing, signal)
+  }
+
+  async arkoConversationsMarkRead(sessionIds: readonly number[], signal?: AbortSignal): Promise<{ sessionIds: number[] }> {
+    return await this.arko.arkoConversationsMarkRead(sessionIds, signal)
   }
 
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
@@ -2077,7 +2097,7 @@ recordingAnalysisV1: true,
   async arkoMessages(query: ArkmeArkoHistoryQuery = {}, signal?: AbortSignal) {
     const { userId } = await this.runtime.requireSession()
     const page = await this.arko.arkoMessages(query, signal)
-    if (!query.cursor && !query.role && query.startAtMillis === undefined && query.endAtMillis === undefined && query.direction !== 'asc') {
+    if (!query.cursor && !query.role && query.startAtMillis === undefined && query.endAtMillis === undefined && query.direction !== 'asc' && query.lane !== 'session' && query.sessionId === undefined) {
       if ((await this.runtime.requireSession()).userId !== userId) throw new ArkmePluginError('arko-account-changed', '账号已切换，请重新读取', false, 409)
       const latest = page.items.find(item => item.text.trim() !== '' || item.contentBlocks?.length)
       if (latest) void this.directory.rememberSpecial({ arkoPreview: { text: latest.text.trim() || '[图片]', createdAtMillis: latest.createdAtMillis } }, userId).catch(() => undefined)

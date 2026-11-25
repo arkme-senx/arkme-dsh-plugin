@@ -4229,6 +4229,63 @@ export interface ArkmeArkoModelCatalog {
 
 export type ArkmeArkoMessageRole = 'user' | 'assistant'
 
+export type ArkmeArkoWorkroomStatus =
+  | 'running'
+  | 'waiting_user'
+  | 'completed'
+  | 'failed'
+  | 'canceled'
+  | 'desktop_offline'
+
+export interface ArkmeArkoConversationSummary {
+  runningCount: number
+  waitingUserCount: number
+  unreadCompletedCount: number
+  unreadFailedCount: number
+}
+
+export interface ArkmeArkoConversation {
+  sessionId: number
+  title: string
+  createdAtMillis: number
+  updatedAtMillis: number
+  status: ArkmeArkoWorkroomStatus
+  waitingReason: string
+  progressHint: string
+  summaryPreview: string
+  runUid?: string
+  assistantMessageId?: number
+  unreadInMain: boolean
+  origin: string
+  executorKind: string
+}
+
+export interface ArkmeArkoConversationPage {
+  items: ArkmeArkoConversation[]
+  hasMore: boolean
+  nextOffset: number
+  summary: ArkmeArkoConversationSummary
+  unsupported?: boolean
+}
+
+export interface ArkmeArkoWorkroomReportCard {
+  sourceKind: 'workroom' | 'schedule'
+  targetSessionId?: number
+  taskUid: string
+  occurrenceUid: string
+  sourceRunUid: string
+  title: string
+  status: ArkmeArkoWorkroomStatus
+  summary: string
+  completedAtMillis: number
+  targetDeleted: boolean
+}
+
+export interface ArkmeArkoDelegatedHandoffMeta {
+  handoffBrief: string
+  instruction: string
+}
+
 export interface ArkmeArkoHistoryItem {
   lifecycleVersion?: number
   messageRef?: string
@@ -4253,6 +4310,10 @@ export interface ArkmeArkoHistoryItem {
   createdRecordUids: string[]
   /** Original user input Record identity. This is distinct from Agent-created side effects. */
   entryRecordUid?: string
+  /** Structured summary report card persisted in main conversation (`type === 4` / `card_kind === 'workroom_report'`). */
+  workroomReport?: ArkmeArkoWorkroomReportCard
+  /** Handoff metadata attached to a thread's initial message dispatched from Main Arko. */
+  delegatedFromMain?: ArkmeArkoDelegatedHandoffMeta
   /** Host-signed message action capability for one stable persisted message. */
   messageActionRef?: string
   /** Session-bound conversation capability paired with this historical Agent message. */
@@ -5258,6 +5319,11 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'arko.local-mark.change'
   | 'arko.session'
   | 'arko.new-session'
+  | 'arko.conversations.list'
+  | 'arko.conversations.rename'
+  | 'arko.conversations.delete'
+  | 'arko.conversations.presence'
+  | 'arko.conversations.mark-read'
   | 'arko.models'
   | 'arko.model.activate'
   | 'arko.history'

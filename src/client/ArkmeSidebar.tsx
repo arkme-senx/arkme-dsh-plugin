@@ -250,6 +250,7 @@ import {
   ArkmeMessageWithdrawalDialog, arkmeCanWithdrawTimelineMessage,
 } from './ArkmeMessageWithdrawalDialog.js'
 import { ArkmeArkoSurface } from './ArkmeArkoSurface.js'
+import { ArkmeArkoThreadPane } from './ArkmeArkoThreadPane.js'
 import { ArkmePrivateCallMenu } from './ArkmePrivateCallMenu.js'
 import { ArkmeLongArticleDialog } from './ArkmeLongArticleDialog.js'
 import { ArkmeRecordingSurface } from './ArkmeRecordingSurface.js'
@@ -9638,6 +9639,11 @@ export function ArkmeSurface({
             onPrivateChatOpened={activateSource}
           />
           : ui.mode === 'voiceprint' ? <ArkmeVoiceprintSurface onBack={() => { arkmeUi.showRecordings() }} />
+          : ui.mode === 'arko' && ui.arkoThreadSessionId !== undefined ? <ArkmeArkoThreadPane
+            key={`${arkmeArkoSurfaceKey(auth)}:thread:${ui.arkoThreadSessionId}`}
+            sessionId={ui.arkoThreadSessionId}
+            {...(ui.arkoThreadTitle === undefined ? {} : { title: ui.arkoThreadTitle })}
+          />
           : ui.mode === 'arko' || ui.mode === 'arko-home' ? <ArkmeArkoSurface
             key={arkmeArkoSurfaceKey(auth)}
             homeMode={ui.mode === 'arko-home'}

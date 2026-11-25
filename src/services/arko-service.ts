@@ -13,6 +13,10 @@ import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
   ArkmeArkoAskResult,
   ArkmeArkoCancelResult,
+  ArkmeArkoConversation,
+  ArkmeArkoConversationPage,
+  ArkmeArkoConversationSummary,
+  ArkmeArkoDelegatedHandoffMeta,
   ArkmeArkoHistoryItem,
   ArkmeArkoHistoryPage,
   ArkmeArkoModelCatalog,
@@ -22,6 +26,8 @@ import type {
   ArkmeArkoRunProjection,
   ArkmeArkoRunStatus,
   ArkmeArkoSession,
+  ArkmeArkoWorkroomReportCard,
+  ArkmeArkoWorkroomStatus,
   ArkmeTimelineItem,
 } from '../types.js'
 import { ProfileService } from './profile-service.js'
@@ -162,6 +168,138 @@ function parsedJsonRecord(value: unknown): Record<string, unknown> {
   }
 }
 
+function normalizeArkoWorkroomStatus(value: unknown): ArkmeArkoWorkroomStatus {
+  switch (stringValue(value).trim().toLowerCase()) {
+    case 'running':
+    case 'queued':
+    case 'waiting_tool':
+      return 'running'
+    case 'waiting_user':
+      return 'waiting_user'
+    case 'failed':
+    case 'expired':
+      return 'failed'
+    case 'canceled':
+    case 'cancelled':
+      return 'canceled'
+    case 'desktop_offline':
+      return 'desktop_offline'
+    default:
+      return 'completed'
+  }
+}
+
+function normalizeEpochMillis(value: unknown): number {
+  const numeric = typeof value === 'string' && value.trim() !== '' ? Number(value) : numberValue(value)
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0
+  return numeric < 100_000_000_000 ? Math.trunc(numeric * 1000) : Math.trunc(numeric)
+}
+
+function emptyWorkroomSummary(): ArkmeArkoConversationSummary {
+  return {
+    runningCount: 0,
+    waitingUserCount: 0,
+    unreadCompletedCount: 0,
+    unreadFailedCount: 0,
+  }
+}
+
+function parseArkoWorkroomReportCard(
+  data: Record<string, unknown>,
+  extra: Record<string, unknown>,
+  fallbackContent: string,
+): ArkmeArkoWorkroomReportCard | undefined {
+  const isReportType = numberValue(data.type) === 4
+  const isReportKind = stringValue(extra.card_kind).trim() === 'workroom_report'
+  if (!isReportType && !isReportKind) return undefined
+  const report = objectValue(extra.workroom_report)
+  const rawKind = stringValue(report.source_kind).trim().toLowerCase()
+  const sourceKind = rawKind === 'schedule' ? 'schedule' : 'workroom'
+  const rawTargetSessionId = numberValue(report.target_session_id)
+  const targetSessionId = Number.isSafeInteger(rawTargetSessionId) && rawTargetSessionId > 0 ? rawTargetSessionId : undefined
+  const summaryRaw = stringValue(report.summary).trim()
+  const summary = summaryRaw !== '' ? summaryRaw : fallbackContent.trim()
+  const completedAtMillis = normalizeEpochMillis(report.completed_at ?? data.created_at_ms ?? data.created_at)
+  return {
+    sourceKind,
+    ...(targetSessionId === undefined ? {} : { targetSessionId }),
+    taskUid: stringValue(report.task_uid).trim(),
+    occurrenceUid: stringValue(report.occurrence_uid).trim(),
+    sourceRunUid: stringValue(report.source_run_uid).trim(),
+    title: stringValue(report.title).trim(),
+    status: normalizeArkoWorkroomStatus(report.status),
+    summary,
+    completedAtMillis,
+    targetDeleted: report.target_deleted === true,
+  }
+}
+
+function parseArkoDelegatedFromMain(
+  extra: Record<string, unknown>,
+  fallbackContent: string,
+): ArkmeArkoDelegatedHandoffMeta | undefined {
+  if (extra.delegated_from_main !== true) return undefined
+  return {
+    handoffBrief: stringValue(extra.handoff_brief).trim(),
+    instruction: fallbackContent.trim(),
+  }
+}
+
+function arkoConversationPageFromData(data: Record<string, unknown>, offset: number): ArkmeArkoConversationPage {
+  if (!Array.isArray(data.items) || data.items.length > 50) {
+    throw new ArkmePluginError('arko-conversations-contract-invalid', 'Arko 分支对话列表响应无效', true, 502)
+  }
+  const seen = new Set<number>()
+  const items: ArkmeArkoConversation[] = []
+  for (const raw of data.items) {
+    const row = objectValue(raw)
+    const sessionId = numberValue(row.session_id)
+    const updatedRaw = row.updated_at
+    const updatedAtMillis = normalizeEpochMillis(updatedRaw)
+    if (!Number.isSafeInteger(sessionId) || sessionId <= 0 || seen.has(sessionId) || updatedAtMillis <= 0) {
+      throw new ArkmePluginError('arko-conversations-contract-invalid', 'Arko 分支对话条目无效', true, 502)
+    }
+    seen.add(sessionId)
+    const createdAtMillis = normalizeEpochMillis(row.created_at) || updatedAtMillis
+    const title = stringValue(row.title).trim().slice(0, 80)
+    const runUid = optionalString(row.run_uid)
+    const rawAssistantMsgId = numberValue(row.assistant_msg_id)
+    const assistantMessageId = Number.isSafeInteger(rawAssistantMsgId) && rawAssistantMsgId > 0 ? rawAssistantMsgId : undefined
+    const origin = stringValue(row.origin).trim() || 'user_manual'
+    const executorKind = stringValue(row.executor_kind).trim() || 'cloud_camellia'
+    items.push({
+      sessionId,
+      title,
+      createdAtMillis,
+      updatedAtMillis,
+      status: normalizeArkoWorkroomStatus(row.status),
+      waitingReason: stringValue(row.waiting_reason).trim(),
+      progressHint: stringValue(row.progress_hint).trim(),
+      summaryPreview: stringValue(row.summary_preview).trim(),
+      ...(runUid === undefined ? {} : { runUid }),
+      ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
+      unreadInMain: row.unread_in_main === true,
+      origin,
+      executorKind,
+    })
+  }
+  const hasMore = data.has_more === true
+  const rawNextOffset = numberValue(data.next_offset)
+  const nextOffset = Number.isSafeInteger(rawNextOffset) && rawNextOffset >= offset + items.length
+    ? rawNextOffset
+    : offset + items.length
+  const summaryObj = objectValue(data.summary)
+  const summary: ArkmeArkoConversationSummary = Object.keys(summaryObj).length === 0
+    ? emptyWorkroomSummary()
+    : {
+        runningCount: Math.max(0, Math.trunc(numberValue(summaryObj.running_count))),
+        waitingUserCount: Math.max(0, Math.trunc(numberValue(summaryObj.waiting_user_count))),
+        unreadCompletedCount: Math.max(0, Math.trunc(numberValue(summaryObj.unread_completed_count))),
+        unreadFailedCount: Math.max(0, Math.trunc(numberValue(summaryObj.unread_failed_count))),
+      }
+  return { items, hasMore, nextOffset, summary }
+}
+
 function arkoHistoryItemFromData(value: unknown): ArkmeArkoHistoryItem | undefined {
   const data = objectValue(value)
   const messageId = numberValue(data.id ?? data.msg_id ?? data.msgId)
@@ -184,12 +322,15 @@ function arkoHistoryItemFromData(value: unknown): ArkmeArkoHistoryItem | undefin
   const errorCode = optionalString(extra.agent_run_error_code)
   const retryOfRunUid = optionalString(extra.retry_of_run_uid)
   const entryRecordUid = optionalString(extra.entry_record_uid ?? extraData.entry_record_uid)
+  const text = stringValue(data.content ?? data.text_content ?? data.textContent)
+  const workroomReport = parseArkoWorkroomReportCard(data, extra, text)
+  const delegatedFromMain = parseArkoDelegatedFromMain(extra, text)
   return {
     messageId,
     sessionId,
     lifecycleVersion: numberValue(data.lifecycle_version),
     role: roleCode === 2 ? 'user' : 'assistant',
-    text: stringValue(data.content ?? data.text_content ?? data.textContent),
+    text,
     reasoning: stringValue(data.reason_content ?? data.reason_text ?? data.reasonText),
     createdAtMillis: activityAt === data.created_at_ms ? activityAt : activityAt > 0 && activityAt < 100_000_000_000 ? activityAt * 1000 : activityAt,
     status: numberValue(data.status ?? data.msg_status),
@@ -199,6 +340,8 @@ function arkoHistoryItemFromData(value: unknown): ArkmeArkoHistoryItem | undefin
     ...(errorCode === undefined ? {} : { errorCode }),
     ...(retryOfRunUid === undefined ? {} : { retryOfRunUid }),
     ...(entryRecordUid === undefined ? {} : { entryRecordUid }),
+    ...(workroomReport === undefined ? {} : { workroomReport }),
+    ...(delegatedFromMain === undefined ? {} : { delegatedFromMain }),
     createdRecordUids: arkoCreatedRecordUids(data.created_record_uids ?? data.createdRecordUids),
   }
 }
@@ -315,11 +458,14 @@ export class ArkoService {
     return await this.arkoCreateSession(signal)
   }
 
-  async arkoCreateSession(signal?: AbortSignal): Promise<ArkmeArkoSession> {
+  async arkoCreateSession(signal?: AbortSignal, options?: { thread?: boolean }): Promise<ArkmeArkoSession> {
     const session = await this.runtime.requireSession()
+    const isThread = options?.thread === true
     const created = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
       '/api/v1/qa/new-session',
-      { name: ARKO_DEFAULT_SESSION_NAME, type: ARKO_AGENT_DIRECT_SESSION_TYPE },
+      isThread
+        ? { name: '', type: ARKO_AGENT_DIRECT_SESSION_TYPE, lane: 'thread' }
+        : { name: ARKO_DEFAULT_SESSION_NAME, type: ARKO_AGENT_DIRECT_SESSION_TYPE },
       session,
       signal,
     )
@@ -327,7 +473,110 @@ export class ArkoService {
     if (!Number.isSafeInteger(createdSessionId) || createdSessionId <= 0) {
       throw new ArkmePluginError('arko-session-contract-invalid', 'Arko 会话响应不完整', true, 502)
     }
-    return { sessionId: createdSessionId, created: true, name: ARKO_DEFAULT_SESSION_NAME }
+    return { sessionId: createdSessionId, created: true, name: isThread ? '' : ARKO_DEFAULT_SESSION_NAME }
+  }
+
+  async arkoConversationsList(offset = 0, limit = 30, signal?: AbortSignal): Promise<ArkmeArkoConversationPage> {
+    const normalizedOffset = Math.trunc(offset)
+    const normalizedLimit = Math.trunc(limit)
+    if (!Number.isSafeInteger(normalizedOffset) || normalizedOffset < 0
+      || !Number.isSafeInteger(normalizedLimit) || normalizedLimit < 1 || normalizedLimit > 50) {
+      throw new ArkmePluginError('arko-conversations-invalid', '分支对话查询参数无效', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    try {
+      const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+        '/api/v1/arko/conversations/list',
+        { offset: normalizedOffset, limit: normalizedLimit },
+        session,
+        signal,
+        { lane: 'interactive-read', bypassCache: true, cacheMs: 0 },
+      )
+      return arkoConversationPageFromData(data, normalizedOffset)
+    } catch (error) {
+      if (error instanceof ArkmePluginError && (error.httpStatus === 404 || error.upstreamStatus === 404)) {
+        return {
+          items: [],
+          hasMore: false,
+          nextOffset: normalizedOffset,
+          summary: emptyWorkroomSummary(),
+          unsupported: true,
+        }
+      }
+      throw error
+    }
+  }
+
+  async arkoConversationRename(sessionId: number, title: string, signal?: AbortSignal): Promise<{ sessionId: number; title: string }> {
+    const normalizedId = Math.trunc(sessionId)
+    const trimmed = title.trim()
+    if (!Number.isSafeInteger(normalizedId) || normalizedId <= 0 || trimmed === '' || [...trimmed].length > 80) {
+      throw new ArkmePluginError('arko-conversation-rename-invalid', '请输入有效的对话名称', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+      '/api/v1/arko/conversations/rename',
+      { session_id: normalizedId, title: trimmed },
+      session,
+      signal,
+    )
+    const saved = stringValue(data.title).trim() || trimmed
+    return { sessionId: normalizedId, title: saved }
+  }
+
+  async arkoConversationDelete(sessionId: number, signal?: AbortSignal): Promise<{ sessionId: number; deleted: true }> {
+    const normalizedId = Math.trunc(sessionId)
+    if (!Number.isSafeInteger(normalizedId) || normalizedId <= 0) {
+      throw new ArkmePluginError('arko-conversation-delete-invalid', '对话标识无效', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+      '/api/v1/arko/conversations/delete',
+      { session_id: normalizedId },
+      session,
+      signal,
+    )
+    return { sessionId: normalizedId, deleted: true }
+  }
+
+  async arkoConversationPresence(sessionId: number, viewing: boolean, signal?: AbortSignal): Promise<{ ok: true }> {
+    const normalizedId = Math.trunc(sessionId)
+    if (!Number.isSafeInteger(normalizedId) || normalizedId <= 0) return { ok: true }
+    const session = await this.runtime.requireSession()
+    try {
+      await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+        '/api/v1/arko/conversations/presence',
+        { session_id: normalizedId, viewing: viewing === true },
+        session,
+        signal,
+      )
+    } catch (error) {
+      if (error instanceof ArkmePluginError && (error.httpStatus === 404 || error.upstreamStatus === 404)) {
+        return { ok: true }
+      }
+      throw error
+    }
+    return { ok: true }
+  }
+
+  async arkoConversationsMarkRead(sessionIds: readonly number[], signal?: AbortSignal): Promise<{ sessionIds: number[] }> {
+    const valid = [...new Set(sessionIds.map(id => Math.trunc(id)).filter(id => Number.isSafeInteger(id) && id > 0))].slice(0, 50)
+    if (valid.length === 0) return { sessionIds: [] }
+    const session = await this.runtime.requireSession()
+    try {
+      await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+        '/api/v1/arko/conversations/mark-read',
+        { session_ids: valid },
+        session,
+        signal,
+      )
+    } catch (error) {
+      if (error instanceof ArkmePluginError && (error.httpStatus === 404 || error.upstreamStatus === 404)) {
+        return { sessionIds: [] }
+      }
+      throw error
+    }
+    return { sessionIds: valid }
   }
 
   /**
@@ -447,7 +696,7 @@ export class ArkoService {
         }
         if (strict) {
           const wire = objectValue(raw)
-          if (![1, 2].includes(numberValue(wire.source_type)) || ![1, 2, 3].includes(numberValue(wire.type)) || ![1, 2, 3, 5].includes(item.status)
+          if (![1, 2].includes(numberValue(wire.source_type)) || ![1, 2, 3, 4].includes(numberValue(wire.type)) || ![1, 2, 3, 5].includes(item.status)
             || !Number.isSafeInteger(wire.created_at_ms) || !Number.isSafeInteger(wire.order_at_ms)) throw new ArkmePluginError('arko-history-contract-invalid', '历史消息字段不完整', true, 502)
           item.reasoning = ''
           item.createdAtMillis = numberValue(wire.created_at_ms)
@@ -496,12 +745,23 @@ export class ArkoService {
     const limit = query.limit ?? 50, direction = query.direction ?? 'desc'
     if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !['asc', 'desc'].includes(direction)
       || (query.role !== undefined && query.role !== 'user' && query.role !== 'assistant')
+      || (query.lane !== undefined && query.lane !== 'main' && query.lane !== 'session')
+      || (query.sessionId !== undefined && (!Number.isSafeInteger(query.sessionId) || query.sessionId <= 0))
       || (query.cursor !== undefined && (typeof query.cursor !== 'string' || query.cursor.length > 4096))
       || [query.startAtMillis, query.endAtMillis].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 0))) {
       throw new ArkmePluginError('arko-history-invalid', '历史查询参数无效', false, 400)
     }
-    return { limit, direction, ...(query.cursor ? { cursor: query.cursor } : {}), ...(query.role ? { role: query.role === 'user' ? 2 : 3 } : {}),
-      ...(query.startAtMillis === undefined ? {} : { start_at: query.startAtMillis }), ...(query.endAtMillis === undefined ? {} : { end_at: query.endAtMillis }) }
+    return {
+      limit,
+      direction,
+      ...(query.cursor ? { cursor: query.cursor } : {}),
+      ...(query.role ? { role: query.role === 'user' ? 2 : 3 } : {}),
+      ...(query.startAtMillis === undefined ? {} : { start_at: query.startAtMillis }),
+      ...(query.endAtMillis === undefined ? {} : { end_at: query.endAtMillis }),
+      ...(query.sessionId !== undefined
+        ? { session_id: query.sessionId, ...(query.lane === undefined ? {} : { lane: query.lane }) }
+        : query.lane === undefined ? {} : { lane: query.lane }),
+    }
   }
   private async messageRef(userId: number, sessionId: number, messageId: number): Promise<string> {
     return this.historyCodec.seal('arkme-arko-message-v1', { environment: this.runtime.config.environment, userId, sessionId, messageId, expiresAtMillis: Date.now() + 24 * 60 * 60_000 })
@@ -552,8 +812,19 @@ export class ArkoService {
     if (!Number.isInteger(before) || !Number.isInteger(after) || before < 0 || after < 0 || before + after > 49 || typeof query.messageRef !== 'string') throw new ArkmePluginError('arko-history-invalid', '上下文窗口参数无效', false, 400)
     const session = await this.runtime.requireSession(), ref = await this.historyCodec.open('arkme-arko-message-v1', query.messageRef)
     if (ref.userId !== session.userId || numberValue(ref.expiresAtMillis) <= Date.now() || !Number.isSafeInteger(ref.messageId) || !Number.isSafeInteger(ref.sessionId)) throw new ArkmePluginError('arko-message-unavailable', '消息已不可查看，请重新搜索', false, 404)
-    const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>('/api/v1/arko/messages/context', { session_id: ref.sessionId, message_id: ref.messageId, before, after }, session, signal,
-      { lane: 'interactive-read', bypassCache: true, cacheMs: 0 })
+    const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+      '/api/v1/arko/messages/context',
+      {
+        session_id: ref.sessionId,
+        message_id: ref.messageId,
+        before,
+        after,
+        ...(query.lane === undefined ? {} : { lane: query.lane }),
+      },
+      session,
+      signal,
+      { lane: 'interactive-read', bypassCache: true, cacheMs: 0 },
+    )
     const items = await this.projectHistory(listValue(data.items), session, true)
     if (typeof data.has_before !== 'boolean' || typeof data.has_after !== 'boolean'
       || (data.has_before && !optionalString(data.before_cursor)) || (data.has_after && !optionalString(data.after_cursor))

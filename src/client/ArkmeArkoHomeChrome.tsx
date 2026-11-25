@@ -1,11 +1,13 @@
 import { CaretDown } from '@phosphor-icons/react/dist/icons/CaretDown'
 import { ClockCounterClockwise } from '@phosphor-icons/react/dist/icons/ClockCounterClockwise'
 import { Cloud } from '@phosphor-icons/react/dist/icons/Cloud'
+import { GitBranch } from '@phosphor-icons/react/dist/icons/GitBranch'
 import { Laptop } from '@phosphor-icons/react/dist/icons/Laptop'
 import { List } from '@phosphor-icons/react/dist/icons/List'
 import { Plus } from '@phosphor-icons/react/dist/icons/Plus'
 import { Sparkle } from '@phosphor-icons/react/dist/icons/Sparkle'
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import type { ArkmeArkoConversation } from '../types.js'
 import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
 import {
   arkoHomeGreeting,
@@ -14,6 +16,7 @@ import {
   type ArkoHomeDestination,
   type ArkoHomeSuggestion,
 } from './arko-home-visit.js'
+import type { ArkoDesktopTarget } from './arko-workrooms-store.js'
 import { arkmeTheme } from './arkme-theme.js'
 import type { HarnessActivity } from './harness-activity.js'
 import { tr, useArkmeLocale } from './locale.js'
@@ -561,12 +564,16 @@ export function ArkoDestinationPicker({
   destination,
   localReady,
   disabled,
+  remoteDesktopTargets,
   onChange,
+  onOpenRemoteDesktop,
 }: {
   destination: ArkoHomeDestination
   localReady: boolean
   disabled?: boolean
+  remoteDesktopTargets?: readonly ArkoDesktopTarget[]
   onChange(next: ArkoHomeDestination): void
+  onOpenRemoteDesktop?(target: ArkoDesktopTarget): void
 }) {
   useArkmeLocale()
   const [open, setOpen] = useState(false)
@@ -593,6 +600,9 @@ export function ArkoDestinationPicker({
   }, [open])
 
   const isLocal = destination === 'local'
+  const isThread = destination === 'cloud-thread'
+  const onlineRemotes = (remoteDesktopTargets ?? []).filter(target => !target.local && target.online)
+  const triggerLabel = isLocal ? tr('本机电脑') : isThread ? tr('新开分支') : tr('主对话')
 
   return <div ref={wrapRef} style={styles.destWrap}>
     <button
@@ -603,14 +613,16 @@ export function ArkoDestinationPicker({
       aria-haspopup="menu"
       aria-expanded={open}
       disabled={disabled}
-      style={{ ...styles.destButton, ...(isLocal ? styles.destButtonLocal : {}), ...(disabled ? { opacity: 0.55 } : {}) }}
+      style={{ ...styles.destButton, ...(isLocal || isThread ? styles.destButtonLocal : {}), ...(disabled ? { opacity: 0.55 } : {}) }}
       onClick={event => {
         event.stopPropagation()
         setOpen(value => !value)
       }}
     >
-      {isLocal ? <Laptop size={13} weight="bold" aria-hidden /> : <Cloud size={13} aria-hidden />}
-      <span>{isLocal ? tr('本机电脑') : tr('主对话')}</span>
+      {isLocal ? <Laptop size={13} weight="bold" aria-hidden />
+        : isThread ? <GitBranch size={13} weight="bold" aria-hidden />
+        : <Cloud size={13} aria-hidden />}
+      <span>{triggerLabel}</span>
       {isLocal && <span style={{ ...styles.statusDot, background: localReady ? '#20c66a' : '#9aa0a6' }} aria-hidden />}
       <CaretDown size={10} aria-hidden />
     </button>
@@ -619,8 +631,8 @@ export function ArkoDestinationPicker({
       <button
         type="button"
         role="menuitemradio"
-        aria-checked={!isLocal}
-        style={{ ...styles.destOption, ...(!isLocal ? styles.menuItemActive : {}) }}
+        aria-checked={destination === 'cloud'}
+        style={{ ...styles.destOption, ...(destination === 'cloud' ? styles.menuItemActive : {}) }}
         onClick={event => {
           event.stopPropagation()
           setOpen(false)
@@ -636,7 +648,26 @@ export function ArkoDestinationPicker({
       <button
         type="button"
         role="menuitemradio"
+        aria-checked={isThread}
+        data-arkme-arko-dest-option="cloud-thread"
+        style={{ ...styles.destOption, ...(isThread ? styles.menuItemActive : {}) }}
+        onClick={event => {
+          event.stopPropagation()
+          setOpen(false)
+          onChange('cloud-thread')
+        }}
+      >
+        <GitBranch size={15} style={{ marginTop: 2, flex: 'none' }} aria-hidden />
+        <span style={styles.destOptionCopy}>
+          <span style={styles.destOptionTitle}>{tr('新开云端分支对话')}</span>
+          <span style={styles.destOptionDesc}>{tr('独立话题与独立上下文，不打断主对话脉络')}</span>
+        </span>
+      </button>
+      <button
+        type="button"
+        role="menuitemradio"
         aria-checked={isLocal}
+        data-arkme-arko-dest-option="local"
         style={{ ...styles.destOption, ...(isLocal ? styles.menuItemActive : {}) }}
         onClick={event => {
           event.stopPropagation()
@@ -653,6 +684,28 @@ export function ArkoDestinationPicker({
           <span style={styles.destOptionDesc}>{tr('操作这台电脑里的文件、终端与本地工具')}</span>
         </span>
       </button>
+      {onlineRemotes.length > 0 && onOpenRemoteDesktop !== undefined && <>
+        <div style={styles.menuSection}>{tr('其他在线电脑')}</div>
+        {onlineRemotes.slice(0, 4).map(target => (
+          <button
+            key={target.runtimeRef}
+            type="button"
+            role="menuitem"
+            style={styles.destOption}
+            onClick={event => {
+              event.stopPropagation()
+              setOpen(false)
+              onOpenRemoteDesktop(target)
+            }}
+          >
+            <Laptop size={15} style={{ marginTop: 2, flex: 'none' }} aria-hidden />
+            <span style={styles.destOptionCopy}>
+              <span style={styles.destOptionTitle}>{target.desktopName}</span>
+              <span style={styles.destOptionDesc}>{tr('在线 · 切换到此电脑工作台')}</span>
+            </span>
+          </button>
+        ))}
+      </>}
     </div>}
   </div>
 }
@@ -700,18 +753,22 @@ export function ArkoHomeDeck({
   latestEarlierMillis,
   hasEarlier,
   activity,
+  activeCloudWorkroom,
   onSelectSuggestion,
   onOpenFullHistory,
   onOpenDshSession,
+  onOpenCloudThread,
   onExploreCapabilities,
 }: {
   displayName: string
   latestEarlierMillis: number | undefined
   hasEarlier: boolean
   activity: HarnessActivity | undefined
+  activeCloudWorkroom?: ArkmeArkoConversation
   onSelectSuggestion(suggestion: ArkoHomeSuggestion, immediate: boolean): void
   onOpenFullHistory(): void
   onOpenDshSession(sessionId: string): void
+  onOpenCloudThread?(conv: ArkmeArkoConversation): void
   onExploreCapabilities(trigger: HTMLElement): void
 }) {
   useArkmeLocale()
@@ -768,6 +825,23 @@ export function ArkoHomeDeck({
               : activity?.running[0]?.id === resumeSession.id ? tr('本机正在处理中')
               : activity?.unread[0]?.id === resumeSession.id ? tr('有新的执行结果')
               : tr('上次本机电脑对话')}
+          </span>
+        </span>
+      </button> : activeCloudWorkroom !== undefined && onOpenCloudThread !== undefined ? <button
+        type="button"
+        data-arkme-feedback="neutral"
+        data-arkme-arko-home-resume-cloud="true"
+        style={styles.card}
+        onClick={() => { onOpenCloudThread(activeCloudWorkroom) }}
+      >
+        <span style={styles.cardIcon} aria-hidden><GitBranch size={16} /></span>
+        <span style={styles.cardBody}>
+          <span style={styles.cardTitle}>{tr('继续分支任务：{v0}', { v0: activeCloudWorkroom.title || tr('新对话') })}</span>
+          <span style={styles.cardMeta}>
+            {activeCloudWorkroom.status === 'waiting_user' ? tr('正在等待你的确认')
+              : activeCloudWorkroom.status === 'running' ? tr('云端分支进行中')
+              : activeCloudWorkroom.unreadInMain ? tr('有新的分支结果')
+              : formatArkoHomeRelativeTime(activeCloudWorkroom.updatedAtMillis)}
           </span>
         </span>
       </button> : <button

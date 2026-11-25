@@ -41,6 +41,7 @@ import { directRecordingStore } from './recordings/direct-recording-store.js'
 import { ArkmeRecordingNavigationHint } from './recordings/ArkmeRecordingNavigationHint.js'
 import { useRecordingBreathStyle } from './recordings/recording-breath.js'
 import { useArkmeNavigationTooltip } from './ArkmeNavigationTooltip.js'
+import { arkoWorkroomsStore } from './arko-workrooms-store.js'
 import { useHarnessActivity } from './use-harness-activity.js'
 
 export interface ArkmeProductNavigationProps {
@@ -177,8 +178,12 @@ export function ArkmeProductNavigation({
   const memberUserId = authState.auth?.status === 'authenticated' ? authState.auth.userId : undefined
   const memberScope = authState.auth?.status === 'authenticated' ? `${authState.auth.environment}:${memberUserId}` : undefined
   const harnessActivity = useHarnessActivity(locked || hidden ? undefined : memberScope)
-  const hasPendingHarnessTask = (harnessActivity?.pending.length ?? 0) > 0
-  const hasRunningHarnessTask = (harnessActivity?.running.length ?? 0) > 0
+  const arkoWorkrooms = useSyncExternalStore(arkoWorkroomsStore.subscribe, arkoWorkroomsStore.getSnapshot, arkoWorkroomsStore.getSnapshot)
+  const cloudWorkroomSummary = !locked && !hidden && memberScope !== undefined && arkoWorkrooms.accountKey === memberScope
+    ? arkoWorkrooms.cloudSummary
+    : undefined
+  const hasPendingHarnessTask = (harnessActivity?.pending.length ?? 0) > 0 || (cloudWorkroomSummary?.waitingUserCount ?? 0) > 0
+  const hasRunningHarnessTask = (harnessActivity?.running.length ?? 0) > 0 || (cloudWorkroomSummary?.runningCount ?? 0) > 0
   const recording = useSyncExternalStore(directRecordingStore.subscribe, directRecordingStore.getSnapshot, directRecordingStore.getSnapshot)
   const isRecording = !locked && !hidden && memberScope !== undefined
     && recording.accountKey === memberScope && recording.phase === 'recording'

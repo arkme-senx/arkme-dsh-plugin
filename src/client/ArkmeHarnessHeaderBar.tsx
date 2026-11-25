@@ -1,9 +1,12 @@
 import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import { CaretDown } from '@phosphor-icons/react/dist/icons/CaretDown'
+import { Cloud } from '@phosphor-icons/react/dist/icons/Cloud'
 import { Laptop } from '@phosphor-icons/react/dist/icons/Laptop'
 import { Plus } from '@phosphor-icons/react/dist/icons/Plus'
 import { Sparkle } from '@phosphor-icons/react/dist/icons/Sparkle'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { ArkoWorkroomStrip } from './ArkmeArkoWorkroomUI.js'
+import { arkoWorkroomsStore, useUnifiedArkoWorkrooms, type ArkmeArkoDesktopWorkroom } from './arko-workrooms-store.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { useHarnessActivity } from './use-harness-activity.js'
@@ -12,7 +15,9 @@ export interface ArkmeHarnessHeaderBarProps {
   accountScope: string | undefined
   onReturnHome(): void
   onOpenFullArko(): void
+  onOpenCloudThread?(sessionId: number, title?: string): void
   onOpenDshSession(sessionId: string): void
+  onOpenDesktopWorkroom?(workroom: ArkmeArkoDesktopWorkroom): void
   onNewDshSession(): void
 }
 
@@ -154,11 +159,14 @@ export function ArkmeHarnessHeaderBar({
   accountScope,
   onReturnHome,
   onOpenFullArko,
+  onOpenCloudThread,
   onOpenDshSession,
+  onOpenDesktopWorkroom,
   onNewDshSession,
 }: ArkmeHarnessHeaderBarProps) {
   useArkmeLocale()
   const activity = useHarnessActivity(accountScope)
+  const unified = useUnifiedArkoWorkrooms(accountScope, activity)
   const [menuOpen, setMenuOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
 
@@ -183,15 +191,6 @@ export function ArkmeHarnessHeaderBar({
   }, [menuOpen])
 
   const currentTitle = activity?.current?.title || activity?.recent?.title || tr('新会话')
-  const quickSessions: Array<{ id: string; title: string; kind: 'pending' | 'running' | 'unread' | 'recent' }> = [
-    ...(activity?.pending ?? []).map(item => ({ ...item, kind: 'pending' as const })),
-    ...(activity?.running ?? []).map(item => ({ ...item, kind: 'running' as const })),
-    ...(activity?.unread ?? []).map(item => ({ ...item, kind: 'unread' as const })),
-  ]
-  const seen = new Set(quickSessions.map(item => item.id))
-  if (activity?.recent && !seen.has(activity.recent.id)) {
-    quickSessions.push({ ...activity.recent, kind: 'recent' as const })
-  }
 
   return <header
     data-arkme-owned="arko-harness-header"
@@ -219,6 +218,39 @@ export function ArkmeHarnessHeaderBar({
       <h2 style={styles.title}>{currentTitle}</h2>
     </div>
 
+    <ArkoWorkroomStrip
+      items={unified.stripItems}
+      onSelectItem={item => {
+        if (item.source === 'cloud' && item.sessionId !== undefined) {
+          onOpenCloudThread?.(item.sessionId, item.title)
+        } else if (item.source === 'desktop') {
+          if (onOpenDesktopWorkroom && item.sessionRef) {
+            onOpenDesktopWorkroom({
+              key: item.id,
+              runtimeRef: item.runtimeRef ?? '',
+              sessionRef: item.sessionRef,
+              title: item.title,
+              desktopName: item.desktopName ?? tr('本机电脑'),
+              local: item.local !== false,
+              sameDesktop: item.local !== false,
+              online: item.online !== false,
+              status: item.status,
+              unread: item.group === 'unread',
+              updatedAtMillis: item.updatedAtMillis,
+            })
+          } else if (item.sessionRef) {
+            onOpenDshSession(item.sessionRef)
+          }
+        }
+      }}
+      onCancelCloudItem={item => {
+        if (item.sessionId !== undefined && item.assistantMessageId !== undefined && item.runUid !== undefined) {
+          void arkoWorkroomsStore.cancelCloudRun(item.sessionId, item.assistantMessageId, item.runUid)
+        }
+      }}
+      onMarkAllRead={ids => { void arkoWorkroomsStore.markRead(ids) }}
+    />
+
     <div ref={wrapRef} style={styles.switcherWrap}>
       <button
         type="button"
@@ -244,36 +276,61 @@ export function ArkmeHarnessHeaderBar({
         <CaretDown size={11} aria-hidden />
       </button>
 
-      {menuOpen && <div role="menu" aria-label={tr('Arko 对话切换')} style={styles.menu}>
+      {menuOpen && <div role="menu" aria-label={tr('Arko 对话切换')} style={{ ...styles.menu, width: 272, maxHeight: 400, overflowY: 'auto' }}>
         <button type="button" role="menuitem" style={styles.menuItem} onClick={() => { setMenuOpen(false); onReturnHome() }}>
           <Sparkle size={14} aria-hidden />
           <span style={styles.menuItemLabel}>{tr('Arko 首页')}</span>
         </button>
         <button type="button" role="menuitem" style={styles.menuItem} onClick={() => { setMenuOpen(false); onOpenFullArko() }}>
-          <Sparkle size={14} weight="fill" aria-hidden />
+          <Cloud size={14} aria-hidden />
           <span style={styles.menuItemLabel}>{tr('主对话（完整历史）')}</span>
         </button>
         <button type="button" role="menuitem" style={styles.menuItem} onClick={() => { setMenuOpen(false); onNewDshSession() }}>
           <Plus size={14} aria-hidden />
           <span style={styles.menuItemLabel}>{tr('新建本机 DSH 对话')}</span>
         </button>
-        {quickSessions.length > 0 && <>
-          <div style={styles.menuSection}>{tr('本机活跃对话')}</div>
-          {quickSessions.slice(0, 6).map(item => (
-            <button
-              key={item.id}
+        {unified.switcherEntries.length > 0 && <>
+          <div style={styles.menuSection}>{tr('云端分支与电脑对话')}</div>
+          {unified.switcherEntries.slice(0, 10).map(entry => {
+            if (entry.kind === 'cloud') {
+              const conv = entry.item
+              const dot = conv.status === 'waiting_user' ? '#f57c00'
+                : conv.status === 'running' ? '#5686fe'
+                : conv.unreadInMain && conv.status === 'failed' ? '#e5484d'
+                : conv.unreadInMain ? '#20c66a' : undefined
+              return <button
+                key={entry.id}
+                type="button"
+                role="menuitem"
+                style={styles.menuItem}
+                onClick={() => { setMenuOpen(false); onOpenCloudThread?.(conv.sessionId, conv.title) }}
+              >
+                <Cloud size={14} aria-hidden />
+                <span style={styles.menuItemLabel}>{conv.title || tr('新对话')}</span>
+                {conv.origin === 'main_spawned' && <span style={{ fontSize: 10, color: '#2563eb', background: 'color-mix(in srgb, #3b82f6 12%, transparent)', padding: '1px 5px', borderRadius: 999, flex: 'none' }}>{tr('主对话派发')}</span>}
+                {dot && <span style={{ ...styles.statusDot, background: dot }} />}
+              </button>
+            }
+            const desk = entry.item
+            const dot = desk.status === 'waiting_user' ? '#f57c00'
+              : desk.status === 'running' ? '#5686fe'
+              : desk.unread ? '#20c66a' : undefined
+            return <button
+              key={entry.id}
               type="button"
               role="menuitem"
               style={styles.menuItem}
-              onClick={() => { setMenuOpen(false); onOpenDshSession(item.id) }}
+              onClick={() => {
+                setMenuOpen(false)
+                if (onOpenDesktopWorkroom) onOpenDesktopWorkroom(desk)
+                else onOpenDshSession(desk.sessionRef)
+              }}
             >
               <Laptop size={14} aria-hidden />
-              <span style={styles.menuItemLabel}>{item.title}</span>
-              {item.kind === 'pending' && <span style={{ ...styles.statusDot, background: '#f57c00' }} title={tr('等你确认')} />}
-              {item.kind === 'running' && <span style={{ ...styles.statusDot, background: '#5686fe' }} title={tr('进行中')} />}
-              {item.kind === 'unread' && <span style={{ ...styles.statusDot, background: '#20c66a' }} title={tr('有新结果')} />}
+              <span style={styles.menuItemLabel}>{desk.title}</span>
+              <span style={{ ...styles.statusDot, background: dot ?? (desk.online ? '#20c66a' : '#9aa0a6') }} title={desk.desktopName} />
             </button>
-          ))}
+          })}
         </>}
       </div>}
     </div>

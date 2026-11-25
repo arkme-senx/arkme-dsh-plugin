@@ -1,5 +1,6 @@
 import { openEmbeddedDshSession } from './DeepSeekHarnessSurface.js'
 import { HARNESS_ATTACHMENT_DRAFT_KEY, type HarnessDraftWindow } from './harness-attachment-draft.js'
+import { HARNESS_NATIVE_OPEN, type NativeSessionRequest } from './harness-native-navigation.js'
 import { startEmbeddedHarnessSession } from './harness-new-session.js'
 
 export interface HarnessHomeHandoffOptions {
@@ -113,6 +114,36 @@ export function openLocalHarnessSessionFromArko(
       return
     } catch {
       // Fall through to simply revealing Harness if the session bridge is still booting.
+    }
+  }
+  onActivateHarness()
+}
+
+export function openAccountHarnessSessionFromArko(
+  target: { runtimeRef?: string; sessionRef?: string; local?: boolean },
+  accountId: number | undefined,
+  accountScope: string | undefined,
+  onActivateHarness: () => void,
+  doc: Document | undefined = typeof document === 'undefined' ? undefined : document,
+): void {
+  const sessionRef = target.sessionRef?.trim() ?? ''
+  const runtimeRef = target.local || !target.runtimeRef ? '' : target.runtimeRef.trim()
+  if (runtimeRef === '') {
+    openLocalHarnessSessionFromArko(sessionRef || undefined, onActivateHarness, doc ?? document)
+    return
+  }
+  if (doc && sessionRef !== '' && typeof doc.dispatchEvent === 'function' && doc.defaultView?.CustomEvent) {
+    try {
+      doc.dispatchEvent(new doc.defaultView.CustomEvent(HARNESS_NATIVE_OPEN, {
+        detail: {
+          runtimeRef,
+          sessionRef,
+          accountId: accountId === undefined ? '' : String(accountId),
+          accountScope: accountScope ?? '',
+        } satisfies NativeSessionRequest,
+      }))
+    } catch {
+      // Fallback to revealing Harness directly.
     }
   }
   onActivateHarness()

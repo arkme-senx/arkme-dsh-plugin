@@ -33,7 +33,7 @@ import { CodexConversationSurface } from './redesign/contacts/CodexConversationS
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
 import { ArkmeHarnessHeaderBar } from './ArkmeHarnessHeaderBar.js'
-import { openLocalHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
+import { openAccountHarnessSessionFromArko, openLocalHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
 import { startupAuthGateEnabled } from './ArkmeStartupAuthGate.js'
 import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
@@ -623,7 +623,16 @@ export function ArkmePersistentWorkspace({
         accountScope={contactsAccountKey}
         onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
         onOpenFullArko={() => { arkmeUi.showArko() }}
+        onOpenCloudThread={(sessionId, title) => { arkmeUi.showArkoThread(sessionId, title) }}
         onOpenDshSession={targetId => { openLocalHarnessSessionFromArko(targetId, () => { arkmeUi.showHarness() }) }}
+        onOpenDesktopWorkroom={desk => {
+          openAccountHarnessSessionFromArko(
+            { runtimeRef: desk.runtimeRef, sessionRef: desk.sessionRef, local: desk.local },
+            authenticatedUserId,
+            contactsAccountKey,
+            () => { arkmeUi.showHarness() },
+          )
+        }}
         onNewDshSession={() => { startNewLocalHarnessSessionFromArko(() => { arkmeUi.showHarness() }) }}
       />}
       <div style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}>

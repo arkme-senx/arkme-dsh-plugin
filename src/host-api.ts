@@ -2205,7 +2205,32 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'arko.local-mark.list': return await service.arkoLocalMarks(stringParam(params, 'sourceRef'), stringListParam(params, 'markRefs'), requestSignal)
     case 'arko.local-mark.change': return await service.changeArkoLocalMark(stringParam(params, 'sourceRef'), stringParam(params, 'markRef'), params.change as import('./message-annotations.js').MessageUnderlineChange, requestSignal)
     case 'arko.session': return await service.arkoEnsureSession()
-    case 'arko.new-session': return await service.arkoCreateSession()
+    case 'arko.new-session': return await service.arkoCreateSession(requestSignal, params.thread === true ? { thread: true } : undefined)
+    case 'arko.conversations.list': return await service.arkoConversationsList(
+      numberParam(params, 'offset', 0),
+      numberParam(params, 'limit', 30),
+      requestSignal,
+    )
+    case 'arko.conversations.rename': return await service.arkoConversationRename(
+      numberParam(params, 'sessionId', 0),
+      stringParam(params, 'title'),
+      requestSignal,
+    )
+    case 'arko.conversations.delete': return await service.arkoConversationDelete(
+      numberParam(params, 'sessionId', 0),
+      requestSignal,
+    )
+    case 'arko.conversations.presence': return await service.arkoConversationPresence(
+      numberParam(params, 'sessionId', 0),
+      params.viewing === true,
+      requestSignal,
+    )
+    case 'arko.conversations.mark-read': {
+      const ids = Array.isArray(params.sessionIds)
+        ? params.sessionIds.filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+        : []
+      return await service.arkoConversationsMarkRead(ids, requestSignal)
+    }
     case 'arko.models': return await service.arkoModelCatalog()
     case 'arko.model.activate': return await service.arkoActivateModel(stringParam(params, 'routeKey'))
     case 'arko.lifecycle.query': return await service.arkoLifecycle(stringListParam(params, 'messageRefs'), requestSignal)
@@ -2216,13 +2241,18 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'arko.timeline.cache': return (await service.arkoTimelineCache(stringParam(params, 'accountScope'), params?.value as import('./arko-timeline-contract.js').ArkmeArkoTimelineCache | undefined)) ?? null
     case 'arko.messages': return await service.arkoMessages(arkoHistoryQueryParams(params), requestSignal)
     case 'arko.search': return await service.arkoSearch({ ...arkoHistoryQueryParams(params), keyword: stringParam(params, 'keyword') }, requestSignal)
-    case 'arko.context': return await service.arkoContext({ messageRef: stringParam(params, 'messageRef'),
-      before: numberParam(params, 'before', 20), after: numberParam(params, 'after', 20) }, requestSignal)
+    case 'arko.context': return await service.arkoContext({
+      messageRef: stringParam(params, 'messageRef'),
+      before: numberParam(params, 'before', 20),
+      after: numberParam(params, 'after', 20),
+      ...(params.lane === 'main' || params.lane === 'session' ? { lane: params.lane } : {}),
+    }, requestSignal)
     case 'arko.export': return await service.arkoExport(requestSignal)
     case 'arko.history': return await service.arkoHistoryPage(
       numberParam(params, 'limit', 50),
       numberParam(params, 'offset', 0),
       requestSignal,
+      optionalPositiveIntegerParam(params, 'sessionId'),
     )
     case 'arko.ask': {
       if (params.imageFileRefs !== undefined && (!Array.isArray(params.imageFileRefs)
@@ -3826,13 +3856,13 @@ function longArticleImagesParam(params: Record<string, unknown>): import('./type
 
 function arkoHistoryQueryParams(params: Record<string, unknown> | undefined): ArkmeArkoHistoryQuery {
   const result: ArkmeArkoHistoryQuery = {}
-  for (const key of ['cursor', 'direction', 'role'] as const) {
+  for (const key of ['cursor', 'direction', 'role', 'lane'] as const) {
     const value = params?.[key]
     if (value === undefined) continue
     if (typeof value !== 'string') throw new ArkmePluginError('arko-history-invalid', '历史查询参数无效', false, 400)
     Object.assign(result, { [key]: value })
   }
-  for (const key of ['limit', 'startAtMillis', 'endAtMillis'] as const) {
+  for (const key of ['limit', 'startAtMillis', 'endAtMillis', 'sessionId'] as const) {
     const value = params?.[key]
     if (value === undefined) continue
     if (typeof value !== 'number') throw new ArkmePluginError('arko-history-invalid', '历史查询参数无效', false, 400)
