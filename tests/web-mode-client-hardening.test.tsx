@@ -107,12 +107,27 @@ describe('Pure Web mode client hardening', () => {
 
   it('replaces the native DSH models iframe with a Web-mode desktop download hint', async () => {
     setWebMode(true)
-    mockCallArkme.mockResolvedValue({ items: [] })
+    mockCallArkme.mockImplementation(async (op: string) => {
+      if (op === 'models.hub.catalog') {
+        return {
+          accountScope: 'prod:77',
+          revision: 1,
+          categories: [],
+          slots: [],
+          platforms: [],
+          models: [],
+          custom_models: [],
+          preferences: { slot_overrides: {}, billing_priority: 'official_first', auto_fallback_enabled: true },
+          official_enabled: true,
+        }
+      }
+      return { items: [] }
+    })
     arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 77 })
 
     await act(async () => {
       root!.render(<ArkmeModelSettings initialTab="custom" />)
-      await new Promise(resolve => setTimeout(resolve, 20))
+      await new Promise(resolve => setTimeout(resolve, 40))
     })
 
     expect(container!.querySelector('iframe')).toBeNull()

@@ -233,7 +233,7 @@ describe('conversation pin interaction', () => {
   it.each([false, true])('keeps special entry destinations distinct in compact=%s', async compactDirectory => {
     await act(async () => { renderer!.update(<ArkmeNavigation compactDirectory={compactDirectory} showHarnessEntry embeddedProductShell />) })
     expect(renderer!.root.findAllByType(DeepSeekHarnessRow)).toHaveLength(0)
-    expect(renderer!.root.findAllByType(ArkmeArkoRow)).toHaveLength(0)
+    expect(renderer!.root.findAllByType(ArkmeArkoRow)).toHaveLength(1)
     await act(async () => { row().props.onClick() })
     expect(arkmeUi.getSnapshot().mode).toBe('source')
     expect(arkmeUi.getSnapshot().selectedSource?.sourceKey).toBe(source.sourceKey)

@@ -505,8 +505,10 @@ export class ArkoWorkroomsStore {
   }
 
   private syncPolling(): void {
-    const hasActiveCloud = this.snapshot.cloudSummary.runningCount + this.snapshot.cloudSummary.waitingUserCount > 0
-      || this.snapshot.cloudItems.some(item => item.status === 'running' || item.status === 'waiting_user')
+    const summary = this.snapshot.cloudSummary
+    const cloudItems = Array.isArray(this.snapshot.cloudItems) ? this.snapshot.cloudItems : []
+    const hasActiveCloud = ((summary?.runningCount ?? 0) + (summary?.waitingUserCount ?? 0)) > 0
+      || cloudItems.some(item => item.status === 'running' || item.status === 'waiting_user')
     const shouldPoll = this.listeners.size > 0 && this.snapshot.accountKey !== '' && !this.snapshot.cloudUnsupported && hasActiveCloud
     if (shouldPoll && this.activePollTimer === undefined) {
       this.activePollTimer = setInterval(() => {
@@ -560,14 +562,22 @@ export class ArkoWorkroomsStore {
       const deviceComputerName = deviceNameOutcome.status === 'fulfilled' ? deviceNameOutcome.value : undefined
       let next = { ...this.snapshot, cloudLoading: false }
       if (cloudOutcome.status === 'fulfilled') {
-        const page = cloudOutcome.value
+        const page = cloudOutcome.value && typeof cloudOutcome.value === 'object' ? cloudOutcome.value : undefined
+        const summary = page?.summary && typeof page.summary === 'object' ? page.summary : undefined
         next = {
           ...next,
-          cloudItems: page.items,
-          cloudHasMore: page.hasMore,
-          cloudNextOffset: page.nextOffset,
-          cloudSummary: page.summary,
-          cloudUnsupported: page.unsupported === true,
+          cloudItems: Array.isArray(page?.items) ? page.items : [],
+          cloudHasMore: page?.hasMore === true,
+          cloudNextOffset: typeof page?.nextOffset === 'number' ? page.nextOffset : 0,
+          cloudSummary: summary
+            ? {
+              runningCount: typeof summary.runningCount === 'number' ? summary.runningCount : 0,
+              waitingUserCount: typeof summary.waitingUserCount === 'number' ? summary.waitingUserCount : 0,
+              unreadCompletedCount: typeof summary.unreadCompletedCount === 'number' ? summary.unreadCompletedCount : 0,
+              unreadFailedCount: typeof summary.unreadFailedCount === 'number' ? summary.unreadFailedCount : 0,
+            }
+            : EMPTY_SUMMARY,
+          cloudUnsupported: page?.unsupported === true,
           cloudError: undefined,
         }
       } else if (!options?.silent) {
@@ -577,13 +587,16 @@ export class ArkoWorkroomsStore {
         }
       }
 
-      const mappedSessions = desktopOutcome.status === 'fulfilled'
-        ? mapDshAccountSessionsToDesktopWorkrooms(desktopOutcome.value)
-        : { items: this.snapshot.desktopItems as ArkmeArkoDesktopWorkroom[], targets: [] as ArkoDesktopTarget[] }
-      const sessionLocalName = desktopOutcome.status === 'fulfilled'
-        ? desktopOutcome.value.localRuntime?.desktopName?.trim()
+      const desktopPage = desktopOutcome.status === 'fulfilled' && desktopOutcome.value && typeof desktopOutcome.value === 'object'
+        ? desktopOutcome.value
         : undefined
-      const desktopsList = desktopsListOutcome.status === 'fulfilled' ? desktopsListOutcome.value : undefined
+      const mappedSessions = desktopPage
+        ? mapDshAccountSessionsToDesktopWorkrooms(desktopPage)
+        : { items: this.snapshot.desktopItems as ArkmeArkoDesktopWorkroom[], targets: [] as ArkoDesktopTarget[] }
+      const sessionLocalName = desktopPage?.localRuntime?.desktopName?.trim()
+      const desktopsList = desktopsListOutcome.status === 'fulfilled' && desktopsListOutcome.value && typeof desktopsListOutcome.value === 'object'
+        ? desktopsListOutcome.value
+        : undefined
       const mergedTargets = mergeDesktopTargets(
         desktopsList,
         mappedSessions.targets,
@@ -619,14 +632,15 @@ export class ArkoWorkroomsStore {
         limit: 30,
       })
       if (this.snapshot.accountKey !== accountKey) return
+      const pageItems = Array.isArray(page?.items) ? page.items : []
       const seen = new Set(this.snapshot.cloudItems.map(item => item.sessionId))
-      const merged = [...this.snapshot.cloudItems, ...page.items.filter(item => !seen.has(item.sessionId))]
+      const merged = [...this.snapshot.cloudItems, ...pageItems.filter(item => !seen.has(item.sessionId))]
       this.emit({
         ...this.snapshot,
         cloudItems: merged,
-        cloudHasMore: page.hasMore,
-        cloudNextOffset: page.nextOffset,
-        cloudSummary: page.summary,
+        cloudHasMore: page?.hasMore === true,
+        cloudNextOffset: typeof page?.nextOffset === 'number' ? page.nextOffset : this.snapshot.cloudNextOffset,
+        cloudSummary: page?.summary && typeof page.summary === 'object' ? page.summary : this.snapshot.cloudSummary,
         cloudLoading: false,
         cloudError: undefined,
       })

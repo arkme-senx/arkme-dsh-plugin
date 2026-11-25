@@ -169,10 +169,11 @@ describe('notification directory stability', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('directory.preferences.set', {
       accountKey: 'test:7001', entries: { [`builtin:${entry}`]: { pinned: true, pinnedAt: expect.any(Number) } },
     }, expect.any(AbortSignal))
-    expect(orderedEntries().slice(0, 2)).toEqual(['置顶对话', entry])
+    const expectedPinnedPrefix = embeddedProductShell ? ['arko', '置顶对话', entry] : ['置顶对话', entry]
+    expect(orderedEntries().slice(0, expectedPinnedPrefix.length)).toEqual(expectedPinnedPrefix)
     expect(arkmeUi.getViewSnapshot()).toBe(before)
     await act(async () => { renderer!.unmount(); renderer = create(<Workspace showHarnessEntry embeddedProductShell={embeddedProductShell} />) })
-    expect(orderedEntries().slice(0, 2)).toEqual(['置顶对话', entry])
+    expect(orderedEntries().slice(0, expectedPinnedPrefix.length)).toEqual(expectedPinnedPrefix)
     await act(async () => context())
     await act(async () => menu().findByProps({ 'aria-label': '取消置顶' }).props.onClick())
     expect(builtinDirectoryPreferences.read('test:7001')[entry]).toBeUndefined()

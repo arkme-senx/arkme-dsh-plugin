@@ -2365,12 +2365,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(params.lane === 'main' || params.lane === 'session' ? { lane: params.lane } : {}),
     }, requestSignal)
     case 'arko.export': return await service.arkoExport(requestSignal)
-    case 'arko.history': return await service.arkoHistoryPage(
-      numberParam(params, 'limit', 50),
-      numberParam(params, 'offset', 0),
-      requestSignal,
-      optionalPositiveIntegerParam(params, 'sessionId'),
-    )
+    case 'arko.history': {
+      const limit = numberParam(params, 'limit', 50)
+      const offset = numberParam(params, 'offset', 0)
+      const sessionId = optionalPositiveIntegerParam(params, 'sessionId')
+      return sessionId === undefined
+        ? await service.arkoHistoryPage(limit, offset, requestSignal)
+        : await service.arkoHistoryPage(limit, offset, requestSignal, sessionId)
+    }
     case 'arko.ask': {
       if (params.imageFileRefs !== undefined && (!Array.isArray(params.imageFileRefs)
         || params.imageFileRefs.some(ref => typeof ref !== 'string'))) {

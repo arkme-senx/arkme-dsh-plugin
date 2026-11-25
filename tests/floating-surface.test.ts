@@ -66,7 +66,7 @@ describe('Arkme persistent conversation frame', () => {
     if (arkmeAuthenticatedAccountChanged(previous, next)) controller.authChanged(true, true)
     controller.showConversations()
 
-    expect(controller.getSnapshot()).toMatchObject({ mode: 'source' })
+    expect(controller.getSnapshot()).toMatchObject({ mode: 'arko-home' })
     expect(controller.getSnapshot().productMode).toBeUndefined()
     expect(controller.getSnapshot().selectedSource).toBeUndefined()
   })
