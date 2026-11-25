@@ -705,9 +705,11 @@ export function apply(ctx: Context, config: Config): void {
       listOwned: (account: string, ids: string[]) => localSessions.cloud.listOwned(account, ids),
       ownerAccountId: (id: string) => localSessions.cloud.ownerAccountId(id),
     } : new DshRemoteSessionOwnershipStore(stateDirectory, profileRef)
+    const desktopComputerName = process.env.ARKME_DESKTOP_COMPUTER_NAME?.trim()
     const host = new ArkmeRemoteRealtimeHost({
       featureEnabled: config.dshRemoteFeatureEnabled,
       transportAvailable: true,
+      ...(desktopComputerName ? { displayName: desktopComputerName } : {}),
       profileRef, hostClientRef, secretBroker,
       runtimeStore: new DshRemoteRuntimeStore(stateDirectory),
       sessionOwnership,

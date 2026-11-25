@@ -33,6 +33,9 @@ import { CodexConversationSurface } from './redesign/contacts/CodexConversationS
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
 import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
+import { ArkmeWebRemoteSessionSurface } from './ArkmeWebRemoteSessionSurface.js'
+import { HARNESS_NATIVE_OPEN, type NativeSessionRequest } from './harness-native-navigation.js'
+import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance-theme-store.js'
 import { ArkmeHarnessHeaderBar } from './ArkmeHarnessHeaderBar.js'
 import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { openAccountHarnessSessionFromArko, openLocalHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
@@ -586,12 +589,47 @@ export function ArkmePersistentWorkspace({
   const webLockedHarness = !startupAuthGateEnabled() && authState.auth?.status !== 'authenticated'
   const harnessVisible = ui.mode === 'harness' || webLockedHarness
   const desktopEngine = useDesktopDshEngine()
-  const harnessRuntimeReady = !desktopEngine.upright || desktopEngine.status === 'ready'
+  useArkmeAppearanceTheme(contactsAccountKey)
+  const fullUiSnapshot = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getSnapshot, arkmeUi.getSnapshot)
+  const activeChatUid = ui.mode === 'source' && !contactsMode
+    ? (fullUiSnapshot.selectedSource?.canonicalChatSourceKey
+      ?? fullUiSnapshot.selectedSource?.sourceKey
+      ?? fullUiSnapshot.selectedSource?.sourceRef)
+    : undefined
   useEffect(() => {
-    if (harnessVisible && desktopEngine.upright && desktopEngine.status === 'idle') {
+    arkmeAppearanceThemeStore.setActiveChatUid(activeChatUid)
+  }, [activeChatUid])
+  const [activeRemoteSession, setActiveRemoteSession] = useState<{ runtimeRef: string; sessionRef: string } | undefined>(undefined)
+  useEffect(() => {
+    setActiveRemoteSession(undefined)
+  }, [contactsAccountKey])
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onNativeOpen = (event: Event) => {
+      const request = (event as CustomEvent<NativeSessionRequest>).detail
+      if (!request) return
+      const runtimeRef = request.runtimeRef?.trim() ?? ''
+      const sessionRef = request.sessionRef?.trim() ?? ''
+      if (runtimeRef === '') {
+        setActiveRemoteSession(undefined)
+        return
+      }
+      if (request.accountId !== String(authenticatedUserId ?? '') || request.accountScope !== (contactsAccountKey ?? '')) {
+        return
+      }
+      if (sessionRef !== '') {
+        setActiveRemoteSession({ runtimeRef, sessionRef })
+      }
+    }
+    document.addEventListener(HARNESS_NATIVE_OPEN, onNativeOpen)
+    return () => { document.removeEventListener(HARNESS_NATIVE_OPEN, onNativeOpen) }
+  }, [authenticatedUserId, contactsAccountKey])
+  const harnessRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
+  useEffect(() => {
+    if (harnessVisible && !activeRemoteSession && desktopEngine.upright && desktopEngine.status === 'idle' && desktopEngine.runtimeMode !== 'web') {
       void desktopEngine.start()
     }
-  }, [harnessVisible, desktopEngine.upright, desktopEngine.status, desktopEngine])
+  }, [harnessVisible, activeRemoteSession, desktopEngine.upright, desktopEngine.status, desktopEngine.runtimeMode, desktopEngine])
   const codexVisible = ui.mode === 'codex' && ui.calendarOpen !== true && !webLockedHarness
   const teamVisible = ui.mode === 'team' && contactsAccountKey !== undefined && ui.teamIntent !== undefined
   const conversationHidden = harnessVisible || contactsMode || teamVisible || ui.mode === 'codex' && ui.calendarOpen !== true
@@ -652,6 +690,19 @@ export function ArkmePersistentWorkspace({
           accountId={authenticatedUserId}
           accountScope={contactsAccountKey}
           followSession={ui.mode === 'harness'}
+          initialSource={activeRemoteSession ? {
+            runtimeRef: activeRemoteSession.runtimeRef,
+            sessionRef: activeRemoteSession.sessionRef,
+            accountId: authenticatedUserId === undefined ? '' : String(authenticatedUserId),
+            accountScope: contactsAccountKey ?? '',
+          } : undefined}
+        /> : harnessVisible && activeRemoteSession ? <ArkmeWebRemoteSessionSurface
+          key={`${activeRemoteSession.runtimeRef}:${activeRemoteSession.sessionRef}`}
+          runtimeRef={activeRemoteSession.runtimeRef}
+          sessionRef={activeRemoteSession.sessionRef}
+          accountScope={contactsAccountKey}
+          visible={harnessVisible}
+          onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
         /> : harnessVisible ? <ArkmeDshEnginePanel
           engine={desktopEngine}
           onStart={desktopEngine.start}

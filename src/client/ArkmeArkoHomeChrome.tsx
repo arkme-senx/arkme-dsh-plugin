@@ -12,9 +12,11 @@ import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
 import { ArkmeShellSlotOutlet } from './arkme-shell-slots.js'
 import { useDesktopDshEngine } from './desktop-engine-store.js'
 import {
+  arkoDestinationKey,
   arkoHomeGreeting,
   arkoHomeSuggestions,
   formatArkoHomeRelativeTime,
+  isRemoteArkoDestination,
   type ArkoHomeDestination,
   type ArkoHomeSuggestion,
 } from './arko-home-visit.js'
@@ -565,19 +567,24 @@ export function ArkoLiveTaskStrip({
 export function ArkoDestinationPicker({
   destination,
   localReady,
+  localDesktopName,
   disabled,
   remoteDesktopTargets,
   onChange,
   onOpenRemoteDesktop,
+  onOpenDshEngine,
 }: {
   destination: ArkoHomeDestination
   localReady: boolean
+  localDesktopName?: string
   disabled?: boolean
   remoteDesktopTargets?: readonly ArkoDesktopTarget[]
   onChange(next: ArkoHomeDestination): void
   onOpenRemoteDesktop?(target: ArkoDesktopTarget): void
+  onOpenDshEngine?(): void
 }) {
   useArkmeLocale()
+  const engine = useDesktopDshEngine()
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
 
@@ -601,35 +608,67 @@ export function ArkoDestinationPicker({
     }
   }, [open])
 
+  const isWebMode = engine.runtimeMode === 'web'
   const isLocal = destination === 'local'
   const isThread = destination === 'cloud-thread'
-  const onlineRemotes = (remoteDesktopTargets ?? []).filter(target => !target.local && target.online)
-  const triggerLabel = isLocal ? tr('本机电脑') : isThread ? tr('新开分支') : tr('主对话')
+  const isRemote = isRemoteArkoDestination(destination)
+  const resolvedLocalName = localDesktopName?.trim()
+    || (remoteDesktopTargets ?? []).find(target => target.local)?.desktopName?.trim()
+    || tr('本机电脑')
+  const peerDesktops = (remoteDesktopTargets ?? [])
+    .filter(target => !target.local)
+    .sort((left, right) => Number(right.online) - Number(left.online) || left.desktopName.localeCompare(right.desktopName))
+  const effectiveLocalReady = !isWebMode && (engine.upright ? engine.status === 'ready' : localReady)
+  const localStatusText = isWebMode
+    ? tr('需桌面端')
+    : engine.upright
+      ? engine.status === 'ready' ? tr('就绪')
+        : engine.status === 'failed' ? tr('引擎异常')
+        : engine.status === 'starting' ? tr('启动中')
+        : tr('按需待机')
+      : (localReady ? tr('就绪') : tr('准备中'))
+  const localDotColor = isWebMode
+    ? '#9aa0a6'
+    : engine.upright
+      ? engine.status === 'ready' ? '#20c66a'
+        : engine.status === 'failed' ? '#f57c00'
+        : engine.status === 'starting' ? '#5686fe'
+        : '#9aa0a6'
+      : (localReady ? '#20c66a' : '#9aa0a6')
+
+  const triggerLabel = isLocal
+    ? (resolvedLocalName === tr('本机电脑') ? tr('本机电脑') : `${resolvedLocalName} · ${tr('本机')}`)
+    : isRemote
+    ? destination.desktopName
+    : isThread
+    ? tr('新开分支')
+    : tr('主对话')
 
   return <div ref={wrapRef} style={styles.destWrap}>
     <button
       type="button"
       data-arkme-feedback="neutral"
-      data-arkme-arko-destination={destination}
+      data-arkme-arko-destination={arkoDestinationKey(destination)}
       aria-label={tr('选择对话执行地')}
       aria-haspopup="menu"
       aria-expanded={open}
       disabled={disabled}
-      style={{ ...styles.destButton, ...(isLocal || isThread ? styles.destButtonLocal : {}), ...(disabled ? { opacity: 0.55 } : {}) }}
+      style={{ ...styles.destButton, ...(isLocal || isRemote || isThread ? styles.destButtonLocal : {}), ...(disabled ? { opacity: 0.55 } : {}) }}
       onClick={event => {
         event.stopPropagation()
         setOpen(value => !value)
       }}
     >
-      {isLocal ? <Laptop size={13} weight="bold" aria-hidden />
+      {isLocal || isRemote ? <Laptop size={13} weight="bold" aria-hidden />
         : isThread ? <GitBranch size={13} weight="bold" aria-hidden />
         : <Cloud size={13} aria-hidden />}
-      <span>{triggerLabel}</span>
-      {isLocal && <span style={{ ...styles.statusDot, background: localReady ? '#20c66a' : '#9aa0a6' }} aria-hidden />}
+      <span style={{ maxWidth: 168, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{triggerLabel}</span>
+      {isLocal && <span style={{ ...styles.statusDot, background: localDotColor }} aria-hidden />}
+      {isRemote && <span style={{ ...styles.statusDot, background: '#20c66a' }} aria-hidden />}
       <CaretDown size={10} aria-hidden />
     </button>
-    {open && <div role="menu" aria-label={tr('在哪里进行')} style={styles.destMenu}>
-      <div style={styles.menuSection}>{tr('在哪里进行')}</div>
+    {open && <div role="menu" aria-label={tr('在哪里进行')} style={{ ...styles.destMenu, width: 292 }}>
+      <div style={styles.menuSection}>{tr('云端 Arko')}</div>
       <button
         type="button"
         role="menuitemradio"
@@ -665,7 +704,25 @@ export function ArkoDestinationPicker({
           <span style={styles.destOptionDesc}>{tr('独立话题与独立上下文，不打断主对话脉络')}</span>
         </span>
       </button>
-      <button
+
+      <div style={styles.menuSection}>{tr('电脑端（DSH）')}</div>
+      {isWebMode ? <button
+        type="button"
+        role="menuitem"
+        data-arkme-arko-dest-option="web-download-desktop"
+        style={styles.destOption}
+        onClick={event => {
+          event.stopPropagation()
+          setOpen(false)
+          onOpenDshEngine?.()
+        }}
+      >
+        <Laptop size={15} style={{ marginTop: 2, flex: 'none' }} aria-hidden />
+        <span style={styles.destOptionCopy}>
+          <span style={styles.destOptionTitle}>{tr('下载即我桌面端（开启本机 DSH）')}</span>
+          <span style={styles.destOptionDesc}>{tr('Web 端无本机环境；安装桌面端即可操作本机文件、终端与创造模式')}</span>
+        </span>
+      </button> : <button
         type="button"
         role="menuitemradio"
         aria-checked={isLocal}
@@ -679,34 +736,74 @@ export function ArkoDestinationPicker({
       >
         <Laptop size={15} style={{ marginTop: 2, flex: 'none' }} aria-hidden />
         <span style={styles.destOptionCopy}>
-          <span style={styles.destOptionTitle}>
-            {tr('本机电脑（DSH）')}
-            {!localReady ? ` · ${tr('准备中')}` : ''}
+          <span style={{ ...styles.destOptionTitle, display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span style={{ ...styles.statusDot, background: localDotColor }} aria-hidden />
+            <span>{resolvedLocalName}</span>
+            <span style={{
+              fontSize: 10,
+              fontWeight: 600,
+              padding: '1px 5px',
+              borderRadius: 5,
+              background: 'color-mix(in srgb, #5686fe 14%, transparent)',
+              color: '#4a75e8',
+            }}>{tr('本机')}</span>
+            {!effectiveLocalReady && <span style={{ fontSize: 11, fontWeight: 500, color: arkmeTheme.tertiary }}>{localStatusText}</span>}
           </span>
           <span style={styles.destOptionDesc}>{tr('操作这台电脑里的文件、终端与本地工具')}</span>
         </span>
-      </button>
-      {onlineRemotes.length > 0 && onOpenRemoteDesktop !== undefined && <>
-        <div style={styles.menuSection}>{tr('其他在线电脑')}</div>
-        {onlineRemotes.slice(0, 4).map(target => (
-          <button
+      </button>}
+
+      {peerDesktops.length > 0 && <>
+        <div style={styles.menuSection}>{tr('其他已连接电脑')}</div>
+        {peerDesktops.slice(0, 6).map(target => {
+          const selected = isRemote && destination.runtimeRef === target.runtimeRef
+          const workspaceHint = target.workspaces?.[0]?.title
+          return <button
             key={target.runtimeRef}
             type="button"
-            role="menuitem"
-            style={styles.destOption}
+            role="menuitemradio"
+            aria-checked={selected}
+            data-arkme-arko-dest-option={`remote:${target.runtimeRef}`}
+            data-arkme-remote-online={target.online ? 'true' : 'false'}
+            style={{
+              ...styles.destOption,
+              ...(selected ? styles.menuItemActive : {}),
+              ...(!target.online ? { opacity: 0.7 } : {}),
+            }}
             onClick={event => {
               event.stopPropagation()
               setOpen(false)
-              onOpenRemoteDesktop(target)
+              if (target.online) {
+                onChange({
+                  kind: 'remote',
+                  runtimeRef: target.runtimeRef,
+                  desktopName: target.desktopName,
+                  ...(target.workspaceRef ? { workspaceRef: target.workspaceRef } : {}),
+                })
+              } else {
+                onOpenRemoteDesktop?.(target)
+              }
             }}
           >
             <Laptop size={15} style={{ marginTop: 2, flex: 'none' }} aria-hidden />
             <span style={styles.destOptionCopy}>
-              <span style={styles.destOptionTitle}>{target.desktopName}</span>
-              <span style={styles.destOptionDesc}>{tr('在线 · 切换到此电脑工作台')}</span>
+              <span style={{ ...styles.destOptionTitle, display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ ...styles.statusDot, background: target.online ? '#20c66a' : '#9aa0a6' }} aria-hidden />
+                <span>{target.desktopName}</span>
+                <span style={{
+                  fontSize: 10.5,
+                  fontWeight: 500,
+                  color: target.online ? '#189c52' : arkmeTheme.tertiary,
+                }}>{target.online ? tr('在线') : tr('离线')}</span>
+              </span>
+              <span style={styles.destOptionDesc}>
+                {target.online
+                  ? (workspaceHint ? tr('在线 · 可直接在此电脑发起任务（{v0}）', { v0: workspaceHint }) : tr('在线 · 选中后直接在这台电脑上执行任务'))
+                  : tr('当前离线 · 点击查看已同步历史会话')}
+              </span>
             </span>
           </button>
-        ))}
+        })}
       </>}
     </div>}
   </div>
@@ -716,11 +813,15 @@ export function ArkoHomeHero({
   displayName,
   accountKey,
   localReady,
+  localDesktopName,
+  onlineRemoteCount = 0,
   onOpenDshEngine,
 }: {
   displayName: string
   accountKey: string | undefined
   localReady: boolean
+  localDesktopName?: string
+  onlineRemoteCount?: number
   onOpenDshEngine?(): void
 }) {
   useArkmeLocale()
@@ -733,19 +834,25 @@ export function ArkoHomeHero({
   const isRecording = accountKey !== undefined && recording.accountKey === accountKey && recording.phase === 'recording'
   const hour = new Date().getHours()
   const greeting = tr(arkoHomeGreeting(hour))
-  const effectiveReady = engine.upright ? engine.status === 'ready' : localReady
-  const engineDotColor = engine.upright
-    ? engine.status === 'ready' ? '#20c66a'
-      : engine.status === 'failed' ? '#f57c00'
-      : engine.status === 'starting' ? '#5686fe'
-      : '#9aa0a6'
-    : (localReady ? '#20c66a' : '#9aa0a6')
-  const engineLabel = engine.upright
-    ? engine.status === 'ready' ? tr('本机 dsh 就绪')
-      : engine.status === 'failed' ? tr('本机 dsh 异常 · 点击修复')
-      : engine.status === 'starting' ? tr('本机 dsh 后台启动中…')
-      : tr('本机 dsh 按需待机')
-    : (effectiveReady ? tr('本机 dsh 就绪') : tr('本机 dsh 预热中'))
+  const isWebMode = engine.runtimeMode === 'web'
+  const effectiveReady = !isWebMode && (engine.upright ? engine.status === 'ready' : localReady)
+  const hostPrefix = localDesktopName?.trim() ? `${localDesktopName.trim()} · ` : ''
+  const engineDotColor = isWebMode
+    ? '#5686fe'
+    : engine.upright
+      ? engine.status === 'ready' ? '#20c66a'
+        : engine.status === 'failed' ? '#f57c00'
+        : engine.status === 'starting' ? '#5686fe'
+        : '#9aa0a6'
+      : (localReady ? '#20c66a' : '#9aa0a6')
+  const engineLabel = isWebMode
+    ? tr('Web 模式 · 如需本机开发请下载桌面端')
+    : engine.upright
+      ? engine.status === 'ready' ? `${hostPrefix}${tr('本机 dsh 就绪')}`
+        : engine.status === 'failed' ? `${hostPrefix}${tr('本机 dsh 异常 · 点击修复')}`
+        : engine.status === 'starting' ? `${hostPrefix}${tr('本机 dsh 后台启动中…')}`
+        : `${hostPrefix}${tr('本机 dsh 按需待机')}`
+      : (effectiveReady ? `${hostPrefix}${tr('本机 dsh 就绪')}` : `${hostPrefix}${tr('本机 dsh 预热中')}`)
 
   return <div style={styles.hero} data-arkme-arko-home-hero="true">
     <div style={styles.heroHeadingRow}>
@@ -754,14 +861,18 @@ export function ArkoHomeHero({
     </div>
     <div style={styles.telemetry} data-arkme-arko-telemetry="true">
       <span style={{ ...styles.statusDot, background: engineDotColor }} aria-hidden />
-      {engine.upright && engine.status === 'failed' && onOpenDshEngine !== undefined ? <button
+      {(isWebMode || (engine.upright && engine.status === 'failed')) && onOpenDshEngine !== undefined ? <button
         type="button"
         data-arkme-dsh-telemetry-repair="true"
-        style={{ border: 0, padding: 0, background: 'transparent', color: '#ea580c', font: 'inherit', fontWeight: 600, cursor: 'pointer' }}
+        style={{ border: 0, padding: 0, background: 'transparent', color: isWebMode ? '#4a75e8' : '#ea580c', font: 'inherit', fontWeight: 600, cursor: 'pointer' }}
         onClick={onOpenDshEngine}
       >
         {engineLabel}
       </button> : <span>{engineLabel}</span>}
+      {onlineRemoteCount > 0 && <>
+        <span aria-hidden>·</span>
+        <span>{tr('另有 {v0} 台电脑在线', { v0: String(onlineRemoteCount) })}</span>
+      </>}
       {isRecording && <>
         <span aria-hidden>·</span>
         <span style={{ ...styles.statusDot, background: '#ff5f57' }} aria-hidden />

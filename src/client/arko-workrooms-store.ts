@@ -5,7 +5,13 @@ import type {
   ArkmeArkoConversationSummary,
   ArkmeArkoWorkroomStatus,
 } from '../types.js'
-import type { DshAccountSession, DshAccountSessionPage } from '../dsh-remote/account-session-types.js'
+import type {
+  DshAccountDesktop,
+  DshAccountDesktopList,
+  DshAccountDesktopWorkspace,
+  DshAccountSession,
+  DshAccountSessionPage,
+} from '../dsh-remote/account-session-types.js'
 import { callArkme } from './api.js'
 import type { HarnessActivity } from './harness-activity.js'
 
@@ -25,10 +31,15 @@ export interface ArkmeArkoDesktopWorkroom {
 
 export interface ArkoDesktopTarget {
   runtimeRef: string
+  desktopRef?: string
   desktopName: string
+  platform?: string
   local: boolean
   online: boolean
+  presence?: 'online' | 'offline' | 'unknown'
   workspaceRef?: string
+  workspaces?: readonly DshAccountDesktopWorkspace[]
+  sessionCount?: number
 }
 
 export type ArkoWorkroomStripGroup = 'waiting_user' | 'running' | 'desktop_offline' | 'unread'
@@ -72,6 +83,7 @@ export interface ArkoWorkroomsSnapshot {
   desktopItems: readonly ArkmeArkoDesktopWorkroom[]
   desktopTargets: readonly ArkoDesktopTarget[]
   localRuntimeRef: string | undefined
+  localDesktopName: string | undefined
   desktopLoaded: boolean
   actionError: string | undefined
 }
@@ -96,8 +108,76 @@ function emptySnapshot(accountKey = ''): ArkoWorkroomsSnapshot {
     desktopItems: [],
     desktopTargets: [],
     localRuntimeRef: undefined,
+    localDesktopName: undefined,
     desktopLoaded: false,
     actionError: undefined,
+  }
+}
+
+export function mergeDesktopTargets(
+  desktopsList: DshAccountDesktopList | undefined,
+  sessionTargets: readonly ArkoDesktopTarget[],
+  sessionItems: readonly ArkmeArkoDesktopWorkroom[],
+  fallbackLocalName?: string,
+): { targets: ArkoDesktopTarget[]; localRuntimeRef?: string; localDesktopName?: string } {
+  const counts = new Map<string, number>()
+  for (const item of sessionItems) {
+    const key = item.local ? '__local__' : item.runtimeRef
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+
+  const byRuntime = new Map<string, ArkoDesktopTarget>()
+  const localRuntimeRef = desktopsList?.localRuntimeRef
+    ?? sessionTargets.find(target => target.local)?.runtimeRef
+
+  if (desktopsList && Array.isArray(desktopsList.items)) {
+    for (const row of desktopsList.items as readonly DshAccountDesktop[]) {
+      if (!row || !row.runtimeRef) continue
+      const isLocal = row.local === true || (localRuntimeRef !== undefined && row.runtimeRef === localRuntimeRef)
+      byRuntime.set(row.runtimeRef, {
+        runtimeRef: row.runtimeRef,
+        desktopRef: row.desktopRef,
+        desktopName: row.desktopName.trim() || (isLocal ? (fallbackLocalName || '本机电脑') : '未命名电脑'),
+        ...(row.platform === undefined ? {} : { platform: row.platform }),
+        local: isLocal,
+        online: isLocal || row.online === true || row.presence === 'online',
+        presence: row.presence,
+        ...(row.defaultWorkspaceRef === undefined ? {} : { workspaceRef: row.defaultWorkspaceRef }),
+        workspaces: row.workspaces,
+        sessionCount: counts.get(isLocal ? '__local__' : row.runtimeRef) ?? 0,
+      })
+    }
+  }
+
+  for (const target of sessionTargets) {
+    if (!target.runtimeRef) continue
+    const existing = byRuntime.get(target.runtimeRef)
+    if (!existing) {
+      byRuntime.set(target.runtimeRef, {
+        ...target,
+        presence: target.online ? 'online' : 'offline',
+        sessionCount: counts.get(target.local ? '__local__' : target.runtimeRef) ?? 0,
+      })
+    } else if (!existing.workspaceRef && target.workspaceRef) {
+      byRuntime.set(target.runtimeRef, { ...existing, workspaceRef: target.workspaceRef })
+    }
+  }
+
+  const targets = [...byRuntime.values()].sort((left, right) => {
+    if (left.local !== right.local) return left.local ? -1 : 1
+    if (left.online !== right.online) return left.online ? -1 : 1
+    return left.desktopName.localeCompare(right.desktopName)
+  })
+
+  const localDesktopName = desktopsList?.localDesktopName?.trim()
+    || targets.find(item => item.local)?.desktopName?.trim()
+    || fallbackLocalName?.trim()
+    || undefined
+
+  return {
+    targets,
+    ...(localRuntimeRef === undefined ? {} : { localRuntimeRef }),
+    ...(localDesktopName === undefined ? {} : { localDesktopName }),
   }
 }
 
@@ -186,10 +266,15 @@ export function mapDshAccountSessionsToDesktopWorkrooms(
 export function mergeDesktopWorkroomsWithActivity(
   desktopItems: readonly ArkmeArkoDesktopWorkroom[],
   activity: HarnessActivity | undefined,
+  localDesktopName?: string,
 ): ArkmeArkoDesktopWorkroom[] {
+  const resolvedLocalName = localDesktopName?.trim() || '本机电脑'
   const bySession = new Map<string, ArkmeArkoDesktopWorkroom>()
   for (const item of desktopItems) {
-    bySession.set(item.local ? `local:${item.sessionRef}` : item.key, { ...item })
+    bySession.set(item.local ? `local:${item.sessionRef}` : item.key, {
+      ...item,
+      ...(item.local && (!item.desktopName || item.desktopName === '本机电脑') ? { desktopName: resolvedLocalName } : {}),
+    })
   }
 
   const applyLocalSignal = (
@@ -215,7 +300,7 @@ export function mergeDesktopWorkroomsWithActivity(
         runtimeRef: '',
         sessionRef: sessionId,
         title: title?.trim() || '本机会话',
-        desktopName: '本机电脑',
+        desktopName: resolvedLocalName,
         local: true,
         sameDesktop: true,
         online: true,
@@ -421,12 +506,29 @@ export class ArkoWorkroomsStore {
     }
 
     const run = (async () => {
-      const [cloudOutcome, desktopOutcome] = await Promise.allSettled([
+      const readDeviceComputerName = async (): Promise<string | undefined> => {
+        try {
+          const bridge = (typeof window === 'undefined' ? undefined : (window as Window & {
+            arkmeDesktop?: { device?: { snapshot?: () => Promise<{ computerName?: string } | null> } }
+          }).arkmeDesktop?.device)
+          const snap = await bridge?.snapshot?.()
+          return typeof snap?.computerName === 'string' && snap.computerName.trim() !== ''
+            ? snap.computerName.trim()
+            : undefined
+        } catch {
+          return undefined
+        }
+      }
+
+      const [cloudOutcome, desktopOutcome, desktopsListOutcome, deviceNameOutcome] = await Promise.allSettled([
         callArkme<ArkmeArkoConversationPage>('arko.conversations.list', { offset: 0, limit: 30 }),
         callArkme<DshAccountSessionPage>('remote.sessions.list', { limit: 60 }),
+        callArkme<DshAccountDesktopList>('remote.desktops.list', {}),
+        readDeviceComputerName(),
       ])
       if (this.snapshot.accountKey !== accountKey) return
 
+      const deviceComputerName = deviceNameOutcome.status === 'fulfilled' ? deviceNameOutcome.value : undefined
       let next = { ...this.snapshot, cloudLoading: false }
       if (cloudOutcome.status === 'fulfilled') {
         const page = cloudOutcome.value
@@ -446,17 +548,27 @@ export class ArkoWorkroomsStore {
         }
       }
 
-      if (desktopOutcome.status === 'fulfilled') {
-        const mapped = mapDshAccountSessionsToDesktopWorkrooms(desktopOutcome.value)
-        next = {
-          ...next,
-          desktopItems: mapped.items,
-          desktopTargets: mapped.targets,
-          localRuntimeRef: mapped.localRuntimeRef,
-          desktopLoaded: true,
-        }
-      } else {
-        next = { ...next, desktopLoaded: true }
+      const mappedSessions = desktopOutcome.status === 'fulfilled'
+        ? mapDshAccountSessionsToDesktopWorkrooms(desktopOutcome.value)
+        : { items: this.snapshot.desktopItems as ArkmeArkoDesktopWorkroom[], targets: [] as ArkoDesktopTarget[] }
+      const sessionLocalName = desktopOutcome.status === 'fulfilled'
+        ? desktopOutcome.value.localRuntime?.desktopName?.trim()
+        : undefined
+      const desktopsList = desktopsListOutcome.status === 'fulfilled' ? desktopsListOutcome.value : undefined
+      const mergedTargets = mergeDesktopTargets(
+        desktopsList,
+        mappedSessions.targets,
+        mappedSessions.items,
+        sessionLocalName || deviceComputerName || this.snapshot.localDesktopName,
+      )
+
+      next = {
+        ...next,
+        ...(desktopOutcome.status === 'fulfilled' ? { desktopItems: mappedSessions.items } : {}),
+        desktopTargets: mergedTargets.targets,
+        localRuntimeRef: mergedTargets.localRuntimeRef ?? mappedSessions.localRuntimeRef ?? next.localRuntimeRef,
+        localDesktopName: mergedTargets.localDesktopName ?? sessionLocalName ?? deviceComputerName ?? next.localDesktopName,
+        desktopLoaded: true,
       }
       this.emit(next)
     })()
@@ -606,6 +718,84 @@ export class ArkoWorkroomsStore {
       // Presence is advisory; ignore transient errors.
     }
   }
+
+  async renameLocalDesktop(displayName: string): Promise<string | undefined> {
+    const trimmed = displayName.trim()
+    if (!trimmed) return undefined
+    const status = await callArkme<{ displayName?: string }>('remote.renameDesktop', { displayName: trimmed })
+    const saved = status.displayName?.trim() || trimmed
+    const nextTargets = this.snapshot.desktopTargets.map(target =>
+      target.local ? { ...target, desktopName: saved } : target,
+    )
+    this.emit({
+      ...this.snapshot,
+      localDesktopName: saved,
+      desktopTargets: nextTargets,
+      actionError: undefined,
+    })
+    return saved
+  }
+
+  async createAndPromptRemoteSession(input: {
+    runtimeRef: string
+    desktopName: string
+    workspaceRef?: string
+    text: string
+  }): Promise<{ runtimeRef: string; sessionRef: string }> {
+    let workspaceRef = input.workspaceRef?.trim()
+    if (!workspaceRef) {
+      const target = this.snapshot.desktopTargets.find(item => item.runtimeRef === input.runtimeRef)
+      workspaceRef = target?.workspaceRef ?? target?.workspaces?.[0]?.workspaceRef
+    }
+    if (!workspaceRef) {
+      throw new Error(`「${input.desktopName}」尚未配置可用工作区，请先在该电脑上打开一次即我桌面端`)
+    }
+    const created = await callArkme<Record<string, unknown>>('remote.session.command', {
+      runtimeRef: input.runtimeRef,
+      requestRef: crypto.randomUUID(),
+      operation: 'session.create',
+      body: { workspace_ref: workspaceRef },
+    })
+    const nestedSession = created?.session as { session_ref?: unknown; sessionRef?: unknown; sessionId?: unknown } | undefined
+    const sessionRef = typeof created?.session_ref === 'string' && created.session_ref.trim() !== ''
+      ? created.session_ref.trim()
+      : typeof created?.sessionRef === 'string' && created.sessionRef.trim() !== ''
+      ? created.sessionRef.trim()
+      : typeof created?.sessionId === 'string' && created.sessionId.trim() !== ''
+      ? created.sessionId.trim()
+      : typeof nestedSession?.session_ref === 'string' && nestedSession.session_ref.trim() !== ''
+      ? nestedSession.session_ref.trim()
+      : typeof nestedSession?.sessionRef === 'string' && nestedSession.sessionRef.trim() !== ''
+      ? nestedSession.sessionRef.trim()
+      : typeof nestedSession?.sessionId === 'string' && nestedSession.sessionId.trim() !== ''
+      ? nestedSession.sessionId.trim()
+      : ''
+    if (!sessionRef) {
+      throw new Error(`已在「${input.desktopName}」发起创建，但未返回会话标识`)
+    }
+    if (input.text.trim() !== '') {
+      try {
+        await callArkme('remote.session.command', {
+          runtimeRef: input.runtimeRef,
+          sessionRef,
+          requestRef: crypto.randomUUID(),
+          operation: 'session.prompt',
+          body: {
+            mode: 'queue',
+            content: { type: 'text', text: input.text.trim() },
+          },
+        })
+      } catch (caught) {
+        if (this.snapshot.accountKey) void this.refresh(this.snapshot.accountKey, { silent: true })
+        const detail = caught instanceof Error ? caught.message : '消息发送失败'
+        throw new Error(`已在「${input.desktopName}」创建会话，但发送首条消息失败：${detail}`)
+      }
+    }
+    if (this.snapshot.accountKey) {
+      void this.refresh(this.snapshot.accountKey, { silent: true })
+    }
+    return { runtimeRef: input.runtimeRef, sessionRef }
+  }
 }
 
 export const arkoWorkroomsStore = new ArkoWorkroomsStore()
@@ -661,7 +851,7 @@ export function useUnifiedArkoWorkrooms(
 } {
   const snapshot = useArkoWorkrooms(accountKey)
   return useMemo(() => {
-    const desktopWorkrooms = mergeDesktopWorkroomsWithActivity(snapshot.desktopItems, activity)
+    const desktopWorkrooms = mergeDesktopWorkroomsWithActivity(snapshot.desktopItems, activity, snapshot.localDesktopName)
     const stripItems = buildUnifiedWorkroomStripItems(snapshot.cloudItems, desktopWorkrooms)
     const switcherEntries = buildUnifiedSwitcherEntries(snapshot.cloudItems, desktopWorkrooms, snapshot.cloudHasMore)
     const hasWaitingUser = stripItems.some(item => item.group === 'waiting_user')

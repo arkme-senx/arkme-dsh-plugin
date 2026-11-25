@@ -5,8 +5,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { UserCircle } from '@phosphor-icons/react/UserCircle'
+import { Palette } from '@phosphor-icons/react/Palette'
 import { Cube } from '@phosphor-icons/react/Cube'
 import { HARNESS_MODELS_SETTINGS_OPEN, HARNESS_MODELS_SETTINGS_CLOSE } from '../harness-embed-contract.js'
+import { ArkmeAppearanceSettings } from './ArkmeAppearanceSettings.js'
 import { ArkmeModelSettings, type ModelSettingsTab } from './ArkmeModelSettings.js'
 import { ChartBar } from '@phosphor-icons/react/ChartBar'
 import { Database } from '@phosphor-icons/react/Database'
@@ -27,6 +29,7 @@ import settingsCss from './settings-dialog.css?inline'
 type Section = ArkmeSettingsSection | 'general' | 'about'
 const sections = [
   { id: 'arkme-account', label: '我的账户', Icon: UserCircle },
+  { id: 'arkme-appearance', label: '外观与主题', Icon: Palette },
   { id: 'arkme-models', label: '模型', Icon: Cube },
   { id: 'arkme-usage', label: '用量与额度', Icon: ChartBar },
   { id: 'arkme-data', label: '数据管理', Icon: Database },
@@ -90,6 +93,7 @@ export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, w
           data-arkme-feedback="neutral" onClick={onClose} /></div>
         <div className="arkme-settings-dialog-content" ref={content}>
         {section === 'arkme-account' && <ArkmeSettingsSurface workBuddyGrant={workBuddyGrant} />}
+        {section === 'arkme-appearance' && <ArkmeAppearanceSettings onRequestCloseDialog={onClose} />}
         {section === 'arkme-models' && <ArkmeModelSettings initialTab={modelTab} />}
         {section === 'arkme-usage' && <ArkmeAccountUsageSettings />}
         {section === 'arkme-data' && <ArkmeDataManagementSettings />}

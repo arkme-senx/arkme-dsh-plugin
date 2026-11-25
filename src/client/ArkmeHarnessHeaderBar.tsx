@@ -213,7 +213,7 @@ export function ArkmeHarnessHeaderBar({
     <div data-arkme-window-drag-region="conversation" data-arkme-window-drag-copy="" style={styles.titleGroup}>
       <span style={styles.placeBadge}>
         <Laptop size={12} weight="bold" aria-hidden />
-        <span>{tr('本机 Arko')}</span>
+        <span>{unified.snapshot.localDesktopName ? `${unified.snapshot.localDesktopName} · ${tr('本机')}` : tr('本机 Arko')}</span>
       </span>
       <h2 style={styles.title}>{currentTitle}</h2>
     </div>

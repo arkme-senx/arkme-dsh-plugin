@@ -143,10 +143,11 @@ export function ArkmeDshEnginePanel({
     }
   }
 
-  const isFailed = engine.status === 'failed'
-  const isStarting = engine.status === 'starting'
+  const isWebMode = engine.runtimeMode === 'web'
+  const isFailed = !isWebMode && engine.status === 'failed'
+  const isStarting = !isWebMode && engine.status === 'starting'
 
-  return <div style={styles.root} data-arkme-owned="dsh-engine-panel" data-arkme-dsh-engine-status={engine.status}>
+  return <div style={styles.root} data-arkme-owned="dsh-engine-panel" data-arkme-dsh-engine-status={isWebMode ? 'web' : engine.status}>
     <section style={styles.card}>
       <div style={styles.header}>
         <span style={{ ...styles.iconWrap, color: isFailed ? '#f57c00' : '#5686fe' }} aria-hidden>
@@ -154,14 +155,18 @@ export function ArkmeDshEnginePanel({
         </span>
         <div>
           <h3 style={styles.title}>
-            {isFailed
+            {isWebMode
+              ? tr('下载即我桌面端以开启本机电脑（DSH）')
+              : isFailed
               ? tr('本机电脑引擎（DSH）启动异常')
               : isStarting
               ? tr('正在后台启动本机电脑引擎（DSH）…')
               : tr('按需启动本机电脑引擎（DSH）')}
           </h3>
           <p style={styles.subtitle}>
-            {isFailed
+            {isWebMode
+              ? tr('当前为 Web 浏览器模式：云端 Arko、全部聊天、主题自定义与远程电脑控制均可直接使用；操作本机文件、终端与本地 Cordis 开发请安装桌面端。')
+              : isFailed
               ? tr('DSH 引擎或第三方 Cordis 插件遇到兼容/加载问题，已自动与即我主程序隔离。')
               : isStarting
               ? tr('本机文件操作、终端与创造模式需要 DSH 引擎，就绪后将自动切入工作台。')
@@ -175,11 +180,23 @@ export function ArkmeDshEnginePanel({
       </div>}
 
       <div style={styles.reassurance}>
-        {tr('不影响日常使用：Arko 云端主对话、分支对话、所有群私聊、发给自己、录音与日程均可正常使用。')}
+        {isWebMode
+          ? tr('同源一套界面：桌面端秒开即我主壳，且仅在需要本地开发与创造模式时激活 DSH。')
+          : tr('不影响日常使用：Arko 云端主对话、分支对话、所有群私聊、发给自己、录音与日程均可正常使用。')}
       </div>
 
       <div style={styles.actions}>
-        {engine.status === 'idle' && <button
+        {isWebMode && <a
+          href="https://jiwo.cc/download"
+          target="_blank"
+          rel="noopener noreferrer"
+          data-arkme-dsh-download-desktop="true"
+          style={{ ...styles.primaryBtn, textDecoration: 'none' }}
+        >
+          <Laptop size={14} weight="bold" aria-hidden />
+          <span>{tr('下载即我桌面端')}</span>
+        </a>}
+        {!isWebMode && engine.status === 'idle' && <button
           type="button"
           data-arkme-dsh-engine-start="true"
           disabled={busy}

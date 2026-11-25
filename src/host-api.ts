@@ -1458,11 +1458,13 @@ export async function dispatchArkmeHostOperation(
       })),
       requestSignal,
     )
+    case 'remote.desktops.list':
     case 'remote.session.native':
     case 'remote.sessions.list':
     case 'remote.session.read':
     case 'remote.session.command': {
       if (!accountSessions) throw new ArkmePluginError('capability-unsupported', '当前运行环境不支持账号会话', false)
+      if (operation === 'remote.desktops.list') return await accountSessions.listDesktops(requestSignal)
       if (operation === 'remote.session.native') return await accountSessions.native(params, requestSignal)
       if (operation === 'remote.sessions.list') return await accountSessions.list(params, requestSignal)
       if (operation === 'remote.session.read') return await accountSessions.read(params, requestSignal)
@@ -2231,6 +2233,43 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         : []
       return await service.arkoConversationsMarkRead(ids, requestSignal)
     }
+    case 'arko.client-action.submit': return await service.arkoSubmitClientAction({
+      sessionId: numberParam(params, 'sessionId', 0),
+      assistantMsgId: numberParam(params, 'assistantMsgId', 0),
+      runUid: stringParam(params, 'runUid'),
+      actionUid: stringParam(params, 'actionUid'),
+      ...(typeof params.resultUid === 'string' && params.resultUid.trim() !== '' ? { resultUid: params.resultUid.trim() } : {}),
+      toolCallId: stringParam(params, 'toolCallId'),
+      toolName: stringParam(params, 'toolName'),
+      clientActionKind: stringParam(params, 'clientActionKind'),
+      clientResult: (params.clientResult && typeof params.clientResult === 'object' ? params.clientResult : {}) as Record<string, unknown>,
+    }, requestSignal)
+    case 'appearance.theme.share.create': return await service.createAppearanceThemeShare(
+      (params.theme && typeof params.theme === 'object' ? params.theme : {}) as Record<string, unknown>,
+      params.cardLayout && typeof params.cardLayout === 'object' ? (params.cardLayout as Record<string, unknown>) : undefined,
+      requestSignal,
+    )
+    case 'appearance.theme.share.resolve': return await service.resolveAppearanceThemeShare(
+      stringParam(params, 'sid'),
+      requestSignal,
+    )
+    case 'appearance.theme.market.query': return await service.queryAppearanceThemeMarket({
+      ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+      ...(typeof params.beforeAt === 'number' ? { beforeAt: params.beforeAt } : {}),
+      ...(typeof params.afterUid === 'string' ? { afterUid: params.afterUid } : {}),
+      ...(typeof params.userId === 'number' ? { userId: params.userId } : {}),
+    }, requestSignal)
+    case 'appearance.theme.market.publish': return await service.publishAppearanceThemeMarket({
+      shareSid: stringParam(params, 'shareSid'),
+      name: stringParam(params, 'name'),
+      theme: (params.theme && typeof params.theme === 'object' ? params.theme : {}) as Record<string, unknown>,
+      cardLayout: params.cardLayout && typeof params.cardLayout === 'object' ? (params.cardLayout as Record<string, unknown>) : null,
+      ...(typeof params.caption === 'string' ? { caption: params.caption } : {}),
+    }, requestSignal)
+    case 'appearance.theme.market.unpublish': return await service.unpublishAppearanceThemeMarket(
+      stringParam(params, 'recordUid'),
+      requestSignal,
+    )
     case 'arko.models': return await service.arkoModelCatalog()
     case 'arko.model.activate': return await service.arkoActivateModel(stringParam(params, 'routeKey'))
     case 'arko.lifecycle.query': return await service.arkoLifecycle(stringListParam(params, 'messageRefs'), requestSignal)

@@ -1,6 +1,21 @@
 export const ARKO_HOME_VISIT_IDLE_MILLIS = 30 * 60 * 1000
 
-export type ArkoHomeDestination = 'cloud' | 'cloud-thread' | 'local'
+export type ArkoHomeRemoteDestination = {
+  readonly kind: 'remote'
+  readonly runtimeRef: string
+  readonly desktopName: string
+  readonly workspaceRef?: string
+}
+
+export type ArkoHomeDestination = 'cloud' | 'cloud-thread' | 'local' | ArkoHomeRemoteDestination
+
+export function isRemoteArkoDestination(value: ArkoHomeDestination): value is ArkoHomeRemoteDestination {
+  return typeof value === 'object' && value !== null && value.kind === 'remote'
+}
+
+export function arkoDestinationKey(value: ArkoHomeDestination): string {
+  return isRemoteArkoDestination(value) ? `remote:${value.runtimeRef}` : value
+}
 
 export interface ArkoHomeSuggestion {
   readonly label: string
@@ -44,7 +59,7 @@ export function arkoHomeSuggestions(hour: number): readonly ArkoHomeSuggestion[]
     return [
       { label: '今天有什么安排', destination: 'cloud' },
       { label: '我最近和谁聊过', destination: 'cloud' },
-      { label: '帮我记一下', destination: 'cloud' },
+      { label: '帮我设计一套桌面聊天主题', destination: 'cloud' },
       { label: '整理本机今日待办与文件', destination: 'local' },
     ]
   }
@@ -52,14 +67,14 @@ export function arkoHomeSuggestions(hour: number): readonly ArkoHomeSuggestion[]
     return [
       { label: '总结我今天的聊天', destination: 'cloud' },
       { label: '我最近和谁聊过', destination: 'cloud' },
-      { label: '帮我记一下', destination: 'cloud' },
+      { label: '帮我设计一套桌面聊天主题', destination: 'cloud' },
       { label: '整理本机最近文档', destination: 'local' },
     ]
   }
   return [
     { label: '总结我今天的聊天', destination: 'cloud' },
     { label: '明天有什么安排', destination: 'cloud' },
-    { label: '帮我记一下', destination: 'cloud' },
+    { label: '帮我设计一套桌面聊天主题', destination: 'cloud' },
     { label: '复盘本机今日工作文件', destination: 'local' },
   ]
 }

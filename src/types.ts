@@ -4314,11 +4314,51 @@ export interface ArkmeArkoHistoryItem {
   workroomReport?: ArkmeArkoWorkroomReportCard
   /** Handoff metadata attached to a thread's initial message dispatched from Main Arko. */
   delegatedFromMain?: ArkmeArkoDelegatedHandoffMeta
+  /** Pending deferred client action (e.g. `client.appearance.theme_preview.v1`) when run is `waiting_tool`. */
+  clientAction?: Record<string, unknown>
   /** Host-signed message action capability for one stable persisted message. */
   messageActionRef?: string
   /** Session-bound conversation capability paired with this historical Agent message. */
   messageActionConversationRef?: string
   messageActionCapabilities?: ArkmeMessageActionCapabilities
+}
+
+export interface ArkmeAppearanceThemeShareLink {
+  sid: string
+  url: string
+}
+
+export interface ArkmeAppearanceThemeShareDetail {
+  sid: string
+  url: string
+  theme: Record<string, unknown>
+  cardLayout?: Record<string, unknown>
+  senderDisplayName?: string
+  ownerUserId?: number
+  auditStatus?: string
+}
+
+export interface ArkmeAppearanceThemeMarketItem {
+  recordUid: string
+  publishedAtMillis: number
+  shareSid: string
+  shareUrl: string
+  name: string
+  caption?: string
+  theme: Record<string, unknown>
+  cardLayout?: Record<string, unknown>
+  author: {
+    userId?: number
+    name: string
+    avatar?: string
+  }
+}
+
+export interface ArkmeAppearanceThemeMarketPage {
+  items: ArkmeAppearanceThemeMarketItem[]
+  hasMore: boolean
+  beforeAt?: number
+  afterUid?: string
 }
 
 export interface ArkmeArkoHistoryPage {
@@ -4786,6 +4826,7 @@ export type ArkmePluginOperation =
   | 'team.codex.change'
   | 'team.create'
   | 'team.join-by-jotmo-id'
+  | 'remote.desktops.list'
   | 'remote.sessions.list'
   | 'remote.sessions.observe'
   | 'remote.session.read'
@@ -5324,6 +5365,12 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'arko.conversations.delete'
   | 'arko.conversations.presence'
   | 'arko.conversations.mark-read'
+  | 'arko.client-action.submit'
+  | 'appearance.theme.share.create'
+  | 'appearance.theme.share.resolve'
+  | 'appearance.theme.market.query'
+  | 'appearance.theme.market.publish'
+  | 'appearance.theme.market.unpublish'
   | 'arko.models'
   | 'arko.model.activate'
   | 'arko.history'

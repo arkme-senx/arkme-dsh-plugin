@@ -8856,7 +8856,9 @@ export function ArkmeSurface({
                       disabled={messageActionBusy !== undefined}
                       onToggle={() => { timelineActions.current.toggleSelectedMessage(item) }}
                     />}
-                    <div style={{
+                    <div
+                      data-arkme-message-line={presentationIsMe && !isSharedRecordingCard ? 'self' : 'other'}
+                      style={{
                       ...styles.messageLine,
                       ...(activeSelectMode !== undefined && selectionAnchor === 'avatar' ? styles.messageLineSelectAvatarMode : {}),
                       ...(presentationIsMe && !isSharedRecordingCard ? styles.messageLineMe : {}),

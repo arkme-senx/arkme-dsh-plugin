@@ -259,6 +259,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   private readonly now: () => number
   private readonly listeners = new Set<(status: DshRemoteStatus) => void>()
   private runtime: DshRemoteRuntimeProjection | undefined
+  private activeDisplayName: string | undefined
   private accountGeneration = 0
   private accountInitialized = false
   private projectionController = new AbortController()
@@ -485,6 +486,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
       revision: this.revision,
       ...(this.accountId === undefined ? {} : { accountId: this.accountId }),
       ...(this.runtime?.desktopRef === undefined ? {} : { desktopRef: this.runtime.desktopRef }),
+      ...(this.activeDisplayName ?? this.options.displayName ? { displayName: this.activeDisplayName ?? this.options.displayName } : {}),
       ...(this.runtime === undefined ? {} : { runtimeRef: this.runtime.runtimeRef }),
       ...(this.connectionError !== undefined
         ? { unavailableReason: this.connectionError.message }
@@ -510,6 +512,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     this.requireReady()
     const normalized = displayName.trim()
     await this.options.runtimeStore.renameDesktop(this.accountId!, normalized)
+    this.activeDisplayName = normalized
     if (this.runtime?.desktopRef !== undefined) {
       await this.options.controlPlane.registerDesktop({
         display_name: normalized,
@@ -1567,6 +1570,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     const platform = this.options.platform ?? process.platform
     const displayName = (await this.options.runtimeStore.account(accountId)).displayName
       ?? this.options.displayName ?? hostname()
+    this.activeDisplayName = displayName
     signal.throwIfAborted()
     const desktop = await registration('desktop', () => this.options.controlPlane.registerDesktop({ display_name: displayName, platform }, AbortSignal.any([signal, AbortSignal.timeout(10_000)])))
     signal.throwIfAborted()

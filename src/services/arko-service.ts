@@ -325,6 +325,7 @@ function arkoHistoryItemFromData(value: unknown): ArkmeArkoHistoryItem | undefin
   const text = stringValue(data.content ?? data.text_content ?? data.textContent)
   const workroomReport = parseArkoWorkroomReportCard(data, extra, text)
   const delegatedFromMain = parseArkoDelegatedFromMain(extra, text)
+  const clientAction = optionalRecord(extra.agent_client_action ?? extra.client_action ?? data.client_action)
   return {
     messageId,
     sessionId,
@@ -342,6 +343,7 @@ function arkoHistoryItemFromData(value: unknown): ArkmeArkoHistoryItem | undefin
     ...(entryRecordUid === undefined ? {} : { entryRecordUid }),
     ...(workroomReport === undefined ? {} : { workroomReport }),
     ...(delegatedFromMain === undefined ? {} : { delegatedFromMain }),
+    ...(clientAction === undefined ? {} : { clientAction }),
     createdRecordUids: arkoCreatedRecordUids(data.created_record_uids ?? data.createdRecordUids),
   }
 }
@@ -395,16 +397,45 @@ export class ArkoService {
     private readonly profile: ProfileService,
     private readonly messageActions?: MessageActionService,
     private readonly images?: ArkoImagePorts,
+    private readonly chatDirectorySourceKey?: (userId: number, chatSessionUid: string) => Promise<string>,
   ) {
     this.localMarks = new ArkoLocalMarks(runtime)
     this.historyCodec = new EncryptedReferenceCodec(() => runtime.stateStore.uniqueCode(), () => new ArkmePluginError('arko-message-unavailable', '消息已不可查看，请重新搜索', false, 404))
     this.lifecycle = new ArkoLifecycle(runtime, this.historyCodec, (user, session, message) => this.messageRef(user, session, message), async (raw, user) => {
       const session = await runtime.requireSession()
       if (session.userId !== user) throw new ArkmePluginError('arko-account-changed', '账号已切换', false, 409)
-      return this.historyFacts(raw, session, true, 100)
+      const facts = this.historyFacts(raw, session, true, 100)
+      return await Promise.all(facts.map(async item => {
+        if (!item.clientAction) return item
+        const mapped = await this.projectClientAction(item.clientAction, session.userId)
+        return mapped ? { ...item, clientAction: mapped } : item
+      }))
     })
     this.generated = new GeneratedArtifacts(join(runtime.config.fileStateDirectory ?? join(homedir(), '.arkme'), 'generated-downloads'),
       () => runtime.stateStore.uniqueCode(), async () => (await runtime.requireSession()).userId, async signal => (await this.lifecycle.query([], signal)).revision)
+  }
+
+  /**
+   * Maps raw backend `chat_uid` inside appearance theme client actions to the
+   * account-scoped stable `sourceKey` (`arkme-chat-source-v1.<HMAC>`) used by
+   * the desktop client UI, so single-chat theme overrides match the active chat.
+   */
+  private async projectClientAction(
+    action: Record<string, unknown> | undefined,
+    userId: number,
+  ): Promise<Record<string, unknown> | undefined> {
+    if (!action || !this.chatDirectorySourceKey) return action
+    const payload = optionalRecord(action.payload)
+    const targetPolicy = optionalRecord(payload?.policy) ?? optionalRecord(action.policy)
+    if (!targetPolicy) return action
+    const rawChatUid = typeof targetPolicy.chat_uid === 'string' ? targetPolicy.chat_uid.trim() : ''
+    if (!rawChatUid || rawChatUid.startsWith('arkme-chat-source-v1.')) return action
+    const sourceKey = await this.chatDirectorySourceKey(userId, rawChatUid)
+    const nextPolicy = { ...targetPolicy, chat_uid: sourceKey }
+    if (payload && optionalRecord(payload.policy)) {
+      return { ...action, payload: { ...payload, policy: nextPolicy } }
+    }
+    return { ...action, policy: nextPolicy }
   }
 
   dispose(): void {
@@ -727,7 +758,11 @@ export class ArkoService {
     const conversationRefs = new Map<number, Promise<string>>()
     return await Promise.all(projectedItems.map(async original => {
           const localMarkRef = await this.localMarks.project(original, session.userId)
-          const item = { ...original, ...(localMarkRef ? { localMarkRef } : {}),
+          const mappedAction = original.clientAction
+            ? await this.projectClientAction(original.clientAction, session.userId)
+            : undefined
+          const item = { ...original, ...(mappedAction ? { clientAction: mappedAction } : {}),
+            ...(localMarkRef ? { localMarkRef } : {}),
             ...(strict ? { messageRef: await this.messageRef(session.userId, original.sessionId, original.messageId) } : {}) }
           const action = await this.messageActions?.agentHistoryItem(item, session.userId)
           if (action?.messageActionRef === undefined) return item
@@ -1005,7 +1040,14 @@ export class ArkoService {
     await this.runtime.stateStore.acknowledgeArkoTurn(session.userId,uid)
   }
   private async postArkoTurn(session:ArkmeSessionCredentials,stored:ArkmeArkoStoredTurn,waitMillis?:number,signal?:AbortSignal):Promise<ArkmeArkoAskResult> {
-    const body=stored.request!,sessionId=stored.turn.sessionId
+    const rawBody=stored.request!,sessionId=stored.turn.sessionId
+    const existingCaps = Array.isArray(rawBody.client_capabilities)
+      ? rawBody.client_capabilities.filter((v): v is string => typeof v === 'string')
+      : []
+    const clientCapabilities = existingCaps.includes('appearance_theme.v1')
+      ? existingCaps
+      : [...existingCaps, 'appearance_theme.v1']
+    const body: Record<string, unknown> = { ...rawBody, client_capabilities: clientCapabilities }
     if ((await this.runtime.requireSession()).userId!==stored.turn.userId) throw new ArkmePluginError('arko-account-changed','账号已切换，本次发送已取消',false)
     const accepted = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
       Array.isArray(body.attachments) && body.attachments.length ? '/api/v1/qa/new-msg-v3' : '/api/v1/qa/new-msg-v2',
@@ -1056,7 +1098,7 @@ export class ArkoService {
       // callers recover through the status endpoint instead of submitting it again.
       events = { events: [], timedOut: true }
     }
-    return this.projectArkoStreamEvents({
+    const projected = this.projectArkoStreamEvents({
       sessionId: acceptedSessionId,
       userMsgId,
       assistantMsgId,
@@ -1065,6 +1107,13 @@ export class ArkoService {
       events: events.events,
       timedOut: events.timedOut,
     })
+    if (projected.run?.clientAction) {
+      const mappedAction = await this.projectClientAction(projected.run.clientAction, session.userId)
+      if (mappedAction) {
+        return { ...projected, run: { ...projected.run, clientAction: mappedAction } }
+      }
+    }
+    return projected
   }
 
   async arkoRunStatus(sessionId: number, runUid: string, signal?: AbortSignal): Promise<ArkmeArkoRunStatus> {
@@ -1079,7 +1128,8 @@ export class ArkoService {
     const normalizedRunUid = stringValue(data.run_uid).trim() || runUid.trim()
     const sequence = numberValue(data.sequence)
     const surfaceAssistantMsgId = numberValue(data.surface_assistant_msg_id)
-    const clientAction = optionalRecord(data.client_action)
+    const rawClientAction = optionalRecord(data.client_action)
+    const clientAction = await this.projectClientAction(rawClientAction, session.userId)
     if (normalizedRunUid !== runUid.trim() || !ARKO_RUN_STATUSES.has(status)
       || !Number.isSafeInteger(sequence) || sequence < 0
       || !Number.isSafeInteger(surfaceAssistantMsgId) || surfaceAssistantMsgId <= 0) {
@@ -1118,6 +1168,37 @@ export class ArkoService {
       throw new ArkmePluginError('arko-cancel-contract-invalid', 'Arko 取消响应不完整', true, 502)
     }
     return { sessionId, assistantMsgId, runUid: normalizedRunUid, status }
+  }
+
+  async arkoSubmitClientAction(input: {
+    sessionId: number
+    assistantMsgId: number
+    runUid: string
+    actionUid: string
+    resultUid?: string
+    toolCallId: string
+    toolName: string
+    clientActionKind: string
+    clientResult: Record<string, unknown>
+  }, signal?: AbortSignal): Promise<{ ok: true }> {
+    const session = await this.runtime.requireSession()
+    await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+      '/api/v1/agent/runs/client-action/result',
+      {
+        session_id: input.sessionId,
+        assistant_msg_id: input.assistantMsgId,
+        run_uid: input.runUid.trim(),
+        action_uid: input.actionUid.trim(),
+        result_uid: (input.resultUid?.trim() || randomUUID()),
+        tool_call_id: input.toolCallId.trim(),
+        tool_name: input.toolName.trim(),
+        client_action_kind: input.clientActionKind.trim(),
+        client_result: input.clientResult,
+      },
+      session,
+      signal,
+    )
+    return { ok: true }
   }
 
   private arkoProfileDisplayName(profile: ArkmeArkoProfile): string {

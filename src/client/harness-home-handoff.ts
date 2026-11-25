@@ -107,6 +107,18 @@ export function openLocalHarnessSessionFromArko(
   onActivateHarness: () => void,
   doc: Document = document,
 ): void {
+  if (typeof doc.dispatchEvent === 'function' && doc.defaultView?.CustomEvent) {
+    try {
+      doc.dispatchEvent(new doc.defaultView.CustomEvent(HARNESS_NATIVE_OPEN, {
+        detail: {
+          runtimeRef: '',
+          sessionRef: sessionId?.trim() ?? '',
+          accountId: '',
+          accountScope: '',
+        } satisfies NativeSessionRequest,
+      }))
+    } catch { /* ignore */ }
+  }
   if (sessionId !== undefined && sessionId.trim() !== '') {
     try {
       openEmbeddedDshSession(sessionId)
@@ -153,6 +165,18 @@ export function startNewLocalHarnessSessionFromArko(
   onActivateHarness: () => void,
   doc: Document = document,
 ): void {
+  if (typeof doc.dispatchEvent === 'function' && doc.defaultView?.CustomEvent) {
+    try {
+      doc.dispatchEvent(new doc.defaultView.CustomEvent(HARNESS_NATIVE_OPEN, {
+        detail: {
+          runtimeRef: '',
+          sessionRef: '',
+          accountId: '',
+          accountScope: '',
+        } satisfies NativeSessionRequest,
+      }))
+    } catch { /* ignore */ }
+  }
   try {
     startEmbeddedHarnessSession(onActivateHarness, doc)
   } catch {

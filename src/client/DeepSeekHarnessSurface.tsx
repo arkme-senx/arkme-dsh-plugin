@@ -42,14 +42,14 @@ export function deepSeekHarnessEmbedUrl(nativeSettings = false): string {
  * It stays mounted while another Arkme conversation is visible so the native client can
  * finish its own core boot independently of the Arkme directory request lifecycle.
  */
-type SurfaceProps = { visible?: boolean; nativeSettings?: boolean; accountId?: number | undefined; accountScope?: string | undefined; followSession?: boolean }
+type SurfaceProps = { visible?: boolean; nativeSettings?: boolean; accountId?: number | undefined; accountScope?: string | undefined; followSession?: boolean; initialSource?: NativeSessionRequest | undefined }
 
 export function DeepSeekHarnessSurface(props: SurfaceProps) {
   return <NativeAccountSurface key={`${props.accountId}:${props.accountScope}`} {...props} />
 }
 
 function NativeAccountSurface(props: SurfaceProps) {
-  const [source, setSource] = useState<NativeSessionRequest>({ runtimeRef: '', sessionRef: '' })
+  const [source, setSource] = useState<NativeSessionRequest>(() => props.initialSource ?? { runtimeRef: '', sessionRef: '' })
   useLayoutEffect(() => {
     if (typeof document === 'undefined') return
     const open = (event: Event) => {

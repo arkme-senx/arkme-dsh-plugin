@@ -34,6 +34,13 @@ import { arkmeTheme } from './arkme-theme.js'
 import { openAccountHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
+import {
+  ArkmeArkoThemePreviewCard,
+  ArkmeThemeShareDialog,
+  handleArkoAppearanceClientAction,
+} from './ArkmeThemePreviewCard.js'
+import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance-theme-store.js'
+import type { AppearanceTheme, MessageCardLayout } from '../appearance-theme.js'
 import { arkmeUi } from './ui-controller.js'
 import { useHarnessActivity } from './use-harness-activity.js'
 
@@ -301,6 +308,8 @@ export function ArkmeArkoThreadPane({
   const unified = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
   useArkoThreadPresence(sessionId, accountKey !== undefined)
 
+  const appearanceSnap = useArkmeAppearanceTheme(accountKey)
+  const [shareThemeTarget, setShareThemeTarget] = useState<{ theme: AppearanceTheme; cardLayout?: MessageCardLayout }>()
   const [messages, setMessages] = useState<ThreadMessageItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -453,6 +462,14 @@ export function ArkmeArkoThreadPane({
             runUid: activeRun.runUid,
           }, controller.signal)
           if (controller.signal.aborted) return
+          if (status.status === 'waiting_tool' && status.clientAction?.kind === 'client.appearance.theme_preview.v1') {
+            void handleArkoAppearanceClientAction({
+              sessionId: activeRun.sessionId,
+              assistantMsgId: status.surfaceAssistantMsgId || activeRun.assistantMsgId,
+              runUid: activeRun.runUid,
+              clientAction: status.clientAction,
+            })
+          }
           if (!isRunActive(status.status)) {
             setActiveRun(undefined)
             setSending(false)
@@ -643,18 +660,37 @@ export function ArkmeArkoThreadPane({
             </div>
           }
           const isUser = item.role === 'user'
+          const previewKey = !isUser && item.messageId !== undefined ? `${String(sessionId)}:${String(item.messageId)}` : undefined
+          const themePreview = previewKey ? appearanceSnap.previews[previewKey] : undefined
           return <div key={item.id} style={{ ...styles.row, ...(isUser ? styles.rowMe : {}) }}>
             {!isUser && <ArkmeArkoAvatar size={28} />}
-            <div style={{
-              ...styles.bubble,
-              ...(isUser ? styles.bubbleMe : styles.bubbleArko),
-              ...(item.status === 'error' ? styles.bubbleError : {}),
-            }}>
-              {isUser
-                ? <span style={{ whiteSpace: 'pre-wrap' }}>{item.text}</span>
-                : item.status === 'sending' && item.text.trim() === ''
-                  ? <span style={{ color: arkmeTheme.tertiary }}>{tr('{v0} 正在处理中…', { v0: displayName })}</span>
-                  : <ArkmeMarkdownBody text={item.text} highlightMentions={false} textStyle={{ fontSize: 13.5, lineHeight: 1.62 }} />}
+            <div style={{ display: 'flex', flexDirection: 'column', maxWidth: '82%', alignItems: isUser ? 'flex-end' : 'flex-start' }}>
+              <div
+                data-arkme-bubble-role={isUser ? 'user' : 'assistant'}
+                style={{
+                  ...styles.bubble,
+                  maxWidth: '100%',
+                  ...(isUser ? styles.bubbleMe : styles.bubbleArko),
+                  ...(item.status === 'error' ? styles.bubbleError : {}),
+                }}
+              >
+                {isUser
+                  ? <span style={{ whiteSpace: 'pre-wrap' }}>{item.text}</span>
+                  : item.status === 'sending' && item.text.trim() === ''
+                    ? <span style={{ color: arkmeTheme.tertiary }}>{tr('{v0} 正在处理中…', { v0: displayName })}</span>
+                    : <ArkmeMarkdownBody text={item.text} highlightMentions={false} textStyle={{ fontSize: 13.5, lineHeight: 1.62 }} />}
+              </div>
+              {themePreview && <ArkmeArkoThemePreviewCard
+                preview={themePreview}
+                onRetune={prompt => { setDraft(prompt) }}
+                onOpenSettingsEditor={theme => {
+                  arkmeAppearanceThemeStore.stageCustomizeTheme(theme)
+                  arkmeUi.openDshSettings('arkme-appearance')
+                }}
+                onShare={(theme, cardLayout) => {
+                  setShareThemeTarget({ theme, ...(cardLayout ? { cardLayout } : {}) })
+                }}
+              />}
             </div>
           </div>
         })}
@@ -696,5 +732,10 @@ export function ArkmeArkoThreadPane({
         </div>
       </footer>
     </div>
+    {shareThemeTarget !== undefined && <ArkmeThemeShareDialog
+      theme={shareThemeTarget.theme}
+      {...(shareThemeTarget.cardLayout ? { cardLayout: shareThemeTarget.cardLayout } : {})}
+      onClose={() => { setShareThemeTarget(undefined) }}
+    />}
   </div>
 }
