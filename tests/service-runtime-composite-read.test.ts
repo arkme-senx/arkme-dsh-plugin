@@ -69,6 +69,92 @@ describe('composite owner reads with the real runtime', () => {
     await expect(Promise.all([shared, otherAccount])).resolves.toEqual([{ items: [] }, { items: [] }])
   })
 
+  it('recovers transient 1002 busy responses on interwoven directory, summary, and query reads without retrying version conflicts or non-retryable errors', async () => {
+    vi.useFakeTimers()
+    const session = { userId: 42, accessToken: 'fixture-access', refreshToken: 'fixture-refresh' }
+    let directoryAttempts = 0
+    let summaryAttempts = 0
+    let queryAttempts = 0
+    let conflictAttempts = 0
+    let noPermissionAttempts = 0
+    let unsupportedAttempts = 0
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const path = new URL(String(input)).pathname
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (path === '/api/v1/chats/interwoven/directory/query' && body.cursor === 'version-conflict') {
+        conflictAttempts++
+        return ok({ status: 'version_changed', refresh_required: true }, 2002)
+      }
+      if (path === '/api/v1/chats/interwoven/directory/query' && body.cursor === 'no-permission') {
+        noPermissionAttempts++
+        return ok(null, 1004)
+      }
+      if (path === '/api/v1/chats/interwoven/directory/query' && body.cursor === 'unsupported') {
+        unsupportedAttempts++
+        return new Response(JSON.stringify({ code: 404, message: 'not found' }), { status: 404 })
+      }
+      if (path === '/api/v1/chats/interwoven/directory/query' && body.cursor === 'always-busy') {
+        return ok(null, 1002)
+      }
+      if (path === '/api/v1/chats/interwoven/directory/query') {
+        return ++directoryAttempts < 2 ? ok(null, 1002) : ok({ items: ['dir-ok'], has_more: false }, 200)
+      }
+      if (path === '/api/v1/chats/interwoven/contacts/summary') {
+        return ++summaryAttempts < 2 ? ok(null, 1002) : ok({ unread_count: 1 }, 200)
+      }
+      if (path === '/api/v1/chats/interwoven/occurrences/query') {
+        return ++queryAttempts < 2 ? ok(null, 1002) : ok({ items: ['occ-ok'], has_more: false }, 200)
+      }
+      return ok({}, 200)
+    })
+    const { runtime } = fixture(fetcher)
+    const dirPromise = runtime.authenticatedChatPost('/api/v1/chats/interwoven/directory/query', { limit: 100 }, session, undefined, { lane: 'background-read', bypassCache: true })
+    const summaryPromise = runtime.authenticatedChatPost('/api/v1/chats/interwoven/contacts/summary', { chat_session_uid: 'peer' }, session, undefined, { lane: 'interactive-read', bypassCache: true })
+    const queryPromise = runtime.authenticatedChatPost('/api/v1/chats/interwoven/occurrences/query', { limit: 30 }, session, undefined, { lane: 'interactive-read', bypassCache: true })
+    await vi.advanceTimersByTimeAsync(1_500)
+    await expect(dirPromise).resolves.toEqual({ items: ['dir-ok'], has_more: false })
+    await expect(summaryPromise).resolves.toEqual({ unread_count: 1 })
+    await expect(queryPromise).resolves.toEqual({ items: ['occ-ok'], has_more: false })
+    expect([directoryAttempts, summaryAttempts, queryAttempts]).toEqual([2, 2, 2])
+
+    await expect(runtime.authenticatedChatPost('/api/v1/chats/interwoven/directory/query', { limit: 100, cursor: 'version-conflict' }, session, undefined, { lane: 'background-read', bypassCache: true }))
+      .rejects.toMatchObject({ code: 'arkme-code-2002', responseData: { status: 'version_changed' } })
+    expect(conflictAttempts).toBe(1)
+
+    await expect(runtime.authenticatedChatPost('/api/v1/chats/interwoven/directory/query', { limit: 100, cursor: 'no-permission' }, session, undefined, { lane: 'background-read', bypassCache: true }))
+      .rejects.toMatchObject({ code: 'arkme-code-1004', retryable: false })
+    expect(noPermissionAttempts).toBe(1)
+
+    await expect(runtime.authenticatedChatPost('/api/v1/chats/interwoven/directory/query', { limit: 100, cursor: 'unsupported' }, session, undefined, { lane: 'background-read', bypassCache: true }))
+      .rejects.toMatchObject({ code: 'arkme-http-error', retryable: false, upstreamStatus: 404 })
+    expect(unsupportedAttempts).toBe(1)
+
+    const exhaustedPromise = runtime.authenticatedChatPost('/api/v1/chats/interwoven/directory/query', { limit: 100, cursor: 'always-busy' }, session, undefined, { lane: 'background-read', bypassCache: true })
+    const exhaustedCheck = expect(exhaustedPromise).rejects.toMatchObject({
+      code: 'arkme-code-1002', retryable: true, recovery: { owner: 'host', attempts: 3, exhausted: true },
+    })
+    await vi.advanceTimersByTimeAsync(5_000)
+    await exhaustedCheck
+  })
+
+  it('classifies response body timeout as arkme-timeout instead of arkme-response-invalid', async () => {
+    vi.useFakeTimers()
+    const session = { userId: 42, accessToken: 'fixture-access', refreshToken: 'fixture-refresh' }
+    const fetcher = vi.fn<typeof fetch>(async (_input, init) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: () => new Promise<string>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+      }),
+    }) as unknown as Response)
+    const { runtime } = fixture(fetcher)
+    const pending = runtime.postDirect('https://chat.test', '/api/v1/chats/interwoven/directory/query', { limit: 100 }, session.accessToken, [200], undefined, false, false, false, 200)
+    const check = expect(pending).rejects.toMatchObject({ code: 'arkme-timeout', retryable: true, httpStatus: 504 })
+    await vi.advanceTimersByTimeAsync(250)
+    await check
+  })
+
   it.each(['list', 'states'] as const)('admits a Team read while notification and archive %s transports are still pending', async archiveRead => {
     vi.useFakeTimers()
     const notification = gate(), archive = gate(), starts: string[] = []

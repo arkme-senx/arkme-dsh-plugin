@@ -500,4 +500,119 @@ describe('private interaction directory refresh', () => {
     expect(publish).toHaveBeenCalledTimes(1)
     expect(read).toHaveBeenCalledTimes(2)
   })
+
+  it('drops stale rows without flashing a sync error during a single quiet-wait version conflict', async () => {
+    vi.useFakeTimers()
+    const first = Promise.withResolvers<ArkmePrivateInteractionDirectoryPage>()
+    const read = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(page('fresh'))
+    const { publish, invalidate } = start(read)
+    invalidate()
+    first.reject(new Error('interaction-version-changed'))
+    await vi.advanceTimersByTimeAsync(0)
+    // Fail-closed: drop stale rows, but do not surface an error before the quiet retry runs.
+    expect(publish).toHaveBeenLastCalledWith([])
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(publish).toHaveBeenLastCalledWith([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(publish).toHaveBeenLastCalledWith([row('fresh')])
+  })
+
+  it('auto-recovers from repeated older-page version conflicts via bounded calm recovery', async () => {
+    vi.useFakeTimers()
+    const read = vi.fn()
+      .mockResolvedValueOnce(page('old', true)).mockRejectedValueOnce(new Error('version_changed'))
+      .mockResolvedValueOnce(page('old', true)).mockRejectedValueOnce(new Error('version_changed'))
+      .mockResolvedValueOnce(page('fresh', true))
+      .mockResolvedValueOnce(page('recovered-head', true)).mockResolvedValueOnce(page('recovered-tail', false))
+    const { publish } = start(read)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(read).toHaveBeenCalledTimes(5)
+    expect(publish).toHaveBeenLastCalledWith([row('fresh')], '较早群互动暂未加载，点击重试')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(read).toHaveBeenCalledTimes(7)
+    expect(publish).toHaveBeenLastCalledWith([row('recovered-head'), row('recovered-tail')])
+  })
+
+  it('bounds calm recovery when version conflicts never stabilize', async () => {
+    vi.useFakeTimers()
+    const read = vi.fn().mockRejectedValue(new Error('interaction-version-changed'))
+    const { publish } = start(read)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(read).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(read).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(read).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(read).toHaveBeenCalledTimes(4)
+    expect(publish).toHaveBeenLastCalledWith([], '群互动同步暂未完成，点击重试')
+  })
+
+  it('self-heals after Host-exhausted 1002 busy errors via bounded calm recovery without storming', async () => {
+    vi.useFakeTimers()
+    const hostExhaustedBusy = new ArkmeClientError({
+      code: 'arkme-code-1002', message: '服务器繁忙', retryable: true,
+      recovery: { owner: 'host', attempts: 3, exhausted: true },
+    })
+    const read = vi.fn().mockRejectedValueOnce(hostExhaustedBusy).mockResolvedValue(page('recovered'))
+    const { publish } = start(read)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(publish).toHaveBeenLastCalledWith([], '群互动同步暂未完成，点击重试')
+    await vi.advanceTimersByTimeAsync(9999)
+    expect(read).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(publish).toHaveBeenLastCalledWith([row('recovered')])
+  })
+
+  it('stops bounded calm recovery after two failed attempts and cancels timers on dispose', async () => {
+    vi.useFakeTimers()
+    const hostExhaustedTimeout = new ArkmeClientError({
+      code: 'arkme-timeout', message: '读取超时，请稍后重试', retryable: true,
+      recovery: { owner: 'host', attempts: 3, exhausted: true },
+    })
+    const read = vi.fn().mockRejectedValue(hostExhaustedTimeout)
+    const { publish } = start(read)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(read).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(read).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(read).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(publish).toHaveBeenLastCalledWith([], '群互动同步暂未完成，点击重试')
+
+    const readDisposed = vi.fn().mockRejectedValue(hostExhaustedTimeout)
+    const disposedWatcher = start(readDisposed)
+    await vi.advanceTimersByTimeAsync(0)
+    disposedWatcher.stop()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(readDisposed).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries un-exhausted loopback failure once without flashing error and never amplifies rate limits', async () => {
+    vi.useFakeTimers()
+    const loopbackBlip = new ArkmeClientError({ code: 'local-network-unavailable', message: '网络暂不可用', retryable: true })
+    const readBlip = vi.fn().mockRejectedValueOnce(loopbackBlip).mockResolvedValue(page('ok'))
+    const blip = start(readBlip)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(blip.publish).toHaveBeenLastCalledWith([])
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(readBlip).toHaveBeenCalledTimes(2)
+    expect(blip.publish).toHaveBeenLastCalledWith([row('ok')])
+
+    const rateLimited = new ArkmeClientError({
+      code: 'arkme-code-1002', message: '请求较频繁，请稍后重试', retryable: true,
+      failureKind: 'rate_limited', retryScope: 'route', retryAfterMillis: 2000,
+      recovery: { owner: 'host', attempts: 3, exhausted: true },
+    })
+    const readLimited = vi.fn().mockRejectedValue(rateLimited)
+    const limited = start(readLimited)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(readLimited).toHaveBeenCalledTimes(1)
+    expect(limited.publish).toHaveBeenLastCalledWith([], '群互动同步暂未完成，点击重试')
+  })
 })

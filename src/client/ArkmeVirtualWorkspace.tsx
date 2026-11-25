@@ -2296,6 +2296,7 @@ export function ArkmeNavigation({
       })
       if (privateInteractionDirectory.error) syncFailures.push({
         id: 'group-interactions', name: tr('群互动'), retry: privateInteractionDirectory.retry,
+        retrying: privateInteractionDirectory.retrying === true,
       })
     }
     if (localPreferenceError) syncFailures.push({

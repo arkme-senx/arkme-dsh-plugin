@@ -172,8 +172,24 @@ describe('conversation pin interaction', () => {
     await act(async () => { status.props.onClick() })
     const retry = renderer!.root.findByProps({ role: 'menuitem' })
     expect(retry.findAllByType('span').some(span => span.props.children === '群互动')).toBe(true)
-    failed = false
+    const pendingRetry = Promise.withResolvers<unknown>()
+    let retryCalls = 0
+    mocks.callArkme.mockImplementation(async (operation, ...args) => {
+      if (operation === 'private-interaction.directory') {
+        if (++retryCalls === 1) return pendingRetry.promise
+        return original(operation, ...args)
+      }
+      return original(operation, ...args)
+    })
     await act(async () => { retry.props.onClick() })
+    await act(async () => { status.props.onClick() })
+    const retryingItem = renderer!.root.findByProps({ role: 'menuitem' })
+    expect(retryingItem.props.disabled).toBe(true)
+    expect(retryingItem.findAllByType('span').some(span => span.props.children === '重试中')).toBe(true)
+    failed = false
+    await act(async () => {
+      pendingRetry.resolve({ contractVersion: 1, version: 'a'.repeat(64), sourceScope: 'chat_group_mentions', scopeComplete: true, uncoveredSources: [], items: [], hasMore: false })
+    })
     expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
   })
 

@@ -688,6 +688,7 @@ export class ServiceRuntime {
       '/api/v1/chats/recording-favorites/status', '/api/v1/chats/recording-favorites/page', '/api/v1/chats/recording-favorites/detail',
       '/api/v1/chats/recording-favorites/notifications/page', '/api/v1/chats/recording-favorites/notifications/summary',
       '/api/v1/chats/members/records/aggregate', '/api/v1/chat/sync/account', '/api/v1/chats/list', '/api/v1/chats/display-snapshots', '/api/v1/chats/unread-snapshot', '/api/v1/chats/contacts/list', '/api/v1/chats/common-group/query',
+      '/api/v1/chats/interwoven/directory/query', '/api/v1/chats/interwoven/contacts/summary', '/api/v1/chats/interwoven/occurrences/query',
     ]).has(path)) return true
     if (baseUrl === this.config.recordBaseUrl && new Set([
       '/api/v1/records/revisions/query', '/api/v1/records/forward/capability', '/api/v1/search/records/scene/query', '/api/v1/reactions/query', '/api/v1/reactions/team/query', '/api/v1/reactions/team/actors/query', '/api/v1/reactions/team/groups/query', '/api/v1/reactions/notifications/query',
@@ -787,8 +788,6 @@ export class ServiceRuntime {
       ...(options.cancelWhenUnobserved === undefined ? {} : { cancelWhenUnobserved: options.cancelWhenUnobserved }),
       ...(signal === undefined ? {} : { signal }),
       ...(directoryRead ? {
-        key: `owner-read:${route}:${stableReadParameters(body)}`,
-        cancelWhenUnobserved: true,
         continuation: typeof body.cursor === 'string' && /^[a-f0-9]{64}$/.test(String(body.expected_version)),
       } : {}),
       ...(read ? {
@@ -933,6 +932,7 @@ export class ServiceRuntime {
       let envelope: ArkmeEnvelope<T>
       try { envelope = parseOwnerJson(await response.text()) as ArkmeEnvelope<T> }
       catch (error) {
+        controller.signal.throwIfAborted()
         throw new ArkmePluginError('arkme-response-invalid', 'Arkme 服务返回了无效响应', true, 502, { cause: error })
       }
       if (!successCodes.includes(envelope.code)) {
@@ -1037,6 +1037,7 @@ export class ServiceRuntime {
       let envelope: ArkmeEnvelope<T>
       try { envelope = parseOwnerJson(await response.text()) as ArkmeEnvelope<T> }
       catch (error) {
+        controller.signal.throwIfAborted()
         throw new ArkmePluginError('arkme-response-invalid', 'Arkme 服务返回了无效响应', true, 502, { cause: error })
       }
       if (!successCodes.includes(envelope.code)) {

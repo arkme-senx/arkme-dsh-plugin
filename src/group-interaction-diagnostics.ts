@@ -14,6 +14,11 @@ export function groupInteractionTrace(stage: string, fields: Record<string, stri
   if (groupInteractionTraceEnabled()) console.info('[arkme-group-interaction] ' + JSON.stringify({ at: Date.now(), stage, ...fields }))
 }
 
+/** Failure-only structured diagnostics with run-local fields; never emit refs, tokens, or message text. */
+export function groupInteractionFailureLog(stage: string, fields: Record<string, string | number | boolean | undefined> = {}): void {
+  console.warn('[arkme-group-interaction] ' + JSON.stringify({ at: Date.now(), stage, ...fields }))
+}
+
 
 export const directoryTraceHeader = 'x-arkme-directory-trace'
 export const directoryTraceSignals = new WeakMap<AbortSignal, string>()
