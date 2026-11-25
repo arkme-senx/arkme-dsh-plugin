@@ -506,6 +506,7 @@ export type {
 } from '../dsh-remote/types.js'
 import type { DshRemoteStatus } from '../dsh-remote/types.js'
 export type { OpenApiMcpStatus } from '../openapi-mcp/types.js'
+export type { ExternalAiGrant, ExternalAiGrantPage, ExternalAiPlatform } from '../external-ai.js'
 import type { OpenApiMcpStatus } from '../openapi-mcp/types.js'
 export type {
   ArkmeOutgoingCallFailureCode,
@@ -1036,6 +1037,13 @@ export class ArkmeSdk {
 
   async state(signal?: AbortSignal): Promise<ArkmeProviderState> {
     return await this.call<ArkmeProviderState>('provider.state', undefined, signal)
+  }
+
+  /** Read current-account external AI grants. The returned manageUrl is the user confirmation surface. */
+  async externalAiGrants(expectedAccountScope: string, after?: string, signal?: AbortSignal) {
+    signal = this.scopedAccountSignal(signal)
+    if ((await this.capabilities(signal)).features.externalAiGrantsV1 !== true) throw new ArkmeClientError({code:'CAPABILITY_UNSUPPORTED',message:'当前 Provider 不支持外部 AI 授权管理，请升级',retryable:false})
+    return await this.call<import('../external-ai.js').ExternalAiGrantPage>('external-ai.grants.list', { expectedAccountScope, ...(after === undefined ? {} : { after }) }, signal)
   }
 
   /** Read the credential-free managed OpenAPI MCP lifecycle projection. */

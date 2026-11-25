@@ -1,5 +1,6 @@
 import { showBrowserNotification } from './browser-notification.js'
 import type { ArkmeChatClientEvent } from '../types.js'
+import type { WorkBuddyGrantTarget } from './workbuddy-authorization.js'
 
 export type ArkmeDesktopNotificationRequest = Extract<
   ArkmeChatClientEvent,
@@ -13,11 +14,19 @@ export interface ArkmeDesktopNotificationActivation {
   sourceKey?: string
 }
 
-export interface ArkmeDesktopNotificationActivationV2 {
-  activationId: string
-  kind: 'chat-source'
-  sourceRef: string
-  sourceKey?: string
+export type ArkmeWorkBuddyNotificationActivation = WorkBuddyGrantTarget & { kind: 'workbuddy-grant'; activationId: string }
+
+export type ArkmeDesktopNotificationActivationV2 =
+  | (ArkmeDesktopNotificationActivation & { activationId: string; kind: 'chat-source' })
+  | ArkmeWorkBuddyNotificationActivation
+
+interface WorkBuddyNotificationSubmission {
+  kind: 'workbuddy.connected'
+  idempotencyKey: string
+  occurredAtMillis: number
+  expiresAtMillis: number
+  presentation: { title: string; body: string }
+  activation: WorkBuddyGrantTarget & { kind: 'workbuddy-grant' }
 }
 
 export type ArkmeDesktopNotificationActivationOutcome = 'resolved' | 'not-found' | 'failed' | 'superseded'
@@ -25,6 +34,8 @@ export type ArkmeDesktopNotificationActivationOutcome = 'resolved' | 'not-found'
 export interface ArkmeDesktopNotificationBridge {
   applyDirectoryBadge?(count: number): Promise<boolean>
   show(request: ArkmeDesktopNotificationRequest): Promise<{ shown: boolean }>
+  isWindowForeground?(): boolean
+  showWorkBuddyConnected?(request: WorkBuddyNotificationSubmission): Promise<{ shown: boolean }>
   onActivated(listener: (sourceRef: string) => void): () => void
   onActivation?(listener: (activation: ArkmeDesktopNotificationActivation) => void): () => void
   onActivationV2?(listener: (activation: ArkmeDesktopNotificationActivationV2) => void): () => void
@@ -98,6 +109,21 @@ export class ArkmeDesktopNotificationRuntime {
     catch { return false }
   }
 
+  async showWorkBuddyConnected(target: WorkBuddyGrantTarget, title: string, body: string): Promise<boolean> {
+    const bridge = this.getBridge()
+    const now = Date.now()
+    try {
+      return (await bridge?.showWorkBuddyConnected?.({
+        kind: 'workbuddy.connected',
+        idempotencyKey: `workbuddy:${target.grantId}`,
+        occurredAtMillis: now,
+        expiresAtMillis: now + 60_000,
+        presentation: { title, body },
+        activation: { kind: 'workbuddy-grant', ...target },
+      }))?.shown === true
+    } catch { return false }
+  }
+
   permission(): ArkmeDesktopNotificationPermission {
     return this.updatePermission(this.readPermission())
   }
@@ -141,7 +167,7 @@ export class ArkmeDesktopNotificationRuntime {
     catch { return false }
   }
 
-  onActivated(listener: (activation: ArkmeDesktopNotificationActivation) => void): () => void {
+  onActivated(listener: (activation: ArkmeDesktopNotificationActivation | ArkmeWorkBuddyNotificationActivation) => void): () => void {
     const bridge = this.getBridge()
     if (bridge === undefined) return () => undefined
     if (typeof bridge.onActivationV2 === 'function') {
@@ -161,12 +187,7 @@ export class ArkmeDesktopNotificationRuntime {
           }
           if (!this.activeActivationIds.has(activation.activationId)) return
           try {
-            listener({
-              activationId: activation.activationId,
-              kind: activation.kind,
-              sourceRef: activation.sourceRef,
-              ...(activation.sourceKey === undefined ? {} : { sourceKey: activation.sourceKey }),
-            })
+            listener(activation)
           }
           catch { void this.completeActivationV2(activation.activationId, 'failed') }
         })

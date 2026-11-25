@@ -31,6 +31,8 @@ import type {
   ArkmeUserProfileSnapshot,
 } from '../types.js'
 import { callArkme } from './api.js'
+import { ArkmeExternalAi } from './ArkmeExternalAi.js'
+import type { WorkBuddyGrantTarget } from './workbuddy-authorization.js'
 import { ArkmeProfileEditor } from './ArkmeProfileEditor.js'
 import { publishProfileChange } from './profile-change-store.js'
 import { confirmPhoneBinding } from './social-access-store.js'
@@ -739,7 +741,7 @@ export function arkmeNotificationPermissionLabel(permission: ArkmeDesktopNotific
         : permission === 'system-managed' ? tr("由系统管理") : tr("不可用")
 }
 
-export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 'general' | 'about' } = {}) {
+export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { view?: 'account' | 'general' | 'about'; workBuddyGrant?: WorkBuddyGrantTarget | undefined } = {}) {
   const brand = useArkmeBrand()
   const surfaceRef = useRef<HTMLDivElement>(null)
   const authState = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
@@ -868,6 +870,10 @@ export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 
   const authenticatedAccountKey = authState.auth?.status === 'authenticated'
     ? `${authState.auth.environment}:${String(authState.auth.userId)}`
     : undefined
+  const [externalAi, setExternalAi] = useState<{ accountScope: string; grantId?: string }>()
+  useEffect(() => {
+    if (workBuddyGrant && workBuddyGrant.accountScope === authenticatedAccountKey) setExternalAi(workBuddyGrant)
+  }, [authenticatedAccountKey, workBuddyGrant])
   const subscribeBackgroundSound = useCallback(
     (listener: () => void) => subscribeArkmeBackgroundSoundCapturePreference(authenticatedAccountKey, listener),
     [authenticatedAccountKey],
@@ -1079,6 +1085,13 @@ export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 
           {...(!profile?.contact.emailMasked ? { action: tr('绑定'), disabled: profile === undefined,
             onClick: () => { setActiveAccountDialog('email'); setAccountFeedback('') } } : {})} />
         {accountFeedback !== '' ? <p className="arkme-account-feedback" role="status"><WarningCircle size={14} aria-hidden />{accountFeedback}</p> : null}
+      </SettingsGroup>}
+      {authenticatedAccountKey && <SettingsGroup title={tr("外部 AI")}>
+        <SettingsRow title={tr("连接外部 AI")} description={tr("连接和管理可以使用即我的应用")}
+          onClick={() => setExternalAi({ accountScope: authenticatedAccountKey })} />
+        {externalAi?.accountScope === authenticatedAccountKey && <ArkmeExternalAi key={authenticatedAccountKey}
+          accountScope={authenticatedAccountKey} displayName={displayName} workBuddyGrantId={externalAi.grantId}
+          onClose={() => setExternalAi(undefined)} />}
       </SettingsGroup>}
       {authenticated && <div className="arkme-account-logout">
         <button className="arkme-account-logout-confirm" data-arkme-feedback="danger" type="button" disabled={logoutBusy || cancellationBusy} onClick={() => { void logout() }}>{logoutBusy ? tr("正在退出…") : tr("退出登录")}</button>

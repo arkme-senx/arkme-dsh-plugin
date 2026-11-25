@@ -1631,6 +1631,7 @@ export interface ArkmeProviderCapabilities {
   environment: ArkmeEnvironment
   features: {
  accountModelsV1?:boolean
+ externalAiGrantsV1?: true
  aiPointsStatisticsV1?:boolean
 
     authStatus: true
@@ -4698,6 +4699,8 @@ export type ArkmePluginOperation =
   | 'chat.direct-message-refusal.set'
   | 'user-ban.ban'
   | 'user-ban.unban'
+  | 'external-ai.grants.list'
+  | 'external-ai.grants.revoke'
   | 'openapi.mcp.status'
   | 'openapi.mcp.retry'
   | 'team.external'

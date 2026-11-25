@@ -171,6 +171,7 @@ export interface ArkmeServiceConfig {
   memoryCoreBaseUrl?: string
   routePath: string
   audioBaseUrl: string
+  openApiBaseUrl?: string
   extensionPublishBaseUrl?: string
   requestTimeoutMs: number
   maxTextLength: number

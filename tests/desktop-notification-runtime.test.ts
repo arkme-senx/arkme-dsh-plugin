@@ -64,6 +64,31 @@ describe('Arkme desktop notification runtime', () => {
     expect(stopTyped).toHaveBeenCalledOnce()
   })
 
+  it('submits a WorkBuddy grant and preserves its account-scoped click target', async () => {
+    const bridge: ArkmeDesktopNotificationBridge = {
+      show: vi.fn(),
+      showWorkBuddyConnected: vi.fn(async () => ({ shown: true })),
+      onActivated: vi.fn(),
+      onActivationV2: vi.fn(() => vi.fn()),
+    }
+    const runtime = new ArkmeDesktopNotificationRuntime(() => bridge)
+    const target = { accountScope: 'test:42', grantId: 'w'.repeat(43) }
+    const show = await runtime.showWorkBuddyConnected(target, 'WorkBuddy 已连接', '点击查看授权记录')
+    expect(show).toBe(true)
+    expect(bridge.showWorkBuddyConnected).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'workbuddy.connected',
+      idempotencyKey: `workbuddy:${target.grantId}`,
+      activation: { kind: 'workbuddy-grant', ...target },
+    }))
+    expect(bridge.show).not.toHaveBeenCalled()
+    const listener = vi.fn()
+    runtime.onActivated(listener)
+    const click = vi.mocked(bridge.onActivationV2!).mock.calls[0]![0]
+    const activation = { kind: 'workbuddy-grant' as const, activationId: `workbuddy:${target.grantId}`, ...target }
+    click(activation)
+    expect(listener).toHaveBeenCalledExactlyOnceWith(activation)
+  })
+
   it('prefers V2 activation and completes its explicit lifecycle', async () => {
     const stopV2 = vi.fn()
     let v2Listener: ((activation: {
