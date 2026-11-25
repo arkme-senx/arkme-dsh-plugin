@@ -78,6 +78,9 @@ export function buildDesktopClientContext(options: {
   }
 }
 
+const MAX_FEATURE_IDS = 5
+const MAX_FEATURE_ID_LENGTH = 128
+
 export function normalizeProductGuideQueryPayload(
   query: ArkmeProductGuideQuery,
   clientContext: ArkmeDesktopClientContext | undefined,
@@ -86,10 +89,22 @@ export function normalizeProductGuideQueryPayload(
   if (mode !== 'toc' && mode !== 'lookup' && mode !== 'whats_new') {
     throw new Error('mode 必须为 toc、lookup 或 whats_new')
   }
-  const featureIds = (query.featureIds ?? [])
-    .map(id => id.trim().toLowerCase())
-    .filter(id => id !== '')
-    .slice(0, 5)
+  const rawFeatureIds = query.featureIds ?? []
+  if (rawFeatureIds.length > MAX_FEATURE_IDS) {
+    throw new Error(`feature_ids 最多支持 ${MAX_FEATURE_IDS} 项`)
+  }
+  const seenFeatureIds = new Set<string>()
+  const featureIds: string[] = []
+  for (const rawId of rawFeatureIds) {
+    const normalized = rawId.trim().toLowerCase()
+    if (normalized === '') continue
+    if (normalized.length > MAX_FEATURE_ID_LENGTH) {
+      throw new Error(`feature_ids 单项长度不能超过 ${MAX_FEATURE_ID_LENGTH} 个字符`)
+    }
+    if (seenFeatureIds.has(normalized)) continue
+    seenFeatureIds.add(normalized)
+    featureIds.push(normalized)
+  }
   const keyword = (query.keyword ?? '').trim()
   if (keyword.length > 200) {
     throw new Error('keyword 长度不能超过 200 个字符')

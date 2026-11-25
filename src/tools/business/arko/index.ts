@@ -435,10 +435,10 @@ export const arkoProductGuideToolModule = defineArkmeCoreToolModule({
     name: 'arkme_product_guide',
     description: 'Read versioned Arkme / Arko product guide entries for the current desktop version or another platform (toc, lookup, whats_new). Use this before answering product usage, UI path, feature availability, or release-notes questions; never guess UI paths.',
     parameters: {
-      mode: { type: 'string', description: 'toc, lookup (default), or whats_new' },
-      feature_ids: { type: 'array', items: { type: 'string' }, description: 'Up to 5 exact feature IDs from mode=toc.' },
+      mode: { type: 'string', enum: ['toc', 'lookup', 'whats_new'], description: 'toc, lookup (default), or whats_new' },
+      feature_ids: { type: 'array', items: { type: 'string' }, description: 'Up to 5 exact feature IDs from mode=toc (requests with >5 IDs are rejected).' },
       keyword: { type: 'string', description: 'Search keyword for lookup mode when feature_ids are not yet known.' },
-      target_flavor: { type: 'string', description: 'Optional cross-platform flavor: native_ios, flutter_android, native_android, desktop_dsh, harmony_native, web.' },
+      target_flavor: { type: 'string', enum: ['native_ios', 'flutter_android', 'native_android', 'desktop_dsh', 'harmony_native', 'web'], description: 'Optional cross-platform flavor.' },
       limit: { type: 'integer', description: 'Optional 1-5 release entries for whats_new mode.' },
     },
     output: ARKO_OUTPUT,

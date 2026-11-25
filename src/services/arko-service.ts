@@ -835,6 +835,7 @@ export class ArkoService {
       payload,
       session,
       signal,
+      { lane: 'interactive-read', bypassCache: true, cacheMs: 0 },
     )
     if (!data || typeof data !== 'object' || data.ok !== true) {
       throw new ArkmePluginError('arko-product-guide-invalid', '产品指南查询响应无效', true, 502)
