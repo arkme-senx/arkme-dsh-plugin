@@ -1,11 +1,15 @@
+import { createHash } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ArkmeService } from './arkme-service.js'
+import { ArkmePluginError, ArkmeService } from './arkme-service.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
+import { DshAccountSessions } from './dsh-remote/account-sessions.js'
+import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
+import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
 import { createArkmeHostApi } from './host-api.js'
 import { resolveHostPolicy } from './host-policy.js'
@@ -500,11 +504,120 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     })
   })
 
+  const desktopComputerName = process.env.ARKME_DESKTOP_COMPUTER_NAME?.trim()
+  const standaloneProfileRef = process.env.ARKME_DSH_RUNTIME_SCOPE_REF?.trim() || process.env.DSH_PROFILE?.trim() || 'standalone'
+  const standaloneControllerRef = `ctrl_${createHash('sha256').update(`dsh-remote-standalone-controller-v1\n${stateDirectory}\n${standaloneProfileRef}`).digest('base64url')}`
+  const cloudRemoteRealtime = new ArkmeRemoteRealtimeTransport(async input => {
+    await service.accountScope.start()
+    const session = await service.accountScope.scopedSession()
+    if (session === undefined) throw new Error('Arkme session is unavailable')
+    return await createDefaultDshRemoteSocket({
+      realtimeBaseUrl: config.dshRemoteRealtimeBaseUrl ?? (environment === 'prod' ? 'https://realtime.jotmo.cc' : 'https://jotmo-realtime.senguo.me'),
+      accessToken: session.accessToken,
+      signal: input.signal,
+    })
+  }, 10_000)
+
+  let cloudRemoteConnected = false
+  let cloudRemoteAccountUserId: number | undefined
+  let cloudRemoteConnectPromise: Promise<void> | undefined
+  let cloudRemoteConnectAbort: AbortController | undefined
+  const resetCloudRemoteConnection = () => {
+    cloudRemoteConnected = false
+    cloudRemoteAccountUserId = undefined
+    cloudRemoteConnectPromise = undefined
+    cloudRemoteConnectAbort?.abort()
+    cloudRemoteConnectAbort = undefined
+    cloudAccountSessions.close()
+    void cloudRemoteRealtime.disconnect().catch(() => undefined)
+  }
+  const stopCloudRemoteDisconnect = cloudRemoteRealtime.subscribeDisconnect(() => {
+    cloudRemoteConnected = false
+    cloudRemoteConnectPromise = undefined
+  })
+  const ensureCloudRemoteConnected = async (signal: AbortSignal): Promise<void> => {
+    signal.throwIfAborted()
+    await service.accountScope.start()
+    const session = await service.accountScope.scopedSession()
+    if (!service.accountScope.ready() || session === undefined) {
+      throw new ArkmePluginError('login-required', '请先登录当前 Arkme 账号', false, 401)
+    }
+    if (cloudRemoteAccountUserId !== undefined && cloudRemoteAccountUserId !== session.userId) {
+      resetCloudRemoteConnection()
+    }
+    if (cloudRemoteConnected && cloudRemoteAccountUserId === session.userId) {
+      await cloudRemoteRealtime.whenConnected(signal)
+      return
+    }
+    if (cloudRemoteConnectPromise === undefined) {
+      const controller = new AbortController()
+      cloudRemoteConnectAbort = controller
+      const targetUserId = session.userId
+      const task = cloudRemoteRealtime.connect({
+        profileRef: standaloneProfileRef,
+        clientRef: standaloneControllerRef,
+        signal: controller.signal,
+      }).then(() => {
+        if (cloudRemoteConnectAbort === controller) {
+          cloudRemoteConnected = true
+          cloudRemoteAccountUserId = targetUserId
+        }
+      }).catch(error => {
+        if (cloudRemoteConnectAbort === controller) {
+          cloudRemoteConnected = false
+          cloudRemoteConnectPromise = undefined
+          cloudRemoteConnectAbort = undefined
+        }
+        throw error
+      })
+      cloudRemoteConnectPromise = task
+    }
+    const pending = cloudRemoteConnectPromise
+    await new Promise<void>((resolve, reject) => {
+      if (signal.aborted) { reject(signal.reason); return }
+      const onAbort = () => { reject(signal.reason) }
+      signal.addEventListener('abort', onAbort, { once: true })
+      void pending.then(
+        () => { signal.removeEventListener('abort', onAbort); resolve() },
+        error => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+    await cloudRemoteRealtime.whenConnected(signal)
+  }
+
+  const cloudAccountSessions = new DshAccountSessions({
+    request: { post: async (path, body, signal) => await service.dshRemotePost<Record<string, unknown>>(path, body, signal) },
+    requireAccount: async () => {
+      await service.accountScope.start()
+      const session = await service.accountScope.scopedSession()
+      if (!service.accountScope.ready() || session === undefined) {
+        throw new ArkmePluginError('login-required', '请先登录当前 Arkme 账号', false, 401)
+      }
+      return String(session.userId)
+    },
+    localStatus: () => ({
+      contractVersion: 1,
+      available: false,
+      enabled: false,
+      connected: false,
+      ...(desktopComputerName ? { displayName: desktopComputerName } : {}),
+      hostGeneration: 0,
+      capabilities: [],
+      revision: 0,
+    }),
+    transport: cloudRemoteRealtime,
+    connected: signal => ensureCloudRemoteConnected(AbortSignal.any([signal, AbortSignal.timeout(30_000)])),
+  })
+  const stopRemoteAccountScope = service.accountScope.subscribe(() => {
+    resetCloudRemoteConnection()
+  })
+
   const hostApiHandler = createArkmeHostApi(service, {
     localRecorder,
     expectedPort: boundPort,
     allowNonLoopback: false,
     migrationManager,
+    accountSessions: () => cloudAccountSessions,
     remoteUnavailableReason: () => '本机 DSH 引擎尚未启动或暂不可用',
     teamService,
     teamCodex,
@@ -569,6 +682,9 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     stopChatRealtime()
     stopRecorderScope()
     stopCodexScope()
+    stopRemoteAccountScope()
+    stopCloudRemoteDisconnect()
+    resetCloudRemoteConnection()
     stopTeamCodex()
     realtimeEvents.close()
     dictationSocket.close()

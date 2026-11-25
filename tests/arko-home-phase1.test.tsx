@@ -174,24 +174,43 @@ describe('Desktop Phase 1 safe-escape and unified Arko UI', () => {
     }
   })
 
-  it('removes flat Arko and DSH rows in embedded product directory and marks directory unfocused on arko-home', () => {
+  it('pins unified Arko card at top of embedded directory (unfocused on arko-home, focused in arko/thread/harness) without flat DSH row', () => {
     arkmeUi.showArkoHome()
-    const markup = renderToStaticMarkup(<ArkmeNavigation embeddedProductShell showHarnessEntry />)
-    expect(markup).toContain('data-arkme-directory-unfocused="true"')
-    expect(markup).toContain('data-arkme-builtin-entry="self"')
-    expect(markup).not.toContain('data-arkme-builtin-entry="arko"')
-    expect(markup).not.toContain('data-arkme-builtin-entry="harness"')
+    const homeMarkup = renderToStaticMarkup(<ArkmeNavigation embeddedProductShell showHarnessEntry />)
+    expect(homeMarkup).toContain('data-arkme-directory-unfocused="true"')
+    expect(homeMarkup).toContain('data-arkme-builtin-entry="self"')
+    expect(homeMarkup).toContain('data-arkme-builtin-entry="arko"')
+    expect(homeMarkup).toMatch(/data-arkme-builtin-entry="arko"[^>]*aria-selected="false"/)
+    expect(homeMarkup).not.toContain('data-arkme-builtin-entry="harness"')
+
+    arkmeUi.showArko()
+    const arkoMarkup = renderToStaticMarkup(<ArkmeNavigation embeddedProductShell showHarnessEntry />)
+    expect(arkoMarkup).not.toContain('data-arkme-directory-unfocused="true"')
+    expect(arkoMarkup).toMatch(/data-arkme-builtin-entry="arko"[^>]*aria-selected="true"/)
   })
 
-  it('renders Arko Home stage with telemetry, destination picker, and suggestions when homeMode is active', () => {
+  it('renders clean Arko Home stage without conversation switcher sidebar, and shows switcher + return-home + device picker once inside Arko chat', () => {
     arkmeUi.showArkoHome()
-    const markup = renderToStaticMarkup(<ArkmeArkoSurface homeMode visitRevision={1} />)
-    expect(markup).toContain('data-arkme-arko-stage="home"')
-    expect(markup).toContain('data-arkme-arko-home-hero="true"')
-    expect(markup).toContain('data-arkme-arko-telemetry="true"')
-    expect(markup).toContain('data-arkme-arko-destination="cloud"')
-    expect(markup).toContain('data-arkme-arko-home-deck="true"')
-    expect(markup).toContain('本机 dsh')
+    arkmeUi.setArkoSwitcherPinned(true)
+    const homeMarkup = renderToStaticMarkup(<ArkmeArkoSurface homeMode visitRevision={1} />)
+    expect(homeMarkup).toContain('data-arkme-arko-stage="home"')
+    expect(homeMarkup).toContain('data-arkme-arko-home-hero="true"')
+    expect(homeMarkup).toContain('data-arkme-arko-telemetry="true"')
+    expect(homeMarkup).toContain('data-arkme-arko-destination="cloud"')
+    expect(homeMarkup).toContain('data-arkme-arko-home-deck="true"')
+    expect(homeMarkup).toContain('本机 dsh')
+    // No conversation sidebar or switcher button in Home mode
+    expect(homeMarkup).not.toContain('data-arkme-arko-switcher="true"')
+    expect(homeMarkup).not.toContain('data-arkme-owned="arko-unified-switcher"')
+
+    // Inside Arko conversation, switcher drawer + return-home button + device picker are all available
+    arkmeUi.showArko()
+    const chatMarkup = renderToStaticMarkup(<ArkmeArkoSurface homeMode={false} visitRevision={1} />)
+    expect(chatMarkup).toContain('data-arkme-arko-switcher="true"')
+    expect(chatMarkup).toContain('data-arkme-owned="arko-unified-switcher"')
+    expect(chatMarkup).toContain('data-arkme-return-arko-home="true"')
+    expect(chatMarkup).toContain('data-arkme-arko-destination="cloud"')
+    arkmeUi.setArkoSwitcherPinned(false)
   })
 
   it('renders unified Arko header bar over local DSH with return-home action', () => {

@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as clientApi from '../src/client/api.js'
 import { ArkoDestinationPicker, ArkoHomeHero } from '../src/client/ArkmeArkoHomeChrome.js'
 import { ArkmeDshEnginePanel } from '../src/client/ArkmeDshEnginePanel.js'
+import { ArkmeArkoThreadPane } from '../src/client/ArkmeArkoThreadPane.js'
 import { ArkmeWebRemoteSessionSurface } from '../src/client/ArkmeWebRemoteSessionSurface.js'
+import { arkmeAuthStore } from '../src/client/auth-store.js'
+import { arkmeUi } from '../src/client/ui-controller.js'
 import {
   arkoDestinationKey,
   isRemoteArkoDestination,
@@ -382,5 +385,90 @@ describe('Phase 4 — Multi-Computer DSH Naming & Direct Selection', () => {
     expect(el.textContent).toContain('更早一页的任务记录')
     expect(el.textContent).toContain('最新一页的结果')
     expect(el.querySelector('[data-arkme-web-remote-load-older="true"]')).toBeNull()
+  })
+
+  it('displays online desktop device count badge on cloud destination trigger and invokes onOpenMenu for live refresh', () => {
+    const onOpenMenu = vi.fn()
+    const el = renderNode(<ArkoDestinationPicker
+      destination="cloud"
+      localReady={true}
+      localDesktopName="Tison的MacBook Pro"
+      remoteDesktopTargets={[
+        { runtimeRef: 'rt-local', desktopName: 'Tison的MacBook Pro', local: true, online: true },
+        { runtimeRef: 'rt-studio', desktopName: '办公室 Mac Studio', local: false, online: true },
+      ]}
+      onChange={vi.fn()}
+      onOpenMenu={onOpenMenu}
+    />)
+
+    const badge = el.querySelector('[data-arkme-arko-online-devices="2"]')
+    expect(badge?.textContent).toContain('2台电脑')
+
+    // Legacy mode with localReady=false and no online peers should NOT show "1台电脑"
+    const elNotReady = renderNode(<ArkoDestinationPicker
+      destination="cloud"
+      localReady={false}
+      remoteDesktopTargets={[]}
+      onChange={vi.fn()}
+    />)
+    expect(elNotReady.querySelector('[data-arkme-arko-online-devices]')).toBeNull()
+
+    const elReadyAgain = renderNode(<ArkoDestinationPicker
+      destination="cloud"
+      localReady={true}
+      localDesktopName="Tison的MacBook Pro"
+      remoteDesktopTargets={[
+        { runtimeRef: 'rt-local', desktopName: 'Tison的MacBook Pro', local: true, online: true },
+        { runtimeRef: 'rt-studio', desktopName: '办公室 Mac Studio', local: false, online: true },
+      ]}
+      onChange={vi.fn()}
+      onOpenMenu={onOpenMenu}
+    />)
+    const trigger = elReadyAgain.querySelector<HTMLButtonElement>('[data-arkme-arko-destination="cloud"]')!
+    act(() => { trigger.click() })
+    expect(onOpenMenu).toHaveBeenCalledTimes(1)
+    expect(elReadyAgain.textContent).toContain('办公室 Mac Studio')
+    expect(elReadyAgain.textContent).toContain('Tison的MacBook Pro')
+  })
+
+  it('defaults ArkmeArkoThreadPane picker to 当前分支 and spawns a brand-new branch when cloud-thread is chosen (F2)', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 77 })
+    const calls: Array<{ operation: string; params: Record<string, unknown> }> = []
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (operation, params) => {
+      const record = (params ?? {}) as Record<string, unknown>
+      calls.push({ operation, params: record })
+      if (operation === 'arko.messages') return { items: [], hasMore: false, consistency: 'live' }
+      if (operation === 'arko.new-session') return { sessionId: 888, name: '' }
+      if (operation === 'arko.conversations.list') return { items: [], hasMore: false, summary: { runningCount: 0, waitingUserCount: 0, unreadCompletedCount: 0, activeCount: 0, totalCount: 0 } }
+      if (operation === 'remote.desktops.list') return { contractVersion: 1, items: [] }
+      if (operation === 'remote.sessions.list') return { sessions: [] }
+      return {}
+    })
+
+    const el = renderNode(<ArkmeArkoThreadPane sessionId={555} title="原分支" />)
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+
+    const trigger = el.querySelector<HTMLButtonElement>('[data-arkme-arko-destination="cloud"]')!
+    expect(trigger).not.toBeNull()
+    expect(trigger.textContent).toContain('当前分支')
+
+    // Switch destination to "新开云端分支对话" and send
+    act(() => { trigger.click() })
+    const newBranchOption = el.querySelector<HTMLButtonElement>('[data-arkme-arko-dest-option="cloud-thread"]')!
+    act(() => { newBranchOption.click() })
+
+    const textarea = el.querySelector<HTMLTextAreaElement>('textarea[aria-label="在分支对话中回复"]')!
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+      setter.call(textarea, '这是一个独立新话题')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const sendBtn = el.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!
+    await act(async () => { sendBtn.click() })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+
+    expect(calls.some(item => item.operation === 'arko.new-session' && item.params.thread === true)).toBe(true)
+    expect(calls.some(item => item.operation === 'arko.ask' && item.params.sessionId === 555)).toBe(false)
+    expect(arkmeUi.getViewSnapshot().arkoThreadSessionId).toBe(888)
   })
 })

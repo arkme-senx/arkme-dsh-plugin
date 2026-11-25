@@ -133,7 +133,7 @@ describe('Arkme persistent DSH shell', () => {
     expect(markup).toContain('aria-valuenow="300"')
     expect(markup).toContain('aria-label="Arkme 会话列表"')
     expect(markup).not.toContain('data-arkme-builtin-entry="harness"')
-    expect(markup).not.toContain('data-arkme-builtin-entry="arko"')
+    expect(markup).toContain('data-arkme-builtin-entry="arko"')
     expect(markup).not.toContain('与 Arkme 沟通任务')
     expect(markup).not.toContain('aria-label="新任务"')
     expect(markup).not.toContain('DSH Local Build')

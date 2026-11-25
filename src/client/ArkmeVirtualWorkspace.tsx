@@ -2261,13 +2261,14 @@ export function ArkmeNavigation({
 
   }
   const activeConversationKey = ui.mode === 'notifications' ? 'notifications'
+    : embeddedProductShell && (ui.mode === 'arko' || ui.mode === 'harness') ? 'builtin:arko'
     : !embeddedProductShell && (ui.mode === 'harness' || ui.mode === 'arko') ? `builtin:${ui.mode}`
     : ui.mode === 'codex' ? 'codex'
     : ui.mode === "source" && ui.selectedSource !== undefined ? (isArkmeSelfWorkspaceSource(ui.selectedSource) ? 'builtin:self' : arkmeSourceIdentityKey(ui.selectedSource))
     : ui.mode === "bot" && ui.selectedBot !== undefined ? conversationBotVisibilityKey(ui.selectedBot)
     : undefined
   const directoryUnfocused = directory === 'root' && embeddedProductShell && !lockedDirectory
-    && (ui.mode === 'arko-home' || ui.mode === 'arko' || ui.mode === 'harness')
+    && ui.mode === 'arko-home'
   const builtinActivity = {
     harness: harnessActivity?.latestAtMillis ?? 0,
     arko: Math.max(arkoLatestAtMillis ?? 0, arkoDraft.activityAtMillis),
@@ -2445,6 +2446,15 @@ export function ArkmeNavigation({
         active={active} selected={ui.mode === 'notifications'} onClick={showNotifications} summary={notificationSummary}
       />}
       {directory === 'root' && <>
+        {embeddedProductShell && authenticated && <ArkmeArkoRow
+          key="builtin:arko:pinned-top"
+          selected={activeDirectoryEntryId === undefined && (ui.mode === 'arko' || ui.mode === 'harness')}
+          displayName={arkoPresentationName(arkoProfile)}
+          {...(arkoLatestPreview === undefined ? {} : { latestPreview: arkoLatestPreview })}
+          {...(arkoLatestAtMillis === undefined ? {} : { latestAtMillis: arkoLatestAtMillis })}
+          pinned
+          onClick={showArko}
+        />}
         <ArkmeDirectoryWindow activeKey={activeConversationKey} revealKey={unreadJumpTarget?.key}>{pinnedDirectoryRows}</ArkmeDirectoryWindow>
         {authenticated && <ArkmeDSHBetaCommunityEntry onJoined={joinedDSHBetaCommunity} />}
         {authenticated && shouldShowOfficialContact(officialMembership, teamDirectory.items, teamPreferences) && <ArkmeOfficialAuthorRow

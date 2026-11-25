@@ -31,7 +31,15 @@ import {
 } from './arko-workrooms-store.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme } from './arkme-theme.js'
-import { openAccountHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
+import { ArkoDestinationPicker } from './ArkmeArkoHomeChrome.js'
+import { isRemoteArkoDestination, type ArkoHomeDestination } from './arko-home-visit.js'
+import { getDesktopDshEngineState, startDesktopDshEngine, useDesktopDshEngine } from './desktop-engine-store.js'
+import {
+  handoffPromptToLocalHarness,
+  isLocalHarnessReady,
+  openAccountHarnessSessionFromArko,
+  startNewLocalHarnessSessionFromArko,
+} from './harness-home-handoff.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
 import {
@@ -306,10 +314,20 @@ export function ArkmeArkoThreadPane({
 
   const harnessActivity = useHarnessActivity(accountKey)
   const unified = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
+  const desktopEngine = useDesktopDshEngine()
+  const prevEngineStatusRef = useRef(desktopEngine.status)
+  useEffect(() => {
+    const prev = prevEngineStatusRef.current
+    prevEngineStatusRef.current = desktopEngine.status
+    if (accountKey && desktopEngine.status === 'ready' && prev !== 'ready') {
+      void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+    }
+  }, [accountKey, desktopEngine.status])
   useArkoThreadPresence(sessionId, accountKey !== undefined)
 
   const appearanceSnap = useArkmeAppearanceTheme(accountKey)
   const [shareThemeTarget, setShareThemeTarget] = useState<{ theme: AppearanceTheme; cardLayout?: MessageCardLayout }>()
+  const [destination, setDestination] = useState<ArkoHomeDestination>('cloud')
   const [messages, setMessages] = useState<ThreadMessageItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -379,6 +397,86 @@ export function ArkmeArkoThreadPane({
   const sendText = useCallback(async (textOverride?: string) => {
     const text = (textOverride ?? draft).trim()
     if (text === '' || sendingRef.current || activeRun !== undefined || userId === undefined) return
+
+    // Support spawning a brand-new independent cloud branch right from the picker.
+    if (textOverride === undefined && destination === 'cloud-thread') {
+      if (!accountKey) return
+      sendingRef.current = true
+      setSending(true)
+      setError('')
+      try {
+        const nextThreadId = await arkoWorkroomsStore.createThread(accountKey)
+        stageInitialArkoThreadPrompt(nextThreadId, text)
+        setDraft('')
+        setDestination('cloud')
+        arkmeUi.showArkoThread(nextThreadId)
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : tr('新建分支对话失败'))
+      } finally {
+        sendingRef.current = false
+        setSending(false)
+      }
+      return
+    }
+
+    // Support pivoting directly to any connected computer right from the thread composer.
+    if (textOverride === undefined && isRemoteArkoDestination(destination)) {
+      if (!accountKey) return
+      sendingRef.current = true
+      setSending(true)
+      setError('')
+      try {
+        const created = await arkoWorkroomsStore.createAndPromptRemoteSession({
+          runtimeRef: destination.runtimeRef,
+          desktopName: destination.desktopName,
+          ...(destination.workspaceRef ? { workspaceRef: destination.workspaceRef } : {}),
+          text,
+        })
+        setDraft('')
+        setDestination('cloud')
+        openAccountHarnessSessionFromArko(
+          { runtimeRef: created.runtimeRef, sessionRef: created.sessionRef, local: false },
+          userId,
+          accountKey,
+          () => { arkmeUi.showHarness() },
+        )
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : tr('向远程电脑派发失败'))
+      } finally {
+        sendingRef.current = false
+        setSending(false)
+      }
+      return
+    }
+    if (textOverride === undefined && destination === 'local') {
+      if (!accountKey) return
+      const engine = getDesktopDshEngineState()
+      if (engine.upright && engine.status !== 'ready') {
+        if (engine.status === 'idle') void startDesktopDshEngine()
+        arkmeUi.showHarness()
+        return
+      }
+      sendingRef.current = true
+      setSending(true)
+      setError('')
+      try {
+        await handoffPromptToLocalHarness({
+          accountId: userId,
+          accountScope: accountKey,
+          text,
+          onActivateHarness: () => { arkmeUi.showHarness() },
+        })
+        setDraft('')
+        setDestination('cloud')
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : tr('切入本机 DSH 失败'))
+      } finally {
+        sendingRef.current = false
+        setSending(false)
+      }
+      return
+    }
+
     sendingRef.current = true
     setSending(true)
     setError('')
@@ -437,7 +535,7 @@ export function ArkmeArkoThreadPane({
     } finally {
       sendingRef.current = false
     }
-  }, [accountKey, activeRun, draft, scrollToBottom, sessionId, userId])
+  }, [accountKey, activeRun, destination, draft, scrollToBottom, sessionId, userId])
 
   useEffect(() => {
     const initial = consumeInitialArkoThreadPrompt(sessionId)
@@ -697,6 +795,30 @@ export function ArkmeArkoThreadPane({
       </div>
 
       <footer style={styles.composerWrap}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+          <ArkoDestinationPicker
+            destination={destination}
+            localReady={desktopEngine.upright ? desktopEngine.status === 'ready' : (typeof document !== 'undefined' && isLocalHarnessReady(userId, accountKey))}
+            {...(unified.snapshot.localDesktopName ? { localDesktopName: unified.snapshot.localDesktopName } : {})}
+            primaryCloudLabel={tr('当前分支')}
+            primaryCloudDesc={tr('在当前独立分支继续沟通，不打断主对话脉络')}
+            disabled={sending && activeRun === undefined}
+            remoteDesktopTargets={unified.snapshot.desktopTargets}
+            onChange={next => {
+              setDestination(next)
+              setError('')
+            }}
+            onOpenMenu={() => {
+              if (accountKey) void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+            }}
+            onOpenDshEngine={() => { arkmeUi.showHarness() }}
+            onOpenRemoteDesktop={target => {
+              const match = unified.desktopWorkrooms.find(item => item.runtimeRef === target.runtimeRef)
+              if (match) openDesktopWorkroom(match)
+              else arkmeUi.showHarness()
+            }}
+          />
+        </div>
         <div style={styles.composerBox}>
           <textarea
             aria-label={tr('在分支对话中回复')}

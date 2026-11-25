@@ -85,6 +85,7 @@ import {
   useArkmeMessageActions,
   type ArkmeMessageActionViewItem,
 } from './ArkmeMessageActions.js'
+import { House } from '@phosphor-icons/react/dist/icons/House'
 import { List } from '@phosphor-icons/react/dist/icons/List'
 import {
   ArkoDestinationPicker,
@@ -98,7 +99,7 @@ import {
 } from './ArkmeThemePreviewCard.js'
 import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance-theme-store.js'
 import type { AppearanceTheme, MessageCardLayout } from '../appearance-theme.js'
-import { getDesktopDshEngineState, startDesktopDshEngine } from './desktop-engine-store.js'
+import { getDesktopDshEngineState, startDesktopDshEngine, useDesktopDshEngine } from './desktop-engine-store.js'
 import {
   ArkoDelegatedHandoffCardView,
   ArkoUnifiedSwitcherDrawer,
@@ -547,6 +548,15 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     ? `${authSnapshot.auth.environment}:${String(profileUserId)}` : undefined
   const harnessActivity = useHarnessActivity(accountKey)
   const unifiedWorkrooms = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
+  const desktopEngine = useDesktopDshEngine()
+  const prevEngineStatusRef = useRef(desktopEngine.status)
+  useEffect(() => {
+    const prev = prevEngineStatusRef.current
+    prevEngineStatusRef.current = desktopEngine.status
+    if (accountKey && desktopEngine.status === 'ready' && prev !== 'ready') {
+      void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+    }
+  }, [accountKey, desktopEngine.status])
   const [localReady, setLocalReady] = useState(() => typeof document !== 'undefined' && isLocalHarnessReady(profileUserId, accountKey))
   const [visitStartMillis, setVisitStartMillis] = useState(() => (accountKey !== undefined ? arkoHomeVisitClock.start(accountKey) : Date.now()))
   const lastVisitRevisionRef = useRef(visitRevision)
@@ -1595,11 +1605,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         createdAtMillis: createdAtMillis + 1,
       }])
       scrollToBottom()
+      if (homeMode) arkmeUi.showArko()
       await submitTurn(turn)
     } finally {
       sendInFlightRef.current = false
     }
-  }, [accountKey, cancelWindowRead, composerDraftKey, destination, localHandoffBusy, messages, profileUserId, scrollToBottom, sendDisabled, session, submitTurn])
+  }, [accountKey, cancelWindowRead, composerDraftKey, destination, homeMode, localHandoffBusy, messages, profileUserId, scrollToBottom, sendDisabled, session, submitTurn])
 
   const selectModel = useCallback(async (routeKey: string) => {
     if (selectingModel || accountKey === undefined) return false
@@ -1654,6 +1665,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [clearing, pendingTurn, scrollToBottom, sending])
 
   const displayName = arkoPresentationName(profile)
+  const effectiveLocalReady = desktopEngine.upright ? desktopEngine.status === 'ready' : localReady
   const localDesktopName = unifiedWorkrooms.snapshot.localDesktopName
   const onlineRemoteCount = unifiedWorkrooms.snapshot.desktopTargets.filter(target => !target.local && target.online).length
   const composerPlaceholder = isRemoteDestination
@@ -1784,7 +1796,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   ), [unifiedWorkrooms.snapshot.cloudItems])
 
   const pinnedSwitcher = uiView.arkoSwitcherPinned === true
-  const showSwitcherDrawer = pinnedSwitcher || switcherOpen
+  const showSwitcherDrawer = surfaceStage !== 'home' && (pinnedSwitcher || switcherOpen)
   const splitWorkroom = surfaceStage !== 'home' ? uiView.arkoSplitWorkroom : undefined
 
   useEffect(() => {
@@ -1872,20 +1884,23 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         }}
       />
       <div style={styles.tools}>
-        {homeMode && <ArkoDestinationPicker
+        <ArkoDestinationPicker
           destination={destination}
-          localReady={localReady}
+          localReady={effectiveLocalReady}
           {...(localDesktopName ? { localDesktopName } : {})}
           disabled={interactionLocked || messageActions.selecting}
           remoteDesktopTargets={unifiedWorkrooms.snapshot.desktopTargets}
           onChange={next => { setDestination(next); setError('') }}
+          onOpenMenu={() => {
+            if (accountKey) void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+          }}
           onOpenDshEngine={() => { arkmeUi.showHarness() }}
           onOpenRemoteDesktop={target => {
             const match = unifiedWorkrooms.desktopWorkrooms.find(item => item.runtimeRef === target.runtimeRef)
             if (match) openDesktopWorkroom(match)
             else arkmeUi.showHarness()
           }}
-        />}
+        />
         {!isDesktopDestination && <ArkmeComposerToolButton ref={addButtonRef} aria-label={tr('添加内容')} aria-haspopup="menu" aria-expanded={addMenuOpen}
           disabled={inputDisabled || messageActions.selecting} onPointerDown={event => event.stopPropagation()} onClick={() => setAddMenuOpen(value => !value)}>
           <ArkmeComposerPlusIcon />
@@ -2000,8 +2015,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       displayName={displayName}
       floating={!pinnedSwitcher}
       pinned={pinnedSwitcher}
-      activeHome={surfaceStage === 'home'}
-      activeMain={surfaceStage !== 'home'}
+      activeHome={false}
+      activeMain={true}
       activeThreadSessionId={undefined}
       entries={unifiedWorkrooms.switcherEntries}
       loading={unifiedWorkrooms.snapshot.cloudLoading}
@@ -2046,16 +2061,13 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       [data-arko-located=true] .arkme-timed-bubble { outline: 2px solid ${arkmeTheme.accent}; outline-offset: 2px; }
     `}</style>
     {surfaceStage === 'home' ? <>
-      <header data-arkme-owned="arko-home-header" data-arkme-window-drag-region="conversation" style={styles.homeTopBar}>
-        {switcherToggleButton}
-        {workroomStripNode}
-      </header>
+      <header data-arkme-owned="arko-home-header" data-arkme-window-drag-region="conversation" style={styles.homeTopBar} />
       <div style={styles.homeCanvas} data-arkme-arko-home-canvas="true">
         <div style={styles.homeColumn}>
           <ArkoHomeHero
             displayName={displayName}
             accountKey={accountKey}
-            localReady={localReady}
+            localReady={effectiveLocalReady}
             {...(localDesktopName ? { localDesktopName } : {})}
             onlineRemoteCount={onlineRemoteCount}
             onOpenDshEngine={() => { arkmeUi.showHarness() }}
@@ -2086,6 +2098,33 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       </span>
       {workroomStripNode}
       {accountKey !== undefined && switcherToggleButton}
+      <button
+        type="button"
+        data-arkme-feedback="neutral"
+        data-arkme-return-arko-home="true"
+        aria-label={tr('回到 Arko 首页')}
+        title={tr('回到 Arko 首页 (Esc)')}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 5,
+          height: 30,
+          padding: '0 10px',
+          border: `1px solid ${arkmeTheme.borderSoft}`,
+          borderRadius: 9,
+          background: arkmeTheme.input,
+          color: arkmeTheme.text,
+          font: 'inherit',
+          fontSize: 12,
+          fontWeight: 500,
+          cursor: 'pointer',
+          flex: 'none',
+        }}
+        onClick={openHomeReset}
+      >
+        <House size={14} aria-hidden />
+        <span>{tr('首页')}</span>
+      </button>
       <ArkmeArkoHistoryTools key={accountKey} accountScope={accountKey ?? ''} name={displayName} host={shellRef}
         detailOpen={detailMessage !== undefined || linkedRecord !== undefined}
         disabled={sendDisabled || messageActions.selecting} clearDisabled={messageActions.selecting || loading || interactionLocked || clearing || session === undefined}

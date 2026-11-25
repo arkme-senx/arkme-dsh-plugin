@@ -568,20 +568,26 @@ export function ArkoDestinationPicker({
   destination,
   localReady,
   localDesktopName,
+  primaryCloudLabel,
+  primaryCloudDesc,
   disabled,
   remoteDesktopTargets,
   onChange,
   onOpenRemoteDesktop,
   onOpenDshEngine,
+  onOpenMenu,
 }: {
   destination: ArkoHomeDestination
   localReady: boolean
   localDesktopName?: string
+  primaryCloudLabel?: string
+  primaryCloudDesc?: string
   disabled?: boolean
   remoteDesktopTargets?: readonly ArkoDesktopTarget[]
   onChange(next: ArkoHomeDestination): void
   onOpenRemoteDesktop?(target: ArkoDesktopTarget): void
   onOpenDshEngine?(): void
+  onOpenMenu?(): void
 }) {
   useArkmeLocale()
   const engine = useDesktopDshEngine()
@@ -619,6 +625,8 @@ export function ArkoDestinationPicker({
     .filter(target => !target.local)
     .sort((left, right) => Number(right.online) - Number(left.online) || left.desktopName.localeCompare(right.desktopName))
   const effectiveLocalReady = !isWebMode && (engine.upright ? engine.status === 'ready' : localReady)
+  const onlineDesktopCount = (effectiveLocalReady ? 1 : 0)
+    + peerDesktops.filter(target => target.online).length
   const localStatusText = isWebMode
     ? tr('需桌面端')
     : engine.upright
@@ -642,7 +650,7 @@ export function ArkoDestinationPicker({
     ? destination.desktopName
     : isThread
     ? tr('新开分支')
-    : tr('主对话')
+    : (primaryCloudLabel || tr('主对话'))
 
   return <div ref={wrapRef} style={styles.destWrap}>
     <button
@@ -656,7 +664,11 @@ export function ArkoDestinationPicker({
       style={{ ...styles.destButton, ...(isLocal || isRemote || isThread ? styles.destButtonLocal : {}), ...(disabled ? { opacity: 0.55 } : {}) }}
       onClick={event => {
         event.stopPropagation()
-        setOpen(value => !value)
+        setOpen(value => {
+          const next = !value
+          if (next) onOpenMenu?.()
+          return next
+        })
       }}
     >
       {isLocal || isRemote ? <Laptop size={13} weight="bold" aria-hidden />
@@ -665,6 +677,21 @@ export function ArkoDestinationPicker({
       <span style={{ maxWidth: 168, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{triggerLabel}</span>
       {isLocal && <span style={{ ...styles.statusDot, background: localDotColor }} aria-hidden />}
       {isRemote && <span style={{ ...styles.statusDot, background: '#20c66a' }} aria-hidden />}
+      {!isLocal && !isRemote && onlineDesktopCount > 0 && <span
+        data-arkme-arko-online-devices={onlineDesktopCount}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 3,
+          fontSize: 11,
+          color: '#189c52',
+          fontWeight: 500,
+          marginLeft: 1,
+        }}
+      >
+        <span style={{ ...styles.statusDot, background: '#20c66a' }} aria-hidden />
+        <span>{tr('{v0}台电脑', { v0: String(onlineDesktopCount) })}</span>
+      </span>}
       <CaretDown size={10} aria-hidden />
     </button>
     {open && <div role="menu" aria-label={tr('在哪里进行')} style={{ ...styles.destMenu, width: 292 }}>
@@ -682,8 +709,8 @@ export function ArkoDestinationPicker({
       >
         <Cloud size={15} style={{ marginTop: 2, flex: 'none' }} aria-hidden />
         <span style={styles.destOptionCopy}>
-          <span style={styles.destOptionTitle}>{tr('主对话（云端）')}</span>
-          <span style={styles.destOptionDesc}>{tr('唯一连续对话流，跨手机与桌面同步个人记忆')}</span>
+          <span style={styles.destOptionTitle}>{primaryCloudLabel ? `${primaryCloudLabel}（云端）` : tr('主对话（云端）')}</span>
+          <span style={styles.destOptionDesc}>{primaryCloudDesc || tr('唯一连续对话流，跨手机与桌面同步个人记忆')}</span>
         </span>
       </button>
       <button
