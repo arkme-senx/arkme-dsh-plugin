@@ -166,7 +166,7 @@ export class MiniAppBridgeClient {
         method === 'mp.ai.complete'
           ? Math.max(this.requestTimeoutMs, 70_000)
           : (
-              method === 'mp.media.pickImage' ||
+              method.startsWith('mp.media.') ||
               method === 'mp.data.arrangement.delete' ||
               method === 'mp.data.arrangement.update' ||
               method === 'mp.data.arrangement.transition' ||

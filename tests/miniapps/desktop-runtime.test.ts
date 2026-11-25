@@ -335,4 +335,134 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     })
     expect((clearAttempt.reply?.result as { ok: boolean })?.ok).toBe(false)
   })
+
+  it('enforces media:* grants and returns bridge_unsupported (never method_not_found) on desktop preview for all 5 mp.media.* methods', async () => {
+    const distDir = makeTempDir('arkme-mp-media-')
+    mkdirSync(distDir, { recursive: true })
+    writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '语音拍照记录',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '测试桌面端 media 权限与降级契约',
+      entry: 'index.html',
+      icon: 'icon.png',
+      storage: { schema_version: 1 },
+      permissions: [
+        { scope: 'media:pick', required: false, default_range: 'created_by_app', reason: '选取图片或视频' },
+        { scope: 'media:camera', required: false, default_range: 'created_by_app', reason: '拍照或扫码' },
+        { scope: 'media:microphone', required: false, default_range: 'created_by_app', reason: '录制语音' },
+      ],
+      allowed_external_urls: [],
+    }))
+    writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><html><body>Media Test</body></html>')
+    writeFileSync(path.join(distDir, 'icon.png'), Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
+
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34569,
+    })
+    activeRuntimes.push(runtime)
+    const session = await runtime.openLocal({ distDir })
+
+    const methods = [
+      'mp.media.pickImage',
+      'mp.media.pickVideo',
+      'mp.media.takePhoto',
+      'mp.media.scanCode',
+      'mp.media.recordAudio',
+    ] as const
+
+    // 1. Before grant -> permission_denied for all 5
+    for (const method of methods) {
+      const denied = await runtime.handleBridgeCall({
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: `deny-${method}`, source: 'web', target: 'host', method, params: {} },
+      })
+      const result = denied.reply?.result as { ok: boolean; error?: { code: string } }
+      expect(result.ok).toBe(false)
+      expect(result.error?.code).toBe('permission_denied')
+    }
+
+    // 2. Confirm all 3 media scopes -> deterministic bridge_unsupported with unsupported_on_desktop meta
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'media:pick', range: 'created_by_app' },
+        { scope: 'media:camera', range: 'created_by_app' },
+        { scope: 'media:microphone', range: 'created_by_app' },
+      ],
+    })
+    for (const method of methods) {
+      const res = await runtime.handleBridgeCall({
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: `unsup-${method}`, source: 'web', target: 'host', method, params: {} },
+      })
+      const result = res.reply?.result as { ok: boolean; error?: { code: string; message: string }; meta?: Record<string, unknown> }
+      expect(result.ok).toBe(false)
+      expect(result.error?.code).toBe('bridge_unsupported')
+      expect(result.error?.message).toContain(method)
+      expect(result.meta?.reason).toBe('unsupported_on_desktop')
+      expect(result.meta?.platform).toBe('desktop-preview')
+    }
+  })
+
+  it('guards waitCollectionChanges by session/grant state, clamps timeout, and forwards AbortSignal to events/wait', async () => {
+    const extId = 'mp-fedcba9876543210fedcba9876543210'
+    const extensionPost = vi.fn(async (endpoint: string) => {
+      if (endpoint === '/api/v1/miniapps/collection/events/wait') {
+        return { changed: true, latest_seq: 9, collections: ['expenses'] }
+      }
+      return { ok: true }
+    })
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: extensionPost as never,
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34570,
+    })
+    activeRuntimes.push(runtime)
+    const distDir = makeTempDir('arkme-mp-wait-')
+    writeSampleMiniApp(distDir, 1)
+
+    // 1. Unknown session -> inactive, never hits upstream
+    const missing = await runtime.waitCollectionChanges({ sessionId: 'missing', lastKnownSeq: 3 })
+    expect(missing).toEqual({ changed: false, latest_seq: 3, active: false })
+    expect(extensionPost).not.toHaveBeenCalled()
+
+    // 2. Unconfirmed published session -> inactive, never hits upstream
+    const session = await runtime.openLocal({ distDir, extensionId: extId })
+    const beforeGrant = await runtime.waitCollectionChanges({ sessionId: session.sessionId, lastKnownSeq: 2 })
+    expect(beforeGrant).toEqual({ changed: false, latest_seq: 2, active: false })
+    expect(extensionPost).not.toHaveBeenCalled()
+
+    // 3. Confirmed with storage:private -> forwards clamped timeout + AbortSignal
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'arrangement:read', range: 'all' },
+      ],
+    })
+    const ac = new AbortController()
+    const res = await runtime.waitCollectionChanges({
+      sessionId: session.sessionId,
+      lastKnownSeq: 4,
+      timeoutMs: 99_999,
+      signal: ac.signal,
+    })
+    expect(res).toEqual({ changed: true, latest_seq: 9, collections: ['expenses'], active: true })
+    expect(extensionPost).toHaveBeenCalledWith(
+      '/api/v1/miniapps/collection/events/wait',
+      expect.objectContaining({
+        extension_id: extId,
+        last_known_seq: 4,
+        timeout_ms: 25_000,
+      }),
+      ac.signal,
+    )
+  })
 })

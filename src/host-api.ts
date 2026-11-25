@@ -3575,6 +3575,24 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
     }
+    case 'miniapps.desktop.wait-changes': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const rawSeq = numberParam(params, 'lastKnownSeq', 0)
+      const lastKnownSeq = Number.isFinite(rawSeq) && rawSeq > 0 ? Math.trunc(rawSeq) : 0
+      const rawTimeout = numberParam(params, 'timeoutMs', 20_000)
+      const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(25_000, Math.max(1_000, Math.trunc(rawTimeout)))
+        : 20_000
+      return await miniAppDesktopRuntime.waitCollectionChanges({
+        sessionId,
+        lastKnownSeq,
+        timeoutMs,
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+      })
+    }
     case 'miniapps.desktop.open': {
       if (!miniAppDesktopRuntime) {
         throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)

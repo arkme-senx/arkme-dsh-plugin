@@ -27,6 +27,9 @@ export interface ArkmeMiniAppPlayerModalProps {
   onClose: () => void
 }
 
+const PUBLISHED_MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
+const COLLECTION_WAIT_TIMEOUT_MS = 20_000
+
 const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean }> = {
   'storage:private': { title: '小程序私有存储' },
   'arrangement:read': { title: '读取安排' },
@@ -36,7 +39,9 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean }> = {
   'topic:read': { title: '读取个人主题列表' },
   'record:read': { title: '读取快记内容' },
   'record:write': { title: '创建快记内容' },
-  'media:pick': { title: '选择本地图片' },
+  'media:pick': { title: '选择本地图片或短视频' },
+  'media:camera': { title: '使用相机拍照或扫码' },
+  'media:microphone': { title: '录制语音' },
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -266,7 +271,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
     for (const p of session.permissions) {
       init[p.scope] = {
-        enabled: true,
+        enabled: p.required,
         // Default to narrowest range (`created_by_app`) unless user explicitly widens to `all`
         range: p.default_range === 'all' ? 'all' : 'created_by_app',
       }
@@ -279,6 +284,8 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
+  const lastKnownCollectionSeqRef = useRef<number>(0)
+  const observedCollectionSessionIdRef = useRef<string>(session.sessionId)
 
   const showToast = (message: string) => {
     setToast(message)
@@ -293,10 +300,12 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     setPendingConfirm(undefined)
     pendingConfirmRef.current = undefined
     setGrantError('')
+    lastKnownCollectionSeqRef.current = 0
+    observedCollectionSessionIdRef.current = session.sessionId
     const next: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
     for (const p of session.permissions) {
       next[p.scope] = {
-        enabled: true,
+        enabled: p.required,
         range: p.default_range === 'all' ? 'all' : 'created_by_app',
       }
     }
@@ -354,6 +363,17 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         const result = res.reply.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
         const ok = result?.ok !== false
         const err = result?.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : undefined
+        if (ok && method.startsWith('mp.collection.')) {
+          const dataObj = result?.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined
+          const latestSeq = dataObj?.latest_seq
+          if (typeof latestSeq === 'number' && Number.isFinite(latestSeq) && latestSeq >= 0) {
+            if (method === 'mp.collection.sync' && dataObj?.full_resync_required === true) {
+              lastKnownCollectionSeqRef.current = Math.trunc(latestSeq)
+            } else {
+              lastKnownCollectionSeqRef.current = Math.max(lastKnownCollectionSeqRef.current, Math.trunc(latestSeq))
+            }
+          }
+        }
         pushDiag({
           method,
           ok,
@@ -449,12 +469,127 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     }
   }, [activeSession.sessionId, confirmBusy, onClose, pendingConfirm, shareUrl])
 
+  const hasStoragePrivateGrant = activeSession.grantedPermissions.some((g) => g.scope === 'storage:private')
+
+  useEffect(() => {
+    if (!activeSession.grantsConfirmed || !hasStoragePrivateGrant || !PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) {
+      return
+    }
+    const observedSessionId = activeSession.sessionId
+    if (observedCollectionSessionIdRef.current !== observedSessionId) {
+      observedCollectionSessionIdRef.current = observedSessionId
+      lastKnownCollectionSeqRef.current = 0
+    }
+    let cancelled = false
+    const controller = new AbortController()
+    let retryTimer: number | undefined
+    let consecutiveErrors = 0
+
+    const sleepAbortable = (ms: number): Promise<void> => new Promise((resolve) => {
+      if (cancelled || controller.signal.aborted) {
+        resolve()
+        return
+      }
+      const onAbort = () => {
+        if (retryTimer !== undefined) {
+          window.clearTimeout(retryTimer)
+          retryTimer = undefined
+        }
+        resolve()
+      }
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined
+        controller.signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+    })
+
+    const runLoop = async () => {
+      while (!cancelled && !controller.signal.aborted) {
+        const startedAt = Date.now()
+        try {
+          const waitRes = await callArkme<{
+            changed: boolean
+            latest_seq: number
+            collections?: string[]
+            full_resync_required?: boolean
+            active?: boolean
+          }>(
+            'miniapps.desktop.wait-changes',
+            {
+              sessionId: observedSessionId,
+              lastKnownSeq: lastKnownCollectionSeqRef.current,
+              timeoutMs: COLLECTION_WAIT_TIMEOUT_MS,
+            },
+            controller.signal,
+          )
+          if (cancelled || controller.signal.aborted) break
+          if (waitRes?.active === false) break
+          consecutiveErrors = 0
+          if (typeof waitRes?.latest_seq === 'number' && Number.isFinite(waitRes.latest_seq) && waitRes.latest_seq >= 0) {
+            const nextSeq = Math.trunc(waitRes.latest_seq)
+            if (waitRes.full_resync_required === true) {
+              lastKnownCollectionSeqRef.current = nextSeq
+            } else if (nextSeq > lastKnownCollectionSeqRef.current) {
+              lastKnownCollectionSeqRef.current = nextSeq
+            }
+          }
+          if (waitRes?.changed === true) {
+            const cols = Array.isArray(waitRes.collections)
+              ? waitRes.collections.filter((c): c is string => typeof c === 'string')
+              : []
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                __arkme_miniapp_bridge_res__: true,
+                sessionId: observedSessionId,
+                reply: {
+                  v: 1,
+                  type: 'event',
+                  source: 'host',
+                  target: 'web',
+                  event: 'data.changed',
+                  payload: {
+                    category: 'collection',
+                    entity_uids: cols,
+                    collections: cols,
+                    latest_seq: lastKnownCollectionSeqRef.current,
+                    ...(waitRes.full_resync_required === true ? { full_resync_required: true } : {}),
+                  },
+                },
+              },
+              '*',
+            )
+          } else if (Date.now() - startedAt < 500) {
+            // Prevent tight polling if upstream returns an immediate non-change response
+            await sleepAbortable(1_500)
+          }
+        } catch {
+          if (cancelled || controller.signal.aborted) break
+          consecutiveErrors += 1
+          const backoffMs = Math.min(10_000, 1_000 * (2 ** Math.min(consecutiveErrors - 1, 3)))
+          await sleepAbortable(backoffMs)
+        }
+      }
+    }
+
+    void runLoop()
+    return () => {
+      cancelled = true
+      controller.abort()
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+    }
+  }, [activeSession.sessionId, activeSession.extensionId, activeSession.grantsConfirmed, hasStoragePrivateGrant])
+
   const handleConfirmGrants = async () => {
     setGrantError('')
     setGrantBusy(true)
     try {
       const grants: DesktopMiniAppGrantInput[] = activeSession.permissions
-        .filter((p) => p.required || selectedGrants[p.scope]?.enabled !== false)
+        .filter((p) => p.required || selectedGrants[p.scope]?.enabled === true)
         .map((p) => ({
           scope: p.scope,
           range: selectedGrants[p.scope]?.range === 'all' ? 'all' : 'created_by_app',
@@ -578,7 +713,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               )}
               {activeSession.permissions.map((perm) => {
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
-                const state = selectedGrants[perm.scope] ?? { enabled: true, range: 'created_by_app' as const }
+                const state = selectedGrants[perm.scope] ?? { enabled: perm.required, range: 'created_by_app' as const }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:')
                 return (
                   <div key={perm.scope} style={styles.consentCard}>

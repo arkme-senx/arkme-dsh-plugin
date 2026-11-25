@@ -163,6 +163,14 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.arrangement.delete': 'arrangement:delete',
 }
 
+const DESKTOP_UNSUPPORTED_MEDIA_MESSAGES: Record<string, string> = {
+  'mp.media.pickImage': '桌面端预览暂不支持系统相册选图（mp.media.pickImage），请在即我 iOS App 真机体验',
+  'mp.media.pickVideo': '桌面端预览暂不支持系统视频选取（mp.media.pickVideo），请在即我 iOS App 真机体验',
+  'mp.media.takePhoto': '桌面端预览不支持移动端相机拍照（mp.media.takePhoto），请在即我 iOS App 真机体验',
+  'mp.media.recordAudio': '桌面端预览不支持移动端语音录制与转写（mp.media.recordAudio），请在即我 iOS App 真机体验',
+  'mp.media.scanCode': '桌面端预览不支持移动端扫码（mp.media.scanCode），请在即我 iOS App 真机体验',
+}
+
 /** Aligned with `arkme.theme.v1` (`MiniAppThemeBridge.swift`). */
 const DEFAULT_THEME_TOKENS = {
   page: '#F7F8FA',
@@ -527,6 +535,7 @@ function buildDesktopBridgeScript(sessionId: string): string {
   function defaultTimeoutFor(method) {
     if (method === 'mp.ai.complete') return AI_TIMEOUT_MS;
     if (
+      method.indexOf('mp.media.') === 0 ||
       method === 'mp.data.arrangement.delete' ||
       method === 'mp.data.arrangement.update' ||
       method === 'mp.data.arrangement.transition' ||
@@ -1187,6 +1196,15 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
+    const unsupportedMediaMessage = DESKTOP_UNSUPPORTED_MEDIA_MESSAGES[method]
+    if (unsupportedMediaMessage) {
+      return errReply('bridge_unsupported', unsupportedMediaMessage, {
+        platform: 'desktop-preview',
+        reason: 'unsupported_on_desktop',
+        requires_mobile_ios: true,
+      })
+    }
+
     const operationId = METHOD_TO_OPERATION_ID[method]
     if (operationId) {
       if (!MINIAPP_ID_RE.test(session.extensionId)) {
@@ -1637,23 +1655,33 @@ export class ArkmeDesktopMiniAppRuntime {
     lastKnownSeq: number
     timeoutMs?: number
     signal?: AbortSignal
-  }): Promise<{ changed: boolean; latest_seq: number; collections?: string[]; full_resync_required?: boolean }> {
+  }): Promise<{ changed: boolean; latest_seq: number; collections?: string[]; full_resync_required?: boolean; active?: boolean }> {
     const session = this.sessions.get(input.sessionId)
+    const safeLastKnownSeq = Number.isFinite(input.lastKnownSeq) && input.lastKnownSeq > 0 ? Math.trunc(input.lastKnownSeq) : 0
     if (!session || !MINIAPP_ID_RE.test(session.extensionId)) {
-      return { changed: false, latest_seq: input.lastKnownSeq }
+      return { changed: false, latest_seq: safeLastKnownSeq, active: false }
     }
     if (!session.grantsConfirmed || !session.grantedPermissions.some((g) => g.scope === 'storage:private')) {
-      return { changed: false, latest_seq: input.lastKnownSeq }
+      return { changed: false, latest_seq: safeLastKnownSeq, active: false }
     }
-    return await this.options.extensionPost(
+    const clampedTimeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? Math.min(25_000, Math.max(1_000, Math.trunc(input.timeoutMs)))
+      : undefined
+    const res = await this.options.extensionPost<{
+      changed: boolean
+      latest_seq: number
+      collections?: string[]
+      full_resync_required?: boolean
+    }>(
       '/api/v1/miniapps/collection/events/wait',
       {
         installation_id: session.installationId,
         extension_id: session.extensionId,
-        last_known_seq: Math.max(0, input.lastKnownSeq),
-        ...(typeof input.timeoutMs === 'number' ? { timeout_ms: input.timeoutMs } : {}),
+        last_known_seq: safeLastKnownSeq,
+        ...(clampedTimeoutMs !== undefined ? { timeout_ms: clampedTimeoutMs } : {}),
       },
       input.signal,
     )
+    return { ...res, active: true }
   }
 }

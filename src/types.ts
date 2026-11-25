@@ -5309,6 +5309,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
   | 'miniapps.desktop.bridge'
+  | 'miniapps.desktop.wait-changes'
   | 'extensions.delete'
   | 'extensions.updates'
   | 'extensions.install.preview'
