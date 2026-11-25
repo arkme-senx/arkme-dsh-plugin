@@ -471,4 +471,64 @@ describe('Phase 4 — Multi-Computer DSH Naming & Direct Selection', () => {
     expect(calls.some(item => item.operation === 'arko.ask' && item.params.sessionId === 555)).toBe(false)
     expect(arkmeUi.getViewSnapshot().arkoThreadSessionId).toBe(888)
   })
+
+  it('deduplicates stale offline runtimes while preserving distinct computers with real sessions or placeholder names', () => {
+    const merged = mergeDesktopTargets({
+      contractVersion: 1,
+      localRuntimeRef: 'rt-local',
+      localDesktopName: 'ts’s MacBook Pro',
+      items: [
+        { runtimeRef: 'rt-local', desktopRef: 'd-local', desktopName: 'ts’s MacBook Pro', runtimeName: 'web:1', presence: 'online', online: true, local: true, sameDesktop: true, capabilities: [], workspaces: [] },
+        { runtimeRef: 'rt-air-on', desktopRef: 'd-air', desktopName: 'aits2deMacBook-Air.local', runtimeName: 'web:2', presence: 'online', online: true, local: false, sameDesktop: false, capabilities: [], workspaces: [] },
+        // Same desktopRef offline duplicate -> collapsed
+        { runtimeRef: 'rt-air-stale', desktopRef: 'd-air', desktopName: 'aits2deMacBook-Air.local', runtimeName: 'web:old', presence: 'offline', online: false, local: false, sameDesktop: false, capabilities: [], workspaces: [] },
+        // Different desktopRef, same name, 0 sessions -> stale dev registration, collapsed
+        { runtimeRef: 'rt-air-stale-empty', desktopRef: 'd-air-legacy', desktopName: 'aits2deMacBook-Air.local', runtimeName: 'web:legacy', presence: 'offline', online: false, local: false, sameDesktop: false, capabilities: [], workspaces: [] },
+        // Different desktopRef, same name, HAS real synced session -> preserved!
+        { runtimeRef: 'rt-air-real-peer', desktopRef: 'd-air-other', desktopName: 'aits2deMacBook-Air.local', runtimeName: 'web:peer', presence: 'offline', online: false, local: false, sameDesktop: false, capabilities: [], workspaces: [] },
+        // Two offline stale registrations with same desktopName & 0 sessions -> keep 1
+        { runtimeRef: 'rt-old-1', desktopRef: 'd-old-1', desktopName: 'aits3deMacBook-Air.local', runtimeName: 'web:a', presence: 'offline', online: false, local: false, sameDesktop: false, capabilities: [], workspaces: [] },
+        { runtimeRef: 'rt-old-2', desktopRef: 'd-old-2', desktopName: 'aits3deMacBook-Air.local', runtimeName: 'web:b', presence: 'offline', online: false, local: false, sameDesktop: false, capabilities: [], workspaces: [] },
+        // Distinct computers with generic placeholder name '未命名电脑' -> both preserved
+        { runtimeRef: 'rt-unnamed-1', desktopRef: 'd-un-1', desktopName: '未命名电脑', runtimeName: 'web:u1', presence: 'offline', online: false, local: false, sameDesktop: false, capabilities: [], workspaces: [] },
+        { runtimeRef: 'rt-unnamed-2', desktopRef: 'd-un-2', desktopName: '未命名电脑', runtimeName: 'web:u2', presence: 'offline', online: false, local: false, sameDesktop: false, capabilities: [], workspaces: [] },
+      ],
+    }, [
+      // Session-derived fallback without desktopRef matching online name -> collapsed
+      { runtimeRef: 'rt-session-fallback', desktopName: 'aits2deMacBook-Air.local', local: false, online: false },
+    ], [
+      {
+        key: 'rt-air-real-peer:s1',
+        runtimeRef: 'rt-air-real-peer',
+        sessionRef: 's1',
+        title: '历史任务',
+        desktopName: 'aits2deMacBook-Air.local',
+        local: false,
+        sameDesktop: false,
+        online: false,
+        status: 'completed',
+        unread: false,
+        updatedAtMillis: 1000,
+      },
+    ])
+
+    expect(merged.targets.map(item => `${item.runtimeRef}:${item.desktopName}:${item.online ? 'on' : 'off'}`)).toEqual([
+      'rt-local:ts’s MacBook Pro:on',
+      'rt-air-on:aits2deMacBook-Air.local:on',
+      'rt-air-real-peer:aits2deMacBook-Air.local:off',
+      'rt-old-1:aits3deMacBook-Air.local:off',
+      'rt-unnamed-1:未命名电脑:off',
+      'rt-unnamed-2:未命名电脑:off',
+    ])
+
+    // When desktopsList is unavailable, two same-named offline targets that both have real synced sessions are both preserved
+    const fallbackMerged = mergeDesktopTargets(undefined, [
+      { runtimeRef: 'rt-a', desktopName: 'MacBook', local: false, online: false },
+      { runtimeRef: 'rt-b', desktopName: 'MacBook', local: false, online: false },
+    ], [
+      { key: 'rt-a:s1', runtimeRef: 'rt-a', sessionRef: 's1', title: '任务A', desktopName: 'MacBook', local: false, sameDesktop: false, online: false, status: 'completed', unread: false, updatedAtMillis: 1000 },
+      { key: 'rt-b:s2', runtimeRef: 'rt-b', sessionRef: 's2', title: '任务B', desktopName: 'MacBook', local: false, sameDesktop: false, online: false, status: 'completed', unread: false, updatedAtMillis: 900 },
+    ])
+    expect(fallbackMerged.targets.map(item => item.runtimeRef)).toEqual(['rt-a', 'rt-b'])
+  })
 })

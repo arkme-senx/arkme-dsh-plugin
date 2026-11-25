@@ -163,11 +163,40 @@ export function mergeDesktopTargets(
     }
   }
 
-  const targets = [...byRuntime.values()].sort((left, right) => {
+  const sortedRaw = [...byRuntime.values()].sort((left, right) => {
     if (left.local !== right.local) return left.local ? -1 : 1
     if (left.online !== right.online) return left.online ? -1 : 1
+    if ((left.sessionCount ?? 0) !== (right.sessionCount ?? 0)) return (right.sessionCount ?? 0) - (left.sessionCount ?? 0)
     return left.desktopName.localeCompare(right.desktopName)
   })
+
+  // Keep every local and live online runtime. For offline runtimes:
+  // 1) Always deduplicate by reliable `desktopRef`.
+  // 2) Only collapse by non-placeholder `desktopName` when the offline entry
+  //    lacks a `desktopRef` (session-derived fallback) or is an empty 0-session
+  //    stale registration; distinct computers with real synced sessions or
+  //    placeholder names are always preserved.
+  const PLACEHOLDER_NAMES = new Set(['未命名电脑', '远程电脑', '本机电脑', ''])
+  const seenDesktopRefs = new Set<string>()
+  const seenNamedComputers = new Set<string>()
+  const targets: ArkoDesktopTarget[] = []
+  for (const item of sortedRaw) {
+    const normName = item.desktopName.trim().toLowerCase()
+    const isSpecificName = !PLACEHOLDER_NAMES.has(normName)
+    if (item.local || item.online) {
+      if (item.desktopRef) seenDesktopRefs.add(item.desktopRef)
+      if (isSpecificName) seenNamedComputers.add(normName)
+      targets.push(item)
+      continue
+    }
+    if (item.desktopRef && seenDesktopRefs.has(item.desktopRef)) continue
+    // Never collapse an offline target that owns real synced sessions by name.
+    const collapsibleByName = (item.sessionCount ?? 0) === 0
+    if (isSpecificName && collapsibleByName && seenNamedComputers.has(normName)) continue
+    if (item.desktopRef) seenDesktopRefs.add(item.desktopRef)
+    if (isSpecificName) seenNamedComputers.add(normName)
+    targets.push(item)
+  }
 
   const localDesktopName = desktopsList?.localDesktopName?.trim()
     || targets.find(item => item.local)?.desktopName?.trim()
