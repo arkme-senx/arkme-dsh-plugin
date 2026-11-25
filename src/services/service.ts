@@ -712,6 +712,7 @@ export class ServiceRuntime {
       '/api/v1/audio/speaker-directory/summary', '/api/v1/audio/speaker-directory/list',
       '/api/v1/audio/speaker-directory/similar', '/api/v1/audio/speaker-directory/voice-samples',
     ]).has(path)) return true
+    if (baseUrl === this.config.intelligentBaseUrl && path === '/api/v1/agent/product-guide/query') return true
     return false
   }
 

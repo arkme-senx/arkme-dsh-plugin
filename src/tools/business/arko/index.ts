@@ -422,6 +422,42 @@ export const arkoModelsToolModule=defineArkmeCoreToolModule({
  create:(service:ArkmeArkoToolPort)=>defineTool({name:'arkme_arko_models',description:'Read published Arko model routes and their actual image input capability before selecting a model.',parameters:{},output:ARKO_OUTPUT,isConcurrencySafe:()=>true,
  async execute(_args,exec){return JSON.stringify(await service.arkoModelCatalog(exec.signal))}}),
 })
+export const arkoProductGuideToolModule = defineArkmeCoreToolModule({
+  meta: {
+    id: 'business.arko.product-guide.v1',
+    toolName: 'arkme_product_guide',
+    kind: 'business',
+    phase: 'core',
+    effect: 'read',
+    profiles: ['business', 'hybrid'],
+  },
+  create: (service: ArkmeArkoToolPort) => defineTool({
+    name: 'arkme_product_guide',
+    description: 'Read versioned Arkme / Arko product guide entries for the current desktop version or another platform (toc, lookup, whats_new). Use this before answering product usage, UI path, feature availability, or release-notes questions; never guess UI paths.',
+    parameters: {
+      mode: { type: 'string', enum: ['toc', 'lookup', 'whats_new'], description: 'toc, lookup (default), or whats_new' },
+      feature_ids: { type: 'array', items: { type: 'string' }, description: 'Up to 5 exact feature IDs from mode=toc (requests with >5 IDs are rejected).' },
+      keyword: { type: 'string', description: 'Search keyword for lookup mode when feature_ids are not yet known.' },
+      target_flavor: { type: 'string', enum: ['native_ios', 'flutter_android', 'native_android', 'desktop_dsh', 'harmony_native', 'web'], description: 'Optional cross-platform flavor.' },
+      limit: { type: 'integer', description: 'Optional 1-5 release entries for whats_new mode.' },
+    },
+    output: ARKO_OUTPUT,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const mode = typeof args.mode === 'string' && args.mode.trim() !== ''
+        ? args.mode.trim().toLowerCase() as import('../../../arko-product-guide-contract.js').ArkmeProductGuideMode
+        : undefined
+      const result = await service.arkoProductGuide({
+        ...(mode === undefined ? {} : { mode }),
+        ...(Array.isArray(args.feature_ids) ? { featureIds: args.feature_ids } : {}),
+        ...(typeof args.keyword === 'string' ? { keyword: args.keyword } : {}),
+        ...(typeof args.target_flavor === 'string' ? { targetFlavor: args.target_flavor } : {}),
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+      }, exec.signal)
+      return JSON.stringify(result, undefined, 2)
+    },
+  }),
+})
 export const arkoPendingToolModule=defineArkmeCoreToolModule({
  meta:{id:'business.arko.pending.v1',toolName:'arkme_arko_pending',kind:'business',phase:'core',effect:'read',profiles:['business','hybrid']},
  create:(service:ArkmeArkoToolPort)=>defineTool({name:'arkme_arko_pending',description:'Read unresolved Arko turns in the current account. To confirm one, call arkme_arko_ask with the original text, file_refs, model or reply target and client_turn_uid; never create a replacement turn.',parameters:{},output:ARKO_OUTPUT,isConcurrencySafe:()=>true,
@@ -480,7 +516,7 @@ export const arkoTimelineCacheToolModule = defineArkmeCoreToolModule({
 export const arkoToolModules = [
   arkoInteractionsToolModule, arkoInteractionOpenToolModule, arkoTimelineCacheToolModule,
   arkoLifecycleReadToolModule, arkoLifecycleChangeToolModule,
- arkoModelsToolModule,arkoPendingToolModule,
+ arkoModelsToolModule, arkoProductGuideToolModule, arkoPendingToolModule,
   arkoProfileToolModule,
   arkoHistoryToolModule,
   arkoSessionToolModule,

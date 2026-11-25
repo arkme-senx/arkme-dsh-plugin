@@ -163,6 +163,14 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.arrangement.delete': 'arrangement:delete',
 }
 
+const DESKTOP_UNSUPPORTED_MEDIA_MESSAGES: Record<string, string> = {
+  'mp.media.pickImage': '桌面端预览暂不支持系统相册选图（mp.media.pickImage），请在即我 iOS App 真机体验',
+  'mp.media.pickVideo': '桌面端预览暂不支持系统视频选取（mp.media.pickVideo），请在即我 iOS App 真机体验',
+  'mp.media.takePhoto': '桌面端预览不支持移动端相机拍照（mp.media.takePhoto），请在即我 iOS App 真机体验',
+  'mp.media.recordAudio': '桌面端预览不支持移动端语音录制与转写（mp.media.recordAudio），请在即我 iOS App 真机体验',
+  'mp.media.scanCode': '桌面端预览不支持移动端扫码（mp.media.scanCode），请在即我 iOS App 真机体验',
+}
+
 /** Aligned with `arkme.theme.v1` (`MiniAppThemeBridge.swift`). */
 const DEFAULT_THEME_TOKENS = {
   page: '#F7F8FA',
@@ -415,13 +423,108 @@ function buildDesktopBridgeScript(sessionId: string): string {
     return err;
   }
 
+  var pendingDataChangedOrder = [];
+  var pendingDataChangedByCategory = Object.create(null);
+
+  function clonePayload(entry) {
+    var out = Object.assign({}, entry);
+    if (Array.isArray(entry.collections)) out.collections = entry.collections.slice();
+    if (Array.isArray(entry.entity_uids)) out.entity_uids = entry.entity_uids.slice();
+    return out;
+  }
+
+  function mergeUniqueStrings(a, b) {
+    var seen = Object.create(null);
+    var out = [];
+    for (var i = 0; i < a.length; i += 1) {
+      if (typeof a[i] === 'string' && !seen[a[i]]) { seen[a[i]] = true; out.push(a[i]); }
+    }
+    for (var j = 0; j < b.length; j += 1) {
+      if (typeof b[j] === 'string' && !seen[b[j]]) { seen[b[j]] = true; out.push(b[j]); }
+    }
+    return out;
+  }
+
+  function mergePendingDataChanged(next) {
+    if (!next || typeof next !== 'object') return;
+    var cat = (typeof next.category === 'string' && next.category.trim() !== '') ? next.category.trim() : 'unknown';
+    var existing = pendingDataChangedByCategory[cat];
+    if (cat === 'collection') {
+      var nextCols = Array.isArray(next.collections) ? next.collections : (Array.isArray(next.entity_uids) ? next.entity_uids : []);
+      var nextSeq = typeof next.latest_seq === 'number' && isFinite(next.latest_seq) ? next.latest_seq : 0;
+      var nextFull = next.full_resync_required === true;
+      if (!existing) {
+        pendingDataChangedOrder.push(cat);
+        var created = Object.assign({}, next, {
+          category: 'collection',
+          collections: mergeUniqueStrings(nextCols, []),
+          entity_uids: mergeUniqueStrings(nextCols, []),
+          latest_seq: nextSeq
+        });
+        if (nextFull) created.full_resync_required = true;
+        else delete created.full_resync_required;
+        pendingDataChangedByCategory[cat] = created;
+        return;
+      }
+      var mergedCols = mergeUniqueStrings(existing.collections || [], nextCols);
+      var mergedFull = existing.full_resync_required === true || nextFull;
+      var mergedSeq = nextFull ? nextSeq : Math.max(existing.latest_seq || 0, nextSeq);
+      var updated = Object.assign({}, existing, next, {
+        category: 'collection',
+        collections: mergedCols,
+        entity_uids: mergedCols.slice(),
+        latest_seq: mergedSeq
+      });
+      if (mergedFull) updated.full_resync_required = true;
+      else delete updated.full_resync_required;
+      pendingDataChangedByCategory[cat] = updated;
+      return;
+    }
+
+    var nextUids = Array.isArray(next.entity_uids) ? next.entity_uids : [];
+    if (!existing) {
+      pendingDataChangedOrder.push(cat);
+      var nonCol = Object.assign({}, next);
+      if (typeof next.category === 'string' && next.category.trim() !== '') nonCol.category = cat;
+      if (Array.isArray(next.entity_uids)) nonCol.entity_uids = mergeUniqueStrings(nextUids, []);
+      pendingDataChangedByCategory[cat] = nonCol;
+      return;
+    }
+    var mergedUids = mergeUniqueStrings(existing.entity_uids || [], nextUids);
+    var updatedNonCol = Object.assign({}, existing, next);
+    if (typeof next.category === 'string' && next.category.trim() !== '') updatedNonCol.category = cat;
+    if (mergedUids.length > 0 || Array.isArray(existing.entity_uids) || Array.isArray(next.entity_uids)) {
+      updatedNonCol.entity_uids = mergedUids;
+    }
+    pendingDataChangedByCategory[cat] = updatedNonCol;
+  }
+
+  function snapshotPendingDataChanged() {
+    var list = [];
+    for (var i = 0; i < pendingDataChangedOrder.length; i += 1) {
+      var entry = pendingDataChangedByCategory[pendingDataChangedOrder[i]];
+      if (entry) list.push(clonePayload(entry));
+    }
+    return list;
+  }
+
+  function clearPendingDataChanged() {
+    pendingDataChangedOrder = [];
+    pendingDataChangedByCategory = Object.create(null);
+  }
+
   function handleIncoming(msg) {
     if (!msg || msg.v !== 1 || msg.source !== 'host') return;
     if (msg.type === 'event' || msg.type === 'capabilities') {
       var name = msg.type === 'event' ? (msg.event || msg.method || '') : (msg.method || 'capabilities.changed');
-      var set = listeners.get(name);
-      if (!set) return;
       var data = msg.type === 'event' ? (msg.payload || msg.params || {}) : (msg.params || {});
+      var set = listeners.get(name);
+      if (!set || set.size === 0) {
+        if (msg.type === 'event' && name === 'data.changed') {
+          mergePendingDataChanged(data);
+        }
+        return;
+      }
       set.forEach(function (fn) { try { fn(data); } catch (_) {} });
       return;
     }
@@ -463,7 +566,24 @@ function buildDesktopBridgeScript(sessionId: string): string {
       configurable: true,
       enumerable: true,
       get: function () { return dispatch; },
-      set: function (fn) { externalReceiver = typeof fn === 'function' ? fn : null; }
+      set: function (fn) {
+        externalReceiver = typeof fn === 'function' ? fn : null;
+        if (externalReceiver && pendingDataChangedOrder.length > 0) {
+          var replays = snapshotPendingDataChanged();
+          for (var i = 0; i < replays.length; i += 1) {
+            try {
+              externalReceiver({
+                v: 1,
+                type: 'event',
+                source: 'host',
+                target: 'web',
+                event: 'data.changed',
+                payload: replays[i]
+              });
+            } catch (_) {}
+          }
+        }
+      }
     });
   } catch (_) {
     window.__ARKME_BRIDGE_RECEIVE__ = dispatch;
@@ -527,6 +647,7 @@ function buildDesktopBridgeScript(sessionId: string): string {
   function defaultTimeoutFor(method) {
     if (method === 'mp.ai.complete') return AI_TIMEOUT_MS;
     if (
+      method.indexOf('mp.media.') === 0 ||
       method === 'mp.data.arrangement.delete' ||
       method === 'mp.data.arrangement.update' ||
       method === 'mp.data.arrangement.transition' ||
@@ -573,6 +694,17 @@ function buildDesktopBridgeScript(sessionId: string): string {
     var set = listeners.get(eventName);
     if (!set) { set = new Set(); listeners.set(eventName, set); }
     set.add(listener);
+    if (eventName === 'data.changed' && pendingDataChangedOrder.length > 0) {
+      var replays = snapshotPendingDataChanged();
+      clearPendingDataChanged();
+      Promise.resolve().then(function () {
+        if (!set.has(listener)) return;
+        for (var i = 0; i < replays.length; i += 1) {
+          if (!set.has(listener)) return;
+          try { listener(replays[i]); } catch (_) {}
+        }
+      });
+    }
     return function () { set.delete(listener); };
   }
 
@@ -899,6 +1031,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
   async openCloud(input: {
     extensionId: string
+    version?: string
     shareRef?: string
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
@@ -925,6 +1058,7 @@ export class ArkmeDesktopMiniAppRuntime {
       '/api/v1/extensions/resolve-install',
       {
         extension_id: extensionId,
+        ...(input.version?.trim() ? { version: input.version.trim() } : {}),
         ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
       },
       input.signal,
@@ -1185,6 +1319,15 @@ export class ArkmeDesktopMiniAppRuntime {
       } catch (error) {
         return errReply('upstream_unavailable', error instanceof Error ? error.message : String(error))
       }
+    }
+
+    const unsupportedMediaMessage = DESKTOP_UNSUPPORTED_MEDIA_MESSAGES[method]
+    if (unsupportedMediaMessage) {
+      return errReply('bridge_unsupported', unsupportedMediaMessage, {
+        platform: 'desktop-preview',
+        reason: 'unsupported_on_desktop',
+        requires_mobile_ios: true,
+      })
     }
 
     const operationId = METHOD_TO_OPERATION_ID[method]
@@ -1637,23 +1780,33 @@ export class ArkmeDesktopMiniAppRuntime {
     lastKnownSeq: number
     timeoutMs?: number
     signal?: AbortSignal
-  }): Promise<{ changed: boolean; latest_seq: number; collections?: string[]; full_resync_required?: boolean }> {
+  }): Promise<{ changed: boolean; latest_seq: number; collections?: string[]; full_resync_required?: boolean; active?: boolean }> {
     const session = this.sessions.get(input.sessionId)
+    const safeLastKnownSeq = Number.isFinite(input.lastKnownSeq) && input.lastKnownSeq > 0 ? Math.trunc(input.lastKnownSeq) : 0
     if (!session || !MINIAPP_ID_RE.test(session.extensionId)) {
-      return { changed: false, latest_seq: input.lastKnownSeq }
+      return { changed: false, latest_seq: safeLastKnownSeq, active: false }
     }
     if (!session.grantsConfirmed || !session.grantedPermissions.some((g) => g.scope === 'storage:private')) {
-      return { changed: false, latest_seq: input.lastKnownSeq }
+      return { changed: false, latest_seq: safeLastKnownSeq, active: false }
     }
-    return await this.options.extensionPost(
+    const clampedTimeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? Math.min(25_000, Math.max(1_000, Math.trunc(input.timeoutMs)))
+      : undefined
+    const res = await this.options.extensionPost<{
+      changed: boolean
+      latest_seq: number
+      collections?: string[]
+      full_resync_required?: boolean
+    }>(
       '/api/v1/miniapps/collection/events/wait',
       {
         installation_id: session.installationId,
         extension_id: session.extensionId,
-        last_known_seq: Math.max(0, input.lastKnownSeq),
-        ...(typeof input.timeoutMs === 'number' ? { timeout_ms: input.timeoutMs } : {}),
+        last_known_seq: safeLastKnownSeq,
+        ...(clampedTimeoutMs !== undefined ? { timeout_ms: clampedTimeoutMs } : {}),
       },
       input.signal,
     )
+    return { ...res, active: true }
   }
 }

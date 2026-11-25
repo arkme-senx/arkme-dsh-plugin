@@ -83,6 +83,15 @@ const MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES = 10 * 1024 * 1024
 const MAX_NATIVE_REQUEST_BYTES = 64 * 1024 * 1024
 const MAX_REQUEST_BYTES = MAX_NATIVE_REQUEST_BYTES
 
+function modelHubPayload<T>(params: Record<string, unknown>): T {
+  if (params.input !== undefined && params.input !== null && typeof params.input === 'object' && !Array.isArray(params.input)) {
+    return params.input as T
+  }
+  const rest = { ...params }
+  delete rest.expectedAccountScope
+  return rest as unknown as T
+}
+
 function searchScopeParam(params: Record<string, unknown> | undefined): { searchScope?: 'global' | 'topic' | 'chat_session' } {
   if (params?.searchScope === undefined) return {}
   const value = params.searchScope
@@ -96,6 +105,7 @@ function requestBytesLimit(operation: string, params?: unknown): number {
   if (operation === 'recordings.transcript.page' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
   if (operation === 'team.world' && params && typeof params === 'object' && (params as Record<string, unknown>).action === 'image-upload') return Math.ceil(ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES / 3) * 4 + 64 * 1024
   if (operation === 'dictation.transcribe') return 600 * 1024
+  if (operation === 'models.hub.media.execute') return 512 * 1024
   if (operation === 'miniapps.desktop.bridge') return 300 * 1024
   if (operation === 'codex.local-mark.list' || operation === 'codex.local-mark.change' || operation === 'native-chat.local-mark.list' || operation === 'native-chat.local-mark.change' || operation === 'arko.local-mark.list' || operation === 'arko.local-mark.change') return 2 * 1024 * 1024
   // A selection contains up to 100 signed item references, not 100 raw IDs.
@@ -1499,6 +1509,69 @@ export async function dispatchArkmeHostOperation(
     case 'models.directory': return params.officialOnly === true
       ? await service.modelDirectory(stringParam(params, 'expectedAccountScope'), requestSignal, true)
       : await service.modelDirectory(stringParam(params, 'expectedAccountScope'), requestSignal)
+    case 'models.hub.catalog': return await service.modelHubCatalog(
+      typeof params.expectedAccountScope === 'string' && params.expectedAccountScope !== '' ? params.expectedAccountScope : undefined,
+      requestSignal,
+    )
+    case 'models.hub.platform.save': return await service.saveModelHubPlatform(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubPlatformSaveRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.platform.test': return await service.testModelHubPlatform(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubPlatformTestRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.platform.identifyKey': return await service.identifyModelHubKey(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubIdentifyKeyRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.platform.delete': return await service.deleteModelHubPlatform(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubPlatformDeleteRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.custom.save': return await service.saveModelHubCustomModel(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubCustomModelSaveRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.custom.delete': return await service.deleteModelHubCustomModel(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubCustomModelDeleteRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.preferences.save': return await service.saveModelHubPreferences(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubPreferencesSaveRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.migration.apply': return await service.applyModelHubMigration(
+      stringParam(params, 'expectedAccountScope'),
+      modelHubPayload<import('./model-hub.js').ModelHubMigrationApplyRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.media.execute': return await service.executeModelHubMedia(
+      typeof params.expectedAccountScope === 'string' && params.expectedAccountScope !== '' ? params.expectedAccountScope : undefined,
+      modelHubPayload<import('./model-hub.js').ModelHubMediaExecuteRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.media.jobs': return await service.queryModelHubMediaJobs(
+      typeof params.expectedAccountScope === 'string' && params.expectedAccountScope !== '' ? params.expectedAccountScope : undefined,
+      modelHubPayload<import('./model-hub.js').ModelHubMediaJobsQueryRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.media.cancel': return await service.cancelModelHubMediaJob(
+      typeof params.expectedAccountScope === 'string' && params.expectedAccountScope !== '' ? params.expectedAccountScope : undefined,
+      modelHubPayload<import('./model-hub.js').ModelHubMediaJobCancelRequest>(params),
+      requestSignal,
+    )
+    case 'models.hub.arkoCapabilities': return await service.modelHubArkoCapabilities(
+      typeof params.expectedAccountScope === 'string' && params.expectedAccountScope !== '' ? params.expectedAccountScope : undefined,
+      requestSignal,
+    )
     case 'billing.products': return await service.billingProducts()
     case 'membership.current': return await service.membershipCurrent(numberParam(params, 'expectedUserId', Number.NaN))
     case 'membership.catalog': return await service.membershipCatalog(numberParam(params, 'expectedUserId', Number.NaN))
@@ -3646,6 +3719,24 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         sessionId,
         envelope,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+      })
+    }
+    case 'miniapps.desktop.wait-changes': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const rawSeq = numberParam(params, 'lastKnownSeq', 0)
+      const lastKnownSeq = Number.isFinite(rawSeq) && rawSeq > 0 ? Math.trunc(rawSeq) : 0
+      const rawTimeout = numberParam(params, 'timeoutMs', 20_000)
+      const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(25_000, Math.max(1_000, Math.trunc(rawTimeout)))
+        : 20_000
+      return await miniAppDesktopRuntime.waitCollectionChanges({
+        sessionId,
+        lastKnownSeq,
+        timeoutMs,
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
     }

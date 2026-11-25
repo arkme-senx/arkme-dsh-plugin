@@ -3,7 +3,9 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { existsSync, realpathSync } from 'node:fs'
 import path from 'node:path'
+import { readSessionEvents } from '../../dsh-session-events.js'
 import type { ArkmeToolProfile } from '../contract/module.js'
+import { ArkmeConversationalConfirmation } from '../shared/conversational-confirmation.js'
 import { TEXT_OUTPUT } from '../shared/output.js'
 import {
   ARKME_MINIAPP_ARKO_SKILL_MD,
@@ -14,20 +16,84 @@ import {
   writeMiniAppTemplateProject,
   type ArkmeDesktopMiniAppRuntime,
   type MiniAppAuthedPost,
+  type MiniAppOriginContextInput,
+  type MiniAppPublishChannel,
 } from '../../miniapps/index.js'
 
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 
 export const ARKME_MINIAPP_AUTHORING_PROMPT = [
-  'When the user asks to create, edit, validate, or publish a Jiwo/Arkme mobile MiniApp (即我小程序), use the dedicated `arkme_miniapp_*` tools rather than the desktop Cordis extension tools:',
+  'When the user asks to create, edit, customize ("改一改"), validate, or publish a Jiwo/Arkme mobile MiniApp (即我小程序), use the dedicated `arkme_miniapp_*` tools rather than the desktop Cordis extension tools:',
   '- `arkme_miniapp_scaffold`: create a buildable MiniApp template project inside the current workspace (relative `project_dir`). You may also author a zero-build static bundle directory directly containing `manifest.json`, `index.html`, `icon.png`, and local `./assets/*` files.',
   '- `arkme_miniapp_verify`: statically validate a built bundle directory (`manifest.json`, zero external URLs, no inline scripts, icon, size limits). Set `auto_fix_manifest=true` to apply safe deterministic manifest fixes.',
-  '- `arkme_miniapp_preview`: launch a live built-in Desktop experience session for either a local built bundle directory (`dist_dir`) or a published MiniApp (`extension_id`). NEVER start an ad-hoc HTTP server or mock data.json snapshot when the user asks to preview on Desktop — ALWAYS call `arkme_miniapp_preview` (or `arkme_miniapp_publish`) and guide the user to **桌面端「市集 → 我的」→ 顶部「立即体验」或卡片上的「体验」按钮**.',
+  '- `arkme_miniapp_preview`: launch a live built-in Desktop experience session for either a local built bundle directory (`dist_dir`) or a published/draft cloud MiniApp (`extension_id`, plus optional `version` to preview a specific draft version). NEVER start an ad-hoc HTTP server or mock data.json snapshot when the user asks to preview on Desktop — ALWAYS call `arkme_miniapp_preview` (or `arkme_miniapp_publish`) and guide the user to **桌面端「市集 → 我的」→ 顶部「立即体验」或卡片上的「体验」按钮**.',
   '- `arkme_miniapp_list_mine`: list the signed-in user\'s existing MiniApps (`artifact_kind="arkme-miniapp"`) to obtain the exact `extension_id` (`mp-...`) when publishing an update.',
-  '- `arkme_miniapp_publish`: deterministically pack a verified bundle directory into a Contract v4 ZIP and publish it privately (`visibility="private"`) to Jiwo. It automatically creates a live desktop experience session as well; tell the user they can click「市集 → 我的 → 体验」on Desktop immediately OR open Jiwo iOS App → 探索/下拉 → 小程序 to run it.',
+  '- `arkme_miniapp_detail`: fetch Stage 3 metadata for a MiniApp (visibility, creator, upstream `derived_from`, derivatives/installers counts, and owner-only `origin_context` / `latest_draft_version`).',
+  '- `arkme_miniapp_publish`: deterministically pack a verified bundle directory into a Contract v4 ZIP and publish it to Jiwo, automatically recording owner-private `desktop_dsh` `origin_context` from the current Agent session. Follow the frozen "改一改" 3-branch rules: (A1) updating owner\'s private MiniApp -> pass `extension_id` with `channel="stable"`; (A2) updating owner\'s already-public MiniApp -> pass `extension_id` with `channel="draft"` to create an isolated owner-only preview draft without impacting public users; (B) customizing ("改一改") another user\'s public MiniApp -> omit `extension_id` and pass `derived_from_extension_id` + `derived_from_version` to create a brand-new private MiniApp with immutable attribution.',
+  '- `arkme_miniapp_publish_public` / `arkme_miniapp_unpublish`: promote an owner\'s private MiniApp (or public draft `version`) to `public` after mandatory safety audit, or return a public MiniApp to `private` ("设为私有/下架"). Both enforce two-turn conversational confirmation (`status="confirmation_required"` on first call; execute only after a later direct human confirmation message).',
   '',
   ARKME_MINIAPP_ARKO_SKILL_MD,
 ].join('\n')
+
+function extractUserMessageText(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const item of content) {
+    if (typeof item === 'string' && item.trim()) {
+      parts.push(item.trim())
+    } else if (item && typeof item === 'object') {
+      const block = item as { type?: unknown; text?: unknown }
+      if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        parts.push(block.text.trim())
+      }
+    }
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim()
+}
+
+function clampPromptSummary(raw: string): string {
+  const normalized = raw.replace(/\s+/g, ' ').trim()
+  if (normalized.length <= 500) return normalized
+  return normalized.slice(0, 497) + '...'
+}
+
+function extractDesktopDSHOriginContext(agent: Agent, explicitSummary?: string): MiniAppOriginContextInput {
+  const session = agent.session as { id?: unknown; header?: { id?: unknown }; snapshotEvents?: () => readonly unknown[]; events?: readonly unknown[] } | undefined
+  const rawConvId = typeof session?.id === 'string' && session.id.trim()
+    ? session.id.trim()
+    : (typeof session?.header?.id === 'string' && session.header.id.trim() ? session.header.id.trim() : '')
+
+  let anchorMessageId = ''
+  let derivedSummary = ''
+  if (session && (typeof session.snapshotEvents === 'function' || Array.isArray(session.events))) {
+    try {
+      const events = readSessionEvents(session as Parameters<typeof readSessionEvents>[0])
+      const latestUser = [...events].reverse().find((candidate) => (
+        candidate.type === 'user/message' && candidate.data?.source?.kind === 'user'
+      ))
+      if (latestUser && latestUser.type === 'user/message') {
+        const messageData = latestUser.data as { id?: unknown; content?: unknown } | undefined
+        if (typeof messageData?.id === 'string' && messageData.id.trim()) {
+          anchorMessageId = messageData.id.trim()
+        } else if (typeof latestUser.seq === 'number' && Number.isFinite(latestUser.seq)) {
+          anchorMessageId = `seq:${latestUser.seq}`
+        }
+        derivedSummary = extractUserMessageText(messageData?.content)
+      }
+    } catch {
+      // Non-fatal: fall back to explicit summary or surface-only metadata
+    }
+  }
+
+  const finalSummary = clampPromptSummary(explicitSummary?.trim() || derivedSummary)
+  return {
+    source_surface: 'desktop_dsh',
+    ...(rawConvId ? { conversation_id: rawConvId } : {}),
+    ...(anchorMessageId ? { anchor_message_id: anchorMessageId } : {}),
+    ...(finalSummary ? { prompt_summary: finalSummary } : {}),
+  }
+}
 
 function requireAgentWorkspace(exec: { agent?: Agent }): string {
   const agent = exec.agent
@@ -108,6 +174,14 @@ export function registerArkmeMiniAppTools(
   if (profile === 'disabled') return
 
   const publisher = new MiniAppPublishClient(post, fetchImpl)
+  const visibilityConfirmation = new ArkmeConversationalConfirmation()
+
+  const requireToolAgent = (exec: { agent?: Agent }): Agent => {
+    if (exec.agent === undefined) {
+      throw new Error('该小程序工具必须在真实的 DSH Agent 会话中执行')
+    }
+    return exec.agent
+  }
 
   ctx.systemPrompt.section({
     name: 'tool:arkme-miniapp-authoring',
@@ -182,6 +256,7 @@ export function registerArkmeMiniAppTools(
     description: 'List the signed-in Jiwo user\'s published MiniApps (filtered strictly to artifact_kind="arkme-miniapp"). Use this to look up an existing extension_id (mp-...) before publishing a new version.',
     parameters: {},
     output: TEXT_OUTPUT,
+    isConcurrencySafe: () => true,
     async execute(_args, exec) {
       const data = await post<{ items?: RawMyListItem[] }>('/api/v1/extensions/my-list', {}, exec.signal)
       const items = (data.items ?? [])
@@ -200,10 +275,11 @@ export function registerArkmeMiniAppTools(
 
   ctx.tools.register(defineTool({
     name: 'arkme_miniapp_preview',
-    description: 'Launch an immediate live Desktop experience session for a local built MiniApp bundle directory (dist_dir) or a published MiniApp (extension_id). Returns a local preview_url with real window.mp bridge so the user can test UI and data immediately on Desktop.',
+    description: 'Launch an immediate live Desktop experience session for a local built MiniApp bundle directory (dist_dir) or a published/draft cloud MiniApp (extension_id + optional version). Returns a local preview_url with real window.mp bridge so the user can test UI and data immediately on Desktop.',
     parameters: {
       dist_dir: { type: 'string', description: 'Relative path inside the current workspace to a built MiniApp bundle directory.' },
-      extension_id: { type: 'string', description: 'Optional published MiniApp ID (mp-<32hex>). When omitted with dist_dir, runs local preview; when provided alone, downloads and runs the published cloud package.' },
+      extension_id: { type: 'string', description: 'Optional published MiniApp ID (mp-<32hex>). When omitted with dist_dir, runs local preview; when provided alone, downloads and runs the published/draft cloud package.' },
+      version: { type: 'string', description: 'Optional exact version (e.g. an owner-only preview draft version like "1.1.0") when previewing a cloud MiniApp by extension_id.' },
     },
     output: TEXT_OUTPUT,
     async execute(args, exec) {
@@ -214,12 +290,14 @@ export function registerArkmeMiniAppTools(
       if (extId && !MINIAPP_ID_RE.test(extId)) {
         throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${extId}`)
       }
+      const ver = args.version?.trim()
       if (args.dist_dir?.trim()) {
         const workspace = requireAgentWorkspace(exec as { agent?: Agent })
         const targetDir = resolveWorkspaceMiniAppDir(workspace, args.dist_dir.trim(), { mustExist: true })
         const session = await desktopRuntime.openLocal({
           distDir: targetDir,
           ...(extId ? { extensionId: extId } : {}),
+          ...(ver ? { version: ver } : {}),
         })
         return JSON.stringify({
           ok: true,
@@ -233,6 +311,7 @@ export function registerArkmeMiniAppTools(
       if (extId) {
         const session = await desktopRuntime.openCloud({
           extensionId: extId,
+          ...(ver ? { version: ver } : {}),
           ...(exec.signal === undefined ? {} : { signal: exec.signal }),
         })
         return JSON.stringify({
@@ -250,24 +329,52 @@ export function registerArkmeMiniAppTools(
 
   ctx.tools.register(defineTool({
     name: 'arkme_miniapp_publish',
-    description: 'Pack a verified Jiwo/Arkme MiniApp bundle directory into a deterministic Contract v4 ZIP and publish it privately (visibility="private") to the signed-in user\'s Jiwo account. Pass extension_id (mp-...) only when publishing a new version of an existing MiniApp.',
+    description: 'Pack a verified Jiwo/Arkme MiniApp bundle directory into a deterministic Contract v4 ZIP and publish it privately (or as an isolated owner-only preview draft for an existing public MiniApp via channel="draft", or as a new private Remix via derived_from_extension_id + derived_from_version). Automatically captures owner-private desktop_dsh origin_context from the current Agent session.',
     parameters: {
       dist_dir: { type: 'string', required: true, description: 'Relative path inside the current workspace to the built MiniApp bundle directory containing manifest.json, index.html, and icon.png.' },
-      extension_id: { type: 'string', description: 'Optional existing server-allocated MiniApp ID (mp-<32hex>) when updating an existing MiniApp. Omit for a new MiniApp.' },
+      extension_id: { type: 'string', description: 'Optional existing server-allocated MiniApp ID (mp-<32hex>) when updating an existing MiniApp. Omit for a new MiniApp or Remix.' },
+      channel: { type: 'string', description: 'Optional publish channel: "stable" (default, for new or private MiniApps) or "draft" (isolated owner-only preview draft for an already-public MiniApp).' },
+      derived_from_extension_id: { type: 'string', description: 'When customizing ("改一改") another user\'s public MiniApp into a new private Remix, pass the parent extension_id (mp-<32hex>) and omit extension_id.' },
+      derived_from_version: { type: 'string', description: 'Required when derived_from_extension_id is provided: the parent MiniApp version being customized.' },
+      prompt_summary: { type: 'string', description: 'Optional concise owner-private summary of the user\'s creation/modification request (defaults to the latest direct user message in this DSH session).' },
       changelog: { type: 'string', description: 'Optional changelog for this version.' },
     },
     output: TEXT_OUTPUT,
     async execute(args, exec) {
-      const workspace = requireAgentWorkspace(exec as { agent?: Agent })
+      const agent = (exec as { agent?: Agent }).agent
+      const workspace = requireAgentWorkspace({ ...(agent ? { agent } : {}) })
       const targetDir = resolveWorkspaceMiniAppDir(workspace, args.dist_dir, { mustExist: true })
       const extId = args.extension_id?.trim()
       if (extId && !MINIAPP_ID_RE.test(extId)) {
         throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${extId}`)
       }
+      const rawChannel = args.channel?.trim()
+      let channel: MiniAppPublishChannel = 'stable'
+      if (rawChannel) {
+        if (rawChannel !== 'stable' && rawChannel !== 'draft') {
+          throw new Error(`channel 仅支持 "stable" 或 "draft"，收到：${rawChannel}`)
+        }
+        channel = rawChannel
+      }
+      const parentExtId = args.derived_from_extension_id?.trim()
+      const parentVer = args.derived_from_version?.trim()
+      if ((parentExtId && !parentVer) || (!parentExtId && parentVer)) {
+        throw new Error('derived_from_extension_id 与 derived_from_version 必须成对提供')
+      }
+      const originContext = agent ? extractDesktopDSHOriginContext(agent, args.prompt_summary) : undefined
+
       const result = await publisher.publishDirectory({
         distDir: targetDir,
         ...(extId ? { extensionId: extId } : {}),
         visibility: 'private',
+        channel,
+        ...(parentExtId && parentVer ? {
+          derivedFrom: {
+            parent_extension_id: parentExtId,
+            parent_version: parentVer,
+          },
+        } : {}),
+        ...(originContext ? { originContext } : {}),
         ...(args.changelog?.trim() ? { changelog: args.changelog.trim() } : {}),
         ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
       })
@@ -284,12 +391,110 @@ export function registerArkmeMiniAppTools(
           // Non-fatal: publish already succeeded
         }
       }
+      const installHint = channel === 'draft'
+        ? '已生成仅你可见的预览草稿！可在桌面端「市集 → 我的 → 体验」或移动端 App 小程序信息页预览验证，确认无误后再调用上架发布替换线上版本。'
+        : '已私有上架！现在可在桌面端「市集 → 我的」点击「体验」立即验证数据与界面，也可在即我移动端 App → 探索/下拉 → 小程序安装使用，并随时在小程序信息页上架公开。'
       return JSON.stringify({
         ok: true,
         ...result,
         ...(desktopPreview ? { desktop_preview: desktopPreview } : {}),
-        install_hint: '已私有上架！现在可在桌面端「市集 → 我的」点击「体验」立即验证数据与界面，也可在即我移动端 App → 探索/下拉 → 小程序安装使用。',
+        install_hint: installHint,
       }, null, 2)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'arkme_miniapp_detail',
+    description: 'Fetch Stage 3 MiniApp metadata including visibility, creator, immutable upstream derived_from attribution, derivatives/installers counts, and owner-private origin_context / latest_draft_version.',
+    parameters: {
+      extension_id: { type: 'string', required: true, description: 'MiniApp ID (mp-<32hex>).' },
+    },
+    output: TEXT_OUTPUT,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const extId = args.extension_id.trim()
+      const detail = await publisher.getDetail(extId, exec.signal)
+      return JSON.stringify({ ok: true, detail }, null, 2)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'arkme_miniapp_publish_public',
+    description: 'Submit an owner\'s private MiniApp (or a public MiniApp\'s preview draft version) for mandatory safety audit and promote it to public visibility. First call returns status=confirmation_required; show its question and execute only after a later direct human confirmation message.',
+    parameters: {
+      extension_id: { type: 'string', required: true, description: 'Owner MiniApp ID (mp-<32hex>).' },
+      version: { type: 'string', description: 'Optional target version to promote (required when promoting a draft version of an already-public MiniApp).' },
+      name: { type: 'string', description: 'Optional updated display name.' },
+      description: { type: 'string', description: 'Optional updated description.' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const agent = requireToolAgent(exec as { agent?: Agent })
+      const extensionId = args.extension_id.trim()
+      if (!MINIAPP_ID_RE.test(extensionId)) {
+        throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${extensionId}`)
+      }
+      const version = args.version?.trim()
+      const name = args.name?.trim()
+      const description = args.description?.trim()
+      const confirmed = await visibilityConfirmation.prepareOrExecute({
+        agent,
+        callId: exec.callId,
+        rootCallId: exec.rootCallId,
+        operationKey: 'arkme_miniapp_publish_public',
+        arguments: {
+          extension_id: extensionId,
+          ...(version ? { version } : {}),
+          ...(name ? { name } : {}),
+          ...(description ? { description } : {}),
+        },
+        question: version
+          ? `是否确认将小程序 ${extensionId} 的草稿版本 v${version} 提交安全审核并公开上架？通过后将替换线上公开版本，其他用户可查看、使用并基于此「改一改」。`
+          : `是否确认将小程序 ${extensionId} 提交安全审核并公开上架？通过后其他用户可在你的主页与分享中查看、使用并基于此「改一改」。`,
+        execute: async () => await publisher.publishPublic({
+          extensionId,
+          ...(version ? { version } : {}),
+          ...(name ? { name } : {}),
+          ...(description ? { description } : {}),
+          ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+        }),
+      })
+      if ('status' in confirmed && confirmed.status === 'confirmation_required') {
+        return JSON.stringify(confirmed, null, 2)
+      }
+      return JSON.stringify({ ok: true, ...confirmed }, null, 2)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'arkme_miniapp_unpublish',
+    description: 'Return an owner\'s public MiniApp back to private visibility ("设为私有/下架"). First call returns status=confirmation_required; show its question and execute only after a later direct human confirmation message.',
+    parameters: {
+      extension_id: { type: 'string', required: true, description: 'Owner MiniApp ID (mp-<32hex>).' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const agent = requireToolAgent(exec as { agent?: Agent })
+      const extensionId = args.extension_id.trim()
+      if (!MINIAPP_ID_RE.test(extensionId)) {
+        throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${extensionId}`)
+      }
+      const confirmed = await visibilityConfirmation.prepareOrExecute({
+        agent,
+        callId: exec.callId,
+        rootCallId: exec.rootCallId,
+        operationKey: 'arkme_miniapp_unpublish',
+        arguments: { extension_id: extensionId },
+        question: `是否确认将小程序 ${extensionId} 设为私有（下架）？下架后仅你自己可见与使用，新用户将无法安装；已产生的公开改版作品会保留你的来源署名。`,
+        execute: async () => await publisher.unpublishToPrivate({
+          extensionId,
+          ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+        }),
+      })
+      if ('status' in confirmed && confirmed.status === 'confirmation_required') {
+        return JSON.stringify(confirmed, null, 2)
+      }
+      return JSON.stringify({ ok: true, ...confirmed }, null, 2)
     },
   }))
 }
