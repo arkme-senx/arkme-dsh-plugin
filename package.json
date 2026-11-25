@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.78",
+  "version": "3.0.79",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.78 更新",
-      "summary": "fix(miniapps): release desktop MiniApp security hardening (isolated origin, Ed25519 verify, explicit grants, confirm gat",
-      "publishedAt": "2026-11-24T05:25:10.828Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.78"
+      "title": "Arkme 插件 3.0.79 更新",
+      "summary": "feat(release): merge dev into master (Unified Model Hub, LongCat/MiMo, Lifecycle Radar & desktop updates)",
+      "publishedAt": "2026-11-25T17:29:13.785Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.79"
     },
     "localHistory": {
       "version": 1
