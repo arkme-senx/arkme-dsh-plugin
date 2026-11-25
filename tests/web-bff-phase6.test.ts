@@ -238,7 +238,7 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
     })).toBe('invalid')
   })
 
-  it('parses CLI flags and environment variables for --web mode', () => {
+  it('parses CLI flags and cloud Pod environment variables (including standard PORT) for --web mode', () => {
     const parsed = parseStandaloneCoreCliArgs(
       ['--web', '--port', '4173', '--host=0.0.0.0', '--allowed-origins=https://app.jiwo.cc,https://web.jiwo.cc', '--secure-cookies', '--env', 'test'],
       {},
@@ -250,6 +250,23 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
       allowedOrigins: ['https://app.jiwo.cc', 'https://web.jiwo.cc'],
       secureCookies: true,
       environment: 'test',
+    })
+
+    const fromCloudEnv = parseStandaloneCoreCliArgs([], {
+      PORT: '3000',
+      ARKME_CORE_HOST: '0.0.0.0',
+      ARKME_CORE_ENV: 'prod',
+      ARKME_WEB_MODE: '1',
+      ARKME_WEB_SECURE_COOKIES: '1',
+      ARKME_WEB_ALLOWED_ORIGINS: 'https://web.jiwo.cc',
+    })
+    expect(fromCloudEnv).toEqual({
+      webMode: true,
+      port: 3000,
+      host: '0.0.0.0',
+      environment: 'prod',
+      secureCookies: true,
+      allowedOrigins: ['https://web.jiwo.cc'],
     })
   })
 

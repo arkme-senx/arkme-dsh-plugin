@@ -405,7 +405,7 @@ function StandaloneApp({ preferences }: { preferences: ArkmeSettingsPreferences 
   return <div
     data-slot="root"
     data-arkme-standalone-shell="true"
-    style={{ width: '100vw', height: '100vh', overflow: 'hidden' }}
+    style={{ position: 'relative', width: '100vw', height: '100vh', overflow: 'hidden' }}
   >
     <div
       data-rightbar-collapsed="true"
@@ -431,7 +431,11 @@ function StandaloneApp({ preferences }: { preferences: ArkmeSettingsPreferences 
       </div>
     </div>
 
-    {startupAuthGateEnabled() ? <ArkmeStartupAuthGate t={loginT} /> : <ArkmeWebLoginOverlay t={loginT} />}
+    {startupAuthGateEnabled()
+      ? <div data-shell-overlay="true" style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 1000 }}>
+        <ArkmeStartupAuthGate t={loginT} />
+      </div>
+      : <ArkmeWebLoginOverlay t={loginT} />}
     <DesktopHarnessReadinessCommit />
     <ArkmeSettingsHost preferences={preferences} />
     <ArkmeSocialBindingDialog />

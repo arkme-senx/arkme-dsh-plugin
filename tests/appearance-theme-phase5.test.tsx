@@ -30,6 +30,9 @@ import { ArkmeArkoThemePreviewCard, ArkmeThemeShareDialog } from '../src/client/
 import { ArkmeAppearanceSettings } from '../src/client/ArkmeAppearanceSettings.js'
 import { arkmeChatDirectory } from '../src/client/chat-directory-store.js'
 import { isArkmeWebRuntimeMode } from '../src/client/desktop-engine-store.js'
+import { ArkmeStartupAuthGate, startupAuthGateEnabled } from '../src/client/ArkmeStartupAuthGate.js'
+import { defaultArkmeLoginTranslate } from '../src/client/arkme-login-locales.js'
+import { arkmeAuthStore } from '../src/client/auth-store.js'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -292,12 +295,35 @@ describe('Phase 5 — Reactive Desktop CSS Engine, Persistence & UI Components',
     expect(arkmeAppearanceThemeStore.getSnapshot().pendingCustomizeTheme).toBeUndefined()
   })
 
-  it('detects Web runtime mode cleanly when __ARKME_WEB_MODE__ is enabled without Electron preload', () => {
+  it('detects Web runtime mode cleanly, enables startup login gate, and makes shell siblings inert until authenticated', () => {
     const fakeWin = {
       location: { search: '?arkme-web-mode=1' },
       __ARKME_WEB_MODE__: true,
     } as unknown as Parameters<typeof isArkmeWebRuntimeMode>[0]
     expect(isArkmeWebRuntimeMode(fakeWin)).toBe(true)
+    expect(startupAuthGateEnabled({ __ARKME_WEB_MODE__: true })).toBe(true)
+    expect(startupAuthGateEnabled({})).toBe(false)
+    expect(startupAuthGateEnabled({ arkmeDesktop: { startupAuthGate: true } })).toBe(true)
+
+    vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue({ status: 'logged-out', environment: 'prod' })
+    vi.spyOn(arkmeAuthStore, 'getSnapshot').mockReturnValue({
+      auth: { status: 'logged-out', environment: 'prod' },
+      loading: false,
+      error: '',
+    } as ReturnType<typeof arkmeAuthStore.getSnapshot>)
+
+    const host = renderNode(
+      <div data-arkme-standalone-shell="true" style={{ position: 'relative' }}>
+        <div data-testid="bg-grid">background</div>
+        <div data-shell-overlay="true">
+          <ArkmeStartupAuthGate t={defaultArkmeLoginTranslate} />
+        </div>
+      </div>,
+    )
+    const dialog = host.querySelector('[role="dialog"]')
+    const bgGrid = host.querySelector<HTMLElement>('[data-testid="bg-grid"]')!
+    expect(dialog).not.toBeNull()
+    expect(bgGrid.getAttribute('aria-hidden')).toBe('true')
   })
 
   it('harmonizes extreme black-to-white bubble gradients so every interpolated pixel meets WCAG 4.5:1 (F6)', () => {

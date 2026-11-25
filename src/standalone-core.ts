@@ -844,6 +844,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   const webSessionIdleTimeoutMs = Math.max(10_000, Math.trunc(options.webSessionIdleTimeoutMs ?? DEFAULT_WEB_SESSION_IDLE_MS))
   let dshTarget: DshEngineProxyTarget | undefined = webMode ? undefined : options.initialDshTarget
 
+  const startedAtMillis = Date.now()
   let server: Server | undefined
   let boundPort = 0
 
@@ -1060,6 +1061,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
           hasShellJs: shellJsAsset !== undefined,
           hasShellCss: shellCssAsset !== undefined,
           compressAssets,
+          uptimeSeconds: Math.floor((Date.now() - startedAtMillis) / 1000),
           ...(webMode ? { activeWebSessions: webRuntimes.size } : {}),
         }))
         return
@@ -1400,8 +1402,12 @@ export function parseStandaloneCoreCliArgs(
     result.secureCookies = true
   }
   if (env.ARKME_CORE_HOST?.trim()) result.host = env.ARKME_CORE_HOST.trim()
-  const portEnv = env.ARKME_CORE_PORT ? Number(env.ARKME_CORE_PORT) : 0
+  const rawPortEnv = env.ARKME_CORE_PORT?.trim() || env.PORT?.trim()
+  const portEnv = rawPortEnv ? Number(rawPortEnv) : 0
   if (Number.isSafeInteger(portEnv) && portEnv > 0) result.port = portEnv
+  if (env.ARKME_CORE_ENV === 'prod' || env.ARKME_CORE_ENV === 'test') {
+    result.environment = env.ARKME_CORE_ENV
+  }
   if (env.ARKME_WEB_ALLOWED_ORIGINS?.trim()) {
     result.allowedOrigins = env.ARKME_WEB_ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
   }

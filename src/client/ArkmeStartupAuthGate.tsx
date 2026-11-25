@@ -21,6 +21,7 @@ export type ArkmeStartupGateScreen = 'checking' | 'login' | 'error' | 'authentic
 
 interface DesktopCapabilityScope {
   arkmeDesktop?: { startupAuthGate?: boolean }
+  __ARKME_WEB_MODE__?: boolean
 }
 
 interface InertableElement {
@@ -54,7 +55,7 @@ const styles: Record<string, CSSProperties> = {
 export function startupAuthGateEnabled(
   scope: DesktopCapabilityScope = typeof window === 'undefined' ? {} : window,
 ): boolean {
-  return scope.arkmeDesktop?.startupAuthGate === true
+  return scope.arkmeDesktop?.startupAuthGate === true || scope.__ARKME_WEB_MODE__ === true
 }
 
 export function startupAuthGateScreen(
