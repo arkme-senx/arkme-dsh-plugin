@@ -1632,6 +1632,7 @@ export interface ArkmeProviderCapabilities {
   features: {
  accountModelsV1?:boolean
  modelHubV1?:boolean
+ externalAiGrantsV1?: true
  aiPointsStatisticsV1?:boolean
 
     authStatus: true
@@ -4699,6 +4700,8 @@ export type ArkmePluginOperation =
   | 'chat.direct-message-refusal.set'
   | 'user-ban.ban'
   | 'user-ban.unban'
+  | 'external-ai.grants.list'
+  | 'external-ai.grants.revoke'
   | 'openapi.mcp.status'
   | 'openapi.mcp.retry'
   | 'team.external'
@@ -5320,6 +5323,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
   | 'miniapps.desktop.bridge'
+  | 'miniapps.desktop.wait-changes'
   | 'extensions.delete'
   | 'extensions.updates'
   | 'extensions.install.preview'

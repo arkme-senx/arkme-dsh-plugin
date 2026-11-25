@@ -1016,6 +1016,10 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       }
       const request = await readRequest(req)
       const params = request.params ?? {}
+      if (request.operation === 'external-ai.grants.revoke'
+        && (!isLoopback(req.socket.remoteAddress) || !origin || new URL(origin).host !== req.headers.host)) {
+        throw new ArkmePluginError('origin-required', '请在本机即我设置解除外部 AI 授权', false, 403)
+      }
       if (request.operation === 'recordings.ai-deletion.settings'
         && (!isLoopback(req.socket.remoteAddress) || !origin || new URL(origin).host !== req.headers.host)) {
         throw new ArkmePluginError('origin-required', '请从本机即我设置管理录音删除权限', false, 403)
@@ -1263,6 +1267,7 @@ export async function dispatchArkmeHostOperation(
   switch (operation) {
     case 'provider.capabilities': {
       const capabilities = service.providerCapabilities()
+      capabilities.features = { ...capabilities.features, externalAiGrantsV1: true }
       if (accountSessions) capabilities.features = { ...capabilities.features, dshAccountSessions: true }
       if (teamCodex) capabilities.features = { ...capabilities.features, teamCodexLocal: true, codexWorkRecordsV1:true }
       return teamService === undefined ? capabilities : {
@@ -1351,6 +1356,8 @@ export async function dispatchArkmeHostOperation(
     case 'user-ban.unban': return browserUserBanRecord(await service.unbanPrivateChatUser(
       stringParam(params, 'sourceRef'), stringParam(params, 'remark'), requestSignal,
     ))
+    case 'external-ai.grants.list': return await service.listExternalAiGrants(stringParam(params, 'expectedAccountScope'), params.after === undefined ? '' : stringParam(params, 'after'), requestSignal)
+    case 'external-ai.grants.revoke': return await service.revokeExternalAiGrant(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
     case 'openapi.mcp.status': return requireOpenApiMcpController(openApiMcpController).status()
     case 'openapi.mcp.retry': return await requireOpenApiMcpController(openApiMcpController).retry()
     case 'codex.image.read': {const image=await service.readCodexImage(stringParam(params,'imageRef'),{maxBytes:20*1024*1024,...(requestSignal?{signal:requestSignal}:{})});return {mediaType:image.mediaType,bytes:image.data.byteLength,dataBase64:Buffer.from(image.data).toString('base64')}}
@@ -3638,6 +3645,24 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         sessionId,
         envelope,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+      })
+    }
+    case 'miniapps.desktop.wait-changes': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const rawSeq = numberParam(params, 'lastKnownSeq', 0)
+      const lastKnownSeq = Number.isFinite(rawSeq) && rawSeq > 0 ? Math.trunc(rawSeq) : 0
+      const rawTimeout = numberParam(params, 'timeoutMs', 20_000)
+      const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(25_000, Math.max(1_000, Math.trunc(rawTimeout)))
+        : 20_000
+      return await miniAppDesktopRuntime.waitCollectionChanges({
+        sessionId,
+        lastKnownSeq,
+        timeoutMs,
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
     }

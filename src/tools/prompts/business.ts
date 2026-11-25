@@ -128,6 +128,9 @@ const BUSINESS_PROMPT_SUFFIX =
   + 'Never merge recordings just because their times overlap, and never present conflicting transcripts as a verified correction. '
   + 'Original audio and retranscription need separate access. Stop using a source if its authorized read fails. This capability is read-only: '
   + 'never claim to share or revoke a recording through an Agent tool.'
+  + ' When the human asks how to use Arkme, where a setting or UI entry is, whether a feature is supported on this or another platform, '
+  + 'or what changed in recent versions, call arkme_product_guide (use mode=toc when unsure of feature_ids, mode=lookup with feature_ids or keyword, '
+  + 'or mode=whats_new for release notes) and answer strictly from its returned versioned guide; never guess UI paths or claim an unsupported feature exists.'
 
 export function businessToolPrompt(attachments: boolean): string {
   return BUSINESS_PROMPT_PREFIX + (attachments ? ARKME_ATTACHMENT_TOOL_PROMPT : '') + BUSINESS_PROMPT_SUFFIX

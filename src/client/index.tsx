@@ -1,3 +1,5 @@
+import { ArkmeWorkBuddyFeedback } from './ArkmeWorkBuddyFeedback.js'
+import { WORKBUDDY_AUTHORIZATION_OPEN, workBuddyAccountScope } from './workbuddy-authorization.js'
 import { installArkmeSettingsDialog } from './ArkmeSettingsDialog.js'
 import { installModalInteractions } from './modal-interactions.js'
 import { ArkmeLogoutFailureToast } from './ArkmeLogoutFailureToast.js'
@@ -190,9 +192,9 @@ export function apply(ctx: ClientContext): void {
     const host = document.createElement('div')
     document.body.append(host)
     const root = createRoot(host)
-    root.render(<ArkmeLogoutFailureToast />)
+    root.render(<><ArkmeLogoutFailureToast /><ArkmeWorkBuddyFeedback /></>)
     return () => { root.unmount(); host.remove() }
-  }, 'dsh-arkme: logout failure feedback')
+  }, 'dsh-arkme: application feedback')
   ctx.effect(() => bindScreenshotAskDsh(), 'dsh-arkme: screenshot ask DSH')
   ctx.effect(() => bindConversationWindows(), 'dsh-arkme: conversation window lifetime')
   ctx.effect(() => bindLongArticleWindowAccount(), 'dsh-arkme: article window account')
@@ -229,6 +231,14 @@ export function apply(ctx: ClientContext): void {
       completeDisplaced(pending)
     }
     const stop = arkmeDesktopNotifications.onActivated(activation => {
+      if (activation.kind === 'workbuddy-grant') {
+        const current = activation.accountScope === workBuddyAccountScope()
+        if (current) document.dispatchEvent(new CustomEvent(WORKBUDDY_AUTHORIZATION_OPEN, {
+          detail: { accountScope: activation.accountScope, grantId: activation.grantId },
+        }))
+        void arkmeDesktopNotifications.completeActivationV2(activation.activationId, current ? 'resolved' : 'not-found')
+        return
+      }
       if (activation.activationId !== undefined) {
         if (resolving?.activation.activationId === activation.activationId) {
           logNotificationActivation('duplicate-resolving', activation)
