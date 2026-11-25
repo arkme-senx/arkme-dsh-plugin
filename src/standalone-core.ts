@@ -1,10 +1,11 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { readFileSync } from 'node:fs'
+import { readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
@@ -13,7 +14,7 @@ import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js
 import { createGameAssetHandler } from './game-assets.js'
 import { createArkmeHostApi } from './host-api.js'
 import { resolveHostPolicy } from './host-policy.js'
-import { createArkmeSessionStore } from './keychain-store.js'
+import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
 import { ArkmeLocalDatabase } from './local-database.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
@@ -34,7 +35,20 @@ import { TeamService } from './services/team-service.js'
 import { ArkmeStateStore } from './state-store.js'
 import { TeamCodexService } from './team-codex-service.js'
 import { createArkmeVoiceprintEnrollmentHandler } from './voiceprint-routes.js'
-import type { ArkmeServiceConfig } from './services/service.js'
+import {
+  ArkmeWebCookieSessionStore,
+  appendSetCookie,
+  createSignedWebSessionId,
+  formatHttpOnlyCookie,
+  isOriginTrusted,
+  isRequestSecure,
+  parseCookieHeader,
+  runOutsideWebCookieContext,
+  runWithWebCookieContext,
+  verifySignedWebSessionId,
+  verifyWebSessionCookie,
+} from './web-cookie-session-store.js'
+import type { ArkmeServiceConfig, FetchLike } from './services/service.js'
 
 type HttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
 type UpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => void
@@ -59,15 +73,48 @@ export interface StandaloneCoreOptions {
   appVersion?: string
   controlToken?: string
   initialDshTarget?: DshEngineProxyTarget
+  /** Enable single-codebase Web BFF mode (per-SID isolated runtimes, encrypted HttpOnly cookies, origin allowlist, asset compression). */
+  webMode?: boolean
+  /** Allow non-loopback requests (defaults to true in webMode, false in desktop mode). */
+  allowNonLoopback?: boolean
+  /** Explicit origin allowlist for HTTPS/Web deployments (e.g. ["https://app.jiwo.cc"]). */
+  allowedOrigins?: readonly string[]
+  /** Secret used to derive AES-256-GCM keys and SID HMAC signatures for Web HttpOnly cookies. */
+  cookieSecret?: string | Buffer
+  /** Force Secure attribute on Web session cookies (auto-detected from HTTPS / X-Forwarded-Proto otherwise). */
+  secureCookies?: boolean
+  /** Enable lazy-cached br/gzip compression for standalone shell assets (defaults to webMode). */
+  compressAssets?: boolean
+  /** Maximum concurrent isolated browser-session runtimes in webMode (defaults to 32). */
+  maxWebSessions?: number
+  /** Idle eviction timeout in milliseconds for inactive browser-session runtimes in webMode (defaults to 30 minutes). */
+  webSessionIdleTimeoutMs?: number
+  /** Optional custom fetch implementation (primarily for deterministic testing). */
+  fetchImpl?: FetchLike
 }
 
 export interface StandaloneCoreHandle {
   readonly port: number
   readonly url: string
   readonly controlToken: string
+  readonly webMode: boolean
   setDshEngineTarget(target: DshEngineProxyTarget | undefined): void
   getDshEngineTarget(): DshEngineProxyTarget | undefined
   close(): Promise<void>
+}
+
+interface ArkmeCoreRuntime {
+  readonly service: ArkmeService
+  readonly realtimeEvents: ArkmeRealtimeEvents
+  readonly cloudAccountSessions: DshAccountSessions
+  readonly webSessionStore?: ArkmeWebCookieSessionStore
+  readonly webPendingStore?: ArkmeWebCookieSessionStore
+  hasAuthenticatedSession(): boolean
+  reconcileWebRequest(): ArkmeSessionCredentials | undefined
+  matchRoute(pathname: string): HttpHandler | undefined
+  matchUpgrade(pathname: string): UpgradeHandler | undefined
+  isChatRealtimeRunning(): boolean
+  close(cleanupStateDir?: boolean): Promise<void>
 }
 
 const DSH_FORWARDED_OPERATIONS_PREFIXES = [
@@ -77,9 +124,123 @@ const DSH_FORWARDED_OPERATIONS_PREFIXES = [
   'openclaw.',
 ]
 
+const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
+  'remote.desktops.list',
+  'remote.sessions.list',
+  'remote.session.read',
+])
+
+const PRE_DELIVERY_CONNECT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOENT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+])
+
+const DEFAULT_MAX_WEB_SESSIONS = 32
+const DEFAULT_WEB_SESSION_IDLE_MS = 30 * 60_000
+const WEB_SID_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+
 function shouldForwardOperationToDsh(operation: unknown): boolean {
   if (typeof operation !== 'string') return false
   return DSH_FORWARDED_OPERATIONS_PREFIXES.some(prefix => operation.startsWith(prefix))
+}
+
+function canFallbackOperationToCloud(operation: unknown, error: NodeJS.ErrnoException): boolean {
+  if (typeof operation !== 'string') return false
+  if (CLOUD_FALLBACK_READ_OPERATIONS.has(operation)) return true
+  // For mutating remote.session.command, only fall back if TCP connection never reached DSH.
+  if (operation === 'remote.session.command') {
+    return typeof error.code === 'string' && PRE_DELIVERY_CONNECT_ERROR_CODES.has(error.code)
+  }
+  return false
+}
+
+interface PreparedStaticAsset {
+  readonly raw: Buffer
+  readonly contentType: string
+  readonly hashTag: string
+  br?: Buffer
+  gzip?: Buffer
+}
+
+function prepareStaticAsset(raw: Buffer | undefined, contentType: string): PreparedStaticAsset | undefined {
+  if (!raw) return undefined
+  const hashTag = createHash('sha256').update(raw).digest('base64url').slice(0, 16)
+  return { raw, contentType, hashTag }
+}
+
+function negotiateEncoding(acceptEncodingHeader: string | string[] | undefined): 'br' | 'gzip' | undefined {
+  const raw = Array.isArray(acceptEncodingHeader) ? acceptEncodingHeader.join(',') : (acceptEncodingHeader ?? '')
+  if (!raw.trim()) return undefined
+  let brQuality = 0
+  let gzipQuality = 0
+  for (const part of raw.split(',')) {
+    const [encRaw, ...params] = part.split(';').map(item => item.trim().toLowerCase())
+    if (!encRaw) continue
+    let q = 1
+    for (const param of params) {
+      if (param.startsWith('q=')) {
+        const parsed = Number(param.slice(2))
+        if (Number.isFinite(parsed)) q = parsed
+      }
+    }
+    if (encRaw === 'br') brQuality = Math.max(brQuality, q)
+    else if (encRaw === 'gzip') gzipQuality = Math.max(gzipQuality, q)
+  }
+  if (brQuality > 0 && brQuality >= gzipQuality) return 'br'
+  if (gzipQuality > 0) return 'gzip'
+  return undefined
+}
+
+function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(header) ? header.join(',') : header
+  if (!raw) return false
+  for (const token of raw.split(',')) {
+    const trimmed = token.trim()
+    if (trimmed === '*') return true
+    const normalized = trimmed.startsWith('W/') ? trimmed.slice(2) : trimmed
+    if (normalized === etag) return true
+  }
+  return false
+}
+
+function serveStaticAsset(
+  req: IncomingMessage,
+  res: ServerResponse,
+  asset: PreparedStaticAsset,
+  compressEnabled: boolean,
+): void {
+  const encoding = compressEnabled ? negotiateEncoding(req.headers['accept-encoding']) : undefined
+  const etag = encoding ? `"${asset.hashTag}-${encoding}"` : `"${asset.hashTag}"`
+  const baseHeaders: Record<string, string | number> = {
+    'Content-Type': asset.contentType,
+    'Cache-Control': 'public, max-age=0, must-revalidate',
+    ETag: etag,
+    Vary: 'Accept-Encoding',
+  }
+  if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, baseHeaders).end()
+    return
+  }
+  let body = asset.raw
+  if (encoding === 'br') {
+    if (!asset.br) {
+      asset.br = brotliCompressSync(asset.raw, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
+      })
+    }
+    body = asset.br
+    baseHeaders['Content-Encoding'] = 'br'
+  } else if (encoding === 'gzip') {
+    if (!asset.gzip) {
+      asset.gzip = gzipSync(asset.raw, { level: 6 })
+    }
+    body = asset.gzip
+    baseHeaders['Content-Encoding'] = 'gzip'
+  }
+  baseHeaders['Content-Length'] = body.byteLength
+  res.writeHead(200, baseHeaders).end(req.method === 'HEAD' ? undefined : body)
 }
 
 function defaultCoreConfig(environment: 'prod' | 'test', stateDirectory: string, appVersion?: string): ArkmeServiceConfig {
@@ -130,7 +291,8 @@ function readOptionalAsset(relativePath: string): Buffer | undefined {
   }
 }
 
-function renderStandaloneShellHtml(hasCss: boolean): string {
+function renderStandaloneShellHtml(hasCss: boolean, webMode: boolean): string {
+  const webModeScript = webMode ? '  <script>window.__ARKME_WEB_MODE__=true;</script>\n' : ''
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -141,7 +303,7 @@ function renderStandaloneShellHtml(hasCss: boolean): string {
 </head>
 <body>
   <div id="arkme-standalone-root"></div>
-  <script src="/arkme-standalone/shell.js"></script>
+${webModeScript}  <script src="/arkme-standalone/shell.js"></script>
 </body>
 </html>
 `
@@ -164,6 +326,7 @@ function proxyHttpRequest(
   res: ServerResponse,
   target: DshEngineProxyTarget,
   bufferedBody?: Buffer,
+  onUpstreamError?: (error: NodeJS.ErrnoException) => boolean,
 ): void {
   const targetUrl = new URL(req.url ?? '/', target.origin)
   const headers: Record<string, string | string[] | undefined> = { ...req.headers }
@@ -197,11 +360,12 @@ function proxyHttpRequest(
     res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders)
     upstreamRes.pipe(res)
   })
-  upstream.on('error', error => {
-    if (!res.headersSent) {
+  upstream.on('error', (error: NodeJS.ErrnoException) => {
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      if (onUpstreamError?.(error) === true) return
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ ok: false, error: { code: 'dsh-engine-unavailable', message: `DSH 引擎暂不可用：${error.message}`, retryable: true } }))
-    } else {
+    } else if (!res.writableEnded && !res.destroyed) {
       res.end()
     }
   })
@@ -252,23 +416,112 @@ function proxyUpgradeRequest(
   upstream.end()
 }
 
-export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = {}): Promise<StandaloneCoreHandle> {
-  const environment = options.environment ?? (process.env.ARKME_CORE_ENV === 'test' ? 'test' : 'prod')
-  const host = options.host ?? '127.0.0.1'
-  const dshHome = options.dshHome ?? (process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'))
-  const stateDirectory = options.stateDirectory ?? (process.env.ARKME_STATE_DIR?.trim() || join(dshHome, 'arkme-self', environment))
-  const hostPolicy = resolveHostPolicy()
-  const keychainPrefix = hostPolicy.credentialServicePrefix ?? 'com.senqisi.dsh-arkme'
-  const routePath = '/arkme-self/api'
-  const controlToken = options.controlToken ?? (process.env.ARKME_CORE_CONTROL_TOKEN?.trim() || `core-${Date.now()}-${Math.random().toString(16).slice(2)}`)
-  let dshTarget: DshEngineProxyTarget | undefined = options.initialDshTarget
+function createArkmeCoreRuntime(params: {
+  environment: 'prod' | 'test'
+  stateDirectory: string
+  dshHome: string
+  appVersion?: string
+  keychainPrefix: string
+  routePath: string
+  boundPort: number
+  allowNonLoopback: boolean
+  allowedOrigins?: readonly string[]
+  webMode: boolean
+  boundSid?: string
+  cookieSecret?: string | Buffer
+  secureCookies: boolean
+  screenshotEditor?: Buffer
+  fetchImpl: FetchLike
+}): ArkmeCoreRuntime {
+  const {
+    environment,
+    stateDirectory,
+    dshHome,
+    appVersion,
+    keychainPrefix,
+    routePath,
+    boundPort,
+    allowNonLoopback,
+    allowedOrigins,
+    webMode,
+    boundSid,
+    cookieSecret,
+    secureCookies,
+    screenshotEditor,
+    fetchImpl,
+  } = params
 
   const stateStore = new ArkmeStateStore(stateDirectory)
   const localDatabase = new ArkmeLocalDatabase(stateDirectory, stateStore)
-  const sessionStore = createArkmeSessionStore(`${keychainPrefix}.${environment}`)
-  const pendingSessionStore = createArkmeSessionStore(`${keychainPrefix}.${environment}.pending-binding`)
-  const config = defaultCoreConfig(environment, stateDirectory, options.appVersion ?? process.env.ARKME_APP_VERSION)
-  const service = new ArkmeService(config, sessionStore, localDatabase, fetch, pendingSessionStore)
+
+  let closed = false
+  let stopChatRealtime: (() => void) | undefined
+  let activeChatRealtimeUserId: number | undefined
+  let resetCloudRemoteConnection: () => void = () => undefined
+  let realtimeEventsRef: ArkmeRealtimeEvents | undefined
+  let serviceRef: ArkmeService | undefined
+
+  const syncWebSessionLifecycle = (session: ArkmeSessionCredentials | undefined) => {
+    if (closed || !webMode) return
+    if (session === undefined) {
+      if (stopChatRealtime) {
+        stopChatRealtime()
+        stopChatRealtime = undefined
+      }
+      activeChatRealtimeUserId = undefined
+      resetCloudRemoteConnection()
+      realtimeEventsRef?.disconnectAll(4001, 'Session ended')
+      return
+    }
+    if (activeChatRealtimeUserId !== undefined && activeChatRealtimeUserId !== session.userId) {
+      if (stopChatRealtime) {
+        stopChatRealtime()
+        stopChatRealtime = undefined
+      }
+      resetCloudRemoteConnection()
+      realtimeEventsRef?.disconnectAll(4002, 'Account switched')
+    }
+    activeChatRealtimeUserId = session.userId
+    if (!stopChatRealtime && serviceRef) {
+      // Detach from any active HTTP AsyncLocalStorage so background polling/refresh loops
+      // never inherit a finished request's cookies or closed ServerResponse.
+      stopChatRealtime = runOutsideWebCookieContext(() => serviceRef!.startChatRealtime())
+    }
+  }
+
+  let sessionStore: ArkmeSessionStore
+  let pendingSessionStore: ArkmeSessionStore
+  let webSessionStore: ArkmeWebCookieSessionStore | undefined
+  let webPendingStore: ArkmeWebCookieSessionStore | undefined
+
+  if (webMode) {
+    webSessionStore = new ArkmeWebCookieSessionStore({
+      cookieName: `arkme_web_session_${environment}`,
+      purpose: 'session',
+      secret: cookieSecret!,
+      ...(boundSid ? { boundSid } : {}),
+      forceSecure: secureCookies,
+      allowBackgroundSession: true,
+      onSessionChanged: syncWebSessionLifecycle,
+    })
+    webPendingStore = new ArkmeWebCookieSessionStore({
+      cookieName: `arkme_web_pending_${environment}`,
+      purpose: 'pending-binding',
+      secret: cookieSecret!,
+      ...(boundSid ? { boundSid } : {}),
+      forceSecure: secureCookies,
+      allowBackgroundSession: false,
+    })
+    sessionStore = webSessionStore
+    pendingSessionStore = webPendingStore
+  } else {
+    sessionStore = createArkmeSessionStore(`${keychainPrefix}.${environment}`)
+    pendingSessionStore = createArkmeSessionStore(`${keychainPrefix}.${environment}.pending-binding`)
+  }
+
+  const config = defaultCoreConfig(environment, stateDirectory, appVersion)
+  const service = new ArkmeService(config, sessionStore, localDatabase, fetchImpl, pendingSessionStore)
+  serviceRef = service
 
   const teamService = new TeamService(
     {
@@ -277,46 +530,52 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     service,
     service.ownerReads,
   )
-  const teamCodex = new TeamCodexService({
-    directory: join(stateDirectory, 'team-codex'),
-    currentUserId: async () => {
-      await service.accountScope.start()
-      return (await service.accountScope.scopedSession())?.userId
-    },
-    profile: () => service.cachedProfile(),
-    teams: teamService,
-    cloud: {
-      post: <T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal) => service.teamCodexPost<T>(owner, path, body, signal),
-      bytes: (owner, path, body, headers, signal) => service.teamCodexBytes(owner, path, body, headers, signal),
-      selectedTeam: async (teamRef: string, signal: AbortSignal) => (await teamService.listMembers(teamRef, { limit: 1, signal })).team,
-      memberAvatars: (userIds, signal) => service.publicAvatarPresentationsByUserIds(userIds, signal),
-    },
-  })
-  service.setCodexWorkRecords(teamCodex)
-  const stopTeamCodex = teamCodex.start()
-  const stopCodexScope = service.accountScope.subscribe(() => { teamCodex.fence() })
+  const teamCodex = webMode
+    ? undefined
+    : new TeamCodexService({
+      directory: join(stateDirectory, 'team-codex'),
+      currentUserId: async () => {
+        await service.accountScope.start()
+        return (await service.accountScope.scopedSession())?.userId
+      },
+      profile: () => service.cachedProfile(),
+      teams: teamService,
+      cloud: {
+        post: <T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal) => service.teamCodexPost<T>(owner, path, body, signal),
+        bytes: (owner, path, body, headers, signal) => service.teamCodexBytes(owner, path, body, headers, signal),
+        selectedTeam: async (teamRef: string, signal: AbortSignal) => (await teamService.listMembers(teamRef, { limit: 1, signal })).team,
+        memberAvatars: (userIds, signal) => service.publicAvatarPresentationsByUserIds(userIds, signal),
+      },
+    })
+  if (teamCodex) service.setCodexWorkRecords(teamCodex)
+  const stopTeamCodex = teamCodex ? teamCodex.start() : () => undefined
+  const stopCodexScope = teamCodex ? service.accountScope.subscribe(() => { teamCodex.fence() }) : () => undefined
 
-  const localRecorder = new LocalRecorderOwner(
-    join(stateDirectory, 'local-recorders'),
-    service,
-    undefined,
-    undefined,
-    `${environment}:${config.audioBaseUrl}`,
-  )
-  const stopRecorderScope = service.accountScope.subscribe(() => { localRecorder.cancelActive() })
-  const stopChatRealtime = service.startChatRealtime()
-  void service.resumeRecordingPresence().catch(() => undefined)
-  void (async () => {
-    const protectedPaths = new Set((await stateStore.listAllRecordingImportJobs())
-      .filter(job => !['accepted', 'cancelled'].includes(job.phase) && job.sourceHandle !== '')
-      .map(job => job.sourceHandle))
-    await scavengeRecordingImportTemporaryFiles(join(stateDirectory, 'recording-imports'), Date.now(), undefined, protectedPaths).catch(() => undefined)
-    await service.resumeRecordingImports().catch(() => undefined)
-  })()
+  const localRecorder = webMode
+    ? undefined
+    : new LocalRecorderOwner(
+      join(stateDirectory, 'local-recorders'),
+      service,
+      undefined,
+      undefined,
+      `${environment}:${config.audioBaseUrl}`,
+    )
+  const stopRecorderScope = localRecorder ? service.accountScope.subscribe(() => { localRecorder.cancelActive() }) : () => undefined
+  if (!webMode) {
+    stopChatRealtime = service.startChatRealtime()
+    void service.resumeRecordingPresence().catch(() => undefined)
+    void (async () => {
+      const protectedPaths = new Set((await stateStore.listAllRecordingImportJobs())
+        .filter(job => !['accepted', 'cancelled'].includes(job.phase) && job.sourceHandle !== '')
+        .map(job => job.sourceHandle))
+      await scavengeRecordingImportTemporaryFiles(join(stateDirectory, 'recording-imports'), Date.now(), undefined, protectedPaths).catch(() => undefined)
+      await service.resumeRecordingImports().catch(() => undefined)
+    })()
+  }
 
   const migrationManager = new AppMigrationManager({
     enabled: false,
-    currentVersion: options.appVersion ?? process.env.ARKME_APP_VERSION ?? '',
+    currentVersion: appVersion ?? '',
     platform: process.platform,
     architecture: process.arch,
     stateDirectory: migrationStateRoot(dshHome, environment),
@@ -324,188 +583,10 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     artifactOrigin: 'https://d.jiwo.cc',
   })
 
-  const routes: RegisteredRoute[] = []
-  const upgrades = new Map<string, UpgradeHandler>()
-  let server: Server | undefined
-  let boundPort = 0
-
-  const shellJs = readOptionalAsset('./standalone-shell.js') ?? readOptionalAsset('../lib/standalone-shell.js')
-  const shellCss = readOptionalAsset('./standalone-shell.css')
-    ?? readOptionalAsset('./style.css')
-    ?? readOptionalAsset('../lib/standalone-shell.css')
-    ?? readOptionalAsset('../lib/style.css')
-  const screenshotEditor = readOptionalAsset('./screenshot-editor.js') ?? readOptionalAsset('../lib/screenshot-editor.js')
-  const htmlBytes = Buffer.from(renderStandaloneShellHtml(shellCss !== undefined), 'utf8')
-
-  const parseRequestUrl = (rawUrl: string | undefined): URL => {
-    const safeRaw = (rawUrl ?? '/').replace(/^\/+/, '/')
-    try {
-      return new URL(safeRaw, 'http://127.0.0.1')
-    } catch {
-      return new URL('/', 'http://127.0.0.1')
-    }
-  }
-
-  const matchRoute = (pathname: string): HttpHandler | undefined => {
-    for (const route of routes) {
-      if (route.kind === 'exact' && route.path === pathname) return route.handler
-    }
-    for (const route of routes) {
-      if (route.kind === 'prefix' && (pathname === route.path || pathname.startsWith(`${route.path}/`))) {
-        return route.handler
-      }
-    }
-    return undefined
-  }
-
-  server = createServer(async (req, res) => {
-    try {
-    const parsedUrl = parseRequestUrl(req.url)
-    const pathname = parsedUrl.pathname
-
-    if (pathname === '/_arkme-core/engine-target' && req.method === 'POST') {
-      if (req.headers['x-arkme-core-control-token'] !== controlToken) {
-        res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
-        return
-      }
-      try {
-        const body = JSON.parse((await readRequestBody(req, 64 * 1024)).toString('utf8')) as {
-          origin?: string | null
-          cookieHeader?: string
-        }
-        if (typeof body.origin === 'string' && body.origin.trim() !== '') {
-          dshTarget = {
-            origin: body.origin.trim().replace(/\/+$/, ''),
-            ...(typeof body.cookieHeader === 'string' && body.cookieHeader !== '' ? { cookieHeader: body.cookieHeader } : {}),
-          }
-        } else {
-          dshTarget = undefined
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, connected: dshTarget !== undefined }))
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
-      }
-      return
-    }
-
-    if (pathname === '/arkme-standalone/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
-      res.end(JSON.stringify({
-        ok: true,
-        mode: 'standalone-core',
-        dshConnected: dshTarget !== undefined,
-        hasShellJs: shellJs !== undefined,
-        hasShellCss: shellCss !== undefined,
-      }))
-      return
-    }
-
-    if ((pathname === '/' || pathname === '/index.html') && parsedUrl.searchParams.get('arkme-harness-embed') !== '1') {
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Content-Length': htmlBytes.byteLength,
-        'Cache-Control': 'no-store',
-      }).end(req.method === 'HEAD' ? undefined : htmlBytes)
-      return
-    }
-
-    if (pathname === '/arkme-standalone/shell.js' && shellJs) {
-      res.writeHead(200, {
-        'Content-Type': 'application/javascript; charset=utf-8',
-        'Content-Length': shellJs.byteLength,
-        'Cache-Control': 'no-cache',
-      }).end(req.method === 'HEAD' ? undefined : shellJs)
-      return
-    }
-
-    if (pathname === '/arkme-standalone/shell.css' && shellCss) {
-      res.writeHead(200, {
-        'Content-Type': 'text/css; charset=utf-8',
-        'Content-Length': shellCss.byteLength,
-        'Cache-Control': 'no-cache',
-      }).end(req.method === 'HEAD' ? undefined : shellCss)
-      return
-    }
-
-    // Forward DSH-specific operations on /arkme-self/api to DSH engine when connected.
-    if (pathname === routePath && req.method === 'POST' && dshTarget !== undefined) {
-      try {
-        const rawBody = await readRequestBody(req)
-        let parsedOp: unknown
-        try {
-          parsedOp = (JSON.parse(rawBody.toString('utf8')) as { operation?: unknown }).operation
-        } catch { /* fall through */ }
-        if (shouldForwardOperationToDsh(parsedOp)) {
-          proxyHttpRequest(req, res, dshTarget, rawBody)
-          return
-        }
-        // Re-feed buffered body to local host API handler cleanly.
-        const replayReq = Object.create(req) as IncomingMessage
-        replayReq[Symbol.asyncIterator] = async function* () { yield rawBody }
-        const localHandler = matchRoute(pathname)
-        if (localHandler) {
-          await localHandler(replayReq, res)
-          return
-        }
-      } catch (error) {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-            ok: false,
-            error: { code: 'standalone-core-error', message: error instanceof Error ? error.message : '请求失败', retryable: true },
-          }))
-        }
-        return
-      }
-    }
-
-    const matched = matchRoute(pathname)
-    if (matched) {
-      try {
-        await matched(req, res)
-      } catch (error) {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-            ok: false,
-            error: { code: 'standalone-core-error', message: error instanceof Error ? error.message : '服务内部错误', retryable: true },
-          }))
-        }
-      }
-      return
-    }
-
-    if (dshTarget !== undefined) {
-      proxyHttpRequest(req, res, dshTarget)
-      return
-    }
-
-    res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
-      ok: false,
-      error: { code: 'dsh-engine-not-ready', message: '本机 DSH 引擎尚未就绪', retryable: true },
-    }))
-    } catch (error) {
-      if (!res.headersSent) {
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
-          ok: false,
-          error: { code: 'standalone-core-error', message: error instanceof Error ? error.message : '服务内部错误', retryable: true },
-        }))
-      } else {
-        res.end()
-      }
-    }
-  })
-
-  await new Promise<void>((resolve, reject) => {
-    server!.once('error', reject)
-    server!.listen(options.port ?? 0, host, () => {
-      server!.off('error', reject)
-      const addr = server!.address()
-      boundPort = typeof addr === 'object' && addr ? addr.port : 0
-      resolve()
-    })
-  })
-
   const desktopComputerName = process.env.ARKME_DESKTOP_COMPUTER_NAME?.trim()
-  const standaloneProfileRef = process.env.ARKME_DSH_RUNTIME_SCOPE_REF?.trim() || process.env.DSH_PROFILE?.trim() || 'standalone'
+  const standaloneProfileRef = webMode
+    ? `web-${boundSid ?? 'session'}`
+    : (process.env.ARKME_DSH_RUNTIME_SCOPE_REF?.trim() || process.env.DSH_PROFILE?.trim() || 'standalone')
   const standaloneControllerRef = `ctrl_${createHash('sha256').update(`dsh-remote-standalone-controller-v1\n${stateDirectory}\n${standaloneProfileRef}`).digest('base64url')}`
   const cloudRemoteRealtime = new ArkmeRemoteRealtimeTransport(async input => {
     await service.accountScope.start()
@@ -522,7 +603,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   let cloudRemoteAccountUserId: number | undefined
   let cloudRemoteConnectPromise: Promise<void> | undefined
   let cloudRemoteConnectAbort: AbortController | undefined
-  const resetCloudRemoteConnection = () => {
+  const resetCloudRemote = () => {
     cloudRemoteConnected = false
     cloudRemoteAccountUserId = undefined
     cloudRemoteConnectPromise = undefined
@@ -531,6 +612,8 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     cloudAccountSessions.close()
     void cloudRemoteRealtime.disconnect().catch(() => undefined)
   }
+  resetCloudRemoteConnection = resetCloudRemote
+
   const stopCloudRemoteDisconnect = cloudRemoteRealtime.subscribeDisconnect(() => {
     cloudRemoteConnected = false
     cloudRemoteConnectPromise = undefined
@@ -543,7 +626,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       throw new ArkmePluginError('login-required', '请先登录当前 Arkme 账号', false, 401)
     }
     if (cloudRemoteAccountUserId !== undefined && cloudRemoteAccountUserId !== session.userId) {
-      resetCloudRemoteConnection()
+      resetCloudRemote()
     }
     if (cloudRemoteConnected && cloudRemoteAccountUserId === session.userId) {
       await cloudRemoteRealtime.whenConnected(signal)
@@ -553,11 +636,11 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       const controller = new AbortController()
       cloudRemoteConnectAbort = controller
       const targetUserId = session.userId
-      const task = cloudRemoteRealtime.connect({
+      const task = runOutsideWebCookieContext(() => cloudRemoteRealtime.connect({
         profileRef: standaloneProfileRef,
         clientRef: standaloneControllerRef,
         signal: controller.signal,
-      }).then(() => {
+      })).then(() => {
         if (cloudRemoteConnectAbort === controller) {
           cloudRemoteConnected = true
           cloudRemoteAccountUserId = targetUserId
@@ -600,7 +683,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       available: false,
       enabled: false,
       connected: false,
-      ...(desktopComputerName ? { displayName: desktopComputerName } : {}),
+      ...(desktopComputerName && !webMode ? { displayName: desktopComputerName } : {}),
       hostGeneration: 0,
       capabilities: [],
       revision: 0,
@@ -609,33 +692,42 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     connected: signal => ensureCloudRemoteConnected(AbortSignal.any([signal, AbortSignal.timeout(30_000)])),
   })
   const stopRemoteAccountScope = service.accountScope.subscribe(() => {
-    resetCloudRemoteConnection()
+    resetCloudRemote()
   })
 
   const hostApiHandler = createArkmeHostApi(service, {
-    localRecorder,
+    ...(localRecorder ? { localRecorder } : {}),
     expectedPort: boundPort,
-    allowNonLoopback: false,
+    allowNonLoopback,
+    ...(allowedOrigins ? { allowedOrigins } : {}),
     migrationManager,
     accountSessions: () => cloudAccountSessions,
-    remoteUnavailableReason: () => '本机 DSH 引擎尚未启动或暂不可用',
+    remoteUnavailableReason: () => webMode ? 'Web 端仅支持连接已在线的远端电脑 DSH' : '本机 DSH 引擎尚未启动或暂不可用',
     teamService,
-    teamCodex,
+    ...(teamCodex ? { teamCodex } : {}),
   })
   const richMediaOptions = {
     expectedPort: boundPort,
-    allowNonLoopback: false,
+    allowNonLoopback,
+    ...(allowedOrigins ? { allowedOrigins } : {}),
     temporaryDirectory: join(stateDirectory, 'uploads'),
     maxUploadBytes: 100 * 1024 * 1024,
     requestTimeoutMs: config.requestTimeoutMs,
   }
   const realtimeEvents = new ArkmeRealtimeEvents(service, {
     expectedPort: boundPort,
-    allowNonLoopback: false,
+    allowNonLoopback,
+    ...(allowedOrigins ? { allowedOrigins } : {}),
+    ...(webSessionStore
+      ? {
+        authorizeUpgrade: async () => (await webSessionStore.read()) !== undefined,
+      }
+      : {}),
   })
-  const dictationSocket = new RealtimeDictationSocket(service.realtimeDictationOwner, boundPort)
+  realtimeEventsRef = realtimeEvents
+  const dictationSocket = webMode ? undefined : new RealtimeDictationSocket(service.realtimeDictationOwner, boundPort)
 
-  routes.push(
+  const routes: RegisteredRoute[] = [
     { kind: 'exact', path: routePath, handler: hostApiHandler },
     { kind: 'prefix', path: `${routePath}/game`, handler: createGameAssetHandler(`${routePath}/game`) },
     { kind: 'prefix', path: `${routePath}/call`, handler: createOutgoingCallAssetHandler({ routePrefix: `${routePath}/call` }) },
@@ -646,23 +738,616 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     { kind: 'exact', path: `${routePath}/files/stage`, handler: createArkmeUploadHandler(service, richMediaOptions, 'stage') },
     { kind: 'exact', path: `${routePath}/files/long-article-stage`, handler: createArkmeUploadHandler(service, richMediaOptions, 'long-article-stage') },
     { kind: 'exact', path: `${routePath}/files/local`, handler: createArkmeLocalFileHandler(service, richMediaOptions) },
-    { kind: 'exact', path: `${routePath}/recording/local-audio`, handler: createLocalRecorderMediaHandler(localRecorder, boundPort) },
-    { kind: 'exact', path: `${routePath}/recording/import`, handler: createArkmeRecordingImportHandler(service, { expectedPort: boundPort, allowNonLoopback: false, temporaryDirectory: join(stateDirectory, 'recording-imports') }) },
     { kind: 'exact', path: `${routePath}/media`, handler: createArkmeMediaHandler(service, richMediaOptions) },
-    { kind: 'exact', path: `${routePath}/voiceprint/enroll`, handler: createArkmeVoiceprintEnrollmentHandler(service, { expectedPort: boundPort, allowNonLoopback: false }) },
-  )
+    { kind: 'exact', path: `${routePath}/voiceprint/enroll`, handler: createArkmeVoiceprintEnrollmentHandler(service, { expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}) }) },
+  ]
+  if (localRecorder) {
+    routes.push(
+      { kind: 'exact', path: `${routePath}/recording/local-audio`, handler: createLocalRecorderMediaHandler(localRecorder, boundPort) },
+      { kind: 'exact', path: `${routePath}/recording/import`, handler: createArkmeRecordingImportHandler(service, { expectedPort: boundPort, allowNonLoopback: false, temporaryDirectory: join(stateDirectory, 'recording-imports') }) },
+    )
+  }
   if (screenshotEditor) {
     for (const route of createScreenshotEditorRoutes(screenshotEditor)) {
       routes.push({ kind: route.kind, path: route.path, handler: route.handler })
     }
   }
 
+  const upgrades = new Map<string, UpgradeHandler>()
   upgrades.set(`${routePath}/events`, realtimeEvents.handler)
-  upgrades.set(`${routePath}/dictation`, dictationSocket.handler)
+  if (dictationSocket) {
+    upgrades.set(`${routePath}/dictation`, dictationSocket.handler)
+  }
+
+  const matchRoute = (pathname: string): HttpHandler | undefined => {
+    for (const route of routes) {
+      if (route.kind === 'exact' && route.path === pathname) return route.handler
+    }
+    for (const route of routes) {
+      if (route.kind === 'prefix' && (pathname === route.path || pathname.startsWith(`${route.path}/`))) {
+        return route.handler
+      }
+    }
+    return undefined
+  }
+
+  const close = async (cleanupStateDir = false): Promise<void> => {
+    if (closed) return
+    closed = true
+    if (stopChatRealtime) {
+      stopChatRealtime()
+      stopChatRealtime = undefined
+    }
+    activeChatRealtimeUserId = undefined
+    webSessionStore?.clearBackgroundSession()
+    stopRecorderScope()
+    stopCodexScope()
+    stopRemoteAccountScope()
+    stopCloudRemoteDisconnect()
+    resetCloudRemote()
+    stopTeamCodex()
+    realtimeEvents.close()
+    dictationSocket?.close()
+    migrationManager.dispose()
+    if (localRecorder) await localRecorder.dispose().catch(() => undefined)
+    service.dispose()
+    localDatabase.close()
+    if (cleanupStateDir && webMode) {
+      try { rmSync(stateDirectory, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  }
+
+  return {
+    service,
+    realtimeEvents,
+    cloudAccountSessions,
+    ...(webSessionStore ? { webSessionStore } : {}),
+    ...(webPendingStore ? { webPendingStore } : {}),
+    hasAuthenticatedSession() {
+      return webSessionStore ? webSessionStore.hasBackgroundSession() : true
+    },
+    reconcileWebRequest() {
+      return webSessionStore?.reconcileWithCurrentRequest()
+    },
+    matchRoute,
+    matchUpgrade(pathname: string) {
+      return upgrades.get(pathname)
+    },
+    isChatRealtimeRunning() {
+      return stopChatRealtime !== undefined
+    },
+    close,
+  }
+}
+
+export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = {}): Promise<StandaloneCoreHandle> {
+  const webMode = options.webMode === true
+  const allowNonLoopback = options.allowNonLoopback ?? webMode
+  const allowedOrigins = options.allowedOrigins
+  const compressAssets = options.compressAssets ?? webMode
+  const secureCookies = options.secureCookies === true
+  const environment = options.environment ?? (process.env.ARKME_CORE_ENV === 'test' ? 'test' : 'prod')
+  const host = options.host ?? '127.0.0.1'
+  const dshHome = options.dshHome ?? (process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'))
+  const stateDirectory = options.stateDirectory ?? (process.env.ARKME_STATE_DIR?.trim() || join(dshHome, webMode ? 'arkme-web' : 'arkme-self', environment))
+  const appVersion = options.appVersion ?? process.env.ARKME_APP_VERSION
+  const hostPolicy = resolveHostPolicy()
+  const keychainPrefix = hostPolicy.credentialServicePrefix ?? 'com.senqisi.dsh-arkme'
+  const routePath = '/arkme-self/api'
+  const controlToken = options.controlToken ?? (process.env.ARKME_CORE_CONTROL_TOKEN?.trim() || `core-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+  const fetchImpl: FetchLike = options.fetchImpl ?? fetch
+  const cookieSecret = webMode
+    ? (options.cookieSecret ?? (process.env.ARKME_WEB_COOKIE_SECRET?.trim() || randomBytes(32)))
+    : undefined
+  const webSidCookieName = `arkme_web_sid_${environment}`
+  const maxWebSessions = Math.max(1, Math.trunc(options.maxWebSessions ?? DEFAULT_MAX_WEB_SESSIONS))
+  const webSessionIdleTimeoutMs = Math.max(10_000, Math.trunc(options.webSessionIdleTimeoutMs ?? DEFAULT_WEB_SESSION_IDLE_MS))
+  let dshTarget: DshEngineProxyTarget | undefined = webMode ? undefined : options.initialDshTarget
+
+  let server: Server | undefined
+  let boundPort = 0
+
+  const shellJsRaw = readOptionalAsset('./standalone-shell.js') ?? readOptionalAsset('../lib/standalone-shell.js')
+  const shellCssRaw = readOptionalAsset('./standalone-shell.css')
+    ?? readOptionalAsset('./style.css')
+    ?? readOptionalAsset('../lib/standalone-shell.css')
+    ?? readOptionalAsset('../lib/style.css')
+  const shellJsAsset = prepareStaticAsset(shellJsRaw, 'application/javascript; charset=utf-8')
+  const shellCssAsset = prepareStaticAsset(shellCssRaw, 'text/css; charset=utf-8')
+  const screenshotEditor = readOptionalAsset('./screenshot-editor.js') ?? readOptionalAsset('../lib/screenshot-editor.js')
+  const htmlBytes = Buffer.from(renderStandaloneShellHtml(shellCssAsset !== undefined, webMode), 'utf8')
+  const statelessWebRoutes: RegisteredRoute[] = webMode
+    ? [
+      { kind: 'prefix', path: `${routePath}/game`, handler: createGameAssetHandler(`${routePath}/game`) },
+      { kind: 'prefix', path: `${routePath}/call`, handler: createOutgoingCallAssetHandler({ routePrefix: `${routePath}/call` }) },
+      ...(screenshotEditor
+        ? createScreenshotEditorRoutes(screenshotEditor).map(route => ({
+          kind: route.kind,
+          path: route.path,
+          handler: route.handler,
+        }))
+        : []),
+    ]
+    : []
+  const matchStatelessWebRoute = (pathname: string): HttpHandler | undefined => {
+    for (const route of statelessWebRoutes) {
+      if (route.kind === 'exact' && route.path === pathname) return route.handler
+      if (route.kind === 'prefix' && (pathname === route.path || pathname.startsWith(`${route.path}/`))) {
+        return route.handler
+      }
+    }
+    return undefined
+  }
+  const statefulWebApiMethods = new Map<string, ReadonlySet<string>>([
+    [routePath, new Set(['POST'])],
+    [`${routePath}/upload`, new Set(['POST'])],
+    [`${routePath}/self-role-avatar`, new Set(['POST'])],
+    [`${routePath}/team/history/export`, new Set(['GET', 'HEAD'])],
+    [`${routePath}/team/media`, new Set(['GET', 'HEAD'])],
+    [`${routePath}/files/stage`, new Set(['POST'])],
+    [`${routePath}/files/long-article-stage`, new Set(['POST'])],
+    [`${routePath}/files/local`, new Set(['GET', 'HEAD'])],
+    [`${routePath}/media`, new Set(['GET', 'HEAD'])],
+    [`${routePath}/voiceprint/enroll`, new Set(['POST'])],
+  ])
+
+  let desktopRuntime: ArkmeCoreRuntime | undefined
+  interface WebSessionEntry {
+    readonly sid: string
+    readonly runtime: ArkmeCoreRuntime
+    lastActiveAt: number
+    inFlightRequests: number
+  }
+  const webRuntimes = new Map<string, WebSessionEntry>()
+  const webSessionCookieName = `arkme_web_session_${environment}`
+  const maxAnonymousWebSessions = Math.min(maxWebSessions, Math.max(2, Math.floor(maxWebSessions / 2)))
+  const anonymousWebIdleTimeoutMs = Math.min(webSessionIdleTimeoutMs, 2 * 60_000)
+
+  const isEntryAuthenticated = (entry: WebSessionEntry): boolean => (
+    entry.runtime.hasAuthenticatedSession() || entry.runtime.realtimeEvents.clientCount() > 0
+  )
+
+  const evictIdleWebRuntimes = (nowMillis = Date.now()): void => {
+    for (const [sid, entry] of webRuntimes) {
+      if (entry.inFlightRequests > 0 || entry.runtime.realtimeEvents.clientCount() > 0) continue
+      const ttl = entry.runtime.hasAuthenticatedSession() ? webSessionIdleTimeoutMs : anonymousWebIdleTimeoutMs
+      if (nowMillis - entry.lastActiveAt > ttl) {
+        webRuntimes.delete(sid)
+        void entry.runtime.close(true).catch(() => undefined)
+      }
+    }
+  }
+
+  const evictOneEligibleWebRuntime = (allowEvictingIdleAuthenticated: boolean): boolean => {
+    let anonCandidate: WebSessionEntry | undefined
+    let authCandidate: WebSessionEntry | undefined
+    for (const entry of webRuntimes.values()) {
+      if (entry.inFlightRequests > 0 || entry.runtime.realtimeEvents.clientCount() > 0) continue
+      if (!entry.runtime.hasAuthenticatedSession()) {
+        if (!anonCandidate || entry.lastActiveAt < anonCandidate.lastActiveAt) anonCandidate = entry
+      } else if (allowEvictingIdleAuthenticated) {
+        if (!authCandidate || entry.lastActiveAt < authCandidate.lastActiveAt) authCandidate = entry
+      }
+    }
+    const victim = anonCandidate ?? authCandidate
+    if (!victim) return false
+    webRuntimes.delete(victim.sid)
+    void victim.runtime.close(true).catch(() => undefined)
+    return true
+  }
+
+  const getOrCreateWebEntry = (sid: string, callerAuthenticated: boolean): WebSessionEntry | undefined => {
+    const existing = webRuntimes.get(sid)
+    if (existing) {
+      existing.lastActiveAt = Date.now()
+      return existing
+    }
+    evictIdleWebRuntimes(Date.now())
+    if (!callerAuthenticated) {
+      let anonymousCount = 0
+      for (const entry of webRuntimes.values()) {
+        if (!isEntryAuthenticated(entry)) anonymousCount += 1
+      }
+      if (anonymousCount >= maxAnonymousWebSessions || webRuntimes.size >= maxWebSessions) {
+        // Anonymous callers may only reclaim idle anonymous runtimes; never evict authenticated users.
+        if (!evictOneEligibleWebRuntime(false)) return undefined
+      }
+    } else if (webRuntimes.size >= maxWebSessions) {
+      if (!evictOneEligibleWebRuntime(true)) return undefined
+    }
+    const runtime = createArkmeCoreRuntime({
+      environment,
+      stateDirectory: join(stateDirectory, 'sessions', sid),
+      dshHome,
+      ...(appVersion ? { appVersion } : {}),
+      keychainPrefix,
+      routePath,
+      boundPort,
+      allowNonLoopback,
+      ...(allowedOrigins ? { allowedOrigins } : {}),
+      webMode: true,
+      boundSid: sid,
+      cookieSecret: cookieSecret!,
+      secureCookies,
+      ...(screenshotEditor ? { screenshotEditor } : {}),
+      fetchImpl,
+    })
+    const entry: WebSessionEntry = { sid, runtime, lastActiveAt: Date.now(), inFlightRequests: 0 }
+    webRuntimes.set(sid, entry)
+    return entry
+  }
+
+  const readVerifiedWebSid = (req: IncomingMessage): { sid?: string; cookies: Map<string, string> } => {
+    const cookieHeader = Array.isArray(req.headers.cookie) ? req.headers.cookie.join('; ') : req.headers.cookie
+    const cookies = parseCookieHeader(cookieHeader)
+    const sid = verifySignedWebSessionId(cookies.get(webSidCookieName), cookieSecret!)
+    return { ...(sid ? { sid } : {}), cookies }
+  }
+
+  const resolveOrMintWebSid = (req: IncomingMessage, res?: ServerResponse): string | undefined => {
+    const { sid: existingSid } = readVerifiedWebSid(req)
+    if (existingSid) return existingSid
+    if (!res) return undefined
+    const minted = createSignedWebSessionId(cookieSecret!)
+    appendSetCookie(res, formatHttpOnlyCookie(webSidCookieName, minted.signedValue, {
+      maxAgeSeconds: WEB_SID_MAX_AGE_SECONDS,
+      secure: isRequestSecure(req, secureCookies),
+    }))
+    return minted.sid
+  }
+
+  const parseRequestUrl = (rawUrl: string | undefined): URL => {
+    const safeRaw = (rawUrl ?? '/').replace(/^\/+/, '/')
+    try {
+      return new URL(safeRaw, 'http://127.0.0.1')
+    } catch {
+      return new URL('/', 'http://127.0.0.1')
+    }
+  }
+
+  const replayBodyToLocalHandler = async (
+    runtime: ArkmeCoreRuntime,
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawBody: Buffer,
+    pathname: string,
+  ): Promise<boolean> => {
+    const localHandler = runtime.matchRoute(pathname)
+    if (!localHandler) return false
+    const replayReq = Object.create(req) as IncomingMessage
+    replayReq[Symbol.asyncIterator] = async function* () { yield rawBody }
+    await localHandler(replayReq, res)
+    return true
+  }
+
+  const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    try {
+      const parsedUrl = parseRequestUrl(req.url)
+      const pathname = parsedUrl.pathname
+
+      if (pathname === '/_arkme-core/engine-target' && req.method === 'POST') {
+        if (webMode || req.headers['x-arkme-core-control-token'] !== controlToken) {
+          res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
+          return
+        }
+        try {
+          const body = JSON.parse((await readRequestBody(req, 64 * 1024)).toString('utf8')) as {
+            origin?: string | null
+            cookieHeader?: string
+          }
+          if (typeof body.origin === 'string' && body.origin.trim() !== '') {
+            dshTarget = {
+              origin: body.origin.trim().replace(/\/+$/, ''),
+              ...(typeof body.cookieHeader === 'string' && body.cookieHeader !== '' ? { cookieHeader: body.cookieHeader } : {}),
+            }
+          } else {
+            dshTarget = undefined
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, connected: dshTarget !== undefined }))
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
+        }
+        return
+      }
+
+      if (pathname === '/arkme-standalone/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify({
+          ok: true,
+          mode: webMode ? 'web-bff' : 'standalone-core',
+          webMode,
+          dshConnected: dshTarget !== undefined,
+          hasShellJs: shellJsAsset !== undefined,
+          hasShellCss: shellCssAsset !== undefined,
+          compressAssets,
+          ...(webMode ? { activeWebSessions: webRuntimes.size } : {}),
+        }))
+        return
+      }
+
+      if ((pathname === '/' || pathname === '/index.html') && parsedUrl.searchParams.get('arkme-harness-embed') !== '1') {
+        if (webMode) {
+          // Mint signed browser SID before shell.js fires parallel bootstrap API calls.
+          resolveOrMintWebSid(req, res)
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': htmlBytes.byteLength,
+          'Cache-Control': 'no-store',
+        }).end(req.method === 'HEAD' ? undefined : htmlBytes)
+        return
+      }
+
+      if (pathname === '/arkme-standalone/shell.js' && shellJsAsset) {
+        serveStaticAsset(req, res, shellJsAsset, compressAssets)
+        return
+      }
+
+      if (pathname === '/arkme-standalone/shell.css' && shellCssAsset) {
+        serveStaticAsset(req, res, shellCssAsset, compressAssets)
+        return
+      }
+
+      // Resolve runtime: single Desktop runtime or pre-validated per-SID isolated Web BFF runtime.
+      let runtime: ArkmeCoreRuntime
+      let webEntry: WebSessionEntry | undefined
+      if (webMode) {
+        const statelessHandler = matchStatelessWebRoute(pathname)
+        if (statelessHandler) {
+          await statelessHandler(req, res)
+          return
+        }
+        const allowedMethods = statefulWebApiMethods.get(pathname)
+        if (!allowedMethods) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+            ok: false,
+            error: { code: 'not-found', message: '请求的接口不存在', retryable: false },
+          }))
+          return
+        }
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (!allowedMethods.has(method)) {
+          res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+            ok: false,
+            error: { code: 'method-not-allowed', message: '不允许的请求方法', retryable: false },
+          }))
+          return
+        }
+        if (req.headers.origin !== undefined) {
+          const trust = isOriginTrusted(req.headers.origin, req.headers.host, {
+            expectedPort: boundPort,
+            allowNonLoopback,
+            ...(allowedOrigins ? { allowedOrigins } : {}),
+          })
+          if (trust !== 'ok') {
+            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+              ok: false,
+              error: {
+                code: trust === 'invalid' ? 'origin-invalid' : 'origin-rejected',
+                message: trust === 'invalid' ? '请求来源无效' : '请求来源不受信任',
+                retryable: false,
+              },
+            }))
+            return
+          }
+        }
+        const { sid: existingSid, cookies } = readVerifiedWebSid(req)
+        const callerAuthenticated = existingSid !== undefined && verifyWebSessionCookie(
+          cookies.get(webSessionCookieName),
+          cookieSecret!,
+          webSessionCookieName,
+          'session',
+          existingSid,
+        ) !== undefined
+        const minted = existingSid ? undefined : createSignedWebSessionId(cookieSecret!)
+        const sid = existingSid ?? minted!.sid
+        webEntry = getOrCreateWebEntry(sid, callerAuthenticated)
+        if (!webEntry) {
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': '5' }).end(JSON.stringify({
+            ok: false,
+            error: { code: 'web-capacity-exceeded', message: '当前在线会话已达上限，请稍后重试', retryable: true },
+          }))
+          return
+        }
+        if (minted) {
+          appendSetCookie(res, formatHttpOnlyCookie(webSidCookieName, minted.signedValue, {
+            maxAgeSeconds: WEB_SID_MAX_AGE_SECONDS,
+            secure: isRequestSecure(req, secureCookies),
+          }))
+        }
+        runtime = webEntry.runtime
+      } else {
+        runtime = desktopRuntime!
+      }
+
+      const executeWithRuntime = async (): Promise<void> => {
+        if (webMode) {
+          runtime.reconcileWebRequest()
+        }
+
+        // Forward DSH-specific operations on /arkme-self/api to DSH engine when connected (Desktop mode).
+        if (!webMode && pathname === routePath && req.method === 'POST' && dshTarget !== undefined) {
+          try {
+            const rawBody = await readRequestBody(req)
+            let parsedOp: unknown
+            try {
+              parsedOp = (JSON.parse(rawBody.toString('utf8')) as { operation?: unknown }).operation
+            } catch { /* fall through */ }
+            if (shouldForwardOperationToDsh(parsedOp)) {
+              proxyHttpRequest(req, res, dshTarget, rawBody, error => {
+                if (!canFallbackOperationToCloud(parsedOp, error)) return false
+                void replayBodyToLocalHandler(runtime, req, res, rawBody, pathname).catch(fallbackError => {
+                  if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+                    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+                      ok: false,
+                      error: {
+                        code: 'standalone-core-error',
+                        message: fallbackError instanceof Error ? fallbackError.message : '云端降级请求失败',
+                        retryable: true,
+                      },
+                    }))
+                  }
+                })
+                return true
+              })
+              return
+            }
+            if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
+          } catch (error) {
+            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+              res.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+                ok: false,
+                error: { code: 'standalone-core-error', message: error instanceof Error ? error.message : '请求失败', retryable: true },
+              }))
+            }
+            return
+          }
+        }
+
+        const matched = runtime.matchRoute(pathname)
+        if (matched) {
+          try {
+            await matched(req, res)
+          } catch (error) {
+            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+              res.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+                ok: false,
+                error: { code: 'standalone-core-error', message: error instanceof Error ? error.message : '服务内部错误', retryable: true },
+              }))
+            }
+          }
+          return
+        }
+
+        if (!webMode && dshTarget !== undefined) {
+          proxyHttpRequest(req, res, dshTarget)
+          return
+        }
+
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+          ok: false,
+          error: {
+            code: 'dsh-engine-not-ready',
+            message: webMode ? 'Web 端不支持本机 DSH 引擎，请选择远端电脑执行任务' : '本机 DSH 引擎尚未就绪',
+            retryable: !webMode,
+          },
+        }))
+      }
+
+      if (webMode && webEntry) {
+        webEntry.inFlightRequests += 1
+        try {
+          await runWithWebCookieContext(req, res, executeWithRuntime, secureCookies)
+        } finally {
+          webEntry.inFlightRequests = Math.max(0, webEntry.inFlightRequests - 1)
+          webEntry.lastActiveAt = Date.now()
+        }
+      } else {
+        await executeWithRuntime()
+      }
+    } catch (error) {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+          ok: false,
+          error: { code: 'standalone-core-error', message: error instanceof Error ? error.message : '服务内部错误', retryable: true },
+        }))
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end()
+      }
+    }
+  }
+
+  server = createServer((req, res) => {
+    void handleHttpRequest(req, res)
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server!.once('error', reject)
+    server!.listen(options.port ?? 0, host, () => {
+      server!.off('error', reject)
+      const addr = server!.address()
+      boundPort = typeof addr === 'object' && addr ? addr.port : 0
+      resolve()
+    })
+  })
+
+  if (!webMode) {
+    desktopRuntime = createArkmeCoreRuntime({
+      environment,
+      stateDirectory,
+      dshHome,
+      ...(appVersion ? { appVersion } : {}),
+      keychainPrefix,
+      routePath,
+      boundPort,
+      allowNonLoopback,
+      ...(allowedOrigins ? { allowedOrigins } : {}),
+      webMode: false,
+      secureCookies: false,
+      ...(screenshotEditor ? { screenshotEditor } : {}),
+      fetchImpl,
+    })
+  }
+
+  const webSweepTimer = webMode
+    ? setInterval(() => { evictIdleWebRuntimes(Date.now()) }, Math.min(60_000, webSessionIdleTimeoutMs))
+    : undefined
+  webSweepTimer?.unref()
 
   server.on('upgrade', (req, socket, head) => {
     const pathname = parseRequestUrl(req.url).pathname
-    const matched = upgrades.get(pathname)
+    if (webMode) {
+      if (pathname !== `${routePath}/events`) {
+        socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+        return
+      }
+      if (req.headers.origin !== undefined && isOriginTrusted(req.headers.origin, req.headers.host, {
+        expectedPort: boundPort,
+        allowNonLoopback,
+        ...(allowedOrigins ? { allowedOrigins } : {}),
+      }) !== 'ok') {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        return
+      }
+      const { sid, cookies } = readVerifiedWebSid(req)
+      if (!sid) {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+        return
+      }
+      const verifiedCreds = verifyWebSessionCookie(
+        cookies.get(webSessionCookieName),
+        cookieSecret!,
+        webSessionCookieName,
+        'session',
+        sid,
+      )
+      if (!verifiedCreds) {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+        return
+      }
+      const entry = getOrCreateWebEntry(sid, true)
+      if (!entry) {
+        socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+        return
+      }
+      const runtime = entry.runtime
+      const matched = runtime.matchUpgrade(pathname)
+      if (!matched) {
+        socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+        return
+      }
+      runWithWebCookieContext(req, undefined, () => {
+        const creds = runtime.reconcileWebRequest()
+        if (!creds) {
+          socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+          return
+        }
+        matched(req, socket, head)
+      }, secureCookies)
+      return
+    }
+
+    const matched = desktopRuntime!.matchUpgrade(pathname)
     if (matched) {
       matched(req, socket, head)
       return
@@ -679,19 +1364,14 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   const close = async (): Promise<void> => {
     if (closed) return
     closed = true
-    stopChatRealtime()
-    stopRecorderScope()
-    stopCodexScope()
-    stopRemoteAccountScope()
-    stopCloudRemoteDisconnect()
-    resetCloudRemoteConnection()
-    stopTeamCodex()
-    realtimeEvents.close()
-    dictationSocket.close()
-    migrationManager.dispose()
-    await localRecorder.dispose().catch(() => undefined)
-    service.dispose()
-    localDatabase.close()
+    if (webSweepTimer) clearInterval(webSweepTimer)
+    if (desktopRuntime) {
+      await desktopRuntime.close().catch(() => undefined)
+      desktopRuntime = undefined
+    }
+    const entries = [...webRuntimes.values()]
+    webRuntimes.clear()
+    await Promise.all(entries.map(entry => entry.runtime.close().catch(() => undefined)))
     await new Promise<void>(resolve => { server!.close(() => { resolve() }) })
   }
 
@@ -699,21 +1379,74 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     port: boundPort,
     url: `http://${host}:${String(boundPort)}/`,
     controlToken,
-    setDshEngineTarget(target) { dshTarget = target },
+    webMode,
+    setDshEngineTarget(target) {
+      if (webMode) return
+      dshTarget = target
+    },
     getDshEngineTarget() { return dshTarget },
     close,
   }
+}
+
+export function parseStandaloneCoreCliArgs(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): StandaloneCoreOptions {
+  const result: StandaloneCoreOptions = {}
+  const envWebMode = env.ARKME_WEB_MODE === '1' || env.ARKME_WEB_MODE === 'true'
+  if (envWebMode) result.webMode = true
+  if (env.ARKME_WEB_SECURE_COOKIES === '1' || env.ARKME_WEB_SECURE_COOKIES === 'true') {
+    result.secureCookies = true
+  }
+  if (env.ARKME_CORE_HOST?.trim()) result.host = env.ARKME_CORE_HOST.trim()
+  const portEnv = env.ARKME_CORE_PORT ? Number(env.ARKME_CORE_PORT) : 0
+  if (Number.isSafeInteger(portEnv) && portEnv > 0) result.port = portEnv
+  if (env.ARKME_WEB_ALLOWED_ORIGINS?.trim()) {
+    result.allowedOrigins = env.ARKME_WEB_ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
+  }
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--web') {
+      result.webMode = true
+    } else if (arg === '--secure-cookies') {
+      result.secureCookies = true
+    } else if (arg === '--port' && argv[i + 1]) {
+      const parsed = Number(argv[++i])
+      if (Number.isSafeInteger(parsed) && parsed > 0) result.port = parsed
+    } else if (arg?.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length))
+      if (Number.isSafeInteger(parsed) && parsed > 0) result.port = parsed
+    } else if (arg === '--host' && argv[i + 1]) {
+      result.host = argv[++i]!.trim()
+    } else if (arg?.startsWith('--host=')) {
+      result.host = arg.slice('--host='.length).trim()
+    } else if (arg === '--env' && argv[i + 1]) {
+      const val = argv[++i]!.trim()
+      if (val === 'prod' || val === 'test') result.environment = val
+    } else if (arg?.startsWith('--env=')) {
+      const val = arg.slice('--env='.length).trim()
+      if (val === 'prod' || val === 'test') result.environment = val
+    } else if (arg === '--allowed-origins' && argv[i + 1]) {
+      result.allowedOrigins = argv[++i]!.split(',').map(s => s.trim()).filter(Boolean)
+    } else if (arg?.startsWith('--allowed-origins=')) {
+      result.allowedOrigins = arg.slice('--allowed-origins='.length).split(',').map(s => s.trim()).filter(Boolean)
+    }
+  }
+  return result
 }
 
 const isEntrypoint = process.argv[1] !== undefined
   && fileURLToPath(import.meta.url) === process.argv[1]
 
 if (isEntrypoint) {
-  const portEnv = process.env.ARKME_CORE_PORT ? Number(process.env.ARKME_CORE_PORT) : 0
-  startArkmeStandaloneCore({
-    ...(Number.isSafeInteger(portEnv) && portEnv > 0 ? { port: portEnv } : {}),
-  }).then(handle => {
-    process.stdout.write(`ARKME_STANDALONE_CORE_READY ${JSON.stringify({ url: handle.url, port: handle.port, pid: process.pid })}\n`)
+  const cliOptions = parseStandaloneCoreCliArgs(process.argv.slice(2), process.env)
+  if (cliOptions.webMode && !process.env.ARKME_WEB_COOKIE_SECRET?.trim()) {
+    process.stderr.write('[arkme-web] 未配置 ARKME_WEB_COOKIE_SECRET，本次使用随机临时密钥（重启后浏览器需重新登录）。\n')
+  }
+  startArkmeStandaloneCore(cliOptions).then(handle => {
+    process.stdout.write(`ARKME_STANDALONE_CORE_READY ${JSON.stringify({ url: handle.url, port: handle.port, pid: process.pid, webMode: handle.webMode })}\n`)
     const shutdown = () => {
       void handle.close().finally(() => { process.exit(0) })
     }

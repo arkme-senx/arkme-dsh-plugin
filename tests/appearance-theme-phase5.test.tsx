@@ -26,8 +26,9 @@ import {
   arkmeAppearanceThemeStore,
   buildDesktopAppearanceThemeCss,
 } from '../src/client/appearance-theme-store.js'
-import { ArkmeArkoThemePreviewCard } from '../src/client/ArkmeThemePreviewCard.js'
+import { ArkmeArkoThemePreviewCard, ArkmeThemeShareDialog } from '../src/client/ArkmeThemePreviewCard.js'
 import { ArkmeAppearanceSettings } from '../src/client/ArkmeAppearanceSettings.js'
+import { arkmeChatDirectory } from '../src/client/chat-directory-store.js'
 import { isArkmeWebRuntimeMode } from '../src/client/desktop-engine-store.js'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -424,5 +425,117 @@ describe('Phase 5 — Reactive Desktop CSS Engine, Persistence & UI Components',
     expect(wrapCss).toContain('margin-right: -10px !important')
     expect(stackedCss).not.toBe(classicCss)
     expect(wrapCss).not.toBe(classicCss)
+  })
+
+  it('generates World Card CSS targeting feed cards and supports GUI single-chat override + direct share-to-chat', async () => {
+    const blue = APPEARANCE_PRESETS.find(item => item.token === 'blue')!.theme
+    const worldTheme: AppearanceTheme = {
+      ...blue,
+      name: '晨雾世界卡片',
+      world_card: {
+        fill: { light: '#F4F8FF', dark: '#1B2230' },
+        radius: 18,
+        media_radius: 12,
+        border: { width: 1, color: { light: '#CBD8F0', dark: '#33415C' } },
+        shadow: { opacity: 0.1, radius: 6, y: 2 },
+      },
+    }
+    const worldCss = buildDesktopAppearanceThemeCss(
+      worldTheme,
+      DEFAULT_MESSAGE_CARD_LAYOUT,
+      { fontScale: 'standard', layoutComfort: 'standard' },
+    )
+    expect(worldCss).toContain('[data-world-record-ref]:not([data-world-detail-content="true"])')
+    expect(worldCss).toContain('--arkme-theme-world-card-bg: #F4F8FF')
+    expect(worldCss).toContain('--arkme-theme-world-card-radius: 18px')
+
+    // Self-review & R2-F4 contrast regression: omitted world_card.text on dark/bright fills
+    // auto-repairs to >= 4.5:1 AND scopes --dsw-alias-label-primary/secondary inside WorldCard.
+    const darkFillWorld = validateAppearanceTheme({
+      ...blue,
+      name: '暗色世界卡',
+      world_card: {
+        fill: { light: '#111111', dark: '#FFFFFF' },
+      },
+    })
+    expect(darkFillWorld.theme.world_card?.text).toBeDefined()
+    expect(contrastRatio(parseHexColor(darkFillWorld.theme.world_card!.text!.light)!, parseHexColor('#111111')!)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(parseHexColor(darkFillWorld.theme.world_card!.text!.dark)!, parseHexColor('#FFFFFF')!)).toBeGreaterThanOrEqual(4.5)
+    const darkWorldCss = buildDesktopAppearanceThemeCss(
+      darkFillWorld.theme,
+      DEFAULT_MESSAGE_CARD_LAYOUT,
+      { fontScale: 'standard', layoutComfort: 'standard' },
+    )
+    expect(darkWorldCss).toContain('--arkme-theme-world-card-text: #FFFFFF')
+    expect(darkWorldCss).toContain('--dsw-alias-label-primary: var(--arkme-theme-world-card-text)')
+    expect(darkWorldCss).toContain('--dsw-alias-label-secondary: var(--arkme-theme-world-card-secondary)')
+    // Verify real DOM WorldCard text element inherits scoped primary label variable
+    const styleEl = document.createElement('style')
+    styleEl.textContent = darkWorldCss
+    document.head.appendChild(styleEl)
+    const cardHost = renderNode(
+      <article data-world-record-ref="rec_dark_test">
+        <p data-testid="world-body" style={{ color: 'var(--dsw-alias-label-primary)' }}>暗底卡片正文</p>
+      </article>,
+    )
+    const cardArticle = cardHost.querySelector<HTMLElement>('[data-world-record-ref="rec_dark_test"]')!
+    expect(getComputedStyle(cardArticle).getPropertyValue('--dsw-alias-label-primary').trim()).toBe('var(--arkme-theme-world-card-text)')
+    styleEl.remove()
+
+    // Populate chat directory with a real private chat and group chat
+    arkmeChatDirectory.activateAccount(undefined)
+    arkmeChatDirectory.publish([
+      {
+        sourceRef: 'src_chat_alice',
+        sourceKey: 'key_chat_alice',
+        canonicalChatSourceKey: 'canon_chat_alice',
+        kind: 'private_chat',
+        displayName: 'Alice',
+        unreadCount: 0,
+      },
+      {
+        sourceRef: 'src_group_dev',
+        sourceKey: 'key_group_dev',
+        canonicalChatSourceKey: 'canon_group_dev',
+        kind: 'group_chat',
+        displayName: '桌面架构群',
+        unreadCount: 0,
+      },
+    ])
+
+    arkmeAppearanceThemeStore.setAccount('test:505')
+    const settingsEl = renderNode(<ArkmeAppearanceSettings />)
+    const worldToggle = settingsEl.querySelector<HTMLInputElement>('[data-arkme-world-card-toggle="true"]')
+    expect(worldToggle).not.toBeNull()
+    act(() => { worldToggle?.click() })
+    expect(settingsEl.textContent).toContain('世界卡片圆角')
+
+    const applyOverrideBtn = settingsEl.querySelector<HTMLButtonElement>('[data-arkme-apply-chat-override="true"]')
+    expect(applyOverrideBtn).not.toBeNull()
+    act(() => { applyOverrideBtn?.click() })
+    expect(arkmeAppearanceThemeStore.getSnapshot().chatOverrides.canon_chat_alice).toBeDefined()
+    expect(arkmeAppearanceThemeStore.getSnapshot().chatOverrides.canon_chat_alice?.chatName).toBe('Alice')
+
+    // Direct send-to-chat inside ArkmeThemeShareDialog
+    const sentCalls: Array<{ operation: string; params: unknown }> = []
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (operation, params) => {
+      sentCalls.push({ operation, params })
+      if (operation === 'appearance.theme.share.create') {
+        return { sid: 'sid_theme_001', url: 'https://jiwo.cc/s/sid_theme_001#theme' }
+      }
+      return { ok: true }
+    })
+
+    const dialogEl = renderNode(<ArkmeThemeShareDialog theme={worldTheme} onClose={() => undefined} />)
+    const sendBtn = dialogEl.querySelector<HTMLButtonElement>('[data-arkme-share-send-to-chat="true"]')
+    expect(sendBtn).not.toBeNull()
+    await act(async () => { sendBtn?.click() })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+
+    expect(sentCalls.some(c => c.operation === 'appearance.theme.share.create')).toBe(true)
+    const sendCall = sentCalls.find(c => c.operation === 'source.send-text')
+    expect(sendCall).toBeDefined()
+    expect((sendCall!.params as { sourceRef: string; textContent: string }).sourceRef).toBe('src_chat_alice')
+    expect((sendCall!.params as { sourceRef: string; textContent: string }).textContent).toContain('https://jiwo.cc/s/sid_theme_001#theme')
   })
 })

@@ -4,6 +4,7 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
 import type { ArkmeService } from './arkme-service.js'
 import type { ArkmeChatClientEvent } from './types.js'
+import { isOriginTrusted } from './web-cookie-session-store.js'
 
 const HEARTBEAT_MS = 20_000
 
@@ -25,7 +26,12 @@ export class ArkmeRealtimeEvents {
 
   constructor(
     private readonly service: ArkmeService,
-    private readonly options: { expectedPort: number; allowNonLoopback: boolean },
+    private readonly options: {
+      expectedPort: number
+      allowNonLoopback: boolean
+      allowedOrigins?: readonly string[]
+      authorizeUpgrade?: (req: IncomingMessage) => boolean | Promise<boolean>
+    },
   ) {
     this.unsubscribe = service.subscribeChatRealtime(event => {
       const frame = eventFrame(event)
@@ -48,13 +54,48 @@ export class ArkmeRealtimeEvents {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
     }
-    this.server.handleUpgrade(req, socket, head, client => {
-      client.on('error', () => { client.terminate() })
-      client.on('pong', () => { this.awaitingPong.delete(client) })
-      client.on('close', () => { this.awaitingPong.delete(client) })
-      client.on('message', () => { client.close(1008, 'Receive-only channel') })
-      client.send(eventFrame(this.service.chatRealtimeInitialEvent()))
-    })
+    const completeUpgrade = () => {
+      if (socket.destroyed || this.closed) return
+      this.server.handleUpgrade(req, socket, head, client => {
+        client.on('error', () => { client.terminate() })
+        client.on('pong', () => { this.awaitingPong.delete(client) })
+        client.on('close', () => { this.awaitingPong.delete(client) })
+        client.on('message', () => { client.close(1008, 'Receive-only channel') })
+        client.send(eventFrame(this.service.chatRealtimeInitialEvent()))
+      })
+    }
+    if (this.options.authorizeUpgrade) {
+      Promise.resolve(this.options.authorizeUpgrade(req)).then(ok => {
+        if (!ok) {
+          if (!socket.destroyed) socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+          return
+        }
+        completeUpgrade()
+      }).catch(() => {
+        if (!socket.destroyed) socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+      })
+      return
+    }
+    completeUpgrade()
+  }
+
+  clientCount(): number {
+    return this.server.clients.size
+  }
+
+  disconnectAll(code = 4001, reason = 'Session ended'): void {
+    for (const client of this.server.clients) {
+      try {
+        if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+          client.close(code, reason)
+        } else {
+          client.terminate()
+        }
+      } catch {
+        client.terminate()
+      }
+    }
+    this.awaitingPong.clear()
   }
 
   close(): void {
@@ -71,12 +112,6 @@ export class ArkmeRealtimeEvents {
     if (!this.options.allowNonLoopback && !isLoopback(req.socket.remoteAddress)) return false
     const origin = req.headers.origin
     if (origin === undefined) return true
-    try {
-      const parsed = new URL(origin)
-      const port = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port)
-      return ['http:', 'https:'].includes(parsed.protocol)
-        && ['127.0.0.1', 'localhost'].includes(parsed.hostname)
-        && port === this.options.expectedPort
-    } catch { return false }
+    return isOriginTrusted(origin, req.headers.host, this.options) === 'ok'
   }
 }

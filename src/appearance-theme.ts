@@ -1076,6 +1076,14 @@ export function validateAppearanceTheme(
     }
   }
 
+  const pickReadableDefaultText = (backdrops: Rgba[]): string => {
+    const darkT: Rgba = { r: 43, g: 43, b: 43, a: 255 }
+    const lightT: Rgba = { r: 255, g: 255, b: 255, a: 255 }
+    return worstContrastAgainstBackdrops(darkT, backdrops) >= worstContrastAgainstBackdrops(lightT, backdrops)
+      ? '#2B2B2B'
+      : '#FFFFFF'
+  }
+
   // 9. Optional composer
   let composer: AppearanceComposer | undefined
   if (obj.composer && typeof obj.composer === 'object') {
@@ -1096,18 +1104,11 @@ export function validateAppearanceTheme(
     const compBackdropsDark = fillGrad
       ? sampleGradientBackdrops(fillGrad, pageBackdrops.dark, 'dark')
       : [fill ? compositeOver(parseHexColor(fill.dark)!, pageBackdrops.dark) : pageBackdrops.dark]
-    const pickComposerDefaultText = (backdrops: Rgba[]): string => {
-      const darkT: Rgba = { r: 43, g: 43, b: 43, a: 255 }
-      const lightT: Rgba = { r: 255, g: 255, b: 255, a: 255 }
-      return worstContrastAgainstBackdrops(darkT, backdrops) >= worstContrastAgainstBackdrops(lightT, backdrops)
-        ? '#2B2B2B'
-        : '#FFFFFF'
-    }
     const text = (c.text !== undefined || fill !== undefined || fillGrad !== undefined)
       ? (() => {
         const fallbackText: AppearanceColorPair = {
-          light: pickComposerDefaultText(compBackdropsLight),
-          dark: pickComposerDefaultText(compBackdropsDark),
+          light: pickReadableDefaultText(compBackdropsLight),
+          dark: pickReadableDefaultText(compBackdropsDark),
         }
         const rawT = c.text !== undefined
           ? validateColorPair(c.text, fallbackText, 'composer.text', 1.0, adjustments)
@@ -1160,13 +1161,20 @@ export function validateAppearanceTheme(
     const wcBackdropsDark = fillGrad
       ? sampleGradientBackdrops(fillGrad, pageBackdrops.dark, 'dark')
       : [fill ? compositeOver(parseHexColor(fill.dark)!, pageBackdrops.dark) : pageBackdrops.dark]
-    const text = wc.text !== undefined
+    const text = (wc.text !== undefined || fill !== undefined || fillGrad !== undefined)
       ? (() => {
-        const rawT = validateColorPair(wc.text, incoming.text ?? { light: '#2B2B2B', dark: '#D2D2D2' }, 'world_card.text', 0.6, adjustments)
-        return {
-          light: formatHexColor(ensureMinContrast(parseHexColor(rawT.light)!, wcBackdropsLight, 4.5)),
-          dark: formatHexColor(ensureMinContrast(parseHexColor(rawT.dark)!, wcBackdropsDark, 4.5)),
+        const fallbackText: AppearanceColorPair = {
+          light: pickReadableDefaultText(wcBackdropsLight),
+          dark: pickReadableDefaultText(wcBackdropsDark),
         }
+        const rawT = wc.text !== undefined
+          ? validateColorPair(wc.text, fallbackText, 'world_card.text', 0.6, adjustments)
+          : fallbackText
+        const fixedLight = formatHexColor(ensureMinContrast(parseHexColor(rawT.light)!, wcBackdropsLight, 4.5))
+        const fixedDark = formatHexColor(ensureMinContrast(parseHexColor(rawT.dark)!, wcBackdropsDark, 4.5))
+        recordAdjustment(adjustments, 'world_card.text.light', 'contrast', rawT.light, fixedLight)
+        recordAdjustment(adjustments, 'world_card.text.dark', 'contrast', rawT.dark, fixedDark)
+        return { light: fixedLight, dark: fixedDark }
       })()
       : undefined
     const label = wc.label !== undefined

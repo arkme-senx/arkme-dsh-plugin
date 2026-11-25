@@ -212,6 +212,24 @@ function buildModeCssVars(
   const shape = detectMessageCardShape(cardLayout)
   const bubbleBorder = borderCss(theme.bubble.border, mode)
   const bubbleShadow = shadowCss(theme.bubble.shadow)
+  const worldCardSolidBg = theme.world_card?.fill?.[mode] ?? surfaceBg
+  const worldCardBg = theme.world_card?.fill_gradient
+    ? gradientToCss(theme.world_card.fill_gradient, mode)
+    : worldCardSolidBg
+  const worldCardText = theme.world_card?.text?.[mode] ?? surfaces.primaryText[mode]
+  const worldCardSecondary = mixHex(worldCardText, worldCardSolidBg, 0.28)
+  const worldCardRadius = theme.world_card?.radius ?? 14
+  const worldCardMediaRadius = theme.world_card?.media_radius ?? 10
+  const worldCardBorder = theme.world_card?.border === false
+    ? 'none'
+    : theme.world_card?.border
+    ? borderCss(theme.world_card.border, mode)
+    : `1px solid ${surfaces.border[mode]}`
+  const worldCardShadow = theme.world_card?.shadow === false
+    ? 'none'
+    : theme.world_card?.shadow
+    ? shadowCss(theme.world_card.shadow)
+    : 'none'
 
   return `
   --arkme-page: ${surfaces.page[mode]};
@@ -241,6 +259,13 @@ function buildModeCssVars(
   --arkme-theme-composer-border: ${composerBorder};
   --arkme-theme-composer-radius: ${String(composerRadius)}px;
   --arkme-theme-composer-send: ${composerSend};
+  --arkme-theme-world-card-bg: ${worldCardBg};
+  --arkme-theme-world-card-text: ${worldCardText};
+  --arkme-theme-world-card-secondary: ${worldCardSecondary};
+  --arkme-theme-world-card-radius: ${String(worldCardRadius)}px;
+  --arkme-theme-world-card-media-radius: ${String(worldCardMediaRadius)}px;
+  --arkme-theme-world-card-border: ${worldCardBorder};
+  --arkme-theme-world-card-shadow: ${worldCardShadow};
   --arkme-theme-font-family: ${fontCss};
   --arkme-theme-font-scale: ${String(scale)};
   --arkme-theme-card-shape: ${shape};
@@ -466,6 +491,24 @@ ${avatarRadius ? `
 [data-arkme-message-avatar],
 [data-arkme-avatar] {
   border-radius: ${avatarRadius} !important;
+}
+` : ''}
+${theme.world_card ? `
+[data-world-record-ref]:not([data-world-detail-content="true"]) {
+  background: var(--arkme-theme-world-card-bg) !important;
+  color: var(--arkme-theme-world-card-text) !important;
+  --dsw-alias-label-primary: var(--arkme-theme-world-card-text);
+  --dsw-alias-label-secondary: var(--arkme-theme-world-card-secondary);
+  --dsw-alias-label-tertiary: var(--arkme-theme-world-card-secondary);
+  --dsw-alias-label-caption: var(--arkme-theme-world-card-secondary);
+  --arkme-primary-text: var(--arkme-theme-world-card-text);
+  --arkme-secondary-text: var(--arkme-theme-world-card-secondary);
+  border-radius: var(--arkme-theme-world-card-radius) !important;
+  border: var(--arkme-theme-world-card-border) !important;
+  box-shadow: var(--arkme-theme-world-card-shadow) !important;
+}
+[data-world-record-ref]:not([data-world-detail-content="true"]) img {
+  border-radius: var(--arkme-theme-world-card-media-radius);
 }
 ` : ''}
 `.trim()

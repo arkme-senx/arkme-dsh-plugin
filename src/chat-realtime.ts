@@ -509,6 +509,7 @@ export class ArkmeChatRealtimeRuntime {
   private connectionController: AbortController | undefined
   private waitController: AbortController | undefined
   private loop: Promise<void> | undefined
+  private restartRequested = false
   private revision = 0
   private connected = false
   private lastAcceptedAccessToken: string | undefined
@@ -534,7 +535,14 @@ export class ArkmeChatRealtimeRuntime {
   }
 
   start(): () => void {
-    if (this.loop !== undefined) return () => { this.stop() }
+    if (this.loop !== undefined) {
+      if (this.rootController === undefined || this.rootController.signal.aborted) {
+        // Previous loop is winding down after stop(); queue an automatic restart once it settles.
+        this.restartRequested = true
+      }
+      return () => { this.stop() }
+    }
+    this.restartRequested = false
     const root = new AbortController()
     this.rootController = root
     const loop = this.run(root.signal).catch(() => undefined)
@@ -543,11 +551,16 @@ export class ArkmeChatRealtimeRuntime {
       if (this.loop === loop) this.loop = undefined
       if (this.rootController === root) this.rootController = undefined
       this.connected = false
+      if (this.restartRequested) {
+        this.restartRequested = false
+        this.start()
+      }
     })
     return () => { this.stop() }
   }
 
   stop(): void {
+    this.restartRequested = false
     this.rootController?.abort()
     this.connectionController?.abort()
     this.waitController?.abort()

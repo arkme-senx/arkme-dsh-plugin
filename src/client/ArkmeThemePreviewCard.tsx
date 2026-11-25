@@ -8,7 +8,7 @@ import { SlidersHorizontal } from '@phosphor-icons/react/dist/icons/SlidersHoriz
 import { Sparkle } from '@phosphor-icons/react/dist/icons/Sparkle'
 import { Sun } from '@phosphor-icons/react/dist/icons/Sun'
 import { X } from '@phosphor-icons/react/dist/icons/X'
-import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import {
   APPEARANCE_THEME_CLIENT_ACTION_KIND,
   appearanceThemeFeatureTags,
@@ -35,7 +35,9 @@ import {
   useArkmeAppearanceTheme,
   type StoredArkoThemePreview,
 } from './appearance-theme-store.js'
+import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { arkmeChatDirectory } from './chat-directory-store.js'
 import { tr, useArkmeLocale } from './locale.js'
 
 const inflightActionUids = new Set<string>()
@@ -709,6 +711,51 @@ export function ArkmeThemeShareDialog({
   const [error, setError] = useState('')
   const [importInput, setImportInput] = useState('')
   const [importing, setImporting] = useState(false)
+  const [sendingToChat, setSendingToChat] = useState(false)
+  const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot).auth
+  const accountKey = auth?.userId !== undefined ? `${auth.environment}:${String(auth.userId)}` : undefined
+  const conversations = useSyncExternalStore(
+    arkmeChatDirectory.subscribe,
+    arkmeChatDirectory.getConversationSnapshot,
+    arkmeChatDirectory.getConversationSnapshot,
+  )
+  const shareChats = useMemo(() => {
+    const scopeMatches = !accountKey || conversations.accountScope === accountKey
+    if (!scopeMatches) return []
+    return conversations.directory.sources
+      .filter(source => source.kind === 'private_chat' || source.kind === 'group_chat')
+      .map(source => ({
+        sourceRef: source.sourceRef,
+        displayName: source.displayName || source.sourceRef,
+        kind: source.kind,
+      }))
+  }, [accountKey, conversations.accountScope, conversations.directory.sources])
+  const [selectedChatRef, setSelectedChatRef] = useState('')
+  const activeChatRef = shareChats.some(chat => chat.sourceRef === selectedChatRef)
+    ? selectedChatRef
+    : (shareChats[0]?.sourceRef ?? '')
+
+  const sendThemeToChat = async () => {
+    const target = shareChats.find(chat => chat.sourceRef === activeChatRef)
+    if (!target || sendingToChat) return
+    setSendingToChat(true)
+    setError('')
+    setStatusMessage('')
+    try {
+      const created = await ensureShareLink()
+      const msg = formatAppearanceThemeShareMessage(theme.name, created.url)
+      await callArkme('source.send-text', {
+        sourceRef: target.sourceRef,
+        textContent: msg,
+        ...(auth?.userId !== undefined ? { expectedUserId: auth.userId } : {}),
+      })
+      setStatusMessage(tr('已将主题卡片发送到「{v0}」', { v0: target.displayName }))
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : tr('发送主题到聊天失败'))
+    } finally {
+      setSendingToChat(false)
+    }
+  }
 
   const ensureShareLink = async (): Promise<ArkmeAppearanceThemeShareLink> => {
     if (link) return link
@@ -841,6 +888,45 @@ export function ArkmeThemeShareDialog({
           <span>{tr('仅复制链接')}</span>
         </button>
       </div>
+
+      {shareChats.length > 0 && <div style={{ borderTop: `1px solid ${arkmeTheme.borderSoft}`, paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ fontSize: 12, fontWeight: 600, color: arkmeTheme.text }}>{tr('直接发送到即我聊天')}</div>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <select
+            aria-label={tr('选择发送目标聊天')}
+            data-arkme-share-chat-select="true"
+            value={activeChatRef}
+            onChange={e => setSelectedChatRef(e.target.value)}
+            style={{
+              flex: 1,
+              height: 32,
+              padding: '0 10px',
+              borderRadius: 8,
+              border: `1px solid ${arkmeTheme.border}`,
+              background: arkmeTheme.input,
+              color: arkmeTheme.text,
+              font: 'inherit',
+              fontSize: 12,
+            }}
+          >
+            {shareChats.map(chat => (
+              <option key={chat.sourceRef} value={chat.sourceRef}>
+                {`${chat.kind === 'group_chat' ? '[群聊] ' : ''}${chat.displayName}`}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            data-arkme-share-send-to-chat="true"
+            disabled={sendingToChat || busy || !activeChatRef}
+            style={cardStyles.primaryBtn}
+            onClick={() => { void sendThemeToChat() }}
+          >
+            <ShareNetwork size={13} />
+            <span>{sendingToChat ? tr('发送中…') : tr('发送卡片')}</span>
+          </button>
+        </div>
+      </div>}
 
       <div style={{ borderTop: `1px solid ${arkmeTheme.borderSoft}`, paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
         <div style={{ fontSize: 12, fontWeight: 600, color: arkmeTheme.text }}>{tr('上架到主题市场（同步到世界）')}</div>

@@ -31,6 +31,7 @@ import { recordOwnerId } from './record-owner-id.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { readDirectoryPage } from './directory-reader.js'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
+import { isOriginTrusted } from './web-cookie-session-store.js'
 import { ArkmeDirectMessageAdmissionError } from './services/direct-message-admission-service.js'
 import { isArkmeBotAvatarRef } from './bot-avatar-ref.js'
 import { ArkmePluginUpdateError, ArkmePluginUpdateManager } from './plugin-update.js'
@@ -934,6 +935,7 @@ export interface ArkmeHostApiOptions {
   localRecorder?: LocalRecorderOwner
   expectedPort: number
   allowNonLoopback: boolean
+  allowedOrigins?: readonly string[]
   migrationManager?: AppMigrationManager
   updateManager?: Pick<
     ArkmePluginUpdateManager,
@@ -993,14 +995,11 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       }
       const origin = req.headers.origin
       if (origin !== undefined) {
-        let parsed: URL
-        try {
-          parsed = new URL(origin)
-        } catch (error) {
-          throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403, { cause: error })
+        const trust = isOriginTrusted(origin, req.headers.host, options)
+        if (trust === 'invalid') {
+          throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403)
         }
-        const port = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port)
-        if (!['127.0.0.1', 'localhost'].includes(parsed.hostname) || port !== options.expectedPort) {
+        if (trust === 'rejected') {
           throw new ArkmePluginError('origin-rejected', '请求来源不受信任', false, 403)
         }
       }

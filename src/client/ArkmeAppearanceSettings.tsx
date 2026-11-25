@@ -49,6 +49,7 @@ import {
 import { arkoWorkroomsStore, useArkoWorkrooms } from './arko-workrooms-store.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { arkmeChatDirectory } from './chat-directory-store.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { arkmeUi } from './ui-controller.js'
 
@@ -167,7 +168,9 @@ const styles: Record<string, CSSProperties> = {
     height: 30,
     padding: '0 10px',
     borderRadius: 999,
-    border: `1px solid ${arkmeTheme.border}`,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: arkmeTheme.border,
     background: arkmeTheme.input,
     color: arkmeTheme.text,
     font: 'inherit',
@@ -297,6 +300,27 @@ export function ArkmeAppearanceSettings({
   const accountKey = auth?.userId !== undefined ? `${auth.environment}:${String(auth.userId)}` : undefined
   const storeSnap = useArkmeAppearanceTheme(accountKey)
   const workrooms = useArkoWorkrooms(accountKey)
+  const conversationsSnap = useSyncExternalStore(
+    arkmeChatDirectory.subscribe,
+    arkmeChatDirectory.getConversationSnapshot,
+    arkmeChatDirectory.getConversationSnapshot,
+  )
+  const chatTargets = useMemo(() => {
+    const scopeMatches = !accountKey || conversationsSnap.accountScope === accountKey
+    if (!scopeMatches) return []
+    return conversationsSnap.directory.sources
+      .filter(source => source.kind === 'private_chat' || source.kind === 'group_chat')
+      .map(source => ({
+        chatUid: source.canonicalChatSourceKey ?? source.sourceKey ?? source.sourceRef,
+        sourceRef: source.sourceRef,
+        displayName: source.displayName || source.sourceRef,
+        kind: source.kind,
+      }))
+  }, [accountKey, conversationsSnap.accountScope, conversationsSnap.directory.sources])
+  const [selectedOverrideChatUid, setSelectedOverrideChatUid] = useState('')
+  const activeOverrideChatUid = chatTargets.some(item => item.chatUid === selectedOverrideChatUid)
+    ? selectedOverrideChatUid
+    : (chatTargets[0]?.chatUid ?? '')
 
   const [tab, setTab] = useState<'editor' | 'market'>('editor')
   const [previewMode, setPreviewMode] = useState<'light' | 'dark'>(() =>
@@ -1015,13 +1039,109 @@ export function ArkmeAppearanceSettings({
               ))}
             </div>
           </div>
+          <div style={styles.row}>
+            <span>{tr('自定义世界动态卡片')}</span>
+            <span style={styles.colorInputWrap}>
+              <input
+                type="checkbox"
+                aria-label={tr('自定义世界动态卡片')}
+                data-arkme-world-card-toggle="true"
+                checked={draftTheme.world_card !== undefined}
+                onChange={e => setDraftTheme(curr => {
+                  if (!e.target.checked) {
+                    const next = { ...curr }
+                    delete next.world_card
+                    return next
+                  }
+                  return {
+                    ...curr,
+                    world_card: {
+                      fill: { light: '#FFFFFF', dark: '#1F232B' },
+                      radius: 16,
+                      media_radius: 10,
+                      border: { width: 1, color: { light: '#E3E7F0', dark: '#303645' } },
+                      shadow: { opacity: 0.08, radius: 6, y: 2 },
+                    },
+                  }
+                })}
+              />
+              {draftTheme.world_card && <input
+                type="color"
+                aria-label={tr('世界卡片背景色')}
+                value={(draftTheme.world_card.fill?.[previewMode] ?? (previewMode === 'light' ? '#FFFFFF' : '#1F232B')).slice(0, 7)}
+                style={styles.colorPicker}
+                onChange={e => setDraftTheme(curr => ({
+                  ...curr,
+                  world_card: {
+                    ...curr.world_card,
+                    fill: updatePair(curr.world_card?.fill ?? { light: '#FFFFFF', dark: '#1F232B' }, previewMode, e.target.value),
+                  },
+                }))}
+              />}
+            </span>
+          </div>
+          {draftTheme.world_card && <label style={styles.row}>
+            <span>{tr('世界卡片圆角：{v0}px', { v0: String(draftTheme.world_card.radius ?? 14) })}</span>
+            <input
+              type="range"
+              aria-label={tr('世界卡片圆角')}
+              min={0}
+              max={24}
+              value={draftTheme.world_card.radius ?? 14}
+              onChange={e => {
+                const r = Number(e.target.value)
+                setDraftTheme(curr => ({
+                  ...curr,
+                  world_card: {
+                    ...curr.world_card,
+                    radius: r,
+                    media_radius: Math.min(16, Math.max(4, Math.round(r * 0.7))),
+                  },
+                }))
+              }}
+            />
+          </label>}
         </div>
       </section>
 
       {/* 5. 单对话主题覆盖管理 */}
-      {overridesList.length > 0 && <section style={styles.section}>
+      <section style={styles.section} data-arkme-owned="chat-theme-overrides">
         <h4 style={styles.sectionTitle}>{tr('5. 单对话专属主题（{v0} 个）', { v0: String(overridesList.length) })}</h4>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ fontSize: 12, color: arkmeTheme.secondary, lineHeight: '18px' }}>
+          {tr('可将当前编辑的主题仅应用到某个特定好友或群聊，不影响其他对话的全局主题。')}
+        </div>
+        {chatTargets.length > 0 ? <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <select
+            aria-label={tr('选择单对话专属主题目标')}
+            data-arkme-chat-override-select="true"
+            value={activeOverrideChatUid}
+            style={{ ...styles.textInput, flex: 1, minWidth: 180 }}
+            onChange={e => setSelectedOverrideChatUid(e.target.value)}
+          >
+            {chatTargets.map(target => (
+              <option key={target.chatUid} value={target.chatUid}>
+                {`${target.kind === 'group_chat' ? '[群聊] ' : ''}${target.displayName}`}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            data-arkme-apply-chat-override="true"
+            disabled={!activeOverrideChatUid}
+            style={styles.secondaryBtn}
+            onClick={() => {
+              const target = chatTargets.find(item => item.chatUid === activeOverrideChatUid)
+              if (!target) return
+              arkmeAppearanceThemeStore.applyChatTheme(target.chatUid, validated.theme, target.displayName)
+              setStatusNote(tr('已将主题「{v0}」设为「{v1}」的专属主题', { v0: validated.theme.name, v1: target.displayName }))
+            }}
+          >
+            {tr('仅应用到该对话')}
+          </button>
+        </div> : <div style={{ fontSize: 12, color: arkmeTheme.tertiary }}>
+          {tr('登录后加载好友/群聊列表即可为单个对话设置专属主题，也可直接在 Arko 对话中说「把和某人的聊天改成浅绿色」。')}
+        </div>}
+        {overridesList.length > 0 && <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
           {overridesList.map(item => (
             <div key={item.chatUid} style={styles.row}>
               <span>{`${item.chatName || item.chatUid} · 「${item.theme.name}」`}</span>
@@ -1030,8 +1150,8 @@ export function ArkmeAppearanceSettings({
               </button>
             </div>
           ))}
-        </div>
-      </section>}
+        </div>}
+      </section>
 
       {/* 6. 本机电脑显示名称（多电脑 DSH 区分） */}
       <section style={styles.section}>
