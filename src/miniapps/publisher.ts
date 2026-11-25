@@ -38,15 +38,76 @@ export interface MiniAppPublishSessionResponse {
   upload_headers?: Record<string, string>
 }
 
+export interface MiniAppOriginContextInput {
+  source_surface: 'desktop_dsh' | 'desktop_arko' | 'mobile_arko'
+  conversation_id?: string
+  anchor_message_id?: string
+  run_uid?: string
+  prompt_summary?: string
+  context_snapshot_ref?: string
+}
+
+export interface MiniAppDerivedFromInput {
+  parent_extension_id: string
+  parent_version: string
+}
+
+export type MiniAppPublishChannel = 'stable' | 'draft'
+
 export interface MiniAppPrivatePublishResult {
   publish_session_id: string
   extension_id: string
   version: string
   visibility: 'private' | 'unlisted' | 'public'
+  channel: MiniAppPublishChannel
   artifact_sha256: string
   manifest_sha256: string
   artifact_size: number
   status: string
+}
+
+export interface MiniAppPublishPublicResult {
+  extension_id: string
+  version: string
+  visibility: 'private' | 'unlisted' | 'public'
+  latest_stable_version?: string
+  latest_draft_version?: string
+  published: boolean
+  audit_status?: string
+  audit_risk_level?: string
+  audit_reason?: string
+  audit_categories?: string[]
+  updated_at?: number
+}
+
+export interface MiniAppUnpublishResult {
+  extension_id: string
+  visibility: 'private' | 'unlisted' | 'public'
+  status?: string
+  updated_at?: number
+}
+
+export interface MiniAppDetailResult {
+  extension_id: string
+  name: string
+  description?: string
+  visibility: 'private' | 'unlisted' | 'public'
+  status?: string
+  latest_version?: string
+  latest_draft_version?: string
+  created_at?: number
+  updated_at?: number
+  is_owner?: boolean
+  can_customize?: boolean
+  can_publish_public?: boolean
+  can_unpublish?: boolean
+  author?: Record<string, unknown>
+  author_status?: string
+  derived_from?: Record<string, unknown>
+  derivatives_count?: number
+  installers_count?: number
+  origin_context?: Record<string, unknown>
+  version_origin_contexts?: Array<Record<string, unknown>>
 }
 
 export type MiniAppAuthedPost = <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<T>
@@ -261,14 +322,38 @@ export class MiniAppPublishClient {
     distDir: string
     extensionId?: string
     visibility?: 'private' | 'unlisted' | 'public'
+    channel?: MiniAppPublishChannel
+    derivedFrom?: MiniAppDerivedFromInput
+    originContext?: MiniAppOriginContextInput
     changelog?: string
     idempotencyKey?: string
     signal?: AbortSignal
   }): Promise<MiniAppPrivatePublishResult> {
     const packed = packMiniAppDirectoryToZip(options.distDir)
     const visibility = options.visibility ?? 'private'
-    // Deterministic idempotency key so retries after transient failures resume the exact same session.
-    const defaultIdempotencyKey = `miniapp-${sha256Hex(`${options.extensionId ?? 'new'}|${packed.sourceManifest.version}|${packed.artifactSha256}`).slice(0, 32)}`
+    const channel: MiniAppPublishChannel = options.channel ?? 'stable'
+    const derivedFrom = options.derivedFrom
+    if (derivedFrom) {
+      if (options.extensionId) {
+        throw new Error('Remix 改版创建新小程序时不能同时指定 extension_id')
+      }
+      if (channel === 'draft') {
+        throw new Error('Remix 改版创建新小程序不能使用 draft 频道')
+      }
+      if (!SERVER_ALLOCATED_MINIAPP_ID_RE.test(derivedFrom.parent_extension_id) || !derivedFrom.parent_version.trim()) {
+        throw new Error('derived_from 必须包含有效的 parent_extension_id (mp-<32hex>) 与 parent_version')
+      }
+    }
+    if (channel === 'draft' && !options.extensionId) {
+      throw new Error('发布预览草稿（channel="draft"）必须指定已存在的 extension_id')
+    }
+    const derivedKey = derivedFrom ? `${derivedFrom.parent_extension_id}@${derivedFrom.parent_version.trim()}` : 'root'
+    // Preserve legacy idempotency key for default stable non-Remix publishes so retries across plugin upgrades
+    // resume the exact same publish session; include channel/derived dimensions only for Stage 3 draft/Remix paths.
+    const idempotencySeed = channel === 'stable' && !derivedFrom
+      ? `${options.extensionId ?? 'new'}|${packed.sourceManifest.version}|${packed.artifactSha256}`
+      : `${options.extensionId ?? 'new'}|${channel}|${derivedKey}|${packed.sourceManifest.version}|${packed.artifactSha256}`
+    const defaultIdempotencyKey = `miniapp-${sha256Hex(idempotencySeed).slice(0, 32)}`
     const idempotencyKey = options.idempotencyKey ?? defaultIdempotencyKey
 
     const session = await this.post<MiniAppPublishSessionResponse>(
@@ -282,6 +367,14 @@ export class MiniAppPublishClient {
         description: packed.sourceManifest.description,
         version: packed.sourceManifest.version,
         visibility,
+        ...(channel !== 'stable' ? { channel } : {}),
+        ...(derivedFrom ? {
+          derived_from: {
+            parent_extension_id: derivedFrom.parent_extension_id,
+            parent_version: derivedFrom.parent_version.trim(),
+          },
+        } : {}),
+        ...(options.originContext ? { origin_context: options.originContext } : {}),
         ...(options.changelog ? { changelog: options.changelog } : {}),
         artifact_size: packed.artifactSize,
         artifact_sha256: packed.artifactSha256,
@@ -321,10 +414,54 @@ export class MiniAppPublishClient {
       extension_id: completed.extension_id || session.extension_id,
       version: completed.version || packed.sourceManifest.version,
       visibility,
+      channel,
       artifact_sha256: packed.artifactSha256,
       manifest_sha256: packed.manifestSha256,
       artifact_size: packed.artifactSize,
       status: completed.status || 'published',
     }
+  }
+
+  async getDetail(extensionId: string, signal?: AbortSignal): Promise<MiniAppDetailResult> {
+    if (!SERVER_ALLOCATED_MINIAPP_ID_RE.test(extensionId)) {
+      throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${extensionId}`)
+    }
+    return this.post<MiniAppDetailResult>('/api/v1/miniapps/detail', { extension_id: extensionId }, signal)
+  }
+
+  async publishPublic(options: {
+    extensionId: string
+    version?: string
+    name?: string
+    description?: string
+    signal?: AbortSignal
+  }): Promise<MiniAppPublishPublicResult> {
+    if (!SERVER_ALLOCATED_MINIAPP_ID_RE.test(options.extensionId)) {
+      throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${options.extensionId}`)
+    }
+    return this.post<MiniAppPublishPublicResult>(
+      '/api/v1/miniapps/visibility/publish',
+      {
+        extension_id: options.extensionId,
+        ...(options.version?.trim() ? { version: options.version.trim() } : {}),
+        ...(options.name?.trim() ? { name: options.name.trim() } : {}),
+        ...(options.description?.trim() ? { description: options.description.trim() } : {}),
+      },
+      options.signal,
+    )
+  }
+
+  async unpublishToPrivate(options: {
+    extensionId: string
+    signal?: AbortSignal
+  }): Promise<MiniAppUnpublishResult> {
+    if (!SERVER_ALLOCATED_MINIAPP_ID_RE.test(options.extensionId)) {
+      throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${options.extensionId}`)
+    }
+    return this.post<MiniAppUnpublishResult>(
+      '/api/v1/miniapps/visibility/unpublish',
+      { extension_id: options.extensionId },
+      options.signal,
+    )
   }
 }

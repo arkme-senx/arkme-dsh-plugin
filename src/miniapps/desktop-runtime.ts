@@ -1031,6 +1031,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
   async openCloud(input: {
     extensionId: string
+    version?: string
     shareRef?: string
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
@@ -1057,6 +1058,7 @@ export class ArkmeDesktopMiniAppRuntime {
       '/api/v1/extensions/resolve-install',
       {
         extension_id: extensionId,
+        ...(input.version?.trim() ? { version: input.version.trim() } : {}),
         ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
       },
       input.signal,
