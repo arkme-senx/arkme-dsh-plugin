@@ -56,8 +56,6 @@ import type { ArkmeOwnedExtensionInventory } from './extensions/owned-inventory.
 import type { ArkmeDesktopExtensionQuarantine } from './extensions/desktop-quarantine.js'
 import type { ArkmeExtensionCatalogItem, ArkmeExtensionCatalogPage, ArkmeExtensionCatalogSort } from './extensions/types.js'
 import { effectiveExtensionPublisherRole } from './extensions/publisher-role.js'
-import { invokePersistentArkmeExtension } from './extensions/persistent-runtime.js'
-import { invokeArkmeBundle } from './extensions/bundle-runtime.js'
 import { DshRemoteError } from './dsh-remote/errors.js'
 import type { DshRemoteHostFacade } from './dsh-remote/types.js'
 import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
@@ -931,6 +929,11 @@ function captchaParam(params: Record<string, unknown>): ArkmeCaptchaResult {
   }
 }
 
+export interface ArkmeExtensionRuntimeInvoker {
+  invokePersistent(extensionId: string, method: string, args: unknown): Promise<unknown>
+  invokeBundle(packageName: string, method: string, args: unknown): Promise<unknown>
+}
+
 export interface ArkmeHostApiOptions {
   localRecorder?: LocalRecorderOwner
   expectedPort: number
@@ -944,6 +947,7 @@ export interface ArkmeHostApiOptions {
   extensionManager?: () => ArkmeExtensionManager | undefined
   extensionInstallTasks?: () => ArkmeExtensionInstallTasks | undefined
   ownedExtensionInventory?: () => ArkmeOwnedExtensionInventory | undefined
+  extensionRuntime?: ArkmeExtensionRuntimeInvoker
   accountSessions?: () => DshAccountSessions | undefined
   remoteHost?: () => DshRemoteHostFacade | undefined
   remoteUnavailableReason?: () => string
@@ -1159,6 +1163,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         options.teamCodex,
         options.migrationManager,
         options.miniAppDesktopRuntime,
+        options.extensionRuntime,
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1216,6 +1221,7 @@ export async function dispatchArkmeHostOperation(
   teamCodex?: TeamCodexService,
   migrationManager?: AppMigrationManager,
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime,
+  extensionRuntime?: ArkmeExtensionRuntimeInvoker,
 ): Promise<unknown> {
   if (operation.startsWith('device.lock.') && Object.keys(params).length !== 0) throw new ArkmePluginError('invalid-params', '锁定操作不接受验证结果或额外参数', false, 400)
   if (operation === 'explore.settings') return service.exploreSettings(params.module, requestSignal, {part:params.part,expectedAccountScope:params.expectedAccountScope})
@@ -3790,9 +3796,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       if (!state.mount) {
         throw new ArkmePluginError('extension-runtime-unavailable', '插件不可用，请重启 DSH 后重试', false, 409)
       }
-      return await invokePersistentArkmeExtension(extensionId, stringParam(params, 'method'), params.args)
+      return await requireExtensionRuntime(extensionRuntime).invokePersistent(extensionId, stringParam(params, 'method'), params.args)
     }
-    case 'extensions.bundle.invoke': return await invokeArkmeBundle(
+    case 'extensions.bundle.invoke': return await requireExtensionRuntime(extensionRuntime).invokeBundle(
       stringParam(params, 'packageName'),
       stringParam(params, 'method'),
       params.args,
@@ -3849,6 +3855,13 @@ function requireExtensionManager(manager: ArkmeExtensionManager | undefined): Ar
     throw new ArkmePluginError('extension-runtime-unavailable', '当前 DSH 未加载 Dynamic Cordis Runner，市集不可用', false, 503)
   }
   return manager
+}
+
+function requireExtensionRuntime(runtime: ArkmeExtensionRuntimeInvoker | undefined): ArkmeExtensionRuntimeInvoker {
+  if (runtime === undefined) {
+    throw new ArkmePluginError('extension-runtime-unavailable', '当前 DSH 未加载扩展执行运行时', false, 503)
+  }
+  return runtime
 }
 
 function requireDesktopQuarantine(

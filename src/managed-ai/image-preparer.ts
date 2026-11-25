@@ -1,7 +1,21 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
-import sharp from 'sharp'
+import type SharpModule from 'sharp'
 import type { ManagedImageCapability } from './transport.js'
+
+type SharpFn = typeof SharpModule
+let sharpPromise: Promise<SharpFn> | undefined
+async function loadSharp(): Promise<SharpFn> {
+  if (sharpPromise === undefined) {
+    sharpPromise = import('sharp')
+      .then(mod => (mod.default ?? mod) as SharpFn)
+      .catch(error => {
+        sharpPromise = undefined
+        throw error
+      })
+  }
+  return await sharpPromise
+}
 
 const MAXIMUM_DECODED_IMAGE_PIXELS = 40_000_000
 const MAXIMUM_SOURCE_IMAGE_BYTES = 64 << 20
@@ -180,6 +194,7 @@ export async function prepareManagedImage(
     throw new LlmError('当前 GIF 尺寸超过模型上限，请缩小后重新附加', 'INVALID_REQUEST')
   }
 
+  const sharp = await loadSharp()
   const input = sharp(stored.data, {
     failOn: 'warning',
     limitInputPixels: MAXIMUM_DECODED_IMAGE_PIXELS,

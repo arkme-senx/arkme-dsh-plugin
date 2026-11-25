@@ -4,8 +4,22 @@ import { createHash, randomUUID } from 'node:crypto'
 import { avatarReferenceDiagnostic, logArkmeAvatarDiagnostic } from '../avatar-diagnostics.js'
 import { createReadStream } from 'node:fs'
 import { open as openFile } from 'node:fs/promises'
-import OSS from 'ali-oss'
+import type OssDefault from 'ali-oss'
 import { Readable } from 'node:stream'
+
+type OssConstructor = typeof OssDefault
+let ossConstructorPromise: Promise<OssConstructor> | undefined
+async function loadOssConstructor(): Promise<OssConstructor> {
+  if (ossConstructorPromise === undefined) {
+    ossConstructorPromise = import('ali-oss')
+      .then(mod => (mod.default ?? mod) as OssConstructor)
+      .catch(error => {
+        ossConstructorPromise = undefined
+        throw error
+      })
+  }
+  return await ossConstructorPromise
+}
 import { arkmeMediaKind, arkmeNormalizedFileMimeType, type ArkmeFileProgress } from '../file-transfer-contract.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
@@ -682,6 +696,7 @@ export class MediaService {
     const bucket = this.runtime.config.environment === 'prod' ? 'jotmo-useraudio' : 'jotmo-useraudio-test'
     let signedUrlText: string
     try {
+      const OSS = await loadOssConstructor()
       const client = new OSS({
         region: 'oss-cn-hangzhou',
         bucket,
@@ -1161,6 +1176,7 @@ export class MediaService {
     const bucket = this.runtime.config.environment === 'prod' ? 'jotmo-userfiles' : 'jotmo-userfiles-test'
     let signedUrlText: string
     try {
+      const OSS = await loadOssConstructor()
       const client = new OSS({
         region: 'oss-cn-hangzhou',
         bucket,
@@ -1451,6 +1467,7 @@ export class MediaService {
         await check()
         try {
           const credentials = await this.ossCredentials(session, signal)
+          const OSS = await loadOssConstructor()
           const client = new OSS({ region: 'oss-cn-hangzhou', secure: true,
             bucket: this.runtime.config.environment === 'prod' ? 'jotmo-userfiles' : 'jotmo-userfiles-test',
             accessKeyId: credentials.accessKeyId, accessKeySecret: credentials.accessKeySecret, stsToken: credentials.stsToken })

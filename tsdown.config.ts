@@ -31,7 +31,6 @@ export default defineConfig([
     name: '@senguoyun/dsh-arkme',
     entry: {
       index: 'src/index.ts',
-      'standalone-core': 'src/standalone-core.ts',
       'timeline-cache-worker': 'src/timeline-cache-worker.ts',
       'local-session/index': 'src/local-session-profile.ts',
       'local-session-registry': 'src/local-session-registry.ts',
@@ -64,6 +63,33 @@ export default defineConfig([
         'remark-gfm',
         'micromark-util-decode-string',
       ],
+    },
+  },
+  {
+    name: '@senguoyun/dsh-arkme/standalone-core',
+    entry: { 'standalone-core': 'src/standalone-core.ts' },
+    outDir: 'lib',
+    format: 'esm',
+    platform: 'node',
+    define: { '__ARKME_LOCAL_HISTORY_TIMING__': JSON.stringify(process.env.ARKME_LOCAL_HISTORY_TIMING === '1') },
+    target: 'es2024',
+    fixedExtension: false,
+    dts: false,
+    clean: false,
+    deps: {
+      alwaysBundle: [
+        'mediabunny',
+        'pinyin-pro',
+        'yazl',
+        'unified',
+        'remark-parse',
+        'remark-gfm',
+        'micromark-util-decode-string',
+      ],
+    },
+    outputOptions: {
+      codeSplitting: false,
+      entryFileNames: 'standalone-core.js',
     },
   },
   {

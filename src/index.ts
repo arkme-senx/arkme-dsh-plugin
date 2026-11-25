@@ -80,6 +80,8 @@ import { ArkmeExtensionInstallTasks, type ArkmeAgentRegistryLike } from './exten
 import { createArkmeExtensionIconReadHandler, createArkmeExtensionIconUploadHandler } from './extensions/icon-routes.js'
 import { createArkmeExtensionPreviewReadHandler, createArkmeExtensionPreviewUploadHandler } from './extensions/preview-routes.js'
 import { ArkmeExtensionManager } from './extensions/manager.js'
+import { invokePersistentArkmeExtension } from './extensions/persistent-runtime.js'
+import { invokeArkmeBundle } from './extensions/bundle-runtime.js'
 import { ExtensionPublishClient } from './extensions/publish-client.js'
 import {
   ArkmeExtensionShareDiscoveryRelay,
@@ -856,6 +858,10 @@ export function apply(ctx: Context, config: Config): void {
     extensionManager: () => extensionManager,
     extensionInstallTasks: () => extensionInstallTasks,
     ownedExtensionInventory: () => ownedExtensionInventory,
+    extensionRuntime: {
+      invokePersistent: invokePersistentArkmeExtension,
+      invokeBundle: invokeArkmeBundle,
+    },
     miniAppDesktopRuntime,
     remoteHost: () => remoteHost,
     accountSessions: () => accountSessions,

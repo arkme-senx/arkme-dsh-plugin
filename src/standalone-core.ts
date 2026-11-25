@@ -294,27 +294,53 @@ function readOptionalAsset(relativePath: string): Buffer | undefined {
 
 const SAFE_STANDALONE_CHUNK_FILENAME = /^[A-Za-z0-9._-]+\.(js|css)$/
 
-function readOptionalStandaloneChunks(): Map<string, PreparedStaticAsset> {
-  const chunks = new Map<string, PreparedStaticAsset>()
+interface StandaloneChunkCatalog {
+  readonly size: number
+  names(): Iterable<string>
+  get(chunkName: string): PreparedStaticAsset | undefined
+}
+
+function createStandaloneChunkCatalog(): StandaloneChunkCatalog {
+  let chunkDirUrl: URL | undefined
+  const availableNames = new Set<string>()
   for (const relativeDir of ['./standalone-chunks/', '../lib/standalone-chunks/']) {
-    let dirUrl: URL
     try {
-      dirUrl = new URL(relativeDir, import.meta.url)
+      const dirUrl = new URL(relativeDir, import.meta.url)
       const entries = readdirSync(dirUrl, { withFileTypes: true })
       for (const entry of entries) {
         if (!entry.isFile() || !SAFE_STANDALONE_CHUNK_FILENAME.test(entry.name)) continue
-        const contentType = entry.name.endsWith('.css')
-          ? 'text/css; charset=utf-8'
-          : 'application/javascript; charset=utf-8'
-        const asset = prepareStaticAsset(readFileSync(new URL(entry.name, dirUrl)), contentType)
-        if (asset) chunks.set(entry.name, asset)
+        availableNames.add(entry.name)
       }
-      if (chunks.size > 0) return chunks
+      if (availableNames.size > 0) {
+        chunkDirUrl = dirUrl
+        break
+      }
     } catch {
       // Directory not built yet or missing; try fallback path.
     }
   }
-  return chunks
+  const cache = new Map<string, PreparedStaticAsset>()
+  return {
+    get size() { return availableNames.size },
+    names() { return availableNames.values() },
+    get(chunkName: string): PreparedStaticAsset | undefined {
+      if (!SAFE_STANDALONE_CHUNK_FILENAME.test(chunkName) || !availableNames.has(chunkName) || chunkDirUrl === undefined) {
+        return undefined
+      }
+      const cached = cache.get(chunkName)
+      if (cached !== undefined) return cached
+      try {
+        const contentType = chunkName.endsWith('.css')
+          ? 'text/css; charset=utf-8'
+          : 'application/javascript; charset=utf-8'
+        const asset = prepareStaticAsset(readFileSync(new URL(chunkName, chunkDirUrl)), contentType)
+        if (asset !== undefined) cache.set(chunkName, asset)
+        return asset
+      } catch {
+        return undefined
+      }
+    },
+  }
 }
 
 const DESKTOP_PRELOAD_CHUNK_PATTERNS = [
@@ -910,8 +936,8 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     ?? readOptionalAsset('../lib/style.css')
   const shellJsAsset = prepareStaticAsset(shellJsRaw, 'application/javascript; charset=utf-8')
   const shellCssAsset = prepareStaticAsset(shellCssRaw, 'text/css; charset=utf-8')
-  const shellChunkAssets = readOptionalStandaloneChunks()
-  const desktopPreloadChunks = webMode ? [] : resolveDesktopPreloadChunks(shellChunkAssets.keys())
+  const shellChunkAssets = createStandaloneChunkCatalog()
+  const desktopPreloadChunks = webMode ? [] : resolveDesktopPreloadChunks(shellChunkAssets.names())
   const screenshotEditor = readOptionalAsset('./screenshot-editor.js') ?? readOptionalAsset('../lib/screenshot-editor.js')
   const htmlBytes = Buffer.from(renderStandaloneShellHtml(shellCssAsset !== undefined, webMode, desktopPreloadChunks), 'utf8')
   const statelessWebRoutes: RegisteredRoute[] = webMode

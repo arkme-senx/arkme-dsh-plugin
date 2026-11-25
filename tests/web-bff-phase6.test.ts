@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -956,5 +956,21 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
     await desktopHandle.close()
     await webHandle.close()
     await new Promise(resolve => setTimeout(resolve, 50))
+  })
+
+  it('builds standalone-core.js without top-level Cordis, DSH runtime, Sentry, ali-oss, or sharp static imports', () => {
+    const coreBundlePath = join(process.cwd(), 'lib', 'standalone-core.js')
+    if (!existsSync(coreBundlePath)) return
+    const source = readFileSync(coreBundlePath, 'utf8')
+    const staticImports = [...source.matchAll(/^import(?!\s*\()[\s\S]*?(?:from\s+)?['"]([^'"]+)['"];?$/gm)]
+      .map(match => match[1])
+    expect(staticImports.length).toBeGreaterThan(0)
+    expect(staticImports).not.toContain('@deepseek-ai/cordis')
+    expect(staticImports).not.toContain('@deepseek-ai/dsh-session')
+    expect(staticImports).not.toContain('@deepseek-ai/dsh-tools')
+    expect(staticImports).not.toContain('@deepseek-ai/dsh-typert-protocol')
+    expect(staticImports).not.toContain('@sentry/node')
+    expect(staticImports).not.toContain('ali-oss')
+    expect(staticImports).not.toContain('sharp')
   })
 })
