@@ -12,6 +12,10 @@ import type {
 
 export interface ArkmeArkoToolPort extends ArkmeArkoTimelinePort, ArkmeArkoHistoryPort, ArkmeArkoLifecyclePort {
  arkoModelCatalog(signal?:AbortSignal):Promise<import('../../types.js').ArkmeArkoModelCatalog>
+ arkoProductGuide(
+   query?: import('../../arko-product-guide-contract.js').ArkmeProductGuideQuery,
+   signal?: AbortSignal,
+ ): Promise<Record<string, unknown>>
  arkoPendingTurns():Promise<import('../../arko-turn-contract.js').ArkmeArkoPendingTurn[]>
   arkoProfile(signal?: AbortSignal): Promise<ArkmeArkoProfile>
   arkoEnsureSession(signal?: AbortSignal): Promise<ArkmeArkoSession>

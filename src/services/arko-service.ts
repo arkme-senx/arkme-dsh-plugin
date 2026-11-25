@@ -31,6 +31,13 @@ import { arkoImageInputFromWire, arkoImageInputError, ARKO_IMAGE_MIME_TYPES } fr
 import type { ArkmeContentBlock, ArkmeUploadedAsset } from '../types.js'
 import type { ArkmeLocalFile } from '../file-transfer-contract.js'
 import { ArkoLocalMarks } from './arko-local-marks.js'
+import { readInstalledPluginVersion } from '../plugin-update.js'
+import {
+  buildDesktopClientContext,
+  normalizeProductGuideQueryPayload,
+  type ArkmeDesktopClientContext,
+  type ArkmeProductGuideQuery,
+} from '../arko-product-guide-contract.js'
 
 export interface ArkoImagePorts {
   withReferences?<T>(refs: readonly string[], userId: number, persist: () => Promise<T>): Promise<T>
@@ -686,6 +693,7 @@ export class ArkoService {
           source: 'dsh_agent',
           ...(delegatedScope ? { dsh_session_id: delegatedScope } : {}),
         })
+    const clientContext = this.desktopClientContext()
     const body: Record<string, unknown> = {
       model: 2,
       session_id: sessionId,
@@ -698,6 +706,7 @@ export class ArkoService {
         reply_to_assistant_msg_id: replyToAssistantMsgId,
       } : {}),
       client_capabilities: ['dsh.arko.v1', ...(attachments.length ? ['dsh.arko.images.v1'] : [])],
+      ...(clientContext === undefined ? {} : { client_context: clientContext }),
       ...(attachments.length === 0 ? {} : {
         attachments_protocol_version: 1,
         attachments: attachments.map(asset => ({ type: 'image', file_asset_uid: asset.fileAssetUid,
@@ -794,6 +803,43 @@ export class ArkoService {
       events: events.events,
       timedOut: events.timedOut,
     })
+  }
+
+  private cachedPluginVersion: string | null | undefined = undefined
+
+  desktopClientContext(): ArkmeDesktopClientContext | undefined {
+    if (this.cachedPluginVersion === undefined) {
+      try {
+        this.cachedPluginVersion = readInstalledPluginVersion()
+      } catch {
+        this.cachedPluginVersion = null
+      }
+    }
+    return buildDesktopClientContext({
+      platform: process.platform,
+      pluginVersion: this.cachedPluginVersion ?? undefined,
+      hostVersion: this.runtime.config.appVersion,
+      buildNumber: process.env.ARKME_APP_VERSION_CODE,
+      environment: this.runtime.config.environment,
+    })
+  }
+
+  async arkoProductGuide(
+    query: ArkmeProductGuideQuery = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const session = await this.runtime.requireSession()
+    const payload = normalizeProductGuideQueryPayload(query, this.desktopClientContext())
+    const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+      '/api/v1/agent/product-guide/query',
+      payload,
+      session,
+      signal,
+    )
+    if (!data || typeof data !== 'object' || data.ok !== true) {
+      throw new ArkmePluginError('arko-product-guide-invalid', '产品指南查询响应无效', true, 502)
+    }
+    return data
   }
 
   async arkoRunStatus(sessionId: number, runUid: string, signal?: AbortSignal): Promise<ArkmeArkoRunStatus> {
