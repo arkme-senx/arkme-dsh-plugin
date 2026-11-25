@@ -284,8 +284,19 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
+  const activeSessionIdRef = useRef<string>(session.sessionId)
+  const bridgeGenRef = useRef<number>(0)
+  const bridgeAbortRef = useRef<AbortController | null>(null)
+  const iframeReadyRef = useRef<boolean>(false)
   const lastKnownCollectionSeqRef = useRef<number>(0)
   const observedCollectionSessionIdRef = useRef<string>(session.sessionId)
+  const pendingCollectionNoticeRef = useRef<{
+    collections: Set<string>
+    latestSeq: number
+    fullResyncRequired: boolean
+  } | null>(null)
+
+  activeSessionIdRef.current = activeSession.sessionId
 
   const showToast = (message: string) => {
     setToast(message)
@@ -294,14 +305,22 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   }
 
   useEffect(() => {
+    const switchedSession = observedCollectionSessionIdRef.current !== session.sessionId
+    activeSessionIdRef.current = session.sessionId
     setActiveSession(session)
     setTitle(session.name)
-    setDiagEntries([])
-    setPendingConfirm(undefined)
-    pendingConfirmRef.current = undefined
-    setGrantError('')
-    lastKnownCollectionSeqRef.current = 0
-    observedCollectionSessionIdRef.current = session.sessionId
+    if (switchedSession) {
+      setDiagEntries([])
+      setPendingConfirm(undefined)
+      pendingConfirmRef.current = undefined
+      setConfirmBusy(false)
+      setGrantError('')
+      setGrantBusy(false)
+      iframeReadyRef.current = false
+      pendingCollectionNoticeRef.current = null
+      lastKnownCollectionSeqRef.current = 0
+      observedCollectionSessionIdRef.current = session.sessionId
+    }
     const next: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
     for (const p of session.permissions) {
       next[p.scope] = {
@@ -312,6 +331,22 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     setSelectedGrants(next)
   }, [session])
 
+  useEffect(() => {
+    bridgeGenRef.current += 1
+    bridgeAbortRef.current?.abort()
+    const controller = new AbortController()
+    bridgeAbortRef.current = controller
+    iframeReadyRef.current = false
+    return () => {
+      bridgeGenRef.current += 1
+      controller.abort()
+      if (bridgeAbortRef.current === controller) {
+        bridgeAbortRef.current = null
+      }
+      iframeReadyRef.current = false
+    }
+  }, [activeSession.sessionId, reloadSeq])
+
   const pushDiag = (entry: Omit<MiniAppDiagEntry, 'id' | 'at'>) => {
     diagSeqRef.current += 1
     const next: MiniAppDiagEntry = { ...entry, id: diagSeqRef.current, at: Date.now() }
@@ -319,10 +354,54 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     if (!next.ok) setDiagOpen(true)
   }
 
-  const postReplyToIframe = (reply: Record<string, unknown>) => {
+  const postReplyToIframe = (reply: Record<string, unknown>, targetSessionId = activeSessionIdRef.current) => {
     iframeRef.current?.contentWindow?.postMessage(
-      { __arkme_miniapp_bridge_res__: true, sessionId: activeSession.sessionId, reply },
+      { __arkme_miniapp_bridge_res__: true, sessionId: targetSessionId, reply },
       '*',
+    )
+  }
+
+  const deliverCollectionChanged = (
+    targetSessionId: string,
+    collections: string[],
+    latestSeq: number,
+    fullResyncRequired: boolean,
+  ) => {
+    iframeRef.current?.contentWindow?.postMessage(
+      {
+        __arkme_miniapp_bridge_res__: true,
+        sessionId: targetSessionId,
+        reply: {
+          v: 1,
+          type: 'event',
+          source: 'host',
+          target: 'web',
+          event: 'data.changed',
+          payload: {
+            category: 'collection',
+            entity_uids: collections,
+            collections,
+            latest_seq: latestSeq,
+            ...(fullResyncRequired ? { full_resync_required: true } : {}),
+          },
+        },
+      },
+      '*',
+    )
+  }
+
+  const flushPendingCollectionNotice = (targetSessionId: string) => {
+    if (activeSessionIdRef.current !== targetSessionId || !iframeReadyRef.current || !iframeRef.current?.contentWindow) {
+      return
+    }
+    const pending = pendingCollectionNoticeRef.current
+    if (!pending) return
+    pendingCollectionNoticeRef.current = null
+    deliverCollectionChanged(
+      targetSessionId,
+      [...pending.collections],
+      pending.latestSeq,
+      pending.fullResyncRequired,
     )
   }
 
@@ -332,12 +411,22 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     startedAt: number,
     confirmationToken?: string,
   ) => {
+    const callSessionId = activeSessionIdRef.current
+    const callGen = bridgeGenRef.current
+    const signal = bridgeAbortRef.current?.signal
     try {
-      const res = await callArkme<DesktopMiniAppBridgeCallResult>('miniapps.desktop.bridge', {
-        sessionId: activeSession.sessionId,
-        envelope,
-        ...(confirmationToken ? { confirmationToken } : {}),
-      })
+      const res = await callArkme<DesktopMiniAppBridgeCallResult>(
+        'miniapps.desktop.bridge',
+        {
+          sessionId: callSessionId,
+          envelope,
+          ...(confirmationToken ? { confirmationToken } : {}),
+        },
+        signal,
+      )
+      if (bridgeGenRef.current !== callGen || activeSessionIdRef.current !== callSessionId) {
+        return
+      }
       if (res.requiresConfirmation && res.confirmation) {
         if (pendingConfirmRef.current !== undefined) {
           pushDiag({ method, ok: false, code: 'confirmation_rejected', message: '已有待确认的高危操作', durationMs: Math.max(0, Date.now() - startedAt) })
@@ -350,7 +439,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               target: 'web',
               method,
               result: { ok: false, data: null, error: { code: 'confirmation_rejected', message: '已有待确认的高危操作' }, meta: {} },
-            })
+            }, callSessionId)
           }
           return
         }
@@ -363,17 +452,6 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         const result = res.reply.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
         const ok = result?.ok !== false
         const err = result?.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : undefined
-        if (ok && method.startsWith('mp.collection.')) {
-          const dataObj = result?.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined
-          const latestSeq = dataObj?.latest_seq
-          if (typeof latestSeq === 'number' && Number.isFinite(latestSeq) && latestSeq >= 0) {
-            if (method === 'mp.collection.sync' && dataObj?.full_resync_required === true) {
-              lastKnownCollectionSeqRef.current = Math.trunc(latestSeq)
-            } else {
-              lastKnownCollectionSeqRef.current = Math.max(lastKnownCollectionSeqRef.current, Math.trunc(latestSeq))
-            }
-          }
-        }
         pushDiag({
           method,
           ok,
@@ -381,9 +459,16 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           ...(typeof err?.message === 'string' ? { message: err.message } : {}),
           durationMs: Math.max(0, Date.now() - startedAt),
         })
-        postReplyToIframe(res.reply)
+        postReplyToIframe(res.reply, callSessionId)
+        if (envelope.type === 'ready' && bridgeGenRef.current === callGen && activeSessionIdRef.current === callSessionId) {
+          iframeReadyRef.current = true
+          flushPendingCollectionNotice(callSessionId)
+        }
       }
     } catch (err) {
+      if (bridgeGenRef.current !== callGen || activeSessionIdRef.current !== callSessionId || signal?.aborted) {
+        return
+      }
       const message = err instanceof Error ? err.message : 'Desktop preview bridge request failed'
       pushDiag({ method, ok: false, code: 'upstream_unavailable', message, durationMs: Math.max(0, Date.now() - startedAt) })
       if (typeof envelope.id === 'string') {
@@ -395,7 +480,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           target: 'web',
           method,
           result: { ok: false, data: null, error: { code: 'upstream_unavailable', message }, meta: {} },
-        })
+        }, callSessionId)
       }
     }
   }
@@ -539,27 +624,24 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
             const cols = Array.isArray(waitRes.collections)
               ? waitRes.collections.filter((c): c is string => typeof c === 'string')
               : []
-            iframeRef.current?.contentWindow?.postMessage(
-              {
-                __arkme_miniapp_bridge_res__: true,
-                sessionId: observedSessionId,
-                reply: {
-                  v: 1,
-                  type: 'event',
-                  source: 'host',
-                  target: 'web',
-                  event: 'data.changed',
-                  payload: {
-                    category: 'collection',
-                    entity_uids: cols,
-                    collections: cols,
-                    latest_seq: lastKnownCollectionSeqRef.current,
-                    ...(waitRes.full_resync_required === true ? { full_resync_required: true } : {}),
-                  },
-                },
-              },
-              '*',
-            )
+            const fullResync = waitRes.full_resync_required === true
+            const effectiveSeq = lastKnownCollectionSeqRef.current
+            if (iframeReadyRef.current && iframeRef.current?.contentWindow && activeSessionIdRef.current === observedSessionId) {
+              deliverCollectionChanged(observedSessionId, cols, effectiveSeq, fullResync)
+            } else if (activeSessionIdRef.current === observedSessionId) {
+              const existing = pendingCollectionNoticeRef.current
+              if (!existing) {
+                pendingCollectionNoticeRef.current = {
+                  collections: new Set(cols),
+                  latestSeq: effectiveSeq,
+                  fullResyncRequired: fullResync,
+                }
+              } else {
+                for (const col of cols) existing.collections.add(col)
+                existing.fullResyncRequired = existing.fullResyncRequired || fullResync
+                existing.latestSeq = fullResync ? effectiveSeq : Math.max(existing.latestSeq, effectiveSeq)
+              }
+            }
           } else if (Date.now() - startedAt < 500) {
             // Prevent tight polling if upstream returns an immediate non-change response
             await sleepAbortable(1_500)
@@ -585,6 +667,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   }, [activeSession.sessionId, activeSession.extensionId, activeSession.grantsConfirmed, hasStoragePrivateGrant])
 
   const handleConfirmGrants = async () => {
+    const callSessionId = activeSessionIdRef.current
     setGrantError('')
     setGrantBusy(true)
     try {
@@ -595,14 +678,18 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           range: selectedGrants[p.scope]?.range === 'all' ? 'all' : 'created_by_app',
         }))
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
-        sessionId: activeSession.sessionId,
+        sessionId: callSessionId,
         grants,
       })
+      if (activeSessionIdRef.current !== callSessionId) return
       setActiveSession(updated)
     } catch (err) {
+      if (activeSessionIdRef.current !== callSessionId) return
       setGrantError(err instanceof Error ? err.message : '权限授权保存失败')
     } finally {
-      setGrantBusy(false)
+      if (activeSessionIdRef.current === callSessionId) {
+        setGrantBusy(false)
+      }
     }
   }
 
@@ -628,13 +715,17 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const handleApproveConfirmation = async () => {
     if (!pendingConfirm) return
     const current = pendingConfirm
+    const callSessionId = activeSessionIdRef.current
+    const callGen = bridgeGenRef.current
     setConfirmBusy(true)
     setPendingConfirm(undefined)
     pendingConfirmRef.current = undefined
     try {
       await executeHostBridge(current.envelope, current.method, current.startedAt, current.prompt.token)
     } finally {
-      setConfirmBusy(false)
+      if (activeSessionIdRef.current === callSessionId && bridgeGenRef.current === callGen) {
+        setConfirmBusy(false)
+      }
     }
   }
 
@@ -670,7 +761,10 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
             <button
               type="button"
               style={styles.actionBtn}
-              onClick={() => { setReloadSeq((n) => n + 1) }}
+              onClick={() => {
+                iframeReadyRef.current = false
+                setReloadSeq((n) => n + 1)
+              }}
               title={tr('重新加载小程序')}
             >
               {tr('刷新')}

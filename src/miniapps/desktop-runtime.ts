@@ -423,13 +423,50 @@ function buildDesktopBridgeScript(sessionId: string): string {
     return err;
   }
 
+  var pendingDataChanged = null;
+
+  function mergePendingDataChanged(next) {
+    if (!next || typeof next !== 'object') return;
+    var nextCols = Array.isArray(next.collections) ? next.collections : (Array.isArray(next.entity_uids) ? next.entity_uids : []);
+    var nextSeq = typeof next.latest_seq === 'number' && isFinite(next.latest_seq) ? next.latest_seq : 0;
+    var nextFull = next.full_resync_required === true;
+    if (!pendingDataChanged) {
+      pendingDataChanged = {
+        category: next.category || 'collection',
+        collections: nextCols.slice(),
+        entity_uids: nextCols.slice(),
+        latest_seq: nextSeq,
+        full_resync_required: nextFull
+      };
+      return;
+    }
+    var seen = Object.create(null);
+    var mergedCols = [];
+    var existingCols = pendingDataChanged.collections || [];
+    for (var i = 0; i < existingCols.length; i += 1) {
+      if (!seen[existingCols[i]]) { seen[existingCols[i]] = true; mergedCols.push(existingCols[i]); }
+    }
+    for (var j = 0; j < nextCols.length; j += 1) {
+      if (!seen[nextCols[j]]) { seen[nextCols[j]] = true; mergedCols.push(nextCols[j]); }
+    }
+    pendingDataChanged.collections = mergedCols;
+    pendingDataChanged.entity_uids = mergedCols.slice();
+    pendingDataChanged.full_resync_required = pendingDataChanged.full_resync_required || nextFull;
+    pendingDataChanged.latest_seq = nextFull ? nextSeq : Math.max(pendingDataChanged.latest_seq || 0, nextSeq);
+  }
+
   function handleIncoming(msg) {
     if (!msg || msg.v !== 1 || msg.source !== 'host') return;
     if (msg.type === 'event' || msg.type === 'capabilities') {
       var name = msg.type === 'event' ? (msg.event || msg.method || '') : (msg.method || 'capabilities.changed');
-      var set = listeners.get(name);
-      if (!set) return;
       var data = msg.type === 'event' ? (msg.payload || msg.params || {}) : (msg.params || {});
+      var set = listeners.get(name);
+      if (!set || set.size === 0) {
+        if (msg.type === 'event' && name === 'data.changed') {
+          mergePendingDataChanged(data);
+        }
+        return;
+      }
       set.forEach(function (fn) { try { fn(data); } catch (_) {} });
       return;
     }
@@ -582,6 +619,16 @@ function buildDesktopBridgeScript(sessionId: string): string {
     var set = listeners.get(eventName);
     if (!set) { set = new Set(); listeners.set(eventName, set); }
     set.add(listener);
+    if (eventName === 'data.changed' && pendingDataChanged) {
+      var replay = pendingDataChanged;
+      pendingDataChanged = null;
+      if (!replay.full_resync_required) delete replay.full_resync_required;
+      Promise.resolve().then(function () {
+        if (set.has(listener)) {
+          try { listener(replay); } catch (_) {}
+        }
+      });
+    }
     return function () { set.delete(listener); };
   }
 
