@@ -85,6 +85,14 @@ function extractChatModels(catalog: CatalogQueryResponse): ResolvedHubChatModel[
   return result
 }
 
+export function resolveModelHubMainChatRoute(catalog: CatalogQueryResponse): string | undefined {
+  const rawRoute = catalog.preferences?.capability_slots?.['slot.chat.main']?.trim()
+  if (!rawRoute || rawRoute === 'system-default' || rawRoute === 'auto' || rawRoute.startsWith('official/')) {
+    return undefined
+  }
+  return extractChatModels(catalog).some(item => item.route === rawRoute) ? rawRoute : undefined
+}
+
 function toLlmInfo(item: ResolvedHubChatModel): LlmResolvedModelInfo {
   return {
     provider: MODEL_HUB_PROVIDER,

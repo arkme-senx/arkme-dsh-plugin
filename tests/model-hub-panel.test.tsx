@@ -652,6 +652,7 @@ it('runs quick-try flow across confirmation_required -> confirmed: true -> runni
       expectedAccountScope: 'prod:11',
       input: { job_uid: 'vid-quick-9', refresh: true },
     }),
+    expect.any(AbortSignal),
   )
   const videoEl = dialog.querySelector<HTMLVideoElement>('video')!
   expect(videoEl).not.toBeNull()
@@ -734,10 +735,14 @@ it('renders ModelHubMediaCard standalone across image gallery, audio/music with 
   expect(host.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('15')
   const cancelJobBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '取消任务')!
   await act(async () => cancelJobBtn.click())
-  expect(mocks.call).toHaveBeenCalledWith('models.hub.media.cancel', {
-    expectedAccountScope: 'prod:11',
-    input: { job_uid: 'job-audio-1' },
-  })
+  expect(mocks.call).toHaveBeenCalledWith(
+    'models.hub.media.cancel',
+    {
+      expectedAccountScope: 'prod:11',
+      input: { job_uid: 'job-audio-1' },
+    },
+    expect.any(AbortSignal),
+  )
   expect(onUpdate).toHaveBeenCalledWith(expect.objectContaining({ status: 'canceled', async: false }))
 })
 
@@ -1045,4 +1050,149 @@ it('renders dynamic NEW Spotlight strip, card/detail lifecycle badges, targeted 
     }),
     expect.anything(),
   )
+})
+
+it('rejects stale Quick Try media-card refresh updates after closing and opening another model Quick Try', async () => {
+  const catalog = makeCatalog()
+  catalog.models.push(
+    {
+      canonical_id: 'hy-image-3.5',
+      display_name: '混元生图 3.5',
+      vendor: '腾讯混元',
+      primary_category: 'image_gen',
+      categories: ['image_gen'],
+      summary: '生图模型 A',
+      input_modalities: ['text'],
+      output_modalities: ['image'],
+      capability_tags: ['image_gen'],
+      sort_order: 20,
+      available: true,
+      channels_view: [
+        {
+          platform: 'tencent-tokenhub',
+          driver: 'openai_image_compat',
+          upstream_model: 'hy-image-3.5',
+          route: 'platform-key/tencent-tokenhub/hy-image-3.5',
+          available: true,
+          billing_source: 'user_platform_key',
+        },
+      ],
+    },
+    {
+      canonical_id: 'flux-alt',
+      display_name: 'Flux Alt',
+      vendor: 'Black Forest',
+      primary_category: 'image_gen',
+      categories: ['image_gen'],
+      summary: '备用生图模型',
+      input_modalities: ['text'],
+      output_modalities: ['image'],
+      capability_tags: ['image_gen'],
+      sort_order: 21,
+      available: true,
+      channels_view: [
+        {
+          platform: 'tencent-tokenhub',
+          driver: 'openai_image_compat',
+          upstream_model: 'flux-alt',
+          route: 'platform-key/tencent-tokenhub/flux-alt',
+          available: true,
+          billing_source: 'user_platform_key',
+        },
+      ],
+    },
+  )
+  let resolveRefresh: ((value: unknown) => void) | undefined
+  mocks.call.mockImplementation(async (method: string, payload?: Record<string, unknown>) => {
+    if (method === 'models.hub.catalog') return catalog
+    if (method === 'models.hub.media.execute') {
+      const route = (payload?.input as { route?: string } | undefined)?.route
+      if (route === 'platform-key/tencent-tokenhub/hy-image-3.5') {
+        return {
+          status: 'running',
+          async: true,
+          job: {
+            job_uid: 'job-model-a',
+            action: 'generate_image',
+            canonical_id: 'hy-image-3.5',
+            model_name: '混元生图 3.5',
+            platform: 'tencent-tokenhub',
+            status: 'running',
+            billing_source: 'user_key',
+          },
+        }
+      }
+      return {
+        status: 'succeeded',
+        async: false,
+        job: {
+          job_uid: 'job-model-b',
+          action: 'generate_image',
+          canonical_id: 'flux-alt',
+          model_name: 'Flux Alt',
+          platform: 'tencent-tokenhub',
+          status: 'succeeded',
+          billing_source: 'user_key',
+          output_urls: ['https://oss.example/model-b.png'],
+        },
+      }
+    }
+    if (method === 'models.hub.media.jobs') {
+      return await new Promise(resolve => {
+        resolveRefresh = resolve
+      })
+    }
+    return catalog
+  })
+
+  await act(async () => root.render(<ModelHubPanel scope="prod:11" />))
+  const imageTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.includes('图片生成'))!
+  await act(async () => imageTab.click())
+
+  // Open Quick Try for Model A (hy-image-3.5) and submit a running job
+  const cardA = host.querySelector<HTMLElement>('[data-canonical-id="hy-image-3.5"]')!
+  const tryBtnA = [...cardA.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '快速试用')!
+  await act(async () => tryBtnA.click())
+  const dialogA = host.querySelector<HTMLElement>('[data-quick-try-modal]')!
+  const promptA = dialogA.querySelector<HTMLTextAreaElement>('textarea')!
+  await act(async () => setInputValue(promptA, 'sunset A'))
+  const startBtnA = [...dialogA.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '开始生成')!
+  await act(async () => startBtnA.click())
+
+  // Trigger manual refresh on Model A's media card (remains in-flight)
+  const refreshBtn = [...dialogA.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '刷新状态')!
+  await act(async () => refreshBtn.click())
+  expect(resolveRefresh).toBeTypeOf('function')
+
+  // Close Quick Try while manual refresh is still pending and open Model B (flux-alt)
+  const closeBtnA = [...dialogA.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '关闭')!
+  await act(async () => closeBtnA.click())
+  const cardB = host.querySelector<HTMLElement>('[data-canonical-id="flux-alt"]')!
+  const tryBtnB = [...cardB.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '快速试用')!
+  await act(async () => tryBtnB.click())
+  const dialogB = host.querySelector<HTMLElement>('[data-quick-try-modal]')!
+  const promptB = dialogB.querySelector<HTMLTextAreaElement>('textarea')!
+  await act(async () => setInputValue(promptB, 'mountain B'))
+  const startBtnB = [...dialogB.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '开始生成')!
+  await act(async () => startBtnB.click())
+
+  expect(dialogB.querySelector('img')?.getAttribute('src')).toBe('https://oss.example/model-b.png')
+
+  // Resolve Model A's stale refresh response -> must NOT overwrite Model B's card
+  await act(async () => {
+    resolveRefresh?.({
+      job: {
+        job_uid: 'job-model-a',
+        action: 'generate_image',
+        canonical_id: 'hy-image-3.5',
+        model_name: '混元生图 3.5',
+        platform: 'tencent-tokenhub',
+        status: 'succeeded',
+        billing_source: 'user_key',
+        output_urls: ['https://oss.example/stale-model-a.png'],
+      },
+    })
+  })
+  expect(dialogB.querySelector('img')?.getAttribute('src')).toBe('https://oss.example/model-b.png')
+  expect(dialogB.textContent).not.toContain('混元生图 3.5')
 })

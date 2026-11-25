@@ -100,6 +100,7 @@ interface UnlockCelebration {
 type QuickTryCategory = 'image_gen' | 'video_gen' | 'music_gen' | 'speech'
 
 interface QuickTryDraft {
+  sessionId: number
   category: QuickTryCategory
   action: ModelHubMediaAction
   modelName: string
@@ -296,6 +297,7 @@ export function ModelHubPanel({
   const [quickTry, setQuickTry] = useState<QuickTryDraft>()
 
   const alive = useRef(true)
+  const quickTrySessionSeq = useRef(0)
   const mutationController = useRef<AbortController>()
   const moreWrapRef = useRef<HTMLDivElement>(null)
 
@@ -702,7 +704,9 @@ export function ModelHubPanel({
     tags?: readonly string[]
   }) => {
     const action = quickTryActionFor(options.category, options.tags)
+    const sessionId = ++quickTrySessionSeq.current
     setQuickTry({
+      sessionId,
       category: options.category,
       action,
       modelName: options.modelName,
@@ -724,7 +728,8 @@ export function ModelHubPanel({
   const executeQuickTry = async (confirmed?: boolean) => {
     if (!quickTry || quickTry.submitting) return
     const current = quickTry
-    setQuickTry(prev => prev ? { ...prev, submitting: true, error: '' } : prev)
+    const sessionId = current.sessionId
+    setQuickTry(prev => prev && prev.sessionId === sessionId ? { ...prev, submitting: true, error: '' } : prev)
     const input: ModelHubMediaExecuteRequest = {
       action: current.action,
       route: current.route,
@@ -754,19 +759,20 @@ export function ModelHubPanel({
         input,
       })
       if (!alive.current) return
-      setQuickTry(prev => prev ? { ...prev, submitting: false, error: '', response } : prev)
+      setQuickTry(prev => prev && prev.sessionId === sessionId ? { ...prev, submitting: false, error: '', response } : prev)
     } catch (error) {
       if (!alive.current) return
-      setQuickTry(prev => prev ? { ...prev, submitting: false, error: errorMessage(error) } : prev)
+      setQuickTry(prev => prev && prev.sessionId === sessionId ? { ...prev, submitting: false, error: errorMessage(error) } : prev)
     }
   }
 
+  const quickTrySessionId = quickTry?.sessionId
   const quickTryJobUid = quickTry?.response?.job?.job_uid
   const quickTryStatus = quickTry?.response?.status
   const quickTryPending = quickTryStatus === 'running' || quickTryStatus === 'queued' || quickTryStatus === 'pending'
 
   useEffect(() => {
-    if (!quickTryPending || !quickTryJobUid) return
+    if (!quickTryPending || !quickTryJobUid || !quickTrySessionId) return
     let cancelled = false
     const timer = setInterval(() => {
       void callArkme<ModelHubMediaJobsQueryResponse>('models.hub.media.jobs', {
@@ -776,7 +782,7 @@ export function ModelHubPanel({
         if (cancelled || !alive.current || !res.job) return
         const polledJob = res.job
         const nextStatus = polledJob.status
-        setQuickTry(prev => prev && prev.response?.job?.job_uid === quickTryJobUid
+        setQuickTry(prev => prev && prev.sessionId === quickTrySessionId && prev.response?.job?.job_uid === quickTryJobUid
           ? {
             ...prev,
             response: {
@@ -792,7 +798,7 @@ export function ModelHubPanel({
       cancelled = true
       clearInterval(timer)
     }
-  }, [scope, quickTryPending, quickTryJobUid])
+  }, [scope, quickTryPending, quickTryJobUid, quickTrySessionId])
 
   const openPlatformByHint = (hint?: string) => {
     if (!catalog) return
@@ -2446,24 +2452,36 @@ export function ModelHubPanel({
               </div>
             </form>
 
-            {quickTry.response && (
-              <ModelHubMediaCard
-                scope={scope}
-                response={quickTry.response}
-                modelLabel={quickTry.modelName}
-                {...(quickTry.billingSource ? { billingSource: quickTry.billingSource } : {})}
-                busy={quickTry.submitting}
-                injectStyles={false}
-                onUpdate={next => setQuickTry(prev => prev ? { ...prev, response: next } : prev)}
-                onConfirm={() => void executeQuickTry(true)}
-                onCancelConfirmation={() => setQuickTry(prev => {
-                  if (!prev) return prev
-                  const { response: _removed, ...rest } = prev
-                  return rest
-                })}
-                onConfigurePlatform={openPlatformByHint}
-              />
-            )}
+            {quickTry.response && (() => {
+              const expectedSessionId = quickTry.sessionId
+              const expectedJobUid = quickTry.response.job?.job_uid
+              return (
+                <ModelHubMediaCard
+                  key={expectedSessionId}
+                  scope={scope}
+                  response={quickTry.response}
+                  modelLabel={quickTry.modelName}
+                  {...(quickTry.billingSource ? { billingSource: quickTry.billingSource } : {})}
+                  busy={quickTry.submitting}
+                  injectStyles={false}
+                  onUpdate={next => setQuickTry(prev => {
+                    if (!prev || prev.sessionId !== expectedSessionId) return prev
+                    const currentJobUid = prev.response?.job?.job_uid
+                    const nextJobUid = next.job?.job_uid
+                    if (expectedJobUid && currentJobUid && currentJobUid !== expectedJobUid) return prev
+                    if (expectedJobUid && nextJobUid && nextJobUid !== expectedJobUid) return prev
+                    return { ...prev, response: next }
+                  })}
+                  onConfirm={() => void executeQuickTry(true)}
+                  onCancelConfirmation={() => setQuickTry(prev => {
+                    if (!prev || prev.sessionId !== expectedSessionId) return prev
+                    const { response: _removed, ...rest } = prev
+                    return rest
+                  })}
+                  onConfigurePlatform={openPlatformByHint}
+                />
+              )
+            })()}
           </div>
         </div>
       )}

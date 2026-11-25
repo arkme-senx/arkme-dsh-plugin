@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   MODEL_HUB_PLATFORM_LABELS,
   type ModelHubMediaExecuteResponse,
@@ -159,6 +159,18 @@ export function ModelHubMediaCard({
 }: ModelHubMediaCardProps) {
   const [actionBusy, setActionBusy] = useState<'refresh' | 'cancel' | undefined>()
   const [actionError, setActionError] = useState('')
+  const mountedRef = useRef(true)
+  const activeJobUidRef = useRef(response.job?.job_uid)
+  const actionControllerRef = useRef<AbortController>()
+  activeJobUidRef.current = response.job?.job_uid
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      actionControllerRef.current?.abort()
+    }
+  }, [])
 
   const status = response.status
   const job = response.job
@@ -171,14 +183,19 @@ export function ModelHubMediaCard({
   const billing = billingLabel(billingSource ?? job?.billing_source, job?.platform ?? response.confirmation?.platform)
 
   const handleRefresh = async () => {
-    if (!job?.job_uid || actionBusy) return
+    const jobUid = job?.job_uid
+    if (!jobUid || actionBusy) return
+    actionControllerRef.current?.abort()
+    const controller = new AbortController()
+    actionControllerRef.current = controller
     setActionBusy('refresh')
     setActionError('')
     try {
       const res = await callArkme<ModelHubMediaJobsQueryResponse>('models.hub.media.jobs', {
         ...(scope ? { expectedAccountScope: scope } : {}),
-        input: { job_uid: job.job_uid, refresh: true },
-      })
+        input: { job_uid: jobUid, refresh: true },
+      }, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted || activeJobUidRef.current !== jobUid) return
       if (res.job) {
         onUpdate?.({
           status: res.job.status,
@@ -187,21 +204,29 @@ export function ModelHubMediaCard({
         })
       }
     } catch (error) {
+      if (!mountedRef.current || controller.signal.aborted || activeJobUidRef.current !== jobUid) return
       setActionError(errorText(error))
     } finally {
-      setActionBusy(undefined)
+      if (mountedRef.current && actionControllerRef.current === controller) {
+        setActionBusy(undefined)
+      }
     }
   }
 
   const handleCancelJob = async () => {
-    if (!job?.job_uid || actionBusy) return
+    const jobUid = job?.job_uid
+    if (!jobUid || actionBusy) return
+    actionControllerRef.current?.abort()
+    const controller = new AbortController()
+    actionControllerRef.current = controller
     setActionBusy('cancel')
     setActionError('')
     try {
       const res = await callArkme<ModelHubMediaJobCancelResponse>('models.hub.media.cancel', {
         ...(scope ? { expectedAccountScope: scope } : {}),
-        input: { job_uid: job.job_uid },
-      })
+        input: { job_uid: jobUid },
+      }, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted || activeJobUidRef.current !== jobUid) return
       if (res.job) {
         onUpdate?.({
           status: res.job.status,
@@ -210,9 +235,12 @@ export function ModelHubMediaCard({
         })
       }
     } catch (error) {
+      if (!mountedRef.current || controller.signal.aborted || activeJobUidRef.current !== jobUid) return
       setActionError(errorText(error))
     } finally {
-      setActionBusy(undefined)
+      if (mountedRef.current && actionControllerRef.current === controller) {
+        setActionBusy(undefined)
+      }
     }
   }
 
