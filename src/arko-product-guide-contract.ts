@@ -79,7 +79,13 @@ export function buildDesktopClientContext(options: {
 }
 
 const MAX_FEATURE_IDS = 5
-const MAX_FEATURE_ID_LENGTH = 128
+const MAX_FEATURE_ID_BYTES = 128
+const MAX_KEYWORD_BYTES = 256
+const UTF8_ENCODER = new TextEncoder()
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).byteLength
+}
 
 export function normalizeProductGuideQueryPayload(
   query: ArkmeProductGuideQuery,
@@ -98,16 +104,16 @@ export function normalizeProductGuideQueryPayload(
   for (const rawId of rawFeatureIds) {
     const normalized = rawId.trim().toLowerCase()
     if (normalized === '') continue
-    if (normalized.length > MAX_FEATURE_ID_LENGTH) {
-      throw new Error(`feature_ids 单项长度不能超过 ${MAX_FEATURE_ID_LENGTH} 个字符`)
+    if (utf8ByteLength(normalized) > MAX_FEATURE_ID_BYTES) {
+      throw new Error(`feature_ids 单项长度不能超过 ${MAX_FEATURE_ID_BYTES} 字节`)
     }
     if (seenFeatureIds.has(normalized)) continue
     seenFeatureIds.add(normalized)
     featureIds.push(normalized)
   }
   const keyword = (query.keyword ?? '').trim()
-  if (keyword.length > 200) {
-    throw new Error('keyword 长度不能超过 200 个字符')
+  if (utf8ByteLength(keyword) > MAX_KEYWORD_BYTES) {
+    throw new Error(`keyword 长度不能超过 ${MAX_KEYWORD_BYTES} 字节`)
   }
   if (mode === 'lookup' && featureIds.length === 0 && keyword === '') {
     throw new Error('lookup 模式需要至少一个 feature_ids 或非空 keyword')

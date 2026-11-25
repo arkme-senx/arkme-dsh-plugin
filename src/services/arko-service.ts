@@ -815,11 +815,12 @@ export class ArkoService {
         this.cachedPluginVersion = null
       }
     }
+    // 桌面 DSH 以插件自身 package.json 语义版本号（app_version）与宿主版本（host_version）作为唯一版本标识，
+    // 宿主 Harness 环境合同仅注入 ARKME_APP_VERSION（已透传至 runtime.config.appVersion），不依赖未注入的构建号环境变量。
     return buildDesktopClientContext({
       platform: process.platform,
       pluginVersion: this.cachedPluginVersion ?? undefined,
       hostVersion: this.runtime.config.appVersion,
-      buildNumber: process.env.ARKME_APP_VERSION_CODE,
       environment: this.runtime.config.environment,
     })
   }

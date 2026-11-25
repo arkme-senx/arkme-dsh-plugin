@@ -100,7 +100,23 @@ describe('arko product guide contract and desktop client_context', () => {
     expect(() => normalizeProductGuideQueryPayload({
       mode: 'lookup',
       featureIds: ['a'.repeat(129)],
-    }, ctx)).toThrow(/长度不能超过 128/)
+    }, ctx)).toThrow(/长度不能超过 128 字节/)
+    expect(() => normalizeProductGuideQueryPayload({
+      mode: 'lookup',
+      featureIds: ['缓'.repeat(43)],
+    }, ctx)).toThrow(/长度不能超过 128 字节/)
+    expect(normalizeProductGuideQueryPayload({
+      mode: 'lookup',
+      keyword: '缓'.repeat(85),
+    }, ctx)).toMatchObject({ mode: 'lookup', keyword: '缓'.repeat(85) })
+    expect(() => normalizeProductGuideQueryPayload({
+      mode: 'lookup',
+      keyword: '缓'.repeat(86),
+    }, ctx)).toThrow(/长度不能超过 256 字节/)
+    expect(() => normalizeProductGuideQueryPayload({
+      mode: 'lookup',
+      keyword: '😀'.repeat(65),
+    }, ctx)).toThrow(/长度不能超过 256 字节/)
     expect(() => normalizeProductGuideQueryPayload({ mode: 'lookup', keyword: 'cache', targetFlavor: 'bogus' }, ctx)).toThrow(/目标端/)
     expect(() => normalizeProductGuideQueryPayload({ mode: 'whats_new', limit: 9 }, ctx)).toThrow(/limit/)
   })
