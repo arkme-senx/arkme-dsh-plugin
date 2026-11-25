@@ -47,7 +47,9 @@ export interface ModelHubChannelView {
   pricing_hint?: string
   route: string
   available: boolean
-  billing_source: 'official_points' | 'user_platform_key'
+  billing_source: 'official_points' | 'user_platform_key' | 'user_custom_key'
+  priority_rank?: number
+  display_label?: string
 }
 
 export interface ModelHubModel {
@@ -67,11 +69,15 @@ export interface ModelHubModel {
   supports_tools?: boolean
   supports_json?: boolean
   available: boolean
+  official_available?: boolean
+  official_pricing_hint?: string
+  active_route?: string
   channels_view: ModelHubChannelView[]
 }
 
 export interface ModelHubCustomModel {
   uid: string
+  canonical_id?: string
   route: string
   name: string
   category: string
@@ -89,9 +95,14 @@ export interface ModelHubCustomModel {
   available: boolean
 }
 
+export type ModelHubBillingPriority = 'byok_first' | 'official_first'
+
 export interface ModelHubPreferences {
   capability_slots: Record<string, string>
   skip_byok_video_check: boolean
+  billing_priority?: ModelHubBillingPriority
+  auto_fallback_enabled?: boolean
+  model_channel_order?: Record<string, string[]>
 }
 
 export interface CatalogQueryResponse {

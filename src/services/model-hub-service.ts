@@ -100,7 +100,13 @@ function sanitizeChannel(raw: unknown): ModelHubChannelView | undefined {
     ...(typeof item.pricing_hint === 'string' && item.pricing_hint !== '' ? { pricing_hint: item.pricing_hint } : {}),
     route: item.route,
     available: item.available === true,
-    billing_source: item.billing_source === 'official_points' ? 'official_points' : 'user_platform_key',
+    billing_source: item.billing_source === 'official_points'
+      ? 'official_points'
+      : item.billing_source === 'user_custom_key'
+        ? 'user_custom_key'
+        : 'user_platform_key',
+    ...(typeof item.priority_rank === 'number' && Number.isFinite(item.priority_rank) ? { priority_rank: item.priority_rank } : {}),
+    ...(typeof item.display_label === 'string' && item.display_label !== '' ? { display_label: item.display_label } : {}),
   }
 }
 
@@ -128,6 +134,9 @@ function sanitizeModel(raw: unknown): ModelHubModel | undefined {
     ...(typeof item.supports_tools === 'boolean' ? { supports_tools: item.supports_tools } : {}),
     ...(typeof item.supports_json === 'boolean' ? { supports_json: item.supports_json } : {}),
     available: item.available === true,
+    ...(typeof item.official_available === 'boolean' ? { official_available: item.official_available } : {}),
+    ...(typeof item.official_pricing_hint === 'string' && item.official_pricing_hint !== '' ? { official_pricing_hint: item.official_pricing_hint } : {}),
+    ...(typeof item.active_route === 'string' && item.active_route !== '' ? { active_route: item.active_route } : {}),
     channels_view: channels,
   }
 }
@@ -139,6 +148,7 @@ function sanitizeCustomModel(raw: unknown): ModelHubCustomModel | undefined {
   const tags = cleanStringArray(item.capability_tags, 32)
   return {
     uid: item.uid,
+    ...(typeof item.canonical_id === 'string' && item.canonical_id !== '' ? { canonical_id: item.canonical_id } : {}),
     route: typeof item.route === 'string' ? item.route : '',
     name: item.name,
     category: typeof item.category === 'string' ? item.category : 'text',
@@ -182,6 +192,21 @@ function sanitizeCatalog(raw: unknown, scope: string): CatalogQueryResponse {
       capabilitySlots[key] = value
     }
   }
+  const rawOrder = rawPrefs.model_channel_order && typeof rawPrefs.model_channel_order === 'object'
+    ? rawPrefs.model_channel_order as Record<string, unknown>
+    : {}
+  const modelChannelOrder: Record<string, string[]> = {}
+  for (const [cid, routes] of Object.entries(rawOrder)) {
+    if (cid.length <= 128) {
+      const cleaned = cleanStringArray(routes, 10)
+      if (cleaned.length > 0) modelChannelOrder[cid] = cleaned
+    }
+  }
+  const billingPriority = rawPrefs.billing_priority === 'official_first'
+    ? 'official_first'
+    : rawPrefs.billing_priority === 'byok_first'
+      ? 'byok_first'
+      : undefined
   return {
     accountScope: scope,
     revision: data.revision as number,
@@ -199,6 +224,9 @@ function sanitizeCatalog(raw: unknown, scope: string): CatalogQueryResponse {
     preferences: {
       capability_slots: capabilitySlots,
       skip_byok_video_check: rawPrefs.skip_byok_video_check === true,
+      ...(billingPriority !== undefined ? { billing_priority: billingPriority } : {}),
+      ...(typeof rawPrefs.auto_fallback_enabled === 'boolean' ? { auto_fallback_enabled: rawPrefs.auto_fallback_enabled } : {}),
+      ...(Object.keys(modelChannelOrder).length > 0 ? { model_channel_order: modelChannelOrder } : {}),
     },
     official_enabled: data.official_enabled === true,
   }
@@ -313,6 +341,9 @@ export class ModelHubService {
       preferences: {
         capability_slots: input.preferences.capability_slots,
         skip_byok_video_check: input.preferences.skip_byok_video_check === true,
+        ...(input.preferences.billing_priority !== undefined ? { billing_priority: input.preferences.billing_priority } : {}),
+        ...(input.preferences.auto_fallback_enabled !== undefined ? { auto_fallback_enabled: input.preferences.auto_fallback_enabled } : {}),
+        ...(input.preferences.model_channel_order !== undefined ? { model_channel_order: input.preferences.model_channel_order } : {}),
       },
     }, signal)
     return sanitizeCatalog(data, resolvedScope)
