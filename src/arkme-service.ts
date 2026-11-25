@@ -2064,6 +2064,13 @@ recordingAnalysisV1: true,
     return await this.arko.arkoModelCatalog(signal)
   }
 
+  async arkoProductGuide(
+    query?: import('./arko-product-guide-contract.js').ArkmeProductGuideQuery,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return await this.arko.arkoProductGuide(query, signal)
+  }
+
   async arkoActivateModel(routeKey: string, signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
     return await this.arko.arkoActivateModel(routeKey, signal)
   }
