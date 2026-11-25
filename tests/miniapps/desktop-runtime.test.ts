@@ -546,7 +546,7 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
       onHostEvent: (event: string, fn: (payload: Record<string, unknown>) => void) => () => void
     }
 
-    // 4. Host posts data.changed #2 AFTER SDK loaded (post-ready) but BEFORE app calls onHostEvent('data.changed').
+    // 4. Host posts collection #2 AND arrangement change AFTER SDK loaded but BEFORE onHostEvent('data.changed').
     for (const fn of messageHandlers) {
       fn({
         source: parentWindow,
@@ -559,16 +559,27 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
           },
         },
       })
+      fn({
+        source: parentWindow,
+        data: {
+          __arkme_miniapp_bridge_res__: true,
+          sessionId: session.sessionId,
+          reply: {
+            v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+            payload: { category: 'arrangement', entity_uids: ['arr_1'] },
+          },
+        },
+      })
     }
 
-    // 5. Delayed subscription via bundled SDK's onHostEvent MUST receive merged replay of #1 + #2!
+    // 5. Delayed subscription via bundled SDK's onHostEvent MUST receive separate replayed categories!
     const sdkReceived: Array<Record<string, unknown>> = []
     sdkExports.onHostEvent('data.changed', (payload) => { sdkReceived.push(payload) })
     await Promise.resolve()
     await Promise.resolve()
 
-    expect(sdkReceived).toHaveLength(1)
-    expect(sdkReceived[0].collections).toEqual(['expenses', 'notes'])
-    expect(sdkReceived[0].latest_seq).toBe(12)
+    expect(sdkReceived).toHaveLength(2)
+    expect(sdkReceived[0]).toMatchObject({ category: 'collection', collections: ['expenses', 'notes'], latest_seq: 12 })
+    expect(sdkReceived[1]).toEqual({ category: 'arrangement', entity_uids: ['arr_1'] })
   })
 })

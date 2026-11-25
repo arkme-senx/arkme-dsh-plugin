@@ -489,4 +489,74 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
     expect(received[0].latest_seq).toBe(12)
     client.dispose()
   })
+
+  it('R3-F1: separates buffered data.changed by category in both arrival orders without mixing collection and arrangement payloads', async () => {
+    const { MiniAppBridgeClient } = await import('../../src/miniapps/sdk-runtime.js')
+
+    const runOrder = async (firstArrangement: boolean) => {
+      let receiveHandler: ((msg: unknown) => void) | undefined
+      const client = new MiniAppBridgeClient({
+        send: () => {},
+        onReceive: (handler) => {
+          receiveHandler = handler as (msg: unknown) => void
+          return () => { receiveHandler = undefined }
+        },
+      })
+      const colEvent = {
+        v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+        payload: { category: 'collection', collections: ['expenses'], entity_uids: ['expenses'], latest_seq: 10 },
+      }
+      const arrEvent = {
+        v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+        payload: { category: 'arrangement', entity_uids: ['arr_1'] },
+      }
+      if (firstArrangement) {
+        receiveHandler?.(arrEvent)
+        receiveHandler?.(colEvent)
+      } else {
+        receiveHandler?.(colEvent)
+        receiveHandler?.(arrEvent)
+      }
+
+      const received: Array<Record<string, unknown>> = []
+      client.onEvent('data.changed', (payload) => { received.push(payload) })
+      await flushMicrotasks()
+      client.dispose()
+      return received
+    }
+
+    const colFirst = await runOrder(false)
+    expect(colFirst).toHaveLength(2)
+    expect(colFirst[0]).toMatchObject({ category: 'collection', collections: ['expenses'], entity_uids: ['expenses'], latest_seq: 10 })
+    expect(colFirst[1]).toEqual({ category: 'arrangement', entity_uids: ['arr_1'] })
+
+    const arrFirst = await runOrder(true)
+    expect(arrFirst).toHaveLength(2)
+    expect(arrFirst[0]).toEqual({ category: 'arrangement', entity_uids: ['arr_1'] })
+    expect(arrFirst[1]).toMatchObject({ category: 'collection', collections: ['expenses'], entity_uids: ['expenses'], latest_seq: 10 })
+  })
+
+  it('R3-F2: does not execute queued data.changed replay microtask after synchronous dispose()', async () => {
+    const { MiniAppBridgeClient } = await import('../../src/miniapps/sdk-runtime.js')
+    let receiveHandler: ((msg: unknown) => void) | undefined
+    const client = new MiniAppBridgeClient({
+      send: () => {},
+      onReceive: (handler) => {
+        receiveHandler = handler as (msg: unknown) => void
+        return () => { receiveHandler = undefined }
+      },
+    })
+
+    receiveHandler?.({
+      v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+      payload: { category: 'collection', collections: ['expenses'], entity_uids: ['expenses'], latest_seq: 7 },
+    })
+
+    const spy = vi.fn()
+    client.onEvent('data.changed', spy)
+    client.dispose()
+    await flushMicrotasks()
+
+    expect(spy).not.toHaveBeenCalled()
+  })
 })

@@ -423,36 +423,94 @@ function buildDesktopBridgeScript(sessionId: string): string {
     return err;
   }
 
-  var pendingDataChanged = null;
+  var pendingDataChangedOrder = [];
+  var pendingDataChangedByCategory = Object.create(null);
+
+  function clonePayload(entry) {
+    var out = Object.assign({}, entry);
+    if (Array.isArray(entry.collections)) out.collections = entry.collections.slice();
+    if (Array.isArray(entry.entity_uids)) out.entity_uids = entry.entity_uids.slice();
+    return out;
+  }
+
+  function mergeUniqueStrings(a, b) {
+    var seen = Object.create(null);
+    var out = [];
+    for (var i = 0; i < a.length; i += 1) {
+      if (typeof a[i] === 'string' && !seen[a[i]]) { seen[a[i]] = true; out.push(a[i]); }
+    }
+    for (var j = 0; j < b.length; j += 1) {
+      if (typeof b[j] === 'string' && !seen[b[j]]) { seen[b[j]] = true; out.push(b[j]); }
+    }
+    return out;
+  }
 
   function mergePendingDataChanged(next) {
     if (!next || typeof next !== 'object') return;
-    var nextCols = Array.isArray(next.collections) ? next.collections : (Array.isArray(next.entity_uids) ? next.entity_uids : []);
-    var nextSeq = typeof next.latest_seq === 'number' && isFinite(next.latest_seq) ? next.latest_seq : 0;
-    var nextFull = next.full_resync_required === true;
-    if (!pendingDataChanged) {
-      pendingDataChanged = {
-        category: next.category || 'collection',
-        collections: nextCols.slice(),
-        entity_uids: nextCols.slice(),
-        latest_seq: nextSeq,
-        full_resync_required: nextFull
-      };
+    var cat = (typeof next.category === 'string' && next.category.trim() !== '') ? next.category.trim() : 'unknown';
+    var existing = pendingDataChangedByCategory[cat];
+    if (cat === 'collection') {
+      var nextCols = Array.isArray(next.collections) ? next.collections : (Array.isArray(next.entity_uids) ? next.entity_uids : []);
+      var nextSeq = typeof next.latest_seq === 'number' && isFinite(next.latest_seq) ? next.latest_seq : 0;
+      var nextFull = next.full_resync_required === true;
+      if (!existing) {
+        pendingDataChangedOrder.push(cat);
+        var created = Object.assign({}, next, {
+          category: 'collection',
+          collections: mergeUniqueStrings(nextCols, []),
+          entity_uids: mergeUniqueStrings(nextCols, []),
+          latest_seq: nextSeq
+        });
+        if (nextFull) created.full_resync_required = true;
+        else delete created.full_resync_required;
+        pendingDataChangedByCategory[cat] = created;
+        return;
+      }
+      var mergedCols = mergeUniqueStrings(existing.collections || [], nextCols);
+      var mergedFull = existing.full_resync_required === true || nextFull;
+      var mergedSeq = nextFull ? nextSeq : Math.max(existing.latest_seq || 0, nextSeq);
+      var updated = Object.assign({}, existing, next, {
+        category: 'collection',
+        collections: mergedCols,
+        entity_uids: mergedCols.slice(),
+        latest_seq: mergedSeq
+      });
+      if (mergedFull) updated.full_resync_required = true;
+      else delete updated.full_resync_required;
+      pendingDataChangedByCategory[cat] = updated;
       return;
     }
-    var seen = Object.create(null);
-    var mergedCols = [];
-    var existingCols = pendingDataChanged.collections || [];
-    for (var i = 0; i < existingCols.length; i += 1) {
-      if (!seen[existingCols[i]]) { seen[existingCols[i]] = true; mergedCols.push(existingCols[i]); }
+
+    var nextUids = Array.isArray(next.entity_uids) ? next.entity_uids : [];
+    if (!existing) {
+      pendingDataChangedOrder.push(cat);
+      var nonCol = Object.assign({}, next);
+      if (typeof next.category === 'string' && next.category.trim() !== '') nonCol.category = cat;
+      if (Array.isArray(next.entity_uids)) nonCol.entity_uids = mergeUniqueStrings(nextUids, []);
+      pendingDataChangedByCategory[cat] = nonCol;
+      return;
     }
-    for (var j = 0; j < nextCols.length; j += 1) {
-      if (!seen[nextCols[j]]) { seen[nextCols[j]] = true; mergedCols.push(nextCols[j]); }
+    var mergedUids = mergeUniqueStrings(existing.entity_uids || [], nextUids);
+    var updatedNonCol = Object.assign({}, existing, next);
+    if (typeof next.category === 'string' && next.category.trim() !== '') updatedNonCol.category = cat;
+    if (mergedUids.length > 0 || Array.isArray(existing.entity_uids) || Array.isArray(next.entity_uids)) {
+      updatedNonCol.entity_uids = mergedUids;
     }
-    pendingDataChanged.collections = mergedCols;
-    pendingDataChanged.entity_uids = mergedCols.slice();
-    pendingDataChanged.full_resync_required = pendingDataChanged.full_resync_required || nextFull;
-    pendingDataChanged.latest_seq = nextFull ? nextSeq : Math.max(pendingDataChanged.latest_seq || 0, nextSeq);
+    pendingDataChangedByCategory[cat] = updatedNonCol;
+  }
+
+  function snapshotPendingDataChanged() {
+    var list = [];
+    for (var i = 0; i < pendingDataChangedOrder.length; i += 1) {
+      var entry = pendingDataChangedByCategory[pendingDataChangedOrder[i]];
+      if (entry) list.push(clonePayload(entry));
+    }
+    return list;
+  }
+
+  function clearPendingDataChanged() {
+    pendingDataChangedOrder = [];
+    pendingDataChangedByCategory = Object.create(null);
   }
 
   function handleIncoming(msg) {
@@ -510,24 +568,20 @@ function buildDesktopBridgeScript(sessionId: string): string {
       get: function () { return dispatch; },
       set: function (fn) {
         externalReceiver = typeof fn === 'function' ? fn : null;
-        if (externalReceiver && pendingDataChanged) {
-          var replayForExternal = {
-            category: pendingDataChanged.category || 'collection',
-            collections: (pendingDataChanged.collections || []).slice(),
-            entity_uids: (pendingDataChanged.entity_uids || []).slice(),
-            latest_seq: pendingDataChanged.latest_seq || 0
-          };
-          if (pendingDataChanged.full_resync_required) replayForExternal.full_resync_required = true;
-          try {
-            externalReceiver({
-              v: 1,
-              type: 'event',
-              source: 'host',
-              target: 'web',
-              event: 'data.changed',
-              payload: replayForExternal
-            });
-          } catch (_) {}
+        if (externalReceiver && pendingDataChangedOrder.length > 0) {
+          var replays = snapshotPendingDataChanged();
+          for (var i = 0; i < replays.length; i += 1) {
+            try {
+              externalReceiver({
+                v: 1,
+                type: 'event',
+                source: 'host',
+                target: 'web',
+                event: 'data.changed',
+                payload: replays[i]
+              });
+            } catch (_) {}
+          }
         }
       }
     });
@@ -640,13 +694,14 @@ function buildDesktopBridgeScript(sessionId: string): string {
     var set = listeners.get(eventName);
     if (!set) { set = new Set(); listeners.set(eventName, set); }
     set.add(listener);
-    if (eventName === 'data.changed' && pendingDataChanged) {
-      var replay = pendingDataChanged;
-      pendingDataChanged = null;
-      if (!replay.full_resync_required) delete replay.full_resync_required;
+    if (eventName === 'data.changed' && pendingDataChangedOrder.length > 0) {
+      var replays = snapshotPendingDataChanged();
+      clearPendingDataChanged();
       Promise.resolve().then(function () {
-        if (set.has(listener)) {
-          try { listener(replay); } catch (_) {}
+        if (!set.has(listener)) return;
+        for (var i = 0; i < replays.length; i += 1) {
+          if (!set.has(listener)) return;
+          try { listener(replays[i]); } catch (_) {}
         }
       });
     }

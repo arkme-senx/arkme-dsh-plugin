@@ -125,13 +125,7 @@ const encoder = new TextEncoder()
 export class MiniAppRuntimeClient {
   private pending = new Map<string, PendingRequest>()
   private listeners = new Map<string, Set<EventListener>>()
-  private pendingDataChanged: {
-    category: string
-    collections: string[]
-    entity_uids: string[]
-    latest_seq: number
-    full_resync_required: boolean
-  } | null = null
+  private pendingDataChangedByCategory = new Map<string, Record<string, unknown>>()
   private seq = 0
   private epoch = Math.random().toString(36).slice(2, 8)
 
@@ -154,18 +148,17 @@ export class MiniAppRuntimeClient {
       this.listeners.set(eventName, set)
     }
     set.add(listener)
-    if (eventName === 'data.changed' && this.pendingDataChanged) {
-      const buffered = this.pendingDataChanged
-      this.pendingDataChanged = null
-      const replay: Record<string, unknown> = {
-        category: buffered.category,
-        collections: buffered.collections.slice(),
-        entity_uids: buffered.entity_uids.slice(),
-        latest_seq: buffered.latest_seq,
-        ...(buffered.full_resync_required ? { full_resync_required: true } : {}),
-      }
+    if (eventName === 'data.changed' && this.pendingDataChangedByCategory.size > 0) {
+      const replays = Array.from(this.pendingDataChangedByCategory.values()).map((entry) => ({
+        ...entry,
+        ...(Array.isArray(entry.entity_uids) ? { entity_uids: entry.entity_uids.slice() } : {}),
+        ...(Array.isArray(entry.collections) ? { collections: entry.collections.slice() } : {}),
+      }))
+      this.pendingDataChangedByCategory.clear()
       Promise.resolve().then(() => {
-        if (set?.has(listener)) {
+        if (!set?.has(listener)) return
+        for (const replay of replays) {
+          if (!set?.has(listener)) return
           try {
             listener(replay)
           } catch {
@@ -226,29 +219,73 @@ export class MiniAppRuntimeClient {
   }
 
   private mergePendingDataChanged(next: Record<string, unknown>): void {
-    const nextColsRaw = Array.isArray(next.collections)
-      ? next.collections
-      : Array.isArray(next.entity_uids)
-        ? next.entity_uids
-        : []
-    const nextCols = nextColsRaw.filter((c): c is string => typeof c === 'string')
-    const nextSeq = typeof next.latest_seq === 'number' && Number.isFinite(next.latest_seq) ? next.latest_seq : 0
-    const nextFull = next.full_resync_required === true
-    if (!this.pendingDataChanged) {
-      this.pendingDataChanged = {
-        category: typeof next.category === 'string' && next.category ? next.category : 'collection',
-        collections: nextCols.slice(),
-        entity_uids: nextCols.slice(),
-        latest_seq: nextSeq,
-        full_resync_required: nextFull,
+    const category = typeof next.category === 'string' && next.category.trim() !== ''
+      ? next.category.trim()
+      : 'unknown'
+    if (category === 'collection') {
+      const nextColsRaw = Array.isArray(next.collections)
+        ? next.collections
+        : Array.isArray(next.entity_uids)
+          ? next.entity_uids
+          : []
+      const nextCols = nextColsRaw.filter((c): c is string => typeof c === 'string')
+      const nextSeq = typeof next.latest_seq === 'number' && Number.isFinite(next.latest_seq) ? next.latest_seq : 0
+      const nextFull = next.full_resync_required === true
+      const existing = this.pendingDataChangedByCategory.get('collection')
+      if (!existing) {
+        this.pendingDataChangedByCategory.set('collection', {
+          ...next,
+          category: 'collection',
+          collections: nextCols.slice(),
+          entity_uids: nextCols.slice(),
+          latest_seq: nextSeq,
+          ...(nextFull ? { full_resync_required: true } : {}),
+        })
+        return
       }
+      const existingCols = Array.isArray(existing.collections)
+        ? existing.collections.filter((c): c is string => typeof c === 'string')
+        : []
+      const mergedCols = Array.from(new Set([...existingCols, ...nextCols]))
+      const mergedFull = existing.full_resync_required === true || nextFull
+      const existingSeq = typeof existing.latest_seq === 'number' && Number.isFinite(existing.latest_seq) ? existing.latest_seq : 0
+      const mergedSeq = nextFull ? nextSeq : Math.max(existingSeq, nextSeq)
+      this.pendingDataChangedByCategory.set('collection', {
+        ...existing,
+        ...next,
+        category: 'collection',
+        collections: mergedCols,
+        entity_uids: mergedCols.slice(),
+        latest_seq: mergedSeq,
+        ...(mergedFull ? { full_resync_required: true } : {}),
+      })
       return
     }
-    const merged = Array.from(new Set([...this.pendingDataChanged.collections, ...nextCols]))
-    this.pendingDataChanged.collections = merged
-    this.pendingDataChanged.entity_uids = merged.slice()
-    this.pendingDataChanged.full_resync_required = this.pendingDataChanged.full_resync_required || nextFull
-    this.pendingDataChanged.latest_seq = nextFull ? nextSeq : Math.max(this.pendingDataChanged.latest_seq, nextSeq)
+
+    const nextUids = Array.isArray(next.entity_uids)
+      ? next.entity_uids.filter((u): u is string => typeof u === 'string')
+      : []
+    const existing = this.pendingDataChangedByCategory.get(category)
+    if (!existing) {
+      this.pendingDataChangedByCategory.set(category, {
+        ...next,
+        ...(typeof next.category === 'string' && next.category.trim() !== '' ? { category } : {}),
+        ...(Array.isArray(next.entity_uids) ? { entity_uids: nextUids.slice() } : {}),
+      })
+      return
+    }
+    const existingUids = Array.isArray(existing.entity_uids)
+      ? existing.entity_uids.filter((u): u is string => typeof u === 'string')
+      : []
+    const mergedUids = Array.from(new Set([...existingUids, ...nextUids]))
+    this.pendingDataChangedByCategory.set(category, {
+      ...existing,
+      ...next,
+      ...(typeof next.category === 'string' && next.category.trim() !== '' ? { category } : {}),
+      ...(mergedUids.length > 0 || Array.isArray(existing.entity_uids) || Array.isArray(next.entity_uids)
+        ? { entity_uids: mergedUids }
+        : {}),
+    })
   }
 
   private handleIncoming(msg: BridgeEnvelopeResponse): void {
