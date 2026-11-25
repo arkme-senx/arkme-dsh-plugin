@@ -1631,6 +1631,8 @@ export interface ArkmeProviderCapabilities {
   environment: ArkmeEnvironment
   features: {
  accountModelsV1?:boolean
+ modelHubV1?:boolean
+ externalAiGrantsV1?: true
  aiPointsStatisticsV1?:boolean
 
     authStatus: true
@@ -4698,6 +4700,8 @@ export type ArkmePluginOperation =
   | 'chat.direct-message-refusal.set'
   | 'user-ban.ban'
   | 'user-ban.unban'
+  | 'external-ai.grants.list'
+  | 'external-ai.grants.revoke'
   | 'openapi.mcp.status'
   | 'openapi.mcp.retry'
   | 'team.external'
@@ -4740,6 +4744,19 @@ export type ArkmePluginOperation =
   | 'models.usage.query'
   | 'models.connector.enroll'
   | 'models.directory'
+  | 'models.hub.catalog'
+  | 'models.hub.platform.save'
+  | 'models.hub.platform.test'
+  | 'models.hub.platform.identifyKey'
+  | 'models.hub.platform.delete'
+  | 'models.hub.custom.save'
+  | 'models.hub.custom.delete'
+  | 'models.hub.preferences.save'
+  | 'models.hub.migration.apply'
+  | 'models.hub.media.execute'
+  | 'models.hub.media.jobs'
+  | 'models.hub.media.cancel'
+  | 'models.hub.arkoCapabilities'
   | 'billing.products'
   | 'membership.current'
   | 'membership.catalog'
@@ -5306,6 +5323,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
   | 'miniapps.desktop.bridge'
+  | 'miniapps.desktop.wait-changes'
   | 'extensions.delete'
   | 'extensions.updates'
   | 'extensions.install.preview'

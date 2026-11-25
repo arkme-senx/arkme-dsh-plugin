@@ -77,7 +77,7 @@ describe('ArkmeSettingsSurface', () => {
   })
 
   it('inherits the native DSH settings canvas without a standalone compatibility mode', () => {
-    expect(readUiSource(new URL('../src/client/ArkmeSettingsDialog.tsx', import.meta.url), 'utf8')).toContain('<ArkmeSettingsSurface />')
+    expect(readUiSource(new URL('../src/client/ArkmeSettingsDialog.tsx', import.meta.url), 'utf8')).toContain('<ArkmeSettingsSurface workBuddyGrant={workBuddyGrant} />')
     expect(source).not.toContain('ArkmeSettingsHost')
     expect(source).not.toContain('data-arkme-settings-host')
     expect(redesignCss).toMatch(/\.arkme-redesign-settings-surface \{[^}]*background: transparent;/)

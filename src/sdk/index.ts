@@ -506,6 +506,7 @@ export type {
 } from '../dsh-remote/types.js'
 import type { DshRemoteStatus } from '../dsh-remote/types.js'
 export type { OpenApiMcpStatus } from '../openapi-mcp/types.js'
+export type { ExternalAiGrant, ExternalAiGrantPage, ExternalAiPlatform } from '../external-ai.js'
 import type { OpenApiMcpStatus } from '../openapi-mcp/types.js'
 export type {
   ArkmeOutgoingCallFailureCode,
@@ -1036,6 +1037,13 @@ export class ArkmeSdk {
 
   async state(signal?: AbortSignal): Promise<ArkmeProviderState> {
     return await this.call<ArkmeProviderState>('provider.state', undefined, signal)
+  }
+
+  /** Read current-account external AI grants. The returned manageUrl is the user confirmation surface. */
+  async externalAiGrants(expectedAccountScope: string, after?: string, signal?: AbortSignal) {
+    signal = this.scopedAccountSignal(signal)
+    if ((await this.capabilities(signal)).features.externalAiGrantsV1 !== true) throw new ArkmeClientError({code:'CAPABILITY_UNSUPPORTED',message:'当前 Provider 不支持外部 AI 授权管理，请升级',retryable:false})
+    return await this.call<import('../external-ai.js').ExternalAiGrantPage>('external-ai.grants.list', { expectedAccountScope, ...(after === undefined ? {} : { after }) }, signal)
   }
 
   /** Read the credential-free managed OpenAPI MCP lifecycle projection. */
@@ -2809,6 +2817,46 @@ export class ArkmeSdk {
   async accountModelUsage(expectedAccountScope:string,query:import('../account-models.js').ModelUsageQuery,signal?:AbortSignal):Promise<import('../account-models.js').ModelUsagePage>{signal=this.scopedAccountSignal(signal);await this.requireAccountModels(signal);return this.call('models.usage.query',{expectedAccountScope,query},signal)}
   async modelDirectory(expectedAccountScope: string, signal?: AbortSignal, options?: { officialOnly?: boolean }): Promise<import('../model-directory.js').UnifiedModelCatalog> {
     return this.call('models.directory', { expectedAccountScope, ...(options?.officialOnly === true ? { officialOnly: true } : {}) }, signal)
+  }
+
+  async modelHubCatalog(expectedAccountScope: string, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.catalog', { expectedAccountScope }, this.scopedAccountSignal(signal))
+  }
+  async saveModelHubPlatform(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPlatformSaveRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.platform.save', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async testModelHubPlatform(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPlatformTestRequest, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubPlatformTestResponse> {
+    return this.call('models.hub.platform.test', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async identifyModelHubKey(expectedAccountScope: string, input: import('../model-hub.js').ModelHubIdentifyKeyRequest, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubIdentifyKeyResponse> {
+    return this.call('models.hub.platform.identifyKey', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async deleteModelHubPlatform(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPlatformDeleteRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.platform.delete', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async saveModelHubCustomModel(expectedAccountScope: string, input: import('../model-hub.js').ModelHubCustomModelSaveRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.custom.save', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async deleteModelHubCustomModel(expectedAccountScope: string, input: import('../model-hub.js').ModelHubCustomModelDeleteRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.custom.delete', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async saveModelHubPreferences(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPreferencesSaveRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.preferences.save', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async applyModelHubMigration(expectedAccountScope: string, input: import('../model-hub.js').ModelHubMigrationApplyRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.migration.apply', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async executeModelHubMedia(input: import('../model-hub.js').ModelHubMediaExecuteRequest, expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubMediaExecuteResponse> {
+    return this.call('models.hub.media.execute', { ...(expectedAccountScope ? { expectedAccountScope } : {}), input }, this.scopedAccountSignal(signal))
+  }
+  async queryModelHubMediaJobs(input: import('../model-hub.js').ModelHubMediaJobsQueryRequest, expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubMediaJobsQueryResponse> {
+    return this.call('models.hub.media.jobs', { ...(expectedAccountScope ? { expectedAccountScope } : {}), input }, this.scopedAccountSignal(signal))
+  }
+  async cancelModelHubMediaJob(input: import('../model-hub.js').ModelHubMediaJobCancelRequest, expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubMediaJobCancelResponse> {
+    return this.call('models.hub.media.cancel', { ...(expectedAccountScope ? { expectedAccountScope } : {}), input }, this.scopedAccountSignal(signal))
+  }
+  async modelHubArkoCapabilities(expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubArkoCapabilitiesResponse> {
+    return this.call('models.hub.arkoCapabilities', { ...(expectedAccountScope ? { expectedAccountScope } : {}) }, this.scopedAccountSignal(signal))
   }
 
   private async requireSelectedTextForward(signal?:AbortSignal):Promise<AbortSignal> {

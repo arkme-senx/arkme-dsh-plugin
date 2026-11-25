@@ -35,6 +35,8 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'arrangement:delete',
   'storage:private',
   'media:pick',
+  'media:camera',
+  'media:microphone',
   'ai:complete',
   'topic:read',
   'record:read',
@@ -229,7 +231,10 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})(?:create|update|transition)\b|['"]mp\.data\.arrangement\.(?:create|update|transition)['"]`, 'g'), 'arrangement:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})delete\b|['"]mp\.data\.arrangement\.delete['"]`, 'g'), 'arrangement:delete'],
     [new RegExp(String.raw`\bmp(?:${dot})storage(?:${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\b|['"]mp\.storage\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]`, 'g'), 'storage:private'],
-    [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})pickImage\b|['"]mp\.media\.pickImage['"]`, 'g'), 'media:pick'],
+    [new RegExp(String.raw`\bmp(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)\b|['"]mp\.collection\.(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)['"]`, 'g'), 'storage:private'],
+    [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:pickImage|pickVideo)\b|['"]mp\.media\.(?:pickImage|pickVideo)['"]`, 'g'), 'media:pick'],
+    [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:takePhoto|scanCode)\b|['"]mp\.media\.(?:takePhoto|scanCode)['"]`, 'g'), 'media:camera'],
+    [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})recordAudio\b|['"]mp\.media\.recordAudio['"]`, 'g'), 'media:microphone'],
     [new RegExp(String.raw`\bmp(?:${dot})ai(?:${dot})complete\b|['"]mp\.ai\.complete['"]`, 'g'), 'ai:complete'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})topic(?:${dot})(?:list|resolve)\b|['"]mp\.data\.topic\.(?:list|resolve)['"]`, 'g'), 'topic:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})record(?:${dot})(?:query|search|batchGet)\b|['"]mp\.data\.record\.(?:query|search|batchGet)['"]`, 'g'), 'record:read'],
@@ -345,6 +350,12 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       if (/rel\s*=\s*["']\s*(?:dns-prefetch|preconnect)/i.test(html)) {
         errors.push({ severity: 'error', code: 'html_dns_prefetch_forbidden', path: rel, message: 'HTML 禁止使用 dns-prefetch / preconnect' })
       }
+      if (/<input\b[^>]*\btype\s*=\s*(?:["']\s*file\s*["']|file(?:\s|>|\/))/i.test(html)) {
+        errors.push({ severity: 'error', code: 'miniapp_file_input_forbidden', path: rel, message: 'HTML 禁止 <input type="file">，请使用 window.mp.media.* 桥接接口' })
+      }
+      if (/<\s*iframe\b/i.test(html)) {
+        errors.push({ severity: 'error', code: 'miniapp_iframe_forbidden', path: rel, message: 'HTML 禁止 <iframe>（CSP 拦截会导致白屏）' })
+      }
     } else if (ext === 'js' || ext === 'mjs') {
       const code = readFileSync(full, 'utf8')
       if (/\b(?:XMLHttpRequest|WebSocket|sendBeacon)\b/.test(code)) {
@@ -356,6 +367,15 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(code)) {
         errors.push({ severity: 'error', code: 'js_eval_forbidden', path: rel, message: 'JS 禁止使用 eval / new Function' })
       }
+      if (/\bnew\s+(?:Shared)?Worker\s*\(|\bnavigator\s*\.\s*serviceWorker\b/.test(code)) {
+        errors.push({ severity: 'error', code: 'miniapp_worker_forbidden', path: rel, message: 'JS 禁止使用 Worker / ServiceWorker（CSP 拦截）' })
+      }
+      if (/\.type\s*=\s*["']file["']|setAttribute\s*\(\s*["']type["']\s*,\s*["']file["']\s*\)|\.showPicker\s*\(/i.test(code)) {
+        errors.push({ severity: 'error', code: 'miniapp_file_input_forbidden', path: rel, message: 'JS 禁止动态创建 file input 或调用 showPicker()，请使用 window.mp.media.*' })
+      }
+      if (/\(\?<[=!]/.test(code)) {
+        errors.push({ severity: 'error', code: 'miniapp_js_ios15_unsupported', path: rel, message: 'JS 包含 iOS 15.5 不支持的正则后行断言 (?<= / (?<!（会导致白屏）' })
+      }
       for (const scope of extractMiniAppScopesFromCode(code)) {
         detectedScopes.add(scope)
       }
@@ -363,6 +383,9 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       const css = readFileSync(full, 'utf8')
       if (/url\s*\(\s*["']?\s*(?:https?:|\/\/)/i.test(css) || /@import\s+(?:url\s*\()?\s*["']?\s*(?:https?:|\/\/)/i.test(css)) {
         errors.push({ severity: 'error', code: 'css_external_url_forbidden', path: rel, message: 'CSS 禁止引用外部 URL 或 @import 外链' })
+      }
+      if (/@scope\b|:has\s*\(|color-mix\s*\(/i.test(css)) {
+        errors.push({ severity: 'error', code: 'miniapp_css_ios15_unsupported', path: rel, message: 'CSS 包含 iOS 15.5 不支持的语法（@scope / :has() / color-mix()）' })
       }
     } else if (ext === 'svg') {
       const svg = readFileSync(full, 'utf8')

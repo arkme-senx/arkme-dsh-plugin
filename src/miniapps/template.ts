@@ -125,6 +125,7 @@ const encoder = new TextEncoder()
 export class MiniAppRuntimeClient {
   private pending = new Map<string, PendingRequest>()
   private listeners = new Map<string, Set<EventListener>>()
+  private pendingDataChangedByCategory = new Map<string, Record<string, unknown>>()
   private seq = 0
   private epoch = Math.random().toString(36).slice(2, 8)
 
@@ -147,6 +148,25 @@ export class MiniAppRuntimeClient {
       this.listeners.set(eventName, set)
     }
     set.add(listener)
+    if (eventName === 'data.changed' && this.pendingDataChangedByCategory.size > 0) {
+      const replays = Array.from(this.pendingDataChangedByCategory.values()).map((entry) => ({
+        ...entry,
+        ...(Array.isArray(entry.entity_uids) ? { entity_uids: entry.entity_uids.slice() } : {}),
+        ...(Array.isArray(entry.collections) ? { collections: entry.collections.slice() } : {}),
+      }))
+      this.pendingDataChangedByCategory.clear()
+      Promise.resolve().then(() => {
+        if (!set?.has(listener)) return
+        for (const replay of replays) {
+          if (!set?.has(listener)) return
+          try {
+            listener(replay)
+          } catch {
+            // ignore
+          }
+        }
+      })
+    }
     return () => {
       set?.delete(listener)
     }
@@ -198,13 +218,88 @@ export class MiniAppRuntimeClient {
     }
   }
 
+  private mergePendingDataChanged(next: Record<string, unknown>): void {
+    const category = typeof next.category === 'string' && next.category.trim() !== ''
+      ? next.category.trim()
+      : 'unknown'
+    if (category === 'collection') {
+      const nextColsRaw = Array.isArray(next.collections)
+        ? next.collections
+        : Array.isArray(next.entity_uids)
+          ? next.entity_uids
+          : []
+      const nextCols = nextColsRaw.filter((c): c is string => typeof c === 'string')
+      const nextSeq = typeof next.latest_seq === 'number' && Number.isFinite(next.latest_seq) ? next.latest_seq : 0
+      const nextFull = next.full_resync_required === true
+      const existing = this.pendingDataChangedByCategory.get('collection')
+      if (!existing) {
+        this.pendingDataChangedByCategory.set('collection', {
+          ...next,
+          category: 'collection',
+          collections: nextCols.slice(),
+          entity_uids: nextCols.slice(),
+          latest_seq: nextSeq,
+          ...(nextFull ? { full_resync_required: true } : {}),
+        })
+        return
+      }
+      const existingCols = Array.isArray(existing.collections)
+        ? existing.collections.filter((c): c is string => typeof c === 'string')
+        : []
+      const mergedCols = Array.from(new Set([...existingCols, ...nextCols]))
+      const mergedFull = existing.full_resync_required === true || nextFull
+      const existingSeq = typeof existing.latest_seq === 'number' && Number.isFinite(existing.latest_seq) ? existing.latest_seq : 0
+      const mergedSeq = nextFull ? nextSeq : Math.max(existingSeq, nextSeq)
+      this.pendingDataChangedByCategory.set('collection', {
+        ...existing,
+        ...next,
+        category: 'collection',
+        collections: mergedCols,
+        entity_uids: mergedCols.slice(),
+        latest_seq: mergedSeq,
+        ...(mergedFull ? { full_resync_required: true } : {}),
+      })
+      return
+    }
+
+    const nextUids = Array.isArray(next.entity_uids)
+      ? next.entity_uids.filter((u): u is string => typeof u === 'string')
+      : []
+    const existing = this.pendingDataChangedByCategory.get(category)
+    if (!existing) {
+      this.pendingDataChangedByCategory.set(category, {
+        ...next,
+        ...(typeof next.category === 'string' && next.category.trim() !== '' ? { category } : {}),
+        ...(Array.isArray(next.entity_uids) ? { entity_uids: nextUids.slice() } : {}),
+      })
+      return
+    }
+    const existingUids = Array.isArray(existing.entity_uids)
+      ? existing.entity_uids.filter((u): u is string => typeof u === 'string')
+      : []
+    const mergedUids = Array.from(new Set([...existingUids, ...nextUids]))
+    this.pendingDataChangedByCategory.set(category, {
+      ...existing,
+      ...next,
+      ...(typeof next.category === 'string' && next.category.trim() !== '' ? { category } : {}),
+      ...(mergedUids.length > 0 || Array.isArray(existing.entity_uids) || Array.isArray(next.entity_uids)
+        ? { entity_uids: mergedUids }
+        : {}),
+    })
+  }
+
   private handleIncoming(msg: BridgeEnvelopeResponse): void {
     if (!msg || msg.v !== 1 || msg.source !== 'host') return
     if (msg.type === 'event' || msg.type === 'capabilities') {
       const name = msg.type === 'event' ? (msg.event ?? msg.method ?? '') : (msg.method ?? 'capabilities.changed')
-      const set = this.listeners.get(name)
-      if (!set) return
       const data = msg.type === 'event' ? (msg.payload ?? msg.params ?? {}) : (msg.params ?? {})
+      const set = this.listeners.get(name)
+      if (!set || set.size === 0) {
+        if (msg.type === 'event' && name === 'data.changed' && data && typeof data === 'object' && !Array.isArray(data)) {
+          this.mergePendingDataChanged(data as Record<string, unknown>)
+        }
+        return
+      }
       for (const fn of set) {
         try {
           fn(data)
@@ -412,7 +507,10 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})(?:create|update|transition)\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.(?:create|update|transition)['"]\`, 'g'), 'arrangement:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})delete\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.delete['"]\`, 'g'), 'arrangement:delete'],
   [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
-  [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})pickImage\\\\b|['"]mp\\\\.media\\\\.pickImage['"]\`, 'g'), 'media:pick'],
+  [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:pickImage|pickVideo)\\\\b|['"]mp\\\\.media\\\\.(?:pickImage|pickVideo)['"]\`, 'g'), 'media:pick'],
+  [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:takePhoto|scanCode)\\\\b|['"]mp\\\\.media\\\\.(?:takePhoto|scanCode)['"]\`, 'g'), 'media:camera'],
+  [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})recordAudio\\\\b|['"]mp\\\\.media\\\\.recordAudio['"]\`, 'g'), 'media:microphone'],
   [new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete\\\\b|['"]mp\\\\.ai\\\\.complete['"]\`, 'g'), 'ai:complete'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})topic(?:\${dot})(?:list|resolve)\\\\b|['"]mp\\\\.data\\\\.topic\\\\.(?:list|resolve)['"]\`, 'g'), 'topic:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})(?:query|search|batchGet)\\\\b|['"]mp\\\\.data\\\\.record\\\\.(?:query|search|batchGet)['"]\`, 'g'), 'record:read'],
@@ -429,15 +527,20 @@ for (const rel of files) {
     }
     if (/\\bon[a-z]+\\s*=/i.test(content)) errors.push(\`HTML 禁止内联事件属性: \${rel}\`)
     if (/\\b(?:src|href)\\s*=\\s*["']\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`HTML 禁止外链资源: \${rel}\`)
+    if (/<input\\b[^>]*\\btype\\s*=\\s*(?:["']\\s*file\\s*["']|file(?:\\s|>|\\\/))/i.test(content)) errors.push(\`HTML 禁止 <input type="file">（请改用 mp.media.*）: \${rel}\`)
+    if (/<\\s*iframe\\b/i.test(content)) errors.push(\`HTML 禁止 <iframe>: \${rel}\`)
   } else if (ext === 'js' || ext === 'mjs') {
     if (/\\b(?:XMLHttpRequest|WebSocket|sendBeacon)\\b/.test(content)) errors.push(\`JS 禁止使用外网 API: \${rel}\`)
     if (/fetch\\s*\\(\\s*["'\`]\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`JS 禁止 fetch 外链: \${rel}\`)
     if (/\\beval\\s*\\(|\\bnew\\s+Function\\s*\\(/.test(content)) errors.push(\`JS 禁止 eval / new Function: \${rel}\`)
+    if (/\\bnew\\s+(?:Shared)?Worker\\s*\\(|\\bnavigator\\s*\\.\\s*serviceWorker\\b/.test(content)) errors.push(\`JS 禁止 Worker / ServiceWorker: \${rel}\`)
+    if (/\\.type\\s*=\\s*["']file["']|setAttribute\\s*\\(\\s*["']type["']\\s*,\\s*["']file["']\\s*\\)|\\.showPicker\\s*\\(/i.test(content)) errors.push(\`JS 禁止动态创建 file input 或调用 showPicker(): \${rel}\`)
     for (const [re, scope] of scopeRules) {
       if (re.test(content)) detected.add(scope)
     }
   } else if (ext === 'css') {
     if (/url\\s*\\(\\s*["']?\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`CSS 禁止外链 url(): \${rel}\`)
+    if (/@scope\\b|:has\\s*\\(|color-mix\\s*\\(/i.test(content)) errors.push(\`CSS 包含 iOS 15.5 不支持的语法: \${rel}\`)
   } else if (ext === 'svg') {
     if (/<\\s*(?:script|foreignObject)\\b|\\bon[a-z]+\\s*=|javascript\\s*:|(?:xlink:)?href\\s*=\\s*["']\\s*(?:https?:|\\/\\/)/i.test(content)) {
       errors.push(\`SVG 存在安全风险: \${rel}\`)

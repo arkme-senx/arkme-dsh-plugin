@@ -1,5 +1,6 @@
 /** Application copy only. User-authored text is never looked up in this table. */
 export const arkmeEnglish: Record<string, string> = Object.fromEntries(`
+最近授权于 {time}|Last authorized {time}
 通话结束后自动生成 AI 总结|Automatically generate an AI summary after calls
 通话 AI 总结|Call AI summary
 呼叫阿森|Call Asen

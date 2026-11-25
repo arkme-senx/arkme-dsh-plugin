@@ -4,6 +4,8 @@ import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { AccountModelConnector } from './account-model-connector.js'
 import { registerAccountModelAdapter,registerAccountModelDefault } from './account-model-adapter.js'
+import { registerModelHubChatAdapter } from './model-hub-adapter.js'
+import { registerModelHubCapabilitiesContext, registerModelHubTools } from './model-hub-tools.js'
 import type {} from '@deepseek-ai/dsh-host-directory-picker'
 import {createScreenshotEditorRoutes} from './screenshot-editor-route.js'
 import { RealtimeDictationSocket } from './realtime-dictation-socket.js'
@@ -63,7 +65,7 @@ import { HttpOpenApiCapabilityGateway } from './openapi-capability-gateway.js'
 import { TeamService } from './services/team-service.js'
 import { FileOpenApiMcpReconcileLock, managedOpenApiMcpReconcileLockPath } from './openapi-mcp/reconcile-lock.js'
 import { ObservedArkmeSessionStore } from './openapi-mcp/session-observer.js'
-import { registerOpenApiMcpLifecycleTools } from './openapi-mcp/status-tool.js'
+import { registerOpenApiMcpLifecycleTools, registerExternalAiGrantTool } from './openapi-mcp/status-tool.js'
 import { ArkmeLocalDatabase } from './local-database.js'
 import { registerManagedAiProvider } from './managed-ai/adapter.js'
 import {
@@ -507,6 +509,7 @@ export function apply(ctx: Context, config: Config): void {
     modelCtx.on('llm/stream',(options,next)=>connector.observe(options,next))
     const funding = registerManagedTurnFunding(modelCtx, config.intelligentBaseUrl)
  registerAccountModelAdapter(modelCtx,service,config.intelligentBaseUrl,scope)
+    registerModelHubChatAdapter(modelCtx, service, config.intelligentBaseUrl, scope)
     registerManagedAiProvider(modelCtx, {
       intelligentBaseUrl: config.intelligentBaseUrl,
       credentialOwner: service,
@@ -542,8 +545,22 @@ export function apply(ctx: Context, config: Config): void {
     currentAccount: async () => (await sessionStore.read())?.userId,
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
   })
+  registerModelHubTools(ctx, service, config.toolProfile)
+  registerModelHubCapabilitiesContext(ctx as never, {
+    currentUserId: currentAccountUserId,
+    readCapabilities: signal => service.modelHubArkoCapabilities(undefined, signal),
+    onAccountChange: listener => service.accountScope.subscribe(listener),
+    onModelHubChanged: listener => service.onModelHubChanged(listener),
+  })
   const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
-    extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
+    extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
+      path,
+      body,
+      signal,
+      path === '/api/v1/miniapps/collection/events/wait'
+        ? { lane: 'background-read', requestTimeoutMs: 35_000 }
+        : {},
+    ),
     runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
     currentUserId: async () => (await sessionStore.read())?.userId,
     webPort,
@@ -559,6 +576,7 @@ export function apply(ctx: Context, config: Config): void {
     miniAppDesktopRuntime,
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
+  registerExternalAiGrantTool(ctx, service)
   ctx.inject(['dynamicCordisRunner', 'agents'], dynamicCtx => {
     const runner = (dynamicCtx as Context & { dynamicCordisRunner: DynamicCordisRunnerLike }).dynamicCordisRunner
     const agents = (dynamicCtx as Context & { agents: ArkmeAgentRegistryLike }).agents

@@ -6,6 +6,7 @@ import type { LoginDeviceRequest } from './login-devices-contract.js'
 import { WorldSoundService } from './services/world-sound-service.js'
 import { WorldSuggestionsService } from './services/world-suggestions-service.js'
 import { AccountModelService } from './services/account-model-service.js'
+import { ModelHubService } from './services/model-hub-service.js'
 import { WorldSubscriptionService } from './services/world-subscription-service.js'
 import { WorldPublicationService } from './services/world-publication-service.js'
 import{readSelectedTextNoteQuote}from'./selected-text-note.js'
@@ -125,7 +126,8 @@ import type {
 import type { ArkmeSessionStore } from './keychain-store.js'
 import type { ArkmeRecordReeditCommitResult, ArkmeRecordReeditDiscardPreparedContext, ArkmeRecordReeditDiscardResult, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditPrepareInput, ArkmeRecordReeditPreparedContext } from './record-reedit-contract.js'
 import { createArkmeAccountSessionOwner } from './account-session-owner.js'
-import { resolveManagedAccessCredential } from './managed-access-credential.js'
+import { managedAccessTokenExpiresWithin, resolveManagedAccessCredential } from './managed-access-credential.js'
+import { assertExternalAiGrantId, parseExternalAiGrantPage } from './external-ai.js'
 import type { createOpenClawProvisioner, OpenClawProvisionResult } from './openclaw/index.js'
 import { ArkmeOutgoingCallBroker } from './outgoing-call-broker.js'
 import {
@@ -516,6 +518,71 @@ export class ArkmeService {
     return new ModelDirectoryService(this.runtime, { account: signal=>this.accountModels(expectedScope,signal), dsh: this.modelDirectoryReader,
       arko: signal => this.arko.arkoModelCatalog(signal), recording: (signal,kind) => this.recording.recordingSummaryModelConfig(signal,kind),
       explore: signal => this.explore.modelDirectory(expectedScope, signal) }).read(expectedScope, signal, officialOnly)
+  }
+  private readonly modelHubListeners = new Set<() => void>()
+  onModelHubChanged(listener: () => void): () => void {
+    this.modelHubListeners.add(listener)
+    return () => { this.modelHubListeners.delete(listener) }
+  }
+  private notifyModelHubChanged(): void {
+    for (const listener of this.modelHubListeners) listener()
+  }
+  async modelHubCatalog(scope?: string, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).catalog(scope, signal)
+  }
+  async saveModelHubPlatform(scope: string, input: import('./model-hub.js').ModelHubPlatformSaveRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).savePlatform(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async testModelHubPlatform(scope: string, input: import('./model-hub.js').ModelHubPlatformTestRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).testPlatform(scope, input, signal)
+  }
+  async identifyModelHubKey(scope: string, input: import('./model-hub.js').ModelHubIdentifyKeyRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).identifyKey(scope, input, signal)
+  }
+  async deleteModelHubPlatform(scope: string, input: import('./model-hub.js').ModelHubPlatformDeleteRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).deletePlatform(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async saveModelHubCustomModel(scope: string, input: import('./model-hub.js').ModelHubCustomModelSaveRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).saveCustomModel(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async deleteModelHubCustomModel(scope: string, input: import('./model-hub.js').ModelHubCustomModelDeleteRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).deleteCustomModel(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async saveModelHubPreferences(scope: string, input: import('./model-hub.js').ModelHubPreferencesSaveRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).savePreferences(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async applyModelHubMigration(scope: string, input: import('./model-hub.js').ModelHubMigrationApplyRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).applyMigration(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async executeModelHubMedia(scope: string | undefined, input: import('./model-hub.js').ModelHubMediaExecuteRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).executeMedia(scope, input, signal)
+  }
+  async queryModelHubMediaJobs(scope: string | undefined, input: import('./model-hub.js').ModelHubMediaJobsQueryRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).queryMediaJobs(scope, input, signal)
+  }
+  async cancelModelHubMediaJob(scope: string | undefined, input: import('./model-hub.js').ModelHubMediaJobCancelRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).cancelMediaJob(scope, input, signal)
+  }
+  async modelHubArkoCapabilities(scope?: string, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).arkoCapabilities(scope, signal)
   }
   private readonly aiVideo: AiVideoService
   private readonly aiLetter: AiLetterService
@@ -1262,6 +1329,48 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     return this.realtime.chatRealtimeState()
   }
 
+  async listExternalAiGrants(expectedAccountScope?: string, after = '', signal?: AbortSignal) {
+    if (after !== '') assertExternalAiGrantId(after)
+    const { response, origin } = await this.externalAiPost('list', { after }, expectedAccountScope, signal)
+    return await parseExternalAiGrantPage(response, new URL('/oauth/connections', origin).href)
+  }
+
+  async revokeExternalAiGrant(expectedAccountScope: string, id: string, signal?: AbortSignal): Promise<void> {
+    assertExternalAiGrantId(id)
+    await this.externalAiPost('revoke', { id }, expectedAccountScope, signal)
+  }
+
+  private async externalAiPost(operation: 'list' | 'revoke', body: Record<string, string>, expectedScope?: string, signal?: AbortSignal) {
+    const initial = await this.runtime.requireSession()
+    const scope = `${this.config.environment}:${initial.userId}`
+    const changed = () => new ArkmePluginError('external-ai-account-changed', '即我账号已变化，请重新打开外部 AI', false, 409)
+    if (expectedScope !== undefined && expectedScope !== scope) throw changed()
+    const origin = this.config.openApiBaseUrl
+    if (!origin) throw new ArkmePluginError('external-ai-unavailable', '当前环境未配置外部 AI', false, 503)
+    const session = managedAccessTokenExpiresWithin(initial.accessToken, 60_000)
+      ? await this.runtime.refreshAccessToken(initial, signal) : initial
+    if (session.userId !== initial.userId || this.accountScope.readyAccountUserId() !== initial.userId) throw changed()
+    const timeout = AbortSignal.timeout(this.config.requestTimeoutMs)
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    let response: Response
+    try {
+      response = await this.fetchImpl(new URL(`/oauth/grants/${operation}`, origin).href, {
+        method: 'POST', headers: { Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body), redirect: 'error', signal: requestSignal,
+      })
+    } catch {
+      throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权暂时不可用，请重试', true, 502)
+    }
+    if (this.accountScope.readyAccountUserId() !== initial.userId) throw changed()
+    if (response.status !== (operation === 'list' ? 200 : 204)) {
+      await response.body?.cancel().catch(() => undefined)
+      const unauthorized = response.status === 401 || response.status === 403
+      throw new ArkmePluginError(unauthorized ? 'external-ai-login-required' : 'external-ai-unavailable',
+        unauthorized ? '登录已失效，请重新登录即我' : '外部 AI 授权暂时不可用，请刷新重试', !unauthorized, unauthorized ? 401 : 502)
+    }
+    return { response, origin }
+  }
+
   async resolveManagedAccessCredential(): Promise<SecretValue> { return await resolveManagedAccessCredential(this.runtime) }
   async teamCodexBytes(owner:number,path:string,body:Uint8Array|Record<string,unknown>,headers:Record<string,string>,signal:AbortSignal){return teamCodexBytes(this.runtime,owner,path,body,headers,signal)}
   async teamCodexPost<T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal): Promise<T> {
@@ -1532,6 +1641,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
 arkoImagesV1:true,
         aiPoints: true,
         accountModelsV1:true,
+        modelHubV1:true,
         aiPointsStatisticsV1:true,
         automaticCapabilitiesV1: true,
         loginDevicesV1: true,
@@ -2019,6 +2129,13 @@ recordingAnalysisV1: true,
 
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
     return await this.arko.arkoModelCatalog(signal)
+  }
+
+  async arkoProductGuide(
+    query?: import('./arko-product-guide-contract.js').ArkmeProductGuideQuery,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return await this.arko.arkoProductGuide(query, signal)
   }
 
   async arkoActivateModel(routeKey: string, signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
