@@ -1,4 +1,7 @@
+import fs from 'node:fs'
 import { createServer } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   assertExternalAiGrantId, assertExternalAiLoopbackCallbackPrefix, externalAiGrantBucket,
@@ -6,8 +9,8 @@ import {
   parseExternalAiOAuthDecisionRedirect, parseExternalAiPendingOAuthRequest, parseExternalAiRevocableId,
 } from '../src/external-ai.js'
 import {
-  assertLocalMcpConfigWritable, parseOwnedKeyRegistry, planLocalMcpConfigRemoval,
-  planLocalMcpConfigWrite, resolveLocalMcpConfigPath,
+  acquireOwnedKeyRegistryLock, assertLocalMcpConfigWritable, parseOwnedKeyRegistry,
+  planLocalMcpConfigRemoval, planLocalMcpConfigWrite, resolveLocalMcpConfigPath,
 } from '../src/external-ai-local-config.js'
 import { createArkmeHostApi } from '../src/host-api.js'
 import { registerExternalAiGrantTool } from '../src/openapi-mcp/status-tool.js'
@@ -793,7 +796,92 @@ describe('external AI authorization surfaces', () => {
     expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
     expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
 
-    // 19) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
+    // 19) R5-F02: Reconnect atomically flips newKey->active AND oldKey->pending-delete in the same registry commit;
+    // if server delete of oldKey fails/crashes right after commit, next listGrants deletes oldKey while keeping newKey active!
+    const atomicOldId = 'dddd1111eeee2222ffff3333'
+    const atomicOldRaw = `arkme_${atomicOldId}_${'P'.repeat(43)}`
+    const atomicNewId = 'eeee1111ffff222200003333'
+    const atomicNewRaw = `arkme_${atomicNewId}_${'Q'.repeat(43)}`
+    files.set('/home/.gemini/config/mcp_config.json', JSON.stringify({
+      mcpServers: { jotmo: { serverUrl: 'https://openapi.jotmo.cc/mcp', headers: { Authorization: `Bearer ${atomicOldRaw}` } } },
+    }))
+    files.set('/state/external-ai-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [{ keyId: atomicOldId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'active' }],
+    }))
+    let snapshotRightAfterCommit: string | undefined
+    failDeleteKeyId = atomicOldId
+    const atomicService = new ExternalAiService(runtime as never, accountScope as never, vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        return Response.json({ code: 200, data: { key_id: atomicNewId, name: 'Antigravity', create_at: Date.parse(approvedAt), key: atomicNewRaw } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        snapshotRightAfterCommit = files.get('/state/external-ai-owned-keys.json')
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({
+          code: 200,
+          data: { items: [{ key_id: atomicNewId, name: 'Antigravity', create_at: Date.parse(approvedAt), can_configure_webhook: true }], next_cursor: '' },
+        })
+      }
+      return origFetch(input, init)
+    }) as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+    })
+    await expect(atomicService.connectLocalClient('prod:42', 'antigravity')).resolves.toMatchObject({ grant: { id: `apikey:${atomicNewId}` } })
+    // Verify BEFORE delete even ran, the atomic commit ALREADY marked atomicOldId as pending-delete!
+    expect(parseOwnedKeyRegistry(snapshotRightAfterCommit ?? null)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ keyId: atomicNewId, status: 'active' }),
+      expect.objectContaining({ keyId: atomicOldId, status: 'pending-delete' }),
+    ]))
+    failDeleteKeyId = undefined
+    const postCrashList = await atomicService.listGrants('prod:42')
+    expect(deletedKeyIds).toContain(atomicOldId)
+    expect(postCrashList.grants.map(g => g.id)).toContain(`apikey:${atomicNewId}`)
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([
+      expect.objectContaining({ keyId: atomicNewId, status: 'active' }),
+    ])
+
+    // 20) R5-F01: Real filesystem lockfile never evicts a live owner even past staleMs, reclaims dead owners, and verifies token on release!
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arkme-ext-ai-lock-'))
+    try {
+      const regPath = path.join(tmpDir, 'external-ai-owned-keys.json')
+      const lockPath = `${regPath}.lock`
+      let holderAlive = true
+      const releaseHolder1 = await acquireOwnedKeyRegistryLock(regPath, { ownerPid: 55551, isPidAlive: pid => pid === 55551 && holderAlive })
+      // Backdate lock timestamp well past staleMs while owner PID 55551 is STILL alive
+      const lockObj = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid: number; token: string; at: number }
+      fs.writeFileSync(lockPath, JSON.stringify({ ...lockObj, at: Date.now() - 120_000 }), 'utf8')
+      await expect(acquireOwnedKeyRegistryLock(regPath, {
+        ownerPid: 55552,
+        staleMs: 1_000,
+        timeoutMs: 80,
+        isPidAlive: pid => pid === 55551 && holderAlive,
+      })).rejects.toMatchObject({ code: 'external-ai-busy' })
+
+      // Once holder 1 dies, holder 2 reclaims the lock; a delayed releaseHolder1() MUST NOT delete holder 2's lock!
+      holderAlive = false
+      const releaseHolder2 = await acquireOwnedKeyRegistryLock(regPath, {
+        ownerPid: 55552,
+        staleMs: 1_000,
+        timeoutMs: 500,
+        isPidAlive: pid => pid === 55552,
+      })
+      const holder2Token = (JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token: string }).token
+      releaseHolder1()
+      expect(fs.existsSync(lockPath)).toBe(true)
+      expect((JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token: string }).token).toBe(holder2Token)
+      releaseHolder2()
+      expect(fs.existsSync(lockPath)).toBe(false)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+
+    // 21) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
     activeEnv = 'test'
     activeOpenApiBaseUrl = 'https://custom-openapi.example.com'
     expect(new URL('/mcp', activeOpenApiBaseUrl).href).toBe('https://custom-openapi.example.com/mcp')

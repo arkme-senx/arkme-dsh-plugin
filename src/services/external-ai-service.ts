@@ -668,6 +668,7 @@ export class ExternalAiService {
       }
 
       let previousKeyId: string | undefined = preCheck.previousKeyId
+      let previousNeedsServerDelete = false
       let previousRawConfig: string | null = null
       let wroteLocalConfig = false
       try {
@@ -698,18 +699,30 @@ export class ExternalAiService {
         this.writeTextFileAtomic(configPath, planned.content)
         wroteLocalConfig = true
 
-        // Strictly persist 'active' state — NEVER return connection success if ownership commit fails.
-        this.updateRegistryStrict(current => [
-          ...current.filter(rec => rec.keyId !== created.keyId),
-          {
+        // Atomically commit new key as 'active' AND transition any replaced previousKeyId to 'pending-delete'
+        // (or drop it if it was already revoked locally as 'pending-local-cleanup'), eliminating any post-commit
+        // crash window where both old and new keys remain 'active'.
+        this.updateRegistryStrict(current => {
+          const prevRec = previousKeyId && previousKeyId !== created.keyId
+            ? current.find(rec => rec.keyId === previousKeyId)
+            : undefined
+          previousNeedsServerDelete = prevRec !== undefined && prevRec.status !== 'pending-local-cleanup'
+          const next = current
+            .filter(rec => rec.keyId !== created.keyId
+              && !(previousKeyId && rec.keyId === previousKeyId && rec.status === 'pending-local-cleanup'))
+            .map(rec => previousKeyId && previousKeyId !== created.keyId && rec.keyId === previousKeyId
+              ? { ...rec, status: 'pending-delete' as const }
+              : rec)
+          next.push({
             keyId: created.keyId,
             target,
             accountScope: bound.scope,
             openApiOrigin: bound.origin,
             createdAt: created.grant.approvedAt,
             status: 'active' as const,
-          },
-        ])
+          })
+          return next
+        })
       } catch (error) {
         let localConfigStillContainsKey = false
         let displacedPreviousKeyId: string | undefined
@@ -733,16 +746,10 @@ export class ExternalAiService {
         this.inFlightKeyIds.delete(created.keyId)
       }
 
-      if (previousKeyId && previousKeyId !== created.keyId) {
-        const prevRec = this.readRegistryForInspection().records.find(rec => rec.keyId === previousKeyId)
-        if (prevRec?.status === 'pending-local-cleanup') {
-          // Already revoked on the server earlier; overwriting the local config finished its local cleanup.
+      if (previousKeyId && previousKeyId !== created.keyId && previousNeedsServerDelete) {
+        const deletedOld = await this.compensateDeleteKey(previousKeyId, bound)
+        if (deletedOld) {
           this.updateRegistryBestEffort(current => current.filter(rec => rec.keyId !== previousKeyId))
-        } else {
-          const deletedOld = await this.compensateDeleteKey(previousKeyId, bound)
-          this.updateRegistryBestEffort(current => deletedOld
-            ? current.filter(rec => rec.keyId !== previousKeyId)
-            : current.map(rec => rec.keyId === previousKeyId ? { ...rec, status: 'pending-delete' as const } : rec))
         }
       }
 

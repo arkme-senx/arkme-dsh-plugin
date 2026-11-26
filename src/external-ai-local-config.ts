@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -259,21 +260,23 @@ export function isProcessAlive(pid: number): boolean {
 
 export async function acquireOwnedKeyRegistryLock(
   registryPath: string,
-  options: { timeoutMs?: number; staleMs?: number; isPidAlive?: (pid: number) => boolean } = {},
+  options: { timeoutMs?: number; staleMs?: number; ownerPid?: number; isPidAlive?: (pid: number) => boolean } = {},
 ): Promise<() => void> {
   const lockPath = `${registryPath}.lock`
   const timeoutMs = options.timeoutMs ?? 10_000
   const staleMs = options.staleMs ?? 60_000
+  const myPid = options.ownerPid ?? process.pid
   const checkAlive = options.isPidAlive ?? isProcessAlive
   const deadline = Date.now() + timeoutMs
   const dir = path.dirname(lockPath)
   fs.mkdirSync(dir, { recursive: true })
 
   while (true) {
+    const token = randomUUID()
     try {
       const fd = fs.openSync(lockPath, 'wx', 0o600)
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8')
+        fs.writeFileSync(fd, JSON.stringify({ pid: myPid, token, at: Date.now() }), 'utf8')
       } finally {
         fs.closeSync(fd)
       }
@@ -281,7 +284,15 @@ export async function acquireOwnedKeyRegistryLock(
       return () => {
         if (released) return
         released = true
-        try { fs.unlinkSync(lockPath) } catch { /* ignore cleanup failure */ }
+        try {
+          // Verify lock token ownership before unlinking so a delayed release can never delete another holder's lock.
+          const current = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token?: unknown }
+          if (current.token === token) {
+            fs.unlinkSync(lockPath)
+          }
+        } catch {
+          // Lock already gone or unreadable.
+        }
       }
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
@@ -291,16 +302,19 @@ export async function acquireOwnedKeyRegistryLock(
       try {
         const raw = fs.readFileSync(lockPath, 'utf8')
         const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown }
-        const ownerPid = typeof parsed.pid === 'number' ? parsed.pid : undefined
-        const lockedAt = typeof parsed.at === 'number' ? parsed.at : undefined
-        const expired = lockedAt !== undefined && Date.now() - lockedAt > staleMs
-        const dead = ownerPid !== undefined && !checkAlive(ownerPid)
-        if (expired || dead) {
+        const ownerPid = typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0
+          ? parsed.pid : undefined
+        const lockedAt = typeof parsed.at === 'number' && Number.isFinite(parsed.at) ? parsed.at : undefined
+        // NEVER evict a lock whose owner PID is still alive — only reclaim when the owner process exited,
+        // or if the lock file is malformed without a valid PID and older than staleMs.
+        const deadOwner = ownerPid !== undefined && !checkAlive(ownerPid)
+        const corruptExpired = ownerPid === undefined && (lockedAt === undefined || Date.now() - lockedAt > staleMs)
+        if (deadOwner || corruptExpired) {
           try { fs.unlinkSync(lockPath) } catch { /* lost race to another waiter */ }
           continue
         }
       } catch {
-        // Lock file may be mid-write or already removed; check stat mtime for staleness.
+        // Lock file may be mid-write or corrupted; only reclaim unparseable lock files older than staleMs.
         try {
           const stat = fs.statSync(lockPath)
           if (Date.now() - stat.mtimeMs > staleMs) {
