@@ -888,6 +888,10 @@ function favoriteStickerItemParam(params: Record<string, unknown>): ArkmeFavorit
     throw new ArkmePluginError('favorite-sticker-invalid', '收藏表情参数无效', false, 400)
   }
   const item = params.item as Record<string, unknown>
+  const stickerPackId = stringParam(item, 'stickerPackId') || stringParam(item, 'sticker_pack_id')
+  const stickerPackVersion = stringParam(item, 'stickerPackVersion') || stringParam(item, 'sticker_pack_version')
+  const stickerId = stringParam(item, 'stickerId') || stringParam(item, 'sticker_id')
+  const stickerCaption = stringParam(item, 'stickerCaption') || stringParam(item, 'sticker_caption')
   return {
     fileAssetUid: stringParam(item, 'fileAssetUid'),
     fileName: stringParam(item, 'fileName'),
@@ -895,6 +899,10 @@ function favoriteStickerItemParam(params: Record<string, unknown>): ArkmeFavorit
     size: Math.max(0, Math.trunc(numberParam(item, 'size', 0))),
     fileKind: 1,
     ...(item.isAnimated === true ? { isAnimated: true } : {}),
+    ...(stickerPackId === '' ? {} : { stickerPackId }),
+    ...(stickerPackVersion === '' ? {} : { stickerPackVersion }),
+    ...(stickerId === '' ? {} : { stickerId }),
+    ...(stickerCaption === '' ? {} : { stickerCaption }),
   }
 }
 
@@ -3441,6 +3449,80 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'favorite-stickers.manage': return await service.manageFavoriteSticker(
       stringParam(params, 'fileAssetUid'), favoriteStickerManageActionParam(params),
     )
+    case 'sticker-packs.detail': return await service.stickerPackDetail({
+      pack_id: stringParam(params, 'pack_id') || stringParam(params, 'packId'),
+      ...((stringParam(params, 'pack_version') || stringParam(params, 'packVersion')) === ''
+        ? {}
+        : { pack_version: stringParam(params, 'pack_version') || stringParam(params, 'packVersion') }),
+    }, requestSignal)
+    case 'sticker-packs.market.list': return await service.stickerPackMarketList({
+      ...(stringParam(params, 'style_tag') === '' ? {} : { style_tag: stringParam(params, 'style_tag') }),
+      ...(params.pack_mode === 'static' || params.pack_mode === 'animated' || params.pack_mode === 'all'
+        ? { pack_mode: params.pack_mode }
+        : {}),
+      ...(params.sort === 'popular' || params.sort === 'latest' ? { sort: params.sort } : {}),
+      ...(stringParam(params, 'query') === '' ? {} : { query: stringParam(params, 'query') }),
+      ...(stringParam(params, 'cursor') === '' ? {} : { cursor: stringParam(params, 'cursor') }),
+      ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 20) }),
+    }, requestSignal)
+    case 'sticker-packs.visibility.update': return await service.stickerPackVisibilityUpdate({
+      pack_id: stringParam(params, 'pack_id') || stringParam(params, 'packId'),
+      target_version: stringParam(params, 'target_version') || stringParam(params, 'targetVersion'),
+      target_visibility: (stringParam(params, 'target_visibility') || stringParam(params, 'targetVisibility')) as 'public' | 'private',
+      ...(typeof params.name === 'string' ? { name: params.name } : {}),
+      ...(typeof params.description === 'string' ? { description: params.description } : {}),
+      ...(typeof params.public_recipe_visible === 'boolean' ? { public_recipe_visible: params.public_recipe_visible } : {}),
+      ...(typeof params.public_recipe_prompt === 'string' ? { public_recipe_prompt: params.public_recipe_prompt } : {}),
+      ...(typeof params.portrait_rights_confirmed === 'boolean' ? { portrait_rights_confirmed: params.portrait_rights_confirmed } : {}),
+    }, requestSignal)
+    case 'sticker-packs.subscriptions.list': return await service.stickerPackSubscriptionsList(requestSignal)
+    case 'sticker-packs.subscriptions.mutate': return await service.stickerPackSubscriptionsMutate({
+      action: stringParam(params, 'action') as import('./sticker-pack-contract.js').StickerPackSubscriptionAction,
+      ...((stringParam(params, 'pack_id') || stringParam(params, 'packId')) === ''
+        ? {}
+        : { pack_id: stringParam(params, 'pack_id') || stringParam(params, 'packId') }),
+      ...(Array.isArray(params.ordered_pack_ids)
+        ? { ordered_pack_ids: params.ordered_pack_ids.filter((item): item is string => typeof item === 'string') }
+        : {}),
+    }, requestSignal)
+    case 'sticker-packs.author.list': return await service.stickerPackAuthorList({
+      author_user_id: numberParam(params, 'author_user_id', numberParam(params, 'authorUserId', 0)),
+      ...(stringParam(params, 'cursor') === '' ? {} : { cursor: stringParam(params, 'cursor') }),
+      ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 20) }),
+    }, requestSignal)
+    case 'sticker-packs.send': {
+      const rawMeta = params.stickerMeta !== null && typeof params.stickerMeta === 'object' && !Array.isArray(params.stickerMeta)
+        ? params.stickerMeta as Record<string, unknown>
+        : params.sticker_meta !== null && typeof params.sticker_meta === 'object' && !Array.isArray(params.sticker_meta)
+          ? params.sticker_meta as Record<string, unknown>
+          : undefined
+      const metaPackId = rawMeta ? (stringParam(rawMeta, 'packId') || stringParam(rawMeta, 'pack_id')) : ''
+      const metaPackVersion = rawMeta ? (stringParam(rawMeta, 'packVersion') || stringParam(rawMeta, 'pack_version')) : ''
+      const metaStickerId = rawMeta ? (stringParam(rawMeta, 'stickerId') || stringParam(rawMeta, 'sticker_id')) : ''
+      const metaCaption = rawMeta ? stringParam(rawMeta, 'caption') : ''
+      const metaAnimated = rawMeta ? (rawMeta.isAnimated === true || rawMeta.is_animated === true) : false
+      return await service.sendPackSticker({
+        sourceRef: stringParam(params, 'sourceRef'),
+        fileAssetUid: stringParam(params, 'fileAssetUid'),
+        ...(stringParam(params, 'fileName') === '' ? {} : { fileName: stringParam(params, 'fileName') }),
+        ...(stringParam(params, 'mimeType') === '' ? {} : { mimeType: stringParam(params, 'mimeType') }),
+        ...(rawMeta !== undefined && (metaPackId !== '' || metaStickerId !== '')
+          ? {
+            stickerMeta: {
+              packId: metaPackId,
+              ...(metaPackVersion === '' ? {} : { packVersion: metaPackVersion }),
+              stickerId: metaStickerId,
+              ...(metaCaption === '' ? {} : { caption: metaCaption }),
+              isAnimated: metaAnimated,
+            },
+          }
+          : {}),
+        ...(params.representation === undefined ? {} : { representation: readTeamRepresentationSelection(params.representation)! }),
+        ...(params.sendAtMillis === undefined ? {} : { sendAtMillis: numberParam(params, 'sendAtMillis', 0) }),
+        ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
+        ...(stringParam(params, 'relationUid') === '' ? {} : { relationUid: stringParam(params, 'relationUid') }),
+      }, requestSignal)
+    }
     case 'source.long-article.own': return await service.ownLongArticle(stringParam(params, 'itemUid'), numberParam(params, 'expectedUserId', 0), requestSignal)
     case 'source.long-article.publish': return await service.publishLongArticle(stringParam(params, 'sourceRef'), {
       ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),

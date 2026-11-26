@@ -25,6 +25,8 @@ import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, use
 import { ArkmeAttachmentTooltip } from './ArkmeAttachmentTooltip.js'
 import { createPortal } from 'react-dom'
 import { ArkmeFileIcon } from './ArkmeFileIcon.js'
+import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
+import type { StickerPackAuthorView, StickerWorkshopStarterContext } from '../sticker-pack-contract.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeConversationMessageText } from './conversation-message-presentation.js'
 import { ARKME_DEFAULT_SHARE_WEBSITE } from '../types.js'
@@ -1188,7 +1190,7 @@ export function arkmeRelatedRecordingItemFromSharedRecording(item: ArkmeTimeline
     : arkmeRelatedRecordingItemFromSharedRecordingPreview(item.sharedRecording, item)
 }
 
-export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, selectionTarget }: {
+export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, selectionTarget }: {
   sessionAttachmentPreview?: boolean
   attachmentNavigationKey?:string|undefined
   item: ArkmeTimelineItem
@@ -1208,6 +1210,10 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
   onCallDetailOpen?: (videoUrl?: string) => void
   onForwardDetailOpen?: () => void
   onArticleOpen?: () => void
+  onStickerClick?: (block: ArkmeContentBlock, src: string) => void
+  onStickerForward?: () => void
+  onOpenStickerAuthorProfile?: (author: StickerPackAuthorView) => void
+  onLaunchStickerWorkshop?: (context: StickerWorkshopStarterContext) => void
 }) {
   useArkmeLocale()
   const selectionRef = useMessageTextSelectionTarget(arkmeMessageCopyText(item), selectionTarget ?? (
@@ -1258,6 +1264,13 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
     if (preview !== undefined && previewBlock === undefined) setPreview(undefined)
   }, [preview, previewBlock])
   const [previewError, setPreviewError] = useState('')
+  const [stickerDetailTarget, setStickerDetailTarget] = useState<{ block: ArkmeContentBlock; src: string }>()
+  useEffect(() => {
+    setStickerDetailTarget(undefined)
+  }, [mediaSourceKey, item.itemUid])
+  useEffect(() => {
+    if (item.status !== 1) setStickerDetailTarget(undefined)
+  }, [item.status])
   const [articleOpen, setArticleOpen] = useState(false)
   const [failures, setFailures] = useState<Map<string, MediaFailure>>(() => new Map())
   const [retryVersions, setRetryVersions] = useState<Map<string, number>>(() => new Map())
@@ -1383,17 +1396,28 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
     if (row.attachmentState && !row.localFileRef) return <PendingAttachmentCard key={row.attachmentUid} block={row} />
     const failure = failures.get(row.mediaRef)
     if (failure !== undefined) return <VisualMediaFallback key={row.mediaRef} block={row} failure={failure} onRetry={() => { retryMedia(row) }} onOpenAsFile={() => { openAsFile(row) }} {...(styles.sticker === undefined ? {} : { style: styles.sticker })} />
-    if (row.renderRole === 3 && row.kind === 'image') return <img
-      key={row.mediaRef}
-      src={mediaAttemptUrl(row, retryVersions.get(row.mediaRef) ?? 0, mediaUrl(row))}
-      alt={row.fileName}
-      title={row.fileName}
-      draggable={false}
-      style={styles.sticker}
-      data-arkme-chat-sticker="true"
-      onClick={() => { openPreview(row) }}
-      onError={() => { markFailed(row, arkmeCanInlineLocalFile(row.mimeType, row.fileName) ? 'retryable' : 'unsupported') }}
-    />
+    if (row.renderRole === 3 && row.kind === 'image') {
+      const stickerImageUrl = mediaAttemptUrl(row, retryVersions.get(row.mediaRef) ?? 0, mediaUrl(row))
+      return <img
+        key={row.mediaRef}
+        src={stickerImageUrl}
+        alt={row.stickerMeta?.caption || row.fileName}
+        title={row.stickerMeta?.caption || row.fileName}
+        draggable={false}
+        style={styles.sticker}
+        data-arkme-chat-sticker="true"
+        {...(row.stickerMeta?.packId ? { 'data-arkme-sticker-pack-id': row.stickerMeta.packId } : {})}
+        onClick={event => {
+          event.stopPropagation()
+          if (onStickerClick !== undefined) {
+            onStickerClick(row, stickerImageUrl)
+            return
+          }
+          setStickerDetailTarget({ block: row, src: stickerImageUrl })
+        }}
+        onError={() => { markFailed(row, arkmeCanInlineLocalFile(row.mimeType, row.fileName) ? 'retryable' : 'unsupported') }}
+      />
+    }
     if (row.kind === 'audio') return renderVoice(row)
     return <ArkmeFileCard key={row.attachmentUid ?? row.mediaRef} block={row} alwaysPreview={sessionAttachmentPreview && attachmentPreviewBridge()?.version === 1} onOpen={openPreview} previewOpen={previewBlock?.mediaRef === row.mediaRef} />
   })
@@ -1437,6 +1461,19 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       <ArkmeMediaPreview blocks={visualBlocks} selected={previewBlock} onSelect={openPreview} onClose={() => { setPreview(undefined) }} {...(preview.forceDownload === undefined ? {} : { forceDownload: preview.forceDownload })} />,
       document.body,
     )}
+    {stickerDetailTarget !== undefined && <ArkmeStickerDetailModal
+      block={stickerDetailTarget.block}
+      stickerSrc={stickerDetailTarget.src}
+      onClose={() => { setStickerDetailTarget(undefined) }}
+      {...(onStickerForward === undefined ? {} : { onForward: () => { setStickerDetailTarget(undefined); onStickerForward() } })}
+      {...(onOpenStickerAuthorProfile === undefined ? {} : { onOpenAuthorProfile: onOpenStickerAuthorProfile })}
+      {...(onLaunchStickerWorkshop === undefined ? {} : {
+        onLaunchWorkshop: context => {
+          setStickerDetailTarget(undefined)
+          onLaunchStickerWorkshop(context)
+        },
+      })}
+    />}
     {articleWindowError && <p role="alert">{articleWindowError}</p>}
     {articleOpen && sourceRef !== undefined && typeof document !== 'undefined' && createPortal(
       <ArkmeLongArticleDialog

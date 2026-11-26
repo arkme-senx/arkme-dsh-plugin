@@ -284,6 +284,9 @@ import { ArkmeWideConversation } from './ArkmeWideConversation.js'
 import { useConversationResizeAnchor } from './conversation-resize-anchor.js'
 import { useResizableNoteDetail } from './use-resizable-note-detail.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
+import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
+import { ArkmeStickerWorkshopSheet } from './ArkmeStickerWorkshopSheet.js'
+import { arkmeStickerPackStore, useArkmeStickerPackStore } from './sticker-pack-store.js'
 import type { ArkmeEmoji } from './arkme-emoji.js'
 import { ArkmeSearchSurface } from './ArkmeSearchSurface.js'
 import { ConversationAnalysis } from './statistics/ConversationAnalysis.js'
@@ -2703,6 +2706,8 @@ export function ArkmeSurface({
   const recordMutations = useMemo(() => recordMutationFeedback(authenticatedAccountKey ?? 'logged-out'), [authenticatedAccountKey])
   const recordMutationSnapshot = useSyncExternalStore(recordMutations.subscribe, recordMutations.getSnapshot, recordMutations.getSnapshot)
   const topicAssignmentScopeKey = `${authenticatedAccountKey ?? ''}:${conversationOverlayKey}`
+  const stickerPackUiState = useArkmeStickerPackStore()
+  useEffect(() => { arkmeStickerPackStore.reset() }, [authenticatedAccountKey])
   const activeMessageMutationScope = useRef(topicAssignmentScopeKey)
   activeMessageMutationScope.current = topicAssignmentScopeKey
   const personalDeletionRunning = useRef(false)
@@ -9042,6 +9047,8 @@ export function ArkmeSurface({
                               onMessageCopyLinkOpen={(...args) => timelineActions.current.openMessageCopyLinkDetail(...args)}
                               onMentionClick={(...args) => timelineActions.current.openMentionMemberProfile(...args)}
                               isMentionClickable={mentionOpensMemberProfile}
+                              onStickerForward={() => { openForwardTargetPicker([item]) }}
+                              onLaunchStickerWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
                               onLongArticleUpdated={detail => {
                                 setItems(current => current.map(candidate => candidate.itemUid === detail.itemUid
                                   ? {
@@ -10194,7 +10201,9 @@ export function ArkmeSurface({
               accountKey={authenticatedAccountKey}
               disabled={activeSelectMode !== undefined || directAdmission.blocked || activeRecordReeditComposer !== undefined}
               scopeKey={composerDraftKey}
+              stickerPacksEnabled
               {...(source?.kind === 'private_chat' || source?.kind === 'group_chat' ? { sourceRef: source.sourceRef } : {})}
+              onLaunchWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
               getCaretGeometry={() => textareaRef.current?.getCaretGeometry()}
               getEditorGeometry={() => textareaRef.current?.getEditorGeometry()}
               onSelect={insertEmoji}
@@ -10709,6 +10718,17 @@ export function ArkmeSurface({
     </div>
     {recordingImportOwner}
     {directRecordingNotice}
+    {stickerPackUiState.marketOpen && <ArkmeStickerMarketModal
+      onClose={() => { arkmeStickerPackStore.closeMarket() }}
+      onLaunchWorkshop={context => {
+        arkmeStickerPackStore.closeMarket()
+        arkmeStickerPackStore.openWorkshop(context)
+      }}
+    />}
+    {stickerPackUiState.workshopContext !== undefined && <ArkmeStickerWorkshopSheet
+      context={stickerPackUiState.workshopContext}
+      onClose={() => { arkmeStickerPackStore.closeWorkshop() }}
+    />}
   </>
 
   return (

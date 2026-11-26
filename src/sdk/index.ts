@@ -3194,6 +3194,61 @@ export class ArkmeSdk {
     return await this.call<ArkmeFavoriteStickerList>('favorite-stickers.manage', { fileAssetUid, action }, signal)
   }
 
+  async stickerPackDetail(
+    request: import('../sticker-pack-contract.js').StickerPackDetailRequest,
+    signal?: AbortSignal,
+  ): Promise<import('../sticker-pack-contract.js').StickerPackDetailResponse> {
+    return await this.call('sticker-packs.detail', { ...request }, signal)
+  }
+
+  async stickerPackMarketList(
+    request: import('../sticker-pack-contract.js').StickerPackMarketListRequest = {},
+    signal?: AbortSignal,
+  ): Promise<import('../sticker-pack-contract.js').StickerPackMarketListResponse> {
+    return await this.call('sticker-packs.market.list', { ...request }, signal)
+  }
+
+  async stickerPackVisibilityUpdate(
+    request: import('../sticker-pack-contract.js').StickerPackVisibilityUpdateRequest,
+    signal?: AbortSignal,
+  ): Promise<import('../sticker-pack-contract.js').StickerPackVisibilityUpdateResponse> {
+    return await this.call('sticker-packs.visibility.update', { ...request }, signal)
+  }
+
+  async stickerPackSubscriptionsList(
+    signal?: AbortSignal,
+  ): Promise<import('../sticker-pack-contract.js').StickerPackSubscriptionsListResponse> {
+    return await this.call('sticker-packs.subscriptions.list', undefined, signal)
+  }
+
+  async stickerPackSubscriptionsMutate(
+    request: import('../sticker-pack-contract.js').StickerPackSubscriptionMutateRequest,
+    signal?: AbortSignal,
+  ): Promise<import('../sticker-pack-contract.js').StickerPackSubscriptionMutateResponse> {
+    return await this.call('sticker-packs.subscriptions.mutate', { ...request }, signal)
+  }
+
+  async stickerPackAuthorList(
+    request: import('../sticker-pack-contract.js').StickerPackAuthorListRequest,
+    signal?: AbortSignal,
+  ): Promise<import('../sticker-pack-contract.js').StickerPackAuthorListResponse> {
+    return await this.call('sticker-packs.author.list', { ...request }, signal)
+  }
+
+  async sendPackSticker(
+    input: import('../sticker-pack-contract.js').StickerPackSendInput,
+    signal?: AbortSignal,
+  ): Promise<ArkmeSourceSendResult> {
+    if (input.sourceRef.trim() === '' || input.fileAssetUid.trim() === '') {
+      throw new TypeError('Arkme sticker destination and asset must not be empty')
+    }
+    return await this.call<ArkmeSourceSendResult>('sticker-packs.send', {
+      ...input,
+      recordUid: input.recordUid ?? crypto.randomUUID(),
+      relationUid: input.relationUid ?? crypto.randomUUID(),
+    }, signal)
+  }
+
   async longArticleDetail(sourceRef: string, itemUid: string, signal?: AbortSignal): Promise<ArkmeLongArticleDetail> {
     if (sourceRef.trim() === '' || itemUid.trim() === '') throw new TypeError('Arkme source and article references must not be empty')
     return await this.call<ArkmeLongArticleDetail>('source.long-article.detail', { sourceRef, itemUid }, signal)
