@@ -264,6 +264,8 @@ describe('Arkme runtime publish workflow boundaries', () => {
     assertTrustedNotifyJob(production.jobs['notify-finish'], 'production', 'finish')
     expect(production.jobs['notify-finish'].needs).toEqual(['tests', 'publish-runtime'])
     expect(production.jobs['notify-finish'].if).toBe('always()')
+    expect(production.jobs['publish-runtime'].outputs.started_at).toBe('${{ steps.notify-start.outputs.started_at }}')
+    expect(production.jobs['notify-finish'].steps.at(-1).env.ARKME_BUILD_STARTED_AT).toBe('${{ needs.publish-runtime.outputs.started_at }}')
 
     const preRelease = parse(preReleaseRaw)
     expect(JSON.stringify(preRelease.jobs['build-runtime'])).not.toContain('ARKME_BUILD_WEBHOOK')
@@ -272,6 +274,8 @@ describe('Arkme runtime publish workflow boundaries', () => {
     expect(JSON.stringify(preRelease.jobs['publish-runtime'].needs)).not.toContain('notify-start')
     assertTrustedNotifyJob(preRelease.jobs['notify-start'], 'pre-release', 'start')
     assertTrustedNotifyJob(preRelease.jobs['notify-finish'], 'pre-release', 'finish')
+    expect(preRelease.jobs['notify-start'].outputs.started_at).toBe('${{ steps.notify.outputs.started_at }}')
+    expect(preRelease.jobs['notify-finish'].steps.at(-1).env.ARKME_BUILD_STARTED_AT).toBe('${{ needs.notify-start.outputs.started_at }}')
     expect(preRelease.jobs['notify-finish'].needs).toEqual(['notify-start', 'tests', 'build-runtime', 'publish-runtime'])
     expect(preRelease.jobs['notify-finish'].if).toBe('always()')
   })

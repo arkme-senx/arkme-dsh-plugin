@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   buildPluginNotification,
+  parseStartedAtMs,
   resolveOverallResult,
   sendPluginNotification,
 } from '../.github/scripts/notify-plugin-build.mjs'
@@ -95,7 +96,45 @@ describe('arkme-dsh-plugin CI build notification script', () => {
       payload,
       fetchImpl,
     })).toBe('missing_subject_uid')
+    // U+0085 (NEL) is not trimmed by JS String.trim() but IS trimmed by Go strings.TrimSpace().
+    expect(await sendPluginNotification({
+      env: {
+        ARKME_BUILD_WEBHOOK_URL: 'https://bot.jotmo.cc/api/public/v1/bot/webhook/example-bot-id',
+        ARKME_BUILD_WEBHOOK_SUBJECT_UID: '\u0085',
+      },
+      payload,
+      fetchImpl,
+    })).toBe('invalid_subject_uid')
+    expect(await sendPluginNotification({
+      env: {
+        ARKME_BUILD_WEBHOOK_URL: 'https://bot.jotmo.cc/api/public/v1/bot/webhook/example-bot-id',
+        ARKME_BUILD_WEBHOOK_SUBJECT_UID: 'example_group\u0085uid',
+      },
+      payload,
+      fetchImpl,
+    })).toBe('invalid_subject_uid')
     expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('ignores stale started_at outputs from earlier run attempts during partial re-runs', () => {
+    expect(parseStartedAtMs({ GITHUB_RUN_ATTEMPT: '1', ARKME_BUILD_STARTED_AT: '1:1700000000000' })).toBe(1700000000000)
+    expect(parseStartedAtMs({ GITHUB_RUN_ATTEMPT: '2', ARKME_BUILD_STARTED_AT: '1:1700000000000' })).toBeUndefined()
+    expect(parseStartedAtMs({ GITHUB_RUN_ATTEMPT: '2' }, { attempt: '1', startedAtMs: 1700000000000 })).toBeUndefined()
+    expect(parseStartedAtMs({ GITHUB_RUN_ATTEMPT: '2' }, { attempt: '2', startedAtMs: 1700000005000 })).toBe(1700000005000)
+    const finish = buildPluginNotification({
+      env: {
+        ARKME_CI_ENV: 'pre-release',
+        ARKME_BUILD_RESULT: 'success',
+        ARKME_BUILD_CREATOR: 'tester',
+        GITHUB_REPOSITORY: 'arkme-senx/arkme-dsh-plugin',
+        GITHUB_RUN_ID: '12345',
+        GITHUB_RUN_ATTEMPT: '2',
+      },
+      phase: 'finish',
+      startedAtMs: parseStartedAtMs({ GITHUB_RUN_ATTEMPT: '2', ARKME_BUILD_STARTED_AT: '1:1000' }),
+      nowMs: 9_000_000,
+    })
+    expect(finish.message).not.toContain('耗时：')
   })
 
   it('retries HTTP 5xx and jotmo-bot ServerBusy (HTTP 200 code=1002) with identical idempotency key, and does not retry permanent rejections', async () => {
@@ -125,6 +164,7 @@ describe('arkme-dsh-plugin CI build notification script', () => {
       external_message_id: 'id-2',
       token: 'secret-tok',
       subject_uid: 'example_group_uid_0001',
+      target_groups: [{ subject_uid: 'example_group_uid_0001' }],
     }
     expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual(expectedBody)
     expect(JSON.parse(fetchImpl.mock.calls[1][1].body)).toEqual(expectedBody)

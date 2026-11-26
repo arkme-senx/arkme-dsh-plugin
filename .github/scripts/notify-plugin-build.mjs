@@ -94,6 +94,29 @@ export function buildPluginNotification({ env, phase, startedAtMs, nowMs = Date.
   }
 }
 
+export function parseStartedAtMs(env, markerData) {
+  const currentAttempt = clean(env.GITHUB_RUN_ATTEMPT || '1')
+  const raw = String(env.ARKME_BUILD_STARTED_AT ?? '').trim()
+  if (raw) {
+    const match = /^(\d+):(\d+)$/.exec(raw)
+    if (!match) return undefined
+    const [, recordedAttempt, msText] = match
+    const ms = Number(msText)
+    if (recordedAttempt !== currentAttempt || !Number.isSafeInteger(ms) || ms <= 0) {
+      return undefined
+    }
+    return ms
+  }
+  if (markerData && typeof markerData === 'object') {
+    const recordedAttempt = clean(markerData.attempt)
+    const ms = Number(markerData.startedAtMs)
+    if (recordedAttempt === currentAttempt && Number.isSafeInteger(ms) && ms > 0) {
+      return ms
+    }
+  }
+  return undefined
+}
+
 // Never log request bodies, URLs, credentials or raw fetch/server errors.
 export async function sendPluginNotification({
   env,
@@ -112,11 +135,19 @@ export async function sendPluginNotification({
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
     return 'invalid_config'
   }
-  // Never allow fallback to multi-group broadcast when target group UID is missing.
-  const subjectUid = String(env.ARKME_BUILD_WEBHOOK_SUBJECT_UID ?? '').trim()
+  // Enforce strict ASCII identifier characters so JS trim() and Go strings.TrimSpace
+  // (e.g. U+0085 NEL) can never disagree, and always send explicit single-element target_groups
+  // so jotmo-bot fails closed instead of falling back to multi-group broadcast.
+  const rawSubjectUid = String(env.ARKME_BUILD_WEBHOOK_SUBJECT_UID ?? '')
+  const subjectUid = rawSubjectUid.trim()
   if (!subjectUid) return 'missing_subject_uid'
+  if (!/^[A-Za-z0-9_.:-]+$/.test(subjectUid)) return 'invalid_subject_uid'
 
-  const bodyObj = { ...payload, subject_uid: subjectUid }
+  const bodyObj = {
+    ...payload,
+    subject_uid: subjectUid,
+    target_groups: [{ subject_uid: subjectUid }],
+  }
   const token = String(env.ARKME_BUILD_WEBHOOK_TOKEN ?? '').trim()
   if (token) bodyObj.token = token
   const body = JSON.stringify(bodyObj)
@@ -159,33 +190,31 @@ async function main() {
   const env = process.env
   const phase = process.argv[2]
   const envKey = clean(env.ARKME_CI_ENV || 'production').replace(/[^a-zA-Z0-9._-]/g, '_')
+  const attempt = clean(env.GITHUB_RUN_ATTEMPT || '1')
   const marker = join(env.RUNNER_TEMP || '.', `arkme-plugin-build-start-${envKey}.json`)
   let startedAtMs
   if (phase === 'start') {
     const now = Date.now()
     try {
-      await writeFile(marker, JSON.stringify(now))
+      await writeFile(marker, JSON.stringify({ attempt, startedAtMs: now }))
     } catch {
       // Marker write failure must never prevent sending the start notification.
     }
     if (env.GITHUB_OUTPUT) {
       try {
-        await appendFile(env.GITHUB_OUTPUT, `started_at_ms=${now}\n`, 'utf8')
+        await appendFile(env.GITHUB_OUTPUT, `started_at=${attempt}:${now}\n`, 'utf8')
       } catch {
         // Output export is best-effort.
       }
     }
   } else {
-    const fromEnv = Number(env.ARKME_BUILD_STARTED_AT_MS)
-    if (Number.isFinite(fromEnv) && fromEnv > 0) {
-      startedAtMs = fromEnv
-    } else {
-      try {
-        startedAtMs = JSON.parse(await readFile(marker, 'utf8'))
-      } catch {
-        // Cross-job finish notification may not share RUNNER_TEMP; omit elapsed duration cleanly.
-      }
+    let markerData
+    try {
+      markerData = JSON.parse(await readFile(marker, 'utf8'))
+    } catch {
+      // Cross-job finish notification may not share RUNNER_TEMP; omit elapsed duration cleanly.
     }
+    startedAtMs = parseStartedAtMs(env, markerData)
   }
 
   const status = await sendPluginNotification({

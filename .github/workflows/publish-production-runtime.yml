@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 30
     environment: production
     outputs:
-      started_at_ms: ${{ steps.notify-start.outputs.started_at_ms }}
+      started_at: ${{ steps.notify-start.outputs.started_at }}
     permissions:
       contents: write
       actions: read
@@ -187,7 +187,7 @@ jobs:
           ARKME_CI_ENV: production
           ARKME_RELEASE_VERSION: ${{ github.event.client_payload.version }}
           ARKME_BUILD_CREATOR: ${{ github.event.client_payload.build_creator }}
-          ARKME_BUILD_STARTED_AT_MS: ${{ needs.publish-runtime.outputs.started_at_ms }}
+          ARKME_BUILD_STARTED_AT: ${{ needs.publish-runtime.outputs.started_at }}
           ARKME_TESTS_RESULT: ${{ needs.tests.result }}
           ARKME_PUBLISH_JOB_RESULT: ${{ needs.publish-runtime.result }}
           ARKME_BUILD_WEBHOOK_URL: ${{ secrets.ARKME_BUILD_WEBHOOK_URL }}
