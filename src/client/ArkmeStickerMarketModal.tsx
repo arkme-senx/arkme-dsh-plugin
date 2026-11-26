@@ -11,6 +11,7 @@ import {
 import { callArkme } from './api.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
+import { ArkmeStickerMedia } from './ArkmeStickerMedia.js'
 import { ArkmeStickerWorkshopSheet } from './ArkmeStickerWorkshopSheet.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
@@ -457,12 +458,20 @@ export function ArkmeStickerMarketModal({
                     aria-label={tr('查看 {v0} 详情', { v0: pack.name })}
                     onClick={() => { setDetailPackId(pack.pack_id) }}
                   >
-                    {thumbs.length > 0 ? thumbs.map(thumb => {
-                      const src = safeThumbUrl(thumb.thumb_url) ?? safeThumbUrl(thumb.preview_url)
-                      return src !== undefined
-                        ? <img key={thumb.sticker_id} src={src} alt={thumb.caption || thumb.sticker_id} draggable={false} style={styles.thumbImg} />
-                        : <span key={thumb.sticker_id} style={styles.thumbFallback}>{thumb.caption || thumb.sticker_id}</span>
-                    }) : <span style={{ gridColumn: '1 / -1', ...styles.thumbFallback }}>{tr('暂无缩略图')}</span>}
+                    {thumbs.length > 0 ? thumbs.map(thumb => <ArkmeStickerMedia
+                      key={thumb.sticker_id}
+                      isAnimated={thumb.is_animated}
+                      thumbUrl={safeThumbUrl(thumb.thumb_url)}
+                      previewUrl={safeThumbUrl(thumb.preview_url)}
+                      playAnimation={false}
+                      animateOnHover
+                      showAnimatedBadge
+                      alt={thumb.caption || thumb.sticker_id}
+                      style={{ width: '100%', aspectRatio: '1 / 1' }}
+                      imgStyle={styles.thumbImg}
+                      imgDataAttrs={{ 'data-arkme-market-thumb-id': thumb.sticker_id }}
+                      fallback={<span style={styles.thumbFallback}>{thumb.caption || thumb.sticker_id}</span>}
+                    />) : <span style={{ gridColumn: '1 / -1', ...styles.thumbFallback }}>{tr('暂无缩略图')}</span>}
                   </button>
                 </article>
               })}

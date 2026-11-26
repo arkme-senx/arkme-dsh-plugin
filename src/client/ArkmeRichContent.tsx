@@ -26,6 +26,7 @@ import { ArkmeAttachmentTooltip } from './ArkmeAttachmentTooltip.js'
 import { createPortal } from 'react-dom'
 import { ArkmeFileIcon } from './ArkmeFileIcon.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
+import { ArkmeStickerMedia } from './ArkmeStickerMedia.js'
 import type { StickerPackAuthorView, StickerWorkshopStarterContext } from '../sticker-pack-contract.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeConversationMessageText } from './conversation-message-presentation.js'
@@ -1397,16 +1398,26 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
     const failure = failures.get(row.mediaRef)
     if (failure !== undefined) return <VisualMediaFallback key={row.mediaRef} block={row} failure={failure} onRetry={() => { retryMedia(row) }} onOpenAsFile={() => { openAsFile(row) }} {...(styles.sticker === undefined ? {} : { style: styles.sticker })} />
     if (row.renderRole === 3 && row.kind === 'image') {
-      const stickerImageUrl = mediaAttemptUrl(row, retryVersions.get(row.mediaRef) ?? 0, mediaUrl(row))
-      return <img
+      const customStickerUrl = mediaUrl(row)
+      const stickerImageUrl = mediaAttemptUrl(row, retryVersions.get(row.mediaRef) ?? 0, customStickerUrl)
+      const stickerThumbUrl = customStickerUrl === undefined && row.thumbnailRef !== undefined && !row.localFileRef
+        ? `${mediaRoute}?ref=${encodeURIComponent(row.thumbnailRef)}`
+        : undefined
+      const stickerIsAnimated = row.stickerMeta?.isAnimated === true || row.mimeType.toLowerCase() === 'image/gif'
+      return <ArkmeStickerMedia
         key={row.mediaRef}
-        src={stickerImageUrl}
+        isAnimated={stickerIsAnimated}
+        previewUrl={stickerImageUrl}
+        thumbUrl={stickerThumbUrl}
+        playAnimation
+        showAnimatedBadge={false}
         alt={row.stickerMeta?.caption || row.fileName}
         title={row.stickerMeta?.caption || row.fileName}
-        draggable={false}
-        style={styles.sticker}
-        data-arkme-chat-sticker="true"
-        {...(row.stickerMeta?.packId ? { 'data-arkme-sticker-pack-id': row.stickerMeta.packId } : {})}
+        imgStyle={styles.sticker}
+        imgDataAttrs={{
+          'data-arkme-chat-sticker': 'true',
+          ...(row.stickerMeta?.packId ? { 'data-arkme-sticker-pack-id': row.stickerMeta.packId } : {}),
+        }}
         onClick={event => {
           event.stopPropagation()
           if (onStickerClick !== undefined) {

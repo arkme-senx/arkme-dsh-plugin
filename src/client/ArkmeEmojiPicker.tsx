@@ -10,6 +10,7 @@ import type {
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
 import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
+import { ArkmeStickerMedia } from './ArkmeStickerMedia.js'
 import { arkmeStickerPackStore, useArkmeStickerPackStore } from './sticker-pack-store.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ChangeEvent, type MouseEvent as ReactMouseEvent } from 'react'
@@ -361,6 +362,7 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
   const [loadPhase, setLoadPhase] = useState<'idle' | 'loading' | 'success' | 'error'>('idle')
   const [subscribedPacks, setSubscribedPacks] = useState<StickerPackSubscriptionItem[]>([])
   const [subscriptionsLoaded, setSubscriptionsLoaded] = useState(false)
+  const [hoveredPackStickerId, setHoveredPackStickerId] = useState('')
   const [marketOpen, setMarketOpen] = useState(false)
   const stickerPackStoreSnap = useArkmeStickerPackStore()
   const subscriptionsLoadAbortRef = useRef<AbortController>()
@@ -389,6 +391,10 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     if (previousScopeKey.current !== scopeKey) setOpen(false)
     previousScopeKey.current = scopeKey
   }, [scopeKey])
+
+  useEffect(() => {
+    setHoveredPackStickerId('')
+  }, [open, tab])
 
   useEffect(() => {
     if (disabled) setOpen(false)
@@ -899,9 +905,11 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
           </div>}
           <div style={styles.packGrid} data-arkme-sticker-pack-grid={activePack.pack_id}>
             {packStickers.map(item => {
-              const thumb = safePackImageUrl(item.thumb_url) ?? safePackImageUrl(item.preview_url)
+              const thumb = safePackImageUrl(item.thumb_url)
+              const preview = safePackImageUrl(item.preview_url)
               const label = item.caption?.trim() || item.sticker_id
               const canSendItem = sendSupported && busyStickerId === ''
+              const tileHoverKey = `${activePack.pack_id}:${item.sticker_id}`
               return <button
                 key={item.sticker_id}
                 type="button"
@@ -915,13 +923,27 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
                   cursor: canSendItem ? 'pointer' : 'not-allowed',
                 }}
                 data-arkme-pack-sticker-id={item.sticker_id}
+                onMouseEnter={() => { if (!isAuthorUnpublished) setHoveredPackStickerId(tileHoverKey) }}
+                onMouseLeave={() => { setHoveredPackStickerId(current => current === tileHoverKey ? '' : current) }}
+                onFocus={() => { if (!isAuthorUnpublished) setHoveredPackStickerId(tileHoverKey) }}
+                onBlur={() => { setHoveredPackStickerId(current => current === tileHoverKey ? '' : current) }}
                 onClick={() => { if (canSendItem) void sendPackSticker(activePack, item) }}
               >
-                {thumb !== undefined
-                  ? <img src={thumb} alt={label} draggable={false} style={styles.packStickerImage} />
-                  : <span style={styles.stickerFallback}><StickerFallbackIcon /></span>}
+                <ArkmeStickerMedia
+                  isAnimated={item.is_animated}
+                  thumbUrl={thumb}
+                  previewUrl={preview}
+                  playAnimation={false}
+                  animateOnHover={!isAuthorUnpublished}
+                  hovered={hoveredPackStickerId === tileHoverKey}
+                  showAnimatedBadge
+                  alt={label}
+                  style={{ width: 64, height: 64 }}
+                  imgStyle={styles.packStickerImage}
+                  imgDataAttrs={{ 'data-arkme-pack-sticker-image': item.sticker_id }}
+                  fallback={<span style={styles.stickerFallback}><StickerFallbackIcon /></span>}
+                />
                 <span style={styles.packStickerCaption}>{label}</span>
-                {item.is_animated && <span style={styles.gifBadge}>{tr('动图')}</span>}
               </button>
             })}
             {packStickers.length === 0 && <div style={styles.empty}>{tr('该套表情暂无贴纸')}</div>}

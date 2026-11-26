@@ -1,43 +1,49 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  getStickerAnimationTierMeta,
+  getStickerPackDraftReviewStatusLabel,
   normalizeStickerMeta,
   sanitizeStickerPackDetailResponse,
   sanitizeWorkshopLaunchPayload,
+  STICKER_ANIMATION_TIERS,
   type StickerPackAuthorListResponse,
   type StickerPackAuthorView,
   type StickerPackDetailResponse,
   type StickerPackItem,
+  type StickerPackReviewStatus,
   type StickerPackSubscriptionMutateResponse,
   type StickerPackSummary,
   type StickerPackVisibility,
   type StickerPackVisibilityUpdateResponse,
   type StickerWorkshopStarterContext,
+  type UpgradeableStickerAnimationTier,
 } from '../sticker-pack-contract.js'
 import type { ArkmeContentBlock, ArkmeFavoriteStickerAddInput, ArkmeFavoriteStickerList } from '../types.js'
 import { callArkme } from './api.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeCreationProvenanceCard } from './ArkmeCreationProvenanceCard.js'
+import { ArkmeStickerMedia, safeStickerMediaUrl } from './ArkmeStickerMedia.js'
 import { ArkmeStickerWorkshopSheet } from './ArkmeStickerWorkshopSheet.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import { arkmeUi } from './ui-controller.js'
 
-function safeStickerUrl(url: string | undefined): string | undefined {
-  const value = typeof url === 'string' ? url.trim() : ''
-  if (value === '') return undefined
-  if (/^https?:\/\//iu.test(value) || value.startsWith('/arkme-self/') || value.startsWith('data:image/') || value.startsWith('blob:')) {
-    return value
-  }
-  return undefined
-}
-
 function packModeLabel(packMode: string | undefined, count: number): string {
   const n = Math.max(0, count)
   if (packMode === 'animated') return tr('动态 {v0} 个', { v0: String(n) })
   if (packMode === 'mixed') return tr('动静混排 {v0} 个', { v0: String(n) })
   return tr('静态 {v0} 个', { v0: String(n) })
+}
+
+interface AuthorDraftViewContext {
+  packId: string
+  draftVersion: string
+  draftReviewStatus?: StickerPackReviewStatus | (string & {})
+  liveVersion?: string
+  returnLivePackVersion: string
+  viewingDraft: boolean
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -145,6 +151,102 @@ const styles: Record<string, CSSProperties> = {
     justifyContent: 'center',
     gap: 8,
     marginTop: 4,
+    flexWrap: 'wrap',
+  },
+  upgradeBtn: {
+    padding: '6px 13px',
+    borderRadius: 9,
+    border: `1px solid ${arkmeTheme.accent}`,
+    background: arkmeTheme.accentSoft,
+    color: arkmeTheme.accent,
+    fontSize: 12.5,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  upgradePopover: {
+    width: '100%',
+    maxWidth: 420,
+    boxSizing: 'border-box',
+    marginTop: 4,
+    padding: '10px 12px',
+    borderRadius: 12,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.layer2,
+    boxShadow: '0 8px 24px rgba(0, 0, 0, .14)',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+    textAlign: 'left',
+  },
+  upgradePopoverHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    fontSize: 12,
+    fontWeight: 600,
+    color: arkmeTheme.secondary,
+  },
+  upgradeOptionBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    width: '100%',
+    padding: '8px 10px',
+    borderRadius: 9,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.layer1,
+    color: arkmeTheme.text,
+    cursor: 'pointer',
+    textAlign: 'left',
+  },
+  upgradeOptionRecommended: {
+    borderColor: arkmeTheme.accent,
+    background: arkmeTheme.accentSoft,
+  },
+  upgradeOptionTitle: {
+    fontSize: 12.5,
+    fontWeight: 600,
+    color: arkmeTheme.text,
+  },
+  upgradeOptionMeta: {
+    fontSize: 11.5,
+    color: arkmeTheme.secondary,
+    marginTop: 2,
+  },
+  draftBanner: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+    padding: '10px 13px',
+    borderRadius: 11,
+    border: `1px solid ${arkmeTheme.accent}`,
+    background: arkmeTheme.accentSoft,
+    color: arkmeTheme.text,
+  },
+  draftBannerHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  draftBannerTitle: {
+    fontSize: 12.5,
+    fontWeight: 600,
+    color: arkmeTheme.text,
+  },
+  draftBannerSubtext: {
+    fontSize: 11.5,
+    lineHeight: '16px',
+    color: arkmeTheme.secondary,
+  },
+  draftBannerActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
   },
   secondaryBtn: {
     padding: '6px 14px',
@@ -381,6 +483,7 @@ export function ArkmeStickerDetailModal({
   const initialPackVersion = (propPackVersion ?? block?.stickerMeta?.packVersion ?? '').trim()
   const [activePackId, setActivePackId] = useState(initialPackId)
   const [activePackVersion, setActivePackVersion] = useState(initialPackVersion)
+  const [detailReloadNonce, setDetailReloadNonce] = useState(0)
 
   const [loading, setLoading] = useState(initialPackId !== '')
   const [detail, setDetail] = useState<StickerPackDetailResponse | undefined>()
@@ -392,8 +495,14 @@ export function ArkmeStickerDetailModal({
   const [statusMessage, setStatusMessage] = useState('')
   const [errorMessage, setErrorMessage] = useState('')
 
-  // Author visibility management state
+  // Author visibility management & draft preview state
   const [manageOpen, setManageOpen] = useState(false)
+  const [manageTargetVersion, setManageTargetVersion] = useState<string | undefined>()
+  const [draftContext, setDraftContext] = useState<AuthorDraftViewContext | undefined>()
+  const [draftRecipeLoadedVersion, setDraftRecipeLoadedVersion] = useState<string | undefined>()
+  const [draftRecipeLoading, setDraftRecipeLoading] = useState(false)
+  const [upgradeChooserOpen, setUpgradeChooserOpen] = useState(false)
+  const [hoveredGridStickerId, setHoveredGridStickerId] = useState('')
   const [editPromptVisible, setEditPromptVisible] = useState(true)
   const [editPrompt, setEditPrompt] = useState('')
   const [portraitConfirmed, setPortraitConfirmed] = useState(false)
@@ -412,6 +521,9 @@ export function ArkmeStickerDetailModal({
   const mountedRef = useRef(true)
   const requestSeqRef = useRef(0)
   const authorAbortRef = useRef<AbortController>()
+  const draftRecipeAbortRef = useRef<AbortController>()
+  const promotedRefreshAbortRef = useRef<AbortController>()
+  const promptEditedRef = useRef(false)
 
   useEffect(() => {
     mountedRef.current = true
@@ -419,6 +531,8 @@ export function ArkmeStickerDetailModal({
       mountedRef.current = false
       requestSeqRef.current += 1
       authorAbortRef.current?.abort()
+      draftRecipeAbortRef.current?.abort()
+      promotedRefreshAbortRef.current?.abort()
     }
   }, [])
 
@@ -426,22 +540,36 @@ export function ArkmeStickerDetailModal({
     setActivePackId(initialPackId)
     setActivePackVersion(initialPackVersion)
     setSelectedStickerId((initialStickerId ?? block?.stickerMeta?.stickerId ?? '').trim())
+    setDraftContext(undefined)
+    setManageTargetVersion(undefined)
+    setUpgradeChooserOpen(false)
   }, [initialPackId, initialPackVersion, initialStickerId, block?.stickerMeta?.stickerId])
+
+  useEffect(() => {
+    setUpgradeChooserOpen(false)
+  }, [selectedStickerId, activePackId, activePackVersion])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       if (localWorkshopContext !== undefined) return
+      if (upgradeChooserOpen) {
+        setUpgradeChooserOpen(false)
+        return
+      }
       onClose()
     }
     document.addEventListener('keydown', onKeyDown)
     return () => { document.removeEventListener('keydown', onKeyDown) }
-  }, [localWorkshopContext, onClose])
+  }, [localWorkshopContext, upgradeChooserOpen, onClose])
 
   useEffect(() => {
     const seq = ++requestSeqRef.current
     authorAbortRef.current?.abort()
+    draftRecipeAbortRef.current?.abort()
+    promotedRefreshAbortRef.current?.abort()
+    promptEditedRef.current = false
     setDetail(undefined)
     setStatusMessage('')
     setErrorMessage('')
@@ -450,8 +578,14 @@ export function ArkmeStickerDetailModal({
     setVisibilityBusy(false)
     setPortraitConfirmed(false)
     setManageOpen(false)
+    setManageTargetVersion(undefined)
+    setDraftRecipeLoadedVersion(undefined)
+    setDraftRecipeLoading(false)
+    setUpgradeChooserOpen(false)
+    setHoveredGridStickerId('')
     setVisibilityResult(undefined)
     setAuthorDrawer(undefined)
+    setDraftContext(current => current?.packId === activePackId ? current : undefined)
 
     if (activePackId === '') {
       setLoading(false)
@@ -479,9 +613,39 @@ export function ArkmeStickerDetailModal({
           if (current !== '' && items.some(item => item.sticker_id === current)) return current
           return sanitized.manifest?.cover_sticker_id || items[0]?.sticker_id || ''
         })
+        setDraftContext(current => {
+          if (current === undefined || current.packId !== sanitized.pack_id) return undefined
+          if (!sanitized.is_author) return undefined
+          const responseDraftVersion = sanitized.draft_version?.trim() || ''
+          const responseLiveVersion = sanitized.live_public_version?.trim() || sanitized.version?.trim() || ''
+          if (
+            !current.viewingDraft
+            && responseDraftVersion === ''
+            && (responseLiveVersion === current.draftVersion || sanitized.visibility !== 'public')
+          ) {
+            return undefined
+          }
+          const nextDraftVersion = responseDraftVersion || current.draftVersion
+          const nextDraftStatus = sanitized.draft_review_status?.trim()
+            || (current.viewingDraft && sanitized.status === 'pending_review'
+              ? 'pending_review'
+              : current.viewingDraft && sanitized.status === 'audit_rejected'
+                ? 'rejected'
+                : current.draftReviewStatus)
+          const nextLiveVersion = sanitized.live_public_version?.trim() || current.liveVersion
+          return {
+            ...current,
+            draftVersion: nextDraftVersion,
+            ...(nextDraftStatus === undefined || nextDraftStatus === '' ? {} : { draftReviewStatus: nextDraftStatus }),
+            ...(nextLiveVersion === undefined || nextLiveVersion === '' ? {} : { liveVersion: nextLiveVersion }),
+          }
+        })
+      } else {
+        setDraftContext(undefined)
       }
     }).catch(() => {
       if (controller.signal.aborted || seq !== requestSeqRef.current) return
+      setDraftContext(undefined)
       // Graceful degradation: never crash or show a blocking error modal.
       setDetail({
         visibility_outcome: 'degraded_missing',
@@ -494,9 +658,11 @@ export function ArkmeStickerDetailModal({
     })
 
     return () => { controller.abort() }
-  }, [activePackId, activePackVersion])
+  }, [activePackId, activePackVersion, detailReloadNonce])
 
-  const matchesInitialTarget = activePackId === initialPackId && activePackVersion === initialPackVersion
+  const matchesInitialTarget = activePackId === initialPackId
+    && activePackVersion === initialPackVersion
+    && (initialPackVersion === '' || detail?.version === undefined || detail.version === initialPackVersion)
   const activeBlock = matchesInitialTarget ? block : undefined
   const activeStickerSrc = matchesInitialTarget ? stickerSrc : undefined
   const activeDetail = !loading && detail !== undefined && detail.pack_id === activePackId ? detail : undefined
@@ -514,15 +680,20 @@ export function ArkmeStickerDetailModal({
       ?? items[0]
   }, [activeDetail, isFullMode, items, selectedStickerId])
 
-  const previewUrl = useMemo(() => {
+  const heroPreviewUrl = useMemo(() => {
     if (isRevoked) return undefined
     if (selectedItem !== undefined) {
-      return safeStickerUrl(selectedItem.preview_url)
-        ?? safeStickerUrl(selectedItem.thumb_url)
-        ?? safeStickerUrl(activeStickerSrc)
+      return safeStickerMediaUrl(selectedItem.preview_url)
+        ?? safeStickerMediaUrl(selectedItem.thumb_url)
+        ?? safeStickerMediaUrl(activeStickerSrc)
     }
-    return safeStickerUrl(activeStickerSrc)
+    return safeStickerMediaUrl(activeStickerSrc)
   }, [isRevoked, selectedItem, activeStickerSrc])
+
+  const heroThumbUrl = useMemo(() => {
+    if (isRevoked) return undefined
+    return safeStickerMediaUrl(selectedItem?.thumb_url)
+  }, [isRevoked, selectedItem])
 
   const previewCaption = isRevoked
     ? ''
@@ -535,10 +706,68 @@ export function ArkmeStickerDetailModal({
     ?? activeBlock?.stickerMeta?.isAnimated
     ?? (activeBlock?.mimeType.toLowerCase() === 'image/gif')
 
+  const heroAnimationTierMeta = previewIsAnimated
+    ? getStickerAnimationTierMeta(selectedItem?.animation_tier)
+    : undefined
+
+  const samePackDraftCtx = activeDetail !== undefined && draftContext?.packId === activeDetail.pack_id
+    ? draftContext
+    : undefined
+  const currentVersion = activeDetail?.version?.trim() || ''
+  const liveVersionFromDetail = activeDetail?.live_public_version?.trim() || ''
+  const draftVersionFromDetail = activeDetail?.draft_version?.trim() || ''
+  const effectiveDraftVersion = isFullMode && activeDetail?.is_author
+    ? (draftVersionFromDetail || samePackDraftCtx?.draftVersion || '')
+    : ''
+  const isViewingDraft = effectiveDraftVersion !== '' && (
+    samePackDraftCtx !== undefined
+      ? samePackDraftCtx.viewingDraft
+      : currentVersion !== '' && currentVersion === effectiveDraftVersion
+  )
+  const effectiveDraftReviewStatus = isFullMode && activeDetail?.is_author && effectiveDraftVersion !== ''
+    ? (
+      activeDetail.draft_review_status?.trim()
+      || samePackDraftCtx?.draftReviewStatus
+      || (isViewingDraft && activeDetail.status === 'pending_review'
+        ? 'pending_review'
+        : isViewingDraft && activeDetail.status === 'audit_rejected'
+          ? 'rejected'
+          : 'none')
+    )
+    : ''
+  const draftAlreadyLive = effectiveDraftReviewStatus === 'approved'
+    && effectiveDraftVersion !== ''
+    && effectiveDraftVersion === (liveVersionFromDetail || currentVersion)
+  const showAuthorDraftBanner = isFullMode
+    && activeDetail?.is_author === true
+    && effectiveDraftVersion !== ''
+    && !draftAlreadyLive
+    && (activeDetail.visibility === 'public' || isViewingDraft)
+  const canToggleDraftView = showAuthorDraftBanner && (
+    isViewingDraft
+      ? (samePackDraftCtx !== undefined || (liveVersionFromDetail !== '' && liveVersionFromDetail !== effectiveDraftVersion))
+      : effectiveDraftVersion !== currentVersion
+  )
+  const canSubmitDraftForReview = showAuthorDraftBanner
+    && effectiveDraftReviewStatus !== 'pending_review'
+    && effectiveDraftReviewStatus !== 'approved'
+  const isStalePromotedLiveContent = isFullMode
+    && activeDetail?.is_author === true
+    && activeDetail.visibility === 'public'
+    && !isViewingDraft
+    && liveVersionFromDetail !== ''
+    && currentVersion !== ''
+    && liveVersionFromDetail !== currentVersion
+  const canUpgradeSelectedSticker = isFullMode
+    && activeDetail?.is_author === true
+    && !isRevoked
+    && selectedItem !== undefined
+    && !selectedItem.is_animated
+
   const coverUrl = useMemo(() => {
     if (!isFullMode || activeDetail?.manifest === undefined) return undefined
     const coverItem = items.find(item => item.sticker_id === activeDetail.manifest?.cover_sticker_id) ?? items[0]
-    return safeStickerUrl(coverItem?.thumb_url) ?? safeStickerUrl(coverItem?.preview_url)
+    return safeStickerMediaUrl(coverItem?.thumb_url) ?? safeStickerMediaUrl(coverItem?.preview_url)
   }, [activeDetail, isFullMode, items])
 
   const canForwardCurrentPreview = onForward !== undefined && !isRevoked && (
@@ -656,7 +885,92 @@ export function ArkmeStickerDetailModal({
     })
   }
 
-  const handleVisibilitySubmit = async (targetVisibility: 'public' | 'private') => {
+  const handleToggleDraftPreview = () => {
+    if (!isFullMode || activeDetail === undefined || !activeDetail.is_author || effectiveDraftVersion === '' || !canToggleDraftView) return
+    if (!isViewingDraft) {
+      const rememberedLive = liveVersionFromDetail || currentVersion
+      setDraftContext({
+        packId: activeDetail.pack_id,
+        draftVersion: effectiveDraftVersion,
+        ...(effectiveDraftReviewStatus === '' ? {} : { draftReviewStatus: effectiveDraftReviewStatus }),
+        ...(rememberedLive === '' ? {} : { liveVersion: rememberedLive }),
+        returnLivePackVersion: activePackVersion,
+        viewingDraft: true,
+      })
+      setActivePackVersion(effectiveDraftVersion)
+      return
+    }
+    const nextLivePackVersion = samePackDraftCtx !== undefined
+      ? samePackDraftCtx.returnLivePackVersion
+      : (liveVersionFromDetail !== '' && liveVersionFromDetail !== effectiveDraftVersion ? liveVersionFromDetail : '')
+    const rememberedLive = liveVersionFromDetail || samePackDraftCtx?.liveVersion || ''
+    setDraftContext({
+      packId: activeDetail.pack_id,
+      draftVersion: effectiveDraftVersion,
+      ...(effectiveDraftReviewStatus === '' ? {} : { draftReviewStatus: effectiveDraftReviewStatus }),
+      ...(rememberedLive === '' ? {} : { liveVersion: rememberedLive }),
+      returnLivePackVersion: nextLivePackVersion,
+      viewingDraft: false,
+    })
+    setActivePackVersion(nextLivePackVersion)
+  }
+
+  const openDraftReviewConfirm = () => {
+    if (!canSubmitDraftForReview || effectiveDraftVersion === '' || activeDetail === undefined) return
+    draftRecipeAbortRef.current?.abort()
+    promptEditedRef.current = false
+    setManageTargetVersion(effectiveDraftVersion)
+    setManageOpen(true)
+    setPortraitConfirmed(false)
+    setErrorMessage('')
+    setStatusMessage('')
+
+    if (isViewingDraft || currentVersion === effectiveDraftVersion) {
+      setEditPromptVisible(activeDetail.creation_provenance?.public_recipe?.visible !== false)
+      setEditPrompt(activeDetail.creation_provenance?.public_recipe?.prompt ?? '')
+      setDraftRecipeLoadedVersion(effectiveDraftVersion)
+      setDraftRecipeLoading(false)
+      return
+    }
+
+    // Currently viewing the live version: fetch the target draft version's recipe so we
+    // never prefill or overwrite the draft with the live version's prompt settings.
+    setDraftRecipeLoadedVersion(undefined)
+    setEditPromptVisible(true)
+    setEditPrompt('')
+    setDraftRecipeLoading(true)
+    const seq = requestSeqRef.current
+    const targetPackId = activeDetail.pack_id
+    const targetDraftVersion = effectiveDraftVersion
+    const controller = new AbortController()
+    draftRecipeAbortRef.current = controller
+    void callArkme<StickerPackDetailResponse>(
+      'sticker-packs.detail',
+      { pack_id: targetPackId, pack_version: targetDraftVersion },
+      controller.signal,
+    ).then(raw => {
+      if (controller.signal.aborted || !mountedRef.current || seq !== requestSeqRef.current) return
+      const sanitized = sanitizeStickerPackDetailResponse(raw)
+      if (sanitized.visibility_outcome !== 'full' || sanitized.pack_id !== targetPackId) return
+      setDraftRecipeLoadedVersion(targetDraftVersion)
+      if (!promptEditedRef.current) {
+        setEditPromptVisible(sanitized.creation_provenance?.public_recipe?.visible !== false)
+        setEditPrompt(sanitized.creation_provenance?.public_recipe?.prompt ?? '')
+      }
+    }).catch(() => {
+      // Leave draftRecipeLoadedVersion unset so submission omits optional recipe fields
+      // and preserves the draft's stored recipe configuration on the server.
+    }).finally(() => {
+      if (!controller.signal.aborted && mountedRef.current && seq === requestSeqRef.current) {
+        setDraftRecipeLoading(false)
+      }
+    })
+  }
+
+  const handleVisibilitySubmit = async (
+    targetVisibility: 'public' | 'private',
+    explicitTargetVersion?: string,
+  ) => {
     if (!isFullMode || activeDetail === undefined || !activeDetail.is_author || visibilityBusy) return
     if (targetVisibility === 'public' && !portraitConfirmed) {
       setErrorMessage(tr('请先勾选肖像与版权授权确认声明'))
@@ -664,7 +978,21 @@ export function ArkmeStickerDetailModal({
     }
     const seq = requestSeqRef.current
     const targetPackId = activeDetail.pack_id
-    const targetVersion = activeDetail.version?.trim() || '1.0.0'
+    const trimmedExplicit = explicitTargetVersion?.trim() ?? ''
+    const isDraftSubmission = targetVisibility === 'public' && trimmedExplicit !== ''
+    const targetVersion = trimmedExplicit !== ''
+      ? trimmedExplicit
+      : targetVisibility === 'private'
+        ? (liveVersionFromDetail || samePackDraftCtx?.liveVersion || activeDetail.version?.trim() || '1.0.0')
+        : (activeDetail.version?.trim() || '1.0.0')
+    // Only send optional public_recipe fields when the form's recipe belongs to targetVersion.
+    // Never cross-contaminate a draft's prompt onto live unpublish, or stale live prompt onto a newer version.
+    const matchesLoadedContentVersion = currentVersion === ''
+      ? (!isViewingDraft && liveVersionFromDetail === '')
+      : targetVersion === currentVersion
+    const shouldIncludeRecipe = isDraftSubmission
+      ? (isViewingDraft || draftRecipeLoadedVersion === targetVersion)
+      : matchesLoadedContentVersion
     const submittedPromptVisible = editPromptVisible
     const submittedPrompt = editPrompt.trim()
     setVisibilityBusy(true)
@@ -675,45 +1003,170 @@ export function ArkmeStickerDetailModal({
         pack_id: targetPackId,
         target_version: targetVersion,
         target_visibility: targetVisibility,
-        public_recipe_visible: submittedPromptVisible,
-        ...(submittedPromptVisible ? { public_recipe_prompt: submittedPrompt } : {}),
+        ...(shouldIncludeRecipe
+          ? {
+            public_recipe_visible: submittedPromptVisible,
+            ...(submittedPromptVisible ? { public_recipe_prompt: submittedPrompt } : {}),
+          }
+          : {}),
         portrait_rights_confirmed: targetVisibility === 'public' ? portraitConfirmed : false,
       })
       arkmeStickerPackStore.notifySubscriptionsChanged()
       onVisibilityUpdated?.(res)
       if (!mountedRef.current || seq !== requestSeqRef.current) return
       setVisibilityResult(res)
-      setDetail(current => {
-        if (current === undefined || current.visibility_outcome !== 'full' || current.pack_id !== targetPackId) return current
-        const nextVisibility: StickerPackVisibility | undefined = res.visibility === 'public'
-          ? 'public'
-          : res.visibility === 'private'
-            ? 'private'
-            : current.visibility
-        const currentRecipe = current.creation_provenance?.public_recipe
-        return sanitizeStickerPackDetailResponse({
-          ...current,
-          ...(nextVisibility === undefined ? {} : { visibility: nextVisibility }),
-          ...(current.creation_provenance === undefined ? {} : {
-            creation_provenance: {
-              ...current.creation_provenance,
-              ...(currentRecipe === undefined ? {} : {
-                public_recipe: {
-                  ...currentRecipe,
-                  visible: submittedPromptVisible,
-                  ...(submittedPromptVisible ? { prompt: submittedPrompt } : {}),
+      const nextDraftVersionFromRes = typeof res.draft_version === 'string' ? res.draft_version.trim() : undefined
+      const nextLiveVersionFromRes = typeof res.live_public_version === 'string' ? res.live_public_version.trim() : undefined
+      const draftPromoted = isDraftSubmission
+        && res.review_status === 'approved'
+        && (nextDraftVersionFromRes === undefined || nextDraftVersionFromRes === '')
+      const promotedVersion = draftPromoted ? (nextLiveVersionFromRes || targetVersion) : ''
+
+      let refreshedPromotedDetail: StickerPackDetailResponse | undefined
+      let promotedRefreshFailed = false
+      if (draftPromoted && !isViewingDraft && promotedVersion !== '') {
+        promotedRefreshAbortRef.current?.abort()
+        const refreshController = new AbortController()
+        promotedRefreshAbortRef.current = refreshController
+        try {
+          const promotedRaw = await callArkme<StickerPackDetailResponse>(
+            'sticker-packs.detail',
+            { pack_id: targetPackId, pack_version: promotedVersion },
+            refreshController.signal,
+          )
+          if (refreshController.signal.aborted || !mountedRef.current || seq !== requestSeqRef.current) return
+          const sanitizedPromoted = sanitizeStickerPackDetailResponse(promotedRaw)
+          if (sanitizedPromoted.visibility_outcome === 'full' && sanitizedPromoted.pack_id === targetPackId) {
+            const promotedClean: StickerPackDetailResponse = {
+              ...sanitizedPromoted,
+              version: sanitizedPromoted.version?.trim() || promotedVersion,
+              live_public_version: sanitizedPromoted.live_public_version?.trim() || promotedVersion,
+              visibility: 'public',
+            }
+            delete promotedClean.draft_version
+            delete promotedClean.draft_review_status
+            refreshedPromotedDetail = sanitizeStickerPackDetailResponse(promotedClean)
+          } else {
+            promotedRefreshFailed = true
+          }
+        } catch {
+          promotedRefreshFailed = true
+        }
+      }
+
+      if (!mountedRef.current || seq !== requestSeqRef.current) return
+
+      if (refreshedPromotedDetail !== undefined) {
+        const promotedNext = refreshedPromotedDetail
+        setDetail(promotedNext)
+        setEditPromptVisible(promotedNext.creation_provenance?.public_recipe?.visible !== false)
+        setEditPrompt(promotedNext.creation_provenance?.public_recipe?.prompt ?? '')
+        const promotedItems = promotedNext.manifest?.items ?? []
+        setSelectedStickerId(current => {
+          if (current !== '' && promotedItems.some(item => item.sticker_id === current)) return current
+          return promotedNext.manifest?.cover_sticker_id || promotedItems[0]?.sticker_id || ''
+        })
+      } else {
+        setDetail(current => {
+          if (current === undefined || current.visibility_outcome !== 'full' || current.pack_id !== targetPackId) return current
+          const nextVisibility: StickerPackVisibility | undefined = res.visibility === 'public'
+            ? 'public'
+            : res.visibility === 'private'
+              ? 'private'
+              : current.visibility
+          const currentRecipe = current.creation_provenance?.public_recipe
+          const loadedVersion = current.version?.trim() || ''
+          // Keep current.version aligned with the actually loaded manifest/assets;
+          // only advance live_public_version if the promoted detail refresh failed.
+          const shouldPatchCurrentRecipe = shouldIncludeRecipe
+            && (loadedVersion === '' ? !draftPromoted : targetVersion === loadedVersion)
+          const nextDetail: StickerPackDetailResponse = {
+            ...current,
+            ...(nextVisibility === undefined ? {} : { visibility: nextVisibility }),
+            ...(nextLiveVersionFromRes && nextLiveVersionFromRes !== '' ? { live_public_version: nextLiveVersionFromRes } : {}),
+            ...(draftPromoted && promotedVersion !== ''
+              ? {
+                live_public_version: promotedVersion,
+                ...(isViewingDraft ? { version: promotedVersion } : {}),
+              }
+              : {}),
+            ...(current.creation_provenance === undefined || !shouldPatchCurrentRecipe
+              ? {}
+              : {
+                creation_provenance: {
+                  ...current.creation_provenance,
+                  ...(currentRecipe === undefined ? {} : {
+                    public_recipe: {
+                      ...currentRecipe,
+                      visible: submittedPromptVisible,
+                      ...(submittedPromptVisible ? { prompt: submittedPrompt } : {}),
+                    },
+                  }),
                 },
               }),
-            },
-          }),
+          }
+          if (draftPromoted) {
+            delete nextDetail.draft_version
+            delete nextDetail.draft_review_status
+          } else if (isDraftSubmission) {
+            nextDetail.draft_version = nextDraftVersionFromRes || targetVersion
+            if (typeof res.review_status === 'string' && res.review_status.trim() !== '') {
+              nextDetail.draft_review_status = res.review_status.trim()
+            }
+          } else if (nextDraftVersionFromRes !== undefined) {
+            if (nextDraftVersionFromRes === '') {
+              delete nextDetail.draft_version
+              delete nextDetail.draft_review_status
+            } else {
+              nextDetail.draft_version = nextDraftVersionFromRes
+            }
+          }
+          return sanitizeStickerPackDetailResponse(nextDetail)
         })
-      })
+      }
+      if (draftPromoted) {
+        setDraftContext(undefined)
+        setDraftRecipeLoadedVersion(undefined)
+        setDraftRecipeLoading(false)
+        setManageTargetVersion(undefined)
+        setManageOpen(false)
+      } else if (isDraftSubmission) {
+        setDraftContext(current => current?.packId !== targetPackId ? current : {
+          ...current,
+          draftVersion: nextDraftVersionFromRes || targetVersion,
+          ...(typeof res.review_status === 'string' && res.review_status.trim() !== ''
+            ? { draftReviewStatus: res.review_status.trim() }
+            : {}),
+          ...(nextLiveVersionFromRes ? { liveVersion: nextLiveVersionFromRes } : {}),
+        })
+        if (res.review_status !== 'rejected') {
+          setManageTargetVersion(undefined)
+          setManageOpen(false)
+        }
+      } else if (targetVisibility === 'private') {
+        if (res.visibility === 'private') setDraftContext(undefined)
+        setManageTargetVersion(undefined)
+      }
+
       if (res.review_status === 'rejected') {
-        setErrorMessage(res.reject_reason || tr('上架审核未通过，请整改后重新提审'))
+        setErrorMessage(
+          res.reject_reason
+            || (isDraftSubmission ? tr('草稿审核未通过，请整改后重新提审') : tr('上架审核未通过，请整改后重新提审')),
+        )
       } else if (res.review_status === 'pending_review') {
-        setStatusMessage(tr('已提交上架审核，审核通过后将在表情包市场展示'))
+        setStatusMessage(
+          isDraftSubmission
+            ? tr('草稿 v{v0} 已提交审核，审核期间不影响线上公开版，过审后自动切换', { v0: targetVersion })
+            : tr('已提交上架审核，审核通过后将在表情包市场展示'),
+        )
       } else if (targetVisibility === 'private') {
         setStatusMessage(tr('已下架为私有套包'))
+      } else if (isDraftSubmission) {
+        setStatusMessage(
+          promotedRefreshFailed
+            ? tr('草稿 v{v0} 已过审并切换为线上公开版，但新版详情加载失败，请点击下方「刷新新版」重试', { v0: promotedVersion })
+            : tr('草稿 v{v0} 已审核通过并自动切换为线上公开版', { v0: promotedVersion || targetVersion }),
+        )
       } else {
         setStatusMessage(tr('已上架到表情包市场'))
       }
@@ -728,6 +1181,24 @@ export function ArkmeStickerDetailModal({
   const triggerWorkshop = (authorEdit = false) => {
     if (loading) return
     const context = sanitizeWorkshopLaunchPayload(isFullMode ? activeDetail : undefined, { authorEdit })
+    if (onLaunchWorkshop !== undefined) {
+      onLaunchWorkshop(context)
+      return
+    }
+    setLocalWorkshopContext(context)
+  }
+
+  const triggerUpgradeWorkshop = (item: StickerPackItem, tier: UpgradeableStickerAnimationTier) => {
+    if (loading || !isFullMode || activeDetail === undefined || !activeDetail.is_author) return
+    setUpgradeChooserOpen(false)
+    const context = sanitizeWorkshopLaunchPayload(activeDetail, {
+      authorEdit: true,
+      upgradeItem: {
+        stickerId: item.sticker_id,
+        ...(item.caption.trim() === '' ? {} : { caption: item.caption.trim() }),
+        animationTier: tier,
+      },
+    })
     if (onLaunchWorkshop !== undefined) {
       onLaunchWorkshop(context)
       return
@@ -768,17 +1239,26 @@ export function ArkmeStickerDetailModal({
         <div style={styles.previewStage} data-arkme-sticker-preview-stage="true">
           {isRevoked ? <div role="status" style={styles.noticeBanner} data-arkme-sticker-revoked-notice="true">
             {tr('该表情资源已违规下线，暂不可预览或发送')}
-          </div> : previewUrl !== undefined ? <img
-            src={previewUrl}
+          </div> : heroPreviewUrl !== undefined ? <ArkmeStickerMedia
+            isAnimated={previewIsAnimated}
+            previewUrl={heroPreviewUrl}
+            thumbUrl={heroThumbUrl}
+            playAnimation
+            showAnimatedBadge={false}
             alt={previewCaption || tr('表情预览')}
-            draggable={false}
-            style={styles.previewImage}
-            data-arkme-sticker-preview-image="true"
+            imgStyle={styles.previewImage}
+            imgDataAttrs={{ 'data-arkme-sticker-preview-image': 'true' }}
+            fallback={<div style={styles.noticeBanner}>{tr('暂无预览图片')}</div>}
           /> : <div style={styles.noticeBanner}>{loading ? tr('正在加载表情详情…') : tr('暂无预览图片')}</div>}
 
-          {previewCaption !== '' && <div style={styles.previewCaptionRow}>
-            <span style={styles.previewCaption} data-arkme-sticker-preview-caption="true">{previewCaption}</span>
-            {previewIsAnimated && <span style={styles.badge}>{tr('动图')}</span>}
+          {(previewCaption !== '' || previewIsAnimated) && <div style={styles.previewCaptionRow}>
+            {previewCaption !== '' && <span style={styles.previewCaption} data-arkme-sticker-preview-caption="true">{previewCaption}</span>}
+            {heroAnimationTierMeta !== undefined ? <span
+              style={styles.accentBadge}
+              title={`${heroAnimationTierMeta.label} · ${heroAnimationTierMeta.costHint}`}
+              data-arkme-sticker-animation-tier={heroAnimationTierMeta.tier}
+            >{tr(heroAnimationTierMeta.label)}</span>
+              : previewIsAnimated ? <span style={styles.badge}>{tr('动图')}</span> : null}
           </div>}
 
           {!isRevoked && <div style={styles.quickActions}>
@@ -795,6 +1275,44 @@ export function ArkmeStickerDetailModal({
               data-arkme-sticker-forward-btn="true"
               onClick={onForward}
             >{tr('转发')}</button>}
+            {canUpgradeSelectedSticker && <button
+              type="button"
+              style={styles.upgradeBtn}
+              aria-expanded={upgradeChooserOpen}
+              aria-haspopup="menu"
+              data-arkme-sticker-upgrade-animated-btn="true"
+              onClick={() => { setUpgradeChooserOpen(value => !value) }}
+            >{tr('✨ 升级动态')}</button>}
+          </div>}
+
+          {canUpgradeSelectedSticker && selectedItem !== undefined && upgradeChooserOpen && <div
+            role="menu"
+            aria-label={tr('选择动态升级档位')}
+            style={styles.upgradePopover}
+            data-arkme-sticker-upgrade-chooser="true"
+          >
+            <div style={styles.upgradePopoverHeader}>
+              <span>{tr('选择动效档位（升级「{v0}」）', { v0: selectedItem.caption.trim() || selectedItem.sticker_id })}</span>
+              <button
+                type="button"
+                style={{ ...styles.secondaryBtn, padding: '2px 8px', fontSize: 11 }}
+                onClick={() => { setUpgradeChooserOpen(false) }}
+              >{tr('收起')}</button>
+            </div>
+            {STICKER_ANIMATION_TIERS.map(option => <button
+              key={option.tier}
+              type="button"
+              role="menuitem"
+              style={{ ...styles.upgradeOptionBtn, ...(option.recommended ? styles.upgradeOptionRecommended : {}) }}
+              data-arkme-upgrade-tier-option={option.tier}
+              onClick={() => { triggerUpgradeWorkshop(selectedItem, option.tier) }}
+            >
+              <div>
+                <div style={styles.upgradeOptionTitle}>{tr(option.upgradeTitle)}</div>
+                <div style={styles.upgradeOptionMeta}>{tr(option.upgradeSummary)}</div>
+              </div>
+              <span style={option.recommended ? styles.accentBadge : styles.badge}>{tr(option.label)}</span>
+            </button>)}
           </div>}
         </div>
 
@@ -804,6 +1322,72 @@ export function ArkmeStickerDetailModal({
         {loading && <div role="status" style={styles.noticeBanner}>{tr('正在加载套包信息…')}</div>}
 
         {!loading && isFullMode && activeDetail !== undefined && activeDetail.manifest !== undefined && <>
+          {showAuthorDraftBanner && <div
+            role="status"
+            style={styles.draftBanner}
+            data-arkme-sticker-draft-banner="true"
+            data-arkme-sticker-draft-version={effectiveDraftVersion}
+            data-arkme-sticker-draft-status={effectiveDraftReviewStatus}
+            data-arkme-sticker-draft-viewing={isViewingDraft ? 'true' : 'false'}
+          >
+            <div style={styles.draftBannerHeader}>
+              <span style={styles.draftBannerTitle}>
+                {isViewingDraft
+                  ? tr('正在预览草稿 v{v0} · {v1}', {
+                    v0: effectiveDraftVersion,
+                    v1: tr(getStickerPackDraftReviewStatusLabel(effectiveDraftReviewStatus)),
+                  })
+                  : tr('草稿 v{v0} · {v1}', {
+                    v0: effectiveDraftVersion,
+                    v1: tr(getStickerPackDraftReviewStatusLabel(effectiveDraftReviewStatus)),
+                  })}
+              </span>
+              <div style={styles.draftBannerActions}>
+                {canToggleDraftView && <button
+                  type="button"
+                  style={styles.secondaryBtn}
+                  data-arkme-sticker-draft-toggle-btn="true"
+                  onClick={handleToggleDraftPreview}
+                >{isViewingDraft ? tr('返回线上版') : tr('预览草稿')}</button>}
+                {canSubmitDraftForReview && <button
+                  type="button"
+                  style={styles.primaryBtn}
+                  data-arkme-sticker-draft-submit-btn="true"
+                  onClick={openDraftReviewConfirm}
+                >{tr('提交草稿审核')}</button>}
+              </div>
+            </div>
+            <div style={styles.draftBannerSubtext}>
+              {tr('不影响线上公开版，过审后自动切换')}
+            </div>
+          </div>}
+
+          {isStalePromotedLiveContent && <div
+            role="status"
+            style={styles.draftBanner}
+            data-arkme-sticker-promoted-stale-banner="true"
+            data-arkme-live-version={liveVersionFromDetail}
+            data-arkme-loaded-version={currentVersion}
+          >
+            <div style={styles.draftBannerHeader}>
+              <span style={styles.draftBannerTitle}>
+                {tr('线上公开版已切换至 v{v0}（当前展示旧版 v{v1} 内容）', {
+                  v0: liveVersionFromDetail,
+                  v1: currentVersion,
+                })}
+              </span>
+              <button
+                type="button"
+                style={styles.primaryBtn}
+                data-arkme-sticker-promoted-retry-btn="true"
+                onClick={() => {
+                  setActivePackVersion(liveVersionFromDetail)
+                  setDetailReloadNonce(value => value + 1)
+                }}
+              >{tr('刷新新版')}</button>
+            </div>
+          </div>}
+
           <div style={styles.packHeaderCard} data-arkme-sticker-pack-header="true">
             <div style={styles.packHeaderLeft}>
               {coverUrl !== undefined && <img src={coverUrl} alt="" style={styles.packCover} />}
@@ -813,6 +1397,7 @@ export function ArkmeStickerDetailModal({
                   <span style={styles.badge}>{packModeLabel(activeDetail.manifest.pack_mode, items.length)}</span>
                   <span style={styles.accentBadge}>{tr('AI 创作')}</span>
                   {activeDetail.visibility === 'private' && <span style={styles.badge}>{tr('私有')}</span>}
+                  {isViewingDraft && <span style={styles.accentBadge} data-arkme-sticker-draft-preview-badge="true">{tr('草稿预览')}</span>}
                 </div>
               </div>
             </div>
@@ -838,6 +1423,7 @@ export function ArkmeStickerDetailModal({
             {...(activeDetail.subscriber_count === undefined ? {} : { subscriberCount: activeDetail.subscriber_count })}
             onAuthorClick={handleAuthorClick}
             onDerivedParentClick={derived => {
+              setDraftContext(undefined)
               setActivePackId(derived.parent_id)
               setActivePackVersion(derived.parent_version)
               setSelectedStickerId('')
@@ -870,6 +1456,7 @@ export function ArkmeStickerDetailModal({
                   type="button"
                   style={styles.authorWorkItem}
                   onClick={() => {
+                    setDraftContext(undefined)
                     setActivePackId(item.pack_id)
                     setActivePackVersion(item.version ?? '')
                     setSelectedStickerId('')
@@ -884,7 +1471,6 @@ export function ArkmeStickerDetailModal({
             <div style={styles.gridSectionTitle}>{tr('整套表情预览（点击切换大图）')}</div>
             <div style={styles.packGrid} data-arkme-sticker-pack-grid="true">
               {items.map(item => {
-                const thumb = safeStickerUrl(item.thumb_url) ?? safeStickerUrl(item.preview_url)
                 const selected = item.sticker_id === selectedItem?.sticker_id
                 return <button
                   key={item.sticker_id}
@@ -892,73 +1478,140 @@ export function ArkmeStickerDetailModal({
                   style={{ ...styles.packCell, ...(selected ? styles.packCellSelected : {}) }}
                   data-arkme-sticker-grid-item={item.sticker_id}
                   aria-pressed={selected}
+                  onMouseEnter={() => { setHoveredGridStickerId(item.sticker_id) }}
+                  onMouseLeave={() => { setHoveredGridStickerId(current => current === item.sticker_id ? '' : current) }}
+                  onFocus={() => { setHoveredGridStickerId(item.sticker_id) }}
+                  onBlur={() => { setHoveredGridStickerId(current => current === item.sticker_id ? '' : current) }}
                   onClick={() => {
                     setSelectedStickerId(item.sticker_id)
                     setFavoriteState('idle')
                   }}
                 >
-                  {thumb !== undefined ? <img
-                    src={thumb}
+                  <ArkmeStickerMedia
+                    isAnimated={item.is_animated}
+                    thumbUrl={safeStickerMediaUrl(item.thumb_url)}
+                    previewUrl={safeStickerMediaUrl(item.preview_url)}
+                    playAnimation={false}
+                    animateOnHover
+                    hovered={hoveredGridStickerId === item.sticker_id}
+                    showAnimatedBadge
                     alt={item.caption || item.sticker_id}
-                    draggable={false}
-                    style={styles.packCellImg}
-                  /> : <span style={styles.badge}>{item.sticker_id}</span>}
+                    style={{ width: 68, height: 68 }}
+                    imgStyle={styles.packCellImg}
+                    imgDataAttrs={{ 'data-arkme-sticker-grid-image': item.sticker_id }}
+                    fallback={<span style={styles.badge}>{item.sticker_id}</span>}
+                  />
                   <span style={styles.packCellCaption}>{item.caption || item.sticker_id}</span>
                 </button>
               })}
             </div>
           </div>
 
-          {activeDetail.is_author && manageOpen && <div style={styles.authorPanel} data-arkme-sticker-author-visibility-panel="true">
-            <strong style={{ fontSize: 13 }}>{tr('上架 / 下架管理')}</strong>
-            <label style={styles.checkboxRow}>
-              <input
-                type="checkbox"
-                checked={editPromptVisible}
-                data-arkme-author-prompt-visible-toggle="true"
-                onChange={event => { setEditPromptVisible(event.target.checked) }}
-              />
-              <span>{tr('公开展示创作提示词（关闭后他人仅看到风格标签与模型信息）')}</span>
-            </label>
-            {editPromptVisible && <textarea
-              aria-label={tr('公开提示词')}
-              rows={3}
-              value={editPrompt}
-              style={styles.input}
-              onChange={event => { setEditPrompt(event.target.value) }}
-            />}
-            {activeDetail.visibility !== 'public' ? <>
-              <label style={styles.checkboxRow}>
-                <input
-                  type="checkbox"
-                  checked={portraitConfirmed}
-                  data-arkme-author-portrait-confirm="true"
-                  onChange={event => { setPortraitConfirmed(event.target.checked) }}
-                />
-                <span>{tr('我确认本套表情包不含未经授权的他人肖像或侵权内容，公开后允许其他用户在聊天中查看与使用')}</span>
-              </label>
-              <button
-                type="button"
-                style={{ ...styles.primaryBtn, opacity: !portraitConfirmed || visibilityBusy ? 0.5 : 1 }}
-                disabled={!portraitConfirmed || visibilityBusy}
-                data-arkme-author-publish-btn="true"
-                onClick={() => { void handleVisibilitySubmit('public') }}
-              >{visibilityBusy ? tr('提交审核中…') : tr('提交审核并公开上架')}</button>
-            </> : <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                style={styles.secondaryBtn}
-                disabled={visibilityBusy}
-                data-arkme-author-unpublish-btn="true"
-                onClick={() => { void handleVisibilitySubmit('private') }}
-              >{visibilityBusy ? tr('处理中…') : tr('下架为私有')}</button>
-            </div>}
-            {visibilityResult?.rejected_sticker_ids && visibilityResult.rejected_sticker_ids.length > 0 && (
-              <div style={styles.errorBanner}>
-                {tr('未通过审核的贴纸：{v0}', { v0: visibilityResult.rejected_sticker_ids.join('、') })}
-              </div>
-            )}
-          </div>}
+          {activeDetail.is_author && manageOpen && (() => {
+            const isDraftPublishMode = manageTargetVersion !== undefined && manageTargetVersion !== ''
+            const effectiveManageTargetVersion = isDraftPublishMode
+              ? manageTargetVersion
+              : activeDetail.visibility === 'public'
+                ? (liveVersionFromDetail || samePackDraftCtx?.liveVersion || activeDetail.version?.trim() || '1.0.0')
+                : (activeDetail.version?.trim() || '1.0.0')
+            const isUnpublishingDifferentLiveVersion = !isDraftPublishMode
+              && activeDetail.visibility === 'public'
+              && currentVersion !== ''
+              && effectiveManageTargetVersion !== currentVersion
+            const draftRecipeReady = isDraftPublishMode
+              ? (isViewingDraft || draftRecipeLoadedVersion === effectiveManageTargetVersion)
+              : !isUnpublishingDifferentLiveVersion
+            return <div
+              style={styles.authorPanel}
+              data-arkme-sticker-author-visibility-panel="true"
+              data-arkme-author-target-version={effectiveManageTargetVersion}
+            >
+              <strong style={{ fontSize: 13 }}>
+                {isDraftPublishMode
+                  ? tr('提交草稿审核（v{v0}）', { v0: effectiveManageTargetVersion })
+                  : tr('上架 / 下架管理')}
+              </strong>
+              {isDraftPublishMode && <div style={styles.noticeBanner}>
+                {tr('草稿 v{v0} 审核期间不影响线上公开版，过审后将自动切换上线', { v0: effectiveManageTargetVersion })}
+              </div>}
+              {isDraftPublishMode && draftRecipeLoading ? (
+                <div role="status" style={styles.noticeBanner} data-arkme-author-draft-recipe-loading="true">
+                  {tr('正在读取草稿 v{v0} 的公开提示词配置…', { v0: effectiveManageTargetVersion })}
+                </div>
+              ) : isUnpublishingDifferentLiveVersion ? (
+                <div style={styles.noticeBanner} data-arkme-author-live-unpublish-notice="true">
+                  {isViewingDraft
+                    ? tr('当前处于草稿预览，下架将作用于线上公开版 v{v0}（不会覆盖线上版提示词配置）', { v0: effectiveManageTargetVersion })
+                    : tr('当前页面展示的是旧版 v{v0} 内容，下架将作用于线上公开版 v{v1}（不会覆盖线上版提示词配置）', {
+                      v0: currentVersion,
+                      v1: effectiveManageTargetVersion,
+                    })}
+                </div>
+              ) : draftRecipeReady ? <>
+                <label style={styles.checkboxRow}>
+                  <input
+                    type="checkbox"
+                    checked={editPromptVisible}
+                    data-arkme-author-prompt-visible-toggle="true"
+                    onChange={event => {
+                      promptEditedRef.current = true
+                      setEditPromptVisible(event.target.checked)
+                    }}
+                  />
+                  <span>{tr('公开展示创作提示词（关闭后他人仅看到风格标签与模型信息）')}</span>
+                </label>
+                {editPromptVisible && <textarea
+                  aria-label={tr('公开提示词')}
+                  rows={3}
+                  value={editPrompt}
+                  style={styles.input}
+                  onChange={event => {
+                    promptEditedRef.current = true
+                    setEditPrompt(event.target.value)
+                  }}
+                />}
+              </> : (
+                <div style={styles.noticeBanner} data-arkme-author-draft-recipe-preserved="true">
+                  {tr('未能读取草稿提示词配置，提交审核时将保留草稿原有提示词设置')}
+                </div>
+              )}
+              {isDraftPublishMode || activeDetail.visibility !== 'public' ? <>
+                <label style={styles.checkboxRow}>
+                  <input
+                    type="checkbox"
+                    checked={portraitConfirmed}
+                    data-arkme-author-portrait-confirm="true"
+                    onChange={event => { setPortraitConfirmed(event.target.checked) }}
+                  />
+                  <span>{tr('我确认本套表情包不含未经授权的他人肖像或侵权内容，公开后允许其他用户在聊天中查看与使用')}</span>
+                </label>
+                <button
+                  type="button"
+                  style={{ ...styles.primaryBtn, opacity: !portraitConfirmed || visibilityBusy || (isDraftPublishMode && draftRecipeLoading) ? 0.5 : 1 }}
+                  disabled={!portraitConfirmed || visibilityBusy || (isDraftPublishMode && draftRecipeLoading)}
+                  data-arkme-author-publish-btn="true"
+                  onClick={() => { void handleVisibilitySubmit('public', isDraftPublishMode ? effectiveManageTargetVersion : undefined) }}
+                >{visibilityBusy
+                  ? tr('提交审核中…')
+                  : isDraftPublishMode
+                    ? tr('确认并提交草稿 v{v0} 审核', { v0: effectiveManageTargetVersion })
+                    : tr('提交审核并公开上架')}</button>
+              </> : <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  style={styles.secondaryBtn}
+                  disabled={visibilityBusy}
+                  data-arkme-author-unpublish-btn="true"
+                  onClick={() => { void handleVisibilitySubmit('private') }}
+                >{visibilityBusy ? tr('处理中…') : tr('下架为私有')}</button>
+              </div>}
+              {visibilityResult?.rejected_sticker_ids && visibilityResult.rejected_sticker_ids.length > 0 && (
+                <div style={styles.errorBanner}>
+                  {tr('未通过审核的贴纸：{v0}', { v0: visibilityResult.rejected_sticker_ids.join('、') })}
+                </div>
+              )}
+            </div>
+          })()}
         </>}
 
         {!loading && !isFullMode && !isRevoked && <div style={styles.noticeBanner} data-arkme-sticker-degraded-hint="true">
@@ -980,7 +1633,20 @@ export function ArkmeStickerDetailModal({
             type="button"
             style={styles.primaryBtn}
             data-arkme-sticker-author-manage-btn="true"
-            onClick={() => { setManageOpen(value => !value) }}
+            onClick={() => {
+              draftRecipeAbortRef.current?.abort()
+              setDraftRecipeLoading(false)
+              setDraftRecipeLoadedVersion(undefined)
+              promptEditedRef.current = false
+              if (manageOpen && manageTargetVersion === undefined) {
+                setManageOpen(false)
+              } else {
+                setEditPromptVisible(activeDetail.creation_provenance?.public_recipe?.visible !== false)
+                setEditPrompt(activeDetail.creation_provenance?.public_recipe?.prompt ?? '')
+                setManageTargetVersion(undefined)
+                setManageOpen(true)
+              }
+            }}
           >{activeDetail.visibility === 'public' ? tr('上下架管理') : tr('上架到表情包市场')}</button>
         </> : <button
           type="button"

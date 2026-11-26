@@ -51,6 +51,21 @@ export class StickerPackService {
     return sanitizeStickerPackDetailResponse(raw)
   }
 
+  async getStickerPackDetail(
+    packId: string,
+    options?: { packVersion?: string },
+    signal?: AbortSignal,
+  ): Promise<StickerPackDetailResponse> {
+    const packVersion = trimmed(options?.packVersion)
+    return await this.detail(
+      {
+        pack_id: packId,
+        ...(packVersion === '' ? {} : { pack_version: packVersion }),
+      },
+      signal,
+    )
+  }
+
   async marketList(
     request: StickerPackMarketListRequest = {},
     signal?: AbortSignal,
@@ -125,6 +140,36 @@ export class StickerPackService {
       },
       signal,
       { lane: 'write' },
+    )
+  }
+
+  async updateStickerPackVisibility(
+    packId: string,
+    targetVisibility: 'public' | 'private',
+    options: {
+      targetVersion: string
+      name?: string
+      description?: string
+      publicRecipeVisible?: boolean
+      publicRecipePrompt?: string
+      portraitRightsConfirmed?: boolean
+    },
+    signal?: AbortSignal,
+  ): Promise<StickerPackVisibilityUpdateResponse> {
+    return await this.visibilityUpdate(
+      {
+        pack_id: packId,
+        target_version: options.targetVersion,
+        target_visibility: targetVisibility,
+        ...(options.name === undefined ? {} : { name: options.name }),
+        ...(options.description === undefined ? {} : { description: options.description }),
+        ...(options.publicRecipeVisible === undefined ? {} : { public_recipe_visible: options.publicRecipeVisible }),
+        ...(options.publicRecipePrompt === undefined ? {} : { public_recipe_prompt: options.publicRecipePrompt }),
+        ...(options.portraitRightsConfirmed === undefined
+          ? {}
+          : { portrait_rights_confirmed: options.portraitRightsConfirmed }),
+      },
+      signal,
     )
   }
 

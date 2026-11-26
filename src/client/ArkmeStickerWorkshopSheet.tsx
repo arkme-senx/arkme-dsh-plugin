@@ -1,8 +1,11 @@
-import { useEffect, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import type {
-  StickerWorkshopStarterChipId,
-  StickerWorkshopStarterContext,
+import {
+  buildStickerUpgradeStarterPrompt,
+  getStickerAnimationTierMeta,
+  type StickerWorkshopStarterChipId,
+  type StickerWorkshopStarterContext,
+  type StickerWorkshopUpgradeTarget,
 } from '../sticker-pack-contract.js'
 import { callArkme } from './api.js'
 import { stageInitialArkoThreadPrompt } from './ArkmeArkoThreadPane.js'
@@ -37,12 +40,42 @@ export const STICKER_WORKSHOP_STARTER_CHIPS: readonly StickerWorkshopStarterChip
   },
 ] as const
 
+export const STICKER_WORKSHOP_AUTHOR_EDIT_CHIPS: readonly StickerWorkshopStarterChip[] = [
+  {
+    id: 'author_add_four_stickers',
+    label: '补画 4 张新表情',
+    description: '沿用当前主角与画风，为套包补充 4 张新聊天表情',
+  },
+  {
+    id: 'author_upgrade_static_to_animated',
+    label: '把静态表情升级为动态',
+    description: '将静态贴纸升级为轻量微动效 / 4 帧手绘 / AI 动态',
+  },
+  {
+    id: 'author_edit_caption_or_redraw',
+    label: '改文案 / 重绘单张',
+    description: '修改指定贴纸配文，或保持画风重新绘制单张表情',
+  },
+] as const
+
 export function buildWorkshopStarterPrompt(
   chipId: StickerWorkshopStarterChipId,
   context: StickerWorkshopStarterContext,
 ): string {
   const refLabel = context.refPackName ? `《${context.refPackName}》` : '参考表情包'
   const styleSummary = context.styleTags.length > 0 ? `（风格：${context.styleTags.join('、')}）` : ''
+  if (chipId === 'author_add_four_stickers') {
+    return `帮我给表情包${refLabel}补画 4 张新表情，保持原有主角与画风${styleSummary}，新增配文为：`
+  }
+  if (chipId === 'author_upgrade_static_to_animated') {
+    if (context.upgradeTarget !== undefined) {
+      return buildStickerUpgradeStarterPrompt(context.upgradeTarget, context.refPackName)
+    }
+    return `帮我把表情包${refLabel}里的静态表情升级为动态，优先使用轻量微动效（免点数 · 约2秒），要升级的表情是：`
+  }
+  if (chipId === 'author_edit_caption_or_redraw') {
+    return `帮我修改表情包${refLabel}里的单张表情，保持原有画风${styleSummary}，需要改文案或重绘的表情是：`
+  }
   if (chipId === 'same_style_my_character') {
     return `帮我做一套 8 张的聊天表情包，套用${refLabel}的画风${styleSummary}，主角换成：`
   }
@@ -64,6 +97,12 @@ export function composeWorkshopSubmissionPrompt(
     lines.push(`[表情包工坊·修改已有套包] pack_id=${context.refPackId}${context.refPackName ? ` 名称=${context.refPackName}` : ''}`)
   } else if (context.refPackId) {
     lines.push(`[表情包工坊·同款灵感参考] ref_pack_id=${context.refPackId}${context.refPackName ? ` 参考套包=${context.refPackName}` : ''}`)
+  }
+  if (context.mode === 'author_edit' && context.upgradeTarget !== undefined) {
+    const target = context.upgradeTarget
+    lines.push(
+      `单张动效升级：pack_id=${target.packId} sticker_id=${target.stickerId}${target.caption ? ` caption=${target.caption}` : ''} animation_tier=${target.animationTier}`,
+    )
   }
   if (context.styleTags.length > 0) {
     lines.push(`参考风格标签：${context.styleTags.join('、')}`)
@@ -171,6 +210,23 @@ const styles: Record<string, CSSProperties> = {
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
   },
+  draftNoticeBanner: {
+    padding: '9px 12px',
+    borderRadius: 10,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.accentSoft,
+    color: arkmeTheme.text,
+    fontSize: 12,
+    lineHeight: '18px',
+  },
+  upgradeTargetRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+    fontSize: 12,
+    color: arkmeTheme.secondary,
+  },
   chipsSection: { display: 'flex', flexDirection: 'column', gap: 8 },
   chipsLabel: { fontSize: 12, fontWeight: 600, color: arkmeTheme.secondary },
   chipsList: { display: 'flex', flexWrap: 'wrap', gap: 8 },
@@ -248,6 +304,40 @@ export interface ArkmeStickerWorkshopSheetProps {
  * Opening or closing without sending creates ZERO server sessions and never
  * touches the user's current chat composer or Arko home draft.
  */
+function initialWorkshopDraft(context: StickerWorkshopStarterContext): string {
+  if (typeof context.initialPrompt === 'string' && context.initialPrompt.trim() !== '') {
+    return context.initialPrompt.trim()
+  }
+  if (context.mode === 'author_edit' && context.upgradeTarget !== undefined) {
+    return buildStickerUpgradeStarterPrompt(context.upgradeTarget, context.refPackName)
+  }
+  if (context.mode === 'author_edit' && context.refPackName) {
+    return `帮我修改表情包《${context.refPackName}》，我想要：`
+  }
+  return ''
+}
+
+function initialWorkshopChip(context: StickerWorkshopStarterContext): StickerWorkshopStarterChipId | undefined {
+  if (context.mode === 'author_edit' && context.upgradeTarget !== undefined) {
+    return 'author_upgrade_static_to_animated'
+  }
+  return undefined
+}
+
+function workshopContextIdentity(context: StickerWorkshopStarterContext): string {
+  return JSON.stringify([
+    context.mode,
+    context.refPackId ?? '',
+    context.refPackName ?? '',
+    context.refPackVisibility ?? '',
+    context.initialPrompt ?? '',
+    context.upgradeTarget?.packId ?? '',
+    context.upgradeTarget?.stickerId ?? '',
+    context.upgradeTarget?.caption ?? '',
+    context.upgradeTarget?.animationTier ?? '',
+  ])
+}
+
 export function ArkmeStickerWorkshopSheet({
   context,
   onClose,
@@ -256,14 +346,24 @@ export function ArkmeStickerWorkshopSheet({
 }: ArkmeStickerWorkshopSheetProps) {
   useArkmeLocale()
   const authSnapshot = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
-  const [selectedChip, setSelectedChip] = useState<StickerWorkshopStarterChipId | undefined>()
-  const [draft, setDraft] = useState(
-    context.mode === 'author_edit' && context.refPackName
-      ? `帮我修改表情包《${context.refPackName}》，我想要：`
-      : '',
+  const [selectedChip, setSelectedChip] = useState<StickerWorkshopStarterChipId | undefined>(() => initialWorkshopChip(context))
+  const [activeUpgradeTarget, setActiveUpgradeTarget] = useState<StickerWorkshopUpgradeTarget | undefined>(() =>
+    context.mode === 'author_edit' ? context.upgradeTarget : undefined,
   )
+  const [draft, setDraft] = useState(() => initialWorkshopDraft(context))
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+  const contextKey = workshopContextIdentity(context)
+  const prevContextKeyRef = useRef(contextKey)
+
+  useEffect(() => {
+    if (prevContextKeyRef.current === contextKey) return
+    prevContextKeyRef.current = contextKey
+    setSelectedChip(initialWorkshopChip(context))
+    setActiveUpgradeTarget(context.mode === 'author_edit' ? context.upgradeTarget : undefined)
+    setDraft(initialWorkshopDraft(context))
+    setError('')
+  }, [contextKey, context])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -274,10 +374,30 @@ export function ArkmeStickerWorkshopSheet({
     return () => { document.removeEventListener('keydown', onKeyDown) }
   }, [onClose, submitting])
 
+  const effectiveContext: StickerWorkshopStarterContext = (() => {
+    if (context.mode !== 'author_edit' || activeUpgradeTarget === undefined) {
+      if (context.upgradeTarget === undefined) return context
+      const { upgradeTarget: _dropped, ...rest } = context
+      return rest
+    }
+    return { ...context, upgradeTarget: activeUpgradeTarget }
+  })()
+
   const selectChip = (chipId: StickerWorkshopStarterChipId) => {
+    const nextUpgradeTarget = chipId === 'author_upgrade_static_to_animated' && context.mode === 'author_edit'
+      ? context.upgradeTarget
+      : undefined
+    const nextContext: StickerWorkshopStarterContext = nextUpgradeTarget === undefined
+      ? (() => {
+        if (context.upgradeTarget === undefined) return context
+        const { upgradeTarget: _dropped, ...rest } = context
+        return rest
+      })()
+      : { ...context, upgradeTarget: nextUpgradeTarget }
     setSelectedChip(chipId)
+    setActiveUpgradeTarget(nextUpgradeTarget)
     setError('')
-    setDraft(buildWorkshopStarterPrompt(chipId, context))
+    setDraft(buildWorkshopStarterPrompt(chipId, nextContext))
   }
 
   const submit = async () => {
@@ -285,10 +405,10 @@ export function ArkmeStickerWorkshopSheet({
     if (trimmed === '' || submitting) return
     setSubmitting(true)
     setError('')
-    const composedPrompt = composeWorkshopSubmissionPrompt(trimmed, context)
+    const composedPrompt = composeWorkshopSubmissionPrompt(trimmed, effectiveContext)
     try {
       if (onSubmitPrompt !== undefined) {
-        await onSubmitPrompt(composedPrompt, context)
+        await onSubmitPrompt(composedPrompt, effectiveContext)
         onClose()
         return
       }
@@ -321,12 +441,18 @@ export function ArkmeStickerWorkshopSheet({
   }
 
   const coverSrc = safeImageUrl(context.coverUrl)
+  const isAuthorEdit = context.mode === 'author_edit'
+  const showPublicDraftBanner = isAuthorEdit && context.refPackVisibility === 'public'
+  const upgradeTarget = isAuthorEdit ? activeUpgradeTarget : undefined
+  const upgradeTierMeta = getStickerAnimationTierMeta(upgradeTarget?.animationTier)
+  const visibleChips = isAuthorEdit ? STICKER_WORKSHOP_AUTHOR_EDIT_CHIPS : STICKER_WORKSHOP_STARTER_CHIPS
   const showRefCard = context.mode !== 'scratch' && (
     context.refPackName !== undefined
     || context.styleTags.length > 0
     || context.suggestedModels.length > 0
     || context.publicPrompt !== undefined
     || context.promptHiddenByAuthor === true
+    || upgradeTarget !== undefined
   )
 
   const content = <div
@@ -347,21 +473,36 @@ export function ArkmeStickerWorkshopSheet({
     >
       <header style={styles.header}>
         <div style={styles.titleWrap}>
-          <h2 style={styles.title}>{context.mode === 'author_edit' ? tr('✨ 改一改 / 补画表情') : tr('✨ 我也要做表情包')}</h2>
+          <h2 style={styles.title}>{isAuthorEdit ? tr('✨ 改一改 / 补画表情') : tr('✨ 我也要做表情包')}</h2>
           <span style={styles.subtitle}>{tr('独立工坊线程，不会打断当前聊天输入与 Arko 主对话；未发送关闭不留空会话')}</span>
         </div>
         <ArkmeCloseButton type="button" aria-label={tr('关闭工坊')} disabled={submitting} onClick={onClose} />
       </header>
 
       <div style={styles.body}>
+        {showPublicDraftBanner && <div role="status" style={styles.draftNoticeBanner} data-arkme-workshop-public-draft-banner="true">
+          {tr('当前编辑的是已公开套包：修改将保存在独立草稿版本，不影响线上公开版与已订阅用户；确认效果后再提交草稿审核，过审后自动切换。')}
+        </div>}
+
         {showRefCard && <div style={styles.refCard} data-arkme-workshop-reference-card="true">
           <div style={styles.refHeader}>
             {coverSrc !== undefined && <img src={coverSrc} alt="" style={styles.refCover} />}
             <div style={{ minWidth: 0 }}>
-              <div style={styles.refLabel}>{context.mode === 'author_edit' ? tr('正在编辑套包') : tr('参考灵感卡（已脱敏）')}</div>
+              <div style={styles.refLabel}>{isAuthorEdit ? tr('正在编辑套包') : tr('参考灵感卡（已脱敏）')}</div>
               {context.refPackName && <div style={styles.refTitle}>{context.refPackName}</div>}
             </div>
           </div>
+          {upgradeTarget !== undefined && <div
+            style={styles.upgradeTargetRow}
+            data-arkme-workshop-upgrade-target={upgradeTarget.stickerId}
+            data-arkme-workshop-upgrade-tier={upgradeTarget.animationTier}
+          >
+            <span style={styles.modelTag}>{tr('单张升级动态')}</span>
+            <span>{upgradeTarget.caption || upgradeTarget.stickerId}</span>
+            {upgradeTierMeta !== undefined && <span style={styles.tag}>
+              {tr('{v0} · {v1}', { v0: upgradeTierMeta.label, v1: upgradeTierMeta.costHint })}
+            </span>}
+          </div>}
           {(context.styleTags.length > 0 || context.suggestedModels.length > 0) && <div style={styles.tagRow}>
             {context.suggestedModels.map(model => <span key={`model:${model}`} style={styles.modelTag}>{model}</span>)}
             {context.styleTags.map(tag => <span key={`tag:${tag}`} style={styles.tag}>#{tag}</span>)}
@@ -374,9 +515,9 @@ export function ArkmeStickerWorkshopSheet({
         </div>}
 
         <div style={styles.chipsSection}>
-          <span style={styles.chipsLabel}>{tr('快捷起步')}</span>
+          <span style={styles.chipsLabel}>{isAuthorEdit ? tr('作者快捷编辑') : tr('快捷起步')}</span>
           <div style={styles.chipsList}>
-            {STICKER_WORKSHOP_STARTER_CHIPS.map(chip => <button
+            {visibleChips.map(chip => <button
               key={chip.id}
               type="button"
               style={{ ...styles.chip, ...(selectedChip === chip.id ? styles.chipActive : {}) }}

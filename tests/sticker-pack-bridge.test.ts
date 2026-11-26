@@ -1,11 +1,18 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   buildStickerMetaWire,
+  buildStickerUpgradeStarterPrompt,
   countUnicodeRunes,
+  getStickerAnimationTierCostHint,
+  getStickerAnimationTierLabel,
+  getStickerAnimationTierMeta,
+  getStickerPackDraftReviewStatusLabel,
+  isUpgradeableStickerAnimationTier,
   isValidStickerCaption,
   normalizeStickerMeta,
   sanitizeStickerPackDetailResponse,
   sanitizeWorkshopLaunchPayload,
+  STICKER_ANIMATION_TIERS,
   utf8ByteLength,
   type StickerPackDetailResponse,
 } from '../src/sticker-pack-contract.js'
@@ -640,5 +647,179 @@ describe('StickerPackService bridge & sanitization', () => {
       renderRole: 1,
     })
     expect(blocks[1]).not.toHaveProperty('stickerMeta')
+  })
+
+  it('exposes animation tier labels, cost hints, and draft review status helpers', () => {
+    expect(STICKER_ANIMATION_TIERS.map(item => item.tier)).toEqual([
+      'light_motion',
+      'sprite_4frame',
+      'i2v_loop',
+    ])
+    expect(getStickerAnimationTierLabel('light_motion')).toBe('轻量动效')
+    expect(getStickerAnimationTierCostHint('light_motion')).toBe('免点数 · 约2秒')
+    expect(getStickerAnimationTierLabel('sprite_4frame')).toBe('4帧手绘')
+    expect(getStickerAnimationTierCostHint('sprite_4frame')).toBe('1张生图点数')
+    expect(getStickerAnimationTierLabel('i2v_loop')).toBe('AI动态')
+    expect(getStickerAnimationTierCostHint('i2v_loop')).toBe('图生视频点数')
+    expect(getStickerAnimationTierMeta('none')).toBeUndefined()
+    expect(getStickerAnimationTierMeta('unknown')).toBeUndefined()
+    expect(isUpgradeableStickerAnimationTier('light_motion')).toBe(true)
+    expect(isUpgradeableStickerAnimationTier('none')).toBe(false)
+
+    expect(getStickerPackDraftReviewStatusLabel('pending_review')).toBe('审核中')
+    expect(getStickerPackDraftReviewStatusLabel('rejected')).toBe('审核未通过')
+    expect(getStickerPackDraftReviewStatusLabel('approved')).toBe('已过审')
+    expect(getStickerPackDraftReviewStatusLabel('none')).toBe('待提审')
+    expect(getStickerPackDraftReviewStatusLabel(undefined)).toBe('待提审')
+  })
+
+  it('supports getStickerPackDetail with packVersion, parses author draft_version, strips non-author draft fields, and submits targetVersion', async () => {
+    const stickerPackPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/sticker-packs/detail') {
+        if (body.pack_id === 'stk-author-pub') {
+          return {
+            visibility_outcome: 'full',
+            pack_id: 'stk-author-pub',
+            version: body.pack_version === '1.1.0' ? '1.1.0' : '1.0.0',
+            live_public_version: '1.0.0',
+            draft_version: '1.1.0',
+            draft_review_status: 'none',
+            visibility: 'public',
+            status: 'active',
+            is_author: true,
+            is_subscribed: true,
+          }
+        }
+        return {
+          visibility_outcome: 'full',
+          pack_id: 'stk-other-pub',
+          version: '1.0.0',
+          draft_version: '1.2.0',
+          draft_review_status: 'pending_review',
+          visibility: 'public',
+          status: 'active',
+          is_author: false,
+          is_subscribed: false,
+        }
+      }
+      if (path === '/api/v1/sticker-packs/visibility/update') {
+        return {
+          pack_id: body.pack_id,
+          live_public_version: '1.0.0',
+          draft_version: body.target_version,
+          visibility: 'public',
+          review_status: 'pending_review',
+        }
+      }
+      throw new Error(`unexpected path: ${path}`)
+    })
+
+    const svc = new StickerPackService({ stickerPackPost } as never)
+
+    const authorLive = await svc.getStickerPackDetail('stk-author-pub')
+    expect(authorLive.version).toBe('1.0.0')
+    expect(authorLive.live_public_version).toBe('1.0.0')
+    expect(authorLive.draft_version).toBe('1.1.0')
+    expect(authorLive.draft_review_status).toBe('none')
+
+    const authorDraft = await svc.getStickerPackDetail('stk-author-pub', { packVersion: '1.1.0' })
+    expect(stickerPackPost).toHaveBeenCalledWith(
+      '/api/v1/sticker-packs/detail',
+      { pack_id: 'stk-author-pub', pack_version: '1.1.0' },
+      undefined,
+      { lane: 'interactive-read' },
+    )
+    expect(authorDraft.version).toBe('1.1.0')
+
+    // Non-author responses must strip draft_version & draft_review_status defensively
+    const nonAuthor = await svc.getStickerPackDetail('stk-other-pub')
+    expect(nonAuthor.draft_version).toBeUndefined()
+    expect(nonAuthor.draft_review_status).toBeUndefined()
+
+    // Submit draft version via updateStickerPackVisibility(..., { targetVersion })
+    const updated = await svc.updateStickerPackVisibility('stk-author-pub', 'public', {
+      targetVersion: '1.1.0',
+      publicRecipeVisible: true,
+      publicRecipePrompt: '橘猫打工人',
+      portraitRightsConfirmed: true,
+    })
+    expect(stickerPackPost).toHaveBeenCalledWith(
+      '/api/v1/sticker-packs/visibility/update',
+      expect.objectContaining({
+        pack_id: 'stk-author-pub',
+        target_version: '1.1.0',
+        target_visibility: 'public',
+        portrait_rights_confirmed: true,
+      }),
+      undefined,
+      { lane: 'write' },
+    )
+    expect(updated.review_status).toBe('pending_review')
+  })
+
+  it('builds structured single-item upgrade workshop payload only for authors', () => {
+    const authorDetail: StickerPackDetailResponse = {
+      visibility_outcome: 'full',
+      pack_id: 'stk-author-pack',
+      version: '1.0.0',
+      visibility: 'public',
+      status: 'active',
+      is_author: true,
+      is_subscribed: true,
+      manifest: {
+        format: 'arkme-sticker-pack',
+        format_version: 1,
+        name: '打工人橘猫',
+        pack_mode: 'static',
+        cover_sticker_id: 'item_01',
+        cover_file_asset_uid: 'asset_1',
+        white_stroke_enabled: true,
+        items: [],
+      },
+    }
+
+    const upgradeContext = sanitizeWorkshopLaunchPayload(authorDetail, {
+      authorEdit: true,
+      upgradeItem: {
+        stickerId: 'item_01',
+        caption: '收到',
+        animationTier: 'light_motion',
+      },
+    })
+    expect(upgradeContext).toMatchObject({
+      mode: 'author_edit',
+      lane: 'thread',
+      refPackId: 'stk-author-pack',
+      refPackName: '打工人橘猫',
+      refPackVisibility: 'public',
+      upgradeTarget: {
+        packId: 'stk-author-pack',
+        stickerId: 'item_01',
+        caption: '收到',
+        animationTier: 'light_motion',
+      },
+    })
+    expect(upgradeContext.initialPrompt).toBe(
+      buildStickerUpgradeStarterPrompt(upgradeContext.upgradeTarget!, '打工人橘猫'),
+    )
+    expect(upgradeContext.initialPrompt).toContain('item_01')
+    expect(upgradeContext.initialPrompt).toContain('light_motion')
+
+    // Non-author attempting authorEdit + upgradeItem is forced into reference mode without upgradeTarget
+    const nonAuthorAttempt = sanitizeWorkshopLaunchPayload(
+      { ...authorDetail, is_author: false },
+      {
+        authorEdit: true,
+        upgradeItem: {
+          stickerId: 'item_01',
+          caption: '收到',
+          animationTier: 'i2v_loop',
+        },
+      },
+    )
+    expect(nonAuthorAttempt.mode).toBe('reference')
+    expect(nonAuthorAttempt.upgradeTarget).toBeUndefined()
+    expect(nonAuthorAttempt.refPackVisibility).toBeUndefined()
+    expect(nonAuthorAttempt.initialPrompt).toBeUndefined()
   })
 })

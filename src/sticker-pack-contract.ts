@@ -79,6 +79,84 @@ export interface CreationProvenanceModelUsed {
 
 export type StickerPackMode = 'static' | 'animated' | 'mixed'
 export type StickerAnimationTier = 'none' | 'light_motion' | 'sprite_4frame' | 'i2v_loop'
+export type UpgradeableStickerAnimationTier = Exclude<StickerAnimationTier, 'none'>
+
+export interface StickerAnimationTierMeta {
+  tier: UpgradeableStickerAnimationTier
+  /** Concise tier badge shown on animated stickers / detail modal. */
+  label: string
+  /** Concise cost & latency hint for badges and tooltips. */
+  costHint: string
+  /** Full option title in the single-item upgrade-to-animated chooser. */
+  upgradeTitle: string
+  /** Detailed cost & recommendation hint in the chooser. */
+  upgradeSummary: string
+  recommended: boolean
+}
+
+export const STICKER_ANIMATION_TIERS: readonly StickerAnimationTierMeta[] = [
+  {
+    tier: 'light_motion',
+    label: '轻量动效',
+    costHint: '免点数 · 约2秒',
+    upgradeTitle: '轻量微动效',
+    upgradeSummary: '推荐 · 免点数 · 约 2 秒',
+    recommended: true,
+  },
+  {
+    tier: 'sprite_4frame',
+    label: '4帧手绘',
+    costHint: '1张生图点数',
+    upgradeTitle: '4 帧手绘动画',
+    upgradeSummary: '1 张生图点数',
+    recommended: false,
+  },
+  {
+    tier: 'i2v_loop',
+    label: 'AI动态',
+    costHint: '图生视频点数',
+    upgradeTitle: 'AI 电影级循环',
+    upgradeSummary: '图生视频点数',
+    recommended: false,
+  },
+] as const
+
+const STICKER_ANIMATION_TIER_MAP: Readonly<Record<UpgradeableStickerAnimationTier, StickerAnimationTierMeta>> = {
+  light_motion: STICKER_ANIMATION_TIERS[0]!,
+  sprite_4frame: STICKER_ANIMATION_TIERS[1]!,
+  i2v_loop: STICKER_ANIMATION_TIERS[2]!,
+}
+
+export function isUpgradeableStickerAnimationTier(
+  tier: string | undefined,
+): tier is UpgradeableStickerAnimationTier {
+  return tier === 'light_motion' || tier === 'sprite_4frame' || tier === 'i2v_loop'
+}
+
+export function getStickerAnimationTierMeta(
+  tier: string | undefined,
+): StickerAnimationTierMeta | undefined {
+  const normalized = typeof tier === 'string' ? tier.trim() : ''
+  if (!isUpgradeableStickerAnimationTier(normalized)) return undefined
+  return STICKER_ANIMATION_TIER_MAP[normalized]
+}
+
+export function getStickerAnimationTierLabel(tier: string | undefined): string | undefined {
+  return getStickerAnimationTierMeta(tier)?.label
+}
+
+export function getStickerAnimationTierCostHint(tier: string | undefined): string | undefined {
+  return getStickerAnimationTierMeta(tier)?.costHint
+}
+
+export function getStickerPackDraftReviewStatusLabel(status: string | undefined): string {
+  const normalized = typeof status === 'string' ? status.trim() : ''
+  if (normalized === 'pending_review') return '审核中'
+  if (normalized === 'rejected') return '审核未通过'
+  if (normalized === 'approved') return '已过审'
+  return '待提审'
+}
+
 export type StickerPackVisibility = 'private' | 'unlisted' | 'public'
 export type StickerPackStatus =
   | 'active'
@@ -189,6 +267,9 @@ export interface StickerPackDetailResponse {
   visibility_outcome: StickerPackVisibilityOutcome
   pack_id: string
   version?: string
+  live_public_version?: string
+  draft_version?: string
+  draft_review_status?: StickerPackReviewStatus | (string & {})
   visibility?: StickerPackVisibility
   status?: StickerPackStatus
   is_author: boolean
@@ -321,10 +402,23 @@ export interface StickerPackSendInput {
   representation?: TeamRepresentationSelection
 }
 
+export type StickerWorkshopAuthorEditChipId =
+  | 'author_add_four_stickers'
+  | 'author_upgrade_static_to_animated'
+  | 'author_edit_caption_or_redraw'
+
 export type StickerWorkshopStarterChipId =
   | 'same_style_my_character'
   | 'same_style_new_captions'
   | 'custom_from_scratch'
+  | StickerWorkshopAuthorEditChipId
+
+export interface StickerWorkshopUpgradeTarget {
+  packId: string
+  stickerId: string
+  caption?: string
+  animationTier: UpgradeableStickerAnimationTier
+}
 
 export interface StickerWorkshopStarterContext {
   mode: 'reference' | 'scratch' | 'author_edit'
@@ -336,6 +430,39 @@ export interface StickerWorkshopStarterContext {
   publicPrompt?: string
   suggestedModels: string[]
   promptHiddenByAuthor?: boolean
+  /** Visibility of the pack being edited in author_edit mode, used for isolated-draft reassurance. */
+  refPackVisibility?: StickerPackVisibility
+  /** Structured single-item upgrade-to-animated target (author_edit mode only). */
+  upgradeTarget?: StickerWorkshopUpgradeTarget
+  /** Optional deterministic prefilled starter prompt for workshop composer. */
+  initialPrompt?: string
+}
+
+export interface SanitizeWorkshopLaunchOptions {
+  authorEdit?: boolean
+  upgradeItem?: {
+    stickerId: string
+    caption?: string
+    animationTier: UpgradeableStickerAnimationTier
+  }
+}
+
+export function buildStickerUpgradeStarterPrompt(
+  target: StickerWorkshopUpgradeTarget,
+  packName?: string,
+): string {
+  const meta = getStickerAnimationTierMeta(target.animationTier)
+  const packLabel = asTrimmedString(packName) !== ''
+    ? `《${asTrimmedString(packName)}》`
+    : `（pack_id=${target.packId}）`
+  const captionText = asTrimmedString(target.caption)
+  const stickerLabel = captionText !== ''
+    ? `「${captionText}」（sticker_id=${target.stickerId}）`
+    : `${target.stickerId}（sticker_id=${target.stickerId}）`
+  const tierLabel = meta !== undefined
+    ? `【${meta.upgradeTitle}】（animation_tier=${meta.tier}，${meta.costHint}）`
+    : `（animation_tier=${target.animationTier}）`
+  return `请把表情包${packLabel}里的静态表情${stickerLabel}升级为动态表情，动效档位选择${tierLabel}，保持原有角色、画风与配文不变。`
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -475,8 +602,33 @@ export function sanitizeStickerPackDetailResponse(raw: StickerPackDetailResponse
         }
       })()
 
+  const rawWithAliases = raw as StickerPackDetailResponse & {
+    draftVersion?: unknown
+    draftReviewStatus?: unknown
+    livePublicVersion?: unknown
+  }
+  const {
+    draft_version: rawDraftVersion,
+    draft_review_status: rawDraftReviewStatus,
+    live_public_version: rawLivePublicVersion,
+    draftVersion: rawDraftVersionCamel,
+    draftReviewStatus: rawDraftReviewStatusCamel,
+    livePublicVersion: rawLivePublicVersionCamel,
+    ...restRaw
+  } = rawWithAliases
+
+  const draftVersion = asTrimmedString(rawDraftVersion ?? rawDraftVersionCamel)
+  const draftReviewStatus = asTrimmedString(rawDraftReviewStatus ?? rawDraftReviewStatusCamel)
+  const livePublicVersion = asTrimmedString(rawLivePublicVersion ?? rawLivePublicVersionCamel)
+
   return {
-    ...raw,
+    ...restRaw,
+    ...(livePublicVersion === '' ? {} : { live_public_version: livePublicVersion }),
+    // Draft metadata is strictly author-only; strip defensively for non-authors.
+    ...(raw.is_author && draftVersion !== '' ? { draft_version: draftVersion } : {}),
+    ...(raw.is_author && draftReviewStatus !== ''
+      ? { draft_review_status: draftReviewStatus as StickerPackReviewStatus }
+      : {}),
     ...(sanitizedProvenance === undefined ? {} : { creation_provenance: sanitizedProvenance }),
     ...(sanitizedWorkshop === undefined ? {} : { workshop_launch_payload: sanitizedWorkshop }),
   }
@@ -488,7 +640,7 @@ export function sanitizeStickerPackDetailResponse(raw: StickerPackDetailResponse
  */
 export function sanitizeWorkshopLaunchPayload(
   detail?: StickerPackDetailResponse,
-  options?: { authorEdit?: boolean },
+  options?: SanitizeWorkshopLaunchOptions,
 ): StickerWorkshopStarterContext {
   if (detail === undefined || detail.visibility_outcome !== 'full') {
     return {
@@ -521,9 +673,27 @@ export function sanitizeWorkshopLaunchPayload(
   const coverUrl = asTrimmedString(coverItem?.thumb_url) || asTrimmedString(coverItem?.preview_url)
   const refPackId = asTrimmedString(payload?.ref_pack_id) || asTrimmedString(clean.pack_id)
   const refPackName = asTrimmedString(payload?.ref_pack_name) || asTrimmedString(clean.manifest?.name)
+  const isAuthorEdit = options?.authorEdit === true && clean.is_author === true
+
+  let upgradeTarget: StickerWorkshopUpgradeTarget | undefined
+  let initialPrompt: string | undefined
+  if (isAuthorEdit && options?.upgradeItem !== undefined && refPackId !== '') {
+    const stickerId = asTrimmedString(options.upgradeItem.stickerId)
+    const animationTier = options.upgradeItem.animationTier
+    if (stickerId !== '' && isUpgradeableStickerAnimationTier(animationTier)) {
+      const caption = asTrimmedString(options.upgradeItem.caption)
+      upgradeTarget = {
+        packId: refPackId,
+        stickerId,
+        ...(caption === '' ? {} : { caption }),
+        animationTier,
+      }
+      initialPrompt = buildStickerUpgradeStarterPrompt(upgradeTarget, refPackName)
+    }
+  }
 
   return {
-    mode: options?.authorEdit && clean.is_author ? 'author_edit' : 'reference',
+    mode: isAuthorEdit ? 'author_edit' : 'reference',
     lane: 'thread',
     ...(refPackId === '' ? {} : { refPackId }),
     ...(refPackName === '' ? {} : { refPackName }),
@@ -532,5 +702,8 @@ export function sanitizeWorkshopLaunchPayload(
     ...(promptCandidate === '' ? {} : { publicPrompt: promptCandidate.slice(0, STICKER_PACK_PUBLIC_PROMPT_MAX_CHARS) }),
     suggestedModels: [...new Set(suggestedModels)],
     ...(recipeVisible ? {} : { promptHiddenByAuthor: true }),
+    ...(isAuthorEdit && clean.visibility !== undefined ? { refPackVisibility: clean.visibility } : {}),
+    ...(upgradeTarget === undefined ? {} : { upgradeTarget }),
+    ...(initialPrompt === undefined ? {} : { initialPrompt }),
   }
 }

@@ -9,7 +9,14 @@ import { ArkmeEmojiPicker } from '../src/client/ArkmeEmojiPicker.js'
 import { ArkmeMessageContent } from '../src/client/ArkmeRichContent.js'
 import { ArkmeStickerDetailModal } from '../src/client/ArkmeStickerDetailModal.js'
 import { ArkmeStickerMarketModal } from '../src/client/ArkmeStickerMarketModal.js'
-import { ArkmeStickerWorkshopSheet } from '../src/client/ArkmeStickerWorkshopSheet.js'
+import {
+  ArkmeStickerMedia,
+  resolveStickerMediaState,
+} from '../src/client/ArkmeStickerMedia.js'
+import {
+  ArkmeStickerWorkshopSheet,
+  composeWorkshopSubmissionPrompt,
+} from '../src/client/ArkmeStickerWorkshopSheet.js'
 import { arkmeStickerPackStore } from '../src/client/sticker-pack-store.js'
 
 const { callArkme } = vi.hoisted(() => ({ callArkme: vi.fn() }))
@@ -881,5 +888,1041 @@ describe('ArkmeStickerMarketModal & ArkmeStickerWorkshopSheet', () => {
       pack_version: '1.0.0',
     }, expect.any(AbortSignal))
     expect(renderer!.root.findByProps({ 'data-arkme-sticker-detail-modal': 'true' }).props['data-arkme-sticker-detail-mode']).toBe('full')
+  })
+})
+
+describe('ArkmeStickerMedia viewport, tab visibility, and hover playback optimization (T-M2-03)', () => {
+  it('resolves static, playing, and paused URLs across hero and dense-grid modes', () => {
+    // Hero animated: plays preview_url when visible, falls back to thumb_url offscreen or hidden
+    expect(resolveStickerMediaState({
+      isAnimated: true,
+      previewUrl: 'https://cdn.example.com/anim.webp',
+      thumbUrl: 'https://cdn.example.com/thumb.webp',
+      playAnimation: true,
+      animateOnHover: false,
+      inViewport: true,
+      pageVisible: true,
+      hoveredOrFocused: false,
+    })).toEqual({
+      src: 'https://cdn.example.com/anim.webp',
+      playback: 'playing',
+      shouldPlay: true,
+      pausedWithoutStaticFrame: false,
+    })
+
+    expect(resolveStickerMediaState({
+      isAnimated: true,
+      previewUrl: 'https://cdn.example.com/anim.webp',
+      thumbUrl: 'https://cdn.example.com/thumb.webp',
+      playAnimation: true,
+      animateOnHover: false,
+      inViewport: false,
+      pageVisible: true,
+      hoveredOrFocused: false,
+    })).toEqual({
+      src: 'https://cdn.example.com/thumb.webp',
+      playback: 'paused',
+      shouldPlay: false,
+      pausedWithoutStaticFrame: false,
+    })
+
+    expect(resolveStickerMediaState({
+      isAnimated: true,
+      previewUrl: 'https://cdn.example.com/anim.webp',
+      thumbUrl: undefined,
+      pausedFrameUrl: 'data:image/png;base64,AAAA',
+      playAnimation: true,
+      animateOnHover: false,
+      inViewport: true,
+      pageVisible: false,
+      hoveredOrFocused: false,
+    })).toEqual({
+      src: 'data:image/png;base64,AAAA',
+      playback: 'paused',
+      shouldPlay: false,
+      pausedWithoutStaticFrame: false,
+    })
+
+    // Paused animated sticker with NO static thumb & NO captured frame must NOT load animated preview URL (F4)
+    expect(resolveStickerMediaState({
+      isAnimated: true,
+      previewUrl: 'https://cdn.example.com/anim.webp',
+      thumbUrl: undefined,
+      pausedFrameUrl: undefined,
+      playAnimation: true,
+      animateOnHover: false,
+      inViewport: false,
+      pageVisible: true,
+      hoveredOrFocused: false,
+    })).toEqual({
+      src: undefined,
+      playback: 'paused',
+      shouldPlay: false,
+      pausedWithoutStaticFrame: true,
+    })
+
+    // Dense grid animated: static thumb by default, animates only while hovered/focused and visible
+    expect(resolveStickerMediaState({
+      isAnimated: true,
+      previewUrl: 'https://cdn.example.com/anim.webp',
+      thumbUrl: 'https://cdn.example.com/thumb.webp',
+      playAnimation: false,
+      animateOnHover: true,
+      inViewport: true,
+      pageVisible: true,
+      hoveredOrFocused: false,
+    })).toEqual({
+      src: 'https://cdn.example.com/thumb.webp',
+      playback: 'paused',
+      shouldPlay: false,
+      pausedWithoutStaticFrame: false,
+    })
+
+    expect(resolveStickerMediaState({
+      isAnimated: true,
+      previewUrl: 'https://cdn.example.com/anim.webp',
+      thumbUrl: 'https://cdn.example.com/thumb.webp',
+      playAnimation: false,
+      animateOnHover: true,
+      inViewport: true,
+      pageVisible: true,
+      hoveredOrFocused: true,
+    })).toEqual({
+      src: 'https://cdn.example.com/anim.webp',
+      playback: 'playing',
+      shouldPlay: true,
+      pausedWithoutStaticFrame: false,
+    })
+
+    // Static stickers keep static playback (HD preview in hero, thumb in dense grid)
+    expect(resolveStickerMediaState({
+      isAnimated: false,
+      previewUrl: 'https://cdn.example.com/full.webp',
+      thumbUrl: 'https://cdn.example.com/thumb.webp',
+      playAnimation: true,
+      animateOnHover: false,
+      inViewport: true,
+      pageVisible: true,
+      hoveredOrFocused: false,
+    })).toEqual({
+      src: 'https://cdn.example.com/full.webp',
+      playback: 'static',
+      shouldPlay: false,
+      pausedWithoutStaticFrame: false,
+    })
+  })
+
+  it('switches animated hero src on IntersectionObserver and document visibilityState changes, and animates grid items on hover', async () => {
+    let ioCallback: IntersectionObserverCallback | undefined
+    const observed = new Set<Element>()
+    const originalIO = globalThis.IntersectionObserver
+    const originalDocument = globalThis.document
+
+    class FakeIntersectionObserver {
+      constructor(cb: IntersectionObserverCallback) {
+        ioCallback = cb
+      }
+      observe(el: Element) { observed.add(el) }
+      unobserve(el: Element) { observed.delete(el) }
+      disconnect() { observed.clear() }
+      takeRecords() { return [] }
+      readonly root = null
+      readonly rootMargin = '48px'
+      readonly thresholds = [0]
+    }
+
+    const visibilityListeners = new Set<() => void>()
+    let fakeVisibilityState: DocumentVisibilityState = 'visible'
+    const fakeDocument = {
+      get visibilityState() { return fakeVisibilityState },
+      addEventListener(type: string, cb: () => void) {
+        if (type === 'visibilitychange') visibilityListeners.add(cb)
+      },
+      removeEventListener(type: string, cb: () => void) {
+        if (type === 'visibilitychange') visibilityListeners.delete(cb)
+      },
+    }
+
+    Object.defineProperty(globalThis, 'IntersectionObserver', {
+      value: FakeIntersectionObserver,
+      configurable: true,
+      writable: true,
+    })
+    Object.defineProperty(globalThis, 'document', {
+      value: fakeDocument,
+      configurable: true,
+      writable: true,
+    })
+
+    const fakeNode = {} as Element
+    try {
+      await act(async () => {
+        renderer = create(
+          <ArkmeStickerMedia
+            isAnimated
+            previewUrl="https://cdn.example.com/hero-anim.webp"
+            thumbUrl="https://cdn.example.com/hero-thumb.webp"
+            playAnimation
+            showAnimatedBadge={false}
+            alt="动图测试"
+            imgDataAttrs={{ 'data-test-hero-media': 'true' }}
+          />,
+          { createNodeMock: () => fakeNode },
+        )
+      })
+
+      const heroImg = () => renderer!.root.findByProps({ 'data-test-hero-media': 'true' })
+      expect(observed.has(fakeNode)).toBe(true)
+      expect(heroImg().props.src).toBe('https://cdn.example.com/hero-anim.webp')
+      expect(heroImg().props['data-arkme-sticker-playback']).toBe('playing')
+
+      // Scrolled offscreen -> pauses onto static thumb_url
+      await act(async () => {
+        ioCallback?.([{ target: fakeNode, isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
+      })
+      expect(heroImg().props.src).toBe('https://cdn.example.com/hero-thumb.webp')
+      expect(heroImg().props['data-arkme-sticker-playback']).toBe('paused')
+
+      // Scrolled back into viewport -> resumes animated preview_url
+      await act(async () => {
+        ioCallback?.([{ target: fakeNode, isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      })
+      expect(heroImg().props.src).toBe('https://cdn.example.com/hero-anim.webp')
+      expect(heroImg().props['data-arkme-sticker-playback']).toBe('playing')
+
+      // Tab hidden -> pauses onto static thumb_url
+      await act(async () => {
+        fakeVisibilityState = 'hidden'
+        for (const cb of visibilityListeners) cb()
+      })
+      expect(heroImg().props.src).toBe('https://cdn.example.com/hero-thumb.webp')
+      expect(heroImg().props['data-arkme-sticker-playback']).toBe('paused')
+
+      // Tab visible again -> resumes
+      await act(async () => {
+        fakeVisibilityState = 'visible'
+        for (const cb of visibilityListeners) cb()
+      })
+      expect(heroImg().props.src).toBe('https://cdn.example.com/hero-anim.webp')
+
+      await act(async () => { renderer!.unmount() })
+      renderer = undefined
+      expect(observed.size).toBe(0)
+
+      // Dense grid mode: crisp "动" badge, static thumb at rest, animates on hover
+      await act(async () => {
+        renderer = create(
+          <ArkmeStickerMedia
+            isAnimated
+            previewUrl="https://cdn.example.com/grid-anim.webp"
+            thumbUrl="https://cdn.example.com/grid-thumb.webp"
+            playAnimation={false}
+            animateOnHover
+            showAnimatedBadge
+            alt="网格动图"
+            imgDataAttrs={{ 'data-test-grid-media': 'true' }}
+          />,
+          { createNodeMock: () => fakeNode },
+        )
+      })
+
+      const wrapper = () => renderer!.root.findByProps({ 'data-arkme-sticker-media': 'true' })
+      const gridImg = () => renderer!.root.findByProps({ 'data-test-grid-media': 'true' })
+      expect(renderer!.root.findByProps({ 'data-arkme-sticker-animated-badge': 'true' }).props.children).toBe('动')
+      expect(gridImg().props.src).toBe('https://cdn.example.com/grid-thumb.webp')
+      expect(gridImg().props['data-arkme-sticker-playback']).toBe('paused')
+
+      await act(async () => { wrapper().props.onMouseEnter() })
+      expect(gridImg().props.src).toBe('https://cdn.example.com/grid-anim.webp')
+      expect(gridImg().props['data-arkme-sticker-playback']).toBe('playing')
+
+      await act(async () => { wrapper().props.onMouseLeave() })
+      expect(gridImg().props.src).toBe('https://cdn.example.com/grid-thumb.webp')
+      expect(gridImg().props['data-arkme-sticker-playback']).toBe('paused')
+
+      await act(async () => { renderer!.unmount() })
+      renderer = undefined
+
+      // F4 regression: animated sticker without thumb_url removes animated <img> when offscreen/hidden
+      await act(async () => {
+        renderer = create(
+          <ArkmeStickerMedia
+            isAnimated
+            previewUrl="https://cdn.example.com/no-thumb-anim.webp"
+            thumbUrl={undefined}
+            playAnimation
+            showAnimatedBadge={false}
+            alt="无缩略图动图"
+            imgDataAttrs={{ 'data-test-nothumb': 'true' }}
+          />,
+          { createNodeMock: () => fakeNode },
+        )
+      })
+      expect(renderer!.root.findByProps({ 'data-test-nothumb': 'true' }).type).toBe('img')
+      await act(async () => {
+        ioCallback?.([{ target: fakeNode, isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
+      })
+      const pausedPlaceholder = renderer!.root.findByProps({ 'data-arkme-sticker-paused-placeholder': 'true' })
+      expect(pausedPlaceholder.type).toBe('span')
+      expect(renderer!.root.findAllByType('img')).toHaveLength(0)
+
+      // Resume when scrolled back into view
+      await act(async () => {
+        ioCallback?.([{ target: fakeNode, isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      })
+      expect(renderer!.root.findByProps({ 'data-test-nothumb': 'true' }).type).toBe('img')
+
+      await act(async () => { renderer!.unmount() })
+      renderer = undefined
+
+      // F3 regression: single-URL and dual-URL failures exhaust into fallback and unsubscribe observer
+      const onError = vi.fn()
+      await act(async () => {
+        renderer = create(
+          <ArkmeStickerMedia
+            isAnimated
+            previewUrl="https://cdn.example.com/broken-anim.webp"
+            thumbUrl="https://cdn.example.com/broken-thumb.webp"
+            playAnimation
+            showAnimatedBadge={false}
+            alt="双失败测试"
+            imgDataAttrs={{ 'data-test-dual-fail': 'true' }}
+            fallback={<span data-test-fallback="true">加载失败占位</span>}
+            onError={onError}
+          />,
+          { createNodeMock: () => fakeNode },
+        )
+      })
+      expect(observed.size).toBe(1)
+      // 1st failure (preview fails -> falls back to thumb without invoking onError)
+      await act(async () => { renderer!.root.findByProps({ 'data-test-dual-fail': 'true' }).props.onError({}) })
+      expect(onError).not.toHaveBeenCalled()
+      expect(renderer!.root.findByProps({ 'data-test-dual-fail': 'true' }).props.src).toBe('https://cdn.example.com/broken-thumb.webp')
+      // 2nd failure (last URL fails -> invokes onError, renders fallback, and unsubscribes IO)
+      await act(async () => { renderer!.root.findByProps({ 'data-test-dual-fail': 'true' }).props.onError({}) })
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(renderer!.root.findByProps({ 'data-test-fallback': 'true' })).toBeDefined()
+      expect(renderer!.root.findAllByType('img')).toHaveLength(0)
+      expect(observed.size).toBe(0)
+    } finally {
+      if (renderer !== undefined) {
+        await act(async () => { renderer!.unmount() })
+        renderer = undefined
+      }
+      Object.defineProperty(globalThis, 'IntersectionObserver', {
+        value: originalIO,
+        configurable: true,
+        writable: true,
+      })
+      Object.defineProperty(globalThis, 'document', {
+        value: originalDocument,
+        configurable: true,
+        writable: true,
+      })
+    }
+  })
+
+  it('shows crisp "动" badge and hover-to-animate in Emoji Picker pack tray', async () => {
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'sticker-packs.subscriptions.list') return sampleSubscriptions
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeEmojiPicker
+        disabled={false}
+        scopeKey="group:1"
+        sourceRef="source:group:1"
+        stickerPacksEnabled
+        onSelect={() => undefined}
+      />)
+    })
+
+    await act(async () => { renderer!.root.findByProps({ 'aria-label': '选择表情' }).props.onClick() })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-pack-tab': 'stk-cat-ok' }).props.onClick() })
+
+    const animatedTile = renderer!.root.findByProps({ 'data-arkme-pack-sticker-id': 'item_02' })
+    const animatedImg = () => renderer!.root.findByProps({ 'data-arkme-pack-sticker-image': 'item_02' })
+    expect(animatedTile.findByProps({ 'data-arkme-sticker-animated-badge': 'true' }).props.children).toBe('动')
+    expect(animatedImg().props.src).toBe('https://cdn.example.com/cat-02-thumb.webp')
+    expect(animatedImg().props['data-arkme-sticker-playback']).toBe('paused')
+
+    await act(async () => { animatedTile.props.onMouseEnter() })
+    expect(animatedImg().props.src).toBe('https://cdn.example.com/cat-02.webp')
+    expect(animatedImg().props['data-arkme-sticker-playback']).toBe('playing')
+
+    await act(async () => { animatedTile.props.onMouseLeave() })
+    expect(animatedImg().props.src).toBe('https://cdn.example.com/cat-02-thumb.webp')
+  })
+})
+
+describe('Author draft_version preview/submit, tier badges, single-item upgrade & author workshop (T-M2-04)', () => {
+  const authorPublicLiveDetail: StickerPackDetailResponse = {
+    ...fullPackDetail,
+    is_author: true,
+    visibility: 'public',
+    version: '1.0.0',
+    live_public_version: '1.0.0',
+    draft_version: '1.1.0',
+    draft_review_status: 'none',
+    manifest: {
+      ...fullPackDetail.manifest!,
+      pack_mode: 'mixed',
+      items: [
+        fullPackDetail.manifest!.items[0]!,
+        {
+          ...fullPackDetail.manifest!.items[1]!,
+          is_animated: true,
+          animation_tier: 'sprite_4frame',
+        },
+      ],
+    },
+  }
+
+  const authorPublicDraftDetail: StickerPackDetailResponse = {
+    ...authorPublicLiveDetail,
+    version: '1.1.0',
+    // Simulate a draft detail response that omits draft_version to verify remembered context
+    draft_version: undefined,
+    draft_review_status: undefined,
+    manifest: {
+      ...authorPublicLiveDetail.manifest!,
+      name: '打工人橘猫（草稿版）',
+    },
+  }
+
+  it('displays draft banner, switches between draft preview and live public version, and submits draft_version for audit', async () => {
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        return params?.pack_version === '1.1.0' ? authorPublicDraftDetail : authorPublicLiveDetail
+      }
+      if (operation === 'sticker-packs.visibility.update') {
+        return {
+          pack_id: 'stk-cat-ok',
+          live_public_version: '1.0.0',
+          draft_version: '1.1.0',
+          visibility: 'public',
+          review_status: 'pending_review',
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+
+    // Live view shows draft banner with 待提审, 预览草稿, 提交草稿审核
+    const draftBanner = () => renderer!.root.findByProps({ 'data-arkme-sticker-draft-banner': 'true' })
+    expect(draftBanner().props['data-arkme-sticker-draft-version']).toBe('1.1.0')
+    expect(draftBanner().props['data-arkme-sticker-draft-status']).toBe('none')
+    expect(draftBanner().props['data-arkme-sticker-draft-viewing']).toBe('false')
+    const initialJson = JSON.stringify(renderer!.toJSON())
+    expect(initialJson).toContain('草稿 v1.1.0 · 待提审')
+    expect(initialJson).toContain('不影响线上公开版，过审后自动切换')
+
+    // Click "预览草稿" -> reloads with pack_version: '1.1.0'
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-toggle-btn': 'true' }).props.onClick() })
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.detail', {
+      pack_id: 'stk-cat-ok',
+      pack_version: '1.1.0',
+    }, expect.any(AbortSignal))
+    expect(draftBanner().props['data-arkme-sticker-draft-viewing']).toBe('true')
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-draft-toggle-btn': 'true' }).props.children).toBe('返回线上版')
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-draft-preview-badge': 'true' })).toBeDefined()
+
+    // Click "返回线上版" -> clears pack_version to return to live public version
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-toggle-btn': 'true' }).props.onClick() })
+    const detailCalls = callArkme.mock.calls.filter(call => call[0] === 'sticker-packs.detail')
+    expect(detailCalls[detailCalls.length - 1]?.[1]).toEqual({ pack_id: 'stk-cat-ok' })
+    expect(draftBanner().props['data-arkme-sticker-draft-viewing']).toBe('false')
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-draft-toggle-btn': 'true' }).props.children).toBe('预览草稿')
+
+    // Click "提交草稿审核" -> opens compliance dialog targeting targetVersion = '1.1.0'
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-submit-btn': 'true' }).props.onClick() })
+    const panel = renderer!.root.findByProps({ 'data-arkme-sticker-author-visibility-panel': 'true' })
+    expect(panel.props['data-arkme-author-target-version']).toBe('1.1.0')
+    expect(renderer!.root.findByProps({ 'data-arkme-author-publish-btn': 'true' }).props.disabled).toBe(true)
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-portrait-confirm': 'true' }).props.onChange({ target: { checked: true } })
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-publish-btn': 'true' }).props.onClick()
+    })
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.visibility.update', expect.objectContaining({
+      pack_id: 'stk-cat-ok',
+      target_version: '1.1.0',
+      target_visibility: 'public',
+      portrait_rights_confirmed: true,
+    }))
+
+    // After pending_review response, draft status transitions to 审核中 and hides 提交草稿审核
+    expect(draftBanner().props['data-arkme-sticker-draft-status']).toBe('pending_review')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-draft-submit-btn': 'true' })).toHaveLength(0)
+  })
+
+  it('loads target draft recipe (and omits recipe on load failure) instead of submitting live version prompt (R1-F1 regression)', async () => {
+    const liveWithLivePrompt: StickerPackDetailResponse = {
+      ...authorPublicLiveDetail,
+      creation_provenance: {
+        ...authorPublicLiveDetail.creation_provenance!,
+        public_recipe: {
+          visible: true,
+          prompt: 'LIVE_VERSION_1_0_PROMPT',
+          style_tags: ['萌宠'],
+        },
+      },
+    }
+    const draftWithDifferentRecipe: StickerPackDetailResponse = {
+      ...authorPublicDraftDetail,
+      creation_provenance: {
+        ...authorPublicLiveDetail.creation_provenance!,
+        public_recipe: {
+          visible: false,
+          prompt: 'DRAFT_1_1_PRIVATE_PROMPT',
+          style_tags: ['萌宠'],
+        },
+      },
+    }
+
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        return params?.pack_version === '1.1.0' ? draftWithDifferentRecipe : liveWithLivePrompt
+      }
+      if (operation === 'sticker-packs.visibility.update') {
+        return {
+          pack_id: 'stk-cat-ok',
+          live_public_version: '1.0.0',
+          draft_version: '1.1.0',
+          visibility: 'public',
+          review_status: 'pending_review',
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+
+    // Open draft submission directly from live 1.0.0 view
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-submit-btn': 'true' }).props.onClick() })
+    // Must load draft 1.1.0's own visible=false setting instead of live 1.0.0's visible=true prompt
+    expect(renderer!.root.findByProps({ 'data-arkme-author-prompt-visible-toggle': 'true' }).props.checked).toBe(false)
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-portrait-confirm': 'true' }).props.onChange({ target: { checked: true } })
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-publish-btn': 'true' }).props.onClick()
+    })
+
+    const submitCall = callArkme.mock.calls.find(call => call[0] === 'sticker-packs.visibility.update')
+    expect(submitCall?.[1]).toMatchObject({
+      pack_id: 'stk-cat-ok',
+      target_version: '1.1.0',
+      target_visibility: 'public',
+      public_recipe_visible: false,
+      portrait_rights_confirmed: true,
+    })
+    expect(submitCall?.[1]).not.toHaveProperty('public_recipe_prompt')
+    expect(JSON.stringify(submitCall?.[1])).not.toContain('LIVE_VERSION_1_0_PROMPT')
+
+    // Case 2: if loading draft recipe fails, submission omits optional recipe fields entirely
+    await act(async () => { renderer!.unmount() })
+    renderer = undefined
+    callArkme.mockReset()
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        if (params?.pack_version === '1.1.0') throw new Error('network error')
+        return liveWithLivePrompt
+      }
+      if (operation === 'sticker-packs.visibility.update') {
+        return {
+          pack_id: 'stk-cat-ok',
+          live_public_version: '1.0.0',
+          draft_version: '1.1.0',
+          visibility: 'public',
+          review_status: 'pending_review',
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-submit-btn': 'true' }).props.onClick() })
+    expect(renderer!.root.findByProps({ 'data-arkme-author-draft-recipe-preserved': 'true' })).toBeDefined()
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-portrait-confirm': 'true' }).props.onChange({ target: { checked: true } })
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-publish-btn': 'true' }).props.onClick()
+    })
+    const fallbackSubmitCall = callArkme.mock.calls.find(call => call[0] === 'sticker-packs.visibility.update')
+    expect(fallbackSubmitCall?.[1]).toEqual({
+      pack_id: 'stk-cat-ok',
+      target_version: '1.1.0',
+      target_visibility: 'public',
+      portrait_rights_confirmed: true,
+    })
+  })
+
+  it('omits draft prompt when unpublishing live version from draft preview and refreshes detail when draft is immediately approved (R2-F1 & R2-F2 regression)', async () => {
+    const liveV1: StickerPackDetailResponse = {
+      ...authorPublicLiveDetail,
+      version: '1.0.0',
+      live_public_version: '1.0.0',
+      draft_version: '1.1.0',
+      draft_review_status: 'none',
+      manifest: { ...authorPublicLiveDetail.manifest!, name: '打工人橘猫 v1.0' },
+      creation_provenance: {
+        ...authorPublicLiveDetail.creation_provenance!,
+        public_recipe: { visible: true, prompt: 'LIVE_V1_PROMPT', style_tags: ['萌宠'] },
+      },
+    }
+    const draftV11: StickerPackDetailResponse = {
+      ...authorPublicDraftDetail,
+      version: '1.1.0',
+      live_public_version: '1.0.0',
+      draft_version: '1.1.0',
+      draft_review_status: 'none',
+      manifest: { ...authorPublicLiveDetail.manifest!, name: '打工人橘猫 v1.1' },
+      creation_provenance: {
+        ...authorPublicLiveDetail.creation_provenance!,
+        public_recipe: { visible: true, prompt: 'DRAFT_V11_PROMPT', style_tags: ['萌宠'] },
+      },
+    }
+
+    // R2-F1: previewing draft 1.1.0 and clicking 下架为私有 targets live 1.0.0 WITHOUT sending DRAFT_V11_PROMPT
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        return params?.pack_version === '1.1.0' ? draftV11 : liveV1
+      }
+      if (operation === 'sticker-packs.visibility.update') {
+        return { pack_id: 'stk-cat-ok', visibility: 'private', review_status: 'none' }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-toggle-btn': 'true' }).props.onClick() })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-author-manage-btn': 'true' }).props.onClick() })
+
+    const unpubPanel = renderer!.root.findByProps({ 'data-arkme-sticker-author-visibility-panel': 'true' })
+    expect(unpubPanel.props['data-arkme-author-target-version']).toBe('1.0.0')
+    expect(renderer!.root.findByProps({ 'data-arkme-author-live-unpublish-notice': 'true' })).toBeDefined()
+
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-author-unpublish-btn': 'true' }).props.onClick() })
+    const unpubCall = callArkme.mock.calls.find(call => call[0] === 'sticker-packs.visibility.update')
+    expect(unpubCall?.[1]).toEqual({
+      pack_id: 'stk-cat-ok',
+      target_version: '1.0.0',
+      target_visibility: 'private',
+      portrait_rights_confirmed: false,
+    })
+    expect(JSON.stringify(unpubCall?.[1])).not.toContain('DRAFT_V11_PROMPT')
+
+    // R2-F2: from live 1.0.0, submit draft 1.1.0 -> immediately approved -> reloads 1.1.0 detail so subsequent manage targets 1.1.0
+    await act(async () => { renderer!.unmount() })
+    renderer = undefined
+    callArkme.mockReset()
+
+    const promotedLiveV11: StickerPackDetailResponse = {
+      ...draftV11,
+      version: '1.1.0',
+      live_public_version: '1.1.0',
+      draft_version: undefined,
+      draft_review_status: undefined,
+    }
+    let promoted = false
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        if (params?.pack_version === '1.1.0') return promoted ? promotedLiveV11 : draftV11
+        return promoted ? promotedLiveV11 : liveV1
+      }
+      if (operation === 'sticker-packs.visibility.update') {
+        if (params?.target_visibility === 'public') {
+          promoted = true
+          return {
+            pack_id: 'stk-cat-ok',
+            live_public_version: '1.1.0',
+            visibility: 'public',
+            review_status: 'approved',
+          }
+        }
+        return { pack_id: 'stk-cat-ok', visibility: 'private', review_status: 'none' }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-submit-btn': 'true' }).props.onClick() })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-portrait-confirm': 'true' }).props.onChange({ target: { checked: true } })
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-publish-btn': 'true' }).props.onClick()
+    })
+
+    // Draft banner disappears and modal now displays promoted 1.1.0 manifest
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-draft-banner': 'true' })).toHaveLength(0)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('打工人橘猫 v1.1')
+
+    // Subsequent management action targets newly promoted 1.1.0 (not stale 1.0.0)
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-author-manage-btn': 'true' }).props.onClick() })
+    expect(
+      renderer!.root.findByProps({ 'data-arkme-sticker-author-visibility-panel': 'true' }).props['data-arkme-author-target-version'],
+    ).toBe('1.1.0')
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-author-unpublish-btn': 'true' }).props.onClick() })
+    const visibilityCalls = callArkme.mock.calls.filter(call => call[0] === 'sticker-packs.visibility.update')
+    expect(visibilityCalls[visibilityCalls.length - 1]?.[1]).toMatchObject({
+      pack_id: 'stk-cat-ok',
+      target_version: '1.1.0',
+      target_visibility: 'private',
+    })
+  })
+
+  it('preserves loaded version on promoted refresh failure, omits stale prompt on unpublish, and supports retry refresh (R3-F1 regression)', async () => {
+    const liveV1: StickerPackDetailResponse = {
+      ...authorPublicLiveDetail,
+      version: '1.0.0',
+      live_public_version: '1.0.0',
+      draft_version: '1.1.0',
+      draft_review_status: 'none',
+      manifest: { ...authorPublicLiveDetail.manifest!, name: '打工人橘猫 v1.0' },
+      creation_provenance: {
+        ...authorPublicLiveDetail.creation_provenance!,
+        public_recipe: { visible: true, prompt: 'OLD_LIVE_V1_PROMPT', style_tags: ['萌宠'] },
+      },
+    }
+    const promotedLiveV11: StickerPackDetailResponse = {
+      ...authorPublicDraftDetail,
+      version: '1.1.0',
+      live_public_version: '1.1.0',
+      draft_version: undefined,
+      draft_review_status: undefined,
+      manifest: { ...authorPublicLiveDetail.manifest!, name: '打工人橘猫 v1.1 新版' },
+      creation_provenance: {
+        ...authorPublicLiveDetail.creation_provenance!,
+        public_recipe: { visible: true, prompt: 'NEW_PROMOTED_V11_PROMPT', style_tags: ['萌宠'] },
+      },
+    }
+
+    // Both draft recipe load AND promoted refresh fail transiently; later retry succeeds
+    let allowV11Detail = false
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        if (params?.pack_version === '1.1.0') {
+          if (!allowV11Detail) throw new Error('transient network failure')
+          return promotedLiveV11
+        }
+        return liveV1
+      }
+      if (operation === 'sticker-packs.visibility.update') {
+        if (params?.target_visibility === 'public') {
+          return {
+            pack_id: 'stk-cat-ok',
+            live_public_version: '1.1.0',
+            visibility: 'public',
+            review_status: 'approved',
+          }
+        }
+        return { pack_id: 'stk-cat-ok', visibility: 'private', review_status: 'none' }
+      }
+      if (operation === 'favorite-stickers.add') {
+        return { items: [], itemCount: 1, updatedAtMillis: 9 }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+
+    // Open draft submit (draft recipe fetch fails) -> confirm portrait rights -> submit -> approved, promoted refresh fails
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-submit-btn': 'true' }).props.onClick() })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-portrait-confirm': 'true' }).props.onChange({ target: { checked: true } })
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-publish-btn': 'true' }).props.onClick()
+    })
+
+    // Stale promoted banner is shown with loaded=1.0.0 and live=1.1.0
+    const staleBanner = renderer!.root.findByProps({ 'data-arkme-sticker-promoted-stale-banner': 'true' })
+    expect(staleBanner.props['data-arkme-live-version']).toBe('1.1.0')
+    expect(staleBanner.props['data-arkme-loaded-version']).toBe('1.0.0')
+
+    // Favoriting still sends loaded 1.0.0 version matching the loaded 1.0.0 asset (never mismatches asset vs 1.1.0)
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-favorite-btn': 'true' }).props.onClick() })
+    expect(callArkme).toHaveBeenCalledWith('favorite-stickers.add', {
+      item: expect.objectContaining({
+        fileAssetUid: 'asset_cat_01',
+        stickerPackVersion: '1.0.0',
+      }),
+    })
+
+    // Opening manage panel targets live 1.1.0 WITHOUT exposing/submitting stale OLD_LIVE_V1_PROMPT
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-author-manage-btn': 'true' }).props.onClick() })
+    expect(
+      renderer!.root.findByProps({ 'data-arkme-sticker-author-visibility-panel': 'true' }).props['data-arkme-author-target-version'],
+    ).toBe('1.1.0')
+    expect(renderer!.root.findByProps({ 'data-arkme-author-live-unpublish-notice': 'true' })).toBeDefined()
+    expect(renderer!.root.findAllByProps({ 'data-arkme-author-prompt-visible-toggle': 'true' })).toHaveLength(0)
+
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-author-unpublish-btn': 'true' }).props.onClick() })
+    const visibilityCalls = callArkme.mock.calls.filter(call => call[0] === 'sticker-packs.visibility.update')
+    const unpubReq = visibilityCalls[visibilityCalls.length - 1]?.[1]
+    expect(unpubReq).toEqual({
+      pack_id: 'stk-cat-ok',
+      target_version: '1.1.0',
+      target_visibility: 'private',
+      portrait_rights_confirmed: false,
+    })
+    expect(JSON.stringify(unpubReq)).not.toContain('OLD_LIVE_V1_PROMPT')
+
+    // Now test clicking "刷新新版" recovers cleanly once network returns
+    await act(async () => { renderer!.unmount() })
+    renderer = undefined
+    allowV11Detail = false
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-submit-btn': 'true' }).props.onClick() })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-portrait-confirm': 'true' }).props.onChange({ target: { checked: true } })
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-author-publish-btn': 'true' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-promoted-retry-btn': 'true' })).toBeDefined()
+
+    allowV11Detail = true
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-promoted-retry-btn': 'true' }).props.onClick() })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-promoted-stale-banner': 'true' })).toHaveLength(0)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('打工人橘猫 v1.1 新版')
+  })
+
+  it('clears cached pending_review draftContext when returning to live after async backend promotion (R4-F1 regression)', async () => {
+    const livePendingV1: StickerPackDetailResponse = {
+      ...authorPublicLiveDetail,
+      version: '1.0.0',
+      live_public_version: '1.0.0',
+      draft_version: '1.1.0',
+      draft_review_status: 'pending_review',
+    }
+    const draftPendingV11: StickerPackDetailResponse = {
+      ...authorPublicDraftDetail,
+      version: '1.1.0',
+      status: 'pending_review',
+      draft_version: undefined,
+      draft_review_status: undefined,
+    }
+    const livePromotedV11: StickerPackDetailResponse = {
+      ...authorPublicDraftDetail,
+      version: '1.1.0',
+      live_public_version: '1.1.0',
+      status: 'active',
+      draft_version: undefined,
+      draft_review_status: undefined,
+    }
+    let asyncPromoted = false
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        if (params?.pack_version === '1.1.0') return draftPendingV11
+        return asyncPromoted ? livePromotedV11 : livePendingV1
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-draft-banner': 'true' }).props['data-arkme-sticker-draft-status']).toBe('pending_review')
+
+    // Preview pending draft 1.1.0
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-toggle-btn': 'true' }).props.onClick() })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-draft-banner': 'true' }).props['data-arkme-sticker-draft-viewing']).toBe('true')
+
+    // Backend approves & promotes 1.1.0 asynchronously while author is previewing
+    asyncPromoted = true
+
+    // Click "返回线上版" -> live response now has version=1.1.0, live_public_version=1.1.0, no draft_version -> banner clears!
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-draft-toggle-btn': 'true' }).props.onClick() })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-draft-banner': 'true' })).toHaveLength(0)
+  })
+
+  it('shows tier badge on animated hero and launches structured workshop upgrade for static hero stickers', async () => {
+    const onLaunchWorkshop = vi.fn()
+    callArkme.mockResolvedValue(authorPublicLiveDetail)
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal
+        packId="stk-cat-ok"
+        initialStickerId="item_01"
+        onClose={() => undefined}
+        onLaunchWorkshop={onLaunchWorkshop}
+      />)
+    })
+
+    // Static hero item_01 -> shows "✨ 升级动态" button
+    const upgradeBtn = renderer!.root.findByProps({ 'data-arkme-sticker-upgrade-animated-btn': 'true' })
+    await act(async () => { upgradeBtn.props.onClick() })
+
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-upgrade-chooser': 'true' })).toBeDefined()
+    expect(renderer!.root.findByProps({ 'data-arkme-upgrade-tier-option': 'light_motion' })).toBeDefined()
+    expect(renderer!.root.findByProps({ 'data-arkme-upgrade-tier-option': 'sprite_4frame' })).toBeDefined()
+    expect(renderer!.root.findByProps({ 'data-arkme-upgrade-tier-option': 'i2v_loop' })).toBeDefined()
+
+    // Choosing sprite_4frame launches workshop in author_edit mode with structured context & starter prompt
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-upgrade-tier-option': 'sprite_4frame' }).props.onClick()
+    })
+    expect(onLaunchWorkshop).toHaveBeenCalledWith(expect.objectContaining({
+      mode: 'author_edit',
+      lane: 'thread',
+      refPackId: 'stk-cat-ok',
+      refPackVisibility: 'public',
+      upgradeTarget: {
+        packId: 'stk-cat-ok',
+        stickerId: 'item_01',
+        caption: '收到',
+        animationTier: 'sprite_4frame',
+      },
+      initialPrompt: expect.stringContaining('sprite_4frame'),
+    }))
+
+    // Switch to animated item_02 -> renders tier badge "4帧手绘" and hides "✨ 升级动态"
+    const gridCell02 = renderer!.root.findByProps({ 'data-arkme-sticker-grid-item': 'item_02' })
+    expect(gridCell02.findByProps({ 'data-arkme-sticker-animated-badge': 'true' }).props.children).toBe('动')
+    const gridImg02 = () => renderer!.root.findByProps({ 'data-arkme-sticker-grid-image': 'item_02' })
+    expect(gridImg02().props.src).toBe('https://cdn.example.com/cat-02-thumb.webp')
+    await act(async () => { gridCell02.props.onMouseEnter() })
+    expect(gridImg02().props.src).toBe('https://cdn.example.com/cat-02.webp')
+    await act(async () => { gridCell02.props.onMouseLeave() })
+    expect(gridImg02().props.src).toBe('https://cdn.example.com/cat-02-thumb.webp')
+
+    await act(async () => { gridCell02.props.onClick() })
+    const tierBadge = renderer!.root.findByProps({ 'data-arkme-sticker-animation-tier': 'sprite_4frame' })
+    expect(tierBadge.props.children).toBe('4帧手绘')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-upgrade-animated-btn': 'true' })).toHaveLength(0)
+  })
+
+  it('shows rejected draft status with resubmit button and renders animated market card thumbs with static default + "动" badge', async () => {
+    callArkme.mockResolvedValue({
+      ...authorPublicLiveDetail,
+      draft_review_status: 'rejected',
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+
+    expect(JSON.stringify(renderer!.toJSON())).toContain('草稿 v1.1.0 · 审核未通过')
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-draft-submit-btn': 'true' })).toBeDefined()
+    await act(async () => { renderer!.unmount() })
+    renderer = undefined
+
+    callArkme.mockResolvedValue({
+      items: [{
+        ...sampleSubscriptions.items[0]!.summary!,
+        pack_mode: 'animated',
+        preview_thumbs: [{
+          sticker_id: 'mkt_anim_01',
+          caption: '开心',
+          is_animated: true,
+          thumb_url: 'https://cdn.example.com/mkt-thumb.webp',
+          preview_url: 'https://cdn.example.com/mkt-anim.webp',
+          file_asset_uid: 'asset_mkt_1',
+        }],
+      }],
+      has_more: false,
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal onClose={() => undefined} />)
+    })
+
+    const mktThumbImg = () => renderer!.root.findByProps({ 'data-arkme-market-thumb-id': 'mkt_anim_01' })
+    const mktWrapper = () => renderer!.root.findByProps({ 'data-arkme-sticker-media': 'true' })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-animated-badge': 'true' }).props.children).toBe('动')
+    expect(mktThumbImg().props.src).toBe('https://cdn.example.com/mkt-thumb.webp')
+    await act(async () => { mktWrapper().props.onMouseEnter() })
+    expect(mktThumbImg().props.src).toBe('https://cdn.example.com/mkt-anim.webp')
+    await act(async () => { mktWrapper().props.onMouseLeave() })
+    expect(mktThumbImg().props.src).toBe('https://cdn.example.com/mkt-thumb.webp')
+  })
+
+  it('renders 3 author-edit capsules, isolated-draft reassurance banner, and deterministic upgrade prompt in ArkmeStickerWorkshopSheet', async () => {
+    const onSubmitPrompt = vi.fn()
+    const onClose = vi.fn()
+    const context = {
+      mode: 'author_edit' as const,
+      lane: 'thread' as const,
+      refPackId: 'stk-cat-ok',
+      refPackName: '打工人橘猫',
+      refPackVisibility: 'public' as const,
+      styleTags: ['萌宠'],
+      suggestedModels: ['豆包 Seedream 5.5'],
+      upgradeTarget: {
+        packId: 'stk-cat-ok',
+        stickerId: 'item_01',
+        caption: '收到',
+        animationTier: 'light_motion' as const,
+      },
+      initialPrompt: '请把表情包《打工人橘猫》里的静态表情「收到」（sticker_id=item_01）升级为动态表情，动效档位选择【轻量微动效】（animation_tier=light_motion，免点数 · 约2秒），保持原有角色、画风与配文不变。',
+    }
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerWorkshopSheet
+        context={context}
+        onClose={onClose}
+        onSubmitPrompt={onSubmitPrompt}
+      />)
+    })
+
+    // Reassurance banner shown when editing a public pack
+    expect(renderer!.root.findByProps({ 'data-arkme-workshop-public-draft-banner': 'true' })).toBeDefined()
+    expect(renderer!.root.findByProps({ 'data-arkme-workshop-upgrade-target': 'item_01' }).props['data-arkme-workshop-upgrade-tier']).toBe('light_motion')
+
+    // All 3 author-edit capsules present
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-starter-chip': 'author_add_four_stickers' }).props.children).toBe('补画 4 张新表情')
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-starter-chip': 'author_upgrade_static_to_animated' }).props.children).toBe('把静态表情升级为动态')
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-starter-chip': 'author_edit_caption_or_redraw' }).props.children).toBe('改文案 / 重绘单张')
+
+    // Input is prefilled with deterministic upgrade prompt
+    expect(renderer!.root.findByProps({ 'data-arkme-workshop-input': 'true' }).props.value).toContain('animation_tier=light_motion')
+
+    // Composed submission prompt includes structured upgrade metadata
+    const composed = composeWorkshopSubmissionPrompt(context.initialPrompt, context)
+    expect(composed).toContain('pack_id=stk-cat-ok')
+    expect(composed).toContain('sticker_id=item_01')
+    expect(composed).toContain('caption=收到')
+    expect(composed).toContain('animation_tier=light_motion')
+
+    // Clicking "补画 4 张新表情" clears stale upgradeTarget so submission does NOT carry animation_tier (R1-F2 regression)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-starter-chip': 'author_add_four_stickers' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-workshop-input': 'true' }).props.value).toContain('补画 4 张新表情')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-workshop-upgrade-target': 'item_01' })).toHaveLength(0)
+
+    // Submitting invokes onSubmitPrompt WITHOUT stale upgrade metadata and closes sheet
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-workshop-submit': 'true' }).props.onClick()
+    })
+    expect(onSubmitPrompt).toHaveBeenCalledTimes(1)
+    const [submittedPrompt, submittedCtx] = onSubmitPrompt.mock.calls[0]!
+    expect(submittedPrompt).not.toContain('animation_tier=')
+    expect(submittedPrompt).not.toContain('sticker_id=item_01')
+    expect(submittedCtx).not.toHaveProperty('upgradeTarget')
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 })
