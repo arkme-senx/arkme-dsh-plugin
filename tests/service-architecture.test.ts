@@ -197,7 +197,7 @@ const expectedServiceFiles = [
   'statistics-service.ts', 'recording-speech-statistics-service.ts', 'conversation-word-frequency-service.ts',
   'capability-service.ts',
   'explore-projection.ts', 'explore-service.ts',
-  'chat-message-sync-service.ts',
+  'chat-message-sync-service.ts', 'local-timeline-window.ts',
   'profile-image.ts',
   'team-codex-transport.ts', 'team-message-forward-service.ts', 'selected-text-self-note.ts', 'excerpt-original.ts',
   'team-message-notification-service.ts',

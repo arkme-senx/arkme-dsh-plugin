@@ -991,6 +991,18 @@ describe('Arkme conversation tools', () => {
     expect(markOutput).toContain('"effectiveReadSequence": 12')
     expect(markOutput).toContain('"unreadCount": 0')
     expect(service.markSourceRead).toHaveBeenCalledWith('source-unread', 12, { signal })
+
+    const advance = vi.mocked(service.markSourceRead)
+    advance.mockRejectedValueOnce(new ArkmePluginError('source-read-pending', '已保留本次阅读位置，联网后确认', true, 503))
+    const pending = await markRead.execute({ source_ref: 'source-unread', read_sequence: 12 }, { signal } as never)
+    const pendingJson = String(pending).match(/<data_from_arkme>\s*([\s\S]+?)\s*<\/data_from_arkme>/)?.[1]
+    expect(JSON.parse(pendingJson!)).toEqual({
+      status: 'source-read-pending', sourceRef: 'source-unread', requestedReadSequence: 12,
+    })
+    const denied = new ArkmePluginError('arkme-code-1004', '无权读取', false, 403)
+    advance.mockRejectedValueOnce(denied)
+    await expect(markRead.execute({ source_ref: 'source-unread', read_sequence: 12 }, { signal } as never)).rejects.toBe(denied)
+
   })
 
   it('reports only an opaque message reference with a stable retry identity', async () => {

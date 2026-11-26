@@ -11,6 +11,13 @@ import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
 import type { CodexConversationTarget } from './redesign/contacts/codex-conversation-target.js'
 
+/** Keep legacy navigation arguments when an old record has no occurrence sequence. */
+export function conversationTargetIdentity(item: { recordOwnerUserId?: RecordOwnerId | undefined; sequence?: number | undefined }) {
+  return item.sequence && Number.isSafeInteger(item.sequence) && item.sequence > 0
+    ? { recordOwnerUserId: item.recordOwnerUserId, sequence: item.sequence }
+    : item.recordOwnerUserId
+}
+
 function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourceItem | undefined): boolean {
   if (left === undefined || right === undefined) return left === right
   return left.sourceRef === right.sourceRef && left.sourceKey === right.sourceKey
@@ -79,7 +86,7 @@ export interface ArkmeUiState {
   notificationActivationRevision?: number
   conversationUnreadJumpRevision?: number
   conversationUnreadSelection?: { sourceKey: string }
-  conversationTarget?: { revision: number; itemUid: string; sendAtMillis: number; recordOwnerUserId?: RecordOwnerId; momentId?: string; contextRef?: string; systemRef?: string; transientHighlight?: boolean; openDetail?: boolean; firstUnread?: boolean }
+  conversationTarget?: { sequence?: number; revision: number; itemUid: string; sendAtMillis: number; recordOwnerUserId?: RecordOwnerId; momentId?: string; contextRef?: string; systemRef?: string; transientHighlight?: boolean; openDetail?: boolean; firstUnread?: boolean }
   recordingTarget?: ArkmeRecordingTarget
   recordingFavorite?: { favoriteRef: string; fromNotifications: boolean } | undefined
   recordingReturnDateStamp?: number
@@ -790,8 +797,11 @@ export class ArkmeUiController {
     this.publish({ ...rest, mode: 'bot', selectedBot: bot })
   }
 
-  showConversationTarget(source: ArkmeSourceItem, itemUid: string, sendAtMillis: number, recordOwnerUserId?: RecordOwnerId, momentId?: string, transientHighlight = false, openDetail = false, contextRef?: string, systemRef?: string, firstUnread = false): void {
+  showConversationTarget(source: ArkmeSourceItem, itemUid: string, sendAtMillis: number,
+    identity?: RecordOwnerId | { recordOwnerUserId?: RecordOwnerId | undefined; sequence?: number | undefined }, momentId?: string, transientHighlight = false, openDetail = false, contextRef?: string, systemRef?: string, firstUnread = false): void {
     this.leaveContacts()
+    const recordOwnerUserId = typeof identity === 'object' ? identity.recordOwnerUserId : identity
+    const sequence = typeof identity === 'object' ? identity.sequence : undefined
     const normalizedItemUid = itemUid.trim()
     if (normalizedItemUid === '') throw new TypeError('会话消息定位标识不能为空')
     // Search targets may omit metadata already confirmed by the content owner.
@@ -816,6 +826,7 @@ export class ArkmeUiController {
         ...(openDetail ? { openDetail: true } : {}),
         ...(firstUnread ? { firstUnread: true } : {}),
         itemUid: normalizedItemUid,
+        ...(sequence && Number.isSafeInteger(sequence) && sequence > 0 ? { sequence } : {}),
         ...(momentId ? { momentId } : {}),
         ...(contextRef ? { contextRef } : {}),
         ...(systemRef ? { systemRef } : {}),
@@ -873,6 +884,7 @@ export class ArkmeUiController {
       && next.conversationTarget?.itemUid === this.state.conversationTarget?.itemUid
       && next.conversationTarget?.sendAtMillis === this.state.conversationTarget?.sendAtMillis
       && next.conversationTarget?.recordOwnerUserId === this.state.conversationTarget?.recordOwnerUserId
+      && next.conversationTarget?.sequence === this.state.conversationTarget?.sequence
       && next.recordingTarget?.dateStamp === this.state.recordingTarget?.dateStamp
       && next.recordingTarget?.startAtMillis === this.state.recordingTarget?.startAtMillis
       && JSON.stringify(next.recordingTarget?.segment) === JSON.stringify(this.state.recordingTarget?.segment)

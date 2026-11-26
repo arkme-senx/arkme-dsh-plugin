@@ -533,3 +533,23 @@ it('admits a document body up to 40000 characters while retaining the normal mes
   await expect(f.queue.enqueue(input({ content: { title: '文档', text_content: '文'.repeat(40000), template_kind: 1, display_kind: 1 } }))).resolves.toMatchObject({ state: 'queued' })
   await expect(f.queue.enqueue(input({ content: { text_content: '文'.repeat(20001), template_kind: 1 } }))).rejects.toMatchObject({ code: 'team-invalid_request' })
 })
+
+it('recovers a frozen Team send after a lost ACK when timeline reads are unavailable', async () => {
+  const f = await fixture(), command = input()
+  await f.queue.enqueue(command)
+  f.loseAck()
+  await f.queue.recover()
+  const first = f.execute.mock.calls.find(([op]) => op === 'team.app.send')![1]
+  f.restart()
+  vi.setSystemTime(Date.now() + 3000)
+  const execute = f.execute.getMockImplementation()!
+  f.execute.mockImplementation(async (op, params, signal) => {
+    if (op === 'team.app.timeline') throw offline()
+    return execute(op, params, signal)
+  })
+  await f.queue.recover()
+  expect(f.published.size).toBe(1)
+  expect((await f.queue.list(command.conversationRef))[0]?.state).toBe('sent')
+  expect(f.execute.mock.calls.filter(([op]) => op === 'team.app.timeline')).toHaveLength(1)
+  expect(f.execute.mock.calls.filter(([op]) => op === 'team.app.send').map(call => call[1])).toEqual([first, first])
+})

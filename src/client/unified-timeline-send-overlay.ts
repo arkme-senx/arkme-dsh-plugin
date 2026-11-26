@@ -1,3 +1,4 @@
+import { conversationSendIndex } from './conversation-send-identity.js'
 import type { ArkmeTimelineItem } from '../types.js'
 import type { ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
 
@@ -19,11 +20,10 @@ export function unifiedTimelineSendOverlay(
   items: readonly ArkmeTimelineItem[],
   historicalFileIds: ReadonlySet<string> = new Set(),
 ): ArkmeTimelineItem[] {
-  const ids = new Set<string>()
+  const hasSend = conversationSendIndex(window.events.flatMap(event => event.kind === 'message' ? [event.item] : []))
   let lastSequence = 0
   for (const event of window.events) {
     if (event.kind !== 'message') continue
-    ids.add(event.item.itemUid)
     const sequence = event.item.sequence ?? 0
     if (sequence > 0) {
       lastSequence = Math.max(lastSequence, sequence)
@@ -32,7 +32,7 @@ export function unifiedTimelineSendOverlay(
   const messagesReady = window.sources.some(source => source.source === 'messages' && source.status === 'ready')
   const firstMillis = window.events[0]?.occurredAtMillis
   return items.filter(item => {
-    if (ids.has(item.itemUid) || item.timelineEventId !== undefined) return false
+    if (!item.isMe || item.timelineEventId !== undefined || hasSend(item.itemUid, item.timelineOrderTie)) return false
     // Preserve uploading, failed and uncertain sends, including their retry UI.
     if (item.status !== 1) return true
     const sequence = item.sequence ?? 0

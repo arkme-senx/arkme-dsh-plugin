@@ -108,6 +108,9 @@ export class ConversationDirectoryService {
   private revision = 0
   private cachedAtMillis = 0
   private sourceRemovals = new Map<string, number>()
+  private restrictedSources = new Set<string>()
+  private readonly pendingAccessVersions = new Map<string, number>()
+  private cachedDirectoryRestored = false
   private pendingReadAcks = new Map<string, { effectiveReadSequence: number; unreadCount: number; latestSequence?: number }>()
   private visibilityMutations = new Map<string, number>()
   private sources = new Map<string, ArkmeSourceItem>()
@@ -153,6 +156,7 @@ export class ConversationDirectoryService {
     private readonly emit: (page: ArkmeSourceList) => void,
     private readonly restoreBots: (items: ArkmeBotSummary[], userId: number) => Promise<ArkmeBotSummary[]> = async items => items,
     private readonly readLocalTimeline?: (sourceRef: string, signal: AbortSignal) => Promise<ArkmeTimelinePage>,
+    private readonly readRestrictedSources?: (userId: number, sourceKeys: readonly string[]) => Promise<string[]>,
   ) {}
 
   dispose(): void { this.disposed = true; this.reset() }
@@ -165,7 +169,8 @@ export class ConversationDirectoryService {
     this.controller = new AbortController()
     this.generation++
     this.userId = undefined
-    this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
+    this.cachedDirectoryRestored = false
+    this.restrictedSources.clear(); this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
     this.bots = []; this.cachedBotKeys.clear(); this.botPinnedKeys.clear(); this.deletedBotRefs.clear(); this.special = {}; this.restore = undefined; this.scan = undefined; this.firstPage = undefined; this.rawBaseline = undefined; this.avatarWork = undefined
     this.phase = 'cached'; this.error = undefined; this.lastPublished = ''; this.cachedAtMillis = 0; this.rescanRequested = false; this.rawBaselineComplete = false
   }
@@ -182,7 +187,24 @@ export class ConversationDirectoryService {
         // References are validated by the current Host before they can reach a consumer.
         if (cached.items[0] !== undefined) await this.source.openSourceRef(cached.items[0].sourceRef, userId)
         if (generation !== this.generation) return
-        const items = await this.recoverLocalPreviews(cached.items, this.controller.signal)
+        // The timeline database commits membership changes before the asynchronous directory cache can flush.
+        // Check all cached chats in one worker read, including after an interrupted or failed directory write.
+        let visible = cached.items
+        const isDirectChat = (item: ArkmeSourceItem) => item.accessKind !== 'team_delegation'
+          && (item.kind === 'private_chat' || item.kind === 'group_chat')
+        if (this.readRestrictedSources) {
+          const keys = [...new Set([...visible.filter(isDirectChat).map(keyOf), ...(cached.projection?.removedSourceKeys ?? [])])]
+          try {
+            const restricted = keys.length ? await this.readRestrictedSources(userId, keys) : []
+            if (generation !== this.generation) return
+            this.restrictedSources = new Set(restricted)
+            visible = visible.filter(item => !this.restrictedSources.has(keyOf(item)))
+          } catch {
+            // Unverified disk previews are withheld. Fresh authorized directory reads remain available.
+            visible = visible.filter(item => !isDirectChat(item))
+          }
+        }
+        const items = await this.recoverLocalPreviews(visible, this.controller.signal)
         if (generation !== this.generation) return
         for (const item of items) this.sources.set(keyOf(item), item)
         this.cachedAtMillis = cached.projection?.cachedAtMillis ?? 0
@@ -190,6 +212,7 @@ export class ConversationDirectoryService {
         const cachedBots = cached.projection?.bots ?? []
         const bots = await this.restoreBots(cachedBots, userId)
         if (generation !== this.generation) return
+        this.cachedDirectoryRestored = true
         this.bots = bots
         for (const bot of bots) {
           if (bot.directoryKey !== undefined) this.cachedBotKeys.set(bot.botRef, bot.directoryKey)
@@ -253,7 +276,7 @@ export class ConversationDirectoryService {
     await this.activate()
     const generation = this.generation
     const cached = this.snapshot()
-    const hasCache = cached.items.length > 0 || cached.projection!.bots.length > 0
+    const hasCache = this.cachedDirectoryRestored || this.sourceRemovals.size > 0 || cached.items.length > 0 || cached.projection!.bots.length > 0
     const canRecover = this.phase === 'failed' && !this.pageRateLimitExhausted
       && this.refreshTimer === undefined && this.refreshRetries < MAX_REFRESH_RETRIES
     if (this.scan === undefined && (force || this.phase === 'cached' || canRecover)) this.startScan()
@@ -331,7 +354,7 @@ export class ConversationDirectoryService {
     let baselineFailed!: (error: unknown) => void
     this.rawBaseline = new Promise<ArkmeSourceList>((resolve, reject) => { baselineReady = resolve; baselineFailed = reject })
     void this.rawBaseline.catch(() => undefined)
-    const rawSources = new Map<string, ArkmeSourceItem>()
+    const rawSources = new Map<string, { item: ArkmeSourceItem; revision: number }>()
     void this.firstPage.catch(() => undefined)
     let stage = 'source-page'
     const pending = (async () => {
@@ -349,8 +372,16 @@ export class ConversationDirectoryService {
         if (generation !== this.generation || (await this.runtime.requireSession()).userId !== userId) throw new DOMException('Account changed', 'AbortError')
         this.onChatPageAvailable?.()
         if (page.hasMore && (page.nextCursor === undefined || visited.has(page.nextCursor))) throw new ArkmePluginError('directory-cursor-invalid', '会话目录分页未完成：游标无效', true, 502)
-        for (const item of page.items) rawSources.set(keyOf(item), item)
-        if (!page.hasMore) { this.rawBaselineComplete = true; baselineReady({ directory: 'root', items: [...rawSources.values()], hasMore: false }) }
+        for (const item of page.items) rawSources.set(keyOf(item), { item, revision: atRevision })
+        if (!page.hasMore) {
+          // A membership denial may arrive while this page, or a later page in the scan, is in flight.
+          const items: ArkmeSourceItem[] = []
+          for (const [key, row] of rawSources) {
+            if (!this.restrictedSources.has(key) && (this.sourceRemovals.get(key) ?? 0) <= row.revision) items.push(row.item)
+          }
+          this.rawBaselineComplete = true
+          baselineReady({ directory: 'root', items, hasMore: false })
+        }
         const visibleCandidates = page.items.map(item => mergeDirectorySource(this.sources.get(keyOf(item)), item, (this.mutations.get(keyOf(item)) ?? 0) > atRevision))
         stage = 'source-visibility'
         const visibility = await this.preferences.query(visibleCandidates.map(item => item.sourceRef), [], signal).catch(error => {
@@ -364,7 +395,7 @@ export class ConversationDirectoryService {
         this.phase = 'syncing'
         this.apply(page.items, visibility.items, atRevision)
         if (first) { first = false; ready() }
-        for (const item of page.items) this.avatars.set(keyOf(item), item)
+        for (const item of page.items) if (this.sources.has(keyOf(item))) this.avatars.set(keyOf(item), item)
         this.startAvatars(generation)
         if (!page.hasMore) break
         cursor = page.nextCursor!; visited.add(cursor)
@@ -427,7 +458,7 @@ export class ConversationDirectoryService {
     const changed: ArkmeSourceItem[] = []
     for (const item of items) {
       const key = keyOf(item)
-      if ((this.sourceRemovals.get(key) ?? 0) > atRevision) continue
+      if (this.restrictedSources.has(key) || (this.sourceRemovals.get(key) ?? 0) > atRevision) continue
       this.sourceRemovals.delete(key)
       const previous = this.sources.get(key)
       const ack = this.pendingReadAcks.get(key) ?? this.pendingReadAcks.get(item.sourceRef)
@@ -613,11 +644,19 @@ export class ConversationDirectoryService {
       ? await this.source.chatDirectorySourceKey(expectedUserId, (await this.source.openSourceRef(sourceRef, expectedUserId)).ownerRef)
       : keyOf(source)
     if (generation !== this.generation) return
+    this.removeSource(key, sourceRef)
+    this.publish([])
+  }
+
+  private removeSource(key: string, sourceRef?: string): void {
     this.sources.delete(key); this.mutations.delete(key); this.nameMutations.delete(key); this.avatars.delete(key)
-    this.visibility.delete(`source:${sourceRef}`); this.visibilityMutations.delete(`source:${sourceRef}`)
+    this.pendingReadAcks.delete(key)
+    if (sourceRef) {
+      this.pendingReadAcks.delete(sourceRef)
+      this.visibility.delete(`source:${sourceRef}`); this.visibilityMutations.delete(`source:${sourceRef}`)
+    }
     this.sourceRemovals.set(key, this.revision + 1)
     if (this.sourceRemovals.size > MAX_ROWS) this.sourceRemovals.delete(this.sourceRemovals.keys().next().value!)
-    this.publish([])
   }
 
   async forgetBot(botRef: string, expectedUserId?: number): Promise<void> {
@@ -895,7 +934,44 @@ export class ConversationDirectoryService {
     if (rows.length) this.apply(rows, [], atRevision)
   }
 
+  private async acceptAccess(event: Extract<ArkmeChatClientEvent, { type: 'message-sync-progress' }>): Promise<void> {
+    const resets = event.projections?.filter(change => change.reset) ?? []
+    if (!resets.length) return
+    // Only in-flight events need a fence. The newest received verdict for a key survives slow account or disk reads.
+    const keyOfChange = (source: string) => `${event.progress.accountKey}/${source}`
+    for (const { sourceKey } of resets) this.pendingAccessVersions.set(keyOfChange(sourceKey), event.revision)
+    try {
+      const session = await this.runtime.accountScopedSession()
+      if (!session || event.progress.accountKey !== `${this.runtime.config.environment}:${session.userId}`) return
+      await this.activate()
+      if (session.userId !== this.userId || this.disposed) return
+      let removed = false
+      let rejoined = false
+      for (const { sourceKey, reset } of resets) {
+        if (this.pendingAccessVersions.get(keyOfChange(sourceKey)) !== event.revision) continue
+        if (reset === 'restricted') {
+          this.restrictedSources.add(sourceKey)
+          if (!this.sourceRemovals.has(sourceKey)) {
+            this.removeSource(sourceKey, this.sources.get(sourceKey)?.sourceRef)
+            removed = true
+          }
+        } else if (reset === 'accessible' && (this.restrictedSources.delete(sourceKey) || this.sourceRemovals.has(sourceKey))) rejoined = true
+      }
+      if (removed) this.publish([])
+      if (rejoined) {
+        if (this.scan) this.rescanRequested = true
+        else this.startScan()
+      }
+    } finally {
+      for (const { sourceKey } of resets) {
+        const key = keyOfChange(sourceKey)
+        if (this.pendingAccessVersions.get(key) === event.revision) this.pendingAccessVersions.delete(key)
+      }
+    }
+  }
+
   async accept(event: ArkmeChatClientEvent): Promise<void> {
+    if (event.type === 'message-sync-progress') return this.acceptAccess(event)
     const generation = this.generation
     const atRevision = this.revision
     if (this.userId === undefined || (await this.runtime.accountScopedSession())?.userId !== this.userId || generation !== this.generation) return

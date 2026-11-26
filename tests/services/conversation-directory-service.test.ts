@@ -1,3 +1,10 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { ArkmeLocalDatabase } from '../../src/local-database.js'
+import { ArkmeStateStore } from '../../src/state-store.js'
+import { UnifiedTimelineCache } from '../../src/unified-timeline-cache.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { conversationListPreferenceRefKey } from '../../src/services/conversation-list-preference-service.js'
 import { ArkmePluginError } from '../../src/services/service.js'
@@ -12,7 +19,8 @@ const row = (id: number, extra: Partial<ArkmeSourceItem> = {}): ArkmeSourceItem 
 const page = (items: ArkmeSourceItem[], nextCursor?: string): ArkmeSourceList => ({ directory: 'root', items, hasMore: nextCursor !== undefined, ...(nextCursor === undefined ? {} : { nextCursor }) })
 const owners: ConversationDirectoryService[] = []
 afterEach(() => { for (const owner of owners.splice(0)) owner.reset(); vi.useRealTimers() })
-function setup(load: (cursor?: string) => Promise<ArkmeSourceList>, cached?: ArkmeSourceList, restoreBots?: (items: import('../../src/types.js').ArkmeBotSummary[], userId: number) => Promise<import('../../src/types.js').ArkmeBotSummary[]>, readLocalTimeline?: (sourceRef: string, signal: AbortSignal) => Promise<import('../../src/types.js').ArkmeTimelinePage>) {
+function setup(load: (cursor?: string) => Promise<ArkmeSourceList>, cached?: ArkmeSourceList, restoreBots?: (items: import('../../src/types.js').ArkmeBotSummary[], userId: number) => Promise<import('../../src/types.js').ArkmeBotSummary[]>, readLocalTimeline?: (sourceRef: string, signal: AbortSignal) => Promise<import('../../src/types.js').ArkmeTimelinePage>,
+  readRestrictedSources?: (userId: number, keys: readonly string[]) => Promise<string[]>) {
   let userId = 1
   const write = vi.fn(async (_userId: number, _page: ArkmeSourceList) => undefined)
   const emitted: ArkmeSourceList[] = []
@@ -22,10 +30,10 @@ function setup(load: (cursor?: string) => Promise<ArkmeSourceList>, cached?: Ark
   const preferences = { queryAffected: vi.fn(async (refs: string[], _bots: string[], expected: ReadonlyMap<string, number>) => ({
     items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: true })), matched: [...expected.keys()],
   })), query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })) }
-  const runtime = { authenticatedChatPost: vi.fn(async (_path: string, body: { chat_session_uids: string[] }) => ({ items: body.chat_session_uids.map(uid => ({ session: { chat_session_uid: uid }, current_policy: { user_id: userId, pin_state: 2, update_at: 20 } })) })), requireSession: async () => ({ userId }), accountScopedSession: async () => ({ userId }), stateStore: { readDirectoryCache: async () => cached, writeDirectoryCache: write } }
+  const runtime = { config: { environment: 'test' }, authenticatedChatPost: vi.fn(async (_path: string, body: { chat_session_uids: string[] }) => ({ items: body.chat_session_uids.map(uid => ({ session: { chat_session_uid: uid }, current_policy: { user_id: userId, pin_state: 2, update_at: 20 } })) })), requireSession: async () => ({ userId }), accountScopedSession: async () => ({ userId }), stateStore: { readDirectoryCache: async (_userId: number) => cached, writeDirectoryCache: write } }
   const readBots = vi.fn(async () => ({ items: [] as import('../../src/types.js').ArkmeBotSummary[] }))
   const warmAvatar = vi.fn(async () => undefined)
-  const owner = new ConversationDirectoryService(runtime as unknown as ServiceRuntime, source as unknown as SourceService, preferences as unknown as ConversationDirectoryVisibilityService, readBots, warmAvatar, value => { emitted.push(value) }, restoreBots, readLocalTimeline)
+  const owner = new ConversationDirectoryService(runtime as unknown as ServiceRuntime, source as unknown as SourceService, preferences as unknown as ConversationDirectoryVisibilityService, readBots, warmAvatar, value => { emitted.push(value) }, restoreBots, readLocalTimeline, readRestrictedSources)
   owners.push(owner)
   return { owner, source, write, emitted, preferences, runtime, readBots, warmAvatar, switchUser: (id: number) => { userId = id; owner.reset() } }
 }
@@ -488,6 +496,144 @@ it('flushes a queued old-account delta instead of overwriting it during account 
   expect(test.write.mock.calls.some(([userId, delta]) => userId === 1 && delta.items.some(item => item.isPinned === true))).toBe(true)
 })
 
+
+it('removes a denied chat preview on a cold directory and fences a late scan without removing another chat', async () => {
+  const old = gate<ArkmeSourceList>()
+  const stale = row(1, { latestPreview: 'private cached preview' })
+  const other = row(2, { latestPreview: 'still visible' })
+  const cached = page([stale, other])
+  const test = setup(() => old.promise, cached)
+  const denied = { type: 'message-sync-progress' as const, revision: 2,
+    progress: { accountKey: 'test:1', cycle: 1, revision: 2, phase: 'idle' as const, completed: 0, total: 0, pending: 0, terminal: 0 },
+    projections: [{ sourceKey: 'key-1', reset: 'restricted' as const, changes: [] }] }
+  await test.owner.accept({ ...denied, progress: { ...denied.progress, accountKey: 'test:2' } })
+  expect(test.write).not.toHaveBeenCalled()
+  await test.owner.accept(denied)
+  expect(test.source.listSources).not.toHaveBeenCalled()
+  expect((await test.owner.read()).items).toEqual([other])
+  const notificationBaseline = test.owner.complete()
+  await test.owner.accept({ ...denied, projections: [{ sourceKey: 'key-2', reset: 'restricted', changes: [] }] })
+  old.resolve(page([other]))
+  expect((await notificationBaseline).items).toEqual([])
+  await test.owner.settled()
+  expect((await test.owner.read()).items).toEqual([])
+  expect(test.write.mock.calls.at(-1)?.[1].projection?.removedSourceKeys).toEqual(expect.arrayContaining(['key-1', 'key-2']))
+})
+
+function accessEvent(reset: 'accessible' | 'restricted', revision: number, ...sourceKeys: string[]) {
+  return {
+    type: 'message-sync-progress' as const, revision,
+    progress: { accountKey: 'test:1', cycle: 1, revision, phase: 'idle' as const, completed: 0, total: 0, pending: 0, terminal: 0 },
+    projections: sourceKeys.map(sourceKey => ({ sourceKey, reset, changes: [] })),
+  }
+}
+
+it('checks persisted membership in one batch after a directory deletion rolls back and the Host restarts', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'arkme-directory-membership-'))
+  let records = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+  let timeline = new UnifiedTimelineCache(directory)
+  const remote = gate<ArkmeSourceList>()
+  const rows = Array.from({ length: 64 }, (_, i) => row(i + 1, {
+    kind: i % 2 === 0 ? 'private_chat' : 'group_chat', latestPreview: `cached preview ${i + 1}`,
+  }))
+  const readRestricted = vi.fn(async (userId: number, sourceKeys: readonly string[]) =>
+    timeline.sync({ action: 'restricted-sources', account: `test:${userId}`, sourceKeys }) as string[])
+  const openDirectory = () => {
+    const current = setup(() => remote.promise, undefined, undefined, undefined, readRestricted)
+    current.runtime.stateStore.readDirectoryCache = userId => records.readDirectoryCache(userId)
+    current.write.mockImplementation(async (userId, delta) => { await records.writeDirectoryCache(userId, delta) })
+    return current
+  }
+  let current = openDirectory()
+  try {
+    await records.writeDirectoryCache(1, { ...page(rows), projection: {
+      revision: 5, phase: 'complete', cachedAtMillis: 1, visibility: [], bots: [], removedSourceKeys: ['former-key'],
+    } })
+    for (const sourceKey of ['key-1', 'key-2']) {
+      timeline.denyScope(JSON.stringify(['test', 1, sourceKey]), undefined, { account: 'test:1', sourceKey })
+    }
+    const raw = new DatabaseSync(join(directory, 'records.sqlite3'))
+    try {
+      raw.exec("CREATE TRIGGER reject_directory_delete BEFORE DELETE ON conversation_directory BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END")
+      await current.owner.accept(accessEvent('restricted', 6, 'key-1', 'key-2'))
+      await current.owner.settled()
+      expect(current.write).toHaveBeenCalledOnce()
+      await expect(current.write.mock.results[0]!.value).rejects.toThrow('injected delete failure')
+      expect((await records.readDirectoryCache(1))?.items).toHaveLength(64)
+      raw.exec('DROP TRIGGER reject_directory_delete')
+    } finally { raw.close() }
+    current.owner.dispose()
+    records.close()
+    timeline.close()
+    records = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+    timeline = new UnifiedTimelineCache(directory)
+    readRestricted.mockClear()
+    current = openDirectory()
+    const restored = await current.owner.read()
+    expect(restored.items.map(item => item.sourceKey).sort()).toEqual(rows.slice(2).map(item => item.sourceKey).sort())
+    expect(readRestricted).toHaveBeenCalledTimes(1)
+    expect(readRestricted.mock.calls[0]![0]).toBe(1)
+    expect([...readRestricted.mock.calls[0]![1]].sort()).toEqual([...rows.map(item => item.sourceKey!), 'former-key'].sort())
+    const notifications = current.owner.complete()
+    remote.resolve(page(rows.slice(0, 20)))
+    expect((await notifications).items.map(item => item.sourceKey)).toEqual(rows.slice(2, 20).map(item => item.sourceKey))
+    await current.owner.settled()
+    expect((await current.owner.read()).items).toHaveLength(62)
+    expect(readRestricted).toHaveBeenCalledTimes(1)
+  } finally {
+    remote.resolve(page([]))
+    await current.owner.settled()
+    current.owner.dispose()
+    records.close()
+    timeline.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+it('keeps a newer access decision for the same source while a delayed denial still applies to another source', async () => {
+  const test = setup(async () => page([row(1), row(2)]))
+  await test.owner.read()
+  await test.owner.settled()
+  const wait = gate<{ userId: number }>()
+  vi.spyOn(test.runtime, 'accountScopedSession').mockImplementationOnce(() => wait.promise)
+  const old = test.owner.accept(accessEvent('restricted', 10, 'key-1', 'key-2'))
+  try { await test.owner.accept(accessEvent('accessible', 11, 'key-1')) }
+  finally { wait.resolve({ userId: 1 }); await old }
+  await test.owner.settled()
+  expect((await test.owner.read()).items.map(item => item.sourceKey)).toEqual(['key-1'])
+})
+
+it('returns a known empty homepage on the first turn after its only cached conversation loses access', async () => {
+  const remote = gate<ArkmeSourceList>()
+  const test = setup(() => remote.promise, page([row(1, { latestPreview: 'revoked' })]))
+  try {
+    await test.owner.accept(accessEvent('restricted', 4, 'key-1'))
+    let pageBeforeNetwork: ArkmeSourceList | undefined
+    const first = test.owner.read().then(value => { pageBeforeNetwork = value })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(pageBeforeNetwork?.items).toEqual([])
+    expect(test.source.listSources).toHaveBeenCalledOnce()
+    await first
+  } finally { remote.resolve(page([])); await test.owner.settled() }
+})
+
+it('requests the authoritative directory after access returns and waits for its fresh preview', async () => {
+  const initial = row(1, { kind: 'group_chat', latestPreview: 'before leaving' })
+  const fresh = row(1, { kind: 'group_chat', latestSequence: 9, latestPreview: 'after rejoining' })
+  const test = setup(async () => page([initial]))
+  await test.owner.read()
+  await test.owner.settled()
+  await test.owner.accept(accessEvent('restricted', 10, 'key-1'))
+  expect((await test.owner.read()).items).toEqual([])
+  const authority = gate<ArkmeSourceList>()
+  test.source.listSources.mockImplementationOnce(() => authority.promise)
+  try {
+    await test.owner.accept(accessEvent('accessible', 11, 'key-1'))
+    expect(test.source.listSources).toHaveBeenCalledTimes(2)
+    expect((await test.owner.read()).items).toEqual([])
+  } finally { authority.resolve(page([fresh])); await test.owner.settled() }
+  expect((await test.owner.read()).items).toMatchObject([fresh])
+})
 
 it('removes an explicitly left group, ignores the older scan, and accepts a later authoritative rejoin', async () => {
   const old = gate<ArkmeSourceList>()

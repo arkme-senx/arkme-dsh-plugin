@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ArkmeClientError } from '../src/client/api.js'
 import { useChatPreviewTimeline } from '../src/client/use-chat-preview-timeline.js'
 import type { ConversationTimelineReadPort } from '../src/client/conversation-timeline-read-port.js'
 import type { ArkmeTimelineItem, ArkmeTimelinePage } from '../src/types.js'
@@ -13,8 +14,8 @@ let root: Root, host: HTMLDivElement
 let timeline: ReturnType<typeof useChatPreviewTimeline>
 let readPage: ReturnType<typeof vi.fn<ConversationTimelineReadPort['readPage']>>
 let port: ConversationTimelineReadPort
-function Harness({ sourceRef = 'signed', revision = 0 }: { sourceRef?: string; revision?: number }) {
-  timeline = useChatPreviewTimeline(sourceRef, revision, port)
+function Harness({ sourceRef = 'signed', revision = 0, restricted = false }: { sourceRef?: string; revision?: number; restricted?: boolean }) {
+  timeline = useChatPreviewTimeline(sourceRef, revision, port, restricted)
   return <div>{timeline.page?.items.map(item => item.textContent).join(',')}{timeline.error}</div>
 }
 beforeEach(() => {
@@ -181,4 +182,74 @@ it('does not loop on automatic refresh failure and keeps retry available', async
   await act(async () => timeline.retry())
   expect(timeline.error).toBe('')
   expect(timeline.page?.items.map(item => item.sequence)).toEqual([1, 2])
+})
+
+
+function savedPage(sequences: number[], older?: string): ArkmeTimelinePage {
+  const saved = page(sequences)
+  return { ...saved, hasMore: !!older, ...(older ? { nextCursor: { unified: { mode: 'older', cursor: older } } } : {}),
+    cache: { origin: 'local', persistence: 'committed', stale: false },
+    unified: { protocolVersion: 2, sources: [], windowTokens: ['window'], complete: true, hasMore: !!older,
+      olderHasMore: !!older, newerHasMore: false, ...(older ? { olderCursor: older } : {}),
+      events: saved.items.map(item => ({ kind: 'message', source: 'messages', item,
+        eventId: item.itemUid, orderTie: item.itemUid, occurredAtMillis: item.sendAtMillis, contentStatus: 'available' })) } }
+}
+
+it('reads offline preview and older pages locally, then reconciles once after reconnect', async () => {
+  let online = false
+  vi.spyOn(navigator, 'onLine', 'get').mockImplementation(() => online)
+  try {
+    port.readLocal = vi.fn().mockResolvedValue(savedPage([3], 'older-page'))
+    readPage.mockResolvedValueOnce(savedPage([2]))
+    await render()
+    expect(readPage).not.toHaveBeenCalled()
+    expect(timeline.page?.items.map(item => item.sequence)).toEqual([3])
+    await act(async () => timeline.loadMore())
+    expect(readPage.mock.calls[0]?.[1]).toEqual({ unified: { mode: 'older', cursor: 'older-page', cacheOnly: true } })
+    expect(timeline.page?.items.map(item => item.sequence).sort()).toEqual([2, 3])
+    online = true
+    readPage.mockResolvedValueOnce(savedPage([2, 3, 4]))
+    await act(async () => {
+      root.render(<Harness key="signed" sourceRef="signed" revision={++nextRevision} />)
+      window.dispatchEvent(new Event('online'))
+    })
+    expect(readPage).toHaveBeenCalledTimes(2)
+    expect(timeline.page?.items.map(item => item.sequence).sort()).toEqual([2, 3, 4])
+  } finally { vi.restoreAllMocks() }
+})
+
+it('shows an offline cache miss without reading the network or claiming the chat is empty', async () => {
+  vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+  try {
+    port.readLocal = vi.fn().mockRejectedValue(new ArkmeClientError({code:'chat-timeline-cache-miss',message:'没有已确认的本地时间线',retryable:false}))
+    await render()
+    expect(readPage).not.toHaveBeenCalled()
+    expect(timeline.error).toContain('本机')
+    expect(timeline.page).toBeUndefined()
+  } finally { vi.restoreAllMocks() }
+})
+
+
+it('removes a mounted preview on an external membership reset, even when its earlier refresh resolves later', async () => {
+  const oldRefresh = Promise.withResolvers<ArkmeTimelinePage>()
+  port.readLocal = vi.fn().mockResolvedValueOnce(savedPage([3])).mockRejectedValueOnce(
+    new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: '本机没有记录', retryable: false }))
+  readPage.mockReturnValueOnce(oldRefresh.promise).mockResolvedValueOnce(savedPage([5]))
+  await render()
+  expect(host.textContent).toContain('消息3')
+  await act(async () => root.render(<Harness key="signed" restricted />))
+  await act(async () => oldRefresh.resolve(savedPage([4])))
+  expect(timeline.page).toBeUndefined()
+  expect(host.textContent).not.toMatch(/消息[34]/)
+  await render()
+  expect(timeline.page?.items.map(item => item.sequence)).toEqual([5])
+})
+
+it.each(['team-source-access-changed', 'arkme-code-2001', 'arkme-code-1004'])('clears visible history on %s even if an adapter marks it retryable', async code => {
+  port.readLocal = vi.fn().mockResolvedValue(savedPage([3]))
+  readPage.mockRejectedValue(new ArkmeClientError({ code, message: '团队群资格已变化', retryable: true }))
+  await render()
+  expect(timeline.page).toBeUndefined()
+  expect(timeline.error).toContain('资格')
+  expect(port.readLocal).toHaveBeenCalledTimes(1)
 })
