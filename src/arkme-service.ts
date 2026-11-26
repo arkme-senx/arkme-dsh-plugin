@@ -85,6 +85,7 @@ import type { TeamAppOperation } from './team-app-contract.js'
 import { objectValue, stringValue } from './services/service.js'
 import { ReactionService } from './services/reaction-service.js'
 import { WorldReactionService, worldReactionFailure } from './services/world-reaction-service.js'
+import { StickerPackService } from './services/sticker-pack-service.js'
 import { WorldLocalReactionService } from './services/world-local-reaction-service.js'
 import { RecordingVoiceTriggerService } from './services/recording-voice-trigger-service.js'
 import { WORLD_REACTION_CONTRACT, WORLD_REACTION_PREFIX } from './world-reaction-contract.js'
@@ -827,6 +828,7 @@ export class ArkmeService {
   private readonly aiPolish: GroupAiPolishService
   private readonly stopChatReadScope?: () => void
   private readonly chat: ChatService
+  private readonly stickerPacks: StickerPackService
   private readonly selfRoles: SelfRoleService
   private readonly recordEditHistory: RecordEditHistoryService
   private readonly relatedQuickNote: RelatedQuickNoteService
@@ -1115,6 +1117,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       undefined,
       (input, signal) => this.teamForward.forwardRecords(input, signal),
     )
+    this.stickerPacks = new StickerPackService(this.runtime)
     this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, undefined, this.offlineContexts)
     this.realtime.audienceSourceAliases=key=>this.unifiedTimeline.audienceAliases(key)
     this.messageSync = new ChatMessageSyncService(this.runtime, this.unifiedTimeline, this.source, this.chat, (progress, sourceKeys, projections, interactionSourceKeys) => {
@@ -3765,6 +3768,14 @@ recordingAnalysisV1: true,
   async addFavoriteSticker(item: ArkmeFavoriteStickerAddInput, signal?: AbortSignal): Promise<ArkmeFavoriteStickerList> { return await this.chat.addFavoriteSticker(item, signal) }
   async sendFavoriteSticker(sourceRef: string, fileAssetUid: string, options: { recordUid?: string; relationUid?: string; signal?: AbortSignal } & import('./team-group-contract.js').TeamRepresentationSendOptions = {}): Promise<ArkmeSourceSendResult> { return await this.chat.sendFavoriteSticker(sourceRef, fileAssetUid, options) }
   async manageFavoriteSticker(fileAssetUid: string, action: ArkmeFavoriteStickerManageAction, signal?: AbortSignal): Promise<ArkmeFavoriteStickerList> { return await this.chat.manageFavoriteSticker(fileAssetUid, action, signal) }
+  async sendPackSticker(input: import('./sticker-pack-contract.js').StickerPackSendInput, signal?: AbortSignal): Promise<ArkmeSourceSendResult> { return await this.chat.sendPackSticker(input, signal) }
+  async stickerPackDetail(request: import('./sticker-pack-contract.js').StickerPackDetailRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackDetailResponse> { return await this.stickerPacks.detail(request, signal) }
+  async stickerPackMarketList(request?: import('./sticker-pack-contract.js').StickerPackMarketListRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackMarketListResponse> { return await this.stickerPacks.marketList(request, signal) }
+  async stickerPackVisibilityUpdate(request: import('./sticker-pack-contract.js').StickerPackVisibilityUpdateRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackVisibilityUpdateResponse> { return await this.stickerPacks.visibilityUpdate(request, signal) }
+  async stickerPackSubscriptionsList(signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackSubscriptionsListResponse> { return await this.stickerPacks.subscriptionsList(signal) }
+  async stickerPackSubscriptionsMutate(request: import('./sticker-pack-contract.js').StickerPackSubscriptionMutateRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackSubscriptionMutateResponse> { return await this.stickerPacks.subscriptionsMutate(request, signal) }
+  async stickerPackAuthorList(request: import('./sticker-pack-contract.js').StickerPackAuthorListRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackAuthorListResponse> { return await this.stickerPacks.authorList(request, signal) }
+  async stickerPackDerivativesList(request: import('./sticker-pack-contract.js').StickerPackDerivativesListRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackDerivativesListResponse> { return await this.stickerPacks.listDerivatives(request, signal) }
   async longArticleDetail(sourceRef: string, itemUid: string, signal?: AbortSignal, actionRef?: string): Promise<ArkmeLongArticleDetail> {
     return await this.chat.longArticleDetail(sourceRef, itemUid, signal, actionRef)
   }

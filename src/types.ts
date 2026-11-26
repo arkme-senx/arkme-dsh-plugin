@@ -805,6 +805,9 @@ export interface ArkmeWorldExtensionPublication {
   version: string
   name: string
   description: string
+  artifactKind?: string
+  packMode?: 'static' | 'animated' | 'mixed'
+  itemCount?: number
   share?: ArkmeWorldExtensionShare
   iconRef?: string
   previewRefs: string[]
@@ -2632,6 +2635,8 @@ export interface ArkmeContentBlock {
   sortOrder: number
   /** Backend media render role. 3 means a standalone chat sticker. */
   renderRole?: 1 | 3
+  /** Optional lightweight sticker pack provenance attached to renderRole=3 stickers. */
+  stickerMeta?: import('./sticker-pack-contract.js').ArkmeStickerMeta
   /** Original bytes, distinct from an image preview. */
   originalRef?: string
   localFileRef?: string
@@ -2683,6 +2688,10 @@ export interface ArkmeFavoriteSticker {
   isAvailable: boolean
   mediaRef?: string
   unavailableReason?: string
+  stickerPackId?: string
+  stickerPackVersion?: string
+  stickerId?: string
+  stickerCaption?: string
 }
 
 export interface ArkmeFavoriteStickerList {
@@ -2698,6 +2707,10 @@ export interface ArkmeFavoriteStickerAddInput {
   size: number
   fileKind: 1
   isAnimated?: boolean
+  stickerPackId?: string
+  stickerPackVersion?: string
+  stickerId?: string
+  stickerCaption?: string
 }
 
 export type ArkmeFavoriteStickerManageAction = 'move-to-front' | 'delete'
@@ -5167,6 +5180,14 @@ export type ArkmePluginOperation =
   | 'favorite-stickers.add'
   | 'favorite-stickers.send'
   | 'favorite-stickers.manage'
+  | 'sticker-packs.detail'
+  | 'sticker-packs.market.list'
+  | 'sticker-packs.visibility.update'
+  | 'sticker-packs.subscriptions.list'
+  | 'sticker-packs.subscriptions.mutate'
+  | 'sticker-packs.author.list'
+  | 'sticker-packs.derivatives.list'
+  | 'sticker-packs.send'
   | 'files.capabilities'
   | 'desktop.screenshot.capability'
   | 'desktop.screenshot.capture'

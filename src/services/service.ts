@@ -1993,6 +1993,33 @@ export class ServiceRuntime {
     }
   }
 
+  /** Sticker pack platform calls accept both jotmo-extension-publish code 0 and api-v1.yaml code 200. */
+  async stickerPackPost<T>(
+    path: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+    options: ArkmeRemoteRequestOptions = {},
+  ): Promise<T> {
+    const baseUrl = this.config.extensionPublishBaseUrl?.trim() ?? ''
+    if (baseUrl === '') {
+      throw new ArkmePluginError('extension-service-disabled', '市集服务尚未配置', false, 503)
+    }
+    let session = await this.requireSession()
+    const requestOptions = (): ArkmeRemoteRequestOptions => ({
+      ...options,
+      scope: this.requestScope(session.userId),
+      service: 'extension',
+      lane: options.lane ?? 'interactive-read',
+    })
+    try {
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0, 200], signal, false, requestOptions(), true, true)
+    } catch (error) {
+      if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) throw error
+      session = await this.refreshAccessToken(session)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0, 200], signal, false, requestOptions(), true, true)
+    }
+  }
+
   /** Direct unwrapped POST to jotmo-backend `/api/v1/extensions/runtime/openapi/invoke` for MiniApp runtime calls. */
   async extensionRuntimeInvoke(
     body: Record<string, unknown>,

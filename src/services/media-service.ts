@@ -32,6 +32,7 @@ import type {
 import { ProfileService } from './profile-service.js'
 import { SelfRoleAvatarStore, MAX_SELF_ROLE_AVATAR_BYTES } from '../self-role-avatar-store.js'
 import { isRecordDynamicPhotoMotion, recordDynamicPhotoGroups } from './dynamic-photo.js'
+import { normalizeStickerMeta } from '../sticker-pack-contract.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
 import type {RecordOwnerId} from '../record-owner-id.js'
 
@@ -1986,13 +1987,17 @@ export class MediaService {
       const thumbnailRef = kind === 'image'
         ? this.issuePhotoThumbnail(source, viewerUserId, displayByAsset.get(stringValue(upload.preview_asset_uid)), stringValue(upload.attachment_uid), fileName, refreshContext)
         : undefined
+      const parsedRenderRole = [1, 3].includes(Math.trunc(numberValue(item.render_role)))
+        ? Math.trunc(numberValue(item.render_role)) as 1 | 3
+        : undefined
+      const stickerMeta = parsedRenderRole === 3 ? normalizeStickerMeta(item.sticker_meta ?? item.stickerMeta) : undefined
       if(source) {
         const attachment=stringValue(item.source_attachment_ref)
         if(!attachment||!source.accessRef||!source.chatSessionUid||!source.relationUid||!source.recordUid||!source.recordOwnerUserId||source.version<1||!Number.isSafeInteger(source.version)||!source.audienceKey)return []
         const chatSource={access_ref:source.accessRef,chat_session_uid:source.chatSessionUid,relation_uid:source.relationUid,record_owner_user_id:source.recordOwnerUserId,record_uid:source.recordUid,version:source.version,attachment}
         const stableIdentity=JSON.stringify(['source-media',source.audienceKey,source.relationUid,source.recordUid,source.version,attachment])
         const ref=this.issueMediaRef(viewerUserId,{chatSource,sourceBound:true,purpose:'original',mimeType,fileName,size:Math.max(0,Math.trunc(numberValue(item.size)))},stableIdentity)
-        return [{kind,...(kind === 'image' ? photoPresentation : {}),...(thumbnailRef ? { thumbnailRef } : {}),mediaRef:ref,originalRef:ref,...(stringValue(upload.attachment_uid)===''?{}:{attachmentUid:stringValue(upload.attachment_uid)}),...(fileAssetUid?{fileAssetUid}:{}),fileName,mimeType,size:Math.max(0,Math.trunc(numberValue(item.size))),sortOrder:Math.trunc(numberValue(item.sort_order??index)),...(numberValue(item.duration_sec)>0?{durationSec:numberValue(item.duration_sec)}:{}),...([1,3].includes(Math.trunc(numberValue(item.render_role)))?{renderRole:Math.trunc(numberValue(item.render_role)) as 1|3}:{})}]
+        return [{kind,...(kind === 'image' ? photoPresentation : {}),...(thumbnailRef ? { thumbnailRef } : {}),mediaRef:ref,originalRef:ref,...(stringValue(upload.attachment_uid)===''?{}:{attachmentUid:stringValue(upload.attachment_uid)}),...(fileAssetUid?{fileAssetUid}:{}),fileName,mimeType,size:Math.max(0,Math.trunc(numberValue(item.size))),sortOrder:Math.trunc(numberValue(item.sort_order??index)),...(numberValue(item.duration_sec)>0?{durationSec:numberValue(item.duration_sec)}:{}),...(parsedRenderRole === undefined ? {} : { renderRole: parsedRenderRole }),...(stickerMeta === undefined ? {} : { stickerMeta })}]
       }
       const remoteUrl = (kind === 'image' ? stringValue(item.preview_url).trim() : '') || stringValue(item.download_url).trim()
       if (remoteUrl === '') return []
@@ -2026,9 +2031,8 @@ export class MediaService {
         size: Math.max(0, Math.trunc(numberValue(item.size))),
         ...(numberValue(item.duration_sec) > 0 ? { durationSec: numberValue(item.duration_sec) } : {}),
         sortOrder: Math.trunc(numberValue(item.sort_order ?? index)),
-        ...([1, 3].includes(Math.trunc(numberValue(item.render_role)))
-          ? { renderRole: Math.trunc(numberValue(item.render_role)) as 1 | 3 }
-          : {}),
+        ...(parsedRenderRole === undefined ? {} : { renderRole: parsedRenderRole }),
+        ...(stickerMeta === undefined ? {} : { stickerMeta }),
       }]
     })
     const byAsset = new Map(projected.map(block => [block.fileAssetUid, block]))

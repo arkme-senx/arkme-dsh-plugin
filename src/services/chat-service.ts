@@ -1,4 +1,9 @@
 import { ChatReadRecovery } from '../chat-read-recovery.js'
+import {
+  buildStickerMetaWire,
+  validateStickerProvenanceWire,
+  type StickerPackSendInput,
+} from '../sticker-pack-contract.js'
 import { ConversationRecallOwner, recallChatCodec, recallUnavailableError } from './conversation-recall-service.js'
 import type { RecallCommand } from '../conversation-recall.js'
 import { projectRecordingShare } from './recording-share.js'
@@ -664,7 +669,16 @@ function snapshotDetailFromChatRaw(raw: Record<string, unknown>, fallback: { ite
   }
 }
 
-function favoriteStickerPersistenceItem(item: Record<string, unknown>): Record<string, unknown> {
+export function favoriteStickerPersistenceItem(item: Record<string, unknown>): Record<string, unknown> {
+  const checked = validateStickerProvenanceWire({
+    sticker_pack_id: stringValue(item.sticker_pack_id ?? item.stickerPackId),
+    sticker_pack_version: stringValue(item.sticker_pack_version ?? item.stickerPackVersion),
+    sticker_id: stringValue(item.sticker_id ?? item.stickerId),
+    sticker_caption: stringValue(item.sticker_caption ?? item.stickerCaption),
+  })
+  if (!checked.ok) {
+    throw new ArkmePluginError('favorite-sticker-invalid', checked.reason, false, 400)
+  }
   return {
     file_asset_uid: stringValue(item.file_asset_uid).trim(),
     file_id: stringValue(item.file_id).trim(),
@@ -677,6 +691,7 @@ function favoriteStickerPersistenceItem(item: Record<string, unknown>): Record<s
     file_size: Math.max(0, Math.trunc(numberValue(item.file_size))),
     file_create_at: Math.max(0, Math.trunc(numberValue(item.file_create_at))),
     file_push_at: Math.max(0, Math.trunc(numberValue(item.file_push_at))),
+    ...checked.value,
   }
 }
 function listValue(value: unknown): unknown[] { return Array.isArray(value) ? value : [] }
@@ -5672,6 +5687,10 @@ nextPublic = next
     const fileName = stringValue(raw.file_name).trim() || '收藏表情'
     const mediaRef = this.media.favoriteStickerMediaRef(raw, viewerUserId)
     const serverAvailable = raw.is_available !== false
+    const stickerPackId = stringValue(raw.sticker_pack_id).trim()
+    const stickerPackVersion = stringValue(raw.sticker_pack_version).trim()
+    const stickerId = stringValue(raw.sticker_id).trim()
+    const stickerCaption = stringValue(raw.sticker_caption).trim()
     return {
       fileAssetUid,
       fileName,
@@ -5684,6 +5703,10 @@ nextPublic = next
       ...(!serverAvailable || mediaRef === undefined
         ? { unavailableReason: stringValue(raw.unavailable_reason).trim() || '表情已不可用' }
         : {}),
+      ...(stickerPackId === '' ? {} : { stickerPackId }),
+      ...(stickerPackVersion === '' ? {} : { stickerPackVersion }),
+      ...(stickerId === '' ? {} : { stickerId }),
+      ...(stickerCaption === '' ? {} : { stickerCaption }),
     }
   }
 
@@ -5709,6 +5732,15 @@ nextPublic = next
     if (!/^[A-Za-z0-9._:-]{8,256}$/.test(fileAssetUid) || item.fileKind !== 1 || !item.mimeType.toLowerCase().startsWith('image/')) {
       throw new ArkmePluginError('favorite-sticker-invalid', '收藏表情参数无效', false, 400)
     }
+    const checkedProvenance = validateStickerProvenanceWire({
+      ...(item.stickerPackId === undefined ? {} : { sticker_pack_id: item.stickerPackId }),
+      ...(item.stickerPackVersion === undefined ? {} : { sticker_pack_version: item.stickerPackVersion }),
+      ...(item.stickerId === undefined ? {} : { sticker_id: item.stickerId }),
+      ...(item.stickerCaption === undefined ? {} : { sticker_caption: item.stickerCaption }),
+    })
+    if (!checkedProvenance.ok) {
+      throw new ArkmePluginError('favorite-sticker-invalid', checkedProvenance.reason, false, 400)
+    }
     return await this.serializeFavoriteStickerMutation(async () => {
       const session = await this.runtime.requireSession()
       const { items } = await this.favoriteStickerDocument(session, signal)
@@ -5721,6 +5753,7 @@ nextPublic = next
         file_kind: 1,
         file_size: Math.max(0, Math.trunc(item.size)),
         is_animated: item.isAnimated === true || item.mimeType.toLowerCase() === 'image/gif',
+        ...checkedProvenance.value,
       }
       await this.runtime.authenticatedChatPost<Record<string, unknown>>(
         '/api/v1/chats/favorite-stickers/set', { items: [normalized, ...remaining.map(favoriteStickerPersistenceItem)] }, session, signal,
@@ -5772,6 +5805,25 @@ nextPublic = next
     }
     const recordUid = options.recordUid?.trim() || randomUUID()
     const relationUid = options.relationUid?.trim() || randomUUID()
+    const stickerPackId = stringValue(sticker.sticker_pack_id).trim()
+    const stickerPackVersion = stringValue(sticker.sticker_pack_version).trim()
+    const stickerId = stringValue(sticker.sticker_id).trim()
+    const stickerCaption = stringValue(sticker.sticker_caption).trim()
+    const stickerIsAnimated = booleanValue(sticker.is_animated) || stringValue(sticker.mime_type).trim().toLowerCase() === 'image/gif'
+    let stickerMetaWire: ReturnType<typeof buildStickerMetaWire>
+    if (stickerPackId !== '') {
+      try {
+        stickerMetaWire = buildStickerMetaWire({
+          packId: stickerPackId,
+          ...(stickerPackVersion === '' ? {} : { packVersion: stickerPackVersion }),
+          stickerId,
+          ...(stickerCaption === '' ? {} : { caption: stickerCaption }),
+          isAnimated: stickerIsAnimated,
+        })
+      } catch (error) {
+        throw new ArkmePluginError('favorite-sticker-invalid', error instanceof Error ? error.message : '表情包溯源元数据无效', false, 400)
+      }
+    }
     const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
       '/api/v1/chats/records/send', {
         chat_session_uid: source.ownerRef,
@@ -5793,6 +5845,7 @@ nextPublic = next
             file_type: Math.trunc(numberValue(sticker.file_type)),
             mime_type: stringValue(sticker.mime_type).trim(),
             file_name: stringValue(sticker.file_name).trim(),
+            ...(stickerMetaWire === undefined ? {} : { sticker_meta: stickerMetaWire }),
           }],
         },
         ...(options.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(options.representation,session.userId)}),
@@ -5802,6 +5855,73 @@ nextPublic = next
     const representation = await new GroupRepresentationCodec(this.runtime).snapshot(result.representation, session.userId)
     return {
       sourceRef,
+      itemUid: stringValue(result.record_uid).trim() || recordUid,
+      status: numberValue(result.audit_status ?? result.status),
+      sequence: numberValue(result.seq),
+      localState: 'synced',
+      ...(representation === undefined ? {} : { representation }),
+    }
+  }
+
+  async sendPackSticker(
+    input: StickerPackSendInput,
+    signal?: AbortSignal,
+  ): Promise<ArkmeSourceSendResult> {
+    requireFrozenTeamSendTime(input)
+    const fileAssetUid = input.fileAssetUid.trim()
+    if (!/^[A-Za-z0-9._:-]{8,256}$/.test(fileAssetUid)) {
+      throw new ArkmePluginError('sticker-pack-asset-invalid', '表情包贴纸资产标识无效', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(input.sourceRef, session.userId)
+    if (source.kind !== 'private_chat' && source.kind !== 'group_chat') {
+      throw new ArkmePluginError('favorite-sticker-chat-required', '表情包只能发送到聊天', false, 400)
+    }
+    if (input.representation && source.kind !== 'group_chat') {
+      throw new ArkmePluginError('team-identity-chat-required', '请在普通群内选择代表身份', false, 400)
+    }
+    let stickerMetaWire: ReturnType<typeof buildStickerMetaWire>
+    if (input.stickerMeta !== undefined) {
+      try {
+        stickerMetaWire = buildStickerMetaWire(input.stickerMeta)
+      } catch (error) {
+        throw new ArkmePluginError('sticker-pack-meta-invalid', error instanceof Error ? error.message : '表情包溯源元数据无效', false, 400)
+      }
+    }
+    const recordUid = input.recordUid?.trim() || randomUUID()
+    const relationUid = input.relationUid?.trim() || randomUUID()
+    const mimeType = input.mimeType?.trim().toLowerCase() || 'image/webp'
+    const fileName = input.fileName?.trim() || (stickerMetaWire?.sticker_id ? `${stickerMetaWire.sticker_id}.webp` : 'sticker.webp')
+    const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
+      '/api/v1/chats/records/send', {
+        chat_session_uid: source.ownerRef,
+        record_uid: recordUid,
+        rel_uid: relationUid,
+        template_kind: 2,
+        text_content: '',
+        content_payload: {
+          payload_kind: 2,
+          schema_version: 1,
+          text_state: 4,
+          media_refs: [{
+            file_asset_uid: fileAssetUid,
+            content_file_role: 1,
+            render_role: 3,
+            sort_order: 0,
+            file_kind: 1,
+            file_type: 1,
+            mime_type: mimeType,
+            file_name: fileName,
+            ...(stickerMetaWire === undefined ? {} : { sticker_meta: stickerMetaWire }),
+          }],
+        },
+        ...(input.representation === undefined ? {} : { representation: await new GroupRepresentationCodec(this.runtime).selection(input.representation, session.userId) }),
+        send_at: input.sendAtMillis ?? Date.now(),
+      }, session, signal,
+    )
+    const representation = await new GroupRepresentationCodec(this.runtime).snapshot(result.representation, session.userId)
+    return {
+      sourceRef: input.sourceRef,
       itemUid: stringValue(result.record_uid).trim() || recordUid,
       status: numberValue(result.audit_status ?? result.status),
       sequence: numberValue(result.seq),
