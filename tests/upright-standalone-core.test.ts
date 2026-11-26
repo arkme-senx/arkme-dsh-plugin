@@ -1,9 +1,20 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { ArkmeService } from '../src/arkme-service.js'
+import type { ArkmeSessionCredentials, ArkmeSessionStore } from '../src/keychain-store.js'
 import { startArkmeStandaloneCore, type StandaloneCoreHandle } from '../src/standalone-core.js'
+
+function createMemorySessionStore(): ArkmeSessionStore {
+  let stored: ArkmeSessionCredentials | undefined
+  return {
+    async read() { return stored },
+    async write(creds) { stored = { ...creds } },
+    async delete() { stored = undefined },
+  }
+}
 
 describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => {
   let tmpDir: string | undefined
@@ -27,12 +38,22 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
 
   it('boots standalone core without DSH, serves shell assets & local API, and reverse-proxies DSH once connected', async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-phase3-'))
+    let assetDirectory: string | undefined
+    if (!existsSync(join(process.cwd(), 'lib', 'standalone-shell.js'))) {
+      assetDirectory = join(tmpDir, 'assets')
+      mkdirSync(assetDirectory, { recursive: true })
+      writeFileSync(join(assetDirectory, 'standalone-shell.js'), 'console.log("standalone-shell-fixture");\n', 'utf8')
+      writeFileSync(join(assetDirectory, 'standalone-shell.css'), 'body{margin:0;}\n', 'utf8')
+    }
     const controlToken = 'test-control-token-123'
     core = await startArkmeStandaloneCore({
       environment: 'test',
       dshHome: tmpDir,
       stateDirectory: join(tmpDir, 'state'),
       controlToken,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      ...(assetDirectory ? { assetDirectory } : {}),
     })
 
     const baseUrl = core.url.replace(/\/+$/, '')
@@ -152,5 +173,201 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
     })
     expect(stillLocalRes.status).toBe(200)
     expect(receivedOps).toEqual(['remote.status'])
+  })
+
+  it('does not write state.json or hang when closed while startup recording-import recovery is waiting on session read', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-shutdown-race-'))
+    const stateDir = join(tmpDir, 'state')
+    mkdirSync(stateDir, { recursive: true })
+    const now = Date.now()
+    writeFileSync(join(stateDir, 'state.json'), JSON.stringify({
+      version: 2,
+      uniqueCode: '11111111-1111-4111-8111-111111111111',
+      pendingByUser: {},
+      longArticleDraftsByUser: {},
+      recordReeditDraftsByUser: {},
+      recordReeditSubmissionsByUser: {},
+      recordReeditDraftRevision: 0,
+      recordingImportJobsByUser: {
+        '42': {
+          'job-missing-client-task-id': {
+            jobId: 'job-missing-client-task-id',
+            userId: 42,
+            revision: 1,
+            fileName: 'meeting.wav',
+            mimeType: 'audio/wav',
+            sha256: 'a'.repeat(64),
+            sourceHandle: 'missing.wav',
+            fileSize: 1024,
+            durationMillis: 1000,
+            startAtMillis: now,
+            belongUserId: 42,
+            uploadedBytes: 0,
+            phase: 'prepared',
+            createdAtMillis: now,
+            updatedAtMillis: now,
+          },
+        },
+      },
+    }, undefined, 2), 'utf8')
+
+    let markSessionReadEntered!: () => void
+    const sessionReadEntered = new Promise<void>(resolve => { markSessionReadEntered = resolve })
+    let releaseSessionRead!: (value: ArkmeSessionCredentials | undefined) => void
+    const deferredSessionRead = new Promise<ArkmeSessionCredentials | undefined>(resolve => {
+      releaseSessionRead = resolve
+    })
+
+    const gatedSessionStore: ArkmeSessionStore = {
+      async read() {
+        markSessionReadEntered()
+        return await deferredSessionRead
+      },
+      async write() { /* no-op */ },
+      async delete() { /* no-op */ },
+    }
+
+    const originalResume = ArkmeService.prototype.resumeRecordingImports
+    let markResumeEntered!: () => void
+    const resumeEntered = new Promise<void>(resolve => { markResumeEntered = resolve })
+    let resumePromise: Promise<void> | undefined
+    const resumeSpy = vi.spyOn(ArkmeService.prototype, 'resumeRecordingImports').mockImplementation(function (this: ArkmeService, signal?: AbortSignal) {
+      markResumeEntered()
+      resumePromise = originalResume.call(this, signal)
+      return resumePromise
+    })
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      core = await startArkmeStandaloneCore({
+        environment: 'test',
+        dshHome: tmpDir,
+        stateDirectory: stateDir,
+        sessionStore: gatedSessionStore,
+        pendingSessionStore: createMemorySessionStore(),
+        fetchImpl: async () => new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      })
+
+      // Deterministically wait until startup recovery has entered resumeRecordingImports()
+      // and is parked on gatedSessionStore.read() via requireSession().
+      await Promise.all([resumeEntered, sessionReadEntered])
+
+      await core.close()
+      core = undefined
+
+      rmSync(stateDir, { recursive: true, force: true })
+      expect(existsSync(stateDir)).toBe(false)
+
+      // Resolving the pending session read after close() must NOT recreate stateDir or write state.json.
+      releaseSessionRead({ accessToken: 'acc_42', refreshToken: 'ref_42', userId: 42 })
+      expect(resumePromise).toBeDefined()
+      await resumePromise
+
+      expect(existsSync(stateDir)).toBe(false)
+      expect(unhandled).toEqual([])
+    } finally {
+      resumeSpy.mockRestore()
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('resumes persisted recording import jobs on cold start when initial account auth completes after recovery starts', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-cold-resume-'))
+    const stateDir = join(tmpDir, 'state')
+    mkdirSync(stateDir, { recursive: true })
+    const now = Date.now()
+    writeFileSync(join(stateDir, 'state.json'), JSON.stringify({
+      version: 2,
+      uniqueCode: '22222222-2222-4222-8222-222222222222',
+      pendingByUser: {},
+      longArticleDraftsByUser: {},
+      recordReeditDraftsByUser: {},
+      recordReeditSubmissionsByUser: {},
+      recordReeditDraftRevision: 0,
+      recordingImportJobsByUser: {
+        '42': {
+          'job-cold-start-resume': {
+            jobId: 'job-cold-start-resume',
+            userId: 42,
+            revision: 1,
+            fileName: 'cold-start.wav',
+            mimeType: 'audio/wav',
+            sha256: 'b'.repeat(64),
+            sourceHandle: 'missing-cold-start.wav',
+            fileSize: 2048,
+            durationMillis: 2000,
+            startAtMillis: now,
+            belongUserId: 42,
+            uploadedBytes: 0,
+            phase: 'prepared',
+            createdAtMillis: now,
+            updatedAtMillis: now,
+          },
+        },
+      },
+    }, undefined, 2), 'utf8')
+
+    let markSessionReadEntered!: () => void
+    const sessionReadEntered = new Promise<void>(resolve => { markSessionReadEntered = resolve })
+    let releaseSessionRead!: (value: ArkmeSessionCredentials | undefined) => void
+    const deferredSessionRead = new Promise<ArkmeSessionCredentials | undefined>(resolve => {
+      releaseSessionRead = resolve
+    })
+    let storedSession: ArkmeSessionCredentials | undefined
+    const gatedSessionStore: ArkmeSessionStore = {
+      async read() {
+        markSessionReadEntered()
+        if (storedSession !== undefined) return storedSession
+        storedSession = await deferredSessionRead
+        return storedSession
+      },
+      async write(creds) { storedSession = { ...creds } },
+      async delete() { storedSession = undefined },
+    }
+
+    const originalResume = ArkmeService.prototype.resumeRecordingImports
+    let markResumeEntered!: () => void
+    const resumeEntered = new Promise<void>(resolve => { markResumeEntered = resolve })
+    let resumePromise: Promise<void> | undefined
+    const resumeSpy = vi.spyOn(ArkmeService.prototype, 'resumeRecordingImports').mockImplementation(function (this: ArkmeService, signal?: AbortSignal) {
+      markResumeEntered()
+      resumePromise = originalResume.call(this, signal)
+      return resumePromise
+    })
+
+    try {
+      core = await startArkmeStandaloneCore({
+        environment: 'test',
+        dshHome: tmpDir,
+        stateDirectory: stateDir,
+        sessionStore: gatedSessionStore,
+        pendingSessionStore: createMemorySessionStore(),
+        // Return 503 for remote task registration so prepareImportTask persists clientTaskId
+        // and exits cleanly without attempting to upload the nonexistent fixture file.
+        fetchImpl: async () => new Response(JSON.stringify({ ok: false }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        }),
+      })
+
+      await Promise.all([resumeEntered, sessionReadEntered])
+
+      // Release first-time authentication AFTER resumeRecordingImports() has started.
+      releaseSessionRead({ accessToken: 'acc_42', refreshToken: 'ref_42', userId: 42 })
+      expect(resumePromise).toBeDefined()
+      await resumePromise
+
+      const persisted = JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8')) as {
+        recordingImportJobsByUser?: Record<string, Record<string, { clientTaskId?: string }>>
+      }
+      expect(persisted.recordingImportJobsByUser?.['42']?.['job-cold-start-resume']?.clientTaskId).toBeTruthy()
+    } finally {
+      resumeSpy.mockRestore()
+    }
   })
 })

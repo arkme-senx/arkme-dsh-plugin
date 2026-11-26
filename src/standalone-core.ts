@@ -4,7 +4,7 @@ import type { Duplex } from 'node:stream'
 import { readdirSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
@@ -91,6 +91,12 @@ export interface StandaloneCoreOptions {
   webSessionIdleTimeoutMs?: number
   /** Optional custom fetch implementation (primarily for deterministic testing). */
   fetchImpl?: FetchLike
+  /** Optional custom session store for desktop mode (primarily for cross-platform testing). */
+  sessionStore?: ArkmeSessionStore
+  /** Optional custom pending-binding session store for desktop mode testing. */
+  pendingSessionStore?: ArkmeSessionStore
+  /** Optional directory overriding where standalone-shell assets and chunks are loaded from. */
+  assetDirectory?: string
 }
 
 export interface StandaloneCoreHandle {
@@ -292,6 +298,15 @@ function readOptionalAsset(relativePath: string): Buffer | undefined {
   }
 }
 
+function readOptionalFileFromDir(dir: string | undefined, filename: string): Buffer | undefined {
+  if (!dir) return undefined
+  try {
+    return readFileSync(join(dir, filename))
+  } catch {
+    return undefined
+  }
+}
+
 const SAFE_STANDALONE_CHUNK_FILENAME = /^[A-Za-z0-9._-]+\.(js|css)$/
 
 interface StandaloneChunkCatalog {
@@ -300,12 +315,17 @@ interface StandaloneChunkCatalog {
   get(chunkName: string): PreparedStaticAsset | undefined
 }
 
-function createStandaloneChunkCatalog(): StandaloneChunkCatalog {
+function createStandaloneChunkCatalog(assetDirectory?: string): StandaloneChunkCatalog {
   let chunkDirUrl: URL | undefined
   const availableNames = new Set<string>()
-  for (const relativeDir of ['./standalone-chunks/', '../lib/standalone-chunks/']) {
+  const candidateUrls: URL[] = assetDirectory
+    ? (() => {
+      const href = pathToFileURL(join(assetDirectory, 'standalone-chunks')).href
+      return [new URL(href.endsWith('/') ? href : `${href}/`)]
+    })()
+    : ['./standalone-chunks/', '../lib/standalone-chunks/'].map(relativeDir => new URL(relativeDir, import.meta.url))
+  for (const dirUrl of candidateUrls) {
     try {
-      const dirUrl = new URL(relativeDir, import.meta.url)
       const entries = readdirSync(dirUrl, { withFileTypes: true })
       for (const entry of entries) {
         if (!entry.isFile() || !SAFE_STANDALONE_CHUNK_FILENAME.test(entry.name)) continue
@@ -545,6 +565,8 @@ function createArkmeCoreRuntime(params: {
   secureCookies: boolean
   screenshotEditor?: Buffer
   fetchImpl: FetchLike
+  sessionStore?: ArkmeSessionStore
+  pendingSessionStore?: ArkmeSessionStore
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -628,8 +650,8 @@ function createArkmeCoreRuntime(params: {
     sessionStore = webSessionStore
     pendingSessionStore = webPendingStore
   } else {
-    sessionStore = createArkmeSessionStore(`${keychainPrefix}.${environment}`)
-    pendingSessionStore = createArkmeSessionStore(`${keychainPrefix}.${environment}.pending-binding`)
+    sessionStore = params.sessionStore ?? createArkmeSessionStore(`${keychainPrefix}.${environment}`)
+    pendingSessionStore = params.pendingSessionStore ?? createArkmeSessionStore(`${keychainPrefix}.${environment}.pending-binding`)
   }
 
   const config = defaultCoreConfig(environment, stateDirectory, appVersion)
@@ -674,16 +696,27 @@ function createArkmeCoreRuntime(params: {
       `${environment}:${config.audioBaseUrl}`,
     )
   const stopRecorderScope = localRecorder ? service.accountScope.subscribe(() => { localRecorder.cancelActive() }) : () => undefined
+  const startupAbort = new AbortController()
+  let startupScavengeTask: Promise<void> | undefined
   if (!webMode) {
     stopChatRealtime = service.startChatRealtime()
     void service.resumeRecordingPresence().catch(() => undefined)
     void (async () => {
+      if (closed || startupAbort.signal.aborted) return
       const protectedPaths = new Set((await stateStore.listAllRecordingImportJobs())
         .filter(job => !['accepted', 'cancelled'].includes(job.phase) && job.sourceHandle !== '')
         .map(job => job.sourceHandle))
-      await scavengeRecordingImportTemporaryFiles(join(stateDirectory, 'recording-imports'), Date.now(), undefined, protectedPaths).catch(() => undefined)
-      await service.resumeRecordingImports().catch(() => undefined)
-    })()
+      if (closed || startupAbort.signal.aborted) return
+      startupScavengeTask = scavengeRecordingImportTemporaryFiles(
+        join(stateDirectory, 'recording-imports'),
+        Date.now(),
+        undefined,
+        protectedPaths,
+      ).then(() => undefined, () => undefined)
+      await startupScavengeTask
+      if (closed || startupAbort.signal.aborted) return
+      await service.resumeRecordingImports(startupAbort.signal).catch(() => undefined)
+    })().catch(() => undefined)
   }
 
   const migrationManager = new AppMigrationManager({
@@ -887,6 +920,7 @@ function createArkmeCoreRuntime(params: {
   const close = async (cleanupStateDir = false): Promise<void> => {
     if (closed) return
     closed = true
+    startupAbort.abort()
     if (stopChatRealtime) {
       stopChatRealtime()
       stopChatRealtime = undefined
@@ -905,6 +939,8 @@ function createArkmeCoreRuntime(params: {
     if (localRecorder) await localRecorder.dispose().catch(() => undefined)
     service.dispose()
     localDatabase.close()
+    if (startupScavengeTask) await startupScavengeTask
+    await stateStore.close().catch(() => undefined)
     if (cleanupStateDir && webMode) {
       try { rmSync(stateDirectory, { recursive: true, force: true }) } catch { /* ignore */ }
     }
@@ -961,14 +997,19 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   let server: Server | undefined
   let boundPort = 0
 
-  const shellJsRaw = readOptionalAsset('./standalone-shell.js') ?? readOptionalAsset('../lib/standalone-shell.js')
-  const shellCssRaw = readOptionalAsset('./standalone-shell.css')
-    ?? readOptionalAsset('./style.css')
-    ?? readOptionalAsset('../lib/standalone-shell.css')
-    ?? readOptionalAsset('../lib/style.css')
+  const shellJsRaw = options.assetDirectory
+    ? readOptionalFileFromDir(options.assetDirectory, 'standalone-shell.js')
+    : (readOptionalAsset('./standalone-shell.js') ?? readOptionalAsset('../lib/standalone-shell.js'))
+  const shellCssRaw = options.assetDirectory
+    ? (readOptionalFileFromDir(options.assetDirectory, 'standalone-shell.css')
+      ?? readOptionalFileFromDir(options.assetDirectory, 'style.css'))
+    : (readOptionalAsset('./standalone-shell.css')
+      ?? readOptionalAsset('./style.css')
+      ?? readOptionalAsset('../lib/standalone-shell.css')
+      ?? readOptionalAsset('../lib/style.css'))
   const shellJsAsset = prepareStaticAsset(shellJsRaw, 'application/javascript; charset=utf-8')
   const shellCssAsset = prepareStaticAsset(shellCssRaw, 'text/css; charset=utf-8')
-  const shellChunkAssets = createStandaloneChunkCatalog()
+  const shellChunkAssets = createStandaloneChunkCatalog(options.assetDirectory)
   const desktopPreloadChunks = webMode ? [] : resolveDesktopPreloadChunks(shellChunkAssets.names())
   const screenshotEditor = readOptionalAsset('./screenshot-editor.js') ?? readOptionalAsset('../lib/screenshot-editor.js')
   const htmlBytes = Buffer.from(renderStandaloneShellHtml(shellCssAsset !== undefined, webMode, desktopPreloadChunks), 'utf8')
@@ -1429,6 +1470,8 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       webMode: false,
       secureCookies: false,
       ...(screenshotEditor ? { screenshotEditor } : {}),
+      ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
+      ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
       fetchImpl,
     })
   }
