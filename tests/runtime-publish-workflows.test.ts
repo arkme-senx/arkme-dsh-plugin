@@ -229,4 +229,54 @@ describe('Arkme runtime publish workflow boundaries', () => {
     expect(codeOwners).toContain('/package.json @SimonHe-1D3E')
     expect(codeOwners).toContain('/pnpm-lock.yaml @SimonHe-1D3E')
   })
+
+  it('wires plugin build webhook notifications only in trusted non-deploying fault-tolerant jobs without hardcoding webhook URLs', async () => {
+    const productionRaw = await workflow('publish-production-runtime.yml')
+    const preReleaseRaw = await workflow('publish-pre-release-runtime.yml')
+    for (const content of [productionRaw, preReleaseRaw]) {
+      expect(content).not.toContain('bot.jotmo.cc/api/public/v1/bot/webhook/')
+    }
+
+    const assertTrustedNotifyJob = (job: any, envName: string, expectedPhase: 'start' | 'finish') => {
+      expect(job['continue-on-error']).toBe(true)
+      expect(job['timeout-minutes']).toBeLessThanOrEqual(2)
+      expect(job.permissions).toEqual({ contents: 'read' })
+      expect(job.environment).toEqual({ name: envName, deployment: false })
+      const checkout = job.steps.find((step: any) => step.uses === 'actions/checkout@v4')
+      expect(checkout.with.ref).toBe('master')
+      expect(checkout.with['persist-credentials']).toBe(false)
+      const notifyStep = job.steps.find((step: any) => String(step.run ?? '').includes(`.github/scripts/notify-plugin-build.mjs ${expectedPhase}`))
+      expect(notifyStep).toBeDefined()
+      expect(notifyStep['continue-on-error']).toBe(true)
+      expect(notifyStep.env.ARKME_BUILD_WEBHOOK_URL).toBe('${{ secrets.ARKME_BUILD_WEBHOOK_URL }}')
+      expect(notifyStep.env.ARKME_BUILD_WEBHOOK_TOKEN).toBe('${{ secrets.ARKME_BUILD_WEBHOOK_TOKEN }}')
+      expect(notifyStep.env.ARKME_BUILD_WEBHOOK_SUBJECT_UID).toBe('${{ secrets.ARKME_BUILD_WEBHOOK_SUBJECT_UID }}')
+    }
+
+    const production = parse(productionRaw)
+    const prodStartStep = production.jobs['publish-runtime'].steps.find((step: any) =>
+      String(step.run ?? '').includes('.github/scripts/notify-plugin-build.mjs start'),
+    )
+    expect(prodStartStep).toBeDefined()
+    expect(prodStartStep['continue-on-error']).toBe(true)
+    expect(prodStartStep.env.ARKME_BUILD_WEBHOOK_URL).toBe('${{ secrets.ARKME_BUILD_WEBHOOK_URL }}')
+    expect(prodStartStep.env.ARKME_BUILD_WEBHOOK_SUBJECT_UID).toBe('${{ secrets.ARKME_BUILD_WEBHOOK_SUBJECT_UID }}')
+    assertTrustedNotifyJob(production.jobs['notify-finish'], 'production', 'finish')
+    expect(production.jobs['notify-finish'].needs).toEqual(['tests', 'publish-runtime'])
+    expect(production.jobs['notify-finish'].if).toBe('always()')
+    expect(production.jobs['publish-runtime'].outputs.started_at).toBe('${{ steps.notify-start.outputs.started_at }}')
+    expect(production.jobs['notify-finish'].steps.at(-1).env.ARKME_BUILD_STARTED_AT).toBe('${{ needs.publish-runtime.outputs.started_at }}')
+
+    const preRelease = parse(preReleaseRaw)
+    expect(JSON.stringify(preRelease.jobs['build-runtime'])).not.toContain('ARKME_BUILD_WEBHOOK')
+    expect(JSON.stringify(preRelease.jobs.tests)).not.toContain('notify-start')
+    expect(JSON.stringify(preRelease.jobs['build-runtime'].needs)).not.toContain('notify-start')
+    expect(JSON.stringify(preRelease.jobs['publish-runtime'].needs)).not.toContain('notify-start')
+    assertTrustedNotifyJob(preRelease.jobs['notify-start'], 'pre-release', 'start')
+    assertTrustedNotifyJob(preRelease.jobs['notify-finish'], 'pre-release', 'finish')
+    expect(preRelease.jobs['notify-start'].outputs.started_at).toBe('${{ steps.notify.outputs.started_at }}')
+    expect(preRelease.jobs['notify-finish'].steps.at(-1).env.ARKME_BUILD_STARTED_AT).toBe('${{ needs.notify-start.outputs.started_at }}')
+    expect(preRelease.jobs['notify-finish'].needs).toEqual(['notify-start', 'tests', 'build-runtime', 'publish-runtime'])
+    expect(preRelease.jobs['notify-finish'].if).toBe('always()')
+  })
 })
