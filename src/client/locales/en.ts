@@ -1,6 +1,61 @@
 /** Application copy only. User-authored text is never looked up in this table. */
 export const arkmeEnglish: Record<string, string> = Object.fromEntries(`
 最近授权于 {time}|Last authorized {time}
+{name}（本机）|{name} (Local)
+{name} 中已存在自定义 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。|A custom jotmo MCP entry already exists in {name} and was kept untouched. Review or update it manually.
+{name} 配置文件不是有效 JSON，请先手动检查后再试。|{name} config file is not valid JSON. Fix it manually and retry.
+无法自动完成 {name} 授权配置，请重试或展开手动方式。|Could not complete {name} setup automatically. Retry or use the manual option below.
+Antigravity（反重力）|Antigravity
+一键连接 Codex|One-click connect Codex
+一键连接 Claude Code|One-click connect Claude Code
+一键连接 Antigravity|One-click connect Antigravity
+复制地址并打开 Claude 设置|Copy URL & open Claude settings
+仅复制地址|Copy URL only
+复制 JSON 配置|Copy JSON config
+本机已安装|Installed
+本机已安装 · 支持一键连接|Installed · One-click connect
+本机已安装 Claude Code · 支持一键连接|Claude Code installed · One-click connect
+网页 / 桌面端|Web / Desktop
+Codex 已连接|Codex connected
+Claude 已连接|Claude connected
+Antigravity 已连接|Antigravity connected
+管理 Antigravity|Manage Antigravity
+连接 Antigravity|Connect Antigravity
+手动 OAuth 命令方式|Manual OAuth command
+手动配置方式|Manual configuration
+同意后将生成独立专属连接密钥并自动写入本机 Claude Code 配置（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。|Approving creates a dedicated revocable key and writes it to your local Claude Code config (owner-read only). No terminal or second sign-in required.
+同意后将生成独立专属连接密钥并自动写入 ~/.gemini/config/mcp_config.json（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。|Approving creates a dedicated revocable key and writes it to ~/.gemini/config/mcp_config.json (owner-read only). No terminal or second sign-in required.
+检测到本机已安装 Claude Code，可一键在当前即我窗口直接确认授权并写入配置，无需打开终端或重复登录。|Claude Code detected. Approve directly inside Arkme to write your local config with no terminal or second sign-in.
+可一键在当前即我窗口确认授权并写入 Claude Code 用户配置（~/.claude.json），无需打开终端或重复登录。|Approve directly inside Arkme to write your Claude Code user config (~/.claude.json) with no terminal or second sign-in.
+检测到本机已安装 Antigravity（反重力），可一键在当前即我窗口直接确认授权并写入全局 MCP 配置，无需打开终端或重复登录。|Antigravity detected. Approve directly inside Arkme to write your global MCP config with no terminal or second sign-in.
+可一键在当前即我窗口确认授权并写入 Antigravity 全局配置（~/.gemini/config/mcp_config.json），Antigravity App、IDE 与 agy CLI 通用。|Approve directly inside Arkme to write your global Antigravity config (~/.gemini/config/mcp_config.json) shared by the App, IDE, and agy CLI.
+也可在终端运行以下命令添加，再在 Claude Code 中输入 /mcp 选择 jotmo 走浏览器授权：|Or run this command in your terminal, then run /mcp in Claude Code and select jotmo to sign in via browser:
+可在 ~/.gemini/config/mcp_config.json 中添加以下服务器配置：|Add this server entry to ~/.gemini/config/mcp_config.json:
+已复制 Antigravity MCP 配置。|Copied Antigravity MCP config.
+已取消本次 Claude Code 授权。|Canceled this Claude Code authorization.
+已取消本次 Antigravity 授权。|Canceled this Antigravity authorization.
+Codex 中已存在自定义 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或使用下方命令更新。|A custom jotmo MCP entry already exists in Codex and was kept untouched. Review or update it manually with the command below.
+已写入 Codex 配置并启动授权，请在浏览器中完成确认。|Wrote the Codex config and started authorization. Approve it in your browser to finish.
+检测到本机已安装 Codex CLI，可一键写入即我 MCP 配置并在当前即我窗口直接确认授权，无需打开终端或重复登录。|Codex CLI detected. One-click configure Arkme MCP and approve directly inside Arkme without opening a terminal or signing in again.
+正在准备 Codex 授权…|Preparing Codex authorization…
+确认授权|Confirm authorization
+允许 {name} 通过即我 MCP 使用你的账号能力|Allow {name} to access your Arkme account via MCP
+该客户端通过本机回环回调接入，请确认此次连接是由你本人主动发起。|This client connects via a local loopback callback. Confirm that you initiated this request.
+使用即我当前提供的全部公开 MCP 工具|Use all public MCP tools currently provided by Arkme
+按你的账号权限读取数据，也可以执行创建、修改或删除等操作|Read data and perform create, update, or delete actions using your account permissions
+查看录音列表|View recording list
+读取录音转写|Read recording transcripts
+授权后无需重复登录，你可随时在下方解除连接。|No second sign-in required. You can revoke this connection below at any time.
+同意授权|Approve
+正在完成授权…|Completing authorization…
+拒绝|Deny
+已取消本次 Codex 授权。|Canceled this Codex authorization.
+授权请求已过期，请重新点击「一键连接 Codex」。|Authorization request expired. Click "One-click connect Codex" to try again.
+当前即我账号状态不可用，无法完成授权。|Your Arkme account is currently inactive and cannot approve this authorization.
+Codex 未完成本地凭证保存，请重试一键连接或使用下方手动命令。|Codex did not finish saving local credentials. Retry one-click connect or use the manual command below.
+授权未能完成，请重试一键连接或使用下方手动命令。|Could not complete authorization. Retry one-click connect or use the manual command below.
+暂时无法读取授权请求，请重试或使用下方手动命令。|Could not load the authorization request. Retry or use the manual command below.
+登录已失效，请重新登录即我后再试。|Your session expired. Sign in to Arkme again and retry.
 通话结束后自动生成 AI 总结|Automatically generate an AI summary after calls
 通话 AI 总结|Call AI summary
 呼叫阿森|Call Asen

@@ -128,7 +128,18 @@ import type { ArkmeSessionStore } from './keychain-store.js'
 import type { ArkmeRecordReeditCommitResult, ArkmeRecordReeditDiscardPreparedContext, ArkmeRecordReeditDiscardResult, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditPrepareInput, ArkmeRecordReeditPreparedContext } from './record-reedit-contract.js'
 import { createArkmeAccountSessionOwner } from './account-session-owner.js'
 import { managedAccessTokenExpiresWithin, resolveManagedAccessCredential } from './managed-access-credential.js'
-import { assertExternalAiGrantId, parseExternalAiGrantPage } from './external-ai.js'
+import {
+  assertExternalAiGrantId, assertExternalAiLoopbackCallbackPrefix, assertExternalAiOAuthScope,
+  parseExternalAiApiKeyCreateResult, parseExternalAiApiKeyDeleteResult, parseExternalAiApiKeyGrants,
+  parseExternalAiGrantPage, parseExternalAiOAuthDecisionRedirect, parseExternalAiPendingOAuthRequest,
+  parseExternalAiRevocableId, type ExternalAiGrant, type ExternalAiOAuthDecisionResult,
+  type ExternalAiPendingOAuthRequest,
+} from './external-ai.js'
+import {
+  assertLocalMcpConfigWritable, EXTERNAL_AI_API_KEY_NAMES, planLocalMcpConfigRemoval,
+  planLocalMcpConfigWrite, readLocalTextFile, resolveLocalMcpConfigPath, writeLocalTextFileAtomic,
+  type ExternalAiLocalClientTarget,
+} from './external-ai-local-config.js'
 import type { createOpenClawProvisioner, OpenClawProvisionResult } from './openclaw/index.js'
 import { ArkmeOutgoingCallBroker } from './outgoing-call-broker.js'
 import {
@@ -1332,16 +1343,154 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
 
   async listExternalAiGrants(expectedAccountScope?: string, after = '', signal?: AbortSignal) {
     if (after !== '') assertExternalAiGrantId(after)
-    const { response, origin } = await this.externalAiPost('list', { after }, expectedAccountScope, signal)
-    return await parseExternalAiGrantPage(response, new URL('/oauth/connections', origin).href)
+    const [{ response, origin }, apiKeyGrants] = await Promise.all([
+      this.externalAiPost('/oauth/grants/list', 200, { after }, expectedAccountScope, signal),
+      after === ''
+        ? this.listExternalAiApiKeyGrants(expectedAccountScope, signal).catch(() => [] as ExternalAiGrant[])
+        : Promise.resolve([] as ExternalAiGrant[]),
+    ])
+    const page = await parseExternalAiGrantPage(response, new URL('/oauth/connections', origin).href)
+    if (apiKeyGrants.length === 0) return page
+    const merged = [...new Map([...page.grants, ...apiKeyGrants].map(grant => [grant.id, grant])).values()]
+    return { ...page, grants: merged }
   }
 
   async revokeExternalAiGrant(expectedAccountScope: string, id: string, signal?: AbortSignal): Promise<void> {
-    assertExternalAiGrantId(id)
-    await this.externalAiPost('revoke', { id }, expectedAccountScope, signal)
+    const parsed = parseExternalAiRevocableId(id)
+    if (parsed.kind === 'api-key') {
+      const { response } = await this.externalAiPost('/api/v1/platform/api-key/delete', 200, { key_id: parsed.keyId }, expectedAccountScope, signal)
+      await parseExternalAiApiKeyDeleteResult(response)
+      for (const target of ['claude-code', 'antigravity'] as const) {
+        try {
+          const configPath = resolveLocalMcpConfigPath(target)
+          const updated = planLocalMcpConfigRemoval(readLocalTextFile(configPath), target, parsed.keyId)
+          if (updated !== null) writeLocalTextFileAtomic(configPath, updated)
+        } catch {
+          // Best-effort local cleanup after server-side revocation succeeds.
+        }
+      }
+      return
+    }
+    await this.externalAiPost('/oauth/grants/revoke', 204, { id: parsed.id }, expectedAccountScope, signal)
   }
 
-  private async externalAiPost(operation: 'list' | 'revoke', body: Record<string, string>, expectedScope?: string, signal?: AbortSignal) {
+  async connectExternalAiLocalClient(
+    expectedAccountScope: string,
+    target: ExternalAiLocalClientTarget,
+    signal?: AbortSignal,
+  ): Promise<{ grant: ExternalAiGrant }> {
+    const configPath = resolveLocalMcpConfigPath(target)
+    const initialRaw = readLocalTextFile(configPath)
+    // Fail fast before creating any server API key if a custom user jotmo entry or malformed JSON exists.
+    assertLocalMcpConfigWritable(initialRaw, target)
+
+    const keyName = EXTERNAL_AI_API_KEY_NAMES[target]
+    const { response, origin } = await this.externalAiPost(
+      '/api/v1/platform/api-key/create',
+      200,
+      { name: keyName },
+      expectedAccountScope,
+      signal,
+    )
+    const created = await parseExternalAiApiKeyCreateResult(response, keyName)
+    const mcpUrl = new URL('/mcp', origin).href
+
+    let previousKeyId: string | undefined
+    try {
+      const latestRaw = readLocalTextFile(configPath)
+      const planned = planLocalMcpConfigWrite(latestRaw, target, mcpUrl, created.apiKey)
+      previousKeyId = planned.previousKeyId
+      writeLocalTextFileAtomic(configPath, planned.content)
+    } catch (error) {
+      // Roll back the newly minted server key if the local config write fails so no orphan credential remains.
+      await this.externalAiPost('/api/v1/platform/api-key/delete', 200, { key_id: created.keyId }, expectedAccountScope, signal)
+        .catch(() => undefined)
+      throw error
+    }
+
+    if (previousKeyId && previousKeyId !== created.keyId) {
+      // Best-effort cleanup of the superseded local Arkme key so reconnecting does not accumulate stale keys.
+      await this.externalAiPost('/api/v1/platform/api-key/delete', 200, { key_id: previousKeyId }, expectedAccountScope, signal)
+        .catch(() => undefined)
+    }
+
+    return { grant: created.grant }
+  }
+
+  private async listExternalAiApiKeyGrants(expectedAccountScope?: string, signal?: AbortSignal): Promise<ExternalAiGrant[]> {
+    const { response } = await this.externalAiPost(
+      '/api/v1/platform/api-key/list',
+      200,
+      { cursor: '', limit: 100 },
+      expectedAccountScope,
+      signal,
+    )
+    return await parseExternalAiApiKeyGrants(response)
+  }
+
+  async getExternalAiPendingOAuthRequest(
+    expectedAccountScope: string,
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<ExternalAiPendingOAuthRequest> {
+    assertExternalAiGrantId(id)
+    const { response } = await this.externalAiPost('/oauth/request', 200, { id }, expectedAccountScope, signal)
+    return await parseExternalAiPendingOAuthRequest(response)
+  }
+
+  async decideExternalAiOAuth(
+    expectedAccountScope: string,
+    id: string,
+    approve: boolean,
+    scope: string,
+    expectedCallbackPrefix: string,
+    signal?: AbortSignal,
+  ): Promise<ExternalAiOAuthDecisionResult> {
+    assertExternalAiGrantId(id)
+    const normalizedScope = assertExternalAiOAuthScope(scope)
+    const normalizedPrefix = assertExternalAiLoopbackCallbackPrefix(expectedCallbackPrefix)
+    const { response } = await this.externalAiPost(
+      '/oauth/decision',
+      200,
+      { id, approve, scope: normalizedScope },
+      expectedAccountScope,
+      signal,
+    )
+    if (!approve) {
+      await response.body?.cancel().catch(() => undefined)
+      return { approved: false, callbackDelivered: false }
+    }
+    // Deliver the authorization code strictly from Host over local loopback so the code never enters the browser renderer.
+    const redirectHref = await parseExternalAiOAuthDecisionRedirect(response, normalizedPrefix, true)
+    let callbackDelivered = false
+    try {
+      const cbTimeout = AbortSignal.timeout(8_000)
+      const cbSignal = signal ? AbortSignal.any([signal, cbTimeout]) : cbTimeout
+      const cbResponse = await this.fetchImpl(redirectHref, { method: 'GET', redirect: 'error', signal: cbSignal })
+      await cbResponse.body?.cancel().catch(() => undefined)
+      callbackDelivered = cbResponse.status >= 200 && cbResponse.status < 400
+    } catch {
+      // Local OAuth listeners (such as Codex CLI) may close the loopback socket immediately after accepting
+      // the callback; the desktop bridge confirms completion via the CLI process exit status.
+      callbackDelivered = false
+    }
+    return { approved: true, callbackDelivered }
+  }
+
+  private async externalAiPost(
+    endpointPath:
+      | '/oauth/grants/list'
+      | '/oauth/grants/revoke'
+      | '/oauth/request'
+      | '/oauth/decision'
+      | '/api/v1/platform/api-key/create'
+      | '/api/v1/platform/api-key/list'
+      | '/api/v1/platform/api-key/delete',
+    expectedStatus: 200 | 204,
+    body: Record<string, string | boolean | number>,
+    expectedScope?: string,
+    signal?: AbortSignal,
+  ) {
     const initial = await this.runtime.requireSession()
     const scope = `${this.config.environment}:${initial.userId}`
     const changed = () => new ArkmePluginError('external-ai-account-changed', '即我账号已变化，请重新打开外部 AI', false, 409)
@@ -1355,7 +1504,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
     let response: Response
     try {
-      response = await this.fetchImpl(new URL(`/oauth/grants/${operation}`, origin).href, {
+      response = await this.fetchImpl(new URL(endpointPath, origin).href, {
         method: 'POST', headers: { Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(body), redirect: 'error', signal: requestSignal,
       })
@@ -1363,8 +1512,26 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权暂时不可用，请重试', true, 502)
     }
     if (this.accountScope.readyAccountUserId() !== initial.userId) throw changed()
-    if (response.status !== (operation === 'list' ? 200 : 204)) {
-      await response.body?.cancel().catch(() => undefined)
+    if (response.status !== expectedStatus) {
+      const isConsentEndpoint = endpointPath === '/oauth/request' || endpointPath === '/oauth/decision'
+      if (isConsentEndpoint && response.status === 400) {
+        await response.body?.cancel().catch(() => undefined)
+        throw new ArkmePluginError('external-ai-oauth-expired', '授权请求已过期或失效，请重新发起连接', false, 400)
+      }
+      if (endpointPath === '/oauth/decision' && response.status === 403) {
+        let errorCode = ''
+        try {
+          const text = await response.text()
+          errorCode = String((JSON.parse(text) as { error?: unknown }).error ?? '')
+        } catch {
+          errorCode = ''
+        }
+        if (errorCode === 'access_denied') {
+          throw new ArkmePluginError('external-ai-account-inactive', '当前即我账号状态不可用，无法完成授权', false, 403)
+        }
+      } else {
+        await response.body?.cancel().catch(() => undefined)
+      }
       const unauthorized = response.status === 401 || response.status === 403
       throw new ArkmePluginError(unauthorized ? 'external-ai-login-required' : 'external-ai-unavailable',
         unauthorized ? '登录已失效，请重新登录即我' : '外部 AI 授权暂时不可用，请刷新重试', !unauthorized, unauthorized ? 401 : 502)

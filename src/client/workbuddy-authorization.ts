@@ -1,4 +1,4 @@
-import type { ExternalAiGrant, ExternalAiGrantPage } from '../external-ai.js'
+import { externalAiGrantBucket, type ExternalAiBucket, type ExternalAiGrant, type ExternalAiGrantPage } from '../external-ai.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeDesktopNotifications } from './desktop-notification-runtime.js'
@@ -7,23 +7,41 @@ import { tr } from './locale.js'
 export const WORKBUDDY_AUTHORIZATION_STATUS = 'arkme:workbuddy-authorization-status'
 export const WORKBUDDY_AUTHORIZATION_OPEN = 'arkme:workbuddy-authorization-open'
 
+export type ExternalAiWatchTarget = Exclude<ExternalAiBucket, 'doubao'>
 export interface WorkBuddyGrantTarget { accountScope: string; grantId: string }
 
-export type WorkBuddyAuthorizationStatus = { accountScope: string } & (
+export type WorkBuddyAuthorizationStatus = { accountScope: string; target?: ExternalAiWatchTarget } & (
   | { state: 'pending' | 'idle' }
   | { state: 'connected'; grant: ExternalAiGrant; page: ExternalAiGrantPage; foreground: boolean }
 )
 
-let active: { accountScope: string; signal: AbortSignal; stop(): void } | undefined
+let active: { accountScope: string; target: ExternalAiWatchTarget; signal: AbortSignal; stop(): void } | undefined
 const pollInterval = 2_500
+
+const connectedLabel: Record<ExternalAiWatchTarget, string> = {
+  workbuddy: 'WorkBuddy 已连接',
+  codex: 'Codex 已连接',
+  claude: 'Claude 已连接',
+  antigravity: 'Antigravity 已连接',
+}
+
+export function externalAiConnectedLabel(target: ExternalAiWatchTarget = 'workbuddy'): string {
+  return tr(connectedLabel[target])
+}
 
 export function workBuddyAccountScope(): string | undefined {
   const auth = arkmeAuthStore.getSnapshot().auth
   if (auth?.status === 'authenticated') return `${auth.environment}:${auth.userId}`
 }
 
+export function isWatchingExternalAiAuthorization(accountScope: string, target?: ExternalAiWatchTarget): boolean {
+  return active?.accountScope === accountScope
+    && (target === undefined || active.target === target)
+    && !active.signal.aborted
+}
+
 export function isWatchingWorkBuddyAuthorization(accountScope: string): boolean {
-  return active?.accountScope === accountScope && !active.signal.aborted
+  return isWatchingExternalAiAuthorization(accountScope, 'workbuddy')
 }
 
 export function readExternalAiGrants(accountScope: string, signal: AbortSignal, after?: string) {
@@ -33,8 +51,12 @@ export function readExternalAiGrants(accountScope: string, signal: AbortSignal, 
 }
 
 /** The wait belongs to the connection attempt, so closing settings does not cancel it. */
-export function watchWorkBuddyAuthorization(accountScope: string, baseline?: ExternalAiGrantPage): void {
-  if (active?.accountScope === accountScope) return
+export function watchExternalAiAuthorization(
+  accountScope: string,
+  target: ExternalAiWatchTarget,
+  baseline?: ExternalAiGrantPage,
+): void {
+  if (active?.accountScope === accountScope && active.target === target) return
   active?.stop()
 
   const controller = new AbortController()
@@ -47,7 +69,7 @@ export function watchWorkBuddyAuthorization(accountScope: string, baseline?: Ext
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = setTimeout(() => {
     stop()
-    publish({ state: 'idle', accountScope })
+    publish({ state: 'idle', accountScope, target })
   }, 90_000)
 
   function stop() {
@@ -70,21 +92,27 @@ export function watchWorkBuddyAuthorization(accountScope: string, baseline?: Ext
     try {
       const page = await readExternalAiGrants(accountScope, controller.signal, after)
       if (controller.signal.aborted) return
-      const grant = page.grants.find(item => item.platform === 'workbuddy' && !existing.has(item.id)
+      const grant = page.grants.find(item => externalAiGrantBucket(item) === target && !existing.has(item.id)
         && Date.parse(item.approvedAt) >= started - 2_000)
       if (grant !== undefined) {
-        const foreground = window.arkmeDesktopNotifications?.isWindowForeground?.()
+        const wasForeground = window.arkmeDesktopNotifications?.isWindowForeground?.()
           ?? (document.visibilityState === 'visible' && document.hasFocus())
         stop()
-        if (!foreground) {
+        const focusApp = typeof window !== 'undefined' ? window.arkmeExternalAi?.focusApp : undefined
+        let broughtToFront = false
+        if (!wasForeground && typeof focusApp === 'function') {
+          broughtToFront = true
+          void focusApp().catch(() => undefined)
+        }
+        if (!wasForeground) {
           void arkmeDesktopNotifications.showWorkBuddyConnected(
             { accountScope, grantId: grant.id },
-            tr('WorkBuddy 已连接'), tr('点击查看授权记录'),
+            externalAiConnectedLabel(target), tr('点击查看授权记录'),
           ).then(shown => {
-            if (!shown) console.info('dsh-arkme: WorkBuddy desktop notification unavailable')
+            if (!shown) console.info(`dsh-arkme: ${target} desktop notification unavailable`)
           })
         }
-        publish({ state: 'connected', accountScope, grant, page, foreground })
+        publish({ state: 'connected', accountScope, target, grant, page, foreground: wasForeground || broughtToFront })
         return
       }
       after = page.next && !cursors.has(page.next) ? page.next : undefined
@@ -104,11 +132,15 @@ export function watchWorkBuddyAuthorization(accountScope: string, baseline?: Ext
   const unsubscribe = arkmeAuthStore.subscribe(() => {
     if (workBuddyAccountScope() !== accountScope) stop()
   })
-  active = { accountScope, signal: controller.signal, stop }
+  active = { accountScope, target, signal: controller.signal, stop }
   window.addEventListener('focus', onReturn)
   document.addEventListener('visibilitychange', onReturn)
-  publish({ state: 'pending', accountScope })
+  publish({ state: 'pending', accountScope, target })
   timer = setTimeout(() => { void check() }, pollInterval)
+}
+
+export function watchWorkBuddyAuthorization(accountScope: string, baseline?: ExternalAiGrantPage): void {
+  watchExternalAiAuthorization(accountScope, 'workbuddy', baseline)
 }
 
 export function stopWatchingWorkBuddyAuthorization(): void {
