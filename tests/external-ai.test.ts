@@ -628,15 +628,172 @@ describe('external AI authorization surfaces', () => {
     expect(deletedKeyIds).toContain(abortKeyId)
     expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
 
-    // 16) R3-F03: Corrupt or unreadable ownership registry is NEVER overwritten with [] and surfaces apiKeyLoadFailed!
-    files.set('/state/external-ai-owned-keys.json', '{corrupt json')
-    const corruptList = await abortService.listGrants('prod:42')
-    expect(corruptList.apiKeyLoadFailed).toBe(true)
-    expect(files.get('/state/external-ai-owned-keys.json')).toBe('{corrupt json')
-    await expect(abortService.connectLocalClient('prod:42', 'antigravity')).rejects.toMatchObject({ code: 'external-ai-registry-corrupt' })
-    expect(files.get('/state/external-ai-owned-keys.json')).toBe('{corrupt json')
+    // 16) R3-F03 + R4-F03: Corrupt, empty, or whitespace-only ownership registry is NEVER overwritten with [] and surfaces apiKeyLoadFailed!
+    for (const broken of ['{corrupt json', '', '   \n']) {
+      files.set('/state/external-ai-owned-keys.json', broken)
+      const corruptList = await abortService.listGrants('prod:42')
+      expect(corruptList.apiKeyLoadFailed).toBe(true)
+      expect(files.get('/state/external-ai-owned-keys.json')).toBe(broken)
+      await expect(abortService.connectLocalClient('prod:42', 'antigravity')).rejects.toMatchObject({ code: 'external-ai-registry-corrupt' })
+      expect(files.get('/state/external-ai-owned-keys.json')).toBe(broken)
+    }
 
-    // 17) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
+    // 17) R4-F01: Two separate ExternalAiService instances (simulating Standalone Core + Harness processes) share a registry:
+    // instance B calling listGrants while instance A has a live 'creating' record MUST NOT delete instance A's key!
+    files.delete('/state/external-ai-owned-keys.json')
+    files.delete('/home/.gemini/config/mcp_config.json')
+    const crossKeyId = '88889999aaaabbbbccccdddd'
+    const crossRawKey = `arkme_${crossKeyId}_${'J'.repeat(43)}`
+    let releaseConfigWrite!: () => void
+    const allowConfigWrite = new Promise<void>(resolve => { releaseConfigWrite = resolve })
+    let enteredJournal = false
+    let signalJournaled!: () => void
+    const journaledReady = new Promise<void>(resolve => { signalJournaled = resolve })
+
+    const sharedLockQueue = { tail: Promise.resolve() }
+    const sharedAcquireLock = async () => {
+      const prev = sharedLockQueue.tail
+      let release!: () => void
+      sharedLockQueue.tail = prev.then(() => new Promise<void>(r => { release = r }))
+      await prev
+      return release
+    }
+    const processAFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        return Response.json({ code: 200, data: { key_id: crossKeyId, name: 'Antigravity', create_at: Date.now(), key: crossRawKey } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({ code: 200, data: { items: [{ key_id: crossKeyId, name: 'Antigravity', create_at: Date.now(), can_configure_webhook: true }], next_cursor: '' } })
+      }
+      return origFetch(input, init)
+    })
+    const processARuntime = {
+      ...runtime,
+      requireSession: vi.fn(async () => {
+        if (enteredJournal) await allowConfigWrite
+        return { userId: 42, accessToken: farFutureJwt, refreshToken: 'rt-user-42' }
+      }),
+    }
+    const processAService = new ExternalAiService(processARuntime as never, accountScope as never, processAFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => {
+        files.set(filePath, content)
+        if (filePath === '/state/external-ai-owned-keys.json' && content.includes('"status": "creating"')) {
+          enteredJournal = true
+          signalJournaled()
+        }
+      },
+      ownerPid: 10001,
+      isPidAlive: pid => pid === 10001 || pid === 10002,
+      acquireRegistryLock: sharedAcquireLock,
+    })
+    const processBService = new ExternalAiService(runtime as never, accountScope as never, processAFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      ownerPid: 10002,
+      isPidAlive: pid => pid === 10001 || pid === 10002,
+      acquireRegistryLock: sharedAcquireLock,
+    })
+    // Also test non-locked direct live-owner protection (e.g. if read-only Harness MCP tool runs while process A is alive)
+    const processBReadOnly = await processBService.listGrants('prod:42', '', undefined, { readOnly: true })
+    expect(processBReadOnly.grants.map(g => g.id)).toEqual([id])
+
+    const connectA = processAService.connectLocalClient('prod:42', 'antigravity')
+    await journaledReady
+    // Start process B listGrants while process A holds the cross-process lock with status='creating'
+    const listB = processBService.listGrants('prod:42')
+    releaseConfigWrite()
+    await expect(connectA).resolves.toMatchObject({ grant: { id: `apikey:${crossKeyId}` } })
+    const resultB = await listB
+    expect(deletedKeyIds).not.toContain(crossKeyId)
+    expect(resultB.grants.map(g => g.id)).toContain(`apikey:${crossKeyId}`)
+
+    // Even without waiting on the lock, an independent process inspecting a live ownerPid 'creating' record must NOT delete it
+    const liveCreatingId = '9999aaaabbbbccccddddeeee'
+    files.set('/state/external-ai-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [{
+        keyId: liveCreatingId,
+        target: 'antigravity',
+        accountScope: 'prod:42',
+        openApiOrigin: 'https://openapi.jotmo.cc',
+        createdAt: new Date().toISOString(),
+        status: 'creating',
+        ownerPid: 10001,
+      }],
+    }))
+    await processBService.listGrants('prod:42')
+    expect(deletedKeyIds).not.toContain(liveCreatingId)
+
+    // 18) R4-F02: Reconnect crash recovery — (a) crash BEFORE local write preserves old active key; (b) crash AFTER local write revokes BOTH new key and displaced old key!
+    const oldReplaceKeyId = 'aaaa1111bbbb2222cccc3333'
+    const oldReplaceRaw = `arkme_${oldReplaceKeyId}_${'O'.repeat(43)}`
+    const newBeforeWriteId = 'bbbb1111cccc2222dddd3333'
+    const newAfterWriteId = 'cccc1111dddd2222eeee3333'
+    const newAfterWriteRaw = `arkme_${newAfterWriteId}_${'N'.repeat(43)}`
+
+    const deadProcessService = new ExternalAiService(runtime as never, accountScope as never, vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({
+          code: 200,
+          data: {
+            items: [{ key_id: oldReplaceKeyId, name: 'Antigravity', create_at: Date.parse(approvedAt), can_configure_webhook: true }],
+            next_cursor: '',
+          },
+        })
+      }
+      return origFetch(input, init)
+    }) as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      ownerPid: 20001,
+      isPidAlive: () => false, // previous PID crashed
+    })
+
+    // (a) Crashed BEFORE overwriting local config -> local config still has oldReplaceKeyId -> keeps oldReplaceKeyId active, deletes only newBeforeWriteId!
+    files.set('/home/.gemini/config/mcp_config.json', JSON.stringify({
+      mcpServers: { jotmo: { serverUrl: 'https://openapi.jotmo.cc/mcp', headers: { Authorization: `Bearer ${oldReplaceRaw}` } } },
+    }))
+    files.set('/state/external-ai-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: oldReplaceKeyId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'active' },
+        { keyId: newBeforeWriteId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'creating', ownerPid: 99999, replacesKeyId: oldReplaceKeyId },
+      ],
+    }))
+    const recoveredBefore = await deadProcessService.listGrants('prod:42')
+    expect(deletedKeyIds).toContain(newBeforeWriteId)
+    expect(deletedKeyIds).not.toContain(oldReplaceKeyId)
+    expect(recoveredBefore.grants.map(g => g.id)).toContain(`apikey:${oldReplaceKeyId}`)
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo.headers.Authorization).toBe(`Bearer ${oldReplaceRaw}`)
+
+    // (b) Crashed AFTER overwriting local config with newAfterWriteId -> revokes newAfterWriteId, clears local config, AND revokes displaced oldReplaceKeyId (no phantom connected state)!
+    files.set('/home/.gemini/config/mcp_config.json', JSON.stringify({
+      mcpServers: { jotmo: { serverUrl: 'https://openapi.jotmo.cc/mcp', headers: { Authorization: `Bearer ${newAfterWriteRaw}` } } },
+    }))
+    files.set('/state/external-ai-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: oldReplaceKeyId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'active' },
+        { keyId: newAfterWriteId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'creating', ownerPid: 99999, replacesKeyId: oldReplaceKeyId },
+      ],
+    }))
+    const recoveredAfter = await deadProcessService.listGrants('prod:42')
+    expect(deletedKeyIds).toContain(newAfterWriteId)
+    expect(deletedKeyIds).toContain(oldReplaceKeyId)
+    expect(recoveredAfter.grants.some(g => g.id === `apikey:${oldReplaceKeyId}`)).toBe(false)
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+
+    // 19) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
     activeEnv = 'test'
     activeOpenApiBaseUrl = 'https://custom-openapi.example.com'
     expect(new URL('/mcp', activeOpenApiBaseUrl).href).toBe('https://custom-openapi.example.com/mcp')

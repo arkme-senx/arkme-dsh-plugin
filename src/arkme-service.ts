@@ -1386,7 +1386,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     return this.realtime.chatRealtimeState()
   }
 
-  async listExternalAiGrants(expectedAccountScope?: string, after = '', signal?: AbortSignal, options?: { oauthOnly?: boolean }) {
+  async listExternalAiGrants(expectedAccountScope?: string, after = '', signal?: AbortSignal, options?: { oauthOnly?: boolean; readOnly?: boolean }) {
     return await this.externalAi.listGrants(expectedAccountScope, after, signal, options)
   }
 

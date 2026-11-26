@@ -20,6 +20,8 @@ export interface ExternalAiOwnedKeyRecord {
   openApiOrigin: string
   createdAt: string
   status: 'creating' | 'active' | 'pending-delete' | 'pending-local-cleanup'
+  ownerPid?: number
+  replacesKeyId?: string
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -171,7 +173,11 @@ export function planLocalMcpConfigRemoval(
 }
 
 export function parseOwnedKeyRegistryStrict(rawContent: string | null): ExternalAiOwnedKeyRecord[] {
-  if (rawContent === null || rawContent.trim() === '') return []
+  // Only ENOENT (null) represents a legitimately absent registry; an existing empty/whitespace file is truncated/corrupt.
+  if (rawContent === null) return []
+  if (rawContent.trim() === '') {
+    throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记文件为空或已损坏，已保留原文件未覆盖', false, 500)
+  }
   let parsed: unknown
   try {
     parsed = JSON.parse(rawContent)
@@ -197,6 +203,12 @@ export function parseOwnedKeyRegistryStrict(rawContent: string | null): External
     if (status === undefined) {
       throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记状态无效，已保留原文件未覆盖', false, 500)
     }
+    if (item.ownerPid !== undefined && (typeof item.ownerPid !== 'number' || !Number.isSafeInteger(item.ownerPid) || item.ownerPid <= 0)) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记进程标识无效，已保留原文件未覆盖', false, 500)
+    }
+    if (item.replacesKeyId !== undefined && (typeof item.replacesKeyId !== 'string' || !KEY_ID_PATTERN.test(item.replacesKeyId))) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据替换关联无效，已保留原文件未覆盖', false, 500)
+    }
     out.push({
       keyId: item.keyId,
       target: item.target,
@@ -204,6 +216,8 @@ export function parseOwnedKeyRegistryStrict(rawContent: string | null): External
       openApiOrigin: item.openApiOrigin,
       createdAt: item.createdAt,
       status,
+      ...(item.ownerPid !== undefined ? { ownerPid: item.ownerPid } : {}),
+      ...(item.replacesKeyId !== undefined ? { replacesKeyId: item.replacesKeyId } : {}),
     })
   }
   return out
@@ -229,6 +243,79 @@ export function readLocalTextFile(filePath: string): string | null {
       return null
     }
     throw new ArkmePluginError('external-ai-config-io', '无法读取本地 MCP 配置文件，请检查文件权限后重试', false, 500)
+  }
+}
+
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  if (pid === process.pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return Boolean(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'EPERM')
+  }
+}
+
+export async function acquireOwnedKeyRegistryLock(
+  registryPath: string,
+  options: { timeoutMs?: number; staleMs?: number; isPidAlive?: (pid: number) => boolean } = {},
+): Promise<() => void> {
+  const lockPath = `${registryPath}.lock`
+  const timeoutMs = options.timeoutMs ?? 10_000
+  const staleMs = options.staleMs ?? 60_000
+  const checkAlive = options.isPidAlive ?? isProcessAlive
+  const deadline = Date.now() + timeoutMs
+  const dir = path.dirname(lockPath)
+  fs.mkdirSync(dir, { recursive: true })
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600)
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        try { fs.unlinkSync(lockPath) } catch { /* ignore cleanup failure */ }
+      }
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
+      if (code !== 'EEXIST') {
+        throw new ArkmePluginError('external-ai-config-io', '无法获取本机外部 AI 登记文件锁，请稍后重试', true, 503)
+      }
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8')
+        const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown }
+        const ownerPid = typeof parsed.pid === 'number' ? parsed.pid : undefined
+        const lockedAt = typeof parsed.at === 'number' ? parsed.at : undefined
+        const expired = lockedAt !== undefined && Date.now() - lockedAt > staleMs
+        const dead = ownerPid !== undefined && !checkAlive(ownerPid)
+        if (expired || dead) {
+          try { fs.unlinkSync(lockPath) } catch { /* lost race to another waiter */ }
+          continue
+        }
+      } catch {
+        // Lock file may be mid-write or already removed; check stat mtime for staleness.
+        try {
+          const stat = fs.statSync(lockPath)
+          if (Date.now() - stat.mtimeMs > staleMs) {
+            try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+            continue
+          }
+        } catch {
+          continue
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new ArkmePluginError('external-ai-busy', '另一个外部 AI 连接或对账任务正在进行中，请稍后重试', true, 409)
+      }
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
   }
 }
 

@@ -44,7 +44,7 @@ export function registerExternalAiGrantTool(
     output: TEXT_OUTPUT,
     isConcurrencySafe: () => true,
     async execute({ cursor }, exec) {
-      const page = await service.listExternalAiGrants(undefined, cursor, exec.signal)
+      const page = await service.listExternalAiGrants(undefined, cursor, exec.signal, { readOnly: true })
       const localClients = [...new Set(page.grants.filter(grant => grant.platform === 'unknown' && grant.clientName).map(grant => grant.clientName!))]
       return JSON.stringify({
         platforms: [...new Set(page.grants.map(grant => grant.platform))],
