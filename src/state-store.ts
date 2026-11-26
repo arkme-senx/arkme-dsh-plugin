@@ -543,6 +543,7 @@ export class ArkmeStateStore {
   private readonly path: string
   private state: PersistedState | undefined
   private queue: Promise<void> = Promise.resolve()
+  private closed = false
 
   constructor(directory: string) {
     this.path = join(directory, 'state.json')
@@ -1062,6 +1063,15 @@ export class ArkmeStateStore {
     })
   }
 
+  async flush(): Promise<void> {
+    await this.queue
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    await this.queue
+  }
+
   private async read<T>(reader: (state: PersistedState) => T): Promise<T> {
     let result!: T
     await this.serial(async () => {
@@ -1082,7 +1092,12 @@ export class ArkmeStateStore {
   }
 
   private async serial(work: () => Promise<void>): Promise<void> {
-    const next = this.queue.then(work, work)
+    if (this.closed) throw new Error('ArkmeStateStore is closed')
+    const run = async () => {
+      if (this.closed) throw new Error('ArkmeStateStore is closed')
+      await work()
+    }
+    const next = this.queue.then(run, run)
     this.queue = next.then(() => undefined, () => undefined)
     await next
   }
@@ -1099,6 +1114,7 @@ export class ArkmeStateStore {
   }
 
   private async write(state: PersistedState, signal?: AbortSignal): Promise<void> {
+    if (this.closed) throw new Error('ArkmeStateStore is closed')
     const directory = dirname(this.path)
     await mkdir(directory, { recursive: true, mode: 0o700 })
     await securePrivateDirectory(directory)

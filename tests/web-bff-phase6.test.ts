@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -27,7 +27,40 @@ import {
   runWithWebCookieContext,
   verifySignedWebSessionId,
 } from '../src/web-cookie-session-store.js'
+import type { ArkmeSessionCredentials, ArkmeSessionStore } from '../src/keychain-store.js'
 import type { FetchLike } from '../src/services/service.js'
+
+function createMemorySessionStore(): ArkmeSessionStore {
+  let stored: ArkmeSessionCredentials | undefined
+  return {
+    async read() { return stored },
+    async write(creds) { stored = { ...creds } },
+    async delete() { stored = undefined },
+  }
+}
+
+function createFixtureShellAssets(rootDir: string): string {
+  const assetsDir = join(rootDir, 'fixture-assets')
+  const chunksDir = join(assetsDir, 'standalone-chunks')
+  mkdirSync(chunksDir, { recursive: true })
+  const chunkFile = 'StandaloneAuthenticatedWorkspace-fixture01.js'
+  writeFileSync(
+    join(assetsDir, 'standalone-shell.js'),
+    `import './standalone-chunks/${chunkFile}';\n${'// standalone shell entry fixture padding\n'.repeat(16)}`,
+    'utf8',
+  )
+  writeFileSync(
+    join(assetsDir, 'standalone-shell.css'),
+    `html,body{margin:0;padding:0;}\n${'.arkme-fixture-rule{display:flex;}\n'.repeat(16)}`,
+    'utf8',
+  )
+  writeFileSync(
+    join(chunksDir, chunkFile),
+    `export const workspaceFixture = true;\n${'// workspace chunk fixture padding\n'.repeat(16)}`,
+    'utf8',
+  )
+  return assetsDir
+}
 
 function mockReq(headers: Record<string, string> = {}, encrypted = false): IncomingMessage {
   return {
@@ -569,6 +602,8 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
       environment: 'test',
       stateDirectory: dir,
       initialDshTarget: { origin: 'http://127.0.0.1:1' },
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
     })
     activeHandles.push(handle)
 
@@ -839,12 +874,17 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
   it('serves ESM standalone-shell entry and immutable compressed standalone-chunks with method/path guards and zero session allocation', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'arkme-web-chunks-'))
     tempDirs.push(dir)
+    const assetDirectory = existsSync(join(process.cwd(), 'lib', 'standalone-shell.js'))
+      && existsSync(join(process.cwd(), 'lib', 'standalone-chunks'))
+      ? undefined
+      : createFixtureShellAssets(dir)
     const handle = await startArkmeStandaloneCore({
       environment: 'test',
       stateDirectory: dir,
       webMode: true,
       allowedOrigins: ['https://web.jiwo.cc'],
       cookieSecret: 'chunks-test-secret',
+      ...(assetDirectory ? { assetDirectory } : {}),
     })
     activeHandles.push(handle)
 
@@ -924,12 +964,18 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
       status: 200,
       headers: { 'content-type': 'application/json' },
     })
+    const assetDirectory = existsSync(join(process.cwd(), 'lib', 'standalone-chunks'))
+      ? undefined
+      : createFixtureShellAssets(dir)
     const desktopHandle = await startArkmeStandaloneCore({
       environment: 'test',
       dshHome: dir,
       stateDirectory: join(dir, 'desktop'),
       webMode: false,
       fetchImpl: stubFetch,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      ...(assetDirectory ? { assetDirectory } : {}),
     })
     activeHandles.push(desktopHandle)
     const webHandle = await startArkmeStandaloneCore({
@@ -939,6 +985,7 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
       webMode: true,
       cookieSecret: 'test-preload-secret',
       fetchImpl: stubFetch,
+      ...(assetDirectory ? { assetDirectory } : {}),
     })
     activeHandles.push(webHandle)
 
@@ -961,10 +1008,8 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
     expect(webHtml).toContain('window.__arkmeBootFail')
     expect(webHtml).not.toContain('arkme-preboot-rail')
     expect(webHtml).not.toContain('rel="modulepreload"')
-    if (existsSync(join(process.cwd(), 'lib', 'standalone-chunks'))) {
-      expect(desktopHtml).toContain('rel="modulepreload"')
-      expect(desktopHtml).toContain('StandaloneAuthenticatedWorkspace-')
-    }
+    expect(desktopHtml).toContain('rel="modulepreload"')
+    expect(desktopHtml).toContain('StandaloneAuthenticatedWorkspace-')
     await desktopHandle.close()
     await webHandle.close()
     await new Promise(resolve => setTimeout(resolve, 50))
