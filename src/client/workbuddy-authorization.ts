@@ -15,14 +15,26 @@ export type WorkBuddyAuthorizationStatus = { accountScope: string; target?: Exte
   | { state: 'connected'; grant: ExternalAiGrant; page: ExternalAiGrantPage; foreground: boolean }
 )
 
-let active: { accountScope: string; target: ExternalAiWatchTarget; signal: AbortSignal; stop(): void } | undefined
+interface ActiveWatcher {
+  accountScope: string
+  target: ExternalAiWatchTarget
+  signal: AbortSignal
+  stop(): void
+}
+
+const watchers = new Map<string, ActiveWatcher>()
 const pollInterval = 2_500
+const maxBackoffInterval = 30_000
 
 const connectedLabel: Record<ExternalAiWatchTarget, string> = {
   workbuddy: 'WorkBuddy 已连接',
   codex: 'Codex 已连接',
   claude: 'Claude 已连接',
   antigravity: 'Antigravity 已连接',
+}
+
+function watchKey(accountScope: string, target: ExternalAiWatchTarget): string {
+  return `${accountScope}:${target}`
 }
 
 export function externalAiConnectedLabel(target: ExternalAiWatchTarget = 'workbuddy'): string {
@@ -35,19 +47,43 @@ export function workBuddyAccountScope(): string | undefined {
 }
 
 export function isWatchingExternalAiAuthorization(accountScope: string, target?: ExternalAiWatchTarget): boolean {
-  return active?.accountScope === accountScope
-    && (target === undefined || active.target === target)
-    && !active.signal.aborted
+  if (target !== undefined) {
+    const entry = watchers.get(watchKey(accountScope, target))
+    return entry !== undefined && !entry.signal.aborted
+  }
+  for (const entry of watchers.values()) {
+    if (entry.accountScope === accountScope && !entry.signal.aborted) return true
+  }
+  return false
 }
 
 export function isWatchingWorkBuddyAuthorization(accountScope: string): boolean {
   return isWatchingExternalAiAuthorization(accountScope, 'workbuddy')
 }
 
-export function readExternalAiGrants(accountScope: string, signal: AbortSignal, after?: string) {
+export function readExternalAiGrants(
+  accountScope: string,
+  signal: AbortSignal,
+  after?: string,
+  oauthOnly?: boolean,
+) {
   return callArkme<ExternalAiGrantPage>('external-ai.grants.list', {
-    expectedAccountScope: accountScope, ...(after ? { after } : {}),
+    expectedAccountScope: accountScope,
+    ...(after ? { after } : {}),
+    ...(oauthOnly ? { oauthOnly: true } : {}),
   }, signal)
+}
+
+function errorRetryDelayMs(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const record = error as { retryAfterMillis?: unknown; status?: unknown; httpStatus?: unknown; code?: unknown }
+  if (typeof record.retryAfterMillis === 'number' && Number.isFinite(record.retryAfterMillis) && record.retryAfterMillis > 0) {
+    return Math.min(maxBackoffInterval, Math.max(pollInterval, record.retryAfterMillis))
+  }
+  if (record.status === 429 || record.httpStatus === 429 || record.code === 'external-ai-rate-limited') {
+    return 10_000
+  }
+  return undefined
 }
 
 /** The wait belongs to the connection attempt, so closing settings does not cancel it. */
@@ -56,14 +92,24 @@ export function watchExternalAiAuthorization(
   target: ExternalAiWatchTarget,
   baseline?: ExternalAiGrantPage,
 ): void {
-  if (active?.accountScope === accountScope && active.target === target) return
-  active?.stop()
+  const key = watchKey(accountScope, target)
+  const existingWatcher = watchers.get(key)
+  if (existingWatcher && !existingWatcher.signal.aborted) return
+
+  // Stop watchers belonging to a different account scope while preserving concurrent targets for the same account.
+  for (const [entryKey, entry] of watchers) {
+    if (entry.accountScope !== accountScope) {
+      entry.stop()
+      watchers.delete(entryKey)
+    }
+  }
 
   const controller = new AbortController()
   const started = Date.now()
-  const existing = new Set(baseline?.grants.map(grant => grant.id))
+  const existing = new Set(baseline?.grants.filter(grant => grant.credentialKind !== 'api-key').map(grant => grant.id))
   let polling = false
   let lastPollAt = -Infinity
+  let nextDelayMs = pollInterval
   let after: string | undefined
   const cursors = new Set<string>()
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -79,20 +125,26 @@ export function watchExternalAiAuthorization(
     window.removeEventListener('focus', onReturn)
     document.removeEventListener('visibilitychange', onReturn)
     unsubscribe()
-    if (active?.signal === controller.signal) active = undefined
+    if (watchers.get(key)?.signal === controller.signal) watchers.delete(key)
   }
 
   async function check() {
     if (polling || controller.signal.aborted) return
     const now = Date.now()
-    if (now - lastPollAt < pollInterval) return
+    if (now - lastPollAt < nextDelayMs) return
     lastPollAt = now
     clearTimeout(timer)
     polling = true
+    let scheduleDelay = pollInterval
     try {
-      const page = await readExternalAiGrants(accountScope, controller.signal, after)
+      // Poll OAuth grants only to avoid doubling shared OpenAPI control-plane rate limits and prevent API keys
+      // from falsely matching a pending web/OAuth authorization attempt.
+      const page = await readExternalAiGrants(accountScope, controller.signal, after, true)
       if (controller.signal.aborted) return
-      const grant = page.grants.find(item => externalAiGrantBucket(item) === target && !existing.has(item.id)
+      nextDelayMs = pollInterval
+      const grant = page.grants.find(item => item.credentialKind !== 'api-key'
+        && externalAiGrantBucket(item) === target
+        && !existing.has(item.id)
         && Date.parse(item.approvedAt) >= started - 2_000)
       if (grant !== undefined) {
         const wasForeground = window.arkmeDesktopNotifications?.isWindowForeground?.()
@@ -118,11 +170,15 @@ export function watchExternalAiAuthorization(
       after = page.next && !cursors.has(page.next) ? page.next : undefined
       if (after) cursors.add(after)
       else cursors.clear()
-    } catch {
-      // Transient errors are retried until the connection attempt expires.
+    } catch (error) {
+      const backoff = errorRetryDelayMs(error)
+      if (backoff !== undefined) {
+        nextDelayMs = backoff
+        scheduleDelay = backoff
+      }
     } finally {
       polling = false
-      if (!controller.signal.aborted) timer = setTimeout(() => { void check() }, pollInterval)
+      if (!controller.signal.aborted) timer = setTimeout(() => { void check() }, scheduleDelay)
     }
   }
 
@@ -132,7 +188,7 @@ export function watchExternalAiAuthorization(
   const unsubscribe = arkmeAuthStore.subscribe(() => {
     if (workBuddyAccountScope() !== accountScope) stop()
   })
-  active = { accountScope, target, signal: controller.signal, stop }
+  watchers.set(key, { accountScope, target, signal: controller.signal, stop })
   window.addEventListener('focus', onReturn)
   document.addEventListener('visibilitychange', onReturn)
   publish({ state: 'pending', accountScope, target })
@@ -143,8 +199,16 @@ export function watchWorkBuddyAuthorization(accountScope: string, baseline?: Ext
   watchExternalAiAuthorization(accountScope, 'workbuddy', baseline)
 }
 
-export function stopWatchingWorkBuddyAuthorization(): void {
-  active?.stop()
+export function stopWatchingWorkBuddyAuthorization(accountScope?: string, target?: ExternalAiWatchTarget): void {
+  if (accountScope !== undefined && target !== undefined) {
+    watchers.get(watchKey(accountScope, target))?.stop()
+    return
+  }
+  for (const entry of [...watchers.values()]) {
+    if (accountScope === undefined || entry.accountScope === accountScope) {
+      entry.stop()
+    }
+  }
 }
 
 function publish(status: WorkBuddyAuthorizationStatus) {

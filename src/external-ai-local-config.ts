@@ -10,12 +10,17 @@ export const EXTERNAL_AI_API_KEY_NAMES: Record<ExternalAiLocalClientTarget, stri
   antigravity: 'Antigravity',
 }
 
-const OFFICIAL_MCP_URLS = new Set([
-  'https://openapi.jotmo.cc/mcp',
-  'https://jotmo-openapi.senguo.me/mcp',
-])
-
 const ARKME_BEARER_PATTERN = /^Bearer (arkme_([0-9a-f]{24})_[A-Za-z0-9_-]{43})$/
+const KEY_ID_PATTERN = /^[0-9a-f]{24}$/
+
+export interface ExternalAiOwnedKeyRecord {
+  keyId: string
+  target: ExternalAiLocalClientTarget
+  accountScope: string
+  openApiOrigin: string
+  createdAt: string
+  status: 'active' | 'pending-delete' | 'pending-local-cleanup'
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -36,6 +41,19 @@ export function resolveLocalMcpConfigPath(
   return pathApi.join(homeDir, '.gemini', 'config', 'mcp_config.json')
 }
 
+export function resolveOwnedKeyRegistryPath(
+  stateDirectory?: string,
+  options: { platform?: NodeJS.Platform; homeDir?: string } = {},
+): string {
+  const platform = options.platform ?? process.platform
+  const homeDir = options.homeDir ?? os.homedir()
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  const baseDir = stateDirectory?.trim()
+    ? stateDirectory.trim()
+    : pathApi.join(homeDir, '.arkme-dsh', 'external-ai')
+  return pathApi.join(baseDir, 'external-ai-owned-keys.json')
+}
+
 export type ManagedLocalMcpEntryState =
   | { kind: 'absent' }
   | { kind: 'managed'; keyId?: string }
@@ -44,6 +62,8 @@ export type ManagedLocalMcpEntryState =
 export function inspectManagedLocalMcpEntry(
   entry: unknown,
   target: ExternalAiLocalClientTarget,
+  expectedMcpUrl: string,
+  ownedKeyIdsForScope: ReadonlySet<string>,
 ): ManagedLocalMcpEntryState {
   if (entry === undefined) return { kind: 'absent' }
   if (!isPlainRecord(entry)) return { kind: 'custom' }
@@ -60,7 +80,7 @@ export function inspectManagedLocalMcpEntry(
     rawUrl = entry.serverUrl ?? entry.url
   }
 
-  if (typeof rawUrl !== 'string' || !OFFICIAL_MCP_URLS.has(rawUrl.trim())) return { kind: 'custom' }
+  if (typeof rawUrl !== 'string' || rawUrl.trim() !== expectedMcpUrl) return { kind: 'custom' }
 
   if (entry.headers === undefined) return { kind: 'managed' }
   if (!isPlainRecord(entry.headers)) return { kind: 'custom' }
@@ -71,7 +91,10 @@ export function inspectManagedLocalMcpEntry(
   if (typeof auth !== 'string') return { kind: 'custom' }
   const match = ARKME_BEARER_PATTERN.exec(auth.trim())
   if (!match) return { kind: 'custom' }
-  return { kind: 'managed', keyId: match[2]! }
+  const keyId = match[2]!
+  // Only a key minted by this feature for the exact same (accountScope, openApiOrigin, target) is treated as managed.
+  if (!ownedKeyIdsForScope.has(keyId)) return { kind: 'custom' }
+  return { kind: 'managed', keyId }
 }
 
 function parseRootDocument(rawContent: string | null): Record<string, unknown> {
@@ -94,15 +117,17 @@ function parseRootDocument(rawContent: string | null): Record<string, unknown> {
 export function assertLocalMcpConfigWritable(
   rawContent: string | null,
   target: ExternalAiLocalClientTarget,
+  expectedMcpUrl: string,
+  ownedKeyIdsForScope: ReadonlySet<string>,
 ): { previousKeyId?: string } {
   const root = parseRootDocument(rawContent)
   const servers = isPlainRecord(root.mcpServers) ? root.mcpServers : {}
-  const state = inspectManagedLocalMcpEntry(servers.jotmo, target)
+  const state = inspectManagedLocalMcpEntry(servers.jotmo, target, expectedMcpUrl, ownedKeyIdsForScope)
   if (state.kind === 'custom') {
     const label = EXTERNAL_AI_API_KEY_NAMES[target]
     throw new ArkmePluginError(
       'external-ai-config-exists',
-      `${label} 中已存在自定义 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。`,
+      `${label} 中已存在自定义或非当前账号/环境的 jotmo 配置，为避免覆盖原有设置未自动替换，请先手动检查或解除旧授权。`,
       false,
       409,
     )
@@ -115,8 +140,9 @@ export function planLocalMcpConfigWrite(
   target: ExternalAiLocalClientTarget,
   mcpUrl: string,
   apiKey: string,
+  ownedKeyIdsForScope: ReadonlySet<string>,
 ): { content: string; previousKeyId?: string } {
-  const { previousKeyId } = assertLocalMcpConfigWritable(rawContent, target)
+  const { previousKeyId } = assertLocalMcpConfigWritable(rawContent, target, mcpUrl, ownedKeyIdsForScope)
   const root = parseRootDocument(rawContent)
   const servers = isPlainRecord(root.mcpServers) ? { ...root.mcpServers } : {}
   servers.jotmo = target === 'claude-code'
@@ -131,21 +157,51 @@ export function planLocalMcpConfigWrite(
 export function planLocalMcpConfigRemoval(
   rawContent: string | null,
   target: ExternalAiLocalClientTarget,
+  expectedMcpUrl: string,
   revokedKeyId: string,
 ): string | null {
   if (rawContent === null || rawContent.trim() === '') return null
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rawContent)
-  } catch {
-    return null
-  }
-  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.mcpServers)) return null
-  const state = inspectManagedLocalMcpEntry(parsed.mcpServers.jotmo, target)
+  const parsed = parseRootDocument(rawContent)
+  if (!isPlainRecord(parsed.mcpServers)) return null
+  const state = inspectManagedLocalMcpEntry(parsed.mcpServers.jotmo, target, expectedMcpUrl, new Set([revokedKeyId]))
   if (state.kind !== 'managed' || state.keyId !== revokedKeyId) return null
   const servers = { ...parsed.mcpServers }
   delete servers.jotmo
   return `${JSON.stringify({ ...parsed, mcpServers: servers }, null, 2)}\n`
+}
+
+export function parseOwnedKeyRegistry(rawContent: string | null): ExternalAiOwnedKeyRecord[] {
+  if (rawContent === null || rawContent.trim() === '') return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawContent)
+  } catch {
+    return []
+  }
+  if (!isPlainRecord(parsed) || !Array.isArray(parsed.records)) return []
+  const out: ExternalAiOwnedKeyRecord[] = []
+  for (const item of parsed.records) {
+    if (!isPlainRecord(item)) continue
+    if (typeof item.keyId !== 'string' || !KEY_ID_PATTERN.test(item.keyId)) continue
+    if (item.target !== 'claude-code' && item.target !== 'antigravity') continue
+    if (typeof item.accountScope !== 'string' || item.accountScope.trim() === '') continue
+    if (typeof item.openApiOrigin !== 'string' || item.openApiOrigin.trim() === '') continue
+    if (typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) continue
+    const status = item.status === 'pending-delete' || item.status === 'pending-local-cleanup' ? item.status : 'active'
+    out.push({
+      keyId: item.keyId,
+      target: item.target,
+      accountScope: item.accountScope,
+      openApiOrigin: item.openApiOrigin,
+      createdAt: item.createdAt,
+      status,
+    })
+  }
+  return out
+}
+
+export function serializeOwnedKeyRegistry(records: readonly ExternalAiOwnedKeyRecord[]): string {
+  return `${JSON.stringify({ schemaVersion: 1, records }, null, 2)}\n`
 }
 
 export function readLocalTextFile(filePath: string): string | null {

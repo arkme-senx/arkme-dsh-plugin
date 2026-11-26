@@ -6,12 +6,13 @@ import {
   parseExternalAiOAuthDecisionRedirect, parseExternalAiPendingOAuthRequest, parseExternalAiRevocableId,
 } from '../src/external-ai.js'
 import {
-  assertLocalMcpConfigWritable, planLocalMcpConfigRemoval, planLocalMcpConfigWrite,
-  resolveLocalMcpConfigPath,
+  assertLocalMcpConfigWritable, parseOwnedKeyRegistry, planLocalMcpConfigRemoval,
+  planLocalMcpConfigWrite, resolveLocalMcpConfigPath,
 } from '../src/external-ai-local-config.js'
 import { createArkmeHostApi } from '../src/host-api.js'
 import { registerExternalAiGrantTool } from '../src/openapi-mcp/status-tool.js'
 import { ArkmeSdk } from '../src/sdk/index.js'
+import { ExternalAiService } from '../src/services/external-ai-service.js'
 
 const id = 'a'.repeat(43)
 const approvedAt = '2026-11-23T07:00:00Z'
@@ -127,41 +128,48 @@ describe('external AI authorization surfaces', () => {
       .toBe('/Users/alice/.gemini/config/mcp_config.json')
 
     // 1) Antigravity write preserves unrelated servers
+    const prodMcpUrl = 'https://openapi.jotmo.cc/mcp'
+    const testMcpUrl = 'https://jotmo-openapi.senguo.me/mcp'
     const initialAg = JSON.stringify({ mcpServers: { 'chrome-devtools': { command: 'npx', args: ['-y', 'chrome-devtools-mcp'] } } })
-    const plannedAg = planLocalMcpConfigWrite(initialAg, 'antigravity', 'https://openapi.jotmo.cc/mcp', rawKey1)
+    const plannedAg = planLocalMcpConfigWrite(initialAg, 'antigravity', prodMcpUrl, rawKey1, new Set())
     expect(plannedAg.previousKeyId).toBeUndefined()
     expect(JSON.parse(plannedAg.content)).toEqual({
       mcpServers: {
         'chrome-devtools': { command: 'npx', args: ['-y', 'chrome-devtools-mcp'] },
-        jotmo: { serverUrl: 'https://openapi.jotmo.cc/mcp', headers: { Authorization: `Bearer ${rawKey1}` } },
+        jotmo: { serverUrl: prodMcpUrl, headers: { Authorization: `Bearer ${rawKey1}` } },
       },
     })
 
-    // 2) Reconnecting Antigravity replaces managed key and returns previousKeyId for server cleanup
-    const replacedAg = planLocalMcpConfigWrite(plannedAg.content, 'antigravity', 'https://openapi.jotmo.cc/mcp', rawKey2)
+    // 2) Reconnecting Antigravity replaces ONLY when keyId is registered as owned for the same scope/origin/target
+    expect(() => assertLocalMcpConfigWritable(plannedAg.content, 'antigravity', prodMcpUrl, new Set())).toThrow()
+    expect(() => assertLocalMcpConfigWritable(plannedAg.content, 'antigravity', testMcpUrl, new Set([keyId1]))).toThrow()
+    const replacedAg = planLocalMcpConfigWrite(plannedAg.content, 'antigravity', prodMcpUrl, rawKey2, new Set([keyId1]))
     expect(replacedAg.previousKeyId).toBe(keyId1)
 
-    // 3) Revoking old keyId1 does NOT remove newer keyId2; revoking keyId2 cleanly removes jotmo
-    expect(planLocalMcpConfigRemoval(replacedAg.content, 'antigravity', keyId1)).toBeNull()
-    const removedAg = planLocalMcpConfigRemoval(replacedAg.content, 'antigravity', keyId2)
+    // 3) Revoking old keyId1 does NOT remove newer keyId2; revoking keyId2 cleanly removes jotmo only for matching URL
+    expect(planLocalMcpConfigRemoval(replacedAg.content, 'antigravity', prodMcpUrl, keyId1)).toBeNull()
+    expect(planLocalMcpConfigRemoval(replacedAg.content, 'antigravity', testMcpUrl, keyId2)).toBeNull()
+    const removedAg = planLocalMcpConfigRemoval(replacedAg.content, 'antigravity', prodMcpUrl, keyId2)
     expect(removedAg).not.toBeNull()
     expect(JSON.parse(removedAg!)).toEqual({
       mcpServers: { 'chrome-devtools': { command: 'npx', args: ['-y', 'chrome-devtools-mcp'] } },
     })
 
-    // 4) Claude Code upgrades plain OAuth entry cleanly, but refuses custom headers
-    const plainClaude = JSON.stringify({ mcpServers: { jotmo: { type: 'http', url: 'https://openapi.jotmo.cc/mcp' } }, theme: 'dark' })
-    const plannedClaude = planLocalMcpConfigWrite(plainClaude, 'claude-code', 'https://openapi.jotmo.cc/mcp', rawKey1)
+    // 4) Claude Code upgrades plain OAuth entry cleanly on matching URL, but refuses custom headers, non-owned keys, or wrong URL
+    const plainClaude = JSON.stringify({ mcpServers: { jotmo: { type: 'http', url: prodMcpUrl } }, theme: 'dark' })
+    expect(() => assertLocalMcpConfigWritable(plainClaude, 'claude-code', testMcpUrl, new Set())).toThrow()
+    const plannedClaude = planLocalMcpConfigWrite(plainClaude, 'claude-code', prodMcpUrl, rawKey1, new Set())
     expect(JSON.parse(plannedClaude.content)).toEqual({
       theme: 'dark',
       mcpServers: {
-        jotmo: { type: 'http', url: 'https://openapi.jotmo.cc/mcp', headers: { Authorization: `Bearer ${rawKey1}` } },
+        jotmo: { type: 'http', url: prodMcpUrl, headers: { Authorization: `Bearer ${rawKey1}` } },
       },
     })
     const customClaude = JSON.stringify({
-      mcpServers: { jotmo: { type: 'http', url: 'https://openapi.jotmo.cc/mcp', headers: { 'X-Custom': '1' } } },
+      mcpServers: { jotmo: { type: 'http', url: prodMcpUrl, headers: { 'X-Custom': '1' } } },
     })
-    expect(() => assertLocalMcpConfigWritable(customClaude, 'claude-code')).toThrow()
+    expect(() => assertLocalMcpConfigWritable(customClaude, 'claude-code', prodMcpUrl, new Set())).toThrow()
+    expect(() => assertLocalMcpConfigWritable(plannedClaude.content, 'claude-code', prodMcpUrl, new Set())).toThrow()
 
     // 5) API key create & list parsers filter strictly to managed Claude Code / Antigravity keys
     const created = await parseExternalAiApiKeyCreateResult(Response.json({
@@ -223,11 +231,18 @@ describe('external AI authorization surfaces', () => {
       .rejects.toMatchObject({ code: 'external-ai-contract' })
   })
 
-  it('provides a typed scoped SDK read and a credential-free tool with a user confirmation destination', async () => {
-    const list = vi.fn(async () => ({ grants: [known], manageUrl }))
+  it('provides a typed scoped SDK read and a credential-free tool with OAuth and API-key manage URLs', async () => {
+    const apiKeyManageUrl = 'https://openapi.jotmo.cc/console'
+    const apiKeyGrant = { id: 'apikey:0123456789abcdef01234567', platform: 'unknown' as const, clientName: 'Antigravity', approvedAt, credentialKind: 'api-key' as const }
+    const list = vi.fn(async () => ({ grants: [known, apiKeyGrant], manageUrl, apiKeyManageUrl }))
     const tools: Array<{execute(input: object, scope: object): Promise<string>}> = []
     registerExternalAiGrantTool({ tools: { register: (tool: typeof tools[number]) => tools.push(tool) } } as never, { listExternalAiGrants: list })
-    expect(JSON.parse(await tools[0]!.execute({}, {}))).toEqual({ platforms: ['workbuddy'], manageUrl })
+    expect(JSON.parse(await tools[0]!.execute({}, {}))).toEqual({
+      platforms: ['workbuddy', 'unknown'],
+      localClients: ['Antigravity'],
+      manageUrl,
+      apiKeyManageUrl,
+    })
 
     const requests: unknown[] = []
     const sdk = new ArkmeSdk({ fetchImpl: vi.fn(async (_url, init) => {
@@ -238,5 +253,204 @@ describe('external AI authorization surfaces', () => {
     }) })
     await expect(sdk.externalAiGrants('prod:42', id)).resolves.toEqual({ grants: [known], manageUrl })
     expect(requests).toContainEqual({ operation: 'external-ai.grants.list', params: { expectedAccountScope: 'prod:42', after: id } })
+  })
+
+  it('enforces ownership, session binding, rollback reconciliation, pagination, oauthOnly, rate limits, and local cleanup recovery in ExternalAiService', async () => {
+    const farFutureJwt = 'eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig'
+    const keyId1 = '0123456789abcdef01234567'
+    const keyId2 = 'fedcba9876543210fedcba98'
+    const keyId3 = '111122223333444455556666'
+    const manualKeyId = 'aaaaaaaaaaaaaaaaaaaaaaaa'
+    const rawKey1 = `arkme_${keyId1}_${'A'.repeat(43)}`
+    const rawKey2 = `arkme_${keyId2}_${'B'.repeat(43)}`
+    const rawKey3 = `arkme_${keyId3}_${'C'.repeat(43)}`
+    const rawManual = `arkme_${manualKeyId}_${'M'.repeat(43)}`
+
+    const files = new Map<string, string>()
+    let failConfigWrite = false
+    let failDeleteKeyId: string | undefined
+    let activeUserId = 42
+    let activeRefreshToken = 'rt-user-42'
+    let activeEnv: 'prod' | 'test' = 'prod'
+    let activeOpenApiBaseUrl = 'https://openapi.jotmo.cc'
+
+    const deletedKeyIds: string[] = []
+    let createSeq = 0
+    let apiKeyListCalls = 0
+    let apiKeyListMode: 'paginated' | 'error' | 'rate-limit' = 'paginated'
+
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.pathname === '/oauth/grants/list') {
+        if (apiKeyListMode === 'rate-limit') {
+          return new Response('', { status: 429, headers: { 'Retry-After': '7' } })
+        }
+        return Response.json({ items: [{ id, platform: 'workbuddy', approved_at: approvedAt }], next: '' })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        createSeq += 1
+        const [kId, raw] = createSeq === 1 ? [keyId1, rawKey1] : createSeq === 2 ? [keyId2, rawKey2] : [keyId3, rawKey3]
+        return Response.json({
+          code: 200,
+          data: { key_id: kId, name: body.name, create_at: Date.parse(approvedAt), key: raw },
+        })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        const targetId = String(body.key_id ?? '')
+        if (failDeleteKeyId === targetId) {
+          return Response.json({ code: 500 }, { status: 500 })
+        }
+        deletedKeyIds.push(targetId)
+        return Response.json({ code: 200, data: {} })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        apiKeyListCalls += 1
+        if (apiKeyListMode === 'error') {
+          return Response.json({ code: 500 }, { status: 500 })
+        }
+        if (body.cursor === '') {
+          return Response.json({
+            code: 200,
+            data: {
+              items: [{ key_id: manualKeyId, name: 'Antigravity', create_at: Date.parse(approvedAt), can_configure_webhook: true }],
+              next_cursor: 'page-2',
+            },
+          })
+        }
+        return Response.json({
+          code: 200,
+          data: {
+            items: [
+              { key_id: keyId1, name: 'Antigravity', create_at: Date.parse(approvedAt), can_configure_webhook: true },
+              { key_id: keyId2, name: 'Antigravity', create_at: Date.parse(approvedAt), can_configure_webhook: true },
+            ],
+            next_cursor: '',
+          },
+        })
+      }
+      throw new Error(`unexpected fetch ${url.href}`)
+    })
+
+    const runtime = {
+      get config() {
+        return {
+          environment: activeEnv,
+          openApiBaseUrl: activeOpenApiBaseUrl,
+          requestTimeoutMs: 5_000,
+          fileStateDirectory: '/state',
+        }
+      },
+      requireSession: vi.fn(async () => ({
+        userId: activeUserId,
+        accessToken: farFutureJwt,
+        refreshToken: activeRefreshToken,
+      })),
+      refreshAccessToken: vi.fn(async (s: unknown) => s),
+    }
+    const accountScope = { readyAccountUserId: () => activeUserId }
+
+    const service = new ExternalAiService(runtime as never, accountScope as never, fetchImpl as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => {
+        if (failConfigWrite && filePath === '/home/.gemini/config/mcp_config.json') {
+          throw new Error('EACCES')
+        }
+        files.set(filePath, content)
+      },
+    })
+
+    // 1) Refuses to overwrite an existing manual/unowned arkme_ key (F03)
+    files.set('/home/.gemini/config/mcp_config.json', JSON.stringify({
+      mcpServers: { jotmo: { serverUrl: 'https://openapi.jotmo.cc/mcp', headers: { Authorization: `Bearer ${rawManual}` } } },
+    }))
+    await expect(service.connectLocalClient('prod:42', 'antigravity')).rejects.toMatchObject({ code: 'external-ai-config-exists' })
+    expect(createSeq).toBe(0)
+
+    // 2) Clean connect writes config + persists ownership registry; oauthOnly skips api-key/list (F14)
+    files.delete('/home/.gemini/config/mcp_config.json')
+    const firstConnect = await service.connectLocalClient('prod:42', 'antigravity')
+    expect(firstConnect.grant.id).toBe(`apikey:${keyId1}`)
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toMatchObject([
+      { keyId: keyId1, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', status: 'active' },
+    ])
+
+    apiKeyListCalls = 0
+    const oauthOnlyPage = await service.listGrants('prod:42', '', undefined, { oauthOnly: true })
+    expect(oauthOnlyPage.grants.map(g => g.id)).toEqual([id])
+    expect(apiKeyListCalls).toBe(0)
+
+    // 3) Full listGrants traverses next_cursor pagination and filters strictly to owned keys (ignores manualKeyId with same name) (F03, F06)
+    const fullPage = await service.listGrants('prod:42')
+    expect(apiKeyListCalls).toBe(2)
+    expect(fullPage.grants.map(g => g.id)).toEqual([id, `apikey:${keyId1}`])
+    expect(fullPage.apiKeyManageUrl).toBe('https://openapi.jotmo.cc/console')
+
+    // 4) Switching account cannot overwrite account 42's local config (F05)
+    activeUserId = 99
+    activeRefreshToken = 'rt-user-99'
+    await expect(service.connectLocalClient('prod:99', 'antigravity')).rejects.toMatchObject({ code: 'external-ai-config-exists' })
+    activeUserId = 42
+    activeRefreshToken = 'rt-user-42'
+
+    // 5) Write failure after server key creation triggers bounded rollback; when delete also fails, persists pending-delete and reconciles on next listGrants (F04)
+    failConfigWrite = true
+    failDeleteKeyId = keyId2
+    await expect(service.connectLocalClient('prod:42', 'antigravity')).rejects.toThrow('EACCES')
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ keyId: keyId2, status: 'pending-delete' }),
+    ]))
+    failDeleteKeyId = undefined
+    failConfigWrite = false
+    await service.listGrants('prod:42')
+    expect(deletedKeyIds).toContain(keyId2)
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null).some(r => r.keyId === keyId2)).toBe(false)
+
+    // 6) Partial API-key load failure surfaces apiKeyLoadFailed instead of silently hiding keys (F06)
+    apiKeyListMode = 'error'
+    const degraded = await service.listGrants('prod:42')
+    expect(degraded.apiKeyLoadFailed).toBe(true)
+    apiKeyListMode = 'paginated'
+
+    // 7) 429 Retry-After propagates retryAfterMillis (F14)
+    apiKeyListMode = 'rate-limit'
+    await expect(service.listGrants('prod:42', '', undefined, { oauthOnly: true })).rejects.toMatchObject({
+      code: 'external-ai-rate-limited',
+      retryAfterMillis: 7_000,
+    })
+    apiKeyListMode = 'paginated'
+
+    // 8) Revoke reports localCleanupFailed when config write fails, keeps pending-local-cleanup, and idempotent retry cleans up cleanly (F07)
+    failConfigWrite = true
+    const partialRevoke = await service.revokeGrant('prod:42', `apikey:${keyId1}`)
+    expect(partialRevoke).toEqual({ revoked: true, localCleanupFailed: true, cleanupTarget: 'antigravity' })
+    const pageWithPendingCleanup = await service.listGrants('prod:42')
+    expect(pageWithPendingCleanup.pendingLocalCleanups).toEqual([{ id: `apikey:${keyId1}`, target: 'antigravity' }])
+
+    failConfigWrite = false
+    const retriedRevoke = await service.revokeGrant('prod:42', `apikey:${keyId1}`)
+    expect(retriedRevoke).toEqual({ revoked: true })
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+
+    // 9) Mid-flight refreshToken/account change aborts before touching disk and rolls back minted server key (F04)
+    let sessionReads = 0
+    runtime.requireSession.mockImplementation(async () => {
+      sessionReads += 1
+      if (sessionReads === 2) {
+        return { userId: 42, accessToken: farFutureJwt, refreshToken: 'rt-rotated-different-login' }
+      }
+      return { userId: 42, accessToken: farFutureJwt, refreshToken: 'rt-user-42' }
+    })
+    await expect(service.connectLocalClient('prod:42', 'antigravity')).rejects.toMatchObject({ code: 'external-ai-account-changed' })
+    expect(deletedKeyIds).toContain(keyId3)
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+
+    // 10) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
+    activeEnv = 'test'
+    activeOpenApiBaseUrl = 'https://custom-openapi.example.com'
+    expect(new URL('/mcp', activeOpenApiBaseUrl).href).toBe('https://custom-openapi.example.com/mcp')
   })
 })

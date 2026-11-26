@@ -2,9 +2,12 @@
 export const arkmeEnglish: Record<string, string> = Object.fromEntries(`
 最近授权于 {time}|Last authorized {time}
 {name}（本机）|{name} (Local)
-{name} 中已存在自定义 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。|A custom jotmo MCP entry already exists in {name} and was kept untouched. Review or update it manually.
+{name} 中已存在自定义或非当前账号/环境的 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。|A custom jotmo MCP entry (or one from another account/environment) already exists in {name} and was kept untouched. Review or update it manually.
 {name} 配置文件不是有效 JSON，请先手动检查后再试。|{name} config file is not valid JSON. Fix it manually and retry.
 无法自动完成 {name} 授权配置，请重试或展开手动方式。|Could not complete {name} setup automatically. Retry or use the manual option below.
+即我账号已变化，请重新打开弹窗后再试。|Your Arkme account changed. Reopen this dialog and retry.
+服务端授权已立即失效，但未能自动清理本机配置文件中的 jotmo 条目，请手动检查移除。|Server authorization was revoked immediately, but the local jotmo config entry could not be cleaned automatically. Remove it manually.
+本机专属连接密钥状态暂时无法读取，部分已连接记录可能未完整显示，请稍后重新打开弹窗刷新。|Could not load local dedicated key connections right now. Some connected records may be missing; reopen this dialog to refresh.
 Antigravity（反重力）|Antigravity
 一键连接 Codex|One-click connect Codex
 一键连接 Claude Code|One-click connect Claude Code
@@ -12,6 +15,7 @@ Antigravity（反重力）|Antigravity
 复制地址并打开 Claude 设置|Copy URL & open Claude settings
 仅复制地址|Copy URL only
 复制 JSON 配置|Copy JSON config
+打开开发者控制台|Open Developer Console
 本机已安装|Installed
 本机已安装 · 支持一键连接|Installed · One-click connect
 本机已安装 Claude Code · 支持一键连接|Claude Code installed · One-click connect
@@ -19,8 +23,13 @@ Antigravity（反重力）|Antigravity
 Codex 已连接|Codex connected
 Claude 已连接|Claude connected
 Antigravity 已连接|Antigravity connected
+管理 Codex|Manage Codex
+连接 Codex|Connect Codex
+管理 Claude|Manage Claude
+连接 Claude|Connect Claude
 管理 Antigravity|Manage Antigravity
 连接 Antigravity|Connect Antigravity
+手动命令方式|Manual command
 手动 OAuth 命令方式|Manual OAuth command
 手动配置方式|Manual configuration
 同意后将生成独立专属连接密钥并自动写入本机 Claude Code 配置（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。|Approving creates a dedicated revocable key and writes it to your local Claude Code config (owner-read only). No terminal or second sign-in required.
@@ -29,11 +38,30 @@ Antigravity 已连接|Antigravity connected
 可一键在当前即我窗口确认授权并写入 Claude Code 用户配置（~/.claude.json），无需打开终端或重复登录。|Approve directly inside Arkme to write your Claude Code user config (~/.claude.json) with no terminal or second sign-in.
 检测到本机已安装 Antigravity（反重力），可一键在当前即我窗口直接确认授权并写入全局 MCP 配置，无需打开终端或重复登录。|Antigravity detected. Approve directly inside Arkme to write your global MCP config with no terminal or second sign-in.
 可一键在当前即我窗口确认授权并写入 Antigravity 全局配置（~/.gemini/config/mcp_config.json），Antigravity App、IDE 与 agy CLI 通用。|Approve directly inside Arkme to write your global Antigravity config (~/.gemini/config/mcp_config.json) shared by the App, IDE, and agy CLI.
+也可在终端运行以下命令添加并授权：|Or run this command in your terminal to add and authorize:
+在终端运行以下命令，Codex 会自动打开浏览器登录即我并同意授权（无需创建 API Key）。|Run this command in your terminal. Codex will open your browser to sign in to Arkme and approve access without creating an API Key.
+需要重新授权时，运行|To re-authorize later, run
+复制命令|Copy command
+已复制 Codex 命令。|Copied Codex command.
+已复制 Claude Code 命令。|Copied Claude Code command.
+已复制 MCP 地址。|Copied MCP URL.
+已复制 MCP 地址并打开 Claude 连接器设置，直接粘贴即可。|Copied the MCP URL and opened Claude Connectors settings. Paste it there.
+已打开 Claude 连接器设置，请手动复制下方 MCP 地址后粘贴。|Opened Claude Connectors settings. Copy the MCP URL below and paste it there.
 也可在终端运行以下命令添加，再在 Claude Code 中输入 /mcp 选择 jotmo 走浏览器授权：|Or run this command in your terminal, then run /mcp in Claude Code and select jotmo to sign in via browser:
-可在 ~/.gemini/config/mcp_config.json 中添加以下服务器配置：|Add this server entry to ~/.gemini/config/mcp_config.json:
-已复制 Antigravity MCP 配置。|Copied Antigravity MCP config.
+先在即我开发者控制台创建个人 API Key，再在 ~/.gemini/config/mcp_config.json 中添加以下配置并替换密钥：|Create a personal API Key in the Arkme Developer Console, then add this entry to ~/.gemini/config/mcp_config.json with your key:
+已复制 Antigravity MCP 配置模板。|Copied Antigravity MCP config template.
 已取消本次 Claude Code 授权。|Canceled this Claude Code authorization.
 已取消本次 Antigravity 授权。|Canceled this Antigravity authorization.
+等待 Codex 授权…|Waiting for Codex authorization…
+等待 Claude 授权…|Waiting for Claude authorization…
+暂未检测到新授权。请确认 Codex 使用同一环境和即我账号。|No new authorization detected yet. Confirm Codex uses the same environment and Arkme account.
+暂未检测到新授权。请确认 Claude 使用同一环境和即我账号。|No new authorization detected yet. Confirm Claude uses the same environment and Arkme account.
+未检测到本机 Codex CLI，可使用下方手动命令完成连接。|Codex CLI was not detected locally. Use the manual command below to connect.
+当前开放平台环境尚未启用 Codex 回环回调，请确认服务端已允许 http://127.0.0.1/callback。|Codex loopback callback is not enabled in this environment. Confirm http://127.0.0.1/callback is allowlisted on the server.
+无法自动启动 Codex，请展开下方手动命令完成连接。|Could not start Codex automatically. Expand the manual command below to connect.
+点击下方按钮复制地址并直达 Claude「连接器」设置，添加自定义连接器后粘贴地址。|Click below to copy the URL and open Claude Connectors settings, then add a custom connector and paste it.
+选择「立即登录」和「自动注册」，在即我页面同意授权即可自动完成连接。|Choose "Sign in now" and "Auto-register", then approve on the Arkme page to finish connecting.
+Claude 接入方式|Claude connection method
 Codex 中已存在自定义 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或使用下方命令更新。|A custom jotmo MCP entry already exists in Codex and was kept untouched. Review or update it manually with the command below.
 已写入 Codex 配置并启动授权，请在浏览器中完成确认。|Wrote the Codex config and started authorization. Approve it in your browser to finish.
 检测到本机已安装 Codex CLI，可一键写入即我 MCP 配置并在当前即我窗口直接确认授权，无需打开终端或重复登录。|Codex CLI detected. One-click configure Arkme MCP and approve directly inside Arkme without opening a terminal or signing in again.
@@ -2537,4 +2565,11 @@ Arko 对话切换方式|Arko conversation switcher style
 第二栏侧边栏|Left sidebar
 顶部下拉（默认）：点击对话顶部中间标题展开全部对话，与原 DSH 一致|Top dropdown (default): click the centered conversation title to browse all conversations, matching native DSH
 第二栏侧边栏：与团队对话一致，在左侧第二栏展示 Arko 全部对话列表|Left sidebar: displays Arko conversations in the second column, matching Team conversations
+服务端授权已立即失效，但未能自动清理本机配置文件中的 jotmo 条目，请重试清理或手动移除。|Server authorization was revoked immediately, but the local jotmo config entry could not be cleaned up automatically. Retry cleanup or remove it manually.
+重试清理本地配置|Retry local config cleanup
+已清理本机配置文件中的失效授权。|Cleaned up the revoked authorization from your local config file.
+暂时无法重试本机配置清理，请检查文件权限后再试。|Could not retry local config cleanup right now. Check file permissions and try again.
+未知应用|Unknown app
+WorkBuddy 已连接|WorkBuddy connected
+点击查看授权记录|Click to view authorization records
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

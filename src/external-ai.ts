@@ -10,7 +10,19 @@ export interface ExternalAiGrant {
   clientName?: string
   credentialKind?: 'oauth' | 'api-key'
 }
-export interface ExternalAiGrantPage { grants: ExternalAiGrant[]; next?: string; manageUrl: string }
+export interface ExternalAiGrantPage {
+  grants: ExternalAiGrant[]
+  next?: string
+  manageUrl: string
+  apiKeyManageUrl?: string
+  apiKeyLoadFailed?: boolean
+  pendingLocalCleanups?: Array<{ id: string; target: 'claude-code' | 'antigravity' }>
+}
+export interface ExternalAiRevokeResult {
+  revoked: true
+  localCleanupFailed?: boolean
+  cleanupTarget?: 'claude-code' | 'antigravity'
+}
 export interface ExternalAiPendingOAuthRequest {
   nickname: string
   scope: string
@@ -190,17 +202,21 @@ export async function parseExternalAiApiKeyDeleteResult(response: Response): Pro
   }
 }
 
-export async function parseExternalAiApiKeyGrants(response: Response): Promise<ExternalAiGrant[]> {
+export async function parseExternalAiApiKeyGrantsPage(
+  response: Response,
+  ownedKeyIds?: ReadonlySet<string>,
+): Promise<{ grants: ExternalAiGrant[]; nextCursor: string }> {
   try {
     const envelope = JSON.parse(await readBoundedResponse(response)) as {
       code?: unknown
-      data?: { items?: unknown }
+      data?: { items?: unknown; next_cursor?: unknown }
     }
     if (envelope.code !== 200 || !envelope.data || typeof envelope.data !== 'object') {
       throw new Error('invalid envelope')
     }
     const items = envelope.data.items
     if (items !== null && items !== undefined && !Array.isArray(items)) throw new Error('invalid items')
+    const nextCursor = typeof envelope.data.next_cursor === 'string' ? envelope.data.next_cursor.trim() : ''
     const grants: ExternalAiGrant[] = []
     for (const raw of (items ?? []) as Array<{ key_id?: unknown; name?: unknown; create_at?: unknown; can_configure_webhook?: unknown }>) {
       if (!raw || typeof raw !== 'object') continue
@@ -208,6 +224,7 @@ export async function parseExternalAiApiKeyGrants(response: Response): Promise<E
       const clientName = parseClientName(raw.name)
       if (!clientName || !managedExternalAiApiKeyNames.has(clientName)) continue
       if (typeof raw.key_id !== 'string' || !apiKeyIdPattern.test(raw.key_id)) continue
+      if (ownedKeyIds !== undefined && !ownedKeyIds.has(raw.key_id)) continue
       if (typeof raw.create_at !== 'number' || !Number.isFinite(raw.create_at) || raw.create_at <= 0) continue
       grants.push({
         id: `apikey:${raw.key_id}`,
@@ -217,10 +234,14 @@ export async function parseExternalAiApiKeyGrants(response: Response): Promise<E
         credentialKind: 'api-key',
       })
     }
-    return grants
+    return { grants, nextCursor }
   } catch {
     throw new ArkmePluginError('external-ai-contract', '开放平台密钥列表响应无效', true, 502)
   }
+}
+
+export async function parseExternalAiApiKeyGrants(response: Response): Promise<ExternalAiGrant[]> {
+  return (await parseExternalAiApiKeyGrantsPage(response)).grants
 }
 
 export async function parseExternalAiGrantPage(response: Response, manageUrl: string): Promise<ExternalAiGrantPage> {

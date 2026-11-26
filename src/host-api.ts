@@ -1364,7 +1364,12 @@ export async function dispatchArkmeHostOperation(
     case 'user-ban.unban': return browserUserBanRecord(await service.unbanPrivateChatUser(
       stringParam(params, 'sourceRef'), stringParam(params, 'remark'), requestSignal,
     ))
-    case 'external-ai.grants.list': return await service.listExternalAiGrants(stringParam(params, 'expectedAccountScope'), params.after === undefined ? '' : stringParam(params, 'after'), requestSignal)
+    case 'external-ai.grants.list': return await service.listExternalAiGrants(
+      stringParam(params, 'expectedAccountScope'),
+      params.after === undefined ? '' : stringParam(params, 'after'),
+      requestSignal,
+      params.oauthOnly === true ? { oauthOnly: true } : undefined,
+    )
     case 'external-ai.grants.revoke': return await service.revokeExternalAiGrant(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
     case 'external-ai.oauth.request': return await service.getExternalAiPendingOAuthRequest(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
     case 'external-ai.oauth.decide': return await service.decideExternalAiOAuth(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requiredBooleanParam(params, 'approve'), stringParam(params, 'scope'), stringParam(params, 'expectedCallbackPrefix'), requestSignal)

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   externalAiGrantBucket, type ExternalAiBucket, type ExternalAiGrant, type ExternalAiGrantPage,
-  type ExternalAiOAuthDecisionResult, type ExternalAiPendingOAuthRequest,
+  type ExternalAiOAuthDecisionResult, type ExternalAiPendingOAuthRequest, type ExternalAiRevokeResult,
 } from '../external-ai.js'
 import { callArkme } from './api.js'
 import { arkmeIntlLocale, tr } from './locale.js'
@@ -29,6 +29,7 @@ export interface ExternalAiLocalToolsSnapshot {
   codexCli: boolean
   claudeCodeCli: boolean
   antigravityApp: boolean
+  codexMcpUrl?: string
 }
 export type ExternalAiConnectOutcome =
   | { status: 'awaiting-approval'; requestId: string; callbackPrefix: string }
@@ -97,6 +98,8 @@ function watchTargetForView(view: ExternalAiView): ExternalAiWatchTarget | undef
 export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, onClose }: { accountScope: string; displayName: string; workBuddyGrantId?: string | undefined; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const request = useRef<AbortController | undefined>(undefined)
+  const loadSeqRef = useRef(0)
+  const codexAttemptRef = useRef(0)
   const notificationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const launching = useRef(false)
   const [isLaunching, setIsLaunching] = useState(false)
@@ -109,12 +112,13 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const [busy, setBusy] = useState(false)
   const [view, setView] = useState<ExternalAiView>(() => workBuddyGrantId ? 'workbuddy' : 'platforms')
   const [showGrants, setShowGrants] = useState(() => !!workBuddyGrantId)
-  const [authorizationTimedOut, setAuthorizationTimedOut] = useState(false)
-  const [waitingTarget, setWaitingTarget] = useState<ExternalAiWatchTarget | undefined>(() => {
+  const [timedOutTarget, setTimedOutTarget] = useState<ExternalAiWatchTarget>()
+  const [waitingTargets, setWaitingTargets] = useState<ReadonlySet<ExternalAiWatchTarget>>(() => {
+    const initial = new Set<ExternalAiWatchTarget>()
     for (const candidate of ['workbuddy', 'codex', 'claude', 'antigravity'] as const) {
-      if (isWatchingExternalAiAuthorization(accountScope, candidate)) return candidate
+      if (isWatchingExternalAiAuthorization(accountScope, candidate)) initial.add(candidate)
     }
-    return undefined
+    return initial
   })
   const [connectedNotice, setConnectedNotice] = useState<ExternalAiWatchTarget>()
   const [confirm, setConfirm] = useState<ExternalAiGrant>()
@@ -122,6 +126,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const [decidingConsent, setDecidingConsent] = useState(false)
   const [pendingLocalConnect, setPendingLocalConnect] = useState<LocalApiKeyTarget>()
   const [connectingLocal, setConnectingLocal] = useState(false)
+  const [pendingCleanupRetry, setPendingCleanupRetry] = useState<{ id: string; target?: LocalApiKeyTarget }>()
   const pendingConsentRef = useRef<PendingNativeConsent | undefined>(undefined)
   const decidingConsentRef = useRef(false)
   const connectingLocalRef = useRef(false)
@@ -151,13 +156,19 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   }, [accountScope])
 
   const handleClose = useCallback(() => {
+    codexAttemptRef.current += 1
     dismissPendingConsent(true)
     setPendingLocalConnect(undefined)
     onClose()
   }, [dismissPendingConsent, onClose])
 
-  const load = useCallback(async (after?: string) => {
-    if (request.current) return
+  const load = useCallback(async (after?: string, options?: { force?: boolean }) => {
+    if (request.current) {
+      if (!options?.force) return
+      request.current.abort()
+      request.current = undefined
+    }
+    const seq = ++loadSeqRef.current
     const controller = new AbortController()
     request.current = controller
     setBusy(true)
@@ -178,15 +189,17 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         const matchedBucket = matched ? externalAiGrantBucket(matched) : undefined
         if (matchedBucket) setView(matchedBucket)
       }
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return
       setPage(previous => after && previous
         ? { ...result, grants: [...new Map([...previous.grants, ...result.grants].map(grant => [grant.id, grant])).values()] }
         : result)
     } catch {
-      if (!controller.signal.aborted) setError(tr('暂时无法读取授权，请重新打开弹窗重试。'))
+      if (!controller.signal.aborted && seq === loadSeqRef.current) {
+        setError(tr('暂时无法读取授权，请重新打开弹窗重试。'))
+      }
     } finally {
       if (request.current === controller) request.current = undefined
-      if (!controller.signal.aborted) setBusy(false)
+      if (!controller.signal.aborted && seq === loadSeqRef.current) setBusy(false)
     }
   }, [accountScope, workBuddyGrantId])
 
@@ -216,8 +229,17 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       const status = (event as CustomEvent<WorkBuddyAuthorizationStatus>).detail
       if (status.accountScope !== accountScope) return
       const target = status.target ?? 'workbuddy'
-      setWaitingTarget(status.state === 'pending' ? target : undefined)
-      setAuthorizationTimedOut(status.state === 'idle')
+      setWaitingTargets(prev => {
+        const next = new Set(prev)
+        if (status.state === 'pending') next.add(target)
+        else next.delete(target)
+        return next
+      })
+      if (status.state === 'idle') {
+        setTimedOutTarget(target)
+      } else {
+        setTimedOutTarget(prev => prev === target ? undefined : prev)
+      }
       if (status.state !== 'connected') return
       setLaunchResult(undefined)
       setPage(previous => previous === undefined
@@ -236,6 +258,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      codexAttemptRef.current += 1
       dismissPendingConsent(true)
       window.removeEventListener('focus', onReturn)
       document.removeEventListener?.('visibilitychange', onReturn)
@@ -262,11 +285,29 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     setError('')
     setFeedback('')
     try {
-      await callArkme('external-ai.grants.revoke', { expectedAccountScope: accountScope, id: grant.id }, controller.signal)
+      const result = await callArkme<ExternalAiRevokeResult | undefined>('external-ai.grants.revoke', { expectedAccountScope: accountScope, id: grant.id }, controller.signal)
       if (controller.signal.aborted) return
-      setPage(previous => previous && { ...previous, grants: previous.grants.filter(item => item.id !== grant.id) })
+      setPage(previous => {
+        if (!previous) return previous
+        const { pendingLocalCleanups: prevCleanups, ...rest } = previous
+        const nextCleanups = result?.localCleanupFailed
+          ? [...(prevCleanups ?? []).filter(item => item.id !== grant.id),
+            ...(result.cleanupTarget ? [{ id: grant.id, target: result.cleanupTarget }] : [])]
+          : (prevCleanups ?? []).filter(item => item.id !== grant.id)
+        return {
+          ...rest,
+          grants: previous.grants.filter(item => item.id !== grant.id),
+          ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
+        }
+      })
       setConfirm(undefined)
-      setFeedback(tr('已解除连接。'))
+      if (result?.localCleanupFailed) {
+        setPendingCleanupRetry({ id: grant.id, ...(result.cleanupTarget ? { target: result.cleanupTarget } : {}) })
+        setError(tr('服务端授权已立即失效，但未能自动清理本机配置文件中的 jotmo 条目，请重试清理或手动移除。'))
+      } else {
+        setPendingCleanupRetry(current => current?.id === grant.id ? undefined : current)
+        setFeedback(tr('已解除连接。'))
+      }
     } catch {
       if (!controller.signal.aborted) { setConfirm(undefined); setError(tr('无法确认是否解除连接，请稍后再查看。')) }
     } finally {
@@ -275,14 +316,50 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     }
   }
 
+  const retryLocalCleanup = async (id: string) => {
+    if (request.current) return
+    const controller = new AbortController()
+    request.current = controller
+    setBusy(true)
+    setError('')
+    setFeedback('')
+    try {
+      const result = await callArkme<ExternalAiRevokeResult | undefined>('external-ai.grants.revoke', { expectedAccountScope: accountScope, id }, controller.signal)
+      if (controller.signal.aborted) return
+      if (result?.localCleanupFailed) {
+        setPendingCleanupRetry({ id, ...(result.cleanupTarget ? { target: result.cleanupTarget } : {}) })
+        setError(tr('服务端授权已立即失效，但未能自动清理本机配置文件中的 jotmo 条目，请重试清理或手动移除。'))
+      } else {
+        setPendingCleanupRetry(undefined)
+        setPage(previous => {
+          if (!previous) return previous
+          const { pendingLocalCleanups: prevCleanups, ...rest } = previous
+          const nextCleanups = (prevCleanups ?? []).filter(item => item.id !== id)
+          return {
+            ...rest,
+            ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
+          }
+        })
+        setFeedback(tr('已清理本机配置文件中的失效授权。'))
+      }
+    } catch {
+      if (!controller.signal.aborted) setError(tr('暂时无法重试本机配置清理，请检查文件权限后再试。'))
+    } finally {
+      if (request.current === controller) request.current = undefined
+      if (!controller.signal.aborted) setBusy(false)
+    }
+  }
+
   const go = (next: ExternalAiView) => {
+    codexAttemptRef.current += 1
     dismissPendingConsent(true)
     setPendingLocalConnect(undefined)
+    setPendingCleanupRetry(undefined)
     setConfirm(undefined)
     setFeedback('')
     setError('')
     setLaunchResult(undefined)
-    setAuthorizationTimedOut(false)
+    setTimedOutTarget(undefined)
     setShowGrants(false)
     setView(next)
   }
@@ -294,9 +371,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const externalBridge = typeof window === 'undefined' ? undefined : window.arkmeExternalAi
   const origin = page?.manageUrl ?? (isTest ? 'https://jotmo-openapi.senguo.me' : 'https://openapi.jotmo.cc')
   const mcpUrl = new URL('/mcp', origin).href
+  const consoleUrl = page?.apiKeyManageUrl ?? new URL('/console', origin).href
   const codexCommand = `codex mcp add jotmo --url ${mcpUrl}`
   const claudeCodeCommand = `claude mcp add --transport http --scope user jotmo ${mcpUrl}`
-  const antigravityMcpJson = JSON.stringify({ mcpServers: { jotmo: { serverUrl: mcpUrl } } }, null, 2)
+  const antigravityMcpJson = JSON.stringify({
+    mcpServers: { jotmo: { serverUrl: mcpUrl, headers: { Authorization: 'Bearer <YOUR_ARKME_API_KEY>' } } },
+  }, null, 2)
 
   const shareLink = (primary: boolean) => <a className={primary ? 'arkme-external-ai-primary' : undefined}
     href={WORKBUDDY_CONNECTOR_URL} target="_blank" rel="noopener noreferrer" onClick={() => watchWorkBuddyAuthorization(accountScope, page)}>
@@ -313,12 +393,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       const result = await bridge.openConnector()
       setLaunchResult(result)
       if (result === 'unavailable') {
-        stopWatchingWorkBuddyAuthorization()
-        setWaitingTarget(undefined)
+        stopWatchingWorkBuddyAuthorization(accountScope, 'workbuddy')
+        setWaitingTargets(prev => { const next = new Set(prev); next.delete('workbuddy'); return next })
       }
     } catch {
-      stopWatchingWorkBuddyAuthorization()
-      setWaitingTarget(undefined)
+      stopWatchingWorkBuddyAuthorization(accountScope, 'workbuddy')
+      setWaitingTargets(prev => { const next = new Set(prev); next.delete('workbuddy'); return next })
       setLaunchResult('unavailable')
     } finally {
       launching.current = false
@@ -339,15 +419,16 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
 
   const connectCodexOneClick = async () => {
     if (typeof externalBridge?.connectCodex !== 'function' || launching.current || decidingConsentRef.current) return
+    const attemptId = ++codexAttemptRef.current
     launching.current = true
     dismissPendingConsent(true)
     setIsLaunching(true)
     setError('')
     setFeedback('')
-    setAuthorizationTimedOut(false)
+    setTimedOutTarget(undefined)
     try {
       const outcome = await externalBridge.connectCodex()
-      if (!mountedRef.current) {
+      if (!mountedRef.current || codexAttemptRef.current !== attemptId) {
         if (outcome.status === 'awaiting-approval') {
           void externalBridge.cancelCodexConnect?.(outcome.requestId).catch(() => undefined)
         }
@@ -359,7 +440,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             expectedAccountScope: accountScope,
             id: outcome.requestId,
           })
-          if (!mountedRef.current) {
+          if (!mountedRef.current || codexAttemptRef.current !== attemptId) {
             void externalBridge.cancelCodexConnect?.(outcome.requestId).catch(() => undefined)
             return
           }
@@ -372,6 +453,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           setPendingConsent(nextConsent)
         } catch (err) {
           void externalBridge.cancelCodexConnect?.(outcome.requestId).catch(() => undefined)
+          if (!mountedRef.current || codexAttemptRef.current !== attemptId) return
           const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : ''
           if (code === 'external-ai-oauth-expired') {
             setError(tr('授权请求已过期，请重新点击「一键连接 Codex」。'))
@@ -394,7 +476,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         setError(tr('无法自动启动 Codex，请展开下方手动命令完成连接。'))
       }
     } catch {
-      if (mountedRef.current) {
+      if (mountedRef.current && codexAttemptRef.current === attemptId) {
         setError(tr('无法自动启动 Codex，请展开下方手动命令完成连接。'))
       }
     } finally {
@@ -425,7 +507,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       pendingConsentRef.current = undefined
       setPendingConsent(undefined)
       if (waitOutcome.status === 'connected') {
-        await load()
+        await load(undefined, { force: true })
         if (!mountedRef.current) return
         setConnectedNotice('codex')
         clearTimeout(notificationTimer.current)
@@ -482,7 +564,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     if (connectingLocalRef.current || decidingConsentRef.current) return
     setError('')
     setFeedback('')
-    setAuthorizationTimedOut(false)
+    setTimedOutTarget(undefined)
     setPendingLocalConnect(target)
   }
 
@@ -504,10 +586,10 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       setPendingLocalConnect(undefined)
       if (result?.grant) {
         setPage(previous => previous === undefined
-          ? { grants: [result.grant], manageUrl: new URL('/oauth/connections', origin).href }
+          ? { grants: [result.grant], manageUrl: new URL('/oauth/connections', origin).href, apiKeyManageUrl: consoleUrl }
           : { ...previous, grants: [...previous.grants.filter(grant => grant.id !== result.grant.id), result.grant] })
       }
-      await load()
+      await load(undefined, { force: true })
       if (!mountedRef.current) return
       setConnectedNotice(noticeTarget)
       clearTimeout(notificationTimer.current)
@@ -517,11 +599,13 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       setPendingLocalConnect(undefined)
       const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : ''
       if (code === 'external-ai-config-exists') {
-        setError(tr('{name} 中已存在自定义 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。', { name: label }))
+        setError(tr('{name} 中已存在自定义或非当前账号/环境的 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。', { name: label }))
       } else if (code === 'external-ai-config-invalid') {
         setError(tr('{name} 配置文件不是有效 JSON，请先手动检查后再试。', { name: label }))
       } else if (code === 'external-ai-login-required') {
         setError(tr('登录已失效，请重新登录即我后再试。'))
+      } else if (code === 'external-ai-account-changed') {
+        setError(tr('即我账号已变化，请重新打开弹窗后再试。'))
       } else {
         setError(tr('无法自动完成 {name} 授权配置，请重试或展开手动方式。', { name: label }))
       }
@@ -540,7 +624,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
 
   const openClaudeWebConnectors = async () => {
     setError('')
-    setAuthorizationTimedOut(false)
+    setTimedOutTarget(undefined)
     const copied = await copy(mcpUrl, '已复制 MCP 地址并打开 Claude 连接器设置，直接粘贴即可。')
     watchExternalAiAuthorization(accountScope, 'claude', page)
     if (typeof externalBridge?.openClaudeConnectors === 'function') {
@@ -565,7 +649,8 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   </div>
 
   const currentWatchTarget = watchTargetForView(view)
-  const waiting = currentWatchTarget !== undefined && waitingTarget === currentWatchTarget
+  const waiting = currentWatchTarget !== undefined && waitingTargets.has(currentWatchTarget)
+  const authorizationTimedOut = currentWatchTarget !== undefined && timedOutTarget === currentWatchTarget
   const bucket: ExternalAiBucket | undefined = view === 'platforms' || view === 'guide' ? undefined : view
   const grants = bucket === undefined ? [] : (page?.grants ?? []).filter(grant => externalAiGrantBucket(grant) === bucket)
     .sort((a, b) => Date.parse(b.approvedAt) - Date.parse(a.approvedAt))
@@ -575,7 +660,9 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       ? tr(isTest ? '连接 WorkBuddy · TEST' : '连接 WorkBuddy')
       : tr(bucketTitles[view])
 
-  const canOneClickCodex = typeof externalBridge?.connectCodex === 'function' && localTools?.codexCli === true
+  const canOneClickCodex = typeof externalBridge?.connectCodex === 'function'
+    && localTools?.codexCli === true
+    && (!localTools.codexMcpUrl || localTools.codexMcpUrl === mcpUrl)
   const lockNavigation = (!!confirm && busy) || decidingConsent || connectingLocal
 
   const renderLocalApiKeyConsent = (target: LocalApiKeyTarget) => {
@@ -631,7 +718,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         <div className="arkme-external-ai-row"><AppIcon icon={codexIcon} />
           <div>
             <strong>Codex</strong>
-            {localTools?.codexCli && <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接')}</span>}
+            {canOneClickCodex && <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接')}</span>}
           </div>
           {connected('codex') && <small>{tr('已连接')}</small>}
           <button type="button" aria-label={connected('codex') ? tr('管理 Codex') : tr('连接 Codex')} onClick={() => go('codex')}>
@@ -808,10 +895,11 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             </button>
           </div>
           <details><summary>{tr('手动配置方式')}</summary>
-            <p>{tr('可在 ~/.gemini/config/mcp_config.json 中添加以下服务器配置：')}</p>
+            <p>{tr('先在即我开发者控制台创建个人 API Key，再在 ~/.gemini/config/mcp_config.json 中添加以下配置并替换密钥：')}</p>
             <code>{antigravityMcpJson}</code>
             <div className="arkme-external-ai-actions">
-              <button type="button" onClick={() => { void copy(antigravityMcpJson, '已复制 Antigravity MCP 配置。') }}>{tr('复制 JSON 配置')}</button>
+              <button type="button" onClick={() => { void copy(antigravityMcpJson, '已复制 Antigravity MCP 配置模板。') }}>{tr('复制 JSON 配置')}</button>
+              <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
             </div>
           </details>
         </>}
@@ -878,7 +966,25 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           })}
         </div>
       </section> : view === 'workbuddy' || view === 'doubao' ? <p>{tr('当前没有这项授权。')}</p> : null)}
-      {error && <p className="arkme-external-ai-error" role="alert">{error}</p>}
+      {page?.apiKeyLoadFailed && <p className="arkme-external-ai-error" role="alert">
+        {tr('本机专属连接密钥状态暂时无法读取，部分已连接记录可能未完整显示，请稍后重新打开弹窗刷新。')}
+      </p>}
+      {(() => {
+        const activeRetry = pendingCleanupRetry
+          ?? (bucket === 'claude' ? page?.pendingLocalCleanups?.find(item => item.target === 'claude-code')
+            : bucket === 'antigravity' ? page?.pendingLocalCleanups?.find(item => item.target === 'antigravity')
+            : undefined)
+        if (!activeRetry) return null
+        return <div className="arkme-external-ai-error" role="alert">
+          <p>{tr('服务端授权已立即失效，但未能自动清理本机配置文件中的 jotmo 条目，请重试清理或手动移除。')}</p>
+          <div className="arkme-external-ai-actions">
+            <button type="button" disabled={busy} onClick={() => { void retryLocalCleanup(activeRetry.id) }}>
+              {tr('重试清理本地配置')}
+            </button>
+          </div>
+        </div>
+      })()}
+      {error && !pendingCleanupRetry && <p className="arkme-external-ai-error" role="alert">{error}</p>}
       {feedback && <p className="arkme-external-ai-feedback" role="status">{feedback}</p>}
     </div>
     {(view !== 'platforms' || page?.next) && <footer>

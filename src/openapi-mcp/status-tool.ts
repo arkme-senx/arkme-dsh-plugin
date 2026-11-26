@@ -39,7 +39,7 @@ export function registerExternalAiGrantTool(
 ): void {
   ctx.tools.register(defineTool({
     name: 'arkme_external_ai_connections',
-    description: 'List external AI platforms with grants on the current Arkme account. Cursor is optional. Send users to manageUrl to review or revoke a grant themselves. Returns no credentials or grant IDs except the opaque pagination cursor.',
+    description: 'List external AI platforms with grants on the current Arkme account. Cursor is optional. Send users to manageUrl (OAuth connections) or apiKeyManageUrl (dedicated local client keys, or Arkme Settings -> External AI) to review or revoke a grant themselves. Returns no credentials or grant IDs except the opaque pagination cursor.',
     parameters: { cursor: { type: 'string', description: 'Pagination cursor from a previous result.' } },
     output: TEXT_OUTPUT,
     isConcurrencySafe: () => true,
@@ -51,6 +51,7 @@ export function registerExternalAiGrantTool(
         ...(localClients.length > 0 ? { localClients } : {}),
         next: page.next,
         manageUrl: page.manageUrl,
+        ...(page.apiKeyManageUrl ? { apiKeyManageUrl: page.apiKeyManageUrl } : {}),
       })
     },
   }))

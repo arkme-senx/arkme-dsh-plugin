@@ -2,7 +2,10 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ArkmeExternalAi, CLAUDE_CONNECTORS_URL, WORKBUDDY_CONNECTOR_URL, type ArkmeExternalAiDesktopBridge } from '../src/client/ArkmeExternalAi.js'
 import { callArkme } from '../src/client/api.js'
-import { stopWatchingWorkBuddyAuthorization, watchWorkBuddyAuthorization, WORKBUDDY_AUTHORIZATION_STATUS } from '../src/client/workbuddy-authorization.js'
+import {
+  isWatchingExternalAiAuthorization, stopWatchingWorkBuddyAuthorization, watchExternalAiAuthorization,
+  watchWorkBuddyAuthorization, WORKBUDDY_AUTHORIZATION_STATUS,
+} from '../src/client/workbuddy-authorization.js'
 
 vi.mock('../src/client/api.js', () => ({ callArkme: vi.fn() }))
 // Vitest stubs CSS imports in Node. Use a sentinel to check runtime style registration.
@@ -102,7 +105,7 @@ it('fetches one page per poll and stops fetching after the deadline', async () =
   await vi.advanceTimersByTimeAsync(2_500)
   expect(callArkme).toHaveBeenCalledTimes(2)
   expect(callArkme).toHaveBeenLastCalledWith('external-ai.grants.list', {
-    expectedAccountScope: 'prod:42', after: next,
+    expectedAccountScope: 'prod:42', after: next, oauthOnly: true,
   }, expect.any(AbortSignal))
   browser.dispatchEvent(new Event('focus'))
   expect(callArkme).toHaveBeenCalledTimes(2)
@@ -365,5 +368,171 @@ it('focuses Arkme automatically when a new external AI grant completes while in 
   await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
   expect(focusApp).toHaveBeenCalledOnce()
   expect(JSON.stringify(ui.toJSON())).toContain('Claude 已连接')
+  act(() => ui.unmount())
+})
+
+it('isolates concurrent platform watchers, ignores API-key grants in OAuth watch, and backs off on 429', async () => {
+  vi.useFakeTimers()
+  const browser = surfaces()
+  const events: unknown[] = []
+  browser.addEventListener(WORKBUDDY_AUTHORIZATION_STATUS, event => {
+    events.push((event as CustomEvent).detail)
+  })
+  const manageUrl = 'https://openapi.jotmo.cc/oauth/connections'
+  const claudeApiKey = {
+    id: 'apikey:0123456789abcdef01234567',
+    platform: 'unknown' as const,
+    clientName: 'Claude Code',
+    approvedAt: new Date().toISOString(),
+    credentialKind: 'api-key' as const,
+  }
+  const claudeOAuth = {
+    id: 'c'.repeat(43),
+    platform: 'claude' as const,
+    approvedAt: new Date().toISOString(),
+  }
+
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ grants: [claudeApiKey], manageUrl }) // workbuddy poll 1
+    .mockResolvedValueOnce({ grants: [claudeApiKey], manageUrl }) // claude poll 1 (must NOT match api-key!)
+    .mockRejectedValueOnce({ code: 'external-ai-rate-limited', status: 429, retryAfterMillis: 10_000 }) // workbuddy poll 2 -> backs off 10s
+    .mockResolvedValueOnce({ grants: [claudeApiKey, claudeOAuth], manageUrl }) // claude poll 2 -> matches OAuth!
+
+  watchExternalAiAuthorization('prod:42', 'workbuddy')
+  watchExternalAiAuthorization('prod:42', 'claude')
+  expect(isWatchingExternalAiAuthorization('prod:42', 'workbuddy')).toBe(true)
+  expect(isWatchingExternalAiAuthorization('prod:42', 'claude')).toBe(true)
+
+  await vi.advanceTimersByTimeAsync(2_500)
+  expect(callArkme).toHaveBeenCalledTimes(2)
+  expect(events.some(e => (e as { state?: string }).state === 'connected')).toBe(false)
+
+  await vi.advanceTimersByTimeAsync(2_500)
+  expect(callArkme).toHaveBeenCalledTimes(4)
+  expect(events).toContainEqual(expect.objectContaining({ state: 'connected', target: 'claude', grant: { ...claudeOAuth } }))
+  expect(isWatchingExternalAiAuthorization('prod:42', 'claude')).toBe(false)
+  expect(isWatchingExternalAiAuthorization('prod:42', 'workbuddy')).toBe(true)
+
+  // WorkBuddy watcher backed off by 10s after 429, so advancing 5s triggers 0 extra polls
+  await vi.advanceTimersByTimeAsync(5_000)
+  expect(callArkme).toHaveBeenCalledTimes(4)
+})
+
+it('discards stale Codex handshake on view switch, forces fresh reload over in-flight load, handles partial/cleanup warnings, and checks custom URL / manual fallback', async () => {
+  const manageUrl = 'https://openapi.jotmo.cc/oauth/connections'
+  const requestId = 'f'.repeat(43)
+  const callbackPrefix = 'http://127.0.0.1:54321/callback/nonce99'
+
+  let resolveCodex!: (v: { status: 'awaiting-approval'; requestId: string; callbackPrefix: string }) => void
+  const connectCodex = vi.fn(() => new Promise<{ status: 'awaiting-approval'; requestId: string; callbackPrefix: string }>(resolve => { resolveCodex = resolve }))
+  const cancelCodexConnect = vi.fn(async () => true)
+  const detectTools = vi.fn(async () => ({
+    codexCli: true,
+    claudeCodeCli: true,
+    antigravityApp: true,
+    codexMcpUrl: 'https://openapi.jotmo.cc/mcp',
+  }))
+  surfaces(true, undefined, { version: 1, detectTools, connectCodex, cancelCodexConnect })
+
+  const agKeyGrant = {
+    id: 'apikey:fedcba9876543210fedcba98',
+    platform: 'unknown' as const,
+    clientName: 'Antigravity',
+    approvedAt: new Date().toISOString(),
+    credentialKind: 'api-key' as const,
+  }
+
+  let resolveStaleLoad!: (v: unknown) => void
+  let loadCalls = 0
+  vi.mocked(callArkme).mockImplementation(((op: string, _params?: unknown, signal?: AbortSignal) => {
+    if (op === 'external-ai.grants.list') {
+      loadCalls += 1
+      if (loadCalls === 1) return Promise.resolve({ grants: [], manageUrl, apiKeyLoadFailed: true })
+      if (loadCalls === 2) {
+        return new Promise((resolve, reject) => {
+          resolveStaleLoad = resolve
+          signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+      }
+      return Promise.resolve({ grants: [agKeyGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console' })
+    }
+    if (op === 'external-ai.local-client.connect') {
+      return Promise.resolve({ grant: agKeyGrant })
+    }
+    if (op === 'external-ai.grants.revoke') {
+      return Promise.resolve({ revoked: true, localCleanupFailed: true, cleanupTarget: 'antigravity' })
+    }
+    return Promise.resolve(undefined)
+  }) as never)
+
+  let ui!: ReactTestRenderer
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+
+  // F06: apiKeyLoadFailed surfaces explicit alert
+  expect(JSON.stringify(ui.toJSON())).toContain('本机专属连接密钥状态暂时无法读取')
+
+  // F12: start Codex handshake, then navigate away before it resolves -> stale outcome cancelled and never shown
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Codex' }).props.onClick())
+  act(() => { void ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick() })
+  act(() => ui.root.findAllByType('button').find(n => String(n.props.children).includes('返回平台列表'))!.props.onClick())
+  await act(async () => {
+    resolveCodex({ status: 'awaiting-approval', requestId, callbackPrefix })
+    await Promise.resolve()
+  })
+  expect(cancelCodexConnect).toHaveBeenCalledWith(requestId)
+  expect(JSON.stringify(ui.toJSON())).not.toContain('确认授权')
+
+  // F17: Antigravity manual fallback shows Authorization header template and /console link
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).toContain('Bearer <YOUR_ARKME_API_KEY>')
+  expect(ui.root.findByProps({ href: 'https://openapi.jotmo.cc/console' })).toBeDefined()
+
+  // F13: Trigger a slow focus reload, then approve Antigravity connect -> forced reload aborts stale load and keeps fresh grant
+  window.dispatchEvent(new Event('focus'))
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  resolveStaleLoad({ grants: [], manageUrl })
+  await act(async () => { await Promise.resolve() })
+  expect(JSON.stringify(ui.toJSON())).toContain('Antigravity 已连接')
+  expect(JSON.stringify(ui.toJSON())).toContain('授权记录')
+
+  // F07: Revoke with localCleanupFailed surfaces warning + idempotent retry button
+  act(() => ui.root.findByProps({ 'aria-controls': 'arkme-external-ai-grant-list' }).props.onClick())
+  act(() => ui.root.findAllByType('button').find(n => n.props.children === '解除连接')!.props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '确认解除连接')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('未能自动清理本机配置文件')
+  const retryBtn = ui.root.findAllByType('button').find(n => n.props.children === '重试清理本地配置')
+  expect(retryBtn).toBeDefined()
+
+  vi.mocked(callArkme).mockResolvedValueOnce({ revoked: true })
+  await act(async () => { retryBtn!.props.onClick() })
+  expect(JSON.stringify(ui.toJSON())).toContain('已清理本机配置文件中的失效授权')
+  act(() => ui.unmount())
+})
+
+it('disables one-click Codex when desktop bridge codexMcpUrl differs from runtime custom OpenAPI URL (F16)', async () => {
+  const connectCodex = vi.fn(async () => ({ status: 'launched' as const }))
+  const detectTools = vi.fn(async () => ({
+    codexCli: true,
+    claudeCodeCli: false,
+    antigravityApp: false,
+    codexMcpUrl: 'https://openapi.jotmo.cc/mcp',
+  }))
+  surfaces(true, undefined, { version: 1, detectTools, connectCodex })
+  vi.mocked(callArkme).mockResolvedValueOnce({
+    grants: [],
+    manageUrl: 'https://custom-openapi.example.com/oauth/connections',
+  })
+
+  let ui!: ReactTestRenderer
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  expect(JSON.stringify(ui.toJSON())).not.toContain('本机已安装 · 支持一键连接')
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Codex' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Codex')
+  expect(JSON.stringify(ui.toJSON())).toContain('https://custom-openapi.example.com/mcp')
   act(() => ui.unmount())
 })
