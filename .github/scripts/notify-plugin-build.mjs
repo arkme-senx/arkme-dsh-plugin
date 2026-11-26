@@ -23,6 +23,7 @@ function resolveEnvironmentLabel(envName) {
 export function resolveOverallResult(env) {
   const explicit = clean(env.ARKME_BUILD_RESULT).toLowerCase()
   if (explicit) return explicit
+  const publishState = clean(env.ARKME_PUBLISH_JOB_RESULT).toLowerCase()
   const states = [
     env.ARKME_TESTS_RESULT,
     env.ARKME_BUILD_JOB_RESULT,
@@ -32,7 +33,8 @@ export function resolveOverallResult(env) {
     .filter(Boolean)
   if (states.includes('failure')) return 'failure'
   if (states.includes('cancelled')) return 'cancelled'
-  if (states.length > 0 && states.every(s => s === 'success' || s === 'skipped')) return 'success'
+  if (publishState && publishState !== 'success') return 'unknown'
+  if (states.includes('success') && states.every(s => s === 'success' || s === 'skipped')) return 'success'
   return 'unknown'
 }
 
@@ -153,7 +155,11 @@ async function main() {
   const marker = join(env.RUNNER_TEMP || '.', `arkme-plugin-build-start-${envKey}.json`)
   let startedAtMs
   if (phase === 'start') {
-    await writeFile(marker, JSON.stringify(Date.now()))
+    try {
+      await writeFile(marker, JSON.stringify(Date.now()))
+    } catch {
+      // Marker write failure must never prevent sending the start notification.
+    }
   } else {
     try {
       startedAtMs = JSON.parse(await readFile(marker, 'utf8'))

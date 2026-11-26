@@ -59,6 +59,15 @@ describe('arkme-dsh-plugin CI build notification script', () => {
       ARKME_BUILD_JOB_RESULT: 'skipped',
       ARKME_PUBLISH_JOB_RESULT: 'skipped',
     })).toBe('cancelled')
+    expect(resolveOverallResult({
+      ARKME_TESTS_RESULT: 'skipped',
+      ARKME_PUBLISH_JOB_RESULT: 'skipped',
+    })).toBe('unknown')
+    expect(resolveOverallResult({
+      ARKME_TESTS_RESULT: 'success',
+      ARKME_BUILD_JOB_RESULT: 'skipped',
+      ARKME_PUBLISH_JOB_RESULT: 'skipped',
+    })).toBe('unknown')
   })
 
   it('skips cleanly when webhook URL is unconfigured and rejects non-https URLs', async () => {
@@ -84,6 +93,7 @@ describe('arkme-dsh-plugin CI build notification script', () => {
       env: {
         ARKME_BUILD_WEBHOOK_URL: 'https://bot.jotmo.cc/api/public/v1/bot/webhook/example-bot-id',
         ARKME_BUILD_WEBHOOK_TOKEN: 'secret-tok',
+        ARKME_BUILD_WEBHOOK_SUBJECT_UID: '1744594625630_9462',
       },
       payload,
       fetchImpl,
@@ -98,6 +108,7 @@ describe('arkme-dsh-plugin CI build notification script', () => {
       message: 'arkme-dsh-plugin test',
       external_message_id: 'id-2',
       token: 'secret-tok',
+      subject_uid: '1744594625630_9462',
     })
   })
 })
