@@ -32,6 +32,7 @@ import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import { CodexConversationSurface } from './redesign/contacts/CodexConversationSurface.js'
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
+import { HARNESS_HOME_SESSION_STARTED } from '../harness-embed-contract.js'
 import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
 import { ArkmeWebRemoteSessionSurface } from './ArkmeWebRemoteSessionSurface.js'
 import { HARNESS_NATIVE_OPEN, type NativeSessionRequest } from './harness-native-navigation.js'
@@ -588,6 +589,17 @@ export function ArkmePersistentWorkspace({
   const contactsMode = ui.mode === 'source' && ui.productMode === 'contacts'
   const webLockedHarness = !startupAuthGateEnabled() && authState.auth?.status !== 'authenticated'
   const harnessVisible = ui.mode === 'harness' || webLockedHarness
+  const nativeHome = ui.mode === 'arko-home' && ui.arkoHomeExecutionMode === 'local' && !webLockedHarness
+  useEffect(() => {
+    const started = (event: Event) => {
+      const detail = (event as CustomEvent<{ accountId: string; accountScope: string }>).detail
+      const view = arkmeUi.getViewSnapshot()
+      if (detail?.accountId === String(authenticatedUserId) && detail.accountScope === contactsAccountKey
+        && view.mode === 'arko-home' && view.arkoHomeExecutionMode === 'local') arkmeUi.showHarness()
+    }
+    document.addEventListener(HARNESS_HOME_SESSION_STARTED, started)
+    return () => document.removeEventListener(HARNESS_HOME_SESSION_STARTED, started)
+  }, [authenticatedUserId, contactsAccountKey])
   const desktopEngine = useDesktopDshEngine()
   useArkmeAppearanceTheme(contactsAccountKey)
   const fullUiSnapshot = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getSnapshot, arkmeUi.getSnapshot)
@@ -629,7 +641,7 @@ export function ArkmePersistentWorkspace({
     return () => { document.removeEventListener(HARNESS_NATIVE_OPEN, onNativeOpen) }
   }, [authenticatedUserId, contactsAccountKey])
   const harnessRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
-  const needsLocalDshEngine = (harnessVisible && !activeRemoteSession)
+  const needsLocalDshEngine = ((harnessVisible || nativeHome) && !activeRemoteSession)
     || (ui.mode === 'extensions' && !webLockedHarness && ui.calendarOpen !== true)
   useEffect(() => {
     if (needsLocalDshEngine && desktopEngine.upright && desktopEngine.status === 'idle' && desktopEngine.runtimeMode !== 'web') {
@@ -669,22 +681,15 @@ export function ArkmePersistentWorkspace({
       flexDirection: 'column',
       minWidth: 0,
       minHeight: 0,
-      pointerEvents: harnessVisible ? 'auto' : 'none',
+      // The authenticated native iframe is portalled above the workspace body.
+      // Its transparent layout seat must never intercept physical pointer hits.
+      pointerEvents: 'none',
       zIndex: harnessVisible ? 2 : 0,
     }}>
       {harnessVisible && !webLockedHarness && <ArkmeHarnessHeaderBar
         accountScope={contactsAccountKey}
-        onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
-        onOpenFullArko={() => { arkmeUi.showArko() }}
-        onSelectLocal={() => {
-          openLocalHarnessSessionFromArko(
-            undefined,
-            () => { arkmeUi.showHarness() },
-            typeof document === 'undefined' ? undefined : document,
-            authenticatedUserId,
-            contactsAccountKey,
-          )
-        }}
+        onReturnHome={() => { arkmeUi.setArkoHomeExecutionMode('local'); arkmeUi.showArkoHome({ resetVisit: true }) }}
+        onOpenFullArko={() => { arkmeUi.resumeCloudArko() }}
         onOpenCloudThread={(sessionId, title) => { arkmeUi.showArkoThread(sessionId, title) }}
         onOpenDshSession={targetId => {
           openLocalHarnessSessionFromArko(
@@ -705,10 +710,13 @@ export function ArkmePersistentWorkspace({
         }}
         onNewDshSession={() => { startNewLocalHarnessSessionFromArko(() => { arkmeUi.showHarness() }) }}
       />}
-      <div style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}>
+      <div data-arkme-harness-content-seat style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0,
+        pointerEvents: harnessVisible && (!harnessRuntimeReady || authenticatedUserId === undefined) ? 'auto' : 'none',
+      }}>
         {harnessRuntimeReady ? <DeepSeekHarnessSurface
           key={contactsAccountKey ?? 'guest'}
-          visible={harnessVisible}
+          visible={harnessVisible || nativeHome}
+          presentation={nativeHome ? 'home-composer' : 'conversation'}
           nativeSettings={webLockedHarness}
           accountId={authenticatedUserId}
           accountScope={contactsAccountKey}

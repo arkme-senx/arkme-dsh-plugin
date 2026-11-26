@@ -6,6 +6,7 @@ import { harnessConversationName } from './conversation-header-layout.js'
 import { arkmeArkoProfileStore } from './arko-profile-store.js'
 import { subscribeArkmeLocale } from './locale.js'
 import { HARNESS_SETTINGS_OPEN, HARNESS_SETTINGS_READY } from './harness-settings.js'
+import { arkmeTheme } from './arkme-theme.js'
 
 const PREFIX = 'data-arkme-session-'
 const HEADER = '[data-slot="conversation.session.header"] > header, header:has([data-conversation-header-leading])'
@@ -211,6 +212,10 @@ export function installHarnessSessionDropdown(doc: Document): () => void {
       display: none !important; pointer-events: none;
     }
     [${PREFIX}column][${PREFIX}open] { display: block !important; pointer-events: auto; }
+    [${PREFIX}column][${PREFIX}header-menu] {
+      border: 1px solid ${arkmeTheme.border}; border-radius: 14px;
+      background: ${arkmeTheme.elevated}; box-shadow: 0 16px 42px rgba(23,25,28,.16);
+    }
     [${PREFIX}root] { width: 100% !important; height: auto; max-height: var(--arkme-session-height); border-radius: 9px; padding: ${CONVERSATION_MENU_LAYOUT.paddingY}px ${CONVERSATION_MENU_LAYOUT.paddingX}px !important; position: relative; }
     [${PREFIX}brand], [${PREFIX}native-title],
     [${PREFIX}root] > [data-window-drag], [${PREFIX}root] > nav { display: none !important; }
@@ -308,6 +313,7 @@ export function installHarnessSessionDropdown(doc: Document): () => void {
     external = undefined
     open = false
     current?.column.removeAttribute(PREFIX + 'open')
+    current?.column.removeAttribute(PREFIX + 'header-menu')
     if (current) current.column.inert = true
     trigger.setAttribute('aria-expanded', 'false')
     if (request) request.onClose(focus)
@@ -352,14 +358,18 @@ export function installHarnessSessionDropdown(doc: Document): () => void {
   function position() {
     if (!current) return
     const rect = trigger.getBoundingClientRect()
-    const width = Math.min(CONVERSATION_MENU_LAYOUT.width, win!.innerWidth - 24)
+    const below = external?.placement === 'below'
+    const width = Math.min(below ? 360 : CONVERSATION_MENU_LAYOUT.width, win!.innerWidth - (below ? 48 : 24))
     const anchor = external?.anchor()
-    const hoverPosition = anchor && conversationMenuPosition(anchor, width, Math.min(CONVERSATION_MENU_LAYOUT.maxHeight, win!.innerHeight - 24), { width: win!.innerWidth, height: win!.innerHeight })
+    const hoverPosition = anchor && (below ? {
+      left: Math.max(24, Math.min((anchor.left + anchor.right - width) / 2, win!.innerWidth - width - 24)),
+      top: Math.max(12, Math.min(anchor.bottom + 6, win!.innerHeight - 72)),
+    } : conversationMenuPosition(anchor, width, Math.min(CONVERSATION_MENU_LAYOUT.maxHeight, win!.innerHeight - 24), { width: win!.innerWidth, height: win!.innerHeight }))
     const top = hoverPosition?.top ?? Math.max(8, Math.min(rect.bottom + 7, win!.innerHeight - 100))
     variable(current.column, '--arkme-session-left', `${hoverPosition?.left ?? Math.max(CONVERSATION_MENU_LAYOUT.viewportInset, Math.min(rect.left, win!.innerWidth - width - CONVERSATION_MENU_LAYOUT.viewportInset))}px`)
     variable(current.column, '--arkme-session-top', `${top}px`)
     variable(current.column, '--arkme-session-width', `${width}px`)
-    variable(current.column, '--arkme-session-height', `${Math.min(CONVERSATION_MENU_LAYOUT.maxHeight, win!.innerHeight - top - CONVERSATION_MENU_LAYOUT.viewportInset)}px`)
+    variable(current.column, '--arkme-session-height', `${Math.min(below ? 520 : CONVERSATION_MENU_LAYOUT.maxHeight, win!.innerHeight - top - CONVERSATION_MENU_LAYOUT.viewportInset)}px`)
     external?.onLayout()
   }
   function sync() {
@@ -508,6 +518,8 @@ export function installHarnessSessionDropdown(doc: Document): () => void {
     }
     open = true
     external = request
+    if (request?.placement === 'below') mark(current.column, 'header-menu')
+    else current.column.removeAttribute(PREFIX + 'header-menu')
     current.column.inert = false
     mark(current.column, 'open')
     trigger.setAttribute('aria-expanded', request ? 'false' : 'true')

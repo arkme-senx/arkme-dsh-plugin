@@ -189,34 +189,35 @@ describe('Desktop Phase 1 safe-escape and unified Arko UI', () => {
     expect(arkoMarkup).toMatch(/data-arkme-builtin-entry="arko"[^>]*aria-selected="true"/)
   })
 
-  it('renders clean Arko Home stage without conversation switcher sidebar, and shows switcher + return-home + device picker once inside Arko chat', () => {
+  it('keeps home mode controls near the composer and exposes conversation switching only inside a conversation', () => {
     arkmeUi.showArkoHome()
     arkmeUi.setArkoSwitcherPinned(true)
     const homeMarkup = renderToStaticMarkup(<ArkmeArkoSurface homeMode visitRevision={1} />)
     expect(homeMarkup).toContain('data-arkme-arko-stage="home"')
     expect(homeMarkup).toContain('data-arkme-arko-home-hero="true"')
     expect(homeMarkup).toContain('data-arkme-arko-telemetry="true"')
-    expect(homeMarkup).toContain('data-arkme-arko-destination="cloud"')
+    expect(homeMarkup).not.toContain('data-arkme-arko-destination=')
     expect(homeMarkup).toContain('data-arkme-arko-home-deck="true"')
     expect(homeMarkup).toContain('本机 dsh')
-    // Clean Home stage has Claude-style 云端/本机 tabs and top-center dropdown, without 3rd-column drawer
+    // Home has execution tabs near its composer and no conversation picker.
     expect(homeMarkup).toContain('data-arkme-arko-mode-tab="cloud"')
     expect(homeMarkup).toContain('data-arkme-arko-mode-tab="local"')
-    expect(homeMarkup).toContain('data-arkme-arko-session-dropdown="true"')
+    expect(homeMarkup).not.toContain('data-arkme-arko-session-dropdown')
+    expect(homeMarkup).toContain('data-arkme-arko-home-mode-tabs')
     expect(homeMarkup).not.toContain('data-arkme-owned="arko-unified-switcher"')
 
-    // Inside Arko conversation, Claude-style 云端/本机 tabs + top-center dropdown + return-home button + device picker are all available
+    // Conversation mode retains the top tabs and conversation picker, without a second execution picker.
     arkmeUi.showArko()
     const chatMarkup = renderToStaticMarkup(<ArkmeArkoSurface homeMode={false} visitRevision={1} />)
     expect(chatMarkup).toContain('data-arkme-arko-mode-tab="cloud"')
     expect(chatMarkup).toContain('data-arkme-arko-mode-tab="local"')
     expect(chatMarkup).toContain('data-arkme-arko-session-dropdown="true"')
-    expect(chatMarkup).toContain('data-arkme-return-arko-home="true"')
-    expect(chatMarkup).toContain('data-arkme-arko-destination="cloud"')
+    expect(chatMarkup).not.toContain('data-arkme-return-arko-home="true"')
+    expect(chatMarkup).not.toContain('data-arkme-arko-destination=')
     arkmeUi.setArkoSwitcherPinned(false)
   })
 
-  it('renders unified Arko header bar over local DSH with return-home action', () => {
+  it('renders the unified local header with the native sidebar control in the top row', () => {
     const onReturnHome = vi.fn()
     const markup = renderToStaticMarkup(<ArkmeHarnessHeaderBar
       accountScope="prod:10001"
@@ -226,7 +227,8 @@ describe('Desktop Phase 1 safe-escape and unified Arko UI', () => {
       onNewDshSession={vi.fn()}
     />)
     expect(markup).toContain('data-arkme-owned="arko-harness-header"')
-    expect(markup).toContain('data-arkme-return-arko-home="true"')
+    expect(markup).not.toContain('data-arkme-return-arko-home="true"')
+    expect(markup).toContain('data-arkme-native-sidebar-toggle-seat')
     expect(markup).toContain('data-arkme-arko-mode-tab="cloud"')
     expect(markup).toContain('data-arkme-arko-mode-tab="local"')
     expect(markup).toContain('Arko')

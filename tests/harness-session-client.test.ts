@@ -23,7 +23,7 @@ it('reports the iframe public selection, coalesces list events, clears on hide a
   const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => ({ content: '/custom/api' }) })
   vi.stubGlobal('document', document)
   const lifecycle = new EventTarget()
-  vi.stubGlobal('window', Object.assign(lifecycle, { frameElement: { parentElement: { getAttribute: (key: string) => ({
+  vi.stubGlobal('window', Object.assign(lifecycle, { frameElement: { parentElement: { removeAttribute: vi.fn(), getAttribute: (key: string) => ({
     'data-arkme-owned': 'deepseek-harness-surface', 'data-arkme-account-id': '42',
     'data-arkme-follow-session': visible ? 'true' : 'false',
     'data-arkme-remote-session': remoteSelected ? 'runtime:session' : undefined,
@@ -105,7 +105,7 @@ it('reports the iframe public selection, coalesces list events, clears on hide a
   expect((window as HarnessSessionWindow)[HARNESS_SESSION_NAVIGATION_KEY]).toBeUndefined()
   expect(() => openEmbeddedDshSession('session-target')).toThrow('DSH 对话尚未就绪')
   await vi.advanceTimersByTimeAsync(0)
-  expect(unsubscribe).toHaveBeenCalledTimes(2); expect(disconnect).toHaveBeenCalledTimes(2)
+  expect(unsubscribe).toHaveBeenCalledTimes(3); expect(disconnect).toHaveBeenCalledTimes(3)
   expect(vi.getTimerCount()).toBe(0)
 })
 
@@ -113,7 +113,7 @@ it('mounts local navigation without remote reporting and removes it on dispose',
   vi.stubGlobal('MutationObserver', class { observe() {} disconnect() {} })
   const open = vi.fn()
   let stop!: () => void
-  vi.stubGlobal('window', { frameElement: { parentElement: { getAttribute: (key: string) => key === 'data-arkme-owned' ? 'deepseek-harness-surface' : null } } })
+  vi.stubGlobal('window', { frameElement: { parentElement: { removeAttribute: vi.fn(), getAttribute: (key: string) => key === 'data-arkme-owned' ? 'deepseek-harness-surface' : null } } })
   vi.stubGlobal('document', Object.assign(new EventTarget(), { querySelector: () => null }))
   const fetcher = vi.fn()
   vi.stubGlobal('fetch', fetcher)
@@ -132,7 +132,7 @@ it('distinguishes missing local sessions from failed Remote lists and silent ref
   let byId: Record<string, object> = { local: {} }
   const refresh = vi.fn(async () => {})
   const list = vi.fn(async () => ({ ok: true, value: { items: [{ sessionId: 'local' }] } }))
-  vi.stubGlobal('window', { frameElement: { parentElement: { getAttribute: (key: string) => key === 'data-arkme-owned' ? 'deepseek-harness-surface' : null } } })
+  vi.stubGlobal('window', { frameElement: { parentElement: { removeAttribute: vi.fn(), getAttribute: (key: string) => key === 'data-arkme-owned' ? 'deepseek-harness-surface' : null } } })
   vi.stubGlobal('document', Object.assign(new EventTarget(), { querySelector: () => null }))
   apply({ effect: (fn: () => unknown) => fn(), remote: { session: { list } }, sessions: { refresh, list: { subscribe: () => () => {}, getSnapshot: () => ({ phase: 'ready', byId }) } } } as unknown as ClientContext)
   const bridge = (window as HarnessSessionWindow)[HARNESS_SESSION_NAVIGATION_KEY]!
@@ -150,7 +150,7 @@ it('distinguishes missing local sessions from failed Remote lists and silent ref
 it('registers the configured default workspace before creating an attachment conversation', async () => {
   vi.stubGlobal('MutationObserver', class { observe() {} disconnect() {} })
   let stop!: () => void
-  vi.stubGlobal('window', { frameElement: { parentElement: { isConnected: true, getAttribute: (key: string) => key === 'data-arkme-owned' ? 'deepseek-harness-surface' : null } } })
+  vi.stubGlobal('window', { frameElement: { parentElement: { removeAttribute: vi.fn(), isConnected: true, getAttribute: (key: string) => key === 'data-arkme-owned' ? 'deepseek-harness-surface' : null } } })
   vi.stubGlobal('document', Object.assign(new EventTarget(), { querySelector: (selector: string) => selector.includes('arkme-default-workspace') ? { content: encodeURIComponent('/默认 workspace') } : null }))
   const createWorkspace = vi.fn(async () => ({ workspaceId: 'default-id' }))
   const createSession = vi.fn(async () => { throw new Error('stop after create') })
@@ -167,7 +167,7 @@ it('registers the configured default workspace before creating an attachment con
 it.each(['stale', 'ready', 'missing'] as const)('confirms composer workspace membership (%s)', async state => {
   vi.stubGlobal('MutationObserver', class { observe() {} disconnect() {} })
   let stop!: () => void
-  vi.stubGlobal('window', { frameElement: { parentElement: { isConnected: true, getAttribute: (key: string) => key === 'data-arkme-owned' ? 'deepseek-harness-surface' : null } } })
+  vi.stubGlobal('window', { frameElement: { parentElement: { removeAttribute: vi.fn(), isConnected: true, getAttribute: (key: string) => key === 'data-arkme-owned' ? 'deepseek-harness-surface' : null } } })
   vi.stubGlobal('document', Object.assign(new EventTarget(), { querySelector: () => ({ content: encodeURIComponent('/default') }) }))
   let id: string | undefined
   let items = [{ workspaceId: 'default', sessionIds: [] as string[] }]

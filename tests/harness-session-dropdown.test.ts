@@ -2,10 +2,32 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { installHarnessSessionDropdown } from '../src/client/harness-session-dropdown.js'
 import { CONVERSATION_MENU_LAYOUT } from '../src/client/conversation-selector-style.js'
-import { HARNESS_MENU_OPEN } from '../src/client/harness-session-menu-bridge.js'
+import { HARNESS_MENU_OPEN, type HarnessSessionMenuRequest } from '../src/client/harness-session-menu-bridge.js'
 import { HARNESS_SETTINGS_OPEN, HARNESS_SETTINGS_READY } from '../src/client/harness-settings.js'
 
 let cleanup: (() => void) | undefined
+it('opens the original session menu below an external header and preserves its native selection and draft', async () => {
+  const { column, rows, draft } = mount()
+  const select = vi.fn(), close = vi.fn()
+  const request: HarnessSessionMenuRequest = {
+    accepted: false, placement: 'below',
+    anchor: () => ({ left: 500, right: 600, top: 10, bottom: 40 }),
+    onLayout: () => {}, onClose: close, onSelect: select,
+  }
+  document.dispatchEvent(new CustomEvent(HARNESS_MENU_OPEN, { detail: request }))
+  expect(request.accepted).toBe(true)
+  expect(column.style.getPropertyValue('--arkme-session-left')).toBe('370px')
+  expect(column.style.getPropertyValue('--arkme-session-top')).toBe('46px')
+  expect(column.style.getPropertyValue('--arkme-session-width')).toBe('360px')
+  expect(column.inert).toBe(false)
+  rows[1]!.click()
+  await flush()
+  expect(select).toHaveBeenCalledOnce()
+  expect(close).toHaveBeenCalledOnce()
+  expect(column.inert).toBe(true)
+  expect(document.querySelectorAll('[role="treeitem"]')[1]).toBe(rows[1])
+  expect(draft.value).toBe('未发送草稿')
+})
 it('signals directory refresh when opening the native title menu', () => {
   const { trigger } = mount()
   const listener = vi.fn()
