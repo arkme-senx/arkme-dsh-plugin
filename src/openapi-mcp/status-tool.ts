@@ -52,6 +52,7 @@ export function registerExternalAiGrantTool(
         next: page.next,
         manageUrl: page.manageUrl,
         ...(page.apiKeyManageUrl ? { apiKeyManageUrl: page.apiKeyManageUrl } : {}),
+        ...(page.apiKeyLoadFailed ? { apiKeyLoadFailed: true } : {}),
       })
     },
   }))

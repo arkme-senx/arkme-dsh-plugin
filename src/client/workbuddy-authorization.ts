@@ -15,16 +15,34 @@ export type WorkBuddyAuthorizationStatus = { accountScope: string; target?: Exte
   | { state: 'connected'; grant: ExternalAiGrant; page: ExternalAiGrantPage; foreground: boolean }
 )
 
-interface ActiveWatcher {
-  accountScope: string
+interface WatchedTargetEntry {
   target: ExternalAiWatchTarget
-  signal: AbortSignal
-  stop(): void
+  started: number
+  existing: Set<string>
+  timeout: ReturnType<typeof setTimeout>
 }
 
-const watchers = new Map<string, ActiveWatcher>()
+interface AccountOAuthPoller {
+  accountScope: string
+  controller: AbortController
+  targets: Map<ExternalAiWatchTarget, WatchedTargetEntry>
+  polling: boolean
+  lastPollAt: number
+  backoffUntil: number
+  after: string | undefined
+  cursors: Set<string>
+  timer: ReturnType<typeof setTimeout> | undefined
+  onReturn: () => void
+  unsubscribe: () => void
+  schedule(delayMs: number): void
+  check(): Promise<void>
+  removeTarget(target: ExternalAiWatchTarget, emitIdle?: boolean): void
+  stopAll(): void
+}
+
+const pollers = new Map<string, AccountOAuthPoller>()
 const pollInterval = 2_500
-const maxBackoffInterval = 30_000
+const maxBackoffInterval = 120_000
 
 const connectedLabel: Record<ExternalAiWatchTarget, string> = {
   workbuddy: 'WorkBuddy 已连接',
@@ -33,8 +51,36 @@ const connectedLabel: Record<ExternalAiWatchTarget, string> = {
   antigravity: 'Antigravity 已连接',
 }
 
-function watchKey(accountScope: string, target: ExternalAiWatchTarget): string {
-  return `${accountScope}:${target}`
+export function extractArkmeErrorMeta(error: unknown): {
+  code: string
+  retryAfterMillis?: number
+  status?: number
+} {
+  if (!error || typeof error !== 'object') return { code: '' }
+  const record = error as {
+    body?: { code?: unknown; retryAfterMillis?: unknown; upstreamStatus?: unknown }
+    code?: unknown
+    retryAfterMillis?: unknown
+    status?: unknown
+    httpStatus?: unknown
+  }
+  const body = record.body && typeof record.body === 'object' ? record.body : undefined
+  const code = typeof body?.code === 'string'
+    ? body.code
+    : typeof record.code === 'string' ? record.code : ''
+  const rawRetry = typeof body?.retryAfterMillis === 'number'
+    ? body.retryAfterMillis
+    : typeof record.retryAfterMillis === 'number' ? record.retryAfterMillis : undefined
+  const rawStatus = typeof body?.upstreamStatus === 'number'
+    ? body.upstreamStatus
+    : typeof record.status === 'number'
+      ? record.status
+      : typeof record.httpStatus === 'number' ? record.httpStatus : undefined
+  return {
+    code,
+    ...(rawRetry !== undefined && Number.isFinite(rawRetry) && rawRetry > 0 ? { retryAfterMillis: rawRetry } : {}),
+    ...(rawStatus !== undefined && Number.isFinite(rawStatus) ? { status: rawStatus } : {}),
+  }
 }
 
 export function externalAiConnectedLabel(target: ExternalAiWatchTarget = 'workbuddy'): string {
@@ -47,14 +93,10 @@ export function workBuddyAccountScope(): string | undefined {
 }
 
 export function isWatchingExternalAiAuthorization(accountScope: string, target?: ExternalAiWatchTarget): boolean {
-  if (target !== undefined) {
-    const entry = watchers.get(watchKey(accountScope, target))
-    return entry !== undefined && !entry.signal.aborted
-  }
-  for (const entry of watchers.values()) {
-    if (entry.accountScope === accountScope && !entry.signal.aborted) return true
-  }
-  return false
+  const poller = pollers.get(accountScope)
+  if (!poller || poller.controller.signal.aborted) return false
+  if (target !== undefined) return poller.targets.has(target)
+  return poller.targets.size > 0
 }
 
 export function isWatchingWorkBuddyAuthorization(accountScope: string): boolean {
@@ -75,15 +117,155 @@ export function readExternalAiGrants(
 }
 
 function errorRetryDelayMs(error: unknown): number | undefined {
-  if (!error || typeof error !== 'object') return undefined
-  const record = error as { retryAfterMillis?: unknown; status?: unknown; httpStatus?: unknown; code?: unknown }
-  if (typeof record.retryAfterMillis === 'number' && Number.isFinite(record.retryAfterMillis) && record.retryAfterMillis > 0) {
-    return Math.min(maxBackoffInterval, Math.max(pollInterval, record.retryAfterMillis))
+  const meta = extractArkmeErrorMeta(error)
+  if (meta.retryAfterMillis !== undefined) {
+    return Math.min(maxBackoffInterval, Math.max(pollInterval, meta.retryAfterMillis))
   }
-  if (record.status === 429 || record.httpStatus === 429 || record.code === 'external-ai-rate-limited') {
-    return 10_000
+  if (meta.status === 429 || meta.code === 'external-ai-rate-limited') {
+    return 60_000
   }
   return undefined
+}
+
+function getOrCreateAccountPoller(accountScope: string): AccountOAuthPoller {
+  const existing = pollers.get(accountScope)
+  if (existing && !existing.controller.signal.aborted) return existing
+
+  // Stop pollers belonging to any different account scope.
+  for (const [scope, entry] of [...pollers]) {
+    if (scope !== accountScope) {
+      entry.stopAll()
+    }
+  }
+
+  const controller = new AbortController()
+  const poller: AccountOAuthPoller = {
+    accountScope,
+    controller,
+    targets: new Map(),
+    polling: false,
+    lastPollAt: -Infinity,
+    backoffUntil: 0,
+    after: undefined,
+    cursors: new Set(),
+    timer: undefined,
+    onReturn: () => {
+      if (document.visibilityState === 'visible') void poller.check()
+    },
+    unsubscribe: () => {},
+    schedule(delayMs: number) {
+      if (controller.signal.aborted || poller.targets.size === 0) return
+      clearTimeout(poller.timer)
+      poller.timer = setTimeout(() => { void poller.check() }, Math.max(0, delayMs))
+    },
+    removeTarget(target: ExternalAiWatchTarget, emitIdle = false) {
+      const entry = poller.targets.get(target)
+      if (!entry) return
+      clearTimeout(entry.timeout)
+      poller.targets.delete(target)
+      if (poller.targets.size === 0) {
+        poller.stopAll()
+      }
+      if (emitIdle) {
+        publish({ state: 'idle', accountScope, target })
+      }
+    },
+    stopAll() {
+      controller.abort()
+      clearTimeout(poller.timer)
+      poller.timer = undefined
+      for (const entry of poller.targets.values()) {
+        clearTimeout(entry.timeout)
+      }
+      poller.targets.clear()
+      window.removeEventListener('focus', poller.onReturn)
+      document.removeEventListener('visibilitychange', poller.onReturn)
+      poller.unsubscribe()
+      if (pollers.get(accountScope) === poller) pollers.delete(accountScope)
+    },
+    async check() {
+      if (poller.polling || controller.signal.aborted || poller.targets.size === 0) return
+      const now = Date.now()
+      if (now < poller.backoffUntil) {
+        poller.schedule(poller.backoffUntil - now)
+        return
+      }
+      if (now - poller.lastPollAt < pollInterval) return
+      poller.lastPollAt = now
+      clearTimeout(poller.timer)
+      poller.timer = undefined
+      poller.polling = true
+      let scheduleDelay = pollInterval
+      try {
+        // Share ONE OAuth-only poll loop per account across all watched targets so concurrent targets never
+        // multiply OpenAPI control-plane traffic or let API keys satisfy OAuth watches.
+        const page = await readExternalAiGrants(accountScope, controller.signal, poller.after, true)
+        if (controller.signal.aborted) return
+        poller.backoffUntil = 0
+
+        const matched: Array<{ target: ExternalAiWatchTarget; grant: ExternalAiGrant }> = []
+        for (const entry of poller.targets.values()) {
+          const grant = page.grants.find(item => item.credentialKind !== 'api-key'
+            && externalAiGrantBucket(item) === entry.target
+            && !entry.existing.has(item.id)
+            && Date.parse(item.approvedAt) >= entry.started - 2_000)
+          if (grant !== undefined) {
+            matched.push({ target: entry.target, grant })
+          }
+        }
+
+        if (matched.length > 0) {
+          const wasForeground = window.arkmeDesktopNotifications?.isWindowForeground?.()
+            ?? (document.visibilityState === 'visible' && document.hasFocus())
+          const focusApp = typeof window !== 'undefined' ? window.arkmeExternalAi?.focusApp : undefined
+          let broughtToFront = false
+          if (!wasForeground && typeof focusApp === 'function') {
+            broughtToFront = true
+            void focusApp().catch(() => undefined)
+          }
+          for (const { target, grant } of matched) {
+            poller.removeTarget(target, false)
+            if (!wasForeground) {
+              void arkmeDesktopNotifications.showWorkBuddyConnected(
+                { accountScope, grantId: grant.id },
+                externalAiConnectedLabel(target), tr('点击查看授权记录'),
+              ).then(shown => {
+                if (!shown) console.info(`dsh-arkme: ${target} desktop notification unavailable`)
+              })
+            }
+            publish({ state: 'connected', accountScope, target, grant, page, foreground: wasForeground || broughtToFront })
+          }
+          if (poller.targets.size === 0 || controller.signal.aborted) return
+        }
+
+        poller.after = page.next && !poller.cursors.has(page.next) ? page.next : undefined
+        if (poller.after) poller.cursors.add(poller.after)
+        else poller.cursors.clear()
+      } catch (error) {
+        const backoff = errorRetryDelayMs(error)
+        if (backoff !== undefined) {
+          poller.backoffUntil = Date.now() + backoff
+          scheduleDelay = backoff
+        } else {
+          // On ordinary transient network errors, never stall: resume at pollInterval (or remaining backoff).
+          scheduleDelay = Math.max(pollInterval, poller.backoffUntil - Date.now())
+        }
+      } finally {
+        poller.polling = false
+        if (!controller.signal.aborted && poller.targets.size > 0) {
+          poller.schedule(scheduleDelay)
+        }
+      }
+    },
+  }
+
+  poller.unsubscribe = arkmeAuthStore.subscribe(() => {
+    if (workBuddyAccountScope() !== accountScope) poller.stopAll()
+  })
+  pollers.set(accountScope, poller)
+  window.addEventListener('focus', poller.onReturn)
+  document.addEventListener('visibilitychange', poller.onReturn)
+  return poller
 }
 
 /** The wait belongs to the connection attempt, so closing settings does not cancel it. */
@@ -92,107 +274,21 @@ export function watchExternalAiAuthorization(
   target: ExternalAiWatchTarget,
   baseline?: ExternalAiGrantPage,
 ): void {
-  const key = watchKey(accountScope, target)
-  const existingWatcher = watchers.get(key)
-  if (existingWatcher && !existingWatcher.signal.aborted) return
+  const poller = getOrCreateAccountPoller(accountScope)
+  if (poller.targets.has(target)) return
 
-  // Stop watchers belonging to a different account scope while preserving concurrent targets for the same account.
-  for (const [entryKey, entry] of watchers) {
-    if (entry.accountScope !== accountScope) {
-      entry.stop()
-      watchers.delete(entryKey)
-    }
-  }
-
-  const controller = new AbortController()
   const started = Date.now()
   const existing = new Set(baseline?.grants.filter(grant => grant.credentialKind !== 'api-key').map(grant => grant.id))
-  let polling = false
-  let lastPollAt = -Infinity
-  let nextDelayMs = pollInterval
-  let after: string | undefined
-  const cursors = new Set<string>()
-  let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = setTimeout(() => {
-    stop()
-    publish({ state: 'idle', accountScope, target })
+    poller.removeTarget(target, true)
   }, 90_000)
 
-  function stop() {
-    controller.abort()
-    clearTimeout(timer)
-    clearTimeout(timeout)
-    window.removeEventListener('focus', onReturn)
-    document.removeEventListener('visibilitychange', onReturn)
-    unsubscribe()
-    if (watchers.get(key)?.signal === controller.signal) watchers.delete(key)
-  }
-
-  async function check() {
-    if (polling || controller.signal.aborted) return
-    const now = Date.now()
-    if (now - lastPollAt < nextDelayMs) return
-    lastPollAt = now
-    clearTimeout(timer)
-    polling = true
-    let scheduleDelay = pollInterval
-    try {
-      // Poll OAuth grants only to avoid doubling shared OpenAPI control-plane rate limits and prevent API keys
-      // from falsely matching a pending web/OAuth authorization attempt.
-      const page = await readExternalAiGrants(accountScope, controller.signal, after, true)
-      if (controller.signal.aborted) return
-      nextDelayMs = pollInterval
-      const grant = page.grants.find(item => item.credentialKind !== 'api-key'
-        && externalAiGrantBucket(item) === target
-        && !existing.has(item.id)
-        && Date.parse(item.approvedAt) >= started - 2_000)
-      if (grant !== undefined) {
-        const wasForeground = window.arkmeDesktopNotifications?.isWindowForeground?.()
-          ?? (document.visibilityState === 'visible' && document.hasFocus())
-        stop()
-        const focusApp = typeof window !== 'undefined' ? window.arkmeExternalAi?.focusApp : undefined
-        let broughtToFront = false
-        if (!wasForeground && typeof focusApp === 'function') {
-          broughtToFront = true
-          void focusApp().catch(() => undefined)
-        }
-        if (!wasForeground) {
-          void arkmeDesktopNotifications.showWorkBuddyConnected(
-            { accountScope, grantId: grant.id },
-            externalAiConnectedLabel(target), tr('点击查看授权记录'),
-          ).then(shown => {
-            if (!shown) console.info(`dsh-arkme: ${target} desktop notification unavailable`)
-          })
-        }
-        publish({ state: 'connected', accountScope, target, grant, page, foreground: wasForeground || broughtToFront })
-        return
-      }
-      after = page.next && !cursors.has(page.next) ? page.next : undefined
-      if (after) cursors.add(after)
-      else cursors.clear()
-    } catch (error) {
-      const backoff = errorRetryDelayMs(error)
-      if (backoff !== undefined) {
-        nextDelayMs = backoff
-        scheduleDelay = backoff
-      }
-    } finally {
-      polling = false
-      if (!controller.signal.aborted) timer = setTimeout(() => { void check() }, scheduleDelay)
-    }
-  }
-
-  const onReturn = () => {
-    if (document.visibilityState === 'visible') void check()
-  }
-  const unsubscribe = arkmeAuthStore.subscribe(() => {
-    if (workBuddyAccountScope() !== accountScope) stop()
-  })
-  watchers.set(key, { accountScope, target, signal: controller.signal, stop })
-  window.addEventListener('focus', onReturn)
-  document.addEventListener('visibilitychange', onReturn)
+  const wasEmpty = poller.targets.size === 0
+  poller.targets.set(target, { target, started, existing, timeout })
   publish({ state: 'pending', accountScope, target })
-  timer = setTimeout(() => { void check() }, pollInterval)
+  if (wasEmpty) {
+    poller.schedule(pollInterval)
+  }
 }
 
 export function watchWorkBuddyAuthorization(accountScope: string, baseline?: ExternalAiGrantPage): void {
@@ -201,12 +297,12 @@ export function watchWorkBuddyAuthorization(accountScope: string, baseline?: Ext
 
 export function stopWatchingWorkBuddyAuthorization(accountScope?: string, target?: ExternalAiWatchTarget): void {
   if (accountScope !== undefined && target !== undefined) {
-    watchers.get(watchKey(accountScope, target))?.stop()
+    pollers.get(accountScope)?.removeTarget(target, false)
     return
   }
-  for (const entry of [...watchers.values()]) {
-    if (accountScope === undefined || entry.accountScope === accountScope) {
-      entry.stop()
+  for (const [scope, poller] of [...pollers]) {
+    if (accountScope === undefined || scope === accountScope) {
+      poller.stopAll()
     }
   }
 }

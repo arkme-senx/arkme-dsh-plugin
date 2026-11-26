@@ -19,7 +19,7 @@ export interface ExternalAiOwnedKeyRecord {
   accountScope: string
   openApiOrigin: string
   createdAt: string
-  status: 'active' | 'pending-delete' | 'pending-local-cleanup'
+  status: 'creating' | 'active' | 'pending-delete' | 'pending-local-cleanup'
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -187,7 +187,8 @@ export function parseOwnedKeyRegistry(rawContent: string | null): ExternalAiOwne
     if (typeof item.accountScope !== 'string' || item.accountScope.trim() === '') continue
     if (typeof item.openApiOrigin !== 'string' || item.openApiOrigin.trim() === '') continue
     if (typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) continue
-    const status = item.status === 'pending-delete' || item.status === 'pending-local-cleanup' ? item.status : 'active'
+    const status = item.status === 'creating' || item.status === 'pending-delete' || item.status === 'pending-local-cleanup'
+      ? item.status : 'active'
     out.push({
       keyId: item.keyId,
       target: item.target,

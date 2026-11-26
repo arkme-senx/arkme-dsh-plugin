@@ -1,13 +1,16 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ArkmeExternalAi, CLAUDE_CONNECTORS_URL, WORKBUDDY_CONNECTOR_URL, type ArkmeExternalAiDesktopBridge } from '../src/client/ArkmeExternalAi.js'
-import { callArkme } from '../src/client/api.js'
+import { ArkmeClientError, callArkme } from '../src/client/api.js'
 import {
   isWatchingExternalAiAuthorization, stopWatchingWorkBuddyAuthorization, watchExternalAiAuthorization,
   watchWorkBuddyAuthorization, WORKBUDDY_AUTHORIZATION_STATUS,
 } from '../src/client/workbuddy-authorization.js'
 
-vi.mock('../src/client/api.js', () => ({ callArkme: vi.fn() }))
+vi.mock('../src/client/api.js', async () => {
+  const { ArkmeClientError: RealArkmeClientError } = await import('../src/sdk/index.js')
+  return { callArkme: vi.fn(), ArkmeClientError: RealArkmeClientError }
+})
 // Vitest stubs CSS imports in Node. Use a sentinel to check runtime style registration.
 vi.mock('../src/client/external-ai.css?inline', () => ({ default: 'external-ai-css-sentinel' }))
 afterEach(() => { stopWatchingWorkBuddyAuthorization(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.resetAllMocks() })
@@ -371,7 +374,7 @@ it('focuses Arkme automatically when a new external AI grant completes while in 
   act(() => ui.unmount())
 })
 
-it('isolates concurrent platform watchers, ignores API-key grants in OAuth watch, and backs off on 429', async () => {
+it('shares one OAuth poller across concurrent targets, ignores API keys, honors real ArkmeClientError 60s Retry-After, and recovers after network errors', async () => {
   vi.useFakeTimers()
   const browser = surfaces()
   const events: unknown[] = []
@@ -391,21 +394,47 @@ it('isolates concurrent platform watchers, ignores API-key grants in OAuth watch
     platform: 'claude' as const,
     approvedAt: new Date().toISOString(),
   }
+  const workbuddyOAuth = {
+    id: 'w'.repeat(43),
+    platform: 'workbuddy' as const,
+    approvedAt: new Date().toISOString(),
+  }
 
   vi.mocked(callArkme)
-    .mockResolvedValueOnce({ grants: [claudeApiKey], manageUrl }) // workbuddy poll 1
-    .mockResolvedValueOnce({ grants: [claudeApiKey], manageUrl }) // claude poll 1 (must NOT match api-key!)
-    .mockRejectedValueOnce({ code: 'external-ai-rate-limited', status: 429, retryAfterMillis: 10_000 }) // workbuddy poll 2 -> backs off 10s
-    .mockResolvedValueOnce({ grants: [claudeApiKey, claudeOAuth], manageUrl }) // claude poll 2 -> matches OAuth!
+    .mockResolvedValueOnce({ grants: [claudeApiKey], manageUrl }) // shared tick 1: api-key must NOT match Claude OAuth
+    .mockRejectedValueOnce(new ArkmeClientError({
+      code: 'external-ai-rate-limited',
+      message: '请求过于频繁，请稍后再试',
+      retryable: true,
+      retryAfterMillis: 60_000,
+    })) // shared tick 2: real ArkmeClientError 429 with 60s Retry-After!
+    .mockRejectedValueOnce(new Error('transient network drop')) // shared tick 3 (at +60s): ordinary network error must NOT stall poller!
+    .mockResolvedValueOnce({ grants: [claudeApiKey, claudeOAuth], manageUrl }) // shared tick 4 (+2.5s): Claude resolves, WorkBuddy continues!
+    .mockResolvedValueOnce({ grants: [claudeApiKey, claudeOAuth, workbuddyOAuth], manageUrl }) // shared tick 5: WorkBuddy resolves!
 
+  // Watching 3 concurrent targets on the SAME account must issue only 1 shared OAuth request per interval!
   watchExternalAiAuthorization('prod:42', 'workbuddy')
   watchExternalAiAuthorization('prod:42', 'claude')
+  watchExternalAiAuthorization('prod:42', 'codex')
   expect(isWatchingExternalAiAuthorization('prod:42', 'workbuddy')).toBe(true)
   expect(isWatchingExternalAiAuthorization('prod:42', 'claude')).toBe(true)
+  expect(isWatchingExternalAiAuthorization('prod:42', 'codex')).toBe(true)
 
   await vi.advanceTimersByTimeAsync(2_500)
-  expect(callArkme).toHaveBeenCalledTimes(2)
+  expect(callArkme).toHaveBeenCalledTimes(1)
   expect(events.some(e => (e as { state?: string }).state === 'connected')).toBe(false)
+
+  // Tick 2 triggers real ArkmeClientError 60s backoff
+  await vi.advanceTimersByTimeAsync(2_500)
+  expect(callArkme).toHaveBeenCalledTimes(2)
+
+  // Advancing 55s must issue ZERO polls because full 60s Retry-After is honored
+  await vi.advanceTimersByTimeAsync(55_000)
+  expect(callArkme).toHaveBeenCalledTimes(2)
+
+  // At 60s, tick 3 hits transient network error -> poller recovers after 2.5s instead of stalling!
+  await vi.advanceTimersByTimeAsync(5_000)
+  expect(callArkme).toHaveBeenCalledTimes(3)
 
   await vi.advanceTimersByTimeAsync(2_500)
   expect(callArkme).toHaveBeenCalledTimes(4)
@@ -413,9 +442,11 @@ it('isolates concurrent platform watchers, ignores API-key grants in OAuth watch
   expect(isWatchingExternalAiAuthorization('prod:42', 'claude')).toBe(false)
   expect(isWatchingExternalAiAuthorization('prod:42', 'workbuddy')).toBe(true)
 
-  // WorkBuddy watcher backed off by 10s after 429, so advancing 5s triggers 0 extra polls
-  await vi.advanceTimersByTimeAsync(5_000)
-  expect(callArkme).toHaveBeenCalledTimes(4)
+  await vi.advanceTimersByTimeAsync(2_500)
+  expect(callArkme).toHaveBeenCalledTimes(5)
+  expect(events).toContainEqual(expect.objectContaining({ state: 'connected', target: 'workbuddy', grant: { ...workbuddyOAuth } }))
+  expect(isWatchingExternalAiAuthorization('prod:42', 'workbuddy')).toBe(false)
+  expect(isWatchingExternalAiAuthorization('prod:42', 'codex')).toBe(true)
 })
 
 it('discards stale Codex handshake on view switch, forces fresh reload over in-flight load, handles partial/cleanup warnings, and checks custom URL / manual fallback', async () => {
@@ -511,6 +542,111 @@ it('discards stale Codex handshake on view switch, forces fresh reload over in-f
   vi.mocked(callArkme).mockResolvedValueOnce({ revoked: true })
   await act(async () => { retryBtn!.props.onClick() })
   expect(JSON.stringify(ui.toJSON())).toContain('已清理本机配置文件中的失效授权')
+  act(() => ui.unmount())
+})
+
+it('disables one-click Codex until runtime URL is confirmed (R2-F07), preserves metadata on load more (R2-F08), cancels stale legacy fallback (R2-F10), isolates revoke from force reload (R2-F11), and parses real ArkmeClientError codes (R2-F06)', async () => {
+  let resolveInitialLoad!: (v: unknown) => void
+  const cancelCodexConnect = vi.fn(async () => true)
+  let resolveLegacyCodex!: (v: { status: 'launched'; sessionId: string }) => void
+  const connectCodex = vi.fn(() => new Promise<{ status: 'launched'; sessionId: string }>(resolve => { resolveLegacyCodex = resolve }))
+  const detectTools = vi.fn(async () => ({
+    codexCli: true,
+    claudeCodeCli: false,
+    antigravityApp: true,
+    codexMcpUrl: 'https://openapi.jotmo.cc/mcp',
+  }))
+  surfaces(true, undefined, { version: 1, detectTools, connectCodex, cancelCodexConnect })
+
+  const nextCursor = 'n'.repeat(43)
+  const firstGrant = { id: 'a'.repeat(43), platform: 'workbuddy' as const, approvedAt: new Date().toISOString() }
+  const secondGrant = { id: 'b'.repeat(43), platform: 'workbuddy' as const, approvedAt: new Date().toISOString() }
+  let revokeSignalAborted = false
+  let resolveRevoke!: (v: unknown) => void
+  let listCalls = 0
+  vi.mocked(callArkme).mockImplementation(((op: string, params?: Record<string, unknown>, signal?: AbortSignal) => {
+    if (op === 'external-ai.grants.list') {
+      listCalls += 1
+      if (listCalls === 1) {
+        return new Promise(resolve => { resolveInitialLoad = resolve })
+      }
+      if (params?.after === nextCursor) {
+        return Promise.resolve({ grants: [secondGrant], manageUrl: 'https://openapi.jotmo.cc/oauth/connections' })
+      }
+      return Promise.resolve({ grants: [firstGrant], manageUrl: 'https://openapi.jotmo.cc/oauth/connections' })
+    }
+    if (op === 'external-ai.local-client.connect') {
+      return Promise.reject(new ArkmeClientError({
+        code: 'external-ai-config-exists',
+        message: 'existing custom config',
+        retryable: false,
+      }))
+    }
+    if (op === 'external-ai.grants.revoke') {
+      return new Promise(resolve => {
+        resolveRevoke = resolve
+        signal?.addEventListener('abort', () => { revokeSignalAborted = true })
+      })
+    }
+    return Promise.resolve(undefined)
+  }) as never)
+
+  let ui!: ReactTestRenderer
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+
+  // R2-F07: Before Host load resolves, one-click Codex MUST stay disabled even when detectTools returned codexCli: true
+  const codexRowBefore = ui.root.findAllByProps({ className: 'arkme-external-ai-row' })[1]!
+  expect(codexRowBefore.findAllByProps({ className: 'arkme-external-ai-sub' })).toHaveLength(0)
+
+  // Resolve initial load with matching prod URL + apiKeyLoadFailed + pendingLocalCleanups + next cursor
+  await act(async () => {
+    resolveInitialLoad({
+      grants: [firstGrant],
+      next: nextCursor,
+      manageUrl: 'https://openapi.jotmo.cc/oauth/connections',
+      apiKeyLoadFailed: true,
+      pendingLocalCleanups: [{ id: 'apikey:0123456789abcdef01234567', target: 'antigravity' }],
+    })
+    await Promise.resolve()
+  })
+  const codexRowAfter = ui.root.findAllByProps({ className: 'arkme-external-ai-row' })[1]!
+  expect(codexRowAfter.findAllByProps({ className: 'arkme-external-ai-sub' })).toHaveLength(1)
+
+  // R2-F08: Loading next OAuth page MUST preserve first-page apiKeyLoadFailed & pendingLocalCleanups!
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '加载更多')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('本机专属连接密钥状态暂时无法读取')
+
+  // R2-F10: Stale legacy browser fallback `{ status: 'launched', sessionId }` after view switch cancels exact sessionId
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Codex' }).props.onClick())
+  act(() => { void ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick() })
+  act(() => ui.root.findAllByType('button').find(n => String(n.props.children).includes('返回平台列表'))!.props.onClick())
+  await act(async () => {
+    resolveLegacyCodex({ status: 'launched', sessionId: 'legacy-session-42' })
+    await Promise.resolve()
+  })
+  expect(cancelCodexConnect).toHaveBeenCalledWith('legacy-session-42')
+
+  // R2-F06 + R2-F08: Antigravity view still shows pendingLocalCleanups retry AND real ArkmeClientError.body.code shows exact message
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).toContain('重试清理本地配置')
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('Antigravity 中已存在自定义或非当前账号/环境的 jotmo 配置')
+
+  // R2-F11: In-flight revoke is NOT aborted by a concurrent load triggered by focus
+  act(() => ui.root.findAllByType('button').find(n => String(n.props.children).includes('返回平台列表'))!.props.onClick())
+  act(() => ui.root.findByProps({ 'aria-label': '管理 WorkBuddy' }).props.onClick())
+  act(() => ui.root.findByProps({ 'aria-controls': 'arkme-external-ai-grant-list' }).props.onClick())
+  act(() => ui.root.findAllByType('button').find(n => n.props.children === '解除连接')!.props.onClick())
+  act(() => { void ui.root.findAllByType('button').find(n => n.props.children === '确认解除连接')!.props.onClick() })
+  window.dispatchEvent(new Event('focus'))
+  await act(async () => { await Promise.resolve() })
+  expect(revokeSignalAborted).toBe(false)
+  await act(async () => { resolveRevoke({ revoked: true }); await Promise.resolve() })
   act(() => ui.unmount())
 })
 

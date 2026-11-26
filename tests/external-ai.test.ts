@@ -231,10 +231,10 @@ describe('external AI authorization surfaces', () => {
       .rejects.toMatchObject({ code: 'external-ai-contract' })
   })
 
-  it('provides a typed scoped SDK read and a credential-free tool with OAuth and API-key manage URLs', async () => {
+  it('provides a typed scoped SDK read and a credential-free tool with OAuth, API-key manage URLs, and partial-load status', async () => {
     const apiKeyManageUrl = 'https://openapi.jotmo.cc/console'
     const apiKeyGrant = { id: 'apikey:0123456789abcdef01234567', platform: 'unknown' as const, clientName: 'Antigravity', approvedAt, credentialKind: 'api-key' as const }
-    const list = vi.fn(async () => ({ grants: [known, apiKeyGrant], manageUrl, apiKeyManageUrl }))
+    const list = vi.fn(async () => ({ grants: [known, apiKeyGrant], manageUrl, apiKeyManageUrl, apiKeyLoadFailed: true }))
     const tools: Array<{execute(input: object, scope: object): Promise<string>}> = []
     registerExternalAiGrantTool({ tools: { register: (tool: typeof tools[number]) => tools.push(tool) } } as never, { listExternalAiGrants: list })
     expect(JSON.parse(await tools[0]!.execute({}, {}))).toEqual({
@@ -242,6 +242,7 @@ describe('external AI authorization surfaces', () => {
       localClients: ['Antigravity'],
       manageUrl,
       apiKeyManageUrl,
+      apiKeyLoadFailed: true,
     })
 
     const requests: unknown[] = []
@@ -439,7 +440,7 @@ describe('external AI authorization surfaces', () => {
     let sessionReads = 0
     runtime.requireSession.mockImplementation(async () => {
       sessionReads += 1
-      if (sessionReads === 2) {
+      if (sessionReads === 3) {
         return { userId: 42, accessToken: farFutureJwt, refreshToken: 'rt-rotated-different-login' }
       }
       return { userId: 42, accessToken: farFutureJwt, refreshToken: 'rt-user-42' }
@@ -448,7 +449,121 @@ describe('external AI authorization surfaces', () => {
     expect(deletedKeyIds).toContain(keyId3)
     expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
 
-    // 10) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
+    // 10) R2-F02: Refuses to revoke an unowned manual API key BEFORE hitting /api/v1/platform/api-key/delete
+    const deletesBeforeUnowned = deletedKeyIds.length
+    await expect(service.revokeGrant('prod:42', `apikey:${manualKeyId}`)).rejects.toMatchObject({ code: 'external-ai-not-owned' })
+    expect(deletedKeyIds.length).toBe(deletesBeforeUnowned)
+
+    // 11) R2-F03: Account switch mid-flight during /api/v1/platform/api-key/create STILL captures keyId and rolls back with original session
+    const keyId4 = '222233334444555566667777'
+    const rawKey4 = `arkme_${keyId4}_${'D'.repeat(43)}`
+    runtime.requireSession.mockImplementation(async () => ({
+      userId: activeUserId,
+      accessToken: farFutureJwt,
+      refreshToken: activeRefreshToken,
+    }))
+    const origFetch = fetchImpl.getMockImplementation()!
+    fetchImpl.mockImplementationOnce(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        // Simulate user switching account right while create HTTP response is in flight!
+        activeUserId = 99
+        activeRefreshToken = 'rt-user-99'
+        return Response.json({
+          code: 200,
+          data: { key_id: keyId4, name: 'Antigravity', create_at: Date.parse(approvedAt), key: rawKey4 },
+        })
+      }
+      return origFetch(input, init)
+    })
+    await expect(service.connectLocalClient('prod:42', 'antigravity')).rejects.toMatchObject({ code: 'external-ai-account-changed' })
+    expect(deletedKeyIds).toContain(keyId4)
+    activeUserId = 42
+    activeRefreshToken = 'rt-user-42'
+
+    // 12) R2-F04: Registry commit failure on 'active' reverts local config, deletes server key, and rejects instead of returning success
+    const keyId5 = '333344445555666677778888'
+    const rawKey5 = `arkme_${keyId5}_${'E'.repeat(43)}`
+    let registryWriteCount = 0
+    let failSecondRegistryWrite = true
+    const serviceStrict = new ExternalAiService(runtime as never, accountScope as never, vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        return Response.json({ code: 200, data: { key_id: keyId5, name: 'Antigravity', create_at: Date.parse(approvedAt), key: rawKey5 } })
+      }
+      return origFetch(input, init)
+    }) as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => {
+        if (filePath === '/state/external-ai-owned-keys.json') {
+          registryWriteCount += 1
+          if (failSecondRegistryWrite && registryWriteCount === 2) {
+            throw new Error('ENOSPC')
+          }
+        }
+        files.set(filePath, content)
+      },
+    })
+    await expect(serviceStrict.connectLocalClient('prod:42', 'antigravity')).rejects.toThrow('ENOSPC')
+    failSecondRegistryWrite = false
+    expect(deletedKeyIds).toContain(keyId5)
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+
+    // 13) R2-F04 & R2-F05: Concurrent listGrants + connectLocalClient serialize safely, AND external /console deletion cleans local config so reconnect succeeds
+    const keyId6 = '444455556666777788889999'
+    const rawKey6 = `arkme_${keyId6}_${'F'.repeat(43)}`
+    const keyId7 = '55556666777788889999aaaa'
+    const rawKey7 = `arkme_${keyId7}_${'G'.repeat(43)}`
+    let key6OnServer = true
+    let resolveCreateGate!: () => void
+    const createGate = new Promise<void>(resolve => { resolveCreateGate = resolve })
+    let nextCreateId = keyId6
+    let nextCreateRaw = rawKey6
+    const concurrentFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        if (nextCreateId === keyId6) await createGate
+        return Response.json({ code: 200, data: { key_id: nextCreateId, name: 'Antigravity', create_at: Date.parse(approvedAt), key: nextCreateRaw } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({
+          code: 200,
+          data: {
+            items: key6OnServer
+              ? [{ key_id: keyId6, name: 'Antigravity', create_at: Date.parse(approvedAt), can_configure_webhook: true }]
+              : [],
+            next_cursor: '',
+          },
+        })
+      }
+      return origFetch(input, init)
+    })
+    const concurrentService = new ExternalAiService(runtime as never, accountScope as never, concurrentFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+    })
+
+    const connectP = concurrentService.connectLocalClient('prod:42', 'antigravity')
+    const listP = concurrentService.listGrants('prod:42')
+    resolveCreateGate()
+    await expect(connectP).resolves.toMatchObject({ grant: { id: `apikey:${keyId6}` } })
+    const listedAfterConnect = await listP
+    expect(listedAfterConnect.grants.map(g => g.id)).toContain(`apikey:${keyId6}`)
+
+    // User deletes keyId6 externally in /console -> listGrants cleans up local config -> reconnecting with keyId7 succeeds!
+    key6OnServer = false
+    const listedAfterConsoleDelete = await concurrentService.listGrants('prod:42')
+    expect(listedAfterConsoleDelete.grants.some(g => g.id === `apikey:${keyId6}`)).toBe(false)
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+    nextCreateId = keyId7
+    nextCreateRaw = rawKey7
+    await expect(concurrentService.connectLocalClient('prod:42', 'antigravity')).resolves.toMatchObject({ grant: { id: `apikey:${keyId7}` } })
+
+    // 14) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
     activeEnv = 'test'
     activeOpenApiBaseUrl = 'https://custom-openapi.example.com'
     expect(new URL('/mcp', activeOpenApiBaseUrl).href).toBe('https://custom-openapi.example.com/mcp')

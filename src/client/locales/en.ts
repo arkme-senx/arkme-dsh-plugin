@@ -2572,4 +2572,5 @@ Arko 对话切换方式|Arko conversation switcher style
 未知应用|Unknown app
 WorkBuddy 已连接|WorkBuddy connected
 点击查看授权记录|Click to view authorization records
+该密钥不属于当前即我客户端管理的专属连接，请在开发者控制台手动管理|This key is not managed by this Arkme client. Manage it in the Developer Console.
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
