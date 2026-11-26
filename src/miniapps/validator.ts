@@ -126,6 +126,8 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
       }
       if (p.default_range !== undefined && (typeof p.default_range !== 'string' || !VALID_RANGES.has(p.default_range))) {
         errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: `非法 default_range: ${String(p.default_range)}` })
+      } else if (p.scope === 'person:read' && p.default_range !== 'all') {
+        errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: 'person:read 权限仅支持显式声明 default_range="all"' })
       }
       if (typeof p.reason !== 'string' || p.reason.trim().length < 4 || p.reason.length > 80) {
         errors.push({ severity: 'error', code: 'manifest_permission_reason', path: `manifest.json#permissions[${i}]`, message: 'reason 必须为 4..80 字符用途说明' })

@@ -50,9 +50,10 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - \`mp.ui.saveImage({ data_url, filename? })\` accepts a frontend-rendered PNG/JPEG base64 data URL (≤ 200 KiB) and opens the native iOS save/share sheet — ideal for exporting daily recaps, check-in posters, or charts.
 8. **Controlled Managed AI (\`ai:complete\`)**:
    - Declare \`{ scope: "ai:complete", required: true, default_range: "created_by_app", reason: "..." }\` to call \`mp.ai.complete({ system?, prompt?, messages?, max_tokens?, temperature?, response_format? })\` (max 16,000 input chars, \`max_tokens\` 1..2048, 10 calls/min, 60 calls/day). Handle \`ai_budget_exceeded\` and \`rate_limited\` gracefully.
-9. **Personal Topics & Records (\`topic:read\`, \`record:read\`, \`record:write\`)**:
+9. **Personal Topics, Records & Read-Only People (\`topic:read\`, \`record:read\`, \`record:write\`, \`person:read\`)**:
    - Locked records and private topics are ALWAYS excluded server-side.
    - \`mp.data.topic.list\` / \`resolve\` (\`topic:read\`), \`mp.data.record.query\` / \`search\` / \`batchGet\` (\`record:read\`), \`mp.data.record.create\` (\`record:write\`; each item requires \`item_id\`, \`idempotency_key\`, \`text_content\`, \`send_at\` in Unix ms; > 5 items triggers native confirmation).
+   - \`mp.data.person.resolve\` (\`person:read\`, \`default_range: "all"\`): read-only visible people resolution returning \`user_ref\`, \`display_name\`, \`jotmo_id\`, \`relationships\` only (never phone/email PII or full contact dump).
 10. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
    - Arkme Desktop has a built-in sandboxed MiniApp Player with real \`window.mp\` bridge, permission consent UI, high-risk confirmation modal, and live API diagnostic drawer.
    - **NEVER** start an ad-hoc Node/Python/Vite HTTP server (\`http.createServer\`, \`127.0.0.1:xxxxx\`, \`vite preview\`) or export fake \`data.json\` snapshots when the user asks to preview or experience a MiniApp on Desktop.

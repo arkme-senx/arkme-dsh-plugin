@@ -598,6 +598,9 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         batchGet: (params: { record_uids: string[] }) => client.request('mp.data.record.batchGet', params),
         create: (params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }) => client.request('mp.data.record.create', params),
       },
+      person: {
+        resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }) => client.request('mp.data.person.resolve', params),
+      },
     },
   }
 }

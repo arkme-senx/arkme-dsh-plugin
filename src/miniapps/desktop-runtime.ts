@@ -121,6 +121,7 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.record.search': 'searchRecords',
   'mp.data.record.batchGet': 'batchGetRecords',
   'mp.data.record.create': 'createRecords',
+  'mp.data.person.resolve': 'resolvePeople',
   'mp.data.arrangement.query': 'queryArrangements',
   'mp.data.arrangement.batchGet': 'batchGetArrangements',
   'mp.data.arrangement.create': 'createArrangements',
@@ -155,6 +156,7 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.record.search': 'record:read',
   'mp.data.record.batchGet': 'record:read',
   'mp.data.record.create': 'record:write',
+  'mp.data.person.resolve': 'person:read',
   'mp.data.arrangement.query': 'arrangement:read',
   'mp.data.arrangement.batchGet': 'arrangement:read',
   'mp.data.arrangement.create': 'arrangement:write',
@@ -861,6 +863,9 @@ function buildDesktopBridgeScript(sessionId: string): string {
           batchGet: function (p) { return call('mp.data.record.batchGet', p || {}); },
           create: function (p) { return call('mp.data.record.create', p || {}); }
         },
+        person: {
+          resolve: function (p) { return call('mp.data.person.resolve', p || {}); }
+        },
         arrangement: {
           query: function (p) { return call('mp.data.arrangement.query', p || {}); },
           batchGet: function (p) { return call('mp.data.arrangement.batchGet', p || {}); },
@@ -1020,12 +1025,15 @@ export class ArkmeDesktopMiniAppRuntime {
       storageSchemaVersion,
       grantsConfirmed: permissions.length === 0,
       grantedPermissions: [],
-      permissions: permissions.map((p) => ({
-        scope: String(p.scope ?? ''),
-        default_range: String(p.default_range ?? 'created_by_app'),
-        reason: String(p.reason ?? ''),
-        required: p.required !== false,
-      })),
+      permissions: permissions.map((p) => {
+        const scope = String(p.scope ?? '')
+        return {
+          scope,
+          default_range: String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
+          reason: String(p.reason ?? ''),
+          required: p.required !== false,
+        }
+      }),
     })
   }
 
@@ -1135,12 +1143,15 @@ export class ArkmeDesktopMiniAppRuntime {
       grantsConfirmed: permissions.length === 0,
       grantedPermissions: [],
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
-      permissions: permissions.map((p) => ({
-        scope: String(p.scope ?? ''),
-        default_range: String(p.default_range ?? 'created_by_app'),
-        reason: String(p.reason ?? ''),
-        required: p.required !== false,
-      })),
+      permissions: permissions.map((p) => {
+        const scope = String(p.scope ?? '')
+        return {
+          scope,
+          default_range: String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
+          reason: String(p.reason ?? ''),
+          required: p.required !== false,
+        }
+      }),
     })
   }
 
@@ -1163,6 +1174,13 @@ export class ArkmeDesktopMiniAppRuntime {
       const scope = String(g.scope ?? '').trim()
       if (!declaredScopes.has(scope)) {
         throw new Error(`权限 ${scope} 未在小程序 manifest.json 中声明`)
+      }
+      if (scope === 'person:read') {
+        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) {
+          throw new Error('person:read 权限仅支持 range="all"')
+        }
+        sanitized.push({ scope, range: 'all' })
+        continue
       }
       const range = g.range === 'all' ? 'all' : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0 ? 'topics' : 'created_by_app'
       sanitized.push({
@@ -1224,6 +1242,7 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.ai.complete',
         'mp.data.topic.list', 'mp.data.topic.resolve',
         'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
+        'mp.data.person.resolve',
         'mp.data.arrangement.query', 'mp.data.arrangement.batchGet', 'mp.data.arrangement.create', 'mp.data.arrangement.update', 'mp.data.arrangement.transition', 'mp.data.arrangement.delete',
       ].map((method) => ({ method, version: '1.0.0' })),
       extension_id: session.extensionId,
@@ -1265,8 +1284,12 @@ export class ArkmeDesktopMiniAppRuntime {
     // Enforce explicit user-confirmed grant before any privileged capability executes
     const requiredScope = METHOD_TO_REQUIRED_SCOPE[method]
     if (requiredScope) {
-      if (!session.grantsConfirmed || !session.grantedPermissions.some((g) => g.scope === requiredScope)) {
+      const matchedGrant = session.grantedPermissions.find((g) => g.scope === requiredScope)
+      if (!session.grantsConfirmed || !matchedGrant) {
         return errReply('permission_denied', `用户未授予 ${requiredScope} 权限`)
+      }
+      if (requiredScope === 'person:read' && matchedGrant.range !== 'all') {
+        return errReply('permission_denied', 'person:read 仅支持 range="all" 授权范围')
       }
     }
 
