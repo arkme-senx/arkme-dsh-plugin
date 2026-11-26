@@ -1471,8 +1471,9 @@ export class ChatService {
     private readonly senderProfiles: BotDisplayProfilesReader = new RuntimeBotDisplayProfilesReader(runtime, bot),
     private readonly forwardToTeam?: (input: import('./team-message-forward-service.js').RecordTeamForwardInput, signal?: AbortSignal) => Promise<ArkmeSourceSendResult>,
   ) {
-    if (runtime.stateStore.chatReadIntents) {
-      this.readRecovery = new ChatReadRecovery(runtime.stateStore.chatReadIntents, async () => {
+    const readIntents = runtime.stateStore?.chatReadIntents
+    if (readIntents) {
+      this.readRecovery = new ChatReadRecovery(readIntents, async () => {
         const session = await runtime.accountScopedSession()
         return session ? `${runtime.config.environment}:${session.userId}` : undefined
       }, async (intent, signal) => {
