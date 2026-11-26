@@ -506,7 +506,7 @@ export type {
 } from '../dsh-remote/types.js'
 import type { DshRemoteStatus } from '../dsh-remote/types.js'
 export type { OpenApiMcpStatus } from '../openapi-mcp/types.js'
-export type { ExternalAiGrant, ExternalAiGrantPage, ExternalAiPlatform } from '../external-ai.js'
+export type { ExternalAiBucket, ExternalAiGrant, ExternalAiGrantPage, ExternalAiPlatform } from '../external-ai.js'
 import type { OpenApiMcpStatus } from '../openapi-mcp/types.js'
 export type {
   ArkmeOutgoingCallFailureCode,
