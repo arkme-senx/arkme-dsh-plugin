@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.79",
+  "version": "3.0.80",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.79 更新",
-      "summary": "feat(release): merge dev into master (Unified Model Hub, LongCat/MiMo, Lifecycle Radar & desktop updates)",
-      "publishedAt": "2026-11-25T17:29:13.785Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.79"
+      "title": "Arkme 插件 3.0.80 更新",
+      "summary": "fix(ci): 适配 Linux/无预构建 lib 测试并加固关停状态围栏（触发 v3.0.80 发版）",
+      "publishedAt": "2026-11-26T05:50:56.610Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.80"
     },
     "localHistory": {
       "version": 1
