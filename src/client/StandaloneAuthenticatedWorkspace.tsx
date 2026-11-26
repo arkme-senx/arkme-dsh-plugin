@@ -7,6 +7,7 @@ import {
   ArkmePersistentDetails,
   ArkmePersistentSidebar,
   ArkmePersistentWorkspace,
+  type ArkmePersistentSidebarProps,
 } from './ArkmePersistentShell.js'
 import { ArkmeSettingsHost, type ArkmeSettingsPreferences } from './ArkmeSettingsDialog.js'
 import { ArkmeSocialBindingDialog } from './ArkmeSocialBindingDialog.js'
@@ -183,8 +184,8 @@ export default function StandaloneAuthenticatedWorkspace({
   }, [webMode])
 
   const closeDetails = () => undefined
-  const renderSlot = (name: string, _owner?: object, options?: unknown): ReactNode =>
-    renderArkmeShellSlot(name, options)
+  const renderSlot: ArkmePersistentSidebarProps['renderSlot'] = (name, owner): ReactNode =>
+    renderArkmeShellSlot(name, owner)
 
   const sidebarProps = {
     collapsed: false,
