@@ -110,6 +110,23 @@ describe('message image proportions',()=>{
   }finally{if(view)await act(async()=>view!.unmount())}
  })
 
+ it('falls back from failed thumbnailRef to original mediaRef before showing failure UI',async()=>{
+  let view:ReturnType<typeof create>|undefined
+  const block={...photo('orig-ref-fallback'),thumbnailRef:'thumb-ref-fallback',imageDimensions:{width:866,height:864}}
+  try{
+   await act(async()=>{view=create(<ArkmeMessageContent item={{...item(['orig-ref-fallback']),contentBlocks:[block]}}/>)})
+   expect(view!.root.findByType('img').props.src).toContain('ref=thumb-ref-fallback')
+   await act(async()=>view!.root.findByType('img').props.onError())
+   expect(view!.root.findAllByProps({'data-arkme-media-fallback':'image'})).toHaveLength(0)
+   expect(view!.root.findByType('img').props.src).toContain('ref=orig-ref-fallback')
+   await act(async()=>view!.root.findByType('img').props.onError())
+   const fallback=view!.root.findByProps({'data-arkme-media-fallback':'image'})
+   await act(async()=>fallback.props.onClick())
+   expect(view!.root.findByType('img').props.src).toContain('ref=thumb-ref-fallback')
+   expect(view!.root.findByType('img').props.src).toContain('retry=1')
+  }finally{if(view)await act(async()=>view!.unmount())}
+ })
+
  it('does not reuse image sizes across different owners media URLs',async()=>{
   let view:ReturnType<typeof create>|undefined
   const render=(owner:string)=><ArkmeMediaAccessContext.Provider value={{url:block=>`/${owner}/${block.mediaRef}`}}><ArkmeMessageContent item={item(['same-ref-size-test'])}/></ArkmeMediaAccessContext.Provider>

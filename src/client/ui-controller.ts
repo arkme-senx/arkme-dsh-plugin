@@ -47,14 +47,24 @@ function sameBot(left: ArkmeBotSummary | undefined, right: ArkmeBotSummary | und
     && left.isMuted === right.isMuted
 }
 
+export interface ArkmeArkoSplitWorkroom {
+  sessionId: number
+  title?: string
+}
+
 export interface ArkmeUiState {
   arrangementTargetRef?: string | undefined
+  arkoHomeVisitRevision?: number
+  arkoThreadSessionId?: number
+  arkoThreadTitle?: string
+  arkoSplitWorkroom?: ArkmeArkoSplitWorkroom
+  arkoSwitcherPinned?: boolean
   composerFocusRevision?: number
   authRevision: number
   chatRevision: number
   recordRevision: number
   topicDirectoryRevision: number
-  mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'recording-favorites' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko'
+  mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'recording-favorites' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko' | 'arko-home'
     | 'harness' | 'codex' | 'team' | 'explore' | 'statistics'
   statisticsMonth?: string
   calendarInitialDate?: string
@@ -119,10 +129,19 @@ type ArkmeConversationDestination =
   | { kind: 'harness' }
   | { kind: 'codex' }
   | { kind: 'notifications' }
-  | { kind: 'arko' }
+  | { kind: 'arko-home' }
+  | { kind: 'arko'; threadSessionId?: number; threadTitle?: string }
   | { kind: 'send_to_self' }
   | { kind: 'source'; source: ArkmeSourceItem }
   | { kind: 'bot'; bot: ArkmeBotSummary }
+
+const CONVERSATION_TAB_MODES = new Set<ArkmeUiState['mode']>([
+  'arko-home', 'arko', 'harness', 'source', 'bot', 'team', 'notifications', 'codex',
+])
+
+const ESCAPABLE_TO_ARKO_HOME_MODES = new Set<ArkmeUiState['mode']>([
+  'source', 'bot', 'team', 'notifications', 'codex', 'harness', 'arko',
+])
 
 function sameWorldTarget(left: ArkmeWorldViewTarget | undefined, right: ArkmeWorldViewTarget | undefined): boolean {
   if (left === undefined || right === undefined) return left === right
@@ -198,14 +217,16 @@ export class ArkmeUiController {
         this.lastSelfSource = undefined
         this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
       }
-      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, ...stateWithoutSelection } = this.state
+      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, ...stateWithoutSelection } = this.state
       const { calendarOpen: _activeCalendar, productMode: _activeProductMode, webLoginDialogOpen: _dialogFromCalendar, ...stateWithoutCalendar } = this.state
       const state = resetSelection ? stateWithoutSelection : stateWithoutCalendar
       const startsClientConversation = state.mode === 'login'
-      if (startsClientConversation) this.lastConversationDestination = { kind: 'harness' }
+      const resetToArkoHome = startsClientConversation || (resetSelection && (state.mode === 'team' || state.mode === 'bot'))
+      if (startsClientConversation) this.lastConversationDestination = { kind: 'arko-home' }
       this.publish({
         ...state,
-        mode: startsClientConversation || (resetSelection && state.mode === 'team') ? 'harness' : resetSelection && state.mode === 'bot' ? 'source' : state.mode,
+        mode: resetToArkoHome ? 'arko-home' : state.mode,
+        ...(resetToArkoHome ? { arkoHomeVisitRevision: (this.state.arkoHomeVisitRevision ?? 0) + 1 } : {}),
         authRevision: this.state.authRevision + 1,
         conversationUnreadJumpRevision: 0,
       })
@@ -214,7 +235,7 @@ export class ArkmeUiController {
     this.lastConversationDestination = undefined
     this.lastSelfSource = undefined
     this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
-    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, ...rest } = this.state
+    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'login',
@@ -515,15 +536,60 @@ export class ArkmeUiController {
 
   showConversations(): void {
     this.leaveContacts()
-    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
     const destination = this.lastConversationDestination
     if (destination?.kind === 'team') { this.showTeamConversation(destination.intent); return }
     this.publish({
       ...rest,
-      mode: destination === undefined || destination.kind === 'send_to_self' ? 'source' : destination.kind,
+      mode: destination === undefined ? 'arko-home' : destination.kind === 'send_to_self' ? 'source' : destination.kind,
       ...(destination?.kind === 'source' ? { selectedSource: destination.source } : {}),
       ...(destination?.kind === 'bot' ? { selectedBot: destination.bot } : {}),
+      ...(destination?.kind === 'arko' && destination.threadSessionId !== undefined ? { arkoThreadSessionId: destination.threadSessionId } : {}),
+      ...(destination?.kind === 'arko' && destination.threadTitle !== undefined ? { arkoThreadTitle: destination.threadTitle } : {}),
     })
+  }
+
+  showArkoHome(options?: { resetVisit?: boolean }): void {
+    this.leaveContacts()
+    this.lastConversationDestination = { kind: 'arko-home' }
+    const {
+      selectedSource: _selectedSource,
+      selectedBot: _selectedBot,
+      recordingTarget: _recordingTarget,
+      calendarOpen: _calendarOpen,
+      productMode: _productMode,
+      conversationTarget: _conversationTarget,
+      conversationUnreadSelection: _unreadSelection,
+      codexTarget: _codexTarget,
+      webLoginDialogOpen: _webLoginDialogOpen,
+      arkoThreadSessionId: _arkoThreadSessionId,
+      arkoThreadTitle: _arkoThreadTitle,
+      arkoSplitWorkroom: _arkoSplitWorkroom,
+      ...rest
+    } = this.state
+    const resetVisit = options?.resetVisit !== false
+    this.publish({
+      ...rest,
+      mode: 'arko-home',
+      ...(resetVisit ? { arkoHomeVisitRevision: (this.state.arkoHomeVisitRevision ?? 0) + 1 } : {}),
+    })
+  }
+
+  activateConversationsTab(): void {
+    const onConversationsTab = this.state.calendarOpen !== true
+      && this.state.productMode !== 'contacts'
+      && CONVERSATION_TAB_MODES.has(this.state.mode)
+    if (onConversationsTab) {
+      this.showArkoHome({ resetVisit: true })
+      return
+    }
+    this.showConversations()
+  }
+
+  isEscapableToArkoHome(): boolean {
+    return this.state.calendarOpen !== true
+      && this.state.productMode !== 'contacts'
+      && ESCAPABLE_TO_ARKO_HOME_MODES.has(this.state.mode)
   }
 
   showNotifications(): void {
@@ -556,14 +622,73 @@ export class ArkmeUiController {
   showArko(): void {
     this.leaveContacts()
     this.lastConversationDestination = { kind: 'arko' }
-    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
     this.publish({ ...rest, mode: 'arko' })
+  }
+
+  showArkoThread(sessionId: number, title?: string): void {
+    if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+      this.showArko()
+      return
+    }
+    this.leaveContacts()
+    const normalizedTitle = title?.trim() || undefined
+    this.lastConversationDestination = {
+      kind: 'arko',
+      threadSessionId: sessionId,
+      ...(normalizedTitle === undefined ? {} : { threadTitle: normalizedTitle }),
+    }
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoSplitWorkroom: _arkoSplitWorkroom, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'arko',
+      arkoThreadSessionId: sessionId,
+      ...(normalizedTitle === undefined ? {} : { arkoThreadTitle: normalizedTitle }),
+    })
+  }
+
+  updateArkoThreadTitle(sessionId: number, title: string): void {
+    const normalizedTitle = title.trim()
+    let next = this.state
+    let changed = false
+    if (this.state.arkoThreadSessionId === sessionId && this.state.arkoThreadTitle !== normalizedTitle) {
+      next = { ...next, arkoThreadTitle: normalizedTitle }
+      changed = true
+      if (this.lastConversationDestination?.kind === 'arko' && this.lastConversationDestination.threadSessionId === sessionId) {
+        this.lastConversationDestination = { ...this.lastConversationDestination, threadTitle: normalizedTitle }
+      }
+    }
+    if (this.state.arkoSplitWorkroom?.sessionId === sessionId && this.state.arkoSplitWorkroom.title !== normalizedTitle) {
+      next = { ...next, arkoSplitWorkroom: { sessionId, title: normalizedTitle } }
+      changed = true
+    }
+    if (changed) this.publish(next)
+  }
+
+  openArkoSplitWorkroom(sessionId: number, title?: string): void {
+    if (!Number.isSafeInteger(sessionId) || sessionId <= 0) return
+    const normalizedTitle = title?.trim() || undefined
+    this.publish({
+      ...this.state,
+      arkoSplitWorkroom: { sessionId, ...(normalizedTitle === undefined ? {} : { title: normalizedTitle }) },
+    })
+  }
+
+  closeArkoSplitWorkroom(): void {
+    if (this.state.arkoSplitWorkroom === undefined) return
+    const { arkoSplitWorkroom: _split, ...rest } = this.state
+    this.publish(rest)
+  }
+
+  setArkoSwitcherPinned(pinned: boolean): void {
+    if ((this.state.arkoSwitcherPinned === true) === pinned) return
+    this.publish({ ...this.state, arkoSwitcherPinned: pinned })
   }
 
   showHarness(): void {
     this.leaveContacts()
     this.lastConversationDestination = { kind: 'harness' }
-    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, ...rest } = this.state
+    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoSplitWorkroom: _arkoSplitWorkroom, ...rest } = this.state
     this.publish({ ...rest, mode: 'harness' })
   }
 
@@ -726,6 +851,12 @@ export class ArkmeUiController {
     }
     const sameView = next.authRevision === this.state.authRevision
       && next.mode === this.state.mode
+      && next.arkoHomeVisitRevision === this.state.arkoHomeVisitRevision
+      && next.arkoThreadSessionId === this.state.arkoThreadSessionId
+      && next.arkoThreadTitle === this.state.arkoThreadTitle
+      && next.arkoSplitWorkroom?.sessionId === this.state.arkoSplitWorkroom?.sessionId
+      && next.arkoSplitWorkroom?.title === this.state.arkoSplitWorkroom?.title
+      && next.arkoSwitcherPinned === this.state.arkoSwitcherPinned
       && next.statisticsMonth === this.state.statisticsMonth
       && next.calendarInitialDate === this.state.calendarInitialDate
       && next.exploreModule === this.state.exploreModule
@@ -778,4 +909,4 @@ export class ArkmeUiController {
 }
 
 export const arkmeUi = new ArkmeUiController()
-export type ArkmeSettingsSection = 'arkme-account' | 'arkme-models' | 'arkme-usage' | 'arkme-data'
+export type ArkmeSettingsSection = 'arkme-account' | 'arkme-appearance' | 'arkme-models' | 'arkme-usage' | 'arkme-data'

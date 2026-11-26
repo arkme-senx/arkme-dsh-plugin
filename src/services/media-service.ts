@@ -4,8 +4,22 @@ import { createHash, randomUUID } from 'node:crypto'
 import { avatarReferenceDiagnostic, logArkmeAvatarDiagnostic } from '../avatar-diagnostics.js'
 import { createReadStream } from 'node:fs'
 import { open as openFile } from 'node:fs/promises'
-import OSS from 'ali-oss'
+import type OssDefault from 'ali-oss'
 import { Readable } from 'node:stream'
+
+type OssConstructor = typeof OssDefault
+let ossConstructorPromise: Promise<OssConstructor> | undefined
+async function loadOssConstructor(): Promise<OssConstructor> {
+  if (ossConstructorPromise === undefined) {
+    ossConstructorPromise = import('ali-oss')
+      .then(mod => (mod.default ?? mod) as OssConstructor)
+      .catch(error => {
+        ossConstructorPromise = undefined
+        throw error
+      })
+  }
+  return await ossConstructorPromise
+}
 import { arkmeMediaKind, arkmeNormalizedFileMimeType, type ArkmeFileProgress } from '../file-transfer-contract.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
@@ -66,10 +80,23 @@ export interface ArkmeMediaDescriptor {
 }
 
 export interface ArkmeChatMediaSource {accessRef:string;chatSessionUid:string;relationUid:string;recordOwnerUserId:RecordOwnerId;recordUid:string;version:number;audienceKey:string}
+export type ArkmeMediaRefreshContext =
+  | {
+      kind: 'chat'
+      chatSessionUid: string
+      recordUid: string
+      recordOwnerUserId: RecordOwnerId
+      relationUid: string
+    }
+  | {
+      kind: 'record'
+      recordUid: string
+    }
+type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean }
 type MediaSource = { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never } | { remoteUrl: string; worldSound?: true; recordingClip?: never;chatSource?:never } | { recordingClip: RecordingPlaybackRef; remoteUrl?: never;worldSound?:never;chatSource?:never } | {chatSource:Record<string,unknown>;remoteUrl?:never;worldSound?:never;recordingClip?:never}
 
-type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & { chatRecordingPath?: string }
-type IssuableMediaDescriptor = Omit<ArkmeMediaDescriptor, 'viewerUserId' | 'expiresAtMillis' | 'stableKey'> & MediaSource
+type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & { chatRecordingPath?: string; refreshTarget?: MediaRefreshTarget }
+type IssuableMediaDescriptor = Omit<ArkmeMediaDescriptor, 'viewerUserId' | 'expiresAtMillis' | 'stableKey'> & MediaSource & { refreshTarget?: MediaRefreshTarget }
 
 /** Safe browser playback data issued from one verified record audio asset. */
 export interface ArkmeIssuedAudioMedia {
@@ -148,6 +175,52 @@ function safeHttpsUrl(value: unknown): string | undefined {
   } catch {
     return undefined
   }
+}
+
+export function ossSignedUrlExpiresAtMillis(raw: string): number | undefined {
+  try {
+    const url = new URL(raw)
+    const ossDate = url.searchParams.get('x-oss-date')?.trim() ?? ''
+    const ossExpires = url.searchParams.get('x-oss-expires')?.trim() ?? ''
+    if (ossDate !== '' && ossExpires !== '') {
+      const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(ossDate)
+      const expiresSec = Number(ossExpires)
+      if (match !== null && Number.isFinite(expiresSec) && expiresSec > 0) {
+        const signedAt = Date.UTC(
+          Number(match[1]),
+          Number(match[2]) - 1,
+          Number(match[3]),
+          Number(match[4]),
+          Number(match[5]),
+          Number(match[6]),
+        )
+        return signedAt + expiresSec * 1_000
+      }
+    }
+    const legacyExpires = url.searchParams.get('Expires')?.trim() ?? ''
+    if (legacyExpires !== '') {
+      const expiresUnixSec = Number(legacyExpires)
+      if (Number.isFinite(expiresUnixSec) && expiresUnixSec > 0) {
+        return expiresUnixSec * 1_000
+      }
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+function stripPrivateMediaDescriptor(descriptor: StoredMediaDescriptor): ArkmeMediaDescriptor {
+  const {
+    refreshTarget: _refreshTarget,
+    chatSource: _chatSource,
+    chatRecordingPath: _chatRecordingPath,
+    remoteUrl: _remoteUrl,
+    worldSound: _worldSound,
+    recordingClip: _recordingClip,
+    ...presentation
+  } = descriptor
+  return presentation
 }
 
 function md5Text(value: string): string {
@@ -313,6 +386,7 @@ export class MediaService {
   private readonly originalFiles: OriginalFileStore
   private readonly mediaRefs = new Map<string, StoredMediaDescriptor>()
   private readonly stableMediaRefs = new Map<string, string>()
+  private readonly mediaRefreshInFlight = new Map<string, Promise<Map<string, Record<string, unknown>>>>()
   private readonly imageCache = new Map<string, CacheEntry<ArkmeImageBytes>>()
   private readonly imageInFlight = new Map<string, Promise<ArkmeImageBytes>>()
   private imageCacheBytes = 0
@@ -340,6 +414,7 @@ export class MediaService {
     this.avatarAssets.clear()
     this.mediaRefs.clear()
     this.stableMediaRefs.clear()
+    this.mediaRefreshInFlight.clear()
     this.imageCache.clear()
     this.imageInFlight.clear()
     this.localAvatarReads.clear()
@@ -524,6 +599,137 @@ export class MediaService {
     }
   }
 
+  private validateTrustedRemoteMediaUrl(raw: string, worldSound?: true): URL {
+    const url = new URL(raw)
+    if (url.protocol !== 'https:' || url.username !== '' || url.password !== ''
+      || url.port !== '' || url.hash !== ''
+      || !(allowedSignedImageHost(this.runtime.config.environment, url.hostname)
+        || allowedSignedAudioHost(this.runtime.config.environment, url.hostname)
+        || allowedSignedCallAudioHost(this.runtime.config.environment, url.hostname)
+        || worldSound === true && this.worldSoundMediaURL(url.toString()) !== undefined)) {
+      throw new ArkmePluginError('media-host-rejected', '媒体来源不受信任', false, 403)
+    }
+    return url
+  }
+
+  private mediaRefreshGroupKey(viewerUserId: number, target: MediaRefreshTarget): string {
+    if (target.kind === 'chat') {
+      return `chat\0${String(viewerUserId)}\0${target.chatSessionUid}\0${target.relationUid}\0${target.recordUid}\0${String(target.recordOwnerUserId)}`
+    }
+    return `record\0${String(viewerUserId)}\0${target.recordUid}`
+  }
+
+  private pickRefreshedItemUrl(item: Record<string, unknown>, preferPreview: boolean): string | undefined {
+    const candidates = preferPreview
+      ? [item.preview_url, item.download_url]
+      : [item.download_url, item.preview_url]
+    for (const candidate of candidates) {
+      const safe = safeHttpsUrl(candidate)
+      if (safe === undefined) continue
+      try {
+        return this.validateTrustedRemoteMediaUrl(safe).toString()
+      } catch {
+        continue
+      }
+    }
+    return undefined
+  }
+
+  private async fetchRefreshedDisplayItems(
+    target: MediaRefreshTarget,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<Map<string, Record<string, unknown>>> {
+    signal?.throwIfAborted()
+    const groupKey = this.mediaRefreshGroupKey(session.userId, target)
+    let inFlight = this.mediaRefreshInFlight.get(groupKey)
+    if (inFlight === undefined) {
+      inFlight = (async () => {
+        const itemsByUid = new Map<string, Record<string, unknown>>()
+        if (target.kind === 'chat') {
+          const result = objectValue(await this.runtime.authenticatedChatPost('/api/v1/chats/records/media-display', {
+            chat_session_uid: target.chatSessionUid,
+            record_uid: target.recordUid,
+            record_owner_user_id: target.recordOwnerUserId,
+            rel_uid: target.relationUid,
+          }, session, undefined, { lane: 'interactive-read', bypassCache: true }))
+          if (stringValue(result.record_uid) !== target.recordUid || stringValue(result.chat_session_uid) !== target.chatSessionUid) {
+            return itemsByUid
+          }
+          for (const rawItem of listValue(result.media_display_items)) {
+            const item = objectValue(rawItem)
+            const uid = stringValue(item.file_asset_uid).trim()
+            if (uid !== '') itemsByUid.set(uid, item)
+          }
+          return itemsByUid
+        }
+        const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
+          '/api/v1/records/media/batch-list',
+          { record_uids: [target.recordUid] },
+          session,
+          undefined,
+          { lane: 'interactive-read', bypassCache: true },
+        )
+        for (const rawResult of listValue(data.items ?? data.results)) {
+          const result = objectValue(rawResult)
+          if (stringValue(result.record_uid).trim() !== target.recordUid) continue
+          for (const rawItem of listValue(result.items)) {
+            const item = objectValue(rawItem)
+            const uid = stringValue(item.file_asset_uid).trim()
+            if (uid !== '') itemsByUid.set(uid, item)
+          }
+        }
+        return itemsByUid
+      })().finally(() => {
+        if (this.mediaRefreshInFlight.get(groupKey) === inFlight) {
+          this.mediaRefreshInFlight.delete(groupKey)
+        }
+      })
+      this.mediaRefreshInFlight.set(groupKey, inFlight)
+    }
+    const itemsByUid = signal === undefined
+      ? await inFlight
+      : await new Promise<Map<string, Record<string, unknown>>>((resolve, reject) => {
+          const onAbort = () => { reject(signal.reason ?? new DOMException('Aborted', 'AbortError')) }
+          if (signal.aborted) { onAbort(); return }
+          signal.addEventListener('abort', onAbort, { once: true })
+          inFlight!.then(
+            value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+            error => { signal.removeEventListener('abort', onAbort); reject(error) },
+          )
+        })
+    signal?.throwIfAborted()
+    return itemsByUid
+  }
+
+  private async refreshRemoteMediaUrl(
+    descriptor: StoredMediaDescriptor,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const target = descriptor.refreshTarget
+    if (target === undefined || descriptor.viewerUserId !== session.userId) return undefined
+    const itemsByUid = await this.fetchRefreshedDisplayItems(target, session, signal)
+    if ((await this.runtime.requireSession()).userId !== session.userId) return undefined
+    const groupKey = this.mediaRefreshGroupKey(session.userId, target)
+    // Refresh sibling descriptors (e.g., thumbnail + original or multi-photo messages) in one pass.
+    for (const candidate of this.mediaRefs.values()) {
+      if (candidate.viewerUserId !== session.userId || candidate.refreshTarget === undefined || candidate.remoteUrl === undefined) continue
+      if (this.mediaRefreshGroupKey(session.userId, candidate.refreshTarget) !== groupKey) continue
+      const siblingItem = itemsByUid.get(candidate.refreshTarget.fileAssetUid)
+      if (siblingItem === undefined) continue
+      const siblingUrl = this.pickRefreshedItemUrl(siblingItem, candidate.refreshTarget.preferPreview)
+      if (siblingUrl !== undefined) candidate.remoteUrl = siblingUrl
+    }
+    const matched = itemsByUid.get(target.fileAssetUid)
+    if (matched === undefined) return undefined
+    const nextUrl = this.pickRefreshedItemUrl(matched, target.preferPreview)
+    if (nextUrl !== undefined && descriptor.remoteUrl !== undefined) {
+      descriptor.remoteUrl = nextUrl
+    }
+    return nextUrl
+  }
+
   async fetchMedia(
     mediaRef: string,
     range?: string,
@@ -546,8 +752,7 @@ export class MediaService {
         expectedUserId: session.userId, method, ...(range === undefined ? {} : { range }), ...(signal ? { signal } : {}),
       })
       response.headers.set('Cache-Control', 'private, no-store')
-      const { chatRecordingPath: _private, ...presentation } = descriptor
-      return { response, descriptor: presentation }
+      return { response, descriptor: stripPrivateMediaDescriptor(descriptor) }
     }
     if(descriptor.chatSource!==undefined) {
       if (descriptor.purpose === 'thumbnail' && method === 'GET' && range === undefined && descriptor.stableKey) {
@@ -569,44 +774,68 @@ export class MediaService {
       }
 
       const response=await this.runtime.authenticatedRecordSourceStream(descriptor.chatSource,{expectedUserId:session.userId,method,...(range===undefined?{}:{range}),...(signal?{signal}:{})})
-      const {chatSource:_private,...presentation}=descriptor
-      return {response,descriptor:presentation}
+      return {response,descriptor:stripPrivateMediaDescriptor(descriptor)}
     }
     if (descriptor.recordingClip !== undefined) {
       const response = await this.runtime.authenticatedAudioStream(recordingPlaybackPath(descriptor.recordingClip), {
         expectedUserId: session.userId, method, ...(range === undefined ? {} : { range }),
         ...(signal === undefined ? {} : { signal }),
       })
-      return { response, descriptor }
+      return { response, descriptor: stripPrivateMediaDescriptor(descriptor) }
     }
     if (!descriptor.remoteUrl) throw new ArkmePluginError('media-host-rejected', '媒体来源不受信任', false, 403)
-    const url = new URL(descriptor.remoteUrl)
-    if (url.protocol !== 'https:' || url.username !== '' || url.password !== ''
-      || url.port !== '' || url.hash !== ''
-      || !(allowedSignedImageHost(this.runtime.config.environment, url.hostname)
-        || allowedSignedAudioHost(this.runtime.config.environment, url.hostname)
-        || allowedSignedCallAudioHost(this.runtime.config.environment, url.hostname)
-        || descriptor.worldSound === true && this.worldSoundMediaURL(url.toString()) !== undefined)) {
-      throw new ArkmePluginError('media-host-rejected', '媒体来源不受信任', false, 403)
-    }
+    const presentation = stripPrivateMediaDescriptor(descriptor)
+    let activeRemoteUrl = descriptor.remoteUrl
+    let url = this.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
     const key = this.runtime.config.fileStateDirectory && descriptor.purpose === 'original' ? originalFileKey(this.runtime.config.environment,session.userId,url) : undefined
     if (key && range === undefined && method === 'GET') {
       const cached=await this.originalFiles.read(session.userId,key,descriptor.size)
-      if(cached)return {response:this.originalFiles.response(cached,descriptor.mimeType),descriptor}
+      if(cached)return {response:this.originalFiles.response(cached,descriptor.mimeType),descriptor:presentation}
     }
-    const response = await this.runtime.fetchImpl(url, {
+    let refreshedBeforeFetch = false
+    const signedExpiry = ossSignedUrlExpiresAtMillis(activeRemoteUrl)
+    if (descriptor.refreshTarget !== undefined && signedExpiry !== undefined && signedExpiry <= Date.now() + 30_000) {
+      refreshedBeforeFetch = true
+      try {
+        const refreshedUrl = await this.refreshRemoteMediaUrl(descriptor, session, signal)
+        if (refreshedUrl !== undefined) {
+          activeRemoteUrl = refreshedUrl
+          url = this.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error
+      }
+    }
+    let response = await this.runtime.fetchImpl(url, {
       headers: range === undefined ? {} : { Range: range },
       redirect: 'error',
       ...(signal === undefined ? {} : { signal }),
     })
+    if ((response.status === 401 || response.status === 403) && descriptor.refreshTarget !== undefined && !refreshedBeforeFetch) {
+      await response.body?.cancel().catch(() => undefined)
+      try {
+        const refreshedUrl = await this.refreshRemoteMediaUrl(descriptor, session, signal)
+        if (refreshedUrl !== undefined) {
+          activeRemoteUrl = refreshedUrl
+          url = this.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
+          response = await this.runtime.fetchImpl(url, {
+            headers: range === undefined ? {} : { Range: range },
+            redirect: 'error',
+            ...(signal === undefined ? {} : { signal }),
+          })
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error
+      }
+    }
     if (!response.ok && response.status !== 206) {
       throw new ArkmePluginError('media-fetch-failed', `媒体读取失败（${String(response.status)}）`, true, 502)
     }
     if(key && range===undefined && method==='GET' && response.status===200) {
       const captured=await this.originalFiles.capture(session.userId,key,response,descriptor.size,signal).catch(()=>response)
-      return {response:captured,descriptor}
+      return {response:captured,descriptor:presentation}
     }
-    return { response, descriptor }
+    return { response, descriptor: presentation }
   }
 
   issueChatRecordingMediaRef(viewerUserId: number, path: string): string {
@@ -682,6 +911,7 @@ export class MediaService {
     const bucket = this.runtime.config.environment === 'prod' ? 'jotmo-useraudio' : 'jotmo-useraudio-test'
     let signedUrlText: string
     try {
+      const OSS = await loadOssConstructor()
       const client = new OSS({
         region: 'oss-cn-hangzhou',
         bucket,
@@ -1161,6 +1391,7 @@ export class MediaService {
     const bucket = this.runtime.config.environment === 'prod' ? 'jotmo-userfiles' : 'jotmo-userfiles-test'
     let signedUrlText: string
     try {
+      const OSS = await loadOssConstructor()
       const client = new OSS({
         region: 'oss-cn-hangzhou',
         bucket,
@@ -1451,6 +1682,7 @@ export class MediaService {
         await check()
         try {
           const credentials = await this.ossCredentials(session, signal)
+          const OSS = await loadOssConstructor()
           const client = new OSS({ region: 'oss-cn-hangzhou', secure: true,
             bucket: this.runtime.config.environment === 'prod' ? 'jotmo-userfiles' : 'jotmo-userfiles-test',
             accessKeyId: credentials.accessKeyId, accessKeySecret: credentials.accessKeySecret, stsToken: credentials.stsToken })
@@ -1593,10 +1825,29 @@ export class MediaService {
       ? undefined
       : createHash('sha256').update(`${String(viewerUserId)}\0${stableIdentity}`).digest('base64url')
     const cachedRef = stableKey === undefined ? undefined : this.stableMediaRefs.get(stableKey)
+    const existing = cachedRef === undefined ? undefined : this.mediaRefs.get(cachedRef)
     const ref = cachedRef ?? `arkme-media-v1.${randomUUID()}`
+    let nextDescriptor: IssuableMediaDescriptor = descriptor
+    if (
+      existing !== undefined
+      && existing.viewerUserId === viewerUserId
+      && existing.remoteUrl !== undefined
+      && descriptor.remoteUrl !== undefined
+      && existing.refreshTarget !== undefined
+      && descriptor.refreshTarget !== undefined
+      && existing.refreshTarget.fileAssetUid === descriptor.refreshTarget.fileAssetUid
+      && existing.refreshTarget.preferPreview === descriptor.refreshTarget.preferPreview
+      && this.mediaRefreshGroupKey(viewerUserId, existing.refreshTarget) === this.mediaRefreshGroupKey(viewerUserId, descriptor.refreshTarget)
+    ) {
+      const existingExp = ossSignedUrlExpiresAtMillis(existing.remoteUrl)
+      const incomingExp = ossSignedUrlExpiresAtMillis(descriptor.remoteUrl)
+      if (existingExp !== undefined && existingExp > now + 30_000 && incomingExp !== undefined && incomingExp < existingExp) {
+        nextDescriptor = { ...descriptor, remoteUrl: existing.remoteUrl }
+      }
+    }
     this.mediaRefs.delete(ref)
     const resolvedLifetimeMillis = lifetimeMillis ?? (stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
-    this.mediaRefs.set(ref, { ...descriptor, viewerUserId, expiresAtMillis: now + resolvedLifetimeMillis, ...(stableKey === undefined ? {} : { stableKey }) })
+    this.mediaRefs.set(ref, { ...nextDescriptor, viewerUserId, expiresAtMillis: now + resolvedLifetimeMillis, ...(stableKey === undefined ? {} : { stableKey }) })
     if (stableKey !== undefined) this.stableMediaRefs.set(stableKey, ref)
     return ref
   }
@@ -1615,9 +1866,49 @@ export class MediaService {
       .filter(ref => numberValue(ref.content_file_role) === RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND)
   }
 
+  private inferMediaRefreshContext(raw: unknown, viewerUserId: number): ArkmeMediaRefreshContext | undefined {
+    const root = objectValue(raw)
+    const relation = objectValue(root.relation)
+    const chatCore = objectValue(root.chat_core)
+    const record = objectValue(root.record)
+    const payload = jsonObjectValue(record.payload)
+    const core = objectValue(root.record_core)
+    const chatSessionUid = stringValue(
+      relation.chat_session_uid ?? relation.chatSessionUid
+      ?? chatCore.chat_session_uid ?? chatCore.chatSessionUid
+      ?? root.chat_session_uid ?? root.chatSessionUid,
+    ).trim()
+    const relationUid = stringValue(relation.rel_uid ?? relation.relUid ?? root.rel_uid ?? root.relUid).trim()
+    const recordUid = stringValue(
+      relation.record_uid ?? relation.recordUid
+      ?? payload.record_uid ?? core.record_uid ?? record.record_uid ?? root.record_uid,
+    ).trim() || (typeof this.recordIdentity?.recordUid === 'function' ? this.recordIdentity.recordUid(raw).trim() : '')
+    if (chatSessionUid !== '' && relationUid !== '' && recordUid !== '') {
+      const ownerCandidate = relation.record_owner_user_id ?? relation.recordOwnerUserId
+        ?? payload.owner_user_id ?? core.owner_user_id ?? relation.sender_user_id
+      const ownerText = typeof ownerCandidate === 'string'
+        ? ownerCandidate.trim()
+        : typeof ownerCandidate === 'number' && Number.isSafeInteger(ownerCandidate) && ownerCandidate > 0
+          ? String(ownerCandidate)
+          : ''
+      if (ownerText !== '' && /^\d+$/.test(ownerText)) {
+        const ownerValue: RecordOwnerId = Number.isSafeInteger(Number(ownerText)) ? Number(ownerText) : ownerText
+        return { kind: 'chat', chatSessionUid, recordUid, recordOwnerUserId: ownerValue, relationUid }
+      }
+    }
+    if (chatSessionUid === '' && relationUid === '' && recordUid !== '') {
+      const ownerCandidate = core.owner_user_id ?? payload.owner_user_id ?? record.owner_user_id ?? root.owner_user_id
+      const ownerNumber = typeof ownerCandidate === 'number' ? ownerCandidate : typeof ownerCandidate === 'string' && /^\d+$/.test(ownerCandidate) ? Number(ownerCandidate) : 0
+      if (ownerNumber === 0 || ownerNumber === viewerUserId) {
+        return { kind: 'record', recordUid }
+      }
+    }
+    return undefined
+  }
+
   private issuePhotoThumbnail(
     source: ArkmeChatMediaSource | undefined, viewerUserId: number, item: Record<string, unknown> | undefined,
-    attachmentUid: string, fileName: string,
+    attachmentUid: string, fileName: string, refresh?: ArkmeMediaRefreshContext,
   ): string | undefined {
     if (!item || !attachmentUid || item.preview_for_attachment_uid !== attachmentUid || item.mime_type !== 'image/webp') return undefined
     const size = numberValue(item.size)
@@ -1626,7 +1917,11 @@ export class MediaService {
     if (!source) {
       const remoteUrl = stringValue(item.download_url ?? item.preview_url).trim()
       if (!remoteUrl) return undefined
-      return this.issueMediaRef(viewerUserId, { remoteUrl, mimeType, fileName, size }, `photo-thumbnail:${stringValue(item.file_asset_uid)}`)
+      const previewAssetUid = stringValue(item.file_asset_uid).trim()
+      return this.issueMediaRef(viewerUserId, {
+        remoteUrl, mimeType, fileName, size,
+        ...(refresh !== undefined && previewAssetUid !== '' ? { refreshTarget: { ...refresh, fileAssetUid: previewAssetUid, preferPreview: false } } : {}),
+      }, `photo-thumbnail:${previewAssetUid}`)
     }
     const attachment = stringValue(item.source_attachment_ref)
     if (!attachment || !source.accessRef || !source.chatSessionUid || !source.relationUid || !source.recordUid
@@ -1639,8 +1934,9 @@ export class MediaService {
     return this.issueMediaRef(viewerUserId, { chatSource, sourceBound: true, purpose: 'thumbnail', mimeType, fileName, size }, identity)
   }
 
-  richContentBlocks(raw: unknown, viewerUserId: number, hydratedDisplayItems: unknown[] = [], source?: ArkmeChatMediaSource): ArkmeContentBlock[] {
+  richContentBlocks(raw: unknown, viewerUserId: number, hydratedDisplayItems: unknown[] = [], source?: ArkmeChatMediaSource, refresh?: ArkmeMediaRefreshContext): ArkmeContentBlock[] {
     if (this.runtime.config.richMediaRenderEnabled === false) return []
+    const refreshContext = source !== undefined ? undefined : (refresh ?? this.inferMediaRefreshContext(raw, viewerUserId))
     const root = objectValue(raw)
     const record = objectValue(root.record)
     const payload = jsonObjectValue(record.payload)
@@ -1688,7 +1984,7 @@ export class MediaService {
       const mimeType = arkmeNormalizedFileMimeType(declaredMimeType, fileName)
       const kind = this.mediaKind(fileKind, mimeType, fileName)
       const thumbnailRef = kind === 'image'
-        ? this.issuePhotoThumbnail(source, viewerUserId, displayByAsset.get(stringValue(upload.preview_asset_uid)), stringValue(upload.attachment_uid), fileName)
+        ? this.issuePhotoThumbnail(source, viewerUserId, displayByAsset.get(stringValue(upload.preview_asset_uid)), stringValue(upload.attachment_uid), fileName, refreshContext)
         : undefined
       if(source) {
         const attachment=stringValue(item.source_attachment_ref)
@@ -1701,8 +1997,15 @@ export class MediaService {
       const remoteUrl = (kind === 'image' ? stringValue(item.preview_url).trim() : '') || stringValue(item.download_url).trim()
       if (remoteUrl === '') return []
       const originalUrl = stringValue(item.download_url).trim()
+      const originalRefreshTarget = refreshContext !== undefined && fileAssetUid !== ''
+        ? { ...refreshContext, fileAssetUid, preferPreview: false }
+        : undefined
+      const displayRefreshTarget = refreshContext !== undefined && fileAssetUid !== ''
+        ? { ...refreshContext, fileAssetUid, preferPreview: kind === 'image' }
+        : undefined
       const originalRef = originalUrl === '' ? undefined : this.issueMediaRef(viewerUserId, {
         remoteUrl: originalUrl, purpose: 'original', mimeType, fileName, size: Math.max(0, Math.trunc(numberValue(item.size))),
+        ...(originalRefreshTarget === undefined ? {} : { refreshTarget: originalRefreshTarget }),
       }, fileAssetUid === '' ? undefined : `original\0${fileAssetUid}`)
       return [{
         kind,
@@ -1712,6 +2015,7 @@ export class MediaService {
         ...(originalRef === undefined ? {} : { originalRef }),
         mediaRef: this.issueMediaRef(viewerUserId, {
           remoteUrl, mimeType, fileName, size: Math.max(0, Math.trunc(numberValue(item.size))),
+          ...(displayRefreshTarget === undefined ? {} : { refreshTarget: displayRefreshTarget }),
         }, fileAssetUid === '' ? undefined : kind === 'image' ? fileAssetUid : kind === 'video' ? `video\0${fileAssetUid}` : undefined,
         // Refresh the grant in place so timeline refreshes do not restart video decoding.
         // Preserve the existing video lifetime despite now having a stable identity.

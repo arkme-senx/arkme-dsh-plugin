@@ -377,4 +377,28 @@ describe('ArkmeLogin', () => {
     expect(css).toContain('.dsh-arkme-login-page .dsh-arkme-login-submit,')
     expect(css).toContain('background: var(--arkme-login-primary-action) !important;')
   })
+
+  it('shows official website and desktop download links only in pure Web mode', () => {
+    const desktopHtml = renderLogin()
+    expect(desktopHtml).not.toContain('data-arkme-web-login-footer="true"')
+
+    vi.stubGlobal('window', { __ARKME_WEB_MODE__: true })
+    try {
+      const zhWebHtml = renderLogin()
+      expect(zhWebHtml).toContain('data-arkme-web-login-footer="true"')
+      expect(zhWebHtml).toContain('https://jiwo.cc')
+      expect(zhWebHtml).toContain('https://jiwo.cc/download')
+      expect(zhWebHtml).toContain('返回即我官网')
+      expect(zhWebHtml).toContain('下载桌面端')
+
+      selectLocale('en')
+      const enWebHtml = renderLogin({ t: english })
+      expect(enWebHtml).toContain('Back to Jiwo')
+      expect(enWebHtml).toContain('Download Desktop')
+      expect(enWebHtml).not.toMatch(/[\u3400-\u9fff]/)
+    } finally {
+      selectLocale('zh-CN')
+      vi.unstubAllGlobals()
+    }
+  })
 })

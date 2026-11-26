@@ -2260,7 +2260,15 @@ export function ArkmeNavigation({
           }} />
 
   }
-  const activeConversationKey = ui.mode === 'notifications' ? 'notifications' : ui.mode === 'harness' || ui.mode === 'arko' ? `builtin:${ui.mode}` : ui.mode === 'codex' ? 'codex' : ui.mode === "source" && ui.selectedSource !== undefined ? (isArkmeSelfWorkspaceSource(ui.selectedSource) ? 'builtin:self' : arkmeSourceIdentityKey(ui.selectedSource)) : ui.mode === "bot" && ui.selectedBot !== undefined ? conversationBotVisibilityKey(ui.selectedBot) : undefined
+  const activeConversationKey = ui.mode === 'notifications' ? 'notifications'
+    : embeddedProductShell && (ui.mode === 'arko' || ui.mode === 'harness') ? 'builtin:arko'
+    : !embeddedProductShell && (ui.mode === 'harness' || ui.mode === 'arko') ? `builtin:${ui.mode}`
+    : ui.mode === 'codex' ? 'codex'
+    : ui.mode === "source" && ui.selectedSource !== undefined ? (isArkmeSelfWorkspaceSource(ui.selectedSource) ? 'builtin:self' : arkmeSourceIdentityKey(ui.selectedSource))
+    : ui.mode === "bot" && ui.selectedBot !== undefined ? conversationBotVisibilityKey(ui.selectedBot)
+    : undefined
+  const directoryUnfocused = directory === 'root' && embeddedProductShell && !lockedDirectory
+    && ui.mode === 'arko-home'
   const builtinActivity = {
     harness: harnessActivity?.latestAtMillis ?? 0,
     arko: Math.max(arkoLatestAtMillis ?? 0, arkoDraft.activityAtMillis),
@@ -2303,9 +2311,12 @@ export function ArkmeNavigation({
       retry: () => { void localDirectoryPreferences.hydrate(currentAccountKey, true).catch(() => {}) },
     })
   }
+  const builtinDirectoryEntries: readonly BuiltinConversation[] = embeddedProductShell
+    ? ['self']
+    : (['harness', 'arko', 'self'] as const).filter(entry => entry !== 'harness' || showHarnessEntry)
   const orderedDirectoryRows = orderConversationDirectoryRows([
     ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, node: renderConversationDirectoryRow(row) })),
-    ...(['harness', 'arko', 'self'] as const).filter(entry => entry !== 'harness' || showHarnessEntry).map(entry => ({
+    ...builtinDirectoryEntries.map(entry => ({
       activeAtMillis: builtinActivity[entry], pinned: !!builtinPins[entry],
       node: <div key={`builtin:${entry}`} role="none" style={{ display: 'contents' }}>{renderBuiltinEntry(entry)}</div>,
     })),
@@ -2334,7 +2345,18 @@ export function ArkmeNavigation({
     aria-label={tr("Arkme 会话列表")}
     data-arkme-layout={embeddedProductShell ? 'product-directory' : undefined}
     data-arkme-directory-compact={compactDirectory && directory === 'root' ? 'true' : undefined}
+    data-arkme-directory-unfocused={directoryUnfocused ? 'true' : undefined}
   >
+    {directoryUnfocused && <style data-arkme-owned="directory-unfocused-style">{`
+      [data-arkme-directory-unfocused="true"] [data-arkme-home-tour-directory="root"] {
+        opacity: 0.86;
+        transition: opacity 150ms ease;
+      }
+      [data-arkme-directory-unfocused="true"]:hover [data-arkme-home-tour-directory="root"],
+      [data-arkme-directory-unfocused="true"]:focus-within [data-arkme-home-tour-directory="root"] {
+        opacity: 1;
+      }
+    `}</style>}
     {directory === 'send_to_self' && <header data-arkme-window-drag-region="conversation" style={styles.header}>
       <button data-arkme-feedback="neutral"
         type="button" style={styles.headerButton} aria-label={tr("返回 Arkme 会话列表")} title={tr("返回")}
@@ -2424,6 +2446,15 @@ export function ArkmeNavigation({
         active={active} selected={ui.mode === 'notifications'} onClick={showNotifications} summary={notificationSummary}
       />}
       {directory === 'root' && <>
+        {embeddedProductShell && authenticated && <ArkmeArkoRow
+          key="builtin:arko:pinned-top"
+          selected={activeDirectoryEntryId === undefined && (ui.mode === 'arko' || ui.mode === 'harness')}
+          displayName={arkoPresentationName(arkoProfile)}
+          {...(arkoLatestPreview === undefined ? {} : { latestPreview: arkoLatestPreview })}
+          {...(arkoLatestAtMillis === undefined ? {} : { latestAtMillis: arkoLatestAtMillis })}
+          pinned
+          onClick={showArko}
+        />}
         <ArkmeDirectoryWindow activeKey={activeConversationKey} revealKey={unreadJumpTarget?.key}>{pinnedDirectoryRows}</ArkmeDirectoryWindow>
         {authenticated && <ArkmeDSHBetaCommunityEntry onJoined={joinedDSHBetaCommunity} />}
         {authenticated && shouldShowOfficialContact(officialMembership, teamDirectory.items, teamPreferences) && <ArkmeOfficialAuthorRow

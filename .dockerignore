@@ -1,0 +1,17 @@
+# Keep Docker build context lean and deterministic for Dockerfile.web
+.git
+.gitignore
+.DS_Store
+node_modules
+lib
+dist
+coverage
+tests
+docs
+qa
+design-audit
+desktop-macos
+*.log
+*.tgz
+vitest*.mts
+tsconfig.harness-host.json

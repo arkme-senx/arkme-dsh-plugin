@@ -1,5 +1,7 @@
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,
   recallPolicyMenuItem, recallPolicyUpdatedText } from './ArkmeConversationRecall.js'
+import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
+import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { RECALL_UNAVAILABLE_MESSAGE, type RecallPolicyEvent, type RecallSnapshotTarget } from '../conversation-recall.js'
 import type { RecalledTimelineMessage } from '../unified-chat-timeline.js'
 import { RecordingFavorites } from './RecordingFavorites.js'
@@ -250,6 +252,7 @@ import {
   ArkmeMessageWithdrawalDialog, arkmeCanWithdrawTimelineMessage,
 } from './ArkmeMessageWithdrawalDialog.js'
 import { ArkmeArkoSurface } from './ArkmeArkoSurface.js'
+import { ArkmeArkoThreadPane } from './ArkmeArkoThreadPane.js'
 import { ArkmePrivateCallMenu } from './ArkmePrivateCallMenu.js'
 import { ArkmeLongArticleDialog } from './ArkmeLongArticleDialog.js'
 import { ArkmeRecordingSurface } from './ArkmeRecordingSurface.js'
@@ -1872,6 +1875,8 @@ export function ArkmeSurface({
 }: ArkmeSurfaceProps = {}) {
   const locale = useArkmeLocale()
   const displayTimeZone = useArkmeEffectiveTimeZone()
+  const desktopEngine = useDesktopDshEngine()
+  const extensionsRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
   const ui = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
   const notificationActivation = useSyncExternalStore(
     arkmeNotificationActivation.subscribe,
@@ -8392,10 +8397,10 @@ export function ArkmeSurface({
     : ui.mode === 'extensions' ? '市集'
     : ui.mode === 'notifications' ? '通知'
     : ui.mode === 'voiceprint' ? '声纹管理'
-    : ui.mode === 'arko' ? 'Arko'
+    : ui.mode === 'arko' || ui.mode === 'arko-home' ? 'Arko'
     : conversationBackdropVisible ? arkmeSourceDestinationLabel(selectedSource)
     : 'Arkme'
-  const arkoContentVisible = authView === 'content' && ui.mode === 'arko'
+  const arkoContentVisible = authView === 'content' && (ui.mode === 'arko' || ui.mode === 'arko-home')
   const utilityContentVisible = authView === 'content'
     && (ui.mode === 'statistics' || ui.mode === 'explore' || ui.mode === 'recordings' || ui.mode === 'recording-favorites' || ui.mode === 'arrangements' || ui.mode === 'recognized-speakers' || ui.mode === 'world' || ui.mode === 'search' || ui.mode === 'extensions' || ui.mode === 'notifications'
       || ui.mode === 'voiceprint' || ui.mode === 'calls')
@@ -8855,7 +8860,9 @@ export function ArkmeSurface({
                       disabled={messageActionBusy !== undefined}
                       onToggle={() => { timelineActions.current.toggleSelectedMessage(item) }}
                     />}
-                    <div style={{
+                    <div
+                      data-arkme-message-line={presentationIsMe && !isSharedRecordingCard ? 'self' : 'other'}
+                      style={{
                       ...styles.messageLine,
                       ...(activeSelectMode !== undefined && selectionAnchor === 'avatar' ? styles.messageLineSelectAvatarMode : {}),
                       ...(presentationIsMe && !isSharedRecordingCard ? styles.messageLineMe : {}),
@@ -9311,7 +9318,7 @@ export function ArkmeSurface({
         compact={compactNavigation}
         currentSessionId={currentSessionId}
       />}
-      {productChrome && authView === 'content' && (conversationBackdropVisible || ui.mode === 'arko') && <aside
+      {productChrome && authView === 'content' && (conversationBackdropVisible || ui.mode === 'arko' || ui.mode === 'arko-home') && <aside
         data-arkme-owned="directory-pane"
         style={{ ...styles.directoryPane, ...(compactNavigation ? styles.compactDirectoryPane : {}) }}
         aria-label={tr("Arkme 对话目录")}
@@ -9466,6 +9473,14 @@ export function ArkmeSurface({
                 },
               }}
             />
+            <ArkmeCloseButton
+              data-arkme-feedback="neutral"
+              data-arkme-exit-conversation="true"
+              type="button"
+              aria-label={tr('回到 Arko 首页')}
+              title={tr('回到 Arko 首页 (Esc)')}
+              onClick={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
+            />
           </div>}
           {shouldShowPrivateChatActions(authenticated, source?.kind) && <div style={{
             ...ARKME_CONVERSATION_HEADER_ACTIONS_STYLE,
@@ -9494,6 +9509,14 @@ export function ArkmeSurface({
               }}
             />
           </div>}
+          {authenticated && activeConversation && !selfWorkspaceSelected && <ArkmeCloseButton
+            data-arkme-feedback="neutral"
+            data-arkme-exit-conversation="true"
+            type="button"
+            aria-label={tr('回到 Arko 首页')}
+            title={tr('回到 Arko 首页 (Esc)')}
+            onClick={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
+          />}
         </header>}
         {activeConversation && !hideSyncWindow && recallPolicyOpen && canOpenRecallPolicy
           && (source?.kind === 'private_chat' || source?.kind === 'group_chat') && <ArkmeRecallPolicyPanel
@@ -9608,7 +9631,7 @@ export function ArkmeSurface({
               initialQueryRevision: ui.searchTarget.revision,
             })}
           /></div>
-          : ui.mode === 'extensions' ? <ArkmeMarketplace
+          : ui.mode === 'extensions' ? (extensionsRuntimeReady ? <ArkmeMarketplace
             displayMode="page"
             {...(currentSessionId === undefined ? {} : { currentSessionId })}
             {...(auth?.status !== 'authenticated' ? {} : { currentUserId: auth.userId })}
@@ -9620,9 +9643,24 @@ export function ArkmeSurface({
             onShareResolved={extensionId => { arkmeUi.showExtensionDetail(extensionId) }}
             onShareExit={() => { arkmeUi.dismissExtensionShare() }}
             onPrivateChatOpened={activateSource}
-          />
+          /> : <ArkmeDshEnginePanel
+            engine={desktopEngine}
+            onStart={desktopEngine.start}
+            onRestart={desktopEngine.restart}
+            onRepairSafeMode={desktopEngine.repairSafeMode}
+            onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
+          />)
           : ui.mode === 'voiceprint' ? <ArkmeVoiceprintSurface onBack={() => { arkmeUi.showRecordings() }} />
-          : ui.mode === 'arko' ? <ArkmeArkoSurface key={arkmeArkoSurfaceKey(auth)} />
+          : ui.mode === 'arko' && ui.arkoThreadSessionId !== undefined ? <ArkmeArkoThreadPane
+            key={`${arkmeArkoSurfaceKey(auth)}:thread:${ui.arkoThreadSessionId}`}
+            sessionId={ui.arkoThreadSessionId}
+            {...(ui.arkoThreadTitle === undefined ? {} : { title: ui.arkoThreadTitle })}
+          />
+          : ui.mode === 'arko' || ui.mode === 'arko-home' ? <ArkmeArkoSurface
+            key={arkmeArkoSurfaceKey(auth)}
+            homeMode={ui.mode === 'arko-home'}
+            visitRevision={ui.arkoHomeVisitRevision ?? 0}
+          />
           : botConversationVisible && ui.selectedBot !== undefined ? <ArkmeBotConversationSurface
             key={ui.selectedBot.botRef} bot={ui.selectedBot} onConversationActivity={bot => { arkmeUi.openBotConversation(bot) }} onDeleted={() => { arkmeUi.showHarness() }}
           />

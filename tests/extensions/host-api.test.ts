@@ -191,6 +191,48 @@ describe('marketplace Host BFF', () => {
     expect(persistentClientState).toHaveBeenCalledWith('ext-1', '1.0.0')
   })
 
+  it('delegates extension runtime invocations through injected invokers and fails loud when absent', async () => {
+    const persistentClientState = vi.fn(async () => ({
+      extension_id: 'ext-1', version: '1.0.0', mount: true, instance_key: 'inst-1', generation: 1,
+    }))
+    const invokePersistent = vi.fn(async () => ({ ok: 'persistent' }))
+    const invokeBundle = vi.fn(async () => ({ ok: 'bundle' }))
+
+    await expect(dispatchArkmeHostOperation(
+      {} as never,
+      'extensions.persistent.invoke',
+      { extensionId: 'ext-1', version: '1.0.0', method: 'read', args: { key: 'a' } },
+      undefined,
+      { persistentClientState } as never,
+    )).rejects.toMatchObject({ code: 'extension-runtime-unavailable', httpStatus: 503 })
+
+    await expect(dispatchArkmeHostOperation(
+      {} as never,
+      'extensions.bundle.invoke',
+      { packageName: '@example/weather', method: 'forecast', args: { city: 'SH' } },
+    )).rejects.toMatchObject({ code: 'extension-runtime-unavailable', httpStatus: 503 })
+
+    await expect(dispatchArkmeHostOperation(
+      {} as never,
+      'extensions.persistent.invoke',
+      { extensionId: 'ext-1', version: '1.0.0', method: 'read', args: { key: 'a' } },
+      undefined,
+      { persistentClientState } as never,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      { invokePersistent, invokeBundle },
+    )).resolves.toEqual({ ok: 'persistent' })
+    expect(invokePersistent).toHaveBeenCalledWith('ext-1', 'read', { key: 'a' })
+
+    await expect(dispatchArkmeHostOperation(
+      {} as never,
+      'extensions.bundle.invoke',
+      { packageName: '@example/weather', method: 'forecast', args: { city: 'SH' } },
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      { invokePersistent, invokeBundle },
+    )).resolves.toEqual({ ok: 'bundle' })
+    expect(invokeBundle).toHaveBeenCalledWith('@example/weather', 'forecast', { city: 'SH' })
+  })
+
   it('routes isolated Client failures to the exact installed extension owner', async () => {
     const reportClientFailure = vi.fn(async () => ({ handled: true, disabled: true }))
 

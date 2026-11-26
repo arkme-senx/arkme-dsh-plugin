@@ -35,7 +35,7 @@ describe('Arkme persistent client runtime', () => {
       await Promise.resolve()
     })
 
-    expect(arkmeUi.getSnapshot().mode).toBe('harness')
+    expect(arkmeUi.getSnapshot().mode).toBe('arko-home')
     expect(arkmeUi.getSnapshot().webLoginDialogOpen).toBeUndefined()
   })
 

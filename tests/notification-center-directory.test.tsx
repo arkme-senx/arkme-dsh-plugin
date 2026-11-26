@@ -52,9 +52,9 @@ let notices: ArkmeArrangementReminderEvent[]
 let stopTeamDirectory: (() => void) | undefined
 let stopOfficialMembership: (() => void) | undefined
 
-function Workspace({ showHarnessEntry = false }: { showHarnessEntry?: boolean } = {}) {
+function Workspace({ showHarnessEntry = false, embeddedProductShell = true }: { showHarnessEntry?: boolean; embeddedProductShell?: boolean } = {}) {
   const ui = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
-  return <><ArkmeNavigation embeddedProductShell showHarnessEntry={showHarnessEntry} />{ui.mode === 'notifications' && <ArkmeNotificationCenter />}</>
+  return <><ArkmeNavigation embeddedProductShell={embeddedProductShell} showHarnessEntry={showHarnessEntry} />{ui.mode === 'notifications' && <ArkmeNotificationCenter />}</>
 }
 
 function notificationRows() {
@@ -152,7 +152,8 @@ describe('notification directory stability', () => {
   it.each(['self', 'arko', 'harness'] as const)('offers builtin %s preview and pin without removal, restores pin and isolates accounts', async entry => {
     const data = new Map<string, string>()
     Object.assign(window, { localStorage: { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value) } } })
-    await act(async () => { renderer = create(<Workspace showHarnessEntry />) })
+    const embeddedProductShell = entry === 'self'
+    await act(async () => { renderer = create(<Workspace showHarnessEntry embeddedProductShell={embeddedProductShell} />) })
     const row = () => renderer!.root.findByProps({ 'data-arkme-builtin-entry': entry })
     const context = () => row().props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 40, clientY: 60,
       currentTarget: { focus() {}, getBoundingClientRect: () => ({ left: 20, top: 40 }) } })
@@ -168,10 +169,11 @@ describe('notification directory stability', () => {
     expect(mocks.callArkme).toHaveBeenCalledWith('directory.preferences.set', {
       accountKey: 'test:7001', entries: { [`builtin:${entry}`]: { pinned: true, pinnedAt: expect.any(Number) } },
     }, expect.any(AbortSignal))
-    expect(orderedEntries().slice(0, 2)).toEqual(['置顶对话', entry])
+    const expectedPinnedPrefix = embeddedProductShell ? ['arko', '置顶对话', entry] : ['置顶对话', entry]
+    expect(orderedEntries().slice(0, expectedPinnedPrefix.length)).toEqual(expectedPinnedPrefix)
     expect(arkmeUi.getViewSnapshot()).toBe(before)
-    await act(async () => { renderer!.unmount(); renderer = create(<Workspace showHarnessEntry />) })
-    expect(orderedEntries().slice(0, 2)).toEqual(['置顶对话', entry])
+    await act(async () => { renderer!.unmount(); renderer = create(<Workspace showHarnessEntry embeddedProductShell={embeddedProductShell} />) })
+    expect(orderedEntries().slice(0, expectedPinnedPrefix.length)).toEqual(expectedPinnedPrefix)
     await act(async () => context())
     await act(async () => menu().findByProps({ 'aria-label': '取消置顶' }).props.onClick())
     expect(builtinDirectoryPreferences.read('test:7001')[entry]).toBeUndefined()

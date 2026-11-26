@@ -5,6 +5,7 @@ import type { ArkmeDesktopQuarantineStatus } from '../extensions/desktop-quarant
 import { useAskDsh } from './use-ask-dsh.js'
 import { copyText } from './clipboard-text.js'
 import { callArkme } from './api.js'
+import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { parseArkmeDesktopQuarantineStatus } from './desktop-quarantine-status.js'
 
@@ -73,6 +74,7 @@ export function ArkmeExtensionRecoveryNotice({
   })
 
   useEffect(() => {
+    if (request === defaultRequest && isArkmeWebRuntimeMode()) return
     let active = true
     void request('extensions.quarantine.status').then(value => {
       if (active) setStatus(parseArkmeDesktopQuarantineStatus(value))

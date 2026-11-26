@@ -115,6 +115,7 @@ export interface DshRemoteStatus {
   connected: boolean
   accountId?: string
   desktopRef?: string
+  displayName?: string
   runtimeRef?: string
   hostGeneration: number
   capabilities: DshRemoteCapability[]

@@ -49,6 +49,34 @@ export interface LocalSessionAccess {
   execution: 'current' | 'peer' | 'unclaimed' | 'transferring'
   submit: 'direct' | 'route-or-handoff' | 'handoff'
 }
+export interface DshAccountDesktopWorkspace {
+  workspaceRef: string
+  title: string
+  path?: string
+}
+
+export interface DshAccountDesktop {
+  runtimeRef: string
+  desktopRef: string
+  desktopName: string
+  runtimeName: string
+  platform?: string
+  presence: 'online' | 'offline' | 'unknown'
+  online: boolean
+  local: boolean
+  sameDesktop: boolean
+  capabilities: string[]
+  defaultWorkspaceRef?: string
+  workspaces: DshAccountDesktopWorkspace[]
+}
+
+export interface DshAccountDesktopList {
+  contractVersion: 1
+  localRuntimeRef?: string
+  localDesktopName?: string
+  items: DshAccountDesktop[]
+}
+
 export interface DshAccountSessionPage {
   contractVersion: 1
   /** Opt-in authoritative tombstones are present, including their row versions. */

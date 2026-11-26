@@ -12,6 +12,9 @@ try {
   if (error?.code !== 'ENOENT') throw error
 }
 
-await Promise.all(entries
-  .filter(entry => entry.isFile() && (entry.name.endsWith('.js') || entry.name.endsWith('.js.map')))
-  .map(entry => rm(join(outputDirectory, entry.name), { force: true })))
+await Promise.all([
+  ...entries
+    .filter(entry => entry.isFile() && (entry.name.endsWith('.js') || entry.name.endsWith('.js.map')))
+    .map(entry => rm(join(outputDirectory, entry.name), { force: true })),
+  rm(join(outputDirectory, 'standalone-chunks'), { recursive: true, force: true }),
+])

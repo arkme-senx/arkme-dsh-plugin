@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import type { DshPublicApiProxyLike } from './api-proxy-adapter.js'
 import { snapshotDshHistoryEntry } from './dsh-event-contract.js'
 import { DshRemoteError } from './errors.js'
+import { EMPTY_DSH_UPLINK } from './native-transport.js'
 
 /** Keep the adapter checked against the supported DSH public Host contract. */
 export interface DshGatewayLike extends Pick<TypertGateway, 'invoke' | 'stream'> {
@@ -14,7 +15,7 @@ export interface DshGatewayLike extends Pick<TypertGateway, 'invoke' | 'stream'>
 export interface DshConnectionLike {
   createSharedFetchHandler(channel: '/api'): Pick<ConnectionFetchHandler, 'fetch'>
 }
-export const EMPTY_DSH_UPLINK: AsyncIterable<never> = { async *[Symbol.asyncIterator]() {} }
+export { EMPTY_DSH_UPLINK }
 type Frame = { rpcId: string; payload: Record<string, unknown> }
 type RecordValue = Record<string, unknown>
 type Sessions = NonNullable<DshPublicApiProxyLike['sessions']>

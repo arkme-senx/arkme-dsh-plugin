@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type Keyboard
 import { AccountModelsPanel } from './AccountModelsPanel.js'
 import { ModelHubPanel, type ModelHubPanelExternalModal, type ModelHubPanelSummary } from './ModelHubPanel.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { callArkme } from './api.js'
 import { formatAiPoints, type ArkmeAiPointsAccount } from '../ai-points.js'
 import { tr, useArkmeLocale } from './locale.js'
@@ -141,6 +142,7 @@ function ModelSettings({
   onOpenUsageAndPoints?: () => void
 }) {
   const id = useId()
+  const webMode = isArkmeWebRuntimeMode()
   const [tab, setTab] = useState<PrimaryModelTab>(() => normalizePrimaryTab(initialTab))
   const [accountVisited, setAccountVisited] = useState(
     initialTab === 'preferences' || initialTab === 'usage' || initialTab === 'custom',
@@ -185,7 +187,6 @@ function ModelSettings({
     if (kind === 'custom') setAccountVisited(true)
     setExternalModal(prev => ({ kind, seq: (prev?.seq ?? 0) + 1 }))
   }
-
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
     event.preventDefault()
@@ -212,16 +213,49 @@ function ModelSettings({
         }}
       >
         <summary>{tr('高级 / 本机模型配置')}</summary>
-        <p className="arkme-model-settings-scope">
-          {tr('本机高级配置 · 保留原有提供方与密钥；需要跨场景使用时，请在上方绑定本机连接器。')}
-        </p>
-        {nativeExpanded && (
-          <iframe
-            title={tr('自提供模型配置')}
-            src={`${ARKME_HARNESS_EMBED_PATH}?arkme-harness-embed=1&${HARNESS_MODELS_SETTINGS_QUERY}=1`}
-            data-arkme-account-scope={scope}
-            className="arkme-model-settings-frame"
-          />
+        {webMode ? (
+          <div
+            data-arkme-web-native-models-hint="true"
+            style={{
+              padding: '12px 14px',
+              borderRadius: 10,
+              border: '1px solid var(--dsw-alias-border-l2)',
+              background: 'var(--dsw-alias-bg-layer-1)',
+              fontSize: 13,
+              lineHeight: '20px',
+              color: 'var(--dsw-alias-label-secondary)',
+            }}
+          >
+            <p style={{ margin: 0 }}>{tr('本机高级模型连接器需在即我桌面端（DSH 引擎）中配置；上方账号级自提供模型与使用偏好在云端网页版可直接管理。')}</p>
+            <a
+              href="https://jiwo.cc/download"
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{
+                display: 'inline-block',
+                marginTop: 8,
+                color: 'var(--dsw-alias-state-business-primary)',
+                fontWeight: 500,
+                textDecoration: 'none',
+              }}
+            >
+              {tr('下载即我桌面端 →')}
+            </a>
+          </div>
+        ) : (
+          <>
+            <p className="arkme-model-settings-scope">
+              {tr('本机高级配置 · 保留原有提供方与密钥；需要跨场景使用时，请在上方绑定本机连接器。')}
+            </p>
+            {nativeExpanded && (
+              <iframe
+                title={tr('自提供模型配置')}
+                src={`${ARKME_HARNESS_EMBED_PATH}?arkme-harness-embed=1&${HARNESS_MODELS_SETTINGS_QUERY}=1`}
+                data-arkme-account-scope={scope}
+                className="arkme-model-settings-frame"
+              />
+            )}
+          </>
         )}
       </details>
     </div>

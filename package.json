@@ -106,6 +106,7 @@
     "bundle": "node scripts/clean-bundle.mjs && tsdown && node scripts/build-local-session-profile.mjs && node scripts/verify-executable-entrypoints.mjs",
     "typecheck": "tsc --project tsconfig.json --noEmit",
     "test": "vitest run",
+    "start:web": "node lib/standalone-core.js --web --port 4173",
     "pack:runtime": "node scripts/build-runtime-artifact.mjs",
     "verify:call-assets": "node scripts/verify-call-assets.mjs",
     "verify:windows-credential-helper": "node scripts/verify-windows-credential-helper.mjs",

@@ -10,10 +10,12 @@ import { arkmeCanInlineLocalFile, arkmeNormalizedFileMimeType, arkmePickedFileKi
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
 import type { ArkmePluginResponse, ArkmeUploadedAsset } from './types.js'
 import { MAX_SELF_ROLE_AVATAR_BYTES } from './self-role-avatar-store.js'
+import { isOriginTrusted } from './web-cookie-session-store.js'
 
 export interface ArkmeRichMediaRouteOptions {
   expectedPort: number
   allowNonLoopback: boolean
+  allowedOrigins?: readonly string[]
   temporaryDirectory: string
   maxUploadBytes: number
   requestTimeoutMs?: number
@@ -28,12 +30,11 @@ function assertLocalRequest(req: IncomingMessage, options: ArkmeRichMediaRouteOp
     throw new ArkmePluginError('loopback-required', 'Arkme 插件仅允许本机访问', false, 403)
   }
   if (req.headers.origin === undefined) return
-  let origin: URL
-  try { origin = new URL(req.headers.origin) } catch (error) {
-    throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403, { cause: error })
+  const trust = isOriginTrusted(req.headers.origin, req.headers.host, options)
+  if (trust === 'invalid') {
+    throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403)
   }
-  const port = origin.port === '' ? (origin.protocol === 'https:' ? 443 : 80) : Number(origin.port)
-  if (!['127.0.0.1', 'localhost'].includes(origin.hostname) || port !== options.expectedPort) {
+  if (trust === 'rejected') {
     throw new ArkmePluginError('origin-rejected', '请求来源不受信任', false, 403)
   }
 }

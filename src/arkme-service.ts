@@ -7,6 +7,7 @@ import { WorldSoundService } from './services/world-sound-service.js'
 import { WorldSuggestionsService } from './services/world-suggestions-service.js'
 import { AccountModelService } from './services/account-model-service.js'
 import { ModelHubService } from './services/model-hub-service.js'
+import { AppearanceThemeService } from './services/appearance-theme-service.js'
 import { WorldSubscriptionService } from './services/world-subscription-service.js'
 import { WorldPublicationService } from './services/world-publication-service.js'
 import{readSelectedTextNoteQuote}from'./selected-text-note.js'
@@ -1039,7 +1040,7 @@ export class ArkmeService {
 withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,userId,persist),
       upload: (refs, signal) => this.filesOwner().uploadRefs(refs, signal),
       project: (raw, userId) => this.media.richContentBlocks(raw, userId),
-    })
+    }, (userId, chatSessionUid) => this.source.chatDirectorySourceKey(userId, chatSessionUid))
     this.memory = new MemoryService(this.runtime)
     this.commonGroups = new CommonGroupService(this.runtime, this.source)
     this.group = new GroupService(this.runtime, this.source, this.profile, {
@@ -2123,8 +2124,78 @@ recordingAnalysisV1: true,
     return await this.arko.arkoEnsureSession(signal)
   }
 
-  async arkoCreateSession(signal?: AbortSignal): Promise<ArkmeArkoSession> {
-    return await this.arko.arkoCreateSession(signal)
+  async arkoCreateSession(signal?: AbortSignal, options?: { thread?: boolean }): Promise<ArkmeArkoSession> {
+    return await this.arko.arkoCreateSession(signal, options)
+  }
+
+  async arkoConversationsList(offset = 0, limit = 30, signal?: AbortSignal): Promise<import('./types.js').ArkmeArkoConversationPage> {
+    return await this.arko.arkoConversationsList(offset, limit, signal)
+  }
+
+  async arkoConversationRename(sessionId: number, title: string, signal?: AbortSignal): Promise<{ sessionId: number; title: string }> {
+    return await this.arko.arkoConversationRename(sessionId, title, signal)
+  }
+
+  async arkoConversationDelete(sessionId: number, signal?: AbortSignal): Promise<{ sessionId: number; deleted: true }> {
+    return await this.arko.arkoConversationDelete(sessionId, signal)
+  }
+
+  async arkoConversationPresence(sessionId: number, viewing: boolean, signal?: AbortSignal): Promise<{ ok: true }> {
+    return await this.arko.arkoConversationPresence(sessionId, viewing, signal)
+  }
+
+  async arkoConversationsMarkRead(sessionIds: readonly number[], signal?: AbortSignal): Promise<{ sessionIds: number[] }> {
+    return await this.arko.arkoConversationsMarkRead(sessionIds, signal)
+  }
+
+  async arkoSubmitClientAction(input: {
+    sessionId: number
+    assistantMsgId: number
+    runUid: string
+    actionUid: string
+    resultUid?: string
+    toolCallId: string
+    toolName: string
+    clientActionKind: string
+    clientResult: Record<string, unknown>
+  }, signal?: AbortSignal): Promise<{ ok: true }> {
+    return await this.arko.arkoSubmitClientAction(input, signal)
+  }
+
+  async createAppearanceThemeShare(
+    theme: Record<string, unknown>,
+    cardLayout?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<import('./types.js').ArkmeAppearanceThemeShareLink> {
+    return await new AppearanceThemeService(this.runtime).createShare(theme, cardLayout, signal)
+  }
+
+  async resolveAppearanceThemeShare(
+    sid: string,
+    signal?: AbortSignal,
+  ): Promise<import('./types.js').ArkmeAppearanceThemeShareDetail> {
+    return await new AppearanceThemeService(this.runtime).resolveShare(sid, signal)
+  }
+
+  async queryAppearanceThemeMarket(
+    options: { limit?: number; beforeAt?: number; afterUid?: string; userId?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<import('./types.js').ArkmeAppearanceThemeMarketPage> {
+    return await new AppearanceThemeService(this.runtime).queryMarket(options, signal)
+  }
+
+  async publishAppearanceThemeMarket(input: {
+    shareSid: string
+    name: string
+    theme: Record<string, unknown>
+    cardLayout?: Record<string, unknown> | null
+    caption?: string
+  }, signal?: AbortSignal): Promise<{ created: boolean; state: 'published' | 'pending' | 'rejected'; recordUid?: string }> {
+    return await new AppearanceThemeService(this.runtime).publishMarket(input, signal)
+  }
+
+  async unpublishAppearanceThemeMarket(recordUid: string, signal?: AbortSignal): Promise<{ ok: true }> {
+    return await new AppearanceThemeService(this.runtime).unpublishMarket(recordUid, signal)
   }
 
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
@@ -2151,7 +2222,7 @@ recordingAnalysisV1: true,
   async arkoMessages(query: ArkmeArkoHistoryQuery = {}, signal?: AbortSignal) {
     const { userId } = await this.runtime.requireSession()
     const page = await this.arko.arkoMessages(query, signal)
-    if (!query.cursor && !query.role && query.startAtMillis === undefined && query.endAtMillis === undefined && query.direction !== 'asc') {
+    if (!query.cursor && !query.role && query.startAtMillis === undefined && query.endAtMillis === undefined && query.direction !== 'asc' && query.lane !== 'session' && query.sessionId === undefined) {
       if ((await this.runtime.requireSession()).userId !== userId) throw new ArkmePluginError('arko-account-changed', '账号已切换，请重新读取', false, 409)
       const latest = page.items.find(item => item.text.trim() !== '' || item.contentBlocks?.length)
       if (latest) void this.directory.rememberSpecial({ arkoPreview: { text: latest.text.trim() || '[图片]', createdAtMillis: latest.createdAtMillis } }, userId).catch(() => undefined)

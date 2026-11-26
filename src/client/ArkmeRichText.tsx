@@ -7,6 +7,9 @@ import { ArkmeLinkText, type ArkmeLinkLabelMode, type ArkmeLinkRenderer } from '
 import { arkmeHashTagRanges } from '../hashtag.js'
 import { arkmeUi } from './ui-controller.js'
 import { ArkmeReadReceiptIcon, ARKME_READ_RECEIPT_ICON_SIZE } from './ArkmeReadReceiptIcon.js'
+import { parseAppearanceThemeShareLink } from '../appearance-theme.js'
+import { arkmeAppearanceThemeStore } from './appearance-theme-store.js'
+import { ArkmeThemeShareCard } from './ArkmeThemePreviewCard.js'
 
 const emojiInlineStyle: CSSProperties = { display: 'inline-block', width: 22, height: 22, objectFit: 'contain', verticalAlign: '-6px' }
 
@@ -285,6 +288,19 @@ export function ArkmeRichText({
           />
           : run.text}</Fragment>
     })
+  }
+  const themeShare = presentation === 'body' ? parseAppearanceThemeShareLink(text) : undefined
+  if (themeShare !== undefined) {
+    return <span onCopy={copyArkmeRichText} style={{ display: 'block' }}>
+      {themeShare.caption !== '' && <span style={{ display: 'block', marginBottom: 4 }}>{renderText(themeShare.caption, 0)}</span>}
+      <ArkmeThemeShareCard
+        sid={themeShare.sid}
+        onOpenSettingsEditor={theme => {
+          arkmeAppearanceThemeStore.stageCustomizeTheme(theme)
+          arkmeUi.openDshSettings('arkme-appearance')
+        }}
+      />
+    </span>
   }
   return <span onCopy={copyArkmeRichText}><ArkmeLinkText
     text={text}

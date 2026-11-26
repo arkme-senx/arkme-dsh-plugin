@@ -31,6 +31,7 @@ import { recordOwnerId } from './record-owner-id.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { readDirectoryPage } from './directory-reader.js'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
+import { isOriginTrusted } from './web-cookie-session-store.js'
 import { ArkmeDirectMessageAdmissionError } from './services/direct-message-admission-service.js'
 import { isArkmeBotAvatarRef } from './bot-avatar-ref.js'
 import { ArkmePluginUpdateError, ArkmePluginUpdateManager } from './plugin-update.js'
@@ -55,8 +56,6 @@ import type { ArkmeOwnedExtensionInventory } from './extensions/owned-inventory.
 import type { ArkmeDesktopExtensionQuarantine } from './extensions/desktop-quarantine.js'
 import type { ArkmeExtensionCatalogItem, ArkmeExtensionCatalogPage, ArkmeExtensionCatalogSort } from './extensions/types.js'
 import { effectiveExtensionPublisherRole } from './extensions/publisher-role.js'
-import { invokePersistentArkmeExtension } from './extensions/persistent-runtime.js'
-import { invokeArkmeBundle } from './extensions/bundle-runtime.js'
 import { DshRemoteError } from './dsh-remote/errors.js'
 import type { DshRemoteHostFacade } from './dsh-remote/types.js'
 import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
@@ -940,10 +939,16 @@ function captchaParam(params: Record<string, unknown>): ArkmeCaptchaResult {
   }
 }
 
+export interface ArkmeExtensionRuntimeInvoker {
+  invokePersistent(extensionId: string, method: string, args: unknown): Promise<unknown>
+  invokeBundle(packageName: string, method: string, args: unknown): Promise<unknown>
+}
+
 export interface ArkmeHostApiOptions {
   localRecorder?: LocalRecorderOwner
   expectedPort: number
   allowNonLoopback: boolean
+  allowedOrigins?: readonly string[]
   migrationManager?: AppMigrationManager
   updateManager?: Pick<
     ArkmePluginUpdateManager,
@@ -952,6 +957,7 @@ export interface ArkmeHostApiOptions {
   extensionManager?: () => ArkmeExtensionManager | undefined
   extensionInstallTasks?: () => ArkmeExtensionInstallTasks | undefined
   ownedExtensionInventory?: () => ArkmeOwnedExtensionInventory | undefined
+  extensionRuntime?: ArkmeExtensionRuntimeInvoker
   accountSessions?: () => DshAccountSessions | undefined
   remoteHost?: () => DshRemoteHostFacade | undefined
   remoteUnavailableReason?: () => string
@@ -1003,14 +1009,11 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       }
       const origin = req.headers.origin
       if (origin !== undefined) {
-        let parsed: URL
-        try {
-          parsed = new URL(origin)
-        } catch (error) {
-          throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403, { cause: error })
+        const trust = isOriginTrusted(origin, req.headers.host, options)
+        if (trust === 'invalid') {
+          throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403)
         }
-        const port = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port)
-        if (!['127.0.0.1', 'localhost'].includes(parsed.hostname) || port !== options.expectedPort) {
+        if (trust === 'rejected') {
           throw new ArkmePluginError('origin-rejected', '请求来源不受信任', false, 403)
         }
       }
@@ -1170,6 +1173,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         options.teamCodex,
         options.migrationManager,
         options.miniAppDesktopRuntime,
+        options.extensionRuntime,
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1227,6 +1231,7 @@ export async function dispatchArkmeHostOperation(
   teamCodex?: TeamCodexService,
   migrationManager?: AppMigrationManager,
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime,
+  extensionRuntime?: ArkmeExtensionRuntimeInvoker,
 ): Promise<unknown> {
   if (operation.startsWith('device.lock.') && Object.keys(params).length !== 0) throw new ArkmePluginError('invalid-params', '锁定操作不接受验证结果或额外参数', false, 400)
   if (operation === 'explore.settings') return service.exploreSettings(params.module, requestSignal, {part:params.part,expectedAccountScope:params.expectedAccountScope})
@@ -1468,11 +1473,13 @@ export async function dispatchArkmeHostOperation(
       })),
       requestSignal,
     )
+    case 'remote.desktops.list':
     case 'remote.session.native':
     case 'remote.sessions.list':
     case 'remote.session.read':
     case 'remote.session.command': {
       if (!accountSessions) throw new ArkmePluginError('capability-unsupported', '当前运行环境不支持账号会话', false)
+      if (operation === 'remote.desktops.list') return await accountSessions.listDesktops(requestSignal)
       if (operation === 'remote.session.native') return await accountSessions.native(params, requestSignal)
       if (operation === 'remote.sessions.list') return await accountSessions.list(params, requestSignal)
       if (operation === 'remote.session.read') return await accountSessions.read(params, requestSignal)
@@ -2278,7 +2285,69 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'arko.local-mark.list': return await service.arkoLocalMarks(stringParam(params, 'sourceRef'), stringListParam(params, 'markRefs'), requestSignal)
     case 'arko.local-mark.change': return await service.changeArkoLocalMark(stringParam(params, 'sourceRef'), stringParam(params, 'markRef'), params.change as import('./message-annotations.js').MessageUnderlineChange, requestSignal)
     case 'arko.session': return await service.arkoEnsureSession()
-    case 'arko.new-session': return await service.arkoCreateSession()
+    case 'arko.new-session': return await service.arkoCreateSession(requestSignal, params.thread === true ? { thread: true } : undefined)
+    case 'arko.conversations.list': return await service.arkoConversationsList(
+      numberParam(params, 'offset', 0),
+      numberParam(params, 'limit', 30),
+      requestSignal,
+    )
+    case 'arko.conversations.rename': return await service.arkoConversationRename(
+      numberParam(params, 'sessionId', 0),
+      stringParam(params, 'title'),
+      requestSignal,
+    )
+    case 'arko.conversations.delete': return await service.arkoConversationDelete(
+      numberParam(params, 'sessionId', 0),
+      requestSignal,
+    )
+    case 'arko.conversations.presence': return await service.arkoConversationPresence(
+      numberParam(params, 'sessionId', 0),
+      params.viewing === true,
+      requestSignal,
+    )
+    case 'arko.conversations.mark-read': {
+      const ids = Array.isArray(params.sessionIds)
+        ? params.sessionIds.filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+        : []
+      return await service.arkoConversationsMarkRead(ids, requestSignal)
+    }
+    case 'arko.client-action.submit': return await service.arkoSubmitClientAction({
+      sessionId: numberParam(params, 'sessionId', 0),
+      assistantMsgId: numberParam(params, 'assistantMsgId', 0),
+      runUid: stringParam(params, 'runUid'),
+      actionUid: stringParam(params, 'actionUid'),
+      ...(typeof params.resultUid === 'string' && params.resultUid.trim() !== '' ? { resultUid: params.resultUid.trim() } : {}),
+      toolCallId: stringParam(params, 'toolCallId'),
+      toolName: stringParam(params, 'toolName'),
+      clientActionKind: stringParam(params, 'clientActionKind'),
+      clientResult: (params.clientResult && typeof params.clientResult === 'object' ? params.clientResult : {}) as Record<string, unknown>,
+    }, requestSignal)
+    case 'appearance.theme.share.create': return await service.createAppearanceThemeShare(
+      (params.theme && typeof params.theme === 'object' ? params.theme : {}) as Record<string, unknown>,
+      params.cardLayout && typeof params.cardLayout === 'object' ? (params.cardLayout as Record<string, unknown>) : undefined,
+      requestSignal,
+    )
+    case 'appearance.theme.share.resolve': return await service.resolveAppearanceThemeShare(
+      stringParam(params, 'sid'),
+      requestSignal,
+    )
+    case 'appearance.theme.market.query': return await service.queryAppearanceThemeMarket({
+      ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+      ...(typeof params.beforeAt === 'number' ? { beforeAt: params.beforeAt } : {}),
+      ...(typeof params.afterUid === 'string' ? { afterUid: params.afterUid } : {}),
+      ...(typeof params.userId === 'number' ? { userId: params.userId } : {}),
+    }, requestSignal)
+    case 'appearance.theme.market.publish': return await service.publishAppearanceThemeMarket({
+      shareSid: stringParam(params, 'shareSid'),
+      name: stringParam(params, 'name'),
+      theme: (params.theme && typeof params.theme === 'object' ? params.theme : {}) as Record<string, unknown>,
+      cardLayout: params.cardLayout && typeof params.cardLayout === 'object' ? (params.cardLayout as Record<string, unknown>) : null,
+      ...(typeof params.caption === 'string' ? { caption: params.caption } : {}),
+    }, requestSignal)
+    case 'appearance.theme.market.unpublish': return await service.unpublishAppearanceThemeMarket(
+      stringParam(params, 'recordUid'),
+      requestSignal,
+    )
     case 'arko.models': return await service.arkoModelCatalog()
     case 'arko.model.activate': return await service.arkoActivateModel(stringParam(params, 'routeKey'))
     case 'arko.lifecycle.query': return await service.arkoLifecycle(stringListParam(params, 'messageRefs'), requestSignal)
@@ -2289,14 +2358,21 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'arko.timeline.cache': return (await service.arkoTimelineCache(stringParam(params, 'accountScope'), params?.value as import('./arko-timeline-contract.js').ArkmeArkoTimelineCache | undefined)) ?? null
     case 'arko.messages': return await service.arkoMessages(arkoHistoryQueryParams(params), requestSignal)
     case 'arko.search': return await service.arkoSearch({ ...arkoHistoryQueryParams(params), keyword: stringParam(params, 'keyword') }, requestSignal)
-    case 'arko.context': return await service.arkoContext({ messageRef: stringParam(params, 'messageRef'),
-      before: numberParam(params, 'before', 20), after: numberParam(params, 'after', 20) }, requestSignal)
+    case 'arko.context': return await service.arkoContext({
+      messageRef: stringParam(params, 'messageRef'),
+      before: numberParam(params, 'before', 20),
+      after: numberParam(params, 'after', 20),
+      ...(params.lane === 'main' || params.lane === 'session' ? { lane: params.lane } : {}),
+    }, requestSignal)
     case 'arko.export': return await service.arkoExport(requestSignal)
-    case 'arko.history': return await service.arkoHistoryPage(
-      numberParam(params, 'limit', 50),
-      numberParam(params, 'offset', 0),
-      requestSignal,
-    )
+    case 'arko.history': {
+      const limit = numberParam(params, 'limit', 50)
+      const offset = numberParam(params, 'offset', 0)
+      const sessionId = optionalPositiveIntegerParam(params, 'sessionId')
+      return sessionId === undefined
+        ? await service.arkoHistoryPage(limit, offset, requestSignal)
+        : await service.arkoHistoryPage(limit, offset, requestSignal, sessionId)
+    }
     case 'arko.ask': {
       if (params.imageFileRefs !== undefined && (!Array.isArray(params.imageFileRefs)
         || params.imageFileRefs.some(ref => typeof ref !== 'string'))) {
@@ -3813,9 +3889,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       if (!state.mount) {
         throw new ArkmePluginError('extension-runtime-unavailable', '插件不可用，请重启 DSH 后重试', false, 409)
       }
-      return await invokePersistentArkmeExtension(extensionId, stringParam(params, 'method'), params.args)
+      return await requireExtensionRuntime(extensionRuntime).invokePersistent(extensionId, stringParam(params, 'method'), params.args)
     }
-    case 'extensions.bundle.invoke': return await invokeArkmeBundle(
+    case 'extensions.bundle.invoke': return await requireExtensionRuntime(extensionRuntime).invokeBundle(
       stringParam(params, 'packageName'),
       stringParam(params, 'method'),
       params.args,
@@ -3874,6 +3950,13 @@ function requireExtensionManager(manager: ArkmeExtensionManager | undefined): Ar
   return manager
 }
 
+function requireExtensionRuntime(runtime: ArkmeExtensionRuntimeInvoker | undefined): ArkmeExtensionRuntimeInvoker {
+  if (runtime === undefined) {
+    throw new ArkmePluginError('extension-runtime-unavailable', '当前 DSH 未加载扩展执行运行时', false, 503)
+  }
+  return runtime
+}
+
 function requireDesktopQuarantine(
   quarantine: Pick<ArkmeDesktopExtensionQuarantine, 'status' | 'dismiss' | 'reenable' | 'health'> | undefined,
 ): Pick<ArkmeDesktopExtensionQuarantine, 'status' | 'dismiss' | 'reenable' | 'health'> {
@@ -3917,13 +4000,13 @@ function longArticleImagesParam(params: Record<string, unknown>): import('./type
 
 function arkoHistoryQueryParams(params: Record<string, unknown> | undefined): ArkmeArkoHistoryQuery {
   const result: ArkmeArkoHistoryQuery = {}
-  for (const key of ['cursor', 'direction', 'role'] as const) {
+  for (const key of ['cursor', 'direction', 'role', 'lane'] as const) {
     const value = params?.[key]
     if (value === undefined) continue
     if (typeof value !== 'string') throw new ArkmePluginError('arko-history-invalid', '历史查询参数无效', false, 400)
     Object.assign(result, { [key]: value })
   }
-  for (const key of ['limit', 'startAtMillis', 'endAtMillis'] as const) {
+  for (const key of ['limit', 'startAtMillis', 'endAtMillis', 'sessionId'] as const) {
     const value = params?.[key]
     if (value === undefined) continue
     if (typeof value !== 'number') throw new ArkmePluginError('arko-history-invalid', '历史查询参数无效', false, 400)
