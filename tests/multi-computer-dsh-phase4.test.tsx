@@ -147,11 +147,11 @@ describe('Phase 4 — Multi-Computer DSH Naming & Direct Selection', () => {
     expect(trigger?.textContent).toContain('Tison的MacBook Pro')
     expect(trigger?.textContent).toContain('本机')
 
-    // Open menu and verify all computers are clearly listed with names & statuses
+    // Open menu and verify local + online computers are listed while offline historical peers are hidden
     act(() => { trigger?.click() })
     expect(el.textContent).toContain('Tison的MacBook Pro')
     expect(el.textContent).toContain('办公室 Mac Studio')
-    expect(el.textContent).toContain('家里 Windows')
+    expect(el.textContent).not.toContain('家里 Windows')
 
     // Selecting an online remote computer updates destination directly (does not force-navigate away)
     const remoteOption = el.querySelector<HTMLButtonElement>('[data-arkme-arko-dest-option="remote:rt-studio"]')

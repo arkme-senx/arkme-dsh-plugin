@@ -1833,8 +1833,7 @@ export function ArkmeNavigation({
   }
   const showContactAdd = () => { activateNativeEntry(); arkmeUi.showContactAdd(); onActivateSurface?.() }
   const showArko = () => {
-    activateNativeEntry()
-    arkmeUi.showArko()
+    activateNativeEntry(); arkmeUi.showArko()
     if (arkoNavPreferencesStore.getMode() === 'sidebar') {
       arkmeUi.openArkoDirectory()
     }
