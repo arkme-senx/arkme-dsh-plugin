@@ -105,3 +105,70 @@ jobs:
           ARKME_RELEASE_NOTES: Arkme plugin pre-release run ${{ github.run_number }}
           ARKME_RUNTIME_ARTIFACT_DIR: trusted-runtime-artifact
         run: node scripts/publish-runtime-artifact.mjs
+
+  notify-start:
+    name: 通知测试构建开始
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: pre-release
+    permissions:
+      contents: read
+    steps:
+      - name: 检出受保护的通知脚本
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: 发送测试构建开始通知
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          ARKME_CI_ENV: pre-release
+          ARKME_BUILD_CREATOR: ${{ github.actor }}
+          ARKME_BUILD_WEBHOOK_URL: ${{ secrets.ARKME_BUILD_WEBHOOK_URL }}
+          ARKME_BUILD_WEBHOOK_TOKEN: ${{ secrets.ARKME_BUILD_WEBHOOK_TOKEN }}
+          ARKME_BUILD_WEBHOOK_SUBJECT_UID: ${{ secrets.ARKME_BUILD_WEBHOOK_SUBJECT_UID }}
+        run: |
+          if [ -f .github/scripts/notify-plugin-build.mjs ]; then
+            node .github/scripts/notify-plugin-build.mjs start
+          fi
+
+  notify-finish:
+    name: 通知测试构建结果
+    needs: [tests, build-runtime, publish-runtime]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: pre-release
+    permissions:
+      contents: read
+    steps:
+      - name: 检出受保护的通知脚本
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: 发送测试构建结果通知
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          ARKME_CI_ENV: pre-release
+          ARKME_BUILD_CREATOR: ${{ github.actor }}
+          ARKME_TESTS_RESULT: ${{ needs.tests.result }}
+          ARKME_BUILD_JOB_RESULT: ${{ needs.build-runtime.result }}
+          ARKME_PUBLISH_JOB_RESULT: ${{ needs.publish-runtime.result }}
+          ARKME_BUILD_WEBHOOK_URL: ${{ secrets.ARKME_BUILD_WEBHOOK_URL }}
+          ARKME_BUILD_WEBHOOK_TOKEN: ${{ secrets.ARKME_BUILD_WEBHOOK_TOKEN }}
+          ARKME_BUILD_WEBHOOK_SUBJECT_UID: ${{ secrets.ARKME_BUILD_WEBHOOK_SUBJECT_UID }}
+        run: |
+          if [ -f .github/scripts/notify-plugin-build.mjs ]; then
+            node .github/scripts/notify-plugin-build.mjs finish
+          fi

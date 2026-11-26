@@ -1,0 +1,103 @@
+import { describe, expect, it, vi } from 'vitest'
+import {
+  buildPluginNotification,
+  resolveOverallResult,
+  sendPluginNotification,
+} from '../.github/scripts/notify-plugin-build.mjs'
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+describe('arkme-dsh-plugin CI build notification script', () => {
+  it('formats start and success production notifications with plugin keyword and deterministic idempotency key', () => {
+    const baseEnv = {
+      ARKME_CI_ENV: 'production',
+      ARKME_RELEASE_VERSION: '3.0.81',
+      ARKME_BUILD_CREATOR: 'SimonHe-1D3E',
+      GITHUB_REPOSITORY: 'arkme-senx/arkme-dsh-plugin',
+      GITHUB_RUN_ID: '99887766',
+      GITHUB_RUN_ATTEMPT: '1',
+    }
+    const start = buildPluginNotification({ env: baseEnv, phase: 'start' })
+    expect(start.message).toContain('arkme-dsh-plugin')
+    expect(start.message).toContain('🚀 开始构建')
+    expect(start.message).toContain('production（正式版）')
+    expect(start.message).toContain('v3.0.81')
+    expect(start.message).toContain('SimonHe-1D3E')
+    expect(start.external_message_id.length).toBeLessThanOrEqual(128)
+
+    const finish = buildPluginNotification({
+      env: { ...baseEnv, ARKME_BUILD_RESULT: 'success' },
+      phase: 'finish',
+      startedAtMs: 1_000,
+      nowMs: 193_000,
+    })
+    expect(finish.message).toContain('arkme-dsh-plugin')
+    expect(finish.message).toContain('✅ 发布成功')
+    expect(finish.message).toContain('约 3 分 12 秒')
+    expect(finish.message).toContain('生产 Runtime 已上传激活')
+    expect(finish.external_message_id).not.toBe(start.external_message_id)
+  })
+
+  it('resolves cross-job pre-release failure and cancellation states accurately', () => {
+    expect(resolveOverallResult({
+      ARKME_TESTS_RESULT: 'success',
+      ARKME_BUILD_JOB_RESULT: 'failure',
+      ARKME_PUBLISH_JOB_RESULT: 'skipped',
+    })).toBe('failure')
+    expect(resolveOverallResult({
+      ARKME_TESTS_RESULT: 'skipped',
+      ARKME_BUILD_JOB_RESULT: 'success',
+      ARKME_PUBLISH_JOB_RESULT: 'success',
+    })).toBe('success')
+    expect(resolveOverallResult({
+      ARKME_TESTS_RESULT: 'cancelled',
+      ARKME_BUILD_JOB_RESULT: 'skipped',
+      ARKME_PUBLISH_JOB_RESULT: 'skipped',
+    })).toBe('cancelled')
+  })
+
+  it('skips cleanly when webhook URL is unconfigured and rejects non-https URLs', async () => {
+    const fetchImpl = vi.fn()
+    const payload = { message: 'arkme-dsh-plugin test', external_message_id: 'id-1' }
+    expect(await sendPluginNotification({ env: {}, payload, fetchImpl })).toBe('unconfigured')
+    expect(await sendPluginNotification({
+      env: { ARKME_BUILD_WEBHOOK_URL: 'http://insecure.example/hook' },
+      payload,
+      fetchImpl,
+    })).toBe('invalid_config')
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('posts payload without requiring token when optional and retries transient 5xx before accepting', async () => {
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ code: 500 }, 500))
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: { accepted: true, message_id: 'msg-1' } }))
+    const wait = vi.fn(async () => {})
+    const payload = { message: 'arkme-dsh-plugin test', external_message_id: 'id-2' }
+
+    const status = await sendPluginNotification({
+      env: {
+        ARKME_BUILD_WEBHOOK_URL: 'https://bot.jotmo.cc/api/public/v1/bot/webhook/example-bot-id',
+        ARKME_BUILD_WEBHOOK_TOKEN: 'secret-tok',
+      },
+      payload,
+      fetchImpl,
+      wait,
+    })
+
+    expect(status).toBe('accepted')
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(wait).toHaveBeenCalledTimes(1)
+    const sent = JSON.parse(fetchImpl.mock.calls[0][1].body)
+    expect(sent).toEqual({
+      message: 'arkme-dsh-plugin test',
+      external_message_id: 'id-2',
+      token: 'secret-tok',
+    })
+  })
+})

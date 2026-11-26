@@ -52,6 +52,17 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      - name: 通知生产构建开始
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          ARKME_CI_ENV: production
+          ARKME_RELEASE_VERSION: ${{ github.event.client_payload.version }}
+          ARKME_BUILD_CREATOR: ${{ github.event.client_payload.build_creator }}
+          ARKME_BUILD_WEBHOOK_URL: ${{ secrets.ARKME_BUILD_WEBHOOK_URL }}
+          ARKME_BUILD_WEBHOOK_TOKEN: ${{ secrets.ARKME_BUILD_WEBHOOK_TOKEN }}
+          ARKME_BUILD_WEBHOOK_SUBJECT_UID: ${{ secrets.ARKME_BUILD_WEBHOOK_SUBJECT_UID }}
+        run: node .github/scripts/notify-plugin-build.mjs start
       - name: 验证生产版本与提交
         env:
           RELEASE_SHA: ${{ github.event.client_payload.release_sha }}
@@ -143,3 +154,36 @@ jobs:
           ARKME_CI_TRIGGER_SECRET: ${{ secrets.ARKME_CI_TRIGGER_SECRET }}
           ARKME_HARNESS_VERSION_CODE_RANGE: ${{ vars.ARKME_HARNESS_VERSION_CODE_RANGE }}
         run: node scripts/production-runtime-release.mjs publish
+
+  notify-finish:
+    name: 通知生产构建结果
+    needs: [tests, publish-runtime]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - name: 检出受保护的通知脚本
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: 发送生产构建结果通知
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          ARKME_CI_ENV: production
+          ARKME_RELEASE_VERSION: ${{ github.event.client_payload.version }}
+          ARKME_BUILD_CREATOR: ${{ github.event.client_payload.build_creator }}
+          ARKME_TESTS_RESULT: ${{ needs.tests.result }}
+          ARKME_PUBLISH_JOB_RESULT: ${{ needs.publish-runtime.result }}
+          ARKME_BUILD_WEBHOOK_URL: ${{ secrets.ARKME_BUILD_WEBHOOK_URL }}
+          ARKME_BUILD_WEBHOOK_TOKEN: ${{ secrets.ARKME_BUILD_WEBHOOK_TOKEN }}
+          ARKME_BUILD_WEBHOOK_SUBJECT_UID: ${{ secrets.ARKME_BUILD_WEBHOOK_SUBJECT_UID }}
+        run: node .github/scripts/notify-plugin-build.mjs finish

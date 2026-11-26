@@ -229,4 +229,17 @@ describe('Arkme runtime publish workflow boundaries', () => {
     expect(codeOwners).toContain('/package.json @SimonHe-1D3E')
     expect(codeOwners).toContain('/pnpm-lock.yaml @SimonHe-1D3E')
   })
+
+  it('wires plugin build webhook notifications only in trusted jobs without hardcoding webhook URLs', async () => {
+    const production = await workflow('publish-production-runtime.yml')
+    const preRelease = await workflow('publish-pre-release-runtime.yml')
+    for (const content of [production, preRelease]) {
+      expect(content).toContain('.github/scripts/notify-plugin-build.mjs start')
+      expect(content).toContain('.github/scripts/notify-plugin-build.mjs finish')
+      expect(content).toContain('ARKME_BUILD_WEBHOOK_URL: ${{ secrets.ARKME_BUILD_WEBHOOK_URL }}')
+      expect(content).toContain('ARKME_BUILD_WEBHOOK_TOKEN: ${{ secrets.ARKME_BUILD_WEBHOOK_TOKEN }}')
+      expect(content).toContain('ARKME_BUILD_WEBHOOK_SUBJECT_UID: ${{ secrets.ARKME_BUILD_WEBHOOK_SUBJECT_UID }}')
+      expect(content).not.toContain('bot.jotmo.cc/api/public/v1/bot/webhook/')
+    }
+  })
 })
