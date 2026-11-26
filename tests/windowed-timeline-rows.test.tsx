@@ -160,6 +160,42 @@ it('mounts an offscreen context target in a long conversation before DOM locatin
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals() }
 })
 
+it('mounts and locates the requested owner when two group records share a UID', () => {
+  const rows = ['7', '9223372036854775807'].map(owner => ({
+    id: `message:event-${owner}`, kind: 'message', item: { itemUid: 'shared', recordOwnerUserId: owner },
+  }))
+  const host = document.createElement('div')
+  for (const row of rows) {
+    const element = document.createElement('li')
+    element.dataset.arkmeMessageItemUid = row.item.itemUid
+    element.dataset.arkmeMessageOwnerId = row.item.recordOwnerUserId
+    host.append(element)
+  }
+  const target = { itemUid: 'shared', recordOwnerUserId: '9223372036854775807' }
+  expect(arkmeConversationTargetAnchor(rows, target)).toBe(rows[1]!.id)
+  expect(arkmeConversationTargetRow(host, target)).toBe(host.children[1])
+  expect(arkmeConversationTargetRow(host, { ...target, recordOwnerUserId: '9' })).toBeUndefined()
+  const legacy = { id: 'message:legacy', kind: 'message', item: { itemUid: 'shared' } }
+  expect(arkmeConversationTargetAnchor([legacy], target)).toBe(legacy.id)
+  expect(arkmeConversationTargetAnchor([legacy, rows[0]!], target)).toBeUndefined()
+})
+
+it('resolves the exact unread occurrence when one author sends the same record twice', () => {
+  const rows = [8, 15].map(sequence => ({ id: `message:relation-${sequence}`, kind: 'message',
+    item: { itemUid: 'record', recordOwnerUserId: 7, sequence } }))
+  const target = { itemUid: 'record', recordOwnerUserId: 7, sequence: 15 }
+  const body = document.createElement('div')
+  for (const row of rows) {
+    const node = document.createElement('li')
+    Object.assign(node.dataset, { arkmeConversationRow: row.id, arkmeMessageItemUid: row.item.itemUid,
+      arkmeMessageOwnerId: '7', arkmeMessageSequence: String(row.item.sequence) })
+    body.append(node)
+  }
+  expect(arkmeConversationTargetAnchor(rows, target)).toBe(rows[1]!.id)
+  expect(arkmeConversationTargetRow(body, target)).toBe(body.children[1])
+  expect(arkmeConversationTargetAnchor(rows, { ...target, sequence: 20 })).toBeUndefined()
+})
+
 it('locates a system event by its signed row identity, never by an unrelated record at the same time', () => {
  const rows = [{ id: 'chat-event:signed-system', kind: 'notice' }, { id: 'message:other', kind: 'message', item: { itemUid: 'chat-event:signed-system' } }]
  const target = { itemUid: 'chat-event:signed-system', systemRef: 'opaque-anchor' }

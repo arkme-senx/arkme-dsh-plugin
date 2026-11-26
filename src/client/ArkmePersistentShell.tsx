@@ -611,7 +611,11 @@ export function ArkmePersistentWorkspace({
       const runtimeRef = request.runtimeRef?.trim() ?? ''
       const sessionRef = request.sessionRef?.trim() ?? ''
       if (runtimeRef === '') {
-        setActiveRemoteSession(undefined)
+        const hasAccountFilter = (request.accountId ?? '') !== '' || (request.accountScope ?? '') !== ''
+        if (!hasAccountFilter
+          || (request.accountId === String(authenticatedUserId ?? '') && request.accountScope === (contactsAccountKey ?? ''))) {
+          setActiveRemoteSession(undefined)
+        }
         return
       }
       if (request.accountId !== String(authenticatedUserId ?? '') || request.accountScope !== (contactsAccountKey ?? '')) {
@@ -672,8 +676,25 @@ export function ArkmePersistentWorkspace({
         accountScope={contactsAccountKey}
         onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
         onOpenFullArko={() => { arkmeUi.showArko() }}
+        onSelectLocal={() => {
+          openLocalHarnessSessionFromArko(
+            undefined,
+            () => { arkmeUi.showHarness() },
+            typeof document === 'undefined' ? undefined : document,
+            authenticatedUserId,
+            contactsAccountKey,
+          )
+        }}
         onOpenCloudThread={(sessionId, title) => { arkmeUi.showArkoThread(sessionId, title) }}
-        onOpenDshSession={targetId => { openLocalHarnessSessionFromArko(targetId, () => { arkmeUi.showHarness() }) }}
+        onOpenDshSession={targetId => {
+          openLocalHarnessSessionFromArko(
+            targetId,
+            () => { arkmeUi.showHarness() },
+            typeof document === 'undefined' ? undefined : document,
+            authenticatedUserId,
+            contactsAccountKey,
+          )
+        }}
         onOpenDesktopWorkroom={desk => {
           openAccountHarnessSessionFromArko(
             { runtimeRef: desk.runtimeRef, sessionRef: desk.sessionRef, local: desk.local },

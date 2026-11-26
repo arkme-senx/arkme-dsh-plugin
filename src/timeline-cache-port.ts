@@ -9,6 +9,8 @@ export type TimelineCacheCommand = { kind: 'reserve' | 'close' | 'invalidate-all
   | { kind: 'sync'; command: ChatSyncCommand }
   | { kind: 'read'; scope: string; request: string; anchorId?: string; latest?: boolean }
   | { kind: 'write'; scope: string; request: string; page: ArkmeTimelinePage; options: TimelineCacheCommit; readBack?: true }
+  | { kind: 'deny-scope'; scope: string; ticket?: number; identity?: { account: string; sourceKey: string } }
+  | { kind: 'confirm-access'; scope: string; ticket: number }
   | { kind: 'invalidate'; scope: string; timelineItemKey?: string; terminal?: boolean; refreshOnly?: boolean }
   | { kind: 'invalidate-source'; sourceKey: string; timelineItemKey?: string; terminal?: boolean; refreshOnly?: boolean }
 export interface TimelineCachePort {
@@ -20,6 +22,15 @@ export interface TimelineCachePort {
 const unavailable = () => new Error('Timeline storage unavailable')
 function commandBytes(command: TimelineCacheCommand): number {
   if (command.kind !== 'write' && command.kind !== 'sync') return 4096
+  if (command.kind === 'sync' && command.command.action === 'restricted-sources') {
+    // One compact array of stable source keys; a 40k-row directory does not send timeline payloads.
+    let bytes = 4096
+    for (const key of command.command.sourceKeys) {
+      bytes += Buffer.byteLength(key) + 32
+      if (bytes > 8 * 1024 * 1024) throw unavailable()
+    }
+    return bytes
+  }
   // Count before structuredClone admission without allocating another full JSON copy.
   const queue: unknown[] = [command]
   const seen = new Set<object>()

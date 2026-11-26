@@ -12,6 +12,9 @@ import { withConversationDraftActivity } from './conversation-draft-preview.js'
 import { reactionNotifications } from './reaction-notifications.js'
 import { ArkmeReactionNotificationPreview } from './ArkmeReactionNotification.js'
 import { TeamConversationDirectory, TeamConversationGroupRow } from './TeamConversationDirectory.js'
+import { ArkoConversationDirectory } from './ArkmeArkoHeaderControls.js'
+import { arkoNavPreferencesStore } from './arko-nav-preferences.js'
+import { arkoWorkroomsStore, useUnifiedArkoWorkrooms } from './arko-workrooms-store.js'
 import { TeamConversationRow } from './TeamMessagingPanel.js'
 import { useTeamDirectoryPreferences } from './team-directory-preferences.js'
 import { readOfficialTeamMembership, subscribeOfficialTeamMembership, shouldShowOfficialContact } from './official-team-membership.js'
@@ -1829,7 +1832,14 @@ export function ArkmeNavigation({
     onActivateSurface?.()
   }
   const showContactAdd = () => { activateNativeEntry(); arkmeUi.showContactAdd(); onActivateSurface?.() }
-  const showArko = () => { activateNativeEntry(); arkmeUi.showArko(); onActivateSurface?.() }
+  const showArko = () => {
+    activateNativeEntry()
+    arkmeUi.showArko()
+    if (arkoNavPreferencesStore.getMode() === 'sidebar') {
+      arkmeUi.openArkoDirectory()
+    }
+    onActivateSurface?.()
+  }
   const changeDirectory = (next: ArkmeSourceDirectory) => {
     activateNativeEntry()
     directoryRequestAbortRef.current?.abort()
@@ -2340,6 +2350,15 @@ export function ArkmeNavigation({
     {...(ui.teamIntent?.kind === 'conversation' ? {selectedKey:ui.teamIntent.conversation.key} : ui.mode==='source'&&ui.selectedSource?.sourceKey?{selectedKey:ui.selectedSource.sourceKey}:{})}
     onBack={() => { changeDirectory('root'); arkmeUi.closeTeamDirectory() }} />{directoryActionFeedback}</ConversationActionFeedbackContext.Provider>
 
+  if (ui.arkoDirectoryOpen && currentAccountKey && authenticated) return <ArkoSidebarDirectoryHost
+    accountKey={currentAccountKey}
+    displayName={arkoPresentationName(arkoProfile)}
+    activeHome={ui.mode === 'arko-home'}
+    activeMain={ui.mode === 'arko' && ui.arkoThreadSessionId === undefined}
+    activeThreadSessionId={ui.mode === 'arko' ? ui.arkoThreadSessionId : undefined}
+    onActivateSurface={onActivateSurface}
+  />
+
   return <ConversationActionFeedbackContext.Provider value={setDirectoryActionFeedback}><TeamEntryRemovalContext.Provider value={teamRemovals}><section
     style={styles.shell}
     aria-label={tr("Arkme 会话列表")}
@@ -2571,4 +2590,78 @@ export function ArkmeNavigation({
     />}
     {directoryActionFeedback}
   </section></TeamEntryRemovalContext.Provider></ConversationActionFeedbackContext.Provider>
+}
+
+function ArkoSidebarDirectoryHost({
+  accountKey,
+  displayName,
+  activeHome,
+  activeMain,
+  activeThreadSessionId,
+  onActivateSurface,
+}: {
+  accountKey: string
+  displayName: string
+  activeHome: boolean
+  activeMain: boolean
+  activeThreadSessionId?: number | undefined
+  onActivateSurface?: (() => void) | undefined
+}) {
+  const harnessActivity = useHarnessActivity(accountKey)
+  const unified = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
+  const [createError, setCreateError] = useState('')
+  useEffect(() => { setCreateError('') }, [accountKey])
+
+  return <ArkoConversationDirectory
+    displayName={displayName}
+    activeHome={activeHome}
+    activeMain={activeMain}
+    activeThreadSessionId={activeThreadSessionId}
+    cloudItems={unified.snapshot.cloudItems}
+    loading={unified.snapshot.cloudLoading}
+    hasMore={unified.snapshot.cloudHasMore}
+    error={unified.snapshot.cloudError}
+    actionError={createError || unified.snapshot.actionError}
+    onBack={() => { arkmeUi.closeArkoDirectory() }}
+    onSwitchToDropdown={() => {
+      arkoNavPreferencesStore.setMode('dropdown')
+      arkmeUi.closeArkoDirectory()
+    }}
+    onSelectHome={() => {
+      arkmeUi.showArkoHome({ resetVisit: true })
+      onActivateSurface?.()
+    }}
+    onSelectMain={() => {
+      arkmeUi.showArko()
+      onActivateSurface?.()
+    }}
+    onCreateCloudThread={() => {
+      setCreateError('')
+      void arkoWorkroomsStore.createThread(accountKey).then(nextId => {
+        arkmeUi.showArkoThread(nextId)
+        onActivateSurface?.()
+      }).catch(caught => {
+        setCreateError(caught instanceof Error ? caught.message : tr('新建分支失败'))
+      })
+    }}
+    onSelectCloudThread={conv => {
+      arkmeUi.showArkoThread(conv.sessionId, conv.title)
+      onActivateSurface?.()
+    }}
+    onRenameCloudThread={async (id, nextTitle) => {
+      const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
+      if (saved) arkmeUi.updateArkoThreadTitle(id, saved)
+    }}
+    onDeleteCloudThread={async id => {
+      const ok = await arkoWorkroomsStore.deleteThread(id)
+      if (!ok) return
+      if (activeThreadSessionId === id) arkmeUi.showArko()
+      if (arkmeUi.getViewSnapshot().arkoSplitWorkroom?.sessionId === id) arkmeUi.closeArkoSplitWorkroom()
+    }}
+    onLoadMore={() => { void arkoWorkroomsStore.loadMore(accountKey) }}
+    onRefresh={() => {
+      setCreateError('')
+      void arkoWorkroomsStore.refresh(accountKey)
+    }}
+  />
 }

@@ -322,4 +322,8 @@ AI 额度充值流程|AI point purchase
 {name} · 本机|{name} · This computer
 {name} 任务|{name} task
 在这台电脑上工作|Working on this computer
+{v0} · 内容由 AI 生成，仅供参考|{v0} · AI-generated content; verify important information
+将创建新的 {v0} 会话，已有聊天记录不会删除。|Starts a new {v0} session. Existing chat history will be kept.
+{v0} 对话|{v0} conversations
+{v0} 对话列表|{v0} conversation list
 `.trim().split('\n').map(line => { const p = line.indexOf('|'); return [line.slice(0, p), line.slice(p + 1)] }))

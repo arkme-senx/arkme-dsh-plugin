@@ -4,9 +4,9 @@ import {
 } from '../src/client/arko-profile-store.js'
 
 describe('Arko profile presentation', () => {
-  it('maps only the cloud version-zero Agent default to Arko', () => {
+  it('maps the legacy Agent placeholder to Arko regardless of profile version (iOS parity)', () => {
     expect(arkoPresentationName({ displayName: 'Agent', version: 0 })).toBe('Arko')
-    expect(arkoPresentationName({ displayName: 'Agent', version: 2 })).toBe('Agent')
+    expect(arkoPresentationName({ displayName: 'Agent', version: 2 })).toBe('Arko')
     expect(arkoPresentationName({ displayName: '小可', version: 2 })).toBe('小可')
   })
 

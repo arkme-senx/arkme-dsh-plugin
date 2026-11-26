@@ -105,16 +105,18 @@ export async function handoffPromptToLocalHarness(
 export function openLocalHarnessSessionFromArko(
   sessionId: string | undefined,
   onActivateHarness: () => void,
-  doc: Document = document,
+  doc: Document | undefined = typeof document === 'undefined' ? undefined : document,
+  accountId?: number,
+  accountScope?: string,
 ): void {
-  if (typeof doc.dispatchEvent === 'function' && doc.defaultView?.CustomEvent) {
+  if (doc && typeof doc.dispatchEvent === 'function' && doc.defaultView?.CustomEvent) {
     try {
       doc.dispatchEvent(new doc.defaultView.CustomEvent(HARNESS_NATIVE_OPEN, {
         detail: {
           runtimeRef: '',
           sessionRef: sessionId?.trim() ?? '',
-          accountId: '',
-          accountScope: '',
+          accountId: accountId === undefined ? '' : String(accountId),
+          accountScope: accountScope ?? '',
         } satisfies NativeSessionRequest,
       }))
     } catch { /* ignore */ }
@@ -141,7 +143,7 @@ export function openAccountHarnessSessionFromArko(
   const sessionRef = target.sessionRef?.trim() ?? ''
   const runtimeRef = target.local || !target.runtimeRef ? '' : target.runtimeRef.trim()
   if (runtimeRef === '') {
-    openLocalHarnessSessionFromArko(sessionRef || undefined, onActivateHarness, doc ?? document)
+    openLocalHarnessSessionFromArko(sessionRef || undefined, onActivateHarness, doc, accountId, accountScope)
     return
   }
   if (doc && sessionRef !== '' && typeof doc.dispatchEvent === 'function' && doc.defaultView?.CustomEvent) {

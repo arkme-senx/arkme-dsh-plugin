@@ -52,7 +52,8 @@ export class RecordDeletionHttpPort implements RecordDeletionPort {
   }
 }
 export class RecordDeletionService {
-  constructor(private readonly runtime: ServiceRuntime, private readonly sources: SourceService, private readonly port: RecordDeletionPort = new RecordDeletionHttpPort(runtime)) {}
+  constructor(private readonly runtime: ServiceRuntime, private readonly sources: SourceService, private readonly port: RecordDeletionPort = new RecordDeletionHttpPort(runtime),
+    private readonly retainedSendUids?: (userId: number) => Promise<readonly string[]>) {}
   async delete(sourceRef: string, deletionRefs: readonly string[], signal?: AbortSignal): Promise<ArkmeRecordDeletionResult> {
     const invalid = () => new ArkmePluginError('record-delete-selection-invalid', '请选择 1 至 100 条当前页面内可删除的本人快记', false, 409)
     if (!Array.isArray(deletionRefs) || deletionRefs.length < 1 || deletionRefs.length > 100) throw invalid()
@@ -72,7 +73,19 @@ export class RecordDeletionService {
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换，请重新选择', false, 409)
     if (signal?.aborted) throw signal.reason ?? new Error('请求已取消')
     if(source.groupDelegation)await this.sources.authorizeGroupDelegation(source,session,signal)
-    try { return await this.port.deleteBatch(refs.map(ref => ({ recordUid: ref.recordUid, version: ref.recordVersion })), session, signal) }
+    try {
+      const result = await this.port.deleteBatch(refs.map(ref => ({ recordUid: ref.recordUid, version: ref.recordVersion })), session, signal)
+      const cache = this.runtime.stateStore.selfFeed
+      if (cache) {
+        const environment = this.runtime.config.environment
+        cache.recordDeletions(environment, session.userId, result.items)
+        if (this.retainedSendUids && cache.needsDeletionTrim(environment, session.userId)) {
+          try { cache.trimDeletions(environment, session.userId, await this.retainedSendUids(session.userId)) }
+          catch { /* Keep suppressions until both send owners can be read. */ }
+        }
+      }
+      return result
+    }
     finally {
       this.sources.invalidateSourceListCache(session.userId)
       this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'calendar:')

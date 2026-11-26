@@ -2521,6 +2521,14 @@ export class ArkmeSdk {
   private syncConnection: { close(): void } | undefined
   private syncSequence = 0
 
+  /** Resolves only after server acknowledgement. source-read-pending means the Host saved the observed cursor for recovery. */
+  async markSourceRead(sourceRef: string, readSequence: number, signal?: AbortSignal): Promise<ArkmeSourceReadResult> {
+    if ((await this.capabilities(signal)).features.durableChatReadCursor !== true) {
+      throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持已读游标的离线恢复', retryable: false })
+    }
+    return await this.call('source.mark-read', { sourceRef, readSequence }, signal)
+  }
+
   async readChatTimeline(sourceRef: string, query: import('../unified-chat-timeline.js').ArkmeUnifiedTimelineQuery = {}, signal?: AbortSignal): Promise<ArkmeTimelinePage> {
     const features = (await this.capabilities(signal)).features
     if (features.unifiedChatTimeline !== true || (query.reconcile || query.anchorId) && features.durableChatTimeline !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持所请求的聊天时间线能力', retryable: false })

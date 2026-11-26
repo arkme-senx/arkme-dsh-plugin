@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -297,4 +298,127 @@ it('keeps retained-body pagination indexed while versions are pending',()=>{
    expect(plan.some(row=>String(row.detail).includes('TEMP B-TREE'))).toBe(false)
   }finally{db.close()}
  }finally{s.close()}
+})
+
+it('seeks the complete display bookmark without sorting retained history', () => {
+  const s = setup()
+  const db = new DatabaseSync(join(s.path, TIMELINE_CACHE_FILE), { readOnly: true })
+  try {
+    s.begin(); s.page([session([work()])]); s.action('freeze'); s.page([session([body(work())])], false)
+    const statements = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      s.execute({ action: 'read', scope: 'test:1:chat', displayBefore: [2, 'same', 'edge'], limit: 4 })
+      const sql = statements.mock.calls.find(([sql]) => sql.includes('c INDEXED BY contents_message_display_key'))![0]
+      const plan = db.prepare('EXPLAIN QUERY PLAN ' + sql).all('test:1:chat', 2, 'same', 'edge', 5)
+        .map(row => String(row.detail)).join('\n')
+      expect(plan).toMatch(/SEARCH c USING INDEX contents_message_display_key \(scope=\? AND <expr><\?\)/)
+      expect(plan).toContain('SEARCH w USING INDEX message_sync_pin')
+      expect(plan).not.toMatch(/SCAN c|TEMP B-TREE/)
+    } finally { statements.mockRestore() }
+  } finally { db.close(); s.close() }
+})
+
+it('settles work on scope denial, rejects delayed hydration and rehydrates after authoritative membership recovery', () => {
+  const s = setup()
+  try {
+    s.begin(); s.page([session([work(), work('two', 2)])]); s.action('freeze')
+    s.page([session([body(work())])], false)
+    const ticket = s.cache.reserve()
+    s.cache.denyScope('test:1:chat'); s.reopen()
+    expect(s.execute({ action: 'read', scope: 'test:1:chat', limit: 40 })).toBeUndefined()
+    expect(s.execute({ action: 'status', account: 'test:1' })).toMatchObject({ progress: { pending: 0, total: 2, completed: 2, terminal: 1 } })
+    expect(() => s.execute({ action: 'commit', account: 'test:1', epoch: s.plan.epoch, expectedCheckpoint: s.plan.checkpoint,
+      page: { checkpoint: s.plan.checkpoint, manifest: false, retry: false, hasMore: false, sessions: [session([body(work())])] }, ticket, now: 10 })).toThrow('message-sync-stale')
+    s.action('finish'); s.begin(); s.page([session([work(),work('two',2)])]); s.action('freeze')
+    s.page([session([body(work()),body(work('two',2))])],false)
+    expect(s.execute({ action:'read', scope:'test:1:chat', limit:40 })).toMatchObject({events:[{ eventId:'event:one' },{ eventId:'event:two' }]})
+  } finally { s.close() }
+})
+
+it('keeps revoked sessions settled when realtime invalidation arrives after the membership denial', () => {
+  const s = setup()
+  try {
+    s.begin()
+    s.page([session([work()])])
+    s.action('freeze')
+    s.cache.denyScope('test:1:chat')
+    expect(() => s.page([session([body(work())])], false)).toThrow('message-sync-membership-changed')
+    s.cache.invalidate('test:1:chat')
+    expect(s.execute({ action: 'status', account: 'test:1' })).toMatchObject({ progress: { pending: 0 } })
+    s.cache.invalidateAll()
+    expect(s.action('finish').progress).toMatchObject({ pending: 0, completed: 1, terminal: 1 })
+  } finally { s.close() }
+})
+
+
+it('upgrades a database written by 20467d4a while preserving active membership work and cached windows', () => {
+  // Original store calls: two memberships, one committed body, one revoked membership, then invalidate(revoked).
+  const dir = mkdtempSync(join(tmpdir(), 'arkme sync upgrade ')); paths.push(dir)
+  const fixture = new URL('./fixtures/restricted-membership-20467d4a.sqlite3.gz', import.meta.url)
+  const file = join(dir, TIMELINE_CACHE_FILE)
+  writeFileSync(file, gunzipSync(readFileSync(fixture)))
+  const baseline = new DatabaseSync(file, { readOnly: true })
+  try {
+    expect(baseline.prepare('PRAGMA user_version').get()?.user_version).toBe(0)
+    expect(baseline.prepare('SELECT COUNT(*) AS n FROM message_sync_work WHERE pending=1').get()?.n).toBe(2)
+    expect(baseline.prepare('SELECT COUNT(*) AS n FROM pages WHERE scope=?').get('test:1:group')?.n).toBe(1)
+  } finally { baseline.close() }
+  const prepared = vi.spyOn(DatabaseSync.prototype, 'prepare')
+  try {
+    for (const opening of [1, 2]) {
+      prepared.mockClear()
+      const cache = new UnifiedTimelineCache(dir)
+      try {
+        expect(prepared.mock.calls.some(([sql]) => sql.includes('SELECT s.scope FROM message_sync_sessions s WHERE s.accessible=0'))).toBe(opening === 1)
+        const plan = cache.sync({ action: 'status', account: 'test:1' }) as ChatSyncPlan
+        expect(plan.progress).toMatchObject({ total: 3, completed: 2, terminal: 1, pending: 1 })
+        expect(cache.sync({ action: 'pending', account: 'test:1', epoch: plan.epoch, limit: 40, now: 10 })).toMatchObject([{ uid: 'active', work: [{ id: 'two' }] }])
+        expect(cache.read('test:1:group', 'initial')).toBeUndefined()
+        expect(cache.read('test:1:active', 'initial')?.unified?.events).toMatchObject([{ text: 'synthetic' }])
+        expect(cache.sync({ action: 'read', scope: 'test:1:active', limit: 40 })).toMatchObject({ events: [{ item: { textContent: 'Synthetic active body' } }] })
+      } finally { cache.close() }
+    }
+  } finally { prepared.mockRestore() }
+})
+
+
+it('restores or revokes a directory source from a fresh manifest and isolates the durable verdict by account', () => {
+  const s = setup(), scope = 'test:1:chat'
+  try {
+    s.cache.denyScope(scope, s.cache.reserve(), { account: 'test:1', sourceKey: 'source:chat' })
+    s.cache.denyScope('test:2:other', s.cache.reserve(), { account: 'test:2', sourceKey: 'other' })
+    s.reopen()
+    expect(s.execute({ action: 'restricted-sources', account: 'test:1', sourceKeys: ['other', 'source:chat'] })).toEqual(['source:chat'])
+    expect(s.execute({ action: 'restricted-sources', account: 'test:2', sourceKeys: ['other', 'source:chat'] })).toEqual(['other'])
+    s.begin()
+    const older = s.cache.reserve()
+    expect(s.page([session([])]).projections).toEqual([{ sourceKey: 'source:chat', reset: 'accessible', changes: [] }])
+    const denied = { ...session([]), accessible: false }
+    expect(() => s.execute({ action: 'manifest', account: 'test:1', epoch: s.plan.epoch, expectedCheckpoint: s.plan.checkpoint,
+      page: { manifest: true, checkpoint: 'late', hasMore: false, retry: false, sessions: [denied] }, ticket: older, now: 1 })).toThrow('message-sync-stale')
+    expect(s.execute({ action: 'restricted-sources', account: 'test:1', sourceKeys: ['other', 'source:chat'] })).toEqual([])
+    s.page([denied])
+    const staleGrant = s.cache.reserve()
+    s.page([denied])
+    expect(s.cache.confirmAccess(scope, staleGrant)).toBe(false)
+    s.reopen()
+    expect(s.execute({ action: 'restricted-sources', account: 'test:1', sourceKeys: ['other', 'source:chat'] })).toEqual(['source:chat'])
+    expect(s.execute({ action: 'restricted-sources', account: 'test:2', sourceKeys: ['other', 'source:chat'] })).toEqual(['other'])
+  } finally { s.close() }
+})
+
+
+it('probes the membership index only for cached directory candidates', () => {
+  const s = setup()
+  const db = new DatabaseSync(join(s.path, TIMELINE_CACHE_FILE), { readOnly: true })
+  const statements = vi.spyOn(DatabaseSync.prototype, 'prepare')
+  try {
+    s.cache.denyScope('test:1:unrelated', s.cache.reserve(), { account: 'test:1', sourceKey: 'unrelated' })
+    s.cache.denyScope('test:1:known', s.cache.reserve(), { account: 'test:1', sourceKey: 'known' })
+    expect(s.execute({ action: 'restricted-sources', account: 'test:1', sourceKeys: ['known', 'allowed', 'known'] })).toEqual(['known'])
+    const sql = statements.mock.calls.find(([sql]) => sql.includes('SELECT k.value AS source_key'))![0]
+    const plan = db.prepare('EXPLAIN QUERY PLAN ' + sql).all('["known","allowed"]', 'test:1').map(row => String(row.detail)).join('\n')
+    expect(plan).toMatch(/SEARCH d(?: EXISTS)? USING COVERING INDEX timeline_denials_by_account \(account=\? AND source_key=\?\)/)
+    expect(plan).not.toMatch(/SCAN d\b|TEMP B-TREE/)
+  } finally { statements.mockRestore(); db.close(); s.close() }
 })

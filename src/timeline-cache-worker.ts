@@ -12,11 +12,15 @@ parentPort!.on('message', ({ id, command, sent }: { id: number; command: Timelin
     switch (command.kind) {
       case 'sync': value = store.sync(command.command); break
       case 'reserve': value = store.reserve(); break
+      case 'deny-scope': value = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'confirm-access': value = store.confirmAccess(command.scope, command.ticket); break
       case 'invalidate-all': store.invalidateAll(); break
       case 'read': value = store.read(command.scope, command.request, command.anchorId, command.latest); break
       case 'write': {
-        const accepted = store.write(command.scope, command.request, command.page, command.options)
-        value = accepted && command.readBack ? store.read(command.scope, command.request) : accepted
+        const access = { restored: false }
+        const accepted = store.write(command.scope, command.request, command.page, command.options, access)
+        const page = accepted && command.readBack ? store.read(command.scope, command.request) : undefined
+        value = access.restored && command.readBack ? { restoredAccess: true, page } : accepted && command.readBack ? page : accepted
         break
       }
       case 'invalidate': store.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly); break

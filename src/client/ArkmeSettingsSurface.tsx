@@ -41,6 +41,7 @@ import type { ArkmeAppUpdateSnapshot } from './app-update-store.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { isArkmeWebRuntimeMode, useDesktopDshEngine } from './desktop-engine-store.js'
+import { useArkoNavMode } from './arko-nav-preferences.js'
 import {
   arkmeDesktopNotifications,
   type ArkmeDesktopNotificationPermission,
@@ -1152,6 +1153,8 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
         <ArkmeScreenshotShortcutSetting />
       </SettingsGroup>
 
+      <ArkoNavStyleSettingsGroup />
+
       {dshEngine.runtimeMode === 'desktop-upright' && <SettingsGroup title={tr("本机电脑引擎（DSH）")} id="arkme-settings-dsh-engine">
         <SettingsRow
           title={tr("引擎状态")}
@@ -1251,4 +1254,94 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
         />
       : null}
   </div>
+}
+
+function ArkoNavStyleSettingsGroup() {
+  useArkmeLocale()
+  const [navMode, setNavMode] = useArkoNavMode()
+  return <SettingsGroup title={tr("Arko 对话")} id="arkme-settings-arko-nav">
+    <div style={{
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 16,
+      padding: '12px 16px',
+    }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 14, fontWeight: 500, lineHeight: '20px' }}>{tr("对话切换方式")}</div>
+        <div style={{ fontSize: 12, lineHeight: '18px', opacity: 0.68, marginTop: 2 }}>
+          {navMode === 'dropdown'
+            ? tr("顶部下拉（默认）：点击对话顶部中间标题展开全部对话，与原 DSH 一致")
+            : tr("第二栏侧边栏：与团队对话一致，在左侧第二栏展示 Arko 全部对话列表")}
+        </div>
+      </div>
+      <div
+        role="radiogroup"
+        aria-label={tr("Arko 对话切换方式")}
+        data-arkme-settings-arko-nav-mode={navMode}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 2,
+          padding: 2,
+          borderRadius: 9,
+          border: '1px solid var(--dsw-alias-border-1, rgba(23,25,28,.12))',
+          background: 'var(--dsw-alias-bg-input, rgba(23,25,28,.04))',
+          flex: 'none',
+        }}
+      >
+        <button
+          type="button"
+          role="radio"
+          aria-checked={navMode === 'dropdown'}
+          data-arkme-arko-nav-option="dropdown"
+          style={{
+            height: 26,
+            padding: '0 10px',
+            border: 0,
+            borderRadius: 7,
+            background: navMode === 'dropdown' ? 'var(--dsw-alias-bg-layer-2, #fff)' : 'transparent',
+            color: 'inherit',
+            font: 'inherit',
+            fontSize: 12.5,
+            fontWeight: navMode === 'dropdown' ? 600 : 400,
+            cursor: 'pointer',
+            boxShadow: navMode === 'dropdown' ? '0 1px 3px rgba(23,25,28,.08)' : 'none',
+          }}
+          onClick={() => {
+            setNavMode('dropdown')
+            arkmeUi.closeArkoDirectory()
+          }}
+        >
+          {tr("顶部下拉")}
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={navMode === 'sidebar'}
+          data-arkme-arko-nav-option="sidebar"
+          style={{
+            height: 26,
+            padding: '0 10px',
+            border: 0,
+            borderRadius: 7,
+            background: navMode === 'sidebar' ? 'var(--dsw-alias-bg-layer-2, #fff)' : 'transparent',
+            color: 'inherit',
+            font: 'inherit',
+            fontSize: 12.5,
+            fontWeight: navMode === 'sidebar' ? 600 : 400,
+            cursor: 'pointer',
+            boxShadow: navMode === 'sidebar' ? '0 1px 3px rgba(23,25,28,.08)' : 'none',
+          }}
+          onClick={() => {
+            setNavMode('sidebar')
+            const mode = arkmeUi.getSnapshot().mode
+            if (mode === 'arko' || mode === 'arko-home') arkmeUi.openArkoDirectory()
+          }}
+        >
+          {tr("第二栏侧边栏")}
+        </button>
+      </div>
+    </div>
+  </SettingsGroup>
 }

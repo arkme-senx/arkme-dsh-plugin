@@ -1,3 +1,4 @@
+import { matchesConversationSend } from './conversation-send-identity.js'
 import type { ArkmeComposerAttachment } from './composer-draft-store.js'
 import { useEffect, useRef, useState } from 'react'
 import type { ArkmeFileSendTask, ArkmeLocalFile } from '../file-transfer-contract.js'
@@ -48,7 +49,7 @@ export function fileTaskTimelineItem(task: ArkmeFileSendTask): ArkmeTimelineItem
   const order = new Map((task.attachmentOrder ?? []).map((key, index) => [key, index]))
   const blocks = [...assetBlocks, ...localBlocks].sort((a, b) => (order.get(a.key) ?? Infinity) - (order.get(b.key) ?? Infinity)).map((entry, index) => ({ ...entry.block, sortOrder: index }))
   return {
-    itemUid: task.result?.itemUid ?? task.recordUid, title: task.content.title ?? '', textContent: task.content.textContent ?? '', textFormat: task.content.textFormat ?? 'plain',
+    itemUid: task.result?.itemUid ?? task.recordUid, ...(task.relationUid ? { timelineOrderTie: task.relationUid } : {}), title: task.content.title ?? '', textContent: task.content.textContent ?? '', textFormat: task.content.textFormat ?? 'plain',
     sendAtMillis: task.content.sendAtMillis ?? task.createdAtMillis, senderName: '我', isMe: true, status: task.result?.status ?? 0, displayKind: 0,
     ...(task.content.recordDurationMillis === undefined ? {} : { recordDurationMillis: task.content.recordDurationMillis }),
     ...(task.content.captureContext === undefined ? {} : { captureContext: task.content.captureContext }),
@@ -66,8 +67,12 @@ export function fileTaskConversationPreview(task: ArkmeFileSendTask): string {
   if (fileKind === undefined && (task.backgroundSound?.fileRefs.length ?? 0) > 0) return '[文字背景音]'
   return fileKind === 1 ? '[图片]' : fileKind === 2 ? '[语音]' : fileKind === 3 ? '[视频]' : '[文件]'
 }
+export function matchesFileSendTask(item: ArkmeTimelineItem, task: ArkmeFileSendTask): boolean {
+  return matchesConversationSend({ itemUid: task.result?.itemUid ?? task.recordUid,
+    timelineOrderTie: task.relationUid, isMe: true }, item)
+}
 export function bindSentFileTaskLocals(item: ArkmeTimelineItem, tasks: readonly ArkmeFileSendTask[]): ArkmeTimelineItem {
-  const matching = tasks.filter(task => task.fileRefs.length > 0 && (task.result?.itemUid ?? task.recordUid) === item.itemUid)
+  const matching = tasks.filter(task => task.fileRefs.length > 0 && matchesFileSendTask(item, task))
   if (!matching.length) return item
   if (item.isMe && matching.some(task => task.files.some(file => file.fileKind === 1))) item = retainFileMessageRenderKey(item)
   if (item.contentBlocks === undefined || item.contentBlocks.length === 0) return item

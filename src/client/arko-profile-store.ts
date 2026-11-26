@@ -12,9 +12,9 @@ export function arkoPresentationName(
   profile: ArkmeArkoProfile | undefined,
   fallback = ARKO_DEFAULT_DISPLAY_NAME,
 ): string {
-  const displayName = profile?.displayName.trim() ?? ''
+  const displayName = typeof profile?.displayName === 'string' ? profile.displayName.trim() : ''
   if (displayName !== '') {
-    return profile?.version === 0 && displayName === 'Agent'
+    return displayName === 'Agent'
       ? ARKO_DEFAULT_DISPLAY_NAME
       : displayName
   }

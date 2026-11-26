@@ -73,6 +73,10 @@ Harness 原始错误|Original Harness error
 增量进度读取失败|Could not read incremental progress
 尚未建立完整备份|No complete backup yet
 自动保存新增、修改和移除的内容，包括补录的旧日期记录。增量不限次数，不占用全量导出额度。|Save new, changed and removed content, including backdated records. Incremental exports are unlimited and do not use the full export allowance.
+已保存阅读位置，联网后同步已读状态|Reading position saved. Read status will sync when connected.
+本机没有已保存的聊天记录，联网后重试|No chat history is saved on this device. Reconnect and try again.
+本机没有已保存的更早消息，联网后重试|No earlier messages are saved on this device. Reconnect and try again.
+当前离线，显示本机已保存的聊天记录|Offline. Showing chat history saved on this device.
 离线时无法读取云端记录|Cloud records are unavailable offline.
 当前离线，将导出上次完整保存的本地副本。|You are offline. The last complete local copy will be exported.
 复用本地备份，仅同步变化，不占用全量导出次数。|Reuse the local backup and sync changes without using the full export allowance.
@@ -2455,4 +2459,27 @@ iOS 录音|iOS recording
 正在以安全模式恢复本机引擎…|Recovering local engine in safe mode…
 即将后台预热本机电脑引擎（DSH）|Local computer engine (DSH) warm-up scheduled
 即我主壳已优先秒开，本机引擎将在首屏稳定后自动预热；你也可以立刻手动启动。|The main Arkme shell opened first; the local engine will warm up once idle, or you can start it right now.
+Arko 执行环境|Arko execution environment
+云端|Cloud
+本机|Local
+全部云端对话|All cloud conversations
+新建云端分支对话|New cloud thread
+搜索对话…|Search conversations…
+清空搜索|Clear search
+没有匹配的云端对话|No matching cloud conversations
+还没有其他云端分支对话|No other cloud threads yet
+确认删除此对话？|Delete this conversation?
+加载更多对话|Load more conversations
+加载失败，点击重试|Failed to load, click to retry
+展开左侧对话列表|Open sidebar conversation list
+切换到第二栏侧边栏方式|Switch to left sidebar list
+切换为顶部下拉方式|Switch to top dropdown switcher
+返回会话列表|Back to conversations
+Arko 对话|Arko conversations
+对话切换方式|Conversation switcher style
+Arko 对话切换方式|Arko conversation switcher style
+顶部下拉|Top dropdown
+第二栏侧边栏|Left sidebar
+顶部下拉（默认）：点击对话顶部中间标题展开全部对话，与原 DSH 一致|Top dropdown (default): click the centered conversation title to browse all conversations, matching native DSH
+第二栏侧边栏：与团队对话一致，在左侧第二栏展示 Arko 全部对话列表|Left sidebar: displays Arko conversations in the second column, matching Team conversations
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

@@ -1,7 +1,8 @@
+import { selfFeedAuthorityChanged } from '../self-feed-cursor.js'
 import { ArkmeReadTimeoutError } from './read-deadline.js'
 
 interface ArkmeRetryableErrorShape {
-  body?: { retryable?: unknown; retryAfterMillis?: number; recovery?: { owner?: string } }
+  body?: { code?: unknown; retryable?: unknown; retryAfterMillis?: number; recovery?: { owner?: string } }
 }
 
 function errorName(error: unknown): string {
@@ -24,6 +25,7 @@ export function isArkmeTransientReadFailure(error: unknown): boolean {
   const body = error !== null && typeof error === 'object'
     ? (error as ArkmeRetryableErrorShape).body
     : undefined
+  if (selfFeedAuthorityChanged(body?.code)) return false
   if (body?.retryable === true || error instanceof TypeError || error instanceof ArkmeReadTimeoutError) return true
   const message = errorText(error).toLowerCase()
   return message === 'failed to fetch' || message.includes('networkerror') || message.includes('fetch failed')

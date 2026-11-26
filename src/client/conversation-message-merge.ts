@@ -1,3 +1,4 @@
+import { matchesConversationSend } from './conversation-send-identity.js'
 import type { ArkmeSourceSendResult, ArkmeTimelineItem } from '../types.js'
 import type { ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
 import { ConfirmedSendRetentionOwner } from './confirmed-send-retention.js'
@@ -34,7 +35,8 @@ export function mergeConversationMessages(current: ArkmeTimelineItem[], incoming
   const map = new Map<string, PresentedMessage>(current.map(item => [identity(item), item]))
   for (const item of incoming) {
     const key = identity(item)
-    const previous = map.get(key) ?? map.get(item.itemUid)
+    const candidate = map.get(item.itemUid)
+    const previous = map.get(key) ?? (candidate && matchesConversationSend(candidate, item) ? candidate : undefined)
     const version = item.recordVersion ?? item.version ?? 0
     const previousVersion = previous?.recordVersion ?? previous?.version ?? 0
     // Live deltas and reads may arrive out of order. Keep the authoritative
@@ -148,7 +150,7 @@ export class ArkmeConversationMessageMergeOwner extends ConfirmedSendRetentionOw
       this.submissions.delete(completed[0])
     }
     const previous = this.submissions.get(`${sourceKey}\0${item.itemUid}`)
-    const presented = { ...item, [presentationKey]: conversationMessageRenderKey(previous?.item ?? item), [sendFailure]: undefined, [localSubmission]: true as const }
+    const presented = { ...item, ...(relationUid ? { timelineOrderTie: relationUid } : {}), [presentationKey]: conversationMessageRenderKey(previous?.item ?? item), [sendFailure]: undefined, [localSubmission]: true as const }
     this.submissions.set(`${sourceKey}\0${item.itemUid}`, {
       sourceKey, originalUid: item.itemUid, item: presented, pending: true, expiresAtMillis: Infinity,
       ...(relationUid === undefined ? {} : { relationUid }),
@@ -234,9 +236,10 @@ export class ArkmeConversationMessageMergeOwner extends ConfirmedSendRetentionOw
     const first = Math.min(...sequences), last = Math.max(0, ...sequences)
     for (const [key, entry] of this.submissions) {
       if (entry.sourceKey !== sourceKey || entry.removed) continue
+      const fallback = byUid.get(entry.item.itemUid) ?? byUid.get(entry.originalUid)
       const match = entry.item.timelineEventId ? byEvent.get(entry.item.timelineEventId)
         : (entry.relationUid ? byRelation.get(entry.relationUid) : undefined)
-          ?? byUid.get(entry.item.itemUid) ?? byUid.get(entry.originalUid)
+          ?? (fallback && matchesConversationSend({ ...entry.item, itemUid: fallback.itemUid }, fallback) ? fallback : undefined)
       if (match) {
         const merged = mergeConversationMessages([{ ...entry.item, itemUid: match.itemUid }], [match])[0]!
         entry.item = merged
