@@ -1,4 +1,5 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { ArkmePluginError } from '../../../services/service-error.js'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
 import { boundedSourceLimit } from '../../shared/limits.js'
 import { taggedJSON, TEXT_OUTPUT } from '../../shared/output.js'
@@ -58,18 +59,22 @@ export const conversationMarkReadToolModule = defineArkmeCoreToolModule({
   create(ports) {
     return defineTool({
       name: 'arkme_conversation_mark_read',
-      description: 'Advance the signed-in user\'s read cursor for one private or group conversation after an explicit human request in the current conversation. Use only an unchanged source_ref and a positive read_sequence returned as latestSequence by arkme_unread_conversations/arkme_sources_list or as sequence by arkme_source_read. This cannot mark a conversation unread or move the cursor backward, and it does not change recipient read receipts for messages sent by the user.',
+      description: 'Advance the signed-in user\'s read cursor for one private or group conversation after an explicit human request in the current conversation. Use only an unchanged source_ref and a positive read_sequence returned as latestSequence by arkme_unread_conversations/arkme_sources_list or as sequence by arkme_source_read. This cannot mark a conversation unread or move the cursor backward, and it does not change recipient read receipts for messages sent by the user. The result includes effectiveReadSequence only after the server confirms the cursor. If status is "source-read-pending", the Host saved the requested cursor locally for reconnect. Report it as pending and wait for server confirmation.',
       parameters: {
         source_ref: { type: 'string', required: true, description: 'Unchanged private_chat or group_chat source_ref returned by an Arkme conversation Tool.' },
         read_sequence: { type: 'integer', required: true, description: 'Exact positive latestSequence or timeline sequence through which the human asked to mark this conversation read.' },
       },
       output: TEXT_OUTPUT,
       async execute(args, exec) {
-        return taggedJSON('Arkme 会话已读确认', await ports.markSourceRead(
-          args.source_ref,
-          args.read_sequence,
-          { signal: exec.signal },
-        ))
+        try {
+          const receipt = await ports.markSourceRead(args.source_ref, args.read_sequence, { signal: exec.signal })
+          return taggedJSON('Arkme 会话已读确认', receipt)
+        } catch (error) {
+          if (!(error instanceof ArkmePluginError) || error.code !== 'source-read-pending') throw error
+          return taggedJSON('Arkme 会话阅读位置待同步', {
+            status: 'source-read-pending', sourceRef: args.source_ref, requestedReadSequence: args.read_sequence,
+          })
+        }
       },
     })
   },

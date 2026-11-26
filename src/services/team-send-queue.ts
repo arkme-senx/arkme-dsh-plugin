@@ -259,10 +259,10 @@ export class TeamSendQueue {
         await this.save(user, task)
         return
       }
-      if (task.backgroundSound) await this.requireRecordProperties(controller.signal)
-      const timeline = await this.ports.execute('team.app.timeline', { conversationRef: task.conversationRef, limit: 1 }, controller.signal) as TeamTimeline
-      if (!task.sendContent && (!timeline.conversation.channel.enabled || timeline.conversation.blocked)) throw fail(timeline.conversation.blocked ? 'conversation_blocked' : 'channel_paused', '此对话暂时不能发送消息')
       if (!task.sendContent) {
+        if (task.backgroundSound) await this.requireRecordProperties(controller.signal)
+        const timeline = await this.ports.execute('team.app.timeline', { conversationRef: task.conversationRef, limit: 1 }, controller.signal) as TeamTimeline
+        if (!timeline.conversation.channel.enabled || timeline.conversation.blocked) throw fail(timeline.conversation.blocked ? 'conversation_blocked' : 'channel_paused', '此对话暂时不能发送消息')
         // Server sequence allocation orders independent messages. Retain the original
         // request for idempotent replay; another member's message never changes it.
         task.state = 'uploading'; await this.save(user, task)

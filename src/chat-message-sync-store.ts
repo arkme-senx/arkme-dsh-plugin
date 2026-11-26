@@ -1,13 +1,21 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
-import type { ArkmeMessageSyncProgress, ChatSyncCommand, ChatSyncLocalPage, ChatSyncPlan, ChatSyncProjection, ChatSyncUnreadPreview, ChatSyncSession, ChatSyncWork } from './chat-message-sync.js'
+import type { ArkmeMessageSyncProgress, ChatSyncCommand, ChatSyncDisplayEdge, ChatSyncLocalPage, ChatSyncPlan, ChatSyncProjection, ChatSyncUnreadPreview, ChatSyncSession, ChatSyncWork } from './chat-message-sync.js'
 import type { ArkmeUnifiedTimelineEvent } from './unified-chat-timeline.js'
 
 const MAX_WORK = 100_000
 const MAX_SESSIONS = 10_000
 type Row = Record<string, unknown>
 
+// SQLite cannot seek a row-value inequality on multiple expression-index
+// columns. Use one sortable key so large same-millisecond batches also seek.
+// '/' sorts before every hex digit, so prefix-related relation IDs stay ordered.
+const displayKey = (millis: string, tie: string, id: string) => `(printf('%016x',${millis})||hex(${tie})||'/'||${id})`
+const bodyDisplayKey = (prefix: string) => displayKey(`json_extract(${prefix}payload,'$.occurredAtMillis')`, `json_extract(${prefix}payload,'$.orderTie')`, `${prefix}event_id`)
+
+
 /** Shares the timeline database and transaction boundary; runs only in its Worker. */
 export class ChatMessageSyncStore {
+  private grantsUntilPrune = 0
   private readonly statements = new Map<string, StatementSync>()
   private prepare(sql: string): StatementSync {
     let statement = this.statements.get(sql)
@@ -22,6 +30,8 @@ export class ChatMessageSyncStore {
       CREATE TABLE IF NOT EXISTS message_sync_sessions (
       account TEXT NOT NULL, uid TEXT NOT NULL, scope TEXT NOT NULL UNIQUE, source_key TEXT NOT NULL, kind INTEGER NOT NULL,
       membership INTEGER NOT NULL, position TEXT NOT NULL, accessible INTEGER NOT NULL, PRIMARY KEY(account,uid));
+      CREATE INDEX IF NOT EXISTS contents_message_display_key ON contents(scope,${bodyDisplayKey('')})
+        WHERE source='messages' AND json_extract(payload,'$.contentStatus')='available';
       CREATE INDEX IF NOT EXISTS message_sync_source ON message_sync_sessions(source_key);
       CREATE TABLE IF NOT EXISTS message_sync_acks (account TEXT NOT NULL, source_key TEXT NOT NULL, through INTEGER NOT NULL, PRIMARY KEY(account,source_key));
       CREATE TABLE IF NOT EXISTS message_sync_work (
@@ -43,6 +53,10 @@ export class ChatMessageSyncStore {
       CREATE TRIGGER IF NOT EXISTS sync_work_removed AFTER DELETE ON message_sync_work BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.scope||OLD.id||OLD.event_id||OLD.item_key AS BLOB))-192 WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS sync_session_added AFTER INSERT ON message_sync_sessions BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.scope||NEW.source_key||NEW.position AS BLOB))+128 WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS sync_session_changed AFTER UPDATE OF position ON message_sync_sessions BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.position AS BLOB))-length(CAST(OLD.position AS BLOB)) WHERE id=1; END;`)
+    this.db.exec(`CREATE TABLE IF NOT EXISTS timeline_access_grants (scope TEXT PRIMARY KEY, ticket INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS timeline_grants_by_ticket ON timeline_access_grants(ticket DESC);
+      CREATE TABLE IF NOT EXISTS timeline_denied_sources (scope TEXT PRIMARY KEY, account TEXT NOT NULL, source_key TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS timeline_denials_by_account ON timeline_denied_sources(account,source_key);`)
     this.initializeBudget()
   }
   private initializeBudget(): void {
@@ -89,9 +103,15 @@ export class ChatMessageSyncStore {
     return { progress, epoch: Number(row.epoch), checkpoint: String(row.checkpoint), active: row.active === 1 }
   }
   command(command: ChatSyncCommand): unknown {
-    if (command.action === 'read') return this.read(command.scope, command.limit, command.anchorId, command.before)
+    if (command.action === 'read') return this.read(command.scope, command.limit, command.anchorId, command.before, command.excludeWindowRevision, command.displayBefore)
     const { account } = command
     if (command.action === 'status') return this.status(account)
+    if (command.action === 'restricted-sources') {
+      // Probe the account index once per cached directory candidate, even with years of old denials.
+      return this.prepare(`SELECT k.value AS source_key FROM json_each(?) k WHERE EXISTS (
+        SELECT 1 FROM timeline_denied_sources d WHERE d.account=? AND d.source_key=k.value)`)
+        .all(JSON.stringify([...new Set(command.sourceKeys)]), account).map(row => String(row.source_key))
+    }
     if (command.action === 'ack') {
       if (!Number.isSafeInteger(command.through) || command.through < 0) return
       // Observe the existing server ACK; never create or advance one ourselves.
@@ -202,14 +222,22 @@ export class ChatMessageSyncStore {
     const fence = Math.max(Number(this.prepare('SELECT fence FROM scopes WHERE scope=?').get(scope)?.fence ?? 0),
       Number(this.prepare('SELECT fence FROM cache_recovery WHERE id=1').get()!.fence))
     if (ticket < fence) throw new Error('message-sync-stale')
-    if (command.action === 'commit' && !oldSession) throw new Error('message-sync-membership-changed')
+    if (command.action === 'commit' && (!oldSession || oldSession.accessible === 0 && session.accessible)) throw new Error('message-sync-membership-changed')
     if (command.action === 'commit' && oldSession?.membership !== session.membership) session = { ...session, accessible: false, work: [] }
+    if (!session.accessible && this.hasNewerGrant(scope, ticket)) throw new Error('message-sync-stale')
     const projection: ChatSyncProjection = { sourceKey, changes: [] }
-    if (!session.accessible && oldSession?.accessible !== 0) projection.reset = 'restricted'
+    if (!session.accessible && (oldSession?.accessible !== 0 || this.prepare('SELECT 1 FROM pages WHERE scope=? LIMIT 1').get(scope))) projection.reset = 'restricted'
     else if (session.accessible && oldSession && (oldSession.accessible === 0 || oldSession.membership !== session.membership)) projection.reset = 'accessible'
     if (projection.reset) {
-      this.prepare('DELETE FROM entries WHERE scope=?').run(scope)
-      this.prepare('DELETE FROM contents WHERE scope=?').run(scope)
+      // Denial already cleared every old window. A foreground rejoin can commit
+      // new structured events before this manifest catches up to the new membership.
+      const foregroundRestored = projection.reset === 'accessible' && oldSession?.accessible === 0
+        && !this.prepare('SELECT 1 FROM timeline_denied_sources WHERE scope=?').get(scope)
+      if (!foregroundRestored) {
+        this.prepare('DELETE FROM entries WHERE scope=?').run(scope)
+        this.prepare('DELETE FROM pages WHERE scope=?').run(scope)
+        this.prepare('DELETE FROM contents WHERE scope=?').run(scope)
+      }
       this.prepare('INSERT OR REPLACE INTO scopes VALUES (?,?)').run(scope, ticket)
       this.prepare('UPDATE message_sync_work SET stored_revision=-1,stored_version=-1,pending=1 WHERE account=? AND uid=?').run(account, session.uid)
     }
@@ -218,12 +246,12 @@ export class ChatMessageSyncStore {
         kind=excluded.kind,membership=excluded.membership,position=excluded.position,accessible=excluded.accessible`).run(account, session.uid, scope, sourceKey, session.kind, session.membership, JSON.stringify(session.position), session.accessible ? 1 : 0)
     }
     if (!session.accessible) {
-      this.prepare('UPDATE message_sync_sessions SET accessible=0 WHERE account=? AND uid=?').run(account, session.uid)
-      const unsettled = this.prepare('SELECT COUNT(*) AS n FROM message_sync_work WHERE account=? AND uid=? AND counted=1 AND done=0 AND cycle=?').get(account, session.uid, Number(accountRow.cycle))!
-      this.prepare("UPDATE message_sync_work SET pending=0,state='restricted',stored_revision=revision,stored_version=version,done=counted WHERE account=? AND uid=?").run(account, session.uid)
-      if (!accountRow.discovering) this.prepare('UPDATE message_sync_accounts SET completed=completed+?,terminal=terminal+? WHERE account=?').run(Number(unsettled.n), Number(unsettled.n), account)
+      if (!projection.reset) this.prepare('INSERT OR REPLACE INTO scopes VALUES (?,?)').run(scope, ticket)
+      this.recordDenial(scope, account, sourceKey)
+      this.restrictSession(account, session.uid, accountRow)
       return projection
     }
+    if (this.confirmAccess(scope, ticket, true)) projection.reset = 'accessible'
     let latestUnread: ChatSyncUnreadPreview | undefined
     for (let work of session.work) {
       const old = this.prepare('SELECT * FROM message_sync_work WHERE account=? AND uid=? AND id=?').get(account, session.uid, work.id)
@@ -287,33 +315,91 @@ export class ChatMessageSyncStore {
     if (Number(this.prepare('SELECT COUNT(*) AS n FROM message_sync_work').get()!.n) > MAX_WORK || Number(this.prepare('SELECT COUNT(*) AS n FROM message_sync_sessions').get()!.n) > MAX_SESSIONS) throw new Error('message-sync-capacity')
     return projection
   }
+  hasNewerGrant(scope: string, ticket: number): boolean {
+    return Number(this.prepare('SELECT ticket FROM timeline_access_grants WHERE scope=?').get(scope)?.ticket ?? 0) > ticket
+  }
+  confirmAccess(scope: string, ticket: number, membership = false): boolean {
+    this.prepare(`INSERT INTO timeline_access_grants VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET ticket=excluded.ticket
+      WHERE timeline_access_grants.ticket<excluded.ticket`).run(scope, ticket)
+    const restored = Number(this.prepare('DELETE FROM timeline_denied_sources WHERE scope=?').run(scope).changes) > 0
+    if (membership || --this.grantsUntilPrune > 0) return restored
+    this.grantsUntilPrune = 128
+    // Keep proof for every retained window and membership. Bound proof for evicted scopes.
+    const cutoff = this.prepare('SELECT ticket FROM timeline_access_grants ORDER BY ticket DESC LIMIT 1 OFFSET 1024').get()
+    if (cutoff) this.prepare(`DELETE FROM timeline_access_grants WHERE ticket<=?
+      AND NOT EXISTS (SELECT 1 FROM message_sync_sessions s WHERE s.scope=timeline_access_grants.scope)
+      AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.scope=timeline_access_grants.scope)`).run(cutoff.ticket!)
+    return restored
+  }
+  private recordDenial(scope: string, account: string, sourceKey: string): void {
+    this.prepare('INSERT OR REPLACE INTO timeline_denied_sources VALUES (?,?,?)').run(scope, account, sourceKey)
+  }
+  denyScope(scope: string, identity?: { account: string; sourceKey: string }): void {
+    const session = this.prepare('SELECT account,uid,source_key FROM message_sync_sessions WHERE scope=?').get(scope)
+    if (identity) this.recordDenial(scope, identity.account, identity.sourceKey)
+    else if (session) this.recordDenial(scope, String(session.account), String(session.source_key))
+    if (session) this.restrictSession(String(session.account), String(session.uid), this.get(String(session.account)))
+  }
+  private restrictSession(account: string, uid: string, accountRow: Row): void {
+    this.prepare('UPDATE message_sync_sessions SET accessible=0 WHERE account=? AND uid=?').run(account, uid)
+    const unsettled = this.prepare('SELECT COUNT(*) AS n FROM message_sync_work WHERE account=? AND uid=? AND counted=1 AND done=0 AND cycle=?').get(account, uid, Number(accountRow.cycle))!
+    this.prepare("UPDATE message_sync_work SET pending=0,state='restricted',stored_revision=revision,stored_version=version,done=counted WHERE account=? AND uid=?").run(account, uid)
+    if (!accountRow.discovering) this.prepare('UPDATE message_sync_accounts SET completed=completed+?,terminal=terminal+? WHERE account=?').run(Number(unsettled.n), Number(unsettled.n), account)
+  }
   retire(scope: string, eventId?: string): void {
-    this.prepare(`UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0 WHERE scope=?${eventId ? ' AND event_id=?' : ''}`).run(...(eventId ? [scope, eventId] : [scope]))
+    this.invalidate(scope, undefined, eventId)
     this.prepare(`DELETE FROM contents WHERE scope=? AND source='messages'${eventId ? ' AND event_id=?' : ''}`).run(...(eventId ? [scope, eventId] : [scope]))
   }
-  invalidate(scope: string, itemKey?: string): void {
-    this.prepare(`UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0 WHERE scope=?${itemKey ? ' AND item_key=?' : ''}`).run(...(itemKey ? [scope, itemKey] : [scope]))
+  invalidate(scope: string, itemKey?: string, eventId?: string): void {
+    if (!this.prepare('SELECT 1 FROM message_sync_sessions WHERE scope=? AND accessible=1').get(scope)) return
+    const filter = itemKey ? ' AND item_key=?' : eventId ? ' AND event_id=?' : ''
+    const key = itemKey || eventId
+    this.prepare(`UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0 WHERE scope=?${filter}`).run(...(key ? [scope, key] : [scope]))
   }
-  private read(scope: string, limit: number, anchorId?: string, before?: number): ChatSyncLocalPage | undefined {
+  private read(scope: string, limit: number, anchorId?: string, before?: number, excludeWindowRevision?: number, displayBefore?: true | ChatSyncDisplayEdge): ChatSyncLocalPage | undefined {
     limit = Math.max(1, Math.min(100, limit))
     const session = this.prepare('SELECT accessible FROM message_sync_sessions WHERE scope=?').get(scope)
     if (!session?.accessible) return undefined
+    const order = bodyDisplayKey('c.')
     let anchor: Row | undefined
     if (anchorId) {
       // Separate identity lookups keep each existing key indexed. A mixed OR
       // with JSON extraction otherwise scans every retained body in the chat.
       // CROSS JOIN keeps the selective record lookup ahead of the retention join.
-      anchor = this.prepare(`SELECT w.sequence FROM message_sync_work w JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
+      anchor = this.prepare(`SELECT w.sequence,${order} AS display_key FROM message_sync_work w JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
         WHERE w.scope=? AND w.event_id=? AND w.stored_version>=0 AND w.state IN ('available','pending','missing') AND json_extract(c.payload,'$.contentStatus')='available' LIMIT 1`).get(scope, anchorId)
-        ?? this.prepare(`SELECT w.sequence FROM message_sync_work w JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
+        ?? this.prepare(`SELECT w.sequence,${order} AS display_key FROM message_sync_work w JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
           WHERE w.scope=? AND w.item_key=? AND w.stored_version>=0 AND w.state IN ('available','pending','missing') AND json_extract(c.payload,'$.contentStatus')='available' LIMIT 1`).get(scope, anchorId)
-        ?? this.prepare(`SELECT w.sequence FROM contents c CROSS JOIN message_sync_work w ON w.scope=c.scope AND w.event_id=c.event_id
+        ?? this.prepare(`SELECT w.sequence,${order} AS display_key FROM contents c CROSS JOIN message_sync_work w ON w.scope=c.scope AND w.event_id=c.event_id
           WHERE c.scope=? AND c.source='messages' AND json_extract(c.payload,'$.item.itemUid')=? AND w.stored_version>=0 AND w.state IN ('available','pending','missing') AND json_extract(c.payload,'$.contentStatus')='available' LIMIT 1`).get(scope, anchorId)
       if (!anchor) return undefined
     }
     const upper = before ?? (anchor ? Number(anchor.sequence) + Math.floor(limit / 2) + 1 : Number.MAX_SAFE_INTEGER)
-    const rows = this.prepare(`SELECT c.payload,w.sequence,c.ticket FROM message_sync_work w JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
-      WHERE w.scope=? AND w.stored_version>=0 AND w.state IN ('available','pending','missing') AND json_extract(c.payload,'$.contentStatus')='available' AND w.sequence<? ORDER BY w.sequence DESC LIMIT ?`).all(scope, upper, limit + 1)
+    // Up to one retained foreground window (2,000 indexed entries). Exclude
+    // its identities before LIMIT so duplicates cannot starve continuation.
+    const base = excludeWindowRevision === undefined ? undefined : this.prepare(
+      'SELECT request,ticket FROM pages WHERE scope=? AND latest=1 ORDER BY ticket DESC LIMIT 1').get(scope)
+    if (excludeWindowRevision !== undefined && base?.ticket !== excludeWindowRevision) throw new Error('message-sync-stale')
+    const excludeWindow = base ? 'AND w.event_id NOT IN (SELECT event_id FROM entries WHERE scope=? AND request=?)' : ''
+    const baseArgs = base ? [scope, String(base.request)] : []
+    // New latest pages and their continuations seek in display order. Sequence
+    // remains the read/ACK coordinate, and the cursor for older installed clients.
+    const retainedBodies = `FROM contents c INDEXED BY contents_message_display_key
+        CROSS JOIN message_sync_work w ON w.scope=c.scope AND w.event_id=c.event_id
+        WHERE c.scope=? AND c.source='messages' AND json_extract(c.payload,'$.contentStatus')='available'
+        AND w.stored_version>=0 AND w.state IN ('available','pending','missing')`
+    // Locate the upper neighbor of an offline anchor with one bounded forward
+    // seek, then read this page with the same descending seek used for pagination.
+    const upperNeighbor = anchor && displayBefore === true ? this.prepare(`SELECT ${order} AS edge ${retainedBodies}
+      AND ${order}>? ORDER BY ${order} ASC LIMIT 1 OFFSET ?`).get(scope, String(anchor.display_key), Math.floor(limit / 2)) : undefined
+    const rows = displayBefore
+      ? this.prepare(`SELECT c.payload,w.sequence,c.ticket ${retainedBodies} ${excludeWindow}
+          ${upperNeighbor ? `AND ${order}<?` : displayBefore === true ? '' : `AND ${order}<${displayKey('?', '?', '?')}`}
+          ORDER BY ${order} DESC LIMIT ?`)
+        .all(scope, ...baseArgs, ...(upperNeighbor ? [String(upperNeighbor.edge)] : displayBefore === true ? [] : displayBefore), limit + 1)
+      : this.prepare(`SELECT c.payload,w.sequence,c.ticket FROM message_sync_work w JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
+          WHERE w.scope=? AND w.stored_version>=0 AND w.state IN ('available','pending','missing') AND json_extract(c.payload,'$.contentStatus')='available'
+          AND w.sequence<? ORDER BY w.sequence DESC LIMIT ?`).all(scope, upper, limit + 1)
     if (!rows.length) return undefined
     const selected: Row[] = []; let bytes = 0
     for (const row of rows.slice(0, limit)) {
@@ -324,7 +410,7 @@ export class ChatMessageSyncStore {
     if (!selected.length) throw new Error('message-sync-capacity')
     if (anchor && !selected.some(row => row.sequence === anchor!.sequence)) return undefined
     selected.reverse()
-    const events = selected.map(row => JSON.parse(String(row.payload)) as ArkmeUnifiedTimelineEvent).filter(event => event.contentStatus === 'available')
+    const events = selected.map(row => JSON.parse(String(row.payload)) as ArkmeUnifiedTimelineEvent)
     return { events, revision: Math.max(...selected.map(row => Number(row.ticket))), ...(rows.length > selected.length ? { before: Number(selected[0]!.sequence) } : {}) }
   }
 }

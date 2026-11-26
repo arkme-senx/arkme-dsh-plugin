@@ -10,7 +10,7 @@ export class OwnerRecordingForwardGateway implements RecordingForwardGateway {
   constructor(
     private readonly runtime: ServiceRuntime,
     private readonly source: Pick<SourceService, 'openSourceRef'>,
-    private readonly realtime: { scheduleChatSessionProjection(sessionUid: string, sequence: number): void; invalidateRecordProjection(): Promise<void> },
+    private readonly realtime: { scheduleChatSessionProjection(sessionUid: string, sequence: number): void; invalidateRecordProjection(options?: { appended: true }): Promise<void> },
     private readonly comments: Pick<ChatService, 'sendSourceText'>,
   ) {}
 
@@ -49,7 +49,7 @@ export class OwnerRecordingForwardGateway implements RecordingForwardGateway {
     const itemUid = stringValue(core.record_uid).trim()
     if (itemUid !== input.recordUid) throw new ArkmePluginError('recording-forward-unconfirmed', '服务端未确认转发结果，请重试确认', true, 502)
     // A projection refresh failure must not turn a confirmed delivery into a failed send.
-    void this.realtime.invalidateRecordProjection().catch(() => {})
+    void this.realtime.invalidateRecordProjection({ appended: true }).catch(() => {})
     if (input.commentText?.trim()) {
       try {
         const comment = await this.comments.sendSourceText(input.targetSourceRef, input.commentText.trim(), {

@@ -73,6 +73,10 @@ Harness 原始错误|Original Harness error
 增量进度读取失败|Could not read incremental progress
 尚未建立完整备份|No complete backup yet
 自动保存新增、修改和移除的内容，包括补录的旧日期记录。增量不限次数，不占用全量导出额度。|Save new, changed and removed content, including backdated records. Incremental exports are unlimited and do not use the full export allowance.
+已保存阅读位置，联网后同步已读状态|Reading position saved. Read status will sync when connected.
+本机没有已保存的聊天记录，联网后重试|No chat history is saved on this device. Reconnect and try again.
+本机没有已保存的更早消息，联网后重试|No earlier messages are saved on this device. Reconnect and try again.
+当前离线，显示本机已保存的聊天记录|Offline. Showing chat history saved on this device.
 离线时无法读取云端记录|Cloud records are unavailable offline.
 当前离线，将导出上次完整保存的本地副本。|You are offline. The last complete local copy will be exported.
 复用本地备份，仅同步变化，不占用全量导出次数。|Reuse the local backup and sync changes without using the full export allowance.

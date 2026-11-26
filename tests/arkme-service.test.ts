@@ -1,3 +1,6 @@
+import { SourceService } from '../src/services/source-service.js'
+import { DatabaseSync } from 'node:sqlite'
+import { LocalChatReadIntents } from '../src/local-chat-read-intents.js'
 import { recordingOwnerResponse } from './fixtures/recording-owner.js'
 import { CHAT_TIMELINE_SOURCES } from '../src/unified-chat-timeline.js'
 import { openRecordDeletionRef } from '../src/record-deletion-ref.js'
@@ -2868,7 +2871,7 @@ describe('ArkmeService', () => {
     const sessions = new MemorySessionStore()
     sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
     const state = new MemoryStateStore()
-    const fetchImpl = vi.fn<typeof fetch>(async () => json({ code: 0, data: { items: [] } }))
+    const fetchImpl = vi.fn<typeof fetch>(async () => json({ code: 0, data: { items: [], has_more: false } }))
     const service = new ArkmeService(config, sessions, state, fetchImpl)
     const source = (await service.listSources('send_to_self')).items[0]!
     const callsBeforeAccountSwitch = fetchImpl.mock.calls.length
@@ -2902,6 +2905,84 @@ describe('ArkmeService', () => {
       ],
       hasMore: false,
     })
+  })
+
+  it('returns the requested owner anchor when two authors have the same record UID in a group page', async () => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    const items = [7, 19].map((owner, index) => ({
+      relation: { rel_uid: 'relation-' + index, record_uid: 'shared', record_owner_user_id: owner,
+        sender_user_id: owner, seq: 8 + index, attach_at: 100 + index },
+      record: { status: 1, payload: { record_uid: 'shared', owner_user_id: owner, status: 1, version: 1, text_content: 'note' } },
+    }))
+    const service = new ArkmeService(config, sessions, new MemoryStateStore(), async url => {
+      if (String(url).endsWith('/timeline/unified/v3')) return json({ code: 200, data: unifiedResponse('anchor-chat', { items }) })
+      return json({ code: 200, data: {} })
+    })
+    try {
+      const ref = sourceRefFor('group_chat', 'anchor-chat', '群聊')
+      const page = await service.readSourceAround(ref, 'shared', 19)
+      expect(page.items.map(row => row.recordOwnerUserId)).toEqual([7, 19])
+      expect(page).toMatchObject({ anchorIndex: 1, anchorSequence: 9 })
+      expect(await service.readSourceAround(ref, 'shared', 23)).toMatchObject({ anchorIndex: -1, anchorSequence: 0 })
+    } finally { service.dispose() }
+  })
+
+  it('never persists team delegation as a direct group read after the authorized request fails', async () => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    const db = new DatabaseSync(':memory:')
+    const state = Object.assign(new MemoryStateStore(), { chatReadIntents: new LocalChatReadIntents(db) })
+    const sources = new SourceService({ config, stateStore: state } as never, {} as never, {} as never)
+    const ref = await sources.sealSourceRef(10001, 'group_chat', 'group', '团队群', { groupDelegation: {
+      accessRef: 'test-grant', teamId: '43', membershipKind: 'member', membershipRevision: 4,
+      groupMembershipUid: 'membership', groupMembershipRevision: 2, visibleFromSeq: 1,
+    } })
+    const headers: Headers[] = []
+    const service = new ArkmeService(config, sessions, state, async (input, init) => {
+      if (String(input).endsWith('/api/v1/chats/cursor/update')) headers.push(new Headers(init?.headers))
+      throw new TypeError('offline')
+    })
+    try {
+      await expect(service.markSourceRead(ref, 8)).rejects.toMatchObject({ code: 'arkme-network-error' })
+      expect(headers.map(h => h.get('X-Chat-Access-Ref'))).toEqual(['test-grant'])
+      expect(state.chatReadIntents.list(`${config.environment}:10001`)).toEqual([])
+    } finally { service.dispose(); db.close() }
+  })
+
+  it.each(['private_chat', 'group_chat'] as const)('recovers an offline %s read through the real cursor route on restart', async kind => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    const db = new DatabaseSync(':memory:')
+    const state = Object.assign(new MemoryStateStore(), { chatReadIntents: new LocalChatReadIntents(db) })
+    const scope = `${config.environment}:10001`
+    const sourceRef = sourceRefFor(kind, 'read-chat', '测试会话')
+    const writes: Record<string, unknown>[] = []
+    let offline = true
+    const request: typeof fetch = async (input, init) => {
+      if (!String(input).endsWith('/api/v1/chats/cursor/update')) return json({ code: 200, data: {} })
+      const body = JSON.parse(String(init?.body))
+      writes.push(body)
+      if (offline) throw new TypeError('offline')
+      return json({ code: 200, data: { chat_session_uid: 'read-chat', user_id: 10001, effective_read_seq: 8,
+        read_at: body.read_at, session_last_seq: 9, unread_count: 1 } })
+    }
+    let service = new ArkmeService(config, sessions, state, request)
+    try {
+      const events: string[] = []
+      service.subscribeChatRealtime(event => events.push(event.type))
+      await expect(service.markSourceRead(sourceRef, 8)).rejects.toMatchObject({ code: 'source-read-pending' })
+      expect(events).not.toContain('read-ack')
+      expect(state.chatReadIntents.get(scope, 'read-chat')?.readSequence).toBe(8)
+      const original = writes[0]
+      service.dispose()
+      offline = false
+      service = new ArkmeService(config, sessions, state, request)
+      service.subscribeChatRealtime(event => events.push(event.type))
+      await vi.waitFor(() => expect(events).toContain('read-ack'))
+      expect(writes.at(-1)).toEqual(original)
+      expect(state.chatReadIntents.list(scope)).toEqual([])
+    } finally { service.dispose(); db.close() }
   })
 
   it('lists, reads, and sends private/group chat sources through the Chat owner', async () => {
@@ -5003,6 +5084,7 @@ describe('ArkmeService', () => {
       const url = String(input)
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>
       requests.push({ url, body })
+      if (url.endsWith('/api/v1/records/privacy/visibility-snapshot')) return json({ code: 0, data: { items: [], has_more: false } })
       if (url.endsWith('/search/recordings/query')) return json({ code: 0, data: {
         items: [{ session_id: 'session-1', record_uid: 'recording-record-1', date_stamp: 100, score: 0.8, match: { session_id: 'session-1', child_id: 'child-1', item_index: 0, transcript_source: 'system', transcript_version: 'version-1', start_at: 200, end_at: 400, text: '北京复盘' }, highlight_ranges: [{ start_index: 0, length: 2 }] }],
         has_more: false, query_guard: { state: 'complete' },

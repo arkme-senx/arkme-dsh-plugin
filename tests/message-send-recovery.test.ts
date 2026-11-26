@@ -269,3 +269,182 @@ it('recognizes only an exact missing Record as a negative receipt', async () => 
   post.mockResolvedValueOnce({ record_core: { record_uid: input.recordUid, owner_user_id: 42, status: 1 } })
   await expect(check()).resolves.toMatchObject({ itemUid: input.recordUid, localState: 'synced' })
 })
+
+it.each(['private_chat', 'group_chat'])('holds scalar %s messages until a lost receipt resolves across restart', async kind => {
+  const f = await fixture()
+  const first = { ...input, sourceRef: kind + ':one' }
+  const later = { ...first, recordUid: crypto.randomUUID() }
+  const other = { ...first, sourceRef: kind + ':two', recordUid: crypto.randomUUID() }
+  f.send.mockResolvedValueOnce({ kind: 'owner_outcome_unknown', code: 'arkme-network-error' })
+  const uncertain = await f.owner.enqueue(first)
+  await f.owner.settled()
+  f.owner.dispose()
+  const owner = f.make()
+  await owner.resume()
+  await owner.enqueue(later)
+  await owner.enqueue(other)
+  await vi.waitFor(async () => expect((await owner.tasks(other.sourceRef))[0]?.state).toBe('sent'))
+  expect(f.send.mock.calls.map(([req]) => req.recordUid)).toEqual([first.recordUid, other.recordUid])
+  f.reconcile.mockResolvedValue({ sourceRef: first.sourceRef, itemUid: first.recordUid, status: 1, localState: 'synced' })
+  await owner.reconcile(uncertain.taskRef)
+  await owner.settled()
+  expect(f.send.mock.calls.map(([req]) => req.recordUid)).toEqual([first.recordUid, other.recordUid, later.recordUid])
+})
+
+it('retries reading the original ledger after a temporary load failure and resumes it in the same Host', async () => {
+  const f = await fixture()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  f.send.mockResolvedValueOnce({ kind: 'owner_not_accepted', code: 'arkme-network-error', message: 'offline', retryable: true })
+  const task = await f.owner.enqueue(input)
+  await f.owner.settled()
+  f.owner.dispose()
+  const path = join(f.directory, '42', 'text-sends.json')
+  const saved = await readFile(path, 'utf8')
+  await writeFile(path, '{')
+  const owner = f.make()
+  await expect(owner.resume()).rejects.toMatchObject({ code: 'file-state-invalid' })
+  expect(f.send).toHaveBeenCalledOnce()
+  await writeFile(path, saved)
+  await owner.resume()
+  await vi.advanceTimersByTimeAsync(2001)
+  await owner.settled()
+  expect(await owner.tasks()).toMatchObject([{ taskRef: task.taskRef, state: 'sent' }])
+  expect(f.send).toHaveBeenCalledTimes(2)
+})
+
+it('checkpoints a reconnect once per changed ledger and preserves retry deadlines after a failed write', async () => {
+  const f = await fixture()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  f.send.mockResolvedValue({ kind: 'owner_not_accepted', code: 'arkme-network-error', message: 'offline', retryable: true })
+  for (let i = 0; i < 10; i++) await f.owner.enqueue({ ...input, recordUid: crypto.randomUUID() })
+  await f.owner.settled()
+  const before = await f.owner.tasks()
+  const persistence = f.owner as unknown as { writeState(user: number, name: string, state: object): Promise<void> }
+  const writes = vi.spyOn(persistence, 'writeState')
+  writes.mockRejectedValueOnce(new Error('volume unavailable'))
+  await expect(f.owner.resumeAfterReconnect()).rejects.toThrow('volume unavailable')
+  expect(await f.owner.tasks()).toEqual(before)
+  writes.mockClear()
+  await f.owner.resumeAfterReconnect()
+  expect(writes.mock.calls.map(call => call[1])).toEqual(['text-sends.json'])
+  expect((await f.owner.tasks()).every(task => task.nextRetryAtMillis === Date.now())).toBe(true)
+})
+
+it('releases the next scalar chat message after reconciliation reports a permanent rejection', async () => {
+  const f = await fixture()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  const first = { ...input, sourceRef: 'group_chat:one' }
+  const later = { ...first, recordUid: crypto.randomUUID() }
+  f.send.mockResolvedValueOnce({ kind: 'owner_outcome_unknown' })
+  await f.owner.enqueue(first)
+  await f.owner.settled()
+  await f.owner.enqueue(later)
+  f.reconcile.mockRejectedValueOnce(new ArkmePluginError('team-identity-receipt-conflict', '身份不同', false, 409))
+  await vi.advanceTimersByTimeAsync(2001)
+  await f.owner.settled()
+  expect((await f.owner.tasks()).map(task => [task.recordUid, task.state])).toEqual([
+    [first.recordUid, 'uncertain'], [later.recordUid, 'sent'],
+  ])
+  expect((await f.owner.tasks())[0]?.retryable).toBe(false)
+  expect(f.send.mock.calls.map(([req]) => req.recordUid)).toEqual([first.recordUid, later.recordUid])
+})
+
+it('keeps the original scalar message first when a user retries after receipt checks are exhausted', async () => {
+  const f = await fixture()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  const first = { ...input, sourceRef: 'private_chat:one' }
+  const later = { ...first, recordUid: crypto.randomUUID() }
+  f.send.mockResolvedValueOnce({ kind: 'owner_outcome_unknown' })
+  const original = await f.owner.enqueue(first)
+  await f.owner.settled()
+  for (const delay of [2000, 4000, 8000, 16000, 32000, 60000]) {
+    await vi.advanceTimersByTimeAsync(delay)
+    await f.owner.settled()
+  }
+  expect((await f.owner.tasks())[0]?.nextRetryAtMillis).toBeUndefined()
+  await f.owner.enqueue(later)
+  f.reconcile.mockResolvedValueOnce(null)
+  await Promise.all([f.owner.retry(original.taskRef), f.owner.retry(original.taskRef)])
+  await f.owner.settled()
+  expect(f.send.mock.calls.map(([req]) => req.recordUid)).toEqual([first.recordUid, first.recordUid, later.recordUid])
+})
+
+it('retains an uncertain task when disk persistence fails during a manual exact-negative retry', async () => {
+  const f = await fixture()
+  f.send.mockResolvedValueOnce({ kind: 'owner_outcome_unknown' })
+  const task = await f.owner.enqueue(input)
+  await f.owner.settled()
+  const before = await f.owner.tasks()
+  f.reconcile.mockResolvedValue(null)
+  const persistence = f.owner as unknown as { writeState(user: number, name: string, state: object): Promise<void> }
+  vi.spyOn(persistence, 'writeState').mockRejectedValueOnce(new Error('volume unavailable'))
+  await expect(f.owner.retry(task.taskRef)).rejects.toThrow('volume unavailable')
+  expect(await f.owner.tasks()).toEqual(before)
+  expect(f.send).toHaveBeenCalledOnce()
+  await f.owner.retry(task.taskRef)
+  await f.owner.settled()
+  expect(await f.owner.tasks()).toMatchObject([{ taskRef: task.taskRef, state: 'sent' }])
+})
+
+it.each(['admission', 'receipt claim'])('recovers a transient disk failure at automatic %s without stranding a chat or refilling the budget', async stage => {
+  const f = await fixture()
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  const first = { ...input, sourceRef: 'private_chat:one' }
+  const later = { ...first, recordUid: crypto.randomUUID() }
+  const other = { ...input, sourceRef: 'group_chat:two', recordUid: crypto.randomUUID() }
+  const offline = { kind: 'owner_not_accepted', code: 'arkme-network-error', message: 'offline', retryable: true } as const
+  f.send.mockResolvedValueOnce(stage === 'admission' ? offline : { kind: 'owner_outcome_unknown', code: 'arkme-network-error' })
+  const original = await f.owner.enqueue(first)
+  await f.owner.settled()
+  f.reconcile.mockResolvedValue(null)
+  await f.owner.enqueue(later)
+  let failedCheckpoint = false
+  const persistence = f.owner as unknown as { saveTask(user: number, state: unknown, task: ArkmeFileSendTask): Promise<void> }
+  const save = persistence.saveTask.bind(persistence)
+  vi.spyOn(persistence, 'saveTask').mockImplementation(async (user, state, task) => {
+    if (!failedCheckpoint && task.taskRef === original.taskRef && task.state === (stage === 'admission' ? 'queued' : 'uncertain')) {
+      failedCheckpoint = true
+      throw new Error('temporary disk failure')
+    }
+    return save(user, state, task)
+  })
+  await vi.advanceTimersByTimeAsync(2001)
+  await vi.waitFor(() => expect(failedCheckpoint).toBe(true))
+  const receipt = await f.owner.enqueue(other)
+  await vi.waitFor(async () => expect((await f.owner.tasks()).find(task => task.taskRef === receipt.taskRef)?.state).toBe('sent'))
+  expect(f.send.mock.calls.map(([req]) => req.recordUid)).toEqual([first.recordUid, other.recordUid])
+  for (let i = 0; i < 8; i++) await vi.advanceTimersByTimeAsync(1000)
+  await vi.waitFor(async () => expect((await f.owner.tasks()).every(task => task.state === 'sent')).toBe(true))
+  expect(f.send.mock.calls.map(([req]) => req.recordUid)).toEqual([first.recordUid, other.recordUid, first.recordUid, later.recordUid])
+  expect((await f.owner.tasks()).find(task => task.taskRef === original.taskRef)?.retryAttempts).toBe(1)
+})
+
+it('preserves the sixth automatic resend when its negative receipt succeeds but the enqueue checkpoint fails', async () => {
+  const f = await fixture()
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  f.send.mockResolvedValueOnce({ kind: 'owner_outcome_unknown' })
+  const initial = await f.owner.enqueue(input)
+  await f.owner.settled()
+  for (const delay of [2000, 4000, 8000, 16000, 32000]) {
+    await vi.advanceTimersByTimeAsync(delay)
+    await f.owner.settled()
+  }
+  expect((await f.owner.tasks())[0]?.retryAttempts).toBe(5)
+  f.reconcile.mockResolvedValueOnce(null)
+  const persistence = f.owner as unknown as { saveTask(user: number, state: unknown, task: ArkmeFileSendTask): Promise<void> }
+  const save = persistence.saveTask.bind(persistence)
+  let fail = true
+  vi.spyOn(persistence, 'saveTask').mockImplementation(async (user, state, task) => {
+    if (fail && task.state === 'queued') { fail = false; throw new Error('temporarily offline volume') }
+    await save(user, state, task)
+  })
+  await vi.advanceTimersByTimeAsync(60000)
+  await f.owner.settled()
+  expect(await f.owner.tasks()).toMatchObject([{ state: 'failed', retryAttempts: 5 }])
+  expect(f.send).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(60000)
+  await f.owner.settled()
+  expect(await f.owner.tasks()).toMatchObject([{ taskRef: initial.taskRef, state: 'sent', retryAttempts: 6 }])
+  expect(f.send).toHaveBeenCalledTimes(2)
+  expect(f.reconcile).toHaveBeenCalledTimes(6)
+})
