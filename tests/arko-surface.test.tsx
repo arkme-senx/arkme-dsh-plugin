@@ -27,9 +27,10 @@ describe('Arko surface', () => {
     try {
       const header = dom.window.document.querySelector('header')!
       expect(header.getAttribute('data-arkme-window-drag-region')).toBe('conversation')
-      const copy = header.querySelector('[data-arkme-window-drag-copy]')!
-      expect(copy?.getAttribute('data-arkme-window-drag-region')).toBe('conversation')
-      expect(copy?.querySelector('h2')?.textContent).toBe('Arko')
+      expect(header.querySelector('[data-arkme-arko-header-name]')?.textContent).toBe('Arko')
+      expect(header.querySelector('[data-arkme-arko-header-hint]')?.textContent).toBe('内容由 AI 生成，仅供参考')
+      expect(header.querySelectorAll('[role="tablist"] [role="tab"]')).toHaveLength(2)
+      expect(header.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('云端')
       expect(header.querySelector('[aria-label="按日期查看 Arko 对话"]')).not.toBeNull()
       expect(header.querySelector('[aria-label="搜索 Arko 对话"]')).not.toBeNull()
       expect(header.querySelector('[aria-label="更多 Arko 操作"]')).not.toBeNull()
@@ -46,8 +47,12 @@ describe('Arko surface', () => {
     expect(markup).toContain('正在恢复会话')
     expect(markup).toContain('data-arkme-composer-editor-box')
     expect(markup).toContain('aria-label="选择表情"')
-    expect(markup).toContain('<h2')
-    expect(markup).toContain('Arko</h2>')
+    const dom = new JSDOM(markup)
+    try {
+      expect(dom.window.document.querySelector('[data-arkme-arko-header-name]')?.textContent).toBe('Arko')
+    } finally {
+      dom.window.close()
+    }
     expect(markup).toContain('内容由 AI 生成，仅供参考')
     expect(markup).not.toContain('data-arkme-topic-tag="Agent"')
     expect(markup).not.toContain('aria-label="Arko 操作"')

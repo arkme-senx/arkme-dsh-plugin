@@ -431,7 +431,7 @@ describe('Phase 4 — Multi-Computer DSH Naming & Direct Selection', () => {
     expect(elReadyAgain.textContent).toContain('Tison的MacBook Pro')
   })
 
-  it('defaults ArkmeArkoThreadPane picker to 当前分支 and spawns a brand-new branch when cloud-thread is chosen (F2)', async () => {
+  it('replies in the current branch and creates a new branch from the top conversation switcher', async () => {
     arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 77 })
     const calls: Array<{ operation: string; params: Record<string, unknown> }> = []
     vi.spyOn(clientApi, 'callArkme').mockImplementation(async (operation, params) => {
@@ -439,6 +439,7 @@ describe('Phase 4 — Multi-Computer DSH Naming & Direct Selection', () => {
       calls.push({ operation, params: record })
       if (operation === 'arko.messages') return { items: [], hasMore: false, consistency: 'live' }
       if (operation === 'arko.new-session') return { sessionId: 888, name: '' }
+      if (operation === 'arko.ask') return { sessionId: 555, userMsgId: 1, assistantMsgId: 2, status: 'completed', text: '已回复', createdRecordUids: [] }
       if (operation === 'arko.conversations.list') return { items: [], hasMore: false, summary: { runningCount: 0, waitingUserCount: 0, unreadCompletedCount: 0, activeCount: 0, totalCount: 0 } }
       if (operation === 'remote.desktops.list') return { contractVersion: 1, items: [] }
       if (operation === 'remote.sessions.list') return { sessions: [] }
@@ -448,27 +449,28 @@ describe('Phase 4 — Multi-Computer DSH Naming & Direct Selection', () => {
     const el = renderNode(<ArkmeArkoThreadPane sessionId={555} title="原分支" />)
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
 
-    const trigger = el.querySelector<HTMLButtonElement>('[data-arkme-arko-destination="cloud"]')!
-    expect(trigger).not.toBeNull()
-    expect(trigger.textContent).toContain('当前分支')
-
-    // Switch destination to "新开云端分支对话" and send
-    act(() => { trigger.click() })
-    const newBranchOption = el.querySelector<HTMLButtonElement>('[data-arkme-arko-dest-option="cloud-thread"]')!
-    act(() => { newBranchOption.click() })
+    expect(el.querySelector('[data-arkme-arko-destination]')).toBeNull()
 
     const textarea = el.querySelector<HTMLTextAreaElement>('textarea[aria-label="在分支对话中回复"]')!
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
-      setter.call(textarea, '这是一个独立新话题')
+      setter.call(textarea, '继续当前分支')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const sendBtn = el.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!
     await act(async () => { sendBtn.click() })
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
 
-    expect(calls.some(item => item.operation === 'arko.new-session' && item.params.thread === true)).toBe(true)
-    expect(calls.some(item => item.operation === 'arko.ask' && item.params.sessionId === 555)).toBe(false)
+    expect(calls.some(item => item.operation === 'arko.ask' && item.params.sessionId === 555 && item.params.text === '继续当前分支')).toBe(true)
+    expect(calls.some(item => item.operation === 'arko.new-session')).toBe(false)
+
+    const trigger = el.querySelector<HTMLButtonElement>('header [data-arkme-arko-session-dropdown]')!
+    expect(trigger.textContent).toContain('原分支')
+    act(() => { trigger.click() })
+    const newBranchOption = document.querySelector<HTMLButtonElement>('[data-arkme-switcher-new-cloud]')!
+    expect(newBranchOption).not.toBeNull()
+    await act(async () => { newBranchOption.click() })
+    expect(calls.filter(item => item.operation === 'arko.new-session' && item.params.thread === true)).toHaveLength(1)
     expect(arkmeUi.getViewSnapshot().arkoThreadSessionId).toBe(888)
   })
 

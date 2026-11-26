@@ -591,6 +591,7 @@ export function ArkmePersistentWorkspace({
   const harnessVisible = ui.mode === 'harness' || webLockedHarness
   const nativeHome = ui.mode === 'arko-home' && ui.arkoHomeExecutionMode === 'local' && !webLockedHarness
   useEffect(() => {
+    if (typeof document === 'undefined') return
     const started = (event: Event) => {
       const detail = (event as CustomEvent<{ accountId: string; accountScope: string }>).detail
       const view = arkmeUi.getViewSnapshot()

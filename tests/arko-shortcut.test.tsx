@@ -283,7 +283,7 @@ describe('Arko capability shortcut', () => {
     await mount()
     const button = shortcut()
     expect(button.label).toBe(`${expected} 能干什么`)
-    expect(renderer.root.findByType('h2').children.join('')).toBe(expected)
+    expect(renderer.root.findByProps({ 'data-arkme-arko-header-name': true }).children.join('')).toBe(expected)
     expect(button.props.disabled).toBe(false)
     expect(ask).not.toHaveBeenCalled()
   })
