@@ -10,13 +10,15 @@ import { SidebarSimple } from '@phosphor-icons/react/dist/icons/SidebarSimple'
 import { Sparkle } from '@phosphor-icons/react/dist/icons/Sparkle'
 import { Trash } from '@phosphor-icons/react/dist/icons/Trash'
 import { X } from '@phosphor-icons/react/dist/icons/X'
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import type { ArkmeArkoConversation } from '../types.js'
 import { ArkmeOverlayScrollArea } from './ArkmeOverlayScrollArea.js'
 import { formatArkoHomeRelativeTime } from './arko-home-visit.js'
 import type { ArkoConversationNavMode } from './arko-nav-preferences.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
+import { conversationMenuLayer } from './conversation-menu-layer.js'
 
 const styles: Record<string, CSSProperties> = {
   tabsWrap: {
@@ -43,7 +45,7 @@ const styles: Record<string, CSSProperties> = {
     color: arkmeTheme.secondary,
     font: 'inherit',
     fontSize: 12,
-    fontWeight: 500,
+    fontWeight: 600,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
     transition: 'background-color 120ms ease, color 120ms ease',
@@ -53,12 +55,6 @@ const styles: Record<string, CSSProperties> = {
     color: arkmeTheme.text,
     fontWeight: 600,
     boxShadow: '0 1px 3px rgba(23, 25, 28, .08)',
-  },
-  tabDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 999,
-    flex: 'none',
   },
   dropdownWrap: {
     position: 'relative',
@@ -332,7 +328,6 @@ const styles: Record<string, CSSProperties> = {
 
 export function ArkoExecutionModeTabs({
   active,
-  localOnline,
   onSelectCloud,
   onSelectLocal,
 }: {
@@ -371,7 +366,6 @@ export function ArkoExecutionModeTabs({
     >
       <Laptop size={13} weight={active === 'local' ? 'fill' : 'regular'} aria-hidden />
       <span>{tr('本机')}</span>
-      {localOnline && <span style={{ ...styles.tabDot, background: '#20c66a' }} aria-hidden />}
     </button>
   </div>
 }
@@ -648,6 +642,162 @@ function ArkoCloudConversationRows({
   </>
 }
 
+export function ArkoSessionDropdown({
+  displayName, currentTitle, badgeText, navMode = 'dropdown', onRefresh, onSwitchToSidebar, children, openNativeMenu,
+}: {
+  displayName: string
+  currentTitle: string
+  badgeText?: string | undefined
+  navMode?: ArkoConversationNavMode
+  onRefresh(): void
+  onSwitchToSidebar?(): void
+  children?(query: string, close: () => void): ReactNode
+  openNativeMenu?(anchor: HTMLButtonElement, close: (focus?: boolean) => void): () => void
+}) {
+  useArkmeLocale()
+  const [open, setOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
+  const [position, setPosition] = useState<CSSProperties>({})
+
+  useEffect(() => {
+    if (!open || !openNativeMenu || !triggerRef.current) return
+    return openNativeMenu(triggerRef.current, focus => {
+      setOpen(false)
+      if (focus) triggerRef.current?.focus({ preventScroll: true })
+    })
+  }, [open, openNativeMenu])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const place = () => {
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const width = Math.min(360, window.innerWidth - 48)
+      const top = rect.bottom + 6
+      setPosition({ position: 'fixed', width, top,
+        left: Math.max(24, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 24)),
+        transform: 'none', maxHeight: Math.max(60, Math.min(520, window.innerHeight - top - 12)), zIndex: 10040 })
+    }
+    place()
+    window.addEventListener('resize', place)
+    document.addEventListener('scroll', place, true)
+    return () => { window.removeEventListener('resize', place); document.removeEventListener('scroll', place, true) }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || wrapRef.current?.contains(event.target) || popoverRef.current?.contains(event.target)) return
+      setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        setOpen(false)
+        triggerRef.current?.focus({ preventScroll: true })
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    const nativeDocuments = (openNativeMenu ? [] : [...document.querySelectorAll<HTMLIFrameElement>('[data-arkme-owned="deepseek-harness-surface"] iframe')])
+      .flatMap(frame => { try { return frame.contentDocument ? [frame.contentDocument] : [] } catch { return [] } })
+    const closeFromNative = () => { setOpen(false) }
+    for (const native of nativeDocuments) {
+      native.addEventListener('pointerdown', closeFromNative, true)
+      native.addEventListener('keydown', onKeyDown)
+    }
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+      for (const native of nativeDocuments) {
+        native.removeEventListener('pointerdown', closeFromNative, true)
+        native.removeEventListener('keydown', onKeyDown)
+      }
+    }
+  }, [open, openNativeMenu])
+
+  return <div ref={wrapRef} style={styles.dropdownWrap}>
+    <button
+      ref={triggerRef}
+      type="button"
+      data-arkme-feedback="neutral"
+      data-arkme-arko-session-dropdown="true"
+      aria-label={navMode === 'sidebar' ? tr('展开左侧对话列表') : tr('切换 Arko 对话')}
+      aria-haspopup={navMode === 'sidebar' ? undefined : 'dialog'}
+      aria-expanded={navMode === 'sidebar' ? undefined : open}
+      style={{ ...styles.dropdownTrigger, ...(open ? styles.dropdownTriggerOpen : {}) }}
+      onClick={() => {
+        if (navMode === 'sidebar') {
+          onSwitchToSidebar?.()
+          return
+        }
+        setOpen(value => {
+          const next = !value
+          if (next) {
+            setSearchQuery('')
+            onRefresh()
+          }
+          return next
+        })
+      }}
+    >
+      {navMode === 'sidebar' && <SidebarSimple size={14} style={{ color: arkmeTheme.secondary, flex: 'none' }} aria-hidden />}
+      <span style={styles.dropdownTriggerTitle}>{currentTitle}</span>
+      {badgeText && <span style={styles.spawnBadge}>{badgeText}</span>}
+      <CaretDown size={12} style={{ color: arkmeTheme.secondary, flex: 'none' }} aria-hidden />
+    </button>
+
+    {open && !openNativeMenu && navMode === 'dropdown' && createPortal(<div
+      ref={popoverRef}
+      role="dialog"
+      aria-label={tr('{v0} 对话列表', { v0: displayName })}
+      data-arkme-arko-session-popover="true"
+      style={{ ...styles.popover, ...position }}
+    >
+      <div style={styles.popoverTop}>
+        <div style={styles.searchBox}>
+          <MagnifyingGlass size={13} style={{ color: arkmeTheme.tertiary, flex: 'none' }} aria-hidden />
+          <input
+            type="text"
+            autoFocus
+            value={searchQuery}
+            placeholder={tr('搜索对话…')}
+            aria-label={tr('搜索对话')}
+            style={styles.searchInput}
+            onChange={event => { setSearchQuery(event.target.value) }}
+          />
+          {searchQuery !== '' && <button
+            type="button"
+            aria-label={tr('清空搜索')}
+            style={{ ...styles.iconBtn, width: 20, height: 20 }}
+            onClick={() => { setSearchQuery('') }}
+          >
+            <X size={11} aria-hidden />
+          </button>}
+        </div>
+        {onSwitchToSidebar && <button
+          type="button"
+          data-arkme-feedback="neutral"
+          data-arkme-arko-switch-to-sidebar="true"
+          title={tr('切换到第二栏侧边栏方式')}
+          aria-label={tr('切换到第二栏侧边栏方式')}
+          style={styles.iconBtn}
+          onClick={() => {
+            setOpen(false)
+            onSwitchToSidebar?.()
+          }}
+        >
+          <SidebarSimple size={15} aria-hidden />
+        </button>}
+      </div>
+      {children?.(searchQuery, () => { setOpen(false) })}
+    </div>, conversationMenuLayer(document))}
+  </div>
+}
+
 export function ArkoTopCenterSessionDropdown({
   displayName,
   currentTitle,
@@ -676,126 +826,16 @@ export function ArkoTopCenterSessionDropdown({
   navMode: ArkoConversationNavMode
   onSwitchToSidebar(): void
 }) {
-  useArkmeLocale()
-  const [open, setOpen] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
-  const wrapRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    if (!open) return
-    const onPointerDown = (event: PointerEvent) => {
-      if (!(event.target instanceof Node) || wrapRef.current?.contains(event.target)) return
-      setOpen(false)
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation()
-        setOpen(false)
-      }
-    }
-    document.addEventListener('pointerdown', onPointerDown, true)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [open])
-
-  return <div ref={wrapRef} style={styles.dropdownWrap}>
-    <button
-      type="button"
-      data-arkme-feedback="neutral"
-      data-arkme-arko-session-dropdown="true"
-      aria-label={navMode === 'sidebar' ? tr('展开左侧对话列表') : tr('切换 Arko 对话')}
-      aria-haspopup={navMode === 'sidebar' ? undefined : 'dialog'}
-      aria-expanded={navMode === 'sidebar' ? undefined : open}
-      style={{ ...styles.dropdownTrigger, ...(open ? styles.dropdownTriggerOpen : {}) }}
-      onClick={() => {
-        if (navMode === 'sidebar') {
-          onSwitchToSidebar()
-          return
-        }
-        setOpen(value => {
-          const next = !value
-          if (next) {
-            setSearchQuery('')
-            onRefresh()
-          }
-          return next
-        })
-      }}
-    >
-      {navMode === 'sidebar' && <SidebarSimple size={14} style={{ color: arkmeTheme.secondary, flex: 'none' }} aria-hidden />}
-      <span style={styles.dropdownTriggerTitle}>{currentTitle}</span>
-      {badgeText && <span style={styles.spawnBadge}>{badgeText}</span>}
-      <CaretDown size={12} style={{ color: arkmeTheme.secondary, flex: 'none' }} aria-hidden />
-    </button>
-
-    {open && navMode === 'dropdown' && <div
-      role="dialog"
-      aria-label={tr('{v0} 对话列表', { v0: displayName })}
-      data-arkme-arko-session-popover="true"
-      style={styles.popover}
-    >
-      <div style={styles.popoverTop}>
-        <div style={styles.searchBox}>
-          <MagnifyingGlass size={13} style={{ color: arkmeTheme.tertiary, flex: 'none' }} aria-hidden />
-          <input
-            type="text"
-            autoFocus
-            value={searchQuery}
-            placeholder={tr('搜索对话…')}
-            aria-label={tr('搜索对话')}
-            style={styles.searchInput}
-            onChange={event => { setSearchQuery(event.target.value) }}
-          />
-          {searchQuery !== '' && <button
-            type="button"
-            aria-label={tr('清空搜索')}
-            style={{ ...styles.iconBtn, width: 20, height: 20 }}
-            onClick={() => { setSearchQuery('') }}
-          >
-            <X size={11} aria-hidden />
-          </button>}
-        </div>
-        <button
-          type="button"
-          data-arkme-feedback="neutral"
-          data-arkme-arko-switch-to-sidebar="true"
-          title={tr('切换到第二栏侧边栏方式')}
-          aria-label={tr('切换到第二栏侧边栏方式')}
-          style={styles.iconBtn}
-          onClick={() => {
-            setOpen(false)
-            onSwitchToSidebar()
-          }}
-        >
-          <SidebarSimple size={15} aria-hidden />
-        </button>
-      </div>
-      <ArkoCloudConversationRows
-        displayName={displayName}
-        activeHome={activeHome}
-        activeMain={activeMain}
-        activeThreadSessionId={activeThreadSessionId}
-        cloudItems={cloudItems}
-        loading={loading}
-        hasMore={hasMore}
-        error={error}
-        actionError={actionError}
-        searchQuery={searchQuery}
-        onSelectHome={onSelectHome}
-        onSelectMain={onSelectMain}
-        onCreateCloudThread={onCreateCloudThread}
-        onSelectCloudThread={onSelectCloudThread}
-        onRenameCloudThread={onRenameCloudThread}
-        onDeleteCloudThread={onDeleteCloudThread}
-        onLoadMore={onLoadMore}
-        onRefresh={onRefresh}
-        onAfterSelect={() => { setOpen(false) }}
-      />
-    </div>}
-  </div>
+  return <ArkoSessionDropdown displayName={displayName} currentTitle={currentTitle} badgeText={badgeText} navMode={navMode} onRefresh={onRefresh} onSwitchToSidebar={onSwitchToSidebar}>
+    {(searchQuery, close) => <ArkoCloudConversationRows
+      displayName={displayName} activeHome={activeHome} activeMain={activeMain}
+      activeThreadSessionId={activeThreadSessionId} cloudItems={cloudItems} loading={loading}
+      hasMore={hasMore} error={error} actionError={actionError} searchQuery={searchQuery}
+      onSelectHome={onSelectHome} onSelectMain={onSelectMain} onCreateCloudThread={onCreateCloudThread}
+      onSelectCloudThread={onSelectCloudThread} onRenameCloudThread={onRenameCloudThread}
+      onDeleteCloudThread={onDeleteCloudThread} onLoadMore={onLoadMore} onRefresh={onRefresh} onAfterSelect={close}
+    />}
+  </ArkoSessionDropdown>
 }
 
 export function ArkoConversationDirectory({
@@ -818,7 +858,13 @@ export function ArkoConversationDirectory({
   onDeleteCloudThread,
   onLoadMore,
   onRefresh,
+  children,
+  createDisabled,
+  createLabel = tr('新建云端分支对话'),
 }: Omit<CloudConversationListProps, 'searchQuery' | 'onAfterSelect'> & {
+  children?: ((query: string) => ReactNode) | undefined
+  createLabel?: string
+  createDisabled?: boolean
   onBack(): void
   onSwitchToDropdown(): void
 }) {
@@ -856,8 +902,9 @@ export function ArkoConversationDirectory({
       <button
         type="button"
         data-arkme-feedback="neutral"
-        aria-label={tr('新建云端分支对话')}
-        title={tr('新建云端分支对话')}
+        disabled={createDisabled}
+        aria-label={createLabel}
+        title={createLabel}
         style={{ ...styles.iconBtn, width: 30, height: 30 }}
         onClick={onCreateCloudThread}
       >
@@ -886,7 +933,7 @@ export function ArkoConversationDirectory({
       </div>
     </div>
     <ArkmeOverlayScrollArea style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-      <ArkoCloudConversationRows
+      {children ? children(searchQuery) : <ArkoCloudConversationRows
         displayName={displayName}
         activeHome={activeHome}
         activeMain={activeMain}
@@ -906,7 +953,7 @@ export function ArkoConversationDirectory({
         onLoadMore={onLoadMore}
         onRefresh={onRefresh}
         scrollListSelf={false}
-      />
+      />}
     </ArkmeOverlayScrollArea>
   </section>
 }

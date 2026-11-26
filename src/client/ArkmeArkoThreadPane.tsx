@@ -1,4 +1,3 @@
-import { House } from '@phosphor-icons/react/dist/icons/House'
 import { PaperPlaneRight } from '@phosphor-icons/react/dist/icons/PaperPlaneRight'
 import { StopCircle } from '@phosphor-icons/react/dist/icons/StopCircle'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
@@ -13,9 +12,9 @@ import type {
 import { callArkme } from './api.js'
 import { ArkmeArkoAvatar } from './ArkmeArkoAvatar.js'
 import {
-  ArkoExecutionModeTabs,
   ArkoTopCenterSessionDropdown,
 } from './ArkmeArkoHeaderControls.js'
+import { ArkoConversationHeader } from './ArkoConversationHeader.js'
 import { useArkoNavMode } from './arko-nav-preferences.js'
 import {
   ArkoDelegatedHandoffCardView,
@@ -31,7 +30,6 @@ import {
 } from './arko-workrooms-store.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme } from './arkme-theme.js'
-import { ArkoDestinationPicker } from './ArkmeArkoHomeChrome.js'
 import { isRemoteArkoDestination, type ArkoHomeDestination } from './arko-home-visit.js'
 import { getDesktopDshEngineState, startDesktopDshEngine, useDesktopDshEngine } from './desktop-engine-store.js'
 import {
@@ -636,27 +634,34 @@ export function ArkmeArkoThreadPane({
         title={effectiveTitle}
         onExpandFull={() => { onExpandFull?.() }}
         onClose={() => { onCloseSplit?.() }}
-      /> : <header
-        data-arkme-window-drag-region="conversation"
-        style={{
-          ...styles.header,
-          display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)',
-          alignItems: 'center',
-          columnGap: 10,
-        }}
-      >
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-          <ArkmeArkoAvatar size={26} />
-          <span style={{ fontSize: 14.5, fontWeight: 600, color: arkmeTheme.text, whiteSpace: 'nowrap' }}>{displayName}</span>
-          <ArkoExecutionModeTabs
-            active="cloud"
-            localOnline={effectiveLocalReady}
-            onSelectCloud={() => { arkmeUi.showArko() }}
-            onSelectLocal={switchToLocalDsh}
+      /> : <ArkoConversationHeader displayName={displayName} active="cloud" localOnline={effectiveLocalReady}
+        onSelectCloud={() => undefined} onSelectLocal={switchToLocalDsh} actions={<>
+          <ArkoWorkroomStrip
+            items={unified.stripItems}
+            onSelectItem={item => {
+              if (item.source === 'cloud' && item.sessionId !== undefined) {
+                arkmeUi.showArkoThread(item.sessionId, item.title)
+              } else if (item.source === 'desktop' && item.sessionRef) {
+                openAccountHarnessSessionFromArko(
+                  {
+                    ...(item.runtimeRef === undefined ? {} : { runtimeRef: item.runtimeRef }),
+                    sessionRef: item.sessionRef,
+                    ...(item.local === undefined ? {} : { local: item.local }),
+                  },
+                  userId,
+                  accountKey,
+                  () => { arkmeUi.showHarness() },
+                )
+              }
+            }}
+            onCancelCloudItem={item => {
+              if (item.sessionId !== undefined && item.assistantMessageId !== undefined && item.runUid !== undefined) {
+                void arkoWorkroomsStore.cancelCloudRun(item.sessionId, item.assistantMessageId, item.runUid)
+              }
+            }}
+            onMarkAllRead={ids => { void arkoWorkroomsStore.markRead(ids) }}
           />
-        </div>
-        <div style={{ justifySelf: 'center', minWidth: 0, maxWidth: '100%' }}>
+        </>}>
           <ArkoTopCenterSessionDropdown
             displayName={displayName}
             currentTitle={effectiveTitle}
@@ -686,47 +691,7 @@ export function ArkmeArkoThreadPane({
             onRefresh={() => { if (accountKey) void arkoWorkroomsStore.refresh(accountKey) }}
             onSwitchToSidebar={openSidebarDirectory}
           />
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6, minWidth: 0 }}>
-          <ArkoWorkroomStrip
-            items={unified.stripItems}
-            onSelectItem={item => {
-              if (item.source === 'cloud' && item.sessionId !== undefined) {
-                arkmeUi.showArkoThread(item.sessionId, item.title)
-              } else if (item.source === 'desktop' && item.sessionRef) {
-                openAccountHarnessSessionFromArko(
-                  {
-                    ...(item.runtimeRef === undefined ? {} : { runtimeRef: item.runtimeRef }),
-                    sessionRef: item.sessionRef,
-                    ...(item.local === undefined ? {} : { local: item.local }),
-                  },
-                  userId,
-                  accountKey,
-                  () => { arkmeUi.showHarness() },
-                )
-              }
-            }}
-            onCancelCloudItem={item => {
-              if (item.sessionId !== undefined && item.assistantMessageId !== undefined && item.runUid !== undefined) {
-                void arkoWorkroomsStore.cancelCloudRun(item.sessionId, item.assistantMessageId, item.runUid)
-              }
-            }}
-            onMarkAllRead={ids => { void arkoWorkroomsStore.markRead(ids) }}
-          />
-          <button
-            type="button"
-            data-arkme-feedback="neutral"
-            data-arkme-return-arko-home="true"
-            aria-label={tr('回到 Arko 首页')}
-            title={tr('回到 Arko 首页 (Esc)')}
-            style={styles.navBtn}
-            onClick={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
-          >
-            <House size={14} aria-hidden />
-            <span>{tr('首页')}</span>
-          </button>
-        </div>
-      </header>}
+      </ArkoConversationHeader>}
 
       <div ref={bodyRef} style={styles.body}>
         {error !== '' && <div role="alert" style={styles.statusBanner}>{error}</div>}
@@ -793,36 +758,7 @@ export function ArkmeArkoThreadPane({
 
       <footer style={styles.composerWrap}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-          <ArkoDestinationPicker
-            destination={destination}
-            localReady={desktopEngine.upright ? desktopEngine.status === 'ready' : (typeof document !== 'undefined' && isLocalHarnessReady(userId, accountKey))}
-            {...(unified.snapshot.localDesktopName ? { localDesktopName: unified.snapshot.localDesktopName } : {})}
-            primaryCloudLabel={tr('当前分支')}
-            primaryCloudDesc={tr('在当前独立分支继续沟通，不打断主对话脉络')}
-            disabled={sending && activeRun === undefined}
-            remoteDesktopTargets={unified.snapshot.desktopTargets}
-            onChange={next => {
-              setDestination(next)
-              setError('')
-            }}
-            onOpenMenu={() => {
-              if (accountKey) void arkoWorkroomsStore.refresh(accountKey, { silent: true })
-            }}
-            onOpenDshEngine={() => { arkmeUi.showHarness() }}
-            onOpenRemoteDesktop={target => {
-              const match = unified.desktopWorkrooms.find(item => item.runtimeRef === target.runtimeRef)
-              if (match) {
-                openAccountHarnessSessionFromArko(
-                  { runtimeRef: match.runtimeRef, sessionRef: match.sessionRef, local: match.local },
-                  userId,
-                  accountKey,
-                  () => { arkmeUi.showHarness() },
-                )
-              } else {
-                arkmeUi.showHarness()
-              }
-            }}
-          />
+
         </div>
         <div style={styles.composerBox}>
           <textarea

@@ -42,7 +42,7 @@ export function deepSeekHarnessEmbedUrl(nativeSettings = false): string {
  * It stays mounted while another Arkme conversation is visible so the native client can
  * finish its own core boot independently of the Arkme directory request lifecycle.
  */
-type SurfaceProps = { visible?: boolean; nativeSettings?: boolean; accountId?: number | undefined; accountScope?: string | undefined; followSession?: boolean; initialSource?: NativeSessionRequest | undefined }
+type SurfaceProps = { visible?: boolean; presentation?: 'conversation' | 'home-composer'; nativeSettings?: boolean; accountId?: number | undefined; accountScope?: string | undefined; followSession?: boolean; initialSource?: NativeSessionRequest | undefined }
 
 export function DeepSeekHarnessSurface(props: SurfaceProps) {
   return <NativeAccountSurface key={`${props.accountId}:${props.accountScope}`} {...props} />
@@ -64,7 +64,7 @@ function NativeAccountSurface(props: SurfaceProps) {
 }
 
 /** One document per account. Selection never changes the page URL or boot graph. */
-function NativeSurface({ visible = true, nativeSettings = false, accountId, accountScope, followSession = true, source }: SurfaceProps & { source: NativeSessionRequest }) {
+function NativeSurface({ visible = true, presentation = 'conversation', nativeSettings = false, accountId, accountScope, followSession = true, source }: SurfaceProps & { source: NativeSessionRequest }) {
   const harnessName = useHarnessConversationName()
   const [url] = useState(() => deepSeekHarnessEmbedUrl(nativeSettings))
   const [documentStarted, setDocumentStarted] = useState(false)
@@ -131,6 +131,7 @@ function NativeSurface({ visible = true, nativeSettings = false, accountId, acco
     data-arkme-account-scope={accountScope}
     data-arkme-follow-session={visible && followSession && accountId !== undefined ? 'true' : 'false'}
     data-arkme-visible={visible ? 'true' : 'false'}
+    data-arkme-presentation={presentation}
     data-arkme-boot-feedback={boot === 'ready' ? undefined : boot}
     style={{
       ...styles.root,

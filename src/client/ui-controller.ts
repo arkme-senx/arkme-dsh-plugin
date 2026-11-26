@@ -62,6 +62,7 @@ export interface ArkmeArkoSplitWorkroom {
 export interface ArkmeUiState {
   arrangementTargetRef?: string | undefined
   arkoHomeVisitRevision?: number
+  arkoHomeExecutionMode?: 'cloud' | 'local'
   arkoThreadSessionId?: number
   arkoThreadTitle?: string
   arkoSplitWorkroom?: ArkmeArkoSplitWorkroom
@@ -162,6 +163,8 @@ export class ArkmeUiController {
   private viewState: ArkmeUiViewState = viewStateOf(this.state)
   /** Runtime-only conversation memory. A fresh client always starts in Harness. */
   private lastConversationDestination: ArkmeConversationDestination | undefined
+  /** A cloud conversation survives home visits; home is never a conversation-mode target. */
+  private lastCloudArko: Extract<ArkmeConversationDestination, { kind: 'arko' }> | undefined
   /** Personal topic selection survives other conversations, but never an account/client session. */
   private readonly lastTeamConversations = new Map<string, TeamConversation>()
   private readonly teamDirectoryScroll = new Map<string, number>()
@@ -222,6 +225,7 @@ export class ArkmeUiController {
     if (authenticated) {
       if (resetSelection) {
         this.lastConversationDestination = undefined
+        this.lastCloudArko = undefined
         this.lastSelfSource = undefined
         this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
       }
@@ -234,6 +238,7 @@ export class ArkmeUiController {
       this.publish({
         ...state,
         mode: resetToArkoHome ? 'arko-home' : state.mode,
+        ...(resetSelection ? { arkoHomeExecutionMode: 'cloud' as const } : {}),
         ...(resetToArkoHome ? { arkoHomeVisitRevision: (this.state.arkoHomeVisitRevision ?? 0) + 1 } : {}),
         authRevision: this.state.authRevision + 1,
         conversationUnreadJumpRevision: 0,
@@ -241,12 +246,14 @@ export class ArkmeUiController {
       return
     }
     this.lastConversationDestination = undefined
+    this.lastCloudArko = undefined
     this.lastSelfSource = undefined
     this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
     const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'login',
+      arkoHomeExecutionMode: 'cloud',
       authRevision: this.state.authRevision + 1,
         conversationUnreadJumpRevision: 0,
     })
@@ -583,6 +590,18 @@ export class ArkmeUiController {
     })
   }
 
+  setArkoHomeExecutionMode(mode: 'cloud' | 'local'): void {
+    this.publish({ ...this.state, arkoHomeExecutionMode: mode })
+  }
+
+  /** Conversation-mode switches restore a cloud conversation, keeping the header at the top. */
+  resumeCloudArko(): void {
+    this.setArkoHomeExecutionMode('cloud')
+    const previous = this.lastCloudArko
+    if (previous?.threadSessionId !== undefined) this.showArkoThread(previous.threadSessionId, previous.threadTitle)
+    else this.showArko()
+  }
+
   activateConversationsTab(): void {
     const onConversationsTab = this.state.calendarOpen !== true
       && this.state.productMode !== 'contacts'
@@ -630,6 +649,7 @@ export class ArkmeUiController {
   showArko(): void {
     this.leaveContacts()
     this.lastConversationDestination = { kind: 'arko' }
+    this.lastCloudArko = this.lastConversationDestination
     const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
     this.publish({ ...rest, mode: 'arko' })
   }
@@ -646,6 +666,7 @@ export class ArkmeUiController {
       threadSessionId: sessionId,
       ...(normalizedTitle === undefined ? {} : { threadTitle: normalizedTitle }),
     }
+    this.lastCloudArko = this.lastConversationDestination
     const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoSplitWorkroom: _arkoSplitWorkroom, ...rest } = this.state
     this.publish({
       ...rest,
@@ -657,6 +678,9 @@ export class ArkmeUiController {
 
   updateArkoThreadTitle(sessionId: number, title: string): void {
     const normalizedTitle = title.trim()
+    if (this.lastCloudArko?.threadSessionId === sessionId) {
+      this.lastCloudArko = { ...this.lastCloudArko, threadTitle: normalizedTitle }
+    }
     let next = this.state
     let changed = false
     if (this.state.arkoThreadSessionId === sessionId && this.state.arkoThreadTitle !== normalizedTitle) {
@@ -880,6 +904,7 @@ export class ArkmeUiController {
     const sameView = next.authRevision === this.state.authRevision
       && next.mode === this.state.mode
       && next.arkoHomeVisitRevision === this.state.arkoHomeVisitRevision
+      && next.arkoHomeExecutionMode === this.state.arkoHomeExecutionMode
       && next.arkoThreadSessionId === this.state.arkoThreadSessionId
       && next.arkoThreadTitle === this.state.arkoThreadTitle
       && next.arkoSplitWorkroom?.sessionId === this.state.arkoSplitWorkroom?.sessionId

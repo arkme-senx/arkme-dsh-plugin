@@ -1,0 +1,350 @@
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { ArkmePluginError } from './services/service-error.js'
+
+export type ExternalAiLocalClientTarget = 'claude-code' | 'antigravity'
+
+export const EXTERNAL_AI_API_KEY_NAMES: Record<ExternalAiLocalClientTarget, string> = {
+  'claude-code': 'Claude Code',
+  antigravity: 'Antigravity',
+}
+
+const ARKME_BEARER_PATTERN = /^Bearer (arkme_([0-9a-f]{24})_[A-Za-z0-9_-]{43})$/
+const KEY_ID_PATTERN = /^[0-9a-f]{24}$/
+
+export interface ExternalAiOwnedKeyRecord {
+  keyId: string
+  target: ExternalAiLocalClientTarget
+  accountScope: string
+  openApiOrigin: string
+  createdAt: string
+  status: 'creating' | 'active' | 'pending-delete' | 'pending-local-cleanup'
+  ownerPid?: number
+  replacesKeyId?: string
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function resolveLocalMcpConfigPath(
+  target: ExternalAiLocalClientTarget,
+  options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; homeDir?: string } = {},
+): string {
+  const platform = options.platform ?? process.platform
+  const env = options.env ?? process.env
+  const homeDir = options.homeDir ?? os.homedir()
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  if (target === 'claude-code') {
+    const configDir = env.CLAUDE_CONFIG_DIR?.trim()
+    return pathApi.join(configDir || homeDir, '.claude.json')
+  }
+  return pathApi.join(homeDir, '.gemini', 'config', 'mcp_config.json')
+}
+
+export function resolveOwnedKeyRegistryPath(
+  stateDirectory?: string,
+  options: { platform?: NodeJS.Platform; homeDir?: string } = {},
+): string {
+  const platform = options.platform ?? process.platform
+  const homeDir = options.homeDir ?? os.homedir()
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  const baseDir = stateDirectory?.trim()
+    ? stateDirectory.trim()
+    : pathApi.join(homeDir, '.arkme-dsh', 'external-ai')
+  return pathApi.join(baseDir, 'external-ai-owned-keys.json')
+}
+
+export type ManagedLocalMcpEntryState =
+  | { kind: 'absent' }
+  | { kind: 'managed'; keyId?: string }
+  | { kind: 'custom' }
+
+export function inspectManagedLocalMcpEntry(
+  entry: unknown,
+  target: ExternalAiLocalClientTarget,
+  expectedMcpUrl: string,
+  ownedKeyIdsForScope: ReadonlySet<string>,
+): ManagedLocalMcpEntryState {
+  if (entry === undefined) return { kind: 'absent' }
+  if (!isPlainRecord(entry)) return { kind: 'custom' }
+
+  const keys = Object.keys(entry)
+  let rawUrl: unknown
+  if (target === 'claude-code') {
+    if (keys.some(key => key !== 'type' && key !== 'url' && key !== 'headers')) return { kind: 'custom' }
+    if (entry.type !== 'http') return { kind: 'custom' }
+    rawUrl = entry.url
+  } else {
+    if (keys.some(key => key !== 'serverUrl' && key !== 'url' && key !== 'headers')) return { kind: 'custom' }
+    if (entry.serverUrl !== undefined && entry.url !== undefined) return { kind: 'custom' }
+    rawUrl = entry.serverUrl ?? entry.url
+  }
+
+  if (typeof rawUrl !== 'string' || rawUrl.trim() !== expectedMcpUrl) return { kind: 'custom' }
+
+  if (entry.headers === undefined) return { kind: 'managed' }
+  if (!isPlainRecord(entry.headers)) return { kind: 'custom' }
+  const headerKeys = Object.keys(entry.headers)
+  if (headerKeys.length === 0) return { kind: 'managed' }
+  if (headerKeys.length !== 1 || headerKeys[0] !== 'Authorization') return { kind: 'custom' }
+  const auth = entry.headers.Authorization
+  if (typeof auth !== 'string') return { kind: 'custom' }
+  const match = ARKME_BEARER_PATTERN.exec(auth.trim())
+  if (!match) return { kind: 'custom' }
+  const keyId = match[2]!
+  // Only a key minted by this feature for the exact same (accountScope, openApiOrigin, target) is treated as managed.
+  if (!ownedKeyIdsForScope.has(keyId)) return { kind: 'custom' }
+  return { kind: 'managed', keyId }
+}
+
+function parseRootDocument(rawContent: string | null): Record<string, unknown> {
+  if (rawContent === null || rawContent.trim() === '') return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawContent)
+  } catch {
+    throw new ArkmePluginError('external-ai-config-invalid', '本地 MCP 配置文件不是有效 JSON，请先手动检查后再试', false, 409)
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new ArkmePluginError('external-ai-config-invalid', '本地 MCP 配置文件结构无效，请先手动检查后再试', false, 409)
+  }
+  if (parsed.mcpServers !== undefined && !isPlainRecord(parsed.mcpServers)) {
+    throw new ArkmePluginError('external-ai-config-invalid', '本地 MCP 配置中的 mcpServers 字段无效，请先手动检查后再试', false, 409)
+  }
+  return parsed
+}
+
+export function assertLocalMcpConfigWritable(
+  rawContent: string | null,
+  target: ExternalAiLocalClientTarget,
+  expectedMcpUrl: string,
+  ownedKeyIdsForScope: ReadonlySet<string>,
+): { previousKeyId?: string } {
+  const root = parseRootDocument(rawContent)
+  const servers = isPlainRecord(root.mcpServers) ? root.mcpServers : {}
+  const state = inspectManagedLocalMcpEntry(servers.jotmo, target, expectedMcpUrl, ownedKeyIdsForScope)
+  if (state.kind === 'custom') {
+    const label = EXTERNAL_AI_API_KEY_NAMES[target]
+    throw new ArkmePluginError(
+      'external-ai-config-exists',
+      `${label} 中已存在自定义或非当前账号/环境的 jotmo 配置，为避免覆盖原有设置未自动替换，请先手动检查或解除旧授权。`,
+      false,
+      409,
+    )
+  }
+  return state.kind === 'managed' && state.keyId ? { previousKeyId: state.keyId } : {}
+}
+
+export function planLocalMcpConfigWrite(
+  rawContent: string | null,
+  target: ExternalAiLocalClientTarget,
+  mcpUrl: string,
+  apiKey: string,
+  ownedKeyIdsForScope: ReadonlySet<string>,
+): { content: string; previousKeyId?: string } {
+  const { previousKeyId } = assertLocalMcpConfigWritable(rawContent, target, mcpUrl, ownedKeyIdsForScope)
+  const root = parseRootDocument(rawContent)
+  const servers = isPlainRecord(root.mcpServers) ? { ...root.mcpServers } : {}
+  servers.jotmo = target === 'claude-code'
+    ? { type: 'http', url: mcpUrl, headers: { Authorization: `Bearer ${apiKey}` } }
+    : { serverUrl: mcpUrl, headers: { Authorization: `Bearer ${apiKey}` } }
+  return {
+    content: `${JSON.stringify({ ...root, mcpServers: servers }, null, 2)}\n`,
+    ...(previousKeyId ? { previousKeyId } : {}),
+  }
+}
+
+export function planLocalMcpConfigRemoval(
+  rawContent: string | null,
+  target: ExternalAiLocalClientTarget,
+  expectedMcpUrl: string,
+  revokedKeyId: string,
+): string | null {
+  if (rawContent === null || rawContent.trim() === '') return null
+  const parsed = parseRootDocument(rawContent)
+  if (!isPlainRecord(parsed.mcpServers)) return null
+  const state = inspectManagedLocalMcpEntry(parsed.mcpServers.jotmo, target, expectedMcpUrl, new Set([revokedKeyId]))
+  if (state.kind !== 'managed' || state.keyId !== revokedKeyId) return null
+  const servers = { ...parsed.mcpServers }
+  delete servers.jotmo
+  return `${JSON.stringify({ ...parsed, mcpServers: servers }, null, 2)}\n`
+}
+
+export function parseOwnedKeyRegistryStrict(rawContent: string | null): ExternalAiOwnedKeyRecord[] {
+  // Only ENOENT (null) represents a legitimately absent registry; an existing empty/whitespace file is truncated/corrupt.
+  if (rawContent === null) return []
+  if (rawContent.trim() === '') {
+    throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记文件为空或已损坏，已保留原文件未覆盖', false, 500)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawContent)
+  } catch {
+    throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记文件损坏，已保留原文件未覆盖', false, 500)
+  }
+  if (!isPlainRecord(parsed) || !Array.isArray(parsed.records)) {
+    throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记文件结构无效，已保留原文件未覆盖', false, 500)
+  }
+  const out: ExternalAiOwnedKeyRecord[] = []
+  for (const item of parsed.records) {
+    if (!isPlainRecord(item)
+      || typeof item.keyId !== 'string' || !KEY_ID_PATTERN.test(item.keyId)
+      || (item.target !== 'claude-code' && item.target !== 'antigravity')
+      || typeof item.accountScope !== 'string' || item.accountScope.trim() === ''
+      || typeof item.openApiOrigin !== 'string' || item.openApiOrigin.trim() === ''
+      || typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记条目无效，已保留原文件未覆盖', false, 500)
+    }
+    const status = item.status === 'creating' || item.status === 'pending-delete' || item.status === 'pending-local-cleanup'
+      ? item.status
+      : item.status === 'active' ? 'active' : undefined
+    if (status === undefined) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记状态无效，已保留原文件未覆盖', false, 500)
+    }
+    if (item.ownerPid !== undefined && (typeof item.ownerPid !== 'number' || !Number.isSafeInteger(item.ownerPid) || item.ownerPid <= 0)) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记进程标识无效，已保留原文件未覆盖', false, 500)
+    }
+    if (item.replacesKeyId !== undefined && (typeof item.replacesKeyId !== 'string' || !KEY_ID_PATTERN.test(item.replacesKeyId))) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据替换关联无效，已保留原文件未覆盖', false, 500)
+    }
+    out.push({
+      keyId: item.keyId,
+      target: item.target,
+      accountScope: item.accountScope,
+      openApiOrigin: item.openApiOrigin,
+      createdAt: item.createdAt,
+      status,
+      ...(item.ownerPid !== undefined ? { ownerPid: item.ownerPid } : {}),
+      ...(item.replacesKeyId !== undefined ? { replacesKeyId: item.replacesKeyId } : {}),
+    })
+  }
+  return out
+}
+
+export function parseOwnedKeyRegistry(rawContent: string | null): ExternalAiOwnedKeyRecord[] {
+  try {
+    return parseOwnedKeyRegistryStrict(rawContent)
+  } catch {
+    return []
+  }
+}
+
+export function serializeOwnedKeyRegistry(records: readonly ExternalAiOwnedKeyRecord[]): string {
+  return `${JSON.stringify({ schemaVersion: 1, records }, null, 2)}\n`
+}
+
+export function readLocalTextFile(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, 'utf8')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'ENOENT') {
+      return null
+    }
+    throw new ArkmePluginError('external-ai-config-io', '无法读取本地 MCP 配置文件，请检查文件权限后重试', false, 500)
+  }
+}
+
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  if (pid === process.pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return Boolean(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'EPERM')
+  }
+}
+
+export async function acquireOwnedKeyRegistryLock(
+  registryPath: string,
+  options: { timeoutMs?: number; staleMs?: number; ownerPid?: number; isPidAlive?: (pid: number) => boolean } = {},
+): Promise<() => void> {
+  const lockPath = `${registryPath}.lock`
+  const timeoutMs = options.timeoutMs ?? 10_000
+  const staleMs = options.staleMs ?? 60_000
+  const myPid = options.ownerPid ?? process.pid
+  const checkAlive = options.isPidAlive ?? isProcessAlive
+  const deadline = Date.now() + timeoutMs
+  const dir = path.dirname(lockPath)
+  fs.mkdirSync(dir, { recursive: true })
+
+  while (true) {
+    const token = randomUUID()
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600)
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: myPid, token, at: Date.now() }), 'utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        try {
+          // Verify lock token ownership before unlinking so a delayed release can never delete another holder's lock.
+          const current = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token?: unknown }
+          if (current.token === token) {
+            fs.unlinkSync(lockPath)
+          }
+        } catch {
+          // Lock already gone or unreadable.
+        }
+      }
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
+      if (code !== 'EEXIST') {
+        throw new ArkmePluginError('external-ai-config-io', '无法获取本机外部 AI 登记文件锁，请稍后重试', true, 503)
+      }
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8')
+        const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown }
+        const ownerPid = typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0
+          ? parsed.pid : undefined
+        const lockedAt = typeof parsed.at === 'number' && Number.isFinite(parsed.at) ? parsed.at : undefined
+        // NEVER evict a lock whose owner PID is still alive — only reclaim when the owner process exited,
+        // or if the lock file is malformed without a valid PID and older than staleMs.
+        const deadOwner = ownerPid !== undefined && !checkAlive(ownerPid)
+        const corruptExpired = ownerPid === undefined && (lockedAt === undefined || Date.now() - lockedAt > staleMs)
+        if (deadOwner || corruptExpired) {
+          try { fs.unlinkSync(lockPath) } catch { /* lost race to another waiter */ }
+          continue
+        }
+      } catch {
+        // Lock file may be mid-write or corrupted; only reclaim unparseable lock files older than staleMs.
+        try {
+          const stat = fs.statSync(lockPath)
+          if (Date.now() - stat.mtimeMs > staleMs) {
+            try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+            continue
+          }
+        } catch {
+          continue
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new ArkmePluginError('external-ai-busy', '另一个外部 AI 连接或对账任务正在进行中，请稍后重试', true, 409)
+      }
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+  }
+}
+
+export function writeLocalTextFileAtomic(filePath: string, content: string): void {
+  const dir = path.dirname(filePath)
+  const tempPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}`)
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(tempPath, content, { encoding: 'utf8', mode: 0o600 })
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tempPath, 0o600)
+    }
+    fs.renameSync(tempPath, filePath)
+  } catch {
+    try { fs.unlinkSync(tempPath) } catch { /* ignore cleanup failure */ }
+    throw new ArkmePluginError('external-ai-config-io', '无法写入本地 MCP 配置文件，请检查文件权限后重试', false, 500)
+  }
+}
