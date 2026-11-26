@@ -543,6 +543,7 @@ export class ArkmeStateStore {
   private readonly path: string
   private state: PersistedState | undefined
   private queue: Promise<void> = Promise.resolve()
+  private closed = false
 
   constructor(directory: string) {
     this.path = join(directory, 'state.json')
@@ -700,8 +701,16 @@ export class ArkmeStateStore {
   async deleteOfflineContextJournal(scope:string,id:string,fingerprint:string):Promise<void> {
     await this.update(state=>{const entries=offlineContextJournalScope(state,scope);if(entries[id]?.fingerprint===fingerprint)delete entries[id]})
   }
-  async listPending(userId: number): Promise<ArkmePendingWrite[]> {
-    return await this.read(state => [...(state.pendingByUser[String(userId)] ?? [])])
+  async listPending(userId: number, page?: { limit: number; before: import('./self-feed-cursor.js').SelfFeedBoundary | undefined }): Promise<ArkmePendingWrite[]> {
+    return await this.read(state => {
+      const items = [...(state.pendingByUser[String(userId)] ?? [])]
+      if (!page) return items
+      const boundary = page.before
+      return items.filter(item => !boundary || item.sendAtMillis < boundary.sendAtMillis
+        || item.sendAtMillis === boundary.sendAtMillis && item.recordUid < boundary.itemUid)
+        .sort((a,b) => b.sendAtMillis - a.sendAtMillis || Buffer.compare(Buffer.from(b.recordUid), Buffer.from(a.recordUid)))
+        .slice(0, Math.max(1, Math.min(page.limit, 101)))
+    })
   }
 
   async putPending(userId: number, pending: ArkmePendingWrite): Promise<void> {
@@ -1062,6 +1071,15 @@ export class ArkmeStateStore {
     })
   }
 
+  async flush(): Promise<void> {
+    await this.queue
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    await this.queue
+  }
+
   private async read<T>(reader: (state: PersistedState) => T): Promise<T> {
     let result!: T
     await this.serial(async () => {
@@ -1082,7 +1100,12 @@ export class ArkmeStateStore {
   }
 
   private async serial(work: () => Promise<void>): Promise<void> {
-    const next = this.queue.then(work, work)
+    if (this.closed) throw new Error('ArkmeStateStore is closed')
+    const run = async () => {
+      if (this.closed) throw new Error('ArkmeStateStore is closed')
+      await work()
+    }
+    const next = this.queue.then(run, run)
     this.queue = next.then(() => undefined, () => undefined)
     await next
   }
@@ -1099,6 +1122,7 @@ export class ArkmeStateStore {
   }
 
   private async write(state: PersistedState, signal?: AbortSignal): Promise<void> {
+    if (this.closed) throw new Error('ArkmeStateStore is closed')
     const directory = dirname(this.path)
     await mkdir(directory, { recursive: true, mode: 0o700 })
     await securePrivateDirectory(directory)

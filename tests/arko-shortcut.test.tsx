@@ -272,7 +272,7 @@ describe('Arko capability shortcut', () => {
   it.each([
     ['小助', 2, '小助'],
     ['Agent', 0, 'Arko'],
-    ['Agent', 2, 'Agent'],
+    ['Agent', 2, 'Arko'],
     ['  小助  ', 2, '小助'],
     ['', 2, 'Arko'],
   ])('uses the loaded profile name %j at version %i consistently', async (displayName, version, expected) => {

@@ -500,6 +500,7 @@ export function StandaloneApp({
 }
 
 function mountStandaloneShell(): void {
+  const bootCleanup = (window as { __arkmeBootCleanup?: () => void }).__arkmeBootCleanup
   installArkmeShellExtensionsBridge()
   const baseStyle = document.createElement('style')
   baseStyle.dataset.arkmeStandaloneBase = 'true'
@@ -519,17 +520,25 @@ function mountStandaloneShell(): void {
   const initialLocale = localePort.getLocale().active === 'en' ? 'en' : 'zh'
   if (queryFlagEnabled('arkmeScreenshot')) {
     root.render(<StandaloneChunkErrorBoundary locale={initialLocale}><Suspense fallback={fallback}><LazyArkmeScreenshotWindow /></Suspense></StandaloneChunkErrorBoundary>)
+    bootCleanup?.()
     return
   }
   if (queryFlagEnabled('arkmeConversation')) {
     root.render(<StandaloneChunkErrorBoundary locale={initialLocale}><Suspense fallback={fallback}><LazyArkmeConversationWindow /></Suspense></StandaloneChunkErrorBoundary>)
+    bootCleanup?.()
     return
   }
   if (queryFlagEnabled('arkmeLongArticle')) {
     root.render(<StandaloneChunkErrorBoundary locale={initialLocale}><Suspense fallback={fallback}><LazyArkmeLongArticleWindow /></Suspense></StandaloneChunkErrorBoundary>)
+    bootCleanup?.()
     return
   }
-  root.render(<StandaloneApp preferences={preferences} localePort={localePort} />)
+  root.render(
+    <StandaloneChunkErrorBoundary locale={initialLocale}>
+      <StandaloneApp preferences={preferences} localePort={localePort} />
+    </StandaloneChunkErrorBoundary>,
+  )
+  bootCleanup?.()
 }
 
 if (typeof document !== 'undefined' && !(globalThis as { __ARKME_SKIP_STANDALONE_AUTO_MOUNT__?: boolean }).__ARKME_SKIP_STANDALONE_AUTO_MOUNT__) {

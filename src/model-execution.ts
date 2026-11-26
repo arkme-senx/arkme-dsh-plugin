@@ -11,9 +11,9 @@ const doc = (v: unknown): Record<string, unknown> => v !== null && typeof v === 
 const safe = (v: unknown) => typeof v === 'string' && v.length <= 256 && !/[\u0000-\u001f\u007f]/.test(v) ? v : ''
 export function executionMetadata(raw: unknown): ModelExecutionMetadata {
   const item = doc(raw), binding = doc(item.binding ?? item.model_binding)
-  // Account-provided routes are authorized by their scene catalog and billed by
+  // Account-provided and Model Hub routes are authorized by their scene catalog and billed by
   // that account's supplier, independently of the published points catalog.
-  if (item.provider === 'user-api') {
+  if (item.provider === 'user-api' || item.provider === 'platform-key' || item.provider === 'custom-media') {
     const available = item.available === undefined || item.available === true
     return { available, ...(available ? {} : { unavailableReason: safe(item.unavailable_reason) || 'adapter_unavailable' }) }
   }

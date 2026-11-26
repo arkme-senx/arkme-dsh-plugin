@@ -1,6 +1,7 @@
 import { refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
 import type { ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
 import { ArkmeClientError } from './api.js'
+import { isArkmeTransientReadFailure } from './read-retry.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
 
 const INITIAL_CACHE_BUDGET_MS = 120
@@ -18,6 +19,25 @@ export function traceConversationEntry(start: number, cache: 'memory' | 'cold') 
     seen.add(phase)
     console.debug('arkme: conversation entry', { cache, phase, millis: Math.round(performance.now() - start) })
   }
+}
+
+// A retryable permission or stale-account response must not trigger local recovery.
+export function invalidatesTimelineAccess(error: unknown, missingConversation = true): boolean {
+  if (!(error instanceof ArkmeClientError)) return false
+  const { code } = error.body
+  // On initial/refresh the unified timeline owner's 2001 covers an absent chat or membership.
+  // An around query can instead refer to an individual message that no longer exists.
+  return missingConversation && code === 'arkme-code-2001' || ['arkme-code-1004', 'auth-http-401', 'auth-http-403',
+    'login-required', 'login-expired', 'source-ref-invalid', 'read-account-changed', 'chat-timeline-source-invalid',
+    'team-source-access-changed', 'team-account-changed'].includes(code)
+}
+
+export function isTimelineTransportFailure(error: unknown): boolean {
+  return error instanceof ArkmeClientError
+    ? !invalidatesTimelineAccess(error) && (error.body.failureKind === 'service_unavailable'
+      || ['arkme-network-error', 'arkme-timeout'].includes(error.body.code)
+      || error.body.retryable && ['arkme-http-error', 'arkme-code-1002'].includes(error.body.code))
+    : isArkmeTransientReadFailure(error)
 }
 
 /** An optional local read must not postpone the only foreground network read. */

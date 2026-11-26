@@ -343,9 +343,27 @@ export class RecordService {
     const account = session ?? await this.runtime.requireSession()
     const uid = String(body.record_uid ?? '')
     const snapshot = await this.selfRoles?.prepare(account, uid)
-    const result = await this.runtime.authenticatedPost<T>(path, { ...body, ...(snapshot === undefined ? {} : { self_role_snapshot: snapshot }) }, account, signal, options)
-    if (snapshot !== undefined) await this.selfRoles?.acknowledge(account, uid, snapshot)
-    return result
+    const payload = { ...body, ...(snapshot === undefined ? {} : { self_role_snapshot: snapshot }) }
+    const cache = path === '/api/v1/records/create' ? this.runtime.stateStore?.selfFeed : undefined
+    const environment = this.runtime.config?.environment
+    let ticket: number | undefined
+    try { if (cache && environment) ticket = cache.reserve(environment, account.userId, uid) } catch { /* Sending remains available if the projection is unavailable. */ }
+    try {
+      const result = await this.runtime.authenticatedPost<T>(path, payload, account, signal, options)
+      const receipt = objectValue(result)
+      if (cache && environment && ticket !== undefined && uid && receipt.record_uid === uid && receipt.status === 1) {
+        try {
+          const item = this.recordTimelineItemFromRaw({ record_core: { ...payload, status: receipt.status, owner_user_id: account.userId } }, account.userId, { isMe: true })
+          cache.acknowledge(environment, account.userId, ticket, { ...item, localState: 'synced', awaitingTimelineProjection: true })
+        } catch { /* A local projection failure cannot roll back the owner's accepted create. */ }
+      }
+      if (snapshot !== undefined) await this.selfRoles?.acknowledge(account, uid, snapshot)
+      return result
+    } finally {
+      if (cache && environment && ticket !== undefined) {
+        try { cache.release(environment, account.userId, ticket) } catch { /* Reservations expire independently of delivery. */ }
+      }
+    }
   }
 
   constructor(
@@ -354,7 +372,7 @@ export class RecordService {
     private readonly source: ArkmeRecordSourceReader,
     private readonly privacy = new ArkmePrivacyVisibilityService(runtime),
     private readonly reeditFiles?: ArkmeRecordReeditFiles,
-    onReeditCommitted?: () => Promise<void>,
+    onReeditCommitted?: (userId: number, itemUid: string) => Promise<void>,
     private readonly resolveReeditMentions?: (
       source: ArkmeSourceRefPayload, text: string, humans: ArkmeHumanMentionInput[], bots: ArkmeBotMentionInput[],
       session: ArkmeSessionCredentials, textFormat: 'plain' | 'markdown',teams?:import('../types.js').ArkmeTeamMentionInput[],
@@ -375,8 +393,8 @@ export class RecordService {
         return expectedId !== job.submissionId && refs.length > 0
           ? this.recordReeditFiles().withReferences(refs, userId, persist) : persist()
       },
-      committed: async userId => {
-        if ((await this.runtime.requireSession()).userId === userId && !this.closed) await onReeditCommitted?.()
+      committed: async (userId, itemUid) => {
+        if ((await this.runtime.requireSession()).userId === userId && !this.closed) await onReeditCommitted?.(userId, itemUid)
       },
       commit: async (job, beforeWrite) => {
         let writeStarted = false

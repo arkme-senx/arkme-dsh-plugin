@@ -30,17 +30,33 @@ export class ChatMessageSyncService {
   private transportProbeUsed = false
   private preferredConversation: { userId: number; uid: string } | undefined
   private scopedSyncUnavailable = false
+  private readonly restrictedSources = new Set<string>()
   private readonly unsubscribe?: () => void
   constructor(private readonly runtime: ServiceRuntime, private readonly timeline: UnifiedChatTimelineService,
     private readonly source: SourceService, private readonly chat: ChatService,
-    private readonly publish: (progress: ArkmeMessageSyncProgress, sourceKeys?: string[], projections?: ChatSyncProjection[], interactionSourceKeys?: string[]) => void,
+    private readonly publish: (progress: ArkmeMessageSyncProgress, sourceKeys?: string[], projections?: ChatSyncProjection[], interactionSourceKeys?: string[]) => void | Promise<void>,
     private readonly refreshUnread?: (session: ArkmeSessionCredentials, previews: ChatSyncUnreadPreview[], signal: AbortSignal) => Promise<void>,
     private readonly resolveInteractionSources?: (userId: number, peers: readonly number[]) => string[] | undefined) {
     this.unsubscribe = runtime.subscribeAccountScope?.(() => { this.reset(); if (this.started) this.wake(0) })
   }
-  private update(progress: ArkmeMessageSyncProgress, sourceKeys?: string[], projections?: ChatSyncProjection[], interactionSourceKeys?: string[]): void {
+  private update(progress: ArkmeMessageSyncProgress, sourceKeys?: string[], projections?: ChatSyncProjection[], interactionSourceKeys?: string[]): void | Promise<void> {
     this.progress = { ...progress, trigger: this.trigger, revision: ++this.revision }
-    this.publish(this.progress, sourceKeys, projections, interactionSourceKeys)
+    for (const projection of projections ?? []) {
+      if (projection.reset === 'restricted') this.restrictedSources.add(projection.sourceKey)
+      if (projection.reset === 'accessible') this.restrictedSources.delete(projection.sourceKey)
+    }
+    return this.publish(this.progress, sourceKeys, projections, interactionSourceKeys)
+  }
+  publishTimelineAccess(userId: number, sourceKey: string, access: NonNullable<ChatSyncProjection['reset']>, restored?: true): void | Promise<void> {
+    const account = `${this.runtime.config.environment}:${userId}`
+    if (this.disposed || this.progress.accountKey && this.progress.accountKey !== account) return
+    if (!restored && this.restrictedSources.has(sourceKey) === (access === 'restricted')) return
+    if (access === 'restricted') this.restrictedSources.add(sourceKey)
+    else this.restrictedSources.delete(sourceKey)
+    const progress = { ...(this.progress.accountKey ? this.progress : idle(account)), trigger: this.trigger, revision: ++this.revision }
+    // A foreground read can precede start(). Keep status() able to read its existing SQLite progress.
+    if (this.progress.accountKey) this.progress = progress
+    return this.publish(progress, undefined, [{ sourceKey, reset: access, changes: [] }])
   }
   start(): () => void {
     if (!this.started && !this.disposed) { this.started = true; this.wake(0) }
@@ -51,7 +67,7 @@ export class ChatMessageSyncService {
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined; this.timerKind = undefined; this.dirty = false; this.failures = 0
     this.trigger = 'catchup'; this.pendingTrigger = undefined; this.transportProbeUsed = false
-    this.preferredConversation = undefined; this.scopedSyncUnavailable = false
+    this.preferredConversation = undefined; this.scopedSyncUnavailable = false; this.restrictedSources.clear()
     if (this.progress.accountKey) this.update(idle())
     else this.progress = idle()
   }
@@ -202,16 +218,30 @@ export class ChatMessageSyncService {
           }
           this.assert(generation, signal)
           if (uid && page.sessions.some(entry => entry.uid !== uid)) throw new Error('message-sync-session-mismatch')
-          if (page.sessions.some(s => s.cacheRequired)) this.trigger = 'catchup'
-          if (!uid && page.hasMore && !page.retry && page.checkpoint === plan.checkpoint && !page.sessions.some(s => s.cacheRequired)) throw new Error('message-sync-checkpoint-stale')
+          const needsCache = page.sessions.some(entry => entry.cacheRequired)
+          // The server requests cached ranges only when the request omitted them.
+          // Repeating that handshake cannot advance discovery, even with a newly encoded checkpoint.
+          if (needsCache && 'cached' in ranges) throw new Error('message-sync-checkpoint-stale')
+          if (needsCache) this.trigger = 'catchup'
+          if (!uid && page.hasMore && !page.retry && page.checkpoint === plan.checkpoint && !needsCache) throw new Error('message-sync-checkpoint-stale')
           try {
             await this.identify(page, session, key, signal)
             this.assert(generation, signal)
             const { bodies: _bodies, ...stored } = page
             plan = await this.timeline.sync<ChatSyncPlan>({ action: 'manifest', account, epoch: plan.epoch, expectedCheckpoint: plan.checkpoint, page: stored, ticket, now: Date.now() })
             this.assert(generation, signal)
-            if (plan.projections?.length) this.update(plan.progress, undefined, plan.projections)
-            if (page.sessions.some(s => s.cacheRequired) && !('cached' in ranges)) {
+            const projections = plan.projections ?? []
+            if (this.restrictedSources.size) {
+              // The foreground can revoke access before this conversation ever enters the sync manifest.
+              const confirmed = new Set(projections.filter(change => change.reset).map(change => change.sourceKey))
+              for (const entry of page.sessions) {
+                if (entry.accessible && entry.sourceKey && this.restrictedSources.has(entry.sourceKey) && !confirmed.has(entry.sourceKey)) {
+                  projections.push({ sourceKey: entry.sourceKey, reset: 'accessible', changes: [] })
+                }
+              }
+            }
+            if (projections.length) await this.update(plan.progress, undefined, projections)
+            if (needsCache) {
               ranges = await this.timeline.sync({ action: 'ranges', account, epoch: plan.epoch })
               priority = uid
             }
@@ -321,7 +351,7 @@ export class ChatMessageSyncService {
           }
         }
         const interactionSourceKeys = peers.size ? this.resolveInteractionSources?.(session.userId, [...peers]) : undefined
-        this.update(plan.progress, page.sessions.flatMap(entry => entry.sourceKey ? [entry.sourceKey] : []), plan.projections, interactionSourceKeys)
+        await this.update(plan.progress, page.sessions.flatMap(entry => entry.sourceKey ? [entry.sourceKey] : []), plan.projections, interactionSourceKeys)
         if (this.trigger === 'catchup' && plan.unreadPreviews?.length) {
           void this.refreshUnread?.(session, plan.unreadPreviews, signal).catch(() => undefined)
         }

@@ -43,9 +43,20 @@ export class ArkoTimelineService {
       || query.knownRefs && (!Array.isArray(query.knownRefs) || query.knownRefs.length > 100)) throw invalid()
     const ids = query.knownRefs ? await Promise.all(query.knownRefs.map(ref => this.open(ref, scope))) : undefined
     if (ids && (query.cursor || query.afterMillis || query.beforeMillis)) throw invalid()
-    const wire = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>('/api/v1/arko/interactions/query',
-      { limit: query.limit ?? 20, ...(query.cursor ? { cursor: query.cursor } : {}), ...(query.afterMillis ? { after: query.afterMillis } : {}), ...(query.beforeMillis ? { before: query.beforeMillis } : {}), ...(ids ? { ids } : {}) }, session, signal,
-      { lane: 'background-read', bypassCache: true, cacheMs: 0, publishServiceCooldown: false })
+    let wire: Record<string, unknown>
+    try {
+      wire = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>('/api/v1/arko/interactions/query',
+        { limit: query.limit ?? 20, ...(query.cursor ? { cursor: query.cursor } : {}), ...(query.afterMillis ? { after: query.afterMillis } : {}), ...(query.beforeMillis ? { before: query.beforeMillis } : {}), ...(ids ? { ids } : {}) }, session, signal,
+        { lane: 'background-read', bypassCache: true, cacheMs: 0, publishServiceCooldown: false })
+    } catch (error) {
+      // Optional unified interaction feed: if the backend environment has not deployed
+      // /api/v1/arko/interactions/query yet (HTTP 404), return an empty page cleanly.
+      if (error instanceof ArkmePluginError && (error.upstreamStatus === 404 || error.httpStatus === 404)) {
+        await this.check(scope)
+        return { accountScope: scope, items: [], removedKeys: [], hasMore: false }
+      }
+      throw error
+    }
     await this.check(scope); signal?.throwIfAborted()
     if (!Array.isArray(wire.items) || wire.items.length > (ids?.length ?? 20) || !Array.isArray(wire.removed_ids) || typeof wire.has_more !== 'boolean') throw invalid()
     const chatNames = new Map<string,string>()

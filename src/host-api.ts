@@ -2933,6 +2933,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'source.mark-read': return await service.markSourceRead(
       stringParam(params, 'sourceRef'),
       numberParam(params, 'readSequence', 0),
+      requestSignal === undefined ? {} : { signal: requestSignal },
     )
     case 'source.read-receipts.summary-list': return await service.messageReadReceiptSummaries(
       stringParam(params, 'sourceRef'),

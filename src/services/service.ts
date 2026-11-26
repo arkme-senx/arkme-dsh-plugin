@@ -36,6 +36,7 @@ import type { ArkmeExtensionReviewOperation } from '../extensions/types.js'
 import type { RecordingImportAdmission, RecordingImportJob } from '../recording-import-contract.js'
 
 export interface StateStore extends RecentEmojiStore {
+  readonly chatReadIntents?: import('../local-chat-read-intents.js').LocalChatReadIntents
   recordingDeletionPermission?(scope: string, change?: { enabled?: boolean; timeZone: string }, signal?: AbortSignal): Promise<import('../recording-deletion-contract.js').RecordingDeletionPermission | undefined>
  transcriptViewAttempt?(scope:string,key:string,value?:import("../transcript-view-contract.js").TranscriptViewAttempt|null,acknowledgedAttempt?:import("../transcript-view-contract.js").TranscriptViewAttempt):Promise<import("../transcript-view-contract.js").TranscriptViewAttempt|undefined>
   recordingVoiceDraft?(scope: string, change?: import('../recording-voice-trigger-contract.js').RecordingVoiceDraft): Promise<import('../recording-voice-trigger-contract.js').RecordingVoiceDraft>
@@ -67,6 +68,7 @@ arkoFileRefs(userId:number):Promise<string[]>
   writeCancellationCompletion?(completion: import('../state-store.js').ArkmeCancellationCompletion | undefined): Promise<void>
   readonly messageMarks?: import('../local-message-marks.js').LocalMessageMarkStore
   readonly personImpact?: import('../local-person-impact.js').LocalPersonImpactStore
+  readonly selfFeed?: import('../self-feed-cache.js').SelfFeedCache
   readonly commonGroups?: import('../common-groups.js').CommonGroupStore
   readRecordingSpeakerCache?(scope: string, userId: number): Promise<import('../types.js').ArkmeRecordingSpeakerCandidate[] | undefined>
   writeRecordingSpeakerCache?(scope: string, userId: number, candidates: import('../types.js').ArkmeRecordingSpeakerCandidate[]): Promise<void>
@@ -97,7 +99,7 @@ arkoFileRefs(userId:number):Promise<string[]>
   revision(userId: number): Promise<number>
   cachedProfile(userId: number): Promise<ArkmeUserProfileSnapshot>
   cacheProfile(userId: number, profile: ArkmeUserProfile): Promise<ArkmeUserProfileSnapshot>
-  listPending(userId: number): Promise<ArkmePendingWrite[]>
+  listPending(userId: number, page?: { environment?: string; limit: number; before: import('../self-feed-cursor.js').SelfFeedBoundary | undefined }): Promise<ArkmePendingWrite[]>
   putPending(userId: number, pending: ArkmePendingWrite): Promise<void>
   discardPending(userId: number, pending: ArkmePendingWrite): Promise<void>
   markAttempt(userId: number, recordUid: string, error: string): Promise<void>
@@ -307,7 +309,7 @@ export function joinUrl(baseUrl: string, path: string): string {
 }
 
 /** Detach a stopped consumer without cancelling another caller's shared refresh. */
-function waitForRefresh<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function waitForSharedRequest<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal === undefined) return promise
   return new Promise<T>((resolve, reject) => {
     const aborted = () => {
@@ -595,7 +597,7 @@ export class ServiceRuntime {
   async refreshAccessToken(session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<ArkmeSessionCredentials> {
     signal?.throwIfAborted()
     const existing = this.refreshInFlightByUserId.get(session.userId)
-    if (existing?.refreshToken === session.refreshToken) return await waitForRefresh(existing.promise, signal)
+    if (existing?.refreshToken === session.refreshToken) return await waitForSharedRequest(existing.promise, signal)
     const pendingBinding = this.isPendingBindingSession(session)
     const contextChanged = () => new ArkmePluginError('login-context-changed', '登录账号或凭据已变化，请重试当前操作', false, 409)
     const refresh = (async () => {
@@ -647,7 +649,7 @@ export class ServiceRuntime {
     this.refreshInFlightByUserId.set(session.userId, { refreshToken: session.refreshToken, promise: refresh })
     // Account cleanup may need this consumer to stop before deleting credentials.
     // Keep the refresh/cleanup owned by the shared flight, not its first waiter.
-    return await waitForRefresh(refresh, signal)
+    return await waitForSharedRequest(refresh, signal)
   }
 
   private requestService(baseUrl: string): ArkmeRequestService {

@@ -27,6 +27,7 @@ import {
 } from './desktop-attention-bridge.js'
 
 export interface ArkmeChatProjectionReader {
+  invalidateSelfFeed?(userId: number, recordUids?: readonly string[]): void
   interactionSourceKeys?(userId: number, peerUserIds: readonly number[]): string[] | undefined
   chatTimelineItems(
     data: Record<string, unknown>,
@@ -743,10 +744,15 @@ export class ChatRealtimeService {
     }
   }
 
-  async invalidateRecordProjection(options: { contentOnly?: boolean; reconnect?: boolean } = {}): Promise<void> {
+  async invalidateRecordProjection(options: { contentOnly?: boolean; reconnect?: boolean; appended?: boolean; recordUids?: readonly string[]; expectedUserId?: number } = {}): Promise<void> {
     try {
       const session = await this.runtime.sessionStore.read()
-      if (session === undefined) return
+      if (session === undefined || options.expectedUserId !== undefined && session.userId !== options.expectedUserId) return
+      // Local creates/forwards add records. Remote generic invalidations have
+      // no identity and can represent a privacy/membership/deletion change.
+      if (options.recordUids || !options.contentOnly && !options.reconnect && !options.appended) {
+        this.projectionReader.invalidateSelfFeed?.(session.userId, options.recordUids)
+      }
       this.source.invalidateSourceListCache(session.userId, 'send_to_self')
       this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'calendar:')
       this.emitChatClientEvent({

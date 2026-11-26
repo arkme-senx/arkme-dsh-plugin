@@ -1,5 +1,6 @@
 import { arkmeDayKey } from './display-time-zone.js'
 import { recordOwnerId } from '../record-owner-id.js'
+import { findConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import type { ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
 import { cachedConversationUnreadCoverage } from './conversation-unread.js'
 import { cancelConversationFollow, conversationWindowActive, followConversationBottom, isConversationFollowing } from './conversation-bottom-follow.js'
@@ -97,20 +98,23 @@ export function arkmeConversationTargetScrollTop(root: HTMLDivElement, row: HTML
   return Math.max(0, Math.min(Math.max(0, root.scrollHeight - root.clientHeight), top))
 }
 
+type ConversationRowTarget = ConversationRecordTarget & { momentId?: string; contextRef?: string; systemRef?: string }
+
 /** Resolve the same explicit target for both virtual mounting and DOM locating. */
-export function arkmeConversationTargetAnchor(rows: readonly { id: string; kind: string; item?: object; entryRef?: string }[], target: { itemUid: string; contextRef?: string; systemRef?: string }): string | undefined {
+export function arkmeConversationTargetAnchor(rows: readonly { id: string; kind: string; item?: object; entryRef?: string }[], target: ConversationRowTarget): string | undefined {
   if (target.systemRef) return rows.find(row => row.id === target.itemUid)?.id
   if (target.contextRef) return rows.find(row => row.kind === 'offline-context' && row.entryRef === target.contextRef)?.id
-  return rows.find(row => row.kind === 'message' && row.item && 'itemUid' in row.item && row.item.itemUid === target.itemUid)?.id
+  if (target.momentId) return rows.find(row => row.id === `moment:${target.momentId}`)?.id
+  return findConversationRecord(rows, target, row => row.kind === 'message' ? row.item : undefined)?.id
 }
 
-export function arkmeConversationTargetRow(root: HTMLDivElement | null, target: { itemUid: string; momentId?: string; contextRef?: string; systemRef?: string }): HTMLElement | undefined {
+export function arkmeConversationTargetRow(root: HTMLDivElement | null, target: ConversationRowTarget): HTMLElement | undefined {
   if (!root) return undefined
   if (target.systemRef) return [...root.querySelectorAll<HTMLElement>('[data-arkme-conversation-row]')].find(row => row.dataset.arkmeConversationRow === target.itemUid)
   if (target.contextRef) return [...root.querySelectorAll<HTMLElement>('[data-offline-context-ref]')]
     .find(row => row.dataset.offlineContextRef === target.contextRef)
-  if (!target.momentId) return [...root.querySelectorAll<HTMLElement>('[data-arkme-message-item-uid]')]
-    .find(row => row.dataset.arkmeMessageItemUid === target.itemUid)
+  if (!target.momentId) return findConversationRecord([...root.querySelectorAll<HTMLElement>('[data-arkme-message-item-uid]')], target,
+    row => ({ itemUid: row.dataset.arkmeMessageItemUid, recordOwnerUserId: row.dataset.arkmeMessageOwnerId, sequence: row.dataset.arkmeMessageSequence }))
   const id = `moment:${target.momentId}`
   return [...root.querySelectorAll<HTMLElement>('[data-arkme-conversation-row]')]
     .find(row => row.dataset.arkmeConversationRow === id)

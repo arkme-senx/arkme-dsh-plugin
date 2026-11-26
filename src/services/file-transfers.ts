@@ -102,7 +102,6 @@ export class FileTransfers {
   private readonly uploadingRefs = new Set<string>()
   private readonly queuedBodies: Array<{ key: string; controller: AbortController; scope: string; task: StoredSendTask; state: FileState; work: () => Promise<void>; done: () => void }> = []
   private readonly activeBodyScopes = new Set<string>()
-  private readonly blockedBodyScopes = new Map<string, FileState>()
   private legacyFileQueue: Promise<void> = Promise.resolve()
   private photoThumbnailQueue: Promise<void> = Promise.resolve()
   private photoThumbnailDrain: AbortController | undefined
@@ -117,6 +116,7 @@ export class FileTransfers {
   private recoveryGeneration = 0
   private closed = false
   private readonly scheduled = new Map<string, Promise<void>>()
+  private readonly retryAfterReceipt = new WeakSet<StoredSendTask>()
   private readonly reconciling = new Map<string, Promise<ArkmeFileSendTask>>()
 
   constructor(private readonly directory: string, private readonly ports: FileTransferPorts, maxBytes: number) {
@@ -128,7 +128,7 @@ export class FileTransfers {
     ++this.recoveryGeneration; clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined; this.recovering = undefined; this.recoveryUser = undefined
     for (const controller of this.controllers) controller.abort()
     for (const job of this.queuedBodies.splice(0)) { this.scheduled.delete(job.key); this.controllers.delete(job.controller); job.done() }
-    this.blockedBodyScopes.clear(); this.receptions.clear()
+    this.receptions.clear()
   }
   dispose(): void { this.closed = true; this.cancelActive() }
   async settled(): Promise<void> { await this.recovering; await Promise.allSettled(this.reconciling.values()); await Promise.all(this.scheduled.values()); await this.legacyFileQueue; await this.uploadQueue; await this.photoThumbnailQueue; await this.directUploads.catch(() => {}); await Promise.all(this.jobs); await Promise.all([this.writes, this.textWrites]) }
@@ -137,12 +137,17 @@ export class FileTransfers {
     if (this.closed) return
     const user = await this.ports.currentUser()
     if (this.closed || this.recoveryUser === user) return
+    const generation = this.recoveryGeneration
+    const state = await this.state(user)
+    await this.assertUser(user)
+    if (generation !== this.recoveryGeneration) return
+    this.activateRecovery(user, state)
+  }
+
+  private activateRecovery(user: number, state: FileState): void {
+    if (this.recoveryUser === user || this.closed) return
     if (this.recoveryUser !== undefined) this.cancelActive()
     this.recoveryUser = user
-    const state = await this.state(user)
-    for (const task of allTasks(state)) if (task.orderedPipeline && task.state === 'uncertain') {
-      this.blockedBodyScopes.set(`${user}:${task.sourceKey ?? task.sourceRef}`, state)
-    }
     for (const task of allTasks(state)) if (task.state === 'queued') this.schedule(user, state, task)
     this.armRecovery(user, state)
     this.resumePhotoThumbnails(user, state)
@@ -158,19 +163,46 @@ export class FileTransfers {
       if (this.closed || generation !== this.recoveryGeneration || this.recoveryUser !== user) return
       await this.assertUser(user)
       if (this.closed || generation !== this.recoveryGeneration || this.recoveryUser !== user) return
-      for (const task of allTasks(state)) {
-        if (task.retryAttempts === undefined || task.retryAfterMillis !== undefined
-          || task.retryable === false || !['failed', 'uncertain'].includes(task.state)) continue
-        if (task.nextRetryAtMillis === undefined) {
-          if (task.retryAttempts < 6 || !['arkme-network-error', 'arkme-timeout'].includes(task.errorCode ?? '')) continue
-          task.retryAttempts = 0
-        }
-        task.nextRetryAtMillis = Date.now()
-        await this.saveTask(user, state, task)
+      try {
+        await this.wakeLedger(user, state, 'tasks')
+        await this.wakeLedger(user, state, 'textTasks')
+      } finally {
+        this.armRecovery(user, state)
       }
-      this.armRecovery(user, state)
       this.resumePhotoThumbnails(user, state)
     })
+  }
+
+  /** A reconnect changes only retry metadata. Keep the admission lock for at most two atomic writes. */
+  private async wakeLedger(user: number, state: FileState, key: 'tasks' | 'textTasks'): Promise<void> {
+    const now = Date.now()
+    const previous = []
+    for (const task of state[key]) {
+      if (task.retryAttempts === undefined || task.retryAfterMillis !== undefined
+        || task.retryable === false || !['failed', 'uncertain'].includes(task.state)) continue
+      if (task.nextRetryAtMillis === undefined) {
+        if (task.retryAttempts < 6 || !['arkme-network-error', 'arkme-timeout'].includes(task.errorCode ?? '')) continue
+      } else if (task.nextRetryAtMillis <= now) continue
+      previous.push({ task, attempts: task.retryAttempts, deadline: task.nextRetryAtMillis, revision: task.revision })
+      if (task.nextRetryAtMillis === undefined) task.retryAttempts = 0
+      task.nextRetryAtMillis = now
+      task.revision = (task.revision ?? 0) + 1
+    }
+    if (!previous.length) return
+    try {
+      if (key === 'textTasks') await this.saveText(user, state)
+      else await this.save(user, state)
+    } catch (error) {
+      for (const { task, attempts, deadline, revision } of previous) {
+        if (task.revision !== (revision ?? 0) + 1) continue
+        task.retryAttempts = attempts
+        if (deadline === undefined) delete task.nextRetryAtMillis
+        else task.nextRetryAtMillis = deadline
+        if (revision === undefined) delete task.revision
+        else task.revision = revision
+      }
+      throw error
+    }
   }
 
   private planRecovery(task: StoredSendTask): void {
@@ -207,34 +239,57 @@ export class FileTransfers {
       if (!current()) return
       if (task.nextRetryAtMillis === undefined || task.nextRetryAtMillis > Date.now() || (task.retryAttempts ?? 6) >= 6
         || !['failed', 'uncertain'].includes(task.state) || this.scheduled.has(`${user}:${task.taskRef}`)) continue
-      const claimed = await this.exclusive(async () => {
-        await this.assertUser(user)
-        if (!current() || !state[taskListKey(task)].includes(task) || task.nextRetryAtMillis === undefined || task.nextRetryAtMillis > Date.now()
-          || !['failed', 'uncertain'].includes(task.state)) return false
-        // Preserve the due marker if the Host exits while checking the receipt.
-        task.retryAttempts = (task.retryAttempts ?? 0) + 1
-        await this.saveTask(user, state, task)
-        return true
-      })
-      if (!claimed) continue
+      const previousAttempts = task.retryAttempts ?? 0
       try {
-        if (task.state === 'uncertain') await this.reconcile(task.taskRef)
+        const checkReceipt = await this.exclusive(async () => {
+          await this.assertUser(user)
+          if (!current() || !state[taskListKey(task)].includes(task) || task.nextRetryAtMillis === undefined || task.nextRetryAtMillis > Date.now()
+            || !['failed', 'uncertain'].includes(task.state)) return false
+          if (task.state === 'failed') {
+            // A known rejection needs only one checkpoint: claim the budget and
+            // durably requeue before allowing this or any later body to dispatch.
+            await this.queueRetry(user, state, task, previousAttempts + 1)
+            return false
+          }
+          // Persist the receipt-check budget before any remote I/O. If the disk
+          // is unavailable this attempt has not started and must not count.
+          const revision = task.revision
+          task.retryAttempts = previousAttempts + 1
+          try { await this.saveTask(user, state, task) }
+          catch (error) {
+            task.retryAttempts = previousAttempts
+            if (revision === undefined) delete task.revision
+            else task.revision = revision
+            throw error
+          }
+          return true
+        })
+        if (!checkReceipt) continue
+        await this.reconcile(task.taskRef)
         await this.exclusive(async () => {
           await this.assertUser(user)
           if (!current() || !state[taskListKey(task)].includes(task)) return
           if (task.state === 'failed' && task.retryable !== false) {
-            task.state = 'queued'; delete task.error; delete task.errorCode; delete task.nextRetryAtMillis
-            await this.saveTask(user, state, task); this.schedule(user, state, task)
+            try { await this.queueRetry(user, state, task, previousAttempts + 1) }
+            catch (error) {
+              // The negative receipt is known, but no replacement write started.
+              task.retryAttempts = previousAttempts
+              throw error
+            }
           } else if (task.state === 'uncertain') { this.planRecovery(task); await this.saveTask(user, state, task) }
         })
       } catch (error) {
         if (!current() || !state[taskListKey(task)].includes(task)) return
+        if (error instanceof ArkmePluginError && error.code === 'file-account-changed') { this.cancelActive(); return }
         if (error instanceof ArkmePluginError && !error.retryable) {
           task.retryable = false; task.errorCode = error.code; task.error = error.message
         }
-        this.planRecovery(task); await this.saveTask(user, state, task)
+        this.planRecovery(task)
+        try { await this.saveTask(user, state, task) }
+        catch { /* Keep the in-memory backoff; the original ledger is recoverable after restart. */ }
       }
     }
+    this.drainBodies()
   }
 
   private root(userId: number): string { return join(this.directory, String(userId)) }
@@ -316,12 +371,12 @@ export class FileTransfers {
         // Save migrated text first. A restart between writes prefers the new ledger.
         if (redacted || migrated.length) await this.saveText(userId, state)
         if (migrated.length) await this.save(userId, state)
-        for (const task of allTasks(state)) if (task.orderedPipeline && task.state === 'uncertain') {
-          this.blockedBodyScopes.set(`${userId}:${task.sourceKey ?? task.sourceRef}`, state)
-        }
         return state
       })()
       this.states.set(userId, loaded)
+      void loaded.catch(() => {
+        if (this.states.get(userId) === loaded) this.states.delete(userId)
+      })
     }
     return loaded
   }
@@ -508,6 +563,12 @@ export class FileTransfers {
       await rm(this.openDirectory(userId, ref), { recursive: true, force: true })
     })
   }
+  async retainedSendUids(userId: number): Promise<string[]> {
+    const state = await this.state(userId)
+    await this.assertUser(userId)
+    return allTasks(state).map(task => task.recordUid)
+  }
+
   async tasks(sourceRef?: string, watchTaskRefs?: readonly string[]): Promise<ArkmeFileSendTask[]> {
     const user = await this.ports.currentUser()
     const state = await this.state(user)
@@ -598,6 +659,9 @@ export class FileTransfers {
             await this.saveTask(userId, state, task)
             if (task.delivery === 'progressive') this.schedule(userId, state, task)
           } else if (result === null) {
+            // A manual retry may join an existing receipt read. Claim an exact
+            // negative inside the same mutation before releasing later writes.
+            if (this.retryAfterReceipt.has(task)) return await this.queueRetry(userId, state, task)
             task.state = 'failed'; task.retryable = true
             task.error = '原发送尚未受理，可以重试'
             await this.saveTask(userId, state, task)
@@ -694,8 +758,7 @@ export class FileTransfers {
       const expired = key === 'textTasks' ? new Set(previousTasks.filter(task => task.state === 'sent').slice(0, -99)) : undefined
       state[key] = [...(expired ? previousTasks.filter(task => !expired.has(task)) : previousTasks), task]
       try { await this.saveTask(userId, state, task) } catch (error) { state[key] = previousTasks; throw error }
-      if (this.recoveryUser !== undefined && this.recoveryUser !== userId) this.cancelActive()
-      this.recoveryUser = userId
+      this.activateRecovery(userId, state)
       if (!existingReceipt) this.schedule(userId, state, task)
       return this.publicTask(task)
     })
@@ -802,7 +865,12 @@ export class FileTransfers {
     if (current?.state === 'failed' || current?.state === 'uncertain') await this.scheduled.get(`${userId}:${taskRef}`)
     if (current?.state === 'uncertain' && current.retryable !== false) {
       await this.assertUser(userId)
-      await this.reconcile(taskRef)
+      this.retryAfterReceipt.add(current)
+      try {
+        const checked = await this.reconcile(taskRef)
+        if (checked.state === 'uncertain') throw fail('file-send-uncertain', '发送结果待确认，请先核对原会话，不能自动重复发送')
+        if (checked.state !== 'failed') return checked
+      } finally { this.retryAfterReceipt.delete(current) }
     }
     return this.exclusive(async () => {
       const state = await this.state(userId)
@@ -812,15 +880,26 @@ export class FileTransfers {
       if (task.state === 'uncertain') throw fail('file-send-uncertain', '发送结果待确认，请先核对原会话，不能自动重复发送')
       if (task.state !== 'failed') return this.publicTask(task)
       if (task.retryable === false) throw fail(task.errorCode ?? 'file-send-rejected', task.error ?? '该发送已被拒绝，不能重试')
-      task.state = 'queued'; delete task.error; delete task.errorCode
-      task.retryAttempts = 0; delete task.nextRetryAtMillis; delete task.retryAfterMillis
-      for (const file of task.files) {
-        if (!file.asset) file.progress = { phase: 'preparing', sentBytes: 0, totalBytes: file.size }
-      }
-      await this.saveTask(userId, state, task); this.schedule(userId, state, task)
-      this.recoveryUser = userId; this.armRecovery(userId, state)
-      return this.publicTask(task)
+      return await this.queueRetry(userId, state, task)
     })
+  }
+  private async queueRetry(userId: number, state: FileState, task: StoredSendTask, retryAttempts = 0): Promise<ArkmeFileSendTask> {
+    const previous = { ...task }
+    task.state = 'queued'; delete task.error; delete task.errorCode
+    task.retryAttempts = retryAttempts; delete task.nextRetryAtMillis; delete task.retryAfterMillis
+    task.files = task.files.map(file => file.asset ? file : {
+      ...file, progress: { phase: 'preparing', sentBytes: 0, totalBytes: file.size },
+    })
+    try {
+      await this.saveTask(userId, state, task)
+    } catch (error) {
+      delete task.retryAttempts; delete task.revision
+      Object.assign(task, previous)
+      throw error
+    }
+    this.schedule(userId, state, task)
+    this.activateRecovery(userId, state); this.armRecovery(userId, state)
+    return this.publicTask(task)
   }
   private contentDigest(content: ArkmeFileSendInput['content']): string {
     return createHash('sha256').update(JSON.stringify(content)).digest('hex')
@@ -1142,21 +1221,26 @@ export class FileTransfers {
     const batchable = (task: StoredSendTask) => task.fileRefs.length === 0 && !task.backgroundSound && /^(?:private_chat|group_chat):/.test(task.sourceKey ?? '')
       && Object.keys(task.content).every(key => plainKeys.has(key))
       && this.ports.runOrderedSends && this.ports.orderedSendsReady?.()
+    // The bounded text ledger is in admission order. Scalar and batched writes share
+    // the same receipt barrier, even when entry happens before startup recovery.
+    const orders = new Map<string, StoredSendTask[]>()
+    const orderFor = (job: typeof this.queuedBodies[number]) => {
+      if (job.task.fileRefs.length || !/^(?:private_chat|group_chat):/.test(job.task.sourceKey ?? '')) return
+      let order = orders.get(job.scope)
+      if (!order) {
+        order = job.state.textTasks.filter(task => task.sourceKey === job.task.sourceKey
+          && (task.state === 'queued' || task.state === 'uncertain' && task.retryable !== false
+            || task.state === 'failed' && task.nextRetryAtMillis !== undefined && task.retryable !== false))
+        orders.set(job.scope, order)
+      }
+      return order
+    }
     // At most two conversations run at once; each conversation has one ordered body owner.
     while (this.activeBodyScopes.size < 2) {
       const index = this.queuedBodies.findIndex(job => {
         if (this.activeBodyScopes.has(job.scope)) return false
-        const blockedState = this.blockedBodyScopes.get(job.scope)
-        if (!blockedState) return true
-        // A truncated response can leave several outcomes unknown; resolve every predecessor.
-        const blocked = allTasks(blockedState).find(task => task.orderedPipeline
-          && (task.sourceKey ?? task.sourceRef) === job.scope.slice(job.scope.indexOf(':') + 1)
-          && (task.state === 'uncertain' || task.state === 'failed' && task.nextRetryAtMillis !== undefined
-            || task.state === 'queued' && !task.awaitingPipeline))
-        if (!blocked) {
-          this.blockedBodyScopes.delete(job.scope); return true
-        }
-        return blocked === job.task && blocked.state === 'queued'
+        const order = orderFor(job)
+        return !order || order[0] === job.task
       })
       if (index < 0) return
       const first = this.queuedBodies.splice(index, 1)[0]!
@@ -1165,7 +1249,7 @@ export class FileTransfers {
         for (let i = 0; i < this.queuedBodies.length && group.length < 5;) {
           const next = this.queuedBodies[i]!
           if (next.scope !== first.scope) { i++; continue }
-          if (!batchable(next.task)) break
+          if (!batchable(next.task) || orderFor(first)?.[group.length] !== next.task) break
           group.push(...this.queuedBodies.splice(i, 1))
         }
       }
@@ -1173,8 +1257,6 @@ export class FileTransfers {
       if (group.length > 1) for (const job of group) job.task.orderedPipeline = true
       const flight = (group.length > 1 ? this.ports.runOrderedSends!(group.map(job => job.work)) : first.work())
         .catch(() => {}).finally(() => {
-          const unknown = group.find(job => job.task.orderedPipeline && job.task.state === 'uncertain')
-          if (unknown && !unknown.controller.signal.aborted && !this.closed) this.blockedBodyScopes.set(first.scope, unknown.state)
           this.activeBodyScopes.delete(first.scope)
           for (const job of group) job.done()
           this.drainBodies()

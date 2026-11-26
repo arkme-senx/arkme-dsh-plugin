@@ -18,7 +18,7 @@ const MAX_SYNC_OCCUPIED_BYTES = 288 * 1024 * 1024
 // not bound SQLite size. Leave 32 MiB below the 128 MiB file cap for one bounded
 // window, its indexes and transaction work; every committed write restores it.
 const MAX_OCCUPIED_BYTES = 96 * 1024 * 1024
-export interface TimelineCacheCommit { ticket?: number; latest?: boolean; refreshTokens?: string[] }
+export interface TimelineCacheCommit { ticket?: number; confirmAccess?: boolean; latest?: boolean; refreshTokens?: string[] }
 type PageRow = { request: string; metadata: string; ticket: number }
 
 /** Single-writer store. In production every call runs on the dedicated storage worker. */
@@ -42,6 +42,7 @@ export class UnifiedTimelineCache {
       INSERT OR IGNORE INTO clock VALUES (1,0);
       CREATE TABLE IF NOT EXISTS refresh_hints (scope TEXT PRIMARY KEY, ticket INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS scopes (scope TEXT PRIMARY KEY, fence INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS scopes_by_fence ON scopes(fence DESC);
       CREATE TABLE IF NOT EXISTS cache_recovery (id INTEGER PRIMARY KEY, fence INTEGER NOT NULL);
       INSERT OR IGNORE INTO cache_recovery VALUES (1,0);
       CREATE TABLE IF NOT EXISTS pages (scope TEXT NOT NULL, request TEXT NOT NULL, metadata TEXT NOT NULL, touched INTEGER NOT NULL, ticket INTEGER NOT NULL, latest INTEGER NOT NULL, PRIMARY KEY(scope,request));
@@ -68,7 +69,22 @@ export class UnifiedTimelineCache {
     // Older caches can already be at the file cap. Reclaim their least-recent
     // windows before the first write; no VACUUM or loss of authority fences.
     this.db.exec('BEGIN IMMEDIATE')
-    try { this.trimPhysicalPages(); this.db.exec('COMMIT') }
+    try {
+      const version = Number(this.prepare('PRAGMA user_version').get()!.user_version)
+      if (version < 1) {
+        // Older stores could leave windows for a removed member or schedule work that cannot run.
+        const stale = this.prepare(`SELECT s.scope FROM message_sync_sessions s WHERE s.accessible=0 AND (
+          EXISTS(SELECT 1 FROM pages WHERE scope=s.scope) OR EXISTS(SELECT 1 FROM contents WHERE scope=s.scope)
+          OR EXISTS(SELECT 1 FROM message_sync_work w WHERE w.account=s.account AND w.uid=s.uid AND w.pending=1))`).all()
+        for (const row of stale) this.clearDeniedScope(String(row.scope))
+      }
+      if (version < 2) {
+        this.db.exec(`INSERT OR IGNORE INTO timeline_denied_sources(scope,account,source_key)
+          SELECT scope,account,source_key FROM message_sync_sessions WHERE accessible=0;
+          PRAGMA user_version=2;`)
+      }
+      this.trimPhysicalPages(); this.db.exec('COMMIT')
+    }
     catch (error) { this.db.exec('ROLLBACK'); this.db.close(); throw error }
   }
   private prepare(sql: string): StatementSync {
@@ -133,7 +149,7 @@ export class UnifiedTimelineCache {
     this.prepare('UPDATE pages SET touched=? WHERE scope=? AND request=?').run(this.reserve(), scope, row.request)
     return page
   }
-  write(scope: string, request: string, page: ArkmeTimelinePage, options: TimelineCacheCommit = {}): boolean {
+  write(scope: string, request: string, page: ArkmeTimelinePage, options: TimelineCacheCommit = {}, access?: { restored: boolean }): boolean {
     if (!page.unified || page.unified.events.length > MAX_TIMELINE_WINDOW_EVENTS || page.unified.windowTokens.length > 500) throw new Error('Invalid timeline cache window')
     if (options.refreshTokens?.length) {
       const gaps = new Set(page.unified.sources.filter(source => source.status === 'gap').map(source => source.source))
@@ -163,6 +179,10 @@ export class UnifiedTimelineCache {
         Number(this.prepare('SELECT fence FROM cache_recovery WHERE id=1').get()!.fence))
       const existing = Number(this.prepare('SELECT ticket FROM pages WHERE scope=? AND request=?').get(scope, request)?.ticket ?? 0)
       if (ticket < fence || ticket < existing) { this.db.exec('ROLLBACK'); return false }
+      if (options.confirmAccess) {
+        const restored = this.messageSync.confirmAccess(scope, ticket)
+        if (access) access.restored = restored
+      }
       let removed = false
       for (const source of window.sources) {
         if (source.status === 'gap') continue
@@ -227,11 +247,48 @@ export class UnifiedTimelineCache {
       }
       this.trimPhysicalPages(scope, request)
       this.prepare('DELETE FROM sources WHERE NOT EXISTS (SELECT 1 FROM pages WHERE pages.scope=sources.scope)').run()
-      this.prepare('DELETE FROM scopes WHERE scope NOT IN (SELECT scope FROM message_sync_sessions) AND scope IN (SELECT scope FROM scopes ORDER BY fence DESC LIMIT -1 OFFSET 1024)').run()
+      this.pruneScopeFences()
       this.db.exec('COMMIT')
       try { this.db.exec('PRAGMA incremental_vacuum(32)') } catch { /* Maintenance cannot roll back an already committed window. */ }
       return true
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+  private pruneScopeFences(): void {
+    const oldest = this.prepare(`SELECT fence FROM scopes WHERE scope NOT IN (SELECT scope FROM message_sync_sessions)
+      ORDER BY fence DESC LIMIT 1 OFFSET 1024`).get()
+    if (!oldest) return
+    // Compaction must not remove the only protection against older in-flight
+    // reads for a conversation which never had an account-sync manifest row.
+    this.prepare('UPDATE cache_recovery SET fence=max(fence,?) WHERE id=1').run(oldest.fence!)
+    this.prepare('DELETE FROM scopes WHERE fence<=? AND scope NOT IN (SELECT scope FROM message_sync_sessions)').run(oldest.fence!)
+  }
+  confirmAccess(scope: string, ticket: number): boolean | 'restored' {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const fence = Math.max(Number(this.prepare('SELECT fence FROM scopes WHERE scope=?').get(scope)?.fence ?? 0),
+        Number(this.prepare('SELECT fence FROM cache_recovery WHERE id=1').get()!.fence))
+      if (ticket < fence) { this.db.exec('ROLLBACK'); return false }
+      const restored = this.messageSync.confirmAccess(scope, ticket)
+      this.db.exec('COMMIT'); return restored ? 'restored' : true
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+  denyScope(scope: string, ticket?: number, identity?: { account: string; sourceKey: string }): boolean {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      if (ticket !== undefined && this.messageSync.hasNewerGrant(scope, ticket)) { this.db.exec('ROLLBACK'); return false }
+      this.clearDeniedScope(scope, ticket, identity)
+      this.pruneScopeFences()
+      this.db.exec('COMMIT'); return true
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+  private clearDeniedScope(scope: string, ticket = this.reserve(), identity?: { account: string; sourceKey: string }): void {
+    this.prepare('INSERT INTO scopes VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(scope, ticket)
+    this.prepare('DELETE FROM entries WHERE scope=?').run(scope)
+    this.prepare('DELETE FROM pages WHERE scope=?').run(scope)
+    this.prepare('DELETE FROM contents WHERE scope=?').run(scope)
+    this.prepare('DELETE FROM sources WHERE scope=?').run(scope)
+    this.prepare('DELETE FROM refresh_hints WHERE scope=?').run(scope)
+    this.messageSync.denyScope(scope, identity)
   }
   /** Lost revocations discard projections, keeping sync identities for bounded recovery. */
   invalidateAll(): void {
@@ -243,7 +300,8 @@ export class UnifiedTimelineCache {
       this.prepare('INSERT OR REPLACE INTO scopes SELECT scope,? FROM contents GROUP BY scope').run(ticket)
       this.prepare('UPDATE scopes SET fence=?').run(ticket)
       this.db.exec(`DELETE FROM entries; DELETE FROM pages; DELETE FROM contents;
-        UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0;`)
+        UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0
+        WHERE scope IN (SELECT scope FROM message_sync_sessions WHERE accessible=1);`)
       this.db.exec('COMMIT')
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }

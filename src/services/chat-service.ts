@@ -1,3 +1,4 @@
+import { ChatReadRecovery } from '../chat-read-recovery.js'
 import { ConversationRecallOwner, recallChatCodec, recallUnavailableError } from './conversation-recall-service.js'
 import type { RecallCommand } from '../conversation-recall.js'
 import { projectRecordingShare } from './recording-share.js'
@@ -125,7 +126,7 @@ import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
 import { arkmeRecordCaptureContextPayload, RecordService } from './record-service.js'
 import type { ArkmeRelatedQuickNoteSourceLocator } from './related-quick-note-service.js'
-import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, type ArkmeRemoteRequestOptions } from './service.js'
+import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type ArkmeRemoteRequestOptions } from './service.js'
 import { arkmeMentionMetadataFromRecord, arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
 import { arkmeRichBackgroundSound, arkmeBackgroundSoundContent } from '../record-background-sound.js'
 import { arkmeHashTagContentPayload, arkmeHashTagPayload } from '../hashtag.js'
@@ -1427,6 +1428,7 @@ function timelineSenderBotUid(relation: Record<string, unknown>): string {
 }
 
 export class ChatService {
+  readonly readRecovery?: ChatReadRecovery<ArkmeSourceReadResult>
   readonly memberEvents: MemberEventService
   private favoriteStickerMutationTail: Promise<void> = Promise.resolve()
 
@@ -1469,6 +1471,18 @@ export class ChatService {
     private readonly senderProfiles: BotDisplayProfilesReader = new RuntimeBotDisplayProfilesReader(runtime, bot),
     private readonly forwardToTeam?: (input: import('./team-message-forward-service.js').RecordTeamForwardInput, signal?: AbortSignal) => Promise<ArkmeSourceSendResult>,
   ) {
+    const readIntents = runtime.stateStore?.chatReadIntents
+    if (readIntents) {
+      this.readRecovery = new ChatReadRecovery(readIntents, async () => {
+        const session = await runtime.accountScopedSession()
+        return session ? `${runtime.config.environment}:${session.userId}` : undefined
+      }, async (intent, signal) => {
+        const session = await runtime.requireSession()
+        if (`${runtime.config.environment}:${session.userId}` !== intent.scope) throw new ArkmePluginError('source-read-account-changed', '账号已切换', false, 409)
+        const sourceRef = await source.sealSourceRef(session.userId, intent.kind, intent.chatUid, intent.kind === 'group_chat' ? '群聊' : '私聊')
+        return this.advanceChatReadCursor(sourceRef, intent.chatUid, intent.readSequence, session, signal, intent)
+      })
+    }
     this.memberEvents = new MemberEventService(runtime, source, profile, (userId, options) => this.openPrivateChatFromUser(userId, options))
   }
 
@@ -1593,7 +1607,10 @@ export class ChatService {
       }
       latestSequence = Math.max(latestSequence, sequence)
       if (numberValue(record.status) !== 1) continue
-      const contentBlocks = this.media.richContentBlocks(item, session.userId)
+      const botMediaRefresh = recordUid !== '' && relationUid !== '' && senderUserId !== 0
+        ? { kind: 'chat' as const, chatSessionUid: normalizedSessionUid, recordUid, recordOwnerUserId: chatRecordOwnerUserId(relation, record, payload, senderUserId), relationUid }
+        : undefined
+      const contentBlocks = this.media.richContentBlocks(item, session.userId, [], undefined, botMediaRefresh)
       const role = userActor ? 'user' as const : 'assistant' as const
       const textContent = stringValue(payload.text_content)
       const createdAtMillis = Math.max(0, Math.trunc(numberValue(relation.attach_at ?? payload.send_at)))
@@ -2576,6 +2593,11 @@ export class ChatService {
             session,
             options.signal,
           )
+          // A damaged/partial upstream envelope cannot establish an empty home window.
+          if (!Array.isArray(data.items) || typeof data.has_more !== 'boolean'
+            || data.items.some(row => !this.record.recordUid(row))) {
+            throw new ArkmePluginError('self-feed-response-incomplete', '发给自己记录未读取完整，请重试', true, 502)
+          }
           const rows = listValue(data.items)
           let filtered = false
           for (const raw of rows) {
@@ -5869,7 +5891,14 @@ nextPublic = next
     const recordDurationMillis = Math.max(0, numberValue(core.record_duration_millis))
     const editDurationMillis = Math.max(0, numberValue(core.edit_duration_millis))
     const mediaSource=await this.delegatedMediaSource(source,raw)
-    const contentBlocks = mediaSource?this.media.richContentBlocks(raw,session.userId,[],mediaSource):this.media.richContentBlocks(raw,session.userId)
+    const mediaRefresh = !mediaSource && stringValue(relation.chat_session_uid).trim() === '' && stringValue(relation.rel_uid) !== '' && recordOwnerId(core.owner_user_id) !== 0
+      ? { kind: 'chat' as const, chatSessionUid: source.ownerRef, recordUid: itemUid.trim(), recordOwnerUserId: recordOwnerId(core.owner_user_id), relationUid: stringValue(relation.rel_uid) }
+      : undefined
+    const contentBlocks = mediaSource
+      ? this.media.richContentBlocks(raw,session.userId,[],mediaSource)
+      : mediaRefresh !== undefined
+        ? this.media.richContentBlocks(raw,session.userId,[],undefined,mediaRefresh)
+        : this.media.richContentBlocks(raw,session.userId)
     reference??=this.messageActionRefPayload({sourceKind:'chat_relation',userId:session.userId,sourceOwnerRef:source.ownerRef,chatSessionUid:source.ownerRef,
       relationUid:stringValue(relation.rel_uid),recordOwnerUserId:recordOwnerId(core.owner_user_id),recordUid:itemUid.trim(),senderUserId:recordOwnerId(relation.sender_user_id),
       senderName:stringValue(relation.display_name_snapshot),title:stringValue(core.title),textContent:stringValue(core.text_content),textFormat:arkmeRecordTextFormat(core),sendAtMillis:numberValue(relation.attach_at),sourceSequence:numberValue(relation.seq),
@@ -6089,6 +6118,13 @@ nextPublic = next
       if (!Number.isSafeInteger(readSequence) || readSequence <= 0) {
         throw new ArkmePluginError('source-read-sequence-invalid', '聊天已读游标无效', false)
       }
+      options.signal?.throwIfAborted()
+      if (this.readRecovery && !source.groupDelegation) {
+        const result = await waitForSharedRequest(this.readRecovery.submit({ scope: `${this.runtime.config.environment}:${session.userId}`,
+          chatUid: source.ownerRef, kind: source.kind }, readSequence, (intent, signal) =>
+          this.advanceChatReadCursor(sourceRef, source.ownerRef, intent.readSequence, session, signal, intent)), options.signal)
+        return { ...result, sourceRef }
+      }
       return await this.advanceChatReadCursor(sourceRef, source.ownerRef, readSequence, session, options.signal)
     }
 
@@ -6098,6 +6134,7 @@ nextPublic = next
     readSequence: number,
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
+    identity?: { readAt: number; ackId: string },
   ): Promise<ArkmeSourceReadResult> {
       if (!Number.isSafeInteger(readSequence) || readSequence <= 0) {
         throw new ArkmePluginError('source-read-sequence-invalid', '聊天已读游标无效', false)
@@ -6111,13 +6148,14 @@ nextPublic = next
           {
             chat_session_uid: chatSessionUid,
             read_seq: readSequence,
-            read_at: Date.now(),
-            client_ack_id: randomUUID(),
+            read_at: identity?.readAt ?? Date.now(),
+            client_ack_id: identity?.ackId ?? randomUUID(),
             reason: 'arkme_dsh_open_chat',
           },
           session,
           signal,
         )
+        signal?.throwIfAborted()
         const responseSessionUid = stringValue(data.chat_session_uid).trim()
         const responseUserId = numberValue(data.user_id)
         const snapshot = objectValue(data.unread_snapshot)
@@ -6133,6 +6171,11 @@ nextPublic = next
           || !Number.isSafeInteger(unreadCount) || unreadCount < 0) {
           throw new ArkmePluginError('source-read-ack-invalid', '聊天已读响应不完整', true, 502)
         }
+        const sourceKey = await this.source.chatDirectorySourceKey(session.userId, chatSessionUid)
+        if (identity && (await this.runtime.accountScopedSession())?.userId !== session.userId) {
+          throw new ArkmePluginError('source-read-account-changed', '账号已切换', false, 409)
+        }
+        signal?.throwIfAborted()
         const cacheKey = `${String(session.userId)}:${chatSessionUid}`
         const cached = this.source.cachedChatSourceByKey(cacheKey)
         if (cached !== undefined) {
@@ -6149,7 +6192,7 @@ nextPublic = next
           revision: this.realtime.nextChatClientRevision(),
           sourceRef,
           ...(source.kind === 'private_chat' || source.kind === 'group_chat' ? { sourceKind: source.kind } : {}),
-          sourceKey: await this.source.chatDirectorySourceKey(session.userId, chatSessionUid),
+          sourceKey,
           effectiveReadSequence,
           unreadCount,
           latestSequence: sessionLastSequence,
@@ -6258,7 +6301,10 @@ nextPublic = next
         const agentSource = isMe
           ? this.arko.currentUserAgentSourceFallback(session.userId, rawAgentSource)
           : rawAgentSource
-        const contentBlocks = this.media.richContentBlocks(item, session.userId)
+        const mediaRefresh = chatSessionUid !== '' && relationUid !== '' && recordOwnerUserId !== 0
+          ? { kind: 'chat' as const, chatSessionUid, recordUid: uid, recordOwnerUserId, relationUid }
+          : undefined
+        const contentBlocks = this.media.richContentBlocks(item, session.userId, [], undefined, mediaRefresh)
         const extensionProjection = this.timelineExtensionProjection(item, session.userId, botProfiles)
         const conversationPreview = arkmeChatConversationPreview(item, session.userId)
         const callRecord = await this.callHistory.timelineCallRecord(item, session.userId)
@@ -6763,7 +6809,10 @@ nextPublic = next
         chatSessionUid: reference.chatSessionUid, recordUid: reference.recordUid,
         recordOwnerUserId, relationUid: reference.relationUid,
       }, options.signal)
-      const contentBlocks = this.media.richContentBlocks(chatRaw, session.userId, display ?? [])
+      const contentBlocks = this.media.richContentBlocks(chatRaw, session.userId, display ?? [], undefined, {
+        kind: 'chat', chatSessionUid: reference.chatSessionUid, recordUid: reference.recordUid,
+        recordOwnerUserId, relationUid: reference.relationUid,
+      })
       return {
         ...snapshotDetailFromChatRaw(chatRaw, { itemUid: reference.recordUid, textContent: '', sendAtMillis: reference.sendAtMillis }),
         itemUid: reference.recordUid, title: stringValue(core.title), textContent: stringValue(core.text_content),
@@ -7043,7 +7092,9 @@ nextPublic = next
         recordOwnerUserId: reference.recordOwnerUserId, relationUid: reference.relationUid,
       } : undefined
       const [display] = await this.media.hydrateRecordSnapshotMediaPage([snapshot], session, chat, options.signal)
-      detail.contentBlocks = this.media.richContentBlocks(snapshot, session.userId, display ?? [])
+      detail.contentBlocks = this.media.richContentBlocks(snapshot, session.userId, display ?? [], undefined, chat !== undefined
+        ? { kind: 'chat', chatSessionUid: chat.chatSessionUid, recordUid: chat.recordUid, recordOwnerUserId: chat.recordOwnerUserId, relationUid: chat.relationUid }
+        : undefined)
       detail.mediaUnavailable = this.media.recordMediaUnavailable(snapshot, detail.contentBlocks, true)
       detail.title = stringValue(objectValue(raw.record).title) || reference.title
       return detail
@@ -7575,7 +7626,11 @@ nextPublic = next
       ?? edge.parent_record_owner_user_id ?? edge.parentRecordOwnerUserId,
     )
     const mediaSource=source?.groupDelegation?{accessRef:source.groupDelegation.accessRef,chatSessionUid:source.ownerRef,relationUid:stringValue(previewRelation.rel_uid),recordOwnerUserId,recordUid:previewRecordUid,version:numberValue(previewPayload.version??previewRecord.version),audienceKey:audienceKey??''}:undefined
-    const contentBlocks = this.media.richContentBlocks(preview, viewerUserId,[],mediaSource)
+    const previewRelUid = stringValue(previewRelation.rel_uid ?? previewRelation.relUid).trim()
+    const mediaRefresh = !mediaSource && source?.ownerRef && previewRelUid !== '' && recordOwnerUserId !== 0
+      ? { kind: 'chat' as const, chatSessionUid: source.ownerRef, recordUid: previewRecordUid, recordOwnerUserId, relationUid: previewRelUid }
+      : undefined
+    const contentBlocks = this.media.richContentBlocks(preview, viewerUserId,[],mediaSource,mediaRefresh)
     const sequence = Math.trunc(numberValue(previewRelation.seq))
     const sendAtMillis = numberValue(previewRelation.attach_at ?? previewRelation.attachAt)
     return {

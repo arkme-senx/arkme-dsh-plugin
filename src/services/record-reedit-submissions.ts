@@ -11,7 +11,7 @@ interface SubmissionPorts {
   put(userId: number, job: ArkmeRecordReeditSubmission, expectedId?: string): Promise<void>
   commit(job: ArkmeRecordReeditSubmission, beforeWrite: (fingerprint: string) => Promise<void>): Promise<RecordReeditExecutionOutcome>
   reconcile(job: ArkmeRecordReeditSubmission): Promise<RecordReeditExecutionOutcome>
-  committed?(userId: number): Promise<void>
+  committed?(userId: number, itemUid: string): Promise<void>
 }
 
 export function recordReeditSubmissionView(job: ArkmeRecordReeditSubmission): ArkmeRecordReeditSubmissionView {
@@ -146,6 +146,6 @@ export class RecordReeditSubmissions {
     await this.ports.put(job.context.expectedUserId, job, job.submissionId)
     if (this.closed || this.knownCompletions.get(job.submissionId) !== job) return
     this.knownCompletions.delete(job.submissionId)
-    await this.ports.committed?.(job.context.expectedUserId).catch(() => undefined)
+    await this.ports.committed?.(job.context.expectedUserId, job.context.itemUid).catch(() => undefined)
   }
 }
