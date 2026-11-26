@@ -39,13 +39,21 @@ export function registerExternalAiGrantTool(
 ): void {
   ctx.tools.register(defineTool({
     name: 'arkme_external_ai_connections',
-    description: 'List external AI platforms with grants on the current Arkme account. Cursor is optional. Send users to manageUrl to review or revoke a grant themselves. Returns no credentials or grant IDs except the opaque pagination cursor.',
+    description: 'List external AI platforms with grants on the current Arkme account. Cursor is optional. Send users to manageUrl (OAuth connections) or apiKeyManageUrl (dedicated local client keys, or Arkme Settings -> External AI) to review or revoke a grant themselves. Returns no credentials or grant IDs except the opaque pagination cursor.',
     parameters: { cursor: { type: 'string', description: 'Pagination cursor from a previous result.' } },
     output: TEXT_OUTPUT,
     isConcurrencySafe: () => true,
     async execute({ cursor }, exec) {
-      const page = await service.listExternalAiGrants(undefined, cursor, exec.signal)
-      return JSON.stringify({ platforms: [...new Set(page.grants.map(grant => grant.platform))], next: page.next, manageUrl: page.manageUrl })
+      const page = await service.listExternalAiGrants(undefined, cursor, exec.signal, { readOnly: true })
+      const localClients = [...new Set(page.grants.filter(grant => grant.platform === 'unknown' && grant.clientName).map(grant => grant.clientName!))]
+      return JSON.stringify({
+        platforms: [...new Set(page.grants.map(grant => grant.platform))],
+        ...(localClients.length > 0 ? { localClients } : {}),
+        next: page.next,
+        manageUrl: page.manageUrl,
+        ...(page.apiKeyManageUrl ? { apiKeyManageUrl: page.apiKeyManageUrl } : {}),
+        ...(page.apiKeyLoadFailed ? { apiKeyLoadFailed: true } : {}),
+      })
     },
   }))
 }
