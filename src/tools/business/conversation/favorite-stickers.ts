@@ -35,6 +35,10 @@ export const addFavoriteStickerToolModule = defineArkmeCoreToolModule({
         mime_type: { type: 'string', required: true, description: 'Image MIME type returned by Arkme.' },
         size: { type: 'number', required: true, description: 'Non-negative file size returned by Arkme.' },
         is_animated: { type: 'boolean', description: 'Whether the image is animated.' },
+        sticker_pack_id: { type: 'string', description: 'Optional sticker pack ID (<=64 UTF-8 bytes) for pack provenance.' },
+        sticker_pack_version: { type: 'string', description: 'Optional sticker pack semver version (<=32 UTF-8 bytes).' },
+        sticker_id: { type: 'string', description: 'Optional sticker item ID inside the pack (<=64 UTF-8 bytes).' },
+        sticker_caption: { type: 'string', description: 'Optional short caption (<=24 Unicode runes and <=96 UTF-8 bytes).' },
       },
       output: TEXT_OUTPUT,
       async execute(args, exec) {
@@ -45,6 +49,10 @@ export const addFavoriteStickerToolModule = defineArkmeCoreToolModule({
           size: args.size,
           fileKind: 1,
           ...(args.is_animated === true ? { isAnimated: true } : {}),
+          ...(typeof args.sticker_pack_id === 'string' && args.sticker_pack_id.trim() !== '' ? { stickerPackId: args.sticker_pack_id.trim() } : {}),
+          ...(typeof args.sticker_pack_version === 'string' && args.sticker_pack_version.trim() !== '' ? { stickerPackVersion: args.sticker_pack_version.trim() } : {}),
+          ...(typeof args.sticker_id === 'string' && args.sticker_id.trim() !== '' ? { stickerId: args.sticker_id.trim() } : {}),
+          ...(typeof args.sticker_caption === 'string' && args.sticker_caption.trim() !== '' ? { stickerCaption: args.sticker_caption.trim() } : {}),
         }, exec.signal))
       },
     })

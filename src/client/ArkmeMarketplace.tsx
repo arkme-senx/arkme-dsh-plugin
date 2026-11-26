@@ -25,6 +25,8 @@ import { ArkmeExtensionPreviewGallery } from './ArkmeExtensionPreviewGallery.js'
 import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
 import { ArkmeExtensionEditDialog, type ArkmeExtensionEditFormValue } from './ArkmeExtensionEditDialog.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
+import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
+import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 import {
   applyEditedMyExtension, nextExtensionEditMutation, saveExtensionEdit, type ExtensionEditMutation,
@@ -1777,6 +1779,7 @@ export function ArkmeMarketplace({
   const [authorFilter, setAuthorFilter] = useState<MarketplaceAuthorFilter | undefined>(() => initialAuthorFilter)
   const [scopeFilter, setScopeFilter] = useState<'all' | 'desktop' | 'miniapp'>('all')
   const [miniAppPlayer, setMiniAppPlayer] = useState<{ session: DesktopMiniAppSessionSummary; shareUrl?: string }>()
+  const [stickerMarketOpen, setStickerMarketOpen] = useState(false)
   const [miniAppOpeningId, setMiniAppOpeningId] = useState<string>()
   const [latestMiniAppSession, setLatestMiniAppSession] = useState<DesktopMiniAppSessionSummary>()
   const [authorCardOpen, setAuthorCardOpen] = useState(false)
@@ -2762,6 +2765,25 @@ export function ArkmeMarketplace({
     {displayMode === 'page' && <header data-arkme-window-drag-region="marketplace" style={styles.marketPageHeader} data-market-header-layer="primary">
       <h2 id="arkme-marketplace-title" style={styles.marketPageTitle}>{tr("市集")}</h2>
       {renderTabNavigation(true)}
+      <button
+        type="button"
+        data-arkme-feedback="neutral"
+        data-arkme-marketplace-sticker-entry="true"
+        style={{
+          marginLeft: 'auto',
+          height: 30,
+          padding: '0 12px',
+          borderRadius: 8,
+          border: `1px solid ${colors.border}`,
+          background: colors.surface,
+          color: colors.text,
+          fontSize: 12.5,
+          fontWeight: 500,
+          cursor: 'pointer',
+          flex: 'none',
+        }}
+        onClick={() => { setStickerMarketOpen(true) }}
+      >{tr('表情包市场')}</button>
     </header>}
     {displayMode === 'dialog' && renderTabNavigation(false)}
     {displayMode === 'page' && tab === 'discover' && <div style={styles.marketplaceToolbar} data-market-header-layer="secondary">
@@ -3263,6 +3285,13 @@ export function ArkmeMarketplace({
       session={miniAppPlayer.session}
       {...(miniAppPlayer.shareUrl === undefined ? {} : { shareUrl: miniAppPlayer.shareUrl })}
       onClose={() => { setMiniAppPlayer(undefined) }}
+    />}
+    {stickerMarketOpen && <ArkmeStickerMarketModal
+      onClose={() => { setStickerMarketOpen(false) }}
+      onLaunchWorkshop={context => {
+        setStickerMarketOpen(false)
+        arkmeStickerPackStore.openWorkshop(context)
+      }}
     />}
   </div>
   </section>

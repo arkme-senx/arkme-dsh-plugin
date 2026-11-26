@@ -484,6 +484,131 @@ describe('world Provider projection', () => {
     expect(page.items[0]?.extensionPublication?.share).toEqual({ ref: extensionShareRef, url: extensionShareUrl })
   })
 
+  it('parses sticker pack world publications with artifact_kind/pack_mode/item_count without calling extension detail API', async () => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    let extensionDetailCalls = 0
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url === 'https://world.test/api/public/v1/world/query') {
+        return mixedJSON({
+          code: 200,
+          data: {
+            list: [
+              {
+                record_uid: 'sticker-pub-record-1',
+                user_id: 20002,
+                nick_name: '橘猫画师',
+                text_content: '新做了一套打工人动态表情包',
+                record_type: 'extension_publication',
+                images: [],
+                videos: [],
+                voices: [],
+                extend_count: 0,
+                extension_publication: {
+                  extension_id: 'stk-orange-cat-01',
+                  artifact_kind: 'arkme-sticker-pack',
+                  version: '1.2.0',
+                  name: '打工人橘猫',
+                  description: '摸鱼与加班必备动态表情',
+                  pack_mode: 'animated',
+                  item_count: 8,
+                  icon_ref: 'https://cdn.example.com/cat-cover.webp',
+                  preview_refs: [
+                    'https://cdn.example.com/cat-1.webp',
+                    'https://cdn.example.com/cat-2.webp',
+                    'https://cdn.example.com/cat-3.webp',
+                    'https://cdn.example.com/cat-4.webp',
+                  ],
+                  visibility: 'public',
+                  desktop_required: false,
+                  published_at: 1_700_000_200_000,
+                  share_url: 'https://jiwo.cc/app/share/sticker-pack/stk-orange-cat-01',
+                },
+              },
+              {
+                // Fallback detection when artifact_kind is omitted but extension_id starts with stk- and share_url has /sticker-pack/
+                record_uid: 'sticker-pub-record-2',
+                user_id: 20002,
+                nick_name: '橘猫画师',
+                text_content: '老格式表情包动态',
+                record_type: 'extension_publication',
+                images: [],
+                videos: [],
+                voices: [],
+                extend_count: 0,
+                extension_publication: {
+                  extension_id: 'stk-legacy-pack-02',
+                  version: '1.0.0',
+                  name: '静态小狗',
+                  description: '可爱静态小狗',
+                  pack_mode: 'mixed',
+                  item_count: 12,
+                  icon_ref: 'https://cdn.example.com/dog-cover.webp',
+                  preview_refs: ['https://cdn.example.com/dog-1.webp'],
+                  visibility: 'public',
+                  desktop_required: false,
+                  published_at: 1_700_000_190_000,
+                  share_url: 'https://jiwo.cc/app/share/sticker-pack/stk-legacy-pack-02',
+                },
+              },
+            ],
+            total: 2,
+          },
+        })
+      }
+      if (url.includes('/api/public/v1/extensions/detail')) {
+        extensionDetailCalls += 1
+        throw new Error('must never call plugin extensions/detail for sticker pack publication')
+      }
+      throw new Error(`Unexpected request ${url}`)
+    })
+
+    const service = new ArkmeService(
+      { ...config, extensionPublishBaseUrl: 'https://extensions.test' },
+      sessions,
+      stateStore as never,
+      fetchImpl,
+    )
+
+    const page = await service.listWorldFeed({ limit: 20, offset: 0 })
+
+    expect(extensionDetailCalls).toBe(0)
+    expect(page.items).toHaveLength(2)
+    expect(page.items[0]).toMatchObject({
+      recordType: 'extension_publication',
+      textContent: '新做了一套打工人动态表情包',
+      extensionPublication: {
+        extensionId: 'stk-orange-cat-01',
+        artifactKind: 'arkme-sticker-pack',
+        version: '1.2.0',
+        name: '打工人橘猫',
+        description: '摸鱼与加班必备动态表情',
+        packMode: 'animated',
+        itemCount: 8,
+        iconRef: 'https://cdn.example.com/cat-cover.webp',
+        previewRefs: [
+          'https://cdn.example.com/cat-1.webp',
+          'https://cdn.example.com/cat-2.webp',
+          'https://cdn.example.com/cat-3.webp',
+          'https://cdn.example.com/cat-4.webp',
+        ],
+        visibility: 'public',
+        desktopRequired: false,
+      },
+    })
+    expect(page.items[0]?.extensionPublication?.share).toBeUndefined()
+    expect(page.items[1]?.extensionPublication).toMatchObject({
+      extensionId: 'stk-legacy-pack-02',
+      artifactKind: 'arkme-sticker-pack',
+      packMode: 'mixed',
+      itemCount: 12,
+      iconRef: 'https://cdn.example.com/dog-cover.webp',
+      previewRefs: ['https://cdn.example.com/dog-1.webp'],
+    })
+    expect(page.items[1]?.extensionPublication?.share).toBeUndefined()
+  })
+
   it('uses the current viewer\'s private remark in World and in the chat opened from that World author', async () => {
     const sessions = new MemorySessionStore()
     sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }

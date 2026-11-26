@@ -181,6 +181,14 @@ function extensionShareRefFromUrl(rawUrl: string): string {
   }
 }
 
+function normalizeWorldStickerPackMode(value: unknown): 'static' | 'animated' | 'mixed' | undefined {
+  const normalized = stringValue(value).trim()
+  if (normalized === 'static' || normalized === 'animated' || normalized === 'mixed') {
+    return normalized
+  }
+  return undefined
+}
+
 function worldExtensionPublicationShare(
   rawPublication: Record<string, unknown>,
   rawItem: Record<string, unknown>,
@@ -1479,10 +1487,23 @@ export class WorldService {
     const isExtensionPublication = recordType === 'extension_publication'
       && extensionId !== ''
       && extensionVisibility === 'public'
-    let extensionShare = isExtensionPublication
+    const rawArtifactKind = stringValue(rawExtensionPublication.artifact_kind).trim()
+    const rawPublicationShare = objectValue(rawExtensionPublication.share ?? item.share)
+    const rawPublicationShareUrl = stringValue(
+      rawPublicationShare.url ?? rawExtensionPublication.share_url ?? item.share_url,
+    ).trim()
+    const isStickerPackPublication = isExtensionPublication && (
+      rawArtifactKind === 'arkme-sticker-pack'
+      || (extensionId.startsWith('stk-') && rawPublicationShareUrl.includes('/sticker-pack/'))
+    )
+    const artifactKind = isStickerPackPublication ? 'arkme-sticker-pack' : rawArtifactKind
+    const packMode = normalizeWorldStickerPackMode(rawExtensionPublication.pack_mode)
+    const parsedItemCount = integerValue(rawExtensionPublication.item_count)
+    const itemCount = parsedItemCount > 0 ? parsedItemCount : undefined
+    let extensionShare = isExtensionPublication && !isStickerPackPublication
       ? worldExtensionPublicationShare(rawExtensionPublication, item)
       : undefined
-    if (isExtensionPublication && extensionShare === undefined) {
+    if (isExtensionPublication && !isStickerPackPublication && extensionShare === undefined) {
       extensionShare = await this.extensionPublicationShare(extensionId, signal)
     }
     const rawImages = listValue(item.images).map(stringValue).map(value => value.trim()).filter(value => value !== '')
@@ -1549,8 +1570,11 @@ export class WorldService {
         extensionPublication: {
           extensionId,
           version: stringValue(rawExtensionPublication.version).trim(),
-          name: stringValue(rawExtensionPublication.name).trim() || '未命名插件',
+          name: stringValue(rawExtensionPublication.name).trim() || (isStickerPackPublication ? '未命名表情包' : '未命名插件'),
           description: stringValue(rawExtensionPublication.description).trim(),
+          ...(artifactKind === '' ? {} : { artifactKind }),
+          ...(packMode === undefined ? {} : { packMode }),
+          ...(itemCount === undefined ? {} : { itemCount }),
           ...(extensionShare === undefined ? {} : { share: extensionShare }),
           ...(() => {
             const iconRef = stringValue(rawExtensionPublication.icon_ref).trim()

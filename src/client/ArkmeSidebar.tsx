@@ -284,6 +284,17 @@ import { ArkmeWideConversation } from './ArkmeWideConversation.js'
 import { useConversationResizeAnchor } from './conversation-resize-anchor.js'
 import { useResizableNoteDetail } from './use-resizable-note-detail.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
+import { ArkmeStickerKeywordSuggestBar } from './ArkmeStickerKeywordSuggestBar.js'
+import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
+import { ArkmeStickerWorkshopSheet } from './ArkmeStickerWorkshopSheet.js'
+import { arkmeStickerPackStore, useArkmeStickerPackStore } from './sticker-pack-store.js'
+import { normalizeSubscribedStickerPacks, type StickerKeywordSuggestion } from './sticker-keyword-suggest.js'
+import type {
+  StickerPackDetailResponse,
+  StickerPackItem,
+  StickerPackSubscriptionItem,
+  StickerPackSubscriptionsListResponse,
+} from '../sticker-pack-contract.js'
 import type { ArkmeEmoji } from './arkme-emoji.js'
 import { ArkmeSearchSurface } from './ArkmeSearchSurface.js'
 import { ConversationAnalysis } from './statistics/ConversationAnalysis.js'
@@ -2703,6 +2714,157 @@ export function ArkmeSurface({
   const recordMutations = useMemo(() => recordMutationFeedback(authenticatedAccountKey ?? 'logged-out'), [authenticatedAccountKey])
   const recordMutationSnapshot = useSyncExternalStore(recordMutations.subscribe, recordMutations.getSnapshot, recordMutations.getSnapshot)
   const topicAssignmentScopeKey = `${authenticatedAccountKey ?? ''}:${conversationOverlayKey}`
+  const stickerPackUiState = useArkmeStickerPackStore()
+  useEffect(() => { arkmeStickerPackStore.reset() }, [authenticatedAccountKey])
+  const [subscribedStickerPacks, setSubscribedStickerPacks] = useState<{
+    accountKey: string | undefined
+    items: StickerPackSubscriptionItem[]
+  }>({ accountKey: authenticatedAccountKey, items: [] })
+  const [stickerPackItemsById, setStickerPackItemsById] = useState<{
+    accountKey: string | undefined
+    itemsById: Record<string, StickerPackItem[]>
+  }>({ accountKey: authenticatedAccountKey, itemsById: {} })
+  const stickerPackSuggestCacheRef = useRef<{
+    accountKey: string | undefined
+    loadedSubscriptionsRevision: number
+    subscriptions: StickerPackSubscriptionItem[]
+    itemsByPackId: Map<string, { version: string; items: StickerPackItem[] }>
+  }>({
+    accountKey: undefined,
+    loadedSubscriptionsRevision: -1,
+    subscriptions: [],
+    itemsByPackId: new Map(),
+  })
+  const [stickerSuggestSending, setStickerSuggestSending] = useState(false)
+  const stickerSuggestSendingRef = useRef(false)
+
+  useEffect(() => {
+    if (stickerPackSuggestCacheRef.current.accountKey !== authenticatedAccountKey) {
+      stickerPackSuggestCacheRef.current = {
+        accountKey: authenticatedAccountKey,
+        loadedSubscriptionsRevision: -1,
+        subscriptions: [],
+        itemsByPackId: new Map(),
+      }
+      setSubscribedStickerPacks({ accountKey: authenticatedAccountKey, items: [] })
+      setStickerPackItemsById({ accountKey: authenticatedAccountKey, itemsById: {} })
+    }
+  }, [authenticatedAccountKey])
+
+  useEffect(() => {
+    if (!active || !activeConversation || !sourceIsChat || authenticatedAccountKey === undefined) return
+    const cache = stickerPackSuggestCacheRef.current
+    const expectedAccountKey = authenticatedAccountKey
+    const targetRevision = stickerPackUiState.subscriptionsRevision
+    const needsSubscriptionsFetch = cache.accountKey !== expectedAccountKey
+      || cache.loadedSubscriptionsRevision !== targetRevision
+    const findPacksNeedingPreheat = (packs: readonly StickerPackSubscriptionItem[]): StickerPackSubscriptionItem[] =>
+      packs.filter(pack => {
+        if (pack.availability_status !== 'available') return false
+        if (Array.isArray(pack.stickers) && pack.stickers.length > 0) return false
+        const cached = stickerPackSuggestCacheRef.current.itemsByPackId.get(pack.pack_id)
+        return cached === undefined || cached.version !== (pack.pack_version ?? '')
+      })
+    if (!needsSubscriptionsFetch && findPacksNeedingPreheat(cache.subscriptions).length === 0) {
+      return
+    }
+    const controller = new AbortController()
+    const syncCachedItemsState = () => {
+      const nextItemsById: Record<string, StickerPackItem[]> = {}
+      for (const [packId, entry] of stickerPackSuggestCacheRef.current.itemsByPackId) {
+        if (entry.items.length > 0) nextItemsById[packId] = entry.items
+      }
+      setStickerPackItemsById({ accountKey: expectedAccountKey, itemsById: nextItemsById })
+    }
+    void (async () => {
+      try {
+        let currentSubscriptions = stickerPackSuggestCacheRef.current.subscriptions
+        if (needsSubscriptionsFetch) {
+          const raw = await callArkme<StickerPackSubscriptionsListResponse>(
+            'sticker-packs.subscriptions.list',
+            undefined,
+            controller.signal,
+          )
+          if (controller.signal.aborted || stickerPackSuggestCacheRef.current.accountKey !== expectedAccountKey) return
+          const normalized = normalizeSubscribedStickerPacks(raw)
+          currentSubscriptions = normalized
+          stickerPackSuggestCacheRef.current.subscriptions = normalized
+          stickerPackSuggestCacheRef.current.loadedSubscriptionsRevision = targetRevision
+          setSubscribedStickerPacks({ accountKey: expectedAccountKey, items: normalized })
+
+          // Keep itemsByPackId strictly aligned with active summary-only subscriptions so
+          // removed or version-bumped packs are pruned and cleanly re-preheated if re-added.
+          const activeVersionByPackId = new Map<string, string>()
+          for (const pack of normalized) {
+            if (pack.availability_status === 'available' && (!Array.isArray(pack.stickers) || pack.stickers.length === 0)) {
+              activeVersionByPackId.set(pack.pack_id, pack.pack_version ?? '')
+            }
+          }
+          let pruned = false
+          for (const [packId, entry] of stickerPackSuggestCacheRef.current.itemsByPackId) {
+            const expectedVersion = activeVersionByPackId.get(packId)
+            if (expectedVersion === undefined || entry.version !== expectedVersion) {
+              stickerPackSuggestCacheRef.current.itemsByPackId.delete(packId)
+              pruned = true
+            }
+          }
+          if (pruned) syncCachedItemsState()
+        }
+
+        // Lightly preheat full sticker items for all available subscribed packs that omit inline `stickers`,
+        // using bounded concurrency instead of truncating subscriptions beyond an arbitrary count.
+        const missingPacks = findPacksNeedingPreheat(currentSubscriptions)
+        if (missingPacks.length === 0) return
+        let nextIndex = 0
+        const workerCount = Math.min(3, missingPacks.length)
+        const preheatWorker = async () => {
+          while (!controller.signal.aborted && stickerPackSuggestCacheRef.current.accountKey === expectedAccountKey) {
+            const index = nextIndex
+            nextIndex += 1
+            if (index >= missingPacks.length) return
+            const pack = missingPacks[index]
+            if (pack === undefined) return
+            const expectedVersion = pack.pack_version ?? ''
+            const existing = stickerPackSuggestCacheRef.current.itemsByPackId.get(pack.pack_id)
+            if (existing !== undefined && existing.version === expectedVersion) continue
+            try {
+              const detail = await callArkme<StickerPackDetailResponse>(
+                'sticker-packs.detail',
+                {
+                  pack_id: pack.pack_id,
+                  ...(expectedVersion === '' ? {} : { pack_version: expectedVersion }),
+                },
+                controller.signal,
+              )
+              if (controller.signal.aborted || stickerPackSuggestCacheRef.current.accountKey !== expectedAccountKey) return
+              const stillSubscribed = stickerPackSuggestCacheRef.current.subscriptions.some(
+                sub => sub.pack_id === pack.pack_id
+                  && sub.availability_status === 'available'
+                  && (sub.pack_version ?? '') === expectedVersion,
+              )
+              if (!stillSubscribed) continue
+              const packItems = detail.visibility_outcome === 'full' && Array.isArray(detail.manifest?.items)
+                ? detail.manifest.items
+                : []
+              stickerPackSuggestCacheRef.current.itemsByPackId.set(pack.pack_id, {
+                version: expectedVersion,
+                items: packItems,
+              })
+              if (packItems.length > 0) {
+                syncCachedItemsState()
+              }
+            } catch {
+              // Leave pack uncached so transient failures automatically retry on re-entering chat or next sync.
+            }
+          }
+        }
+        await Promise.all(Array.from({ length: workerCount }, () => preheatWorker()))
+      } catch {
+        // Subscription preload is additive and must not interrupt chat messaging.
+      }
+    })()
+    return () => { controller.abort() }
+  }, [active, activeConversation, sourceIsChat, conversationKey, authenticatedAccountKey, stickerPackUiState.subscriptionsRevision])
   const activeMessageMutationScope = useRef(topicAssignmentScopeKey)
   activeMessageMutationScope.current = topicAssignmentScopeKey
   const personalDeletionRunning = useRef(false)
@@ -6039,6 +6201,67 @@ export function ArkmeSurface({
     arkmeComposerDraftStore.setText(composerDraftKey, text, emojis)
   }
 
+  const sendSuggestedPackSticker = async (suggestion: StickerKeywordSuggestion) => {
+    if (
+      source === undefined
+      || (source.kind !== 'private_chat' && source.kind !== 'group_chat')
+      || stickerSuggestSendingRef.current
+      || activeSelectMode !== undefined
+      || directAdmission.blocked
+      || activeRecordReeditComposer !== undefined
+      || archiveReadOnly
+    ) {
+      return
+    }
+    const expectedScope = captureComposerAsyncScope()
+    const targetDraftKey = composerDraftKey
+    const sentQuery = targetDraftKey === undefined ? draft : arkmeComposerDraftStore.get(targetDraftKey).text
+    const targetSourceRef = source.sourceRef
+    const targetRepresentation = selectedTeamIdentity?.selection
+    const caption = suggestion.sticker.caption?.trim() ?? ''
+    stickerSuggestSendingRef.current = true
+    setStickerSuggestSending(true)
+    try {
+      await callArkme<ArkmeSourceSendResult>('sticker-packs.send', {
+        sourceRef: targetSourceRef,
+        fileAssetUid: suggestion.sticker.file_asset_uid,
+        fileName: `${suggestion.sticker.sticker_id}.webp`,
+        mimeType: suggestion.sticker.mime_type || 'image/webp',
+        stickerMeta: {
+          packId: suggestion.packId,
+          ...(suggestion.packVersion ? { packVersion: suggestion.packVersion } : {}),
+          stickerId: suggestion.sticker.sticker_id,
+          ...(caption === '' ? {} : { caption }),
+          isAnimated: suggestion.sticker.is_animated,
+        },
+        recordUid: crypto.randomUUID(),
+        relationUid: crypto.randomUUID(),
+        sendAtMillis: Date.now(),
+        ...(targetRepresentation === undefined ? {} : { representation: targetRepresentation }),
+      })
+      if (
+        targetDraftKey !== undefined
+        && arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) === expectedScope.accountKey
+        && arkmeComposerDraftStore.get(targetDraftKey).text === sentQuery
+      ) {
+        arkmeComposerDraftStore.setText(targetDraftKey, '')
+        if (sameComposerAsyncScope(expectedScope)) {
+          syncComposerUserInput(false)
+        }
+      }
+      if (sameComposerAsyncScope(expectedScope)) {
+        await loadTimeline(undefined, false, 40, 'return-to-latest')
+      }
+    } catch (caught) {
+      if (sameComposerAsyncScope(expectedScope)) {
+        setError(caught instanceof Error ? caught.message : tr('表情发送失败'))
+      }
+    } finally {
+      stickerSuggestSendingRef.current = false
+      setStickerSuggestSending(false)
+    }
+  }
+
   const retryAiPolish = async (item: ArkmeTimelineItem) => {
     const retryRef = item.aiPolish?.retryRef
     if (retryRef === undefined) return
@@ -9042,6 +9265,8 @@ export function ArkmeSurface({
                               onMessageCopyLinkOpen={(...args) => timelineActions.current.openMessageCopyLinkDetail(...args)}
                               onMentionClick={(...args) => timelineActions.current.openMentionMemberProfile(...args)}
                               isMentionClickable={mentionOpensMemberProfile}
+                              onStickerForward={() => { openForwardTargetPicker([item]) }}
+                              onLaunchStickerWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
                               onLongArticleUpdated={detail => {
                                 setItems(current => current.map(candidate => candidate.itemUid === detail.itemUid
                                   ? {
@@ -9962,6 +10187,24 @@ export function ArkmeSurface({
             {activeRecordReeditComposer === undefined && composerExtensionTarget?.quote && !quoteReplySupport.ready && <div role="status" data-arkme-quote-support style={{ padding: '6px 10px', fontSize: 12, color: arkmeTheme.secondary }}>
               {quoteReplySupport.message} <button type="button" onClick={quoteReplySupport.retry} style={{ font: 'inherit', color: arkmeTheme.text, border: 0, background: 'transparent', cursor: 'pointer' }}>重新检查</button>
             </div>}
+            {sourceIsChat
+              && activeRecordReeditComposer === undefined
+              && !directAdmission.blocked
+              && activeSelectMode === undefined
+              && !archiveReadOnly
+              && hashTagTrigger === undefined
+              && mentionTrigger === undefined
+              && attachments.length === 0
+              && pendingArticle === undefined
+              && subscribedStickerPacks.accountKey === authenticatedAccountKey
+              && subscribedStickerPacks.items.length > 0
+              && <ArkmeStickerKeywordSuggestBar
+                query={visibleComposerText}
+                subscriptions={subscribedStickerPacks.items}
+                packItemsById={stickerPackItemsById.accountKey === authenticatedAccountKey ? stickerPackItemsById.itemsById : {}}
+                disabled={composerTextDisabled || stickerSuggestSending}
+                onSelect={sendSuggestedPackSticker}
+              />}
             <ArkmeComposerCard focused={composerInputFocused} hasTarget={composerHasTarget} highlighted={composerResize.highlighted} borderColor={colors.border}
               ref={composerRef}
               className="arkme-conversation-composer-inner"
@@ -10194,7 +10437,9 @@ export function ArkmeSurface({
               accountKey={authenticatedAccountKey}
               disabled={activeSelectMode !== undefined || directAdmission.blocked || activeRecordReeditComposer !== undefined}
               scopeKey={composerDraftKey}
+              stickerPacksEnabled
               {...(source?.kind === 'private_chat' || source?.kind === 'group_chat' ? { sourceRef: source.sourceRef } : {})}
+              onLaunchWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
               getCaretGeometry={() => textareaRef.current?.getCaretGeometry()}
               getEditorGeometry={() => textareaRef.current?.getEditorGeometry()}
               onSelect={insertEmoji}
@@ -10709,6 +10954,17 @@ export function ArkmeSurface({
     </div>
     {recordingImportOwner}
     {directRecordingNotice}
+    {stickerPackUiState.marketOpen && <ArkmeStickerMarketModal
+      onClose={() => { arkmeStickerPackStore.closeMarket() }}
+      onLaunchWorkshop={context => {
+        arkmeStickerPackStore.closeMarket()
+        arkmeStickerPackStore.openWorkshop(context)
+      }}
+    />}
+    {stickerPackUiState.workshopContext !== undefined && <ArkmeStickerWorkshopSheet
+      context={stickerPackUiState.workshopContext}
+      onClose={() => { arkmeStickerPackStore.closeWorkshop() }}
+    />}
   </>
 
   return (
