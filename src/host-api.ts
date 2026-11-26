@@ -1027,9 +1027,15 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       }
       const request = await readRequest(req)
       const params = request.params ?? {}
-      if (request.operation === 'external-ai.grants.revoke'
+      if (request.operation === 'external-ai.local-client.connect' && options.allowNonLoopback) {
+        throw new ArkmePluginError('external-ai-local-only', '云端网页版不支持自动写入本机客户端配置，请改用手动配置方式', false, 403)
+      }
+      if ((request.operation === 'external-ai.grants.revoke'
+        || request.operation === 'external-ai.oauth.request'
+        || request.operation === 'external-ai.oauth.decide'
+        || request.operation === 'external-ai.local-client.connect')
         && (!isLoopback(req.socket.remoteAddress) || !origin || new URL(origin).host !== req.headers.host)) {
-        throw new ArkmePluginError('origin-required', '请在本机即我设置解除外部 AI 授权', false, 403)
+        throw new ArkmePluginError('origin-required', '请在本机即我设置管理外部 AI 授权', false, 403)
       }
       if (request.operation === 'recordings.ai-deletion.settings'
         && (!isLoopback(req.socket.remoteAddress) || !origin || new URL(origin).host !== req.headers.host)) {
@@ -1369,8 +1375,22 @@ export async function dispatchArkmeHostOperation(
     case 'user-ban.unban': return browserUserBanRecord(await service.unbanPrivateChatUser(
       stringParam(params, 'sourceRef'), stringParam(params, 'remark'), requestSignal,
     ))
-    case 'external-ai.grants.list': return await service.listExternalAiGrants(stringParam(params, 'expectedAccountScope'), params.after === undefined ? '' : stringParam(params, 'after'), requestSignal)
+    case 'external-ai.grants.list': return await service.listExternalAiGrants(
+      stringParam(params, 'expectedAccountScope'),
+      params.after === undefined ? '' : stringParam(params, 'after'),
+      requestSignal,
+      params.oauthOnly === true ? { oauthOnly: true } : undefined,
+    )
     case 'external-ai.grants.revoke': return await service.revokeExternalAiGrant(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
+    case 'external-ai.oauth.request': return await service.getExternalAiPendingOAuthRequest(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
+    case 'external-ai.oauth.decide': return await service.decideExternalAiOAuth(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requiredBooleanParam(params, 'approve'), stringParam(params, 'scope'), stringParam(params, 'expectedCallbackPrefix'), requestSignal)
+    case 'external-ai.local-client.connect': {
+      const target = stringParam(params, 'target')
+      if (target !== 'claude-code' && target !== 'antigravity') {
+        throw new ArkmePluginError('external-ai-invalid-target', '不支持的本机外部 AI 客户端', false, 400)
+      }
+      return await service.connectExternalAiLocalClient(stringParam(params, 'expectedAccountScope'), target, requestSignal)
+    }
     case 'openapi.mcp.status': return requireOpenApiMcpController(openApiMcpController).status()
     case 'openapi.mcp.retry': return await requireOpenApiMcpController(openApiMcpController).retry()
     case 'codex.image.read': {const image=await service.readCodexImage(stringParam(params,'imageRef'),{maxBytes:20*1024*1024,...(requestSignal?{signal:requestSignal}:{})});return {mediaType:image.mediaType,bytes:image.data.byteLength,dataBase64:Buffer.from(image.data).toString('base64')}}

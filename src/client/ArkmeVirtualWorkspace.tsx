@@ -12,6 +12,8 @@ import { withConversationDraftActivity } from './conversation-draft-preview.js'
 import { reactionNotifications } from './reaction-notifications.js'
 import { ArkmeReactionNotificationPreview } from './ArkmeReactionNotification.js'
 import { TeamConversationDirectory, TeamConversationGroupRow } from './TeamConversationDirectory.js'
+import { ArkoLocalSessionRows, useLocalSessionCatalog } from './ArkoLocalSessionDropdown.js'
+import { openLocalHarnessSessionFromArko } from './harness-home-handoff.js'
 import { ArkoConversationDirectory } from './ArkmeArkoHeaderControls.js'
 import { arkoNavPreferencesStore } from './arko-nav-preferences.js'
 import { arkoWorkroomsStore, useUnifiedArkoWorkrooms } from './arko-workrooms-store.js'
@@ -2606,12 +2608,19 @@ function ArkoSidebarDirectoryHost({
   activeThreadSessionId?: number | undefined
   onActivateSurface?: (() => void) | undefined
 }) {
+  const ui = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
+  const local = ui.mode === 'harness' || ui.mode === 'arko-home' && ui.arkoHomeExecutionMode === 'local'
+  const nativeCatalog = useLocalSessionCatalog(accountKey)
+  const openLocal = (id: string) => { openLocalHarnessSessionFromArko(id, () => { arkmeUi.showHarness(); onActivateSurface?.() }) }
+  const newLocal = () => { startEmbeddedHarnessSession(() => { arkmeUi.showHarness(); onActivateSurface?.() }) }
   const harnessActivity = useHarnessActivity(accountKey)
   const unified = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
   const [createError, setCreateError] = useState('')
   useEffect(() => { setCreateError('') }, [accountKey])
 
   return <ArkoConversationDirectory
+    createDisabled={local && !nativeCatalog.ready}
+    createLabel={local ? tr('新建本机 DSH 对话') : tr('新建云端分支对话')}
     displayName={displayName}
     activeHome={activeHome}
     activeMain={activeMain}
@@ -2635,6 +2644,7 @@ function ArkoSidebarDirectoryHost({
       onActivateSurface?.()
     }}
     onCreateCloudThread={() => {
+      if (local) { newLocal(); return }
       setCreateError('')
       void arkoWorkroomsStore.createThread(accountKey).then(nextId => {
         arkmeUi.showArkoThread(nextId)
@@ -2662,5 +2672,7 @@ function ArkoSidebarDirectoryHost({
       setCreateError('')
       void arkoWorkroomsStore.refresh(accountKey)
     }}
-  />
+  >
+    {local ? query => <ArkoLocalSessionRows accountScope={accountKey} query={query} onSelect={openLocal} onNew={newLocal} /> : undefined}
+  </ArkoConversationDirectory>
 }

@@ -130,7 +130,8 @@ import type { ArkmeSessionStore } from './keychain-store.js'
 import type { ArkmeRecordReeditCommitResult, ArkmeRecordReeditDiscardPreparedContext, ArkmeRecordReeditDiscardResult, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditPrepareInput, ArkmeRecordReeditPreparedContext } from './record-reedit-contract.js'
 import { createArkmeAccountSessionOwner } from './account-session-owner.js'
 import { managedAccessTokenExpiresWithin, resolveManagedAccessCredential } from './managed-access-credential.js'
-import { assertExternalAiGrantId, parseExternalAiGrantPage } from './external-ai.js'
+import { ExternalAiService } from './services/external-ai-service.js'
+import type { ExternalAiLocalClientTarget } from './external-ai-local-config.js'
 import type { createOpenClawProvisioner, OpenClawProvisionResult } from './openclaw/index.js'
 import { ArkmeOutgoingCallBroker } from './outgoing-call-broker.js'
 import {
@@ -446,6 +447,7 @@ export class ArkmeService {
   logoutFailureFeedback() { return this.logoutFeedback.snapshot() }
 
   private readonly runtime: ServiceRuntime
+  private readonly externalAi: ExternalAiService
   readonly accountScope: ReturnType<typeof createArkmeAccountSessionOwner>
   private readonly billingGateway: ArkmeBillingGateway
   private modelDirectoryReader: (() => Promise<import('./dsh-remote/types.js').DshRemoteModelCatalog>) | undefined
@@ -871,6 +873,7 @@ export class ArkmeService {
   ) {
     this.accountScope = createArkmeAccountSessionOwner(sessionStore, fetchImpl)
     this.runtime = new ServiceRuntime(config, sessionStore, stateStore, fetchImpl, pendingSessionStore, this.accountScope)
+    this.externalAi = new ExternalAiService(this.runtime, this.accountScope, fetchImpl)
     this.nativeAnnotationService = new NativeAnnotationsService(this.runtime)
     this.recordingPresenceWriter = new RecordingPresenceWriter(this.runtime, config.fileStateDirectory ?? join(homedir(), '.arkme', 'recording-presence'))
     this.billingGateway = billingGateway ?? new HttpArkmeBillingGateway(this.runtime)
@@ -1386,46 +1389,31 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     return this.realtime.chatRealtimeState()
   }
 
-  async listExternalAiGrants(expectedAccountScope?: string, after = '', signal?: AbortSignal) {
-    if (after !== '') assertExternalAiGrantId(after)
-    const { response, origin } = await this.externalAiPost('list', { after }, expectedAccountScope, signal)
-    return await parseExternalAiGrantPage(response, new URL('/oauth/connections', origin).href)
+  async listExternalAiGrants(expectedAccountScope?: string, after = '', signal?: AbortSignal, options?: { oauthOnly?: boolean; readOnly?: boolean }) {
+    return await this.externalAi.listGrants(expectedAccountScope, after, signal, options)
   }
 
-  async revokeExternalAiGrant(expectedAccountScope: string, id: string, signal?: AbortSignal): Promise<void> {
-    assertExternalAiGrantId(id)
-    await this.externalAiPost('revoke', { id }, expectedAccountScope, signal)
+  async revokeExternalAiGrant(expectedAccountScope: string, id: string, signal?: AbortSignal) {
+    return await this.externalAi.revokeGrant(expectedAccountScope, id, signal)
   }
 
-  private async externalAiPost(operation: 'list' | 'revoke', body: Record<string, string>, expectedScope?: string, signal?: AbortSignal) {
-    const initial = await this.runtime.requireSession()
-    const scope = `${this.config.environment}:${initial.userId}`
-    const changed = () => new ArkmePluginError('external-ai-account-changed', '即我账号已变化，请重新打开外部 AI', false, 409)
-    if (expectedScope !== undefined && expectedScope !== scope) throw changed()
-    const origin = this.config.openApiBaseUrl
-    if (!origin) throw new ArkmePluginError('external-ai-unavailable', '当前环境未配置外部 AI', false, 503)
-    const session = managedAccessTokenExpiresWithin(initial.accessToken, 60_000)
-      ? await this.runtime.refreshAccessToken(initial, signal) : initial
-    if (session.userId !== initial.userId || this.accountScope.readyAccountUserId() !== initial.userId) throw changed()
-    const timeout = AbortSignal.timeout(this.config.requestTimeoutMs)
-    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
-    let response: Response
-    try {
-      response = await this.fetchImpl(new URL(`/oauth/grants/${operation}`, origin).href, {
-        method: 'POST', headers: { Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body), redirect: 'error', signal: requestSignal,
-      })
-    } catch {
-      throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权暂时不可用，请重试', true, 502)
-    }
-    if (this.accountScope.readyAccountUserId() !== initial.userId) throw changed()
-    if (response.status !== (operation === 'list' ? 200 : 204)) {
-      await response.body?.cancel().catch(() => undefined)
-      const unauthorized = response.status === 401 || response.status === 403
-      throw new ArkmePluginError(unauthorized ? 'external-ai-login-required' : 'external-ai-unavailable',
-        unauthorized ? '登录已失效，请重新登录即我' : '外部 AI 授权暂时不可用，请刷新重试', !unauthorized, unauthorized ? 401 : 502)
-    }
-    return { response, origin }
+  async connectExternalAiLocalClient(expectedAccountScope: string, target: ExternalAiLocalClientTarget, signal?: AbortSignal) {
+    return await this.externalAi.connectLocalClient(expectedAccountScope, target, signal)
+  }
+
+  async getExternalAiPendingOAuthRequest(expectedAccountScope: string, id: string, signal?: AbortSignal) {
+    return await this.externalAi.getPendingOAuthRequest(expectedAccountScope, id, signal)
+  }
+
+  async decideExternalAiOAuth(
+    expectedAccountScope: string,
+    id: string,
+    approve: boolean,
+    scope: string,
+    expectedCallbackPrefix: string,
+    signal?: AbortSignal,
+  ) {
+    return await this.externalAi.decideOAuth(expectedAccountScope, id, approve, scope, expectedCallbackPrefix, signal)
   }
 
   async resolveManagedAccessCredential(): Promise<SecretValue> { return await resolveManagedAccessCredential(this.runtime) }
