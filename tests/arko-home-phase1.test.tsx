@@ -199,15 +199,18 @@ describe('Desktop Phase 1 safe-escape and unified Arko UI', () => {
     expect(homeMarkup).toContain('data-arkme-arko-destination="cloud"')
     expect(homeMarkup).toContain('data-arkme-arko-home-deck="true"')
     expect(homeMarkup).toContain('本机 dsh')
-    // No conversation sidebar or switcher button in Home mode
-    expect(homeMarkup).not.toContain('data-arkme-arko-switcher="true"')
+    // Clean Home stage has Claude-style 云端/本机 tabs and top-center dropdown, without 3rd-column drawer
+    expect(homeMarkup).toContain('data-arkme-arko-mode-tab="cloud"')
+    expect(homeMarkup).toContain('data-arkme-arko-mode-tab="local"')
+    expect(homeMarkup).toContain('data-arkme-arko-session-dropdown="true"')
     expect(homeMarkup).not.toContain('data-arkme-owned="arko-unified-switcher"')
 
-    // Inside Arko conversation, switcher drawer + return-home button + device picker are all available
+    // Inside Arko conversation, Claude-style 云端/本机 tabs + top-center dropdown + return-home button + device picker are all available
     arkmeUi.showArko()
     const chatMarkup = renderToStaticMarkup(<ArkmeArkoSurface homeMode={false} visitRevision={1} />)
-    expect(chatMarkup).toContain('data-arkme-arko-switcher="true"')
-    expect(chatMarkup).toContain('data-arkme-owned="arko-unified-switcher"')
+    expect(chatMarkup).toContain('data-arkme-arko-mode-tab="cloud"')
+    expect(chatMarkup).toContain('data-arkme-arko-mode-tab="local"')
+    expect(chatMarkup).toContain('data-arkme-arko-session-dropdown="true"')
     expect(chatMarkup).toContain('data-arkme-return-arko-home="true"')
     expect(chatMarkup).toContain('data-arkme-arko-destination="cloud"')
     arkmeUi.setArkoSwitcherPinned(false)
@@ -224,7 +227,9 @@ describe('Desktop Phase 1 safe-escape and unified Arko UI', () => {
     />)
     expect(markup).toContain('data-arkme-owned="arko-harness-header"')
     expect(markup).toContain('data-arkme-return-arko-home="true"')
-    expect(markup).toContain('本机 Arko')
-    expect(markup).toContain('切换对话')
+    expect(markup).toContain('data-arkme-arko-mode-tab="cloud"')
+    expect(markup).toContain('data-arkme-arko-mode-tab="local"')
+    expect(markup).toContain('Arko')
+    expect(markup).toContain('本机')
   })
 })

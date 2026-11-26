@@ -86,7 +86,11 @@ import {
   type ArkmeMessageActionViewItem,
 } from './ArkmeMessageActions.js'
 import { House } from '@phosphor-icons/react/dist/icons/House'
-import { List } from '@phosphor-icons/react/dist/icons/List'
+import {
+  ArkoExecutionModeTabs,
+  ArkoTopCenterSessionDropdown,
+} from './ArkmeArkoHeaderControls.js'
+import { useArkoNavMode } from './arko-nav-preferences.js'
 import {
   ArkoDestinationPicker,
   ArkoHomeDeck,
@@ -102,7 +106,6 @@ import type { AppearanceTheme, MessageCardLayout } from '../appearance-theme.js'
 import { getDesktopDshEngineState, startDesktopDshEngine, useDesktopDshEngine } from './desktop-engine-store.js'
 import {
   ArkoDelegatedHandoffCardView,
-  ArkoUnifiedSwitcherDrawer,
   ArkoWorkroomReportCardView,
   ArkoWorkroomStrip,
 } from './ArkmeArkoWorkroomUI.js'
@@ -124,7 +127,6 @@ import {
   isLocalHarnessReady,
   openAccountHarnessSessionFromArko,
   openLocalHarnessSessionFromArko,
-  startNewLocalHarnessSessionFromArko,
 } from './harness-home-handoff.js'
 import { useHarnessActivity } from './use-harness-activity.js'
 import { arkmeUi } from './ui-controller.js'
@@ -261,10 +263,10 @@ const styles: Record<string, CSSProperties> = {
     height: 52,
     padding: '0 20px',
     boxSizing: 'border-box',
-    display: 'flex',
+    display: 'grid',
+    gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
+    columnGap: 12,
     background: arkmeTheme.base,
   },
   homeCanvas: {
@@ -312,6 +314,14 @@ const styles: Record<string, CSSProperties> = {
 function errorMessage(error: unknown): string {
   if (error instanceof ArkmeClientError) return error.body.message
   return error instanceof Error ? error.message : String(error)
+}
+
+function isExpiredArkoCursorError(error: unknown): boolean {
+  if (!(error instanceof ArkmeClientError)) return false
+  return error.body.code === 'arkme-code-1001'
+    || error.body.code === 'arko-invalid_or_expired_cursor'
+    || error.body.code === 'arko-history-invalid'
+    || error.body.code === 'arko-interaction-unavailable'
 }
 
 export function arkoRunActivityLabel(status: string | undefined): string | undefined {
@@ -519,7 +529,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [localHandoffBusy, setLocalHandoffBusy] = useState(false)
   const [localHandoffStatus, setLocalHandoffStatus] = useState('')
   const [expandedFullInHome, setExpandedFullInHome] = useState(false)
-  const [switcherOpen, setSwitcherOpen] = useState(false)
+  const [arkoNavMode, setArkoNavMode] = useArkoNavMode()
   const uiView = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
   const pendingComposerFocusRef = useRef(false)
   const shortcutFocusOriginRef = useRef<HTMLElement | null>(null)
@@ -637,6 +647,17 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     window.addEventListener('focus', refreshOnFocus)
     return () => { active = false; window.removeEventListener('focus', refreshOnFocus) }
   }, [accountKey, hasModelCatalog, refreshModelCatalog])
+  const sessionReadyForModels = session !== undefined
+  useEffect(() => {
+    if (!sessionReadyForModels || accountKey === undefined || arkoModelCache.get(accountKey) !== undefined) return
+    let active = true
+    void refreshModelCatalog(true).then(() => {
+      if (active) setModelError('')
+    }).catch(caught => {
+      if (active && arkoModelCache.get(accountKey) === undefined) setModelError(errorMessage(caught))
+    })
+    return () => { active = false }
+  }, [accountKey, refreshModelCatalog, sessionReadyForModels])
   const [messages, setMessages] = useState<ArkoMessage[]>(initialTimeline.current?.messages ?? [])
   const interactionReadQueue = useRef<Promise<unknown>>(Promise.resolve())
   const readInteractions = useCallback((query: import('../arko-timeline-contract.js').ArkmeArkoInteractionQuery, signal: AbortSignal) => {
@@ -701,6 +722,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [historyCursor, setHistoryCursor] = useState<string | undefined>(initialTimeline.current?.historyCursor)
   const [historyBeforeMillis, setHistoryBeforeMillis] = useState<number | undefined>(initialTimeline.current?.historyBeforeMillis)
   const [historyError, setHistoryError] = useState('')
+  const [historyErrorKind, setHistoryErrorKind] = useState<'latest' | 'earlier'>('latest')
   const [loading, setLoading] = useState(!initialTimeline.current)
   const [historyLoading, setHistoryLoading] = useState(false)
   const timelineSnapshot = useRef<ArkmeArkoTimelineCache>()
@@ -981,28 +1003,41 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       }
       const latestAt = Math.max(0, ...(cached?.messages ?? []).map(item => item.orderAtMillis ?? item.createdAtMillis ?? 0))
       const sessionRead = callArkme<ArkmeArkoSession>('arko.session', undefined, controller.signal)
+      let fellBackToLatest = false
       const historyRead = latestAt > 0
         ? callArkme<ArkmeArkoMessagePage>('arko.messages', { startAtMillis: latestAt, direction: 'asc', limit: 50 }, controller.signal)
         : readLatestArkoMessages(controller.signal)
-      const applyHistory = historyRead.then(async first => {
+      const applyHistory = historyRead.catch(caught => {
+        if (latestAt > 0 && isExpiredArkoCursorError(caught)) {
+          fellBackToLatest = true
+          return readLatestArkoMessages(controller.signal)
+        }
+        throw caught
+      }).then(async first => {
         let page = first, cursor: string | undefined
         const visited = new Set<string>()
         do {
           if (controller.signal.aborted) return
           if (!followTailRef.current && bodyRef.current) pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
           setMessages(current => mergeHistory(current, page.items)); setLoading(false)
-          if (!cached?.messages.length) { setHistoryCursor(first.nextCursor); setHistoryBeforeMillis(undefined) }
+          if (!cached?.messages.length || fellBackToLatest) { setHistoryCursor(first.nextCursor); setHistoryBeforeMillis(undefined) }
           else if (page.items.length) scrollToBottom()
-          cursor = latestAt > 0 && page.hasMore ? page.nextCursor : undefined
+          cursor = latestAt > 0 && !fellBackToLatest && page.hasMore ? page.nextCursor : undefined
           if (cursor) { if (visited.has(cursor) || visited.size >= 100) throw new Error('Arko history cursor did not advance'); visited.add(cursor)
             page = await callArkme<ArkmeArkoMessagePage>('arko.messages', { cursor, startAtMillis: latestAt, direction: 'asc', limit: 50 }, controller.signal) }
         } while (cursor)
+        setHistoryError('')
         const restoredSession = await sessionRead
         if (controller.signal.aborted) return
         const restoredRun = latestActiveRun(first.items, restoredSession.sessionId)
         if (restoredRun) { setActiveRun(restoredRun); setSending(true) }
         if (!cached) scrollToBottom()
-      }).catch(caught => { if (!controller.signal.aborted) setHistoryError(tr('加载 Arko 对话记录失败：{v0}', { v0: errorMessage(caught) })) })
+      }).catch(caught => {
+        if (!controller.signal.aborted) {
+          setHistoryErrorKind('latest')
+          setHistoryError(tr('加载 Arko 对话记录失败：{v0}', { v0: errorMessage(caught) }))
+        }
+      })
       const applySession = sessionRead.then(value => { if (!controller.signal.aborted) setSession(value) }).catch(caught => { if (!controller.signal.aborted) setError(errorMessage(caught)) })
       const profileRead = callArkme<ArkmeArkoProfile>('arko.profile', undefined, controller.signal).then(value => { if (!controller.signal.aborted && profileUserId !== undefined) arkmeArkoProfileStore.setProfile(profileUserId, value) })
       const userRead = callArkme<ArkmeUserProfileSnapshot>('user.profile', undefined, controller.signal).then(async value => value.profile ? value : callArkme<ArkmeUserProfileSnapshot>('user.profile.refresh', undefined, controller.signal)).then(value => { if (!controller.signal.aborted) setUserProfile(value.profile) })
@@ -1125,6 +1160,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         setHistoryError('')
         scrollToBottom()
       } else {
+        setHistoryErrorKind('latest')
         setHistoryError(tr("刷新 Arko 对话记录失败：{v0}", { v0: errorMessage(historyResult.reason) }))
       }
       if (profileResult.status === 'fulfilled' && profileUserId !== undefined) {
@@ -1196,55 +1232,95 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     return () => { controller.abort() }
   }, [activeRun, profileUserId, scrollToBottom])
 
-  const loadEarlier = useCallback(async () => {
-    if (!historyCursor && !historyBeforeMillis && !interactionCursor && !interactionBeforeMillis || historyLoadInFlightRef.current) return
+  const canLoadEarlierMessages = historyCursor !== undefined || historyBeforeMillis !== undefined
+  const canLoadEarlierInteractions = interactionError === '' && (interactionCursor !== undefined || interactionBeforeMillis !== undefined)
+
+  const loadEarlier = useCallback(async (forceBoundaryFallback = false) => {
+    if ((!canLoadEarlierMessages && !canLoadEarlierInteractions && !forceBoundaryFallback) || historyLoadInFlightRef.current) return
     historyLoadInFlightRef.current = true
     setHistoryLoading(true)
     const controller = new AbortController(); historyController.current = controller
     try {
-      const expired = (error: unknown) => error instanceof ArkmeClientError && error.body.code === 'arkme-code-1001'
+      const oldestMessageMillis = (): number | undefined => {
+        const oldest = Math.min(...messages
+          .filter(item => item.role !== 'divider')
+          .map(item => item.orderAtMillis ?? item.createdAtMillis ?? Infinity))
+        return Number.isFinite(oldest) && oldest > 0 ? oldest : undefined
+      }
       let messageBoundary = historyBeforeMillis
-      const messageRead = historyCursor || messageBoundary ? callArkme<ArkmeArkoMessagePage>('arko.messages', { limit: 50, ...(historyCursor ? {cursor:historyCursor} : {}), ...(messageBoundary ? {endAtMillis:messageBoundary} : {}) }, controller.signal).catch(caught => {
-        if (!expired(caught)) throw caught
-        const oldest = Math.min(...messages.map(item=>item.orderAtMillis??item.createdAtMillis??Infinity))
-        messageBoundary = Number.isFinite(oldest) ? oldest+1 : undefined
-        return callArkme<ArkmeArkoMessagePage>('arko.messages', {limit:50,...(messageBoundary?{endAtMillis:messageBoundary}:{})},controller.signal)
-      }) : Promise.resolve(undefined)
-      const interactionRead = interactionCursor || interactionBeforeMillis ? readInteractions({ limit: 20, ...(interactionCursor ? {cursor:interactionCursor} : {}), ...(!interactionCursor && interactionBeforeMillis ? {beforeMillis:interactionBeforeMillis} : {}) }, controller.signal).catch(caught => {
-        if (!expired(caught)) throw caught
+      const useCursor = !forceBoundaryFallback && historyCursor !== undefined
+      const queryEarlierByBoundary = (preferExistingBoundary: boolean) => {
+        const oldest = oldestMessageMillis()
+        // History time range is half-open [start_at, end_at), so oldest + 1 preserves
+        // any unloaded same-millisecond siblings and mergeHistory deduplicates loaded items.
+        const inclusiveBoundary = oldest !== undefined ? Math.min(oldest + 1, 253_402_300_799_000) : undefined
+        const boundary = preferExistingBoundary && historyBeforeMillis !== undefined
+          ? historyBeforeMillis
+          : (inclusiveBoundary ?? historyBeforeMillis)
+        messageBoundary = boundary
+        return callArkme<ArkmeArkoMessagePage>('arko.messages', {
+          limit: 50,
+          ...(boundary !== undefined ? { endAtMillis: boundary } : {}),
+        }, controller.signal)
+      }
+      const messageRead = useCursor || messageBoundary !== undefined || forceBoundaryFallback
+        ? (useCursor
+          ? callArkme<ArkmeArkoMessagePage>('arko.messages', {
+            limit: 50,
+            cursor: historyCursor!,
+            ...(messageBoundary !== undefined ? { endAtMillis: messageBoundary } : {}),
+          }, controller.signal).catch(caught => {
+            if (!isExpiredArkoCursorError(caught)) throw caught
+            return queryEarlierByBoundary(false)
+          })
+          : queryEarlierByBoundary(!forceBoundaryFallback))
+        : Promise.resolve(undefined)
+      const interactionRead = canLoadEarlierInteractions ? readInteractions({ limit: 20, ...(interactionCursor ? {cursor:interactionCursor} : {}), ...(!interactionCursor && interactionBeforeMillis ? {beforeMillis:interactionBeforeMillis} : {}) }, controller.signal).catch(caught => {
+        if (!isExpiredArkoCursorError(caught)) throw caught
         const oldest = Math.min(...interactions.map(item=>item.occurredAtMillis))
-        return readInteractions({limit:20,...(Number.isFinite(oldest)?{beforeMillis:oldest+1}:{})},controller.signal)
+        return readInteractions({limit:20,...(Number.isFinite(oldest) && oldest > 0 ? {beforeMillis:oldest} : {})},controller.signal)
       }) : Promise.resolve(undefined)
       const [messageResult, interactionResult] = await Promise.allSettled([messageRead,interactionRead])
       const page=messageResult.status==='fulfilled'?messageResult.value:undefined
       const interactionPage=interactionResult.status==='fulfilled'?interactionResult.value:undefined
       if (controller.signal.aborted) return
       if (!historyViewRef.current && bodyRef.current) pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
-      if (page) { setMessages(current => mergeHistory(current, page.items)); setHistoryCursor(page.nextCursor); setHistoryBeforeMillis(page.hasMore ? messageBoundary : undefined) }
-      if (interactionPage && interactionPage.accountScope === accountKey) { setInteractions(current => mergeInteractions(current, interactionPage)); setInteractionCursor(interactionPage.nextCursor); setInteractionBeforeMillis(undefined) }
-      if(messageResult.status==='rejected') throw messageResult.reason
-      if(interactionResult.status==='rejected') throw interactionResult.reason
+      if (page) {
+        setMessages(current => mergeHistory(current, page.items))
+        setHistoryCursor(page.hasMore ? page.nextCursor : undefined)
+        setHistoryBeforeMillis(page.hasMore ? messageBoundary : undefined)
+      }
+      if (interactionPage && interactionPage.accountScope === accountKey) {
+        setInteractions(current => mergeInteractions(current, interactionPage))
+        setInteractionCursor(interactionPage.hasMore ? interactionPage.nextCursor : undefined)
+        setInteractionBeforeMillis(undefined)
+        setInteractionError('')
+      } else if (interactionResult.status === 'rejected') {
+        setInteractionError(errorMessage(interactionResult.reason))
+      }
+      if (messageResult.status === 'rejected') throw messageResult.reason
       setHistoryError('')
     } catch (caught) {
       if (controller.signal.aborted) return
+      setHistoryErrorKind('earlier')
       setHistoryError(tr("加载更早的 Arko 对话记录失败：{v0}", { v0: errorMessage(caught) }))
     } finally {
       historyLoadInFlightRef.current = false
       setHistoryLoading(false)
     }
-  }, [historyCursor, interactionCursor, historyBeforeMillis, interactionBeforeMillis, accountKey, messages, interactions, readInteractions])
+  }, [canLoadEarlierMessages, canLoadEarlierInteractions, historyCursor, interactionCursor, historyBeforeMillis, interactionBeforeMillis, accountKey, messages, interactions, readInteractions])
 
   useEffect(() => {
     const root = bodyRef.current
     const sentinel = historySentinelRef.current
-    if (historyWindow !== undefined || loading || historyLoading || historyError !== '' || root === null || sentinel === null || !historyCursor && !historyBeforeMillis && !interactionCursor && !interactionBeforeMillis) return
+    if (historyWindow !== undefined || loading || historyLoading || historyError !== '' || root === null || sentinel === null || (!canLoadEarlierMessages && !canLoadEarlierInteractions)) return
     const observer = new IntersectionObserver(entries => {
       if (entries[0]?.isIntersecting !== true || historyLoadInFlightRef.current) return
       void loadEarlier()
     }, { root, rootMargin: '120px 0px 0px' })
     observer.observe(sentinel)
     return () => { observer.disconnect() }
-  }, [historyError, historyLoading, historyCursor, interactionCursor, historyBeforeMillis, interactionBeforeMillis, loadEarlier, loading, historyWindow])
+  }, [historyError, historyLoading, canLoadEarlierMessages, canLoadEarlierInteractions, loadEarlier, loading, historyWindow])
 
   const pageWindow = async (direction: 'asc' | 'desc') => {
     const current = historyWindow
@@ -1314,6 +1390,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         }
       }
     } catch (caught) {
+      setHistoryErrorKind('latest')
       setHistoryError(tr("加载 Arko 对话记录失败：{v0}", { v0: errorMessage(caught) }))
     } finally {
       setHistoryLoading(false)
@@ -1564,6 +1641,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (attachments.length !== images.length) { setError('图片草稿无效，请重新添加图片'); return }
     sendInFlightRef.current = true
     cancelWindowRead()
+    restoreTimelineViewport.current = undefined
+    pendingHistoryViewport.current = undefined
+    returningToLatest.current = true
     setHistoryWindow(undefined); setLocationTarget(undefined); historyViewRef.current = false; followTailRef.current = true
     try {
       const continuation = latestContinuation(messages, session.sessionId)
@@ -1729,6 +1809,38 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       ? 'visit'
       : 'home'
 
+  // When transitioning from the Arko Home canvas into the conversation view
+  // (e.g. right after sending a message from Home), snap the newly mounted
+  // viewport directly to the bottom so the newly sent message is in focus.
+  useLayoutEffect(() => {
+    if (surfaceStage === 'home' || historyViewRef.current || !returningToLatest.current) return
+    const body = bodyRef.current
+    if (!body) return
+    returningToLatest.current = false
+    followTailRef.current = true
+    restoreTimelineViewport.current = undefined
+    pendingHistoryViewport.current = undefined
+    body.scrollTop = body.scrollHeight
+    bottomVisibility.measure()
+    let frame2 = 0
+    const frame1 = requestAnimationFrame(() => {
+      if (bodyRef.current && followTailRef.current && !historyViewRef.current) {
+        bodyRef.current.scrollTop = bodyRef.current.scrollHeight
+        measureBottom.current()
+      }
+      frame2 = requestAnimationFrame(() => {
+        if (bodyRef.current && followTailRef.current && !historyViewRef.current) {
+          bodyRef.current.scrollTop = bodyRef.current.scrollHeight
+          measureBottom.current()
+        }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(frame1)
+      if (frame2) cancelAnimationFrame(frame2)
+    }
+  }, [surfaceStage, messages.length, bottomVisibility.measure])
+
   const timelineRows = useMemo(() => {
     const rows = [
       ...visibleMessages.map(message => ({ kind: 'message' as const, message, at: message.orderAtMillis ?? message.createdAtMillis ?? Date.now(), key: message.id })),
@@ -1744,6 +1856,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   ), [surfaceStage, timelineRows, isLocalPendingMessage, visitStartMillis])
 
   const openFullMainFromHome = useCallback(() => {
+    restoreTimelineViewport.current = undefined
+    pendingHistoryViewport.current = undefined
+    returningToLatest.current = true
+    followTailRef.current = true
     setExpandedFullInHome(true)
     arkmeUi.showArko()
   }, [])
@@ -1766,9 +1882,22 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     )
   }, [accountKey, profileUserId])
 
-  const createLocalDshSession = useCallback(() => {
-    startNewLocalHarnessSessionFromArko(() => { arkmeUi.showHarness() })
-  }, [])
+  const switchToLocalDsh = useCallback(() => {
+    const engine = getDesktopDshEngineState()
+    if (engine.upright && engine.status === 'idle') void startDesktopDshEngine()
+    openLocalHarnessSessionFromArko(
+      undefined,
+      () => { arkmeUi.showHarness() },
+      typeof document === 'undefined' ? undefined : document,
+      profileUserId,
+      accountKey,
+    )
+  }, [accountKey, profileUserId])
+
+  const openSidebarDirectory = useCallback(() => {
+    setArkoNavMode('sidebar')
+    arkmeUi.openArkoDirectory()
+  }, [setArkoNavMode])
 
   const createCloudThreadSession = useCallback(async () => {
     if (!accountKey) return
@@ -1795,8 +1924,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     ?? unifiedWorkrooms.snapshot.cloudItems.find(item => item.unreadInMain)
   ), [unifiedWorkrooms.snapshot.cloudItems])
 
-  const pinnedSwitcher = uiView.arkoSwitcherPinned === true
-  const showSwitcherDrawer = surfaceStage !== 'home' && (pinnedSwitcher || switcherOpen)
   const splitWorkroom = surfaceStage !== 'home' ? uiView.arkoSplitWorkroom : undefined
 
   useEffect(() => {
@@ -1946,41 +2073,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     </div></div></footer>
   </div>
 
-  const switcherToggleButton = <button
-    type="button"
-    data-arkme-feedback="neutral"
-    data-arkme-arko-switcher="true"
-    aria-label={tr('切换 Arko 对话')}
-    aria-expanded={showSwitcherDrawer}
-    style={{
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: 6,
-      height: 30,
-      padding: '0 10px',
-      border: `1px solid ${arkmeTheme.borderSoft}`,
-      borderRadius: 9,
-      background: showSwitcherDrawer ? arkmeTheme.active : arkmeTheme.input,
-      color: arkmeTheme.text,
-      font: 'inherit',
-      fontSize: 12.5,
-      fontWeight: 500,
-      cursor: 'pointer',
-      flex: 'none',
-    }}
-    onClick={() => {
-      if (pinnedSwitcher) {
-        arkmeUi.setArkoSwitcherPinned(false)
-        setSwitcherOpen(false)
-      } else {
-        setSwitcherOpen(value => !value)
-      }
-    }}
-  >
-    <List size={14} aria-hidden />
-    <span>{displayName}</span>
-  </button>
-
   const workroomStripNode = <ArkoWorkroomStrip
     items={unifiedWorkrooms.stripItems}
     onSelectItem={item => {
@@ -2011,44 +2103,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   />
 
   return <div ref={shellRef} data-arkme-arko-stage={surfaceStage} style={{ ...styles.shell, flexDirection: 'row', position: 'relative' }}>
-    {showSwitcherDrawer && <ArkoUnifiedSwitcherDrawer
-      displayName={displayName}
-      floating={!pinnedSwitcher}
-      pinned={pinnedSwitcher}
-      activeHome={false}
-      activeMain={true}
-      activeThreadSessionId={undefined}
-      entries={unifiedWorkrooms.switcherEntries}
-      loading={unifiedWorkrooms.snapshot.cloudLoading}
-      hasMore={unifiedWorkrooms.snapshot.cloudHasMore}
-      error={unifiedWorkrooms.snapshot.cloudError}
-      actionError={unifiedWorkrooms.snapshot.actionError}
-      onTogglePin={() => {
-        const next = !pinnedSwitcher
-        arkmeUi.setArkoSwitcherPinned(next)
-        if (!next) setSwitcherOpen(false)
-      }}
-      onClose={() => {
-        setSwitcherOpen(false)
-        if (pinnedSwitcher) arkmeUi.setArkoSwitcherPinned(false)
-      }}
-      onSelectHome={openHomeReset}
-      onSelectMain={openFullMainFromHome}
-      onCreateCloudThread={() => { void createCloudThreadSession() }}
-      onCreateLocalDsh={createLocalDshSession}
-      onSelectCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
-      onSelectDesktopSession={openDesktopWorkroom}
-      onRenameCloudThread={async (id, nextTitle) => {
-        const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
-        if (saved) arkmeUi.updateArkoThreadTitle(id, saved)
-      }}
-      onDeleteCloudThread={async id => {
-        const ok = await arkoWorkroomsStore.deleteThread(id)
-        if (ok && uiView.arkoSplitWorkroom?.sessionId === id) arkmeUi.closeArkoSplitWorkroom()
-      }}
-      onLoadMore={() => { if (accountKey) void arkoWorkroomsStore.loadMore(accountKey) }}
-      onRefresh={() => { if (accountKey) void arkoWorkroomsStore.refresh(accountKey) }}
-    />}
     <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative' }}>
     {messageMarks.layer}
     <ArkmeMessageTextSelectionToolbar key={accountKey ?? 'logged-out'} replySourceRef={markSourceRef} selfNote={{ sourceLabel: displayName || 'Arko', ...(accountKey ? { accountKey } : {}) }}
@@ -2061,7 +2115,49 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       [data-arko-located=true] .arkme-timed-bubble { outline: 2px solid ${arkmeTheme.accent}; outline-offset: 2px; }
     `}</style>
     {surfaceStage === 'home' ? <>
-      <header data-arkme-owned="arko-home-header" data-arkme-window-drag-region="conversation" style={styles.homeTopBar} />
+      <header data-arkme-owned="arko-home-header" data-arkme-window-drag-region="conversation" style={styles.homeTopBar}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <ArkmeArkoAvatar size={26} />
+          <span style={{ fontSize: 14.5, fontWeight: 600, color: colors.text, whiteSpace: 'nowrap' }}>{displayName}</span>
+          <ArkoExecutionModeTabs
+            active="cloud"
+            localOnline={effectiveLocalReady}
+            onSelectCloud={() => undefined}
+            onSelectLocal={switchToLocalDsh}
+          />
+        </div>
+        <div style={{ justifySelf: 'center', minWidth: 0, maxWidth: '100%' }}>
+          {accountKey !== undefined && <ArkoTopCenterSessionDropdown
+            displayName={displayName}
+            currentTitle={tr('{v0} 首页', { v0: displayName })}
+            activeHome={true}
+            activeMain={false}
+            activeThreadSessionId={undefined}
+            cloudItems={unifiedWorkrooms.snapshot.cloudItems}
+            loading={unifiedWorkrooms.snapshot.cloudLoading}
+            hasMore={unifiedWorkrooms.snapshot.cloudHasMore}
+            error={unifiedWorkrooms.snapshot.cloudError}
+            actionError={unifiedWorkrooms.snapshot.actionError}
+            navMode={arkoNavMode}
+            onSelectHome={openHomeReset}
+            onSelectMain={openFullMainFromHome}
+            onCreateCloudThread={() => { void createCloudThreadSession() }}
+            onSelectCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
+            onRenameCloudThread={async (id, nextTitle) => {
+              const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
+              if (saved) arkmeUi.updateArkoThreadTitle(id, saved)
+            }}
+            onDeleteCloudThread={async id => {
+              const ok = await arkoWorkroomsStore.deleteThread(id)
+              if (ok && uiView.arkoSplitWorkroom?.sessionId === id) arkmeUi.closeArkoSplitWorkroom()
+            }}
+            onLoadMore={() => { if (accountKey) void arkoWorkroomsStore.loadMore(accountKey) }}
+            onRefresh={() => { if (accountKey) void arkoWorkroomsStore.refresh(accountKey) }}
+            onSwitchToSidebar={openSidebarDirectory}
+          />}
+        </div>
+        <div aria-hidden />
+      </header>
       <div style={styles.homeCanvas} data-arkme-arko-home-canvas="true">
         <div style={styles.homeColumn}>
           <ArkoHomeHero
@@ -2070,7 +2166,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             localReady={effectiveLocalReady}
             {...(localDesktopName ? { localDesktopName } : {})}
             onlineRemoteCount={onlineRemoteCount}
-            onOpenDshEngine={() => { arkmeUi.showHarness() }}
+            onOpenDshEngine={switchToLocalDsh}
           />
           {notice !== '' && <div style={styles.notice}>{notice}</div>}
           {error !== '' && <div style={styles.error}>{error}</div>}
@@ -2090,14 +2186,61 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         </div>
       </div>
     </> : <>
-    <header data-arkme-window-drag-region="conversation" style={styles.header}>
-      <span style={styles.headerAvatar}><ArkmeArkoAvatar size={34} /></span>
-      <span data-arkme-window-drag-region="conversation" data-arkme-window-drag-copy="" style={styles.headerCopy}>
-        <h2 style={styles.headerTitle}>{displayName}</h2>
-        <span style={styles.aiDisclaimer}>{tr("Agent · 内容由 AI 生成，仅供参考")}</span>
-      </span>
+    <header
+      data-arkme-window-drag-region="conversation"
+      style={{
+        ...styles.header,
+        display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)',
+        alignItems: 'center',
+        columnGap: 10,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+        <span style={styles.headerAvatar}><ArkmeArkoAvatar size={34} /></span>
+        <span data-arkme-window-drag-region="conversation" data-arkme-window-drag-copy="" style={{ ...styles.headerCopy, flex: '0 1 auto' }}>
+          <h2 style={styles.headerTitle}>{displayName}</h2>
+          <span style={styles.aiDisclaimer}>{tr("{v0} · 内容由 AI 生成，仅供参考", { v0: displayName })}</span>
+        </span>
+        <ArkoExecutionModeTabs
+          active="cloud"
+          localOnline={effectiveLocalReady}
+          onSelectCloud={() => undefined}
+          onSelectLocal={switchToLocalDsh}
+        />
+      </div>
+      <div style={{ justifySelf: 'center', minWidth: 0, maxWidth: '100%' }}>
+        {accountKey !== undefined && <ArkoTopCenterSessionDropdown
+          displayName={displayName}
+          currentTitle={tr('主对话')}
+          activeHome={false}
+          activeMain={true}
+          activeThreadSessionId={undefined}
+          cloudItems={unifiedWorkrooms.snapshot.cloudItems}
+          loading={unifiedWorkrooms.snapshot.cloudLoading}
+          hasMore={unifiedWorkrooms.snapshot.cloudHasMore}
+          error={unifiedWorkrooms.snapshot.cloudError}
+          actionError={unifiedWorkrooms.snapshot.actionError}
+          navMode={arkoNavMode}
+          onSelectHome={openHomeReset}
+          onSelectMain={openFullMainFromHome}
+          onCreateCloudThread={() => { void createCloudThreadSession() }}
+          onSelectCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
+          onRenameCloudThread={async (id, nextTitle) => {
+            const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
+            if (saved) arkmeUi.updateArkoThreadTitle(id, saved)
+          }}
+          onDeleteCloudThread={async id => {
+            const ok = await arkoWorkroomsStore.deleteThread(id)
+            if (ok && uiView.arkoSplitWorkroom?.sessionId === id) arkmeUi.closeArkoSplitWorkroom()
+          }}
+          onLoadMore={() => { if (accountKey) void arkoWorkroomsStore.loadMore(accountKey) }}
+          onRefresh={() => { if (accountKey) void arkoWorkroomsStore.refresh(accountKey) }}
+          onSwitchToSidebar={openSidebarDirectory}
+        />}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6, minWidth: 0 }}>
       {workroomStripNode}
-      {accountKey !== undefined && switcherToggleButton}
       <button
         type="button"
         data-arkme-feedback="neutral"
@@ -2141,6 +2284,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           setDetailSelection(undefined); followTailRef.current = false
           setHistoryWindow(window); setLocationTarget(item.messageId)
         }} />
+      </div>
     </header>
     <ArkmeWideConversation enabled scopeKey={messageSelectionScope} viewportRef={bodyRef} turns controlsHidden={messageActions.selecting}>
     <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
@@ -2164,8 +2308,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {historyWindow === undefined && historyError !== '' && <div style={{ ...styles.error, ...styles.feedbackRow }}>
         <span>{historyError}</span>
         <button data-arkme-feedback="neutral" type="button" style={styles.retryButton} disabled={historyLoading} onClick={() => {
-          if (historyCursor === undefined) void retryHistory()
-          else void loadEarlier()
+          if (historyErrorKind === 'latest') void retryHistory()
+          else void loadEarlier(true)
         }}>
           {historyLoading ? tr("加载中...") : tr("重新加载")}
         </button>
@@ -2357,7 +2501,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         </div>
       </div>}
     >
-      {detailMessage.sourceType !== undefined && <p style={styles.detailMeta}>{tr('来源')}：{detailMessage.sourceType === 1 ? tr('历史助手') : 'Agent'}</p>}
+      {detailMessage.sourceType !== undefined && <p style={styles.detailMeta}>{tr('来源')}：{detailMessage.sourceType === 1 ? tr('历史助手') : displayName}</p>}
       {detailMessage.orderAtMillis !== undefined && detailMessage.orderAtMillis !== detailMessage.createdAtMillis && <p style={styles.detailMeta}>{tr('日历定位时间')}：{formatArkmeDateTime(detailMessage.orderAtMillis, arkmeIntlLocale())}</p>}
       <ArkoMessageImages {...(detailMessage.contentBlocks === undefined ? {} : { blocks: detailMessage.contentBlocks })} />
       <ArkmeSelectableMessageText text={detailMessage.text} target={arkoMessageMarkTarget(detailMessage, markSourceRef)}>
@@ -2385,7 +2529,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     }}>
       <section style={{ ...styles.dialog, width: 'min(420px, 100%)' }} role="dialog" aria-modal="true" aria-labelledby="arkme-arko-clear-title">
         <h3 id="arkme-arko-clear-title" style={styles.dialogTitle}>{tr("清除上下文")}</h3>
-        <p style={styles.dialogContent}>{tr("将创建新的 Agent 会话，已有聊天记录不会删除。")}</p>
+        <p style={styles.dialogContent}>{tr("将创建新的 {v0} 会话，已有聊天记录不会删除。", { v0: displayName })}</p>
         <div style={styles.dialogActions}>
           <button data-arkme-feedback="neutral" type="button" style={styles.dialogButton} onClick={() => { setClearConfirmOpen(false) }}>{tr("取消")}</button>
           <button data-arkme-feedback="primary" type="button" style={{ ...styles.dialogButton, ...styles.dialogPrimary }} onClick={() => { void clearContext() }}>{tr("确认")}</button>

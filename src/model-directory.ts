@@ -55,14 +55,27 @@ export function dshModelChoices(catalog: DshRemoteModelCatalog): ModelChoice[] {
     dsh: { provider: model.provider, model: model.model } }))
 }
 export function arkoModelChoices(catalog: ArkmeArkoModelCatalog): ModelChoice[] {
-  return catalog.options.map(model => ({ id: publishedChoiceId(model.binding, ['arko', model.routeKey]), name: model.displayName,
-    origin: model.provider === 'user-api' ? 'user-provided' : 'official',
-    channel: model.provider === 'managed-ai' ? 'Arkme 托管' : model.provider, identifier: model.routeKey,
-    billingByScene: { arko: model.provider === 'managed-ai' ? 'arkme-points' : model.provider === 'user-api' ? 'provider-account' : 'unknown' },
-    ...(model.binding ? {catalogRevision:model.binding.catalogReleaseId,offeringRevision:model.binding.offeringRevisionId} : {}),
-    ...(model.provider === 'user-api' ? { exploreRouteKey: model.routeKey } : {}),
-    ...(model.supplierCode ? {supplierCode:model.supplierCode} : {}),
-    ...(model.costDescription ? { pricing: model.costDescription } : {}), ...(model.imageInput ? { images: true } : {}), arko: model.routeKey }))
+  return catalog.options.map(model => {
+    const isUserOwned = model.provider === 'user-api' || model.provider === 'platform-key' || model.provider === 'custom-media'
+    const channel = model.provider === 'managed-ai' ? 'Arkme 托管'
+      : model.provider === 'platform-key' ? '模型广场'
+      : model.provider === 'custom-media' ? '自定义模型'
+      : model.provider
+    return {
+      id: publishedChoiceId(model.binding, ['arko', model.routeKey]),
+      name: model.displayName,
+      origin: isUserOwned ? 'user-provided' : 'official',
+      channel,
+      identifier: model.routeKey,
+      billingByScene: { arko: model.provider === 'managed-ai' ? 'arkme-points' : isUserOwned ? 'provider-account' : 'unknown' },
+      ...(model.binding ? {catalogRevision:model.binding.catalogReleaseId,offeringRevision:model.binding.offeringRevisionId} : {}),
+      ...(model.provider === 'user-api' ? { exploreRouteKey: model.routeKey } : {}),
+      ...(model.supplierCode ? {supplierCode:model.supplierCode} : {}),
+      ...(model.costDescription ? { pricing: model.costDescription } : {}),
+      ...(model.imageInput ? { images: true } : {}),
+      arko: model.routeKey,
+    }
+  })
 }
 export function recordingModelChoices(catalog: ArkmeRecordingSummaryModelConfig, kind: 'summary' | 'timeline'): ModelChoice[] {
   const scene = kind === 'timeline' ? 'recording-timeline' : 'recording-summary'

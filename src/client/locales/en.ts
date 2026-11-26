@@ -2455,4 +2455,27 @@ iOS 录音|iOS recording
 正在以安全模式恢复本机引擎…|Recovering local engine in safe mode…
 即将后台预热本机电脑引擎（DSH）|Local computer engine (DSH) warm-up scheduled
 即我主壳已优先秒开，本机引擎将在首屏稳定后自动预热；你也可以立刻手动启动。|The main Arkme shell opened first; the local engine will warm up once idle, or you can start it right now.
+Arko 执行环境|Arko execution environment
+云端|Cloud
+本机|Local
+全部云端对话|All cloud conversations
+新建云端分支对话|New cloud thread
+搜索对话…|Search conversations…
+清空搜索|Clear search
+没有匹配的云端对话|No matching cloud conversations
+还没有其他云端分支对话|No other cloud threads yet
+确认删除此对话？|Delete this conversation?
+加载更多对话|Load more conversations
+加载失败，点击重试|Failed to load, click to retry
+展开左侧对话列表|Open sidebar conversation list
+切换到第二栏侧边栏方式|Switch to left sidebar list
+切换为顶部下拉方式|Switch to top dropdown switcher
+返回会话列表|Back to conversations
+Arko 对话|Arko conversations
+对话切换方式|Conversation switcher style
+Arko 对话切换方式|Arko conversation switcher style
+顶部下拉|Top dropdown
+第二栏侧边栏|Left sidebar
+顶部下拉（默认）：点击对话顶部中间标题展开全部对话，与原 DSH 一致|Top dropdown (default): click the centered conversation title to browse all conversations, matching native DSH
+第二栏侧边栏：与团队对话一致，在左侧第二栏展示 Arko 全部对话列表|Left sidebar: displays Arko conversations in the second column, matching Team conversations
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

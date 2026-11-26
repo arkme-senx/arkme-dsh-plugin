@@ -61,7 +61,18 @@ const ARKO_DELEGATED_SESSION_CACHE_LIMIT = 200
 const ARKO_COMPLETED_STATUS = 'completed'
 const ARKO_STREAM_TIMEOUT_STATUS = 'stream_timeout'
 const ARKO_HISTORY_PAGE_LIMIT = 50
-const ARKO_MODEL_ROUTE_PATTERN = /^[a-z0-9][a-z0-9.-]*\/[a-z0-9][a-z0-9._-]*$/
+// Supports managed-ai/<model>, user-api/<modelUID>/<versionUID>,
+// platform-key/<platform>/<modelID> (including nested provider/model:tag), and custom-media/<uid>.
+const ARKO_MODEL_ROUTE_MAX_LENGTH = 320
+const ARKO_MODEL_ROUTE_PATTERN = /^[a-z0-9][a-z0-9.-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9._:@-]*){1,4}$/
+
+function isValidArkoModelRoute(routeKey: string): boolean {
+  if (routeKey === '' || routeKey.length > ARKO_MODEL_ROUTE_MAX_LENGTH || routeKey.trim() !== routeKey) {
+    return false
+  }
+  if (!ARKO_MODEL_ROUTE_PATTERN.test(routeKey)) return false
+  return !routeKey.split('/').some(segment => segment === '.' || segment === '..')
+}
 const ARKO_RUN_STATUSES = new Set([
   'queued', 'running', 'waiting_user', 'waiting_tool', 'completed', 'partial',
   'failed', 'cancelled', 'expired',
@@ -96,8 +107,9 @@ function normalizedAgentDisplayName(displayName: string | undefined): string | u
 }
 
 function agentSourceLabel(displayName: string): string {
-  const normalized = normalizedAgentDisplayName(displayName) ?? 'Agent'
-  return `${normalized}代发`
+  const normalized = normalizedAgentDisplayName(displayName)
+  const label = !normalized || normalized === 'Agent' ? 'Arko' : normalized
+  return `${label}代发`
 }
 
 function joinUrlWithQuery(baseUrl: string, path: string, query: Record<string, string | number>): string {
@@ -117,7 +129,7 @@ function arkoProfileFromData(data: Record<string, unknown>): ArkmeArkoProfile {
 
 function arkoModelRouteKey(value: unknown): string {
   const routeKey = stringValue(value)
-  if (routeKey.length > 128 || routeKey.trim() !== routeKey || !ARKO_MODEL_ROUTE_PATTERN.test(routeKey)) {
+  if (!isValidArkoModelRoute(routeKey)) {
     throw new ArkmePluginError('arko-model-contract-invalid', 'Arko 模型目录响应无效', true, 502)
   }
   return routeKey
@@ -675,7 +687,7 @@ export class ArkoService {
 
   async arkoActivateModel(routeKey: string, signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
     const normalized = routeKey.trim()
-    if (normalized !== routeKey || normalized.length > 128 || !ARKO_MODEL_ROUTE_PATTERN.test(normalized)) {
+    if (normalized !== routeKey || !isValidArkoModelRoute(normalized)) {
       throw new ArkmePluginError('arko-model-route-invalid', '请选择有效的 Arko 模型', false)
     }
     const session = await this.runtime.requireSession()
@@ -960,7 +972,7 @@ export class ArkoService {
     if (hasContinuationRun && modelRouteKey !== '') {
       throw new ArkmePluginError('arko-continuation-model-invalid', '继续 Arko 任务时不能切换模型', false)
     }
-    if (modelRouteKey !== '' && (modelRouteKey.length > 128 || !ARKO_MODEL_ROUTE_PATTERN.test(modelRouteKey))) {
+    if (modelRouteKey !== '' && !isValidArkoModelRoute(modelRouteKey)) {
       throw new ArkmePluginError('arko-model-route-invalid', '请选择有效的 Arko 模型', false)
     }
     const imageFileRefs = options.imageFileRefs ?? []
@@ -1251,7 +1263,7 @@ export class ArkoService {
 
   private arkoProfileDisplayName(profile: ArkmeArkoProfile): string {
     const displayName = normalizedAgentDisplayName(profile.displayName)
-    return profile.version === 0 && displayName === 'Agent' ? 'Arko' : displayName ?? 'Agent'
+    return !displayName || displayName === 'Agent' ? 'Arko' : displayName
   }
 
   private cacheArkoProfileDisplayName(userId: number, profile: ArkmeArkoProfile): string {
@@ -1296,7 +1308,7 @@ export class ArkoService {
       const profile = arkoProfileFromData(data)
       return this.cacheArkoProfileDisplayName(session.userId, profile)
     } catch {
-      return 'Agent'
+      return 'Arko'
     }
   }
 

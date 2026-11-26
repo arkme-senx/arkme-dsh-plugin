@@ -59,6 +59,7 @@ export interface ArkmeUiState {
   arkoThreadTitle?: string
   arkoSplitWorkroom?: ArkmeArkoSplitWorkroom
   arkoSwitcherPinned?: boolean
+  arkoDirectoryOpen?: boolean
   composerFocusRevision?: number
   authRevision: number
   chatRevision: number
@@ -685,6 +686,18 @@ export class ArkmeUiController {
     this.publish({ ...this.state, arkoSwitcherPinned: pinned })
   }
 
+  openArkoDirectory(): void {
+    if (this.state.arkoDirectoryOpen === true) return
+    const { teamDirectory: _teamDir, ...rest } = this.state
+    this.publish({ ...rest, arkoDirectoryOpen: true })
+  }
+
+  closeArkoDirectory(): void {
+    if (!this.state.arkoDirectoryOpen) return
+    const { arkoDirectoryOpen: _arkoDir, ...rest } = this.state
+    this.publish(rest)
+  }
+
   showHarness(): void {
     this.leaveContacts()
     this.lastConversationDestination = { kind: 'harness' }
@@ -845,6 +858,10 @@ export class ArkmeUiController {
       const {teamIntent:_intent,teamDirectory,...rest}=next
       next={...rest,...(next.mode==='source'&&next.selectedSource?.accessKind==='team_delegation'&&next.selectedSource.teamWorkspace&&teamDirectory?{teamDirectory}:{})}
     }
+    if (next.arkoDirectoryOpen && next.mode !== 'arko' && next.mode !== 'arko-home' && next.mode !== 'harness') {
+      const { arkoDirectoryOpen: _arkoDir, ...rest } = next
+      next = rest
+    }
     if (next.mode !== 'world') {
       const { worldInitialScope: _scope, worldNavigationRevision: _revision, worldTeamTarget: _team, ...rest } = next
       next = rest
@@ -857,6 +874,7 @@ export class ArkmeUiController {
       && next.arkoSplitWorkroom?.sessionId === this.state.arkoSplitWorkroom?.sessionId
       && next.arkoSplitWorkroom?.title === this.state.arkoSplitWorkroom?.title
       && next.arkoSwitcherPinned === this.state.arkoSwitcherPinned
+      && next.arkoDirectoryOpen === this.state.arkoDirectoryOpen
       && next.statisticsMonth === this.state.statisticsMonth
       && next.calendarInitialDate === this.state.calendarInitialDate
       && next.exploreModule === this.state.exploreModule

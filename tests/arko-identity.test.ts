@@ -75,7 +75,7 @@ describe('Arko identity for the local agent', () => {
   it('uses the cloud name, with the legacy default and unsafe characters normalized', () => {
     expect(arkoIdentityName(undefined)).toBe('Arko')
     expect(arkoIdentityName({ displayName: 'Agent', version: 0 })).toBe('Arko')
-    expect(arkoIdentityName({ displayName: 'Agent', version: 1 })).toBe('Agent')
+    expect(arkoIdentityName({ displayName: 'Agent', version: 1 })).toBe('Arko')
     expect(arkoIdentityName({ displayName: ' 小\n森  ', version: 3 })).toBe('小 森')
     expect(arkoIdentityName({ displayName: 'x'.repeat(80), version: 3 })).toHaveLength(32)
   })

@@ -624,11 +624,10 @@ export function ArkoDestinationPicker({
     || (remoteDesktopTargets ?? []).find(target => target.local)?.desktopName?.trim()
     || tr('本机电脑')
   const peerDesktops = (remoteDesktopTargets ?? [])
-    .filter(target => !target.local)
-    .sort((left, right) => Number(right.online) - Number(left.online) || left.desktopName.localeCompare(right.desktopName))
+    .filter(target => !target.local && target.online)
+    .sort((left, right) => left.desktopName.localeCompare(right.desktopName))
   const effectiveLocalReady = !isWebMode && (engine.upright ? engine.status === 'ready' : localReady)
-  const onlineDesktopCount = (effectiveLocalReady ? 1 : 0)
-    + peerDesktops.filter(target => target.online).length
+  const onlineDesktopCount = (effectiveLocalReady ? 1 : 0) + peerDesktops.length
   const localStatusText = isWebMode
     ? tr('需桌面端')
     : engine.upright

@@ -15,10 +15,10 @@ export const ARKO_IDENTITY_SECTION = 'arkme:arko-identity'
 export const ARKO_IDENTITY_FALLBACK_ORDER = -1000
 const MAX_NAME_LENGTH = 32
 
-/** The cloud returns the legacy default "Agent" at version 0 for never-renamed accounts. */
+/** The cloud stores the legacy placeholder "Agent" when no custom name is chosen; always show as Arko (iOS parity). */
 export function arkoIdentityName(profile: ArkmeArkoProfile | undefined): string {
   const name = (profile?.displayName ?? '').replace(/[\u0000-\u001F\u007F\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim()
-  if (name === '' || (profile?.version === 0 && name === 'Agent')) return ARKO_IDENTITY_DEFAULT_NAME
+  if (name === '' || name === 'Agent') return ARKO_IDENTITY_DEFAULT_NAME
   return name.length <= MAX_NAME_LENGTH ? name : name.slice(0, MAX_NAME_LENGTH).trimEnd()
 }
 
