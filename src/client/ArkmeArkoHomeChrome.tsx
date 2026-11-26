@@ -958,8 +958,9 @@ export function ArkoHomeDeck({
     </div>
 
     <div style={styles.cardGrid}>
-      {hasEarlier && <button
+      <button
         type="button"
+        disabled={!hasEarlier}
         data-arkme-feedback="neutral"
         data-arkme-arko-home-history="true"
         style={styles.card}
@@ -967,12 +968,12 @@ export function ArkoHomeDeck({
       >
         <span style={styles.cardIcon} aria-hidden><ClockCounterClockwise size={16} /></span>
         <span style={styles.cardBody}>
-          <span style={styles.cardTitle}>{tr('查看主对话完整对话')}</span>
+          <span style={styles.cardTitle}>{tr('查看完整对话')}</span>
           <span style={styles.cardMeta}>
-            {latestLabel !== '' ? tr('上次活跃 · {v0}', { v0: latestLabel }) : tr('无缝衔接你的连续对话流')}
+            {!hasEarlier ? tr('暂无对话记录') : latestLabel !== '' ? tr('上次活跃 · {v0}', { v0: latestLabel }) : tr('无缝衔接你的连续对话流')}
           </span>
         </span>
-      </button>}
+      </button>
 
       {resumeSession !== undefined ? <button
         type="button"

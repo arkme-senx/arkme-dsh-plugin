@@ -38,6 +38,91 @@ function fixture(visible = true) {
   return { seat, surface, frame, native, column, resize }
 }
 
+it('suppresses duplicate native identity only while the parent owns the conversation header', async () => {
+  const { native, surface, resize } = fixture()
+  const header = document.createElement('header')
+  header.setAttribute('data-arkme-owned', 'arko-harness-header')
+  document.body.append(header)
+  const identity = native.createElement('span')
+  identity.setAttribute('data-arkme-session-identity', '')
+  identity.textContent = 'Arko · 本机'
+  native.body.append(identity)
+  resize()
+  expect(native.documentElement.hasAttribute('data-arkme-host-header')).toBe(true)
+  expect(native.defaultView!.getComputedStyle(identity).display).toBe('none')
+  header.remove()
+  surface.setAttribute('data-arkme-visible', 'false')
+  await flush()
+  expect(native.documentElement.hasAttribute('data-arkme-host-header')).toBe(false)
+  expect(native.defaultView!.getComputedStyle(identity).display).not.toBe('none')
+  expect(identity.isConnected).toBe(true)
+})
+
+it('uses the home input seat while preserving native editor ancestry and allowing native popups outside it', async () => {
+  const { surface, native, column } = fixture()
+  const homeSeat = document.createElement('div')
+  homeSeat.setAttribute('data-arkme-native-home-composer', '')
+  vi.spyOn(homeSeat, 'getBoundingClientRect').mockReturnValue(rect(500, 450, 740, 180))
+  document.querySelector('main')!.append(homeSeat)
+  const editor = native.querySelector('textarea')!
+  const parent = editor.parentElement
+  surface.setAttribute('data-arkme-presentation', 'home-composer')
+  await flush()
+  expect(native.documentElement.hasAttribute('data-arkme-home-composer')).toBe(true)
+  expect(surface.style.clipPath).toContain('M 500 450 H 1240 V 630')
+  expect(editor.parentElement).toBe(parent)
+  expect(editor.value).toBe('草稿')
+  column.setAttribute('data-arkme-session-open', '')
+  await flush()
+  expect(surface.style.clipPath).toContain('M 346 120 H 666 V 680')
+})
+
+it('paints the original native sidebar toggle in the shared top header without moving its owner', async () => {
+  const { surface, native, resize } = fixture()
+  const toggleSeat = document.createElement('span')
+  toggleSeat.setAttribute('data-arkme-native-sidebar-toggle-seat', '')
+  vi.spyOn(toggleSeat, 'getBoundingClientRect').mockReturnValue(rect(1300, 18, 28, 28))
+  document.body.append(toggleSeat)
+  const toggle = native.createElement('button')
+  toggle.setAttribute('aria-label', '打开右侧边栏')
+  native.querySelector('main')!.append(toggle)
+  const parent = toggle.parentElement
+  resize()
+  await flush()
+  expect(toggle.hasAttribute('data-arkme-host-sidebar-toggle')).toBe(true)
+  expect(toggle.parentElement).toBe(parent)
+  expect(surface.style.clipPath).toContain('M 1300 18 H 1328 V 46')
+  expect(native.documentElement.style.getPropertyValue('--arkme-harness-toggle-top')).toBe('18px')
+})
+
+it('exposes original native utilities at the top and releases their seat when unavailable', async () => {
+  const { surface, native, resize } = fixture()
+  const utilitiesSeat = document.createElement('span')
+  utilitiesSeat.setAttribute('data-arkme-native-utilities-seat', '')
+  vi.spyOn(utilitiesSeat, 'getBoundingClientRect').mockReturnValue(rect(1200, 18, 78, 28))
+  document.body.append(utilitiesSeat)
+  const header = native.createElement('header')
+  header.innerHTML = '<div><div data-slot="conversation.session.header.utilities"><button aria-label="更多操作">…</button></div></div>'
+  native.querySelector('main')!.append(header)
+  const utilities = header.firstElementChild as HTMLElement
+  const button = utilities.querySelector('button')!
+  const openMenu = vi.fn()
+  button.addEventListener('click', openMenu)
+  vi.spyOn(utilities, 'getBoundingClientRect').mockReturnValue(rect(1000, 80, 77.5, 28))
+  resize()
+  await flush()
+  expect(utilities.hasAttribute('data-arkme-host-header-utilities')).toBe(true)
+  expect(utilitiesSeat.style.getPropertyValue('--arkme-native-utilities-width')).toBe('78px')
+  expect(surface.style.clipPath).toContain('M 1200 18 H 1278 V 46')
+  expect(button.closest('header')).toBe(header)
+  button.click()
+  expect(openMenu).toHaveBeenCalledOnce()
+  header.remove()
+  resize()
+  expect(utilities.hasAttribute('data-arkme-host-header-utilities')).toBe(false)
+  expect(utilitiesSeat.style.getPropertyValue('--arkme-native-utilities-width')).toBe('0px')
+})
+
 it('skips stale resize callbacks during iframe navigation and resumes after load', () => {
   const { frame, native, resize } = fixture()
   const positioned = vi.fn()

@@ -4,9 +4,10 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import { harnessSessions, type HarnessSessions as ISessions } from './harness-session-state.js'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
-import { HARNESS_SESSION_NAVIGATION_KEY, type HarnessSessionWindow } from '../harness-embed-contract.js'
+import { HARNESS_SESSION_CATALOG_EVENT, HARNESS_SESSION_NAVIGATION_KEY, type HarnessSessionCatalog, type HarnessSessionWindow } from '../harness-embed-contract.js'
 import { HARNESS_LOCAL_SESSION_OPEN } from './harness-session-menu-bridge.js'
 import { observeHarnessSessionSelection, type DesktopSessionSelectionBridge } from './harness-session-selection.js'
+import { installHarnessHomeComposer } from './harness-home-composer.js'
 
 export const inject = ['uiWorkspace', 'sessions', 'remote', 'remote.session']
 const REFRESH_MS = 10_000
@@ -75,6 +76,7 @@ export function apply(ctx: ClientContext): void {
     const apiPath = document.querySelector<HTMLMetaElement>('meta[name="arkme-session-api"]')?.content
     const sessions = harnessSessions(ctx)
     if (sessions === undefined) return () => undefined
+    const stopHomeComposer = installHarnessHomeComposer(surface, sessions, () => ctx.uiWorkspace.startSession(undefined, { prompt: '' }))
     // The same-origin parent preload owns the account-scoped IPC lease. The native
     // iframe has no Node access and must not select a storage path or account itself.
     const parent = window.parent as (Window & { arkmeDesktop?: { sessionSelection?: DesktopSessionSelectionBridge } }) | undefined
@@ -91,18 +93,40 @@ export function apply(ctx: ClientContext): void {
       restoreRequested()
     }
     let observedCurrent = sessions.list.getSnapshot().current
+    const publishCatalog = () => {
+      const parentDocument = surface.ownerDocument
+      const ParentEvent = parentDocument?.defaultView?.Event
+      if (ParentEvent) parentDocument.dispatchEvent(new ParentEvent(HARNESS_SESSION_CATALOG_EVENT))
+    }
     const stopRequested = sessions.list.subscribe(() => {
       const current = sessions.list.getSnapshot().current
       if (current !== observedCurrent) { observedCurrent = current; requestedSession = null }
       ;(window as HarnessNativeWindow).__ARKME_NATIVE_DIRECTORY__?.select(current)
       restoreRequested()
+      publishCatalog()
     })
     ;(window as HarnessNativeWindow).__ARKME_NATIVE_DIRECTORY__?.select(observedCurrent)
     const requested = new MutationObserver(() => selectRequested(surface.getAttribute('data-arkme-open-session')))
     requested.observe(surface, { attributes: true, attributeFilter: ['data-arkme-open-session', 'data-arkme-open-revision'] })
     selectRequested(surface.getAttribute('data-arkme-open-session') || query.get('arkme-session'))
     const frameWindow = window as HarnessSessionWindow
-    const navigation = { async has(sessionId: string) {
+    let catalogSource: ReturnType<ISessions['list']['getSnapshot']> | undefined
+    let catalogSnapshot: HarnessSessionCatalog
+    const navigation = { catalog: { getSnapshot(): HarnessSessionCatalog {
+      const list = sessions.list.getSnapshot()
+      if (catalogSource !== list) {
+        catalogSource = list
+        catalogSnapshot = {
+          ready: list.phase === 'ready', current: list.current,
+          items: (list.ids ?? Object.keys(list.byId)).flatMap(id => {
+            const row = list.byId[id as SessionId]
+            return row && row.origin !== 'subagent' && !row.blank
+              ? [{ id, title: row.displayTitle || row.title || '未命名对话' }] : []
+          }),
+        }
+      }
+      return catalogSnapshot
+    } }, async has(sessionId: string) {
       if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(sessionId)) throw new Error('DSH 对话标识无效')
       const remote = (ctx as unknown as { remote?: { session?: { list?: (request: object) => Promise<{
         ok: boolean; value?: { items: Array<{ sessionId: string }> }; error?: { message?: string }
@@ -149,6 +173,7 @@ export function apply(ctx: ClientContext): void {
       })
     ;(window as HarnessDraftWindow)[HARNESS_ATTACHMENT_DRAFT_KEY] = drafts
     frameWindow[HARNESS_SESSION_NAVIGATION_KEY] = navigation
+    publishCatalog()
     const disposeNavigation = () => {
       drafts.dispose()
       if ((window as HarnessDraftWindow)[HARNESS_ATTACHMENT_DRAFT_KEY] === drafts) delete (window as HarnessDraftWindow)[HARNESS_ATTACHMENT_DRAFT_KEY]
@@ -156,6 +181,7 @@ export function apply(ctx: ClientContext): void {
       requestedSession = null
       stopPersistence()
       stopRequested()
+      stopHomeComposer()
       requested.disconnect()
       if (frameWindow[HARNESS_SESSION_NAVIGATION_KEY] === navigation) delete frameWindow[HARNESS_SESSION_NAVIGATION_KEY]
     }
