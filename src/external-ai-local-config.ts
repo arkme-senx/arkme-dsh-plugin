@@ -170,25 +170,33 @@ export function planLocalMcpConfigRemoval(
   return `${JSON.stringify({ ...parsed, mcpServers: servers }, null, 2)}\n`
 }
 
-export function parseOwnedKeyRegistry(rawContent: string | null): ExternalAiOwnedKeyRecord[] {
+export function parseOwnedKeyRegistryStrict(rawContent: string | null): ExternalAiOwnedKeyRecord[] {
   if (rawContent === null || rawContent.trim() === '') return []
   let parsed: unknown
   try {
     parsed = JSON.parse(rawContent)
   } catch {
-    return []
+    throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记文件损坏，已保留原文件未覆盖', false, 500)
   }
-  if (!isPlainRecord(parsed) || !Array.isArray(parsed.records)) return []
+  if (!isPlainRecord(parsed) || !Array.isArray(parsed.records)) {
+    throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记文件结构无效，已保留原文件未覆盖', false, 500)
+  }
   const out: ExternalAiOwnedKeyRecord[] = []
   for (const item of parsed.records) {
-    if (!isPlainRecord(item)) continue
-    if (typeof item.keyId !== 'string' || !KEY_ID_PATTERN.test(item.keyId)) continue
-    if (item.target !== 'claude-code' && item.target !== 'antigravity') continue
-    if (typeof item.accountScope !== 'string' || item.accountScope.trim() === '') continue
-    if (typeof item.openApiOrigin !== 'string' || item.openApiOrigin.trim() === '') continue
-    if (typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) continue
+    if (!isPlainRecord(item)
+      || typeof item.keyId !== 'string' || !KEY_ID_PATTERN.test(item.keyId)
+      || (item.target !== 'claude-code' && item.target !== 'antigravity')
+      || typeof item.accountScope !== 'string' || item.accountScope.trim() === ''
+      || typeof item.openApiOrigin !== 'string' || item.openApiOrigin.trim() === ''
+      || typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记条目无效，已保留原文件未覆盖', false, 500)
+    }
     const status = item.status === 'creating' || item.status === 'pending-delete' || item.status === 'pending-local-cleanup'
-      ? item.status : 'active'
+      ? item.status
+      : item.status === 'active' ? 'active' : undefined
+    if (status === undefined) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', '本机外部 AI 凭据登记状态无效，已保留原文件未覆盖', false, 500)
+    }
     out.push({
       keyId: item.keyId,
       target: item.target,
@@ -199,6 +207,14 @@ export function parseOwnedKeyRegistry(rawContent: string | null): ExternalAiOwne
     })
   }
   return out
+}
+
+export function parseOwnedKeyRegistry(rawContent: string | null): ExternalAiOwnedKeyRecord[] {
+  try {
+    return parseOwnedKeyRegistryStrict(rawContent)
+  } catch {
+    return []
+  }
 }
 
 export function serializeOwnedKeyRegistry(records: readonly ExternalAiOwnedKeyRecord[]): string {

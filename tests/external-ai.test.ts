@@ -110,6 +110,22 @@ describe('external AI authorization surfaces', () => {
     const localRes = await fetch(endpoint, { method: 'POST', headers: { Origin: endpoint }, body: localBody })
     expect(localRes.status).toBe(200)
     expect(connectLocal).toHaveBeenCalledExactlyOnceWith('prod:42', 'antigravity', expect.any(AbortSignal))
+
+    // R3-F06: Cloud Web BFF (allowNonLoopback: true) explicitly forbids local client config writes even over loopback ingress
+    const webOpts = { expectedPort: 0, allowNonLoopback: true }
+    const webServer = createServer(createArkmeHostApi({
+      connectExternalAiLocalClient: connectLocal,
+    } as never, webOpts))
+    servers.push(webServer)
+    await new Promise<void>(resolve => webServer.listen(0, '127.0.0.1', resolve))
+    const webAddr = webServer.address()
+    if (!webAddr || typeof webAddr === 'string') throw new Error('missing test web address')
+    webOpts.expectedPort = webAddr.port
+    const webEndpoint = `http://127.0.0.1:${webAddr.port}`
+    const webRes = await fetch(webEndpoint, { method: 'POST', headers: { Origin: webEndpoint }, body: localBody })
+    expect(webRes.status).toBe(403)
+    expect(await webRes.json()).toMatchObject({ ok: false, error: { code: 'external-ai-local-only' } })
+    expect(connectLocal).toHaveBeenCalledTimes(1)
   })
 
   it('safely plans Claude Code & Antigravity local MCP writes, protects custom configs, and removes only matching revoked keys', async () => {
@@ -563,7 +579,64 @@ describe('external AI authorization surfaces', () => {
     nextCreateRaw = rawKey7
     await expect(concurrentService.connectLocalClient('prod:42', 'antigravity')).resolves.toMatchObject({ grant: { id: `apikey:${keyId7}` } })
 
-    // 14) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
+    // 14) R3-F01: Crash after writing local config while status='creating' -> reconcilePendingDeletes cleans BOTH server key AND local config!
+    const crashKeyId = '6666777788889999aaaabbbb'
+    const crashRawKey = `arkme_${crashKeyId}_${'H'.repeat(43)}`
+    files.set('/home/.gemini/config/mcp_config.json', JSON.stringify({
+      mcpServers: { jotmo: { serverUrl: 'https://openapi.jotmo.cc/mcp', headers: { Authorization: `Bearer ${crashRawKey}` } } },
+    }))
+    files.set('/state/external-ai-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [{
+        keyId: crashKeyId,
+        target: 'antigravity',
+        accountScope: 'prod:42',
+        openApiOrigin: 'https://openapi.jotmo.cc',
+        createdAt: approvedAt,
+        status: 'creating',
+      }],
+    }))
+    await concurrentService.listGrants('prod:42')
+    expect(deletedKeyIds).toContain(crashKeyId)
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+
+    // 15) R3-F02: Browser HTTP disconnect (caller signal aborted mid-create) STILL captures keyId and rolls back server key!
+    const abortKeyId = '777788889999aaaabbbbcccc'
+    const abortRawKey = `arkme_${abortKeyId}_${'I'.repeat(43)}`
+    const callerAbort = new AbortController()
+    const abortTestFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        callerAbort.abort(new Error('client disconnected'))
+        // Verify Host did NOT wire caller HTTP disconnect signal into create fetch
+        expect(init?.signal?.aborted).toBe(false)
+        return Response.json({
+          code: 200,
+          data: { key_id: abortKeyId, name: 'Antigravity', create_at: Date.parse(approvedAt), key: abortRawKey },
+        })
+      }
+      return origFetch(input, init)
+    })
+    const abortService = new ExternalAiService(runtime as never, accountScope as never, abortTestFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+    })
+    await expect(abortService.connectLocalClient('prod:42', 'antigravity', callerAbort.signal)).rejects.toMatchObject({ code: 'external-ai-unavailable' })
+    expect(deletedKeyIds).toContain(abortKeyId)
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+
+    // 16) R3-F03: Corrupt or unreadable ownership registry is NEVER overwritten with [] and surfaces apiKeyLoadFailed!
+    files.set('/state/external-ai-owned-keys.json', '{corrupt json')
+    const corruptList = await abortService.listGrants('prod:42')
+    expect(corruptList.apiKeyLoadFailed).toBe(true)
+    expect(files.get('/state/external-ai-owned-keys.json')).toBe('{corrupt json')
+    await expect(abortService.connectLocalClient('prod:42', 'antigravity')).rejects.toMatchObject({ code: 'external-ai-registry-corrupt' })
+    expect(files.get('/state/external-ai-owned-keys.json')).toBe('{corrupt json')
+
+    // 17) Custom/TEST OpenAPI origin mismatches are isolated cleanly (F16)
     activeEnv = 'test'
     activeOpenApiBaseUrl = 'https://custom-openapi.example.com'
     expect(new URL('/mcp', activeOpenApiBaseUrl).href).toBe('https://custom-openapi.example.com/mcp')

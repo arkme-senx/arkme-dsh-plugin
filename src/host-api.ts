@@ -1019,6 +1019,9 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       }
       const request = await readRequest(req)
       const params = request.params ?? {}
+      if (request.operation === 'external-ai.local-client.connect' && options.allowNonLoopback) {
+        throw new ArkmePluginError('external-ai-local-only', '云端网页版不支持自动写入本机客户端配置，请改用手动配置方式', false, 403)
+      }
       if ((request.operation === 'external-ai.grants.revoke'
         || request.operation === 'external-ai.oauth.request'
         || request.operation === 'external-ai.oauth.decide'

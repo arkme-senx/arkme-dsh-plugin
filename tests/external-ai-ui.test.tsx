@@ -637,16 +637,52 @@ it('disables one-click Codex until runtime URL is confirmed (R2-F07), preserves 
   })
   expect(JSON.stringify(ui.toJSON())).toContain('Antigravity 中已存在自定义或非当前账号/环境的 jotmo 配置')
 
-  // R2-F11: In-flight revoke is NOT aborted by a concurrent load triggered by focus
+  // R2-F11 + R3-F05: In-flight revoke is NOT aborted by concurrent focus load, AND stale focus load never resurrects revoked grant
   act(() => ui.root.findAllByType('button').find(n => String(n.props.children).includes('返回平台列表'))!.props.onClick())
   act(() => ui.root.findByProps({ 'aria-label': '管理 WorkBuddy' }).props.onClick())
   act(() => ui.root.findByProps({ 'aria-controls': 'arkme-external-ai-grant-list' }).props.onClick())
   act(() => ui.root.findAllByType('button').find(n => n.props.children === '解除连接')!.props.onClick())
   act(() => { void ui.root.findAllByType('button').find(n => n.props.children === '确认解除连接')!.props.onClick() })
+  let resolveStaleFocusLoad!: (v: unknown) => void
+  vi.mocked(callArkme).mockImplementationOnce(((op: string) => {
+    expect(op).toBe('external-ai.grants.list')
+    return new Promise(resolve => { resolveStaleFocusLoad = resolve })
+  }) as never)
   window.dispatchEvent(new Event('focus'))
   await act(async () => { await Promise.resolve() })
   expect(revokeSignalAborted).toBe(false)
   await act(async () => { resolveRevoke({ revoked: true }); await Promise.resolve() })
+  // Late resolution of stale pre-revoke focus load MUST be ignored!
+  await act(async () => {
+    resolveStaleFocusLoad({ grants: [firstGrant, secondGrant], manageUrl: 'https://openapi.jotmo.cc/oauth/connections' })
+    await Promise.resolve()
+  })
+  expect(ui.root.findAllByProps({ className: 'arkme-external-ai-grant-meta' })).toHaveLength(1)
+  act(() => ui.unmount())
+})
+
+it('hides local one-click connect in cloud web mode and displays manual setup directly (R3-F06)', async () => {
+  const browser = surfaces()
+  Object.assign(browser, { __ARKME_WEB_MODE__: true })
+  vi.mocked(callArkme).mockResolvedValueOnce({
+    grants: [],
+    manageUrl: 'https://openapi.jotmo.cc/oauth/connections',
+  })
+  let ui!: ReactTestRenderer
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+
+  // Claude Code tab shows manual command directly with NO one-click button
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Claude' }).props.onClick())
+  act(() => ui.root.findAllByProps({ role: 'tab' })[0]!.props.onClick())
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Claude Code')
+  expect(JSON.stringify(ui.toJSON())).toContain('claude mcp add --transport http --scope user jotmo https://openapi.jotmo.cc/mcp')
+
+  // Antigravity view shows manual JSON + /console link directly with NO one-click button
+  act(() => ui.root.findAllByType('button').find(n => String(n.props.children).includes('返回平台列表'))!.props.onClick())
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Antigravity')
+  expect(JSON.stringify(ui.toJSON())).toContain('Bearer <YOUR_ARKME_API_KEY>')
+  expect(ui.root.findByProps({ href: 'https://openapi.jotmo.cc/console' })).toBeDefined()
   act(() => ui.unmount())
 })
 

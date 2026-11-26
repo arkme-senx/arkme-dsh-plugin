@@ -4,6 +4,7 @@ import {
   type ExternalAiOAuthDecisionResult, type ExternalAiPendingOAuthRequest, type ExternalAiRevokeResult,
 } from '../external-ai.js'
 import { callArkme } from './api.js'
+import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { arkmeIntlLocale, tr } from './locale.js'
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { CaretDown } from '@phosphor-icons/react/CaretDown'
@@ -129,7 +130,8 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const [decidingConsent, setDecidingConsent] = useState(false)
   const [pendingLocalConnect, setPendingLocalConnect] = useState<LocalApiKeyTarget>()
   const [connectingLocal, setConnectingLocal] = useState(false)
-  const [pendingCleanupRetry, setPendingCleanupRetry] = useState<{ id: string; target?: LocalApiKeyTarget }>()
+  const dshEngine = useDesktopDshEngine()
+  const isWebMode = dshEngine.runtimeMode === 'web' || dshEngine.localDshSupported === false
   const pendingConsentRef = useRef<PendingNativeConsent | undefined>(undefined)
   const decidingConsentRef = useRef(false)
   const connectingLocalRef = useRef(false)
@@ -307,12 +309,21 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     try {
       const result = await callArkme<ExternalAiRevokeResult | undefined>('external-ai.grants.revoke', { expectedAccountScope: accountScope, id: grant.id }, controller.signal)
       if (controller.signal.aborted) return
+      // Invalidate any earlier in-flight list load so a stale pre-revoke snapshot can never resurrect the revoked grant.
+      loadSeqRef.current += 1
+      loadRequest.current?.abort()
+      loadRequest.current = undefined
+      setLoading(false)
+      const fallbackTarget: LocalApiKeyTarget | undefined = grant.credentialKind === 'api-key'
+        ? (externalAiGrantBucket(grant) === 'claude' ? 'claude-code' : 'antigravity')
+        : undefined
+      const cleanupTarget = result?.cleanupTarget ?? fallbackTarget
       setPage(previous => {
         if (!previous) return previous
         const { pendingLocalCleanups: prevCleanups, ...rest } = previous
         const nextCleanups = result?.localCleanupFailed
           ? [...(prevCleanups ?? []).filter(item => item.id !== grant.id),
-            ...(result.cleanupTarget ? [{ id: grant.id, target: result.cleanupTarget }] : [])]
+            ...(cleanupTarget ? [{ id: grant.id, target: cleanupTarget }] : [])]
           : (prevCleanups ?? []).filter(item => item.id !== grant.id)
         return {
           ...rest,
@@ -321,11 +332,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         }
       })
       setConfirm(undefined)
-      if (result?.localCleanupFailed) {
-        setPendingCleanupRetry({ id: grant.id, ...(result.cleanupTarget ? { target: result.cleanupTarget } : {}) })
-        setError(tr('服务端授权已立即失效，但未能自动清理本机配置文件中的 jotmo 条目，请重试清理或手动移除。'))
-      } else {
-        setPendingCleanupRetry(current => current?.id === grant.id ? undefined : current)
+      if (!result?.localCleanupFailed) {
         setFeedback(tr('已解除连接。'))
       }
     } catch {
@@ -346,11 +353,25 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     try {
       const result = await callArkme<ExternalAiRevokeResult | undefined>('external-ai.grants.revoke', { expectedAccountScope: accountScope, id }, controller.signal)
       if (controller.signal.aborted) return
+      loadSeqRef.current += 1
+      loadRequest.current?.abort()
+      loadRequest.current = undefined
+      setLoading(false)
       if (result?.localCleanupFailed) {
-        setPendingCleanupRetry({ id, ...(result.cleanupTarget ? { target: result.cleanupTarget } : {}) })
-        setError(tr('服务端授权已立即失效，但未能自动清理本机配置文件中的 jotmo 条目，请重试清理或手动移除。'))
+        setPage(previous => {
+          if (!previous) return previous
+          const { pendingLocalCleanups: prevCleanups, ...rest } = previous
+          const existingTarget = prevCleanups?.find(item => item.id === id)?.target
+          const target = result.cleanupTarget ?? existingTarget
+          const nextCleanups = target
+            ? [...(prevCleanups ?? []).filter(item => item.id !== id), { id, target }]
+            : (prevCleanups ?? [])
+          return {
+            ...rest,
+            ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
+          }
+        })
       } else {
-        setPendingCleanupRetry(undefined)
         setPage(previous => {
           if (!previous) return previous
           const { pendingLocalCleanups: prevCleanups, ...rest } = previous
@@ -374,7 +395,6 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     codexAttemptRef.current += 1
     dismissPendingConsent(true)
     setPendingLocalConnect(undefined)
-    setPendingCleanupRetry(undefined)
     setConfirm(undefined)
     setFeedback('')
     setError('')
@@ -684,7 +704,9 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
 
   const defaultEnvMcpUrl = isTest ? 'https://jotmo-openapi.senguo.me/mcp' : 'https://openapi.jotmo.cc/mcp'
   const confirmedMcpUrl = page?.manageUrl ? new URL('/mcp', page.manageUrl).href : undefined
-  const canOneClickCodex = typeof externalBridge?.connectCodex === 'function'
+  const canOneClickLocalClient = !isWebMode
+  const canOneClickCodex = canOneClickLocalClient
+    && typeof externalBridge?.connectCodex === 'function'
     && localTools?.codexCli === true
     && confirmedMcpUrl !== undefined
     && (localTools.codexMcpUrl ? localTools.codexMcpUrl === confirmedMcpUrl : confirmedMcpUrl === defaultEnvMcpUrl)
@@ -753,7 +775,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         <div className="arkme-external-ai-row"><AppIcon icon={claudeIcon} />
           <div>
             <strong>Claude</strong>
-            {localTools?.claudeCodeCli && <span className="arkme-external-ai-sub">{tr('本机已安装 Claude Code · 支持一键连接')}</span>}
+            {canOneClickLocalClient && localTools?.claudeCodeCli && <span className="arkme-external-ai-sub">{tr('本机已安装 Claude Code · 支持一键连接')}</span>}
           </div>
           {connected('claude') && <small>{tr('已连接')}</small>}
           <button type="button" aria-label={connected('claude') ? tr('管理 Claude') : tr('连接 Claude')} onClick={() => go('claude')}>
@@ -763,7 +785,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         <div className="arkme-external-ai-row"><AppIcon icon={antigravityIcon} />
           <div>
             <strong>{tr('Antigravity（反重力）')}</strong>
-            {localTools?.antigravityApp && <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接')}</span>}
+            {canOneClickLocalClient && localTools?.antigravityApp && <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接')}</span>}
           </div>
           {connected('antigravity') && <small>{tr('已连接')}</small>}
           <button type="button" aria-label={connected('antigravity') ? tr('管理 Antigravity') : tr('连接 Antigravity')} onClick={() => go('antigravity')}>
@@ -867,7 +889,16 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           </button>
         </div>
         {claudeMode === 'code' ? <>
-          {pendingLocalConnect === 'claude-code' ? renderLocalApiKeyConsent('claude-code') : <>
+          {!canOneClickLocalClient ? <>
+            <p>{tr('在终端运行以下命令添加，再在 Claude Code 中输入 /mcp 选择 jotmo 走浏览器授权：')}</p>
+            <code>{claudeCodeCommand}</code>
+            <div className="arkme-external-ai-actions">
+              <button type="button" className="arkme-external-ai-primary" onClick={() => {
+                watchExternalAiAuthorization(accountScope, 'claude', page)
+                void copy(claudeCodeCommand, '已复制 Claude Code 命令。')
+              }}>{tr('复制命令')}</button>
+            </div>
+          </> : pendingLocalConnect === 'claude-code' ? renderLocalApiKeyConsent('claude-code') : <>
             <p>{localTools?.claudeCodeCli
               ? tr('检测到本机已安装 Claude Code，可一键在当前即我窗口直接确认授权并写入配置，无需打开终端或重复登录。')
               : tr('可一键在当前即我窗口确认授权并写入 Claude Code 用户配置（~/.claude.json），无需打开终端或重复登录。')}</p>
@@ -910,7 +941,14 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       </section>}
 
       {view === 'antigravity' && !confirm && <section className="arkme-external-ai-setup">
-        {pendingLocalConnect === 'antigravity' ? renderLocalApiKeyConsent('antigravity') : <>
+        {!canOneClickLocalClient ? <>
+          <p>{tr('先在即我开发者控制台创建个人 API Key，再在 ~/.gemini/config/mcp_config.json 中添加以下配置并替换密钥：')}</p>
+          <code>{antigravityMcpJson}</code>
+          <div className="arkme-external-ai-actions">
+            <button type="button" className="arkme-external-ai-primary" onClick={() => { void copy(antigravityMcpJson, '已复制 Antigravity MCP 配置模板。') }}>{tr('复制 JSON 配置')}</button>
+            <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+          </div>
+        </> : pendingLocalConnect === 'antigravity' ? renderLocalApiKeyConsent('antigravity') : <>
           <p>{localTools?.antigravityApp
             ? tr('检测到本机已安装 Antigravity（反重力），可一键在当前即我窗口直接确认授权并写入全局 MCP 配置，无需打开终端或重复登录。')
             : tr('可一键在当前即我窗口确认授权并写入 Antigravity 全局配置（~/.gemini/config/mcp_config.json），Antigravity App、IDE 与 agy CLI 通用。')}</p>
@@ -995,10 +1033,13 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         {tr('本机专属连接密钥状态暂时无法读取，部分已连接记录可能未完整显示，请稍后重新打开弹窗刷新。')}
       </p>}
       {(() => {
-        const activeRetry = pendingCleanupRetry
-          ?? (bucket === 'claude' ? page?.pendingLocalCleanups?.find(item => item.target === 'claude-code')
-            : bucket === 'antigravity' ? page?.pendingLocalCleanups?.find(item => item.target === 'antigravity')
-            : undefined)
+        // Drive local-cleanup retry strictly from authoritative page.pendingLocalCleanups so a successful auto-reconcile
+        // always clears stale retry prompts instead of re-triggering 403 ownership errors.
+        const activeRetry = bucket === 'claude'
+          ? page?.pendingLocalCleanups?.find(item => item.target === 'claude-code')
+          : bucket === 'antigravity'
+            ? page?.pendingLocalCleanups?.find(item => item.target === 'antigravity')
+            : undefined
         if (!activeRetry) return null
         return <div className="arkme-external-ai-error" role="alert">
           <p>{tr('服务端授权已立即失效，但未能自动清理本机配置文件中的 jotmo 条目，请重试清理或手动移除。')}</p>
@@ -1009,7 +1050,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           </div>
         </div>
       })()}
-      {error && !pendingCleanupRetry && <p className="arkme-external-ai-error" role="alert">{error}</p>}
+      {error && <p className="arkme-external-ai-error" role="alert">{error}</p>}
       {feedback && <p className="arkme-external-ai-feedback" role="status">{feedback}</p>}
     </div>
     {(view !== 'platforms' || page?.next) && <footer>

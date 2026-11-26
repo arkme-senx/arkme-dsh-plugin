@@ -2573,4 +2573,6 @@ Arko 对话切换方式|Arko conversation switcher style
 WorkBuddy 已连接|WorkBuddy connected
 点击查看授权记录|Click to view authorization records
 该密钥不属于当前即我客户端管理的专属连接，请在开发者控制台手动管理|This key is not managed by this Arkme client. Manage it in the Developer Console.
+云端网页版不支持自动写入本机客户端配置，请改用手动配置方式|Cloud web mode cannot write local client configs automatically. Use the manual setup instructions instead.
+在终端运行以下命令添加，再在 Claude Code 中输入 /mcp 选择 jotmo 走浏览器授权：|Run the command below in your terminal, then enter /mcp in Claude Code and select jotmo to authorize in your browser:
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
