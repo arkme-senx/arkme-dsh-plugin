@@ -29,6 +29,8 @@ jobs:
     name: 构建 Arkme 测试 Runtime
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.release.outputs.version }}
     permissions:
       contents: read
     steps:
@@ -108,9 +110,14 @@ jobs:
 
   notify-start:
     name: 通知测试构建开始
+    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    environment: pre-release
+    environment:
+      name: pre-release
+      deployment: false
+    outputs:
+      started_at_ms: ${{ steps.notify.outputs.started_at_ms }}
     permissions:
       contents: read
     steps:
@@ -124,6 +131,7 @@ jobs:
         with:
           node-version: 24
       - name: 发送测试构建开始通知
+        id: notify
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -139,11 +147,14 @@ jobs:
 
   notify-finish:
     name: 通知测试构建结果
-    needs: [tests, build-runtime, publish-runtime]
+    needs: [notify-start, tests, build-runtime, publish-runtime]
     if: always()
+    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    environment: pre-release
+    environment:
+      name: pre-release
+      deployment: false
     permissions:
       contents: read
     steps:
@@ -161,7 +172,9 @@ jobs:
         timeout-minutes: 1
         env:
           ARKME_CI_ENV: pre-release
+          ARKME_RELEASE_VERSION: ${{ needs.build-runtime.outputs.version }}
           ARKME_BUILD_CREATOR: ${{ github.actor }}
+          ARKME_BUILD_STARTED_AT_MS: ${{ needs.notify-start.outputs.started_at_ms }}
           ARKME_TESTS_RESULT: ${{ needs.tests.result }}
           ARKME_BUILD_JOB_RESULT: ${{ needs.build-runtime.result }}
           ARKME_PUBLISH_JOB_RESULT: ${{ needs.publish-runtime.result }}

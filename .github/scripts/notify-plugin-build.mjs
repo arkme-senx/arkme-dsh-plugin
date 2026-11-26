@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFile, writeFile } from 'node:fs/promises'
+import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -112,12 +112,13 @@ export async function sendPluginNotification({
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
     return 'invalid_config'
   }
+  // Never allow fallback to multi-group broadcast when target group UID is missing.
+  const subjectUid = String(env.ARKME_BUILD_WEBHOOK_SUBJECT_UID ?? '').trim()
+  if (!subjectUid) return 'missing_subject_uid'
 
-  const bodyObj = { ...payload }
+  const bodyObj = { ...payload, subject_uid: subjectUid }
   const token = String(env.ARKME_BUILD_WEBHOOK_TOKEN ?? '').trim()
   if (token) bodyObj.token = token
-  const subjectUid = String(env.ARKME_BUILD_WEBHOOK_SUBJECT_UID ?? '').trim()
-  if (subjectUid) bodyObj.subject_uid = subjectUid
   const body = JSON.stringify(bodyObj)
 
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -134,10 +135,16 @@ export async function sendPluginNotification({
         const envelope = await response.json()
         const data = envelope?.data && typeof envelope.data === 'object' ? envelope.data : envelope
         if (data?.accepted === true) return 'accepted'
-        return 'rejected'
+        // jotmo-bot returns HTTP 200 with business code 1002 (ServerBusy) on transient DB/write failures.
+        if (Number(envelope?.code) === 1002) {
+          retry = true
+        } else {
+          return 'rejected'
+        }
+      } else {
+        retry = [408, 429].includes(response.status) || response.status >= 500
+        if (!retry) return 'rejected'
       }
-      retry = [408, 429].includes(response.status) || response.status >= 500
-      if (!retry) return 'rejected'
     } catch {
       retry = true
     }
@@ -155,16 +162,29 @@ async function main() {
   const marker = join(env.RUNNER_TEMP || '.', `arkme-plugin-build-start-${envKey}.json`)
   let startedAtMs
   if (phase === 'start') {
+    const now = Date.now()
     try {
-      await writeFile(marker, JSON.stringify(Date.now()))
+      await writeFile(marker, JSON.stringify(now))
     } catch {
       // Marker write failure must never prevent sending the start notification.
     }
+    if (env.GITHUB_OUTPUT) {
+      try {
+        await appendFile(env.GITHUB_OUTPUT, `started_at_ms=${now}\n`, 'utf8')
+      } catch {
+        // Output export is best-effort.
+      }
+    }
   } else {
-    try {
-      startedAtMs = JSON.parse(await readFile(marker, 'utf8'))
-    } catch {
-      // Cross-job finish notification may not share RUNNER_TEMP; omit elapsed duration cleanly.
+    const fromEnv = Number(env.ARKME_BUILD_STARTED_AT_MS)
+    if (Number.isFinite(fromEnv) && fromEnv > 0) {
+      startedAtMs = fromEnv
+    } else {
+      try {
+        startedAtMs = JSON.parse(await readFile(marker, 'utf8'))
+      } catch {
+        // Cross-job finish notification may not share RUNNER_TEMP; omit elapsed duration cleanly.
+      }
     }
   }
 
@@ -175,7 +195,7 @@ async function main() {
   if (status === 'accepted') {
     console.log('Plugin build notification accepted')
   } else {
-    console.log(`::warning::Plugin build notification: ${status}. Check ARKME_BUILD_WEBHOOK_URL and bot configuration.`)
+    console.log(`::warning::Plugin build notification: ${status}. Check ARKME_BUILD_WEBHOOK_URL, ARKME_BUILD_WEBHOOK_SUBJECT_UID and bot configuration.`)
   }
 }
 

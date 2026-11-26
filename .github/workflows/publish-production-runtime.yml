@@ -34,6 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
+    outputs:
+      started_at_ms: ${{ steps.notify-start.outputs.started_at_ms }}
     permissions:
       contents: write
       actions: read
@@ -53,6 +55,7 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - name: 通知生产构建开始
+        id: notify-start
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -159,9 +162,12 @@ jobs:
     name: 通知生产构建结果
     needs: [tests, publish-runtime]
     if: always()
+    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    environment: production
+    environment:
+      name: production
+      deployment: false
     permissions:
       contents: read
     steps:
@@ -181,6 +187,7 @@ jobs:
           ARKME_CI_ENV: production
           ARKME_RELEASE_VERSION: ${{ github.event.client_payload.version }}
           ARKME_BUILD_CREATOR: ${{ github.event.client_payload.build_creator }}
+          ARKME_BUILD_STARTED_AT_MS: ${{ needs.publish-runtime.outputs.started_at_ms }}
           ARKME_TESTS_RESULT: ${{ needs.tests.result }}
           ARKME_PUBLISH_JOB_RESULT: ${{ needs.publish-runtime.result }}
           ARKME_BUILD_WEBHOOK_URL: ${{ secrets.ARKME_BUILD_WEBHOOK_URL }}

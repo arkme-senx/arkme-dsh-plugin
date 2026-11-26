@@ -70,22 +70,39 @@ describe('arkme-dsh-plugin CI build notification script', () => {
     })).toBe('unknown')
   })
 
-  it('skips cleanly when webhook URL is unconfigured and rejects non-https URLs', async () => {
+  it('skips cleanly when webhook URL or target subject_uid is missing/invalid without calling fetch', async () => {
     const fetchImpl = vi.fn()
     const payload = { message: 'arkme-dsh-plugin test', external_message_id: 'id-1' }
     expect(await sendPluginNotification({ env: {}, payload, fetchImpl })).toBe('unconfigured')
     expect(await sendPluginNotification({
-      env: { ARKME_BUILD_WEBHOOK_URL: 'http://insecure.example/hook' },
+      env: {
+        ARKME_BUILD_WEBHOOK_URL: 'http://insecure.example/hook',
+        ARKME_BUILD_WEBHOOK_SUBJECT_UID: 'example_group_uid_0001',
+      },
       payload,
       fetchImpl,
     })).toBe('invalid_config')
+    expect(await sendPluginNotification({
+      env: { ARKME_BUILD_WEBHOOK_URL: 'https://bot.jotmo.cc/api/public/v1/bot/webhook/example-bot-id' },
+      payload,
+      fetchImpl,
+    })).toBe('missing_subject_uid')
+    expect(await sendPluginNotification({
+      env: {
+        ARKME_BUILD_WEBHOOK_URL: 'https://bot.jotmo.cc/api/public/v1/bot/webhook/example-bot-id',
+        ARKME_BUILD_WEBHOOK_SUBJECT_UID: '   ',
+      },
+      payload,
+      fetchImpl,
+    })).toBe('missing_subject_uid')
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
-  it('posts payload without requiring token when optional and retries transient 5xx before accepting', async () => {
+  it('retries HTTP 5xx and jotmo-bot ServerBusy (HTTP 200 code=1002) with identical idempotency key, and does not retry permanent rejections', async () => {
     const fetchImpl = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ code: 500 }, 500))
-      .mockResolvedValueOnce(jsonResponse({ code: 200, data: { accepted: true, message_id: 'msg-1' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 1002, message: 'server busy' }, 200))
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: { accepted: true, message_id: 'msg-1' } }, 200))
     const wait = vi.fn(async () => {})
     const payload = { message: 'arkme-dsh-plugin test', external_message_id: 'id-2' }
 
@@ -93,7 +110,7 @@ describe('arkme-dsh-plugin CI build notification script', () => {
       env: {
         ARKME_BUILD_WEBHOOK_URL: 'https://bot.jotmo.cc/api/public/v1/bot/webhook/example-bot-id',
         ARKME_BUILD_WEBHOOK_TOKEN: 'secret-tok',
-        ARKME_BUILD_WEBHOOK_SUBJECT_UID: '1744594625630_9462',
+        ARKME_BUILD_WEBHOOK_SUBJECT_UID: 'example_group_uid_0001',
       },
       payload,
       fetchImpl,
@@ -101,14 +118,30 @@ describe('arkme-dsh-plugin CI build notification script', () => {
     })
 
     expect(status).toBe('accepted')
-    expect(fetchImpl).toHaveBeenCalledTimes(2)
-    expect(wait).toHaveBeenCalledTimes(1)
-    const sent = JSON.parse(fetchImpl.mock.calls[0][1].body)
-    expect(sent).toEqual({
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
+    expect(wait).toHaveBeenCalledTimes(2)
+    const expectedBody = {
       message: 'arkme-dsh-plugin test',
       external_message_id: 'id-2',
       token: 'secret-tok',
-      subject_uid: '1744594625630_9462',
-    })
+      subject_uid: 'example_group_uid_0001',
+    }
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual(expectedBody)
+    expect(JSON.parse(fetchImpl.mock.calls[1][1].body)).toEqual(expectedBody)
+    expect(JSON.parse(fetchImpl.mock.calls[2][1].body)).toEqual(expectedBody)
+
+    const permFetch = vi.fn().mockResolvedValueOnce(jsonResponse({ code: 1001, message: 'invalid params' }, 200))
+    const permWait = vi.fn(async () => {})
+    expect(await sendPluginNotification({
+      env: {
+        ARKME_BUILD_WEBHOOK_URL: 'https://bot.jotmo.cc/api/public/v1/bot/webhook/example-bot-id',
+        ARKME_BUILD_WEBHOOK_SUBJECT_UID: 'example_group_uid_0001',
+      },
+      payload,
+      fetchImpl: permFetch,
+      wait: permWait,
+    })).toBe('rejected')
+    expect(permFetch).toHaveBeenCalledTimes(1)
+    expect(permWait).not.toHaveBeenCalled()
   })
 })
