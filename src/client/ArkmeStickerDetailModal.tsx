@@ -9,6 +9,7 @@ import {
   STICKER_ANIMATION_TIERS,
   type StickerPackAuthorListResponse,
   type StickerPackAuthorView,
+  type StickerPackDerivativesListResponse,
   type StickerPackDetailResponse,
   type StickerPackItem,
   type StickerPackReviewStatus,
@@ -418,6 +419,105 @@ const styles: Record<string, CSSProperties> = {
     cursor: 'pointer',
     textAlign: 'left',
   },
+  derivativesSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+    padding: '12px 14px',
+    borderRadius: 12,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.layer1,
+  },
+  derivativesHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  derivativesTitle: {
+    fontSize: 12.5,
+    fontWeight: 600,
+    color: arkmeTheme.text,
+  },
+  derivativesStrip: {
+    display: 'flex',
+    alignItems: 'stretch',
+    gap: 8,
+    overflowX: 'auto',
+    paddingBottom: 2,
+  },
+  derivativeCard: {
+    flex: 'none',
+    width: 132,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    padding: 8,
+    borderRadius: 10,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.layer2,
+    color: arkmeTheme.text,
+    cursor: 'pointer',
+    textAlign: 'left',
+    boxSizing: 'border-box',
+  },
+  derivativeThumbWrap: {
+    width: '100%',
+    height: 76,
+    borderRadius: 8,
+    background: arkmeTheme.subtle,
+    display: 'grid',
+    placeItems: 'center',
+    overflow: 'hidden',
+    padding: 4,
+    boxSizing: 'border-box',
+  },
+  derivativeThumb: {
+    width: '100%',
+    height: '100%',
+    objectFit: 'contain',
+    display: 'block',
+  },
+  derivativeThumbFallback: {
+    fontSize: 16,
+    fontWeight: 600,
+    color: arkmeTheme.secondary,
+  },
+  derivativeName: {
+    fontSize: 12,
+    fontWeight: 600,
+    lineHeight: '16px',
+    color: arkmeTheme.text,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  derivativeMeta: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+    minWidth: 0,
+  },
+  derivativeAuthor: {
+    minWidth: 0,
+    flex: 1,
+    fontSize: 11,
+    lineHeight: '15px',
+    color: arkmeTheme.secondary,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  derivativeCountPill: {
+    flex: 'none',
+    padding: '1px 6px',
+    borderRadius: 999,
+    fontSize: 10.5,
+    lineHeight: '14px',
+    background: arkmeTheme.subtle,
+    color: arkmeTheme.secondary,
+  },
   footer: {
     display: 'flex',
     alignItems: 'center',
@@ -516,10 +616,19 @@ export function ArkmeStickerDetailModal({
     items: StickerPackSummary[]
   }>()
 
+  // Public derivative packs inspired by the current pack (bidirectional lineage)
+  const [derivativesState, setDerivativesState] = useState<{
+    packId: string
+    items: StickerPackSummary[]
+    totalCount: number
+  }>()
+
   // Local fallback workshop launcher when parent does not handle onLaunchWorkshop
   const [localWorkshopContext, setLocalWorkshopContext] = useState<StickerWorkshopStarterContext>()
   const mountedRef = useRef(true)
   const requestSeqRef = useRef(0)
+  const derivativesSeqRef = useRef(0)
+  const derivativesAbortRef = useRef<AbortController>()
   const authorAbortRef = useRef<AbortController>()
   const draftRecipeAbortRef = useRef<AbortController>()
   const promotedRefreshAbortRef = useRef<AbortController>()
@@ -530,6 +639,8 @@ export function ArkmeStickerDetailModal({
     return () => {
       mountedRef.current = false
       requestSeqRef.current += 1
+      derivativesSeqRef.current += 1
+      derivativesAbortRef.current?.abort()
       authorAbortRef.current?.abort()
       draftRecipeAbortRef.current?.abort()
       promotedRefreshAbortRef.current?.abort()
@@ -566,11 +677,14 @@ export function ArkmeStickerDetailModal({
 
   useEffect(() => {
     const seq = ++requestSeqRef.current
+    derivativesSeqRef.current += 1
+    derivativesAbortRef.current?.abort()
     authorAbortRef.current?.abort()
     draftRecipeAbortRef.current?.abort()
     promotedRefreshAbortRef.current?.abort()
     promptEditedRef.current = false
     setDetail(undefined)
+    setDerivativesState(undefined)
     setStatusMessage('')
     setErrorMessage('')
     setFavoriteState('idle')
@@ -668,6 +782,61 @@ export function ArkmeStickerDetailModal({
   const activeDetail = !loading && detail !== undefined && detail.pack_id === activePackId ? detail : undefined
   const isFullMode = activeDetail?.visibility_outcome === 'full' && activeDetail.manifest !== undefined
   const isRevoked = activeDetail?.visibility_outcome === 'degraded_revoked'
+  const derivativesTargetPackId = isFullMode && activeDetail !== undefined ? activeDetail.pack_id.trim() : ''
+
+  useEffect(() => {
+    derivativesAbortRef.current?.abort()
+    const seq = ++derivativesSeqRef.current
+    if (derivativesTargetPackId === '') {
+      setDerivativesState(undefined)
+      return
+    }
+    const controller = new AbortController()
+    derivativesAbortRef.current = controller
+    void callArkme<StickerPackDerivativesListResponse>(
+      'sticker-packs.derivatives.list',
+      { parentPackId: derivativesTargetPackId, limit: 12 },
+      controller.signal,
+    ).then(raw => {
+      if (controller.signal.aborted || !mountedRef.current || seq !== derivativesSeqRef.current) return
+      const rawItems = Array.isArray(raw?.items) ? raw.items : []
+      const filtered = rawItems.filter(
+        item => item !== null
+          && typeof item === 'object'
+          && typeof item.pack_id === 'string'
+          && item.pack_id.trim() !== ''
+          && item.pack_id.trim() !== derivativesTargetPackId,
+      )
+      const rawWithSnake = raw as StickerPackDerivativesListResponse & { total_count?: unknown }
+      const rawTotal = typeof rawWithSnake?.totalCount === 'number' && Number.isFinite(rawWithSnake.totalCount)
+        ? rawWithSnake.totalCount
+        : typeof rawWithSnake?.total_count === 'number' && Number.isFinite(rawWithSnake.total_count)
+          ? rawWithSnake.total_count
+          : undefined
+      const totalCount = rawTotal !== undefined && rawTotal >= 0
+        ? Math.max(filtered.length, Math.trunc(rawTotal))
+        : filtered.length
+      setDerivativesState({
+        packId: derivativesTargetPackId,
+        items: filtered,
+        totalCount,
+      })
+    }).catch(() => {
+      // Silent graceful degradation: lineage read failures must never disrupt pack detail.
+      if (!controller.signal.aborted && mountedRef.current && seq === derivativesSeqRef.current) {
+        setDerivativesState(undefined)
+      }
+    })
+
+    return () => { controller.abort() }
+  }, [derivativesTargetPackId, detailReloadNonce])
+
+  const visibleDerivatives = derivativesTargetPackId !== '' && derivativesState?.packId === derivativesTargetPackId
+    ? derivativesState.items
+    : []
+  const visibleDerivativesTotal = derivativesTargetPackId !== '' && derivativesState?.packId === derivativesTargetPackId
+    ? Math.max(derivativesState.items.length, derivativesState.totalCount)
+    : 0
   const items = useMemo(
     () => (isFullMode ? [...(activeDetail.manifest?.items ?? [])].sort((a, b) => a.sort_order - b.sort_order) : []),
     [activeDetail, isFullMode],
@@ -1429,6 +1598,70 @@ export function ArkmeStickerDetailModal({
               setSelectedStickerId('')
             }}
           />
+
+          {visibleDerivatives.length > 0 && <section
+            style={styles.derivativesSection}
+            aria-label={tr('基于此灵感创作的表情包（{v0}）', { v0: String(visibleDerivativesTotal) })}
+            data-arkme-sticker-derivatives-section="true"
+          >
+            <div style={styles.derivativesHeader}>
+              <span style={styles.derivativesTitle}>
+                {tr('基于此灵感创作的表情包（{v0}）', { v0: String(visibleDerivativesTotal) })}
+              </span>
+            </div>
+            <div style={styles.derivativesStrip} data-arkme-sticker-derivatives-strip="true">
+              {visibleDerivatives.map(item => {
+                const coverPreviewEntry = item.preview_thumbs?.find(
+                  thumb => item.cover_sticker_id !== undefined && thumb.sticker_id === item.cover_sticker_id,
+                ) ?? item.preview_thumbs?.[0]
+                const staticThumbUrl = safeStickerMediaUrl(item.cover_thumb_url)
+                  ?? safeStickerMediaUrl(coverPreviewEntry?.thumb_url)
+                  ?? safeStickerMediaUrl(item.preview_thumbs?.find(thumb => safeStickerMediaUrl(thumb.thumb_url) !== undefined)?.thumb_url)
+                const previewMediaUrl = safeStickerMediaUrl(item.cover_preview_url)
+                  ?? safeStickerMediaUrl(coverPreviewEntry?.preview_url)
+                  ?? safeStickerMediaUrl(item.preview_thumbs?.[0]?.preview_url)
+                const isDerivativeAnimated = item.pack_mode === 'animated'
+                  || coverPreviewEntry?.is_animated === true
+                  || (item.pack_mode === 'mixed' && coverPreviewEntry === undefined)
+                const packLabel = item.name?.trim() || item.pack_id
+                const authorLabel = item.author?.nickname?.trim() || tr('创作者')
+                const stickerCount = Math.max(0, Math.trunc(item.sticker_count ?? 0))
+                return <button
+                  key={item.pack_id}
+                  type="button"
+                  style={styles.derivativeCard}
+                  data-arkme-sticker-derivative-card={item.pack_id}
+                  onClick={() => {
+                    setDraftContext(undefined)
+                    setActivePackId(item.pack_id)
+                    setActivePackVersion(item.version ?? '')
+                    setSelectedStickerId('')
+                  }}
+                >
+                  <div style={styles.derivativeThumbWrap}>
+                    <ArkmeStickerMedia
+                      isAnimated={isDerivativeAnimated}
+                      thumbUrl={staticThumbUrl}
+                      previewUrl={previewMediaUrl}
+                      playAnimation={false}
+                      animateOnHover={false}
+                      showAnimatedBadge={isDerivativeAnimated}
+                      alt={packLabel}
+                      style={{ width: '100%', height: '100%' }}
+                      imgStyle={styles.derivativeThumb}
+                      imgDataAttrs={{ 'data-arkme-sticker-derivative-thumb': item.pack_id }}
+                      fallback={<span style={styles.derivativeThumbFallback}>{[...packLabel][0] || '表'}</span>}
+                    />
+                  </div>
+                  <div style={styles.derivativeName}>{packLabel}</div>
+                  <div style={styles.derivativeMeta}>
+                    <span style={styles.derivativeAuthor}>{authorLabel}</span>
+                    {stickerCount > 0 && <span style={styles.derivativeCountPill}>{tr('{v0} 张', { v0: String(stickerCount) })}</span>}
+                  </div>
+                </button>
+              })}
+            </div>
+          </section>}
 
           {authorDrawer !== undefined && <div style={styles.authorWorksDrawer} data-arkme-sticker-author-works="true">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>

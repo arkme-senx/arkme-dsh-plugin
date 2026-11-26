@@ -390,6 +390,20 @@ export interface StickerPackAuthorListResponse {
   has_more: boolean
 }
 
+export interface StickerPackDerivativesListRequest {
+  parentPackId: string
+  cursor?: string
+  limit?: number
+}
+
+export interface StickerPackDerivativesListResponse {
+  parentPackId: string
+  items: StickerPackSummary[]
+  nextCursor?: string
+  hasMore: boolean
+  totalCount: number
+}
+
 export interface StickerPackSendInput {
   sourceRef: string
   fileAssetUid: string

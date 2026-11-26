@@ -3235,6 +3235,13 @@ export class ArkmeSdk {
     return await this.call('sticker-packs.author.list', { ...request }, signal)
   }
 
+  async stickerPackDerivativesList(
+    request: import('../sticker-pack-contract.js').StickerPackDerivativesListRequest,
+    signal?: AbortSignal,
+  ): Promise<import('../sticker-pack-contract.js').StickerPackDerivativesListResponse> {
+    return await this.call('sticker-packs.derivatives.list', { ...request }, signal)
+  }
+
   async sendPackSticker(
     input: import('../sticker-pack-contract.js').StickerPackSendInput,
     signal?: AbortSignal,

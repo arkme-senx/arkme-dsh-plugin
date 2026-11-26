@@ -805,6 +805,9 @@ export interface ArkmeWorldExtensionPublication {
   version: string
   name: string
   description: string
+  artifactKind?: string
+  packMode?: 'static' | 'animated' | 'mixed'
+  itemCount?: number
   share?: ArkmeWorldExtensionShare
   iconRef?: string
   previewRefs: string[]
@@ -5183,6 +5186,7 @@ export type ArkmePluginOperation =
   | 'sticker-packs.subscriptions.list'
   | 'sticker-packs.subscriptions.mutate'
   | 'sticker-packs.author.list'
+  | 'sticker-packs.derivatives.list'
   | 'sticker-packs.send'
   | 'files.capabilities'
   | 'desktop.screenshot.capability'

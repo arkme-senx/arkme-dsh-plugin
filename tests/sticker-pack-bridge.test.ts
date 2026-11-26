@@ -19,6 +19,7 @@ import {
 import { ChatService, favoriteStickerPersistenceItem } from '../src/services/chat-service.js'
 import { MediaService } from '../src/services/media-service.js'
 import { StickerPackService } from '../src/services/sticker-pack-service.js'
+import { dispatchArkmeHostOperation } from '../src/host-api.js'
 import { addFavoriteStickerToolModule } from '../src/tools/business/conversation/favorite-stickers.js'
 
 function createChatServiceHarness(storedFavorites: Record<string, unknown>[]) {
@@ -821,5 +822,104 @@ describe('StickerPackService bridge & sanitization', () => {
     expect(nonAuthorAttempt.upgradeTarget).toBeUndefined()
     expect(nonAuthorAttempt.refPackVisibility).toBeUndefined()
     expect(nonAuthorAttempt.initialPrompt).toBeUndefined()
+  })
+
+  it('calls POST /api/v1/sticker-packs/derivatives/list and normalizes response, empty state, and validation errors', async () => {
+    const stickerPackPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      expect(path).toBe('/api/v1/sticker-packs/derivatives/list')
+      if (body.parent_pack_id === 'stk-parent-01') {
+        return {
+          parent_pack_id: 'stk-parent-01',
+          items: [
+            {
+              pack_id: 'stk-deriv-01',
+              version: '1.0.0',
+              name: '二创橘猫',
+              visibility: 'public',
+              status: 'active',
+              pack_mode: 'animated',
+              sticker_count: 8,
+              cover_thumb_url: 'https://cdn.example.com/deriv-1.webp',
+              preview_thumbs: [],
+              author: { user_id: 30003, nickname: '小橘' },
+              subscriber_count: 25,
+              is_subscribed: false,
+            },
+            // Invalid malformed item without pack_id is ignored
+            { pack_id: '' },
+          ],
+          next_cursor: 'cur_next_1',
+          has_more: true,
+          total_count: 3,
+        }
+      }
+      if (body.parent_pack_id === 'stk-empty') {
+        return {
+          parent_pack_id: 'stk-empty',
+          items: [],
+          has_more: false,
+          total_count: 0,
+        }
+      }
+      throw new Error('upstream unavailable')
+    })
+
+    const svc = new StickerPackService({ stickerPackPost } as never)
+
+    await expect(svc.listDerivatives({ parentPackId: '   ' })).rejects.toThrow(/表情包 ID/)
+
+    const page = await svc.listDerivatives({ parentPackId: 'stk-parent-01', cursor: 'cur_0', limit: 99 })
+    expect(stickerPackPost).toHaveBeenCalledWith(
+      '/api/v1/sticker-packs/derivatives/list',
+      { parent_pack_id: 'stk-parent-01', cursor: 'cur_0', limit: 40 },
+      undefined,
+      { lane: 'interactive-read' },
+    )
+    expect(page).toEqual({
+      parentPackId: 'stk-parent-01',
+      items: [expect.objectContaining({ pack_id: 'stk-deriv-01', name: '二创橘猫', sticker_count: 8 })],
+      nextCursor: 'cur_next_1',
+      hasMore: true,
+      totalCount: 3,
+    })
+
+    const empty = await svc.listDerivatives({ parentPackId: 'stk-empty' })
+    expect(empty).toEqual({
+      parentPackId: 'stk-empty',
+      items: [],
+      hasMore: false,
+      totalCount: 0,
+    })
+
+    await expect(svc.listDerivatives({ parentPackId: 'stk-boom' })).rejects.toThrow('upstream unavailable')
+  })
+
+  it('dispatches sticker-packs.derivatives.list through host-api with camelCase or snake_case parent pack ID', async () => {
+    const stickerPackDerivativesList = vi.fn(async () => ({
+      parentPackId: 'stk-parent-02',
+      items: [],
+      hasMore: false,
+      totalCount: 0,
+    }))
+    await dispatchArkmeHostOperation(
+      { stickerPackDerivativesList } as never,
+      'sticker-packs.derivatives.list',
+      { parentPackId: 'stk-parent-02', cursor: 'c1', limit: 12 },
+    )
+    await dispatchArkmeHostOperation(
+      { stickerPackDerivativesList } as never,
+      'sticker-packs.derivatives.list',
+      { parent_pack_id: 'stk-parent-03' },
+    )
+    expect(stickerPackDerivativesList).toHaveBeenNthCalledWith(
+      1,
+      { parentPackId: 'stk-parent-02', cursor: 'c1', limit: 12 },
+      undefined,
+    )
+    expect(stickerPackDerivativesList).toHaveBeenNthCalledWith(
+      2,
+      { parentPackId: 'stk-parent-03' },
+      undefined,
+    )
   })
 })

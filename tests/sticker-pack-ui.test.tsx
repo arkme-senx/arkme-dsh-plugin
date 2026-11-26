@@ -8,7 +8,9 @@ import type {
 import { ArkmeEmojiPicker } from '../src/client/ArkmeEmojiPicker.js'
 import { ArkmeMessageContent } from '../src/client/ArkmeRichContent.js'
 import { ArkmeStickerDetailModal } from '../src/client/ArkmeStickerDetailModal.js'
+import { ArkmeStickerKeywordSuggestBar } from '../src/client/ArkmeStickerKeywordSuggestBar.js'
 import { ArkmeStickerMarketModal } from '../src/client/ArkmeStickerMarketModal.js'
+import { ArkmeWorldContent } from '../src/client/ArkmeWorldSurface.js'
 import {
   ArkmeStickerMedia,
   resolveStickerMediaState,
@@ -1924,5 +1926,317 @@ describe('Author draft_version preview/submit, tier badges, single-item upgrade 
     expect(submittedPrompt).not.toContain('sticker_id=item_01')
     expect(submittedCtx).not.toHaveProperty('upgradeTarget')
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('M3-C: World sticker pack modal, bidirectional lineage, and keyword suggest bar', () => {
+  it('opens ArkmeStickerDetailModal directly from ArkmeWorldContent when clicking a sticker pack publication card', async () => {
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail' && params?.pack_id === 'stk-cat-ok') {
+        return fullPackDetail
+      }
+      if (operation === 'sticker-packs.derivatives.list') {
+        return { parentPackId: 'stk-cat-ok', items: [], hasMore: false, totalCount: 0 }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeWorldContent
+        state={{
+          status: 'success',
+          items: [{
+            recordRef: 'world-stk-1',
+            authorName: '橘猫画师',
+            headline: '',
+            textContent: '发布了表情包《打工人橘猫》',
+            tags: [],
+            templateKind: 0,
+            createdAtMillis: 1_700_000_000_000,
+            publishedAtMillis: 1_700_000_000_000,
+            imageRefs: [],
+            imageCount: 0,
+            videoCount: 0,
+            voiceCount: 0,
+            extendCount: 0,
+            recordType: 'extension_publication',
+            extensionPublication: {
+              extensionId: 'stk-cat-ok',
+              artifactKind: 'arkme-sticker-pack',
+              version: '1.0.0',
+              name: '打工人橘猫',
+              description: '职场打工人必备橘猫表情',
+              packMode: 'static',
+              itemCount: 8,
+              iconRef: 'https://cdn.example.com/cat-cover.webp',
+              previewRefs: ['https://cdn.example.com/cat-01-thumb.webp'],
+              visibility: 'public',
+              desktopRequired: false,
+              publishedAtMillis: 1_700_000_000_000,
+            },
+          }],
+        }}
+        scope="all"
+        voiceprintPlayableRefs={new Set()}
+        voiceprintRecordRef={undefined}
+        onRefresh={() => undefined}
+        onSelectScope={() => undefined}
+        onOpenComposer={() => undefined}
+        onOpenInteractions={() => undefined}
+        onToggleVoiceprint={() => undefined}
+        onOpenExtension={() => undefined}
+      />)
+    })
+
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-detail-modal': 'true' })).toHaveLength(0)
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-world-sticker-pack-open': 'true' }).props.onClick({
+        stopPropagation: vi.fn(),
+      })
+    })
+
+    expect(callArkme).toHaveBeenCalledWith(
+      'sticker-packs.detail',
+      { pack_id: 'stk-cat-ok', pack_version: '1.0.0' },
+      expect.any(AbortSignal),
+    )
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-detail-modal': 'true' }).props['data-arkme-sticker-detail-mode']).toBe('full')
+  })
+
+  it('loads and renders bidirectional derivatives below CreationProvenanceCard, navigates on click, and silently degrades on failure', async () => {
+    const derivativePackDetail: StickerPackDetailResponse = {
+      ...fullPackDetail,
+      pack_id: 'stk-deriv-01',
+      version: '1.0.0',
+      manifest: {
+        ...fullPackDetail.manifest!,
+        name: '赛博打工橘猫',
+      },
+    }
+
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        if (params?.pack_id === 'stk-deriv-01') return derivativePackDetail
+        return fullPackDetail
+      }
+      if (operation === 'sticker-packs.derivatives.list') {
+        if (params?.parentPackId === 'stk-cat-ok') {
+          return {
+            parentPackId: 'stk-cat-ok',
+            items: [
+              {
+                pack_id: 'stk-deriv-01',
+                version: '1.0.0',
+                name: '赛博打工橘猫',
+                visibility: 'public',
+                status: 'active',
+                pack_mode: 'animated',
+                sticker_count: 8,
+                cover_preview_url: 'https://cdn.example.com/deriv-01-animated.webp',
+                preview_thumbs: [
+                  {
+                    sticker_id: 'd1',
+                    is_animated: true,
+                    file_asset_uid: 'asset_d1',
+                    thumb_url: 'https://cdn.example.com/deriv-01-static-thumb.webp',
+                    preview_url: 'https://cdn.example.com/deriv-01-animated.webp',
+                  },
+                ],
+                author: { user_id: 30003, nickname: '赛博画师' },
+                subscriber_count: 42,
+                is_subscribed: false,
+              },
+              {
+                pack_id: 'stk-deriv-anim-only',
+                version: '1.0.0',
+                name: '纯动图无首帧',
+                visibility: 'public',
+                status: 'active',
+                pack_mode: 'animated',
+                sticker_count: 4,
+                cover_preview_url: 'https://cdn.example.com/deriv-anim-only.webp',
+                preview_thumbs: [],
+                author: { user_id: 30004, nickname: '动效画师' },
+                subscriber_count: 5,
+                is_subscribed: false,
+              },
+            ],
+            hasMore: false,
+            totalCount: 3,
+          }
+        }
+        // Fail for derivative pack to verify silent degradation
+        throw new Error('derivatives service temporarily down')
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+
+    // Section appears with total count (3) and derivative card
+    const derivSection = renderer!.root.findByProps({ 'data-arkme-sticker-derivatives-section': 'true' })
+    expect(derivSection.props['aria-label']).toBe('基于此灵感创作的表情包（3）')
+    const derivCard = renderer!.root.findByProps({ 'data-arkme-sticker-derivative-card': 'stk-deriv-01' })
+    const renderedJson = JSON.stringify(renderer!.toJSON())
+    expect(renderedJson).toContain('赛博打工橘猫')
+    expect(renderedJson).toContain('赛博画师')
+    expect(renderedJson).toContain('8 张')
+    // Animated derivative prefers static thumb over animated cover_preview_url and never auto-plays
+    const derivThumb = renderer!.root.findByProps({ 'data-arkme-sticker-derivative-thumb': 'stk-deriv-01' })
+    expect(derivThumb.props.src).toBe('https://cdn.example.com/deriv-01-static-thumb.webp')
+    expect(derivThumb.props['data-arkme-sticker-playback']).toBe('paused')
+    // Animated derivative with only animated preview (no static thumb) renders paused placeholder instead of loading animated WebP
+    const animOnlyThumb = renderer!.root.findByProps({ 'data-arkme-sticker-derivative-thumb': 'stk-deriv-anim-only' })
+    expect(animOnlyThumb.props['data-arkme-sticker-paused-placeholder']).toBe('true')
+    expect(animOnlyThumb.props['data-arkme-sticker-playback']).toBe('paused')
+
+    // Click derivative card switches detail modal directly to that derivative pack
+    await act(async () => {
+      derivCard.props.onClick()
+    })
+    expect(callArkme).toHaveBeenCalledWith(
+      'sticker-packs.detail',
+      { pack_id: 'stk-deriv-01', pack_version: '1.0.0' },
+      expect.any(AbortSignal),
+    )
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-detail-modal': 'true' }).props['aria-label']).toBe('赛博打工橘猫')
+    // Derivatives error silently degrades: no derivatives section and no blocking error alert
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-derivatives-section': 'true' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
+  })
+
+  it('renders ArkmeStickerKeywordSuggestBar with static thumbs + animated badge, triggers onSelect, and tracks dismissedQuery', async () => {
+    const onSelect = vi.fn()
+    await act(async () => {
+      renderer = create(<ArkmeStickerKeywordSuggestBar
+        query="摸鱼"
+        subscriptions={sampleSubscriptions.items}
+        onSelect={onSelect}
+      />)
+    })
+
+    // Matches animated sticker item_02 ("摸鱼中") from available pack, excludes unpublished & revoked packs
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-keyword-suggest-bar': 'true' })).toBeDefined()
+    const suggestBtn = renderer!.root.findByProps({ 'data-arkme-sticker-suggest-item': 'stk-cat-ok:item_02' })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-animated-badge': 'true' })).toBeDefined()
+    // Animated sticker stays paused on static thumb (no dense auto-play)
+    expect(
+      renderer!.root.findByProps({ 'data-arkme-sticker-suggest-image': 'item_02' }).props['data-arkme-sticker-playback'],
+    ).toBe('paused')
+    expect(
+      renderer!.root.findByProps({ 'data-arkme-sticker-suggest-caption': 'true' }).props.children,
+    ).toBe('摸鱼中')
+
+    // Clicking candidate fires onSelect with full suggestion metadata
+    await act(async () => { suggestBtn.props.onClick() })
+    expect(onSelect).toHaveBeenCalledTimes(1)
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({
+      packId: 'stk-cat-ok',
+      packVersion: '1.0.0',
+      sticker: expect.objectContaining({ sticker_id: 'item_02', file_asset_uid: 'asset_cat_02' }),
+    }))
+
+    // Clicking × dismisses bar for current query
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-suggest-dismiss': 'true' }).props.onClick()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-keyword-suggest-bar': 'true' })).toHaveLength(0)
+
+    // Rerendering with identical query stays dismissed
+    await act(async () => {
+      renderer!.update(<ArkmeStickerKeywordSuggestBar
+        query="摸鱼"
+        subscriptions={sampleSubscriptions.items}
+        onSelect={onSelect}
+      />)
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-keyword-suggest-bar': 'true' })).toHaveLength(0)
+
+    // Changing query re-enables suggestions
+    await act(async () => {
+      renderer!.update(<ArkmeStickerKeywordSuggestBar
+        query="收到"
+        subscriptions={sampleSubscriptions.items}
+        onSelect={onSelect}
+      />)
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-suggest-item': 'stk-cat-ok:item_01' })).toBeDefined()
+  })
+
+  it('ignores stale out-of-order derivatives responses after switching packs in ArkmeStickerDetailModal', async () => {
+    let resolveStaleDerivatives!: (value: unknown) => void
+    const staleDerivativesPromise = new Promise(resolve => { resolveStaleDerivatives = resolve })
+    const parentPackDetail: StickerPackDetailResponse = {
+      ...fullPackDetail,
+      pack_id: 'stk-root-01',
+      version: '1.0.0',
+      manifest: { ...fullPackDetail.manifest!, name: '初代打工猫' },
+    }
+
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        return params?.pack_id === 'stk-root-01' ? parentPackDetail : fullPackDetail
+      }
+      if (operation === 'sticker-packs.derivatives.list') {
+        if (params?.parentPackId === 'stk-cat-ok') {
+          return await staleDerivativesPromise
+        }
+        return {
+          parentPackId: 'stk-root-01',
+          items: [{
+            pack_id: 'stk-root-child',
+            version: '1.0.0',
+            name: '初代衍生猫',
+            visibility: 'public',
+            status: 'active',
+            sticker_count: 6,
+            preview_thumbs: [],
+            author: { user_id: 40004, nickname: '画师乙' },
+            subscriber_count: 11,
+            is_subscribed: false,
+          }],
+          hasMore: false,
+          totalCount: 1,
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerDetailModal packId="stk-cat-ok" onClose={() => undefined} />)
+    })
+
+    // Switch to parent pack before stk-cat-ok derivatives finish
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-provenance-derived-from': 'stk-root-01' }).findByType('button').props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-derivative-card': 'stk-root-child' })).toBeDefined()
+
+    // Now resolve the stale stk-cat-ok derivatives response
+    await act(async () => {
+      resolveStaleDerivatives({
+        parentPackId: 'stk-cat-ok',
+        items: [{
+          pack_id: 'stk-stale-ghost',
+          version: '1.0.0',
+          name: '过期衍生',
+          visibility: 'public',
+          status: 'active',
+          sticker_count: 4,
+          preview_thumbs: [],
+          subscriber_count: 1,
+          is_subscribed: false,
+        }],
+        hasMore: false,
+        totalCount: 1,
+      })
+      await Promise.resolve()
+    })
+
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-derivative-card': 'stk-stale-ghost' })).toHaveLength(0)
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-derivative-card': 'stk-root-child' })).toBeDefined()
   })
 })

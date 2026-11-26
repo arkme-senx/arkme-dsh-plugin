@@ -33,6 +33,7 @@ import type {
   ArkmeImagePayload,
   ArkmeOpenPrivateChatResult,
   ArkmeUploadedAsset,
+  ArkmeWorldExtensionPublication,
   ArkmeWorldPublishResult,
   ArkmeWorldFeedItem,
   ArkmeWorldFeedPage,
@@ -64,6 +65,9 @@ import {WorldSoundPublicationAction} from './WorldSoundPublicationAction.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { ArkmeTeamAvatar } from './ArkmeTeamAvatar.js'
 import { ArkmeExtensionAvatar } from './ArkmeExtensionAvatar.js'
+import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
+import { ArkmeStickerMedia, safeStickerMediaUrl } from './ArkmeStickerMedia.js'
+import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import { ARKME_LINK_FALLBACK_LABEL, ArkmeTextLink, type ArkmeLinkRenderer } from './ArkmeLinkText.js'
 import { ArkmeWorldEmptyNotice } from './ArkmeWorldEmptyNotice.js'
 import { ArkmeWorldReactions } from './ArkmeWorldReactions.js'
@@ -233,6 +237,21 @@ const styles: Record<string, CSSProperties> = {
   extensionShelfItemDescription: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: arkmeTheme.secondary, fontSize: 10 },
   extensionShelfFooter: { display: 'flex', justifyContent: 'flex-end' },
   extensionShelfViewAll: { minHeight: 30, padding: '0 9px', border: 0, borderRadius: 8, background: 'transparent', color: arkmeTheme.accent, cursor: 'pointer', font: 'inherit', fontSize: 11, fontWeight: 600 },
+  stickerPackCard: { marginTop: 10, padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10, border: `1px solid ${arkmeTheme.borderSoft}`, borderRadius: 12, background: arkmeTheme.elevated, cursor: 'pointer' },
+  stickerPackHeader: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 },
+  stickerPackCoverWrap: { width: 46, height: 46, flex: 'none', borderRadius: 10, overflow: 'hidden', background: arkmeTheme.subtle, display: 'grid', placeItems: 'center' },
+  stickerPackCoverImg: { width: 46, height: 46, objectFit: 'contain', display: 'block' },
+  stickerPackCoverFallback: { fontSize: 16, fontWeight: 600, color: arkmeTheme.secondary },
+  stickerPackMetaCol: { minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 3 },
+  stickerPackTitleRow: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 },
+  stickerPackName: { fontSize: 14, fontWeight: 600, color: arkmeTheme.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' },
+  stickerPackBadge: { padding: '2px 7px', borderRadius: 999, fontSize: 11, lineHeight: '15px', background: arkmeTheme.accentSoft, color: arkmeTheme.accent, fontWeight: 500, flex: 'none' },
+  stickerPackDesc: { margin: 0, fontSize: 12, lineHeight: '17px', color: arkmeTheme.secondary, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' },
+  stickerPackPreviewGrid: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 6, padding: 6, borderRadius: 10, background: arkmeTheme.subtle },
+  stickerPackPreviewCell: { aspectRatio: '1', borderRadius: 8, overflow: 'hidden', background: arkmeTheme.layer1, display: 'grid', placeItems: 'center', padding: 4, boxSizing: 'border-box' },
+  stickerPackPreviewImg: { width: '100%', height: '100%', objectFit: 'contain', display: 'block' },
+  stickerPackFooter: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end' },
+  stickerPackActionBtn: { padding: '6px 12px', borderRadius: 8, border: 0, background: arkmeTheme.primaryAction, color: arkmeTheme.onPrimaryAction, fontSize: 12, fontWeight: 600, cursor: 'pointer', font: 'inherit' },
   linkButton: { padding: '5px 7px', border: 0, borderRadius: 7, background: 'transparent', color: arkmeTheme.accent, cursor: 'pointer', font: 'inherit', fontSize: 11 },
   commentButton: { width: 32, height: 32, padding: 0, borderRadius: 6, display: 'grid', placeItems: 'center', border: 0, background: 'transparent', color: arkmeTheme.secondary, cursor: 'pointer' },
   commentButtonActive: { color: arkmeTheme.accent, fontWeight: 600 },
@@ -1040,8 +1059,40 @@ function WorldInteractionPreview({ item, onOpen, teamPreview = false, refreshVer
   return teamPreview ? <div ref={container} style={{ minHeight: 1 }} data-world-team-comments>{content}</div> : content
 }
 
+export function isWorldStickerPackPublication(
+  publication: ArkmeWorldExtensionPublication | undefined,
+): boolean {
+  if (publication === undefined) return false
+  if (publication.artifactKind === 'arkme-sticker-pack') return true
+  return publication.extensionId.startsWith('stk-')
+    && (publication.share?.url.includes('/sticker-pack/') ?? false)
+}
+
+export function worldStickerPackBadgeLabel(
+  packMode: ArkmeWorldExtensionPublication['packMode'],
+  itemCount: number | undefined,
+): string {
+  const modeText = packMode === 'animated'
+    ? tr('动态')
+    : packMode === 'mixed'
+      ? tr('静动混排')
+      : packMode === 'static'
+        ? tr('静态')
+        : ''
+  const count = typeof itemCount === 'number' && Number.isFinite(itemCount) && itemCount > 0
+    ? Math.trunc(itemCount)
+    : undefined
+  if (modeText !== '' && count !== undefined) {
+    return `${modeText} ${String(count)} ${tr('张')}`
+  }
+  if (modeText !== '') return modeText
+  if (count !== undefined) return `${String(count)} ${tr('张')}`
+  return tr('表情包')
+}
+
 export function worldExtensionPublicationTextContent(item: ArkmeWorldFeedItem): string {
   const content = item.textContent.trim()
+  if (isWorldStickerPackPublication(item.extensionPublication)) return content
   const share = item.extensionPublication?.share
   if (share === undefined) return content
   const shareUrl = share.url.trim()
@@ -1049,6 +1100,89 @@ export function worldExtensionPublicationTextContent(item: ArkmeWorldFeedItem): 
   if (content.includes(shareUrl)) return content
   if (content === '') return shareUrl
   return `${content}\n${shareUrl}`
+}
+
+function WorldStickerPackPublicationCard({
+  publication,
+  onOpen,
+}: {
+  publication: ArkmeWorldExtensionPublication
+  onOpen: (packId: string, packVersion?: string) => void
+}) {
+  useArkmeLocale()
+  const packName = publication.name.trim() || tr('未命名表情包')
+  const description = publication.description.trim()
+  const previewRefs = publication.previewRefs
+    .map(url => safeStickerMediaUrl(url))
+    .filter((url): url is string => url !== undefined)
+    .slice(0, 4)
+  const coverUrl = safeStickerMediaUrl(publication.iconRef) ?? previewRefs[0]
+  const badgeText = worldStickerPackBadgeLabel(publication.packMode, publication.itemCount)
+  const packVersion = publication.version.trim() || undefined
+  const openPack = () => {
+    onOpen(publication.extensionId, packVersion)
+  }
+
+  return <section
+    style={styles.stickerPackCard}
+    aria-label={tr('表情包：{v0}', { v0: packName })}
+    data-world-sticker-pack-card={publication.extensionId}
+    onClick={event => {
+      event.stopPropagation()
+      if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
+      openPack()
+    }}
+  >
+    <div style={styles.stickerPackHeader}>
+      <div style={styles.stickerPackCoverWrap}>
+        <ArkmeStickerMedia
+          isAnimated={false}
+          thumbUrl={coverUrl}
+          previewUrl={coverUrl}
+          playAnimation={false}
+          animateOnHover={false}
+          showAnimatedBadge={false}
+          alt={packName}
+          imgStyle={styles.stickerPackCoverImg}
+          imgDataAttrs={{ 'data-world-sticker-pack-cover': publication.extensionId }}
+          fallback={<span style={styles.stickerPackCoverFallback} aria-hidden>{[...packName][0] || '表'}</span>}
+        />
+      </div>
+      <div style={styles.stickerPackMetaCol}>
+        <div style={styles.stickerPackTitleRow}>
+          <span style={styles.stickerPackName} data-world-sticker-pack-name="true">{packName}</span>
+          <span style={styles.stickerPackBadge} data-world-sticker-pack-badge="true">{badgeText}</span>
+        </div>
+        {description !== '' && <p style={styles.stickerPackDesc} data-world-sticker-pack-description="true">{description}</p>}
+      </div>
+    </div>
+    {previewRefs.length > 0 && <div style={styles.stickerPackPreviewGrid} data-world-sticker-pack-previews="true">
+      {previewRefs.map((url, index) => <div key={`${url}:${String(index)}`} style={styles.stickerPackPreviewCell}>
+        <ArkmeStickerMedia
+          isAnimated={false}
+          thumbUrl={url}
+          previewUrl={url}
+          playAnimation={false}
+          animateOnHover={false}
+          showAnimatedBadge={false}
+          alt={tr('{v0} 预览 {v1}', { v0: packName, v1: String(index + 1) })}
+          imgStyle={styles.stickerPackPreviewImg}
+          imgDataAttrs={{ 'data-world-sticker-pack-preview-thumb': String(index) }}
+        />
+      </div>)}
+    </div>}
+    <div style={styles.stickerPackFooter}>
+      <button
+        type="button"
+        style={styles.stickerPackActionBtn}
+        data-world-sticker-pack-open="true"
+        onClick={event => {
+          event.stopPropagation()
+          openPack()
+        }}
+      >{tr('查看整套表情')}</button>
+    </div>
+  </section>
 }
 
 export const WORLD_EXTENSION_SHELF_PREVIEW_LIMIT = 6
@@ -1113,7 +1247,7 @@ export function WorldAuthorAvatar({ item }: { item: ArkmeWorldFeedItem }) {
     : <WorldImage imageRef={item.avatarRef} alt={tr('{v0}的头像', { v0: item.authorName })} avatar />}</span>
 }
 
-export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading, interactionsOpen, onOpenInteractions, onInteractionCreated, onToggleVoiceprint, onInviteVoiceprint, onOpenAuthor, onOpenDetail, selected = false, detail = false, commentsRefreshKey, teamCommentPreview = false, commentPreviewVersion }: {
+export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading, interactionsOpen, onOpenInteractions, onInteractionCreated, onToggleVoiceprint, onInviteVoiceprint, onOpenAuthor, onOpenDetail, onOpenStickerPack, selected = false, detail = false, commentsRefreshKey, teamCommentPreview = false, commentPreviewVersion }: {
   item: ArkmeWorldFeedItem
   playable: boolean
   voiceprintActive: boolean
@@ -1125,6 +1259,7 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
   onInviteVoiceprint?(item: ArkmeWorldFeedItem): void
   onOpenAuthor?(item: ArkmeWorldFeedItem): void
   onOpenDetail?(item: ArkmeWorldFeedItem): void
+  onOpenStickerPack?(packId: string, packVersion?: string): void
   selected?: boolean
   detail?: boolean
   commentsRefreshKey?: object | undefined
@@ -1142,11 +1277,16 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
     else onOpenInteractions(item)
   }
   const interactionsId = interactionRegionId(item.recordRef, detail)
+  const isStickerPackPublication = isWorldStickerPackPublication(item.extensionPublication)
   const textContent = item.extensionPublication === undefined
     ? item.textContent
     : worldExtensionPublicationTextContent(item)
-  const extensionShareUrl = item.extensionPublication?.share?.url.trim() || undefined
-  const extensionShareName = item.extensionPublication?.name.trim() || undefined
+  const extensionShareUrl = isStickerPackPublication
+    ? undefined
+    : item.extensionPublication?.share?.url.trim() || undefined
+  const extensionShareName = isStickerPackPublication
+    ? undefined
+    : item.extensionPublication?.name.trim() || undefined
   const extensionShareLink = extensionShareUrl === undefined
     ? undefined
     : { url: extensionShareUrl, label: extensionShareName ?? ARKME_LINK_FALLBACK_LABEL }
@@ -1207,6 +1347,10 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
       hasMedia={item.imageRefs.length > 0 || item.videoCount > 0 || item.voiceCount > 0}
       {...(extensionShareLink === undefined ? {} : { extensionShareLink })}
     />)}
+    {!item.soundExcerpt && isStickerPackPublication && item.extensionPublication !== undefined && <WorldStickerPackPublicationCard
+      publication={item.extensionPublication}
+      onOpen={(packId, packVersion) => { onOpenStickerPack?.(packId, packVersion) }}
+    />}
     <WorldImageThumbnails item={item} detail={detail} onSelect={setPreviewIndex} />
     {teamCommentPreview && <h3 data-world-feedback-heading style={{ margin: '14px 0 2px', fontSize: 12, fontWeight: 500, color: arkmeTheme.secondary }}>{tr('共同反馈')}</h3>}
     <footer style={styles.cardFooter}>
@@ -1305,7 +1449,7 @@ export function WorldInfiniteScrollTrigger({ scrollRootRef, loading, error, onLo
   </div>
 }
 
-export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, catalogOwnerName, voiceprintPlayableRefs, voiceprintRecordRef, voiceprintLoadingRecordRef, interactionRecordRef, actionMessage, onRefresh, onBackToWorld, onSelectScope, onOpenComposer, onOpenInteractions, onInteractionCreated, onToggleVoiceprint, onInviteVoiceprint, onOpenAuthor, onOpenExtension, onOpenAllExtensions, onLoadMore, onSelectPublicTab, publicGroupsSlot, publicTab, publicContent }: {
+export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, catalogOwnerName, voiceprintPlayableRefs, voiceprintRecordRef, voiceprintLoadingRecordRef, interactionRecordRef, actionMessage, onRefresh, onBackToWorld, onSelectScope, onOpenComposer, onOpenInteractions, onInteractionCreated, onToggleVoiceprint, onInviteVoiceprint, onOpenAuthor, onOpenExtension, onOpenAllExtensions, onOpenStickerPack, onLoadMore, onSelectPublicTab, publicGroupsSlot, publicTab, publicContent }: {
   state: ArkmeWorldViewState
   scope: WorldScope
   onSelectPublicTab?(tab: PublicSocialTab): void
@@ -1331,6 +1475,7 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
   onOpenAuthor?(item: ArkmeWorldFeedItem): void
   onOpenExtension(extensionId: string): void
   onOpenAllExtensions?(ownerUserId: number, ownerName: string): void
+  onOpenStickerPack?(packId: string, packVersion?: string): void
   onLoadMore?(): void
 }) {
   useArkmeLocale()
@@ -1340,6 +1485,7 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
     return () => window.removeEventListener('arkme-world-publications-changed', onRefresh)
   }, [onRefresh])
   const [activity, setActivity] = useState(false), [more, setMore] = useState(false)
+  const [localStickerPackTarget, setLocalStickerPackTarget] = useState<{ packId: string; packVersion?: string }>()
   const detailContext = `${publicTab ?? scope}:${target?.userId ?? ''}:${target && 'contactRef' in target ? target.contactRef : ''}`
   const [detailSelection, setDetailSelection] = useState<{ context: string; item: ArkmeWorldFeedItem }>()
   const selectedDetail = detailSelection?.context === detailContext ? detailSelection.item : undefined
@@ -1361,6 +1507,7 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
     onToggleVoiceprint,
     onInviteVoiceprint,
     onOpenAuthor,
+    onOpenStickerPack,
   })
   cardCallbacksRef.current = {
     onOpenInteractions,
@@ -1368,12 +1515,25 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
     onToggleVoiceprint,
     onInviteVoiceprint,
     onOpenAuthor,
+    onOpenStickerPack,
   }
   const openCardInteractions = useCallback((item: ArkmeWorldFeedItem) => { cardCallbacksRef.current.onOpenInteractions(item) }, [])
   const recordCardInteraction = useCallback((recordRef: string) => { cardCallbacksRef.current.onInteractionCreated?.(recordRef) }, [])
   const toggleCardVoiceprint = useCallback((recordRef: string) => { cardCallbacksRef.current.onToggleVoiceprint(recordRef) }, [])
   const inviteCardVoiceprint = useCallback((item: ArkmeWorldFeedItem) => { cardCallbacksRef.current.onInviteVoiceprint?.(item) }, [])
   const openCardAuthor = useCallback((item: ArkmeWorldFeedItem) => { cardCallbacksRef.current.onOpenAuthor?.(item) }, [])
+  const openCardStickerPack = useCallback((packId: string, packVersion?: string) => {
+    const normalizedPackId = packId.trim()
+    if (normalizedPackId === '') return
+    if (cardCallbacksRef.current.onOpenStickerPack !== undefined) {
+      cardCallbacksRef.current.onOpenStickerPack(normalizedPackId, packVersion)
+      return
+    }
+    setLocalStickerPackTarget({
+      packId: normalizedPackId,
+      ...(packVersion !== undefined && packVersion.trim() !== '' ? { packVersion: packVersion.trim() } : {}),
+    })
+  }, [])
   const bindScrollRoot = useCallback((element: HTMLDivElement | null) => {
     if (element === null && scrollRootRef.current) scrollPositionsRef.current[scrollKey] = scrollRootRef.current.scrollTop
     scrollRootRef.current = element
@@ -1459,6 +1619,7 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
             onToggleVoiceprint={toggleCardVoiceprint}
             onInviteVoiceprint={inviteCardVoiceprint}
             onOpenDetail={openCardDetail}
+            onOpenStickerPack={openCardStickerPack}
             selected={detailItem?.recordRef === item.recordRef}
             {...(onOpenAuthor === undefined ? {} : { onOpenAuthor: openCardAuthor })}
           />)}
@@ -1486,7 +1647,17 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
         voiceprintLoading={voiceprintLoadingRecordRef === detailItem.recordRef} interactionsOpen
         onOpenInteractions={() => {}} onInteractionCreated={() => recordCardInteraction(detailItem.recordRef)}
         onToggleVoiceprint={toggleCardVoiceprint} onInviteVoiceprint={inviteCardVoiceprint}
+        onOpenStickerPack={openCardStickerPack}
         {...(onOpenAuthor ? { onOpenAuthor: openCardAuthor } : {})} />} />}
+    {localStickerPackTarget !== undefined && <ArkmeStickerDetailModal
+      packId={localStickerPackTarget.packId}
+      {...(localStickerPackTarget.packVersion === undefined ? {} : { packVersion: localStickerPackTarget.packVersion })}
+      onClose={() => { setLocalStickerPackTarget(undefined) }}
+      onLaunchWorkshop={context => {
+        setLocalStickerPackTarget(undefined)
+        arkmeStickerPackStore.openWorkshop(context)
+      }}
+    />}
   </>
 }
 

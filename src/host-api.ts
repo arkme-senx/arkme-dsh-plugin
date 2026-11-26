@@ -3510,6 +3510,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'cursor') === '' ? {} : { cursor: stringParam(params, 'cursor') }),
       ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 20) }),
     }, requestSignal)
+    case 'sticker-packs.derivatives.list': return await service.stickerPackDerivativesList({
+      parentPackId: stringParam(params, 'parentPackId') || stringParam(params, 'parent_pack_id'),
+      ...(stringParam(params, 'cursor') === '' ? {} : { cursor: stringParam(params, 'cursor') }),
+      ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 20) }),
+    }, requestSignal)
     case 'sticker-packs.send': {
       const rawMeta = params.stickerMeta !== null && typeof params.stickerMeta === 'object' && !Array.isArray(params.stickerMeta)
         ? params.stickerMeta as Record<string, unknown>

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { create } from 'react-test-renderer'
+import { act, create } from 'react-test-renderer'
 import { describe, expect, it, vi } from 'vitest'
 import {
   appendWorldPublishFiles,
@@ -9,6 +9,7 @@ import {
   cachedWorldImageDataUrl,
   cachedWorldVoiceprintPlayableRefs,
   cachedWorldVoiceprintResolvedRefs,
+  isWorldStickerPackPublication,
   loadWorldImageDataUrl,
   mergeWorldVoiceprintPlayableRefs,
   optimizeWorldPublishImage,
@@ -30,6 +31,7 @@ import {
   worldExtensionShelfPreview,
   worldExtensionPublicationTextContent,
   worldScopeScrollTransition,
+  worldStickerPackBadgeLabel,
   type ArkmeWorldViewState,
   applyWorldAuthorLabels,
   updateWorldViewItem,
@@ -803,5 +805,85 @@ describe('Arkme native World surface', () => {
     expect(markup).toContain('你们曾在世界回应过彼此')
     expect(markup).not.toContain('你们曾经聊过')
     expect(markup).toContain('>让TA知道<')
+  })
+
+  it('renders dedicated sticker pack publication card with mode/count badge, up to 4 static thumbs, and opens sticker pack detail on click', async () => {
+    const stickerPackWorldItem: ArkmeWorldFeedItem = {
+      ...item,
+      recordRef: 'world_sticker_pack_1',
+      headline: '',
+      textContent: '刚刚做完一套打工人橘猫表情包',
+      extendCount: 0,
+      recordType: 'extension_publication',
+      extensionPublication: {
+        extensionId: 'stk-world-cat-01',
+        artifactKind: 'arkme-sticker-pack',
+        version: '1.2.0',
+        name: '打工人橘猫',
+        description: '加班摸鱼必备动态套包',
+        packMode: 'animated',
+        itemCount: 8,
+        iconRef: 'https://cdn.example.com/cat-cover.webp',
+        previewRefs: [
+          'https://cdn.example.com/cat-1.webp',
+          'https://cdn.example.com/cat-2.webp',
+          'https://cdn.example.com/cat-3.webp',
+          'https://cdn.example.com/cat-4.webp',
+          'https://cdn.example.com/cat-5.webp',
+        ],
+        visibility: 'public',
+        desktopRequired: false,
+        publishedAtMillis: item.publishedAtMillis,
+      },
+    }
+
+    expect(isWorldStickerPackPublication(stickerPackWorldItem.extensionPublication)).toBe(true)
+    expect(isWorldStickerPackPublication(extensionPublicationItem.extensionPublication)).toBe(false)
+    expect(worldStickerPackBadgeLabel('animated', 8)).toBe('动态 8 张')
+    expect(worldStickerPackBadgeLabel('static', 6)).toBe('静态 6 张')
+    expect(worldStickerPackBadgeLabel('mixed', 12)).toBe('静动混排 12 张')
+
+    const markup = render({ status: 'success', items: [stickerPackWorldItem] }, new Set())
+    expect(markup).toContain('data-world-sticker-pack-card="stk-world-cat-01"')
+    expect(markup).toContain('data-world-sticker-pack-name="true">打工人橘猫<')
+    expect(markup).toContain('data-world-sticker-pack-badge="true">动态 8 张<')
+    expect(markup).toContain('data-world-sticker-pack-description="true">加班摸鱼必备动态套包<')
+    expect(markup).toContain('>查看整套表情</button>')
+    // Only up to 4 static first-frame preview thumbnails are rendered (5th is capped)
+    expect(markup).toContain('data-world-sticker-pack-preview-thumb="0"')
+    expect(markup).toContain('data-world-sticker-pack-preview-thumb="3"')
+    expect(markup).not.toContain('data-world-sticker-pack-preview-thumb="4"')
+    expect(markup).not.toContain('data-arkme-sticker-playback="playing"')
+    expect(markup).not.toContain('data-arkme-text-link="true"')
+
+    const openedPacks: Array<{ packId: string; packVersion?: string }> = []
+    const openedExtensions: string[] = []
+    const renderer = create(<ArkmeWorldContent
+      state={{ status: 'success', items: [stickerPackWorldItem] }}
+      scope="all"
+      voiceprintPlayableRefs={new Set()}
+      voiceprintRecordRef={undefined}
+      {...actions}
+      onOpenExtension={id => { openedExtensions.push(id) }}
+      onOpenStickerPack={(packId, packVersion) => {
+        openedPacks.push({ packId, ...(packVersion === undefined ? {} : { packVersion }) })
+      }}
+    />)
+
+    const stopPropagation = vi.fn()
+    await act(async () => {
+      renderer.root.findByProps({ 'data-world-sticker-pack-open': 'true' }).props.onClick({ stopPropagation })
+    })
+    await act(async () => {
+      renderer.root.findByProps({ 'data-world-sticker-pack-card': 'stk-world-cat-01' }).props.onClick({ stopPropagation })
+    })
+
+    expect(stopPropagation).toHaveBeenCalledTimes(2)
+    expect(openedExtensions).toEqual([])
+    expect(openedPacks).toEqual([
+      { packId: 'stk-world-cat-01', packVersion: '1.2.0' },
+      { packId: 'stk-world-cat-01', packVersion: '1.2.0' },
+    ])
+    renderer.unmount()
   })
 })

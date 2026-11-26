@@ -3775,6 +3775,7 @@ recordingAnalysisV1: true,
   async stickerPackSubscriptionsList(signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackSubscriptionsListResponse> { return await this.stickerPacks.subscriptionsList(signal) }
   async stickerPackSubscriptionsMutate(request: import('./sticker-pack-contract.js').StickerPackSubscriptionMutateRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackSubscriptionMutateResponse> { return await this.stickerPacks.subscriptionsMutate(request, signal) }
   async stickerPackAuthorList(request: import('./sticker-pack-contract.js').StickerPackAuthorListRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackAuthorListResponse> { return await this.stickerPacks.authorList(request, signal) }
+  async stickerPackDerivativesList(request: import('./sticker-pack-contract.js').StickerPackDerivativesListRequest, signal?: AbortSignal): Promise<import('./sticker-pack-contract.js').StickerPackDerivativesListResponse> { return await this.stickerPacks.listDerivatives(request, signal) }
   async longArticleDetail(sourceRef: string, itemUid: string, signal?: AbortSignal, actionRef?: string): Promise<ArkmeLongArticleDetail> {
     return await this.chat.longArticleDetail(sourceRef, itemUid, signal, actionRef)
   }

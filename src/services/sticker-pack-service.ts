@@ -6,6 +6,8 @@ import {
   type StickerPackAuthorListRequest,
   type StickerPackAuthorListResponse,
   type StickerPackAvailabilityStatus,
+  type StickerPackDerivativesListRequest,
+  type StickerPackDerivativesListResponse,
   type StickerPackDetailRequest,
   type StickerPackDetailResponse,
   type StickerPackMarketListRequest,
@@ -14,6 +16,7 @@ import {
   type StickerPackSubscriptionMutateRequest,
   type StickerPackSubscriptionMutateResponse,
   type StickerPackSubscriptionsListResponse,
+  type StickerPackSummary,
   type StickerPackVisibilityUpdateRequest,
   type StickerPackVisibilityUpdateResponse,
 } from '../sticker-pack-contract.js'
@@ -257,6 +260,84 @@ export class StickerPackService {
       items: Array.isArray(raw.items) ? raw.items : [],
       ...(typeof raw.next_cursor === 'string' && raw.next_cursor !== '' ? { next_cursor: raw.next_cursor } : {}),
       has_more: raw.has_more === true,
+    }
+  }
+
+  async listDerivatives(
+    request: StickerPackDerivativesListRequest,
+    signal?: AbortSignal,
+  ): Promise<StickerPackDerivativesListResponse> {
+    const parentPackId = trimmed(request.parentPackId)
+    if (parentPackId === '') {
+      throw new ArkmePluginError('sticker-pack-id-required', '表情包 ID 不能为空', false, 400)
+    }
+    const cursor = trimmed(request.cursor)
+    const limit = typeof request.limit === 'number' && Number.isFinite(request.limit)
+      ? Math.max(1, Math.min(40, Math.trunc(request.limit)))
+      : 20
+
+    interface RawStickerPackDerivativesListResponse {
+      parent_pack_id?: unknown
+      parentPackId?: unknown
+      items?: unknown
+      next_cursor?: unknown
+      nextCursor?: unknown
+      has_more?: unknown
+      hasMore?: unknown
+      total_count?: unknown
+      totalCount?: unknown
+    }
+
+    const raw = await this.runtime.stickerPackPost<RawStickerPackDerivativesListResponse>(
+      '/api/v1/sticker-packs/derivatives/list',
+      {
+        parent_pack_id: parentPackId,
+        ...(cursor === '' ? {} : { cursor }),
+        limit,
+      },
+      signal,
+      { lane: 'interactive-read' },
+    )
+
+    const rawItems = Array.isArray(raw?.items) ? raw.items : []
+    const items: StickerPackSummary[] = rawItems.filter(
+      (entry): entry is StickerPackSummary =>
+        entry !== null
+        && typeof entry === 'object'
+        && !Array.isArray(entry)
+        && typeof (entry as { pack_id?: unknown }).pack_id === 'string'
+        && (entry as { pack_id: string }).pack_id.trim() !== '',
+    )
+    const responseParentPackId = trimmed(
+      typeof raw?.parent_pack_id === 'string'
+        ? raw.parent_pack_id
+        : typeof raw?.parentPackId === 'string'
+          ? raw.parentPackId
+          : undefined,
+    ) || parentPackId
+    const nextCursor = trimmed(
+      typeof raw?.next_cursor === 'string'
+        ? raw.next_cursor
+        : typeof raw?.nextCursor === 'string'
+          ? raw.nextCursor
+          : undefined,
+    )
+    const hasMore = raw?.has_more === true || raw?.hasMore === true
+    const rawTotal = typeof raw?.total_count === 'number' && Number.isFinite(raw.total_count)
+      ? raw.total_count
+      : typeof raw?.totalCount === 'number' && Number.isFinite(raw.totalCount)
+        ? raw.totalCount
+        : undefined
+    const totalCount = rawTotal !== undefined && rawTotal >= 0
+      ? Math.max(items.length, Math.trunc(rawTotal))
+      : items.length
+
+    return {
+      parentPackId: responseParentPackId,
+      items,
+      ...(nextCursor === '' ? {} : { nextCursor }),
+      hasMore,
+      totalCount,
     }
   }
 }
