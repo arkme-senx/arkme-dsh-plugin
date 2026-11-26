@@ -370,8 +370,39 @@ function renderStandaloneShellHtml(
       .map(chunk => `  <link rel="modulepreload" href="/arkme-standalone/standalone-chunks/${chunk}" />`)
       .join('\n') + '\n'
     : ''
-  const bootThemeStyle = `<style>html,body,#arkme-standalone-root{margin:0;padding:0;width:100%;height:100%;background:var(--dsw-alias-bg-base,#ffffff);color:var(--dsw-alias-label-primary,#17191c);}@media(prefers-color-scheme:dark){html:not([data-arkme-boot-theme="light"]),html:not([data-arkme-boot-theme="light"]) body,html:not([data-arkme-boot-theme="light"]) #arkme-standalone-root{background:var(--dsw-alias-bg-base,#15171b);color:var(--dsw-alias-label-primary,#eceff4);}}html[data-arkme-boot-theme="dark"],html[data-arkme-boot-theme="dark"] body,html[data-arkme-boot-theme="dark"] #arkme-standalone-root{background:var(--dsw-alias-bg-base,#15171b);color:var(--dsw-alias-label-primary,#eceff4);}</style>`
-  const bootThemeScript = `<script>(function(){try{var p=localStorage.getItem('dsh:theme');var d=p==='dark'||(p!=='light'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-arkme-boot-theme',d?'dark':'light');document.documentElement.style.colorScheme=d?'dark':'light';}catch(e){}})();</script>`
+  const desktopSkeletonCss = webMode
+    ? ''
+    : `
+    html[data-arkme-boot-minimal="1"] #arkme-standalone-boot-skeleton .arkme-preboot-chrome{display:none;}
+    .arkme-preboot-rail{width:64px;flex:0 0 64px;background:var(--arkme-preboot-surface);border-right:1px solid var(--arkme-preboot-border);display:flex;flex-direction:column;align-items:center;padding:52px 12px 16px;gap:14px;box-sizing:border-box;}
+    .arkme-preboot-list{width:280px;flex:0 0 280px;background:var(--arkme-preboot-bg);border-right:1px solid var(--arkme-preboot-border);padding:20px 16px;display:flex;flex-direction:column;gap:14px;box-sizing:border-box;}
+    .arkme-preboot-bar{height:12px;border-radius:6px;background:var(--arkme-preboot-bar);animation:arkmePrebootPulse 1.4s ease-in-out infinite;}
+    .arkme-preboot-bar-soft{height:10px;border-radius:5px;background:var(--arkme-preboot-bar-soft);animation:arkmePrebootPulse 1.4s ease-in-out infinite;}
+    .arkme-preboot-row{display:flex;align-items:center;gap:10px;padding:6px 0;}
+    .arkme-preboot-avatar{width:36px;height:36px;border-radius:50%;flex:0 0 36px;background:var(--arkme-preboot-bar);}
+    .arkme-preboot-lines{flex:1;display:flex;flex-direction:column;gap:7px;}
+    @keyframes arkmePrebootPulse{0%,100%{opacity:.55;}50%{opacity:1;}}`
+  const bootThemeStyle = `<style>
+    :root{--arkme-preboot-bg:#ffffff;--arkme-preboot-surface:#f6f7f9;--arkme-preboot-panel:#ffffff;--arkme-preboot-border:rgba(15,23,42,.08);--arkme-preboot-bar:rgba(15,23,42,.08);--arkme-preboot-bar-soft:rgba(15,23,42,.05);--arkme-preboot-text:#17191c;--arkme-preboot-muted:#64748b;--arkme-preboot-accent:#2563eb;}
+    @media(prefers-color-scheme:dark){html:not([data-arkme-boot-theme="light"]){--arkme-preboot-bg:#15171b;--arkme-preboot-surface:#1a1d23;--arkme-preboot-panel:#1f232b;--arkme-preboot-border:rgba(255,255,255,.08);--arkme-preboot-bar:rgba(255,255,255,.11);--arkme-preboot-bar-soft:rgba(255,255,255,.06);--arkme-preboot-text:#eceff4;--arkme-preboot-muted:#94a3b8;--arkme-preboot-accent:#60a5fa;}}
+    html[data-arkme-boot-theme="dark"]{--arkme-preboot-bg:#15171b;--arkme-preboot-surface:#1a1d23;--arkme-preboot-panel:#1f232b;--arkme-preboot-border:rgba(255,255,255,.08);--arkme-preboot-bar:rgba(255,255,255,.11);--arkme-preboot-bar-soft:rgba(255,255,255,.06);--arkme-preboot-text:#eceff4;--arkme-preboot-muted:#94a3b8;--arkme-preboot-accent:#60a5fa;}
+    html,body,#arkme-standalone-root{margin:0;padding:0;width:100%;height:100%;background:var(--dsw-alias-bg-base,var(--arkme-preboot-bg));color:var(--dsw-alias-label-primary,var(--arkme-preboot-text));font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+    html[data-arkme-boot-theme="dark"],html[data-arkme-boot-theme="dark"] body,html[data-arkme-boot-theme="dark"] #arkme-standalone-root{background:var(--dsw-alias-bg-base,#15171b);color:var(--dsw-alias-label-primary,#eceff4);}
+    @media(prefers-color-scheme:dark){html:not([data-arkme-boot-theme="light"]),html:not([data-arkme-boot-theme="light"]) body,html:not([data-arkme-boot-theme="light"]) #arkme-standalone-root{background:var(--dsw-alias-bg-base,#15171b);color:var(--dsw-alias-label-primary,#eceff4);}}
+    #arkme-standalone-boot-skeleton{width:100%;height:100%;box-sizing:border-box;display:flex;background:var(--arkme-preboot-bg);color:var(--arkme-preboot-text);}${desktopSkeletonCss}
+    .arkme-preboot-main{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;box-sizing:border-box;}
+    .arkme-preboot-dot{width:34px;height:34px;border-radius:10px;background:var(--arkme-preboot-bar);}
+    .arkme-preboot-status{font-size:13px;color:var(--arkme-preboot-muted);letter-spacing:.01em;}
+    .arkme-preboot-error-card{max-width:420px;width:100%;padding:24px 28px;border-radius:14px;border:1px solid var(--arkme-preboot-border);background:var(--arkme-preboot-panel);box-sizing:border-box;display:flex;flex-direction:column;gap:12px;text-align:center;align-items:center;}
+    .arkme-preboot-title{font-size:16px;font-weight:600;color:var(--arkme-preboot-text);margin:0;}
+    .arkme-preboot-detail{font-size:13px;line-height:1.5;color:var(--arkme-preboot-muted);margin:0;word-break:break-word;}
+    .arkme-preboot-btn{margin-top:4px;padding:8px 18px;border-radius:8px;border:none;background:var(--arkme-preboot-accent);color:#ffffff;font-size:13px;font-weight:500;cursor:pointer;}
+  </style>`
+  const bootThemeScript = `<script>(function(){try{var p=localStorage.getItem('dsh:theme');var d=p==='dark'||(p!=='light'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-arkme-boot-theme',d?'dark':'light');document.documentElement.style.colorScheme=d?'dark':'light';if(/[?&](arkmeScreenshot|arkmeConversation|arkmeLongArticle)=1(?:&|$)/.test(window.location.search)){document.documentElement.setAttribute('data-arkme-boot-minimal','1');}}catch(e){}})();</script>`
+  const bootSkeletonHtml = webMode
+    ? `<div id="arkme-standalone-boot-skeleton" data-arkme-boot-skeleton="true" role="status" aria-live="polite"><div class="arkme-preboot-main"><div class="arkme-preboot-dot"></div><div class="arkme-preboot-status">正在打开即我…</div></div></div>`
+    : `<div id="arkme-standalone-boot-skeleton" data-arkme-boot-skeleton="true" role="status" aria-live="polite"><div class="arkme-preboot-rail arkme-preboot-chrome"><div class="arkme-preboot-dot"></div><div class="arkme-preboot-dot"></div><div class="arkme-preboot-dot"></div></div><div class="arkme-preboot-list arkme-preboot-chrome"><div class="arkme-preboot-bar" style="width:48%"></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:62%"></div><div class="arkme-preboot-bar-soft" style="width:86%"></div></div></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:54%"></div><div class="arkme-preboot-bar-soft" style="width:78%"></div></div></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:68%"></div><div class="arkme-preboot-bar-soft" style="width:72%"></div></div></div></div><div class="arkme-preboot-main"><div class="arkme-preboot-status">正在打开即我…</div></div></div>`
+  const bootWatchdogScript = `<script>(function(){var shown=false;function cleanup(){window.removeEventListener('error',onErr,true);window.removeEventListener('unhandledrejection',onRej);clearTimeout(timer);}function fail(msg){var host=document.getElementById('arkme-standalone-boot-skeleton');if(!host||shown){cleanup();return;}shown=true;cleanup();host.textContent='';var wrap=document.createElement('div');wrap.className='arkme-preboot-main';var card=document.createElement('div');card.className='arkme-preboot-error-card';card.setAttribute('data-arkme-boot-error','true');var h=document.createElement('h2');h.className='arkme-preboot-title';h.textContent='即我界面加载异常';var p=document.createElement('p');p.className='arkme-preboot-detail';p.textContent=String(msg||'界面初始化失败，请点击重新加载。').slice(0,240);var btn=document.createElement('button');btn.type='button';btn.className='arkme-preboot-btn';btn.textContent='重新加载';btn.onclick=function(){window.location.reload();};card.appendChild(h);card.appendChild(p);card.appendChild(btn);wrap.appendChild(card);host.appendChild(wrap);}function onErr(ev){if(!document.getElementById('arkme-standalone-boot-skeleton')){cleanup();return;}var t=ev&&ev.target;if(t&&t.tagName==='SCRIPT'){fail('界面核心脚本加载失败，请点击重新加载。');return;}if(ev&&ev.message){fail(ev.message);}}function onRej(ev){if(!document.getElementById('arkme-standalone-boot-skeleton')){cleanup();return;}var r=ev&&ev.reason;fail((r&&r.message)?r.message:String(r||'界面初始化异常'));}var timer=setTimeout(function(){fail('界面启动超时，请点击重新加载。');},15000);window.__arkmeBootFail=fail;window.__arkmeBootCleanup=cleanup;window.addEventListener('error',onErr,true);window.addEventListener('unhandledrejection',onRej);})();</script>`
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -383,8 +414,9 @@ function renderStandaloneShellHtml(
   ${hasCss ? '<link rel="stylesheet" href="/arkme-standalone/shell.css" />' : ''}
 ${preloadLinks}</head>
 <body>
-  <div id="arkme-standalone-root"></div>
-${webModeScript}  <script type="module" src="/arkme-standalone/shell.js"></script>
+  <div id="arkme-standalone-root">${bootSkeletonHtml}</div>
+${webModeScript}  ${bootWatchdogScript}
+  <script type="module" src="/arkme-standalone/shell.js"></script>
 </body>
 </html>
 `
@@ -1553,10 +1585,27 @@ export function parseStandaloneCoreCliArgs(
   return result
 }
 
+function isBrokenStdioStreamError(error: unknown): boolean {
+  const code = error !== null && typeof error === 'object' && 'code' in error
+    ? (error as NodeJS.ErrnoException).code
+    : undefined
+  return code === 'EIO' || code === 'EPIPE' || code === 'EBADF' || code === 'ERR_STREAM_DESTROYED' || code === 'ERR_STREAM_WRITE_AFTER_END'
+}
+
+function installBrokenStdioErrorGuard(): void {
+  const handleStreamError = (error: NodeJS.ErrnoException): void => {
+    if (isBrokenStdioStreamError(error)) return
+    throw error
+  }
+  process.stdout?.on('error', handleStreamError)
+  process.stderr?.on('error', handleStreamError)
+}
+
 const isEntrypoint = process.argv[1] !== undefined
   && fileURLToPath(import.meta.url) === process.argv[1]
 
 if (isEntrypoint) {
+  installBrokenStdioErrorGuard()
   const cliOptions = parseStandaloneCoreCliArgs(process.argv.slice(2), process.env)
   if (cliOptions.webMode && !process.env.ARKME_WEB_COOKIE_SECRET?.trim()) {
     process.stderr.write('[arkme-web] 未配置 ARKME_WEB_COOKIE_SECRET，本次使用随机临时密钥（重启后浏览器需重新登录）。\n')
