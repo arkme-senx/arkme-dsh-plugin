@@ -438,6 +438,7 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
   const mediaUrl = useArkmeMediaUrl()
   const mediaAccess=useContext(ArkmeMediaAccessContext)
   const [imageDimensions, setImageDimensions] = useState<ReadonlyMap<string, GalleryImageDimensions>>(() => new Map())
+  const [failedThumbnails, setFailedThumbnails] = useState<ReadonlySet<string>>(() => new Set())
   const imageSize = (block: ArkmeContentBlock) => {
     const key = mediaUrl(block) ?? arkmeContentMediaUrl(block)
     return block.imageDimensions ?? imageDimensions.get(key) ?? galleryImageDimensions(key)
@@ -472,9 +473,14 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
       if (failure !== undefined && !uploadingPhoto) return <VisualMediaFallback key={tileKey} block={block} failure={failure} style={tileStyle} onRetry={() => { onRetry(block) }} onOpenAsFile={() => { onOpenAsFile(block) }} />
       const dimensions = block.kind === 'image' ? imageSize(block) : undefined
       const longImage = dimensions !== undefined && isLongGalleryImage(dimensions)
-      const resolvedUrl = mediaUrl(block) ?? (block.thumbnailRef && !block.localFileRef
-        ? `${mediaRoute}?ref=${encodeURIComponent(block.thumbnailRef)}` : undefined)
-      const src = mediaAttemptUrl(block, retryVersions.get(block.mediaRef) ?? 0, resolvedUrl)
+      const attempt = retryVersions.get(block.mediaRef) ?? 0
+      const customMediaUrl = mediaUrl(block)
+      const thumbnailKey = block.thumbnailRef !== undefined ? `${block.mediaRef}\0${block.thumbnailRef}\0${String(attempt)}` : undefined
+      const useThumbnail = customMediaUrl === undefined && block.thumbnailRef !== undefined && !block.localFileRef
+        && (thumbnailKey === undefined || !failedThumbnails.has(thumbnailKey))
+      const resolvedUrl = customMediaUrl ?? (useThumbnail
+        ? `${mediaRoute}?ref=${encodeURIComponent(block.thumbnailRef!)}` : undefined)
+      const src = mediaAttemptUrl(block, attempt, resolvedUrl)
       if (block.kind === 'image' && src === '' && !uploadingPhoto) return <VisualMediaFallback key={tileKey} block={block} failure="retryable" style={tileStyle} onRetry={() => { onRetry(block) }} onOpenAsFile={() => { onOpenAsFile(block) }} />
       const imageProps={src,alt:block.fileName,loading:'lazy' as const,style:{...styles.mediaImage,objectFit:singleImage?'scale-down' as const:dimensions===undefined||longImage?'contain' as const:'cover' as const,
         visibility:mediaAccess===undefined&&singleImage&&dimensions===undefined?'hidden' as const:undefined},
@@ -487,7 +493,13 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
             if(existing?.width===value.width&&existing.height===value.height)return current
             return new Map(current).set(dimensionsKey,value)
           })
-        },onError:()=>{onFailure(block,arkmeCanInlineLocalFile(block.mimeType,block.fileName)?'retryable':'unsupported')}}
+        },onError:()=>{
+          if (useThumbnail && thumbnailKey !== undefined && block.mediaRef !== '') {
+            setFailedThumbnails(current => current.has(thumbnailKey) ? current : new Set(current).add(thumbnailKey))
+            return
+          }
+          onFailure(block,arkmeCanInlineLocalFile(block.mimeType,block.fileName)?'retryable':'unsupported')
+        }}
       const photoPlaceholder = uploadingPhoto && (pendingPhoto || failure !== undefined || src === '')
       return <button
         key={tileKey}
