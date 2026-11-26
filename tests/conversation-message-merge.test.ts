@@ -97,6 +97,22 @@ describe('conversation message merge ownership', () => {
     expect(conversationMessageRenderKey(rows.find(item => item.timelineEventId === 'event:local')!)).toBe('message:local')
   })
 
+  it('keeps a send pending when a refresh contains only a different occurrence of the same record', () => {
+    const owner = new ArkmeConversationMessageMergeOwner()
+    const local = owner.begin(source, pending(), 'relation:local')
+    const other = { ...canonical(), timelineEventId: 'other-event', timelineOrderTie: 'other-relation' }
+    let rows = owner.merge(source, [other], Date.now(), [local], page([other]))
+    expect(rows).toHaveLength(2)
+    expect(unifiedTimelineSendOverlay(page([other]), rows).map(item => [conversationMessageRenderKey(item), item.status]))
+      .toEqual([[conversationMessageRenderKey(local), 0]])
+    rows = owner.fail(source, 'local', 'offline', true, rows)
+    expect(conversationMessageSendFailure(rows.find(item => !item.timelineEventId)!)).toMatchObject({ state: 'uncertain' })
+    rows = owner.merge(source, [other, canonical()], Date.now(), rows)
+    expect(rows).toHaveLength(2)
+    expect(conversationMessageRenderKey(rows.find(item => item.timelineEventId === 'other-event')!)).toBe('message:other-event')
+    expect(conversationMessageRenderKey(rows.find(item => item.timelineEventId === 'event:local')!)).toBe('message:local')
+  })
+
   it('does not revive an explicitly removed local send or an omission proven by complete coverage', () => {
     const owner = new ArkmeConversationMessageMergeOwner()
     const local = owner.begin(source, pending(), 'relation:local')

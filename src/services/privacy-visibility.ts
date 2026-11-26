@@ -51,12 +51,21 @@ export class ArkmePrivacyVisibilityService {
     if (cached !== undefined && cached.expiresAtMillis > Date.now()) return cached.lockedRecordUids
     const existing = this.inFlight.get(session.userId)
     if (existing !== undefined) return await existing
-    const request = this.loadLockedRecordUids(session, signal).finally(() => { this.inFlight.delete(session.userId) })
+    const request = this.loadLockedRecordUids(session, signal).then(locked => {
+      if (this.inFlight.get(session.userId) !== request) throw new ArkmePluginError('privacy-snapshot-changed', '隐私状态已变化，请重新读取', true, 409)
+      this.runtime.stateStore.selfFeed?.updateLocks(this.runtime.config.environment, session.userId, locked)
+      this.cache.set(session.userId, { lockedRecordUids: locked, expiresAtMillis: Date.now() + PRIVACY_SNAPSHOT_TTL_MS })
+      return locked
+    }).finally(() => { if (this.inFlight.get(session.userId) === request) this.inFlight.delete(session.userId) })
     this.inFlight.set(session.userId, request)
     return await request
   }
 
+  knownLocks(userId: number): ReadonlySet<string> | undefined { return this.cache.get(userId)?.lockedRecordUids }
+
   clear(userId?: number): void {
+    if (userId === undefined) this.inFlight.clear()
+    else this.inFlight.delete(userId)
     if (userId === undefined) this.cache.clear()
     else this.cache.delete(userId)
   }
@@ -78,13 +87,16 @@ export class ArkmePrivacyVisibilityService {
         signal,
         { lane: 'interactive-read' },
       )
-      for (const raw of Array.isArray(data.items) ? data.items : []) {
+      if (!Array.isArray(data.items) || typeof data.has_more !== 'boolean') {
+        throw new ArkmePluginError('privacy-visibility-snapshot-invalid', '隐私锁快记状态不完整，已停止显示快记', true, 502)
+      }
+      for (const raw of data.items) {
         const item = objectValue(raw)
         const recordUid = stringValue(item.record_uid).trim()
-        if (recordUid === '') continue
-        if (integerLikeValue(item.lock_state) === 1 || integerLikeValue(item.content_access_state) === CONTENT_ACCESS_PROTECTED) {
-          locked.add(recordUid)
-        }
+        // The owner enumerates locked UIDs only. An unidentifiable entry
+        // invalidates the snapshot; publishing it would unlock old local data.
+        if (!recordUid) throw new ArkmePluginError('privacy-visibility-snapshot-invalid', '隐私锁快记状态不完整，已停止显示快记', true, 502)
+        locked.add(recordUid)
       }
       if (data.has_more !== true) {
         complete = true
@@ -101,8 +113,6 @@ export class ArkmePrivacyVisibilityService {
     if (!complete) {
       throw new ArkmePluginError('privacy-visibility-snapshot-incomplete', '隐私锁快记过多，已停止显示快记', true, 502)
     }
-    const immutable = new Set(locked)
-    this.cache.set(session.userId, { lockedRecordUids: immutable, expiresAtMillis: Date.now() + PRIVACY_SNAPSHOT_TTL_MS })
-    return immutable
+    return locked
   }
 }

@@ -305,3 +305,38 @@ it('reclaims an existing oversized coverage cache on open and keeps its recent a
     expect(store.read('scope', '', undefined, true)?.unified?.events[0]).toMatchObject({ text: 'new arrival' })
   } finally { store.close() }
 }, 30_000)
+
+it('persists a whole-chat denial with only foreground windows and fences late writes across restart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkme scope denial ')); directories.push(dir)
+  let store = new UnifiedTimelineCache(dir)
+  try {
+    store.write('group', 'initial', page('before denial'), { latest: true })
+    store.write('group', 'older', page('history'))
+    store.write('other', 'initial', page('unrelated'))
+    const late = store.reserve()
+    store.denyScope('group')
+    store.close(); store = new UnifiedTimelineCache(dir)
+    expect(store.read('group', '', undefined, true)).toBeUndefined()
+    expect(store.read('group', 'older')).toBeUndefined()
+    expect(store.write('group', 'late', page('old grant'), { ticket: late })).toBe(false)
+    expect(store.read('other', 'initial')?.unified?.events).toMatchObject([{ text: 'unrelated' }])
+    expect(store.write('group', 'current', page('rejoined'), { latest: true, ticket: store.reserve() })).toBe(true)
+    expect(store.read('group', '', undefined, true)?.unified?.events).toMatchObject([{ text: 'rejoined' }])
+  } finally { store.close() }
+})
+it('keeps a cutoff for in-flight writes when compacting window-only conversation fences', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkme scope cutoff ')); directories.push(dir)
+  const store = new UnifiedTimelineCache(dir)
+  try {
+    const old = store.reserve()
+    store.denyScope('original')
+    for (let i = 0; i < 1024; i++) store.denyScope(`newer-${i}`)
+    const db = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
+    try {
+      expect(db.prepare('SELECT COUNT(*) AS n FROM scopes').get()?.n).toBe(1024)
+      expect(db.prepare('SELECT fence FROM scopes WHERE scope=?').get('original')).toBeUndefined()
+    } finally { db.close() }
+    expect(store.write('original', 'late', page(), { ticket: old })).toBe(false)
+    expect(store.write('original', 'current', page())).toBe(true)
+  } finally { store.close() }
+})

@@ -1,3 +1,4 @@
+import { ChatReadRecovery } from '../chat-read-recovery.js'
 import { ConversationRecallOwner, recallChatCodec, recallUnavailableError } from './conversation-recall-service.js'
 import type { RecallCommand } from '../conversation-recall.js'
 import { projectRecordingShare } from './recording-share.js'
@@ -125,7 +126,7 @@ import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
 import { arkmeRecordCaptureContextPayload, RecordService } from './record-service.js'
 import type { ArkmeRelatedQuickNoteSourceLocator } from './related-quick-note-service.js'
-import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, type ArkmeRemoteRequestOptions } from './service.js'
+import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type ArkmeRemoteRequestOptions } from './service.js'
 import { arkmeMentionMetadataFromRecord, arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
 import { arkmeRichBackgroundSound, arkmeBackgroundSoundContent } from '../record-background-sound.js'
 import { arkmeHashTagContentPayload, arkmeHashTagPayload } from '../hashtag.js'
@@ -1427,6 +1428,7 @@ function timelineSenderBotUid(relation: Record<string, unknown>): string {
 }
 
 export class ChatService {
+  readonly readRecovery?: ChatReadRecovery<ArkmeSourceReadResult>
   readonly memberEvents: MemberEventService
   private favoriteStickerMutationTail: Promise<void> = Promise.resolve()
 
@@ -1469,6 +1471,17 @@ export class ChatService {
     private readonly senderProfiles: BotDisplayProfilesReader = new RuntimeBotDisplayProfilesReader(runtime, bot),
     private readonly forwardToTeam?: (input: import('./team-message-forward-service.js').RecordTeamForwardInput, signal?: AbortSignal) => Promise<ArkmeSourceSendResult>,
   ) {
+    if (runtime.stateStore.chatReadIntents) {
+      this.readRecovery = new ChatReadRecovery(runtime.stateStore.chatReadIntents, async () => {
+        const session = await runtime.accountScopedSession()
+        return session ? `${runtime.config.environment}:${session.userId}` : undefined
+      }, async (intent, signal) => {
+        const session = await runtime.requireSession()
+        if (`${runtime.config.environment}:${session.userId}` !== intent.scope) throw new ArkmePluginError('source-read-account-changed', '账号已切换', false, 409)
+        const sourceRef = await source.sealSourceRef(session.userId, intent.kind, intent.chatUid, intent.kind === 'group_chat' ? '群聊' : '私聊')
+        return this.advanceChatReadCursor(sourceRef, intent.chatUid, intent.readSequence, session, signal, intent)
+      })
+    }
     this.memberEvents = new MemberEventService(runtime, source, profile, (userId, options) => this.openPrivateChatFromUser(userId, options))
   }
 
@@ -2579,6 +2592,11 @@ export class ChatService {
             session,
             options.signal,
           )
+          // A damaged/partial upstream envelope cannot establish an empty home window.
+          if (!Array.isArray(data.items) || typeof data.has_more !== 'boolean'
+            || data.items.some(row => !this.record.recordUid(row))) {
+            throw new ArkmePluginError('self-feed-response-incomplete', '发给自己记录未读取完整，请重试', true, 502)
+          }
           const rows = listValue(data.items)
           let filtered = false
           for (const raw of rows) {
@@ -6099,6 +6117,13 @@ nextPublic = next
       if (!Number.isSafeInteger(readSequence) || readSequence <= 0) {
         throw new ArkmePluginError('source-read-sequence-invalid', '聊天已读游标无效', false)
       }
+      options.signal?.throwIfAborted()
+      if (this.readRecovery && !source.groupDelegation) {
+        const result = await waitForSharedRequest(this.readRecovery.submit({ scope: `${this.runtime.config.environment}:${session.userId}`,
+          chatUid: source.ownerRef, kind: source.kind }, readSequence, (intent, signal) =>
+          this.advanceChatReadCursor(sourceRef, source.ownerRef, intent.readSequence, session, signal, intent)), options.signal)
+        return { ...result, sourceRef }
+      }
       return await this.advanceChatReadCursor(sourceRef, source.ownerRef, readSequence, session, options.signal)
     }
 
@@ -6108,6 +6133,7 @@ nextPublic = next
     readSequence: number,
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
+    identity?: { readAt: number; ackId: string },
   ): Promise<ArkmeSourceReadResult> {
       if (!Number.isSafeInteger(readSequence) || readSequence <= 0) {
         throw new ArkmePluginError('source-read-sequence-invalid', '聊天已读游标无效', false)
@@ -6121,13 +6147,14 @@ nextPublic = next
           {
             chat_session_uid: chatSessionUid,
             read_seq: readSequence,
-            read_at: Date.now(),
-            client_ack_id: randomUUID(),
+            read_at: identity?.readAt ?? Date.now(),
+            client_ack_id: identity?.ackId ?? randomUUID(),
             reason: 'arkme_dsh_open_chat',
           },
           session,
           signal,
         )
+        signal?.throwIfAborted()
         const responseSessionUid = stringValue(data.chat_session_uid).trim()
         const responseUserId = numberValue(data.user_id)
         const snapshot = objectValue(data.unread_snapshot)
@@ -6143,6 +6170,11 @@ nextPublic = next
           || !Number.isSafeInteger(unreadCount) || unreadCount < 0) {
           throw new ArkmePluginError('source-read-ack-invalid', '聊天已读响应不完整', true, 502)
         }
+        const sourceKey = await this.source.chatDirectorySourceKey(session.userId, chatSessionUid)
+        if (identity && (await this.runtime.accountScopedSession())?.userId !== session.userId) {
+          throw new ArkmePluginError('source-read-account-changed', '账号已切换', false, 409)
+        }
+        signal?.throwIfAborted()
         const cacheKey = `${String(session.userId)}:${chatSessionUid}`
         const cached = this.source.cachedChatSourceByKey(cacheKey)
         if (cached !== undefined) {
@@ -6159,7 +6191,7 @@ nextPublic = next
           revision: this.realtime.nextChatClientRevision(),
           sourceRef,
           ...(source.kind === 'private_chat' || source.kind === 'group_chat' ? { sourceKind: source.kind } : {}),
-          sourceKey: await this.source.chatDirectorySourceKey(session.userId, chatSessionUid),
+          sourceKey,
           effectiveReadSequence,
           unreadCount,
           latestSequence: sessionLastSequence,

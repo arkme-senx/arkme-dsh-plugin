@@ -701,8 +701,16 @@ export class ArkmeStateStore {
   async deleteOfflineContextJournal(scope:string,id:string,fingerprint:string):Promise<void> {
     await this.update(state=>{const entries=offlineContextJournalScope(state,scope);if(entries[id]?.fingerprint===fingerprint)delete entries[id]})
   }
-  async listPending(userId: number): Promise<ArkmePendingWrite[]> {
-    return await this.read(state => [...(state.pendingByUser[String(userId)] ?? [])])
+  async listPending(userId: number, page?: { limit: number; before: import('./self-feed-cursor.js').SelfFeedBoundary | undefined }): Promise<ArkmePendingWrite[]> {
+    return await this.read(state => {
+      const items = [...(state.pendingByUser[String(userId)] ?? [])]
+      if (!page) return items
+      const boundary = page.before
+      return items.filter(item => !boundary || item.sendAtMillis < boundary.sendAtMillis
+        || item.sendAtMillis === boundary.sendAtMillis && item.recordUid < boundary.itemUid)
+        .sort((a,b) => b.sendAtMillis - a.sendAtMillis || Buffer.compare(Buffer.from(b.recordUid), Buffer.from(a.recordUid)))
+        .slice(0, Math.max(1, Math.min(page.limit, 101)))
+    })
   }
 
   async putPending(userId: number, pending: ArkmePendingWrite): Promise<void> {

@@ -1169,7 +1169,8 @@ describe('RecordService', () => {
     const stateStore = {
       async cachePage(_userId: number, page: unknown) { cachedPage = page },
     } as StateStore
-    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ code: 0, data: {
+    const fetchImpl = vi.fn(async (url) => new Response(JSON.stringify({ code: 0, data:
+      String(url).endsWith('/api/v1/records/privacy/visibility-snapshot') ? { items: [], has_more: false } : {
       items: [{
         record_uid: 'dsh-input-1',
         send_at: 200,

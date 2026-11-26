@@ -1714,6 +1714,7 @@ recordingAnalysisV1?: true
     offlineContextV1?:true
     unifiedChatTimeline?: true
     durableChatTimeline?: true
+    durableChatReadCursor?: true
     accountMessageSync?: true
     sourceTimeline: true
     /** Forward snapshots include typed transcripts and account-bound attachment references. */
@@ -2247,6 +2248,9 @@ export interface ArkmeTimelineMentionTarget {
 }
 
 export interface ArkmeTimelineItem {
+  /** Local delivery evidence for an item presented from the personal outbox. */
+  localState?: NonNullable<ArkmeSelfRecordItem['localState']>
+  lastError?: string
   thoughtReply?: import('./thought-reply.js').ArkmeThoughtReplySnapshot
   privateThoughtReplyRef?: string
   privateThoughtReply?: boolean

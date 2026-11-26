@@ -5,7 +5,9 @@ import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import type { ArkmeArkoHistoryItem, ArkmeArkoHistoryPage, ArkmeSourceItem, ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
 import type { DshAccountSession, DshAccountSessionHistory, DshAccountSessionPage, DshAccountSessionCursor, DshSessionHistoryCursor } from '../dsh-remote/account-session-types.js'
 import type { DshRemoteTimelineNode } from '../dsh-remote/types.js'
-import { callArkme } from './api.js'
+import { ArkmeClientError, callArkme } from './api.js'
+import { selfFeedAuthorityChanged, selfFeedLocalCursor } from '../self-feed-cursor.js'
+import { invalidatesTimelineAccess, isTimelineTransportFailure, readInitialConversationCache } from './conversation-timeline-refresh.js'
 import { ArkmeMessageContent } from './ArkmeRichContent.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
 import { ArkoMessageImages } from './ArkoImageAttachments.js'
@@ -20,8 +22,16 @@ const button = { border: 0, padding: '6px 8px', borderRadius: 6, background: 'tr
 const status = { padding: 16, color: arkmeTheme.secondary, fontSize: 13 }
 type Page<T> = { items: T[]; cursor?: string; warning?: string }
 
+type PreviewRead<T> = (cursor: string | undefined, signal: AbortSignal, showCached: (page: Page<T>) => void) => Promise<Page<T>>
+const personalPreviewRecovery = {
+  clearsPage(error: unknown) {
+    return invalidatesTimelineAccess(error) || error instanceof ArkmeClientError && (selfFeedAuthorityChanged(error.body.code)
+      || ['arkme-code-1000', 'login-context-changed'].includes(error.body.code))
+  },
+}
+
 /** Read-only pagination, isolated per mounted account and source. Failed pages retain visible content. */
-export function useBuiltinPreviewPage<T>(read: (cursor: string | undefined, signal: AbortSignal) => Promise<Page<T>>, key: (item: T) => string) {
+export function useBuiltinPreviewPage<T>(read: PreviewRead<T>, key: (item: T) => string, recovery?: { clearsPage: (error: unknown) => boolean }) {
   const [page, setPage] = useState<Page<T>>(), [loading, setLoading] = useState(true), [error, setError] = useState('')
   const request = useRef<AbortController>(), failedCursor = useRef<string>(), keyRef = useRef(key)
   keyRef.current = key
@@ -32,18 +42,28 @@ export function useBuiltinPreviewPage<T>(read: (cursor: string | undefined, sign
     const timer = setTimeout(() => { controller.abort(); setError(tr('内容加载超时，请重试')); setLoading(false); request.current = undefined }, 20000)
     controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
     try {
-      const next = await read(cursor, controller.signal)
+      const next = await read(cursor, controller.signal, cached => {
+        if (!controller.signal.aborted && request.current === controller) setPage(current => current ?? cached)
+      })
       if (controller.signal.aborted) return
       if (next.cursor !== undefined && next.cursor === cursor) throw new Error(tr('历史分页异常，请重试'))
       setPage(old => ({ ...next, items: [...new Map([...(cursor ? old?.items ?? [] : []), ...next.items].map(item => [keyRef.current(item), item])).values()] }))
     } catch (caught) {
-      if (!controller.signal.aborted) setError(caught instanceof Error ? caught.message : tr('加载失败，请重试'))
+      if (!controller.signal.aborted) {
+        if (recovery?.clearsPage(caught)) setPage(undefined)
+        setError(caught instanceof Error ? caught.message : tr('加载失败，请重试'))
+      }
     } finally {
       clearTimeout(timer)
       if (request.current === controller) { request.current = undefined; setLoading(false) }
     }
-  }, [read])
-  useEffect(() => { void load(); return () => { request.current?.abort(); request.current = undefined } }, [load])
+  }, [read, recovery])
+  useEffect(() => {
+    const reload = () => { request.current?.abort(); request.current = undefined; void load() }
+    void load()
+    if (recovery) window.addEventListener('online', reload)
+    return () => { window.removeEventListener('online', reload); request.current?.abort(); request.current = undefined }
+  }, [load, recovery])
   return { page, loading, error, more: () => load(page?.cursor), retry: () => load(failedCursor.current) }
 }
 
@@ -77,13 +97,58 @@ function Bubble({ own, name, at, children }: { own: boolean; name: string; at: n
 }
 
 function SelfPreview({ source }: { source: ArkmeSourceItem }) {
-  const read = useCallback(async (cursor: string | undefined, signal: AbortSignal): Promise<Page<ArkmeTimelineItem>> => {
-    const page = await callArkme<ArkmeTimelinePage>('source.timeline', { sourceRef: source.sourceRef, limit: 40,
-      ...(cursor ? { cursor: JSON.parse(cursor) as ArkmeTimelineCursor } : {}) }, signal)
-    if (page.hasMore && !page.nextCursor) throw new Error(tr('历史分页异常，请重试'))
-    return { items: page.items, ...(page.hasMore ? { cursor: JSON.stringify(page.nextCursor) } : {}) }
-  }, [source.sourceRef])
-  const state = useBuiltinPreviewPage(read, item => item.itemUid)
+  const aggregate = source.kind === 'send_to_self'
+  const denied = useRef<unknown>()
+  const read = useCallback<PreviewRead<ArkmeTimelineItem>>(async (value, signal, showCached) => {
+    const cursor: ArkmeTimelineCursor | undefined = value === undefined ? undefined : JSON.parse(value)
+    const getPage = async (requestCursor: ArkmeTimelineCursor | undefined, readSignal: AbortSignal) => {
+      try {
+        return await callArkme<ArkmeTimelinePage>('source.timeline', {
+          sourceRef: source.sourceRef, limit: 40, ...(requestCursor ? { cursor: requestCursor } : {}),
+        }, readSignal)
+      } catch (error) {
+        if (aggregate && !readSignal.aborted && personalPreviewRecovery.clearsPage(error)) denied.current = error
+        throw error
+      }
+    }
+    const pageView = (page: ArkmeTimelinePage): Page<ArkmeTimelineItem> => {
+      if (page.hasMore && !page.nextCursor) throw new Error(tr('历史分页异常，请重试'))
+      return { items: page.items, ...(page.hasMore ? { cursor: JSON.stringify(page.nextCursor) } : {}) }
+    }
+    if (!aggregate) return pageView(await getPage(cursor, signal))
+    const boundary = cursor?.itemUid && cursor.sendAtMillis !== undefined ? { itemUid: cursor.itemUid, sendAtMillis: cursor.sendAtMillis } : undefined
+    if (cursor && !boundary) throw new Error(tr('历史分页异常，请重试'))
+    const local = (readSignal: AbortSignal) => getPage(selfFeedLocalCursor(boundary), readSignal)
+    const savedView = (page: ArkmeTimelinePage) => {
+      if (!page.items.length && (cursor || page.cache?.persistence !== 'committed')) {
+        throw new Error(tr(cursor ? '本机没有已保存的更早消息，联网后重试' : '本机没有已保存的聊天记录，联网后重试'))
+      }
+      return { ...pageView(page), warning: tr('当前离线，显示本机已保存的聊天记录') }
+    }
+    if (navigator.onLine === false || cursor?.unified?.cacheOnly) {
+      if (denied.current) throw denied.current
+      return savedView(await local(signal))
+    }
+    let cached: ArkmeTimelinePage | undefined
+    if (!cursor && !denied.current) {
+      try { cached = await readInitialConversationCache(local, signal, false) } catch (error) {
+        signal.throwIfAborted()
+        if (denied.current) throw error
+      }
+      if (cached && (cached.items.length || cached.cache?.persistence === 'committed')) showCached(pageView(cached))
+    }
+    try {
+      const current = await getPage(cursor, signal)
+      signal.throwIfAborted()
+      denied.current = undefined
+      return pageView(current)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (denied.current || !isTimelineTransportFailure(error)) throw error
+      return savedView(cached ?? await local(signal))
+    }
+  }, [source.sourceRef, aggregate])
+  const state = useBuiltinPreviewPage(read, item => item.itemUid, aggregate ? personalPreviewRecovery : undefined)
   return <PreviewPage state={state}>{[...state.page?.items ?? []].sort((a,b) => a.sendAtMillis - b.sendAtMillis).map(item =>
     <Bubble key={item.itemUid} own={item.isMe} name={item.senderName || tr('我')} at={item.sendAtMillis}><ArkmeMessageContent item={item} presentation="detail" /></Bubble>)}</PreviewPage>
 }

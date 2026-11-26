@@ -70,6 +70,12 @@ describe('personal/DSH record isolation', () => {
     expect(result.nextCursor).toEqual({ sendAtMillis: 200, itemUid: 'personal-2' })
   })
 
+  it.each([{}, {items:[]}, {items:[{}],has_more:false}])('rejects an incomplete home response before it can replace cached history', async envelope => {
+    const { runtime, chat } = fixture()
+    runtime.authenticatedPost.mockResolvedValue(envelope)
+    await expect(chat.readSource('send_to_self')).rejects.toMatchObject({code:'self-feed-response-incomplete'})
+  })
+
   it('rejects a stalled filtered cursor instead of reporting a successful partial export', async () => {
     const { runtime, chat } = fixture()
     runtime.authenticatedPost.mockResolvedValue({ items: [raw('dsh', 300, { creationSource: 3 })], has_more: true,
@@ -135,7 +141,7 @@ describe('personal/DSH record isolation', () => {
 })
 
 
-it('serves only the self outbox on a cache-only read and rejects an account switch', async () => {
+it('serves the self outbox without a confirmed feed cache and rejects an account switch', async () => {
   const source = { kind: 'send_to_self', sourceRef: 'self' }
   const requireSession = vi.fn().mockResolvedValue({ userId: 42, refreshToken: 'current' })
   const listPending = vi.fn().mockResolvedValue([{ recordUid: 'pending', textContent: 'local only', sendAtMillis: 12 }])
@@ -153,6 +159,6 @@ it('serves only the self outbox on a cache-only read and rejects an account swit
   requireSession.mockResolvedValueOnce({ userId: 42, refreshToken: 'current' })
     .mockResolvedValueOnce({ userId: 43, refreshToken: 'new' })
   await expect(service.readSource('self', options)).rejects.toMatchObject({ code: 'read-account-changed' })
-  expect(listPending.mock.calls).toEqual([[42], [42]])
+  expect(listPending.mock.calls).toEqual([[42, { limit: 41, before: undefined }], [42, { limit: 41, before: undefined }]])
   expect(remote).not.toHaveBeenCalled()
 })
