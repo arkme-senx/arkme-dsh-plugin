@@ -344,14 +344,14 @@ export class RecordService {
     const uid = String(body.record_uid ?? '')
     const snapshot = await this.selfRoles?.prepare(account, uid)
     const payload = { ...body, ...(snapshot === undefined ? {} : { self_role_snapshot: snapshot }) }
-    const cache = path === '/api/v1/records/create' ? this.runtime.stateStore.selfFeed : undefined
-    const environment = this.runtime.config.environment
+    const cache = path === '/api/v1/records/create' ? this.runtime.stateStore?.selfFeed : undefined
+    const environment = this.runtime.config?.environment
     let ticket: number | undefined
-    try { ticket = cache?.reserve(environment, account.userId, uid) } catch { /* Sending remains available if the projection is unavailable. */ }
+    try { if (cache && environment) ticket = cache.reserve(environment, account.userId, uid) } catch { /* Sending remains available if the projection is unavailable. */ }
     try {
       const result = await this.runtime.authenticatedPost<T>(path, payload, account, signal, options)
       const receipt = objectValue(result)
-      if (cache && ticket !== undefined && uid && receipt.record_uid === uid && receipt.status === 1) {
+      if (cache && environment && ticket !== undefined && uid && receipt.record_uid === uid && receipt.status === 1) {
         try {
           const item = this.recordTimelineItemFromRaw({ record_core: { ...payload, status: receipt.status, owner_user_id: account.userId } }, account.userId, { isMe: true })
           cache.acknowledge(environment, account.userId, ticket, { ...item, localState: 'synced', awaitingTimelineProjection: true })
@@ -360,7 +360,7 @@ export class RecordService {
       if (snapshot !== undefined) await this.selfRoles?.acknowledge(account, uid, snapshot)
       return result
     } finally {
-      if (cache && ticket !== undefined) {
+      if (cache && environment && ticket !== undefined) {
         try { cache.release(environment, account.userId, ticket) } catch { /* Reservations expire independently of delivery. */ }
       }
     }
