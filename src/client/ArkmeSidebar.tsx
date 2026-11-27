@@ -4079,7 +4079,8 @@ export function ArkmeSurface({
         || windowRevision !== timelineWindowRevisionRef.current) return
       const selfAccessChanged = source.kind === 'send_to_self' && (invalidatesTimelineAccess(caught) || caught instanceof ArkmeClientError
         && selfFeedAuthorityChanged(caught.body.code))
-      if (selfAccessChanged || sourceIsChat && invalidatesTimelineAccess(caught, !initialSavedViewport?.messageAnchor && cursor === undefined)) {
+      if (selfAccessChanged || sourceIsChat && invalidatesTimelineAccess(caught,
+        !initialSavedViewport?.messageAnchor && !(intent === 'newer-refresh' && refreshWindow?.mode === 'around') && cursor === undefined)) {
         if (selfAccessChanged) {
           setBlockedSelfTaskScope(sourceKey)
           messageMerge.forget(sourceKey, conversationCacheRef.current.getTimeline(sourceKey)?.items.map(item => item.itemUid) ?? [])
@@ -4188,6 +4189,8 @@ export function ArkmeSurface({
       const promotedAroundToLatest = (rebuiltAround || restoredLocalTimeline
         || cached?.unified?.windowTokens.length === 0) && authoritativeLatestTail
       const mode = rebuiltAround && !authoritativeLatestTail ? 'around' as const
+        : intent === 'newer-refresh'
+        ? (cached?.mode === 'around' ? (authoritativeLatestTail ? 'latest' as const : 'around' as const) : 'latest' as const)
         : rebuilt || promotedAroundToLatest || intent === 'return-to-latest' || direction === 'newer' && !unified.newerHasMore && unified.complete || cursor === undefined && direction !== 'refresh' && !restoredLocalTimeline
         ? 'latest' as const : cached?.mode ?? 'latest'
       const cachedHistory = (direction === 'older' || direction === 'newer') && page.cache?.origin === 'local' && cached !== undefined
