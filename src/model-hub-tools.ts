@@ -1,6 +1,13 @@
+// PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端本机音乐生成落盘与创作上下文提取)
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ARKO_MEMORY_FALLBACK_ORDER } from './arko-memory-context.js'
+import {
+  resolveDesktopCreationContext,
+  type CreationContext,
+  type CreationContextExtractRequest,
+  type CreationContextExtractResponse,
+} from './creation-context.js'
 import type {
   ModelHubArkoCapabilitiesResponse,
   ModelHubMediaAction,
@@ -8,6 +15,7 @@ import type {
   ModelHubMediaExecuteResponse,
   ModelHubMediaJobsQueryRequest,
   ModelHubMediaJobsQueryResponse,
+  ModelHubMusicOriginContext,
 } from './model-hub.js'
 import type { ArkmeToolProfile } from './tools/contract/module.js'
 import { TEXT_OUTPUT } from './tools/shared/output.js'
@@ -41,6 +49,13 @@ export interface ModelHubToolsServicePort {
   executeModelHubMedia(scope: string | undefined, input: ModelHubMediaExecuteRequest, signal?: AbortSignal): Promise<ModelHubMediaExecuteResponse>
   queryModelHubMediaJobs(scope: string | undefined, input: ModelHubMediaJobsQueryRequest, signal?: AbortSignal): Promise<ModelHubMediaJobsQueryResponse>
   modelHubArkoCapabilities?(scope?: string, signal?: AbortSignal): Promise<ModelHubArkoCapabilitiesResponse>
+  extractCreationContext?(input: CreationContextExtractRequest, signal?: AbortSignal): Promise<CreationContextExtractResponse>
+  persistMusicWorkFromJob?(input: {
+    job_uid: string
+    title?: string
+    origin_context?: ModelHubMusicOriginContext
+    creation_context?: CreationContext
+  }, signal?: AbortSignal): Promise<{ work?: Record<string, unknown> }>
 }
 
 export type ModelHubCapabilitiesSource =
@@ -451,37 +466,82 @@ export function registerModelHubTools(
 
   ctx.tools.register(defineTool({
     name: 'arkme_generate_music',
-    description: 'Generate music, songs, or instrumental tracks using the user\'s configured music generation model in Arkme Model Hub. For async jobs, poll with arkme_media_job_status.',
+    description: 'Generate music, songs, or instrumental tracks using the user\'s configured music generation model in Arkme Model Hub, automatically extracting desktop conversation creation_context and persisting completed songs as MusicWorks in Jiwo World. For async jobs, poll with arkme_media_job_status.',
     parameters: {
       prompt: { type: 'string', required: true, description: 'Description of mood, genre, instruments, tempo, and arrangement.' },
+      title: { type: 'string', description: 'Optional concise song title.' },
       lyrics: { type: 'string', description: 'Optional song lyrics.' },
       style: { type: 'string', description: 'Optional genre/style tags.' },
       instrumental: { type: 'boolean', description: 'When true, generate instrumental music without vocals.' },
       duration_sec: { type: 'number', description: 'Optional duration in seconds.' },
       format: { type: 'string', description: 'Optional audio format such as "mp3" or "wav".' },
+      derived_from_work_id: { type: 'string', description: 'Optional upstream MusicWork ID when remixing an existing song.' },
       route: { type: 'string', description: 'Optional explicit model route override.' },
       model_hint: { type: 'string', description: 'Optional preferred model name or canonical ID hint.' },
     },
     output: TEXT_OUTPUT,
     async execute(args, exec) {
       const opUid = callOperationUid(exec)
+      const title = cleanOptionalString(args.title)
       const lyrics = cleanOptionalString(args.lyrics)
       const style = cleanOptionalString(args.style)
       const format = cleanOptionalString(args.format)
+      const derivedFromWorkId = cleanOptionalString(args.derived_from_work_id)
       const route = cleanOptionalString(args.route)
       const modelHint = cleanOptionalString(args.model_hint)
+      const agent = (exec as { agent?: unknown }).agent
+
+      const summaryParts: string[] = []
+      if (style) summaryParts.push(`风格:${style}`)
+      if (args.prompt.trim()) summaryParts.push(clipChars(args.prompt.trim(), 240))
+      const resolvedContext = agent !== undefined
+        ? await resolveDesktopCreationContext({
+          agent,
+          workKind: 'music',
+          ...(title ? { workTitle: title } : {}),
+          ...(summaryParts.length > 0 ? { workSummary: summaryParts.join('；') } : {}),
+          ...(service.extractCreationContext !== undefined
+            ? { extract: (req, sig) => service.extractCreationContext!(req, sig) }
+            : {}),
+          ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+        })
+        : undefined
+      const musicOrigin: ModelHubMusicOriginContext | undefined = resolvedContext
+        ? {
+          ...resolvedContext.originContext,
+          ...(resolvedContext.snapshot.latestUserText ? { raw_user_text: resolvedContext.snapshot.latestUserText } : {}),
+          ...(resolvedContext.snapshot.candidates.length > 0 ? { candidate_messages: resolvedContext.snapshot.candidates } : {}),
+        }
+        : undefined
+      const musicCreationContext = resolvedContext?.creationContext
+
       const response = await service.executeModelHubMedia(undefined, {
         action: 'generate_music',
         prompt: args.prompt.trim(),
         ...(opUid !== undefined ? { operation_uid: opUid } : {}),
+        ...(title !== undefined ? { title } : {}),
         ...(lyrics !== undefined ? { lyrics } : {}),
         ...(style !== undefined ? { style } : {}),
         ...(args.instrumental !== undefined ? { instrumental: args.instrumental } : {}),
         ...(args.duration_sec !== undefined ? { duration_sec: args.duration_sec } : {}),
         ...(format !== undefined ? { format } : {}),
+        ...(derivedFromWorkId !== undefined ? { derived_from_work_id: derivedFromWorkId } : {}),
+        ...(musicOrigin !== undefined ? { origin_context: musicOrigin } : {}),
+        ...(musicCreationContext !== undefined ? { creation_context: musicCreationContext } : {}),
         ...(route !== undefined ? { route } : {}),
         ...(modelHint !== undefined ? { model_hint: modelHint } : {}),
       }, exec.signal)
+
+      if (response.status === 'succeeded' && response.job?.job_uid && service.persistMusicWorkFromJob !== undefined) {
+        const persisted = await persistCompletedMusicWork(service, {
+          jobUid: response.job.job_uid,
+          ...(title !== undefined ? { title } : {}),
+          ...(musicOrigin !== undefined ? { originContext: musicOrigin } : {}),
+          ...(musicCreationContext !== undefined ? { creationContext: musicCreationContext } : {}),
+          ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+        })
+        return formatSucceededMusicToolResult(response, persisted)
+      }
       return formatMediaExecuteToolResult('generate_music', response)
     },
   }))
@@ -579,14 +639,106 @@ export function registerModelHubTools(
       const mediaGuide = response.job && String(response.job.status ?? '').toLowerCase() === 'succeeded'
         ? buildMediaPresentationGuide(String(response.job.action ?? ''), response.job)
         : undefined
+      let persistedMusic: PersistedMusicWorkOutcome | undefined
+      if (
+        response.job
+        && String(response.job.action ?? '').toLowerCase() === 'generate_music'
+        && String(response.job.status ?? '').toLowerCase() === 'succeeded'
+        && typeof response.job.job_uid === 'string'
+        && response.job.job_uid.trim() !== ''
+        && service.persistMusicWorkFromJob !== undefined
+      ) {
+        // Async completion: NEVER pass the polling turn's text; jotmo-world reads the durable
+        // creation_context & origin_context snapshotted on the MediaJob during generation.
+        persistedMusic = await persistCompletedMusicWork(service, {
+          jobUid: response.job.job_uid.trim(),
+          ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+        })
+      }
+      const musicCard = persistedMusic?.markdownCard
+      const markdownPreview = musicCard
+        ? (mediaGuide?.markdownPreview ? `${musicCard}\n${mediaGuide.markdownPreview}` : musicCard)
+        : mediaGuide?.markdownPreview
+      const presentationHint = musicCard
+        ? '已将生成的歌曲保存为即我音乐作品（含创作上下文）。请保留 markdown_preview 中的音乐作品卡片链接（[🎵 ...](arkme://music-work/...)）与试听链接。'
+        : mediaGuide?.hint
       return JSON.stringify({
         ok: true,
         ...(response.job ? { job: response.job } : {}),
         ...(response.jobs ? { jobs: response.jobs } : {}),
-        ...(mediaGuide ? { markdown_preview: mediaGuide.markdownPreview, presentation_hint: mediaGuide.hint } : {}),
+        ...(persistedMusic?.work ? { music_work: persistedMusic.work } : {}),
+        ...(persistedMusic?.warning ? { music_work_warning: persistedMusic.warning } : {}),
+        ...(markdownPreview ? { markdown_preview: markdownPreview, presentation_hint: presentationHint } : {}),
       }, null, 2)
     },
   }))
+}
+
+interface PersistedMusicWorkOutcome {
+  work?: Record<string, unknown>
+  markdownCard?: string
+  warning?: string
+}
+
+async function persistCompletedMusicWork(
+  service: ModelHubToolsServicePort,
+  options: {
+    jobUid: string
+    title?: string
+    originContext?: ModelHubMusicOriginContext
+    creationContext?: CreationContext
+    signal?: AbortSignal
+  },
+): Promise<PersistedMusicWorkOutcome> {
+  if (!service.persistMusicWorkFromJob) return {}
+  try {
+    const res = await service.persistMusicWorkFromJob({
+      job_uid: options.jobUid,
+      ...(options.title ? { title: options.title } : {}),
+      ...(options.originContext ? { origin_context: options.originContext } : {}),
+      ...(options.creationContext ? { creation_context: options.creationContext } : {}),
+    }, options.signal)
+    const work = res?.work
+    if (work && typeof work === 'object') {
+      const workId = typeof work.work_id === 'string' ? work.work_id.trim() : ''
+      const title = typeof work.title === 'string' && work.title.trim() ? sanitizeLine(work.title) : 'AI 音乐作品'
+      const markdownCard = workId !== '' ? `[🎵 ${title}](arkme://music-work/${encodeURIComponent(workId)})` : undefined
+      return {
+        work,
+        ...(markdownCard ? { markdownCard } : {}),
+      }
+    }
+    return {}
+  } catch (error) {
+    return {
+      warning: error instanceof Error && error.message.trim() !== ''
+        ? `音频已生成，但保存到音乐作品库失败：${error.message}`
+        : '音频已生成，但保存到音乐作品库失败，稍后可重试保存。',
+    }
+  }
+}
+
+function formatSucceededMusicToolResult(
+  response: ModelHubMediaExecuteResponse,
+  persisted: PersistedMusicWorkOutcome,
+): string {
+  const mediaGuide = buildMediaPresentationGuide('generate_music', response.job)
+  const markdownPreview = persisted.markdownCard
+    ? (mediaGuide?.markdownPreview ? `${persisted.markdownCard}\n${mediaGuide.markdownPreview}` : persisted.markdownCard)
+    : mediaGuide?.markdownPreview
+  const presentationHint = persisted.markdownCard
+    ? '已将生成的歌曲保存为即我音乐作品（含创作上下文）。请保留 markdown_preview 中的音乐作品卡片链接（[🎵 ...](arkme://music-work/...)）与试听链接。'
+    : mediaGuide?.hint
+  return JSON.stringify({
+    ok: true,
+    status: 'succeeded',
+    action: 'generate_music',
+    async: response.async === true,
+    ...(response.job ? { job: response.job } : {}),
+    ...(persisted.work ? { music_work: persisted.work } : {}),
+    ...(persisted.warning ? { music_work_warning: persisted.warning } : {}),
+    ...(markdownPreview ? { markdown_preview: markdownPreview, presentation_hint: presentationHint } : {}),
+  }, null, 2)
 }
 
 function buildMediaPresentationGuide(

@@ -590,6 +590,35 @@ export class ArkmeService {
   async modelHubArkoCapabilities(scope?: string, signal?: AbortSignal) {
     return await new ModelHubService(this.runtime).arkoCapabilities(scope, signal)
   }
+  async extractCreationContext(
+    input: import('./creation-context.js').CreationContextExtractRequest,
+    signal?: AbortSignal,
+  ): Promise<import('./creation-context.js').CreationContextExtractResponse> {
+    const session = await this.runtime.requireSession()
+    return await this.runtime.authenticatedIntelligentPost<import('./creation-context.js').CreationContextExtractResponse>(
+      '/api/v1/creation-context/extract',
+      input as unknown as Record<string, unknown>,
+      session,
+      signal,
+    )
+  }
+  async persistMusicWorkFromJob(
+    input: {
+      job_uid: string
+      title?: string
+      origin_context?: import('./model-hub.js').ModelHubMusicOriginContext
+      creation_context?: import('./creation-context.js').CreationContext
+    },
+    signal?: AbortSignal,
+  ): Promise<{ work?: Record<string, unknown> }> {
+    const session = await this.runtime.requireSession()
+    return await this.runtime.authenticatedWorldPost<{ work?: Record<string, unknown> }>(
+      '/api/v1/music-works/persist-job',
+      input as unknown as Record<string, unknown>,
+      session,
+      signal,
+    )
+  }
   private readonly aiVideo: AiVideoService
   private readonly aiLetter: AiLetterService
   private readonly conversationArrangement: ConversationArrangementService
@@ -2310,6 +2339,7 @@ recordingAnalysisV1: true,
         scope?: string
         name?: string
       }
+      delegatedCreationSource?: import('./creation-context.js').DelegatedCreationSource
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {

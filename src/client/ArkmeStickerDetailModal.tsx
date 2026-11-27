@@ -1,5 +1,7 @@
+// PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端表情包详情与上架勾选创作上下文)
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
+import type { CreationContext, CreationContextMessage } from '../creation-context.js'
 import {
   getStickerAnimationTierMeta,
   getStickerPackDraftReviewStatusLabel,
@@ -23,7 +25,7 @@ import {
 import type { ArkmeContentBlock, ArkmeFavoriteStickerAddInput, ArkmeFavoriteStickerList } from '../types.js'
 import { callArkme } from './api.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
-import { ArkmeCreationProvenanceCard } from './ArkmeCreationProvenanceCard.js'
+import { ArkmeCreationProvenanceCard, formatCreationContextTimestamp } from './ArkmeCreationProvenanceCard.js'
 import { ArkmeStickerMedia, safeStickerMediaUrl } from './ArkmeStickerMedia.js'
 import { ArkmeStickerWorkshopSheet } from './ArkmeStickerWorkshopSheet.js'
 import { arkmeTheme } from './arkme-theme.js'
@@ -605,6 +607,9 @@ export function ArkmeStickerDetailModal({
   const [hoveredGridStickerId, setHoveredGridStickerId] = useState('')
   const [editPromptVisible, setEditPromptVisible] = useState(true)
   const [editPrompt, setEditPrompt] = useState('')
+  const [editHasStructuredContext, setEditHasStructuredContext] = useState(false)
+  const [editContextMessages, setEditContextMessages] = useState<CreationContextMessage[]>([])
+  const [editSelectedMessageIds, setEditSelectedMessageIds] = useState<string[]>([])
   const [portraitConfirmed, setPortraitConfirmed] = useState(false)
   const [visibilityBusy, setVisibilityBusy] = useState(false)
   const [visibilityResult, setVisibilityResult] = useState<StickerPackVisibilityUpdateResponse>()
@@ -693,6 +698,9 @@ export function ArkmeStickerDetailModal({
     setPortraitConfirmed(false)
     setManageOpen(false)
     setManageTargetVersion(undefined)
+    setEditHasStructuredContext(false)
+    setEditContextMessages([])
+    setEditSelectedMessageIds([])
     setDraftRecipeLoadedVersion(undefined)
     setDraftRecipeLoading(false)
     setUpgradeChooserOpen(false)
@@ -720,7 +728,12 @@ export function ArkmeStickerDetailModal({
       const sanitized = sanitizeStickerPackDetailResponse(raw)
       setDetail(sanitized)
       if (sanitized.visibility_outcome === 'full') {
-        setEditPromptVisible(sanitized.creation_provenance?.public_recipe?.visible !== false)
+        const cc = sanitized.creation_context ?? sanitized.creation_provenance?.creation_context
+        const ccMsgs = Array.isArray(cc?.messages) ? cc.messages : []
+        setEditHasStructuredContext(cc !== undefined)
+        setEditContextMessages(ccMsgs)
+        setEditSelectedMessageIds(ccMsgs.filter(m => m.selected && m.message_id).map(m => m.message_id!))
+        setEditPromptVisible(cc !== undefined ? cc.show_public : sanitized.creation_provenance?.public_recipe?.visible !== false)
         setEditPrompt(sanitized.creation_provenance?.public_recipe?.prompt ?? '')
         const items = sanitized.manifest?.items ?? []
         setSelectedStickerId(current => {
@@ -1095,7 +1108,12 @@ export function ArkmeStickerDetailModal({
     setStatusMessage('')
 
     if (isViewingDraft || currentVersion === effectiveDraftVersion) {
-      setEditPromptVisible(activeDetail.creation_provenance?.public_recipe?.visible !== false)
+      const cc = activeDetail.creation_context ?? activeDetail.creation_provenance?.creation_context
+      const ccMsgs = Array.isArray(cc?.messages) ? cc.messages : []
+      setEditHasStructuredContext(cc !== undefined)
+      setEditContextMessages(ccMsgs)
+      setEditSelectedMessageIds(ccMsgs.filter(m => m.selected && m.message_id).map(m => m.message_id!))
+      setEditPromptVisible(cc !== undefined ? cc.show_public : activeDetail.creation_provenance?.public_recipe?.visible !== false)
       setEditPrompt(activeDetail.creation_provenance?.public_recipe?.prompt ?? '')
       setDraftRecipeLoadedVersion(effectiveDraftVersion)
       setDraftRecipeLoading(false)
@@ -1105,6 +1123,9 @@ export function ArkmeStickerDetailModal({
     // Currently viewing the live version: fetch the target draft version's recipe so we
     // never prefill or overwrite the draft with the live version's prompt settings.
     setDraftRecipeLoadedVersion(undefined)
+    setEditHasStructuredContext(false)
+    setEditContextMessages([])
+    setEditSelectedMessageIds([])
     setEditPromptVisible(true)
     setEditPrompt('')
     setDraftRecipeLoading(true)
@@ -1123,7 +1144,12 @@ export function ArkmeStickerDetailModal({
       if (sanitized.visibility_outcome !== 'full' || sanitized.pack_id !== targetPackId) return
       setDraftRecipeLoadedVersion(targetDraftVersion)
       if (!promptEditedRef.current) {
-        setEditPromptVisible(sanitized.creation_provenance?.public_recipe?.visible !== false)
+        const cc = sanitized.creation_context ?? sanitized.creation_provenance?.creation_context
+        const ccMsgs = Array.isArray(cc?.messages) ? cc.messages : []
+        setEditHasStructuredContext(cc !== undefined)
+        setEditContextMessages(ccMsgs)
+        setEditSelectedMessageIds(ccMsgs.filter(m => m.selected && m.message_id).map(m => m.message_id!))
+        setEditPromptVisible(cc !== undefined ? cc.show_public : sanitized.creation_provenance?.public_recipe?.visible !== false)
         setEditPrompt(sanitized.creation_provenance?.public_recipe?.prompt ?? '')
       }
     }).catch(() => {
@@ -1163,7 +1189,12 @@ export function ArkmeStickerDetailModal({
       ? (isViewingDraft || draftRecipeLoadedVersion === targetVersion)
       : matchesLoadedContentVersion
     const submittedPromptVisible = editPromptVisible
-    const submittedPrompt = editPrompt.trim()
+    const hasStructuredContext = editHasStructuredContext || editContextMessages.length > 0
+    const submittedSelectedIds = hasStructuredContext
+      ? editContextMessages
+        .map(m => m.message_id?.trim() ?? '')
+        .filter(id => id !== '' && editSelectedMessageIds.includes(id))
+      : undefined
     setVisibilityBusy(true)
     setErrorMessage('')
     setStatusMessage('')
@@ -1173,10 +1204,15 @@ export function ArkmeStickerDetailModal({
         target_version: targetVersion,
         target_visibility: targetVisibility,
         ...(shouldIncludeRecipe
-          ? {
-            public_recipe_visible: submittedPromptVisible,
-            ...(submittedPromptVisible ? { public_recipe_prompt: submittedPrompt } : {}),
-          }
+          ? hasStructuredContext
+            ? {
+              show_creation_context: submittedPromptVisible,
+              selected_context_message_ids: submittedSelectedIds ?? [],
+              public_recipe_visible: submittedPromptVisible,
+            }
+            : {
+              public_recipe_visible: submittedPromptVisible,
+            }
           : {}),
         portrait_rights_confirmed: targetVisibility === 'public' ? portraitConfirmed : false,
       })
@@ -1229,7 +1265,12 @@ export function ArkmeStickerDetailModal({
       if (refreshedPromotedDetail !== undefined) {
         const promotedNext = refreshedPromotedDetail
         setDetail(promotedNext)
-        setEditPromptVisible(promotedNext.creation_provenance?.public_recipe?.visible !== false)
+        const promotedCC = promotedNext.creation_context ?? promotedNext.creation_provenance?.creation_context
+        const promotedCCMsgs = Array.isArray(promotedCC?.messages) ? promotedCC.messages : []
+        setEditHasStructuredContext(promotedCC !== undefined)
+        setEditContextMessages(promotedCCMsgs)
+        setEditSelectedMessageIds(promotedCCMsgs.filter(m => m.selected && m.message_id).map(m => m.message_id!))
+        setEditPromptVisible(promotedCC !== undefined ? promotedCC.show_public : promotedNext.creation_provenance?.public_recipe?.visible !== false)
         setEditPrompt(promotedNext.creation_provenance?.public_recipe?.prompt ?? '')
         const promotedItems = promotedNext.manifest?.items ?? []
         setSelectedStickerId(current => {
@@ -1245,11 +1286,24 @@ export function ArkmeStickerDetailModal({
               ? 'private'
               : current.visibility
           const currentRecipe = current.creation_provenance?.public_recipe
+          const currentCC = current.creation_context ?? current.creation_provenance?.creation_context
           const loadedVersion = current.version?.trim() || ''
           // Keep current.version aligned with the actually loaded manifest/assets;
           // only advance live_public_version if the promoted detail refresh failed.
           const shouldPatchCurrentRecipe = shouldIncludeRecipe
             && (loadedVersion === '' ? !draftPromoted : targetVersion === loadedVersion)
+          const patchedCC: CreationContext | undefined = currentCC === undefined || !shouldPatchCurrentRecipe || !hasStructuredContext
+            ? currentCC
+            : {
+              ...currentCC,
+              show_public: submittedPromptVisible,
+              messages: currentCC.messages.map(m => ({
+                ...m,
+                selected: submittedSelectedIds !== undefined && m.message_id !== undefined
+                  ? submittedSelectedIds.includes(m.message_id)
+                  : m.selected,
+              })),
+            }
           const nextDetail: StickerPackDetailResponse = {
             ...current,
             ...(nextVisibility === undefined ? {} : { visibility: nextVisibility }),
@@ -1260,16 +1314,17 @@ export function ArkmeStickerDetailModal({
                 ...(isViewingDraft ? { version: promotedVersion } : {}),
               }
               : {}),
+            ...(patchedCC === undefined ? {} : { creation_context: patchedCC }),
             ...(current.creation_provenance === undefined || !shouldPatchCurrentRecipe
               ? {}
               : {
                 creation_provenance: {
                   ...current.creation_provenance,
+                  ...(patchedCC === undefined ? {} : { creation_context: patchedCC }),
                   ...(currentRecipe === undefined ? {} : {
                     public_recipe: {
                       ...currentRecipe,
                       visible: submittedPromptVisible,
-                      ...(submittedPromptVisible ? { prompt: submittedPrompt } : {}),
                     },
                   }),
                 },
@@ -1589,6 +1644,11 @@ export function ArkmeStickerDetailModal({
 
           <ArkmeCreationProvenanceCard
             {...(activeDetail.creation_provenance === undefined ? {} : { provenance: activeDetail.creation_provenance })}
+            {...(() => {
+              const cc = activeDetail.creation_context ?? activeDetail.creation_provenance?.creation_context
+              return cc === undefined ? {} : { creationContext: cc }
+            })()}
+            isAuthor={activeDetail.is_author}
             {...(activeDetail.author === undefined ? {} : { author: activeDetail.author })}
             {...(activeDetail.subscriber_count === undefined ? {} : { subscriberCount: activeDetail.subscriber_count })}
             onAuthorClick={handleAuthorClick}
@@ -1781,30 +1841,126 @@ export function ArkmeStickerDetailModal({
                       v1: effectiveManageTargetVersion,
                     })}
                 </div>
-              ) : draftRecipeReady ? <>
-                <label style={styles.checkboxRow}>
-                  <input
-                    type="checkbox"
-                    checked={editPromptVisible}
-                    data-arkme-author-prompt-visible-toggle="true"
-                    onChange={event => {
-                      promptEditedRef.current = true
-                      setEditPromptVisible(event.target.checked)
+              ) : draftRecipeReady ? (
+                (editHasStructuredContext || editContextMessages.length > 0) ? <>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      border: `1px solid ${arkmeTheme.borderSoft}`,
+                      background: arkmeTheme.base,
+                      opacity: editPromptVisible ? 1 : 0.45,
+                      transition: 'opacity 0.15s ease',
                     }}
-                  />
-                  <span>{tr('公开展示创作提示词（关闭后他人仅看到风格标签与模型信息）')}</span>
-                </label>
-                {editPromptVisible && <textarea
-                  aria-label={tr('公开提示词')}
-                  rows={3}
-                  value={editPrompt}
-                  style={styles.input}
-                  onChange={event => {
-                    promptEditedRef.current = true
-                    setEditPrompt(event.target.value)
-                  }}
-                />}
-              </> : (
+                    data-arkme-creation-context-selector="true"
+                    data-arkme-creation-context-dimmed={editPromptVisible ? 'false' : 'true'}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: arkmeTheme.text }}>{tr('创作上下文预览')}</span>
+                      <span style={{ fontSize: 11.5, color: arkmeTheme.tertiary }} data-arkme-creation-context-count="true">
+                        {editContextMessages.length === 0
+                          ? tr('暂无可公开的创作对话记录')
+                          : editPromptVisible
+                            ? tr('已选 {v0}/{v1} 条 · 上架后公开', {
+                              v0: String(editContextMessages.filter(m => m.message_id && editSelectedMessageIds.includes(m.message_id)).length),
+                              v1: String(editContextMessages.length),
+                            })
+                            : tr('仅自己可见，上架后不对外展示')}
+                      </span>
+                    </div>
+                    {editContextMessages.length > 0 && <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
+                      {editContextMessages.map((msg, idx) => {
+                        const msgId = msg.message_id?.trim() ?? ''
+                        const checked = msgId !== '' && editSelectedMessageIds.includes(msgId)
+                        const timeLabel = formatCreationContextTimestamp(msg.sent_at_ms)
+                        const isCreate = msg.intent_kind === 'create' || (msg.intent_kind !== 'refine' && idx === 0)
+                        return <label
+                          key={`${msgId || String(msg.sent_at_ms)}:${String(idx)}`}
+                          style={{
+                            ...styles.checkboxRow,
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            background: arkmeTheme.layer1,
+                            cursor: editPromptVisible ? 'pointer' : 'default',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!editPromptVisible || msgId === ''}
+                            data-arkme-creation-context-msg-checkbox={msgId || String(idx)}
+                            onChange={event => {
+                              if (msgId === '') return
+                              promptEditedRef.current = true
+                              const nextChecked = event.target.checked
+                              setEditSelectedMessageIds(current => {
+                                if (nextChecked) {
+                                  return current.includes(msgId) ? current : [...current, msgId]
+                                }
+                                return current.filter(id => id !== msgId)
+                              })
+                            }}
+                          />
+                          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: arkmeTheme.tertiary }}>
+                              {timeLabel !== '' && <span>{timeLabel}</span>}
+                              <span style={isCreate ? styles.accentBadge : styles.badge}>
+                                {isCreate ? tr('发起创作') : tr('调整改进')}
+                              </span>
+                            </div>
+                            <span style={{ fontSize: 12, lineHeight: '17px', color: arkmeTheme.text, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                              {msg.content}
+                            </span>
+                          </div>
+                        </label>
+                      })}
+                    </div>}
+                  </div>
+                  <label style={styles.checkboxRow}>
+                    <input
+                      type="checkbox"
+                      checked={editPromptVisible}
+                      data-arkme-author-prompt-visible-toggle="true"
+                      onChange={event => {
+                        promptEditedRef.current = true
+                        setEditPromptVisible(event.target.checked)
+                      }}
+                    />
+                    <span>{tr('公开展示创作上下文（关闭后仅自己可见，上架后不对外展示）')}</span>
+                  </label>
+                </> : <>
+                  {editPrompt.trim() !== '' && <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: `1px solid ${arkmeTheme.borderSoft}`,
+                      background: arkmeTheme.base,
+                      fontSize: 12,
+                      lineHeight: '18px',
+                      color: arkmeTheme.secondary,
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      opacity: editPromptVisible ? 1 : 0.45,
+                    }}
+                    data-arkme-author-legacy-recipe-preview="true"
+                  >{editPrompt.trim()}</div>}
+                  <label style={styles.checkboxRow}>
+                    <input
+                      type="checkbox"
+                      checked={editPromptVisible}
+                      data-arkme-author-prompt-visible-toggle="true"
+                      onChange={event => {
+                        promptEditedRef.current = true
+                        setEditPromptVisible(event.target.checked)
+                      }}
+                    />
+                    <span>{tr('公开展示历史创作记录（关闭后他人仅看到风格标签与模型信息）')}</span>
+                  </label>
+                </>
+              ) : (
                 <div style={styles.noticeBanner} data-arkme-author-draft-recipe-preserved="true">
                   {tr('未能读取草稿提示词配置，提交审核时将保留草稿原有提示词设置')}
                 </div>
@@ -1875,7 +2031,12 @@ export function ArkmeStickerDetailModal({
               if (manageOpen && manageTargetVersion === undefined) {
                 setManageOpen(false)
               } else {
-                setEditPromptVisible(activeDetail.creation_provenance?.public_recipe?.visible !== false)
+                const cc = activeDetail.creation_context ?? activeDetail.creation_provenance?.creation_context
+                const ccMsgs = Array.isArray(cc?.messages) ? cc.messages : []
+                setEditHasStructuredContext(cc !== undefined)
+                setEditContextMessages(ccMsgs)
+                setEditSelectedMessageIds(ccMsgs.filter(m => m.selected && m.message_id).map(m => m.message_id!))
+                setEditPromptVisible(cc !== undefined ? cc.show_public : activeDetail.creation_provenance?.public_recipe?.visible !== false)
                 setEditPrompt(activeDetail.creation_provenance?.public_recipe?.prompt ?? '')
                 setManageTargetVersion(undefined)
                 setManageOpen(true)

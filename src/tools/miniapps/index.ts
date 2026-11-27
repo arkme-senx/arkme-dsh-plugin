@@ -1,9 +1,13 @@
+// PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端小程序发布智能提取创作上下文)
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
-import { readSessionEvents } from '../../dsh-session-events.js'
+import {
+  resolveDesktopCreationContext,
+  type ExtractCreationContextFn,
+} from '../../creation-context.js'
 import type { ArkmeToolProfile } from '../contract/module.js'
 import { ArkmeConversationalConfirmation } from '../shared/conversational-confirmation.js'
 import { TEXT_OUTPUT } from '../shared/output.js'
@@ -35,63 +39,20 @@ export const ARKME_MINIAPP_AUTHORING_PROMPT = [
   ARKME_MINIAPP_ARKO_SKILL_MD,
 ].join('\n')
 
-function extractUserMessageText(content: unknown): string {
-  if (typeof content === 'string') return content.trim()
-  if (!Array.isArray(content)) return ''
-  const parts: string[] = []
-  for (const item of content) {
-    if (typeof item === 'string' && item.trim()) {
-      parts.push(item.trim())
-    } else if (item && typeof item === 'object') {
-      const block = item as { type?: unknown; text?: unknown }
-      if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-        parts.push(block.text.trim())
-      }
+function readManifestSummaryForCreationContext(distDir: string): { title?: string; summary?: string } {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(distDir, 'manifest.json'), 'utf8')) as {
+      name?: unknown
+      description?: unknown
     }
-  }
-  return parts.join(' ').replace(/\s+/g, ' ').trim()
-}
-
-function clampPromptSummary(raw: string): string {
-  const normalized = raw.replace(/\s+/g, ' ').trim()
-  if (normalized.length <= 500) return normalized
-  return normalized.slice(0, 497) + '...'
-}
-
-function extractDesktopDSHOriginContext(agent: Agent, explicitSummary?: string): MiniAppOriginContextInput {
-  const session = agent.session as { id?: unknown; header?: { id?: unknown }; snapshotEvents?: () => readonly unknown[]; events?: readonly unknown[] } | undefined
-  const rawConvId = typeof session?.id === 'string' && session.id.trim()
-    ? session.id.trim()
-    : (typeof session?.header?.id === 'string' && session.header.id.trim() ? session.header.id.trim() : '')
-
-  let anchorMessageId = ''
-  let derivedSummary = ''
-  if (session && (typeof session.snapshotEvents === 'function' || Array.isArray(session.events))) {
-    try {
-      const events = readSessionEvents(session as Parameters<typeof readSessionEvents>[0])
-      const latestUser = [...events].reverse().find((candidate) => (
-        candidate.type === 'user/message' && candidate.data?.source?.kind === 'user'
-      ))
-      if (latestUser && latestUser.type === 'user/message') {
-        const messageData = latestUser.data as { id?: unknown; content?: unknown } | undefined
-        if (typeof messageData?.id === 'string' && messageData.id.trim()) {
-          anchorMessageId = messageData.id.trim()
-        } else if (typeof latestUser.seq === 'number' && Number.isFinite(latestUser.seq)) {
-          anchorMessageId = `seq:${latestUser.seq}`
-        }
-        derivedSummary = extractUserMessageText(messageData?.content)
-      }
-    } catch {
-      // Non-fatal: fall back to explicit summary or surface-only metadata
+    const title = typeof raw.name === 'string' && raw.name.trim() !== '' ? raw.name.trim() : undefined
+    const summary = typeof raw.description === 'string' && raw.description.trim() !== '' ? raw.description.trim() : undefined
+    return {
+      ...(title === undefined ? {} : { title }),
+      ...(summary === undefined ? {} : { summary }),
     }
-  }
-
-  const finalSummary = clampPromptSummary(explicitSummary?.trim() || derivedSummary)
-  return {
-    source_surface: 'desktop_dsh',
-    ...(rawConvId ? { conversation_id: rawConvId } : {}),
-    ...(anchorMessageId ? { anchor_message_id: anchorMessageId } : {}),
-    ...(finalSummary ? { prompt_summary: finalSummary } : {}),
+  } catch {
+    return {}
   }
 }
 
@@ -170,6 +131,7 @@ export function registerArkmeMiniAppTools(
   profile: ArkmeToolProfile,
   fetchImpl: typeof fetch = fetch,
   desktopRuntime?: ArkmeDesktopMiniAppRuntime,
+  extractCreationContext?: ExtractCreationContextFn,
 ): void {
   if (profile === 'disabled') return
 
@@ -361,7 +323,28 @@ export function registerArkmeMiniAppTools(
       if ((parentExtId && !parentVer) || (!parentExtId && parentVer)) {
         throw new Error('derived_from_extension_id 与 derived_from_version 必须成对提供')
       }
-      const originContext = agent ? extractDesktopDSHOriginContext(agent, args.prompt_summary) : undefined
+      const manifestMeta = readManifestSummaryForCreationContext(targetDir)
+      const resolvedContext = agent
+        ? await resolveDesktopCreationContext({
+          agent,
+          workKind: 'miniapp',
+          ...(extId ? { workId: extId } : {}),
+          ...(manifestMeta.title ? { workTitle: manifestMeta.title } : {}),
+          ...(manifestMeta.summary ? { workSummary: manifestMeta.summary } : {}),
+          ...(args.prompt_summary?.trim() ? { explicitSummary: args.prompt_summary.trim() } : {}),
+          ...(extractCreationContext !== undefined ? { extract: extractCreationContext } : {}),
+          ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+        })
+        : undefined
+      const originContext: MiniAppOriginContextInput | undefined = resolvedContext
+        ? {
+          source_surface: resolvedContext.originContext.source_surface,
+          ...(resolvedContext.originContext.conversation_id ? { conversation_id: resolvedContext.originContext.conversation_id } : {}),
+          ...(resolvedContext.originContext.anchor_message_id ? { anchor_message_id: resolvedContext.originContext.anchor_message_id } : {}),
+          ...(resolvedContext.originContext.prompt_summary ? { prompt_summary: resolvedContext.originContext.prompt_summary } : {}),
+        }
+        : undefined
+      const creationContext = resolvedContext?.creationContext
 
       const result = await publisher.publishDirectory({
         distDir: targetDir,
@@ -375,6 +358,7 @@ export function registerArkmeMiniAppTools(
           },
         } : {}),
         ...(originContext ? { originContext } : {}),
+        ...(creationContext ? { creationContext } : {}),
         ...(args.changelog?.trim() ? { changelog: args.changelog.trim() } : {}),
         ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
       })
@@ -426,6 +410,8 @@ export function registerArkmeMiniAppTools(
       version: { type: 'string', description: 'Optional target version to promote (required when promoting a draft version of an already-public MiniApp).' },
       name: { type: 'string', description: 'Optional updated display name.' },
       description: { type: 'string', description: 'Optional updated description.' },
+      show_creation_context: { type: 'boolean', description: 'Optional toggle controlling whether selected creation_context messages are publicly visible after publishing.' },
+      selected_context_message_ids: { type: 'array', items: { type: 'string' }, description: 'Optional list of creation_context message_id values selected to display publicly (pass [] to hide all messages).' },
     },
     output: TEXT_OUTPUT,
     async execute(args, exec) {
@@ -437,6 +423,10 @@ export function registerArkmeMiniAppTools(
       const version = args.version?.trim()
       const name = args.name?.trim()
       const description = args.description?.trim()
+      const showCreationContext = typeof args.show_creation_context === 'boolean' ? args.show_creation_context : undefined
+      const selectedContextMessageIds = Array.isArray(args.selected_context_message_ids)
+        ? args.selected_context_message_ids.filter((item): item is string => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+        : undefined
       const confirmed = await visibilityConfirmation.prepareOrExecute({
         agent,
         callId: exec.callId,
@@ -447,6 +437,8 @@ export function registerArkmeMiniAppTools(
           ...(version ? { version } : {}),
           ...(name ? { name } : {}),
           ...(description ? { description } : {}),
+          ...(showCreationContext !== undefined ? { show_creation_context: showCreationContext } : {}),
+          ...(selectedContextMessageIds !== undefined ? { selected_context_message_ids: selectedContextMessageIds } : {}),
         },
         question: version
           ? `是否确认将小程序 ${extensionId} 的草稿版本 v${version} 提交安全审核并公开上架？通过后将替换线上公开版本，其他用户可查看、使用并基于此「改一改」。`
@@ -456,6 +448,8 @@ export function registerArkmeMiniAppTools(
           ...(version ? { version } : {}),
           ...(name ? { name } : {}),
           ...(description ? { description } : {}),
+          ...(showCreationContext !== undefined ? { showCreationContext } : {}),
+          ...(selectedContextMessageIds !== undefined ? { selectedContextMessageIds } : {}),
           ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
         }),
       })
