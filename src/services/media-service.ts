@@ -93,7 +93,8 @@ export type ArkmeMediaRefreshContext =
       kind: 'record'
       recordUid: string
     }
-type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean }
+type VideoVariantTag = 'h264' | 'hevc' | 'poster'
+type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean; videoVariant?: VideoVariantTag }
 type MediaSource = { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never } | { remoteUrl: string; worldSound?: true; recordingClip?: never;chatSource?:never } | { recordingClip: RecordingPlaybackRef; remoteUrl?: never;worldSound?:never;chatSource?:never } | {chatSource:Record<string,unknown>;remoteUrl?:never;worldSound?:never;recordingClip?:never}
 
 type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & { chatRecordingPath?: string; refreshTarget?: MediaRefreshTarget }
@@ -205,6 +206,17 @@ export function ossSignedUrlExpiresAtMillis(raw: string): number | undefined {
         return expiresUnixSec * 1_000
       }
     }
+    // Alibaba CDN Type-A auth_key format: <unix_timestamp_sec>-<rand>-<uid>-<md5>
+    const authKey = url.searchParams.get('auth_key')?.trim() ?? ''
+    if (authKey !== '') {
+      const match = /^(\d{9,13})-/.exec(authKey)
+      if (match !== null) {
+        const expiresUnixSec = Number(match[1])
+        if (Number.isFinite(expiresUnixSec) && expiresUnixSec > 0) {
+          return expiresUnixSec * 1_000
+        }
+      }
+    }
   } catch {
     return undefined
   }
@@ -228,17 +240,22 @@ function md5Text(value: string): string {
   return createHash('md5').update(value).digest('hex')
 }
 
+function allowedCdnMediaHost(environment: 'test' | 'prod', hostname: string): boolean {
+  const allowed = environment === 'prod' ? ['media.jotmo.cc'] : ['jotmo-media.senguo.me']
+  return allowed.includes(hostname.toLowerCase())
+}
+
 function allowedSignedImageHost(environment: 'test' | 'prod', hostname: string): boolean {
   const allowed = environment === 'prod'
-    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc']
-    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me']
+    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'media.jotmo.cc']
+    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-media.senguo.me']
   return allowed.includes(hostname.toLowerCase())
 }
 
 function allowedSignedAudioHost(environment: 'test' | 'prod', hostname: string): boolean {
   const allowed = environment === 'prod'
-    ? ['jotmo-useraudio.oss-cn-hangzhou.aliyuncs.com']
-    : ['jotmo-useraudio-test.oss-cn-hangzhou.aliyuncs.com']
+    ? ['jotmo-useraudio.oss-cn-hangzhou.aliyuncs.com', 'media.jotmo.cc']
+    : ['jotmo-useraudio-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-media.senguo.me']
   return allowed.includes(hostname.toLowerCase())
 }
 
@@ -260,9 +277,10 @@ function trustedWorldVoiceprintAudioUrl(environment: 'test' | 'prod', raw: strin
     throw new ArkmePluginError('world-voiceprint-audio-invalid', '世界声纹音频地址无效', true, 502, { cause: error })
   }
   const signature = parsed.searchParams.get('x-oss-signature')?.trim() ?? ''
+  const cdnAuthKey = allowedCdnMediaHost(environment, parsed.hostname) ? (parsed.searchParams.get('auth_key')?.trim() ?? '') : ''
   if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
     || !allowedSignedAudioHost(environment, parsed.hostname) || parsed.pathname.replace(/^\/+/, '') === ''
-    || signature === '') {
+    || (signature === '' && cdnAuthKey === '')) {
     throw new ArkmePluginError('world-voiceprint-audio-rejected', '世界声纹音频来源不受信任', false, 502)
   }
   return parsed
@@ -315,12 +333,91 @@ function trustedSignedImageUrl(environment: 'test' | 'prod', raw: string): URL {
     throw new ArkmePluginError('image-ref-invalid', 'Arkme头像授权地址无效', false, 400, { cause: error })
   }
   const signature = parsed.searchParams.get('x-oss-signature')?.trim() ?? ''
+  const cdnAuthKey = allowedCdnMediaHost(environment, parsed.hostname) ? (parsed.searchParams.get('auth_key')?.trim() ?? '') : ''
   if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
     || !allowedSignedImageHost(environment, parsed.hostname) || parsed.pathname.replace(/^\/+/, '') === ''
-    || signature === '') {
+    || (signature === '' && cdnAuthKey === '')) {
     throw new ArkmePluginError('image-sign-target-rejected', 'Arkme头像授权目标不受信任', false, 502)
   }
   return parsed
+}
+
+function trustedCdnRedirectTarget(environment: 'test' | 'prod', rawLocation: string, baseUrl: URL): URL {
+  let target: URL
+  try { target = new URL(rawLocation.trim(), baseUrl) }
+  catch (error) {
+    throw new ArkmePluginError('media-redirect-rejected', '媒体重定向目标无效', false, 502, { cause: error })
+  }
+  if (target.protocol !== 'https:' || target.username !== '' || target.password !== ''
+    || target.port !== '' || target.hash !== '' || target.pathname.replace(/^\/+/, '') === ''
+    || !allowedCdnMediaHost(environment, target.hostname)) {
+    throw new ArkmePluginError('media-redirect-rejected', '媒体重定向目标不受信任', false, 502)
+  }
+  return target
+}
+
+function isContentBlobDisabledError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const text = [
+    error instanceof ArkmePluginError ? error.code : '',
+    error.message,
+  ].join(' ').toLowerCase()
+  return text.includes('errcontentblobdisabled')
+    || text.includes('content_blob_disabled')
+    || text.includes('content blob disabled')
+    || text.includes('content blob uploads are not enabled')
+    || (text.includes('content blob') && text.includes('not enabled'))
+    || text.includes('content-blob')
+    || text.includes('c_blob_v1')
+    || text.includes('storage_scheme')
+}
+
+function isUnknownAllowProcessingError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const text = [
+    error instanceof ArkmePluginError ? error.code : '',
+    error.message,
+  ].join(' ').toLowerCase()
+  return text.includes('allow_processing')
+    && (text.includes('unknown field')
+      || text.includes('not allowed')
+      || text.includes('unexpected')
+      || text.includes('invalid'))
+}
+
+function isTransientPollError(error: unknown): boolean {
+  if (error instanceof ArkmePluginError) {
+    const status = error.upstreamStatus ?? error.httpStatus
+    return error.retryable || status >= 500 || status === 429 || status === 408
+  }
+  return error instanceof Error
+}
+
+async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  if (ms <= 0) return
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function stripSensitiveRedirectHeaders(headers?: Record<string, string>): Record<string, string> {
+  if (headers === undefined) return {}
+  const cleaned: Record<string, string> = {}
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase()
+    if (lower === 'authorization' || lower === 'cookie') continue
+    cleaned[key] = value
+  }
+  return cleaned
 }
 
 function trustedWorldImageUrl(environment: 'test' | 'prod', raw: string): URL {
@@ -475,7 +572,7 @@ export class MediaService {
     const uploadMode = metadata.size > 16 * 1024 * 1024 ? 2 : 1
     const pendingCompletion = options.completionRecovery?.read()
     let completionPersisted = pendingCompletion !== undefined
-    const prepared = pendingCompletion === undefined ? await this.runtime.authenticatedPost<ArkmePreparedUpload>('/api/v1/files/prepare-upload', {
+    const basePrepareBody = {
       ...(options.progressiveTarget === undefined ? {} : { progressive_media: options.progressiveTarget }),
       planned_size: metadata.size,
       file_hash: metadata.sha256,
@@ -483,11 +580,35 @@ export class MediaService {
       file_kind: metadata.fileKind,
       upload_mode: uploadMode,
       display_name: metadata.fileName,
-    }, session, options.signal) : undefined
+    }
+    let prepared: ArkmePreparedUpload | undefined
+    let usedContentBlob = false
+    if (pendingCompletion === undefined) {
+      try {
+        prepared = await this.runtime.authenticatedPost<ArkmePreparedUpload>(
+          '/api/v1/files/prepare-upload',
+          { ...basePrepareBody, storage_scheme: 'c_blob_v1' },
+          session,
+          options.signal,
+        )
+        usedContentBlob = true
+      } catch (error) {
+        if (!isContentBlobDisabledError(error)) throw error
+        // Fallback once without storage_scheme when jotmo-files content-blob is disabled in this environment.
+        usedContentBlob = false
+        prepared = await this.runtime.authenticatedPost<ArkmePreparedUpload>(
+          '/api/v1/files/prepare-upload',
+          basePrepareBody,
+          session,
+          options.signal,
+        )
+      }
+    }
     const uploadSessionUid = pendingCompletion?.upload_session_uid ?? stringValue(prepared?.upload_session_uid).trim()
     if (uploadSessionUid === '') throw new ArkmePluginError('upload-prepare-invalid', '上传准备响应无效', true, 502)
     const uploadStartedAt = Date.now()
     let uploadPhase = pendingCompletion === undefined ? 'storage' : 'completing'
+    let enteredProcessing = false
     try {
       let storageETag = pendingCompletion?.storage_etag ?? ''
       const completedParts: Array<{ part_number: number; etag: string }> = pendingCompletion?.multipart_parts ?? []
@@ -556,7 +677,47 @@ export class MediaService {
         await options.completionRecovery.save(completion)
         completionPersisted = true
       }
-      const completed = await this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/files/complete-upload', { ...completion }, session, options.signal)
+      const completeDeadline = Date.now() + 90_000
+      let sendAllowProcessing = usedContentBlob
+      let consecutiveTransientErrors = 0
+      let completed: Record<string, unknown>
+      while (true) {
+        options.signal?.throwIfAborted()
+        try {
+          completed = await this.runtime.authenticatedPost<Record<string, unknown>>(
+            '/api/v1/files/complete-upload',
+            sendAllowProcessing ? { ...completion, allow_processing: true } : { ...completion },
+            session,
+            options.signal,
+          )
+          consecutiveTransientErrors = 0
+        } catch (error) {
+          options.signal?.throwIfAborted()
+          if (sendAllowProcessing && isUnknownAllowProcessingError(error)) {
+            sendAllowProcessing = false
+            continue
+          }
+          if (enteredProcessing && isTransientPollError(error) && consecutiveTransientErrors < 3) {
+            const remainingMs = completeDeadline - Date.now()
+            if (remainingMs > 0) {
+              consecutiveTransientErrors += 1
+              await waitWithAbort(Math.min(remainingMs, 1_000 * consecutiveTransientErrors), options.signal)
+              continue
+            }
+          }
+          throw error
+        }
+        const completionStatus = stringValue(completed.completion_status).trim().toLowerCase()
+        if (completionStatus !== 'processing') break
+        enteredProcessing = true
+        const remainingMs = completeDeadline - Date.now()
+        if (remainingMs <= 0) {
+          throw new ArkmePluginError('upload-complete-timeout', '文件校验超时，请重试', true, 504)
+        }
+        const rawRetryMs = Math.trunc(numberValue(completed.retry_after_ms))
+        const retryMs = Math.min(remainingMs, Math.max(250, Math.min(5_000, rawRetryMs > 0 ? rawRetryMs : 1_000)))
+        await waitWithAbort(retryMs, options.signal)
+      }
       const fileAssetUid = stringValue(completed.file_asset_uid).trim()
       if (fileAssetUid === '') throw new ArkmePluginError('upload-complete-invalid', '上传完成响应无效', true, 502)
       if (options.expectedUserId !== undefined
@@ -583,9 +744,9 @@ export class MediaService {
       }
       console.warn('dsh-arkme: file_upload_failed', JSON.stringify({
         phase: uploadPhase, elapsedMillis: Date.now() - uploadStartedAt,
-        cancelled: options.signal?.aborted === true, causeCodes, completionPersisted,
+        cancelled: options.signal?.aborted === true, causeCodes, completionPersisted, enteredProcessing,
       }))
-      if (!completionPersisted) await this.runtime.authenticatedPost('/api/v1/files/abort-upload', { upload_session_uid: uploadSessionUid }, session).catch(() => undefined)
+      if (!completionPersisted && !enteredProcessing) await this.runtime.authenticatedPost('/api/v1/files/abort-upload', { upload_session_uid: uploadSessionUid }, session).catch(() => undefined)
       throw error
     }
   }
@@ -598,6 +759,39 @@ export class MediaService {
       } }),
       descriptor: presentation,
     }
+  }
+
+  private async fetchWithSafeCdnRedirect(
+    url: URL,
+    options: { method?: 'GET' | 'HEAD'; headers?: Record<string, string>; signal?: AbortSignal },
+  ): Promise<Response> {
+    const initialHeaders = options.headers ?? {}
+    const response = await this.runtime.fetchImpl(url, {
+      ...(options.method === undefined ? {} : { method: options.method }),
+      headers: initialHeaders,
+      redirect: 'manual',
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+    if (response.status === 302) {
+      const location = response.headers.get('location') ?? ''
+      await response.body?.cancel().catch(() => undefined)
+      if (location.trim() === '') {
+        throw new ArkmePluginError('media-redirect-rejected', '媒体重定向目标无效', false, 502)
+      }
+      const target = trustedCdnRedirectTarget(this.runtime.config.environment, location, url)
+      const safeHeaders = stripSensitiveRedirectHeaders(initialHeaders)
+      return await this.runtime.fetchImpl(target, {
+        ...(options.method === undefined ? {} : { method: options.method }),
+        headers: safeHeaders,
+        redirect: 'error',
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+    }
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new ArkmePluginError('media-redirect-rejected', '媒体重定向目标不受信任', false, 502)
+    }
+    return response
   }
 
   private validateTrustedRemoteMediaUrl(raw: string, worldSound?: true): URL {
@@ -620,10 +814,21 @@ export class MediaService {
     return `record\0${String(viewerUserId)}\0${target.recordUid}`
   }
 
-  private pickRefreshedItemUrl(item: Record<string, unknown>, preferPreview: boolean): string | undefined {
-    const candidates = preferPreview
-      ? [item.preview_url, item.download_url]
-      : [item.download_url, item.preview_url]
+  private pickRefreshedItemUrl(
+    item: Record<string, unknown>,
+    preferPreview: boolean,
+    videoVariant?: VideoVariantTag,
+  ): string | undefined {
+    const rawVariants = objectValue(item.video_variants ?? item.videoVariants)
+    const candidates = videoVariant === 'h264'
+      ? [rawVariants.h264_url, rawVariants.h264Url, item.download_url]
+      : videoVariant === 'hevc'
+        ? [rawVariants.hevc_url, rawVariants.hevcUrl, rawVariants.h264_url, rawVariants.h264Url, item.download_url]
+        : videoVariant === 'poster'
+          ? [rawVariants.poster_url, rawVariants.posterUrl, item.preview_url]
+          : preferPreview
+            ? [item.preview_url, item.download_url]
+            : [item.download_url, item.preview_url]
     for (const candidate of candidates) {
       const safe = safeHttpsUrl(candidate)
       if (safe === undefined) continue
@@ -719,12 +924,15 @@ export class MediaService {
       if (this.mediaRefreshGroupKey(session.userId, candidate.refreshTarget) !== groupKey) continue
       const siblingItem = itemsByUid.get(candidate.refreshTarget.fileAssetUid)
       if (siblingItem === undefined) continue
-      const siblingUrl = this.pickRefreshedItemUrl(siblingItem, candidate.refreshTarget.preferPreview)
-      if (siblingUrl !== undefined) candidate.remoteUrl = siblingUrl
+      const siblingUrl = this.pickRefreshedItemUrl(siblingItem, candidate.refreshTarget.preferPreview, candidate.refreshTarget.videoVariant)
+      if (siblingUrl !== undefined) {
+        candidate.remoteUrl = siblingUrl
+        candidate.expiresAtMillis = Math.max(candidate.expiresAtMillis, Date.now() + 24 * 60 * 60_000)
+      }
     }
     const matched = itemsByUid.get(target.fileAssetUid)
     if (matched === undefined) return undefined
-    const nextUrl = this.pickRefreshedItemUrl(matched, target.preferPreview)
+    const nextUrl = this.pickRefreshedItemUrl(matched, target.preferPreview, target.videoVariant)
     if (nextUrl !== undefined && descriptor.remoteUrl !== undefined) {
       descriptor.remoteUrl = nextUrl
     }
@@ -740,10 +948,30 @@ export class MediaService {
   ): Promise<{ response: Response; descriptor: ArkmeMediaDescriptor }> {
     const session = await this.runtime.requireSession()
     const descriptor = this.mediaRefs.get(mediaRef)
-    if (descriptor === undefined || descriptor.viewerUserId !== session.userId || descriptor.expiresAtMillis <= Date.now()) {
+    if (descriptor === undefined || descriptor.viewerUserId !== session.userId) {
       this.mediaRefs.delete(mediaRef)
       if (descriptor?.stableKey !== undefined) this.stableMediaRefs.delete(descriptor.stableKey)
       throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+    }
+    let refreshedOnExpiry = false
+    if (descriptor.expiresAtMillis <= Date.now()) {
+      let refreshedUrl: string | undefined
+      if (descriptor.refreshTarget !== undefined) {
+        try {
+          refreshedUrl = await this.refreshRemoteMediaUrl(descriptor, session, signal)
+        } catch (error) {
+          if (signal?.aborted) throw error
+        }
+      }
+      if (refreshedUrl !== undefined) {
+        descriptor.remoteUrl = refreshedUrl
+        descriptor.expiresAtMillis = Date.now() + (descriptor.stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
+        refreshedOnExpiry = true
+      } else {
+        this.mediaRefs.delete(mediaRef)
+        if (descriptor.stableKey !== undefined) this.stableMediaRefs.delete(descriptor.stableKey)
+        throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
+      }
     }
     if (originalOnly && descriptor.purpose !== 'original') {
       throw new ArkmePluginError('original-unavailable', '原文件不可用，请刷新后重试；不会用预览图代替原文件', false, 404)
@@ -793,9 +1021,9 @@ export class MediaService {
       const cached=await this.originalFiles.read(session.userId,key,descriptor.size)
       if(cached)return {response:this.originalFiles.response(cached,descriptor.mimeType),descriptor:presentation}
     }
-    let refreshedBeforeFetch = false
+    let refreshedBeforeFetch = refreshedOnExpiry
     const signedExpiry = ossSignedUrlExpiresAtMillis(activeRemoteUrl)
-    if (descriptor.refreshTarget !== undefined && signedExpiry !== undefined && signedExpiry <= Date.now() + 30_000) {
+    if (!refreshedBeforeFetch && descriptor.refreshTarget !== undefined && signedExpiry !== undefined && signedExpiry <= Date.now() + 30_000) {
       refreshedBeforeFetch = true
       try {
         const refreshedUrl = await this.refreshRemoteMediaUrl(descriptor, session, signal)
@@ -807,9 +1035,9 @@ export class MediaService {
         if (signal?.aborted) throw error
       }
     }
-    let response = await this.runtime.fetchImpl(url, {
+    let response = await this.fetchWithSafeCdnRedirect(url, {
+      ...(method === 'GET' ? {} : { method }),
       headers: range === undefined ? {} : { Range: range },
-      redirect: 'error',
       ...(signal === undefined ? {} : { signal }),
     })
     if ((response.status === 401 || response.status === 403) && descriptor.refreshTarget !== undefined && !refreshedBeforeFetch) {
@@ -819,9 +1047,9 @@ export class MediaService {
         if (refreshedUrl !== undefined) {
           activeRemoteUrl = refreshedUrl
           url = this.validateTrustedRemoteMediaUrl(activeRemoteUrl, descriptor.worldSound)
-          response = await this.runtime.fetchImpl(url, {
+          response = await this.fetchWithSafeCdnRedirect(url, {
+            ...(method === 'GET' ? {} : { method }),
             headers: range === undefined ? {} : { Range: range },
-            redirect: 'error',
             ...(signal === undefined ? {} : { signal }),
           })
         }
@@ -868,8 +1096,13 @@ export class MediaService {
 
   private worldSoundMediaURL(raw: string): URL | undefined {
     try {
-      const url = new URL(raw), origin = new URL(this.runtime.config.worldBaseUrl)
-      if (url.protocol !== 'https:' || url.origin !== origin.origin || url.port || url.username || url.password || url.hash
+      const url = new URL(raw)
+      if (url.protocol !== 'https:' || url.port || url.username || url.password || url.hash) return undefined
+      if (allowedCdnMediaHost(this.runtime.config.environment, url.hostname) && url.pathname.replace(/^\/+/, '') !== '') {
+        return url
+      }
+      const origin = new URL(this.runtime.config.worldBaseUrl)
+      if (url.origin !== origin.origin
         || url.pathname !== '/api/public/v1/public-record/media' || url.searchParams.get('kind') !== 'sound'
         || !/^[a-f0-9]{64}$/.test(url.searchParams.get('version') ?? '')
         || !/^world-sound-[a-f0-9]{64}$/.test(url.searchParams.get('record_uid') ?? '')
@@ -881,10 +1114,11 @@ export class MediaService {
 
   issueWorldSoundMediaRef(viewerUserId: number, raw: string, expected: { recordUID: string; index: number }): string {
     const url = this.worldSoundMediaURL(raw)
-    if (!url || url.searchParams.get('record_uid') !== expected.recordUID || url.searchParams.get('index') !== String(expected.index)) {
+    const isCdnDirect = url !== undefined && allowedCdnMediaHost(this.runtime.config.environment, url.hostname)
+    if (!url || (!isCdnDirect && (url.searchParams.get('record_uid') !== expected.recordUID || url.searchParams.get('index') !== String(expected.index)))) {
       throw new ArkmePluginError('world-sound-media-invalid', '声音摘录地址无效', false, 502)
     }
-    // The World proxy supplies the actual audio MIME, including call formats.
+    // The World proxy or CDN supplies the actual audio MIME, including call formats.
     return this.issueMediaRef(viewerUserId, { remoteUrl: url.toString(), worldSound: true, mimeType: 'application/octet-stream', fileName: '声音摘录', size: 0 })
   }
 
@@ -1331,9 +1565,22 @@ export class MediaService {
         }
         const ownAvatarUrl = snapshot.profile?.avatarUrl
         if (ownAvatarUrl !== undefined && ownAvatarUrl !== '') {
-          return await this.downloadSignedImage(
-            trustedSignedImageUrl(this.runtime.config.environment, ownAvatarUrl), byteLimit, signal, this.runtime.requestScope(session.userId),
-          )
+          try {
+            return await this.downloadSignedImage(
+              trustedSignedImageUrl(this.runtime.config.environment, ownAvatarUrl), byteLimit, signal, this.runtime.requestScope(session.userId),
+            )
+          } catch (error) {
+            signal?.throwIfAborted()
+            if (refreshProfile || !(error instanceof ArkmePluginError) || !['image-download-failed', 'image-download-timeout'].includes(error.code)) {
+              throw error
+            }
+            const refreshedSnapshot = await this.profile.refreshProfileForSession(session)
+            const refreshedOwnAvatarUrl = refreshedSnapshot.profile?.avatarUrl
+            if (refreshedOwnAvatarUrl === undefined || refreshedOwnAvatarUrl === '') throw error
+            return await this.downloadSignedImage(
+              trustedSignedImageUrl(this.runtime.config.environment, refreshedOwnAvatarUrl), byteLimit, signal, this.runtime.requestScope(session.userId),
+            )
+          }
         }
         const ownAvatarAssetRef = snapshot.profile?.avatarAssetRef?.trim() ?? ''
         const assetMatch = /^file_asset:\/\/([A-Za-z0-9_-]{8,128})$/.exec(ownAvatarAssetRef)
@@ -2012,10 +2259,45 @@ export class MediaService {
         remoteUrl: originalUrl, purpose: 'original', mimeType, fileName, size: Math.max(0, Math.trunc(numberValue(item.size))),
         ...(originalRefreshTarget === undefined ? {} : { refreshTarget: originalRefreshTarget }),
       }, fileAssetUid === '' ? undefined : `original\0${fileAssetUid}`)
+      let videoVariants: ArkmeContentBlock['videoVariants']
+      if (kind === 'video') {
+        const rawVariants = objectValue(item.video_variants ?? item.videoVariants)
+        const trustedVariantRef = (rawUrl: unknown, variantTag: VideoVariantTag, variantMime: string): string | undefined => {
+          const safe = safeHttpsUrl(rawUrl)
+          if (safe === undefined) return undefined
+          try {
+            const validated = this.validateTrustedRemoteMediaUrl(safe).toString()
+            const variantRefreshTarget = refreshContext !== undefined && fileAssetUid !== ''
+              ? { ...refreshContext, fileAssetUid, preferPreview: variantTag === 'poster', videoVariant: variantTag }
+              : undefined
+            const ref = this.issueMediaRef(viewerUserId, {
+              remoteUrl: validated,
+              mimeType: variantMime,
+              fileName,
+              size: 0,
+              ...(variantRefreshTarget === undefined ? {} : { refreshTarget: variantRefreshTarget }),
+            }, fileAssetUid === '' ? undefined : `video-${variantTag}\0${fileAssetUid}`)
+            return `/arkme-self/api/media?ref=${encodeURIComponent(ref)}`
+          } catch {
+            return undefined
+          }
+        }
+        const h264Url = trustedVariantRef(rawVariants.h264_url ?? rawVariants.h264Url, 'h264', 'video/mp4')
+        const hevcUrl = trustedVariantRef(rawVariants.hevc_url ?? rawVariants.hevcUrl, 'hevc', 'video/mp4')
+        const posterUrl = trustedVariantRef(rawVariants.poster_url ?? rawVariants.posterUrl, 'poster', 'image/jpeg')
+        if (h264Url !== undefined || hevcUrl !== undefined || posterUrl !== undefined) {
+          videoVariants = {
+            ...(h264Url === undefined ? {} : { h264Url }),
+            ...(hevcUrl === undefined ? {} : { hevcUrl }),
+            ...(posterUrl === undefined ? {} : { posterUrl }),
+          }
+        }
+      }
       return [{
         kind,
         ...(kind === 'image' ? photoPresentation : {}),
         ...(thumbnailRef ? { thumbnailRef } : {}),
+        ...(videoVariants === undefined ? {} : { videoVariants }),
         ...(stringValue(upload.attachment_uid) === '' ? {} : { attachmentUid: stringValue(upload.attachment_uid) }),
         ...(originalRef === undefined ? {} : { originalRef }),
         mediaRef: this.issueMediaRef(viewerUserId, {
@@ -2120,9 +2402,8 @@ export class MediaService {
     else signal?.addEventListener('abort', abort, { once: true })
     const timeout = setTimeout(() => controller.abort(), this.runtime.config.requestTimeoutMs)
     try {
-      const response = await this.runtime.fetchImpl(signedUrl, {
+      const response = await this.fetchWithSafeCdnRedirect(signedUrl, {
         method: 'GET',
-        redirect: 'error',
         headers: { Accept: 'image/png,image/jpeg,image/webp,image/gif' },
         signal: controller.signal,
       })

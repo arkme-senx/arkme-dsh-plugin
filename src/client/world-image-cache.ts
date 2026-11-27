@@ -2,7 +2,7 @@ import type { ArkmeImagePayload } from '../types.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
 
-const WORLD_IMAGE_CACHE_TTL_MILLIS = 10 * 60 * 1000
+const WORLD_IMAGE_CACHE_TTL_MILLIS = 60 * 60 * 1000
 const MAX_WORLD_IMAGE_CACHE_ENTRIES = 96
 const MAX_WORLD_IMAGE_CACHE_BYTES = 32 * 1024 * 1024
 

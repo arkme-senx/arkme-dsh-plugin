@@ -13,7 +13,7 @@ import { arkmeFileBackgroundSound, assertArkmeBackgroundSoundLocalFiles } from '
 import { isLongArticleImageMimeType, LONG_ARTICLE_IMAGE_MAX_BYTES } from '../long-article-content.js'
 
 type Metadata = Pick<ArkmeLocalFile, 'fileName' | 'mimeType' | 'size'>
-interface StoredFile extends ArkmeLocalFile { sha256: string; createdAtMillis: number; asset?: ArkmeUploadedAsset; retention?: 'references'; longArticle?: true }
+interface StoredFile extends ArkmeLocalFile { sha256: string; createdAtMillis: number; lastAccessedAtMillis?: number; asset?: ArkmeUploadedAsset; retention?: 'references'; longArticle?: true }
 interface StoredSendTask extends ArkmeFileSendTask { orderedPipeline?: true; awaitingPipeline?: true; inlinePhotoPreviewSupported?: true; photoThumbnailSupported?: true; photoThumbnails?: Record<string, ProgressiveTarget>; completions?: Record<string, { generation: number; completion: ArkmeUploadCompletion }>; retryAfterMillis?: number; sourceKey?: string; contentDigest?: string }
 interface FileState { version: 1; files: Record<string, StoredFile>; tasks: StoredSendTask[]; textTasks: StoredSendTask[]; originals: Record<string, string>; teamSends?: TeamSendTask[] }
 export type FileTransferSendOutcome =
@@ -468,18 +468,23 @@ export class FileTransfers {
     for (const ref of editRefs) retained.add(ref)
     const completed = new Set([...state.tasks.filter(task => task.state === 'sent').flatMap(task => task.fileRefs), ...(state.teamSends ?? []).filter(task => ['sent', 'cancelled'].includes(task.state)).flatMap(task => task.fileRefs)])
     const expired = Object.values(state.files).filter(file => {
-      if (Date.now() - file.createdAtMillis < 7 * 24 * 3600_000 || retained.has(file.fileRef)
+      const lastActivityMillis = file.lastAccessedAtMillis ?? file.createdAtMillis
+      if (Date.now() - lastActivityMillis < 7 * 24 * 3600_000 || retained.has(file.fileRef)
         || this.uploadingRefs.has(`${userId}:${file.fileRef}`)) return false
-      return file.retention === 'references' ? this.ports.retainedFileRefs !== undefined : completed.has(file.fileRef)
+      if (file.retention === 'references') return this.ports.retainedFileRefs !== undefined
+      return completed.has(file.fileRef) || file.origin === 'received'
     })
     const expiredRefs = new Set(expired.map(file => file.fileRef))
     const tasks = state.tasks.filter(task => task.state !== 'sent' || Date.now() - task.createdAtMillis < 7 * 24 * 3600_000
       || task.fileRefs.some(ref => state.files[ref] !== undefined && !expiredRefs.has(ref)))
     const teamSends = state.teamSends?.filter(task => !['sent', 'cancelled'].includes(task.state) || Date.now() - (task.completedAtMillis ?? task.createdAtMillis) < 7 * 24 * 3600_000
       || task.fileRefs.some(ref => state.files[ref] !== undefined && !expiredRefs.has(ref)))
-    if (expired.length === 0 && tasks.length === state.tasks.length && teamSends?.length === state.teamSends?.length) return
-    const previous = { files: state.files, tasks: state.tasks, teamSends: state.teamSends }
+    const originalsEntries = Object.entries(state.originals).filter(([, localRef]) => !expiredRefs.has(localRef))
+    const originalsRemoved = originalsEntries.length !== Object.keys(state.originals).length
+    if (expired.length === 0 && !originalsRemoved && tasks.length === state.tasks.length && teamSends?.length === state.teamSends?.length) return
+    const previous = { files: state.files, tasks: state.tasks, teamSends: state.teamSends, originals: state.originals }
     state.files = Object.fromEntries(Object.entries(state.files).filter(([ref]) => !expiredRefs.has(ref)))
+    state.originals = Object.fromEntries(originalsEntries)
     state.tasks = tasks
     if (teamSends) state.teamSends = teamSends
     try { await this.save(userId, state) }
@@ -530,6 +535,11 @@ export class FileTransfers {
         await this.assertUser(userId, operationSignal)
         const { file } = await this.readLocal(ref)
         await this.assertUser(userId, operationSignal)
+        const state = await this.state(userId)
+        if (state.files[ref]?.origin === 'received') {
+          state.files[ref].lastAccessedAtMillis = Date.now()
+          await this.save(userId, state).catch(() => {})
+        }
         return { file, path: await this.nativeOpenPath(userId, ref, file) }
       })
       await this.assertUser(userId, operationSignal)
@@ -1275,8 +1285,27 @@ export class FileTransfers {
     const key = `${userId}:${mediaRef}`
     const localRef = state.originals[mediaRef]
     if (localRef) {
-      try { const { file } = await this.readLocal(localRef); return { state: 'ready', receivedBytes: file.size, totalBytes: file.size, file } }
-      catch { delete state.originals[mediaRef] }
+      try {
+        const { file } = await this.readLocal(localRef)
+        if (state.files[localRef]?.origin === 'received') {
+          await this.exclusive(async () => {
+            const latest = await this.state(userId)
+            if (latest.files[localRef]?.origin === 'received') {
+              latest.files[localRef].lastAccessedAtMillis = Date.now()
+              await this.save(userId, latest)
+            }
+          }).catch(() => {})
+        }
+        return { state: 'ready', receivedBytes: file.size, totalBytes: file.size, file }
+      } catch {
+        await this.exclusive(async () => {
+          const latest = await this.state(userId)
+          if (latest.originals[mediaRef] === localRef) {
+            delete latest.originals[mediaRef]
+            await this.save(userId, latest)
+          }
+        }).catch(() => {})
+      }
     }
     const existing = this.receptions.get(key)
     if (existing?.state === 'receiving' || !start) return clone(existing ?? { state: 'missing', receivedBytes: 0, totalBytes: 0 })
@@ -1304,8 +1333,12 @@ export class FileTransfers {
         if (!progress.receivedBytes || (declared > 0 && progress.receivedBytes !== declared) || (descriptor.size > 0 && progress.receivedBytes !== descriptor.size)) throw fail('file-download-incomplete', '原文件接收不完整，请重试')
         await this.assertUser(userId, controller.signal)
         const file = await this.stageLocal(temporary, { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes }, userId, undefined, false, 'received')
-        state.originals[mediaRef] = file.fileRef
-        await this.save(userId, state)
+        await this.exclusive(async () => {
+          await this.assertUser(userId, controller.signal)
+          const latest = await this.state(userId)
+          latest.originals[mediaRef] = file.fileRef
+          await this.save(userId, latest)
+        })
         progress.file = file; progress.state = 'ready'
       } catch (error) { progress.state = 'failed'; progress.error = error instanceof ArkmePluginError ? error.message : '文件接收失败，请重试' }
       finally { await unlink(temporary).catch(() => {}); this.controllers.delete(controller) }

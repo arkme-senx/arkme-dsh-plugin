@@ -21,7 +21,7 @@ import { preserveTextTogglePosition } from './preserve-text-toggle-position.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
 import { ArkmeShareLinkPreview } from './ArkmeShareLinkPreview.js'
 import { parseShareLink } from '../share-link-preview.js'
-import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { ArkmeAttachmentTooltip } from './ArkmeAttachmentTooltip.js'
 import { createPortal } from 'react-dom'
 import { ArkmeFileIcon } from './ArkmeFileIcon.js'
@@ -55,6 +55,7 @@ import { galleryImageDimensions, rememberGalleryImageDimensions, isLongGalleryIm
 import { arkmeAuthStore } from './auth-store.js'
 import { recordingForwardItem, recordingShareTitle } from '../recording-forward-presentation.js'
 import { forgetVideoPreviewFrame, rememberVideoPreviewFrame, videoPreviewAccountKey, videoPreviewFrame } from './video-preview-frame.js'
+import { canPlayHevc, createVideoFallbackErrorHandler, getCachedHevcCapability, selectVideoVariantSource } from './video-codec-guard.js'
 
 const mediaRoute = '/arkme-self/api/media'
 const textCollapseCharacterThreshold = 300
@@ -541,9 +542,16 @@ function GalleryVideoPreview({ src, block, onFailure }: {
   // Independent read-state owners keep their existing access/revocation lifecycle.
   const frameScope = access?.subscribeReadState ? undefined : accountKey
   const frame = videoPreviewFrame(frameScope, src)
-  const [decodedScope, setDecodedScope] = useState<string>()
+  const [posterFailed, setPosterFailed] = useState(false)
   const [measuredDuration, setMeasuredDuration] = useState<number>()
+  const explicitPosterUrl = block.videoVariants?.posterUrl
+    ?? (block.thumbnailRef !== undefined && !block.localFileRef
+      ? `${mediaRoute}?ref=${encodeURIComponent(block.thumbnailRef)}`
+      : undefined)
+  const staticPosterSrc = !posterFailed ? (explicitPosterUrl ?? frame?.poster) : undefined
+  useEffect(() => { setPosterFailed(false) }, [src, explicitPosterUrl])
   useEffect(() => {
+    if (staticPosterSrc !== undefined) return
     const video = videoRef.current
     active.current = true
     requestedFrame.current = false
@@ -553,22 +561,40 @@ function GalleryVideoPreview({ src, block, onFailure }: {
       active.current = false
       if (video) { video.pause(); video.removeAttribute('src'); video.load() }
     }
-  }, [src, accountKey])
+  }, [src, accountKey, staticPosterSrc])
+  // When a poster image or cached first-frame exists, render a static <img> instead of
+  // mounting <video preload="metadata"> and seeking currentTime on every mount.
+  // The <video> player is mounted only on play/preview click.
+  if (staticPosterSrc !== undefined) {
+    return <>
+      <img
+        src={staticPosterSrc}
+        alt=""
+        aria-hidden
+        loading="lazy"
+        style={{ ...styles.mediaImage, objectFit: 'contain', background: '#111', pointerEvents: 'none' }}
+        onError={() => {
+          if (explicitPosterUrl === undefined && frame !== undefined) {
+            forgetVideoPreviewFrame(frameScope, src)
+          }
+          setPosterFailed(true)
+        }}
+      />
+      <span style={styles.videoBadge} aria-hidden>▶ {durationLabel(block.durationSec && Number.isFinite(block.durationSec) ? block.durationSec : measuredDuration ?? frame?.duration)}</span>
+    </>
+  }
   return <>
-    <video ref={videoRef} src={src} poster={frame?.poster} muted playsInline preload="metadata" style={styles.videoPreview} aria-hidden
+    <video ref={videoRef} src={src} muted playsInline preload="metadata" style={styles.videoPreview} aria-hidden
       onLoadedMetadata={event => {
         if (!active.current) return
         const video = event.currentTarget
         if (!Number.isFinite(video.duration) || video.duration <= 0) return
         setMeasuredDuration(video.duration)
-        // Metadata alone need not decode a visible frame. Request one on every mount,
-        // including a conversation return, while keeping playback paused and preload=metadata.
         if (!requestedFrame.current) { requestedFrame.current = true; video.currentTime = Math.min(0.1, video.duration / 2) }
       }}
       onSeeked={event => {
         if (!active.current || accountKey !== videoPreviewAccountKey() || event.currentTarget.readyState < 2 || event.currentTarget.seeking) return
         rememberVideoPreviewFrame(frameScope, src, event.currentTarget)
-        setDecodedScope(accountKey ?? '')
       }}
       onError={event => {
         if (active.current) {
@@ -576,9 +602,77 @@ function GalleryVideoPreview({ src, block, onFailure }: {
           onFailure(block, event.currentTarget.error?.code === 4 || !arkmeCanInlineLocalFile(block.mimeType, block.fileName) ? 'unsupported' : 'retryable')
         }
       }} />
-    {frame && <img src={frame.poster} alt="" aria-hidden style={{ ...styles.mediaImage, objectFit: 'contain', position: 'absolute', inset: 0, pointerEvents: 'none', visibility: decodedScope === accountKey ? 'hidden' : 'visible' }} />}
     <span style={styles.videoBadge} aria-hidden>▶ {durationLabel(block.durationSec && Number.isFinite(block.durationSec) ? block.durationSec : measuredDuration ?? frame?.duration)}</span>
   </>
+}
+
+function PreviewVideoPlayer({ originalUrl, block }: { originalUrl: string; block: ArkmeContentBlock }) {
+  const needsHevcProbe = Boolean(block.videoVariants?.hevcUrl)
+  const [hevcSupported, setHevcSupported] = useState<boolean | undefined>(() =>
+    needsHevcProbe ? getCachedHevcCapability() : false,
+  )
+  const [fallbackSrc, setFallbackSrc] = useState<string>()
+  const [terminalFailed, setTerminalFailed] = useState(false)
+  const [retryToken, setRetryToken] = useState(0)
+  useEffect(() => {
+    setFallbackSrc(undefined)
+    setTerminalFailed(false)
+    if (!needsHevcProbe) {
+      setHevcSupported(false)
+      return
+    }
+    const cached = getCachedHevcCapability()
+    if (cached !== undefined) {
+      setHevcSupported(cached)
+      return
+    }
+    setHevcSupported(undefined)
+    let active = true
+    void canPlayHevc().then(supported => {
+      if (active) setHevcSupported(supported)
+    })
+    return () => { active = false }
+  }, [originalUrl, needsHevcProbe, block.videoVariants?.hevcUrl, retryToken])
+  const selection = useMemo(
+    () => selectVideoVariantSource(originalUrl, block.videoVariants, hevcSupported === true),
+    [originalUrl, block.videoVariants, hevcSupported],
+  )
+  const fallbackKey = `${selection.fallbackUrls.join('\0')}|${String(retryToken)}`
+  const handleError = useMemo(() => createVideoFallbackErrorHandler({
+    fallbackUrls: selection.fallbackUrls,
+    onFallback: nextUrl => { setFallbackSrc(nextUrl) },
+    onTerminalError: () => { setTerminalFailed(true) },
+  }), [fallbackKey])
+  // Defer mounting <video src> while awaiting the ~1ms hardware HEVC capability check so
+  // HEVC-capable desktops never start fetching H.264 only to abort and double-fetch HEVC.
+  if (needsHevcProbe && hevcSupported === undefined) {
+    return block.videoVariants?.posterUrl
+      ? <img src={block.videoVariants.posterUrl} alt={block.fileName} style={styles.previewMedia} />
+      : <div style={{ ...styles.previewMedia, background: '#000' }} aria-label={block.fileName} />
+  }
+  if (terminalFailed) {
+    return <div data-arkme-video-preview-error style={{ ...styles.previewMedia, background: '#111', color: '#fff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24, minWidth: 260, minHeight: 180 }}>
+      <span style={{ fontSize: 13, opacity: 0.85 }}>{tr('视频加载失败，请重试')}</span>
+      <button type="button" onClick={() => { setTerminalFailed(false); setFallbackSrc(undefined); setRetryToken(value => value + 1) }} style={{ border: '1px solid rgba(255,255,255,.35)', background: 'rgba(255,255,255,.12)', color: '#fff', borderRadius: 8, padding: '6px 14px', fontSize: 13, cursor: 'pointer' }}>{tr('重试')}</button>
+    </div>
+  }
+  const activeSrc = fallbackSrc ?? selection.src
+  return <video
+    key={`${activeSrc}|${String(retryToken)}`}
+    src={activeSrc}
+    poster={block.videoVariants?.posterUrl}
+    controls
+    autoPlay
+    playsInline
+    style={styles.previewMedia}
+    aria-label={block.fileName}
+    onLoadedData={event => {
+      if (activeSrc === block.videoVariants?.hevcUrl && event.currentTarget.videoWidth === 0) {
+        handleError()
+      }
+    }}
+    onError={handleError}
+  />
 }
 
 function PendingAttachmentCard({ block, tileStyle = styles.mediaTile }: { block: ArkmeContentBlock; tileStyle?: CSSProperties }) {
@@ -1085,7 +1179,7 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
               </div>}
             </div>
           </div>
-          : <video src={originalUrl} controls autoPlay playsInline style={styles.previewMedia} aria-label={selected.fileName} />}
+          : <PreviewVideoPlayer key={originalUrl} originalUrl={originalUrl} block={selected} />}
       </div>
       {livePhoto.video !== null && <div style={styles.previewStage}>{livePhoto.video}</div>}
       <div style={styles.previewActions} data-arkme-media-preview-actions="bottom">

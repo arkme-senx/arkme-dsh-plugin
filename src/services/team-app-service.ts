@@ -1664,7 +1664,9 @@ export class TeamAppService {
       return {base64:bytes.toString('base64'),mimeType}
     }
     const ref = await this.open('image', p.imageRef, session.userId), url = new URL(str(ref.url))
-    const hosts = this.runtime.config.environment === 'prod' ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc'] : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me']
+    const hosts = this.runtime.config.environment === 'prod'
+      ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'media.jotmo.cc']
+      : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-media.senguo.me']
     if (ref.environment !== this.runtime.config.environment || url.protocol !== 'https:' || url.username || url.password || url.port || !hosts.includes(url.hostname)) throw invalid()
     const identity = imagePresentationIdentity(url.href)
     const cacheKey = `team_url_avatar:${await this.key(`image:${this.runtime.config.environment}:${identity}`, session.userId)}`
