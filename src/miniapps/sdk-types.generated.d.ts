@@ -27,6 +27,10 @@ export type MiniAppErrorCode =
   | 'migration_timeout'
   | 'app_revoked'
   | 'bridge_unsupported'
+  | 'host_busy'
+  | 'not_found'
+  | 'notification_daily_limit_exceeded'
+  | 'notification_rule_limit_exceeded'
 
 export interface ArrangementItem {
   arrangement_uid: string
@@ -147,7 +151,55 @@ export interface StorageMeta {
   max_keys: number
 }
 
+export interface MiniAppNotificationScheduleSpec {
+  kind: 'once' | 'daily' | 'interval'
+  fire_at?: number
+  times?: string[]
+  every_minutes?: number
+  window_start?: string
+  window_end?: string
+  weekdays?: number[]
+  anchor_at?: number
+  timezone?: string
+}
+
+export interface MiniAppNotificationRule {
+  installation_id: string
+  extension_id: string
+  rule_key: string
+  app_name?: string
+  enabled: boolean
+  paused_reason?: string
+  title: string
+  body?: string
+  route?: string
+  schedule: MiniAppNotificationScheduleSpec
+  next_fire_at: number
+  last_fired_at?: number
+  fire_count: number
+  created_at: number
+  updated_at: number
+}
+
+export interface MiniAppNotificationRecord {
+  notification_uid: string
+  extension_id: string
+  installation_id?: string
+  app_name?: string
+  source_kind: 'direct' | 'schedule' | 'pipeline' | string
+  rule_key?: string
+  pipeline_id?: string
+  title: string
+  body?: string
+  route?: string
+  created_at: number
+  read_at: number
+  unread: boolean
+}
+
 export interface ArkmeMiniAppSDK {
+  /** Read-only launch parameters injected by host (e.g. notification_uid, notification_route). */
+  launchParams?: Readonly<Record<string, string>>
   ui: {
     toast(params: { message: string }): Promise<{ shown: boolean }>
     setTitle(params: { title: string }): Promise<{ title: string }>
@@ -173,6 +225,34 @@ export interface ArkmeMiniAppSDK {
       finish_reason?: string
       usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
     }>
+  }
+  notification: {
+    /** Query current notification permission status (no grant required). */
+    getPermissionStatus(): Promise<{ status: 'granted' | 'denied'; declared: boolean; system_push_enabled: boolean }>
+    /** Trigger unforgeable native permission consent modal (requires manifest declaration; session cooldown on decline). */
+    requestPermission(params?: { reason?: string }): Promise<{ granted: boolean; status: 'granted' | 'denied'; cooldown?: boolean; system_push_enabled: boolean }>
+    /** Send immediate notification to unified 「通知」 conversation (requires notification:send; max 3/hour, 12/day). */
+    send(params: { title: string; body?: string; route?: string; dedupe_key?: string }): Promise<{
+      sent: boolean
+      deduplicated?: boolean
+      notification_uid: string
+      notification?: MiniAppNotificationRecord
+      daily_sent_today: number
+      daily_quota: number
+    }>
+    schedule: {
+      upsert(params: {
+        rule_key: string
+        title: string
+        body?: string
+        route?: string
+        enabled?: boolean
+        schedule: MiniAppNotificationScheduleSpec
+      }): Promise<{ rule: MiniAppNotificationRule }>
+      list(): Promise<{ rules: MiniAppNotificationRule[]; daily_sent_today: number; daily_quota: number }>
+      delete(params: { rule_key: string }): Promise<{ deleted: boolean }>
+    }
+    history(params?: { limit?: number; cursor?: string }): Promise<{ items: MiniAppNotificationRecord[]; next_cursor: string; unread_count: number }>
   }
   storage: {
     get(params: { keys: string[] }): Promise<{ items: Record<string, string | null>; stored_schema_version?: number }>

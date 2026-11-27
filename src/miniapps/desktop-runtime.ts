@@ -1,10 +1,18 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序通知桥接、原生按需授权与 launchParams 注入)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { inflateRawSync } from 'node:zlib'
-import { ARKME_MINIAPP_FORMAT, type MiniAppManifestV0 } from './types.js'
+import {
+  ARKME_MINIAPP_FORMAT,
+  ARKME_MINIAPP_LIMITS,
+  type MiniAppManifestV0,
+  type MiniAppNotificationRecord,
+  type MiniAppNotificationRule,
+  type MiniAppNotificationScheduleSpec,
+} from './types.js'
 import type { MiniAppAuthedPost } from './publisher.js'
 
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
@@ -41,8 +49,10 @@ export interface DesktopMiniAppGrantInput {
 export interface DesktopMiniAppConfirmationPrompt {
   token: string
   operation: string
+  kind?: 'high_risk' | 'notification_permission'
   title: string
   summary: string
+  reason?: string
   itemCount: number
   isDestructive: boolean
 }
@@ -51,6 +61,7 @@ export interface DesktopMiniAppBridgeCallResult {
   requiresConfirmation?: true
   confirmation?: DesktopMiniAppConfirmationPrompt
   reply?: Record<string, unknown>
+  session?: DesktopMiniAppSessionSummary
 }
 
 export interface DesktopMiniAppSessionSummary {
@@ -64,8 +75,10 @@ export interface DesktopMiniAppSessionSummary {
   previewUrl: string
   storageSchemaVersion: number
   grantsConfirmed: boolean
+  grantRevision?: number
   grantedPermissions: DesktopMiniAppGrantInput[]
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
+  launchParams?: Record<string, string>
   createdAt: number
 }
 
@@ -85,6 +98,9 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   localKV: Map<string, string>
   localCollections: Map<string, { collection: string; doc_id: string; version: number; seq: number; sort_key?: string | undefined; tags?: string[] | undefined; summary?: string | undefined; payload?: Record<string, unknown> | undefined; deleted: boolean; updated_at: number }>
   localCollectionSeq: number
+  localNotifications: MiniAppNotificationRecord[]
+  localNotificationRules: Map<string, MiniAppNotificationRule>
+  notificationPromptDismissedInSession: boolean
 }
 
 export interface ArkmeDesktopMiniAppRuntimeOptions {
@@ -128,6 +144,11 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.arrangement.update': 'updateArrangements',
   'mp.data.arrangement.transition': 'transitionArrangements',
   'mp.data.arrangement.delete': 'deleteArrangements',
+  'mp.notification.send': 'sendMiniAppNotification',
+  'mp.notification.schedule.upsert': 'upsertMiniAppNotificationRule',
+  'mp.notification.schedule.list': 'listMiniAppNotificationRules',
+  'mp.notification.schedule.delete': 'deleteMiniAppNotificationRule',
+  'mp.notification.history': 'listMiniAppNotificationHistory',
 }
 
 const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
@@ -163,6 +184,11 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.arrangement.update': 'arrangement:write',
   'mp.data.arrangement.transition': 'arrangement:write',
   'mp.data.arrangement.delete': 'arrangement:delete',
+  'mp.notification.send': 'notification:send',
+  'mp.notification.schedule.upsert': 'notification:send',
+  'mp.notification.schedule.list': 'notification:send',
+  'mp.notification.schedule.delete': 'notification:send',
+  'mp.notification.history': 'notification:send',
 }
 
 const DESKTOP_UNSUPPORTED_MEDIA_MESSAGES: Record<string, string> = {
@@ -383,13 +409,41 @@ export function extractMiniAppZipSafely(zipBuffer: Buffer, destDir: string): str
   return extracted
 }
 
-function buildDesktopBridgeScript(sessionId: string): string {
+function sanitizeLaunchParams(raw: Record<string, unknown> | undefined): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, string> = {}
+  let count = 0
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= 16) break
+    const key = k.trim()
+    if (!key || key.length > 64 || !/^[a-zA-Z0-9_.-]+$/.test(key)) continue
+    if (typeof v !== 'string') continue
+    const val = v.trim()
+    if (!val || val.length > 256) continue
+    out[key] = val
+    count += 1
+  }
+  return count > 0 ? out : undefined
+}
+
+function defaultDesktopTimeZone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+    if (typeof tz === 'string' && tz.trim() !== '') return tz.trim()
+  } catch {
+    // ignore
+  }
+  return 'Asia/Shanghai'
+}
+
+function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<string, string>): string {
   return `(function () {
   if (typeof window === 'undefined') return;
   if (window.__ARKME_DESKTOP_MP_INSTALLED__) return;
   window.__ARKME_DESKTOP_MP_INSTALLED__ = true;
 
   var SESSION_ID = ${JSON.stringify(sessionId)};
+  var LAUNCH_PARAMS = Object.freeze(${JSON.stringify(launchParams ?? {})});
   var MAX_STORAGE_BATCH_KEYS = 20;
   var MAX_STORAGE_BATCH_BYTES = 192 * 1024;
   var DEFAULT_TIMEOUT_MS = 15000;
@@ -650,6 +704,7 @@ function buildDesktopBridgeScript(sessionId: string): string {
     if (method === 'mp.ai.complete') return AI_TIMEOUT_MS;
     if (
       method.indexOf('mp.media.') === 0 ||
+      method === 'mp.notification.requestPermission' ||
       method === 'mp.data.arrangement.delete' ||
       method === 'mp.data.arrangement.update' ||
       method === 'mp.data.arrangement.transition' ||
@@ -762,6 +817,7 @@ function buildDesktopBridgeScript(sessionId: string): string {
       call: call,
       ready: ready,
       onEvent: onEvent,
+      launchParams: LAUNCH_PARAMS,
       capabilities: function () { return call('__bridge.capabilities.get', {}); },
       ui: {
         toast: function (p) { return call('mp.ui.toast', typeof p === 'string' ? { message: p } : (p || {})); },
@@ -852,6 +908,17 @@ function buildDesktopBridgeScript(sessionId: string): string {
         }
       },
       ai: { complete: function (p) { return call('mp.ai.complete', p || {}); } },
+      notification: {
+        getPermissionStatus: function () { return call('mp.notification.getPermissionStatus', {}); },
+        requestPermission: function (p) { return call('mp.notification.requestPermission', p || {}, MODAL_TIMEOUT_MS); },
+        send: function (p) { return call('mp.notification.send', p || {}); },
+        schedule: {
+          upsert: function (p) { return call('mp.notification.schedule.upsert', p || {}); },
+          list: function () { return call('mp.notification.schedule.list', {}); },
+          delete: function (p) { return call('mp.notification.schedule.delete', p || {}); }
+        },
+        history: function (p) { return call('mp.notification.history', p || {}); }
+      },
       data: {
         topic: {
           list: function (p) { return call('mp.data.topic.list', p || {}); },
@@ -921,11 +988,25 @@ function highRiskConfirmationInfo(method: string, params: Record<string, unknown
   return undefined
 }
 
+interface PersistedDesktopGrantRecord {
+  installationId: string
+  extensionId: string
+  version: string
+  webSha256: string
+  grants: DesktopMiniAppGrantInput[]
+  updatedAt: number
+}
+
 export class ArkmeDesktopMiniAppRuntime {
   private readonly sessions = new Map<string, DesktopMiniAppSessionInternal>()
   private readonly pendingConfirmations = new Map<string, PendingConfirmation>()
+  private readonly persistedGrants = new Map<string, PersistedDesktopGrantRecord>()
+  private readonly grantRevisions = new Map<string, number>()
+  private readonly grantMutationQueue = new Map<string, Promise<void>>()
+  private persistedGrantsLoaded = false
   private latestSessionId: string | undefined
   private readonly cacheDir: string
+  private readonly persistGrantsToDisk: boolean
   private readonly fetchImpl: typeof fetch
   private readonly trustedKeys: ReadonlyMap<string, string>
   private server: http.Server | undefined
@@ -933,9 +1014,134 @@ export class ArkmeDesktopMiniAppRuntime {
   private isolatedPort = 0
 
   constructor(private readonly options: ArkmeDesktopMiniAppRuntimeOptions) {
+    this.persistGrantsToDisk = typeof options.cacheDirectory === 'string' && options.cacheDirectory.trim() !== ''
     this.cacheDir = options.cacheDirectory ?? path.join(os.tmpdir(), 'arkme-miniapp-desktop-preview')
     this.fetchImpl = options.fetchImpl ?? fetch
     this.trustedKeys = parseTrustedKeys(options.trustedSigningKeys)
+  }
+
+  private grantsStorePath(): string {
+    return path.join(this.cacheDir, 'grants-v1.json')
+  }
+
+  private ensurePersistedGrantsLoaded(): void {
+    if (this.persistedGrantsLoaded) return
+    this.persistedGrantsLoaded = true
+    if (!this.persistGrantsToDisk) return
+    const filePath = this.grantsStorePath()
+    if (!existsSync(filePath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const entries = (parsed as { entries?: unknown }).entries
+      if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return
+      for (const [key, raw] of Object.entries(entries as Record<string, unknown>)) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+        const rec = raw as Record<string, unknown>
+        const installationId = typeof rec.installationId === 'string' ? rec.installationId.trim() : ''
+        const extensionId = typeof rec.extensionId === 'string' ? rec.extensionId.trim() : ''
+        const version = typeof rec.version === 'string' ? rec.version.trim() : ''
+        const webSha256 = typeof rec.webSha256 === 'string' ? rec.webSha256.trim().toLowerCase() : ''
+        if (!installationId || installationId !== key || !MINIAPP_ID_RE.test(extensionId) || !version || !SHA256_RE.test(webSha256)) {
+          continue
+        }
+        const rawGrants = Array.isArray(rec.grants) ? rec.grants : []
+        const grants: DesktopMiniAppGrantInput[] = []
+        for (const item of rawGrants) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+          const g = item as Record<string, unknown>
+          const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+          const range = g.range === 'all' || g.range === 'topics' || g.range === 'created_by_app' ? g.range : undefined
+          if (!scope || !range) continue
+          const allowedTopics = Array.isArray(g.allowed_topic_uids)
+            ? g.allowed_topic_uids.filter((t): t is string => typeof t === 'string' && t.trim() !== '').map((t) => t.trim())
+            : undefined
+          grants.push({
+            scope,
+            range,
+            ...(range === 'topics' && allowedTopics && allowedTopics.length > 0 ? { allowed_topic_uids: allowedTopics } : {}),
+          })
+        }
+        this.persistedGrants.set(installationId, {
+          installationId,
+          extensionId,
+          version,
+          webSha256,
+          grants,
+          updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
+        })
+      }
+    } catch {
+      // Corrupt cache must fail closed (treat as no saved grants)
+    }
+  }
+
+  private savePersistedGrant(record: PersistedDesktopGrantRecord): void {
+    this.ensurePersistedGrantsLoaded()
+    this.persistedGrants.set(record.installationId, record)
+    if (!this.persistGrantsToDisk) return
+    try {
+      mkdirSync(this.cacheDir, { recursive: true })
+      const filePath = this.grantsStorePath()
+      const tmpPath = `${filePath}.${randomBytes(6).toString('hex')}.tmp`
+      const payload = JSON.stringify({
+        schemaVersion: 1,
+        entries: Object.fromEntries(this.persistedGrants.entries()),
+      })
+      writeFileSync(tmpPath, payload, { mode: 0o600 })
+      renameSync(tmpPath, filePath)
+    } catch {
+      // Non-fatal: in-memory grant cache still protects current process reopens
+    }
+  }
+
+  private restorePersistedGrants(
+    installationId: string,
+    extensionId: string,
+    version: string,
+    webSha256: string,
+    normalizedPermissions: DesktopMiniAppSessionSummary['permissions'],
+  ): { grantedPermissions: DesktopMiniAppGrantInput[]; grantsConfirmed: boolean } {
+    if (normalizedPermissions.length === 0) {
+      return { grantedPermissions: [], grantsConfirmed: true }
+    }
+    if (!MINIAPP_ID_RE.test(extensionId)) {
+      return { grantedPermissions: [], grantsConfirmed: false }
+    }
+    this.ensurePersistedGrantsLoaded()
+    const saved = this.persistedGrants.get(installationId)
+    if (!saved || saved.extensionId !== extensionId) {
+      return { grantedPermissions: [], grantsConfirmed: false }
+    }
+    const declaredScopes = new Set(normalizedPermissions.map((p) => p.scope))
+    const seen = new Set<string>()
+    const restored: DesktopMiniAppGrantInput[] = []
+    for (const g of saved.grants) {
+      if (!declaredScopes.has(g.scope) || seen.has(g.scope)) continue
+      if (g.scope === 'notification:send' || g.scope === 'person:read') {
+        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) continue
+        seen.add(g.scope)
+        restored.push({ scope: g.scope, range: 'all' })
+        continue
+      }
+      const range = g.range === 'all'
+        ? 'all'
+        : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0
+          ? 'topics'
+          : 'created_by_app'
+      seen.add(g.scope)
+      restored.push({
+        scope: g.scope,
+        range,
+        ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
+      })
+    }
+    const allRequiredSatisfied = normalizedPermissions.every((p) => !p.required || seen.has(p.scope))
+    const exactPackageMatch = saved.version === version && saved.webSha256 === webSha256.toLowerCase()
+    return {
+      grantedPermissions: restored,
+      grantsConfirmed: exactPackageMatch && allRequiredSatisfied,
+    }
   }
 
   async ensureIsolatedServer(): Promise<number> {
@@ -989,6 +1195,7 @@ export class ArkmeDesktopMiniAppRuntime {
     distDir: string
     extensionId?: string
     version?: string
+    launchParams?: Record<string, unknown>
   }): Promise<DesktopMiniAppSessionSummary> {
     const resolvedDir = realpathSync(input.distDir)
     const manifestPath = path.join(resolvedDir, 'manifest.json')
@@ -1010,8 +1217,27 @@ export class ArkmeDesktopMiniAppRuntime {
     const installationId = extensionId ? `dsh-preview-${userId}-${extensionId}` : `dsh-local-${userId}-${randomBytes(4).toString('hex')}`
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
+    const launchParams = sanitizeLaunchParams(input.launchParams)
 
-    // Never auto-grant permissions; user must explicitly confirm via `confirmGrants` before iframe loads.
+    const normalizedPermissions = permissions.map((p) => {
+      const scope = String(p.scope ?? '')
+      const isNotification = scope === 'notification:send'
+      return {
+        scope,
+        default_range: isNotification ? 'all' : String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
+        reason: String(p.reason ?? ''),
+        required: isNotification ? false : p.required !== false,
+      }
+    })
+    const restored = this.restorePersistedGrants(
+      installationId,
+      extensionId,
+      version,
+      webSha256,
+      normalizedPermissions,
+    )
+
+    // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
     return this.registerSession(port, {
       sourceKind: 'local',
       extensionId,
@@ -1023,17 +1249,10 @@ export class ArkmeDesktopMiniAppRuntime {
       webSha256,
       installationId,
       storageSchemaVersion,
-      grantsConfirmed: permissions.length === 0,
-      grantedPermissions: [],
-      permissions: permissions.map((p) => {
-        const scope = String(p.scope ?? '')
-        return {
-          scope,
-          default_range: String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
-          reason: String(p.reason ?? ''),
-          required: p.required !== false,
-        }
-      }),
+      grantsConfirmed: restored.grantsConfirmed,
+      grantedPermissions: restored.grantedPermissions,
+      ...(launchParams ? { launchParams } : {}),
+      permissions: normalizedPermissions,
     })
   }
 
@@ -1041,6 +1260,7 @@ export class ArkmeDesktopMiniAppRuntime {
     extensionId: string
     version?: string
     shareRef?: string
+    launchParams?: Record<string, unknown>
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
     const extensionId = input.extensionId.trim()
@@ -1127,8 +1347,27 @@ export class ArkmeDesktopMiniAppRuntime {
     const webSha256 = resolved.artifact_sha256!.toLowerCase()
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
+    const launchParams = sanitizeLaunchParams(input.launchParams)
 
-    // Never auto-grant permissions; user must explicitly confirm via `confirmGrants` before iframe loads.
+    const normalizedPermissions = permissions.map((p) => {
+      const scope = String(p.scope ?? '')
+      const isNotification = scope === 'notification:send'
+      return {
+        scope,
+        default_range: isNotification ? 'all' : String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
+        reason: String(p.reason ?? ''),
+        required: isNotification ? false : p.required !== false,
+      }
+    })
+    const restored = this.restorePersistedGrants(
+      installationId,
+      extensionId,
+      version,
+      webSha256,
+      normalizedPermissions,
+    )
+
+    // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
     return this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
@@ -1140,74 +1379,271 @@ export class ArkmeDesktopMiniAppRuntime {
       webSha256,
       installationId,
       storageSchemaVersion,
-      grantsConfirmed: permissions.length === 0,
-      grantedPermissions: [],
+      grantsConfirmed: restored.grantsConfirmed,
+      grantedPermissions: restored.grantedPermissions,
+      ...(launchParams ? { launchParams } : {}),
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
-      permissions: permissions.map((p) => {
-        const scope = String(p.scope ?? '')
-        return {
-          scope,
-          default_range: String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
-          reason: String(p.reason ?? ''),
-          required: p.required !== false,
-        }
-      }),
+      permissions: normalizedPermissions,
     })
+  }
+
+  private currentGrantRevision(installationId: string): number {
+    return this.grantRevisions.get(installationId) ?? 0
+  }
+
+  private async withInstallationGrantLock<T>(installationId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.grantMutationQueue.get(installationId) ?? Promise.resolve()
+    let release!: () => void
+    const next = new Promise<void>((resolve) => { release = resolve })
+    const chained = prev.then(() => next, () => next)
+    this.grantMutationQueue.set(installationId, chained)
+    await prev.catch(() => undefined)
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.grantMutationQueue.get(installationId) === chained) {
+        this.grantMutationQueue.delete(installationId)
+      }
+    }
+  }
+
+  private authoritativeGrantsForSession(session: DesktopMiniAppSessionInternal): DesktopMiniAppGrantInput[] {
+    let source = session.grantedPermissions
+    if (MINIAPP_ID_RE.test(session.extensionId)) {
+      this.ensurePersistedGrantsLoaded()
+      const saved = this.persistedGrants.get(session.installationId)
+      if (saved && saved.extensionId === session.extensionId) {
+        source = saved.grants
+      }
+    }
+    const declaredScopes = new Set(session.permissions.map((p) => p.scope))
+    const seen = new Set<string>()
+    const out: DesktopMiniAppGrantInput[] = []
+    for (const g of source) {
+      if (!declaredScopes.has(g.scope) || seen.has(g.scope)) continue
+      if (g.scope === 'notification:send' || g.scope === 'person:read') {
+        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) continue
+        seen.add(g.scope)
+        out.push({ scope: g.scope, range: 'all' })
+        continue
+      }
+      const range = g.range === 'all'
+        ? 'all'
+        : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0
+          ? 'topics'
+          : 'created_by_app'
+      seen.add(g.scope)
+      out.push({
+        scope: g.scope,
+        range,
+        ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
+      })
+    }
+    return out
+  }
+
+  private syncSiblingSessionGrants(
+    installationId: string,
+    extensionId: string,
+    version: string,
+    webSha256: string,
+    authoritative: readonly DesktopMiniAppGrantInput[],
+  ): void {
+    const targetHash = webSha256.toLowerCase()
+    for (const sibling of this.sessions.values()) {
+      if (
+        sibling.installationId !== installationId ||
+        sibling.extensionId !== extensionId ||
+        sibling.version !== version ||
+        sibling.webSha256.toLowerCase() !== targetHash
+      ) {
+        continue
+      }
+      const declared = new Set(sibling.permissions.map((p) => p.scope))
+      const filtered = authoritative
+        .filter((g) => declared.has(g.scope))
+        .map((g) => ({
+          scope: g.scope,
+          range: g.range,
+          ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
+        }))
+      sibling.grantedPermissions = filtered
+      if (filtered.some((g) => g.scope === 'notification:send')) {
+        sibling.notificationPromptDismissedInSession = false
+      }
+    }
   }
 
   /**
    * Explicitly persists user-approved permissions for a preview session.
-   * Rejects any scope not declared in the MiniApp's manifest.
+   * Supports either full-list grant confirmation (with optional `expectedGrantRevision`
+   * conflict guard) or authoritative single-scope `toggle` mutation that never
+   * resurrects permissions revoked in sibling sessions.
    */
   async confirmGrants(input: {
     sessionId: string
-    grants: DesktopMiniAppGrantInput[]
+    grants?: DesktopMiniAppGrantInput[]
+    toggle?: { scope: string; enabled: boolean }
+    expectedGrantRevision?: number
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
-    const session = this.sessions.get(input.sessionId)
-    if (!session) {
+    const initialSession = this.sessions.get(input.sessionId)
+    if (!initialSession) {
       throw new Error('小程序体验会话不存在或已过期')
     }
-    const declaredScopes = new Set(session.permissions.map((p) => p.scope))
-    const sanitized: DesktopMiniAppGrantInput[] = []
-    for (const g of input.grants) {
-      const scope = String(g.scope ?? '').trim()
-      if (!declaredScopes.has(scope)) {
-        throw new Error(`权限 ${scope} 未在小程序 manifest.json 中声明`)
+    return await this.withInstallationGrantLock(initialSession.installationId, async () => {
+      const session = this.sessions.get(input.sessionId)
+      if (!session) {
+        throw new Error('小程序体验会话不存在或已过期')
       }
-      if (scope === 'person:read') {
-        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) {
-          throw new Error('person:read 权限仅支持 range="all"')
+      const currentRevision = this.currentGrantRevision(session.installationId)
+      const declaredByScope = new Map(session.permissions.map((p) => [p.scope, p]))
+      const sanitized: DesktopMiniAppGrantInput[] = []
+
+      if (input.toggle) {
+        if (!session.grantsConfirmed) {
+          throw new Error('请先完成小程序权限确认后再调整单个权限')
         }
-        sanitized.push({ scope, range: 'all' })
-        continue
+        if (MINIAPP_ID_RE.test(session.extensionId)) {
+          this.ensurePersistedGrantsLoaded()
+          const saved = this.persistedGrants.get(session.installationId)
+          if (
+            saved &&
+            saved.extensionId === session.extensionId &&
+            (saved.version !== session.version || saved.webSha256 !== session.webSha256.toLowerCase())
+          ) {
+            throw new Error('小程序已在其他窗口更新到新版本，请重新打开后再修改权限')
+          }
+        }
+        const targetScope = String(input.toggle.scope ?? '').trim()
+        const targetPerm = declaredByScope.get(targetScope)
+        if (!targetPerm) {
+          throw new Error(`权限 ${targetScope} 未在小程序 manifest.json 中声明`)
+        }
+        if (targetPerm.required && !input.toggle.enabled) {
+          throw new Error(`必需权限 ${targetScope} 不可关闭`)
+        }
+        const authoritative = this.authoritativeGrantsForSession(session)
+        const authByScope = new Map(authoritative.map((g) => [g.scope, g]))
+        for (const p of session.permissions) {
+          const isTarget = p.scope === targetScope
+          const existing = authByScope.get(p.scope)
+          if (!isTarget) {
+            // Never auto-grant missing non-target permissions or drop existing ranges during single-scope toggle.
+            if (existing !== undefined) {
+              sanitized.push({
+                scope: existing.scope,
+                range: existing.range,
+                ...(existing.allowed_topic_uids ? { allowed_topic_uids: [...existing.allowed_topic_uids] } : {}),
+              })
+            }
+            continue
+          }
+          if (!input.toggle.enabled) continue
+          if (existing !== undefined) {
+            sanitized.push({
+              scope: existing.scope,
+              range: existing.range,
+              ...(existing.allowed_topic_uids ? { allowed_topic_uids: [...existing.allowed_topic_uids] } : {}),
+            })
+            continue
+          }
+          const range: 'created_by_app' | 'all' =
+            p.scope === 'notification:send' || p.scope === 'person:read' || p.default_range === 'all'
+              ? 'all'
+              : 'created_by_app'
+          sanitized.push({ scope: p.scope, range })
+        }
+      } else {
+        if (
+          typeof input.expectedGrantRevision === 'number' &&
+          Number.isFinite(input.expectedGrantRevision) &&
+          input.expectedGrantRevision !== currentRevision
+        ) {
+          throw new Error('权限已在其他窗口更新，请刷新后重试')
+        }
+        const rawList = Array.isArray(input.grants) ? input.grants : []
+        const seen = new Set<string>()
+        for (const g of rawList) {
+          const scope = String(g.scope ?? '').trim()
+          if (!declaredByScope.has(scope)) {
+            throw new Error(`权限 ${scope} 未在小程序 manifest.json 中声明`)
+          }
+          if (seen.has(scope)) continue
+          seen.add(scope)
+          if (scope === 'person:read' || scope === 'notification:send') {
+            if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) {
+              throw new Error(`${scope} 权限仅支持 range="all"`)
+            }
+            sanitized.push({ scope, range: 'all' })
+            continue
+          }
+          const range = g.range === 'all' ? 'all' : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0 ? 'topics' : 'created_by_app'
+          sanitized.push({
+            scope,
+            range,
+            ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+          })
+        }
       }
-      const range = g.range === 'all' ? 'all' : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0 ? 'topics' : 'created_by_app'
-      sanitized.push({
-        scope,
-        range,
-        ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
-      })
-    }
 
-    if (MINIAPP_ID_RE.test(session.extensionId)) {
-      await this.options.extensionPost(
-        '/api/v1/miniapps/grants/upsert',
-        {
-          installation_id: session.installationId,
-          extension_id: session.extensionId,
+      if (MINIAPP_ID_RE.test(session.extensionId)) {
+        await this.options.extensionPost(
+          '/api/v1/miniapps/grants/upsert',
+          {
+            installation_id: session.installationId,
+            extension_id: session.extensionId,
+            version: session.version,
+            web_sha256: session.webSha256,
+            grants: sanitized,
+            ...(session.shareRef ? { share_ref: session.shareRef } : {}),
+          },
+          input.signal,
+        )
+      }
+
+      session.grantsConfirmed = true
+      this.grantRevisions.set(session.installationId, currentRevision + 1)
+      if (MINIAPP_ID_RE.test(session.extensionId)) {
+        this.savePersistedGrant({
+          installationId: session.installationId,
+          extensionId: session.extensionId,
           version: session.version,
-          web_sha256: session.webSha256,
-          grants: sanitized,
-          ...(session.shareRef ? { share_ref: session.shareRef } : {}),
-        },
-        input.signal,
-      )
-    }
+          webSha256: session.webSha256.toLowerCase(),
+          grants: sanitized.map((g) => ({
+            scope: g.scope,
+            range: g.range,
+            ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
+          })),
+          updatedAt: Date.now(),
+        })
+      }
+      this.syncSiblingSessionGrants(session.installationId, session.extensionId, session.version, session.webSha256, sanitized)
+      return this.toSummary(session)
+    })
+  }
 
-    session.grantedPermissions = sanitized
-    session.grantsConfirmed = true
-    return this.toSummary(session)
+  /**
+   * Records an explicit user decline for `mp.notification.requestPermission` within
+   * the current session so subsequent calls enter anti-nag cooldown cleanly.
+   */
+  declineNotificationPermission(input: {
+    sessionId: string
+    confirmationToken?: string
+  }): { granted: false; status: 'denied'; system_push_enabled: boolean } {
+    const session = this.sessions.get(input.sessionId)
+    const token = input.confirmationToken?.trim()
+    if (token) {
+      const pending = this.pendingConfirmations.get(token)
+      if (pending && pending.sessionId === input.sessionId) {
+        this.pendingConfirmations.delete(token)
+      }
+    }
+    if (session) {
+      session.notificationPromptDismissedInSession = true
+    }
+    return { granted: false, status: 'denied', system_push_enabled: true }
   }
 
   /**
@@ -1240,6 +1676,8 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
         'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
         'mp.ai.complete',
+        'mp.notification.getPermissionStatus', 'mp.notification.requestPermission',
+        'mp.notification.send', 'mp.notification.schedule.upsert', 'mp.notification.schedule.list', 'mp.notification.schedule.delete', 'mp.notification.history',
         'mp.data.topic.list', 'mp.data.topic.resolve',
         'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
         'mp.data.person.resolve',
@@ -1281,6 +1719,82 @@ export class ArkmeDesktopMiniAppRuntime {
     if (method === '__bridge.capabilities.get') return okReply(capabilitiesPayload)
     if (method === 'mp.ui.getTheme') return okReply(DEFAULT_THEME_TOKENS)
 
+    if (method === 'mp.notification.getPermissionStatus') {
+      const declared = session.permissions.some((p) => p.scope === 'notification:send')
+      const granted = session.grantsConfirmed && session.grantedPermissions.some((g) => g.scope === 'notification:send' && g.range === 'all')
+      return okReply({
+        status: granted ? 'granted' : 'denied',
+        declared,
+        system_push_enabled: true,
+      })
+    }
+
+    if (method === 'mp.notification.requestPermission') {
+      if (!session.grantsConfirmed) {
+        return errReply('permission_denied', '请先完成小程序权限确认')
+      }
+      const declaredPerm = session.permissions.find((p) => p.scope === 'notification:send')
+      if (!declaredPerm) {
+        return errReply('permission_denied', '该小程序未在 manifest 中声明通知权限（notification:send）')
+      }
+      const alreadyGranted = session.grantsConfirmed && session.grantedPermissions.some((g) => g.scope === 'notification:send' && g.range === 'all')
+      if (alreadyGranted) {
+        return okReply({ granted: true, status: 'granted', system_push_enabled: true })
+      }
+      if (session.notificationPromptDismissedInSession) {
+        return okReply({ granted: false, status: 'denied', cooldown: true, system_push_enabled: true })
+      }
+      const rawReason = typeof params.reason === 'string' ? params.reason.trim().slice(0, 120) : ''
+      const reason = rawReason || declaredPerm.reason
+      const payloadHash = sha256Hex(Buffer.from(JSON.stringify({ reason }), 'utf8'))
+      const token = input.confirmationToken?.trim() ?? ''
+      const pending = token ? this.pendingConfirmations.get(token) : undefined
+      if (
+        !pending ||
+        pending.sessionId !== session.sessionId ||
+        pending.method !== method ||
+        pending.payloadHash !== payloadHash ||
+        pending.expiresAt < Date.now()
+      ) {
+        this.pruneExpiredConfirmations()
+        const newToken = randomBytes(16).toString('hex')
+        this.pendingConfirmations.set(newToken, {
+          token: newToken,
+          sessionId: session.sessionId,
+          method,
+          payloadHash,
+          expiresAt: Date.now() + CONFIRMATION_TTL_MS,
+        })
+        return {
+          requiresConfirmation: true,
+          confirmation: {
+            token: newToken,
+            operation: method,
+            kind: 'notification_permission',
+            title: `允许「${session.name}」发送通知？`,
+            summary: `${reason ? `用途：${reason}。` : ''}允许后该小程序可向「通知」对话发送提醒和系统推送（默认每日上限 ${ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp} 条），你可随时在小程序权限设置中关闭。`,
+            ...(reason ? { reason } : {}),
+            itemCount: 1,
+            isDestructive: false,
+          },
+        }
+      }
+      this.pendingConfirmations.delete(token)
+      try {
+        const updatedSession = await this.confirmGrants({
+          sessionId: session.sessionId,
+          toggle: { scope: 'notification:send', enabled: true },
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        return {
+          ...okReply({ granted: true, status: 'granted', system_push_enabled: true }),
+          session: updatedSession,
+        }
+      } catch (error) {
+        return errReply('upstream_unavailable', error instanceof Error ? error.message : '保存通知权限失败，请重试')
+      }
+    }
+
     // Enforce explicit user-confirmed grant before any privileged capability executes
     const requiredScope = METHOD_TO_REQUIRED_SCOPE[method]
     if (requiredScope) {
@@ -1288,8 +1802,8 @@ export class ArkmeDesktopMiniAppRuntime {
       if (!session.grantsConfirmed || !matchedGrant) {
         return errReply('permission_denied', `用户未授予 ${requiredScope} 权限`)
       }
-      if (requiredScope === 'person:read' && matchedGrant.range !== 'all') {
-        return errReply('permission_denied', 'person:read 仅支持 range="all" 授权范围')
+      if ((requiredScope === 'person:read' || requiredScope === 'notification:send') && matchedGrant.range !== 'all') {
+        return errReply('permission_denied', `${requiredScope} 仅支持 range="all" 授权范围`)
       }
     }
 
@@ -1355,7 +1869,13 @@ export class ArkmeDesktopMiniAppRuntime {
 
     const operationId = METHOD_TO_OPERATION_ID[method]
     if (operationId) {
+      const normalizedParams = method === 'mp.notification.schedule.upsert'
+        ? this.withDefaultScheduleTimezone(params)
+        : params
       if (!MINIAPP_ID_RE.test(session.extensionId)) {
+        if (method.startsWith('mp.notification.')) {
+          return this.handleLocalNotificationMethod(session, id, method, normalizedParams)
+        }
         return errReply(
           'not_published_yet',
           '当前为未上架本地目录预览，请先调用 arkme_miniapp_publish 私有上架后再联调真实云端数据接口',
@@ -1368,7 +1888,7 @@ export class ArkmeDesktopMiniAppRuntime {
           version: session.version,
           web_sha256: session.webSha256,
           operation_id: operationId,
-          input: params,
+          input: normalizedParams,
           request_id: `dsh_${randomBytes(12).toString('hex')}`,
         },
         input.signal,
@@ -1384,6 +1904,118 @@ export class ArkmeDesktopMiniAppRuntime {
     return errReply('method_not_found', `Desktop preview does not support bridge method: ${method}`)
   }
 
+  private withDefaultScheduleTimezone(params: Record<string, unknown>): Record<string, unknown> {
+    if (!params.schedule || typeof params.schedule !== 'object' || Array.isArray(params.schedule)) {
+      return params
+    }
+    const schedule = params.schedule as Record<string, unknown>
+    if (typeof schedule.timezone === 'string' && schedule.timezone.trim() !== '') {
+      return params
+    }
+    return {
+      ...params,
+      schedule: {
+        ...schedule,
+        timezone: defaultDesktopTimeZone(),
+      },
+    }
+  }
+
+  private handleLocalNotificationMethod(
+    session: DesktopMiniAppSessionInternal,
+    id: string,
+    method: string,
+    params: Record<string, unknown>,
+  ): DesktopMiniAppBridgeCallResult {
+    const ok = (data: unknown): DesktopMiniAppBridgeCallResult => ({
+      reply: { v: 1, type: 'response', id, source: 'host', target: 'web', method, result: { ok: true, data, error: null, meta: {} } },
+    })
+    const fail = (code: string, message: string): DesktopMiniAppBridgeCallResult => ({
+      reply: { v: 1, type: 'response', id, source: 'host', target: 'web', method, result: { ok: false, data: null, error: { code, message }, meta: {} } },
+    })
+    const now = Date.now()
+    if (method === 'mp.notification.send') {
+      const title = typeof params.title === 'string' ? params.title.trim() : ''
+      if (!title) return fail('invalid_request', '通知 title 不能为空')
+      if (session.localNotifications.length >= ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp) {
+        return fail('notification_daily_limit_exceeded', '今日通知配额已满')
+      }
+      const record: MiniAppNotificationRecord = {
+        notification_uid: `mpn_local_${now}_${session.localNotifications.length + 1}`,
+        extension_id: session.extensionId || 'local-preview',
+        installation_id: session.installationId,
+        app_name: session.name,
+        source_kind: 'direct',
+        title: title.slice(0, ARKME_MINIAPP_LIMITS.maxNotificationTitleChars),
+        ...(typeof params.body === 'string' && params.body.trim() !== '' ? { body: params.body.trim().slice(0, ARKME_MINIAPP_LIMITS.maxNotificationBodyChars) } : {}),
+        ...(typeof params.route === 'string' && params.route.startsWith('/') ? { route: params.route } : {}),
+        created_at: now,
+        read_at: 0,
+        unread: true,
+      }
+      session.localNotifications.unshift(record)
+      return ok({
+        sent: true,
+        notification_uid: record.notification_uid,
+        notification: record,
+        daily_sent_today: session.localNotifications.length,
+        daily_quota: ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp,
+      })
+    }
+    if (method === 'mp.notification.schedule.upsert') {
+      const ruleKey = typeof params.rule_key === 'string' ? params.rule_key.trim() : ''
+      const title = typeof params.title === 'string' ? params.title.trim() : ''
+      const schedule = params.schedule && typeof params.schedule === 'object' ? params.schedule as MiniAppNotificationScheduleSpec : undefined
+      if (!ruleKey || !title || !schedule?.kind) {
+        return fail('invalid_request', 'schedule.upsert 缺少必填字段 rule_key / title / schedule')
+      }
+      const existing = session.localNotificationRules.get(ruleKey)
+      if (!existing && session.localNotificationRules.size >= ARKME_MINIAPP_LIMITS.maxActiveNotificationRules) {
+        return fail('notification_rule_limit_exceeded', '定时提醒规则数量已达上限')
+      }
+      const rule: MiniAppNotificationRule = {
+        installation_id: session.installationId,
+        extension_id: session.extensionId || 'local-preview',
+        rule_key: ruleKey,
+        app_name: session.name,
+        enabled: params.enabled !== false,
+        title: title.slice(0, ARKME_MINIAPP_LIMITS.maxNotificationTitleChars),
+        ...(typeof params.body === 'string' && params.body.trim() !== '' ? { body: params.body.trim().slice(0, ARKME_MINIAPP_LIMITS.maxNotificationBodyChars) } : {}),
+        ...(typeof params.route === 'string' && params.route.startsWith('/') ? { route: params.route } : {}),
+        schedule,
+        next_fire_at: schedule.kind === 'once' && typeof schedule.fire_at === 'number'
+          ? schedule.fire_at
+          : now + Math.max(ARKME_MINIAPP_LIMITS.minNotificationIntervalMinutes, schedule.every_minutes ?? 60) * 60_000,
+        fire_count: existing?.fire_count ?? 0,
+        created_at: existing?.created_at ?? now,
+        updated_at: now,
+      }
+      session.localNotificationRules.set(ruleKey, rule)
+      return ok({ rule })
+    }
+    if (method === 'mp.notification.schedule.list') {
+      return ok({
+        rules: [...session.localNotificationRules.values()],
+        daily_sent_today: session.localNotifications.length,
+        daily_quota: ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp,
+      })
+    }
+    if (method === 'mp.notification.schedule.delete') {
+      const ruleKey = typeof params.rule_key === 'string' ? params.rule_key.trim() : ''
+      if (!ruleKey) return fail('invalid_request', 'schedule.delete 需要非空 rule_key')
+      return ok({ deleted: session.localNotificationRules.delete(ruleKey) })
+    }
+    if (method === 'mp.notification.history') {
+      const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(Math.trunc(params.limit), 50) : 30
+      return ok({
+        items: session.localNotifications.slice(0, limit),
+        next_cursor: '',
+        unread_count: session.localNotifications.filter((n) => n.unread).length,
+      })
+    }
+    return fail('method_not_found', `Unsupported notification method: ${method}`)
+  }
+
   private pruneExpiredConfirmations(): void {
     const now = Date.now()
     for (const [k, v] of this.pendingConfirmations.entries()) {
@@ -1393,7 +2025,10 @@ export class ArkmeDesktopMiniAppRuntime {
 
   private registerSession(
     isolatedPort: number,
-    input: Omit<DesktopMiniAppSessionInternal, 'sessionId' | 'previewUrl' | 'createdAt' | 'localKV' | 'localCollections' | 'localCollectionSeq'>,
+    input: Omit<
+      DesktopMiniAppSessionInternal,
+      'sessionId' | 'previewUrl' | 'createdAt' | 'localKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession'
+    >,
   ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
     const previewUrl = `http://127.0.0.1:${isolatedPort}/miniapp-preview/${sessionId}/${input.entry}`
@@ -1405,6 +2040,9 @@ export class ArkmeDesktopMiniAppRuntime {
       localKV: new Map(),
       localCollections: new Map(),
       localCollectionSeq: 0,
+      localNotifications: [],
+      localNotificationRules: new Map(),
+      notificationPromptDismissedInSession: false,
     }
     this.sessions.set(sessionId, session)
     this.latestSessionId = sessionId
@@ -1427,8 +2065,10 @@ export class ArkmeDesktopMiniAppRuntime {
       previewUrl: s.previewUrl,
       storageSchemaVersion: s.storageSchemaVersion,
       grantsConfirmed: s.grantsConfirmed,
+      grantRevision: this.currentGrantRevision(s.installationId),
       grantedPermissions: s.grantedPermissions,
       permissions: s.permissions,
+      ...(s.launchParams ? { launchParams: s.launchParams } : {}),
       createdAt: s.createdAt,
     }
   }
@@ -1473,7 +2113,7 @@ export class ArkmeDesktopMiniAppRuntime {
     }
 
     if (relAsset === '__arkme_desktop_mp_bridge__.js') {
-      const js = buildDesktopBridgeScript(sessionId)
+      const js = buildDesktopBridgeScript(sessionId, session.launchParams)
       res.writeHead(200, {
         'Content-Type': 'application/javascript; charset=utf-8',
         'Access-Control-Allow-Origin': '*',

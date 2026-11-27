@@ -38,7 +38,11 @@ description: 在 DSH 中为用户开发符合即我（Arkme）零外网安全规
    - 更新必须带观察到的 \`version\` 处理 \`version_conflict\`；删除与 >5 条批量修改会触发原生确认，必须优雅处理 \`confirmation_rejected\`。
    - 订阅 \`data.changed\` 事件，切回前台或主 App 变更时静默重查；遇到 \`rate_limited\` 由 SDK 按 \`meta.retry_after_ms\` 自动退避重试。
 5. **原生视觉与安全区**：使用 \`--arkme-*\` 主题变量（对齐 \`arkme.theme.v1\`），顶部标题交给原生壳（\`mp.ui.setTitle\`），底部操作栏适配 \`env(safe-area-inset-bottom)\`。
-6. **自愈交付与预览边界**：
+6. **可选通知与云端定时提醒（\`notification:send\`）**：
+   - 即我小程序原生支持可选通知与云端定时提醒（聚合到「通知」对话并支持系统推送），**禁止**声称没有通知权限或用「安排」替代小程序提醒。
+   - 在 \`manifest.json#permissions\` 中声明 \`{ "scope": "notification:send", "required": false, "default_range": "all", "reason": "..." }\`（**必须 \`required: false\`**，安装默认关闭、拒绝不阻断核心功能）。
+   - 启动时先调 \`mp.notification.getPermissionStatus()\`；仅在用户主动点击开启提醒时调 \`mp.notification.requestPermission({ reason })\`；获权后可使用 \`mp.notification.send\`（≤ 3 次/小时、12 条/天）与 \`mp.notification.schedule.{upsert,list,delete}\`（\`once\` / \`daily\` / \`interval >= 30min\`，最多 10 条规则）。
+7. **自愈交付与预览边界**：
    - 每次改动后依次执行 \`tsc --noEmit\` → \`vite build\` → \`npm run verify\`（校验 \`dist/\`），0 报错通过后再进入 WebKit 预览。
    - 注意：\`preview:webkit\` 跑在 \`http://127.0.0.1\`，仅用于验证**布局、主题变量、CSP 响应头与 Mock 桥数据流**；真正的零外网防线（\`arkme-mp://\` scheme、\`WKContentRuleList\`、WebRTC 移除、导航与顶层 SVG 拦截）由 iOS \`MiniAppContainer\` 负责并在 iOS 真机红队回归中验证。
 `
@@ -432,6 +436,51 @@ export function recordCreate(params: { items: Array<{ item_id: string; idempoten
 export function personResolve(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ user_ref: string; display_name: string; jotmo_id?: string; relationships: Array<'self' | 'contact' | 'private_chat' | 'shared_group'> }>; has_more: boolean; next_page_cursor?: string }> }> {
   return defaultClient.call('mp.data.person.resolve', params)
 }
+
+export function notificationGetPermissionStatus(): Promise<{ status: 'granted' | 'denied'; declared: boolean; system_push_enabled: boolean }> {
+  return defaultClient.call('mp.notification.getPermissionStatus', {})
+}
+
+export function notificationRequestPermission(params?: { reason?: string }): Promise<{ granted: boolean; status: 'granted' | 'denied'; cooldown?: boolean; system_push_enabled: boolean }> {
+  return defaultClient.call('mp.notification.requestPermission', params ?? {}, MODAL_TIMEOUT_MS)
+}
+
+export function notificationSend(params: { title: string; body?: string; route?: string; dedupe_key?: string }): Promise<{ sent: boolean; deduplicated?: boolean; notification_uid: string; daily_sent_today: number; daily_quota: number }> {
+  return defaultClient.call('mp.notification.send', params)
+}
+
+export function notificationScheduleUpsert(params: {
+  rule_key: string
+  title: string
+  body?: string
+  route?: string
+  enabled?: boolean
+  schedule: {
+    kind: 'once' | 'daily' | 'interval'
+    fire_at?: number
+    times?: string[]
+    every_minutes?: number
+    window_start?: string
+    window_end?: string
+    weekdays?: number[]
+    anchor_at?: number
+    timezone?: string
+  }
+}): Promise<{ rule: Record<string, unknown> }> {
+  return defaultClient.call('mp.notification.schedule.upsert', params)
+}
+
+export function notificationScheduleList(): Promise<{ rules: Array<Record<string, unknown>>; daily_sent_today: number; daily_quota: number }> {
+  return defaultClient.call('mp.notification.schedule.list', {})
+}
+
+export function notificationScheduleDelete(params: { rule_key: string }): Promise<{ deleted: boolean }> {
+  return defaultClient.call('mp.notification.schedule.delete', params)
+}
+
+export function notificationHistory(params?: { limit?: number; cursor?: string }): Promise<{ items: Array<Record<string, unknown>>; next_cursor: string; unread_count: number }> {
+  return defaultClient.call('mp.notification.history', params ?? {})
+}
 `
 
 const TEMPLATE_VERIFY_BUNDLE_MJS = `#!/usr/bin/env node
@@ -520,6 +569,7 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})(?:query|search|batchGet)\\\\b|['"]mp\\\\.data\\\\.record\\\\.(?:query|search|batchGet)['"]\`, 'g'), 'record:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})create\\\\b|['"]mp\\\\.data\\\\.record\\\\.create['"]\`, 'g'), 'record:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})person(?:\${dot})resolve\\\\b|['"]mp\\\\.data\\\\.person\\\\.resolve['"]\`, 'g'), 'person:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})notification(?:\${dot})(?:send|requestPermission|history|schedule)\\\\b|['"]mp\\\\.notification\\\\.(?:send|requestPermission|history|schedule(?:\\\\.(?:upsert|list|delete))?)['"]\`, 'g'), 'notification:send'],
 ]
 
 const detected = new Set()
@@ -558,6 +608,10 @@ if (manifest && Array.isArray(manifest.permissions)) {
   for (const p of manifest.permissions) {
     if (p && p.scope === 'person:read' && p.default_range !== 'all') {
       errors.push('manifest.json 中 person:read 权限仅支持显式声明 default_range="all"')
+    }
+    if (p && p.scope === 'notification:send') {
+      if (p.required !== false) errors.push('manifest.json 中 notification:send 权限必须声明为可选 (required: false)')
+      if (p.default_range !== undefined && p.default_range !== 'all') errors.push('manifest.json 中 notification:send 权限仅支持 default_range="all"')
     }
   }
   for (const used of detected) {

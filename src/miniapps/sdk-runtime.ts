@@ -4,6 +4,11 @@ import {
   type MiniAppBridgeErrorCode,
   type MiniAppBridgeRequestEnvelope,
   type MiniAppBridgeResponseEnvelope,
+  type MiniAppNotificationPermissionStatus,
+  type MiniAppNotificationRecord,
+  type MiniAppNotificationRequestPermissionResult,
+  type MiniAppNotificationRule,
+  type MiniAppNotificationScheduleSpec,
   type MiniAppThemeTokensV1,
 } from './types.js'
 import type { MockMiniAppBridge } from './mock-bridge.js'
@@ -194,6 +199,7 @@ export class MiniAppBridgeClient {
           ? Math.max(this.requestTimeoutMs, 70_000)
           : (
               method.startsWith('mp.media.') ||
+              method === 'mp.notification.requestPermission' ||
               method === 'mp.data.arrangement.delete' ||
               method === 'mp.data.arrangement.update' ||
               method === 'mp.data.arrangement.transition' ||
@@ -495,6 +501,67 @@ export function uiClose(client: MiniAppBridgeClient): Promise<{ ok: boolean }> {
   return client.request('mp.ui.close', {})
 }
 
+export function notificationGetPermissionStatus(
+  client: MiniAppBridgeClient,
+): Promise<MiniAppNotificationPermissionStatus> {
+  return client.request('mp.notification.getPermissionStatus', {})
+}
+
+export function notificationRequestPermission(
+  client: MiniAppBridgeClient,
+  params: { reason?: string } = {},
+): Promise<MiniAppNotificationRequestPermissionResult> {
+  return client.request('mp.notification.requestPermission', params)
+}
+
+export function notificationSend(
+  client: MiniAppBridgeClient,
+  params: { title: string; body?: string; route?: string; dedupe_key?: string },
+): Promise<{
+  sent: boolean
+  deduplicated?: boolean
+  notification_uid: string
+  notification?: MiniAppNotificationRecord
+  daily_sent_today: number
+  daily_quota: number
+}> {
+  return client.request('mp.notification.send', params)
+}
+
+export function notificationScheduleUpsert(
+  client: MiniAppBridgeClient,
+  params: {
+    rule_key: string
+    title: string
+    body?: string
+    route?: string
+    enabled?: boolean
+    schedule: MiniAppNotificationScheduleSpec
+  },
+): Promise<{ rule: MiniAppNotificationRule }> {
+  return client.request('mp.notification.schedule.upsert', params)
+}
+
+export function notificationScheduleList(
+  client: MiniAppBridgeClient,
+): Promise<{ rules: MiniAppNotificationRule[]; daily_sent_today: number; daily_quota: number }> {
+  return client.request('mp.notification.schedule.list', {})
+}
+
+export function notificationScheduleDelete(
+  client: MiniAppBridgeClient,
+  params: { rule_key: string },
+): Promise<{ deleted: boolean }> {
+  return client.request('mp.notification.schedule.delete', params)
+}
+
+export function notificationHistory(
+  client: MiniAppBridgeClient,
+  params: { limit?: number; cursor?: string } = {},
+): Promise<{ items: MiniAppNotificationRecord[]; next_cursor: string; unread_count: number }> {
+  return client.request('mp.notification.history', params)
+}
+
 /**
  * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
  */
@@ -570,6 +637,17 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         finish_reason?: string
         usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
       }>('mp.ai.complete', params),
+    },
+    notification: {
+      getPermissionStatus: () => notificationGetPermissionStatus(client),
+      requestPermission: (params?: { reason?: string }) => notificationRequestPermission(client, params),
+      send: (params: { title: string; body?: string; route?: string; dedupe_key?: string }) => notificationSend(client, params),
+      schedule: {
+        upsert: (params: Parameters<typeof notificationScheduleUpsert>[1]) => notificationScheduleUpsert(client, params),
+        list: () => notificationScheduleList(client),
+        delete: (params: { rule_key: string }) => notificationScheduleDelete(client, params),
+      },
+      history: (params?: { limit?: number; cursor?: string }) => notificationHistory(client, params),
     },
     storage: {
       get: (params: { keys: string[] }) => storageGet(client, params),

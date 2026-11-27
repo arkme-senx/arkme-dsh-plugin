@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：Arko 本机小程序通知权限与 SDK 规范)
 import { ARKME_MINIAPP_LIMITS } from './types.js'
 
 /**
@@ -54,7 +55,21 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - Locked records and private topics are ALWAYS excluded server-side.
    - \`mp.data.topic.list\` / \`resolve\` (\`topic:read\`), \`mp.data.record.query\` / \`search\` / \`batchGet\` (\`record:read\`), \`mp.data.record.create\` (\`record:write\`; each item requires \`item_id\`, \`idempotency_key\`, \`text_content\`, \`send_at\` in Unix ms; > 5 items triggers native confirmation).
    - \`mp.data.person.resolve\` (\`person:read\`, \`default_range: "all"\`): read-only visible people resolution returning \`user_ref\`, \`display_name\`, \`jotmo_id\`, \`relationships\` only (never phone/email PII or full contact dump).
-10. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
+10. **Optional Notifications & Cloud Reminder Schedules (\`notification:send\`)**:
+   - **Jiwo MiniApps DO natively support optional notifications and cloud-scheduled reminders** — ALL delivered notifications persist and aggregate in the user's unified **「通知」** conversation and trigger system push notifications even when the MiniApp is closed. **NEVER** tell the user that MiniApps lack notification permission, and **NEVER** misuse \`mp.data.arrangement.*\` as a workaround for MiniApp reminders!
+   - **Mandatory Optional Declaration**: When a MiniApp needs notifications/reminders, declare \`{ scope: "notification:send", required: false, default_range: "all", reason: "..." }\` in \`manifest.json#permissions\`. \`required\` MUST be \`false\` (default OFF on install; declining notification permission MUST NEVER block install or core check-in/app flows).
+   - **SDK Surface (\`window.mp.notification.*\` + \`window.mp.launchParams\`)**:
+     - \`mp.notification.getPermissionStatus()\` (no grant needed) → \`{ status: 'granted' | 'denied', declared: boolean, system_push_enabled: boolean }\`.
+     - \`mp.notification.requestPermission({ reason? })\` (ONLY call on explicit user button click like "开启提醒", NEVER auto-prompt on page load!) → opens unforgeable native consent dialog; returns \`{ granted: boolean, status: 'granted' | 'denied', cooldown?: boolean, system_push_enabled: boolean }\`.
+     - \`mp.notification.send({ title, body, route?, dedupe_key? })\`: immediate notification (max **${ARKME_MINIAPP_LIMITS.maxHourlyDirectSendsPerApp}/hour**, shared **${ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp}/day** quota per MiniApp per user; plain text title ≤ ${ARKME_MINIAPP_LIMITS.maxNotificationTitleChars} chars, body ≤ ${ARKME_MINIAPP_LIMITS.maxNotificationBodyChars} chars, \`route\` starts with \`/\` ≤ ${ARKME_MINIAPP_LIMITS.maxNotificationRouteBytes} bytes).
+     - \`mp.notification.schedule.upsert({ rule_key, title, body, route?, enabled?, schedule })\`: cloud reminder rule (max **${ARKME_MINIAPP_LIMITS.maxActiveNotificationRules} active rules** per installation):
+       - \`once\`: \`{ kind: 'once', fire_at: <unix_ms> }\` (at least 60s in the future, ≤ 365 days).
+       - \`daily\`: \`{ kind: 'daily', times: ['09:00', '14:00'], weekdays?: [1,2,3,4,5], timezone? }\` (1..12 slots, ≥ 30 min gap).
+       - \`interval\`: \`{ kind: 'interval', every_minutes: 120, window_start: '09:00', window_end: '21:00', weekdays?: [...], anchor_at?: Date.now(), timezone? }\` (\`every_minutes\` ${ARKME_MINIAPP_LIMITS.minNotificationIntervalMinutes}..${ARKME_MINIAPP_LIMITS.maxNotificationIntervalMinutes}; pass \`anchor_at: Date.now()\` after a check-in to push the next reminder forward cleanly!).
+     - \`mp.notification.schedule.list()\` → \`{ rules, daily_sent_today, daily_quota }\`; \`mp.notification.schedule.delete({ rule_key })\` → \`{ deleted }\`; \`mp.notification.history({ limit?, cursor? })\`.
+     - Deep link launch context: inspect \`window.mp.launchParams\` (\`notification_uid\`, \`notification_route\`) when opened from a notification card.
+   - **Standard Safe Pattern (e.g. Drink-Water / Habit Check-In)**: On startup call \`mp.notification.getPermissionStatus()\` first; ONLY call \`schedule.list()\` or push-forward \`schedule.upsert\` when \`status === 'granted'\`; wrap all notification calls in \`try/catch\` so \`permission_denied\`, \`rate_limited\`, or \`notification_daily_limit_exceeded\` never break core features.
+11. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
    - Arkme Desktop has a built-in sandboxed MiniApp Player with real \`window.mp\` bridge, permission consent UI, high-risk confirmation modal, and live API diagnostic drawer.
    - **NEVER** start an ad-hoc Node/Python/Vite HTTP server (\`http.createServer\`, \`127.0.0.1:xxxxx\`, \`vite preview\`) or export fake \`data.json\` snapshots when the user asks to preview or experience a MiniApp on Desktop.
    - Instead, ALWAYS call \`arkme_miniapp_preview\` (with \`dist_dir\` or \`extension_id\`) or \`arkme_miniapp_publish\`, and instruct the user directly:
