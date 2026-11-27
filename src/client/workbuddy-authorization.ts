@@ -49,6 +49,7 @@ const connectedLabel: Record<ExternalAiWatchTarget, string> = {
   codex: 'Codex 已连接',
   claude: 'Claude 已连接',
   antigravity: 'Antigravity 已连接',
+  today: 'Today AI 已连接',
 }
 
 export function extractArkmeErrorMeta(error: unknown): {

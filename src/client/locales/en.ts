@@ -12,6 +12,11 @@ Antigravity（反重力）|Antigravity
 一键连接 Codex|One-click connect Codex
 一键连接 Claude Code|One-click connect Claude Code
 一键连接 Antigravity|One-click connect Antigravity
+一键连接 Today AI|One-click connect Today AI
+重新生成密钥并打开 Today|Generate new key & open Today
+打开 Today 凭据窗口|Open Today credentials window
+正在打开 Today…|Opening Today…
+下载 Today|Download Today
 复制地址并打开 Claude 设置|Copy URL & open Claude settings
 仅复制地址|Copy URL only
 复制 JSON 配置|Copy JSON config
@@ -23,17 +28,64 @@ Antigravity（反重力）|Antigravity
 Codex 已连接|Codex connected
 Claude 已连接|Claude connected
 Antigravity 已连接|Antigravity connected
+Today AI 已连接|Today AI connected
 管理 Codex|Manage Codex
 连接 Codex|Connect Codex
 管理 Claude|Manage Claude
 连接 Claude|Connect Claude
 管理 Antigravity|Manage Antigravity
 连接 Antigravity|Connect Antigravity
+管理 Today AI|Manage Today AI
+连接 Today AI|Connect Today AI
 手动命令方式|Manual command
 手动 OAuth 命令方式|Manual OAuth command
 手动配置方式|Manual configuration
 同意后将生成独立专属连接密钥并自动写入本机 Claude Code 配置（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。|Approving creates a dedicated revocable key and writes it to your local Claude Code config (owner-read only). No terminal or second sign-in required.
 同意后将生成独立专属连接密钥并自动写入 ~/.gemini/config/mcp_config.json（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。|Approving creates a dedicated revocable key and writes it to ~/.gemini/config/mcp_config.json (owner-read only). No terminal or second sign-in required.
+同意后将生成独立专属连接密钥并自动复制到剪贴板，同时打开 Today「即我」凭据窗口（粘贴后点击连接即可）；可随时在下方解除连接。|Approving creates a dedicated revocable key, copies it to your clipboard, and opens Today's Arkme credentials dialog so you can paste and connect.
+检测到本机已安装 Today，可一键生成专属密钥、自动复制到剪贴板并直接打开 Today「即我」凭据窗口，粘贴即可完成连接。|Today detected. Create a dedicated key, copy it automatically, and open Today's Arkme credentials window to paste and connect.
+可一键生成 Today AI 专属连接密钥并自动复制到剪贴板，打开 Today 进入「连接应用 → 即我」粘贴即可完成连接。|Create and copy a dedicated Today AI key, then paste it under Connectors → Arkme in Today.
+先在即我开发者控制台创建个人 API Key，再在 Today 的「连接应用 → 即我」中粘贴连接。|Create a personal API Key in the Arkme Developer Console, then paste it under Connectors → Arkme in Today.
+也可在即我开发者控制台手动创建个人 API Key，并在 Today 的「连接应用 → 即我」中粘贴连接。|Or create a personal API Key in the Arkme Developer Console and paste it under Connectors → Arkme in Today.
+Today 内置「即我」默认对接正式环境。如需连接 TEST 环境，请在 Today 的「添加自定义 MCP」中填写以下地址，并在开发者控制台创建个人 API Key：|Today's built-in Arkme connector targets production. For TEST, add a Custom MCP in Today with this URL and a personal API Key from the Developer Console:
+Today 内置「即我」默认对接官方正式环境。当前为自定义开放平台环境，请在 Today 的「添加自定义 MCP」中填写以下 MCP 地址，并在开发者控制台创建个人 API Key：|Today's built-in Arkme connector targets official production. For this custom OpenAPI environment, add a Custom MCP in Today with this URL and a personal API Key from the Developer Console:
+Today 内置「即我」连接器仅支持正式环境，非正式环境请使用自定义 MCP 配置。|Today's built-in Arkme connector only supports official production. Use Custom MCP for non-production environments.
+正在确认当前开放平台环境…|Verifying OpenAPI environment…
+复制 MCP 地址|Copy MCP URL
+已生成密钥|Key issued
+已生成专属密钥|Dedicated key issued
+待撤销密钥|Revoke pending
+重试撤销密钥|Retry revoking key
+已撤销待处理密钥。|Pending key revoked.
+已撤销当前密钥，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。|Current key revoked, but revocation of the replaced key could not be confirmed and the local registry could not be updated. Check the Developer Console and delete any extra key manually.
+服务端密钥已撤销，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。|The server key was revoked, but the local authorization registry could not be updated. Check file permissions and reopen this dialog, or verify in the Developer Console.
+已撤销当前密钥，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。|Current key revoked, but revocation of the replaced key is still pending. Retry revoking it below or delete it manually in the Developer Console.
+已撤销当前密钥，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。|Current key revoked, but revocation of the replaced key could not be confirmed. Check the Developer Console and delete it manually if needed.
+未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。|Could not update the local authorization registry. Check file permissions and reopen this dialog, or verify in the Developer Console.
+本机配置清理失败，且被替换的旧密钥未能确认撤销与更新本机登记。请前往开发者控制台检查并手动删除多余密钥。|Local config cleanup failed, and neither revocation of the replaced key nor local registry update could be confirmed. Check the Developer Console and delete any extra key manually.
+本机配置清理尚未完成，且被替换的旧密钥尚未确认撤销。请在下方重试撤销或前往开发者控制台手动删除。|Local config cleanup is still pending, and revocation of the replaced key is also pending. Retry revoking it below or delete it manually in the Developer Console.
+本机配置清理尚未完成，且暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。|Local config cleanup is still pending, and revocation of the replaced key could not be confirmed. Check the Developer Console and delete it manually if needed.
+已清理本机配置，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。|Local config cleaned up, but revocation of the replaced key could not be confirmed and the local registry could not be updated. Check the Developer Console and delete any extra key manually.
+已清理本机配置，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。|Local config cleaned up, but the local authorization registry could not be updated. Check file permissions and reopen this dialog, or verify in the Developer Console.
+已清理本机配置，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。|Local config cleaned up, but revocation of the replaced key is still pending. Retry revoking it below or delete it manually in the Developer Console.
+已清理本机配置，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。|Local config cleaned up, but revocation of the replaced key could not be confirmed. Check the Developer Console and delete it manually if needed.
+暂时无法撤销该密钥，请稍后重试或前往开发者控制台手动删除。|Could not revoke this key right now. Retry shortly or delete it manually in the Developer Console.
+存在尚未确认撤销的专属连接密钥，请立即重试撤销或前往开发者控制台手动删除。|A dedicated key could not be confirmed revoked. Retry revoking it now or delete it manually in the Developer Console.
+已生成并复制 Today AI 专属密钥，并已打开 Today 凭据窗口。直接粘贴并点击「连接」即可完成。|Generated and copied your Today AI key and opened Today's credentials window. Paste and click Connect to finish.
+已生成并复制 Today AI 专属密钥，但未检测到本机 Today 客户端。打开 Today 后进入「连接应用 → 即我」粘贴即可。|Generated and copied your Today AI key, but Today is not installed locally. Open Today and paste it under Connectors → Arkme.
+已生成并复制 Today AI 专属密钥，请打开 Today 进入「连接应用 → 即我」直接粘贴连接。|Generated and copied your Today AI key. Open Today and paste it under Connectors → Arkme.
+已打开 Today「即我」凭据窗口。请粘贴此前复制的专属密钥并点击「连接」；若剪贴板已变化，可点击「重新生成密钥并打开 Today」。|Opened Today's Arkme credentials window. Paste the key you copied and click Connect, or generate a new key if your clipboard changed.
+未检测到本机 Today 客户端，请先下载安装或手动打开 Today。|Today desktop app was not detected locally. Download or open Today manually.
+暂时无法打开 Today，请手动打开 Today 并进入「连接应用 → 即我」。|Could not open Today automatically. Open Today manually and go to Connectors → Arkme.
+无法将密钥写入系统剪贴板，本次签发的密钥已自动撤销。请检查剪贴板权限后重试，或展开下方手动方式。|Could not copy the key to your clipboard, so the newly minted key was automatically revoked. Check clipboard permissions and retry, or use the manual option below.
+无法将密钥写入系统剪贴板，且自动撤销尚未确认。请在下方重试撤销密钥，或前往开发者控制台手动删除。|Could not copy the key to your clipboard and automatic revocation could not be confirmed. Retry revoking it below or delete it manually in the Developer Console.
+未能完成 {name} 授权配置，且自动撤销尚未确认。请在下方重试撤销密钥，或前往开发者控制台手动删除。|Could not complete {name} setup and automatic revocation could not be confirmed. Retry revoking it below or delete it manually in the Developer Console.
+无法将密钥写入系统剪贴板，且暂时无法确认本次签发密钥是否已自动撤销。请稍后重新打开弹窗刷新，或前往开发者控制台检查并手动删除。|Could not copy the key to your clipboard and could not confirm whether the newly minted key was revoked. Reopen this dialog later to refresh or delete it in the Developer Console.
+未能完成 {name} 授权配置，且暂时无法确认本次签发密钥是否已自动撤销。请稍后重新打开弹窗刷新，或前往开发者控制台检查并手动删除。|Could not complete {name} setup and could not confirm whether the newly minted key was revoked. Reopen this dialog later to refresh or delete it in the Developer Console.
+未能完成 {name} 授权配置，本次签发的密钥已自动撤销，请重试或展开手动方式。|Could not complete {name} setup, so the newly minted key was automatically revoked. Retry or use the manual option below.
+无法将密钥写入系统剪贴板，且未能确认自动撤销或保存待撤销记录。请前往开发者控制台检查并手动删除多余的 {name} 密钥。|Could not copy the key to your clipboard, and neither automatic revocation nor local pending tracking could be confirmed. Check the Developer Console and delete any extra {name} key manually.
+未能完成 {name} 授权配置，且未能确认自动撤销或保存待撤销记录。请前往开发者控制台检查并手动删除多余的 {name} 密钥。|Could not complete {name} setup, and neither automatic revocation nor local pending tracking could be confirmed. Check the Developer Console and delete any extra {name} key manually.
+已取消本次 Today AI 授权。|Canceled this Today AI authorization.
 检测到本机已安装 Claude Code，可一键在当前即我窗口直接确认授权并写入配置，无需打开终端或重复登录。|Claude Code detected. Approve directly inside Arkme to write your local config with no terminal or second sign-in.
 可一键在当前即我窗口确认授权并写入 Claude Code 用户配置（~/.claude.json），无需打开终端或重复登录。|Approve directly inside Arkme to write your Claude Code user config (~/.claude.json) with no terminal or second sign-in.
 检测到本机已安装 Antigravity（反重力），可一键在当前即我窗口直接确认授权并写入全局 MCP 配置，无需打开终端或重复登录。|Antigravity detected. Approve directly inside Arkme to write your global MCP config with no terminal or second sign-in.

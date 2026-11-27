@@ -1,6 +1,6 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, expect, it, vi } from 'vitest'
-import { ArkmeExternalAi, CLAUDE_CONNECTORS_URL, WORKBUDDY_CONNECTOR_URL, type ArkmeExternalAiDesktopBridge } from '../src/client/ArkmeExternalAi.js'
+import { ArkmeExternalAi, CLAUDE_CONNECTORS_URL, TODAY_DOWNLOAD_URL, WORKBUDDY_CONNECTOR_URL, type ArkmeExternalAiDesktopBridge } from '../src/client/ArkmeExternalAi.js'
 import { ArkmeClientError, callArkme } from '../src/client/api.js'
 import {
   isWatchingExternalAiAuthorization, stopWatchingWorkBuddyAuthorization, watchExternalAiAuthorization,
@@ -239,7 +239,7 @@ it('lists WorkBuddy, Codex, Claude, Antigravity (no Other MCP Clients), defaults
   await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
   expect(detectTools).toHaveBeenCalledOnce()
   expect(ui.root.findAllByType('strong').map(element => element.props.children)).toEqual([
-    'WorkBuddy', 'Codex', 'Claude', 'Antigravity（反重力）', '豆包', 'Today AI',
+    'WorkBuddy', 'Codex', 'Claude', 'Antigravity（反重力）', 'Today AI', '豆包',
   ])
   expect(JSON.stringify(ui.toJSON())).not.toContain('其他 MCP 客户端')
 
@@ -260,7 +260,7 @@ it('lists WorkBuddy, Codex, Claude, Antigravity (no Other MCP Clients), defaults
   await act(async () => {
     ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
   })
-  expect(callArkme).toHaveBeenCalledWith('external-ai.local-client.connect', { expectedAccountScope: 'prod:42', target: 'claude-code' })
+  expect(callArkme).toHaveBeenCalledWith('external-ai.local-client.connect', { expectedAccountScope: 'prod:42', target: 'claude-code' }, expect.any(AbortSignal))
   expect(JSON.stringify(ui.toJSON())).toContain('Claude 已连接')
 
   // Also test Claude Web tab copy & open
@@ -278,7 +278,7 @@ it('lists WorkBuddy, Codex, Claude, Antigravity (no Other MCP Clients), defaults
   await act(async () => {
     ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
   })
-  expect(callArkme).toHaveBeenCalledWith('external-ai.local-client.connect', { expectedAccountScope: 'prod:42', target: 'antigravity' })
+  expect(callArkme).toHaveBeenCalledWith('external-ai.local-client.connect', { expectedAccountScope: 'prod:42', target: 'antigravity' }, expect.any(AbortSignal))
   expect(JSON.stringify(ui.toJSON())).toContain('Antigravity 已连接')
 
   act(() => ui.unmount())
@@ -516,7 +516,7 @@ it('discards stale Codex handshake on view switch, forces fresh reload over in-f
   // F17: Antigravity manual fallback shows Authorization header template and /console link
   act(() => ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick())
   expect(JSON.stringify(ui.toJSON())).toContain('Bearer <YOUR_ARKME_API_KEY>')
-  expect(ui.root.findByProps({ href: 'https://openapi.jotmo.cc/console' })).toBeDefined()
+  expect(ui.root.findAllByProps({ href: 'https://openapi.jotmo.cc/console' }).length).toBeGreaterThanOrEqual(1)
 
   // F13: Trigger a slow focus reload, then approve Antigravity connect -> forced reload aborts stale load and keeps fresh grant
   window.dispatchEvent(new Event('focus'))
@@ -706,5 +706,232 @@ it('disables one-click Codex when desktop bridge codexMcpUrl differs from runtim
   act(() => ui.root.findByProps({ 'aria-label': '连接 Codex' }).props.onClick())
   expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Codex')
   expect(JSON.stringify(ui.toJSON())).toContain('https://custom-openapi.example.com/mcp')
+  act(() => ui.unmount())
+})
+
+it('connects Today AI via Host clipboard API key handoff + Today deep link, enforces fail-closed PROD / pendingRevokes / key-issued copy, and handles web/test/custom/abort modes', async () => {
+  const manageUrl = 'https://openapi.jotmo.cc/oauth/connections'
+  const todayGrant = {
+    id: 'apikey:111122223333444455556666',
+    platform: 'unknown' as const,
+    clientName: 'Today AI',
+    approvedAt: new Date().toISOString(),
+    credentialKind: 'api-key' as const,
+  }
+  const pendingRevokeItem = {
+    id: 'apikey:303030303030303030303030',
+    target: 'today' as const,
+    clientName: 'Today AI',
+    createdAt: new Date().toISOString(),
+  }
+  const openTodayConnector = vi.fn()
+    .mockResolvedValueOnce({ status: 'launched' as const })
+    .mockResolvedValueOnce({ status: 'not-installed' as const })
+  const detectTools = vi.fn(async () => ({
+    codexCli: false,
+    claudeCodeCli: false,
+    antigravityApp: false,
+    todayApp: true,
+    codexMcpUrl: 'https://openapi.jotmo.cc/mcp',
+  }))
+  surfaces(true, undefined, { version: 1, detectTools, openTodayConnector })
+
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ grants: [], manageUrl })
+    .mockResolvedValueOnce({ grant: todayGrant })
+    .mockResolvedValueOnce({ grants: [todayGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console' })
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-clipboard-failed', message: 'clipboard failed', retryable: true }))
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-clipboard-rollback-pending', message: 'rollback pending', retryable: true }))
+    .mockResolvedValueOnce({ grants: [todayGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console', pendingRevokes: [pendingRevokeItem] })
+    .mockResolvedValueOnce({ revoked: true })
+    .mockResolvedValueOnce({ grants: [todayGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console' })
+    .mockResolvedValueOnce({ revoked: true })
+
+  let ui!: ReactTestRenderer
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  expect(JSON.stringify(ui.toJSON())).toContain('本机已安装 · 支持一键连接')
+
+  // 1) Open Today AI view -> consent -> approve -> Host mints & copies key -> launches Today credentials dialog
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).toContain('允许 Today AI 通过即我 MCP 使用你的账号能力')
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(callArkme).toHaveBeenCalledWith('external-ai.local-client.connect', { expectedAccountScope: 'prod:42', target: 'today' }, expect.any(AbortSignal))
+  expect(openTodayConnector).toHaveBeenCalledTimes(1)
+  expect(JSON.stringify(ui.toJSON())).toContain('已生成并复制 Today AI 专属密钥，并已打开 Today 凭据窗口')
+
+  // F06: Header displays '已生成专属密钥' (NOT '已连接'), and platform list displays '已生成密钥'
+  expect(JSON.stringify(ui.toJSON())).toContain('已生成专属密钥')
+  act(() => ui.root.findAllByType('button').find(n => String(n.props.children).includes('返回平台列表'))!.props.onClick())
+  expect(JSON.stringify(ui.toJSON())).toContain('已生成密钥')
+  act(() => ui.root.findByProps({ 'aria-label': '管理 Today AI' }).props.onClick())
+
+  // 2) Grant list shows clean 'Today AI' badge (not '(本机)'), offers reopen button & rotate button
+  act(() => ui.root.findByProps({ 'aria-controls': 'arkme-external-ai-grant-list' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).not.toContain('Today AI（本机）')
+  expect(ui.root.findByProps({ href: TODAY_DOWNLOAD_URL })).toBeDefined()
+
+  // Reopen Today window when app isn't installed shows clear error
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => String(n.props.children).includes('打开 Today 凭据窗口'))!.props.onClick()
+  })
+  expect(openTodayConnector).toHaveBeenCalledTimes(2)
+  expect(JSON.stringify(ui.toJSON())).toContain('未检测到本机 Today 客户端')
+
+  // Clipboard failure with confirmed rollback surfaces auto-revoked message
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('无法将密钥写入系统剪贴板，本次签发的密钥已自动撤销')
+
+  // F02 + R2-F03: Clipboard failure with unconfirmed rollback reloads pendingRevokes, prioritizes '待撤销密钥' even when an active key coexists, and renders retry button
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('且自动撤销尚未确认')
+  expect(JSON.stringify(ui.toJSON())).toContain('重试撤销密钥')
+  expect(JSON.stringify(ui.toJSON())).toContain('待撤销密钥')
+  // Platform list MUST prioritize '待撤销密钥' over '已生成密钥' when active key + pendingRevoke coexist!
+  act(() => ui.root.findAllByType('button').find(n => String(n.props.children).includes('返回平台列表'))!.props.onClick())
+  const todayPlatformRow = ui.root.findAllByProps({ className: 'arkme-external-ai-row' })[4]!
+  expect(todayPlatformRow.findAllByType('small').map(n => n.props.children)).toEqual(['待撤销密钥'])
+  act(() => ui.root.findByProps({ 'aria-label': '管理 Today AI' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '重试撤销密钥')!.props.onClick()
+  })
+  expect(callArkme).toHaveBeenCalledWith('external-ai.grants.revoke', { expectedAccountScope: 'prod:42', id: pendingRevokeItem.id }, expect.any(AbortSignal))
+  expect(callArkme).toHaveBeenLastCalledWith('external-ai.grants.list', { expectedAccountScope: 'prod:42' }, expect.any(AbortSignal))
+  expect(JSON.stringify(ui.toJSON())).toContain('已撤销待处理密钥')
+  // Need to expand grants list again after navigating back from platform list
+  act(() => ui.root.findByProps({ 'aria-controls': 'arkme-external-ai-grant-list' }).props.onClick())
+
+  // Revoke removes Today AI grant cleanly
+  act(() => ui.root.findAllByType('button').find(n => n.props.children === '解除连接')!.props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '确认解除连接')!.props.onClick()
+  })
+  expect(callArkme).toHaveBeenLastCalledWith('external-ai.grants.revoke', { expectedAccountScope: 'prod:42', id: todayGrant.id }, expect.any(AbortSignal))
+  expect(JSON.stringify(ui.toJSON())).toContain('已解除连接')
+  act(() => ui.unmount())
+
+  // R2-F03 + R2-F02: Verify post-refresh rollback reconciliation states:
+  // (a) auto-reconcile succeeds on refresh -> reports confirmed auto-revoked (no phantom retry prompt)
+  // (b) refresh degraded (apiKeyLoadFailed) -> reports status unknown + Developer Console recovery link
+  // (c) untracked rollback error -> reports unconfirmed revocation + Developer Console recovery link
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ grants: [], manageUrl })
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-clipboard-rollback-pending', message: 'pending', retryable: true }))
+    .mockResolvedValueOnce({ grants: [], manageUrl })
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-clipboard-rollback-pending', message: 'pending', retryable: true }))
+    .mockResolvedValueOnce({ grants: [], manageUrl, apiKeyLoadFailed: true })
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-rollback-untracked', message: 'untracked', retryable: false }))
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  // (a) Auto-reconciled during refresh
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('本次签发的密钥已自动撤销')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('且自动撤销尚未确认')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('重试撤销密钥')
+  // (b) Refresh degraded -> unknown revocation status + console recovery link
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('暂时无法确认本次签发密钥是否已自动撤销')
+  expect(ui.root.findAllByProps({ href: 'https://openapi.jotmo.cc/console' }).length).toBeGreaterThanOrEqual(1)
+  // (c) Untracked rollback -> explicit unconfirmed revocation + console recovery link
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('未能确认自动撤销或保存待撤销记录')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('无法自动完成 Today AI 授权配置')
+  act(() => ui.unmount())
+
+  // R4-F02: Manual retryPendingRevoke returning registryPersistFailed + displacedRevokePending MUST surface explicit
+  // recovery error + Developer Console link even when the subsequent bounded listGrants refresh omits apiKeyLoadFailed!
+  const oldAgGrant = {
+    id: 'apikey:a1a1a1a1a1a1a1a1a1a1a1a1',
+    platform: 'unknown' as const,
+    clientName: 'Antigravity',
+    approvedAt: new Date().toISOString(),
+    credentialKind: 'api-key' as const,
+  }
+  const agPendingItem = {
+    id: 'apikey:b2b2b2b2b2b2b2b2b2b2b2b2',
+    target: 'antigravity' as const,
+    clientName: 'Antigravity',
+    createdAt: new Date().toISOString(),
+  }
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ grants: [oldAgGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console', pendingRevokes: [agPendingItem] })
+    .mockResolvedValueOnce({ revoked: true, registryPersistFailed: true, displacedRevokePending: true })
+    .mockResolvedValueOnce({ grants: [oldAgGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console' })
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '管理 Antigravity' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '重试撤销密钥')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('被替换的旧密钥未能确认撤销且本机登记写入失败')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('已撤销待处理密钥')
+  expect(ui.root.findAllByProps({ href: 'https://openapi.jotmo.cc/console' }).length).toBeGreaterThanOrEqual(1)
+  act(() => ui.unmount())
+
+  // F01: Unmounting while connect is in-flight aborts the request AbortSignal
+  let capturedConnectSignal: AbortSignal | undefined
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ grants: [], manageUrl })
+    .mockImplementationOnce(((_op: string, _params: unknown, signal?: AbortSignal) => {
+      capturedConnectSignal = signal
+      return new Promise(() => {})
+    }) as never)
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  act(() => { void ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick() })
+  expect(capturedConnectSignal?.aborted).toBe(false)
+  act(() => ui.unmount())
+  expect(capturedConnectSignal?.aborted).toBe(true)
+
+  // F03: When grants.list fails (unknown environment), Today AI fails closed and hides one-click connect
+  vi.mocked(callArkme).mockRejectedValueOnce(new Error('network error'))
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Today AI')
+  act(() => ui.unmount())
+
+  // F05: Web mode + TEST AND Web mode + custom non-PROD OpenAPI both show Custom MCP with actual URL
+  const webBrowser = surfaces()
+  Object.assign(webBrowser, { __ARKME_WEB_MODE__: true })
+  vi.mocked(callArkme).mockResolvedValueOnce({ grants: [], manageUrl: 'https://jotmo-openapi.senguo.me/oauth/connections' })
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="test:42" displayName="测试用户" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).toContain('https://jotmo-openapi.senguo.me/mcp')
+  expect(JSON.stringify(ui.toJSON())).toContain('添加自定义 MCP')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Today AI')
+  act(() => ui.unmount())
+
+  vi.mocked(callArkme).mockResolvedValueOnce({ grants: [], manageUrl: 'https://custom-openapi.example.com/oauth/connections' })
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).toContain('https://custom-openapi.example.com/mcp')
+  expect(JSON.stringify(ui.toJSON())).toContain('自定义开放平台环境')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('TEST 环境')
+  act(() => ui.unmount())
+
+  // Cloud Web mode on official PROD shows Developer Console + Today download links (no one-click)
+  vi.mocked(callArkme).mockResolvedValueOnce({ grants: [], manageUrl })
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Today AI')
+  expect(ui.root.findByProps({ href: 'https://openapi.jotmo.cc/console' })).toBeDefined()
+  expect(ui.root.findByProps({ href: TODAY_DOWNLOAD_URL })).toBeDefined()
   act(() => ui.unmount())
 })
