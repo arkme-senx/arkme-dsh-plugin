@@ -272,8 +272,8 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     for (const p of session.permissions) {
       init[p.scope] = {
         enabled: p.required,
-        // Default to narrowest range (`created_by_app`) unless user explicitly widens to `all`
-        range: p.default_range === 'all' ? 'all' : 'created_by_app',
+        // Default to narrowest range (`created_by_app`) unless user explicitly widens to `all` (person:read is strictly `all`)
+        range: p.scope === 'person:read' || p.default_range === 'all' ? 'all' : 'created_by_app',
       }
     }
     return init
@@ -325,7 +325,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     for (const p of session.permissions) {
       next[p.scope] = {
         enabled: p.required,
-        range: p.default_range === 'all' ? 'all' : 'created_by_app',
+        range: p.scope === 'person:read' || p.default_range === 'all' ? 'all' : 'created_by_app',
       }
     }
     setSelectedGrants(next)
@@ -678,7 +678,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         .filter((p) => p.required || selectedGrants[p.scope]?.enabled === true)
         .map((p) => ({
           scope: p.scope,
-          range: selectedGrants[p.scope]?.range === 'all' ? 'all' : 'created_by_app',
+          range: p.scope === 'person:read' || selectedGrants[p.scope]?.range === 'all' ? 'all' : 'created_by_app',
         }))
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
         sessionId: callSessionId,

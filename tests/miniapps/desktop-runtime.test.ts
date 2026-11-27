@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
@@ -7,7 +7,9 @@ import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeDesktopMiniAppRuntime } from '../../src/miniapps/desktop-runtime.js'
 import { packMiniAppDirectoryToZip } from '../../src/miniapps/publisher.js'
+import { applyDeterministicManifestFixes } from '../../src/miniapps/self-heal.js'
 import { generateMiniAppTemplateFiles, MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
+import { validateMiniAppManifest, verifyMiniAppDirectory } from '../../src/miniapps/validator.js'
 
 const tempDirs: string[] = []
 const activeRuntimes: ArkmeDesktopMiniAppRuntime[] = []
@@ -581,5 +583,132 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     expect(sdkReceived).toHaveLength(2)
     expect(sdkReceived[0]).toMatchObject({ category: 'collection', collections: ['expenses', 'notes'], latest_seq: 12 })
     expect(sdkReceived[1]).toEqual({ category: 'arrangement', entity_uids: ['arr_1'] })
+  })
+
+  it('delegates mp.data.person.resolve to resolvePeople with person:read scope', async () => {
+    const dir = makeTempDir('arkme-mp-person-')
+    writeSampleMiniApp(dir)
+    writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '人物解析测试',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '验证 person:read 委托',
+      entry: 'index.html',
+      icon: 'icon.png',
+      permissions: [{ scope: 'person:read', required: true, default_range: 'all', reason: '解析可见人物' }],
+      allowed_external_urls: [],
+    }))
+    const invoked: Array<{ operation_id: string; input: Record<string, unknown> }> = []
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      webPort: 18123,
+      currentUserId: async () => 101,
+      extensionPost: async () => ({}) as never,
+      runtimeInvoke: async (params) => {
+        invoked.push({
+          operation_id: String(params.operation_id ?? ''),
+          input: (params.input as Record<string, unknown>) ?? {},
+        })
+        return {
+          ok: true as const,
+          result: {
+            items: [{
+              item_id: 'p1',
+              candidates: [{ user_ref: 'usr_v1_0123456789abcdef0123456789abcdef', display_name: '张三', relationships: ['contact'] }],
+              has_more: false,
+            }],
+          },
+        }
+      },
+    })
+    activeRuntimes.push(runtime)
+    const session = await runtime.openLocal({
+      distDir: dir,
+      extensionId: 'mp-0123456789abcdef0123456789abcdef',
+    })
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [{ scope: 'person:read', range: 'all' }],
+    })
+    const res = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1,
+        type: 'request',
+        id: 'req-person-1',
+        source: 'web',
+        target: 'host',
+        method: 'mp.data.person.resolve',
+        params: { items: [{ item_id: 'p1', query: '张三', limit: 5 }] },
+      },
+    })
+    expect((res.reply?.result as { ok: boolean }).ok).toBe(true)
+    expect(invoked).toHaveLength(1)
+    expect(invoked[0]).toEqual({
+      operation_id: 'resolvePeople',
+      input: { items: [{ item_id: 'p1', query: '张三', limit: 5 }] },
+    })
+
+    // Non-'all' ranges for person:read MUST be rejected by confirmGrants.
+    await expect(runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [{ scope: 'person:read', range: 'created_by_app' }],
+    })).rejects.toThrow('person:read')
+    await expect(runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [{ scope: 'person:read', range: 'topics', allowed_topic_uids: ['t1'] }],
+    })).rejects.toThrow('person:read')
+  })
+
+  it('enforces explicit default_range="all" for person:read across validator and self-heal', () => {
+    const baseManifest = {
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '人物权限校验',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '验证 person:read 必须声明 all 范围',
+      entry: 'index.html',
+      icon: 'icon.png',
+      allowed_external_urls: [],
+    }
+    for (const badRange of [undefined, 'created_by_app', 'topics']) {
+      const perm: Record<string, unknown> = { scope: 'person:read', required: true, reason: '解析可见人物信息' }
+      if (badRange !== undefined) perm.default_range = badRange
+      const res = validateMiniAppManifest({ ...baseManifest, permissions: [perm] })
+      expect(res.errors.some((e) => e.code === 'manifest_permission_range')).toBe(true)
+    }
+    const okRes = validateMiniAppManifest({
+      ...baseManifest,
+      permissions: [{ scope: 'person:read', required: true, default_range: 'all', reason: '解析可见人物信息' }],
+    })
+    expect(okRes.errors).toEqual([])
+
+    // Self-heal auto-declares undeclared person:read with default_range="all" AND repairs wrong default_range.
+    const dir = makeTempDir('arkme-mp-person-heal-')
+    writeSampleMiniApp(dir)
+    const manifestPath = path.join(dir, 'manifest.json')
+    writeFileSync(manifestPath, JSON.stringify({ ...baseManifest, permissions: [] }))
+    writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><body><script type="module" src="./app.js"></script></body></html>')
+    writeFileSync(path.join(dir, 'app.js'), 'window.mp.data.person.resolve({ items: [{ item_id: "1", query: "张三" }] });')
+    const report1 = verifyMiniAppDirectory(dir)
+    expect(report1.ok).toBe(false)
+    const fixed1 = applyDeterministicManifestFixes(manifestPath, report1)
+    expect(fixed1).toContain('undeclared_permission')
+    const healed1 = JSON.parse(readFileSync(manifestPath, 'utf8')) as { permissions: Array<{ scope: string; default_range?: string }> }
+    expect(healed1.permissions.find((p) => p.scope === 'person:read')?.default_range).toBe('all')
+    expect(verifyMiniAppDirectory(dir).ok).toBe(true)
+
+    // Repair existing person:read with invalid created_by_app range.
+    writeFileSync(manifestPath, JSON.stringify({
+      ...baseManifest,
+      permissions: [{ scope: 'person:read', required: true, default_range: 'created_by_app', reason: '解析可见人物信息' }],
+    }))
+    const report2 = verifyMiniAppDirectory(dir)
+    expect(report2.ok).toBe(false)
+    const fixed2 = applyDeterministicManifestFixes(manifestPath, report2)
+    expect(fixed2).toContain('manifest_permission_range')
+    expect(verifyMiniAppDirectory(dir).ok).toBe(true)
   })
 })

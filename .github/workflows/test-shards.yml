@@ -44,6 +44,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: 检出生产校验所需的 master 历史
+        if: inputs.release-sha != ''
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
       - name: 校验并检出生产发布提交
         if: inputs.release-sha != ''
         env:
@@ -52,8 +59,7 @@ jobs:
         run: |
           [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git fetch origin master
-          git merge-base --is-ancestor "$RELEASE_SHA" FETCH_HEAD
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/master
           release_version=$(git show "${RELEASE_SHA}:package.json" | node -e \
             "const fs = require('node:fs'); process.stdout.write(JSON.parse(fs.readFileSync(0, 'utf8')).version)")
           test "$release_version" = "$VERSION"

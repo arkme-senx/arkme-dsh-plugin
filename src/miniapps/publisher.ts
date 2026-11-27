@@ -136,7 +136,7 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
     permissions: manifest.permissions.map((entry) => ({
       scope: entry.scope,
       required: entry.required,
-      default_range: entry.default_range ?? 'created_by_app',
+      default_range: entry.scope === 'person:read' ? 'all' : (entry.default_range ?? 'created_by_app'),
       reason: entry.reason,
     })),
     allowed_external_urls: [],

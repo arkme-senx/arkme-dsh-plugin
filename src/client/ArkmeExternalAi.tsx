@@ -23,6 +23,8 @@ import todayIcon from '../../assets/branding/external-ai/today.png'
 
 export const WORKBUDDY_CONNECTOR_URL = 'https://www.workbuddy.cn/share/asset?shareCode=wOiC677OXmfgH2kiyRdPZL&sig=oJBeSRpQWe5DTzGZ'
 export const CLAUDE_CONNECTORS_URL = 'https://claude.ai/settings/connectors'
+export const TODAY_DOWNLOAD_URL = 'https://todayai.cn'
+const TODAY_PROD_MCP_URL = 'https://openapi.jotmo.cc/mcp'
 
 type WorkBuddyHandoff = 'handed-off' | 'share-page' | 'unavailable'
 export type ExternalAiEnvironment = 'prod' | 'test'
@@ -30,6 +32,7 @@ export interface ExternalAiLocalToolsSnapshot {
   codexCli: boolean
   claudeCodeCli: boolean
   antigravityApp: boolean
+  todayApp?: boolean
   codexMcpUrl?: string
 }
 export type ExternalAiConnectOutcome =
@@ -51,6 +54,7 @@ export interface ArkmeExternalAiDesktopBridge {
   waitCodexCompletion?(requestId: string): Promise<ExternalAiCodexWaitOutcome>
   cancelCodexConnect?(requestId?: string): Promise<boolean>
   openClaudeConnectors?(): Promise<ExternalAiConnectOutcome>
+  openTodayConnector?(): Promise<ExternalAiConnectOutcome>
   focusApp?(): Promise<boolean>
 }
 
@@ -60,7 +64,7 @@ interface PendingNativeConsent {
   details: ExternalAiPendingOAuthRequest
 }
 
-type LocalApiKeyTarget = 'claude-code' | 'antigravity'
+type LocalApiKeyTarget = 'claude-code' | 'antigravity' | 'today'
 
 declare global {
   interface Window {
@@ -75,6 +79,7 @@ const bucketTitles: Record<ExternalAiBucket, string> = {
   codex: 'Codex',
   claude: 'Claude',
   antigravity: 'Antigravity（反重力）',
+  today: 'Today AI',
   doubao: '豆包',
 }
 
@@ -85,6 +90,7 @@ function AppIcon({ icon }: { icon: string }) {
 function grantBadgeLabel(grant: ExternalAiGrant): string | undefined {
   if (grant.platform === 'claude') return 'Claude'
   if (grant.platform === 'unknown') {
+    if (grant.clientName === 'Today AI') return 'Today AI'
     return grant.clientName ? tr('{name}（本机）', { name: grant.clientName }) : tr('未知应用')
   }
   return undefined
@@ -100,6 +106,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const dialog = useRef<HTMLDialogElement>(null)
   const loadRequest = useRef<AbortController | undefined>(undefined)
   const revokeRequest = useRef<AbortController | undefined>(undefined)
+  const localConnectRequest = useRef<AbortController | undefined>(undefined)
   const loadSeqRef = useRef(0)
   const codexAttemptRef = useRef(0)
   const notificationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -110,7 +117,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const [claudeMode, setClaudeMode] = useState<'web' | 'code'>('web')
   const claudeModeTouched = useRef(false)
   const [page, setPage] = useState<ExternalAiGrantPage>()
-  const [error, setError] = useState('')
+  const [error, setErrorMessage] = useState('')
+  const [showConsoleRecoveryLink, setShowConsoleRecoveryLink] = useState(false)
+  const setError = useCallback((message: string, options?: { consoleRecoveryLink?: boolean }) => {
+    setErrorMessage(message)
+    setShowConsoleRecoveryLink(Boolean(message && options?.consoleRecoveryLink))
+  }, [])
   const [loading, setLoading] = useState(false)
   const [revoking, setRevoking] = useState(false)
   const busy = loading || revoking
@@ -162,14 +174,16 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
 
   const handleClose = useCallback(() => {
     codexAttemptRef.current += 1
+    localConnectRequest.current?.abort()
+    localConnectRequest.current = undefined
     dismissPendingConsent(true)
     setPendingLocalConnect(undefined)
     onClose()
   }, [dismissPendingConsent, onClose])
 
-  const load = useCallback(async (after?: string, options?: { force?: boolean }) => {
+  const load = useCallback(async (after?: string, options?: { force?: boolean }): Promise<ExternalAiGrantPage | undefined> => {
     if (loadRequest.current) {
-      if (!options?.force) return
+      if (!options?.force) return undefined
       loadRequest.current.abort()
       loadRequest.current = undefined
     }
@@ -200,10 +214,10 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         const matchedBucket = matched ? externalAiGrantBucket(matched) : undefined
         if (matchedBucket) setView(matchedBucket)
       }
-      if (controller.signal.aborted || seq !== loadSeqRef.current) return
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return undefined
       setPage(previous => {
         if (after && previous) {
-          // Preserve first-page aggregated metadata (apiKeyManageUrl, apiKeyLoadFailed, pendingLocalCleanups) across OAuth pagination.
+          // Preserve first-page aggregated metadata (apiKeyManageUrl, apiKeyLoadFailed, pendingLocalCleanups, pendingRevokes) across OAuth pagination.
           const { next: _prevNext, ...prevMeta } = previous
           return {
             ...prevMeta,
@@ -213,15 +227,17 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         }
         return result
       })
+      return result
     } catch {
       if (!controller.signal.aborted && seq === loadSeqRef.current) {
         setError(tr('暂时无法读取授权，请重新打开弹窗重试。'))
       }
+      return undefined
     } finally {
       if (loadRequest.current === controller) loadRequest.current = undefined
       if (!controller.signal.aborted && seq === loadSeqRef.current) setLoading(false)
     }
-  }, [accountScope, workBuddyGrantId])
+  }, [accountScope, setError, workBuddyGrantId])
 
   useEffect(() => {
     let active = true
@@ -288,6 +304,8 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       loadRequest.current = undefined
       revokeRequest.current?.abort()
       revokeRequest.current = undefined
+      localConnectRequest.current?.abort()
+      localConnectRequest.current = undefined
       element?.close()
     }
   }, [accountScope, dismissPendingConsent, load])
@@ -314,8 +332,9 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       loadRequest.current?.abort()
       loadRequest.current = undefined
       setLoading(false)
-      const fallbackTarget: LocalApiKeyTarget | undefined = grant.credentialKind === 'api-key'
-        ? (externalAiGrantBucket(grant) === 'claude' ? 'claude-code' : 'antigravity')
+      const grantBucket = externalAiGrantBucket(grant)
+      const fallbackTarget: 'claude-code' | 'antigravity' | undefined = grant.credentialKind === 'api-key'
+        ? (grantBucket === 'claude' ? 'claude-code' : grantBucket === 'antigravity' ? 'antigravity' : undefined)
         : undefined
       const cleanupTarget = result?.cleanupTarget ?? fallbackTarget
       setPage(previous => {
@@ -332,7 +351,21 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         }
       })
       setConfirm(undefined)
-      if (!result?.localCleanupFailed) {
+      if (result?.registryPersistFailed && result?.displacedRevokePending) {
+        setError(tr('已撤销当前密钥，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。'), { consoleRecoveryLink: true })
+      } else if (result?.registryPersistFailed) {
+        setError(tr('服务端密钥已撤销，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+      } else if (result?.displacedRevokePending) {
+        const refreshed = await load(undefined, { force: true })
+        if (controller.signal.aborted || !mountedRef.current) return
+        if (refreshed?.pendingRevokes && refreshed.pendingRevokes.length > 0) {
+          setError(tr('已撤销当前密钥，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。'))
+        } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+          setError(tr('已撤销当前密钥，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。'), { consoleRecoveryLink: true })
+        } else if (!result?.localCleanupFailed) {
+          setFeedback(tr('已解除连接。'))
+        }
+      } else if (!result?.localCleanupFailed) {
         setFeedback(tr('已解除连接。'))
       }
     } catch {
@@ -371,6 +404,19 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
           }
         })
+        if (result.registryPersistFailed && result.displacedRevokePending) {
+          setError(tr('本机配置清理失败，且被替换的旧密钥未能确认撤销与更新本机登记。请前往开发者控制台检查并手动删除多余密钥。'), { consoleRecoveryLink: true })
+        } else if (result.registryPersistFailed) {
+          setError(tr('未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+        } else if (result.displacedRevokePending) {
+          const refreshed = await load(undefined, { force: true })
+          if (controller.signal.aborted || !mountedRef.current) return
+          if (refreshed?.pendingRevokes && refreshed.pendingRevokes.length > 0) {
+            setError(tr('本机配置清理尚未完成，且被替换的旧密钥尚未确认撤销。请在下方重试撤销或前往开发者控制台手动删除。'))
+          } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+            setError(tr('本机配置清理尚未完成，且暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。'), { consoleRecoveryLink: true })
+          }
+        }
       } else {
         setPage(previous => {
           if (!previous) return previous
@@ -381,7 +427,23 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
           }
         })
-        setFeedback(tr('已清理本机配置文件中的失效授权。'))
+        const refreshed = await load(undefined, { force: true })
+        if (controller.signal.aborted || !mountedRef.current) return
+        if (result?.registryPersistFailed && result?.displacedRevokePending) {
+          setError(tr('已清理本机配置，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。'), { consoleRecoveryLink: true })
+        } else if (result?.registryPersistFailed) {
+          setError(tr('已清理本机配置，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+        } else if (result?.displacedRevokePending) {
+          if (refreshed?.pendingRevokes && refreshed.pendingRevokes.length > 0) {
+            setError(tr('已清理本机配置，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。'))
+          } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+            setError(tr('已清理本机配置，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。'), { consoleRecoveryLink: true })
+          } else {
+            setFeedback(tr('已清理本机配置文件中的失效授权。'))
+          }
+        } else {
+          setFeedback(tr('已清理本机配置文件中的失效授权。'))
+        }
       }
     } catch {
       if (!controller.signal.aborted) setError(tr('暂时无法重试本机配置清理，请检查文件权限后再试。'))
@@ -391,8 +453,66 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     }
   }
 
+  const retryPendingRevoke = async (id: string) => {
+    if (revokeRequest.current) return
+    const controller = new AbortController()
+    revokeRequest.current = controller
+    setRevoking(true)
+    setError('')
+    setFeedback('')
+    try {
+      const result = await callArkme<ExternalAiRevokeResult | undefined>('external-ai.grants.revoke', { expectedAccountScope: accountScope, id }, controller.signal)
+      if (controller.signal.aborted) return
+      loadSeqRef.current += 1
+      loadRequest.current?.abort()
+      loadRequest.current = undefined
+      setLoading(false)
+      setPage(previous => {
+        if (!previous) return previous
+        const { pendingRevokes: prevRevokes, pendingLocalCleanups: prevCleanups, ...rest } = previous
+        const nextRevokes = (prevRevokes ?? []).filter(item => item.id !== id)
+        const nextCleanups = result?.localCleanupFailed && result.cleanupTarget
+          ? [...(prevCleanups ?? []).filter(item => item.id !== id), { id, target: result.cleanupTarget }]
+          : (prevCleanups ?? []).filter(item => item.id !== id)
+        return {
+          ...rest,
+          grants: previous.grants.filter(grant => grant.id !== id),
+          ...(nextRevokes.length > 0 ? { pendingRevokes: nextRevokes } : {}),
+          ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
+        }
+      })
+      // Refresh authoritative grant/pending state so any displaced replaced key revoked or flagged pending-delete
+      // during manual retry immediately converges in the UI, while surfacing explicit registry persistence failures
+      // directly instead of relying solely on the next bounded auto-reconcile pass.
+      const refreshed = await load(undefined, { force: true })
+      if (controller.signal.aborted || !mountedRef.current) return
+      if (result?.registryPersistFailed && result?.displacedRevokePending) {
+        setError(tr('已撤销当前密钥，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。'), { consoleRecoveryLink: true })
+      } else if (result?.registryPersistFailed) {
+        setError(tr('服务端密钥已撤销，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+      } else if (result?.displacedRevokePending) {
+        if (refreshed?.pendingRevokes && refreshed.pendingRevokes.length > 0) {
+          setError(tr('已撤销当前密钥，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。'))
+        } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+          setError(tr('已撤销当前密钥，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。'), { consoleRecoveryLink: true })
+        } else if (!result?.localCleanupFailed) {
+          setFeedback(tr('已撤销待处理密钥。'))
+        }
+      } else if (!result?.localCleanupFailed) {
+        setFeedback(tr('已撤销待处理密钥。'))
+      }
+    } catch {
+      if (!controller.signal.aborted) setError(tr('暂时无法撤销该密钥，请稍后重试或前往开发者控制台手动删除。'))
+    } finally {
+      if (revokeRequest.current === controller) revokeRequest.current = undefined
+      if (!controller.signal.aborted) setRevoking(false)
+    }
+  }
+
   const go = (next: ExternalAiView) => {
     codexAttemptRef.current += 1
+    localConnectRequest.current?.abort()
+    localConnectRequest.current = undefined
     dismissPendingConsent(true)
     setPendingLocalConnect(undefined)
     setConfirm(undefined)
@@ -407,6 +527,10 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const environment: ExternalAiEnvironment = accountScope.startsWith('test:') ? 'test' : 'prod'
   const isTest = environment === 'test'
   const connected = (bucket: ExternalAiBucket) => page?.grants.some(grant => externalAiGrantBucket(grant) === bucket) === true
+  const hasPendingRevoke = (targetBucket: ExternalAiBucket) => page?.pendingRevokes?.some(item =>
+    (targetBucket === 'claude' && item.target === 'claude-code')
+    || (targetBucket === 'antigravity' && item.target === 'antigravity')
+    || (targetBucket === 'today' && item.target === 'today')) === true
   const bridge = isTest || typeof window === 'undefined' ? undefined : window.arkmeWorkBuddy
   const externalBridge = typeof window === 'undefined' ? undefined : window.arkmeExternalAi
   const origin = page?.manageUrl ?? (isTest ? 'https://jotmo-openapi.senguo.me' : 'https://openapi.jotmo.cc')
@@ -613,37 +737,86 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const approveLocalClientConnect = async () => {
     const target = pendingLocalConnect
     if (!target || connectingLocalRef.current) return
+    localConnectRequest.current?.abort()
+    const controller = new AbortController()
+    localConnectRequest.current = controller
     connectingLocalRef.current = true
     setConnectingLocal(true)
     setError('')
     setFeedback('')
-    const noticeTarget: ExternalAiWatchTarget = target === 'claude-code' ? 'claude' : 'antigravity'
-    const label = target === 'claude-code' ? 'Claude Code' : 'Antigravity'
+    const noticeTarget: ExternalAiWatchTarget = target === 'claude-code' ? 'claude' : target === 'antigravity' ? 'antigravity' : 'today'
+    const label = target === 'claude-code' ? 'Claude Code' : target === 'antigravity' ? 'Antigravity' : 'Today AI'
     try {
       const result = await callArkme<{ grant: ExternalAiGrant }>('external-ai.local-client.connect', {
         expectedAccountScope: accountScope,
         target,
-      })
-      if (!mountedRef.current) return
+      }, controller.signal)
+      if (controller.signal.aborted || !mountedRef.current) return
       setPendingLocalConnect(undefined)
       if (result?.grant) {
         setPage(previous => previous === undefined
           ? { grants: [result.grant], manageUrl: new URL('/oauth/connections', origin).href, apiKeyManageUrl: consoleUrl }
           : { ...previous, grants: [...previous.grants.filter(grant => grant.id !== result.grant.id), result.grant] })
       }
-      await load(undefined, { force: true })
-      if (!mountedRef.current) return
-      setConnectedNotice(noticeTarget)
-      clearTimeout(notificationTimer.current)
-      notificationTimer.current = setTimeout(() => setConnectedNotice(undefined), 3_000)
+      if (target === 'today') {
+        const refreshPromise = load(undefined, { force: true })
+        if (typeof externalBridge?.openTodayConnector === 'function') {
+          const launchOutcome = await externalBridge.openTodayConnector().catch(() => ({ status: 'unavailable' as const }))
+          await refreshPromise
+          if (controller.signal.aborted || !mountedRef.current) return
+          if (launchOutcome.status === 'launched') {
+            setFeedback(tr('已生成并复制 Today AI 专属密钥，并已打开 Today 凭据窗口。直接粘贴并点击「连接」即可完成。'))
+          } else if (launchOutcome.status === 'not-installed') {
+            setFeedback(tr('已生成并复制 Today AI 专属密钥，但未检测到本机 Today 客户端。打开 Today 后进入「连接应用 → 即我」粘贴即可。'))
+          } else {
+            setFeedback(tr('已生成并复制 Today AI 专属密钥，请打开 Today 进入「连接应用 → 即我」直接粘贴连接。'))
+          }
+        } else {
+          await refreshPromise
+          if (controller.signal.aborted || !mountedRef.current) return
+          setFeedback(tr('已生成并复制 Today AI 专属密钥，请打开 Today 进入「连接应用 → 即我」直接粘贴连接。'))
+        }
+      } else {
+        await load(undefined, { force: true })
+        if (controller.signal.aborted || !mountedRef.current) return
+        setConnectedNotice(noticeTarget)
+        clearTimeout(notificationTimer.current)
+        notificationTimer.current = setTimeout(() => setConnectedNotice(undefined), 3_000)
+      }
     } catch (err) {
-      if (!mountedRef.current) return
+      if (controller.signal.aborted || !mountedRef.current) return
       setPendingLocalConnect(undefined)
       const { code } = extractArkmeErrorMeta(err)
       if (code === 'external-ai-config-exists') {
         setError(tr('{name} 中已存在自定义或非当前账号/环境的 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。', { name: label }))
       } else if (code === 'external-ai-config-invalid') {
         setError(tr('{name} 配置文件不是有效 JSON，请先手动检查后再试。', { name: label }))
+      } else if (code === 'external-ai-clipboard-failed') {
+        setError(tr('无法将密钥写入系统剪贴板，本次签发的密钥已自动撤销。请检查剪贴板权限后重试，或展开下方手动方式。'))
+      } else if (code === 'external-ai-clipboard-rollback-pending' || code === 'external-ai-rollback-pending') {
+        const refreshed = await load(undefined, { force: true })
+        if (controller.signal.aborted || !mountedRef.current) return
+        const isClipboard = code === 'external-ai-clipboard-rollback-pending'
+        const stillPending = refreshed?.pendingRevokes?.some(item => item.target === target) === true
+        if (stillPending) {
+          setError(isClipboard
+            ? tr('无法将密钥写入系统剪贴板，且自动撤销尚未确认。请在下方重试撤销密钥，或前往开发者控制台手动删除。')
+            : tr('未能完成 {name} 授权配置，且自动撤销尚未确认。请在下方重试撤销密钥，或前往开发者控制台手动删除。', { name: label }))
+        } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+          setError(isClipboard
+            ? tr('无法将密钥写入系统剪贴板，且暂时无法确认本次签发密钥是否已自动撤销。请稍后重新打开弹窗刷新，或前往开发者控制台检查并手动删除。')
+            : tr('未能完成 {name} 授权配置，且暂时无法确认本次签发密钥是否已自动撤销。请稍后重新打开弹窗刷新，或前往开发者控制台检查并手动删除。', { name: label }), { consoleRecoveryLink: true })
+        } else {
+          setError(isClipboard
+            ? tr('无法将密钥写入系统剪贴板，本次签发的密钥已自动撤销。请检查剪贴板权限后重试，或展开下方手动方式。')
+            : tr('未能完成 {name} 授权配置，本次签发的密钥已自动撤销，请重试或展开手动方式。', { name: label }))
+        }
+      } else if (code === 'external-ai-clipboard-rollback-untracked' || code === 'external-ai-rollback-untracked') {
+        setError(code === 'external-ai-clipboard-rollback-untracked'
+          ? tr('无法将密钥写入系统剪贴板，且未能确认自动撤销或保存待撤销记录。请前往开发者控制台检查并手动删除多余的 {name} 密钥。', { name: label })
+          : tr('未能完成 {name} 授权配置，且未能确认自动撤销或保存待撤销记录。请前往开发者控制台检查并手动删除多余的 {name} 密钥。', { name: label }), { consoleRecoveryLink: true })
+      } else if (code === 'external-ai-today-prod-only') {
+        setError(tr('Today 内置「即我」连接器仅支持正式环境，非正式环境请使用自定义 MCP 配置。'))
       } else if (code === 'external-ai-login-required') {
         setError(tr('登录已失效，请重新登录即我后再试。'))
       } else if (code === 'external-ai-account-changed') {
@@ -652,6 +825,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         setError(tr('无法自动完成 {name} 授权配置，请重试或展开手动方式。', { name: label }))
       }
     } finally {
+      if (localConnectRequest.current === controller) localConnectRequest.current = undefined
       connectingLocalRef.current = false
       if (mountedRef.current) setConnectingLocal(false)
     }
@@ -661,7 +835,37 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     if (connectingLocalRef.current) return
     const target = pendingLocalConnect
     setPendingLocalConnect(undefined)
-    setFeedback(target === 'claude-code' ? tr('已取消本次 Claude Code 授权。') : tr('已取消本次 Antigravity 授权。'))
+    setFeedback(target === 'claude-code'
+      ? tr('已取消本次 Claude Code 授权。')
+      : target === 'antigravity'
+        ? tr('已取消本次 Antigravity 授权。')
+        : tr('已取消本次 Today AI 授权。'))
+  }
+
+  const openTodayCredentialsWindow = async () => {
+    if (typeof externalBridge?.openTodayConnector !== 'function' || launching.current) return
+    launching.current = true
+    setIsLaunching(true)
+    setError('')
+    setFeedback('')
+    try {
+      const outcome = await externalBridge.openTodayConnector()
+      if (!mountedRef.current) return
+      if (outcome.status === 'launched') {
+        setFeedback(tr('已打开 Today「即我」凭据窗口。请粘贴此前复制的专属密钥并点击「连接」；若剪贴板已变化，可点击「重新生成密钥并打开 Today」。'))
+      } else if (outcome.status === 'not-installed') {
+        setError(tr('未检测到本机 Today 客户端，请先下载安装或手动打开 Today。'))
+      } else {
+        setError(tr('暂时无法打开 Today，请手动打开 Today 并进入「连接应用 → 即我」。'))
+      }
+    } catch {
+      if (mountedRef.current) {
+        setError(tr('暂时无法打开 Today，请手动打开 Today 并进入「连接应用 → 即我」。'))
+      }
+    } finally {
+      launching.current = false
+      if (mountedRef.current) setIsLaunching(false)
+    }
   }
 
   const openClaudeWebConnectors = async () => {
@@ -702,9 +906,21 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       ? tr(isTest ? '连接 WorkBuddy · TEST' : '连接 WorkBuddy')
       : tr(bucketTitles[view])
 
-  const defaultEnvMcpUrl = isTest ? 'https://jotmo-openapi.senguo.me/mcp' : 'https://openapi.jotmo.cc/mcp'
+  const defaultEnvMcpUrl = isTest ? 'https://jotmo-openapi.senguo.me/mcp' : TODAY_PROD_MCP_URL
   const confirmedMcpUrl = page?.manageUrl ? new URL('/mcp', page.manageUrl).href : undefined
+  const todayEndpointState: 'loading' | 'prod' | 'non-prod' | 'unknown' = isTest
+    ? 'non-prod'
+    : confirmedMcpUrl === TODAY_PROD_MCP_URL
+      ? 'prod'
+      : confirmedMcpUrl !== undefined
+        ? 'non-prod'
+        : loading
+          ? 'loading'
+          : 'unknown'
   const canOneClickLocalClient = !isWebMode
+  const canOneClickToday = canOneClickLocalClient
+    && todayEndpointState === 'prod'
+    && (!localTools?.codexMcpUrl || localTools.codexMcpUrl === TODAY_PROD_MCP_URL)
   const canOneClickCodex = canOneClickLocalClient
     && typeof externalBridge?.connectCodex === 'function'
     && localTools?.codexCli === true
@@ -713,10 +929,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const lockNavigation = (!!confirm && busy) || decidingConsent || connectingLocal
 
   const renderLocalApiKeyConsent = (target: LocalApiKeyTarget) => {
-    const label = target === 'claude-code' ? 'Claude Code' : 'Antigravity'
+    const label = target === 'claude-code' ? 'Claude Code' : target === 'antigravity' ? 'Antigravity' : 'Today AI'
     const configHint = target === 'claude-code'
       ? tr('同意后将生成独立专属连接密钥并自动写入本机 Claude Code 配置（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。')
-      : tr('同意后将生成独立专属连接密钥并自动写入 ~/.gemini/config/mcp_config.json（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。')
+      : target === 'antigravity'
+        ? tr('同意后将生成独立专属连接密钥并自动写入 ~/.gemini/config/mcp_config.json（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。')
+        : tr('同意后将生成独立专属连接密钥并自动复制到剪贴板，同时打开 Today「即我」凭据窗口（粘贴后点击连接即可）；可随时在下方解除连接。')
     return <div className="arkme-external-ai-consent" role="region" aria-label={tr('确认授权')}>
       <div className="arkme-external-ai-consent-account">
         <span>{tr('当前即我账号')}</span>
@@ -746,7 +964,11 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     <header>
       <div><h3 id="arkme-external-ai-title">{title}</h3>
         {view === 'platforms' && <p>{tr('当前即我账号')} · {displayName}</p>}
-        {bucket !== undefined && grants.length > 0 && <p>{tr('已连接')} · {displayName}</p>}
+        {bucket !== undefined && (hasPendingRevoke(bucket)
+          ? <p>{tr('待撤销密钥')} · {displayName}</p>
+          : grants.length > 0
+            ? <p>{bucket === 'today' ? tr('已生成专属密钥') : tr('已连接')} · {displayName}</p>
+            : null)}
       </div>
       <button type="button" className="arkme-external-ai-close" aria-label={tr('关闭')} onClick={handleClose} disabled={lockNavigation}>×</button>
     </header>
@@ -777,9 +999,9 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             <strong>Claude</strong>
             {canOneClickLocalClient && localTools?.claudeCodeCli && <span className="arkme-external-ai-sub">{tr('本机已安装 Claude Code · 支持一键连接')}</span>}
           </div>
-          {connected('claude') && <small>{tr('已连接')}</small>}
-          <button type="button" aria-label={connected('claude') ? tr('管理 Claude') : tr('连接 Claude')} onClick={() => go('claude')}>
-            {connected('claude') ? tr('管理') : tr('连接')}
+          {hasPendingRevoke('claude') ? <small>{tr('待撤销密钥')}</small> : connected('claude') ? <small>{tr('已连接')}</small> : null}
+          <button type="button" aria-label={connected('claude') || hasPendingRevoke('claude') ? tr('管理 Claude') : tr('连接 Claude')} onClick={() => go('claude')}>
+            {connected('claude') || hasPendingRevoke('claude') ? tr('管理') : tr('连接')}
           </button>
         </div>
         <div className="arkme-external-ai-row"><AppIcon icon={antigravityIcon} />
@@ -787,18 +1009,25 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             <strong>{tr('Antigravity（反重力）')}</strong>
             {canOneClickLocalClient && localTools?.antigravityApp && <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接')}</span>}
           </div>
-          {connected('antigravity') && <small>{tr('已连接')}</small>}
-          <button type="button" aria-label={connected('antigravity') ? tr('管理 Antigravity') : tr('连接 Antigravity')} onClick={() => go('antigravity')}>
-            {connected('antigravity') ? tr('管理') : tr('连接')}
+          {hasPendingRevoke('antigravity') ? <small>{tr('待撤销密钥')}</small> : connected('antigravity') ? <small>{tr('已连接')}</small> : null}
+          <button type="button" aria-label={connected('antigravity') || hasPendingRevoke('antigravity') ? tr('管理 Antigravity') : tr('连接 Antigravity')} onClick={() => go('antigravity')}>
+            {connected('antigravity') || hasPendingRevoke('antigravity') ? tr('管理') : tr('连接')}
+          </button>
+        </div>
+        <div className="arkme-external-ai-row"><AppIcon icon={todayIcon} />
+          <div>
+            <strong>Today AI</strong>
+            {canOneClickToday && localTools?.todayApp && <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接')}</span>}
+          </div>
+          {hasPendingRevoke('today') ? <small>{tr('待撤销密钥')}</small> : connected('today') ? <small>{tr('已生成密钥')}</small> : null}
+          <button type="button" aria-label={connected('today') || hasPendingRevoke('today') ? tr('管理 Today AI') : tr('连接 Today AI')} onClick={() => go('today')}>
+            {connected('today') || hasPendingRevoke('today') ? tr('管理') : tr('连接')}
           </button>
         </div>
         <h4 className="arkme-external-ai-label">{tr('更多平台')}</h4>
         <div className="arkme-external-ai-row"><AppIcon icon={doubaoIcon} />
           <div><strong>{tr('豆包')}</strong></div>
           {connected('doubao') ? <button type="button" onClick={() => go('doubao')}>{tr('管理')}</button> : <small>{tr('待开放')}</small>}
-        </div>
-        <div className="arkme-external-ai-row"><AppIcon icon={todayIcon} />
-          <div><strong>Today AI</strong></div><small>{tr('待开放')}</small>
         </div>
       </div>}
 
@@ -968,6 +1197,47 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         </>}
       </section>}
 
+      {view === 'today' && !confirm && <section className="arkme-external-ai-setup">
+        {todayEndpointState === 'non-prod' ? <>
+          <p>{isTest
+            ? tr('Today 内置「即我」默认对接正式环境。如需连接 TEST 环境，请在 Today 的「添加自定义 MCP」中填写以下地址，并在开发者控制台创建个人 API Key：')
+            : tr('Today 内置「即我」默认对接官方正式环境。当前为自定义开放平台环境，请在 Today 的「添加自定义 MCP」中填写以下 MCP 地址，并在开发者控制台创建个人 API Key：')}</p>
+          <code>{mcpUrl}</code>
+          <div className="arkme-external-ai-actions">
+            <button type="button" className="arkme-external-ai-primary" onClick={() => { void copy(mcpUrl, '已复制 MCP 地址。') }}>{tr('复制 MCP 地址')}</button>
+            <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+            <a href={TODAY_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer">{tr('下载 Today')} ↗</a>
+          </div>
+        </> : todayEndpointState === 'loading' ? <>
+          <p>{tr('正在确认当前开放平台环境…')}</p>
+        </> : !canOneClickToday ? <>
+          <p>{tr('先在即我开发者控制台创建个人 API Key，再在 Today 的「连接应用 → 即我」中粘贴连接。')}</p>
+          <div className="arkme-external-ai-actions">
+            <a className="arkme-external-ai-primary" href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+            <a href={TODAY_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer">{tr('下载 Today')} ↗</a>
+          </div>
+        </> : pendingLocalConnect === 'today' ? renderLocalApiKeyConsent('today') : <>
+          <p>{localTools?.todayApp
+            ? tr('检测到本机已安装 Today，可一键生成专属密钥、自动复制到剪贴板并直接打开 Today「即我」凭据窗口，粘贴即可完成连接。')
+            : tr('可一键生成 Today AI 专属连接密钥并自动复制到剪贴板，打开 Today 进入「连接应用 → 即我」粘贴即可完成连接。')}</p>
+          <div className="arkme-external-ai-actions">
+            <button type="button" className="arkme-external-ai-primary" disabled={connectingLocal || isLaunching} onClick={() => requestLocalClientConsent('today')}>
+              {grants.length > 0 ? tr('重新生成密钥并打开 Today') : tr('一键连接 Today AI')}
+            </button>
+            {grants.length > 0 && typeof externalBridge?.openTodayConnector === 'function' && <button type="button" disabled={connectingLocal || isLaunching} onClick={() => { void openTodayCredentialsWindow() }}>
+              {isLaunching ? tr('正在打开 Today…') : tr('打开 Today 凭据窗口')} ↗
+            </button>}
+          </div>
+          <details><summary>{tr('手动配置方式')}</summary>
+            <p>{tr('也可在即我开发者控制台手动创建个人 API Key，并在 Today 的「连接应用 → 即我」中粘贴连接。')}</p>
+            <div className="arkme-external-ai-actions">
+              <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+              <a href={TODAY_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer">{tr('下载 Today')} ↗</a>
+            </div>
+          </details>
+        </>}
+      </section>}
+
       {(view === 'guide' || view === 'workbuddy') && !confirm && <>
         {isTest ? <section className="arkme-external-ai-setup">
           <p>{tr('在 WorkBuddy 的「MCP 服务管理」中添加此 TEST 地址，并使用当前即我 TEST 账号授权。')}</p>
@@ -1029,9 +1299,28 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           })}
         </div>
       </section> : view === 'workbuddy' || view === 'doubao' ? <p>{tr('当前没有这项授权。')}</p> : null)}
-      {page?.apiKeyLoadFailed && <p className="arkme-external-ai-error" role="alert">
-        {tr('本机专属连接密钥状态暂时无法读取，部分已连接记录可能未完整显示，请稍后重新打开弹窗刷新。')}
-      </p>}
+      {page?.apiKeyLoadFailed && <div className="arkme-external-ai-error" role="alert">
+        <p>{tr('本机专属连接密钥状态暂时无法读取，部分已连接记录可能未完整显示，请稍后重新打开弹窗刷新。')}</p>
+        <div className="arkme-external-ai-actions">
+          <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+        </div>
+      </div>}
+      {(() => {
+        const activePendingRevokes = (page?.pendingRevokes ?? []).filter(item =>
+          (bucket === 'claude' && item.target === 'claude-code')
+          || (bucket === 'antigravity' && item.target === 'antigravity')
+          || (bucket === 'today' && item.target === 'today'))
+        if (activePendingRevokes.length === 0) return null
+        return <div className="arkme-external-ai-error" role="alert">
+          <p>{tr('存在尚未确认撤销的专属连接密钥，请立即重试撤销或前往开发者控制台手动删除。')}</p>
+          {activePendingRevokes.map(item => <div className="arkme-external-ai-actions" key={item.id}>
+            <button type="button" disabled={busy} onClick={() => { void retryPendingRevoke(item.id) }}>
+              {tr('重试撤销密钥')}
+            </button>
+            <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+          </div>)}
+        </div>
+      })()}
       {(() => {
         // Drive local-cleanup retry strictly from authoritative page.pendingLocalCleanups so a successful auto-reconcile
         // always clears stale retry prompts instead of re-triggering 403 ownership errors.
@@ -1050,7 +1339,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           </div>
         </div>
       })()}
-      {error && <p className="arkme-external-ai-error" role="alert">{error}</p>}
+      {error && (showConsoleRecoveryLink ? <div className="arkme-external-ai-error" role="alert">
+        <p>{error}</p>
+        <div className="arkme-external-ai-actions">
+          <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+        </div>
+      </div> : <p className="arkme-external-ai-error" role="alert">{error}</p>)}
       {feedback && <p className="arkme-external-ai-feedback" role="status">{feedback}</p>}
     </div>
     {(view !== 'platforms' || page?.next) && <footer>

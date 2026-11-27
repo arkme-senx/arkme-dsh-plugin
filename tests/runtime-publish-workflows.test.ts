@@ -26,6 +26,21 @@ describe('Arkme runtime publish workflow boundaries', () => {
     expect(report.with['if-no-files-found']).toBe('error')
   })
 
+  it.each([
+    ['publish-production-runtime.yml', 'publish-runtime', '验证生产版本与提交'],
+    ['test-shards.yml', 'test', '校验并检出生产发布提交'],
+  ])('validates private repository history from authenticated checkout in %s', async (file, jobName, validationName) => {
+    const definition = parse(await workflow(file))
+    const steps = definition.jobs[jobName].steps
+    const validationIndex = steps.findIndex((step: any) => step.name === validationName)
+    const checkout = steps.slice(0, validationIndex).findLast((step: any) => step.uses === 'actions/checkout@v4')
+    expect(checkout.with).toMatchObject({ ref: 'master', 'fetch-depth': 0, 'persist-credentials': false })
+    if (file === 'test-shards.yml') expect(checkout.if).toBe(steps[validationIndex].if)
+    expect(steps[validationIndex].run).toContain('git merge-base --is-ancestor "$RELEASE_SHA" origin/master')
+    expect(steps[validationIndex].run).not.toMatch(/git\s+fetch/)
+    expect(steps[validationIndex].run).toContain('git show "${RELEASE_SHA}:package.json"')
+  })
+
   it.each(['publish-pre-release-runtime.yml', 'publish-production-runtime.yml'])('passes the optional persisted range from the publishing Environment in %s', async file => {
     const definition = parse(await workflow(file))
     const steps = Object.values(definition.jobs).flatMap((job: any) => job.steps ?? [])

@@ -78,13 +78,25 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
       }
     case 'undeclared_permission': {
       const isHighRisk = [...HIGH_RISK_SCOPES].some((scope) => issue.message.includes(scope))
+      const defaultRange = issue.message.includes('person:read') ? 'all' : 'created_by_app'
       return {
         code: issue.code,
         ...pathField,
         autoFixable: !isHighRisk,
         instruction: isHighRisk
           ? `High-risk permission requires explicit confirmation before declaring in manifest.json#permissions: ${issue.message}`
-          : `Declare the missing permission in manifest.json#permissions with default_range="created_by_app": ${issue.message}`,
+          : `Declare the missing permission in manifest.json#permissions with default_range="${defaultRange}": ${issue.message}`,
+      }
+    }
+    case 'manifest_permission_range': {
+      const isPersonRead = issue.message.includes('person:read')
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: isPersonRead,
+        instruction: isPersonRead
+          ? 'Set default_range="all" on the person:read entry in manifest.json#permissions.'
+          : issue.message,
       }
     }
     case 'html_inline_script_forbidden':
@@ -162,10 +174,23 @@ export function applyDeterministicManifestFixes(
     fixedCodes.push('manifest_external_urls_forbidden')
   }
 
+  const existingPermissions = Array.isArray(parsed.permissions)
+    ? (parsed.permissions as Array<Record<string, unknown>>)
+    : []
+  let fixedPersonRange = false
+  for (const perm of existingPermissions) {
+    if (perm && typeof perm === 'object' && perm.scope === 'person:read' && perm.default_range !== 'all') {
+      perm.default_range = 'all'
+      fixedPersonRange = true
+    }
+  }
+  if (fixedPersonRange) {
+    parsed.permissions = existingPermissions
+    fixedCodes.push('manifest_permission_range')
+  }
+
   if (report.stats.detectedScopes.length > 0) {
-    const existing = Array.isArray(parsed.permissions)
-      ? (parsed.permissions as Array<Record<string, unknown>>)
-      : []
+    const existing = existingPermissions
     const declaredSet = new Set(existing.map((p) => String(p?.scope ?? '')))
     let added = false
     for (const scope of report.stats.detectedScopes) {
@@ -174,7 +199,7 @@ export function applyDeterministicManifestFixes(
         existing.push({
           scope,
           required: true,
-          default_range: 'created_by_app',
+          default_range: scope === 'person:read' ? 'all' : 'created_by_app',
           reason: DEFAULT_PERMISSION_REASONS[scope] ?? `使用 ${scope} 能力`,
         })
         declaredSet.add(scope)

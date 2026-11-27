@@ -9,13 +9,15 @@ import {
   parseExternalAiOAuthDecisionRedirect, parseExternalAiPendingOAuthRequest, parseExternalAiRevocableId,
 } from '../src/external-ai.js'
 import {
-  acquireOwnedKeyRegistryLock, assertLocalMcpConfigWritable, parseOwnedKeyRegistry,
+  acquireOwnedKeyRegistryLock, assertLocalMcpConfigWritable, clipboardCommandCandidates,
+  parseOwnedKeyRegistry, parseOwnedKeyRegistryStrict, parseTodayOwnedKeyRegistry,
   planLocalMcpConfigRemoval, planLocalMcpConfigWrite, resolveLocalMcpConfigPath,
 } from '../src/external-ai-local-config.js'
 import { createArkmeHostApi } from '../src/host-api.js'
 import { registerExternalAiGrantTool } from '../src/openapi-mcp/status-tool.js'
 import { ArkmeSdk } from '../src/sdk/index.js'
 import { ExternalAiService } from '../src/services/external-ai-service.js'
+import { ArkmePluginError } from '../src/services/service-error.js'
 
 const id = 'a'.repeat(43)
 const approvedAt = '2026-11-23T07:00:00Z'
@@ -48,6 +50,7 @@ describe('external AI authorization surfaces', () => {
     expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Claude Code (jotmo)' })).toBe('claude')
     expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Antigravity' })).toBe('antigravity')
     expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Google Antigravity' })).toBe('antigravity')
+    expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Today AI' })).toBe('today')
     expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Cursor' })).toBeUndefined()
     expect(externalAiGrantBucket({ platform: 'claude' })).toBe('claude')
     await expect(parseExternalAiGrantPage(Response.json({ items: null, next: '' }), manageUrl)).resolves.toEqual({ grants: [], manageUrl })
@@ -114,6 +117,14 @@ describe('external AI authorization surfaces', () => {
     expect(localRes.status).toBe(200)
     expect(connectLocal).toHaveBeenCalledExactlyOnceWith('prod:42', 'antigravity', expect.any(AbortSignal))
 
+    const todayBody = JSON.stringify({
+      operation: 'external-ai.local-client.connect',
+      params: { expectedAccountScope: 'prod:42', target: 'today' },
+    })
+    const todayRes = await fetch(endpoint, { method: 'POST', headers: { Origin: endpoint }, body: todayBody })
+    expect(todayRes.status).toBe(200)
+    expect(connectLocal).toHaveBeenLastCalledWith('prod:42', 'today', expect.any(AbortSignal))
+
     // R3-F06: Cloud Web BFF (allowNonLoopback: true) explicitly forbids local client config writes even over loopback ingress
     const webOpts = { expectedPort: 0, allowNonLoopback: true }
     const webServer = createServer(createArkmeHostApi({
@@ -128,7 +139,10 @@ describe('external AI authorization surfaces', () => {
     const webRes = await fetch(webEndpoint, { method: 'POST', headers: { Origin: webEndpoint }, body: localBody })
     expect(webRes.status).toBe(403)
     expect(await webRes.json()).toMatchObject({ ok: false, error: { code: 'external-ai-local-only' } })
-    expect(connectLocal).toHaveBeenCalledTimes(1)
+    const webTodayRes = await fetch(webEndpoint, { method: 'POST', headers: { Origin: webEndpoint }, body: todayBody })
+    expect(webTodayRes.status).toBe(403)
+    expect(await webTodayRes.json()).toMatchObject({ ok: false, error: { code: 'external-ai-local-only' } })
+    expect(connectLocal).toHaveBeenCalledTimes(2)
   })
 
   it('safely plans Claude Code & Antigravity local MCP writes, protects custom configs, and removes only matching revoked keys', async () => {
@@ -885,5 +899,656 @@ describe('external AI authorization surfaces', () => {
     activeEnv = 'test'
     activeOpenApiBaseUrl = 'https://custom-openapi.example.com'
     expect(new URL('/mcp', activeOpenApiBaseUrl).href).toBe('https://custom-openapi.example.com/mcp')
+  })
+
+  it('mints Today AI dedicated keys straight to OS clipboard without leaking secrets to browser, rolls back on clipboard error, and revokes cleanly', async () => {
+    expect(clipboardCommandCandidates('darwin', {})).toEqual([
+      { command: '/usr/bin/pbcopy', args: [] },
+      { command: 'pbcopy', args: [] },
+    ])
+    expect(clipboardCommandCandidates('win32', { SystemRoot: 'C:\\Windows' })).toEqual([
+      { command: 'C:\\Windows\\System32\\clip.exe', args: [] },
+      { command: 'clip.exe', args: [] },
+    ])
+    expect(clipboardCommandCandidates('linux', { WAYLAND_DISPLAY: 'wayland-0' }).map(c => c.command)).toEqual([
+      'wl-copy', 'xclip', 'xsel',
+    ])
+
+    const keyId1 = '111122223333444455556666'
+    const rawKey1 = `arkme_${keyId1}_${'T'.repeat(43)}`
+    const keyId2 = '777788889999aaaabbbbcccc'
+    const rawKey2 = `arkme_${keyId2}_${'U'.repeat(43)}`
+    const keyIdFail = 'ddddeeeeffff000011112222'
+    const rawKeyFail = `arkme_${keyIdFail}_${'V'.repeat(43)}`
+    const files = new Map<string, string>()
+    const copied: string[] = []
+    const serverKeys = new Map<string, { key_id: string; name: string; create_at: number; can_configure_webhook: boolean }>()
+    const deletedIds: string[] = []
+    let createSeq = 0
+    let failClipboard = false
+
+    const runtime = {
+      config: { environment: 'prod', openApiBaseUrl: 'https://openapi.jotmo.cc', requestTimeoutMs: 5_000, fileStateDirectory: '/state' },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok_live', refreshToken: 'ref_live' }),
+      refreshAccessToken: async (s: unknown) => s,
+    }
+    const accountScope = { readyAccountUserId: () => 42 }
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.pathname === '/oauth/grants/list') return Response.json({ items: [], next: '' })
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        createSeq += 1
+        const [kid, raw] = createSeq === 1 ? [keyId1, rawKey1] : createSeq === 2 ? [keyIdFail, rawKeyFail] : [keyId2, rawKey2]
+        const item = { key_id: kid, name: String(body.name ?? ''), create_at: Date.parse(approvedAt), can_configure_webhook: true }
+        serverKeys.set(kid, item)
+        return Response.json({ code: 200, data: { ...item, key: raw } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({ code: 200, data: { items: [...serverKeys.values()], next_cursor: '' } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        const kid = String(body.key_id ?? '')
+        deletedIds.push(kid)
+        serverKeys.delete(kid)
+        return Response.json({ code: 200, data: {} })
+      }
+      throw new Error(`unexpected ${url.pathname}`)
+    })
+    const resolveConfigPath = vi.fn(() => { throw new Error('Today AI must never touch local MCP config files') })
+    const service = new ExternalAiService(runtime as never, accountScope as never, fetchImpl as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath,
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      writeClipboardText: async text => {
+        if (failClipboard) throw new Error('clipboard unavailable')
+        copied.push(text)
+      },
+    })
+
+    // 1) First connect: mints key -> writes to Host clipboard -> returns ONLY grant metadata (no raw apiKey!)
+    const first = await service.connectLocalClient('prod:42', 'today')
+    expect(first).toEqual({
+      grant: {
+        id: `apikey:${keyId1}`,
+        platform: 'unknown',
+        approvedAt: new Date(approvedAt).toISOString(),
+        clientName: 'Today AI',
+        credentialKind: 'api-key',
+      },
+    })
+    expect(JSON.stringify(first)).not.toContain(rawKey1)
+    expect(copied).toEqual([rawKey1])
+    expect(resolveConfigPath).not.toHaveBeenCalled()
+
+    // 2) Visible in listGrants AND in model-safe arkme_external_ai_connections tool without leaking key
+    const listed = await service.listGrants('prod:42')
+    expect(listed.grants.map(g => g.id)).toEqual([`apikey:${keyId1}`])
+    const tools: Array<{ name: string; execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<string> }> = []
+    registerExternalAiGrantTool(
+      { tools: { register: (tool: unknown) => { tools.push(tool as typeof tools[number]) } } } as never,
+      { listExternalAiGrants: (scope, after, signal, opts) => service.listGrants(scope, after, signal, opts) },
+    )
+    const toolOut = await tools[0]!.execute({}, { signal: new AbortController().signal })
+    expect(JSON.parse(toolOut)).toMatchObject({ localClients: ['Today AI'] })
+    expect(toolOut).not.toContain(rawKey1)
+    expect(toolOut).not.toContain(keyId1)
+
+    // 3) Clipboard failure rolls back the minted server key immediately and keeps earlier active key untouched
+    failClipboard = true
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-clipboard-failed' })
+    expect(deletedIds).toEqual([keyIdFail])
+    expect(serverKeys.has(keyId1)).toBe(true)
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null).map(r => r.keyId)).toEqual([keyId1])
+    // F04: Legacy external-ai-owned-keys.json stays 100% clean (never contains 'today' records!)
+    expect(files.has('/state/external-ai-owned-keys.json')).toBe(false)
+
+    // 4) Generating a second Today AI key does NOT silently break keyId1; both remain revocable individually
+    failClipboard = false
+    await expect(service.connectLocalClient('prod:42', 'today')).resolves.toMatchObject({ grant: { id: `apikey:${keyId2}` } })
+    expect(copied).toEqual([rawKey1, rawKey2])
+    expect((await service.listGrants('prod:42')).grants.map(g => g.id)).toEqual([`apikey:${keyId1}`, `apikey:${keyId2}`])
+
+    // 5) Revoking keyId1 deletes server key and drops ownership without touching local MCP config files
+    await expect(service.revokeGrant('prod:42', `apikey:${keyId1}`)).resolves.toEqual({ revoked: true })
+    expect(deletedIds).toEqual([keyIdFail, keyId1])
+    expect(resolveConfigPath).not.toHaveBeenCalled()
+
+    // 6) Externally deleted keyId2 reconciles cleanly from ownership registry on next listGrants
+    serverKeys.delete(keyId2)
+    expect((await service.listGrants('prod:42')).grants).toEqual([])
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)).toEqual([])
+    expect(resolveConfigPath).not.toHaveBeenCalled()
+  })
+
+  it('enforces F01 async abort/account-switch rollback, F02 pending-delete visibility & retry revoke, F03 PROD-only Today guard, and F04 isolated registries', async () => {
+    const keyIdAbort = '101010101010101010101010'
+    const rawAbort = `arkme_${keyIdAbort}_${'A'.repeat(43)}`
+    const keyIdSwitch = '202020202020202020202020'
+    const rawSwitch = `arkme_${keyIdSwitch}_${'B'.repeat(43)}`
+    const keyIdPending = '303030303030303030303030'
+    const rawPending = `arkme_${keyIdPending}_${'C'.repeat(43)}`
+    const keyIdAg = '404040404040404040404040'
+    const rawAg = `arkme_${keyIdAg}_${'D'.repeat(43)}`
+    const keyIdTodayLive = '505050505050505050505050'
+    const rawTodayLive = `arkme_${keyIdTodayLive}_${'E'.repeat(43)}`
+
+    const files = new Map<string, string>()
+    const deletedIds: string[] = []
+    let activeUserId = 42
+    let activeRefresh = 'ref_42'
+    let activeEnv = 'prod'
+    let activeOrigin = 'https://openapi.jotmo.cc'
+    let failDelete = false
+    let nextCreated: [string, string] = [keyIdAbort, rawAbort]
+    let clipboardHook: ((text: string, signal?: AbortSignal) => Promise<void>) = async () => {}
+
+    const runtime = {
+      config: {
+        get environment() { return activeEnv },
+        get openApiBaseUrl() { return activeOrigin },
+        requestTimeoutMs: 5_000,
+        fileStateDirectory: '/state',
+      },
+      requireSession: async () => ({ userId: activeUserId, accessToken: `tok_${activeUserId}`, refreshToken: activeRefresh }),
+      refreshAccessToken: async (s: unknown) => s,
+    }
+    const accountScope = { readyAccountUserId: () => activeUserId }
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.pathname === '/oauth/grants/list') return Response.json({ items: [], next: '' })
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        const [kid, raw] = nextCreated
+        return Response.json({
+          code: 200,
+          data: { key_id: kid, name: String(body.name ?? ''), create_at: Date.parse(approvedAt), can_configure_webhook: true, key: raw },
+        })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({ code: 200, data: { items: [], next_cursor: '' } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        if (failDelete) return new Response('rate limited', { status: 429 })
+        deletedIds.push(String(body.key_id ?? ''))
+        return Response.json({ code: 200, data: {} })
+      }
+      throw new Error(`unexpected ${url.pathname}`)
+    })
+    const service = new ExternalAiService(runtime as never, accountScope as never, fetchImpl as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      writeClipboardText: (text, signal) => clipboardHook(text, signal),
+    })
+
+    // F03: Non-PROD environment and custom OpenAPI origin are rejected fail-closed BEFORE minting any server key
+    activeEnv = 'test'
+    activeOrigin = 'https://jotmo-openapi.senguo.me'
+    await expect(service.connectLocalClient('test:42', 'today')).rejects.toMatchObject({ code: 'external-ai-today-prod-only' })
+    activeEnv = 'prod'
+    activeOrigin = 'https://custom-openapi.example.com'
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-today-prod-only' })
+    expect(fetchImpl).not.toHaveBeenCalled()
+    activeOrigin = 'https://openapi.jotmo.cc'
+
+    // F01(a): Abort arriving DURING async clipboard write rolls back the minted server key instead of committing active
+    const abortCtrl = new AbortController()
+    nextCreated = [keyIdAbort, rawAbort]
+    clipboardHook = async () => { abortCtrl.abort() }
+    await expect(service.connectLocalClient('prod:42', 'today', abortCtrl.signal)).rejects.toMatchObject({ code: 'external-ai-unavailable' })
+    expect(deletedIds).toContain(keyIdAbort)
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)).toEqual([])
+
+    // F01(b): Account switch DURING async clipboard write rolls back the minted server key instead of committing active
+    nextCreated = [keyIdSwitch, rawSwitch]
+    clipboardHook = async () => { activeUserId = 99; activeRefresh = 'ref_99' }
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-account-changed' })
+    expect(deletedIds).toContain(keyIdSwitch)
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)).toEqual([])
+    activeUserId = 42
+    activeRefresh = 'ref_42'
+
+    // F02: Clipboard failure + 429 delete failure throws rollback-pending, surfaces pendingRevokes in listGrants, and allows manual retry revoke
+    nextCreated = [keyIdPending, rawPending]
+    failDelete = true
+    clipboardHook = async () => { throw new Error('clipboard denied') }
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-clipboard-rollback-pending' })
+    const listedPending = await service.listGrants('prod:42')
+    expect(listedPending.pendingRevokes).toEqual([{
+      id: `apikey:${keyIdPending}`,
+      target: 'today',
+      clientName: 'Today AI',
+      createdAt: new Date(approvedAt).toISOString(),
+    }])
+    expect(listedPending.apiKeyManageUrl).toBe('https://openapi.jotmo.cc/console')
+    failDelete = false
+    await expect(service.revokeGrant('prod:42', `apikey:${keyIdPending}`)).resolves.toEqual({ revoked: true })
+    expect(deletedIds).toContain(keyIdPending)
+    expect((await service.listGrants('prod:42')).pendingRevokes).toBeUndefined()
+
+    // F04: Coexistence & rollback compatibility — Antigravity stays in external-ai-owned-keys.json (parseable by legacy strict parser),
+    // while Today AI lives exclusively in external-ai-today-owned-keys.json!
+    clipboardHook = async () => {}
+    nextCreated = [keyIdAg, rawAg]
+    await service.connectLocalClient('prod:42', 'antigravity')
+    nextCreated = [keyIdTodayLive, rawTodayLive]
+    await service.connectLocalClient('prod:42', 'today')
+    const legacyRecords = parseOwnedKeyRegistryStrict(files.get('/state/external-ai-owned-keys.json') ?? null)
+    expect(legacyRecords.map(r => [r.keyId, r.target])).toEqual([[keyIdAg, 'antigravity']])
+    const todayRecords = parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)
+    expect(todayRecords.map(r => [r.keyId, r.target])).toEqual([[keyIdTodayLive, 'today']])
+  })
+
+  it('closes R2-F01 final-check abort, R2-F02 unwritable registry & untracked rollback, and R2-F04 bounded/cancellable auto-reconcile', async () => {
+    const keyIdFinalAbort = '606060606060606060606060'
+    const rawFinalAbort = `arkme_${keyIdFinalAbort}_${'F'.repeat(43)}`
+    const keyIdUntracked = '707070707070707070707070'
+    const rawUntracked = `arkme_${keyIdUntracked}_${'G'.repeat(43)}`
+    const keyIdPending1 = '818181818181818181818181'
+    const keyIdPending2 = '828282828282828282828282'
+    const keyIdPending3 = '838383838383838383838383'
+    const keyIdPending4 = '848484848484848484848484'
+
+    const files = new Map<string, string>()
+    const deletedIds: string[] = []
+    let nextCreated: [string, string] = [keyIdFinalAbort, rawFinalAbort]
+    let failDelete = false
+    let failRegistryWrites = false
+    let failRegistryWriteAfterPreflight = false
+    let registryWriteSeq = 0
+    let onRequireSession: (() => void) | undefined
+    let nowMs = 1_700_000_000_000
+    let deleteHook: ((keyId: string, signal?: AbortSignal | null) => Promise<Response>) | undefined
+
+    const runtime = {
+      config: {
+        environment: 'prod',
+        openApiBaseUrl: 'https://openapi.jotmo.cc',
+        requestTimeoutMs: 5_000,
+        fileStateDirectory: '/state',
+      },
+      requireSession: async () => {
+        onRequireSession?.()
+        return { userId: 42, accessToken: 'tok_42', refreshToken: 'ref_42' }
+      },
+      refreshAccessToken: async (s: unknown) => s,
+    }
+    const accountScope = { readyAccountUserId: () => 42 }
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.pathname === '/oauth/grants/list') return Response.json({ items: [], next: '' })
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        const [kid, raw] = nextCreated
+        return Response.json({
+          code: 200,
+          data: { key_id: kid, name: String(body.name ?? ''), create_at: Date.parse(approvedAt), can_configure_webhook: true, key: raw },
+        })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({ code: 200, data: { items: [], next_cursor: '' } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        const kid = String(body.key_id ?? '')
+        if (deleteHook) return await deleteHook(kid, init?.signal)
+        if (failDelete) return new Response('unavailable', { status: 503 })
+        deletedIds.push(kid)
+        return Response.json({ code: 200, data: {} })
+      }
+      throw new Error(`unexpected ${url.pathname}`)
+    })
+
+    const service = new ExternalAiService(runtime as never, accountScope as never, fetchImpl as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => {
+        if (filePath === '/state/external-ai-today-owned-keys.json') {
+          registryWriteSeq += 1
+          if (failRegistryWrites || (failRegistryWriteAfterPreflight && registryWriteSeq >= 2)) {
+            throw new ArkmePluginError('external-ai-config-io', 'read-only fs', false, 500)
+          }
+        }
+        files.set(filePath, content)
+      },
+      writeClipboardText: async () => {},
+      autoReconcileMaxDeletes: 2,
+      autoReconcileBudgetMs: 1_000,
+      now: () => nowMs,
+    })
+
+    // R2-F01: Abort arriving DURING the final async requireSession() check (after clipboard write succeeds) rolls back minted key!
+    const finalAbortCtrl = new AbortController()
+    let sessionCalls = 0
+    onRequireSession = () => {
+      sessionCalls += 1
+      // Call 1: resolveBoundSession, Call 2: lock entry, Call 3: pre-clipboard, Call 4: final post-clipboard check
+      if (sessionCalls === 4) {
+        finalAbortCtrl.abort()
+      }
+    }
+    await expect(service.connectLocalClient('prod:42', 'today', finalAbortCtrl.signal)).rejects.toMatchObject({ code: 'external-ai-unavailable' })
+    expect(deletedIds).toContain(keyIdFinalAbort)
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)).toEqual([])
+    onRequireSession = undefined
+
+    // R2-F02(a): Pre-flight atomic writability check fails fast BEFORE minting any server API key
+    const createsBeforePreflightFail = fetchImpl.mock.calls.filter(([u]) => String(u).includes('/api-key/create')).length
+    failRegistryWrites = true
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-config-io' })
+    expect(fetchImpl.mock.calls.filter(([u]) => String(u).includes('/api-key/create')).length).toBe(createsBeforePreflightFail)
+    failRegistryWrites = false
+
+    // R2-F02(b): Mid-flight disk write failure + compensation delete failure distinguishes untracked rollback (never masks as generic config error)
+    nextCreated = [keyIdUntracked, rawUntracked]
+    registryWriteSeq = 0
+    failRegistryWriteAfterPreflight = true
+    failDelete = true
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-rollback-untracked' })
+    failRegistryWriteAfterPreflight = false
+    failDelete = false
+
+    // R2-F04(a): Auto-reconcile caps per-list attempts & time budget, transitions remaining crashed 'creating' records to 'pending-delete',
+    // and returns all unrevoked items in pendingRevokes without blocking the lock across every stale record!
+    files.set('/state/external-ai-today-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: keyIdPending1, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-delete' },
+        { keyId: keyIdPending2, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-delete' },
+        { keyId: keyIdPending3, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-delete' },
+        { keyId: keyIdPending4, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'creating', ownerPid: process.pid },
+      ],
+    }))
+    const attemptedDeletes: string[] = []
+    deleteHook = async kid => {
+      attemptedDeletes.push(kid)
+      nowMs += 400
+      return new Response('timeout', { status: 503 })
+    }
+    const boundedList = await service.listGrants('prod:42')
+    expect(attemptedDeletes).toEqual([keyIdPending1, keyIdPending2])
+    expect(boundedList.pendingRevokes?.map(p => p.id)).toEqual([
+      `apikey:${keyIdPending1}`,
+      `apikey:${keyIdPending2}`,
+      `apikey:${keyIdPending3}`,
+      `apikey:${keyIdPending4}`,
+    ])
+
+    // R2-F04(b): Aborting listGrants signal mid-reconcile aborts the in-flight delete request and stops further work
+    const listAbort = new AbortController()
+    let sawDeleteAbort = false
+    const apiKeyListCallsBefore = fetchImpl.mock.calls.filter(([u]) => String(u).includes('/api-key/list')).length
+    deleteHook = async (_kid, sig) => new Promise((_resolve, reject) => {
+      sig?.addEventListener('abort', () => {
+        sawDeleteAbort = true
+        reject(new Error('aborted'))
+      })
+      listAbort.abort()
+    })
+    await expect(service.listGrants('prod:42', '', listAbort.signal)).rejects.toMatchObject({ code: 'external-ai-unavailable' })
+    expect(sawDeleteAbort).toBe(true)
+    expect(fetchImpl.mock.calls.filter(([u]) => String(u).includes('/api-key/list')).length).toBe(apiKeyListCallsBefore)
+    deleteHook = undefined
+
+    // R2-F04(c): Time budget triggers BEFORE attempt cap (deterministic clock check)
+    const timeBudgetAttempts: string[] = []
+    const timeBoundedService = new ExternalAiService(runtime as never, accountScope as never, vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.pathname === '/oauth/grants/list') return Response.json({ items: [], next: '' })
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        timeBudgetAttempts.push(String(body.key_id ?? ''))
+        nowMs += 600
+        return new Response('slow error', { status: 503 })
+      }
+      return Response.json({ code: 200, data: { items: [], next_cursor: '' } })
+    }) as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      autoReconcileMaxDeletes: 5,
+      autoReconcileBudgetMs: 500,
+      now: () => nowMs,
+    })
+    const timeBoundedResult = await timeBoundedService.listGrants('prod:42')
+    expect(timeBudgetAttempts).toEqual([keyIdPending1])
+    expect(timeBoundedResult.pendingRevokes).toHaveLength(4)
+
+    // R3-F02: When auto-delete fails AND registry write fails (read-only fs), listGrants MUST mark apiKeyLoadFailed=true,
+    // provide apiKeyManageUrl, AND STILL surface crashed 'creating' records in pendingRevokes (never hide unrevoked keys);
+    // manual revokeGrant MUST still accept crashed 'creating' records and revoke them on server!
+    const crashedTodayId = '919191919191919191919191'
+    files.set('/state/external-ai-today-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: crashedTodayId, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'creating', ownerPid: process.pid },
+      ],
+    }))
+    failRegistryWrites = true
+    failDelete = true
+    const degradedList = await service.listGrants('prod:42')
+    expect(degradedList.apiKeyLoadFailed).toBe(true)
+    expect(degradedList.apiKeyManageUrl).toBe('https://openapi.jotmo.cc/console')
+    expect(degradedList.pendingRevokes).toEqual([
+      expect.objectContaining({ id: `apikey:${crashedTodayId}`, target: 'today' }),
+    ])
+    failDelete = false
+    await expect(service.revokeGrant('prod:42', `apikey:${crashedTodayId}`)).resolves.toEqual({
+      revoked: true,
+      registryPersistFailed: true,
+    })
+    expect(deletedIds).toContain(crashedTodayId)
+    failRegistryWrites = false
+    files.delete('/state/external-ai-today-owned-keys.json')
+
+    // R3-F01: When bounded auto-reconcile leaves a crashed Antigravity reconnect 'creating' record as 'pending-delete'
+    // (after it already overwrote local config with the new key), manual revokeGrant MUST also handle replacesKeyId:
+    // (a) deleting displaced old key on success; (b) marking displaced old key as pending-delete if its server delete fails!
+    const oldDisplacedId = 'a1a1a1a1a1a1a1a1a1a1a1a1'
+    const newCrashedId = 'b2b2b2b2b2b2b2b2b2b2b2b2'
+    const newCrashedRaw = `arkme_${newCrashedId}_${'Z'.repeat(43)}`
+    let liveServerItems: Array<{ key_id: string; name: string; create_at: number; can_configure_webhook: boolean }> = []
+    const displacedFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({ code: 200, data: { items: liveServerItems, next_cursor: '' } })
+      }
+      return fetchImpl(input, init)
+    })
+    const setupDisplacedCrash = () => {
+      liveServerItems = [
+        { key_id: oldDisplacedId, name: 'Antigravity', create_at: Date.parse(approvedAt), can_configure_webhook: true },
+        { key_id: newCrashedId, name: 'Antigravity', create_at: Date.parse(approvedAt), can_configure_webhook: true },
+      ]
+      files.set('/home/.gemini/config/mcp_config.json', JSON.stringify({
+        mcpServers: { jotmo: { serverUrl: 'https://openapi.jotmo.cc/mcp', headers: { Authorization: `Bearer ${newCrashedRaw}` } } },
+      }))
+      files.set('/state/external-ai-owned-keys.json', JSON.stringify({
+        schemaVersion: 1,
+        records: [
+          { keyId: oldDisplacedId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'active' },
+          { keyId: newCrashedId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'creating', ownerPid: 99999, replacesKeyId: oldDisplacedId },
+        ],
+      }))
+    }
+    const zeroBudgetService = new ExternalAiService(runtime as never, accountScope as never, displacedFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      ownerPid: 20001,
+      isPidAlive: () => false,
+      autoReconcileMaxDeletes: 0,
+    })
+
+    // (a) Budget exhausted -> transitioned to pending-delete -> manual revoke deletes BOTH newCrashedId AND displaced oldDisplacedId!
+    setupDisplacedCrash()
+    const beforeManualRevoke = await zeroBudgetService.listGrants('prod:42')
+    expect(beforeManualRevoke.grants.map(g => g.id)).toContain(`apikey:${oldDisplacedId}`)
+    expect(beforeManualRevoke.pendingRevokes).toEqual([
+      expect.objectContaining({ id: `apikey:${newCrashedId}`, target: 'antigravity' }),
+    ])
+    deletedIds.length = 0
+    await expect(zeroBudgetService.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({ revoked: true })
+    expect(deletedIds).toEqual([newCrashedId, oldDisplacedId])
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+
+    // (b) Displaced oldDisplacedId delete fails during manual revoke -> oldDisplacedId transitions to pending-delete (no phantom active grant!)
+    setupDisplacedCrash()
+    await zeroBudgetService.listGrants('prod:42')
+    deleteHook = async kid => {
+      if (kid === oldDisplacedId) return new Response('unavailable', { status: 503 })
+      deletedIds.push(kid)
+      return Response.json({ code: 200, data: {} })
+    }
+    await expect(zeroBudgetService.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({
+      revoked: true,
+      displacedRevokePending: true,
+    })
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([
+      expect.objectContaining({ keyId: oldDisplacedId, status: 'pending-delete' }),
+    ])
+    const afterPartialDisplaced = await zeroBudgetService.listGrants('prod:42')
+    expect(afterPartialDisplaced.grants.some(g => g.id === `apikey:${oldDisplacedId}`)).toBe(false)
+    expect(afterPartialDisplaced.pendingRevokes).toEqual([
+      expect.objectContaining({ id: `apikey:${oldDisplacedId}`, target: 'antigravity' }),
+    ])
+    deleteHook = undefined
+
+    // R4-F01: When local config is temporarily unreadable during manual revoke of a crashed reconnect record,
+    // replacesKeyId MUST be preserved on pending-local-cleanup; once readable again, BOTH reconcilePendingLocalCleanups
+    // (via listGrants) AND manual retry revoke MUST clean newCrashedId AND revoke displaced oldDisplacedId!
+    let failLocalConfigRead = false
+    let failLocalRegistryWrite = false
+    const r4Service = new ExternalAiService(runtime as never, accountScope as never, displacedFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => {
+        if (failLocalConfigRead && filePath === '/home/.gemini/config/mcp_config.json') {
+          throw new ArkmePluginError('external-ai-config-io', 'config temporarily unreadable', false, 500)
+        }
+        return files.get(filePath) ?? null
+      },
+      writeTextFileAtomic: (filePath, content) => {
+        if (failLocalRegistryWrite && filePath === '/state/external-ai-owned-keys.json') {
+          throw new ArkmePluginError('external-ai-config-io', 'registry read-only', false, 500)
+        }
+        files.set(filePath, content)
+      },
+      ownerPid: 20001,
+      isPidAlive: () => false,
+      autoReconcileMaxDeletes: 2,
+    })
+
+    // (a) Unreadable config during manual revoke -> preserves replacesKeyId -> readable later -> listGrants auto-reconciles oldDisplacedId
+    setupDisplacedCrash()
+    await zeroBudgetService.listGrants('prod:42')
+    failLocalConfigRead = true
+    deletedIds.length = 0
+    await expect(r4Service.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({
+      revoked: true,
+      localCleanupFailed: true,
+      cleanupTarget: 'antigravity',
+    })
+    expect(deletedIds).toEqual([newCrashedId])
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ keyId: newCrashedId, status: 'pending-local-cleanup', replacesKeyId: oldDisplacedId }),
+      expect.objectContaining({ keyId: oldDisplacedId, status: 'active' }),
+    ]))
+    failLocalConfigRead = false
+    const recoveredViaList = await r4Service.listGrants('prod:42')
+    expect(deletedIds).toEqual([newCrashedId, oldDisplacedId])
+    expect(recoveredViaList.grants.some(g => g.id === `apikey:${oldDisplacedId}`)).toBe(false)
+    expect(recoveredViaList.pendingLocalCleanups).toBeUndefined()
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+
+    // (b) Unreadable config -> readable later -> explicit retry revokeGrant on pending-local-cleanup ALSO revokes oldDisplacedId!
+    setupDisplacedCrash()
+    await zeroBudgetService.listGrants('prod:42')
+    failLocalConfigRead = true
+    deletedIds.length = 0
+    await expect(r4Service.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({
+      revoked: true,
+      localCleanupFailed: true,
+      cleanupTarget: 'antigravity',
+    })
+    failLocalConfigRead = false
+    await expect(r4Service.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({ revoked: true })
+    expect(deletedIds).toEqual([newCrashedId, oldDisplacedId])
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+
+    // R4-F02: Manual revoke when displaced old key delete fails AND registry write fails MUST surface BOTH
+    // registryPersistFailed=true AND displacedRevokePending=true instead of silently returning { revoked: true }!
+    setupDisplacedCrash()
+    await zeroBudgetService.listGrants('prod:42')
+    deleteHook = async kid => {
+      if (kid === oldDisplacedId) return new Response('unavailable', { status: 503 })
+      deletedIds.push(kid)
+      return Response.json({ code: 200, data: {} })
+    }
+    failLocalRegistryWrite = true
+    await expect(r4Service.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({
+      revoked: true,
+      registryPersistFailed: true,
+      displacedRevokePending: true,
+    })
+    failLocalRegistryWrite = false
+    deleteHook = undefined
+
+    // R4-F02 (Today parallel path): Today manual revoke with registry write failure surfaces registryPersistFailed=true
+    const todayPersistFailId = 'c3c3c3c3c3c3c3c3c3c3c3c3'
+    files.set('/state/external-ai-today-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: todayPersistFailId, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-delete' },
+      ],
+    }))
+    failRegistryWrites = true
+    await expect(service.revokeGrant('prod:42', `apikey:${todayPersistFailId}`)).resolves.toEqual({
+      revoked: true,
+      registryPersistFailed: true,
+    })
+    failRegistryWrites = false
+    files.delete('/state/external-ai-today-owned-keys.json')
+
+    // R5-F01: Local config cleanup & displaced replacesKeyId resolution reuse a SINGLE config snapshot read
+    // so a transient failure on a hypothetical second read can never lose replacesKeyId when removing the record!
+    let singleReadCount = 0
+    const singleReadService = new ExternalAiService(runtime as never, accountScope as never, displacedFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => {
+        if (filePath === '/home/.gemini/config/mcp_config.json') {
+          singleReadCount += 1
+          if (singleReadCount > 1) {
+            throw new ArkmePluginError('external-ai-config-io', 'second read must not happen', false, 500)
+          }
+        }
+        return files.get(filePath) ?? null
+      },
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      ownerPid: 20001,
+      isPidAlive: () => false,
+      autoReconcileMaxDeletes: 2,
+    })
+    // Local config already lacks both newCrashedId and oldDisplacedId (empty mcpServers)
+    files.set('/home/.gemini/config/mcp_config.json', JSON.stringify({ mcpServers: {} }))
+    files.set('/state/external-ai-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: oldDisplacedId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'active' },
+        { keyId: newCrashedId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-local-cleanup', replacesKeyId: oldDisplacedId },
+      ],
+    }))
+    deletedIds.length = 0
+    singleReadCount = 0
+    await singleReadService.listGrants('prod:42')
+    expect(singleReadCount).toBe(1)
+    expect(deletedIds).toEqual([oldDisplacedId])
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
   })
 })
