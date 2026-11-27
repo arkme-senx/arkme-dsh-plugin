@@ -25,17 +25,31 @@ const favoriteList = {
 }
 
 describe('Arkme emoji composer', () => {
-  it('offers text insertion without exposing or loading favorite stickers', async () => {
-    callArkme.mockClear()
+  it('exposes unified tabs in text mode while keeping sticker sending blocked with inline feedback', async () => {
+    callArkme.mockReset()
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'sticker-packs.subscriptions.list') return { revision: 1, items: [] }
+      if (operation === 'favorite-stickers.list') return favoriteList
+      throw new Error(`unexpected operation: ${operation}`)
+    })
     const onSelect = vi.fn(() => false)
     let renderer!: ReactTestRenderer
     await act(async () => { renderer = create(<ArkmeEmojiPicker mode="text" disabled={false} scopeKey="text-draft" onSelect={onSelect} />) })
     await act(async () => { renderer.root.findByProps({ 'aria-label': '选择表情' }).props.onClick() })
-    expect(renderer.root.findAllByProps({ 'aria-label': '收藏表情' })).toHaveLength(0)
+    expect(renderer.root.findAllByProps({ 'data-arkme-sticker-market-trigger': 'true' })).toHaveLength(1)
+    expect(renderer.root.findAllByProps({ 'aria-label': '收藏表情' })).toHaveLength(1)
+    // Switching to favorites loads list lazily only after user clicks the tab
+    expect(callArkme).not.toHaveBeenCalledWith('favorite-stickers.list', expect.anything(), expect.anything())
     await act(async () => { renderer.root.findByProps({ 'data-arkme-emoji-id': arkmeDefaultEmojis[0]!.id }).props.onClick() })
     expect(onSelect).toHaveBeenCalledWith(arkmeDefaultEmojis[0])
     expect(renderer.root.findAllByProps({ 'data-arkme-emoji-grid': 'compact' })).toHaveLength(0)
-    expect(callArkme).not.toHaveBeenCalled()
+
+    await act(async () => { renderer.root.findByProps({ 'aria-label': '收藏表情' }).props.onClick() })
+    const fav = renderer.root.findByProps({ 'aria-label': 'first.gif仅聊天可发送' })
+    await act(async () => { fav.props.onClick({}) })
+    expect(callArkme).not.toHaveBeenCalledWith('favorite-stickers.send', expect.anything())
+    expect(renderer.root.findByProps({ 'data-arkme-emoji-picker-notice': 'true' }).props.children)
+      .toBe('当前场景暂不支持发送贴纸表情，可在私聊或群聊中使用')
     act(() => renderer.unmount())
   })
 
