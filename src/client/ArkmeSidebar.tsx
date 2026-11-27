@@ -4135,7 +4135,8 @@ export function ArkmeSurface({
     historyTiming?.received(page)
     if (controller.signal.aborted || generation !== timelineGenerationRef.current
       || windowRevision !== timelineWindowRevisionRef.current) return
-    if (direction === 'refresh' && timelineCommitRevisionRef.current !== startCommitRevision) {
+    if ((direction === 'refresh' || intent === 'newer-refresh') && timelineCommitRevisionRef.current !== startCommitRevision) {
+      if (intent === 'newer-refresh') newerPreloadRef.current.leaveThreshold()
       timelineRefreshScheduler.request()
       return
     }
@@ -4185,17 +4186,29 @@ export function ArkmeSurface({
         throw new Error('已加载历史较多，请通过搜索或日历重新定位后继续')
       }
       const nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
+      const latestAfterRead = Math.max(
+        latestKnownSequence,
+        getConversationReadSource()?.latestSequence ?? 0,
+        arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).latestSequence ?? 0,
+      )
+      const unifiedMessageSequence = unifiedTimelineMessageSequence(unified)
+      const cachedHistory = (direction === 'older' || direction === 'newer') && page.cache?.origin === 'local' && cached !== undefined
+      const effectiveCache = keepingLocalTail || cachedHistory ? cached.cache
+        : !liveTimelineTail.hasPending ? page.cache : { origin: 'network' as const, persistence: 'deferred' as const, stale: true }
       const authoritativeLatestTail = !unified.newerHasMore && unified.complete && unified.windowTokens.length > 0
+        && effectiveCache?.stale !== true
+        && (latestAfterRead === 0 || unifiedMessageSequence >= latestAfterRead)
       const promotedAroundToLatest = (rebuiltAround || restoredLocalTimeline
         || cached?.unified?.windowTokens.length === 0) && authoritativeLatestTail
       const mode = rebuiltAround && !authoritativeLatestTail ? 'around' as const
         : intent === 'newer-refresh'
         ? (cached?.mode === 'around' ? (authoritativeLatestTail ? 'latest' as const : 'around' as const) : 'latest' as const)
-        : rebuilt || promotedAroundToLatest || intent === 'return-to-latest' || direction === 'newer' && !unified.newerHasMore && unified.complete || cursor === undefined && direction !== 'refresh' && !restoredLocalTimeline
+        : rebuilt || promotedAroundToLatest || intent === 'return-to-latest'
+          || direction === 'newer' && !unified.newerHasMore && unified.complete && effectiveCache?.stale !== true
+          || cursor === undefined && direction !== 'refresh' && !restoredLocalTimeline
         ? 'latest' as const : cached?.mode ?? 'latest'
-      const cachedHistory = (direction === 'older' || direction === 'newer') && page.cache?.origin === 'local' && cached !== undefined
       const snapshot: ArkmeConversationTimelineSnapshot = {
-        cache: keepingLocalTail || cachedHistory ? cached.cache : !liveTimelineTail.hasPending ? page.cache : { origin: 'network', persistence: 'deferred', stale: true },
+        cache: effectiveCache,
         unified, mode, items: messageMerge.merge(sourceKey, nativeItems, Date.now(), cached?.items, unified), aiPolishNotices: [],
         ...(cachedHistory ? (cached.fetchedAtMillis === undefined ? {} : { fetchedAtMillis: cached.fetchedAtMillis }) : { fetchedAtMillis: Date.now() }), latestSequence: Math.max(cached?.latestSequence ?? 0, ...nativeItems.map(item => item.sequence ?? 0)),
         hasMore: unified.olderHasMore, newerHasMore: unified.newerHasMore,
@@ -4235,14 +4248,9 @@ export function ArkmeSurface({
       setTimelineLoadingKey(current => current === sourceKey ? '' : current)
       setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
       if (intent === 'return-to-latest') setHighlightedTargetUid('')
-      const latestAfterRead = Math.max(
-        latestKnownSequence,
-        getConversationReadSource()?.latestSequence ?? 0,
-        arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).latestSequence ?? 0,
-      )
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
-        && direction === 'newer' && !unified.newerHasMore && unified.complete
-        && latestAfterRead > unifiedTimelineMessageSequence(unified)
+        && direction === 'newer' && (intent !== 'newer-refresh' || !unified.newerCursor) && !unified.newerHasMore && unified.complete
+        && latestAfterRead > unifiedMessageSequence
         && (newerTailCatchupRef.current?.sourceKey !== sourceKey || newerTailCatchupRef.current.sequence < latestAfterRead)) {
         newerTailCatchupRef.current = { sourceKey, sequence: latestAfterRead }
         timelineRefreshScheduler.request(250)

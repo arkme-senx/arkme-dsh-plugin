@@ -11919,7 +11919,7 @@ describe('conversation send directory projection', () => {
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'tail-anchor-9' })).toHaveLength(1)
   })
 
-  it.each(['has-more', 'incomplete'] as const)('keeps around mode, reading position, and read-ack guard when cursorless local-around recovery is not at the latest tail (%s)', async state => {
+  it.each(['has-more', 'incomplete', 'stale', 'lagging-frontier'] as const)('keeps around mode, reading position, and read-ack guard when cursorless local-around recovery is not at the latest tail (%s)', async state => {
     const selected = { ...target, latestSequence: 8, readSequence: 5, unreadCount: 0 }
     activeSource = selected; arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
     const saved = { scrollTop: 300, stickToBottom: false, anchorId: 'message:hist-anchor-8', anchorOffset: 0,
@@ -11949,7 +11949,8 @@ describe('conversation send directory projection', () => {
     recoveredAround.unified.windowTokens = ['tok-around-8']
     recoveredAround.unified.newerCursor = 'after-8'
     recoveredAround.unified.newerHasMore = state === 'has-more'
-    recoveredAround.unified.complete = state === 'has-more'
+    recoveredAround.unified.complete = state !== 'incomplete'
+    recoveredAround.cache = { origin: 'network', persistence: 'committed', stale: state === 'stale' }
     if (state === 'incomplete') {
       recoveredAround.unified.sources = recoveredAround.unified.sources.map(source =>
         source.source === 'interwoven' ? { ...source, status: 'gap' } : source)
@@ -11964,12 +11965,13 @@ describe('conversation send directory projection', () => {
     })
     let failRemote = true
     let refreshReads = 0
+    const aroundDeferred = deferred<ReturnType<typeof unifiedFixture>>()
     const requestedNewerCursors: string[] = []
     mocks.callArkme.mockImplementation(async (operation, params, signal) => {
       if (operation === 'source.timeline') {
         if (params?.cursor?.unified?.cacheOnly) return localAnchorSlice
         if (failRemote) throw new ArkmeClientError({ code: 'arkme-read-exhausted', message: 'offline', retryable: true, recovery: { owner: 'host' } } as any)
-        if (params?.cursor?.unified?.mode === 'around') return recoveredAround
+        if (params?.cursor?.unified?.mode === 'around') return state === 'lagging-frontier' ? aroundDeferred.promise : recoveredAround
         if (params?.cursor?.unified?.mode === 'refresh') {
           refreshReads++
           return recoveredAround
@@ -11980,6 +11982,7 @@ describe('conversation send directory projection', () => {
           tail.unified.windowTokens = ['tok-tail-21']
           tail.unified.newerHasMore = false
           tail.unified.complete = true
+          tail.cache = { origin: 'network', persistence: 'committed', stale: false }
           return tail
         }
         return recoveredAround
@@ -12001,10 +12004,17 @@ describe('conversation send directory projection', () => {
     expect(localCacheHits).toBeGreaterThan(0)
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'hist-anchor-8' })).toHaveLength(1)
     failRemote = false
-    await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 20, readSequence: 5, unreadCount: 15 }]) })
+    await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: state === 'lagging-frontier' ? 9 : 20, readSequence: 5, unreadCount: 15 }]) })
     expect(newerObservers.length).toBeGreaterThan(0)
-    // Cursorless local-around recovery loads the online around slice, which is still not at the latest tail.
-    await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    // Cursorless local-around recovery loads the online around slice, which is still not an authoritative latest tail.
+    if (state === 'lagging-frontier') {
+      await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+      // Directory advances further while the around recovery request is in flight.
+      await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 20, readSequence: 5, unreadCount: 15 }]) })
+      await act(async () => { aroundDeferred.resolve(recoveredAround); await aroundDeferred.promise })
+    } else {
+      await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    }
     expect(body.scrollTop).toBe(300)
     // Reading position & around mode are preserved: visible rows must not advance readSequence across unseen history.
     await act(async () => {
@@ -12021,6 +12031,82 @@ describe('conversation send directory projection', () => {
     await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
     expect(requestedNewerCursors).toEqual(['after-8'])
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'hist-anchor-21' })).toHaveLength(1)
+  })
+
+  it('keeps a concurrently loaded older page when cursorless newer-refresh finishes afterwards', async () => {
+    const selected = { ...target, latestSequence: 8, readSequence: 8, unreadCount: 0 }
+    activeSource = selected; arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
+    const base = mocks.callArkme.getMockImplementation()!
+    const msg = (sequence: number): ArkmeTimelineItem => ({
+      itemUid: `fence-${sequence}`, sequence, recordOwnerUserId: 7,
+      senderName: 'peer', isMe: false, status: 1, sendAtMillis: sequence, title: '', textContent: `fence body ${sequence}`,
+    })
+    const localOnly = unifiedFixture(selected, [msg(8)])
+    localOnly.cache = { origin: 'local', persistence: 'committed', stale: true }
+    localOnly.unified.complete = false
+    localOnly.unified.windowTokens = []
+    localOnly.unified.olderHasMore = true
+    localOnly.unified.olderCursor = 'before-8'
+    localOnly.unified.newerHasMore = false
+    localOnly.unified.newerCursor = undefined
+    localOnly.unified.sources = localOnly.unified.sources.map(source => ({ ...source, status: 'gap' }))
+    const olderLocal = unifiedFixture(selected, [msg(7)])
+    olderLocal.cache = { origin: 'local', persistence: 'committed', stale: true }
+    olderLocal.unified.complete = false
+    olderLocal.unified.windowTokens = []
+    olderLocal.unified.olderHasMore = false
+    const olderDeferred = deferred<ReturnType<typeof unifiedFixture>>()
+    const newerRefreshDeferred = deferred<ReturnType<typeof unifiedFixture>>()
+    mocks.localTimeline.mockImplementation(async (params?: { cursor?: { unified?: { mode?: string } } }) => {
+      if (params?.cursor?.unified?.mode === 'older') return olderDeferred.promise
+      return localOnly
+    })
+    let failInitialRemote = true
+    let remoteReads = 0
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'source.timeline') {
+        if (failInitialRemote) throw new ArkmeClientError({ code: 'arkme-read-exhausted', message: 'offline', retryable: true, recovery: { owner: 'host' } } as any)
+        remoteReads++
+        if (remoteReads === 1) return newerRefreshDeferred.promise
+        return unifiedFixture(selected, [msg(7), msg(8), msg(9)])
+      }
+      return base(operation, params, signal)
+    })
+    const olderObservers: IntersectionObserverCallback[] = []
+    const newerObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '0px 0px 1200px') newerObservers.push(callback)
+        else olderObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+    const body = { scrollTop: 0, scrollHeight: 600, clientHeight: 600,
+      ownerDocument: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false, defaultView: new EventTarget() }),
+      getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
+      scrollTo: vi.fn(),
+      querySelectorAll: () => [{ dataset: { arkmeConversationRow: 'message:fence-8', arkmeMessageItemUid: 'fence-8' },
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) }] }
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+      createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body
+        : element.props.style?.width === '100%' && element.props.style?.height === 1 ? {} : null,
+    }) })
+    failInitialRemote = false
+    await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 9, unreadCount: 1 }]) })
+    // Start newer-refresh and older concurrently; older commits first.
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      olderObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+    })
+    await act(async () => { olderDeferred.resolve(olderLocal); await olderDeferred.promise })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'fence-7' })).toHaveLength(1)
+    // Stale newer-refresh resolves without fence-7; commit fence discards it instead of wiping fence-7, then schedules catchup refresh.
+    await act(async () => { newerRefreshDeferred.resolve(unifiedFixture(selected, [msg(8), msg(9)])); await newerRefreshDeferred.promise })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'fence-7' })).toHaveLength(1)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'fence-7' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'fence-9' })).toHaveLength(1)
   })
 
   it.each(['manual', 'scheduled'] as const)('surfaces failure and recovers when cursorless local-tail recovery fails transiently at the same sequence (%s)', async recoveryMode => {
