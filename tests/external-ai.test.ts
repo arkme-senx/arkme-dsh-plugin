@@ -9,7 +9,7 @@ import {
   parseExternalAiOAuthDecisionRedirect, parseExternalAiPendingOAuthRequest, parseExternalAiRevocableId,
 } from '../src/external-ai.js'
 import {
-  acquireOwnedKeyRegistryLock, assertLocalMcpConfigWritable, parseOwnedKeyRegistry,
+  acquireOwnedKeyRegistryLock, assertLocalMcpConfigWritable, clipboardCommandCandidates, parseOwnedKeyRegistry,
   planLocalMcpConfigRemoval, planLocalMcpConfigWrite, resolveLocalMcpConfigPath,
 } from '../src/external-ai-local-config.js'
 import { createArkmeHostApi } from '../src/host-api.js'
@@ -48,6 +48,7 @@ describe('external AI authorization surfaces', () => {
     expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Claude Code (jotmo)' })).toBe('claude')
     expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Antigravity' })).toBe('antigravity')
     expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Google Antigravity' })).toBe('antigravity')
+    expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Today AI' })).toBe('today')
     expect(externalAiGrantBucket({ platform: 'unknown', clientName: 'Cursor' })).toBeUndefined()
     expect(externalAiGrantBucket({ platform: 'claude' })).toBe('claude')
     await expect(parseExternalAiGrantPage(Response.json({ items: null, next: '' }), manageUrl)).resolves.toEqual({ grants: [], manageUrl })
@@ -114,6 +115,14 @@ describe('external AI authorization surfaces', () => {
     expect(localRes.status).toBe(200)
     expect(connectLocal).toHaveBeenCalledExactlyOnceWith('prod:42', 'antigravity', expect.any(AbortSignal))
 
+    const todayBody = JSON.stringify({
+      operation: 'external-ai.local-client.connect',
+      params: { expectedAccountScope: 'prod:42', target: 'today' },
+    })
+    const todayRes = await fetch(endpoint, { method: 'POST', headers: { Origin: endpoint }, body: todayBody })
+    expect(todayRes.status).toBe(200)
+    expect(connectLocal).toHaveBeenLastCalledWith('prod:42', 'today', expect.any(AbortSignal))
+
     // R3-F06: Cloud Web BFF (allowNonLoopback: true) explicitly forbids local client config writes even over loopback ingress
     const webOpts = { expectedPort: 0, allowNonLoopback: true }
     const webServer = createServer(createArkmeHostApi({
@@ -128,7 +137,10 @@ describe('external AI authorization surfaces', () => {
     const webRes = await fetch(webEndpoint, { method: 'POST', headers: { Origin: webEndpoint }, body: localBody })
     expect(webRes.status).toBe(403)
     expect(await webRes.json()).toMatchObject({ ok: false, error: { code: 'external-ai-local-only' } })
-    expect(connectLocal).toHaveBeenCalledTimes(1)
+    const webTodayRes = await fetch(webEndpoint, { method: 'POST', headers: { Origin: webEndpoint }, body: todayBody })
+    expect(webTodayRes.status).toBe(403)
+    expect(await webTodayRes.json()).toMatchObject({ ok: false, error: { code: 'external-ai-local-only' } })
+    expect(connectLocal).toHaveBeenCalledTimes(2)
   })
 
   it('safely plans Claude Code & Antigravity local MCP writes, protects custom configs, and removes only matching revoked keys', async () => {
@@ -885,5 +897,124 @@ describe('external AI authorization surfaces', () => {
     activeEnv = 'test'
     activeOpenApiBaseUrl = 'https://custom-openapi.example.com'
     expect(new URL('/mcp', activeOpenApiBaseUrl).href).toBe('https://custom-openapi.example.com/mcp')
+  })
+
+  it('mints Today AI dedicated keys straight to OS clipboard without leaking secrets to browser, rolls back on clipboard error, and revokes cleanly', async () => {
+    expect(clipboardCommandCandidates('darwin', {})).toEqual([
+      { command: '/usr/bin/pbcopy', args: [] },
+      { command: 'pbcopy', args: [] },
+    ])
+    expect(clipboardCommandCandidates('win32', { SystemRoot: 'C:\\Windows' })).toEqual([
+      { command: 'C:\\Windows\\System32\\clip.exe', args: [] },
+      { command: 'clip.exe', args: [] },
+    ])
+    expect(clipboardCommandCandidates('linux', { WAYLAND_DISPLAY: 'wayland-0' }).map(c => c.command)).toEqual([
+      'wl-copy', 'xclip', 'xsel',
+    ])
+
+    const keyId1 = '111122223333444455556666'
+    const rawKey1 = `arkme_${keyId1}_${'T'.repeat(43)}`
+    const keyId2 = '777788889999aaaabbbbcccc'
+    const rawKey2 = `arkme_${keyId2}_${'U'.repeat(43)}`
+    const keyIdFail = 'ddddeeeeffff000011112222'
+    const rawKeyFail = `arkme_${keyIdFail}_${'V'.repeat(43)}`
+    const files = new Map<string, string>()
+    const copied: string[] = []
+    const serverKeys = new Map<string, { key_id: string; name: string; create_at: number; can_configure_webhook: boolean }>()
+    const deletedIds: string[] = []
+    let createSeq = 0
+    let failClipboard = false
+
+    const runtime = {
+      config: { environment: 'prod', openApiBaseUrl: 'https://openapi.jotmo.cc', requestTimeoutMs: 5_000, fileStateDirectory: '/state' },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok_live', refreshToken: 'ref_live' }),
+      refreshAccessToken: async (s: unknown) => s,
+    }
+    const accountScope = { readyAccountUserId: () => 42 }
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.pathname === '/oauth/grants/list') return Response.json({ items: [], next: '' })
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        createSeq += 1
+        const [kid, raw] = createSeq === 1 ? [keyId1, rawKey1] : createSeq === 2 ? [keyIdFail, rawKeyFail] : [keyId2, rawKey2]
+        const item = { key_id: kid, name: String(body.name ?? ''), create_at: Date.parse(approvedAt), can_configure_webhook: true }
+        serverKeys.set(kid, item)
+        return Response.json({ code: 200, data: { ...item, key: raw } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({ code: 200, data: { items: [...serverKeys.values()], next_cursor: '' } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        const kid = String(body.key_id ?? '')
+        deletedIds.push(kid)
+        serverKeys.delete(kid)
+        return Response.json({ code: 200, data: {} })
+      }
+      throw new Error(`unexpected ${url.pathname}`)
+    })
+    const resolveConfigPath = vi.fn(() => { throw new Error('Today AI must never touch local MCP config files') })
+    const service = new ExternalAiService(runtime as never, accountScope as never, fetchImpl as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath,
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      writeClipboardText: async text => {
+        if (failClipboard) throw new Error('clipboard unavailable')
+        copied.push(text)
+      },
+    })
+
+    // 1) First connect: mints key -> writes to Host clipboard -> returns ONLY grant metadata (no raw apiKey!)
+    const first = await service.connectLocalClient('prod:42', 'today')
+    expect(first).toEqual({
+      grant: {
+        id: `apikey:${keyId1}`,
+        platform: 'unknown',
+        approvedAt: new Date(approvedAt).toISOString(),
+        clientName: 'Today AI',
+        credentialKind: 'api-key',
+      },
+    })
+    expect(JSON.stringify(first)).not.toContain(rawKey1)
+    expect(copied).toEqual([rawKey1])
+    expect(resolveConfigPath).not.toHaveBeenCalled()
+
+    // 2) Visible in listGrants AND in model-safe arkme_external_ai_connections tool without leaking key
+    const listed = await service.listGrants('prod:42')
+    expect(listed.grants.map(g => g.id)).toEqual([`apikey:${keyId1}`])
+    const tools: Array<{ name: string; execute: (args: Record<string, unknown>, exec: { signal: AbortSignal }) => Promise<string> }> = []
+    registerExternalAiGrantTool(
+      { tools: { register: (tool: unknown) => { tools.push(tool as typeof tools[number]) } } } as never,
+      { listExternalAiGrants: (scope, after, signal, opts) => service.listGrants(scope, after, signal, opts) },
+    )
+    const toolOut = await tools[0]!.execute({}, { signal: new AbortController().signal })
+    expect(JSON.parse(toolOut)).toMatchObject({ localClients: ['Today AI'] })
+    expect(toolOut).not.toContain(rawKey1)
+    expect(toolOut).not.toContain(keyId1)
+
+    // 3) Clipboard failure rolls back the minted server key immediately and keeps earlier active key untouched
+    failClipboard = true
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-clipboard-failed' })
+    expect(deletedIds).toEqual([keyIdFail])
+    expect(serverKeys.has(keyId1)).toBe(true)
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null).map(r => r.keyId)).toEqual([keyId1])
+
+    // 4) Generating a second Today AI key does NOT silently break keyId1; both remain revocable individually
+    failClipboard = false
+    await expect(service.connectLocalClient('prod:42', 'today')).resolves.toMatchObject({ grant: { id: `apikey:${keyId2}` } })
+    expect(copied).toEqual([rawKey1, rawKey2])
+    expect((await service.listGrants('prod:42')).grants.map(g => g.id)).toEqual([`apikey:${keyId1}`, `apikey:${keyId2}`])
+
+    // 5) Revoking keyId1 deletes server key and drops ownership without touching local MCP config files
+    await expect(service.revokeGrant('prod:42', `apikey:${keyId1}`)).resolves.toEqual({ revoked: true })
+    expect(deletedIds).toEqual([keyIdFail, keyId1])
+    expect(resolveConfigPath).not.toHaveBeenCalled()
+
+    // 6) Externally deleted keyId2 reconciles cleanly from ownership registry on next listGrants
+    serverKeys.delete(keyId2)
+    expect((await service.listGrants('prod:42')).grants).toEqual([])
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+    expect(resolveConfigPath).not.toHaveBeenCalled()
   })
 })

@@ -12,6 +12,11 @@ Antigravity（反重力）|Antigravity
 一键连接 Codex|One-click connect Codex
 一键连接 Claude Code|One-click connect Claude Code
 一键连接 Antigravity|One-click connect Antigravity
+一键连接 Today AI|One-click connect Today AI
+重新生成密钥并打开 Today|Generate new key & open Today
+打开 Today 凭据窗口|Open Today credentials window
+正在打开 Today…|Opening Today…
+下载 Today|Download Today
 复制地址并打开 Claude 设置|Copy URL & open Claude settings
 仅复制地址|Copy URL only
 复制 JSON 配置|Copy JSON config
@@ -23,17 +28,34 @@ Antigravity（反重力）|Antigravity
 Codex 已连接|Codex connected
 Claude 已连接|Claude connected
 Antigravity 已连接|Antigravity connected
+Today AI 已连接|Today AI connected
 管理 Codex|Manage Codex
 连接 Codex|Connect Codex
 管理 Claude|Manage Claude
 连接 Claude|Connect Claude
 管理 Antigravity|Manage Antigravity
 连接 Antigravity|Connect Antigravity
+管理 Today AI|Manage Today AI
+连接 Today AI|Connect Today AI
 手动命令方式|Manual command
 手动 OAuth 命令方式|Manual OAuth command
 手动配置方式|Manual configuration
 同意后将生成独立专属连接密钥并自动写入本机 Claude Code 配置（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。|Approving creates a dedicated revocable key and writes it to your local Claude Code config (owner-read only). No terminal or second sign-in required.
 同意后将生成独立专属连接密钥并自动写入 ~/.gemini/config/mcp_config.json（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。|Approving creates a dedicated revocable key and writes it to ~/.gemini/config/mcp_config.json (owner-read only). No terminal or second sign-in required.
+同意后将生成独立专属连接密钥并自动复制到剪贴板，同时打开 Today「即我」凭据窗口（粘贴后点击连接即可）；可随时在下方解除连接。|Approving creates a dedicated revocable key, copies it to your clipboard, and opens Today's Arkme credentials dialog so you can paste and connect.
+检测到本机已安装 Today，可一键生成专属密钥、自动复制到剪贴板并直接打开 Today「即我」凭据窗口，粘贴即可完成连接。|Today detected. Create a dedicated key, copy it automatically, and open Today's Arkme credentials window to paste and connect.
+可一键生成 Today AI 专属连接密钥并自动复制到剪贴板，打开 Today 进入「连接应用 → 即我」粘贴即可完成连接。|Create and copy a dedicated Today AI key, then paste it under Connectors → Arkme in Today.
+先在即我开发者控制台创建个人 API Key，再在 Today 的「连接应用 → 即我」中粘贴连接。|Create a personal API Key in the Arkme Developer Console, then paste it under Connectors → Arkme in Today.
+也可在即我开发者控制台手动创建个人 API Key，并在 Today 的「连接应用 → 即我」中粘贴连接。|Or create a personal API Key in the Arkme Developer Console and paste it under Connectors → Arkme in Today.
+Today 内置「即我」默认对接正式环境。如需连接 TEST 环境，请在 Today 的「添加自定义 MCP」中填写以下 TEST 地址，并在开发者控制台创建 TEST API Key：|Today's built-in Arkme connector targets production. For TEST, add a Custom MCP in Today with this TEST URL and a TEST API Key from the Developer Console:
+已生成并复制 Today AI 专属密钥，并已打开 Today 凭据窗口。直接粘贴并点击「连接」即可完成。|Generated and copied your Today AI key and opened Today's credentials window. Paste and click Connect to finish.
+已生成并复制 Today AI 专属密钥，但未检测到本机 Today 客户端。打开 Today 后进入「连接应用 → 即我」粘贴即可。|Generated and copied your Today AI key, but Today is not installed locally. Open Today and paste it under Connectors → Arkme.
+已生成并复制 Today AI 专属密钥，请打开 Today 进入「连接应用 → 即我」直接粘贴连接。|Generated and copied your Today AI key. Open Today and paste it under Connectors → Arkme.
+已打开 Today「即我」凭据窗口，粘贴专属密钥并点击「连接」即可。|Opened Today's Arkme credentials window. Paste your dedicated key and click Connect.
+未检测到本机 Today 客户端，请先下载安装或手动打开 Today。|Today desktop app was not detected locally. Download or open Today manually.
+暂时无法打开 Today，请手动打开 Today 并进入「连接应用 → 即我」。|Could not open Today automatically. Open Today manually and go to Connectors → Arkme.
+无法将密钥写入系统剪贴板，本次授权已自动撤销。请检查剪贴板权限后重试，或展开下方手动方式。|Could not copy the key to your clipboard, so this authorization was revoked automatically. Check clipboard permissions and retry, or use the manual option below.
+已取消本次 Today AI 授权。|Canceled this Today AI authorization.
 检测到本机已安装 Claude Code，可一键在当前即我窗口直接确认授权并写入配置，无需打开终端或重复登录。|Claude Code detected. Approve directly inside Arkme to write your local config with no terminal or second sign-in.
 可一键在当前即我窗口确认授权并写入 Claude Code 用户配置（~/.claude.json），无需打开终端或重复登录。|Approve directly inside Arkme to write your Claude Code user config (~/.claude.json) with no terminal or second sign-in.
 检测到本机已安装 Antigravity（反重力），可一键在当前即我窗口直接确认授权并写入全局 MCP 配置，无需打开终端或重复登录。|Antigravity detected. Approve directly inside Arkme to write your global MCP config with no terminal or second sign-in.

@@ -2,7 +2,7 @@ import { readBoundedResponse } from './openapi-mcp/bounded-response.js'
 import { ArkmePluginError } from './services/service-error.js'
 
 export type ExternalAiPlatform = 'workbuddy' | 'doubao' | 'claude' | 'unknown'
-export type ExternalAiBucket = 'workbuddy' | 'codex' | 'claude' | 'antigravity' | 'doubao'
+export type ExternalAiBucket = 'workbuddy' | 'codex' | 'claude' | 'antigravity' | 'today' | 'doubao'
 export interface ExternalAiGrant {
   id: string
   platform: ExternalAiPlatform
@@ -41,7 +41,7 @@ const apiKeyGrantId = /^apikey:([0-9a-f]{24})$/
 const apiKeyIdPattern = /^[0-9a-f]{24}$/
 const apiKeyRawPattern = /^arkme_([0-9a-f]{24})_[A-Za-z0-9_-]{43}$/
 const controlChars = /[\u0000-\u001f\u007f]/
-const managedExternalAiApiKeyNames = new Set(['Claude Code', 'Antigravity'])
+const managedExternalAiApiKeyNames = new Set(['Claude Code', 'Antigravity', 'Today AI'])
 
 export function assertExternalAiGrantId(value: string): void {
   if (!grantId.test(value)) throw new ArkmePluginError('external-ai-invalid-id', '授权标识无效', false, 400)
@@ -155,6 +155,7 @@ export function externalAiGrantBucket(grant: Pick<ExternalAiGrant, 'platform' | 
   if (/^Codex(?:\s*\(|$)/i.test(name)) return 'codex'
   if (/^Claude Code(?:\s*\(|$)/i.test(name)) return 'claude'
   if (/^(?:Google )?Antigravity(?:\s*\(|$)/i.test(name)) return 'antigravity'
+  if (/^Today AI(?:\s*\(|$)/i.test(name)) return 'today'
   return undefined
 }
 

@@ -1,6 +1,6 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, expect, it, vi } from 'vitest'
-import { ArkmeExternalAi, CLAUDE_CONNECTORS_URL, WORKBUDDY_CONNECTOR_URL, type ArkmeExternalAiDesktopBridge } from '../src/client/ArkmeExternalAi.js'
+import { ArkmeExternalAi, CLAUDE_CONNECTORS_URL, TODAY_DOWNLOAD_URL, WORKBUDDY_CONNECTOR_URL, type ArkmeExternalAiDesktopBridge } from '../src/client/ArkmeExternalAi.js'
 import { ArkmeClientError, callArkme } from '../src/client/api.js'
 import {
   isWatchingExternalAiAuthorization, stopWatchingWorkBuddyAuthorization, watchExternalAiAuthorization,
@@ -239,7 +239,7 @@ it('lists WorkBuddy, Codex, Claude, Antigravity (no Other MCP Clients), defaults
   await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
   expect(detectTools).toHaveBeenCalledOnce()
   expect(ui.root.findAllByType('strong').map(element => element.props.children)).toEqual([
-    'WorkBuddy', 'Codex', 'Claude', 'Antigravity（反重力）', '豆包', 'Today AI',
+    'WorkBuddy', 'Codex', 'Claude', 'Antigravity（反重力）', 'Today AI', '豆包',
   ])
   expect(JSON.stringify(ui.toJSON())).not.toContain('其他 MCP 客户端')
 
@@ -706,5 +706,95 @@ it('disables one-click Codex when desktop bridge codexMcpUrl differs from runtim
   act(() => ui.root.findByProps({ 'aria-label': '连接 Codex' }).props.onClick())
   expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Codex')
   expect(JSON.stringify(ui.toJSON())).toContain('https://custom-openapi.example.com/mcp')
+  act(() => ui.unmount())
+})
+
+it('connects Today AI via Host clipboard API key handoff + Today deep link, supports reopen & revoke, and handles web/test/error modes', async () => {
+  const manageUrl = 'https://openapi.jotmo.cc/oauth/connections'
+  const todayGrant = {
+    id: 'apikey:111122223333444455556666',
+    platform: 'unknown' as const,
+    clientName: 'Today AI',
+    approvedAt: new Date().toISOString(),
+    credentialKind: 'api-key' as const,
+  }
+  const openTodayConnector = vi.fn()
+    .mockResolvedValueOnce({ status: 'launched' as const })
+    .mockResolvedValueOnce({ status: 'not-installed' as const })
+  const detectTools = vi.fn(async () => ({
+    codexCli: false,
+    claudeCodeCli: false,
+    antigravityApp: false,
+    todayApp: true,
+  }))
+  surfaces(true, undefined, { version: 1, detectTools, openTodayConnector })
+
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ grants: [], manageUrl })
+    .mockResolvedValueOnce({ grant: todayGrant })
+    .mockResolvedValueOnce({ grants: [todayGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console' })
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-clipboard-failed', message: 'clipboard failed', retryable: true }))
+    .mockResolvedValueOnce({ revoked: true })
+
+  let ui!: ReactTestRenderer
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  expect(JSON.stringify(ui.toJSON())).toContain('本机已安装 · 支持一键连接')
+
+  // 1) Open Today AI view -> consent -> approve -> Host mints & copies key -> launches Today credentials dialog
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).toContain('允许 Today AI 通过即我 MCP 使用你的账号能力')
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(callArkme).toHaveBeenCalledWith('external-ai.local-client.connect', { expectedAccountScope: 'prod:42', target: 'today' })
+  expect(openTodayConnector).toHaveBeenCalledTimes(1)
+  expect(JSON.stringify(ui.toJSON())).toContain('已生成并复制 Today AI 专属密钥，并已打开 Today 凭据窗口')
+
+  // 2) Grant list shows clean 'Today AI' badge (not '(本机)'), offers reopen button & rotate button
+  act(() => ui.root.findByProps({ 'aria-controls': 'arkme-external-ai-grant-list' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).not.toContain('Today AI（本机）')
+  expect(ui.root.findByProps({ href: TODAY_DOWNLOAD_URL })).toBeDefined()
+
+  // Reopen Today window when app isn't installed shows clear error
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => String(n.props.children).includes('打开 Today 凭据窗口'))!.props.onClick()
+  })
+  expect(openTodayConnector).toHaveBeenCalledTimes(2)
+  expect(JSON.stringify(ui.toJSON())).toContain('未检测到本机 Today 客户端')
+
+  // Clipboard failure on regenerate surfaces exact rollback message
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('无法将密钥写入系统剪贴板，本次授权已自动撤销')
+
+  // Revoke removes Today AI grant cleanly
+  act(() => ui.root.findAllByType('button').find(n => n.props.children === '解除连接')!.props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '确认解除连接')!.props.onClick()
+  })
+  expect(callArkme).toHaveBeenLastCalledWith('external-ai.grants.revoke', { expectedAccountScope: 'prod:42', id: todayGrant.id }, expect.any(AbortSignal))
+  expect(JSON.stringify(ui.toJSON())).toContain('已解除连接')
+  act(() => ui.unmount())
+
+  // 3) TEST mode guides to Custom MCP with TEST URL instead of PROD Today built-in handoff
+  vi.mocked(callArkme).mockResolvedValueOnce({ grants: [], manageUrl: 'https://jotmo-openapi.senguo.me/oauth/connections' })
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="test:42" displayName="测试用户" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).toContain('https://jotmo-openapi.senguo.me/mcp')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Today AI')
+  act(() => ui.unmount())
+
+  // 4) Cloud Web mode hides one-click connect and displays Developer Console + Today download links
+  const webBrowser = surfaces()
+  Object.assign(webBrowser, { __ARKME_WEB_MODE__: true })
+  vi.mocked(callArkme).mockResolvedValueOnce({ grants: [], manageUrl })
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键连接 Today AI')
+  expect(ui.root.findByProps({ href: 'https://openapi.jotmo.cc/console' })).toBeDefined()
+  expect(ui.root.findByProps({ href: TODAY_DOWNLOAD_URL })).toBeDefined()
   act(() => ui.unmount())
 })

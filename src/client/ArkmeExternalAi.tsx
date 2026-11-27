@@ -23,6 +23,7 @@ import todayIcon from '../../assets/branding/external-ai/today.png'
 
 export const WORKBUDDY_CONNECTOR_URL = 'https://www.workbuddy.cn/share/asset?shareCode=wOiC677OXmfgH2kiyRdPZL&sig=oJBeSRpQWe5DTzGZ'
 export const CLAUDE_CONNECTORS_URL = 'https://claude.ai/settings/connectors'
+export const TODAY_DOWNLOAD_URL = 'https://todayai.cn'
 
 type WorkBuddyHandoff = 'handed-off' | 'share-page' | 'unavailable'
 export type ExternalAiEnvironment = 'prod' | 'test'
@@ -30,6 +31,7 @@ export interface ExternalAiLocalToolsSnapshot {
   codexCli: boolean
   claudeCodeCli: boolean
   antigravityApp: boolean
+  todayApp?: boolean
   codexMcpUrl?: string
 }
 export type ExternalAiConnectOutcome =
@@ -51,6 +53,7 @@ export interface ArkmeExternalAiDesktopBridge {
   waitCodexCompletion?(requestId: string): Promise<ExternalAiCodexWaitOutcome>
   cancelCodexConnect?(requestId?: string): Promise<boolean>
   openClaudeConnectors?(): Promise<ExternalAiConnectOutcome>
+  openTodayConnector?(): Promise<ExternalAiConnectOutcome>
   focusApp?(): Promise<boolean>
 }
 
@@ -60,7 +63,7 @@ interface PendingNativeConsent {
   details: ExternalAiPendingOAuthRequest
 }
 
-type LocalApiKeyTarget = 'claude-code' | 'antigravity'
+type LocalApiKeyTarget = 'claude-code' | 'antigravity' | 'today'
 
 declare global {
   interface Window {
@@ -75,6 +78,7 @@ const bucketTitles: Record<ExternalAiBucket, string> = {
   codex: 'Codex',
   claude: 'Claude',
   antigravity: 'Antigravity（反重力）',
+  today: 'Today AI',
   doubao: '豆包',
 }
 
@@ -85,6 +89,7 @@ function AppIcon({ icon }: { icon: string }) {
 function grantBadgeLabel(grant: ExternalAiGrant): string | undefined {
   if (grant.platform === 'claude') return 'Claude'
   if (grant.platform === 'unknown') {
+    if (grant.clientName === 'Today AI') return 'Today AI'
     return grant.clientName ? tr('{name}（本机）', { name: grant.clientName }) : tr('未知应用')
   }
   return undefined
@@ -314,8 +319,9 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       loadRequest.current?.abort()
       loadRequest.current = undefined
       setLoading(false)
-      const fallbackTarget: LocalApiKeyTarget | undefined = grant.credentialKind === 'api-key'
-        ? (externalAiGrantBucket(grant) === 'claude' ? 'claude-code' : 'antigravity')
+      const grantBucket = externalAiGrantBucket(grant)
+      const fallbackTarget: 'claude-code' | 'antigravity' | undefined = grant.credentialKind === 'api-key'
+        ? (grantBucket === 'claude' ? 'claude-code' : grantBucket === 'antigravity' ? 'antigravity' : undefined)
         : undefined
       const cleanupTarget = result?.cleanupTarget ?? fallbackTarget
       setPage(previous => {
@@ -617,8 +623,8 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     setConnectingLocal(true)
     setError('')
     setFeedback('')
-    const noticeTarget: ExternalAiWatchTarget = target === 'claude-code' ? 'claude' : 'antigravity'
-    const label = target === 'claude-code' ? 'Claude Code' : 'Antigravity'
+    const noticeTarget: ExternalAiWatchTarget = target === 'claude-code' ? 'claude' : target === 'antigravity' ? 'antigravity' : 'today'
+    const label = target === 'claude-code' ? 'Claude Code' : target === 'antigravity' ? 'Antigravity' : 'Today AI'
     try {
       const result = await callArkme<{ grant: ExternalAiGrant }>('external-ai.local-client.connect', {
         expectedAccountScope: accountScope,
@@ -631,11 +637,31 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           ? { grants: [result.grant], manageUrl: new URL('/oauth/connections', origin).href, apiKeyManageUrl: consoleUrl }
           : { ...previous, grants: [...previous.grants.filter(grant => grant.id !== result.grant.id), result.grant] })
       }
-      await load(undefined, { force: true })
-      if (!mountedRef.current) return
-      setConnectedNotice(noticeTarget)
-      clearTimeout(notificationTimer.current)
-      notificationTimer.current = setTimeout(() => setConnectedNotice(undefined), 3_000)
+      if (target === 'today') {
+        const refreshPromise = load(undefined, { force: true })
+        if (typeof externalBridge?.openTodayConnector === 'function') {
+          const launchOutcome = await externalBridge.openTodayConnector().catch(() => ({ status: 'unavailable' as const }))
+          await refreshPromise
+          if (!mountedRef.current) return
+          if (launchOutcome.status === 'launched') {
+            setFeedback(tr('已生成并复制 Today AI 专属密钥，并已打开 Today 凭据窗口。直接粘贴并点击「连接」即可完成。'))
+          } else if (launchOutcome.status === 'not-installed') {
+            setFeedback(tr('已生成并复制 Today AI 专属密钥，但未检测到本机 Today 客户端。打开 Today 后进入「连接应用 → 即我」粘贴即可。'))
+          } else {
+            setFeedback(tr('已生成并复制 Today AI 专属密钥，请打开 Today 进入「连接应用 → 即我」直接粘贴连接。'))
+          }
+        } else {
+          await refreshPromise
+          if (!mountedRef.current) return
+          setFeedback(tr('已生成并复制 Today AI 专属密钥，请打开 Today 进入「连接应用 → 即我」直接粘贴连接。'))
+        }
+      } else {
+        await load(undefined, { force: true })
+        if (!mountedRef.current) return
+        setConnectedNotice(noticeTarget)
+        clearTimeout(notificationTimer.current)
+        notificationTimer.current = setTimeout(() => setConnectedNotice(undefined), 3_000)
+      }
     } catch (err) {
       if (!mountedRef.current) return
       setPendingLocalConnect(undefined)
@@ -644,6 +670,8 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         setError(tr('{name} 中已存在自定义或非当前账号/环境的 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。', { name: label }))
       } else if (code === 'external-ai-config-invalid') {
         setError(tr('{name} 配置文件不是有效 JSON，请先手动检查后再试。', { name: label }))
+      } else if (code === 'external-ai-clipboard-failed') {
+        setError(tr('无法将密钥写入系统剪贴板，本次授权已自动撤销。请检查剪贴板权限后重试，或展开下方手动方式。'))
       } else if (code === 'external-ai-login-required') {
         setError(tr('登录已失效，请重新登录即我后再试。'))
       } else if (code === 'external-ai-account-changed') {
@@ -661,7 +689,37 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     if (connectingLocalRef.current) return
     const target = pendingLocalConnect
     setPendingLocalConnect(undefined)
-    setFeedback(target === 'claude-code' ? tr('已取消本次 Claude Code 授权。') : tr('已取消本次 Antigravity 授权。'))
+    setFeedback(target === 'claude-code'
+      ? tr('已取消本次 Claude Code 授权。')
+      : target === 'antigravity'
+        ? tr('已取消本次 Antigravity 授权。')
+        : tr('已取消本次 Today AI 授权。'))
+  }
+
+  const openTodayCredentialsWindow = async () => {
+    if (typeof externalBridge?.openTodayConnector !== 'function' || launching.current) return
+    launching.current = true
+    setIsLaunching(true)
+    setError('')
+    setFeedback('')
+    try {
+      const outcome = await externalBridge.openTodayConnector()
+      if (!mountedRef.current) return
+      if (outcome.status === 'launched') {
+        setFeedback(tr('已打开 Today「即我」凭据窗口，粘贴专属密钥并点击「连接」即可。'))
+      } else if (outcome.status === 'not-installed') {
+        setError(tr('未检测到本机 Today 客户端，请先下载安装或手动打开 Today。'))
+      } else {
+        setError(tr('暂时无法打开 Today，请手动打开 Today 并进入「连接应用 → 即我」。'))
+      }
+    } catch {
+      if (mountedRef.current) {
+        setError(tr('暂时无法打开 Today，请手动打开 Today 并进入「连接应用 → 即我」。'))
+      }
+    } finally {
+      launching.current = false
+      if (mountedRef.current) setIsLaunching(false)
+    }
   }
 
   const openClaudeWebConnectors = async () => {
@@ -704,6 +762,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
 
   const defaultEnvMcpUrl = isTest ? 'https://jotmo-openapi.senguo.me/mcp' : 'https://openapi.jotmo.cc/mcp'
   const confirmedMcpUrl = page?.manageUrl ? new URL('/mcp', page.manageUrl).href : undefined
+  const isNonProdTodayEndpoint = isTest || (confirmedMcpUrl !== undefined && confirmedMcpUrl !== 'https://openapi.jotmo.cc/mcp')
   const canOneClickLocalClient = !isWebMode
   const canOneClickCodex = canOneClickLocalClient
     && typeof externalBridge?.connectCodex === 'function'
@@ -713,10 +772,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const lockNavigation = (!!confirm && busy) || decidingConsent || connectingLocal
 
   const renderLocalApiKeyConsent = (target: LocalApiKeyTarget) => {
-    const label = target === 'claude-code' ? 'Claude Code' : 'Antigravity'
+    const label = target === 'claude-code' ? 'Claude Code' : target === 'antigravity' ? 'Antigravity' : 'Today AI'
     const configHint = target === 'claude-code'
       ? tr('同意后将生成独立专属连接密钥并自动写入本机 Claude Code 配置（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。')
-      : tr('同意后将生成独立专属连接密钥并自动写入 ~/.gemini/config/mcp_config.json（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。')
+      : target === 'antigravity'
+        ? tr('同意后将生成独立专属连接密钥并自动写入 ~/.gemini/config/mcp_config.json（仅当前用户可读），无需打开终端或重复登录，可随时在下方解除连接。')
+        : tr('同意后将生成独立专属连接密钥并自动复制到剪贴板，同时打开 Today「即我」凭据窗口（粘贴后点击连接即可）；可随时在下方解除连接。')
     return <div className="arkme-external-ai-consent" role="region" aria-label={tr('确认授权')}>
       <div className="arkme-external-ai-consent-account">
         <span>{tr('当前即我账号')}</span>
@@ -792,13 +853,20 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             {connected('antigravity') ? tr('管理') : tr('连接')}
           </button>
         </div>
+        <div className="arkme-external-ai-row"><AppIcon icon={todayIcon} />
+          <div>
+            <strong>Today AI</strong>
+            {canOneClickLocalClient && !isNonProdTodayEndpoint && localTools?.todayApp && <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接')}</span>}
+          </div>
+          {connected('today') && <small>{tr('已连接')}</small>}
+          <button type="button" aria-label={connected('today') ? tr('管理 Today AI') : tr('连接 Today AI')} onClick={() => go('today')}>
+            {connected('today') ? tr('管理') : tr('连接')}
+          </button>
+        </div>
         <h4 className="arkme-external-ai-label">{tr('更多平台')}</h4>
         <div className="arkme-external-ai-row"><AppIcon icon={doubaoIcon} />
           <div><strong>{tr('豆包')}</strong></div>
           {connected('doubao') ? <button type="button" onClick={() => go('doubao')}>{tr('管理')}</button> : <small>{tr('待开放')}</small>}
-        </div>
-        <div className="arkme-external-ai-row"><AppIcon icon={todayIcon} />
-          <div><strong>Today AI</strong></div><small>{tr('待开放')}</small>
         </div>
       </div>}
 
@@ -963,6 +1031,42 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             <div className="arkme-external-ai-actions">
               <button type="button" onClick={() => { void copy(antigravityMcpJson, '已复制 Antigravity MCP 配置模板。') }}>{tr('复制 JSON 配置')}</button>
               <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+            </div>
+          </details>
+        </>}
+      </section>}
+
+      {view === 'today' && !confirm && <section className="arkme-external-ai-setup">
+        {!canOneClickLocalClient ? <>
+          <p>{tr('先在即我开发者控制台创建个人 API Key，再在 Today 的「连接应用 → 即我」中粘贴连接。')}</p>
+          <div className="arkme-external-ai-actions">
+            <a className="arkme-external-ai-primary" href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+            <a href={TODAY_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer">{tr('下载 Today')} ↗</a>
+          </div>
+        </> : isNonProdTodayEndpoint ? <>
+          <p>{tr('Today 内置「即我」默认对接正式环境。如需连接 TEST 环境，请在 Today 的「添加自定义 MCP」中填写以下 TEST 地址，并在开发者控制台创建 TEST API Key：')}</p>
+          <code>{mcpUrl}</code>
+          <div className="arkme-external-ai-actions">
+            <button type="button" className="arkme-external-ai-primary" onClick={() => { void copy(mcpUrl, '已复制 TEST MCP 地址。') }}>{tr('复制 TEST MCP 地址')}</button>
+            <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+          </div>
+        </> : pendingLocalConnect === 'today' ? renderLocalApiKeyConsent('today') : <>
+          <p>{localTools?.todayApp
+            ? tr('检测到本机已安装 Today，可一键生成专属密钥、自动复制到剪贴板并直接打开 Today「即我」凭据窗口，粘贴即可完成连接。')
+            : tr('可一键生成 Today AI 专属连接密钥并自动复制到剪贴板，打开 Today 进入「连接应用 → 即我」粘贴即可完成连接。')}</p>
+          <div className="arkme-external-ai-actions">
+            <button type="button" className="arkme-external-ai-primary" disabled={connectingLocal || isLaunching} onClick={() => requestLocalClientConsent('today')}>
+              {grants.length > 0 ? tr('重新生成密钥并打开 Today') : tr('一键连接 Today AI')}
+            </button>
+            {grants.length > 0 && typeof externalBridge?.openTodayConnector === 'function' && <button type="button" disabled={connectingLocal || isLaunching} onClick={() => { void openTodayCredentialsWindow() }}>
+              {isLaunching ? tr('正在打开 Today…') : tr('打开 Today 凭据窗口')} ↗
+            </button>}
+          </div>
+          <details><summary>{tr('手动配置方式')}</summary>
+            <p>{tr('也可在即我开发者控制台手动创建个人 API Key，并在 Today 的「连接应用 → 即我」中粘贴连接。')}</p>
+            <div className="arkme-external-ai-actions">
+              <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+              <a href={TODAY_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer">{tr('下载 Today')} ↗</a>
             </div>
           </details>
         </>}

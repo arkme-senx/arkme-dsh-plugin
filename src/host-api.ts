@@ -1386,7 +1386,7 @@ export async function dispatchArkmeHostOperation(
     case 'external-ai.oauth.decide': return await service.decideExternalAiOAuth(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requiredBooleanParam(params, 'approve'), stringParam(params, 'scope'), stringParam(params, 'expectedCallbackPrefix'), requestSignal)
     case 'external-ai.local-client.connect': {
       const target = stringParam(params, 'target')
-      if (target !== 'claude-code' && target !== 'antigravity') {
+      if (target !== 'claude-code' && target !== 'antigravity' && target !== 'today') {
         throw new ArkmePluginError('external-ai-invalid-target', '不支持的本机外部 AI 客户端', false, 400)
       }
       return await service.connectExternalAiLocalClient(stringParam(params, 'expectedAccountScope'), target, requestSignal)
