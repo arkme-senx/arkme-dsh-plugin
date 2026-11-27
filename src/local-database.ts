@@ -1,3 +1,4 @@
+import { LocalChatReadIntents } from './local-chat-read-intents.js'
 import { publicPersonSnapshot, PUBLIC_PERSON_MAX_ENTRIES, type PublicPersonSnapshot } from './public-person-cache.js'
 import {readRecordExcerpt,type RecordExcerpt} from './record-excerpt.js'
 import type { LocalTranscriptEntry } from './local-transcript-state.js'
@@ -6,6 +7,7 @@ import { LocalMessageMarkStore } from './local-message-marks.js'
 import { LocalPersonImpactStore } from './local-person-impact.js'
 import { LocalSelfNoteQuotes } from './local-self-note-quotes.js'
 import { LocalWorldReactions } from './local-world-reactions.js'
+import { SelfFeedCache } from './self-feed-cache.js'
 import { SelfRoleSyncStore } from './self-role-sync-store.js'
 import { normalizeConversationViewports, type ConversationViewportEntries } from './conversation-viewport-state.js'
 import { applyMemberUpdate, mergeMemberJoinEvents, validateMemberUpdate, cachedMemberItem } from './member-directory.js'
@@ -137,6 +139,8 @@ function selfRoleSnapshotFromRow(row: SelfRoleBindingRow): ArkmeSelfRoleSnapshot
 }
 
 export class ArkmeLocalDatabase implements RecentEmojiStore {
+  readonly selfFeed: SelfFeedCache
+  readonly chatReadIntents: LocalChatReadIntents
   readonly selfNoteQuotes: LocalSelfNoteQuotes
   readonly worldReactions: LocalWorldReactions
   readonly messageMarks: LocalMessageMarkStore
@@ -154,6 +158,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.path = join(directory, 'records.sqlite3')
     this.database = new DatabaseSync(this.path)
     this.database.exec(`
+      PRAGMA busy_timeout = 3000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
@@ -299,8 +304,10 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     })
     this.messageMarks = new LocalMessageMarkStore(this.database, work => this.transaction(work))
     this.personImpact = new LocalPersonImpactStore(this.database, work => this.transaction(work))
+    this.chatReadIntents = new LocalChatReadIntents(this.database)
     this.selfNoteQuotes = new LocalSelfNoteQuotes(this.database)
     this.worldReactions = new LocalWorldReactions(this.database, work => this.transaction(work))
+    this.selfFeed = new SelfFeedCache(this.database)
     this.commonGroups = new CommonGroupDatabase(this.database, work => this.transaction(work))
     this.selfRoleSync = new SelfRoleSyncStore(this.database, action => this.transaction(action))
     const recordColumns = this.database.prepare('PRAGMA table_info(record_cache)').all() as unknown as Array<{ name: string }>
@@ -894,15 +901,18 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     })
   }
 
-  async listPending(userId: number): Promise<ArkmePendingWrite[]> {
+  async listPending(userId: number, page?: { environment?: string; limit: number; before: import('./self-feed-cursor.js').SelfFeedBoundary | undefined }): Promise<ArkmePendingWrite[]> {
     await this.ensureMigrated(userId)
     const rows = this.database.prepare(`
       SELECT record_uid, text_content, created_at_millis, send_at_millis, attempts, last_error,
              record_duration_millis, capture_context_json, content_payload_json
       FROM record_cache
       WHERE user_id = ? AND sync_state IN ('pending', 'failed')
-      ORDER BY created_at_millis ASC, record_uid ASC
-    `).all(userId) as unknown as Array<Pick<
+      ${page?.environment ? 'AND NOT EXISTS (SELECT 1 FROM self_feed_locks WHERE environment=? AND user_id=record_cache.user_id AND uid=record_cache.record_uid) AND NOT EXISTS (SELECT 1 FROM self_feed_deletions WHERE environment=? AND user_id=record_cache.user_id AND uid=record_cache.record_uid)' : ''}
+      ${page?.before ? 'AND (send_at_millis,record_uid)<(?,?)' : ''}
+      ${page ? 'ORDER BY send_at_millis DESC,record_uid DESC LIMIT ?' : 'ORDER BY created_at_millis ASC, record_uid ASC'}
+    `).all(userId, ...(page?.environment ? [page.environment, page.environment] : []), ...(page?.before ? [page.before.sendAtMillis, page.before.itemUid] : []),
+      ...(page ? [Math.min(101, Math.max(1, page.limit))] : [])) as unknown as Array<Pick<
       RecordRow, 'record_uid' | 'text_content' | 'created_at_millis' | 'send_at_millis' | 'attempts' | 'last_error'
         | 'record_duration_millis' | 'capture_context_json' | 'content_payload_json'
     >>

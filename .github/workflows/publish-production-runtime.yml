@@ -127,7 +127,7 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
           zstd --version
-      - name: 校验、构建并打包 Runtime
+      - name: 校验、构建并打包 Runtime 与 Web 制品
         if: steps.notes.outputs.already_activated != 'true'
         working-directory: runtime-source
         run: |
@@ -135,7 +135,9 @@ jobs:
           pnpm run verify:call-assets
           pnpm run build
           pnpm run pack:runtime
-      - name: 上传并激活生产 Runtime 后创建 Tag 与 Release
+          pnpm run pack:web
+          pnpm run smoke:web
+      - name: 上传并激活生产 Runtime 与 Web 后创建 Tag 与 Release
         env:
           DEBUG: ""
           GH_TOKEN: ${{ github.token }}

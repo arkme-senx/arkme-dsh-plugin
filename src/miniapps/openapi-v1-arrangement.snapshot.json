@@ -1,0 +1,210 @@
+{
+  "source": "jotmo-openapi/internal/arrangementcap/models.go",
+  "version": "1.0.0",
+  "source_commit": "2f6b0c1",
+  "entity_id_field": "arrangement_uid",
+  "statuses": [
+    "identified",
+    "following",
+    "completed",
+    "deleted"
+  ],
+  "reminder_states": [
+    "pending",
+    "delivered",
+    "cancelled",
+    "disabled"
+  ],
+  "write_statuses": [
+    "succeeded",
+    "rejected"
+  ],
+  "write_rejection_reasons": [
+    "not_found",
+    "state_changed",
+    "version_changed"
+  ],
+  "arrangement_fields": {
+    "go_struct": "Arrangement",
+    "required": [
+      "arrangement_uid",
+      "status",
+      "reminder_enabled",
+      "version",
+      "updated_at"
+    ],
+    "optional": [
+      "title",
+      "description",
+      "topic_uid",
+      "due_at",
+      "remind_at",
+      "reminder_state",
+      "created_at"
+    ]
+  },
+  "limits": {
+    "query_limit_min": 1,
+    "query_limit_max": 50,
+    "query_limit_default": 20,
+    "max_batch_items": 10,
+    "batch_confirm_threshold": 5,
+    "write_rate_per_minute": 15,
+    "bridge_max_payload_bytes": 262144,
+    "storage_max_batch_keys": 20,
+    "storage_max_batch_bytes": 196608,
+    "storage_max_value_bytes": 65536,
+    "storage_max_total_bytes": 1048576,
+    "storage_max_keys": 500
+  },
+  "operations": [
+    {
+      "bridge_method": "mp.data.arrangement.query",
+      "operation_id": "queryArrangements",
+      "delegate_path": "/api/internal/v1/delegate/arrangement/query",
+      "scope": "arrangement:read",
+      "requires_confirm": "never",
+      "input_go_struct": "QueryInput",
+      "input_fields": [
+        "statuses",
+        "arrangement_uids",
+        "topic_uid",
+        "record_uid",
+        "due_start_at",
+        "due_end_at",
+        "updated_start_at",
+        "updated_end_at",
+        "limit",
+        "page_cursor"
+      ],
+      "input_required_fields": [],
+      "output_fields": [
+        "items",
+        "has_more",
+        "next_page_cursor"
+      ]
+    },
+    {
+      "bridge_method": "mp.data.arrangement.batchGet",
+      "operation_id": "batchGetArrangements",
+      "delegate_path": "/api/internal/v1/delegate/arrangement/batch-get",
+      "scope": "arrangement:read",
+      "requires_confirm": "never",
+      "input_go_struct": "BatchGetInput",
+      "input_fields": [
+        "arrangement_uids"
+      ],
+      "input_required_fields": [
+        "arrangement_uids"
+      ],
+      "output_fields": [
+        "items"
+      ]
+    },
+    {
+      "bridge_method": "mp.data.arrangement.create",
+      "operation_id": "createArrangements",
+      "delegate_path": "/api/internal/v1/delegate/arrangement/create",
+      "scope": "arrangement:write",
+      "requires_confirm": "never",
+      "input_go_struct": "CreateInput",
+      "item_go_struct": "CreateItem",
+      "input_fields": [
+        "items"
+      ],
+      "input_required_fields": [
+        "items"
+      ],
+      "item_required_fields": [
+        "item_id",
+        "idempotency_key",
+        "title"
+      ],
+      "item_optional_fields": [
+        "description",
+        "topic_uid",
+        "due_at"
+      ],
+      "output_fields": [
+        "items"
+      ]
+    },
+    {
+      "bridge_method": "mp.data.arrangement.update",
+      "operation_id": "updateArrangements",
+      "delegate_path": "/api/internal/v1/delegate/arrangement/update",
+      "scope": "arrangement:write",
+      "requires_confirm": "gt_5_items",
+      "input_go_struct": "UpdateInput",
+      "item_go_struct": "UpdateItem",
+      "input_fields": [
+        "items"
+      ],
+      "input_required_fields": [
+        "items"
+      ],
+      "item_required_fields": [
+        "item_id",
+        "arrangement_uid",
+        "expected_version"
+      ],
+      "item_optional_fields": [
+        "title",
+        "description",
+        "due_at"
+      ],
+      "output_fields": [
+        "items"
+      ]
+    },
+    {
+      "bridge_method": "mp.data.arrangement.transition",
+      "operation_id": "transitionArrangements",
+      "delegate_path": "/api/internal/v1/delegate/arrangement/transition",
+      "scope": "arrangement:write",
+      "requires_confirm": "gt_5_items",
+      "input_go_struct": "TransitionInput",
+      "item_go_struct": "TransitionItem",
+      "input_fields": [
+        "items"
+      ],
+      "input_required_fields": [
+        "items"
+      ],
+      "item_required_fields": [
+        "item_id",
+        "arrangement_uid",
+        "expected_status",
+        "target_status"
+      ],
+      "item_optional_fields": [],
+      "output_fields": [
+        "items"
+      ]
+    },
+    {
+      "bridge_method": "mp.data.arrangement.delete",
+      "operation_id": "deleteArrangements",
+      "delegate_path": "/api/internal/v1/delegate/arrangement/delete",
+      "scope": "arrangement:delete",
+      "requires_confirm": "always",
+      "input_go_struct": "DeleteInput",
+      "item_go_struct": "DeleteItem",
+      "input_fields": [
+        "items"
+      ],
+      "input_required_fields": [
+        "items"
+      ],
+      "item_required_fields": [
+        "item_id",
+        "arrangement_uid",
+        "expected_status"
+      ],
+      "item_optional_fields": [],
+      "output_fields": [
+        "items"
+      ]
+    }
+  ]
+}

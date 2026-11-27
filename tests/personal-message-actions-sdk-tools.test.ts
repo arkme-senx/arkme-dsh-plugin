@@ -60,3 +60,54 @@ it('fails closed when an older SDK Host does not advertise the actions', async (
   await expect(new ArkmeSdk({ fetchImpl }).changeChatMessage('source', 'message', 'delete')).rejects.toThrow('不支持')
   expect(fetchImpl).toHaveBeenCalledOnce()
 })
+
+it('requires human confirmation for changing rules and reading original recalled text', async () => {
+  const owner = {
+    providerCapabilities: () => ({ contractVersion: 1, features: { conversationRecallV1: true } }),
+    recallPolicy: vi.fn(async () => ({ mode: 'unread_or_10m', version: 0, events: [] })),
+    changeRecallPolicy: vi.fn(async () => ({ mode: '2m', version: 1, status: 'applied' })),
+    recallSnapshot: vi.fn(async () => ({ sentAtMillis: 20, recalledAtMillis: 60, content: { text: '历史正文', device: 'Mac' } })),
+  }
+  const sdk = new ArkmeSdk({ fetchImpl: async (_url, init) => {
+    const input = JSON.parse(String(init?.body))
+    const value = await dispatchArkmeHostOperation(owner as never, input.operation, input.params, undefined, undefined, undefined, undefined, init?.signal ?? undefined)
+    return new Response(JSON.stringify({ ok: true, value }))
+  } })
+  const target = { conversationRef: 'safe-conversation' }
+  await expect(sdk.recallPolicy(target)).resolves.toMatchObject({ version: 0 })
+  await expect(sdk.recallSnapshot({ ...target, messageRef: 'safe-message' })).resolves.toMatchObject({ content: { text: '历史正文' } })
+  const ctx = new Context()
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  recordToolResults(ctx)
+  const signal = new AbortController().signal
+  try {
+    const events = sessionEvents()
+    const agent = { id: SessionId('recall-policy'), session: { events } }
+    await ctx.plugin(Object.assign((toolCtx: Context) => registerArkmeTools(toolCtx, owner as never, 'business'),
+      { inject: ['tools', 'systemPrompt'] }))
+    expect(ctx.tools.schemas(agent as never).map(tool => tool.name)).toEqual(expect.arrayContaining(
+      ['arkme_recall_policy', 'arkme_recall_policy_change', 'arkme_recall_snapshot']))
+    for (const [name, args] of [
+      ['arkme_recall_policy_change', { conversation_ref: target.conversationRef,
+        command_json: JSON.stringify({ action: 'set', mode: '2m', expectedVersion: 0, requestUid: 'test-confirm' }) }],
+      ['arkme_recall_snapshot', { conversation_ref: target.conversationRef, message_ref: 'safe-message' }],
+    ] as const) {
+      const run = (stage: string) => ctx.tools.execute({ callId: ToolCallId(`${name}:${stage}`),
+        name, agent: agent as never, arguments: args, signal })
+      const callCount = owner.changeRecallPolicy.mock.calls.length + owner.recallSnapshot.mock.calls.length
+      expect(JSON.stringify(await run('prepare'))).toContain('confirmation_required')
+      expect(owner.changeRecallPolicy.mock.calls.length + owner.recallSnapshot.mock.calls.length).toEqual(callCount)
+      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认刚才指定的操作' }] } })
+      const result = await run('confirmed')
+      expect(result.isError).toBe(false)
+      if (name === 'arkme_recall_snapshot') {
+        expect(JSON.stringify(result)).toContain('历史正文')
+        expect(JSON.stringify(result)).not.toContain('Mac')
+      }
+    }
+  } finally {
+    sdk.dispose()
+    await ctx.fiber.dispose()
+  }
+})

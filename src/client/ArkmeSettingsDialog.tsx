@@ -5,8 +5,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { UserCircle } from '@phosphor-icons/react/UserCircle'
+import { Palette } from '@phosphor-icons/react/Palette'
 import { Cube } from '@phosphor-icons/react/Cube'
 import { HARNESS_MODELS_SETTINGS_OPEN, HARNESS_MODELS_SETTINGS_CLOSE } from '../harness-embed-contract.js'
+import { ArkmeAppearanceSettings } from './ArkmeAppearanceSettings.js'
 import { ArkmeModelSettings, type ModelSettingsTab } from './ArkmeModelSettings.js'
 import { ChartBar } from '@phosphor-icons/react/ChartBar'
 import { Database } from '@phosphor-icons/react/Database'
@@ -21,11 +23,13 @@ import { tr, useArkmeLocale } from './locale.js'
 import { setArkmeDisplayTimeZone, useArkmeDisplayTimeZone, useArkmeEffectiveTimeZone } from './display-time-zone.js'
 import { RECORDING_DELETION_SETTINGS_QUERY } from '../recording-deletion-contract.js'
 import { callArkme } from './api.js'
+import { WORKBUDDY_AUTHORIZATION_OPEN, type WorkBuddyGrantTarget } from './workbuddy-authorization.js'
 import settingsCss from './settings-dialog.css?inline'
 
 type Section = ArkmeSettingsSection | 'general' | 'about'
 const sections = [
   { id: 'arkme-account', label: '我的账户', Icon: UserCircle },
+  { id: 'arkme-appearance', label: '外观与主题', Icon: Palette },
   { id: 'arkme-models', label: '模型', Icon: Cube },
   { id: 'arkme-usage', label: '用量与额度', Icon: ChartBar },
   { id: 'arkme-data', label: '数据管理', Icon: Database },
@@ -70,8 +74,8 @@ function CommonPreferences({ preferences }: { preferences: Preferences }) {
   </div>
 }
 
-export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, modelTab = 'official' }: {
-  section: Section; preferences: Preferences; onClose(): void; onSelect(section: Section): void; modelTab?: ModelSettingsTab
+export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, workBuddyGrant, modelTab = 'hub' }: {
+  section: Section; preferences: Preferences; onClose(): void; onSelect(section: Section): void; workBuddyGrant?: WorkBuddyGrantTarget | undefined; modelTab?: ModelSettingsTab
 }) {
   useArkmeLocale()
   const content = useRef<HTMLDivElement>(null)
@@ -88,8 +92,9 @@ export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, m
         <div className="arkme-settings-toolbar"><ArkmeCloseButton type="button" className="arkme-settings-close" aria-label={tr('关闭')}
           data-arkme-feedback="neutral" onClick={onClose} /></div>
         <div className="arkme-settings-dialog-content" ref={content}>
-        {section === 'arkme-account' && <ArkmeSettingsSurface />}
-        {section === 'arkme-models' && <ArkmeModelSettings initialTab={modelTab} />}
+        {section === 'arkme-account' && <ArkmeSettingsSurface workBuddyGrant={workBuddyGrant} />}
+        {section === 'arkme-appearance' && <ArkmeAppearanceSettings onRequestCloseDialog={onClose} />}
+        {section === 'arkme-models' && <ArkmeModelSettings initialTab={modelTab} onOpenUsageAndPoints={() => onSelect('arkme-usage')} />}
         {section === 'arkme-usage' && <ArkmeAccountUsageSettings />}
         {section === 'arkme-data' && <ArkmeDataManagementSettings />}
         {section === 'general' && <><CommonPreferences preferences={preferences} /><ArkmeSettingsSurface view="general" /></>}
@@ -102,11 +107,12 @@ export function ArkmeSettingsDialog({ section, preferences, onClose, onSelect, m
 
 function SettingsHost({ preferences }: { preferences: Preferences }) {
   const [section, setSection] = useState<Section>()
-  const [modelTab, setModelTab] = useState<ModelSettingsTab>('official')
+  const [workBuddyGrant, setWorkBuddyGrant] = useState<WorkBuddyGrantTarget>()
+  const [modelTab, setModelTab] = useState<ModelSettingsTab>('hub')
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
   const account = auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : undefined
   const timeZone = useArkmeEffectiveTimeZone()
-  useEffect(() => arkmeUi.bindSettingsOpener(next => { setModelTab('official'); setSection(next ?? 'arkme-account') }), [])
+  useEffect(() => arkmeUi.bindSettingsOpener(next => { setWorkBuddyGrant(undefined); setModelTab('hub'); setSection(next ?? 'arkme-account') }), [])
   useEffect(() => {
     const open = (event: Event) => {
       if ((event as CustomEvent<{accountScope?: string}>).detail?.accountScope !== account || !account) return
@@ -119,7 +125,17 @@ function SettingsHost({ preferences }: { preferences: Preferences }) {
     document.addEventListener(HARNESS_MODELS_SETTINGS_CLOSE, close)
     return () => { document.removeEventListener(HARNESS_MODELS_SETTINGS_OPEN, open); document.removeEventListener(HARNESS_MODELS_SETTINGS_CLOSE, close) }
   }, [account])
-  useEffect(() => { setSection(undefined) }, [account])
+  useEffect(() => {
+    const openWorkBuddy = (event: Event) => {
+      const target = (event as CustomEvent<WorkBuddyGrantTarget>).detail
+      if (!account || target?.accountScope !== account) return
+      setWorkBuddyGrant(target)
+      setSection('arkme-account')
+    }
+    document.addEventListener(WORKBUDDY_AUTHORIZATION_OPEN, openWorkBuddy)
+    return () => document.removeEventListener(WORKBUDDY_AUTHORIZATION_OPEN, openWorkBuddy)
+  }, [account])
+  useEffect(() => { setWorkBuddyGrant(undefined); setSection(undefined) }, [account])
   useEffect(() => {
     if (!account) return
     const url = new URL(window.location.href)
@@ -135,7 +151,15 @@ function SettingsHost({ preferences }: { preferences: Preferences }) {
     return () => controller.abort()
   }, [account, timeZone])
   return section === undefined ? null : <ArkmeSettingsDialog section={section} preferences={preferences}
-    modelTab={modelTab} onSelect={next => { setModelTab('official'); setSection(next) }} onClose={() => setSection(undefined)} />
+    modelTab={modelTab} workBuddyGrant={workBuddyGrant}
+    onSelect={next => { setWorkBuddyGrant(undefined); setModelTab('hub'); setSection(next) }}
+    onClose={() => { setWorkBuddyGrant(undefined); setSection(undefined) }} />
+}
+
+export type ArkmeSettingsPreferences = Preferences
+
+export function ArkmeSettingsHost({ preferences }: { preferences: Preferences }) {
+  return <SettingsHost preferences={preferences} />
 }
 
 export function installArkmeSettingsDialog(ctx: Context): () => void {

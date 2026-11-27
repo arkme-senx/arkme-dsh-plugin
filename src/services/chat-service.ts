@@ -1,3 +1,7 @@
+import { ChatReadRecovery } from '../chat-read-recovery.js'
+import { ConversationRecallOwner, recallChatCodec, recallUnavailableError } from './conversation-recall-service.js'
+import type { RecallCommand } from '../conversation-recall.js'
+import { projectRecordingShare } from './recording-share.js'
 import { isBackendRouteUnavailable } from './service-error.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { readExtensionSummaryBatch } from '../message-extension-summary.js'
@@ -122,7 +126,7 @@ import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
 import { arkmeRecordCaptureContextPayload, RecordService } from './record-service.js'
 import type { ArkmeRelatedQuickNoteSourceLocator } from './related-quick-note-service.js'
-import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, type ArkmeRemoteRequestOptions } from './service.js'
+import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type ArkmeRemoteRequestOptions } from './service.js'
 import { arkmeMentionMetadataFromRecord, arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
 import { arkmeRichBackgroundSound, arkmeBackgroundSoundContent } from '../record-background-sound.js'
 import { arkmeHashTagContentPayload, arkmeHashTagPayload } from '../hashtag.js'
@@ -1424,6 +1428,7 @@ function timelineSenderBotUid(relation: Record<string, unknown>): string {
 }
 
 export class ChatService {
+  readonly readRecovery?: ChatReadRecovery<ArkmeSourceReadResult>
   readonly memberEvents: MemberEventService
   private favoriteStickerMutationTail: Promise<void> = Promise.resolve()
 
@@ -1466,6 +1471,18 @@ export class ChatService {
     private readonly senderProfiles: BotDisplayProfilesReader = new RuntimeBotDisplayProfilesReader(runtime, bot),
     private readonly forwardToTeam?: (input: import('./team-message-forward-service.js').RecordTeamForwardInput, signal?: AbortSignal) => Promise<ArkmeSourceSendResult>,
   ) {
+    const readIntents = runtime.stateStore?.chatReadIntents
+    if (readIntents) {
+      this.readRecovery = new ChatReadRecovery(readIntents, async () => {
+        const session = await runtime.accountScopedSession()
+        return session ? `${runtime.config.environment}:${session.userId}` : undefined
+      }, async (intent, signal) => {
+        const session = await runtime.requireSession()
+        if (`${runtime.config.environment}:${session.userId}` !== intent.scope) throw new ArkmePluginError('source-read-account-changed', '账号已切换', false, 409)
+        const sourceRef = await source.sealSourceRef(session.userId, intent.kind, intent.chatUid, intent.kind === 'group_chat' ? '群聊' : '私聊')
+        return this.advanceChatReadCursor(sourceRef, intent.chatUid, intent.readSequence, session, signal, intent)
+      })
+    }
     this.memberEvents = new MemberEventService(runtime, source, profile, (userId, options) => this.openPrivateChatFromUser(userId, options))
   }
 
@@ -1590,7 +1607,10 @@ export class ChatService {
       }
       latestSequence = Math.max(latestSequence, sequence)
       if (numberValue(record.status) !== 1) continue
-      const contentBlocks = this.media.richContentBlocks(item, session.userId)
+      const botMediaRefresh = recordUid !== '' && relationUid !== '' && senderUserId !== 0
+        ? { kind: 'chat' as const, chatSessionUid: normalizedSessionUid, recordUid, recordOwnerUserId: chatRecordOwnerUserId(relation, record, payload, senderUserId), relationUid }
+        : undefined
+      const contentBlocks = this.media.richContentBlocks(item, session.userId, [], undefined, botMediaRefresh)
       const role = userActor ? 'user' as const : 'assistant' as const
       const textContent = stringValue(payload.text_content)
       const createdAtMillis = Math.max(0, Math.trunc(numberValue(relation.attach_at ?? payload.send_at)))
@@ -2573,6 +2593,11 @@ export class ChatService {
             session,
             options.signal,
           )
+          // A damaged/partial upstream envelope cannot establish an empty home window.
+          if (!Array.isArray(data.items) || typeof data.has_more !== 'boolean'
+            || data.items.some(row => !this.record.recordUid(row))) {
+            throw new ArkmePluginError('self-feed-response-incomplete', '发给自己记录未读取完整，请重试', true, 502)
+          }
           const rows = listValue(data.items)
           let filtered = false
           for (const raw of rows) {
@@ -2932,6 +2957,48 @@ export class ChatService {
     return {messageRef,reportUid,status:numberValue(report.status)}
   }
 
+  private async withChatRecall<T>(sourceRef: string, signal: AbortSignal | undefined,
+    run: (owner: ConversationRecallOwner, chatUid: string, userId: number) => Promise<T>): Promise<T> {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef, session.userId)
+    if ((source.kind !== 'private_chat' && source.kind !== 'group_chat') || source.groupDelegation) {
+      throw new ArkmePluginError('recall-source-invalid', '此对话不支持查看或修改撤回设置', false, 403)
+    }
+    const assertCurrent = async () => {
+      signal?.throwIfAborted()
+      const current = await this.runtime.accountScopedSession()
+      if (current?.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+        throw new ArkmePluginError('account-changed', '登录账号已变化，请重新打开对话', false, 409)
+      }
+    }
+    const codec = recallChatCodec(await this.runtime.stateStore.uniqueCode(), this.runtime.config.environment, session.userId, source.ownerRef)
+    const owner = new ConversationRecallOwner({ kind: source.kind, uid: source.ownerRef }, session.userId, async (path, body, read) => {
+      await assertCurrent()
+      const value = await this.sourceChatPost(source, '/api/v1/chats/messages/' + path, body, session, signal,
+        read ? { lane: 'interactive-read', bypassCache: true, cancelWhenUnobserved: true, stringIdFields: ['actor_user_id'] }
+          : { trackWriteOutcome: true, stringIdFields: ['actor_user_id'] })
+      await assertCurrent()
+      return value
+    }, codec)
+    return run(owner, source.ownerRef, session.userId)
+  }
+
+  async recallPolicy(sourceRef: string, signal?: AbortSignal) {
+    return this.withChatRecall(sourceRef, signal, owner => owner.policy())
+  }
+
+  async changeRecallPolicy(sourceRef: string, command: RecallCommand, signal?: AbortSignal) {
+    return this.withChatRecall(sourceRef, signal, async (owner, chatUid, userId) => {
+      const sourceKey = await this.source.chatDirectorySourceKey(userId, chatUid)
+      const event = await owner.change(command)
+      return { event, sourceKey }
+    })
+  }
+
+  async recallSnapshot(sourceRef: string, snapshotRef: string, signal?: AbortSignal) {
+    return this.withChatRecall(sourceRef, signal, owner => owner.snapshot(snapshotRef))
+  }
+
   async changeChatMessage(sourceRef: string, actionRef: string, action: 'delete' | 'recall', signal?: AbortSignal) {
     if (action !== 'delete' && action !== 'recall') throw new TypeError('Unsupported message action')
     const session = await this.runtime.requireSession()
@@ -2945,6 +3012,7 @@ export class ChatService {
     const path = action === 'delete' ? '/api/v1/chats/messages/delete/v2' : '/api/v1/chats/messages/recall'
     const data = await this.sourceChatPost<Record<string, unknown>>(source, path,
       { chat_session_uid: reference.chatSessionUid, rel_uid: reference.relationUid }, session, signal, { trackWriteOutcome: true })
+      .catch(error => { throw (action === 'recall' ? recallUnavailableError(error) : undefined) ?? error })
     const changedAtMillis = numberValue(action === 'delete' ? data.deleted_at : data.withdrawn_at)
     if (data.chat_session_uid !== reference.chatSessionUid || data.rel_uid !== reference.relationUid || !Number.isSafeInteger(changedAtMillis) || changedAtMillis <= 0) {
       throw new ArkmePluginError('chat-message-action-unconfirmed', '无法确认消息操作结果', true, 502)
@@ -2955,6 +3023,10 @@ export class ChatService {
       sourceKey: await this.source.chatDirectorySourceKey(session.userId, reference.chatSessionUid),
       throughSequence: reference.sourceSequence,
       changedAtMillis,
+      ...(action === 'recall' && !source.groupDelegation ? {
+        snapshotRef: recallChatCodec(await this.runtime.stateStore.uniqueCode(), this.runtime.config.environment,
+          session.userId, source.ownerRef).seal(reference.relationUid, 'snapshot'),
+      } : {}),
     }
   }
 
@@ -3449,16 +3521,15 @@ export class ChatService {
         const item = messageCopyLinkSnapshotItemFromData(raw)
         const structured = item.structuredContent
         if (structured?.longRecordingSegments?.length) {
-          const audio = objectValue(objectValue(objectValue(raw).structured_content).recording_audio)
           const path = `/api/public/v1/chats/messages/copy-link/${normalizedSid}/audio`
-          const duration = structured.longRecordingSegments.reduce((sum, segment) => sum + segment.endMillis - segment.startMillis, 0)
-          const url = audio.url === path && duration > 0 && audio.duration_millis === duration
-            ? new URL(path, this.runtime.config.chatBaseUrl).href
-            : undefined
-          return {
-            ...item,
-            mediaItems: [],
-            structuredContent: { ...structured, ...(url ? { recordingAudioUrl: url } : {}) },
+          try {
+            const projected = projectRecordingShare(objectValue(raw).structured_content, item.sendAtMillis, path, session.userId, this.media)
+            return { ...item, mediaItems: [], structuredContent: { ...structured, longRecordingSegments: projected.segments, recordingAudio: projected.audio,
+              recordingAudioUrl: new URL(path, this.runtime.config.chatBaseUrl).href } }
+          } catch (error) {
+            if (!(error instanceof ArkmePluginError) || error.code !== 'recording-favorite-invalid') throw error
+            // Older text-only shares remain readable; an invalid manifest never falls back to original audio.
+            return { ...item, mediaItems: [], structuredContent: structured }
           }
         }
         if (item.displayKind !== 1 && item.templateKind !== 8 && !(item.templateKind === 5 && item.structuredContent?.structuredKind === 1)) return item
@@ -5820,7 +5891,14 @@ nextPublic = next
     const recordDurationMillis = Math.max(0, numberValue(core.record_duration_millis))
     const editDurationMillis = Math.max(0, numberValue(core.edit_duration_millis))
     const mediaSource=await this.delegatedMediaSource(source,raw)
-    const contentBlocks = mediaSource?this.media.richContentBlocks(raw,session.userId,[],mediaSource):this.media.richContentBlocks(raw,session.userId)
+    const mediaRefresh = !mediaSource && stringValue(relation.chat_session_uid).trim() === '' && stringValue(relation.rel_uid) !== '' && recordOwnerId(core.owner_user_id) !== 0
+      ? { kind: 'chat' as const, chatSessionUid: source.ownerRef, recordUid: itemUid.trim(), recordOwnerUserId: recordOwnerId(core.owner_user_id), relationUid: stringValue(relation.rel_uid) }
+      : undefined
+    const contentBlocks = mediaSource
+      ? this.media.richContentBlocks(raw,session.userId,[],mediaSource)
+      : mediaRefresh !== undefined
+        ? this.media.richContentBlocks(raw,session.userId,[],undefined,mediaRefresh)
+        : this.media.richContentBlocks(raw,session.userId)
     reference??=this.messageActionRefPayload({sourceKind:'chat_relation',userId:session.userId,sourceOwnerRef:source.ownerRef,chatSessionUid:source.ownerRef,
       relationUid:stringValue(relation.rel_uid),recordOwnerUserId:recordOwnerId(core.owner_user_id),recordUid:itemUid.trim(),senderUserId:recordOwnerId(relation.sender_user_id),
       senderName:stringValue(relation.display_name_snapshot),title:stringValue(core.title),textContent:stringValue(core.text_content),textFormat:arkmeRecordTextFormat(core),sendAtMillis:numberValue(relation.attach_at),sourceSequence:numberValue(relation.seq),
@@ -6040,6 +6118,13 @@ nextPublic = next
       if (!Number.isSafeInteger(readSequence) || readSequence <= 0) {
         throw new ArkmePluginError('source-read-sequence-invalid', '聊天已读游标无效', false)
       }
+      options.signal?.throwIfAborted()
+      if (this.readRecovery && !source.groupDelegation) {
+        const result = await waitForSharedRequest(this.readRecovery.submit({ scope: `${this.runtime.config.environment}:${session.userId}`,
+          chatUid: source.ownerRef, kind: source.kind }, readSequence, (intent, signal) =>
+          this.advanceChatReadCursor(sourceRef, source.ownerRef, intent.readSequence, session, signal, intent)), options.signal)
+        return { ...result, sourceRef }
+      }
       return await this.advanceChatReadCursor(sourceRef, source.ownerRef, readSequence, session, options.signal)
     }
 
@@ -6049,6 +6134,7 @@ nextPublic = next
     readSequence: number,
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
+    identity?: { readAt: number; ackId: string },
   ): Promise<ArkmeSourceReadResult> {
       if (!Number.isSafeInteger(readSequence) || readSequence <= 0) {
         throw new ArkmePluginError('source-read-sequence-invalid', '聊天已读游标无效', false)
@@ -6062,13 +6148,14 @@ nextPublic = next
           {
             chat_session_uid: chatSessionUid,
             read_seq: readSequence,
-            read_at: Date.now(),
-            client_ack_id: randomUUID(),
+            read_at: identity?.readAt ?? Date.now(),
+            client_ack_id: identity?.ackId ?? randomUUID(),
             reason: 'arkme_dsh_open_chat',
           },
           session,
           signal,
         )
+        signal?.throwIfAborted()
         const responseSessionUid = stringValue(data.chat_session_uid).trim()
         const responseUserId = numberValue(data.user_id)
         const snapshot = objectValue(data.unread_snapshot)
@@ -6084,6 +6171,11 @@ nextPublic = next
           || !Number.isSafeInteger(unreadCount) || unreadCount < 0) {
           throw new ArkmePluginError('source-read-ack-invalid', '聊天已读响应不完整', true, 502)
         }
+        const sourceKey = await this.source.chatDirectorySourceKey(session.userId, chatSessionUid)
+        if (identity && (await this.runtime.accountScopedSession())?.userId !== session.userId) {
+          throw new ArkmePluginError('source-read-account-changed', '账号已切换', false, 409)
+        }
+        signal?.throwIfAborted()
         const cacheKey = `${String(session.userId)}:${chatSessionUid}`
         const cached = this.source.cachedChatSourceByKey(cacheKey)
         if (cached !== undefined) {
@@ -6100,7 +6192,7 @@ nextPublic = next
           revision: this.realtime.nextChatClientRevision(),
           sourceRef,
           ...(source.kind === 'private_chat' || source.kind === 'group_chat' ? { sourceKind: source.kind } : {}),
-          sourceKey: await this.source.chatDirectorySourceKey(session.userId, chatSessionUid),
+          sourceKey,
           effectiveReadSequence,
           unreadCount,
           latestSequence: sessionLastSequence,
@@ -6209,7 +6301,10 @@ nextPublic = next
         const agentSource = isMe
           ? this.arko.currentUserAgentSourceFallback(session.userId, rawAgentSource)
           : rawAgentSource
-        const contentBlocks = this.media.richContentBlocks(item, session.userId)
+        const mediaRefresh = chatSessionUid !== '' && relationUid !== '' && recordOwnerUserId !== 0
+          ? { kind: 'chat' as const, chatSessionUid, recordUid: uid, recordOwnerUserId, relationUid }
+          : undefined
+        const contentBlocks = this.media.richContentBlocks(item, session.userId, [], undefined, mediaRefresh)
         const extensionProjection = this.timelineExtensionProjection(item, session.userId, botProfiles)
         const conversationPreview = arkmeChatConversationPreview(item, session.userId)
         const callRecord = await this.callHistory.timelineCallRecord(item, session.userId)
@@ -6714,7 +6809,10 @@ nextPublic = next
         chatSessionUid: reference.chatSessionUid, recordUid: reference.recordUid,
         recordOwnerUserId, relationUid: reference.relationUid,
       }, options.signal)
-      const contentBlocks = this.media.richContentBlocks(chatRaw, session.userId, display ?? [])
+      const contentBlocks = this.media.richContentBlocks(chatRaw, session.userId, display ?? [], undefined, {
+        kind: 'chat', chatSessionUid: reference.chatSessionUid, recordUid: reference.recordUid,
+        recordOwnerUserId, relationUid: reference.relationUid,
+      })
       return {
         ...snapshotDetailFromChatRaw(chatRaw, { itemUid: reference.recordUid, textContent: '', sendAtMillis: reference.sendAtMillis }),
         itemUid: reference.recordUid, title: stringValue(core.title), textContent: stringValue(core.text_content),
@@ -6994,7 +7092,9 @@ nextPublic = next
         recordOwnerUserId: reference.recordOwnerUserId, relationUid: reference.relationUid,
       } : undefined
       const [display] = await this.media.hydrateRecordSnapshotMediaPage([snapshot], session, chat, options.signal)
-      detail.contentBlocks = this.media.richContentBlocks(snapshot, session.userId, display ?? [])
+      detail.contentBlocks = this.media.richContentBlocks(snapshot, session.userId, display ?? [], undefined, chat !== undefined
+        ? { kind: 'chat', chatSessionUid: chat.chatSessionUid, recordUid: chat.recordUid, recordOwnerUserId: chat.recordOwnerUserId, relationUid: chat.relationUid }
+        : undefined)
       detail.mediaUnavailable = this.media.recordMediaUnavailable(snapshot, detail.contentBlocks, true)
       detail.title = stringValue(objectValue(raw.record).title) || reference.title
       return detail
@@ -7221,11 +7321,11 @@ nextPublic = next
     return results
   }
 
-  async projectChatRecallSender(payload: Record<string, unknown>, source: ArkmeSourceRefPayload, session: ArkmeSessionCredentials) {
+  async projectChatRecallSender(payload: Record<string, unknown>, source: ArkmeSourceRefPayload, session: ArkmeSessionCredentials, signingKey?: string) {
     const senderUserId = recordOwnerId(payload.sender_user_id)
     return {
       senderName: this.timelineSenderName(payload, new Map()), isMe: payload.own === true,
-      ...(senderUserId ? { memberRef: await this.sealChatMemberRef(session.userId, source.ownerRef, senderUserId) } : {}),
+      ...(senderUserId ? { memberRef: await this.sealChatMemberRef(session.userId, source.ownerRef, senderUserId, signingKey) } : {}),
     }
   }
 
@@ -7321,7 +7421,7 @@ nextPublic = next
         ...(Number.isSafeInteger(Number(recordOwnerUserId))&&Number(recordOwnerUserId)>0?{excerptSource:{kind:'record' as const,record_uid:uid,owner_user_id:Number(recordOwnerUserId),...(relationUid?{chat_session_uid:source.ownerRef,relation_uid:relationUid}:{})}}:{}),
         ...(options.basicPresentation && recordOwnerUserId !== 0 ? { recordOwnerUserId } : {}),
         ...(relationUid === '' ? {} : {
-          timelineItemKey: await this.source.chatTimelineItemKey(session.userId, source.ownerRef, relationUid),
+          timelineItemKey: await this.source.chatTimelineItemKey(session.userId, source.ownerRef, relationUid, signingKey),
         }),
         ...(source.kind !== 'group_chat' || relationUid === '' || isMe ? {} : {
           messageRef: this.sealMessageRef(session.userId, source.ownerRef, relationUid, signingKey,audienceKey),
@@ -7526,7 +7626,11 @@ nextPublic = next
       ?? edge.parent_record_owner_user_id ?? edge.parentRecordOwnerUserId,
     )
     const mediaSource=source?.groupDelegation?{accessRef:source.groupDelegation.accessRef,chatSessionUid:source.ownerRef,relationUid:stringValue(previewRelation.rel_uid),recordOwnerUserId,recordUid:previewRecordUid,version:numberValue(previewPayload.version??previewRecord.version),audienceKey:audienceKey??''}:undefined
-    const contentBlocks = this.media.richContentBlocks(preview, viewerUserId,[],mediaSource)
+    const previewRelUid = stringValue(previewRelation.rel_uid ?? previewRelation.relUid).trim()
+    const mediaRefresh = !mediaSource && source?.ownerRef && previewRelUid !== '' && recordOwnerUserId !== 0
+      ? { kind: 'chat' as const, chatSessionUid: source.ownerRef, recordUid: previewRecordUid, recordOwnerUserId, relationUid: previewRelUid }
+      : undefined
+    const contentBlocks = this.media.richContentBlocks(preview, viewerUserId,[],mediaSource,mediaRefresh)
     const sequence = Math.trunc(numberValue(previewRelation.seq))
     const sendAtMillis = numberValue(previewRelation.attach_at ?? previewRelation.attachAt)
     return {
@@ -7569,6 +7673,7 @@ nextPublic = next
     viewerUserId: number,
     chatSessionUid: string,
     targetUserId: RecordOwnerId,
+    signingKey?: string,
   ): Promise<string> {
     const encoded = encodeOpaqueJson({
       version: 1,
@@ -7576,7 +7681,7 @@ nextPublic = next
       chatSessionUid,
       targetUserId,
     } satisfies ArkmeChatMemberRefPayload)
-    const signature = createHmac('sha256', await this.runtime.stateStore.uniqueCode()).update(encoded).digest('base64url')
+    const signature = createHmac('sha256', signingKey ?? await this.runtime.stateStore.uniqueCode()).update(encoded).digest('base64url')
     return `${CHAT_MEMBER_REF_PREFIX}.${encoded}.${signature}`
   }
 

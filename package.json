@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.70",
+  "version": "3.0.81",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.70 更新",
-      "summary": "修复说话人详情自动关闭并发布最新 dev 更新",
-      "publishedAt": "2026-11-18T12:40:49.431Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.70"
+      "title": "Arkme 插件 3.0.81 更新",
+      "summary": "Release v3.0.81: fix multi-computer offline test and directory-slot contract formatting",
+      "publishedAt": "2026-11-26T08:02:58.521Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.81"
     },
     "localHistory": {
       "version": 1
@@ -106,7 +106,10 @@
     "bundle": "node scripts/clean-bundle.mjs && tsdown && node scripts/build-local-session-profile.mjs && node scripts/verify-executable-entrypoints.mjs",
     "typecheck": "tsc --project tsconfig.json --noEmit",
     "test": "vitest run",
+    "start:web": "node lib/standalone-core.js --web --port 4173",
     "pack:runtime": "node scripts/build-runtime-artifact.mjs",
+    "pack:web": "node scripts/build-web-artifact.mjs",
+    "smoke:web": "node scripts/smoke-web-artifact.mjs",
     "verify:call-assets": "node scripts/verify-call-assets.mjs",
     "verify:windows-credential-helper": "node scripts/verify-windows-credential-helper.mjs",
     "prepare": "node scripts/prepare-build.mjs",

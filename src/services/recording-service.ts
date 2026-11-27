@@ -414,6 +414,28 @@ export class RecordingService {
     return { session, selection: { sessionId: first.sessionId, segments: selected.map(item => ({ childId: item.childId, asrItemIndex: item.asrItemIndex, transcriptSource: item.transcriptSource })) } }
   }
 
+  async recordingSnapshot(input: import('../recording-snapshot.js').RecordingSnapshotInput, save: boolean, signal?: AbortSignal): Promise<import('../recording-snapshot.js').RecordingSnapshot> {
+    signal?.throwIfAborted()
+    this.assertWorkbenchEnabled()
+    const session = await this.runtime.requireSession()
+    if (input.accountKey !== `${this.runtime.config.environment}:${session.userId}`) throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
+    let sessionId: string | undefined
+    if (input.sessionRef) sessionId = (await this.openRecordingImportSessionRef(input.sessionRef)).sessionId
+    else if (input.importRef) {
+      const ref = await this.openRecordingImportRef(input.importRef)
+      sessionId = (await this.runtime.stateStore.getRecordingImportJob(ref.userId, ref.jobId))?.sessionId
+    }
+    if (!sessionId) throw new ArkmePluginError('recording-snapshot-pending', '录音正在上传，请稍后重试', true, 409)
+    if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
+    const raw = await this.runtime.authenticatedAudioPost(save ? '/api/v1/audio/recording-snapshot' : '/api/v1/audio/get-recording-snapshot', {
+      session_id: sessionId,
+      ...(save && input.recording_device ? { recording_device: input.recording_device } : {}),
+      ...(save && input.upload_location ? { upload_location: input.upload_location } : {}),
+    }, session, signal, { bypassCache: true })
+    if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
+    return objectValue(raw) as import('../recording-snapshot.js').RecordingSnapshot
+  }
+
   async recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal): Promise<import('../recording-file-storage.js').RecordingFileStoragePage> {
     this.assertWorkbenchEnabled()
     return new RecordingFileStorageService(this.runtime, ref => this.openRecordingImportSessionRef(ref)).query(input, signal)
@@ -1937,7 +1959,7 @@ export class RecordingService {
     return await this.recordingImportStatus(importRef)
   }
 
-  async recordingImportList(signal?: AbortSignal, page?: { toMillis: number; limit: number; offset: number }): Promise<PublicRecordingImportCurrentSnapshot> {
+  async recordingImportList(signal?: AbortSignal, page?: { toMillis: number; limit: number; offset: number; includeLongRecordings?: boolean }): Promise<PublicRecordingImportCurrentSnapshot> {
     this.assertWorkbenchEnabled()
     if (page && (!Number.isSafeInteger(page.toMillis) || page.toMillis <= 0
       || !Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > RECORDING_IMPORT_HISTORY_MAX_PAGE_SIZE
@@ -1958,11 +1980,12 @@ export class RecordingService {
     try {
       const ownerPage = await this.recordingImportOwnerGateway.listOwnerTasks({
         viewerUserId: session.userId,
+        ...(page?.includeLongRecordings ? { includeLongRecordings: true } : {}),
         scope: 'active', toMillis: page?.toMillis ?? Date.now(), limit: page?.limit ?? RECORDING_IMPORT_VISIBLE_LIMIT, offset: page?.offset ?? 0,
         ...(signal === undefined ? {} : { signal }),
       })
       activeOwnerTasks = ownerPage.tasks
-      if (page) owner = { state: 'available', hasMore: ownerPage.hasMore, nextOffset: page.offset + ownerPage.tasks.length }
+      if (page) owner = { state: 'available', hasMore: ownerPage.hasMore, nextOffset: ownerPage.nextOffset ?? page.offset + ownerPage.tasks.length }
     } catch (error) {
       if (signal?.aborted === true
         || recordingImportErrorCode(error) === 'recording-import-account-mismatch') throw error
@@ -2017,6 +2040,7 @@ export class RecordingService {
   }
 
   async recordingImportHistory(input: {
+    includeLongRecordings?: boolean
     toMillis: number
     limit: number
     offset: number
@@ -2033,6 +2057,7 @@ export class RecordingService {
     }
     const page = await this.recordingImportOwnerGateway.listOwnerTasks({
       viewerUserId: session.userId,
+      ...(input.includeLongRecordings ? { includeLongRecordings: true } : {}),
       scope: 'completed', toMillis, limit, offset,
       ...(signal === undefined ? {} : { signal }),
     })
@@ -2055,6 +2080,7 @@ export class RecordingService {
       ...(page.total === undefined ? {} : { total: page.total }),
       offset,
       hasMore: page.hasMore,
+      ...(page.nextOffset === undefined ? {} : { nextOffset: page.nextOffset }),
     }
   }
 
@@ -2176,39 +2202,54 @@ export class RecordingService {
   }
 
   private async prepareImportTask(job: RecordingImportJob, signal?: AbortSignal): Promise<void> {
+    if (this.importDisposed || signal?.aborted) return
     if (['accepted', 'cancelled'].includes(job.phase)) return
     if ((job.batch && (recordingImportDeadline(job.batch.batchId) ?? 0) <= Date.now()) || job.createdAtMillis < Date.now() - 30 * 86400_000) return
     if (!job.clientTaskId) {
       job.clientTaskId = recordingImportBatchID(job.createdAtMillis)
       await this.runtime.stateStore.putRecordingImportJob(job.userId, job)
+      if (this.importDisposed || signal?.aborted) return
     }
     if (!this.runtime.stateStore.importTasks) return
     const known = (await this.runtime.stateStore.importTasks(`${this.runtime.config.environment}:${job.userId}`))[job.clientTaskId]
+    if (this.importDisposed || signal?.aborted) return
     try {
       const result = known?.registered ? { registered: true } : await this.registerRecordingImportTasks([known ?? { task_id: job.clientTaskId, file_name: job.fileName, file_size: job.fileSize,
         start_at: job.startAtMillis, duration_ms: job.durationMillis, belong_user_id: job.belongUserId,
         ...(job.batch ? { batch_id: job.batch.batchId } : {}), item_index: job.batch?.itemIndex ?? 0, item_count: job.batch?.itemCount ?? 1 }], job.userId, signal)
+      if (this.importDisposed || signal?.aborted) return
       if (result.registered && job.sessionId) {
         const session = await this.requireRecordingImportSession(job.userId)
+        if (this.importDisposed || signal?.aborted) return
         await this.runtime.authenticatedAudioPost('/api/v1/audio/import-tasks/bind', { task_id: job.clientTaskId, session_id: job.sessionId }, session, signal)
       }
     } catch (error) { throw error }
   }
 
-  async resumeRecordingImports(): Promise<void> {
-    if (this.runtime.config.recordingWorkbenchEnabled === false) return
+  async resumeRecordingImports(signal?: AbortSignal): Promise<void> {
+    if (this.importDisposed || signal?.aborted || this.runtime.config.recordingWorkbenchEnabled === false) return
     const session = await this.runtime.requireSession()
+    if (this.importDisposed || signal?.aborted) return
+    // Capture the account-scoped sync signal AFTER requireSession() so first-time
+    // accountScope initialization (which calls stopTaskSync()) does not abort cold-start recovery,
+    // while subsequent account switches or dispose() still fence the rest of this run.
+    const syncSignal = this.taskSyncAbort.signal
+    const effectiveSignal = signal ? AbortSignal.any([signal, syncSignal]) : syncSignal
     if (this.runtime.stateStore.importTasks) {
       const tasks = await this.runtime.stateStore.importTasks(`${this.runtime.config.environment}:${session.userId}`)
+      if (this.importDisposed || effectiveSignal.aborted) return
       if (Object.keys(tasks).length) {
         this.taskOutbox(session.userId)
-        void this.syncImportTasks(session.userId, this.taskSyncAbort.signal, true).catch(() => undefined)
+        void this.syncImportTasks(session.userId, syncSignal, true).catch(() => undefined)
       }
     }
     const jobs = await this.runtime.stateStore.listRecordingImportJobs(session.userId)
+    if (this.importDisposed || effectiveSignal.aborted) return
     for (const job of [...jobs].sort((a, b) => a.createdAtMillis - b.createdAtMillis)) {
+      if (this.importDisposed || effectiveSignal.aborted) return
       if (job.createdAtMillis < Date.now() - 30 * 86400_000 || (job.clientTaskId && (recordingImportDeadline(job.clientTaskId) ?? 0) <= Date.now())) continue
-      try { await this.prepareImportTask(job) } catch { continue }
+      try { await this.prepareImportTask(job, effectiveSignal) } catch { continue }
+      if (this.importDisposed || effectiveSignal.aborted) return
       if (['prepared', 'uploading', 'finalizing'].includes(job.phase)) this.runRecordingImport(job)
       else this.scheduleRecordingImportRetry(job)
     }

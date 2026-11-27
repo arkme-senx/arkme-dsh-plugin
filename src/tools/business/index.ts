@@ -33,10 +33,12 @@ import { privateInteractionSummaryToolModule, privateInteractionsQueryToolModule
 import { archiveToolModules } from './conversation/archive.js'
 import { memberPageToolModules } from './conversation/member-pages.js'
 import { arkoToolModules } from './arko/index.js'
+import { memoryToolModules } from './memory/index.js'
 import { readReactionsToolModule, writeReactionsToolModule } from './conversation/reactions.js'
 import { botToolModules } from './bots/index.js'
 import { callHistoryToolModules } from './calls/index.js'
 import { recordCalendarToolModules } from './calendar/index.js'
+import { arrangementToolModules } from './arrangements/create.js'
 import type { ArkmeToolModule } from '../contract/module.js'
 import { accountBusinessToolModules } from './account/index.js'
 import { listSourcesToolModule, pinBotDirectoryToolModule } from './conversation/list-sources.js'
@@ -48,6 +50,7 @@ import { copyLinkExtendToolModule } from './conversation/copy-link-extend.js'
 import { messageReadReceiptToolModules } from './conversation/read-receipts.js'
 import { personRecordsToolModule, sourceMemberRecordsToolModule, sourceMembersToolModule } from './conversation/member-records.js'
 import { reportMessageToolModule } from './conversation/report-message.js'
+import { recallPolicyToolModules } from './conversation/recall-policy.js'
 import { chatMessageActionToolModule, withdrawMessageToolModule } from './conversation/withdraw-message.js'
 import { relatedRecordingsToolModule } from './conversation/related-recordings.js'
 import { sharedRecordingDetailToolModule } from './conversation/shared-recording-detail.js'
@@ -107,9 +110,11 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   ...contactToolModules,
   ...groupToolModules,
   ...arkoToolModules,
+  ...memoryToolModules,
   searchRecordsToolModule,
   ...recordCalendarToolModules,
   dayReviewReadTool, dayReviewWriteTool,
+  ...arrangementToolModules,
   listImagesToolModule,
   createRecordToolModule,
   reeditRecordToolModule,
@@ -152,6 +157,7 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   reportMessageToolModule,
   withdrawMessageToolModule,
   chatMessageActionToolModule,
+  ...recallPolicyToolModules,
   relatedRecordingsToolModule,
   sharedRecordingDetailToolModule,
   ...userBanToolModules,

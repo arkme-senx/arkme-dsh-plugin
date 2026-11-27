@@ -20,7 +20,7 @@ export function fileSendPolicy(accountKey: string): Promise<ArkmeFilePolicy | un
   return result
 }
 
-/** Sending reads only a known capability; legacy negotiation happens before composition. */
+/** A missing snapshot leaves support unknown until the shared Host probe resolves. */
 export function fileSendPolicySnapshot(accountKey: string, advertised?: ArkmeFilePolicy): ArkmeFilePolicy | undefined {
   return advertised ?? (filePolicy?.accountKey === accountKey ? filePolicy.value : undefined)
 }

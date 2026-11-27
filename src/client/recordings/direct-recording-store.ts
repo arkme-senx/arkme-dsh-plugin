@@ -1,3 +1,5 @@
+import type { RecordingDevice } from '../../recording-snapshot.js'
+import { recordingDeviceSnapshot } from './recording-snapshot-outbox.js'
 import { lockMicrophone as lockDirectRecording } from '../microphone-lock.js'
 import { tr } from '../locale.js'
 import type { ArkmeMembership } from '../../types.js'
@@ -28,6 +30,7 @@ export interface DirectRecordingSnapshot {
 }
 export interface DirectRecordingDependencies {
   journal: MicrophoneJournal
+  device?(): Promise<RecordingDevice>
   capture(options: MicrophoneCaptureOptions): Promise<MicrophoneCapture>
   membership(userId: number, signal: AbortSignal): Promise<ArkmeMembership>
   upload: typeof uploadArkmeRecording
@@ -123,6 +126,8 @@ export class DirectRecordingStore {
       if (member.userId !== account.userId) throw new Error('账号已变化，请重新开始录音')
       const maxMillis = directRecordingLimit(member, this.deps.now())
       this.publish({ maxMillis })
+      const device = await this.deps.device?.().catch(() => recordingDeviceSnapshot()) ?? recordingDeviceSnapshot()
+      if (!this.valid(generation) || signal.aborted) return
       const current = session
       current.capture = await this.deps.capture({
         signal, maxMillis,
@@ -130,7 +135,7 @@ export class DirectRecordingStore {
           if (!this.valid(generation)) throw new Error('账号已切换，未开始录音')
           const startedAt = this.deps.now(); const id = this.deps.id()
           const stamp = new Date(startedAt).toLocaleString('sv-SE').replace(/[^0-9]/g, '')
-          const record: LocalMicrophoneRecording = { id, accountKey: account.key, userId: account.userId, startedAt, sampleRate, bytes: 0, chunks: 0, finished: false, fileName: `即我录音-${stamp}-${id.slice(0, 8)}.wav` }
+          const record: LocalMicrophoneRecording = { recordingDevice: { ...device }, id, accountKey: account.key, userId: account.userId, startedAt, sampleRate, bytes: 0, chunks: 0, finished: false, fileName: `即我录音-${stamp}-${id.slice(0, 8)}.wav` }
           await this.deps.journal.create(record); current.record = record
           if (!this.valid(generation)) throw new Error('账号已切换，未开始录音')
           this.publish({ startedAt, recordingId: id })
@@ -241,7 +246,7 @@ export class DirectRecordingStore {
       if (!this.valid(generation)) return
       // Sending the captured user id (never 0) lets the host reject account changes.
       await this.deps.upload(account.importPath, file, record.startedAt, account.userId, {
-        signal, recordingKind: 1, ...(record.strategy === undefined ? {} : { strategy: record.strategy }),
+        signal, recordingKind: 1, ...(record.recordingDevice ? { recordingDevice: record.recordingDevice } : {}), ...(record.strategy === undefined ? {} : { strategy: record.strategy }),
         onProgress: progress => { if (this.valid(generation)) this.publish({ progress: progress.totalBytes ? progress.uploadedBytes / progress.totalBytes : 0 }) },
       })
       // Host accepted and durably owns the file/upload job; safe to clear this browser's copy.
@@ -268,6 +273,11 @@ export class DirectRecordingStore {
 }
 
 export const directRecordingStore = new DirectRecordingStore({
+  device: async () => {
+    // A remote browser must never label its recording with the upload server's name.
+    if (typeof location === 'undefined' || !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) return recordingDeviceSnapshot()
+    return callArkme<RecordingDevice>('recordings.device.get', {}, AbortSignal.timeout(1_500))
+  },
   journal: new IndexedMicrophoneJournal(), capture: captureMicrophone,
   membership: (userId, signal) => callArkme<ArkmeMembership>('membership.current', { expectedUserId: userId }, signal),
   upload: (...args) => uploadArkmeRecording(...args), lock: lockDirectRecording, now: () => Date.now(), id: () => crypto.randomUUID(),

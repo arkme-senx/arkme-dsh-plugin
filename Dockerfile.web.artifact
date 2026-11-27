@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1.7
+# Ops Dockerfile for building the Arkme Web BFF image from a pre-built OSS artifact
+# (arkme-web-<version>.tar.gz). No TypeScript/frontend compilation required.
+
+FROM node:24-bookworm-slim
+WORKDIR /app
+RUN corepack enable
+
+RUN mkdir -p /var/lib/arkme-web \
+  && chown -R node:node /var/lib/arkme-web
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml cordis.patch.yml ./
+COPY scripts ./scripts
+RUN ARKME_SKIP_PREPARE_BUILD=true pnpm install --prod --frozen-lockfile
+
+COPY lib ./lib
+COPY assets ./assets
+
+# Fail-fast build-time smoke check ensuring every static import of standalone-core resolves cleanly.
+RUN node -e "import('./lib/standalone-core.js').then(m => { if (typeof m.startArkmeStandaloneCore !== 'function') process.exit(1) })"
+
+ENV NODE_ENV=production \
+    PORT=3000 \
+    ARKME_CORE_HOST=0.0.0.0 \
+    ARKME_CORE_ENV=prod \
+    ARKME_WEB_MODE=1 \
+    ARKME_WEB_SECURE_COOKIES=1 \
+    ARKME_STATE_DIR=/var/lib/arkme-web
+
+USER node
+EXPOSE 3000
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD node -e "const port = (process.env.ARKME_CORE_PORT || '').trim() || (process.env.PORT || '').trim() || '3000'; fetch('http://127.0.0.1:' + port + '/arkme-standalone/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "lib/standalone-core.js", "--web", "--host", "0.0.0.0", "--secure-cookies"]

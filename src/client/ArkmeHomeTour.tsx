@@ -7,12 +7,13 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 import { createPortal } from 'react-dom'
 import type { ArkmeAuthSnapshot } from '../types.js'
 import { arkmeHomeTourSession, type ArkmeHomeTourSession } from './home-tour-session.js'
+import { harnessConversationName } from './conversation-header-layout.js'
 
 // NodeNext sees the package's CommonJS wrapper; browser bundlers unwrap its default export.
 const Tour = TourModule.default ?? TourModule
 
 const directorySteps = [
-  { id: 'harness', title: 'DeepSeek Harness', description: '使用原生 AI 工作台，与模型对话、处理任务和编写代码。' },
+  { id: 'harness', get title() { return harnessConversationName() }, description: '在这台电脑上工作的 Arko，可以处理文件、任务和代码。' },
   { id: 'arko', title: 'Arko', description: '你的个人 AI 助手，可以结合记录回答问题，帮你整理信息。' },
   { id: 'send-to-self', get title() { return tr("发给自己") }, description: '随手保存文字、图片和文件，把想法与重要内容留给自己。' },
   { id: 'official-author', get title() { return tr("联系作者") }, description: '遇到问题或有使用建议，可以在这里直接联系作者。' },
@@ -30,7 +31,7 @@ const navigationSteps = [
 const allSteps = [...directorySteps, ...navigationSteps] as const
 type HomeTourStep = (typeof allSteps)[number]
 type HomeTourStepId = HomeTourStep['id']
-const mandatoryDirectoryIds = ['harness', 'arko', 'send-to-self'] as const satisfies readonly HomeTourStepId[]
+const mandatoryDirectoryIds = ['send-to-self'] as const satisfies readonly HomeTourStepId[]
 const navigationIds = navigationSteps.map(step => step.id)
 const stepById = new Map<HomeTourStepId, HomeTourStep>(allSteps.map(step => [step.id, step]))
 
@@ -441,10 +442,12 @@ export function ArkmeHomeTour({ auth, blocked, routeActive, notificationRevision
         return
       }
       if (startedStepIds === undefined) {
-        const hasAuthor = targetWithin(context.directory, 'official-author') !== undefined
-        const nextStepIds = allSteps.filter(step => step.id !== 'official-author' || hasAuthor).map(step => step.id)
+        const nextStepIds = allSteps
+          .filter(step => navigationIds.includes(step.id as (typeof navigationIds)[number])
+            || targetWithin(context.directory, step.id) !== undefined)
+          .map(step => step.id)
         const targets = resolveTargets(context, nextStepIds)
-        if (targets === undefined) { initialStability = undefined; return }
+        if (targets === undefined || nextStepIds.length === 0) { initialStability = undefined; return }
         const nextStability = stabilitySample(context, nextStepIds, targets)
         if (!sameStabilitySample(initialStability, nextStability)) {
           initialStability = nextStability
@@ -454,13 +457,14 @@ export function ArkmeHomeTour({ auth, blocked, routeActive, notificationRevision
         if (!session.tryStart(accountKey)) { stop('session-denied'); return }
         trace('started', { accountKey, steps: nextStepIds, visibility: document.visibilityState })
         startedStepIds = nextStepIds
+        const firstStepId = nextStepIds[0]!
         returnFocusTo = document.activeElement instanceof HTMLElement ? document.activeElement : null
         document.body.setAttribute('data-arkme-home-tour-running', 'true')
         scrollTargetWithinOwner(targets[0]!)
         setPlacement(preferredPlacement(targets[0]!))
-        measure('harness', targets[0]!)
+        measure(firstStepId, targets[0]!)
         restoreFocus.current = false
-        setCurrentStepId('harness')
+        setCurrentStepId(firstStepId)
         setActive({ accountKey, stepIds: nextStepIds, targets, returnFocusTo })
         return
       }

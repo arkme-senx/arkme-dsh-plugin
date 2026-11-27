@@ -1,0 +1,109 @@
+.arkme-account-dialog.arkme-external-ai-dialog {
+  --ai-ink: light-dark(#212121, #ededed);
+  --ai-muted: light-dark(#656565, #b6b6b6);
+  --ai-paper: light-dark(#fff, #202020);
+  --ai-surface: light-dark(#f5f5f5, #2a2a2a);
+  --ai-line: light-dark(#e8e8e8, #383838);
+  --ai-on-ink: light-dark(#fff, #202020);
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  width: min(490px, calc(100vw - 36px));
+  color: var(--ai-ink);
+  background: var(--ai-paper);
+  border-color: var(--ai-line);
+}
+.arkme-external-ai-dialog::backdrop { background: #14141455; }
+.arkme-external-ai-dialog > header {
+  height: auto; min-height: 0; padding: 19px 22px 14px;
+  align-items: flex-start; gap: 12px; border-color: var(--ai-line);
+}
+.arkme-external-ai-dialog[data-view="workbuddy"] > header { border-bottom: 0; }
+.arkme-external-ai-dialog > header h3 { font-size: 20px; line-height: 27px; }
+.arkme-external-ai-dialog > header p {
+  margin: 3px 0 0; color: var(--ai-muted); font-size: 12px;
+}
+.arkme-external-ai-dialog > header .arkme-external-ai-close {
+  border: 0; border-radius: 8px; background: transparent; color: var(--ai-muted); font-size: 21px;
+}
+.arkme-external-ai-dialog > header .arkme-external-ai-close:hover { background: var(--ai-surface); }
+.arkme-external-ai-dialog button { cursor: pointer; }
+.arkme-external-ai-dialog button:disabled { cursor: default; opacity: .5; }
+.arkme-external-ai-dialog :is(button, a, summary):focus-visible { outline: 2px solid var(--ai-ink); outline-offset: 2px; }
+.arkme-external-ai-body { display: grid; gap: 12px; padding: 13px 22px 17px; font-size: 13px; }
+.arkme-external-ai-body p { margin: 0; }
+.arkme-external-ai-body a { color: inherit; text-underline-offset: 3px; }
+.arkme-external-ai-dialog .arkme-external-ai-label {
+  margin: 12px 0 2px; padding-top: 8px; border-top: 1px solid var(--ai-line);
+  color: var(--ai-muted); font-size: 12px; font-weight: 500;
+}
+.arkme-external-ai-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; min-height: 47px; }
+.arkme-external-ai-row > div, .arkme-external-ai-row time { flex: 1; min-width: 0; }
+.arkme-external-ai-row strong { font-weight: 580; }
+.arkme-external-ai-row small { color: var(--ai-muted); white-space: nowrap; }
+.arkme-external-ai-icon {
+  display: grid; place-items: center; width: 28px; height: 28px; flex: none;
+  border-radius: 7px; background: var(--ai-surface); font-size: 12px; font-weight: 650;
+}
+img.arkme-external-ai-icon { object-fit: contain; background: transparent; }
+.arkme-external-ai-dialog :is(.arkme-external-ai-row, .arkme-external-ai-actions) button,
+.arkme-external-ai-dialog a.arkme-external-ai-primary {
+  display: inline-flex; align-items: center; min-height: 30px; padding: 5px 10px;
+  border: 1px solid var(--ai-line); border-radius: 7px; color: var(--ai-ink);
+  background: var(--ai-paper); font: inherit; font-weight: 550; white-space: nowrap; text-decoration: none;
+}
+.arkme-external-ai-dialog :is(button.arkme-external-ai-primary, a.arkme-external-ai-primary) {
+  border-color: var(--ai-ink); background: var(--ai-ink); color: var(--ai-on-ink);
+}
+.arkme-external-ai-dialog :is(button.arkme-external-ai-primary, a.arkme-external-ai-primary):hover { opacity: .85; }
+.arkme-external-ai-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 9px;
+}
+.arkme-external-ai-actions > a:not(.arkme-external-ai-primary) { color: var(--ai-muted); }
+.arkme-external-ai-setup { display: grid; gap: 11px; }
+.arkme-external-ai-setup ol { margin: 0; padding-inline-start: 20px; }
+.arkme-external-ai-setup li + li { margin-top: 4px; }
+.arkme-external-ai-setup code { padding: 9px 11px; border-radius: 8px; background: var(--ai-surface); overflow-wrap: anywhere; user-select: text; }
+.arkme-external-ai-dialog details { color: var(--ai-muted); }
+.arkme-external-ai-dialog summary { cursor: pointer; }
+.arkme-external-ai-dialog details p { margin: 5px 0; }
+.arkme-external-ai-grant-toggle {
+  display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 10px;
+  border: 0; border-radius: 10px; background: var(--ai-surface); color: inherit;
+  font: inherit; text-align: start; padding: 12px 14px;
+}
+.arkme-external-ai-grant-toggle:hover { background: var(--ai-line); }
+.arkme-external-ai-grant-summary { display: grid; gap: 3px; }
+.arkme-external-ai-grant-heading { display: flex; align-items: center; gap: 8px; }
+.arkme-external-ai-grant-heading strong { font-weight: 650; }
+.arkme-external-ai-grant-heading small {
+  min-width: 19px; padding: 1px 4px; border-radius: 5px; text-align: center;
+  background: var(--ai-line); color: var(--ai-muted); font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.arkme-external-ai-grant-date { color: var(--ai-muted); font-size: 12px; }
+.arkme-external-ai-grant-caret { flex: none; color: var(--ai-muted); }
+.arkme-external-ai-grant-toggle[aria-expanded="true"] .arkme-external-ai-grant-caret { transform: rotate(180deg); }
+.arkme-external-ai-grants .arkme-external-ai-row { min-height: 39px; padding: 5px 14px; border-bottom: 1px solid var(--ai-line); }
+.arkme-external-ai-grants .arkme-external-ai-row:last-child { border-bottom: 0; }
+.arkme-external-ai-dialog .arkme-external-ai-grants .arkme-external-ai-row button {
+  border-color: transparent; background: transparent; color: var(--ai-muted); font-size: 12px; font-weight: 400;
+}
+.arkme-external-ai-dialog .arkme-external-ai-grants .arkme-external-ai-row button:hover { background: var(--ai-surface); color: var(--ai-ink); }
+.arkme-external-ai-grants time { color: var(--ai-muted); font-variant-numeric: tabular-nums; }
+.arkme-external-ai-dialog > footer {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 18px; border-top: 1px solid var(--ai-line);
+}
+.arkme-external-ai-dialog > footer > span { flex: 1; }
+.arkme-external-ai-dialog > footer > button {
+  border: 0; background: transparent; color: var(--ai-muted); font-size: 12px; padding: 4px;
+}
+.arkme-external-ai-error, .arkme-external-ai-feedback { color: var(--ai-muted); font-size: 12px; }
+
+.arkme-external-ai-connected-notice {
+  display: flex; align-items: center; gap: 7px; padding: 8px 10px; border-radius: 8px;
+  background: var(--ai-surface); color: var(--ai-ink);
+}
+.arkme-external-ai-row[data-workbuddy-grant-target] {
+  border-radius: 7px; background: var(--ai-surface);
+}

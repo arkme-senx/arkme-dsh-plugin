@@ -32,7 +32,7 @@ import { callArkme } from './api.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { ArkmePersonalDayCalendar } from './ArkmePersonalDayCalendar.js'
 import { arkmeAuthStore } from './auth-store.js'
-import { arkmeAppUpdateStore, hasPendingAppUpdate } from './app-update-store.js'
+import { arkmeAppUpdateStore, hasPendingDesktopUpdate } from './app-update-store.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { ARKME_NAVIGATION_WIDTH, ARKME_PROFILE_AVATAR_SIZE } from './arkme-layout.js'
@@ -41,6 +41,8 @@ import { directRecordingStore } from './recordings/direct-recording-store.js'
 import { ArkmeRecordingNavigationHint } from './recordings/ArkmeRecordingNavigationHint.js'
 import { useRecordingBreathStyle } from './recordings/recording-breath.js'
 import { useArkmeNavigationTooltip } from './ArkmeNavigationTooltip.js'
+import { arkoWorkroomsStore } from './arko-workrooms-store.js'
+import { useHarnessActivity } from './use-harness-activity.js'
 
 export interface ArkmeProductNavigationProps {
   compact: boolean
@@ -175,6 +177,13 @@ export function ArkmeProductNavigation({
   const [membershipOpenScope, setMembershipOpenScope] = useState<string>()
   const memberUserId = authState.auth?.status === 'authenticated' ? authState.auth.userId : undefined
   const memberScope = authState.auth?.status === 'authenticated' ? `${authState.auth.environment}:${memberUserId}` : undefined
+  const harnessActivity = useHarnessActivity(locked || hidden ? undefined : memberScope)
+  const arkoWorkrooms = useSyncExternalStore(arkoWorkroomsStore.subscribe, arkoWorkroomsStore.getSnapshot, arkoWorkroomsStore.getSnapshot)
+  const cloudWorkroomSummary = !locked && !hidden && memberScope !== undefined && arkoWorkrooms.accountKey === memberScope
+    ? arkoWorkrooms.cloudSummary
+    : undefined
+  const hasPendingHarnessTask = (harnessActivity?.pending.length ?? 0) > 0 || (cloudWorkroomSummary?.waitingUserCount ?? 0) > 0
+  const hasRunningHarnessTask = (harnessActivity?.running.length ?? 0) > 0 || (cloudWorkroomSummary?.runningCount ?? 0) > 0
   const recording = useSyncExternalStore(directRecordingStore.subscribe, directRecordingStore.getSnapshot, directRecordingStore.getSnapshot)
   const isRecording = !locked && !hidden && memberScope !== undefined
     && recording.accountKey === memberScope && recording.phase === 'recording'
@@ -244,12 +253,12 @@ export function ArkmeProductNavigation({
     : ui.mode === 'world' ? 'world'
     : ui.mode === 'explore' || ui.mode === 'statistics' ? 'explore'
     : ui.mode === 'calls' ? 'calls'
-    : ui.mode === 'recordings' || ui.mode === 'recognized-speakers' || ui.mode === 'voiceprint' ? 'recordings'
+    : ui.mode === 'recordings' || ui.mode === 'recording-favorites' || ui.mode === 'recognized-speakers' || ui.mode === 'voiceprint' ? 'recordings'
       : ui.mode === 'source' && ui.productMode === 'contacts' ? 'contacts' : 'conversations'
   // Utility pages also highlight Conversations, but hide its directory/header.
   // Only relinquish the native fallback when the adapted conversation UI is active.
   const conversationDragActive = !hidden && !locked && activeId === 'conversations'
-    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'harness' || ui.mode === 'codex')
+    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'arko-home' || ui.mode === 'harness' || ui.mode === 'codex')
   const windowDragMode = conversationDragActive ? 'conversation'
     : !hidden && !locked && activeId === 'extensions' ? 'marketplace' : 'fallback'
   const conversationUnreadCount = authState.auth?.status === 'authenticated'
@@ -279,7 +288,7 @@ export function ArkmeProductNavigation({
     else if (id === 'explore') arkmeUi.showExplore('profile')
     else if (id === 'calendar') arkmeUi.showCalendar()
     else if (id === 'arrangements') arkmeUi.showArrangements()
-    else arkmeUi.showConversations()
+    else arkmeUi.activateConversationsTab()
   }
 
   return <nav
@@ -315,8 +324,11 @@ export function ArkmeProductNavigation({
         if (item.id === 'explore') return <ExploreNavigation key={item.id} active={active} current={ui.mode === 'statistics' ? 'statistics' : ui.exploreModule} locked={locked} compact={compact} style={{...styles.button, ...(compact ? styles.compactButton : {}), ...(active ? styles.activeButton : {})}} />
         const showsUnread = item.id === 'conversations' && conversationUnreadCount > 0
         const showsRecording = item.id === 'recordings' && isRecording
+        const showsHarnessPulse = item.id === 'conversations' && !locked && (hasPendingHarnessTask || hasRunningHarnessTask)
+        const conversationsCanReturnHome = active && arkmeUi.isEscapableToArkoHome()
         const hint = item.id === 'conversations' && !locked
-          ? `${item.label}\n${tr("双击定位下一个未读对话")}（Shift+Enter）` : item.label
+          ? `${item.label}${conversationsCanReturnHome ? `\n${tr('点击回到 Arko 首页')}` : ` · ${tr('Arko 首页')}`}${showsUnread ? `\n${tr('点击红点或 Shift+Enter 定位下一个未读对话')}` : ''}`
+          : item.label
         return <button data-arkme-feedback="neutral"
           key={item.id}
           ref={item.id === 'recordings' ? recordingButtonRef : undefined}
@@ -334,7 +346,19 @@ export function ArkmeProductNavigation({
             ...(active ? styles.activeButton : {}),
             ...(showsRecording ? recordingBreathStyle : {}),
           }}
-          onClick={() => { void socialAccessStore.refreshIfStale(); navigationHint.hide(); setRecordingHintOpen(false); activate(item.id) }}
+          onClick={event => {
+            void socialAccessStore.refreshIfStale()
+            navigationHint.hide()
+            setRecordingHintOpen(false)
+            if (item.id === 'conversations' && !locked
+              && typeof Element !== 'undefined'
+              && event?.target instanceof Element
+              && event.target.closest('[data-arkme-unread-indicator]') !== null) {
+              arkmeUi.locateNextUnreadConversation()
+              return
+            }
+            activate(item.id)
+          }}
           onMouseEnter={event => {
             if (showsRecording) { navigationHint.hide(); setRecordingHintOpen(navigationHint.canHover(event.currentTarget)) }
             else navigationHint.show(event.currentTarget, item.id, hint)
@@ -349,8 +373,7 @@ export function ArkmeProductNavigation({
             else navigationHint.show(event.currentTarget, item.id, hint, true)
           }}
           onBlur={() => { navigationHint.hide(); setRecordingHintOpen(false) }}
-          onDoubleClick={item.id === 'conversations' && !locked ? () => { arkmeUi.locateNextUnreadConversation() } : undefined}
-          title={compact && item.id === 'conversations' && !locked ? '双击定位下一个未读对话（Shift+Enter）' : undefined}
+          title={compact && item.id === 'conversations' && !locked ? tr('点击回到 Arko 首页（Shift+Enter 定位下一条未读）') : undefined}
           aria-keyshortcuts={item.id === 'conversations' && !locked ? 'Shift+Enter' : undefined}
           onKeyDown={event => {
             if (item.id === 'recordings' && event.key === 'Escape') setRecordingHintOpen(false)
@@ -366,11 +389,20 @@ export function ArkmeProductNavigation({
             {showsRecording && <span data-arkme-recording-indicator data-arkme-recording-breath="dot" aria-hidden style={{
               position: 'absolute', top: -3, right: -5, width: 7, height: 7, borderRadius: '50%', background: theme.danger,
             }} />}
+            {showsHarnessPulse && <span
+              data-arkme-harness-nav-indicator={hasPendingHarnessTask ? 'pending' : 'running'}
+              aria-hidden
+              style={{
+                position: 'absolute', bottom: -3, left: -5, width: 7, height: 7, borderRadius: '50%',
+                background: hasPendingHarnessTask ? '#f57c00' : '#5686fe',
+                boxShadow: `0 0 0 2px ${theme.sidebar}`,
+              }}
+            />}
             {showsUnread && <span
               data-arkme-unread-indicator
               data-arkme-unread-count={conversationUnreadCount}
-              aria-hidden
-              style={styles.unreadIndicator}
+              title={tr('定位下一个未读对话')}
+              style={{ ...styles.unreadIndicator, cursor: 'pointer' }}
             >{conversationUnreadLabel}</span>}
           </span>
           {compact && <span style={styles.label}>{showsRecording ? tr("录音中") : item.label}</span>}
@@ -414,7 +446,7 @@ export function ArkmeProductNavigation({
             <button data-arkme-feedback="neutral" type="button" onClick={() => { setProfileOpen(false); arkmeUi.openDshSettings() }}><GearSix size={19} /><span><strong>{tr("设置")}</strong></span><CaretRight size={15} /></button>
           </div>
         </div>, document.body)}
-        {hasPendingAppUpdate(appUpdate.status) && <button
+        {hasPendingDesktopUpdate(appUpdate) && <button
           type="button"
           aria-label={tr('版本更新')}
           aria-describedby={navigationHint.describedBy('app-update')}

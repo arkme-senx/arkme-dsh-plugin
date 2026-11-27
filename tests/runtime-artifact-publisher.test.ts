@@ -356,4 +356,159 @@ describe('runtime artifact publisher', () => {
     expect(logs.join(' ')).not.toContain(error.message)
   })
 
+  it('uploads sibling web tar.gz artifact, sends web_artifact on create, and surfaces web_deploy from activate', async () => {
+    const fixture = await artifactFixture()
+    const webDir = await mkdtemp(join(tmpdir(), 'arkme-web-publisher-'))
+    roots.push(webDir)
+    const webFile = `arkme-web-${fixture.version}.tar.gz`
+    const webBytes = Buffer.from('web-artifact-gzip-bytes')
+    const webSha256 = createHash('sha256').update(webBytes).digest('hex')
+    await writeFile(join(webDir, webFile), webBytes)
+    await writeFile(join(webDir, 'web-artifact-metadata.json'), JSON.stringify({
+      schemaVersion: 1,
+      component: 'arkme-web',
+      name: '@senguoyun/dsh-arkme',
+      version: fixture.version,
+      file: webFile,
+      sha256: webSha256,
+      size: webBytes.length,
+      unpackedSize: 200,
+      requiredEntries: ['package.json', 'pnpm-lock.yaml', 'cordis.patch.yml', 'lib/standalone-core.js', 'lib/standalone-shell.js'],
+    }))
+
+    const pluginKey = `app/arkme/test/plugin/${fixture.version}/${fixture.sha256}/${fixture.file}`
+    const webKey = `app/arkme/test/web/${fixture.version}/${webSha256}/${webFile}`
+    const responses = [
+      {
+        bucket: 'arkme-release-bucket',
+        upload_endpoint: 'https://oss-cn-hangzhou.aliyuncs.com',
+        object_key: pluginKey,
+        public_url: `https://d.jiwo.cc/${pluginKey}`,
+        credentials: { access_key_id: 'ak-plugin', access_key_secret: 'sk-plugin', security_token: 'tok-plugin' },
+      },
+      {
+        bucket: 'arkme-release-bucket',
+        upload_endpoint: 'https://oss-cn-hangzhou.aliyuncs.com',
+        object_key: webKey,
+        public_url: `https://d.jiwo.cc/${webKey}`,
+        credentials: { access_key_id: 'ak-web', access_key_secret: 'sk-web', security_token: 'tok-web' },
+      },
+      { version: { id: 'version-web-1', status: 'validating', harness_version_code_range: { min: 4, max: 9 } }, reused: false },
+      { id: 'version-web-1', status: 'ready', harness_version_code_range: { min: 4, max: 9 } },
+      { component: 'arkme-plugin', version_id: 'version-web-1', version_code: 10, already_current: false, web_deploy: { status: 'triggered', http_status: 201 } },
+    ]
+    const calls: Array<{ url: string; body: any }> = []
+    const uploads: Array<{ key: string; contentType: string }> = []
+    const masks: string[] = []
+    const logs: string[] = []
+
+    const result = await publishRuntimeArtifact({
+      artifactDirectory: fixture.root,
+      webArtifactDirectory: webDir,
+      backendBaseURL: 'https://backend.example.com',
+      secret: 'publisher-secret',
+      sourceSHA,
+      notes: 'plugin + web release',
+      harnessVersionCodeRange: { min: 4, max: 9 },
+    }, {
+      fetchImpl: async (url, init = {}) => {
+        calls.push({ url: String(url), body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined })
+        return new Response(JSON.stringify(responses.shift()), { status: 200 })
+      },
+      createOSSClient: () => ({
+        put: async (key, _filePath, uploadOptions) => {
+          uploads.push({ key, contentType: uploadOptions.headers['Content-Type'] })
+          return {}
+        },
+      }),
+      mask: value => masks.push(value),
+      sleep: async () => {},
+      log: message => logs.push(message),
+    })
+
+    expect(result.versionCode).toBe(10)
+    expect(result.webDeploy).toEqual({ status: 'triggered', http_status: 201 })
+    expect(calls.map(c => c.url)).toEqual([
+      'https://backend.example.com/api/public/v1/ci/arkme-plugin/runtime/upload-credentials',
+      'https://backend.example.com/api/public/v1/ci/arkme-plugin/runtime/upload-credentials',
+      'https://backend.example.com/api/public/v1/ci/arkme-plugin/runtime/versions',
+      'https://backend.example.com/api/public/v1/ci/arkme-plugin/runtime/versions/version-web-1',
+      'https://backend.example.com/api/public/v1/ci/arkme-plugin/runtime/versions/version-web-1/activate',
+    ])
+    expect(calls[1].body).toEqual({
+      artifact_kind: 'web',
+      version: fixture.version,
+      source_sha: sourceSHA,
+      file: webFile,
+      sha256: webSha256,
+      size: webBytes.length,
+    })
+    expect(calls[2].body.web_artifact).toEqual(calls[1].body)
+    expect(uploads).toEqual([
+      { key: pluginKey, contentType: 'application/zstd' },
+      { key: webKey, contentType: 'application/gzip' },
+    ])
+    expect(masks).toEqual(['ak-plugin', 'sk-plugin', 'tok-plugin', 'ak-web', 'sk-web', 'tok-web'])
+    expect(logs).toContain('web_deploy status=triggered http_status=201')
+  })
+
+  it('falls back to desktop-only release when an older backend rejects web upload-credentials with 400 invalid_request', async () => {
+    const fixture = await artifactFixture()
+    const webDir = await mkdtemp(join(tmpdir(), 'arkme-web-fallback-'))
+    roots.push(webDir)
+    const webFile = `arkme-web-${fixture.version}.tar.gz`
+    const webBytes = Buffer.from('web-artifact-gzip-bytes')
+    const webSha256 = createHash('sha256').update(webBytes).digest('hex')
+    await writeFile(join(webDir, webFile), webBytes)
+    await writeFile(join(webDir, 'web-artifact-metadata.json'), JSON.stringify({
+      schemaVersion: 1,
+      component: 'arkme-web',
+      name: '@senguoyun/dsh-arkme',
+      version: fixture.version,
+      file: webFile,
+      sha256: webSha256,
+      size: webBytes.length,
+      unpackedSize: 200,
+      requiredEntries: ['package.json', 'pnpm-lock.yaml', 'cordis.patch.yml', 'lib/standalone-core.js', 'lib/standalone-shell.js'],
+    }))
+
+    const pluginKey = `app/arkme/prod/plugin/${fixture.version}/${fixture.sha256}/${fixture.file}`
+    const calls: Array<{ url: string; body: any }> = []
+    let uploadCount = 0
+    const responses = [
+      new Response(JSON.stringify({
+        bucket: 'arkme-release-bucket',
+        upload_endpoint: 'https://oss-cn-hangzhou.aliyuncs.com',
+        object_key: pluginKey,
+        credentials: { access_key_id: 'ak', access_key_secret: 'sk', security_token: 'tok' },
+      }), { status: 200 }),
+      new Response(JSON.stringify({ error: 'invalid_request' }), { status: 400 }),
+      new Response(JSON.stringify({ version: { id: 'version-fallback', status: 'ready', harness_version_code_range: { min: 4, max: 9 } }, reused: false }), { status: 201 }),
+      new Response(JSON.stringify({ component: 'arkme-plugin', version_id: 'version-fallback', version_code: 11, already_current: false }), { status: 200 }),
+    ]
+
+    const result = await publishRuntimeArtifact({
+      artifactDirectory: fixture.root,
+      webArtifactDirectory: webDir,
+      backendBaseURL: 'https://backend.example.com',
+      secret: 'publisher-secret',
+      sourceSHA,
+      notes: 'prod release before backend upgrade',
+      harnessVersionCodeRange: { min: 4, max: 9 },
+    }, {
+      fetchImpl: async (url, init = {}) => {
+        calls.push({ url: String(url), body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined })
+        return responses.shift()!
+      },
+      createOSSClient: () => ({ put: async () => { uploadCount += 1; return {} } }),
+      mask: () => {},
+      sleep: async () => {},
+    })
+
+    expect(result.versionCode).toBe(11)
+    expect(result.webDeploy).toEqual({ status: 'skipped', error: 'backend_unsupported' })
+    expect(uploadCount).toBe(1)
+    expect(calls[2].body).not.toHaveProperty('web_artifact')
+  })
+
 })

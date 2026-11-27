@@ -1,0 +1,902 @@
+import { mkdirSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+
+export interface MiniAppTemplateOptions {
+  name: string
+  description: string
+  version?: string
+}
+
+/**
+ * Valid 1x1 green PNG placeholder icon (68 bytes) so generated templates pass
+ * `verifyMiniAppDirectory` out of the box right after `vite build`.
+ */
+export const MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+export const ARKME_MINIAPP_SKILL_MD = `---
+name: arkme-miniapp-developer
+description: 在 DSH 中为用户开发符合即我（Arkme）零外网安全规范与 iOS 15.5+ WebKit 运行标准的移动端小程序。
+---
+
+# 即我小程序开发硬约束
+
+你正在为即我（Arkme）移动端开发一个离线 H5 小程序。运行期完全禁网，你的代码必须 100% 遵守以下硬约束：
+
+1. **禁止自填权威 ID**：\`public/manifest.json\` 严禁写 \`id\` 或 \`extension_id\`（由发布服务分配小写字母/数字/连字符 ID）。
+2. **零外网与严格 CSP**：
+   - 严禁调用 \`XMLHttpRequest\`、\`WebSocket\`、\`sendBeacon\` 或 \`fetch('https://...')\`；仅允许 \`fetch('./assets/...')\` 读取本包内静态 JSON。
+   - 严禁引用任何外部 CDN、外链图片或外部字体，严禁打包中文字体文件，统一使用系统字体，单包 zip ≤ **2 MB**。
+   - 严禁 \`eval\`、\`new Function\`、HTML 内联 \`<script>\` 与 \`on*=\` 事件属性。
+   - SVG 图标禁止含 \`<script>\`、\`<foreignObject>\`、\`on*=\` 或外部 \`href\`。
+3. **SDK 调用与静态权限对齐规范**：
+   - 所有宿主能力必须通过 \`src/sdk/mp.ts\`（\`@arkme/miniapp-sdk\`）提供的具名字面量方法调用（如 \`queryArrangements\` / \`storageGet\` 或注入后的 \`window.mp.data.arrangement.query\`），**禁止动态拼接桥方法名字符串**（例如 \`'mp.' + domain\`），否则静态权限校验会漏检或导致线上拒权。
+   - 按需引入 tree-shakeable 方法，不要把未在 \`manifest.json\` 声明权限的方法打包进最终产物。
+4. **数据与存储规范**：
+   - iOS 容器使用 \`nonPersistent\`，严禁依赖 \`localStorage\` / \`cookie\` 持久化；必须使用 \`mp.storage.*\`（单值 ≤ 64 KB，SDK 自动按 ≤ 20 keys 且 ≤ 192 KiB 分片，总配额 1 MB / 500 keys）。
+   - 安排数据使用语义主键 \`arrangement_uid\`，支持 6 个操作（\`query\` / \`batchGet\` / \`create\` / \`update\` / \`transition\` / \`delete\`）。
+   - 更新必须带观察到的 \`version\` 处理 \`version_conflict\`；删除与 >5 条批量修改会触发原生确认，必须优雅处理 \`confirmation_rejected\`。
+   - 订阅 \`data.changed\` 事件，切回前台或主 App 变更时静默重查；遇到 \`rate_limited\` 由 SDK 按 \`meta.retry_after_ms\` 自动退避重试。
+5. **原生视觉与安全区**：使用 \`--arkme-*\` 主题变量（对齐 \`arkme.theme.v1\`），顶部标题交给原生壳（\`mp.ui.setTitle\`），底部操作栏适配 \`env(safe-area-inset-bottom)\`。
+6. **自愈交付与预览边界**：
+   - 每次改动后依次执行 \`tsc --noEmit\` → \`vite build\` → \`npm run verify\`（校验 \`dist/\`），0 报错通过后再进入 WebKit 预览。
+   - 注意：\`preview:webkit\` 跑在 \`http://127.0.0.1\`，仅用于验证**布局、主题变量、CSP 响应头与 Mock 桥数据流**；真正的零外网防线（\`arkme-mp://\` scheme、\`WKContentRuleList\`、WebRTC 移除、导航与顶层 SVG 拦截）由 iOS \`MiniAppContainer\` 负责并在 iOS 真机红队回归中验证。
+`
+
+const TEMPLATE_SDK_MP_TS = `/**
+ * 浏览器端 @arkme/miniapp-sdk 运行时（离线随包打包，支持 Tree-Shaking）。
+ *
+ * 运行时传输层自动探测：
+ * 1) iOS MiniAppContainer：通过 window.webkit.messageHandlers.ArkmeMiniAppBridge 发送、window.__ARKME_BRIDGE_RECEIVE__ 接收；
+ * 2) DSH WebKit 预览：通过 preview-webkit.mjs 注入的 window.__ARKME_MOCK_BRIDGE_SEND__ 桥接至 Node 端 MockMiniAppBridge。
+ *
+ * SDK 规范：每个能力函数均使用字面量方法名字符串（严禁动态拼接），确保 verify-bundle 与发布端静态权限提取准确无误。
+ */
+
+export interface MiniAppArrangementItem {
+  arrangement_uid: string
+  version: number
+  title?: string
+  description?: string
+  status: 'identified' | 'following' | 'completed' | 'deleted'
+  due_at?: number
+  reminder_enabled: boolean
+  reminder_state?: 'pending' | 'delivered' | 'cancelled'
+  source_app?: string
+  created_at?: number
+  updated_at: number
+}
+
+export interface BridgeEnvelopeResponse {
+  v: 1
+  type: 'response' | 'event' | 'capabilities'
+  id?: string
+  source: 'host'
+  target: 'web'
+  method?: string
+  params?: Record<string, unknown>
+  event?: string
+  payload?: Record<string, unknown>
+  result?: {
+    ok: boolean
+    data: unknown
+    error: { code: string; message: string } | null
+    meta?: Record<string, unknown>
+  }
+}
+
+export class MiniAppBridgeError extends Error {
+  public readonly code: string
+  public readonly meta: Record<string, unknown>
+  constructor(code: string, message: string, meta: Record<string, unknown> = {}) {
+    super(message)
+    this.name = 'MiniAppBridgeError'
+    this.code = code
+    this.meta = meta
+  }
+}
+
+type EventListener = (params: Record<string, unknown>) => void
+
+interface PendingRequest {
+  resolve: (data: unknown) => void
+  reject: (err: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+interface HostGlobals {
+  webkit?: {
+    messageHandlers?: {
+      ArkmeMiniAppBridge?: { postMessage: (payload: string) => void }
+    }
+  }
+  __ARKME_MOCK_BRIDGE_SEND__?: (payload: string) => Promise<string>
+  __ARKME_BRIDGE_RECEIVE__?: (msg: BridgeEnvelopeResponse | string) => void
+}
+
+const MAX_STORAGE_BATCH_KEYS = 20
+const MAX_STORAGE_BATCH_BYTES = 192 * 1024
+const DEFAULT_TIMEOUT_MS = 10_000
+const AI_TIMEOUT_MS = 70_000
+const MODAL_TIMEOUT_MS = 120_000
+const MAX_RATE_LIMIT_RETRIES = 2
+const encoder = new TextEncoder()
+
+export class MiniAppRuntimeClient {
+  private pending = new Map<string, PendingRequest>()
+  private listeners = new Map<string, Set<EventListener>>()
+  private pendingDataChangedByCategory = new Map<string, Record<string, unknown>>()
+  private seq = 0
+  private epoch = Math.random().toString(36).slice(2, 8)
+
+  constructor() {
+    const g = window as unknown as HostGlobals
+    g.__ARKME_BRIDGE_RECEIVE__ = (raw) => {
+      const msg: BridgeEnvelopeResponse = typeof raw === 'string' ? JSON.parse(raw) : raw
+      this.handleIncoming(msg)
+    }
+  }
+
+  public ready(): void {
+    this.postRaw({ v: 1, type: 'ready', source: 'web', target: 'host' })
+  }
+
+  public onEvent(eventName: string, listener: EventListener): () => void {
+    let set = this.listeners.get(eventName)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(eventName, set)
+    }
+    set.add(listener)
+    if (eventName === 'data.changed' && this.pendingDataChangedByCategory.size > 0) {
+      const replays = Array.from(this.pendingDataChangedByCategory.values()).map((entry) => ({
+        ...entry,
+        ...(Array.isArray(entry.entity_uids) ? { entity_uids: entry.entity_uids.slice() } : {}),
+        ...(Array.isArray(entry.collections) ? { collections: entry.collections.slice() } : {}),
+      }))
+      this.pendingDataChangedByCategory.clear()
+      Promise.resolve().then(() => {
+        if (!set?.has(listener)) return
+        for (const replay of replays) {
+          if (!set?.has(listener)) return
+          try {
+            listener(replay)
+          } catch {
+            // ignore
+          }
+        }
+      })
+    }
+    return () => {
+      set?.delete(listener)
+    }
+  }
+
+  public async call<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+    let attempt = 0
+    while (true) {
+      try {
+        return await this.callOnce<T>(method, params, timeoutMs)
+      } catch (err) {
+        if (err instanceof MiniAppBridgeError && err.code === 'rate_limited' && attempt < MAX_RATE_LIMIT_RETRIES) {
+          attempt += 1
+          const delay = typeof err.meta.retry_after_ms === 'number' ? Math.min(Math.max(0, err.meta.retry_after_ms), 60_000) : 1_000
+          await new Promise((r) => setTimeout(r, delay))
+          continue
+        }
+        throw err
+      }
+    }
+  }
+
+  private callOnce<T>(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<T> {
+    this.seq += 1
+    const id = \`mp_\${this.epoch}_\${this.seq}\`
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new MiniAppBridgeError('timeout', \`Bridge request timed out: \${method}\`))
+      }, timeoutMs)
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer })
+      this.postRaw({ v: 1, type: 'request', id, source: 'web', target: 'host', method, params })
+    })
+  }
+
+  private postRaw(envelope: Record<string, unknown>): void {
+    const serialized = JSON.stringify(envelope)
+    const g = window as unknown as HostGlobals
+    if (g.webkit?.messageHandlers?.ArkmeMiniAppBridge) {
+      g.webkit.messageHandlers.ArkmeMiniAppBridge.postMessage(serialized)
+      return
+    }
+    if (typeof g.__ARKME_MOCK_BRIDGE_SEND__ === 'function') {
+      void g.__ARKME_MOCK_BRIDGE_SEND__(serialized).then((reply) => {
+        if (reply && g.__ARKME_BRIDGE_RECEIVE__) {
+          g.__ARKME_BRIDGE_RECEIVE__(reply)
+        }
+      })
+    }
+  }
+
+  private mergePendingDataChanged(next: Record<string, unknown>): void {
+    const category = typeof next.category === 'string' && next.category.trim() !== ''
+      ? next.category.trim()
+      : 'unknown'
+    if (category === 'collection') {
+      const nextColsRaw = Array.isArray(next.collections)
+        ? next.collections
+        : Array.isArray(next.entity_uids)
+          ? next.entity_uids
+          : []
+      const nextCols = nextColsRaw.filter((c): c is string => typeof c === 'string')
+      const nextSeq = typeof next.latest_seq === 'number' && Number.isFinite(next.latest_seq) ? next.latest_seq : 0
+      const nextFull = next.full_resync_required === true
+      const existing = this.pendingDataChangedByCategory.get('collection')
+      if (!existing) {
+        this.pendingDataChangedByCategory.set('collection', {
+          ...next,
+          category: 'collection',
+          collections: nextCols.slice(),
+          entity_uids: nextCols.slice(),
+          latest_seq: nextSeq,
+          ...(nextFull ? { full_resync_required: true } : {}),
+        })
+        return
+      }
+      const existingCols = Array.isArray(existing.collections)
+        ? existing.collections.filter((c): c is string => typeof c === 'string')
+        : []
+      const mergedCols = Array.from(new Set([...existingCols, ...nextCols]))
+      const mergedFull = existing.full_resync_required === true || nextFull
+      const existingSeq = typeof existing.latest_seq === 'number' && Number.isFinite(existing.latest_seq) ? existing.latest_seq : 0
+      const mergedSeq = nextFull ? nextSeq : Math.max(existingSeq, nextSeq)
+      this.pendingDataChangedByCategory.set('collection', {
+        ...existing,
+        ...next,
+        category: 'collection',
+        collections: mergedCols,
+        entity_uids: mergedCols.slice(),
+        latest_seq: mergedSeq,
+        ...(mergedFull ? { full_resync_required: true } : {}),
+      })
+      return
+    }
+
+    const nextUids = Array.isArray(next.entity_uids)
+      ? next.entity_uids.filter((u): u is string => typeof u === 'string')
+      : []
+    const existing = this.pendingDataChangedByCategory.get(category)
+    if (!existing) {
+      this.pendingDataChangedByCategory.set(category, {
+        ...next,
+        ...(typeof next.category === 'string' && next.category.trim() !== '' ? { category } : {}),
+        ...(Array.isArray(next.entity_uids) ? { entity_uids: nextUids.slice() } : {}),
+      })
+      return
+    }
+    const existingUids = Array.isArray(existing.entity_uids)
+      ? existing.entity_uids.filter((u): u is string => typeof u === 'string')
+      : []
+    const mergedUids = Array.from(new Set([...existingUids, ...nextUids]))
+    this.pendingDataChangedByCategory.set(category, {
+      ...existing,
+      ...next,
+      ...(typeof next.category === 'string' && next.category.trim() !== '' ? { category } : {}),
+      ...(mergedUids.length > 0 || Array.isArray(existing.entity_uids) || Array.isArray(next.entity_uids)
+        ? { entity_uids: mergedUids }
+        : {}),
+    })
+  }
+
+  private handleIncoming(msg: BridgeEnvelopeResponse): void {
+    if (!msg || msg.v !== 1 || msg.source !== 'host') return
+    if (msg.type === 'event' || msg.type === 'capabilities') {
+      const name = msg.type === 'event' ? (msg.event ?? msg.method ?? '') : (msg.method ?? 'capabilities.changed')
+      const data = msg.type === 'event' ? (msg.payload ?? msg.params ?? {}) : (msg.params ?? {})
+      const set = this.listeners.get(name)
+      if (!set || set.size === 0) {
+        if (msg.type === 'event' && name === 'data.changed' && data && typeof data === 'object' && !Array.isArray(data)) {
+          this.mergePendingDataChanged(data as Record<string, unknown>)
+        }
+        return
+      }
+      for (const fn of set) {
+        try {
+          fn(data)
+        } catch {
+          // ignore
+        }
+      }
+      return
+    }
+    if (msg.type === 'response' && msg.id) {
+      const entry = this.pending.get(msg.id)
+      if (!entry) return
+      this.pending.delete(msg.id)
+      clearTimeout(entry.timer)
+      if (msg.result?.ok) {
+        entry.resolve(msg.result.data)
+      } else {
+        entry.reject(
+          new MiniAppBridgeError(
+            msg.result?.error?.code ?? 'upstream_unavailable',
+            msg.result?.error?.message ?? 'Bridge call failed',
+            msg.result?.meta ?? {},
+          ),
+        )
+      }
+    }
+  }
+}
+
+export const defaultClient = new MiniAppRuntimeClient()
+
+export function queryArrangements(params: { limit?: number; page_cursor?: string } = {}) {
+  return defaultClient.call<{ items: MiniAppArrangementItem[]; has_more: boolean; next_page_cursor?: string }>(
+    'mp.data.arrangement.query',
+    params,
+  )
+}
+
+export async function storageGet(params: { keys: string[] }): Promise<{ items: Record<string, string | null> }> {
+  const merged: Record<string, string | null> = {}
+  const fetchChunk = async (keys: string[]): Promise<void> => {
+    if (keys.length === 0) return
+    try {
+      const res = await defaultClient.call<{ items: Record<string, string | null> }>('mp.storage.get', { keys })
+      Object.assign(merged, res.items)
+    } catch (err) {
+      if (err instanceof MiniAppBridgeError && err.code === 'payload_too_large' && keys.length > 1) {
+        const mid = Math.ceil(keys.length / 2)
+        await fetchChunk(keys.slice(0, mid))
+        await fetchChunk(keys.slice(mid))
+        return
+      }
+      throw err
+    }
+  }
+  for (let i = 0; i < params.keys.length; i += MAX_STORAGE_BATCH_KEYS) {
+    await fetchChunk(params.keys.slice(i, i + MAX_STORAGE_BATCH_KEYS))
+  }
+  return { items: merged }
+}
+
+export async function storageSet(params: { items: Record<string, string> }): Promise<{ bytes_used: number; key_count: number }> {
+  let batch: Record<string, string> = {}
+  let keys = 0
+  let bytes = 2
+  let latest = { bytes_used: 0, key_count: 0 }
+  const flush = async (): Promise<void> => {
+    if (keys === 0) return
+    latest = await defaultClient.call<{ bytes_used: number; key_count: number }>('mp.storage.set', { items: batch })
+    batch = {}
+    keys = 0
+    bytes = 2
+  }
+  for (const [k, v] of Object.entries(params.items)) {
+    const entryBytes = encoder.encode(JSON.stringify(k)).byteLength + encoder.encode(JSON.stringify(v)).byteLength + 2
+    if (keys > 0 && (keys >= MAX_STORAGE_BATCH_KEYS || bytes + entryBytes > MAX_STORAGE_BATCH_BYTES)) {
+      await flush()
+    }
+    batch[k] = v
+    keys += 1
+    bytes += entryBytes
+  }
+  await flush()
+  return latest
+}
+
+export function onHostEvent(eventName: string, listener: EventListener): () => void {
+  return defaultClient.onEvent(eventName, listener)
+}
+
+export function uiSaveImage(params: { data_url: string; filename?: string }): Promise<{ saved: boolean }> {
+  return defaultClient.call('mp.ui.saveImage', params)
+}
+
+export function aiComplete(params: {
+  system?: string
+  prompt?: string
+  messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  max_tokens?: number
+  temperature?: number
+  response_format?: 'text' | 'json_object'
+}): Promise<{ content: string; model: string; finish_reason?: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
+  return defaultClient.call('mp.ai.complete', params, AI_TIMEOUT_MS)
+}
+
+export function topicList(params?: { limit?: number; page_cursor?: string }): Promise<{ items: Array<{ container: { kind: 'topic'; topic_uid: string }; parent_topic_uid?: string; title: string; display_path: string; created_at?: number }>; has_more: boolean; next_page_cursor?: string }> {
+  return defaultClient.call('mp.data.topic.list', params ?? {})
+}
+
+export function topicResolve(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ container: { kind: 'topic'; topic_uid: string }; title: string; display_path: string }>; has_more: boolean; next_page_cursor?: string }> }> {
+  return defaultClient.call('mp.data.topic.resolve', params)
+}
+
+export function recordQuery(params?: { limit?: number; page_cursor?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string }; order?: 'asc' | 'desc'; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number; container?: { kind: string; topic_uid?: string } }>; has_more: boolean; next_page_cursor?: string }> {
+  return defaultClient.call('mp.data.record.query', params ?? {})
+}
+
+export function recordSearch(params: { query: string; limit?: number; page_cursor?: string; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record: { record_uid: string; state: string; title?: string; text_content?: string }; snippet: string }>; has_more: boolean; next_page_cursor?: string; refinement_required: boolean }> {
+  return defaultClient.call('mp.data.record.search', params)
+}
+
+export function recordBatchGet(params: { record_uids: string[] }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number }> }> {
+  return defaultClient.call('mp.data.record.batchGet', params)
+}
+
+export function recordCreate(params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }): Promise<{ items: Array<{ item_id: string; record_uid: string; container: { kind: string; topic_uid?: string } }> }> {
+  return defaultClient.call('mp.data.record.create', params, MODAL_TIMEOUT_MS)
+}
+`
+
+const TEMPLATE_VERIFY_BUNDLE_MJS = `#!/usr/bin/env node
+/**
+ * 独立零依赖的 dist/ 构建产物安全与权限静态校验脚本。
+ * 对应 package.json 的 "verify": "node scripts/verify-bundle.mjs"。
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+
+const distDir = path.resolve(process.argv[2] || 'dist')
+const ALLOWED_EXT = new Set(['html', 'js', 'mjs', 'css', 'json', 'png', 'jpg', 'jpeg', 'webp', 'svg'])
+const MAX_FILES = 200
+const MAX_EXTRACTED_BYTES = 6 * 1024 * 1024
+
+const errors = []
+const warnings = []
+const files = []
+const seenLower = new Set()
+let totalBytes = 0
+
+if (!fs.existsSync(distDir) || !fs.statSync(distDir).isDirectory()) {
+  console.error(\`[verify-bundle] dist 目录不存在: \${distDir}\`)
+  process.exit(1)
+}
+
+function walk(dir, prefix) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? \`\${prefix}/\${entry.name}\` : entry.name
+    const full = path.join(dir, entry.name)
+    const stat = fs.lstatSync(full)
+    if (stat.isSymbolicLink()) {
+      errors.push(\`禁止符号链接: \${rel}\`)
+      continue
+    }
+    const lower = rel.toLowerCase()
+    if (seenLower.has(lower)) {
+      errors.push(\`存在重名或仅大小写不同的路径: \${rel}\`)
+      continue
+    }
+    seenLower.add(lower)
+    if (stat.isDirectory()) {
+      walk(full, rel)
+      continue
+    }
+    files.push(rel)
+    totalBytes += stat.size
+    const ext = path.extname(rel).slice(1).toLowerCase()
+    if (!ALLOWED_EXT.has(ext)) {
+      errors.push(\`不允许的扩展名 .\${ext}: \${rel}\`)
+    }
+  }
+}
+
+walk(distDir, '')
+
+if (files.length > MAX_FILES) errors.push(\`文件数超限: \${files.length} > \${MAX_FILES}\`)
+if (totalBytes > MAX_EXTRACTED_BYTES) errors.push(\`解压总大小超限: \${totalBytes} > \${MAX_EXTRACTED_BYTES}\`)
+
+let manifest = null
+if (!files.includes('manifest.json')) {
+  errors.push('缺少 manifest.json（请放在 public/manifest.json）')
+} else {
+  manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'))
+  if ('id' in manifest || 'extension_id' in manifest) errors.push('manifest.json 禁止自填 id / extension_id')
+  if (manifest.format !== 'arkme-miniapp' || manifest.format_version !== 1) errors.push('manifest.json format/format_version 非法')
+  if (!Array.isArray(manifest.allowed_external_urls) || manifest.allowed_external_urls.length !== 0) {
+    errors.push('allowed_external_urls 必须为空数组 []')
+  }
+  if (!manifest.icon || !files.includes(manifest.icon)) errors.push(\`缺少图标文件: \${manifest.icon}\`)
+}
+if (!files.includes('index.html')) errors.push('缺少入口 index.html')
+
+const dot = '(?:\\\\?\\\\.)|\\\\.'
+const scopeRules = [
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})(?:query|batchGet)\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.(?:query|batchGet)['"]\`, 'g'), 'arrangement:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})(?:create|update|transition)\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.(?:create|update|transition)['"]\`, 'g'), 'arrangement:write'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})delete\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.delete['"]\`, 'g'), 'arrangement:delete'],
+  [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:pickImage|pickVideo)\\\\b|['"]mp\\\\.media\\\\.(?:pickImage|pickVideo)['"]\`, 'g'), 'media:pick'],
+  [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:takePhoto|scanCode)\\\\b|['"]mp\\\\.media\\\\.(?:takePhoto|scanCode)['"]\`, 'g'), 'media:camera'],
+  [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})recordAudio\\\\b|['"]mp\\\\.media\\\\.recordAudio['"]\`, 'g'), 'media:microphone'],
+  [new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete\\\\b|['"]mp\\\\.ai\\\\.complete['"]\`, 'g'), 'ai:complete'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})topic(?:\${dot})(?:list|resolve)\\\\b|['"]mp\\\\.data\\\\.topic\\\\.(?:list|resolve)['"]\`, 'g'), 'topic:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})(?:query|search|batchGet)\\\\b|['"]mp\\\\.data\\\\.record\\\\.(?:query|search|batchGet)['"]\`, 'g'), 'record:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})create\\\\b|['"]mp\\\\.data\\\\.record\\\\.create['"]\`, 'g'), 'record:write'],
+]
+
+const detected = new Set()
+for (const rel of files) {
+  const ext = path.extname(rel).slice(1).toLowerCase()
+  const content = fs.readFileSync(path.join(distDir, rel), 'utf8')
+  if (ext === 'html') {
+    for (const tag of content.match(/<script\\b[^>]*>/gi) ?? []) {
+      if (!/\\bsrc\\s*=/i.test(tag)) errors.push(\`HTML 禁止内联 <script>: \${rel}\`)
+    }
+    if (/\\bon[a-z]+\\s*=/i.test(content)) errors.push(\`HTML 禁止内联事件属性: \${rel}\`)
+    if (/\\b(?:src|href)\\s*=\\s*["']\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`HTML 禁止外链资源: \${rel}\`)
+    if (/<input\\b[^>]*\\btype\\s*=\\s*(?:["']\\s*file\\s*["']|file(?:\\s|>|\\\/))/i.test(content)) errors.push(\`HTML 禁止 <input type="file">（请改用 mp.media.*）: \${rel}\`)
+    if (/<\\s*iframe\\b/i.test(content)) errors.push(\`HTML 禁止 <iframe>: \${rel}\`)
+  } else if (ext === 'js' || ext === 'mjs') {
+    if (/\\b(?:XMLHttpRequest|WebSocket|sendBeacon)\\b/.test(content)) errors.push(\`JS 禁止使用外网 API: \${rel}\`)
+    if (/fetch\\s*\\(\\s*["'\`]\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`JS 禁止 fetch 外链: \${rel}\`)
+    if (/\\beval\\s*\\(|\\bnew\\s+Function\\s*\\(/.test(content)) errors.push(\`JS 禁止 eval / new Function: \${rel}\`)
+    if (/\\bnew\\s+(?:Shared)?Worker\\s*\\(|\\bnavigator\\s*\\.\\s*serviceWorker\\b/.test(content)) errors.push(\`JS 禁止 Worker / ServiceWorker: \${rel}\`)
+    if (/\\.type\\s*=\\s*["']file["']|setAttribute\\s*\\(\\s*["']type["']\\s*,\\s*["']file["']\\s*\\)|\\.showPicker\\s*\\(/i.test(content)) errors.push(\`JS 禁止动态创建 file input 或调用 showPicker(): \${rel}\`)
+    for (const [re, scope] of scopeRules) {
+      if (re.test(content)) detected.add(scope)
+    }
+  } else if (ext === 'css') {
+    if (/url\\s*\\(\\s*["']?\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`CSS 禁止外链 url(): \${rel}\`)
+    if (/@scope\\b|:has\\s*\\(|color-mix\\s*\\(/i.test(content)) errors.push(\`CSS 包含 iOS 15.5 不支持的语法: \${rel}\`)
+  } else if (ext === 'svg') {
+    if (/<\\s*(?:script|foreignObject)\\b|\\bon[a-z]+\\s*=|javascript\\s*:|(?:xlink:)?href\\s*=\\s*["']\\s*(?:https?:|\\/\\/)/i.test(content)) {
+      errors.push(\`SVG 存在安全风险: \${rel}\`)
+    }
+  }
+}
+
+if (manifest && Array.isArray(manifest.permissions)) {
+  const declared = new Set(manifest.permissions.map((p) => p.scope))
+  for (const used of detected) {
+    if (!declared.has(used)) errors.push(\`代码调用了未在 manifest.json 声明的权限: \${used}\`)
+  }
+  for (const decl of declared) {
+    if (!detected.has(decl)) warnings.push(\`manifest.json 声明了未使用的权限: \${decl}\`)
+  }
+}
+
+if (warnings.length > 0) {
+  console.warn('[verify-bundle] WARNINGS:', warnings)
+}
+if (errors.length > 0) {
+  console.error('[verify-bundle] FAILED:', errors)
+  process.exit(1)
+}
+console.log(\`[verify-bundle] OK: \${files.length} files, \${totalBytes} bytes, scopes=[\${[...detected].sort().join(', ')}]\`)
+`
+
+export function generateMiniAppTemplateFiles(options: MiniAppTemplateOptions): Record<string, string> {
+  const version = options.version ?? '0.1.0'
+
+  const manifest = {
+    format: 'arkme-miniapp',
+    format_version: 1,
+    name: options.name,
+    version,
+    min_bridge_version: '1.0.0',
+    description: options.description,
+    entry: 'index.html',
+    icon: 'icon.png',
+    display: {
+      theme: 'auto',
+      navigation_title: options.name,
+    },
+    storage: {
+      schema_version: 1,
+    },
+    permissions: [
+      {
+        scope: 'arrangement:read',
+        required: true,
+        default_range: 'all',
+        reason: '读取你的安排列表以自定义视图呈现',
+      },
+      {
+        scope: 'storage:private',
+        required: true,
+        reason: '保存你的视图分组与排序偏好',
+      },
+    ],
+    allowed_external_urls: [],
+  }
+
+  return {
+    'public/manifest.json': `${JSON.stringify(manifest, null, 2)}\n`,
+    'package.json': `${JSON.stringify(
+      {
+        name: 'arkme-miniapp-workspace',
+        private: true,
+        version,
+        type: 'module',
+        scripts: {
+          typecheck: 'tsc --noEmit',
+          build: 'vite build',
+          verify: 'node scripts/verify-bundle.mjs',
+          'preview:webkit': 'node scripts/preview-webkit.mjs',
+        },
+        dependencies: {
+          preact: '^10.25.4',
+        },
+        devDependencies: {
+          playwright: '^1.50.0',
+          typescript: '^5.8.2',
+          vite: '^6.2.0',
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    'tsconfig.json': `${JSON.stringify(
+      {
+        compilerOptions: {
+          target: 'ES2020',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          jsx: 'react-jsx',
+          jsxImportSource: 'preact',
+          noEmit: true,
+        },
+        include: ['src'],
+      },
+      null,
+      2,
+    )}\n`,
+    'vite.config.ts': `import { defineConfig } from 'vite'
+
+export default defineConfig({
+  base: './',
+  esbuild: {
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+  },
+  build: {
+    target: 'safari15',
+    assetsDir: 'assets',
+    assetsInlineLimit: 0,
+    cssCodeSplit: false,
+    modulePreload: false,
+    sourcemap: false,
+    rollupOptions: {
+      output: {
+        // 如需规避低版本自定义 scheme 下 ES Module CORS，可直接切为 format: 'iife'
+        format: 'es',
+        entryFileNames: 'assets/index.js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
+      },
+    },
+  },
+})
+`,
+    'index.html': `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>${options.name}</title>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>
+`,
+    'src/styles/theme.css': `:root {
+  --arkme-page: #ffffff;
+  --arkme-surface: #f6f7f9;
+  --arkme-primary-text: #2b2b2b;
+  --arkme-secondary-text: #616161;
+  --arkme-tertiary-text: #a4a4a4;
+  --arkme-chip: #eef0f3;
+  --arkme-border: #e5e7eb;
+  --arkme-accent: #09b83e;
+  --arkme-corner-radius: 12px;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--arkme-page);
+  color: var(--arkme-primary-text);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+`,
+    'src/sdk/mp.ts': TEMPLATE_SDK_MP_TS,
+    'src/main.tsx': `import { render } from 'preact'
+import { useEffect, useState } from 'preact/hooks'
+import {
+  defaultClient,
+  onHostEvent,
+  queryArrangements,
+  storageGet,
+  type MiniAppArrangementItem,
+} from './sdk/mp'
+import './styles/theme.css'
+
+// 将本小程序已声明的能力挂载到 window.mp，便于页面内统一访问（按需装配以保证 Tree-Shaking 与权限对齐）
+const mp = {
+  events: { on: onHostEvent },
+  storage: { get: storageGet },
+  data: {
+    arrangement: {
+      query: queryArrangements,
+    },
+  },
+}
+;(window as unknown as { mp: typeof mp }).mp = mp
+
+function App() {
+  const [items, setItems] = useState<MiniAppArrangementItem[]>([])
+  const [viewMode, setViewMode] = useState<string>('list')
+
+  useEffect(() => {
+    defaultClient.ready()
+    const load = () => {
+      void mp.storage.get({ keys: ['view_mode'] }).then((res) => {
+        if (res.items.view_mode) setViewMode(res.items.view_mode)
+      }).catch(() => undefined)
+      void mp.data.arrangement.query({ limit: 50 }).then((res) => {
+        if (res.items) setItems(res.items)
+      }).catch(() => undefined)
+    }
+    load()
+    return mp.events.on('data.changed', () => load())
+  }, [])
+
+  return (
+    <main data-view-mode={viewMode} style={{ padding: '16px', paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}>
+      {items.length === 0 ? (
+        <p style={{ color: 'var(--arkme-secondary-text)' }}>暂无安排</p>
+      ) : (
+        <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'grid', gap: '8px' }}>
+          {items.map((item) => (
+            <li key={item.arrangement_uid} style={{ padding: '12px', borderRadius: 'var(--arkme-corner-radius)', background: 'var(--arkme-surface)', border: '1px solid var(--arkme-border)' }}>
+              {item.title || '未命名安排'}
+            </li>
+          ))}
+        </ul>
+      )}
+    </main>
+  )
+}
+
+render(<App />, document.getElementById('app')!)
+`,
+    'scripts/verify-bundle.mjs': TEMPLATE_VERIFY_BUNDLE_MJS,
+    'scripts/preview-webkit.mjs': `#!/usr/bin/env node
+/**
+ * DSH P0 本机 WebKit 预览外壳：
+ * 使用 Playwright WebKit + iPhone 390x844 视口 + 严格 CSP 响应头 + 内置 Mock 桥接。
+ *
+ * 边界说明：本脚本运行在 http://127.0.0.1，用于验证页面布局、主题变量、CSP 与 Mock 数据流；
+ * 真正的零外网防线（arkme-mp:// 自定义 scheme、WKContentRuleList、WebRTC 移除、导航与顶层 SVG 拦截）
+ * 由 iOS MiniAppContainer 执行，并以 iOS 真机红队测试为准。
+ *
+ * 用法：node scripts/preview-webkit.mjs [--dist ./dist] [--port 19443] [--scenario default|empty]
+ */
+import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const distDir = path.resolve(process.argv.includes('--dist') ? process.argv[process.argv.indexOf('--dist') + 1] : 'dist')
+const port = Number(process.argv.includes('--port') ? process.argv[process.argv.indexOf('--port') + 1] : 19443)
+const scenario = process.argv.includes('--scenario') ? process.argv[process.argv.indexOf('--scenario') + 1] : 'default'
+
+const mimeMap = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+}
+
+// 内置轻量预览 Mock 桥，确保 DSH 预览打开即能渲染真实结构的安排与私有存储数据
+const storage = new Map([['view_mode', 'list']])
+const seenRequestIds = new Set()
+const mockItems =
+  scenario === 'empty'
+    ? []
+    : [
+        { arrangement_uid: 'arr_preview_1', version: 1, title: '明天上午 10 点约牙医', status: 'following', reminder_enabled: true, created_at: 1763888400000, updated_at: 1763888400000 },
+        { arrangement_uid: 'arr_preview_2', version: 1, title: '评审即我小程序 P1 方案', status: 'following', reminder_enabled: false, created_at: 1763888400000, updated_at: 1763888400000 },
+      ]
+
+function handleMockBridgeMessage(raw) {
+  const req = JSON.parse(raw)
+  if (req.type === 'ready') {
+    return JSON.stringify({ v: 1, type: 'capabilities', source: 'host', target: 'web', method: 'capabilities.changed', params: { platform: 'ios', bridgeVersion: '1.0.0' } })
+  }
+  if (seenRequestIds.has(req.id)) {
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: false, data: null, error: { code: 'duplicate_request', message: 'Duplicate request' }, meta: {} } })
+  }
+  seenRequestIds.add(req.id)
+  if (req.method === 'mp.data.arrangement.query') {
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { items: mockItems, has_more: false }, error: null, meta: {} } })
+  }
+  if (req.method === 'mp.storage.get') {
+    const items = {}
+    for (const k of req.params?.keys ?? []) items[k] = storage.has(k) ? storage.get(k) : null
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { items }, error: null, meta: {} } })
+  }
+  if (req.method === 'mp.storage.set') {
+    for (const [k, v] of Object.entries(req.params?.items ?? {})) storage.set(k, String(v))
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { bytes_used: 0, key_count: storage.size }, error: null, meta: {} } })
+  }
+  return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: false, data: null, error: { code: 'method_not_found', message: 'Unsupported in preview mock' }, meta: {} } })
+}
+
+const server = http.createServer((req, res) => {
+  const reqPath = (req.url || '/').split('?')[0]
+  const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\\/+/, '')
+  const target = path.resolve(distDir, rel)
+  if (!target.startsWith(distDir + path.sep) && target !== distDir) {
+    res.writeHead(403).end('Forbidden')
+    return
+  }
+  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+    res.writeHead(404).end('Not Found')
+    return
+  }
+  const ext = path.extname(target).toLowerCase()
+  const csp =
+    ext === '.svg'
+      ? "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
+  res.writeHead(200, {
+    'Content-Type': mimeMap[ext] || 'application/octet-stream',
+    'Content-Security-Policy': csp,
+    'X-DNS-Prefetch-Control': 'off',
+    'X-Content-Type-Options': 'nosniff',
+  })
+  fs.createReadStream(target).pipe(res)
+})
+
+server.listen(port, '127.0.0.1', async () => {
+  const url = \`http://127.0.0.1:\${port}/index.html\`
+  console.log(\`[miniapp-preview] serving \${distDir} at \${url} (scenario=\${scenario})\`)
+  try {
+    const pw = await import('playwright')
+    const browser = await pw.webkit.launch({ headless: false })
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true })
+    const page = await context.newPage()
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame()) seenRequestIds.clear()
+    })
+    await page.exposeFunction('__ARKME_MOCK_BRIDGE_SEND__', (payload) => handleMockBridgeMessage(payload))
+    await page.goto(url)
+  } catch {
+    console.log('[miniapp-preview] Playwright WebKit 未安装，请安装 playwright 后自动拉起 iPhone 视口并接入 Mock 桥。')
+  }
+})
+`,
+    'SKILL.md': ARKME_MINIAPP_SKILL_MD,
+  }
+}
+
+/**
+ * Writes the complete buildable MiniApp template project to `targetDir`, including
+ * binary `public/icon.png` so `vite build && npm run verify` passes immediately.
+ */
+export function writeMiniAppTemplateProject(targetDir: string, options: MiniAppTemplateOptions): string[] {
+  const files = generateMiniAppTemplateFiles(options)
+  const written: string[] = []
+  for (const [relPath, content] of Object.entries(files)) {
+    const fullPath = path.join(targetDir, relPath)
+    mkdirSync(path.dirname(fullPath), { recursive: true })
+    writeFileSync(fullPath, content, 'utf8')
+    written.push(relPath)
+  }
+  const iconPath = path.join(targetDir, 'public/icon.png')
+  mkdirSync(path.dirname(iconPath), { recursive: true })
+  writeFileSync(iconPath, Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
+  written.push('public/icon.png')
+  return written.sort()
+}

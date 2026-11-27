@@ -9,6 +9,7 @@ import { setTimeout as pause } from 'node:timers/promises'
 import type { ArkmeSecureValueStore } from './keychain-store.js'
 import type { ArkmeService } from './arkme-service.js'
 import { ACCOUNT_MODEL_PROVIDER } from './account-model-adapter.js'
+import { MODEL_HUB_PROVIDER } from './model-hub-adapter.js'
 
 interface Enrollment { id: string; secret: string }
 interface Work { id: string; lease: string; deadline: number; provider: string; model: string; request: string }
@@ -91,7 +92,7 @@ export class AccountModelConnector {
     }
   }
   private async execute(scope:string,enrollment:Enrollment,work:Work,parent:AbortSignal){
-    if(work.provider==='arkme-managed'||work.provider.startsWith('arkme-user-'))return
+    if(work.provider==='arkme-managed'||work.provider.startsWith('arkme-user-')||work.provider===MODEL_HUB_PROVIDER)return
     const controller=new AbortController(),signal=AbortSignal.any([parent,controller.signal,AbortSignal.timeout(Math.max(1,work.deadline-Date.now()))])
     let finished=false,usage:TokenUsage|undefined,finish:Extract<StreamChunk,{type:'finish'}>|undefined
     let bytes=0
@@ -123,7 +124,7 @@ export class AccountModelConnector {
   observe(options:GenerateOptions,next:()=>AsyncIterable<StreamChunk>):AsyncIterable<StreamChunk>{
     const owner=this
     return(async function*(){
-      if(owner.connectorCalls.getStore()||options.provider==='arkme-managed'||options.provider===ACCOUNT_MODEL_PROVIDER){yield*next();return}
+      if(owner.connectorCalls.getStore()||options.provider==='arkme-managed'||options.provider===ACCOUNT_MODEL_PROVIDER||options.provider===MODEL_HUB_PROVIDER){yield*next();return}
       // Capture ownership concurrently. Observation never gates native model IO.
       const began=Date.now()
       let usage:TokenUsage|undefined,finish:Extract<StreamChunk,{type:'finish'}>|undefined

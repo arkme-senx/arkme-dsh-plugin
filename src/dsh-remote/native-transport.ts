@@ -1,9 +1,11 @@
 import { readFiveTurns, type NativeHistoryPage } from './native-history.js'
 import { randomUUID } from 'node:crypto'
-import { EMPTY_DSH_UPLINK, type DshConnectionLike, type DshGatewayLike } from './gateway-api.js'
+import type { DshConnectionLike, DshGatewayLike } from './gateway-api.js'
 import type { PeerScope } from '@deepseek-ai/dsh-client-connection'
 import { DshRemoteError } from './errors.js'
 import { SharedReadGroup } from '../shared-read-group.js'
+
+export const EMPTY_DSH_UPLINK: AsyncIterable<never> = { async *[Symbol.asyncIterator]() {} }
 
 type RecordValue = Record<string, unknown>
 export const NATIVE_SESSION_READ_ENDPOINTS = ['session/page', 'messageFeedback/list', 'schedule/catalog', 'schedule/list', 'schedule/history'] as const

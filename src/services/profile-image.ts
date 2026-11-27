@@ -1,6 +1,20 @@
-import sharp from 'sharp';
+import type SharpModule from 'sharp';
 import { createReadStream } from 'node:fs';
 import { ArkmePluginError } from './service.js';
+
+type SharpFn = typeof SharpModule;
+let sharpPromise: Promise<SharpFn> | undefined;
+async function loadSharp(): Promise<SharpFn> {
+    if (sharpPromise === undefined) {
+        sharpPromise = import('sharp')
+            .then(mod => (mod.default ?? mod) as SharpFn)
+            .catch(error => {
+                sharpPromise = undefined;
+                throw error;
+            });
+    }
+    return await sharpPromise;
+}
 export const PROFILE_IMAGE_SOURCE_LIMIT = 10 * 1024 * 1024;
 export const PROFILE_IMAGE_OUTPUT_LIMIT = 2 * 1024 * 1024;
 /** Decode/rotate/crop/re-encode once at the infrastructure boundary. */
@@ -10,6 +24,7 @@ export async function squareProfileImage(base64: string): Promise<Buffer> {
     const bytes = Buffer.from(base64, 'base64');
     if (bytes.length === 0 || bytes.length > PROFILE_IMAGE_SOURCE_LIMIT || bytes.toString('base64') !== base64)
         throw new ArkmePluginError('team-avatar-invalid', '图片编码无效', false, 400);
+    const sharp = await loadSharp();
     try {
         const image = sharp(bytes, { limitInputPixels: 40000000, animated: false, failOn: 'error' });
         const meta = await image.metadata();

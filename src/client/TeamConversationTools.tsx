@@ -1,3 +1,4 @@
+import { recallPolicyMenuItem } from './ArkmeConversationRecall.js'
 import { mergeTeamNotificationPolicy, type TeamNotificationPolicy } from '../team-notification-contract.js'
 import { invalidateTeamMessages, subscribeTeamMessageChanges } from './team-messaging-events.js'
 import { teamChangeAffectsSource } from './team-source-read.js'
@@ -32,8 +33,9 @@ const button: CSSProperties = { border: 0, background: 'transparent', color: ark
 const errorText = (e: unknown) => e instanceof Error ? e.message : tr('操作失败，请重试')
 
 /** Team history reads share the server-authorized owner with Tools and SDK. */
-export function TeamConversationTools({ conversation, accountKey, host, onOpenPanel, onLocate, resolveIdentity, getReadingDate, overlayOpen }: {
+export function TeamConversationTools({ conversation, accountKey, host, onOpenPanel, onLocate, resolveIdentity, getReadingDate, overlayOpen, onRecallPolicy }: {
   conversation: TeamConversation; accountKey: string; overlayOpen: boolean; host: RefObject<HTMLElement>
+  onRecallPolicy?: (() => void) | undefined
   onOpenPanel(): void; onLocate(message: TeamMessage, signal: AbortSignal): Promise<void>
   resolveIdentity(identity: TeamIdentity): TeamIdentity; getReadingDate(): string | undefined
 }) {
@@ -163,6 +165,7 @@ export function TeamConversationTools({ conversation, accountKey, host, onOpenPa
         checked: policy.muted, busy: policyBusy, ...(policyError ? {error:policyError} : {}),
         invoke: () => void setMuted(),
       },
+      ...(onRecallPolicy ? [recallPolicyMenuItem(onRecallPolicy)] : []),
       conversationExportActionItem({ busy: exporting, processed: exportProgress?.messageCount??0, invoke: () => void exportHistory() }),
     ]}/>
     <ArkmeSelfCalendarPopover open={open === 'calendar'} anchor={calendar} accountScope={accountKey} scopeKey={`team:${conversation.key}:${calendarRevision}`} getReadingDate={getReadingDate}

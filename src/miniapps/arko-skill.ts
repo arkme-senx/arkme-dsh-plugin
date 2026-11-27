@@ -1,0 +1,64 @@
+import { ARKME_MINIAPP_LIMITS } from './types.js'
+
+/**
+ * Built-in Arko constraint Skill for generating Arkme MiniApps (`T-P1-13`).
+ * Guarantees AI-generated code obeys offline zero-network CSP, OpenAPI V1 bounds,
+ * `arkme.theme.v1` CSS tokens, static `mp.*` permission alignment, and `verify-bundle`.
+ */
+export const ARKME_MINIAPP_ARKO_SKILL_MD = `# Arkme MiniApp Development Skill (Arko Constraints v1)
+
+You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platform (\`arkme-miniapp\`).
+
+## Non-Negotiable Security & Runtime Rules
+1. **100% Offline Zero-Network Sandbox**:
+   - The iOS container blocks ALL \`http(s)\` / \`ws(s)\` / WebRTC / \`sendBeacon\` / external \`src\` / \`href\` / CSS \`url()\`.
+   - NEVER call \`fetch("https://...")\`, \`XMLHttpRequest\`, \`WebSocket\`, \`eval\`, or \`new Function\`.
+   - Relative \`fetch("./assets/data.json")\` inside your own package IS allowed.
+2. **Strict CSP (No Inline Scripts, No Bundled Fonts)**:
+   - \`index.html\` MUST NOT contain inline \`<script>\`, inline \`on*=\` handlers, or \`dns-prefetch\`/\`preconnect\`.
+   - NEVER bundle \`.ttf\` / \`.otf\` / \`.woff\` / \`.woff2\` / \`.wasm\`. Use system fonts only.
+   - Total ZIP archive MUST be ≤ ${ARKME_MINIAPP_LIMITS.maxArchiveBytes / (1024 * 1024)} MiB; extracted total ≤ ${ARKME_MINIAPP_LIMITS.maxExtractedBytes / (1024 * 1024)} MiB; ≤ ${ARKME_MINIAPP_LIMITS.maxExtractedFiles} files.
+   - SVG files MUST NOT contain \`<script>\`, \`<foreignObject>\`, \`<animate>\`, \`@import\`, \`on*=\`, \`javascript:\`, or external \`href\`/\`url()\`.
+3. **Server-Allocated Authoritative ID**:
+   - \`manifest.json\` MUST NOT include \`id\` or \`extension_id\`.
+   - \`allowed_external_urls\` MUST be \`[]\`.
+4. **Native Theme Integration (\`arkme.theme.v1\`)**:
+   - Style surfaces and text using injected CSS variables:
+     \`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`.
+5. **Bridge & OpenAPI V1 Data Contract**:
+   - Always call named literal SDK methods (\`window.mp.data.arrangement.query\`, \`window.mp.storage.get\`, etc.) so static permission extraction aligns with \`manifest.json#permissions\`. NEVER construct method strings dynamically. Note \`mp.ui.*\` methods require NO permission declaration.
+   - Arrangements use \`arrangement_uid\`, integer \`version\` (CAS optimistic lock), string status (\`'identified' | 'following' | 'completed' | 'deleted'\`), and millisecond timestamps.
+   - Pagination \`limit\`: **1..${ARKME_MINIAPP_LIMITS.maxQueryPageSize}** (default ${ARKME_MINIAPP_LIMITS.defaultQueryPageSize}), cursor field \`page_cursor\` / \`next_page_cursor\`, time filters \`due_start_at\` / \`due_end_at\` / \`updated_start_at\` / \`updated_end_at\`.
+   - Batch reads (\`arrangement_uids\`) and batch writes (\`items\`): **1..${ARKME_MINIAPP_LIMITS.maxWriteBatchItems}**.
+   - **Per-Item Idempotency & CAS (OpenAPI V1)**:
+     - \`create\`: every item in \`items[]\` MUST carry \`item_id\`, unique \`idempotency_key\`, and \`title\` (NEVER put \`idempotency_key\` at the top level).
+     - \`update\`: every item MUST carry \`item_id\`, \`arrangement_uid\`, and \`expected_version\`.
+     - \`transition\`: every item MUST carry \`item_id\`, \`arrangement_uid\`, \`expected_status\`, and \`target_status\`.
+     - \`delete\`: every item MUST carry \`item_id\`, \`arrangement_uid\`, and \`expected_status\` (no extra fields).
+   - **Partial-Success Write Results**: batch writes return HTTP 200 with per-item \`{ item_id, status: 'succeeded' | 'rejected', reason?: 'not_found' | 'state_changed' | 'version_changed', arrangement? }\`; ALWAYS inspect each item's \`status\` and \`reason\`.
+   - **Rate Limits & Bridge Cap**: write operations are capped at **${ARKME_MINIAPP_LIMITS.writeRatePerMinute} writes/minute** per MiniApp; single bridge messages MUST stay ≤ **${ARKME_MINIAPP_LIMITS.maxBridgePayloadBytes / 1024} KiB**.
+   - Every \`delete\` and any \`update\`/\`transition\` with **> ${ARKME_MINIAPP_LIMITS.batchUpdateConfirmThreshold} items** triggers a native confirmation sheet; handle \`confirmation_rejected\` gracefully without crashing.
+   - Handle \`version_conflict\` by refreshing via \`query\` / \`batchGet\`; handle \`rate_limited\` by waiting \`meta.retry_after_ms\`; handle \`offline\` with a retry button.
+   - Subscribe to \`data.changed\` via \`mp.onEvent('data.changed', ...)\` to refresh arrangements created in the main app.
+6. **Private Storage & Structured Collections (No \`localStorage\`)**:
+   - iOS WebView uses \`nonPersistent\` storage; NEVER rely on \`localStorage\` or cookies.
+   - For lightweight app settings/KV, use \`mp.storage.get\` / \`set\` / \`remove\` / \`listKeys\` (≤ ${ARKME_MINIAPP_LIMITS.maxStorageValueBytes / 1024} KiB per value, ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchKeys} keys and ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes / 1024} KiB per batch, ≤ 1 MiB / 500 keys total).
+   - For structured multi-device synced datasets (ledgers, habits, book lists, workout logs, single-player game saves), use \`mp.collection.upsert\` / \`delete\` / \`query\` / \`sync\` / \`resync\` (reuses \`storage:private\`, up to 10,000 docs / 20 MiB per app, 32 KiB per doc). Always pass \`expected_version\` (\`0\` for create-only) and per-item \`idempotency_key\`, and call \`mp.collection.resync({ collection })\` when \`sync\` returns \`full_resync_required: true\`.
+   - Always handle \`storage_schema_outdated\` and \`version_conflict\` cleanly.
+7. **Zero-Payload Share & Image Card Export**:
+   - \`mp.ui.shareMiniApp()\` takes NO arguments; never attempt to pass custom text or URLs.
+   - \`mp.ui.saveImage({ data_url, filename? })\` accepts a frontend-rendered PNG/JPEG base64 data URL (≤ 200 KiB) and opens the native iOS save/share sheet — ideal for exporting daily recaps, check-in posters, or charts.
+8. **Controlled Managed AI (\`ai:complete\`)**:
+   - Declare \`{ scope: "ai:complete", required: true, default_range: "created_by_app", reason: "..." }\` to call \`mp.ai.complete({ system?, prompt?, messages?, max_tokens?, temperature?, response_format? })\` (max 16,000 input chars, \`max_tokens\` 1..2048, 10 calls/min, 60 calls/day). Handle \`ai_budget_exceeded\` and \`rate_limited\` gracefully.
+9. **Personal Topics & Records (\`topic:read\`, \`record:read\`, \`record:write\`)**:
+   - Locked records and private topics are ALWAYS excluded server-side.
+   - \`mp.data.topic.list\` / \`resolve\` (\`topic:read\`), \`mp.data.record.query\` / \`search\` / \`batchGet\` (\`record:read\`), \`mp.data.record.create\` (\`record:write\`; each item requires \`item_id\`, \`idempotency_key\`, \`text_content\`, \`send_at\` in Unix ms; > 5 items triggers native confirmation).
+10. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
+   - Arkme Desktop has a built-in sandboxed MiniApp Player with real \`window.mp\` bridge, permission consent UI, high-risk confirmation modal, and live API diagnostic drawer.
+   - **NEVER** start an ad-hoc Node/Python/Vite HTTP server (\`http.createServer\`, \`127.0.0.1:xxxxx\`, \`vite preview\`) or export fake \`data.json\` snapshots when the user asks to preview or experience a MiniApp on Desktop.
+   - Instead, ALWAYS call \`arkme_miniapp_preview\` (with \`dist_dir\` or \`extension_id\`) or \`arkme_miniapp_publish\`, and instruct the user directly:
+     **「已准备好桌面端实时体验，请打开即我桌面端「市集 → 我的」，点击顶部「立即体验」快捷条或该小程序卡片上的「体验」按钮，即可在内置手机沙箱中确认权限、运行真实数据并展开底部「接口诊断」面板排查任何接口问题。」**
+
+## Verification & Self-Heal Loop
+After every build, run \`npm run verify\` (\`verify-bundle\`). Fix every reported error code until \`ok: true\` before publishing via \`private\` push.
+`

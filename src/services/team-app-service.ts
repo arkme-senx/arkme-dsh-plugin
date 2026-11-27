@@ -1,3 +1,4 @@
+import { ConversationRecallOwner, recallUnavailableError } from './conversation-recall-service.js'
 import { isBackendRouteUnavailable } from './service-error.js'
 import {TeamMemberAddition} from './team-member-addition.js'
 import { teamHistoryOperation, teamHistoryChunk, type TeamHistoryAdapter } from './team-history-service.js'
@@ -1424,6 +1425,21 @@ export class TeamAppService {
         const m = await message()
         return await post('conversations/messages/cancel', { message_uid: m.message_uid, side: m.side })
       }
+      case 'team.app.recall-policy.query':
+      case 'team.app.recall-policy.change':
+      case 'team.app.recall-snapshot': {
+        const context = await conversation()
+        const uid = str(context.conversation_uid)
+        const side = context.side
+        if (!uid || side !== 'team' && side !== 'external') throw invalid()
+        const owner = new ConversationRecallOwner({ kind: 'team', uid, side }, actor, (path, body, read) =>
+          post('conversations/' + path, body, read, { stringIdFields: ['actor_user_id'] }))
+        if (operation === 'team.app.recall-policy.query') return owner.policy()
+        if (operation === 'team.app.recall-policy.change') return owner.change(p.command as import('../conversation-recall.js').RecallCommand)
+        const target = await message()
+        if (target.conversation_uid !== uid || target.side !== side) throw invalid()
+        return owner.snapshot(str(target.message_uid))
+      }
       case 'team.app.recall': {
         const context=await conversation(), m=await message()
         if (m.conversation_uid!==context.conversation_uid || m.side!==context.side) throw invalid()
@@ -1431,6 +1447,8 @@ export class TeamAppService {
           const data=await post('conversations/messages/recall',{...context,message_uid:m.message_uid})
           return {message:await this.message(data.message,actor,context),changed:data.changed===true}
         } catch (error) {
+          const unavailable = recallUnavailableError(error)
+          if (unavailable) throw unavailable
           signal?.throwIfAborted()
           const current=await post('conversations/messages/send-status',{message_uid:m.message_uid,side:m.side})
           if (current.state !== 'recalled') throw error

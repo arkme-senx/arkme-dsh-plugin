@@ -9,6 +9,7 @@ import {
 } from './types.js'
 import { validateVoiceprintPcm16Wav } from './voiceprint-wav.js'
 import type { ArkmeBoundVoiceprintEnrollment } from './services/voiceprint-service.js'
+import { isOriginTrusted } from './web-cookie-session-store.js'
 
 export interface ArkmeVoiceprintEnrollmentPort {
   bindVoiceprintEnrollment(): Promise<ArkmeBoundVoiceprintEnrollment>
@@ -17,6 +18,7 @@ export interface ArkmeVoiceprintEnrollmentPort {
 export interface ArkmeVoiceprintRouteOptions {
   expectedPort: number
   allowNonLoopback: boolean
+  allowedOrigins?: readonly string[]
 }
 
 function isLoopback(address: string | undefined): boolean {
@@ -35,12 +37,11 @@ function assertLocalRequest(req: IncomingMessage, options: ArkmeVoiceprintRouteO
   if (req.headers.origin === undefined) {
     throw new ArkmePluginError('origin-required', '请求来源无效', false, 403)
   }
-  let origin: URL
-  try { origin = new URL(req.headers.origin) } catch (error) {
-    throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403, { cause: error })
+  const trust = isOriginTrusted(req.headers.origin, req.headers.host, options)
+  if (trust === 'invalid') {
+    throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403)
   }
-  const port = origin.port === '' ? (origin.protocol === 'https:' ? 443 : 80) : Number(origin.port)
-  if (!['127.0.0.1', 'localhost'].includes(origin.hostname) || port !== options.expectedPort) {
+  if (trust === 'rejected') {
     throw new ArkmePluginError('origin-rejected', '请求来源不受信任', false, 403)
   }
 }

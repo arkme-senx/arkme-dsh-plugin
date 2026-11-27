@@ -5,14 +5,14 @@ import { tmpdir } from 'node:os'
 import { UnifiedTimelineCache } from '../src/unified-timeline-cache.js'
 import { ChatMessageSyncService } from '../src/services/chat-message-sync-service.js'
 import { ArkmePluginError } from '../src/services/service.js'
-import type { ArkmeMessageSyncProgress, ChatSyncCommand } from '../src/chat-message-sync.js'
+import type { ArkmeMessageSyncProgress, ChatSyncCommand, ChatSyncProjection } from '../src/chat-message-sync.js'
 import { MessageSyncDisplay } from '../src/client/message-sync-store.js'
 import type { ArkmeChatClientEvent } from '../src/types.js'
 const position = { cursor: 500, membership_version: 2, initialized: true }
 const head = { chat_session_uid: 'chat', session_kind: 1, membership_version: 2, accessible: true, complete: true, position }
 const row = (i: number) => ({ rel_uid: String(i), revision: 1, record_version: 1, state: 'available', seq: i, unread: true })
 const timelineHint: ArkmeChatClientEvent = { type: 'timeline-changed', revision: 1, sourceKey: 'source:chat', timelineItemKey: 'key:1', changeKind: 'reedited', changeVersion: 1, relationTerminal: false, throughSequence: 1 }
-function setup(post: (...args: any[]) => Promise<unknown>, observe?: (progress: ArkmeMessageSyncProgress) => void, resolveInteractions?: (userId: number, peers: readonly number[]) => string[]) {
+function setup(post: (...args: any[]) => Promise<unknown>, observe?: (progress: ArkmeMessageSyncProgress, projections?: ChatSyncProjection[]) => void, resolveInteractions?: (userId: number, peers: readonly number[]) => string[]) {
   const path = mkdtempSync(join(tmpdir(), 'arkme sync owner ')), cache = new UnifiedTimelineCache(path)
   const updates: ArkmeMessageSyncProgress[] = []
   const interactionHints: string[][] = []
@@ -23,10 +23,10 @@ function setup(post: (...args: any[]) => Promise<unknown>, observe?: (progress: 
   const service = new ChatMessageSyncService(runtime as never, { sync: async (c: ChatSyncCommand) => cache.sync(c), syncTicket: async () => cache.reserve() } as never,
     { chatDirectorySourceKey: async (_user: number, uid: string) => `source:${uid}`, chatTimelineItemKey: async (_user: number, _uid: string, id: string) => `key:${id}` } as never,
     { chatTimelineItems: async (data: { items: any[] }) => data.items.map(item => ({ timelineItemKey: `key:${item.rel_uid}`, itemUid: item.rel_uid, recordVersion: item.record_version, sequence: item.relation.seq, sendAtMillis: item.relation.seq, textContent: 'body' })) } as never,
-    (progress, sourceKeys, _projections, interactionSourceKeys) => {
+    (progress, sourceKeys, projections, interactionSourceKeys) => {
       if (interactionSourceKeys?.length) interactionHints.push(interactionSourceKeys)
       updates.push(progress)
-      observe?.(progress)
+      observe?.(progress, projections)
       if (sourceKeys?.length) committedHints.push({ sourceKeys, readable: (cache.sync({ action: 'read', scope: JSON.stringify(['test', account, 'chat']), limit: 100 }) as import('../src/chat-message-sync.js').ChatSyncLocalPage | undefined)?.events.length ?? 0 })
     }, undefined, resolveInteractions)
   return { service, updates, committedHints, interactionHints, runtime, cache, switchAccount() { account++; service.reset() }, close() { service.dispose(); cache.close(); rmSync(path, { force: true, recursive: true }) } }
@@ -329,17 +329,51 @@ it('continues the account scan immediately when a live invalidation fences off a
   } finally { s.close() }
 })
 
-it('prioritizes reconnect over a pending realtime check', async () => {
+it('backs off when the server repeats a cache handshake after receiving local ranges', async () => {
   vi.useFakeTimers()
-  const post = vi.fn(async () => ({ manifest_only: true, checkpoint: 'cp', has_more: false, retry: false, sessions: [] }))
+  let malformed = true, attempts = 0
+  const checkpoints: unknown[] = []
+  const post = vi.fn(async (_route, data) => {
+    attempts++
+    checkpoints.push(data.checkpoint)
+    if (malformed && attempts <= 3) {
+      expect(data.cached).toEqual({})
+      return { manifest_only: true, checkpoint: 'stuck-' + attempts, has_more: true, retry: false,
+        sessions: [{ ...head, cache_required: true, complete: false, position: { ...position, initialized: false }, manifest: [] }] }
+    }
+    return { manifest_only: true, checkpoint: 'finished', has_more: false, retry: false, sessions: [] }
+  })
   const s = setup(post)
   try {
     s.service.start()
-    await vi.advanceTimersByTimeAsync(0)
-    expect(post).toHaveBeenCalledTimes(1)
-    s.service.accept({ type: 'sessions-delta', revision: 1, updates: [] })
-    s.service.accept({ type: 'reconcile', revision: 2, connected: true, connectionGeneration: 2 })
-    await vi.advanceTimersByTimeAsync(0)
-    expect(post).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(checkpoints).toEqual([''])
+    expect(s.updates.at(-1)).toMatchObject({ phase: 'paused', completed: 0 })
+    malformed = false
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(checkpoints).toEqual(['', ''])
+    expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 })
   } finally { s.close(); vi.useRealTimers() }
+})
+
+
+it('publishes a foreground denial once and restores open windows after the first accessible manifest', async () => {
+  const projections: string[] = []
+  const s = setup(async () => ({
+    manifest_only: true, checkpoint: 'cp', has_more: false, retry: false,
+    sessions: [{ ...head, manifest: [] }],
+  }), (progress, changes) => {
+    for (const change of changes ?? []) projections.push(`${progress.accountKey}/${change.sourceKey}/${change.reset}`)
+  })
+  try {
+    s.service.publishTimelineAccess(1, 'source:chat', 'accessible')
+    s.service.publishTimelineAccess(1, 'source:chat', 'restricted')
+    s.service.publishTimelineAccess(1, 'source:chat', 'restricted')
+    expect(projections).toEqual(['test:1/source:chat/restricted'])
+    s.service.start()
+    await vi.waitFor(() => expect(projections).toEqual(['test:1/source:chat/restricted', 'test:1/source:chat/accessible']))
+    s.service.publishTimelineAccess(1, 'source:chat', 'accessible')
+    s.service.publishTimelineAccess(2, 'source:foreign', 'restricted')
+    expect(projections).toHaveLength(2)
+  } finally { s.close() }
 })

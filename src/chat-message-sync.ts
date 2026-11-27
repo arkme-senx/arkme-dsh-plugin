@@ -51,16 +51,18 @@ export interface ChatSyncPlan {
   committedGroupBodies?: Record<string, string[]>
 }
 export interface ChatSyncBatch { uid: string; kind: number; membership: number; work: ChatSyncWork[] }
+export type ChatSyncDisplayEdge = [occurredAtMillis: number, orderTie: string, eventId: string]
 export interface ChatSyncLocalPage { events: ArkmeUnifiedTimelineEvent[]; before?: number; revision: number }
 export type ChatSyncCommand =
   | { action: 'begin'; account: string }
   | { action: 'status'; account: string }
+  | { action: 'restricted-sources'; account: string; sourceKeys: readonly string[] }
   | { action: 'ack'; account: string; sourceKey: string; through: number }
   | { action: 'manifest' | 'commit'; account: string; epoch: number; expectedCheckpoint: string; page: Omit<ChatSyncPage, 'bodies'>; ticket: number; now: number }
   | { action: 'freeze' | 'finish'; account: string; epoch: number }
   | { action: 'pending'; account: string; epoch: number; now: number; limit: number; uid?: string }
   | { action: 'ranges'; account: string; epoch: number }
-  | { action: 'read'; scope: string; anchorId?: string; limit: number; before?: number }
+  | { action: 'read'; scope: string; anchorId?: string; limit: number; before?: number; excludeWindowRevision?: number; displayBefore?: true | ChatSyncDisplayEdge }
 
 const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid message sync object')

@@ -1,3 +1,4 @@
+import { findConversationRecord } from './timeline-record-target.js'
 import { GameService } from './services/game-service.js'
 import { RecordingDeletionConfirmations } from './recording-deletion-confirmation.js'
 import { DeviceRegistrationService } from './services/device-registration-service.js'
@@ -6,6 +7,8 @@ import type { LoginDeviceRequest } from './login-devices-contract.js'
 import { WorldSoundService } from './services/world-sound-service.js'
 import { WorldSuggestionsService } from './services/world-suggestions-service.js'
 import { AccountModelService } from './services/account-model-service.js'
+import { ModelHubService } from './services/model-hub-service.js'
+import { AppearanceThemeService } from './services/appearance-theme-service.js'
 import { WorldSubscriptionService } from './services/world-subscription-service.js'
 import { WorldPublicationService } from './services/world-publication-service.js'
 import{readSelectedTextNoteQuote}from'./selected-text-note.js'
@@ -45,11 +48,14 @@ import type { ExploreQuery, ExploreMutation } from './explore-contract.js'
 import { RecordingEntityService } from './services/recording-entity-service.js'
 import type { RecordingPersonReferencesQuery, RecordingEntityStartQuery, RecordingEntityQuery, RecordingEntityOccurrenceQuery, RecordingEntityFeedbackInput, RecordingEntityFeedbackUndoInput } from './recording-entity-contract.js'
 import type { ArkmeRecordingWindow } from './types.js'
+import { RecordingFavoriteService } from './services/recording-favorite-service.js'
+import type { RecordingFavoriteRequest, RecordingFavoriteResult } from './recording-favorite-contract.js'
 import { RecordingWorkflowService } from './services/recording-workflow-service.js'
 import type { RecordingImportBatch } from './recording-workflow-contract.js'
 import {readProfileImage} from './services/profile-image.js'
 import type {ArkmeTeamProfile,ArkmeTeamProfileUpdate,ArkmeTeamProfileResult} from './team-profile-contract.js'
 import { ChatMessageSyncService } from './services/chat-message-sync-service.js'
+import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from './conversation-recall.js'
 import { UnifiedChatTimelineService } from './services/unified-chat-timeline-service.js'
 import { sendSelectedTextForward } from './services/selected-text-forward.js'
 import { readExcerptOriginal, matchExcerptOriginal } from './services/excerpt-original.js'
@@ -122,7 +128,8 @@ import type {
 import type { ArkmeSessionStore } from './keychain-store.js'
 import type { ArkmeRecordReeditCommitResult, ArkmeRecordReeditDiscardPreparedContext, ArkmeRecordReeditDiscardResult, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditPrepareInput, ArkmeRecordReeditPreparedContext } from './record-reedit-contract.js'
 import { createArkmeAccountSessionOwner } from './account-session-owner.js'
-import { resolveManagedAccessCredential } from './managed-access-credential.js'
+import { managedAccessTokenExpiresWithin, resolveManagedAccessCredential } from './managed-access-credential.js'
+import { assertExternalAiGrantId, parseExternalAiGrantPage } from './external-ai.js'
 import type { createOpenClawProvisioner, OpenClawProvisionResult } from './openclaw/index.js'
 import { ArkmeOutgoingCallBroker } from './outgoing-call-broker.js'
 import {
@@ -149,6 +156,14 @@ import { AiVideoService } from './services/ai-video-service.js'
 import { AiLetterService } from './services/ai-letter-service.js'
 import { ArkoTimelineService } from './services/arko-timeline-service.js'
 import { ArkoService } from './services/arko-service.js'
+import {
+  MemoryService,
+  type ArkmeMemoryLayer,
+  type ArkmeMemoryMutateResult,
+  type ArkmeMemorySearchResult,
+  type ArkmeMemorySummarySnapshot,
+  type ArkmeMemoryWriteFactsResult,
+} from './services/memory-service.js'
 import { ArrangementSourceService } from './services/arrangement-source-service.js'
 import { ArrangementService } from './services/arrangement-service.js'
 import { AuthService, jiwoScanLoginAvailable } from './services/auth-service.js'
@@ -204,6 +219,7 @@ import { OutgoingCallService } from './services/outgoing-call-service.js'
 import { ProfileService, type ArkmePublicAvatarPresentation } from './services/profile-service.js'
 import { RecordService } from './services/record-service.js'
 import { RelatedQuickNoteService } from './services/related-quick-note-service.js'
+import { parseSelfFeedBoundary, selfFeedLocalCursor } from './self-feed-cursor.js'
 import { ArkmePrivacyVisibilityService } from './services/privacy-visibility.js'
 import { RecordingService } from './services/recording-service.js'
 import { AudioRecordingImportGateway } from './services/recording-import-gateway.js'
@@ -249,6 +265,7 @@ import type {
   ArkmeArkoCancelResult,
   ArkmeArkoHistoryPage,
   ArkmeArkoModelCatalog,
+  ArkmeArkoPersona,
   ArkmeArkoProfile,
   ArkmeArkoRunStatus,
   ArkmeArkoSession,
@@ -505,6 +522,71 @@ export class ArkmeService {
       arko: signal => this.arko.arkoModelCatalog(signal), recording: (signal,kind) => this.recording.recordingSummaryModelConfig(signal,kind),
       explore: signal => this.explore.modelDirectory(expectedScope, signal) }).read(expectedScope, signal, officialOnly)
   }
+  private readonly modelHubListeners = new Set<() => void>()
+  onModelHubChanged(listener: () => void): () => void {
+    this.modelHubListeners.add(listener)
+    return () => { this.modelHubListeners.delete(listener) }
+  }
+  private notifyModelHubChanged(): void {
+    for (const listener of this.modelHubListeners) listener()
+  }
+  async modelHubCatalog(scope?: string, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).catalog(scope, signal)
+  }
+  async saveModelHubPlatform(scope: string, input: import('./model-hub.js').ModelHubPlatformSaveRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).savePlatform(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async testModelHubPlatform(scope: string, input: import('./model-hub.js').ModelHubPlatformTestRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).testPlatform(scope, input, signal)
+  }
+  async identifyModelHubKey(scope: string, input: import('./model-hub.js').ModelHubIdentifyKeyRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).identifyKey(scope, input, signal)
+  }
+  async deleteModelHubPlatform(scope: string, input: import('./model-hub.js').ModelHubPlatformDeleteRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).deletePlatform(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async saveModelHubCustomModel(scope: string, input: import('./model-hub.js').ModelHubCustomModelSaveRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).saveCustomModel(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async deleteModelHubCustomModel(scope: string, input: import('./model-hub.js').ModelHubCustomModelDeleteRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).deleteCustomModel(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async saveModelHubPreferences(scope: string, input: import('./model-hub.js').ModelHubPreferencesSaveRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).savePreferences(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async applyModelHubMigration(scope: string, input: import('./model-hub.js').ModelHubMigrationApplyRequest, signal?: AbortSignal) {
+    const result = await new ModelHubService(this.runtime).applyMigration(scope, input, signal)
+    this.notifyModelHubChanged()
+    this.notifyAccountModelsChanged()
+    return result
+  }
+  async executeModelHubMedia(scope: string | undefined, input: import('./model-hub.js').ModelHubMediaExecuteRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).executeMedia(scope, input, signal)
+  }
+  async queryModelHubMediaJobs(scope: string | undefined, input: import('./model-hub.js').ModelHubMediaJobsQueryRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).queryMediaJobs(scope, input, signal)
+  }
+  async cancelModelHubMediaJob(scope: string | undefined, input: import('./model-hub.js').ModelHubMediaJobCancelRequest, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).cancelMediaJob(scope, input, signal)
+  }
+  async modelHubArkoCapabilities(scope?: string, signal?: AbortSignal) {
+    return await new ModelHubService(this.runtime).arkoCapabilities(scope, signal)
+  }
   private readonly aiVideo: AiVideoService
   private readonly aiLetter: AiLetterService
   private readonly conversationArrangement: ConversationArrangementService
@@ -531,6 +613,7 @@ export class ArkmeService {
   private readonly privacy: ArkmePrivacyVisibilityService
   private readonly directory: ConversationDirectoryService
   private readonly offlineContexts: OfflineContextService
+  private readonly recordingFavoriteService: RecordingFavoriteService
   private readonly recordingWorkflowService: RecordingWorkflowService
   private readonly officialNotifications: OfficialNotificationService
   private readonly archives: ArchiveService
@@ -552,6 +635,7 @@ export class ArkmeService {
   private readonly recordExport: RecordExportService
   private readonly arkoTimeline: ArkoTimelineService
   private readonly arko: ArkoService
+  private readonly memory: MemoryService
   private readonly group: GroupService
   private readonly publicSocial: PublicSocialService
   private readonly privateGroupCreate: PrivateGroupCreateService
@@ -739,6 +823,7 @@ export class ArkmeService {
   private readonly interwoven: InterwovenService
   private readonly linkMetadata: ArkmeLinkMetadataService
   private readonly aiPolish: GroupAiPolishService
+  private readonly stopChatReadScope?: () => void
   private readonly chat: ChatService
   private readonly selfRoles: SelfRoleService
   private readonly recordEditHistory: RecordEditHistoryService
@@ -862,17 +947,19 @@ export class ArkmeService {
       isPrivacyLocked: raw => this.record.isPrivacyLocked(raw),
     }, this.privacy)
     this.offlineContexts = new OfflineContextService(this.runtime,this.source,this.media, async userId => await this.realtime.invalidateOfflineContextProjection(userId))
+    this.recordingFavoriteService = new RecordingFavoriteService(this.runtime, this.media)
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
     this.officialNotifications = new OfficialNotificationService(this.runtime)
     this.archives = new ArchiveService(this.runtime, this.source)
-    this.recordDeletion = new RecordDeletionService(this.runtime, this.source)
+    this.recordDeletion = new RecordDeletionService(this.runtime, this.source, undefined,
+      async userId => this.fileTransfers ? this.fileTransfers.retainedSendUids(userId) : [])
     this.recordTopicAssignment = new RecordTopicAssignmentService(this.runtime, this.source)
     this.record = new RecordService(this.runtime, this.media, this.source, this.privacy, {
       files: async () => await this.filesOwner().files(),
       readLocal: async ref => ({ file: (await this.filesOwner().readLocal(ref)).file }),
       uploadRefs: async refs => await this.filesOwner().uploadRefs(refs),
       withReferences: async (refs, userId, persist) => await this.filesOwner().withReferences(refs, userId, persist),
-    }, async () => { await this.realtime.invalidateRecordProjection() },
+    }, async (userId, uid) => { await this.realtime.invalidateRecordProjection({ recordUids: [uid], expectedUserId: userId }) },
     async (source, text, humans, bots, session, textFormat,teams) => await this.chat.resolveMentions(
       source, text, text, humans, bots, session, undefined, textFormat,teams,
     ), async session => await this.profile.recordSenderSnapshot(session), this.profile)
@@ -888,7 +975,7 @@ export class ArkmeService {
     this.bot = new BotService(this.runtime, this.source)
     this.teamForward=new TeamMessageForwardService(this.runtime,this.teamApp,this.source,async(target,sequence)=>{
       if(target.kind==='private_chat'||target.kind==='group_chat') { if(!target.groupDelegation)this.realtime.scheduleChatSessionProjection(target.ownerRef,sequence??0) }
-      else await this.realtime.invalidateRecordProjection()
+      else await this.realtime.invalidateRecordProjection({ appended: true })
     })
     this.messageActions = new MessageActionService(
       new ArkmeMessageActionGateway(
@@ -898,7 +985,7 @@ export class ArkmeService {
           if (target.kind === 'private_chat' || target.kind === 'group_chat') {
             if (!target.groupDelegation) this.realtime.scheduleChatSessionProjection(target.ownerRef, sequence ?? 0)
           } else {
-            await this.realtime.invalidateRecordProjection()
+            await this.realtime.invalidateRecordProjection({ appended: true })
           }
         },
         async session => await this.profile.recordSenderSnapshot(session),
@@ -957,7 +1044,8 @@ export class ArkmeService {
 withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,userId,persist),
       upload: (refs, signal) => this.filesOwner().uploadRefs(refs, signal),
       project: (raw, userId) => this.media.richContentBlocks(raw, userId),
-    })
+    }, (userId, chatSessionUid) => this.source.chatDirectorySourceKey(userId, chatSessionUid))
+    this.memory = new MemoryService(this.runtime)
     this.commonGroups = new CommonGroupService(this.runtime, this.source)
     this.group = new GroupService(this.runtime, this.source, this.profile, {
       sendPrivateText: async (sourceRef, chatSessionUid, text, recordUid, relationUid, session, signal) => {
@@ -975,6 +1063,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       sendChatSourceTextRaw: async (...args) => await this.chat.sendChatSourceTextRaw(...args),
     })
     this.realtime = new ChatRealtimeService(this.runtime, this.source, {
+      invalidateSelfFeed: (userId, recordUids) => {
+        this.privacy.clear(userId)
+        this.stateStore.selfFeed?.invalidate(this.config.environment, userId, recordUids)
+      },
       interactionSourceKeys: (userId, peers) => this.directory.interactionSourceKeys(userId, peers),
       chatTimelineItems: async (...args) => await this.chat.chatTimelineItems(...args),
     })
@@ -996,13 +1088,14 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
         void this.realtime.refreshAttentionSummary()
       },
       async (bots, userId) => await this.bot.restoreDirectoryBots(bots, userId),
-      async (ref, signal) => await this.unifiedTimeline.read(ref, { cacheOnly: true, limit: 1 }, signal))
+      async (ref, signal) => await this.unifiedTimeline.read(ref, { cacheOnly: true, limit: 1 }, signal),
+      (userId, keys) => this.unifiedTimeline.restrictedSources(userId, keys))
     this.realtime.offlineContextInvalidation = async () => await this.unifiedTimeline.refreshKnownWindows()
     this.realtime.selfRoleInvalidation = async () => await this.selfRoles.refresh()
     this.realtime.directoryInvalidation = async hint => await this.directory.invalidate(hint)
     this.realtime.directoryAttention = async retry => await this.directory.attentionSummary(retry)
     this.realtime.directoryBaseline = async () => await this.directory.complete()
-    this.realtime.subscribeChatRealtime(event => { if (event.type !== 'directory-update' && event.type !== 'file-send-progress') void this.directory.accept(event).catch(() => undefined) })
+    this.realtime.subscribeChatRealtime(event => { if (event.type !== 'message-sync-progress' && event.type !== 'directory-update' && event.type !== 'file-send-progress') void this.directory.accept(event).catch(() => undefined) })
     this.chat = new ChatService(
       this.runtime,
       this.source,
@@ -1022,18 +1115,25 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, undefined, this.offlineContexts)
     this.realtime.audienceSourceAliases=key=>this.unifiedTimeline.audienceAliases(key)
     this.messageSync = new ChatMessageSyncService(this.runtime, this.unifiedTimeline, this.source, this.chat, (progress, sourceKeys, projections, interactionSourceKeys) => {
-      this.realtime.emitChatClientEvent({ type: 'message-sync-progress', revision: this.realtime.nextChatClientRevision(), progress,
+      const event = { type: 'message-sync-progress' as const, revision: this.realtime.nextChatClientRevision(), progress,
         ...(sourceKeys?.length ? { sourceKeys } : {}), ...(projections?.length ? { projections } : {}),
-        ...(interactionSourceKeys?.length ? { interactionSourceKeys } : {}) })
+        ...(interactionSourceKeys?.length ? { interactionSourceKeys } : {}) }
+      this.realtime.emitChatClientEvent(event)
+      if (projections?.some(change => change.reset)) return this.directory.accept(event)
     }, (session, previews, signal) => this.directory.refreshSyncedUnread(session, previews, signal),
     (userId, peers) => this.directory.interactionSourceKeys(userId, peers))
+    this.unifiedTimeline.onTimelineAccess = (userId, sourceKey, access, restored) => this.messageSync.publishTimelineAccess(userId, sourceKey, access, restored)
     this.directory.onChatPageAvailable = () => this.messageSync.resumeTransport()
     this.realtime.subscribeChatRealtime(event => {
       this.messageSync.accept(event)
-      if (event.type === 'reconcile' && event.connected) void this.fileTransfers?.resumeAfterReconnect().catch(() => undefined)
+      if (event.type === 'reconcile' && event.connected) {
+        this.chat.readRecovery?.reconnect()
+        void this.fileTransfers?.resumeAfterReconnect().catch(() => undefined)
+      }
     })
     this.realtime.subscribeChatRealtime(event => {
       if (event.type === 'timeline-changed') void this.unifiedTimeline.invalidate(event.sourceKey, event.timelineItemKey, event.relationTerminal || event.changeKind === 'deleted')
+      else if (event.type === 'recall-policy-changed') void this.unifiedTimeline.refreshHint(event.sourceKey)
       else if (event.type === 'members-invalidated' || event.type === 'member-events-invalidated') void this.unifiedTimeline.invalidate(event.sourceKey)
       else if (event.type === 'sessions-delta') for (const update of event.updates) {
         if (update.sourceKey) void this.unifiedTimeline.refreshHint(update.sourceKey)
@@ -1045,7 +1145,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       this.runtime,
       this.bot,
       this.chat,
-      async () => { await this.realtime.invalidateRecordProjection() },
+      async () => { await this.realtime.invalidateRecordProjection({ appended: true }) },
       this.messageActions,
     )
     this.recordEditHistory = new RecordEditHistoryService(this.runtime, {
@@ -1126,14 +1226,22 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       media: this.media,
       chat: this.chat,
       teamMedia:this.teamApp,
-      onProgressChange: (userId, taskRef, task) => this.realtime.emitChatClientEvent({
-        type: 'file-send-progress', userId, taskRef, ...(task ? { task } : {}), revision: this.realtime.nextChatClientRevision(),
-      }),
+      onProgressChange: (userId, taskRef, task) => {
+        if (task && this.stateStore.selfFeed?.hiddenLocalSubset(this.config.environment, userId, [task.recordUid]).size) task = undefined
+        this.realtime.emitChatClientEvent({ type: 'file-send-progress', userId, taskRef,
+          ...(task ? { task } : {}), revision: this.realtime.nextChatClientRevision() })
+      },
       openPath: async (path, signal) => {
         if (this.localFileOpener === undefined) throw new Error('当前 DSH 宿主未提供本机文件打开能力')
         await this.localFileOpener(path, signal)
       },
     })
+    if (this.chat.readRecovery) {
+      this.stopChatReadScope = this.runtime.subscribeAccountScope(() => {
+        this.chat.readRecovery!.reset([])
+        this.chat.readRecovery!.schedule()
+      })
+    }
     void this.fileTransfers?.resume().catch(() => undefined)
   }
   private filesOwner(): FileTransfers {
@@ -1161,15 +1269,41 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   async fileOpenLocal(ref: string, signal?: AbortSignal) { return await this.filesOwner().openLocal(ref, signal) }
   async fileOpenLocalFolder(ref: string, signal?: AbortSignal) { return await this.filesOwner().openLocalFolder(ref, signal) }
   async fileRemove(ref: string) { await this.filesOwner().remove(ref) }
+  private async visibleFileTask(action: () => Promise<import('./file-transfer-contract.js').ArkmeFileSendTask>) {
+    const cache = this.stateStore.selfFeed
+    if (!cache) return action()
+    const session = await this.runtime.requireSession()
+    const task = await action()
+    const current = await this.runtime.requireSession()
+    if (session.userId !== current.userId || session.refreshToken !== current.refreshToken) {
+      throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
+    }
+    if (cache.hiddenLocalSubset(this.config.environment, session.userId, [task.recordUid]).size) {
+      throw new ArkmePluginError('record-not-visible', '此记录已不可见', false, 403)
+    }
+    return task
+  }
+
   async fileSend(input: ArkmeFileSendInput, recovery?: { signal?: AbortSignal }) {
     if (input.content.textFormat === 'markdown' && this.config.markdownQuickNotesEnabled !== true) throw new ArkmePluginError('markdown-send-disabled', 'Markdown 发送尚未开放，请稍后重试', false, 403)
-    return await this.filesOwner().enqueue(input, recovery)
+    return this.visibleFileTask(() => this.filesOwner().enqueue(input, recovery))
   }
-  async fileSendTasks(sourceRef?: string, watchTaskRefs?: readonly string[]) { return await this.filesOwner().tasks(sourceRef, watchTaskRefs) }
-  async fileSendRetry(taskRef: string) { return await this.filesOwner().retry(taskRef) }
+  async fileSendTasks(sourceRef?: string, watchTaskRefs?: readonly string[]) {
+    const cache = this.stateStore.selfFeed
+    if (!cache) return this.filesOwner().tasks(sourceRef, watchTaskRefs)
+    const session = await this.runtime.requireSession()
+    const tasks = await this.filesOwner().tasks(sourceRef, watchTaskRefs)
+    const current = await this.runtime.requireSession()
+    if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+      throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
+    }
+    const hidden = cache.hiddenLocalSubset(this.config.environment, session.userId, tasks.map(task => task.recordUid))
+    return tasks.filter(task => !hidden.has(task.recordUid))
+  }
+  async fileSendRetry(taskRef: string) { return this.visibleFileTask(() => this.filesOwner().retry(taskRef)) }
   async fileStageBytes(contentBase64: string, metadata: Pick<ArkmeLocalFile, 'fileName' | 'mimeType'>) { return await this.filesOwner().stageBytes(contentBase64, metadata) }
   async fileSendDiscard(taskRef: string) { return await this.filesOwner().discard(taskRef) }
-  async fileSendReconcile(taskRef: string) { return await this.filesOwner().reconcile(taskRef) }
+  async fileSendReconcile(taskRef: string) { return this.visibleFileTask(() => this.filesOwner().reconcile(taskRef)) }
   async fileReceive(mediaRef: string, start = false) { return await this.filesOwner().reception(mediaRef, start) }
   async membershipCurrent(expectedUserId: number) { return await this.membershipOwner.current(expectedUserId) }
   async membershipCatalog(expectedUserId: number) { return await this.membershipOwner.catalog(expectedUserId) }
@@ -1202,6 +1336,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   }
 
   private clearAccountState(userIds: readonly number[]): void {
+    this.chat.readRecovery?.reset(userIds.map(id => `${this.runtime.config.environment}:${id}`))
     this.recordingDeletionConfirmations.invalidate()
     this.recordExport.dispose(); this.directoryExport.dispose()
     this.realtimeDictation?.dispose()
@@ -1214,7 +1349,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.calendar.dispose()
     this.directory.reset()
     this.realtime.resetAttentionSummary()
-    for (const userId of userIds) this.privacy.clear(userId)
+    for (const userId of userIds) {
+      this.privacy.clear(userId)
+      this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
+    }
     this.teamDelivery.pause()
     this.fileTransfers?.cancelActive()
     for (const userId of userIds) this.outgoingCall.clearUser(userId, '账号已退出，呼叫已取消')
@@ -1243,6 +1381,48 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
 
   chatRealtimeState(): ArkmeChatRealtimeState {
     return this.realtime.chatRealtimeState()
+  }
+
+  async listExternalAiGrants(expectedAccountScope?: string, after = '', signal?: AbortSignal) {
+    if (after !== '') assertExternalAiGrantId(after)
+    const { response, origin } = await this.externalAiPost('list', { after }, expectedAccountScope, signal)
+    return await parseExternalAiGrantPage(response, new URL('/oauth/connections', origin).href)
+  }
+
+  async revokeExternalAiGrant(expectedAccountScope: string, id: string, signal?: AbortSignal): Promise<void> {
+    assertExternalAiGrantId(id)
+    await this.externalAiPost('revoke', { id }, expectedAccountScope, signal)
+  }
+
+  private async externalAiPost(operation: 'list' | 'revoke', body: Record<string, string>, expectedScope?: string, signal?: AbortSignal) {
+    const initial = await this.runtime.requireSession()
+    const scope = `${this.config.environment}:${initial.userId}`
+    const changed = () => new ArkmePluginError('external-ai-account-changed', '即我账号已变化，请重新打开外部 AI', false, 409)
+    if (expectedScope !== undefined && expectedScope !== scope) throw changed()
+    const origin = this.config.openApiBaseUrl
+    if (!origin) throw new ArkmePluginError('external-ai-unavailable', '当前环境未配置外部 AI', false, 503)
+    const session = managedAccessTokenExpiresWithin(initial.accessToken, 60_000)
+      ? await this.runtime.refreshAccessToken(initial, signal) : initial
+    if (session.userId !== initial.userId || this.accountScope.readyAccountUserId() !== initial.userId) throw changed()
+    const timeout = AbortSignal.timeout(this.config.requestTimeoutMs)
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    let response: Response
+    try {
+      response = await this.fetchImpl(new URL(`/oauth/grants/${operation}`, origin).href, {
+        method: 'POST', headers: { Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body), redirect: 'error', signal: requestSignal,
+      })
+    } catch {
+      throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权暂时不可用，请重试', true, 502)
+    }
+    if (this.accountScope.readyAccountUserId() !== initial.userId) throw changed()
+    if (response.status !== (operation === 'list' ? 200 : 204)) {
+      await response.body?.cancel().catch(() => undefined)
+      const unauthorized = response.status === 401 || response.status === 403
+      throw new ArkmePluginError(unauthorized ? 'external-ai-login-required' : 'external-ai-unavailable',
+        unauthorized ? '登录已失效，请重新登录即我' : '外部 AI 授权暂时不可用，请刷新重试', !unauthorized, unauthorized ? 401 : 502)
+    }
+    return { response, origin }
   }
 
   async resolveManagedAccessCredential(): Promise<SecretValue> { return await resolveManagedAccessCredential(this.runtime) }
@@ -1515,6 +1695,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
 arkoImagesV1:true,
         aiPoints: true,
         accountModelsV1:true,
+        modelHubV1:true,
         aiPointsStatisticsV1:true,
         automaticCapabilitiesV1: true,
         loginDevicesV1: true,
@@ -1544,6 +1725,7 @@ arkoImagesV1:true,
         teamMessageSnapshot: 1,
         teamHistoryV1: true,
         personalMessageActionsV2: true,
+        conversationRecallV1: true,
         teamPersonMentions: 1,
         teamMentionCandidates: 1,
         teamNotificationPoliciesV1: true,
@@ -1560,6 +1742,7 @@ arkoImagesV1:true,
         recordingPersonReferences: true,
         recordingEntityStart: true,
         recordingWorkflowV2: true,
+        recordingFavoritesV1: true,
 recordingAnalysisV1: true,
         recordingStrategiesV1: true,
         recordingFileStorageV1: true,
@@ -1570,6 +1753,7 @@ recordingAnalysisV1: true,
         sourceTimeline: true,
         unifiedChatTimeline: true,
         durableChatTimeline: true,
+        ...(this.runtime.stateStore.chatReadIntents ? { durableChatReadCursor: true as const } : {}),
         accountMessageSync: true,
         forwardContent: true,
         sourceTextSend: true,
@@ -1711,6 +1895,8 @@ recordingAnalysisV1: true,
     this.recordExport.dispose(); this.directoryExport.dispose()
     this.realtimeDictation?.dispose()
     this.dictationOwner?.dispose()
+    this.stopChatReadScope?.()
+    this.chat.readRecovery?.dispose()
     this.messageSync.dispose()
     this.unifiedTimeline.dispose()
     this.teamNotifications.dispose()
@@ -1826,6 +2012,8 @@ recordingAnalysisV1: true,
   /** @internal Built-in loopback UI only. */ async generateRecordingProjection(dateStamp: number, kind: ArkmeRecordingProjectionKind, routeKey = '', signal?: AbortSignal, window?: ArkmeRecordingWindow): Promise<ArkmeRecordingSection<ArkmeRecordingVersion>> { return await this.recording.generateRecordingProjection(dateStamp, kind, routeKey, signal, window) }
   recordingStrategies(input: Record<string, unknown>, signal?: AbortSignal) { return this.recording.recordingStrategies(input, signal) }
   recordingDeliveryPage(input: import('./recording-delivery.js').RecordingDeliveryQuery, signal?: AbortSignal) { return this.recording.recordingDeliveryPage(input, signal) }
+  recordingSnapshot(input: import('./recording-snapshot.js').RecordingSnapshotInput, save: boolean, signal?: AbortSignal) { return this.recording.recordingSnapshot(input, save, signal) }
+
   recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal) { return this.recording.recordingFileStorage(input, signal) }
   /** @internal Built-in loopback settings only. */
   async recordingDeletionSettings(scope: string, change?: { enabled?: boolean; timeZone: string }, signal?: AbortSignal) {
@@ -1929,16 +2117,16 @@ recordingAnalysisV1: true,
       recordingToolBatchPlanner(this.runtime, this.recordingWorkflowService))
   }
   /** Account-bound status shared by the UI and recording tool. */ async recordingImportStatus(importRef: string): Promise<PublicRecordingImportJob> { return await this.recording.recordingImportStatus(importRef) }
-  /** @internal Built-in loopback UI only. */ async recordingImportList(signal?: AbortSignal, page?: { toMillis: number; limit: number; offset: number }): Promise<PublicRecordingImportCurrentSnapshot> { return await this.recording.recordingImportList(signal, page) }
+  /** @internal Built-in loopback UI only. */ async recordingImportList(signal?: AbortSignal, page?: { toMillis: number; limit: number; offset: number; includeLongRecordings?: boolean }): Promise<PublicRecordingImportCurrentSnapshot> { return await this.recording.recordingImportList(signal, page) }
   /** @internal Built-in loopback UI only. */ async recordingHistory(input: { cursor: string }, signal?: AbortSignal) { return await this.recording.recordingHistory(input, signal) }
-  /** @internal Built-in loopback UI only. */ async recordingImportHistory(input: { toMillis: number; limit: number; offset: number }, signal?: AbortSignal): Promise<PublicRecordingImportHistoryPage> { return await this.recording.recordingImportHistory(input, signal) }
+  /** @internal Built-in loopback UI only. */ async recordingImportHistory(input: { toMillis: number; limit: number; offset: number; includeLongRecordings?: boolean }, signal?: AbortSignal): Promise<PublicRecordingImportHistoryPage> { return await this.recording.recordingImportHistory(input, signal) }
   /** Account-bound retry shared by the UI and recording tool. */ async retryRecordingImport(importRef: string, expectedRevision: number, signal?: AbortSignal): Promise<PublicRecordingImportJob> { return await this.recording.retryRecordingImport(importRef, expectedRevision, signal) }
   /** @internal Built-in loopback UI only. */ async cancelRecordingImport(importRef: string, expectedRevision: number): Promise<PublicRecordingImportJob> { return await this.recording.cancelRecordingImport(importRef, expectedRevision) }
   /** @internal Built-in loopback UI only. */ async updateRecordingImportSessionStart(sessionRef: string, startAtMillis: number, signal?: AbortSignal): Promise<void> { await this.recording.updateRecordingImportSessionStart(sessionRef, startAtMillis, signal) }
   /** @internal Built-in loopback UI only. */ async updateRecordingImportSessionOwnership(sessionRef: string, ownership: 'self' | 'other', signal?: AbortSignal): Promise<void> { await this.recording.updateRecordingImportSessionOwnership(sessionRef, ownership, signal) }
   async retryRecordingTranscription(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.retryRecordingTranscription(sessionRef, signal) }
   /** @internal Built-in loopback UI only. */ async deleteRecordingImportSession(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.deleteRecordingImportSession(sessionRef, signal) }
-  async resumeRecordingImports(): Promise<void> { await this.recording.resumeRecordingImports() }
+  async resumeRecordingImports(signal?: AbortSignal): Promise<void> { await this.recording.resumeRecordingImports(signal) }
 
   async refreshProfile(): Promise<ArkmeUserProfileSnapshot> {
     return await this.profile.refreshProfile()
@@ -1952,11 +2140,34 @@ recordingAnalysisV1: true,
     return await this.profile.invitationRewards(scope, signal)
   }
 
+  private readonly arkoProfileListeners = new Set<(userId: number, profile: ArkmeArkoProfile) => void>()
+
+  /** Every Arko profile this host reads, so the local agent can speak under the same name. */
+  onArkoProfile(listener: (userId: number, profile: ArkmeArkoProfile) => void): () => void {
+    this.arkoProfileListeners.add(listener)
+    return () => { this.arkoProfileListeners.delete(listener) }
+  }
+
+  private publishArkoProfile(userId: number, profile: ArkmeArkoProfile): void {
+    for (const listener of this.arkoProfileListeners) {
+      try { listener(userId, profile) } catch { /* A presentation listener never fails the read. */ }
+    }
+  }
+
   async arkoProfile(signal?: AbortSignal): Promise<ArkmeArkoProfile> {
     const { userId } = await this.runtime.requireSession()
     const profile = await this.arko.arkoProfile(signal)
     void this.directory.rememberSpecial({ arkoProfile: profile }, userId).catch(() => undefined)
+    this.publishArkoProfile(userId, profile)
     return profile
+  }
+
+  async arkoPersona(signal?: AbortSignal): Promise<ArkmeArkoPersona> {
+    const { userId } = await this.runtime.requireSession()
+    const persona = await this.arko.arkoPersona(signal)
+    void this.directory.rememberSpecial({ arkoProfile: persona.profile }, userId).catch(() => undefined)
+    this.publishArkoProfile(userId, persona.profile)
+    return persona
   }
 
   arkoLocalMarkCapabilities(sourceRef: string, signal?: AbortSignal) { return this.arko.localMarks.capabilities(sourceRef, signal) }
@@ -1969,12 +2180,89 @@ recordingAnalysisV1: true,
     return await this.arko.arkoEnsureSession(signal)
   }
 
-  async arkoCreateSession(signal?: AbortSignal): Promise<ArkmeArkoSession> {
-    return await this.arko.arkoCreateSession(signal)
+  async arkoCreateSession(signal?: AbortSignal, options?: { thread?: boolean }): Promise<ArkmeArkoSession> {
+    return await this.arko.arkoCreateSession(signal, options)
+  }
+
+  async arkoConversationsList(offset = 0, limit = 30, signal?: AbortSignal): Promise<import('./types.js').ArkmeArkoConversationPage> {
+    return await this.arko.arkoConversationsList(offset, limit, signal)
+  }
+
+  async arkoConversationRename(sessionId: number, title: string, signal?: AbortSignal): Promise<{ sessionId: number; title: string }> {
+    return await this.arko.arkoConversationRename(sessionId, title, signal)
+  }
+
+  async arkoConversationDelete(sessionId: number, signal?: AbortSignal): Promise<{ sessionId: number; deleted: true }> {
+    return await this.arko.arkoConversationDelete(sessionId, signal)
+  }
+
+  async arkoConversationPresence(sessionId: number, viewing: boolean, signal?: AbortSignal): Promise<{ ok: true }> {
+    return await this.arko.arkoConversationPresence(sessionId, viewing, signal)
+  }
+
+  async arkoConversationsMarkRead(sessionIds: readonly number[], signal?: AbortSignal): Promise<{ sessionIds: number[] }> {
+    return await this.arko.arkoConversationsMarkRead(sessionIds, signal)
+  }
+
+  async arkoSubmitClientAction(input: {
+    sessionId: number
+    assistantMsgId: number
+    runUid: string
+    actionUid: string
+    resultUid?: string
+    toolCallId: string
+    toolName: string
+    clientActionKind: string
+    clientResult: Record<string, unknown>
+  }, signal?: AbortSignal): Promise<{ ok: true }> {
+    return await this.arko.arkoSubmitClientAction(input, signal)
+  }
+
+  async createAppearanceThemeShare(
+    theme: Record<string, unknown>,
+    cardLayout?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<import('./types.js').ArkmeAppearanceThemeShareLink> {
+    return await new AppearanceThemeService(this.runtime).createShare(theme, cardLayout, signal)
+  }
+
+  async resolveAppearanceThemeShare(
+    sid: string,
+    signal?: AbortSignal,
+  ): Promise<import('./types.js').ArkmeAppearanceThemeShareDetail> {
+    return await new AppearanceThemeService(this.runtime).resolveShare(sid, signal)
+  }
+
+  async queryAppearanceThemeMarket(
+    options: { limit?: number; beforeAt?: number; afterUid?: string; userId?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<import('./types.js').ArkmeAppearanceThemeMarketPage> {
+    return await new AppearanceThemeService(this.runtime).queryMarket(options, signal)
+  }
+
+  async publishAppearanceThemeMarket(input: {
+    shareSid: string
+    name: string
+    theme: Record<string, unknown>
+    cardLayout?: Record<string, unknown> | null
+    caption?: string
+  }, signal?: AbortSignal): Promise<{ created: boolean; state: 'published' | 'pending' | 'rejected'; recordUid?: string }> {
+    return await new AppearanceThemeService(this.runtime).publishMarket(input, signal)
+  }
+
+  async unpublishAppearanceThemeMarket(recordUid: string, signal?: AbortSignal): Promise<{ ok: true }> {
+    return await new AppearanceThemeService(this.runtime).unpublishMarket(recordUid, signal)
   }
 
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
     return await this.arko.arkoModelCatalog(signal)
+  }
+
+  async arkoProductGuide(
+    query?: import('./arko-product-guide-contract.js').ArkmeProductGuideQuery,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return await this.arko.arkoProductGuide(query, signal)
   }
 
   async arkoActivateModel(routeKey: string, signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
@@ -1990,7 +2278,7 @@ recordingAnalysisV1: true,
   async arkoMessages(query: ArkmeArkoHistoryQuery = {}, signal?: AbortSignal) {
     const { userId } = await this.runtime.requireSession()
     const page = await this.arko.arkoMessages(query, signal)
-    if (!query.cursor && !query.role && query.startAtMillis === undefined && query.endAtMillis === undefined && query.direction !== 'asc') {
+    if (!query.cursor && !query.role && query.startAtMillis === undefined && query.endAtMillis === undefined && query.direction !== 'asc' && query.lane !== 'session' && query.sessionId === undefined) {
       if ((await this.runtime.requireSession()).userId !== userId) throw new ArkmePluginError('arko-account-changed', '账号已切换，请重新读取', false, 409)
       const latest = page.items.find(item => item.text.trim() !== '' || item.contentBlocks?.length)
       if (latest) void this.directory.rememberSpecial({ arkoPreview: { text: latest.text.trim() || '[图片]', createdAtMillis: latest.createdAtMillis } }, userId).catch(() => undefined)
@@ -2005,10 +2293,11 @@ recordingAnalysisV1: true,
     limit = 50,
     offset = 0,
     signal?: AbortSignal,
+    sessionId?: number,
   ): Promise<ArkmeArkoHistoryPage> {
     const { userId } = await this.runtime.requireSession()
-    const page = await this.arko.arkoHistoryPage(limit, offset, signal)
-    if (offset === 0) {
+    const page = await this.arko.arkoHistoryPage(limit, offset, signal, sessionId)
+    if (offset === 0 && sessionId === undefined) {
       const latest = [...page.items].filter(item => item.text.trim() !== '' || item.contentBlocks?.length).sort((a, b) => b.createdAtMillis - a.createdAtMillis || b.messageId - a.messageId)[0]
       if (latest !== undefined) void this.directory.rememberSpecial({ arkoPreview: { text: latest.text.trim() || '[图片]', createdAtMillis: latest.createdAtMillis } }, userId).catch(() => undefined)
     }
@@ -2026,10 +2315,20 @@ recordingAnalysisV1: true,
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
       expectedUserId?: number
+      delegated?: {
+        scope?: string
+        name?: string
+      }
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
-    return await this.arko.arkoAsk(text, options)
+    // The run keeps the session it started with, so a reply that lands after an account
+    // switch belongs to the account that asked: capture it before sending.
+    const askingUserId = options.expectedUserId ?? (await this.runtime.requireSession().catch(() => undefined))?.userId
+    const result = await this.arko.arkoAsk(text, options)
+    // A rename made in conversation arrives on the run's final frame.
+    if (result.profile !== undefined && askingUserId !== undefined) this.publishArkoProfile(askingUserId, result.profile)
+    return result
   }
 
   async arkoPendingTurns(expectedUserId?:number) { return this.arko.arkoPendingTurns(expectedUserId) }
@@ -2047,6 +2346,54 @@ recordingAnalysisV1: true,
     signal?: AbortSignal,
   ): Promise<ArkmeArkoCancelResult> {
     return await this.arko.arkoCancel(sessionId, assistantMsgId, runUid, signal)
+  }
+
+  private readonly memoryChangedListeners = new Set<(userId: number) => void>()
+
+  onMemoryChanged(listener: (userId: number) => void): () => void {
+    this.memoryChangedListeners.add(listener)
+    return () => { this.memoryChangedListeners.delete(listener) }
+  }
+
+  async memorySearch(
+    query: string,
+    options: { topK?: number; layer?: string; scope?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeMemorySearchResult> {
+    return await this.memory.memorySearch(query, options)
+  }
+
+  async memoryWriteFacts(
+    facts: readonly string[],
+    options: { layer?: ArkmeMemoryLayer; sourceEventId?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeMemoryWriteFactsResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryWriteFacts(facts, options)
+    if (result.created > 0 || result.updated > 0) {
+      for (const listener of this.memoryChangedListeners) listener(userId)
+    }
+    return result
+  }
+
+  async memoryDelete(memoryId: string, signal?: AbortSignal): Promise<ArkmeMemoryMutateResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryDelete(memoryId, signal)
+    for (const listener of this.memoryChangedListeners) listener(userId)
+    return result
+  }
+
+  async memoryCorrect(memoryId: string, reason: string, signal?: AbortSignal): Promise<ArkmeMemoryMutateResult> {
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.memory.memoryCorrect(memoryId, reason, signal)
+    for (const listener of this.memoryChangedListeners) listener(userId)
+    return result
+  }
+
+  async memorySummarySnapshot(signal?: AbortSignal): Promise<ArkmeMemorySummarySnapshot> {
+    return await this.memory.memorySummarySnapshot(signal)
+  }
+
+  async memoryContext(options: Parameters<MemoryService['memoryContext']>[0]) {
+    return await this.memory.memoryContext(options)
   }
 
   async aiVideoResolveSelection(recordingUid: string, utterances: readonly ArkmeRecordingMaterialUtterance[], signal?: AbortSignal): Promise<ArkmeAiVideoSegmentSelector[]> {
@@ -2136,6 +2483,7 @@ recordingAnalysisV1: true,
 
   offlineContext(input: OfflineContextRequest,signal?:AbortSignal) { return this.offlineContexts.offlineContext(input,signal) }
   recordingAnalysis(input: import('./recording-analysis-contract.js').RecordingAnalysisInput, signal?: AbortSignal) { return this.recording.recordingAnalysis(input, signal) }
+  recordingFavorites<T extends RecordingFavoriteRequest>(input: T, signal?: AbortSignal): Promise<RecordingFavoriteResult<T>> { return this.recordingFavoriteService.request(input, signal) }
   recordingWorkflow(input: Record<string, unknown>, signal?: AbortSignal) { return this.recordingWorkflowService.request(input, signal) }
 
   listOfficialNotifications(cursor?: string, signal?: AbortSignal) { return this.officialNotifications.list(cursor, signal) }
@@ -2796,24 +3144,44 @@ recordingAnalysisV1: true,
       throw new ArkmePluginError('chat-timeline-sequence-invalid', '当前查询不支持定位未读消息', false, 400)
     }
     const localInitial = options.cursor?.unified?.cacheOnly === true && options.cursor.unified.mode === 'initial'
-    if (source.kind === 'send_to_self' && localInitial) {
+    if (source.kind === 'send_to_self' && options.cursor?.unified?.cacheOnly === true) {
+      const query = options.cursor.unified
+      const before = parseSelfFeedBoundary(query.cursor)
+      if (!(localInitial && query.cursor === undefined || query.mode === 'older' && before)
+        || query.anchorId !== undefined || query.itemUid !== undefined || query.windowTokens !== undefined || query.reconcile) {
+        throw new ArkmePluginError('self-feed-cursor-invalid', '发给自己分页游标无效', false, 400)
+      }
       const limit = Math.max(1, Math.min(100, Math.trunc(options.limit ?? 40)))
-      const pending = await this.runtime.stateStore.listPending(session.userId)
+      const store = this.runtime.stateStore.selfFeed
+      const pending = await this.runtime.stateStore.listPending(session.userId, { limit: limit + 1, before, ...(store ? { environment: this.config.environment } : {}) })
+      const resultSource = await this.source.sourceItem(source)
       const current = await this.runtime.requireSession()
       options.signal?.throwIfAborted()
       if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
         throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
       }
-      const items: ArkmeTimelineItem[] = pending.slice(-limit).map(entry => ({
-        ...this.record.recordTimelineItem({ recordUid: entry.recordUid, textContent: entry.textContent, title: '',
-          sendAtMillis: entry.sendAtMillis, status: 1, templateKind: 0, version: 1,
-          ...(entry.textFormat ? { textFormat: entry.textFormat } : {}),
-          ...(entry.excerpt ? { excerpt: entry.excerpt } : {}) }),
-        localState: entry.lastError ? 'failed' : 'pending',
-        awaitingTimelineProjection: true,
-        ...(entry.lastError ? { lastError: entry.lastError } : {}),
-      }))
-      return { source: await this.source.sourceItem(source), items, hasMore: false }
+      const locked = store?.hiddenLocalSubset(this.config.environment, session.userId, pending.map(item => item.recordUid))
+      const confirmed = store?.read(this.config.environment, session.userId, before, limit + 1) ?? []
+      const confirmedHead = store?.hasHead(this.config.environment, session.userId) === true
+      const merged = new Map(confirmed.map(item => [item.itemUid, item]))
+      for (const entry of pending) {
+        if (merged.has(entry.recordUid) || locked?.has(entry.recordUid)) continue
+        merged.set(entry.recordUid, {
+          ...this.record.recordTimelineItem({ recordUid: entry.recordUid, textContent: entry.textContent, title: '',
+            sendAtMillis: entry.sendAtMillis, status: 1, templateKind: 0, version: 1,
+            ...(entry.textFormat ? { textFormat: entry.textFormat } : {}),
+            ...(entry.excerpt ? { excerpt: entry.excerpt } : {}) }),
+          localState: entry.lastError ? 'failed' : 'pending', awaitingTimelineProjection: true,
+          ...(entry.lastError ? { lastError: entry.lastError } : {}),
+        })
+      }
+      const ranked = [...merged.values()].sort((a, b) => b.sendAtMillis - a.sendAtMillis || Buffer.compare(Buffer.from(b.itemUid), Buffer.from(a.itemUid)))
+      const items = ranked.slice(0, limit)
+      const hasMore = ranked.length > limit
+      const last = items.at(-1)
+      return { source: resultSource, items, hasMore,
+        ...(confirmedHead || items.length ? { cache: { origin: 'local' as const, persistence: 'committed' as const, stale: true } } : {}),
+        ...(hasMore && last ? { nextCursor: selfFeedLocalCursor({ itemUid: last.itemUid, sendAtMillis: last.sendAtMillis }) } : {}) }
     }
     if (options.desktopLocal && (!localInitial || source.groupDelegation
       || source.kind !== 'private_chat' && source.kind !== 'group_chat')) {
@@ -2839,14 +3207,36 @@ recordingAnalysisV1: true,
       if (!options.cursor?.unified?.cacheOnly && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
       return await this.withSelfRoleSnapshots(page, session.userId)
     }
-    return await this.withSelfRoleSnapshots(await this.chat.readSource(sourceRef, options), session.userId)
+    const selfFeed = source.kind === 'send_to_self' ? this.runtime.stateStore.selfFeed : undefined
+    let ticket: number | undefined
+    try { ticket = selfFeed?.reserve(this.config.environment, session.userId) } catch { /* Local storage can degrade independently of the remote read. */ }
+    try {
+      const page = await this.withSelfRoleSnapshots(await this.chat.readSource(sourceRef, options), session.userId)
+      if (selfFeed && ticket !== undefined) {
+        const current = await this.runtime.requireSession()
+        options.signal?.throwIfAborted()
+        if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+          throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
+        }
+        const currentLocks = this.privacy.knownLocks(session.userId)
+        if (page.items.some(item => currentLocks?.has(item.itemUid)) || !selfFeed.commit(this.config.environment, session.userId, ticket, options.cursor, page)) {
+          throw new ArkmePluginError('self-feed-read-stale', '快记或隐私状态已变化，请重新读取', true, 409)
+        }
+      }
+      return page
+    } finally {
+      if (selfFeed && ticket !== undefined) {
+        try { selfFeed.release(this.config.environment, session.userId, ticket) } catch { /* Incomplete reservations are bounded and cannot publish. */ }
+      }
+    }
   }
   async readSourceAround(sourceRef: string, itemUid: string, recordOwnerUserId: RecordOwnerId, options: { beforeLimit?: number; afterLimit?: number; signal?: AbortSignal; deferBotProfiles?: boolean } = {}): Promise<ArkmeTimelineAroundPage> {
     const session = await this.runtime.requireSession()
     const page = await this.unifiedTimeline.read(sourceRef, { mode: 'around', itemUid, recordOwnerUserId,
       limit: Math.min(100, (options.beforeLimit ?? 20) + (options.afterLimit ?? 20) + 1) }, options.signal, false, false, options.deferBotProfiles === true)
     const window = page.unified!
-    const anchorIndex = page.items.findIndex(item => item.itemUid === itemUid)
+    const anchor = findConversationRecord(page.items, { itemUid, recordOwnerUserId }, item => item)
+    const anchorIndex = anchor ? page.items.indexOf(anchor) : -1
     return await this.withSelfRoleSnapshots({ source: page.source, items: page.items, unified: window, cache: page.cache,
       anchorItemUid: itemUid, anchorIndex, anchorSequence: page.items[anchorIndex]?.sequence ?? 0,
       olderHasMore: window.olderHasMore, newerHasMore: window.newerHasMore,
@@ -2856,6 +3246,31 @@ recordingAnalysisV1: true,
   }
   async sharedRecordingDetail(detailRef: string, options: { sourceRef?: string; signal?: AbortSignal } = {}): Promise<ArkmeSharedRecordingPreview> {
     return await this.chat.sharedRecordingDetail(detailRef, options)
+  }
+
+  async recallPolicy(target: RecallTarget, signal?: AbortSignal): Promise<RecallPolicyState> {
+    if ('sourceRef' in target) return this.chat.recallPolicy(target.sourceRef, signal)
+    return await this.teamApp.execute('team.app.recall-policy.query', target, signal) as RecallPolicyState
+  }
+
+  async changeRecallPolicy(target: RecallTarget, command: RecallCommand, signal?: AbortSignal): Promise<RecallPolicyEvent> {
+    if ('sourceRef' in target) {
+      const { event, sourceKey } = await this.chat.changeRecallPolicy(target.sourceRef, command, signal)
+      this.realtime.emitChatClientEvent({ type: 'recall-policy-changed', revision: this.realtime.nextChatClientRevision(), sourceKey })
+      return event
+    }
+    const session = await this.runtime.requireSession()
+    const conversationKey = await this.teamApp.conversationKey(target.conversationRef, session.userId)
+    const result = await this.teamApp.execute('team.app.recall-policy.change', { ...target,
+      expectedAccountKey: this.runtime.config.environment + ':' + session.userId, command }, signal) as RecallPolicyEvent
+    this.realtime.emitChatClientEvent({ type: 'team-invalidated', revision: this.realtime.nextChatClientRevision(),
+      change: { kind: 'team.recall-policy.changed', conversationKeys: [conversationKey] } })
+    return result
+  }
+
+  async recallSnapshot(target: RecallSnapshotTarget, signal?: AbortSignal): Promise<RecallSnapshot> {
+    if ('sourceRef' in target) return this.chat.recallSnapshot(target.sourceRef, target.snapshotRef, signal)
+    return await this.teamApp.execute('team.app.recall-snapshot', target, signal) as RecallSnapshot
   }
 
   async changeChatMessage(sourceRef: string, actionRef: string, action: 'delete' | 'recall', signal?: AbortSignal) {
@@ -2877,8 +3292,9 @@ recordingAnalysisV1: true,
   }
 
   async assignRecordTopic(input: ArkmeRecordTopicAssignmentInput, signal?: AbortSignal): Promise<ArkmeRecordTopicAssignmentResult> {
+    const userId = (await this.runtime.requireSession()).userId
     const result = await this.recordTopicAssignment.assign(input, signal)
-    await this.realtime.invalidateRecordProjection()
+    await this.realtime.invalidateRecordProjection({ recordUids: result.movedRecordUids, expectedUserId: userId })
     return result
   }
 
@@ -3821,6 +4237,9 @@ recordingAnalysisV1: true,
   async createArrangement(input: ArkmeArrangementCreateInput, signal?: AbortSignal) {
     return this.arrangement.createArrangement(input, signal)
   }
+  async createAgentArrangement(input: import('./types.js').ArkmeAgentArrangementCreateInput, signal?: AbortSignal) {
+    return this.arrangement.createAgentArrangement(input, signal)
+  }
   async arrangementRecognition(refs: string[], signal?: AbortSignal) {
     return this.arrangement.arrangementRecognition(refs, signal)
   }
@@ -4098,7 +4517,7 @@ recordingAnalysisV1: true,
 
   async createDSHAgentInputText(recordUid: string, textContent: string, sendAtMillis: number): Promise<ArkmeCreateTextResult> {
     const result = await this.record.createDSHAgentInputText(recordUid, textContent, sendAtMillis)
-    await this.realtime.invalidateRecordProjection()
+    await this.realtime.invalidateRecordProjection({ appended: true })
     return result
   }
 
@@ -4108,7 +4527,7 @@ recordingAnalysisV1: true,
 
   async retryPending(recordUid: string): Promise<ArkmeCreateTextResult> {
     const result = await this.record.retryPending(recordUid)
-    await this.realtime.invalidateRecordProjection(); return result
+    await this.realtime.invalidateRecordProjection({ appended: true }); return result
   }
 
   private recordUid(raw: unknown): string {
@@ -4139,5 +4558,13 @@ recordingAnalysisV1: true,
     options: ArkmeRemoteRequestOptions = {},
   ): Promise<T> {
     return await this.runtime.extensionPost<T>(path, body, signal, options)
+  }
+
+  /** Authenticated MiniApp runtime invoke forwarded to the runtime client. */
+  async extensionRuntimeInvoke(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; result: unknown } | { ok: false; code: string; message: string; retry_after_ms?: number }> {
+    return await this.runtime.extensionRuntimeInvoke(body, signal)
   }
 }

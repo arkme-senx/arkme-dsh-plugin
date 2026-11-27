@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { parseDshDirectoryDelta, type DshDirectoryDelta } from './account-session-directory.js'
 import { setTimeout as delay } from 'node:timers/promises'
-import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import { DshRemoteError, asDshRemoteError } from './errors.js'
 import { nativeRecord, nativeRequestIsRead } from './native-transport.js'
 import { parseDshRemoteRequest } from './protocol-v1.js'
@@ -13,6 +12,14 @@ type Address = { runtimeRef: string; sessionRef: string }
 type Request = Address & { kind: 'session.request'; requestRef: string; expiresAt: number; body: Json; sharedFollowResponses?: true }
 const validRef = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(value)
 const key = (address: Address) => JSON.stringify([address.runtimeRef, address.sessionRef])
+
+/** Structural check matching `@deepseek-ai/dsh-typert-protocol` without pulling Cordis into standalone-core. */
+function remoteErrorOf(value: unknown): { code: string } | undefined {
+  if (typeof value === 'object' && value !== null && (value as { isDSHRemoteError?: unknown }).isDSHRemoteError === true && typeof (value as { code?: unknown }).code === 'string') {
+    return value as { code: string }
+  }
+  return undefined
+}
 
 /** Reuse the existing fragmentation and authenticated WebSocket, with no owner lookup. */
 type PublishTiming = { payload_bytes: number; fragment_count: number; frame_ack_max_ms: number; publish_ack_ms: number; completed: boolean }

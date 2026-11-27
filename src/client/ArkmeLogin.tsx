@@ -1,5 +1,6 @@
 import { ArkmeScanGuide } from './ArkmeScanGuide.js'
 import { ArkmeJiwoBrandMark } from './ArkmeJiwoBrandMark.js'
+import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { useArkmeBrand } from './product-brand.js'
 import { useEffect, useState, type ChangeEvent } from 'react'
 import { Eye } from '@phosphor-icons/react/dist/icons/Eye'
@@ -509,6 +510,27 @@ const loginStyles = `
   .dsh-arkme-login-check { border-color: var(--arkme-login-border); border-radius: 5px; }
   .dsh-arkme-login-check-input:checked + .dsh-arkme-login-check { border-color: var(--arkme-login-primary-action); background: var(--arkme-login-primary-action); color: var(--arkme-login-on-primary-action); }
   .dsh-arkme-login-link { color: var(--arkme-login-accent); font-weight: 500; }
+  .dsh-arkme-login-web-footer {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--arkme-login-border);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    color: var(--arkme-login-secondary);
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .dsh-arkme-login-web-link {
+    color: var(--arkme-login-secondary);
+    text-decoration: none;
+    transition: color .15s ease;
+  }
+  .dsh-arkme-login-web-link:hover {
+    color: var(--arkme-login-text);
+    text-decoration: underline;
+  }
   .dsh-arkme-login-page .dsh-arkme-login-tab {
     background: transparent !important;
     color: var(--arkme-login-secondary) !important;
@@ -922,6 +944,11 @@ export function ArkmeLogin(props: ArkmeLoginProps) {
           <span>{t('agreement.separator')}</span>
           <a className="dsh-arkme-login-link" href={brand.privacyPolicyUrl} target="_blank" rel="noreferrer">{t('agreement.privacy')}</a>
         </div>
+        {isArkmeWebRuntimeMode() && <div className="dsh-arkme-login-web-footer" data-arkme-web-login-footer="true">
+          <a className="dsh-arkme-login-web-link" href="https://jiwo.cc" rel="noopener noreferrer">← {t('web.back.official')}</a>
+          <span aria-hidden>·</span>
+          <a className="dsh-arkme-login-web-link" href="https://jiwo.cc/download" target="_blank" rel="noopener noreferrer">{t('web.download.desktop')}</a>
+        </div>}
       </div>
     </section>
   </div>

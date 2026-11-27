@@ -39,6 +39,10 @@ function fakeService(): ArkmeCoreToolPorts & {
   arkoHistoryPage: ReturnType<typeof vi.fn>
   arkoProfile: ReturnType<typeof vi.fn>
   arkoRunStatus: ReturnType<typeof vi.fn>
+  memorySearch: ReturnType<typeof vi.fn>
+  memoryWriteFacts: ReturnType<typeof vi.fn>
+  memoryDelete: ReturnType<typeof vi.fn>
+  memoryCorrect: ReturnType<typeof vi.fn>
   requestOutgoingCall: ReturnType<typeof vi.fn>
   listCallHistory: ReturnType<typeof vi.fn>
   callDetail: ReturnType<typeof vi.fn>
@@ -234,6 +238,29 @@ function fakeService(): ArkmeCoreToolPorts & {
       runUid,
       status: 'cancel_requested',
     })),
+    memorySearch: vi.fn(async () => ({
+      items: [{
+        memoryId: 'mem-1',
+        layer: 'long_term',
+        fact: '用户习惯用 Go 写后端服务',
+        confidence: 0.92,
+        snapshotTs: 1_786_000_000,
+      }],
+      searchMode: 'hybrid',
+    })),
+    memoryWriteFacts: vi.fn(async (facts: readonly string[]) => ({
+      created: facts.length,
+      updated: 0,
+      items: facts.map((fact, index) => ({
+        memoryId: `mem-save-${index + 1}`,
+        layer: 'long_term',
+        fact,
+        confidence: 0.85,
+        snapshotTs: 1_786_000_000,
+      })),
+    })),
+    memoryDelete: vi.fn(async (memoryId: string) => ({ memoryId, status: 'deleted' })),
+    memoryCorrect: vi.fn(async (memoryId: string) => ({ memoryId, status: 'corrected' })),
     listSources: vi.fn(async (directory: 'root' | 'send_to_self') => ({ directory, items: [], hasMore: false })),
     readSource: vi.fn(async (sourceRef: string) => ({
       source: { sourceRef, kind: 'private_chat' as const, displayName: '小林', activeAtMillis: 0, unreadCount: 0 },
@@ -250,6 +277,8 @@ function fakeService(): ArkmeCoreToolPorts & {
         status: 'read' as const,
       })),
     })),
+    memoryDelete: vi.fn(async (memoryId: string) => ({ memoryId, status: 'deleted' })),
+    memoryCorrect: vi.fn(async (memoryId: string) => ({ memoryId, status: 'corrected' })),
     messageReadReceiptDetail: vi.fn(async (sourceRef: string, itemUid: string, sequence: number) => ({
       sourceRef,
       itemUid,
@@ -642,11 +671,29 @@ describe('Arkme conversation tools', () => {
       sessionId: 88,
       waitMillis: 2000,
       clientTurnUid: stableUidForToolCall('arko-turn', callId),
+      delegated: { name: '本机协同' },
     }))
     expect(output).toContain('"status": "completed"')
     expect(output).toContain('"display_name": "Arko"')
     expect(output).toContain('"created_record_uids"')
     expect(output).toContain('已经帮你处理好了')
+  })
+
+  it('passes the current DSH session id as delegated scope when arkme_arko_ask omits session_id', async () => {
+    const service = fakeService()
+    const tool = createArkmeCoreToolDefinitions(service).find(definition => definition.name === 'arkme_arko_ask')!
+    const signal = new AbortController().signal
+    await tool.execute({ text: '帮我创建一个Arko主题' }, {
+      callId: 'arko-delegated-call',
+      agent: { id: 'dsh-session-xyz' },
+      signal,
+    } as never)
+
+    expect(service.arkoAsk).toHaveBeenCalledWith('帮我创建一个Arko主题', expect.objectContaining({
+      delegated: { scope: 'dsh-session-xyz', name: '本机协同' },
+    }))
+    const passedOptions = service.arkoAsk.mock.calls[0]?.[1] as Record<string, unknown>
+    expect(passedOptions).not.toHaveProperty('sessionId')
   })
 
   it('continues the exact waiting Arko run and exposes the next continuation identity', async () => {
@@ -701,7 +748,7 @@ describe('Arkme conversation tools', () => {
       session_id: 88,
       run_uid: '11111111-1111-4111-8111-111111111111',
     }, { signal } as never)).resolves.toEqual(expect.stringContaining('"text": "已经帮你处理好了"'))
-    expect(service.arkoHistoryPage).toHaveBeenCalledWith(50, 0, signal)
+    expect(service.arkoHistoryPage).toHaveBeenCalledWith(50, 0, signal, 88)
     await expect(cancel.execute({
       session_id: 88,
       assistant_msg_id: 1002,
@@ -944,6 +991,18 @@ describe('Arkme conversation tools', () => {
     expect(markOutput).toContain('"effectiveReadSequence": 12')
     expect(markOutput).toContain('"unreadCount": 0')
     expect(service.markSourceRead).toHaveBeenCalledWith('source-unread', 12, { signal })
+
+    const advance = vi.mocked(service.markSourceRead)
+    advance.mockRejectedValueOnce(new ArkmePluginError('source-read-pending', '已保留本次阅读位置，联网后确认', true, 503))
+    const pending = await markRead.execute({ source_ref: 'source-unread', read_sequence: 12 }, { signal } as never)
+    const pendingJson = String(pending).match(/<data_from_arkme>\s*([\s\S]+?)\s*<\/data_from_arkme>/)?.[1]
+    expect(JSON.parse(pendingJson!)).toEqual({
+      status: 'source-read-pending', sourceRef: 'source-unread', requestedReadSequence: 12,
+    })
+    const denied = new ArkmePluginError('arkme-code-1004', '无权读取', false, 403)
+    advance.mockRejectedValueOnce(denied)
+    await expect(markRead.execute({ source_ref: 'source-unread', read_sequence: 12 }, { signal } as never)).rejects.toBe(denied)
+
   })
 
   it('reports only an opaque message reference with a stable retry identity', async () => {

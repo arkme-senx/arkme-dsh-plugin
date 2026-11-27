@@ -13,7 +13,7 @@ import { DshRemoteError, type DshRemoteErrorCode } from './errors.js'
 import { parseDshRemoteRequest } from './protocol-v1.js'
 import { projectDshHistoryNodes } from './turn-projector.js'
 import type { DshRemoteHttpRequester } from './control-plane.js'
-import type { DshAccountSessionPage, DshAccountSessionHistory, DshSessionHistoryCursor } from './account-session-types.js'
+import type { DshAccountDesktop, DshAccountDesktopList, DshAccountDesktopWorkspace, DshAccountSessionPage, DshAccountSessionHistory, DshSessionHistoryCursor } from './account-session-types.js'
 import type { DshRemoteRealtimeTransport, DshRemoteRuntimeTarget, DshRemoteStatus, DshRemoteTimelineNode } from './types.js'
 
 const BASE = '/api/v1/dsh-remote'
@@ -29,7 +29,7 @@ function ref(value: unknown): string {
   if (typeof value !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(value)) throw new DshRemoteError('REMOTE_REQUEST_INVALID', '会话引用无效')
   return value
 }
-interface Runtime { checkedAt: number; capabilities: string[]; target: DshRemoteRuntimeTarget; generation: number; presence: string; desktopRef: string; desktopName: string; runtimeName: string }
+interface Runtime { checkedAt: number; capabilities: string[]; target: DshRemoteRuntimeTarget; generation: number; presence: string; desktopRef: string; desktopName: string; runtimeName: string; platform?: string }
 interface Channel {
   transport: DshRemoteRealtimeTransport
   controller: AbortController
@@ -142,6 +142,7 @@ export class DshAccountSessions {
           capabilities: Array.isArray(runtime.capabilities) ? runtime.capabilities.filter((v): v is string => typeof v === 'string') : [],
           generation: Number(runtime.host_generation), presence: String(presence.presence),
           desktopRef: ref(identity.desktop_ref), desktopName: String(identity.display_name ?? ''), runtimeName: String(runtime.profile_ref),
+          ...(typeof identity.platform === 'string' && identity.platform.trim() !== '' ? { platform: identity.platform.trim() } : {}),
         })
       }
     }
@@ -221,6 +222,84 @@ export class DshAccountSessions {
     }
     signal.throwIfAborted()
     return { contractVersion: 1, items, ...(page.includes_deleted === true ? { includesDeleted: true } : {}), ...(warning === undefined ? {} : { warning }), ...(localRuntime === undefined ? {} : { localRuntime: { desktopName: localRuntime.desktopName, runtimeName: localRuntime.runtimeName } }), ...(page.next_cursor === undefined ? {} : { nextCursor: page.next_cursor as NonNullable<DshAccountSessionPage['nextCursor']> }), ...(localRuntimeRef === undefined ? {} : { localRuntimeRef }) }
+  }
+
+  async listDesktops(requestSignal?: AbortSignal): Promise<DshAccountDesktopList> {
+    const signal = await this.scope(requestSignal)
+    const runtimes = await this.runtimes(signal)
+    signal.throwIfAborted()
+    const localStatus = this.options.localStatus()
+    const localRuntimeRef = localStatus.runtimeRef
+    const localRuntime = localRuntimeRef === undefined ? undefined : runtimes.get(localRuntimeRef)
+
+    const runtimeList = [...runtimes.values()]
+    const workspacesByRuntime = new Map<string, DshAccountDesktopWorkspace[]>()
+    const onlineRefs = runtimeList
+      .filter(rt => rt.presence === 'online' || rt.target.runtimeRef === localRuntimeRef)
+      .map(rt => rt.target.runtimeRef)
+
+    for (let offset = 0; offset < onlineRefs.length; offset += 4) {
+      await Promise.all(onlineRefs.slice(offset, offset + 4).map(async runtimeRef => {
+        try {
+          const result = await this.options.request.post(`${BASE}/workspaces/list`, {
+            runtime_ref: runtimeRef,
+            limit: 50,
+          }, signal)
+          const parsed: DshAccountDesktopWorkspace[] = []
+          for (const raw of array(result.items)) {
+            const ws = object(raw)
+            const workspaceRef = ref(ws.workspace_ref)
+            const pathStr = typeof ws.path === 'string' && ws.path.trim() !== '' ? ws.path.trim() : undefined
+            const title = typeof ws.title === 'string' && ws.title.trim() !== ''
+              ? ws.title.trim()
+              : (pathStr ?? '默认工作区')
+            parsed.push({ workspaceRef, title, ...(pathStr === undefined ? {} : { path: pathStr }) })
+          }
+          workspacesByRuntime.set(runtimeRef, parsed)
+        } catch {
+          signal.throwIfAborted()
+          workspacesByRuntime.set(runtimeRef, [])
+        }
+      }))
+    }
+
+    const items: DshAccountDesktop[] = runtimeList.map(rt => {
+      const runtimeRef = rt.target.runtimeRef
+      const presence = (rt.presence === 'online' || rt.presence === 'offline' ? rt.presence : 'unknown') as 'online' | 'offline' | 'unknown'
+      const local = runtimeRef === localRuntimeRef
+      const workspaces = workspacesByRuntime.get(runtimeRef) ?? []
+      const defaultWorkspaceRef = workspaces[0]?.workspaceRef
+      const resolvedName = rt.desktopName.trim() || (local ? (localStatus.displayName?.trim() || '本机电脑') : '未命名电脑')
+      return {
+        runtimeRef,
+        desktopRef: rt.desktopRef,
+        desktopName: resolvedName,
+        runtimeName: rt.runtimeName,
+        ...(rt.platform === undefined ? {} : { platform: rt.platform }),
+        presence,
+        online: presence === 'online' || local,
+        local,
+        sameDesktop: localRuntime !== undefined && rt.desktopRef === localRuntime.desktopRef,
+        capabilities: rt.capabilities,
+        ...(defaultWorkspaceRef === undefined ? {} : { defaultWorkspaceRef }),
+        workspaces,
+      }
+    }).sort((a, b) => {
+      if (a.local !== b.local) return a.local ? -1 : 1
+      if (a.online !== b.online) return a.online ? -1 : 1
+      return a.desktopName.localeCompare(b.desktopName)
+    })
+
+    const localDesktopName = localRuntime?.desktopName?.trim()
+      || localStatus.displayName?.trim()
+      || items.find(item => item.local)?.desktopName
+
+    return {
+      contractVersion: 1,
+      ...(localRuntimeRef === undefined ? {} : { localRuntimeRef }),
+      ...(localDesktopName === undefined || localDesktopName === '' ? {} : { localDesktopName }),
+      items,
+    }
   }
 
   private async runtime(runtimeRef: unknown, signal: AbortSignal): Promise<Runtime> {

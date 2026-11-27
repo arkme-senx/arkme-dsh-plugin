@@ -36,6 +36,7 @@ import type { ArkmeExtensionReviewOperation } from '../extensions/types.js'
 import type { RecordingImportAdmission, RecordingImportJob } from '../recording-import-contract.js'
 
 export interface StateStore extends RecentEmojiStore {
+  readonly chatReadIntents?: import('../local-chat-read-intents.js').LocalChatReadIntents
   recordingDeletionPermission?(scope: string, change?: { enabled?: boolean; timeZone: string }, signal?: AbortSignal): Promise<import('../recording-deletion-contract.js').RecordingDeletionPermission | undefined>
  transcriptViewAttempt?(scope:string,key:string,value?:import("../transcript-view-contract.js").TranscriptViewAttempt|null,acknowledgedAttempt?:import("../transcript-view-contract.js").TranscriptViewAttempt):Promise<import("../transcript-view-contract.js").TranscriptViewAttempt|undefined>
   recordingVoiceDraft?(scope: string, change?: import('../recording-voice-trigger-contract.js').RecordingVoiceDraft): Promise<import('../recording-voice-trigger-contract.js').RecordingVoiceDraft>
@@ -67,6 +68,7 @@ arkoFileRefs(userId:number):Promise<string[]>
   writeCancellationCompletion?(completion: import('../state-store.js').ArkmeCancellationCompletion | undefined): Promise<void>
   readonly messageMarks?: import('../local-message-marks.js').LocalMessageMarkStore
   readonly personImpact?: import('../local-person-impact.js').LocalPersonImpactStore
+  readonly selfFeed?: import('../self-feed-cache.js').SelfFeedCache
   readonly commonGroups?: import('../common-groups.js').CommonGroupStore
   readRecordingSpeakerCache?(scope: string, userId: number): Promise<import('../types.js').ArkmeRecordingSpeakerCandidate[] | undefined>
   writeRecordingSpeakerCache?(scope: string, userId: number, candidates: import('../types.js').ArkmeRecordingSpeakerCandidate[]): Promise<void>
@@ -97,7 +99,7 @@ arkoFileRefs(userId:number):Promise<string[]>
   revision(userId: number): Promise<number>
   cachedProfile(userId: number): Promise<ArkmeUserProfileSnapshot>
   cacheProfile(userId: number, profile: ArkmeUserProfile): Promise<ArkmeUserProfileSnapshot>
-  listPending(userId: number): Promise<ArkmePendingWrite[]>
+  listPending(userId: number, page?: { environment?: string; limit: number; before: import('../self-feed-cursor.js').SelfFeedBoundary | undefined }): Promise<ArkmePendingWrite[]>
   putPending(userId: number, pending: ArkmePendingWrite): Promise<void>
   discardPending(userId: number, pending: ArkmePendingWrite): Promise<void>
   markAttempt(userId: number, recordUid: string, error: string): Promise<void>
@@ -171,6 +173,7 @@ export interface ArkmeServiceConfig {
   memoryCoreBaseUrl?: string
   routePath: string
   audioBaseUrl: string
+  openApiBaseUrl?: string
   extensionPublishBaseUrl?: string
   requestTimeoutMs: number
   maxTextLength: number
@@ -306,7 +309,7 @@ export function joinUrl(baseUrl: string, path: string): string {
 }
 
 /** Detach a stopped consumer without cancelling another caller's shared refresh. */
-function waitForRefresh<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function waitForSharedRequest<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal === undefined) return promise
   return new Promise<T>((resolve, reject) => {
     const aborted = () => {
@@ -594,7 +597,7 @@ export class ServiceRuntime {
   async refreshAccessToken(session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<ArkmeSessionCredentials> {
     signal?.throwIfAborted()
     const existing = this.refreshInFlightByUserId.get(session.userId)
-    if (existing?.refreshToken === session.refreshToken) return await waitForRefresh(existing.promise, signal)
+    if (existing?.refreshToken === session.refreshToken) return await waitForSharedRequest(existing.promise, signal)
     const pendingBinding = this.isPendingBindingSession(session)
     const contextChanged = () => new ArkmePluginError('login-context-changed', '登录账号或凭据已变化，请重试当前操作', false, 409)
     const refresh = (async () => {
@@ -646,7 +649,7 @@ export class ServiceRuntime {
     this.refreshInFlightByUserId.set(session.userId, { refreshToken: session.refreshToken, promise: refresh })
     // Account cleanup may need this consumer to stop before deleting credentials.
     // Keep the refresh/cleanup owned by the shared flight, not its first waiter.
-    return await waitForRefresh(refresh, signal)
+    return await waitForSharedRequest(refresh, signal)
   }
 
   private requestService(baseUrl: string): ArkmeRequestService {
@@ -684,6 +687,8 @@ export class ServiceRuntime {
     ]).has(path)) return true
     if (baseUrl === this.config.chatBaseUrl && new Set([
       '/api/v1/chats/extensions/summaries/batch', '/api/v1/chats/records/revisions/query',
+      '/api/v1/chats/recording-favorites/status', '/api/v1/chats/recording-favorites/page', '/api/v1/chats/recording-favorites/detail',
+      '/api/v1/chats/recording-favorites/notifications/page', '/api/v1/chats/recording-favorites/notifications/summary',
       '/api/v1/chats/members/records/aggregate', '/api/v1/chat/sync/account', '/api/v1/chats/list', '/api/v1/chats/display-snapshots', '/api/v1/chats/unread-snapshot', '/api/v1/chats/contacts/list', '/api/v1/chats/common-group/query',
     ]).has(path)) return true
     if (baseUrl === this.config.recordBaseUrl && new Set([
@@ -709,6 +714,7 @@ export class ServiceRuntime {
       '/api/v1/audio/speaker-directory/summary', '/api/v1/audio/speaker-directory/list',
       '/api/v1/audio/speaker-directory/similar', '/api/v1/audio/speaker-directory/voice-samples',
     ]).has(path)) return true
+    if (baseUrl === this.config.intelligentBaseUrl && path === '/api/v1/agent/product-guide/query') return true
     return false
   }
 
@@ -869,6 +875,8 @@ export class ServiceRuntime {
         headers: {
           ...(chatAccessRef ? { 'X-Chat-Access-Ref': chatAccessRef } : {}),
           ...(chatMessageActionsV2 ? { 'X-Arkme-Message-Actions': '2' } : {}),
+          ...(baseUrl === this.config.chatBaseUrl && (path === '/api/v1/chats/messages/copy-link/resolve' || ['/api/v1/chats/recording-favorites/save', '/api/v1/chats/recording-favorites/detail'].includes(path))
+            ? { Accept: 'application/json; recording-audio=clips' } : {}),
           ...(multipart ? {} : { 'Content-Type': 'application/json' }),
           'Accept-Language': 'zh-CN',
           Usersource: '3',
@@ -1512,6 +1520,17 @@ export class ServiceRuntime {
   }
 
   /** Binary service reads keep account scope and credentials in the Host. */
+  async authenticatedChatRecordingStream(path: string, options: {
+    expectedUserId: number; range?: string; signal?: AbortSignal; method?: 'GET' | 'HEAD'
+  }): Promise<Response> {
+    if (!/^\/api\/(?:v1\/chats\/recording-favorites\/[a-f0-9]{64}|public\/v1\/chats\/messages\/copy-link\/[A-Za-z0-9]{16})\/audio(?:\/(?:0|[1-9][0-9]{0,2}))?$/.test(path)) {
+      throw new ArkmePluginError('recording-media-path-invalid', '录音播放引用无效', false, 400)
+    }
+    // Chat exposes GET binary routes. The local HEAD response cancels this body
+    // after its headers; it never buffers the recording or needs a second proxy.
+    return this.authenticatedMediaStream('chat', path, { ...options, method: 'GET', maxBytes: 64 * 1024 * 1024 })
+  }
+
   async authenticatedAudioStream(path: string, options: {
     expectedUserId: number; maxBytes?: number; range?: string; signal?: AbortSignal; method?: 'GET' | 'HEAD'
   }): Promise<Response> {
@@ -1550,7 +1569,7 @@ export class ServiceRuntime {
     })
   }
 
-  private async authenticatedMediaStream(service: 'audio' | 'record', path: string, options: {
+  private async authenticatedMediaStream(service: 'audio' | 'record' | 'chat', path: string, options: {
     expectedUserId: number; maxBytes?: number; range?: string; signal?: AbortSignal; method?: 'GET' | 'HEAD'; body?: Record<string, unknown>;sourceAttachment?:boolean
   }): Promise<Response> {
     const session = await this.requireSession()
@@ -1567,10 +1586,10 @@ export class ServiceRuntime {
     } finally { clearTimeout(timer) }
   }
 
-  private async openMediaStream(service: 'audio' | 'record', path: string, options: {
+  private async openMediaStream(service: 'audio' | 'record' | 'chat', path: string, options: {
     expectedUserId: number; maxBytes?: number; range?: string; signal: AbortSignal; method?: 'GET' | 'HEAD'; body?: Record<string, unknown>;sourceAttachment?:boolean;thumbnail?:boolean;validator?:string
   }, initialSession: ArkmeSessionCredentials): Promise<{ value: Response; finished: Promise<void> }> {
-    const base = new URL(service === 'audio' ? this.config.audioBaseUrl : this.config.recordBaseUrl)
+    const base = new URL(service === 'audio' ? this.config.audioBaseUrl : service === 'chat' ? this.config.chatBaseUrl : this.config.recordBaseUrl)
     const url = new URL(path, base)
     if (!path.startsWith('/') || path.startsWith('//') || url.origin !== base.origin
       || url.username !== '' || url.password !== '' || url.hash !== ''
@@ -1676,7 +1695,7 @@ export class ServiceRuntime {
       }
       if (!/^\d+$/.test(lengthText) || !Number.isSafeInteger(length) || length < 0 || length===0&&!sourceAttachment
         || (options.maxBytes !== undefined && length > options.maxBytes)
-        || (options.sourceAttachment? !sourceAttachment||!/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mime):!(service === 'audio' ? ['audio/ogg', 'audio/flac', 'audio/mp4', 'audio/mpeg', 'audio/wav'] : ['image/png', 'image/jpeg', 'image/webp']).includes(mime))
+        || (options.sourceAttachment? !sourceAttachment||!/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mime):!(service !== 'record' ? ['audio/ogg', 'audio/flac', 'audio/mp4', 'audio/mpeg', 'audio/wav'] : ['image/png', 'image/jpeg', 'image/webp']).includes(mime))
         || (options.method !== 'HEAD' && response.body === null)) throw invalid()
       if (response.status === 206) {
         const returned = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') ?? '')
@@ -1971,6 +1990,57 @@ export class ServiceRuntime {
       if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) throw error
       session = await this.refreshAccessToken(session)
       return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true, true)
+    }
+  }
+
+  /** Direct unwrapped POST to jotmo-backend `/api/v1/extensions/runtime/openapi/invoke` for MiniApp runtime calls. */
+  async extensionRuntimeInvoke(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; result: unknown } | { ok: false; code: string; message: string; retry_after_ms?: number }> {
+    const baseUrl = this.config.authBaseUrl.replace(/\/+$/, '')
+    let session = await this.requireSession()
+    const sendOnce = async (accessToken: string) => await fetch(`${baseUrl}/api/v1/extensions/runtime/openapi/invoke`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify(body),
+      ...(signal === undefined ? {} : { signal }),
+    })
+    let response = await sendOnce(session.accessToken)
+    if (response.status === 401) {
+      session = await this.refreshAccessToken(session)
+      response = await sendOnce(session.accessToken)
+    }
+    const text = await response.text()
+    let parsed: Record<string, unknown> | undefined
+    try { parsed = text ? JSON.parse(text) as Record<string, unknown> : undefined } catch { parsed = undefined }
+    if (response.ok) {
+      return { ok: true, result: parsed && 'result' in parsed ? parsed.result : (parsed ?? {}) }
+    }
+    const errObj = parsed && typeof parsed.error === 'object' && parsed.error !== null
+      ? parsed.error as Record<string, unknown>
+      : undefined
+    const code = typeof errObj?.code === 'string' && errObj.code.trim() !== ''
+      ? errObj.code
+      : response.status === 400 ? 'invalid_request'
+        : response.status === 402 ? 'ai_budget_exceeded'
+          : response.status === 403 || response.status === 401 ? 'permission_denied'
+            : response.status === 409 ? 'version_conflict'
+              : response.status === 429 ? 'rate_limited'
+                : 'upstream_unavailable'
+    const message = typeof errObj?.message === 'string' && errObj.message.trim() !== ''
+      ? errObj.message
+      : `Runtime invoke failed (HTTP ${response.status})`
+    const retryAfterMs = typeof errObj?.retry_after_ms === 'number' ? errObj.retry_after_ms : undefined
+    return {
+      ok: false,
+      code,
+      message,
+      ...(retryAfterMs === undefined ? {} : { retry_after_ms: retryAfterMs }),
     }
   }
 }

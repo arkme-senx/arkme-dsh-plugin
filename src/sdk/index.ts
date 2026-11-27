@@ -1,3 +1,5 @@
+import type { RecordingFavoriteRequest, RecordingFavoriteResult } from '../recording-favorite-contract.js'
+export type * from '../recording-favorite-contract.js'
 import type { ArkmeRecordReeditPrepareInput, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditSubmissionView } from '../record-reedit-contract.js'
 export type { ArkmeRecordReeditPrepareInput, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditSubmissionView } from '../record-reedit-contract.js'
 import { recordingDeliveryQuery, type RecordingDeliveryQuery, type RecordingDeliveryPage } from '../recording-delivery.js'
@@ -30,6 +32,8 @@ import type { ArkmeRecordExportOptions, ArkmeRecordExport, ArkmeRecordExportProg
 export type * from '../data-management.js'
 export type { ArkmeRecordingPlayback, ArkmeRecordingTranscriptVersionPage } from '../types.js'
 export type { RecordingEvidenceSelection, RecordingEvidenceQuery, RecordingEvidenceResult, RecordingEvidenceGroup } from '../recording-evidence-contract.js'
+import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from '../conversation-recall.js'
+export type { RecallCommand, RecallMode, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from '../conversation-recall.js'
 export type { TeamRecallResult } from '../team-message-contract.js'
 export type {TeamMemberManagementRequest, TeamMemberManagementResult, TeamMemberCandidatePage, TeamMemberAddResult, TeamMemberAdditionRecovery} from '../team-member-add-contract.js'
 export type { TeamHistoryAction, TeamHistoryOptions, TeamHistoryResponse, TeamHistoryExportChunk, TeamHistoryPort, TeamHistoryWord, TeamHistoryDay } from '../team-history-contract.js'
@@ -502,6 +506,7 @@ export type {
 } from '../dsh-remote/types.js'
 import type { DshRemoteStatus } from '../dsh-remote/types.js'
 export type { OpenApiMcpStatus } from '../openapi-mcp/types.js'
+export type { ExternalAiGrant, ExternalAiGrantPage, ExternalAiPlatform } from '../external-ai.js'
 import type { OpenApiMcpStatus } from '../openapi-mcp/types.js'
 export type {
   ArkmeOutgoingCallFailureCode,
@@ -897,6 +902,15 @@ export class ArkmeSdk {
     return this.call('recordings.analysis', input, signal)
   }
 
+  async recordingFavorites<T extends RecordingFavoriteRequest>(input: T, signal?: AbortSignal): Promise<RecordingFavoriteResult<T>> {
+    signal = this.scopedAccountSignal(signal)
+    if ((await this.capabilities(signal)).features.recordingFavoritesV1 !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持录音收藏，请升级', retryable: false })
+    signal.throwIfAborted()
+    const result = await this.call<RecordingFavoriteResult<T>>('recordings.favorites', input, signal)
+    signal.throwIfAborted()
+    return result
+  }
+
   async recordingWorkflowCapabilities(signal?: AbortSignal): Promise<{ supported: boolean }> {
     if ((await this.capabilities(signal)).features.recordingWorkflowV2 !== true) return { supported: false }
     return this.call('recordings.workflow', { operation: 'capabilities' }, signal)
@@ -1023,6 +1037,13 @@ export class ArkmeSdk {
 
   async state(signal?: AbortSignal): Promise<ArkmeProviderState> {
     return await this.call<ArkmeProviderState>('provider.state', undefined, signal)
+  }
+
+  /** Read current-account external AI grants. The returned manageUrl is the user confirmation surface. */
+  async externalAiGrants(expectedAccountScope: string, after?: string, signal?: AbortSignal) {
+    signal = this.scopedAccountSignal(signal)
+    if ((await this.capabilities(signal)).features.externalAiGrantsV1 !== true) throw new ArkmeClientError({code:'CAPABILITY_UNSUPPORTED',message:'当前 Provider 不支持外部 AI 授权管理，请升级',retryable:false})
+    return await this.call<import('../external-ai.js').ExternalAiGrantPage>('external-ai.grants.list', { expectedAccountScope, ...(after === undefined ? {} : { after }) }, signal)
   }
 
   /** Read the credential-free managed OpenAPI MCP lifecycle projection. */
@@ -2500,6 +2521,14 @@ export class ArkmeSdk {
   private syncConnection: { close(): void } | undefined
   private syncSequence = 0
 
+  /** Resolves only after server acknowledgement. source-read-pending means the Host saved the observed cursor for recovery. */
+  async markSourceRead(sourceRef: string, readSequence: number, signal?: AbortSignal): Promise<ArkmeSourceReadResult> {
+    if ((await this.capabilities(signal)).features.durableChatReadCursor !== true) {
+      throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持已读游标的离线恢复', retryable: false })
+    }
+    return await this.call('source.mark-read', { sourceRef, readSequence }, signal)
+  }
+
   async readChatTimeline(sourceRef: string, query: import('../unified-chat-timeline.js').ArkmeUnifiedTimelineQuery = {}, signal?: AbortSignal): Promise<ArkmeTimelinePage> {
     const features = (await this.capabilities(signal)).features
     if (features.unifiedChatTimeline !== true || (query.reconcile || query.anchorId) && features.durableChatTimeline !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持所请求的聊天时间线能力', retryable: false })
@@ -2681,6 +2710,27 @@ export class ArkmeSdk {
     }, options.signal)
   }
 
+  private async requireConversationRecall(signal?: AbortSignal): Promise<void> {
+    if ((await this.capabilities(signal)).features.conversationRecallV1 !== true) {
+      throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Arkme Host 不支持撤回规则与详情', retryable: false })
+    }
+  }
+
+  async recallPolicy(target: RecallTarget, signal?: AbortSignal): Promise<RecallPolicyState> {
+    await this.requireConversationRecall(signal)
+    return this.call('conversation.recall-policy.query', { ...target }, signal)
+  }
+
+  async changeRecallPolicy(target: RecallTarget, command: RecallCommand, signal?: AbortSignal): Promise<RecallPolicyEvent> {
+    await this.requireConversationRecall(signal)
+    return this.call('conversation.recall-policy.change', { ...target, command }, signal)
+  }
+
+  async recallSnapshot(target: RecallSnapshotTarget, signal?: AbortSignal): Promise<RecallSnapshot> {
+    await this.requireConversationRecall(signal)
+    return this.call('conversation.recall-snapshot', { ...target }, signal)
+  }
+
   async changeChatMessage(sourceRef: string, actionRef: string, action: 'delete' | 'recall', signal?: AbortSignal) {
     if ((await this.capabilities(signal)).features.personalMessageActionsV2 !== true) {
       throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持本人删除或发送者撤回，请升级', retryable: false })
@@ -2775,6 +2825,46 @@ export class ArkmeSdk {
   async accountModelUsage(expectedAccountScope:string,query:import('../account-models.js').ModelUsageQuery,signal?:AbortSignal):Promise<import('../account-models.js').ModelUsagePage>{signal=this.scopedAccountSignal(signal);await this.requireAccountModels(signal);return this.call('models.usage.query',{expectedAccountScope,query},signal)}
   async modelDirectory(expectedAccountScope: string, signal?: AbortSignal, options?: { officialOnly?: boolean }): Promise<import('../model-directory.js').UnifiedModelCatalog> {
     return this.call('models.directory', { expectedAccountScope, ...(options?.officialOnly === true ? { officialOnly: true } : {}) }, signal)
+  }
+
+  async modelHubCatalog(expectedAccountScope: string, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.catalog', { expectedAccountScope }, this.scopedAccountSignal(signal))
+  }
+  async saveModelHubPlatform(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPlatformSaveRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.platform.save', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async testModelHubPlatform(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPlatformTestRequest, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubPlatformTestResponse> {
+    return this.call('models.hub.platform.test', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async identifyModelHubKey(expectedAccountScope: string, input: import('../model-hub.js').ModelHubIdentifyKeyRequest, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubIdentifyKeyResponse> {
+    return this.call('models.hub.platform.identifyKey', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async deleteModelHubPlatform(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPlatformDeleteRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.platform.delete', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async saveModelHubCustomModel(expectedAccountScope: string, input: import('../model-hub.js').ModelHubCustomModelSaveRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.custom.save', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async deleteModelHubCustomModel(expectedAccountScope: string, input: import('../model-hub.js').ModelHubCustomModelDeleteRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.custom.delete', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async saveModelHubPreferences(expectedAccountScope: string, input: import('../model-hub.js').ModelHubPreferencesSaveRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.preferences.save', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async applyModelHubMigration(expectedAccountScope: string, input: import('../model-hub.js').ModelHubMigrationApplyRequest, signal?: AbortSignal): Promise<import('../model-hub.js').CatalogQueryResponse> {
+    return this.call('models.hub.migration.apply', { expectedAccountScope, input }, this.scopedAccountSignal(signal))
+  }
+  async executeModelHubMedia(input: import('../model-hub.js').ModelHubMediaExecuteRequest, expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubMediaExecuteResponse> {
+    return this.call('models.hub.media.execute', { ...(expectedAccountScope ? { expectedAccountScope } : {}), input }, this.scopedAccountSignal(signal))
+  }
+  async queryModelHubMediaJobs(input: import('../model-hub.js').ModelHubMediaJobsQueryRequest, expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubMediaJobsQueryResponse> {
+    return this.call('models.hub.media.jobs', { ...(expectedAccountScope ? { expectedAccountScope } : {}), input }, this.scopedAccountSignal(signal))
+  }
+  async cancelModelHubMediaJob(input: import('../model-hub.js').ModelHubMediaJobCancelRequest, expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubMediaJobCancelResponse> {
+    return this.call('models.hub.media.cancel', { ...(expectedAccountScope ? { expectedAccountScope } : {}), input }, this.scopedAccountSignal(signal))
+  }
+  async modelHubArkoCapabilities(expectedAccountScope?: string, signal?: AbortSignal): Promise<import('../model-hub.js').ModelHubArkoCapabilitiesResponse> {
+    return this.call('models.hub.arkoCapabilities', { ...(expectedAccountScope ? { expectedAccountScope } : {}) }, this.scopedAccountSignal(signal))
   }
 
   private async requireSelectedTextForward(signal?:AbortSignal):Promise<AbortSignal> {

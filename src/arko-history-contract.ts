@@ -8,6 +8,8 @@ export interface ArkmeArkoHistoryQuery {
   role?: 'user' | 'assistant'
   startAtMillis?: number
   endAtMillis?: number
+  lane?: 'main' | 'session'
+  sessionId?: number
 }
 export interface ArkmeArkoSearchQuery extends ArkmeArkoHistoryQuery { keyword: string }
 export interface ArkmeArkoMessagePage {
@@ -36,7 +38,7 @@ export interface ArkmeArkoSearchPage {
   scanned: number
   consistency: 'live'
 }
-export interface ArkmeArkoContextQuery { messageRef: string; before?: number; after?: number }
+export interface ArkmeArkoContextQuery { messageRef: string; before?: number; after?: number; lane?: 'main' | 'session' }
 export interface ArkmeArkoContextWindow {
   items: ArkmeArkoHistoryItem[]
   anchorMessageRef: string

@@ -3,8 +3,22 @@ import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import sharp from 'sharp'
+import type SharpModule from 'sharp'
 import type { TeamCodexEvent } from './team-codex-contract.js'
+
+type SharpFn = typeof SharpModule
+let sharpPromise: Promise<SharpFn> | undefined
+async function loadSharp(): Promise<SharpFn> {
+  if (sharpPromise === undefined) {
+    sharpPromise = import('sharp')
+      .then(mod => (mod.default ?? mod) as SharpFn)
+      .catch(error => {
+        sharpPromise = undefined
+        throw error
+      })
+  }
+  return await sharpPromise
+}
 import { TeamCodexTurnTimingReader, type CodexTimingSource } from './team-codex-turn-timing.js'
 import { codexMarkdownImages } from './team-codex-image-text.js'
 
@@ -215,6 +229,7 @@ export class TeamCodexPrivateImages {
         } finally { await file.close() }
       }
       if (bytes.length > MAX_IMAGE || !valid()) return
+      const sharp = await loadSharp()
       const full = await sharp(bytes, { limitInputPixels: 40_000_000, animated: false }).rotate().png().toBuffer({ resolveWithObject: true })
       if (full.data.length > MAX_IMAGE) throw Error('Image too large')
       image = full.data; width = full.info.width; height = full.info.height

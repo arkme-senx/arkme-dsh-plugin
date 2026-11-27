@@ -1,8 +1,11 @@
 import { createGameAssetHandler } from './game-assets.js'
+import { resolveExtensionTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { AccountModelConnector } from './account-model-connector.js'
 import { registerAccountModelAdapter,registerAccountModelDefault } from './account-model-adapter.js'
+import { registerModelHubChatAdapter } from './model-hub-adapter.js'
+import { registerModelHubCapabilitiesContext, registerModelHubTools } from './model-hub-tools.js'
 import type {} from '@deepseek-ai/dsh-host-directory-picker'
 import {createScreenshotEditorRoutes} from './screenshot-editor-route.js'
 import { RealtimeDictationSocket } from './realtime-dictation-socket.js'
@@ -62,7 +65,7 @@ import { HttpOpenApiCapabilityGateway } from './openapi-capability-gateway.js'
 import { TeamService } from './services/team-service.js'
 import { FileOpenApiMcpReconcileLock, managedOpenApiMcpReconcileLockPath } from './openapi-mcp/reconcile-lock.js'
 import { ObservedArkmeSessionStore } from './openapi-mcp/session-observer.js'
-import { registerOpenApiMcpLifecycleTools } from './openapi-mcp/status-tool.js'
+import { registerOpenApiMcpLifecycleTools, registerExternalAiGrantTool } from './openapi-mcp/status-tool.js'
 import { ArkmeLocalDatabase } from './local-database.js'
 import { registerManagedAiProvider } from './managed-ai/adapter.js'
 import {
@@ -79,6 +82,8 @@ import { ArkmeExtensionInstallTasks, type ArkmeAgentRegistryLike } from './exten
 import { createArkmeExtensionIconReadHandler, createArkmeExtensionIconUploadHandler } from './extensions/icon-routes.js'
 import { createArkmeExtensionPreviewReadHandler, createArkmeExtensionPreviewUploadHandler } from './extensions/preview-routes.js'
 import { ArkmeExtensionManager } from './extensions/manager.js'
+import { invokePersistentArkmeExtension } from './extensions/persistent-runtime.js'
+import { invokeArkmeBundle } from './extensions/bundle-runtime.js'
 import { ExtensionPublishClient } from './extensions/publish-client.js'
 import {
   ArkmeExtensionShareDiscoveryRelay,
@@ -94,6 +99,8 @@ import { ArkmeOwnedExtensionStore } from './extensions/owned-store.js'
 import type { DynamicCordisRunnerLike } from './extensions/types.js'
 import { ArkmeStateStore } from './state-store.js'
 import { registerArkmeExtensionTools } from './tools/extensions/index.js'
+import { registerArkmeMiniAppTools } from './tools/miniapps/index.js'
+import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
 import { registerArkmeTools } from './tools/index.js'
 import type { ArkmeToolProfile } from './tools/index.js'
 import { ARKME_DEFAULT_SHARE_WEBSITE, type ArkmeEnvironment } from './types.js'
@@ -109,6 +116,8 @@ import { DshRemoteRuntimeSecretBroker } from './dsh-remote/runtime-secret-broker
 import { DshRemoteSessionOwnershipStore } from './dsh-remote/session-ownership-store.js'
 import { DshRemoteTurnUploadOutbox } from './dsh-remote/turn-upload-outbox.js'
 import type { DshRemoteHostFacade } from './dsh-remote/types.js'
+import { registerArkoIdentity } from './arko-identity.js'
+import { registerArkoMemoryContext } from './arko-memory-context.js'
 
 export interface Config {
   environment: ArkmeEnvironment
@@ -168,6 +177,7 @@ export interface Config {
   dshRemoteRealtimeBaseUrl: string
 }
 
+export { ARKME_TEST_TRUSTED_SIGNING_KEYS, resolveExtensionTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
 export const ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS = '{"prod-ed25519-20260819-1":"m1MKKU16hyu1b1KKIXMG+zKEr/GmhmvyUEreJzthTxs="}'
 export const Config: Schema<Config> = Schema.object({
   environment: Schema.union(['test', 'prod']).default('test'),
@@ -355,11 +365,13 @@ export function apply(ctx: Context, config: Config): void {
     },
   })
   service.setCodexWorkRecords(teamCodex)
-  ctx.effect(() => {
-    const stop = teamCodex.start()
-    const unsubscribe = service.accountScope.subscribe(() => { teamCodex.fence() })
-    return () => { unsubscribe(); stop() }
-  }, 'dsh-arkme: local Codex team activity')
+  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1') {
+    ctx.effect(() => {
+      const stop = teamCodex.start()
+      const unsubscribe = service.accountScope.subscribe(() => { teamCodex.fence() })
+      return () => { unsubscribe(); stop() }
+    }, 'dsh-arkme: local Codex team activity')
+  }
   ctx.provide('arkmeDirectory', { list: (section, options) => readDirectoryPage(service, teamService, section, options) })
   sessionStore.attach(openApiMcpController)
   ctx.effect(
@@ -501,6 +513,7 @@ export function apply(ctx: Context, config: Config): void {
     modelCtx.on('llm/stream',(options,next)=>connector.observe(options,next))
     const funding = registerManagedTurnFunding(modelCtx, config.intelligentBaseUrl)
  registerAccountModelAdapter(modelCtx,service,config.intelligentBaseUrl,scope)
+    registerModelHubChatAdapter(modelCtx, service, config.intelligentBaseUrl, scope)
     registerManagedAiProvider(modelCtx, {
       intelligentBaseUrl: config.intelligentBaseUrl,
       credentialOwner: service,
@@ -509,11 +522,65 @@ export function apply(ctx: Context, config: Config): void {
     })
   })
   registerDSHAgentInputRecordSync(ctx, service)
+  const currentAccountUserId = async () => {
+    await service.accountScope.start()
+    return (await service.accountScope.scopedSession())?.userId
+  }
+  registerArkoIdentity(ctx as never, {
+    currentUserId: currentAccountUserId,
+    readPersona: signal => service.arkoPersona(signal),
+    onProfile: listener => service.onArkoProfile(listener),
+    onAccountChange: listener => service.accountScope.subscribe(listener),
+  })
+  registerArkoMemoryContext(ctx as never, {
+    currentUserId: currentAccountUserId,
+    readSummary: signal => service.memorySummarySnapshot(signal),
+    readTurnContext: input => service.memoryContext({
+      ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+      purpose: 'coding',
+      currentMessage: input.currentMessage,
+      recentTurns: input.recentTurns,
+      signal: input.signal,
+    }),
+    onAccountChange: listener => service.accountScope.subscribe(listener),
+    onMemoryChanged: listener => service.onMemoryChanged(listener),
+  })
   registerArkmeTools(ctx, service, config.toolProfile, {
     currentAccount: async () => (await sessionStore.read())?.userId,
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
   })
+  registerModelHubTools(ctx, service, config.toolProfile)
+  registerModelHubCapabilitiesContext(ctx as never, {
+    currentUserId: currentAccountUserId,
+    readCapabilities: signal => service.modelHubArkoCapabilities(undefined, signal),
+    onAccountChange: listener => service.accountScope.subscribe(listener),
+    onModelHubChanged: listener => service.onModelHubChanged(listener),
+  })
+  const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
+    extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
+      path,
+      body,
+      signal,
+      path === '/api/v1/miniapps/collection/events/wait'
+        ? { lane: 'background-read', requestTimeoutMs: 35_000 }
+        : {},
+    ),
+    runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
+    currentUserId: async () => (await sessionStore.read())?.userId,
+    webPort,
+    trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
+    cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
+  })
+  ctx.effect(() => () => { void miniAppDesktopRuntime.close() }, 'dsh-arkme: isolated desktop MiniApp preview server lifecycle')
+  registerArkmeMiniAppTools(
+    ctx,
+    async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
+    config.toolProfile,
+    fetch,
+    miniAppDesktopRuntime,
+  )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
+  registerExternalAiGrantTool(ctx, service)
   ctx.inject(['dynamicCordisRunner', 'agents'], dynamicCtx => {
     const runner = (dynamicCtx as Context & { dynamicCordisRunner: DynamicCordisRunnerLike }).dynamicCordisRunner
     const agents = (dynamicCtx as Context & { agents: ArkmeAgentRegistryLike }).agents
@@ -523,7 +590,7 @@ export function apply(ctx: Context, config: Config): void {
       runner,
       {
         artifactDirectory: extensionDirectory,
-        trustedSigningKeys: config.extensionTrustedSigningKeys,
+        trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
         profileDirectory: extensionProfileDirectory,
         profileInstaller: extensionProfileInstaller,
         clientApiPath: config.routePath,
@@ -657,9 +724,11 @@ export function apply(ctx: Context, config: Config): void {
       listOwned: (account: string, ids: string[]) => localSessions.cloud.listOwned(account, ids),
       ownerAccountId: (id: string) => localSessions.cloud.ownerAccountId(id),
     } : new DshRemoteSessionOwnershipStore(stateDirectory, profileRef)
+    const desktopComputerName = process.env.ARKME_DESKTOP_COMPUTER_NAME?.trim()
     const host = new ArkmeRemoteRealtimeHost({
       featureEnabled: config.dshRemoteFeatureEnabled,
       transportAvailable: true,
+      ...(desktopComputerName ? { displayName: desktopComputerName } : {}),
       profileRef, hostClientRef, secretBroker,
       runtimeStore: new DshRemoteRuntimeStore(stateDirectory),
       sessionOwnership,
@@ -806,6 +875,11 @@ export function apply(ctx: Context, config: Config): void {
     extensionManager: () => extensionManager,
     extensionInstallTasks: () => extensionInstallTasks,
     ownedExtensionInventory: () => ownedExtensionInventory,
+    extensionRuntime: {
+      invokePersistent: invokePersistentArkmeExtension,
+      invokeBundle: invokeArkmeBundle,
+    },
+    miniAppDesktopRuntime,
     remoteHost: () => remoteHost,
     accountSessions: () => accountSessions,
     remoteUnavailableReason: () => {
@@ -979,24 +1053,27 @@ export function apply(ctx: Context, config: Config): void {
     openApiMcpController.start()
     return async () => { await openApiMcpController.dispose() }
   }, 'dsh-arkme: managed OpenAPI credential and MCP lifecycle')
-  ctx.effect(async () => {
-    await service.resumeRecordingPresence().catch(() => undefined)
-    return () => undefined
-  }, 'dsh-arkme: recording presence recovery')
-  ctx.effect(() => service.startChatRealtime(), 'dsh-arkme: Chat SSE receive runtime')
-  ctx.effect(async () => {
-    const protectedRecordingPaths = new Set((await stateStore.listAllRecordingImportJobs())
-      .filter(job => !['accepted', 'cancelled'].includes(job.phase) && job.sourceHandle !== '')
-      .map(job => job.sourceHandle))
-    await scavengeRecordingImportTemporaryFiles(
-      join(stateDirectory, 'recording-imports'),
-      Date.now(),
-      undefined,
-      protectedRecordingPaths,
-    ).catch(() => undefined)
-    await service.resumeRecordingImports().catch(() => undefined)
-    return () => undefined
-  }, 'dsh-arkme: recording import recovery')
+  const engineOnly = process.env.ARKME_DSH_ENGINE_ONLY === '1'
+  if (!engineOnly) {
+    ctx.effect(async () => {
+      await service.resumeRecordingPresence().catch(() => undefined)
+      return () => undefined
+    }, 'dsh-arkme: recording presence recovery')
+    ctx.effect(() => service.startChatRealtime(), 'dsh-arkme: Chat SSE receive runtime')
+    ctx.effect(async () => {
+      const protectedRecordingPaths = new Set((await stateStore.listAllRecordingImportJobs())
+        .filter(job => !['accepted', 'cancelled'].includes(job.phase) && job.sourceHandle !== '')
+        .map(job => job.sourceHandle))
+      await scavengeRecordingImportTemporaryFiles(
+        join(stateDirectory, 'recording-imports'),
+        Date.now(),
+        undefined,
+        protectedRecordingPaths,
+      ).catch(() => undefined)
+      await service.resumeRecordingImports().catch(() => undefined)
+      return () => undefined
+    }, 'dsh-arkme: recording import recovery')
+  }
   ctx.effect(() => () => migrationManager.dispose(), 'dsh-arkme: installer download lifecycle')
   ctx.effect(() => updateManager.start(), 'dsh-arkme: plugin update notification runtime')
   ctx.effect(async () => {

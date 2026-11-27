@@ -144,6 +144,7 @@ export interface PublicRecordingImportHistoryItem {
 }
 
 export interface PublicRecordingImportHistoryPage {
+  nextOffset?: number
   items: PublicRecordingImportHistoryItem[]
   total?: number
   offset: number

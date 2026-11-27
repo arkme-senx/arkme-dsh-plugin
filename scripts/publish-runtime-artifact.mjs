@@ -43,7 +43,10 @@ function safeBackendError(response, payload) {
   const code = payload && typeof payload === 'object' && typeof payload.error === 'string'
     ? ` ${payload.error}`
     : ''
-  return new Error(`Backend request failed: HTTP ${response.status}${code}`)
+  return Object.assign(new Error(`Backend request failed: HTTP ${response.status}${code}`), {
+    httpStatus: response.status,
+    errorCode: payload && typeof payload === 'object' && typeof payload.error === 'string' ? payload.error : undefined,
+  })
 }
 
 export async function requestBackendJSON(url, {
@@ -133,6 +136,38 @@ async function readVerifiedArtifact(artifactDirectory) {
   if (!artifactStat.isFile()) throw new Error('runtime artifact is not a regular file')
   if (artifactStat.size !== metadata.size) throw new Error('artifact size does not match metadata')
   if (await sha256File(artifactPath) !== metadata.sha256) throw new Error('artifact SHA-256 does not match metadata')
+  return { artifactPath, metadata }
+}
+
+async function readVerifiedWebArtifact(webArtifactDirectory, expectedVersion) {
+  const directory = resolve(webArtifactDirectory)
+  const metadataPath = join(directory, 'web-artifact-metadata.json')
+  let metadata
+  try {
+    metadata = JSON.parse(await readFile(metadataPath, 'utf8'))
+  } catch (error) {
+    throw new Error('web artifact metadata is missing or invalid', { cause: error })
+  }
+  if (
+    metadata?.schemaVersion !== 1
+    || metadata.component !== 'arkme-web'
+    || metadata.name !== '@senguoyun/dsh-arkme'
+    || typeof metadata.version !== 'string'
+    || semver.valid(metadata.version) !== metadata.version
+    || metadata.version !== expectedVersion
+    || typeof metadata.file !== 'string'
+    || metadata.file !== `arkme-web-${metadata.version}.tar.gz`
+    || !sha256Pattern.test(metadata.sha256)
+    || !Number.isSafeInteger(metadata.size)
+    || metadata.size <= 0
+  ) {
+    throw new Error('web artifact metadata is invalid')
+  }
+  const artifactPath = join(directory, metadata.file)
+  const artifactStat = await stat(artifactPath)
+  if (!artifactStat.isFile()) throw new Error('web artifact is not a regular file')
+  if (artifactStat.size !== metadata.size) throw new Error('web artifact size does not match metadata')
+  if (await sha256File(artifactPath) !== metadata.sha256) throw new Error('web artifact SHA-256 does not match metadata')
   return { artifactPath, metadata }
 }
 
@@ -257,12 +292,23 @@ export async function publishRuntimeArtifact(options, {
 } = {}) {
   const { backendBaseURL, harnessVersionCodeRange } = validatePublishOptions(options)
   const { artifactPath, metadata } = await readVerifiedArtifact(options.artifactDirectory)
+  const webBuild = typeof options.webArtifactDirectory === 'string' && options.webArtifactDirectory.trim() !== ''
+    ? await readVerifiedWebArtifact(options.webArtifactDirectory, metadata.version)
+    : undefined
   const artifact = {
     version: metadata.version,
     source_sha: options.sourceSHA,
     file: metadata.file,
     sha256: metadata.sha256,
     size: metadata.size,
+  }
+  const webArtifact = webBuild === undefined ? undefined : {
+    artifact_kind: 'web',
+    version: webBuild.metadata.version,
+    source_sha: options.sourceSHA,
+    file: webBuild.metadata.file,
+    sha256: webBuild.metadata.sha256,
+    size: webBuild.metadata.size,
   }
   const request = (path, requestOptions) => requestBackendJSON(`${backendBaseURL}${path}`, {
     ...requestOptions,
@@ -296,9 +342,57 @@ export async function publishRuntimeArtifact(options, {
     log,
   })
 
+  let uploadedWebArtifact
+  let webUploadSkippedReason
+  if (webBuild !== undefined && webArtifact !== undefined) {
+    const expectedWebSuffix = `/${webBuild.metadata.version}/${webBuild.metadata.sha256}/${webBuild.metadata.file}`
+    let webGrant
+    try {
+      webGrant = await request(uploadCredentialsPath, { method: 'POST', body: webArtifact })
+    } catch (error) {
+      const unsupportedByOlderBackend = options.requireWebArtifact !== true
+        && error
+        && typeof error === 'object'
+        && error.httpStatus === 400
+        && error.errorCode === 'invalid_request'
+      if (!unsupportedByOlderBackend) throw error
+      webUploadSkippedReason = 'backend_unsupported'
+      log('component=arkme-web status=skipped reason=backend_unsupported_400_invalid_request')
+    }
+    if (webGrant !== undefined) {
+      const webCredentials = validateUploadGrant(webGrant, expectedWebSuffix)
+      for (const value of [webCredentials.access_key_id, webCredentials.access_key_secret, webCredentials.security_token]) mask(value)
+      log(`component=arkme-web version=${webBuild.metadata.version} source_sha=${options.sourceSHA} object_key=${webGrant.object_key} size_bytes=${webBuild.metadata.size}`)
+      const webOSS = createOSSClient({
+        accessKeyId: webCredentials.access_key_id,
+        accessKeySecret: webCredentials.access_key_secret,
+        stsToken: webCredentials.security_token,
+        endpoint: webGrant.upload_endpoint,
+        bucket: webGrant.bucket,
+        secure: true,
+        retryMax: 0,
+      })
+      await uploadRuntimeObject(webOSS, webGrant.object_key, webBuild.artifactPath, {
+        'Content-Type': 'application/gzip',
+        'x-oss-forbid-overwrite': 'true',
+        'x-oss-meta-sha256': webBuild.metadata.sha256,
+        'x-oss-meta-source-sha': options.sourceSHA,
+      }, {
+        sleep,
+        log,
+      })
+      uploadedWebArtifact = webArtifact
+    }
+  }
+
   const created = await request(versionsPath, {
     method: 'POST',
-    body: { ...artifact, notes: options.notes.trim(), ...(harnessVersionCodeRange === undefined ? {} : { harness_version_code_range: harnessVersionCodeRange }) },
+    body: {
+      ...artifact,
+      ...(uploadedWebArtifact === undefined ? {} : { web_artifact: uploadedWebArtifact }),
+      notes: options.notes.trim(),
+      ...(harnessVersionCodeRange === undefined ? {} : { harness_version_code_range: harnessVersionCodeRange }),
+    },
   })
   const versionID = created?.version?.id
   if (typeof versionID !== 'string' || versionID === '') throw new Error('Backend returned an invalid version ID')
@@ -327,12 +421,19 @@ export async function publishRuntimeArtifact(options, {
   }
   const activation = await request(`${versionsPath}/${encodeURIComponent(versionID)}/activate`, { method: 'POST' })
   if (!Number.isSafeInteger(activation?.version_code)) throw new Error('Backend returned an invalid activation result')
+  const webDeploy = activation?.web_deploy && typeof activation.web_deploy === 'object'
+    ? activation.web_deploy
+    : (webUploadSkippedReason ? { status: 'skipped', error: webUploadSkippedReason } : undefined)
+  if (webDeploy) {
+    log(`web_deploy status=${webDeploy.status ?? 'unknown'}${webDeploy.http_status ? ` http_status=${webDeploy.http_status}` : ''}${webDeploy.error ? ` error=${webDeploy.error}` : ''}`)
+  }
   return {
     version: metadata.version,
     versionId: versionID,
     versionCode: activation.version_code,
     reused: created.reused === true,
     ...storedCompatibility,
+    ...(webDeploy === undefined ? {} : { webDeploy }),
   }
 }
 
@@ -349,13 +450,17 @@ export function readHarnessVersionCodeRangeFromEnvironment(environment) {
 async function main() {
   const result = await publishRuntimeArtifact({
     artifactDirectory: process.env.ARKME_RUNTIME_ARTIFACT_DIR || 'dist/runtime-artifacts',
+    webArtifactDirectory: process.env.ARKME_WEB_ARTIFACT_DIR || undefined,
     backendBaseURL: process.env.ARKME_BACKEND_BASE_URL,
     secret: process.env.ARKME_CI_TRIGGER_SECRET,
     sourceSHA: process.env.ARKME_RELEASE_SOURCE_SHA,
     notes: process.env.ARKME_RELEASE_NOTES || '',
     harnessVersionCodeRange: readHarnessVersionCodeRangeFromEnvironment(process.env),
   }, { log: message => process.stdout.write(`${message}\n`) })
-  process.stdout.write(`Published runtime version=${result.version} source_sha=${process.env.ARKME_RELEASE_SOURCE_SHA} version_id=${result.versionId} version_code=${result.versionCode}\n`)
+  if (result.webDeploy?.status === 'failed') {
+    process.stdout.write(`::warning::Web deploy Jenkins webhook failed (${result.webDeploy.error || 'unknown'}); desktop runtime v${result.version} was activated.\n`)
+  }
+  process.stdout.write(`Published runtime version=${result.version} source_sha=${process.env.ARKME_RELEASE_SOURCE_SHA} version_id=${result.versionId} version_code=${result.versionCode}${result.webDeploy ? ` web_deploy=${result.webDeploy.status}` : ''}\n`)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

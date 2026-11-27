@@ -48,6 +48,7 @@ function controls(currentSource: ArkmeSourceItem, options: {
   onStatus?: (message: string) => void
   onError?: (message: string) => void
   onExport?: () => void
+  onRecallPolicy?: () => void
   exportBusy?: boolean
   exportProcessed?: number
 } = {}) {
@@ -66,6 +67,7 @@ function controls(currentSource: ArkmeSourceItem, options: {
     onStatus={options.onStatus}
     onError={options.onError ?? (() => {})}
     onExport={options.onExport}
+    {...(options.onRecallPolicy ? { onRecallPolicy: options.onRecallPolicy } : {})}
     {...(options.exportBusy === undefined ? {} : { exportBusy: options.exportBusy })}
     {...(options.exportProcessed === undefined ? {} : { exportProcessed: options.exportProcessed })}
   />
@@ -107,6 +109,23 @@ describe('group settings menu', () => {
     await act(async () => { renderer!.root.findByProps({ 'aria-label': '群聊设置' }).props.onClick() })
     expect(JSON.stringify(renderer!.toJSON())).toContain('修改群昵称')
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('修改群名称')
+  })
+
+  it.each([true, false])('uses directory group ownership %s before settings resolves', async viewerIsGroupOwner => {
+    const onRecallPolicy = vi.fn()
+    mocks.callArkme.mockImplementation(async operation => {
+      if (operation === 'group.settings') return new Promise(() => {})
+      if (operation === 'source.ai-polish.settings') return aiSettings
+      throw new Error(`unexpected ${operation}`)
+    })
+    await act(async () => { renderer = create(controls({ ...source, viewerIsGroupOwner }, { onRecallPolicy })) })
+    await act(async () => { renderer!.root.findByProps({ 'aria-label': '群聊设置' }).props.onClick() })
+    expect(menuIds().includes('recall-policy')).toBe(viewerIsGroupOwner)
+    expect(mocks.callArkme.mock.calls.some(([operation]) => operation === 'conversation.recall-policy.query')).toBe(false)
+    if (viewerIsGroupOwner) {
+      await act(async () => { menuItem('撤回规则').props.onClick() })
+      expect(onRecallPolicy).toHaveBeenCalledOnce()
+    }
   })
 
   it('hides personal leave and dissolve when viewing a group through team delegation', async () => {

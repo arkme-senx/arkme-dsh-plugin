@@ -1,4 +1,10 @@
-import type { ArkmeArkoSession, ArkmeContentBlock, ArkmeSourceItem } from './types.js'
+import type {
+  ArkmeArkoDelegatedHandoffMeta,
+  ArkmeArkoSession,
+  ArkmeArkoWorkroomReportCard,
+  ArkmeContentBlock,
+  ArkmeSourceItem,
+} from './types.js'
 import type { ArkmeRecordThought } from './record-thought-contract.js'
 
 export interface ArkoTimelineMessage {
@@ -7,6 +13,7 @@ export interface ArkoTimelineMessage {
   role: 'user' | 'assistant' | 'divider'; text: string; contentBlocks?: ArkmeContentBlock[]
   reasoning?: string; status: 'sending' | 'done' | 'error'; createdAtMillis?: number; orderAtMillis?: number
   sourceType?: number; createdRecordUids?: string[]; assistantMsgId?: number; runUid?: string; runStatus?: string
+  workroomReport?: ArkmeArkoWorkroomReportCard; delegatedFromMain?: ArkmeArkoDelegatedHandoffMeta
   messageActionRef?: string; messageActionConversationRef?: string; copyLinkAvailable?: boolean; forwardAvailable?: boolean
 }
 export interface ArkmeArkoInteraction {

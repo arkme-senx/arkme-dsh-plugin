@@ -1,0 +1,550 @@
+import { lazy, Suspense, useEffect, useMemo, useSyncExternalStore, type CSSProperties } from 'react'
+import { createRoot } from 'react-dom/client'
+import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import type { ArkmeSettingsPreferences } from './ArkmeSettingsDialog.js'
+import { ArkmeLogoutFailureToast } from './ArkmeLogoutFailureToast.js'
+import { ArkmeStartupAuthGate, startupAuthGateEnabled } from './ArkmeStartupAuthGate.js'
+import { StandaloneChunkErrorBoundary } from './StandaloneChunkErrorBoundary.js'
+import { installArkmeShellExtensionsBridge } from './arkme-shell-slots.js'
+import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
+import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
+import { DesktopHarnessReadinessCommit } from './desktop-harness-readiness.js'
+import { connectArkmeLocale, useArkmeLocale } from './locale.js'
+import { arkmeLoginEn, arkmeLoginZh } from './arkme-login-locales.js'
+
+const loadAuthenticatedWorkspace = () => import('./StandaloneAuthenticatedWorkspace.js')
+const LazyStandaloneAuthenticatedWorkspace = lazy(loadAuthenticatedWorkspace)
+const LazyArkmeScreenshotWindow = lazy(async () => {
+  const [{ installArkmeRedesignStyles }, { ArkmeScreenshotWindow }] = await Promise.all([
+    import('./redesign/styles.js'),
+    import('./ArkmeScreenshotWindow.js'),
+  ])
+  installArkmeRedesignStyles()
+  return { default: ArkmeScreenshotWindow }
+})
+const LazyArkmeConversationWindow = lazy(async () => {
+  const [{ installArkmeRedesignStyles }, { ArkmeConversationWindow }] = await Promise.all([
+    import('./redesign/styles.js'),
+    import('./ArkmeConversationWindow.js'),
+  ])
+  installArkmeRedesignStyles()
+  return { default: ArkmeConversationWindow }
+})
+const LazyArkmeLongArticleWindow = lazy(async () => {
+  const [{ installArkmeRedesignStyles }, { ArkmeLongArticleWindow }] = await Promise.all([
+    import('./redesign/styles.js'),
+    import('./ArkmeLongArticleWindow.js'),
+  ])
+  installArkmeRedesignStyles()
+  return { default: ArkmeLongArticleWindow }
+})
+
+const STANDALONE_THEME_STORAGE_KEY = 'dsh:theme'
+const STANDALONE_LOCALE_STORAGE_KEY = 'dsh:locale'
+
+const STANDALONE_BASE_CSS = `
+:root {
+  color-scheme: light;
+  --dsw-alias-bg-base: #ffffff;
+  --dsw-alias-bg-layer-1: #f8f9fa;
+  --dsw-alias-bg-layer-2: #f3f4f6;
+  --dsw-alias-bg-layer-3: #ffffff;
+  --dsw-specific-sidebar-fill: #f6f7f9;
+  --dsw-specific-input-major: #f5f6f8;
+  --dsw-alias-bg-module-platform: #f5f6f8;
+  --dsw-alias-fill-secondary: #f2f3f5;
+  --dsw-alias-button-elevated-fill: #ffffff;
+  --dsw-alias-button-primary-fill: #17191c;
+  --dsw-alias-label-primary-inverted: #ffffff;
+  --dsw-alias-interactive-bg-hover: rgba(38, 49, 72, 0.06);
+  --dsw-alias-interactive-bg-active: rgba(38, 49, 72, 0.10);
+  --dsw-alias-label-primary: #17191c;
+  --dsw-alias-label-secondary: #5c6470;
+  --dsw-alias-label-tertiary: #8d95a0;
+  --dsw-alias-label-caption: #a3a8ae;
+  --dsw-static-neutral-bluish-00: #ffffff;
+  --dsw-alias-border-l2: rgba(0, 0, 0, 0.10);
+  --dsw-alias-border-l1: rgba(0, 0, 0, 0.05);
+  --dsw-alias-state-business-primary: #4f79ff;
+  --dsw-alias-state-business-tertiary: #eef2ff;
+  --dsw-alias-state-success-primary: #52c41a;
+  --dsw-alias-state-error-primary: #c2413b;
+  --dsw-alias-interactive-bg-hover-danger: rgba(194, 65, 59, 0.10);
+  --dsw-alias-state-warn-label: #a16207;
+  --dsw-alias-state-warn-tertiary: #fff8e6;
+  --dsw-specific-bubble: #f3f4f6;
+  --dsw-specific-bubble-highlight: #e5e9f2;
+  --dsw-shadow-lv2: 0 4px 16px rgba(0, 0, 0, 0.12);
+}
+body[data-ds-dark-theme="dark"] {
+  color-scheme: dark;
+  --dsw-alias-bg-base: #15171b;
+  --dsw-alias-bg-layer-1: #1b1e24;
+  --dsw-alias-bg-layer-2: #232730;
+  --dsw-alias-bg-layer-3: #262b35;
+  --dsw-specific-sidebar-fill: #191c22;
+  --dsw-specific-input-major: #20242c;
+  --dsw-alias-bg-module-platform: #1e222a;
+  --dsw-alias-fill-secondary: #252a34;
+  --dsw-alias-button-elevated-fill: #242933;
+  --dsw-alias-button-primary-fill: #f3f5f8;
+  --dsw-alias-label-primary-inverted: #15171b;
+  --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.07);
+  --dsw-alias-interactive-bg-active: rgba(255, 255, 255, 0.12);
+  --dsw-alias-label-primary: #eceff4;
+  --dsw-alias-label-secondary: #a8b0bc;
+  --dsw-alias-label-tertiary: #7c8594;
+  --dsw-alias-label-caption: #67707e;
+  --dsw-static-neutral-bluish-00: #ffffff;
+  --dsw-alias-border-l2: rgba(255, 255, 255, 0.12);
+  --dsw-alias-border-l1: rgba(255, 255, 255, 0.06);
+  --dsw-alias-state-business-primary: #6c92ff;
+  --dsw-alias-state-business-tertiary: rgba(108, 146, 255, 0.16);
+  --dsw-alias-state-success-primary: #52c41a;
+  --dsw-alias-state-error-primary: #ef6461;
+  --dsw-alias-interactive-bg-hover-danger: rgba(239, 100, 97, 0.16);
+  --dsw-alias-state-warn-label: #f5b942;
+  --dsw-alias-state-warn-tertiary: rgba(245, 185, 66, 0.14);
+  --dsw-specific-bubble: #232730;
+  --dsw-specific-bubble-highlight: #2b313d;
+  --dsw-shadow-lv2: 0 8px 28px rgba(0, 0, 0, 0.36);
+}
+html, body, #arkme-standalone-root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+@keyframes arkme-boot-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.85; }
+}
+.arkme-boot-skeleton {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+}
+.arkme-boot-rail {
+  width: 56px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 46px 0 18px;
+  background: var(--dsw-specific-sidebar-fill);
+  border-right: 1px solid var(--dsw-alias-border-l1);
+  box-sizing: border-box;
+}
+.arkme-boot-rail-dot {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: var(--dsw-alias-fill-secondary);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-list {
+  width: 248px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 14px;
+  background: var(--dsw-alias-bg-layer-1);
+  border-right: 1px solid var(--dsw-alias-border-l1);
+  box-sizing: border-box;
+}
+.arkme-boot-card {
+  height: 56px;
+  border-radius: 14px;
+  background: var(--dsw-alias-bg-layer-2);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-row {
+  height: 44px;
+  border-radius: 11px;
+  background: var(--dsw-alias-fill-secondary);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-stage {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: 32px;
+  box-sizing: border-box;
+}
+.arkme-boot-headline {
+  width: min(260px, 50%);
+  height: 28px;
+  border-radius: 10px;
+  background: var(--dsw-alias-fill-secondary);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-composer {
+  width: min(680px, 92%);
+  height: 116px;
+  border-radius: 20px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-specific-input-major);
+  animation: arkme-boot-pulse 1.5s ease-in-out infinite;
+}
+.arkme-boot-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .arkme-boot-rail-dot,
+  .arkme-boot-card,
+  .arkme-boot-row,
+  .arkme-boot-headline,
+  .arkme-boot-composer {
+    animation: none;
+  }
+}
+`
+
+export function DesktopArkoHomeSkeleton({ statusText }: { statusText: string }) {
+  return <div className="arkme-boot-skeleton" data-arkme-boot-skeleton="true">
+    <div className="arkme-boot-rail" aria-hidden="true">
+      <span className="arkme-boot-rail-dot" />
+      <span className="arkme-boot-rail-dot" />
+      <span className="arkme-boot-rail-dot" />
+      <span className="arkme-boot-rail-dot" />
+    </div>
+    <div className="arkme-boot-list" aria-hidden="true">
+      <div className="arkme-boot-card" />
+      <div className="arkme-boot-row" />
+      <div className="arkme-boot-row" />
+      <div className="arkme-boot-row" />
+      <div className="arkme-boot-row" />
+    </div>
+    <div className="arkme-boot-stage" aria-hidden="true">
+      <div className="arkme-boot-headline" />
+      <div className="arkme-boot-composer" />
+    </div>
+    <span className="arkme-boot-sr-only" role="status">{statusText}</span>
+  </div>
+}
+
+const loadingFallbackStyle: CSSProperties = {
+  width: '100%',
+  height: '100%',
+  display: 'grid',
+  placeItems: 'center',
+  background: 'var(--dsw-alias-bg-base, #ffffff)',
+  color: 'var(--dsw-alias-label-secondary, #5c6470)',
+  fontSize: 14,
+}
+
+const webLocaleToggleStyle: CSSProperties = {
+  position: 'fixed',
+  top: 16,
+  right: 20,
+  zIndex: 1010,
+  pointerEvents: 'auto',
+  height: 32,
+  padding: '0 12px',
+  borderRadius: 999,
+  border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.10))',
+  background: 'var(--dsw-alias-button-elevated-fill, #ffffff)',
+  color: 'var(--dsw-alias-label-secondary, #5c6470)',
+  fontFamily: 'inherit',
+  fontSize: 12,
+  fontWeight: 500,
+  cursor: 'pointer',
+}
+
+type ThemePreference = 'light' | 'dark' | 'system'
+type ResolvedTheme = 'light' | 'dark'
+
+interface StandaloneLocalePort {
+  subscribe(listener: () => void): () => void
+  getLocale(): { active: string; locales: Array<{ id: string; label: string }> }
+  getSnapshot(): { active: string; locales: Array<{ id: string; label: string }> }
+  setLocale(next: string): void
+}
+
+export function createStandalonePreferences(): {
+  preferences: ArkmeSettingsPreferences
+  localePort: StandaloneLocalePort
+  dispose(): void
+} {
+  const localeListeners = new Set<() => void>()
+  const themeListeners = new Set<(snapshot: { preference: ThemePreference; resolved: ResolvedTheme }) => void>()
+  const locales = [
+    { id: 'zh-CN', label: '简体中文' },
+    { id: 'en', label: 'English' },
+  ]
+
+  const readStoredLocale = (): string => {
+    try {
+      const saved = window.localStorage.getItem(STANDALONE_LOCALE_STORAGE_KEY)
+      if (saved === 'en' || saved === 'zh-CN') return saved
+    } catch { /* ignore */ }
+    return navigator.language.toLowerCase().startsWith('en') ? 'en' : 'zh-CN'
+  }
+
+  let activeLocale = readStoredLocale()
+  let localeSnapshot = { active: activeLocale, locales }
+
+  const media = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : undefined
+
+  const readStoredTheme = (): ThemePreference => {
+    try {
+      const saved = window.localStorage.getItem(STANDALONE_THEME_STORAGE_KEY)
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
+    } catch { /* ignore */ }
+    return 'system'
+  }
+
+  let preference: ThemePreference = readStoredTheme()
+  const resolveTheme = (pref: ThemePreference): ResolvedTheme =>
+    pref === 'system' ? (media?.matches ? 'dark' : 'light') : pref
+
+  const applyThemeToDom = (resolved: ResolvedTheme): void => {
+    if (typeof document === 'undefined') return
+    if (resolved === 'dark') document.body.setAttribute('data-ds-dark-theme', 'dark')
+    else document.body.removeAttribute('data-ds-dark-theme')
+    document.documentElement.setAttribute('data-arkme-boot-theme', resolved)
+    document.documentElement.style.colorScheme = resolved
+  }
+
+  let themeSnapshot: { preference: ThemePreference; resolved: ResolvedTheme } = {
+    preference,
+    resolved: resolveTheme(preference),
+  }
+  applyThemeToDom(themeSnapshot.resolved)
+
+  const notifyTheme = () => {
+    const resolved = resolveTheme(preference)
+    themeSnapshot = { preference, resolved }
+    applyThemeToDom(resolved)
+    for (const listener of themeListeners) listener(themeSnapshot)
+  }
+
+  const onMediaChange = () => { if (preference === 'system') notifyTheme() }
+  media?.addEventListener?.('change', onMediaChange)
+
+  const localePort: StandaloneLocalePort = {
+    subscribe: (listener: () => void) => {
+      localeListeners.add(listener)
+      return () => { localeListeners.delete(listener) }
+    },
+    getLocale: () => localeSnapshot,
+    getSnapshot: () => localeSnapshot,
+    setLocale: (next: string) => {
+      activeLocale = next === 'en' ? 'en' : 'zh-CN'
+      localeSnapshot = { active: activeLocale, locales }
+      try { window.localStorage.setItem(STANDALONE_LOCALE_STORAGE_KEY, activeLocale) } catch { /* ignore */ }
+      for (const listener of localeListeners) listener()
+    },
+  }
+
+  const themePort = {
+    getTheme: () => themeSnapshot,
+    setTheme: (next: ThemePreference) => {
+      preference = next
+      try { window.localStorage.setItem(STANDALONE_THEME_STORAGE_KEY, next) } catch { /* ignore */ }
+      notifyTheme()
+    },
+  }
+
+  const preferences = {
+    locale: localePort,
+    theme: themePort,
+    on: (event: string, listener: (snapshot: { preference: ThemePreference; resolved: ResolvedTheme }) => void) => {
+      if (event !== 'theme/change') return () => undefined
+      themeListeners.add(listener)
+      return () => { themeListeners.delete(listener) }
+    },
+  } as unknown as ArkmeSettingsPreferences
+
+  return {
+    preferences,
+    localePort,
+    dispose: () => { media?.removeEventListener?.('change', onMediaChange) },
+  }
+}
+
+function queryFlagEnabled(name: string): boolean {
+  return typeof location !== 'undefined' && new URLSearchParams(location.search).get(name) === '1'
+}
+
+function isSaveDataEnabled(): boolean {
+  const nav = typeof navigator === 'undefined'
+    ? undefined
+    : (navigator as Navigator & { connection?: { saveData?: boolean } })
+  return nav?.connection?.saveData === true
+}
+
+export function StandaloneApp({
+  preferences,
+  localePort,
+}: {
+  preferences: ArkmeSettingsPreferences
+  localePort: StandaloneLocalePort
+}) {
+  const locale = useArkmeLocale()
+  const gateEnabled = startupAuthGateEnabled()
+  const webMode = isArkmeWebRuntimeMode()
+  const authState = useSyncExternalStore(
+    arkmeAuthStore.subscribe,
+    arkmeAuthStore.getSnapshot,
+    arkmeAuthStore.getSnapshot,
+  )
+  const authenticated = authState.auth?.status === 'authenticated'
+  const shouldMountWorkspace = !gateEnabled || authenticated
+
+  const loginT = useMemo(() => {
+    const dict: Record<string, string> = locale === 'en' ? arkmeLoginEn : arkmeLoginZh
+    return ((key: string, values?: Record<string, string | number>) => {
+      const template = dict[key] ?? arkmeLoginZh[key as keyof typeof arkmeLoginZh] ?? key
+      if (!values) return template
+      return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+        Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : match)
+    }) as unknown as TranslateNS<'arkme.login'>
+  }, [locale])
+
+  useEffect(() => {
+    return connectArkmeLocale(preferences.locale as unknown as Parameters<typeof connectArkmeLocale>[0])
+  }, [preferences])
+
+  useEffect(() => {
+    if (shouldMountWorkspace) return
+    return startArkmeAuthRevalidation()
+  }, [shouldMountWorkspace])
+
+  // In Desktop upright mode, eagerly warm the workspace chunk at t=0 in parallel with auth.status
+  // so signed-in Desktop users never hit a second loading flash after auth resolves.
+  useEffect(() => {
+    if (webMode) return
+    void loadAuthenticatedWorkspace().catch(() => undefined)
+  }, [webMode])
+
+  const authResolvedUnauthenticated = gateEnabled && !authenticated && authState.auth !== undefined
+  useEffect(() => {
+    if (!webMode || !authResolvedUnauthenticated || isSaveDataEnabled()) return
+    const timer = window.setTimeout(() => {
+      void loadAuthenticatedWorkspace().catch(() => undefined)
+    }, 1500)
+    return () => { window.clearTimeout(timer) }
+  }, [webMode, authResolvedUnauthenticated])
+
+  const workspaceLoadingLabel = locale === 'en' ? 'Loading Arkme workspace…' : '正在加载即我工作台…'
+  const workspaceFallback = webMode
+    ? <div style={loadingFallbackStyle} role="status">{workspaceLoadingLabel}</div>
+    : <DesktopArkoHomeSkeleton statusText={workspaceLoadingLabel} />
+  const desktopCheckingFallback = webMode
+    ? undefined
+    : <DesktopArkoHomeSkeleton statusText={loginT('gate.checking')} />
+
+  return <div
+    data-slot="root"
+    data-arkme-standalone-shell="true"
+    style={{ position: 'relative', width: '100vw', height: '100vh', overflow: 'hidden' }}
+  >
+    {shouldMountWorkspace
+      ? <StandaloneChunkErrorBoundary locale={locale}>
+        <Suspense fallback={workspaceFallback}>
+          <LazyStandaloneAuthenticatedWorkspace
+            preferences={preferences}
+            loginT={loginT}
+            gateEnabled={gateEnabled}
+          />
+        </Suspense>
+      </StandaloneChunkErrorBoundary>
+      : <div
+        data-arkme-workspace-placeholder="true"
+        aria-hidden="true"
+        style={{ width: '100%', height: '100%' }}
+      />}
+
+    {gateEnabled && <div data-shell-overlay="true" style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 1000 }}>
+      <ArkmeStartupAuthGate
+        t={loginT}
+        {...(desktopCheckingFallback === undefined ? {} : { checkingFallback: desktopCheckingFallback })}
+      />
+      {webMode && !authenticated && <button
+        type="button"
+        data-arkme-web-locale-toggle="true"
+        style={webLocaleToggleStyle}
+        aria-label={locale === 'en' ? 'Switch to Simplified Chinese' : '切换为 English'}
+        onClick={() => { localePort.setLocale(locale === 'en' ? 'zh-CN' : 'en') }}
+      >
+        {locale === 'en' ? '简体中文' : 'English'}
+      </button>}
+    </div>}
+    <ArkmeLogoutFailureToast />
+    <DesktopHarnessReadinessCommit />
+  </div>
+}
+
+function mountStandaloneShell(): void {
+  const bootCleanup = (window as { __arkmeBootCleanup?: () => void }).__arkmeBootCleanup
+  installArkmeShellExtensionsBridge()
+  const baseStyle = document.createElement('style')
+  baseStyle.dataset.arkmeStandaloneBase = 'true'
+  baseStyle.textContent = STANDALONE_BASE_CSS
+  document.head.appendChild(baseStyle)
+
+  const { preferences, localePort } = createStandalonePreferences()
+  const host = document.getElementById('arkme-standalone-root') ?? (() => {
+    const el = document.createElement('div')
+    el.id = 'arkme-standalone-root'
+    document.body.appendChild(el)
+    return el
+  })()
+
+  const root = createRoot(host)
+  const fallback = <div style={loadingFallbackStyle} />
+  const initialLocale = localePort.getLocale().active === 'en' ? 'en' : 'zh'
+  if (queryFlagEnabled('arkmeScreenshot')) {
+    root.render(<StandaloneChunkErrorBoundary locale={initialLocale}><Suspense fallback={fallback}><LazyArkmeScreenshotWindow /></Suspense></StandaloneChunkErrorBoundary>)
+    bootCleanup?.()
+    return
+  }
+  if (queryFlagEnabled('arkmeConversation')) {
+    root.render(<StandaloneChunkErrorBoundary locale={initialLocale}><Suspense fallback={fallback}><LazyArkmeConversationWindow /></Suspense></StandaloneChunkErrorBoundary>)
+    bootCleanup?.()
+    return
+  }
+  if (queryFlagEnabled('arkmeLongArticle')) {
+    root.render(<StandaloneChunkErrorBoundary locale={initialLocale}><Suspense fallback={fallback}><LazyArkmeLongArticleWindow /></Suspense></StandaloneChunkErrorBoundary>)
+    bootCleanup?.()
+    return
+  }
+  root.render(
+    <StandaloneChunkErrorBoundary locale={initialLocale}>
+      <StandaloneApp preferences={preferences} localePort={localePort} />
+    </StandaloneChunkErrorBoundary>,
+  )
+  bootCleanup?.()
+}
+
+if (typeof document !== 'undefined' && !(globalThis as { __ARKME_SKIP_STANDALONE_AUTO_MOUNT__?: boolean }).__ARKME_SKIP_STANDALONE_AUTO_MOUNT__) {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mountStandaloneShell, { once: true })
+  } else {
+    mountStandaloneShell()
+  }
+}

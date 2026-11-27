@@ -54,7 +54,7 @@ describe('personal topic memory in the current account session', () => {
     controller.selectSource(topic)
     const restarted = new ArkmeUiController()
     restarted.authChanged(true)
-    expect(restarted.getSnapshot().mode).toBe('harness')
+    expect(restarted.getSnapshot().mode).toBe('arko-home')
     restarted.resumeSendToSelf()
     expect(restarted.getSnapshot().selectedSource).toBeUndefined()
   })

@@ -34,7 +34,8 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
   const delta = useSyncExternalStore(arkmeChatTimelineDelta.subscribe,
     () => arkmeChatTimelineDelta.getSnapshotForSource(sourceKey),
     () => arkmeChatTimelineDelta.getSnapshotForSource(sourceKey))
-  const timeline = useChatPreviewTimeline(source.sourceRef, delta.revision)
+  const restricted = delta.syncReset?.access === 'restricted'
+  const timeline = useChatPreviewTimeline(source.sourceRef, delta.revision, undefined, restricted)
   const dialog = useRef<HTMLDivElement>(null)
   const body = useRef<HTMLDivElement>(null)
   const viewport = useRef<ArkmeConversationViewportSnapshot>()
@@ -115,13 +116,14 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
         <span style={{ flex: 'none', padding: '3px 8px', borderRadius: 99, background: arkmeTheme.subtle, color: arkmeTheme.secondary, fontSize: 11 }}>{tr("预览中")}</span>
         <ArkmeCloseButton type="button" style={{ ...button, marginLeft: 'auto' }} aria-label={tr("关闭聊天预览")} onClick={onClose} />
       </header>
-      {timeline.error !== '' && <div role="alert" style={status}>{timeline.error}<button type="button" style={button} disabled={timeline.loading} onClick={() => { void timeline.retry() }}>{tr("重试")}</button></div>}
+      {timeline.error !== '' && <div role="alert" style={status}>{timeline.error}{!restricted && <button type="button" style={button} disabled={timeline.loading} onClick={() => { void timeline.retry() }}>{tr("重试")}</button>}</div>}
       <div ref={body} aria-label={tr("预览消息列表")} style={{ flex: 1, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain', padding: '0 16px 16px' }}
         onScroll={() => { if (body.current !== null) viewport.current = arkmeConversationViewport(body.current) }}>
         {timeline.page?.hasMore && <div style={status}><button type="button" style={button} disabled={timeline.loading} onClick={() => { void timeline.loadMore() }}>{tr("加载更早消息")}</button></div>}
         {timeline.loading && timeline.page === undefined && <div role="status" style={status}>{tr("正在加载消息…")}</div>}
-        {!timeline.loading && timeline.error === '' && timeline.page !== undefined && rows.length === 0 && <div style={status}>{tr("暂无消息")}</div>}
-        {timeline.page?.unified && !timeline.page.unified.complete && <div role="status" style={status}>{tr('部分时间线内容暂未加载')}<button type="button" style={button} disabled={timeline.loading} onClick={() => { void timeline.retry() }}>{tr('重试')}</button></div>}
+        {!timeline.loading && timeline.error === '' && timeline.page !== undefined && rows.length === 0 && (!timeline.page.unified || timeline.page.unified.complete) && <div style={status}>{tr("暂无消息")}</div>}
+        {timeline.offline && timeline.page && <div role="status" style={status}>{tr('当前离线，显示本机已保存的聊天记录')}</div>}
+        {!timeline.offline && timeline.page?.unified && !timeline.page.unified.complete && <div role="status" style={status}>{tr('部分时间线内容暂未加载')}<button type="button" style={button} disabled={timeline.loading} onClick={() => { void timeline.retry() }}>{tr('重试')}</button></div>}
         <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
           <WindowedTimelineRows scrollport={body} rowIds={rowIds} anchorId={viewport.current?.anchorId}>
             {renderedRows.map((node, index) => <li key={rowIds[index]!.id} style={{ listStyle: 'none' }}>{node}</li>)}

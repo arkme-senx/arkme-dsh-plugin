@@ -27,6 +27,7 @@ export interface ArkmeMyExtensionItem {
     extensionId: string
     version?: string
     visibility: ArkmeExtensionVisibility
+    artifactKind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz' | 'arkme-miniapp'
     iconRef?: string
     previewImages?: ArkmeExtensionPreviewItem[]
     previewRevision?: number

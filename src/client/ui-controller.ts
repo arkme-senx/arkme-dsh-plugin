@@ -11,6 +11,13 @@ import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
 import type { CodexConversationTarget } from './redesign/contacts/codex-conversation-target.js'
 
+/** Keep legacy navigation arguments when an old record has no occurrence sequence. */
+export function conversationTargetIdentity(item: { recordOwnerUserId?: RecordOwnerId | undefined; sequence?: number | undefined }) {
+  return item.sequence && Number.isSafeInteger(item.sequence) && item.sequence > 0
+    ? { recordOwnerUserId: item.recordOwnerUserId, sequence: item.sequence }
+    : item.recordOwnerUserId
+}
+
 function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourceItem | undefined): boolean {
   if (left === undefined || right === undefined) return left === right
   return left.sourceRef === right.sourceRef && left.sourceKey === right.sourceKey
@@ -47,14 +54,25 @@ function sameBot(left: ArkmeBotSummary | undefined, right: ArkmeBotSummary | und
     && left.isMuted === right.isMuted
 }
 
+export interface ArkmeArkoSplitWorkroom {
+  sessionId: number
+  title?: string
+}
+
 export interface ArkmeUiState {
   arrangementTargetRef?: string | undefined
+  arkoHomeVisitRevision?: number
+  arkoThreadSessionId?: number
+  arkoThreadTitle?: string
+  arkoSplitWorkroom?: ArkmeArkoSplitWorkroom
+  arkoSwitcherPinned?: boolean
+  arkoDirectoryOpen?: boolean
   composerFocusRevision?: number
   authRevision: number
   chatRevision: number
   recordRevision: number
   topicDirectoryRevision: number
-  mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko'
+  mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'recording-favorites' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko' | 'arko-home'
     | 'harness' | 'codex' | 'team' | 'explore' | 'statistics'
   statisticsMonth?: string
   calendarInitialDate?: string
@@ -69,8 +87,9 @@ export interface ArkmeUiState {
   notificationActivationRevision?: number
   conversationUnreadJumpRevision?: number
   conversationUnreadSelection?: { sourceKey: string }
-  conversationTarget?: { revision: number; itemUid: string; sendAtMillis: number; recordOwnerUserId?: RecordOwnerId; momentId?: string; contextRef?: string; systemRef?: string; transientHighlight?: boolean; openDetail?: boolean; firstUnread?: boolean }
+  conversationTarget?: { sequence?: number; revision: number; itemUid: string; sendAtMillis: number; recordOwnerUserId?: RecordOwnerId; momentId?: string; contextRef?: string; systemRef?: string; transientHighlight?: boolean; openDetail?: boolean; firstUnread?: boolean }
   recordingTarget?: ArkmeRecordingTarget
+  recordingFavorite?: { favoriteRef: string; fromNotifications: boolean } | undefined
   recordingReturnDateStamp?: number
   searchTarget?: { revision: number; query: string }
   extensionShareRef?: string
@@ -118,10 +137,19 @@ type ArkmeConversationDestination =
   | { kind: 'harness' }
   | { kind: 'codex' }
   | { kind: 'notifications' }
-  | { kind: 'arko' }
+  | { kind: 'arko-home' }
+  | { kind: 'arko'; threadSessionId?: number; threadTitle?: string }
   | { kind: 'send_to_self' }
   | { kind: 'source'; source: ArkmeSourceItem }
   | { kind: 'bot'; bot: ArkmeBotSummary }
+
+const CONVERSATION_TAB_MODES = new Set<ArkmeUiState['mode']>([
+  'arko-home', 'arko', 'harness', 'source', 'bot', 'team', 'notifications', 'codex',
+])
+
+const ESCAPABLE_TO_ARKO_HOME_MODES = new Set<ArkmeUiState['mode']>([
+  'source', 'bot', 'team', 'notifications', 'codex', 'harness', 'arko',
+])
 
 function sameWorldTarget(left: ArkmeWorldViewTarget | undefined, right: ArkmeWorldViewTarget | undefined): boolean {
   if (left === undefined || right === undefined) return left === right
@@ -197,14 +225,16 @@ export class ArkmeUiController {
         this.lastSelfSource = undefined
         this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
       }
-      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, ...stateWithoutSelection } = this.state
+      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, ...stateWithoutSelection } = this.state
       const { calendarOpen: _activeCalendar, productMode: _activeProductMode, webLoginDialogOpen: _dialogFromCalendar, ...stateWithoutCalendar } = this.state
       const state = resetSelection ? stateWithoutSelection : stateWithoutCalendar
       const startsClientConversation = state.mode === 'login'
-      if (startsClientConversation) this.lastConversationDestination = { kind: 'harness' }
+      const resetToArkoHome = startsClientConversation || (resetSelection && (state.mode === 'team' || state.mode === 'bot'))
+      if (startsClientConversation) this.lastConversationDestination = { kind: 'arko-home' }
       this.publish({
         ...state,
-        mode: startsClientConversation || (resetSelection && state.mode === 'team') ? 'harness' : resetSelection && state.mode === 'bot' ? 'source' : state.mode,
+        mode: resetToArkoHome ? 'arko-home' : state.mode,
+        ...(resetToArkoHome ? { arkoHomeVisitRevision: (this.state.arkoHomeVisitRevision ?? 0) + 1 } : {}),
         authRevision: this.state.authRevision + 1,
         conversationUnreadJumpRevision: 0,
       })
@@ -213,7 +243,7 @@ export class ArkmeUiController {
     this.lastConversationDestination = undefined
     this.lastSelfSource = undefined
     this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
-    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, ...rest } = this.state
+    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'login',
@@ -255,6 +285,18 @@ export class ArkmeUiController {
     this.leaveContacts()
     const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, recordingReturnDateStamp: _recordingReturnDateStamp, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
     this.publish({ ...rest, mode: 'recordings' })
+  }
+
+  showRecordingFavorites(favoriteRef?: string, fromNotifications = false): void {
+    this.leaveContacts()
+    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    this.publish({ ...rest, mode: 'recording-favorites', recordingFavorite: favoriteRef ? { favoriteRef, fromNotifications } : undefined })
+  }
+
+  showRecordingFavoriteSource(atMillis: number, identityHash: string): void {
+    this.leaveContacts()
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    this.publish({ ...rest, mode: 'recordings', recordingTarget: { dateStamp: atMillis, startAtMillis: atMillis, identityHash, revision: ++this.recordingTargetRevision } })
   }
 
   showCalls(): void {
@@ -502,15 +544,60 @@ export class ArkmeUiController {
 
   showConversations(): void {
     this.leaveContacts()
-    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
     const destination = this.lastConversationDestination
     if (destination?.kind === 'team') { this.showTeamConversation(destination.intent); return }
     this.publish({
       ...rest,
-      mode: destination === undefined || destination.kind === 'send_to_self' ? 'source' : destination.kind,
+      mode: destination === undefined ? 'arko-home' : destination.kind === 'send_to_self' ? 'source' : destination.kind,
       ...(destination?.kind === 'source' ? { selectedSource: destination.source } : {}),
       ...(destination?.kind === 'bot' ? { selectedBot: destination.bot } : {}),
+      ...(destination?.kind === 'arko' && destination.threadSessionId !== undefined ? { arkoThreadSessionId: destination.threadSessionId } : {}),
+      ...(destination?.kind === 'arko' && destination.threadTitle !== undefined ? { arkoThreadTitle: destination.threadTitle } : {}),
     })
+  }
+
+  showArkoHome(options?: { resetVisit?: boolean }): void {
+    this.leaveContacts()
+    this.lastConversationDestination = { kind: 'arko-home' }
+    const {
+      selectedSource: _selectedSource,
+      selectedBot: _selectedBot,
+      recordingTarget: _recordingTarget,
+      calendarOpen: _calendarOpen,
+      productMode: _productMode,
+      conversationTarget: _conversationTarget,
+      conversationUnreadSelection: _unreadSelection,
+      codexTarget: _codexTarget,
+      webLoginDialogOpen: _webLoginDialogOpen,
+      arkoThreadSessionId: _arkoThreadSessionId,
+      arkoThreadTitle: _arkoThreadTitle,
+      arkoSplitWorkroom: _arkoSplitWorkroom,
+      ...rest
+    } = this.state
+    const resetVisit = options?.resetVisit !== false
+    this.publish({
+      ...rest,
+      mode: 'arko-home',
+      ...(resetVisit ? { arkoHomeVisitRevision: (this.state.arkoHomeVisitRevision ?? 0) + 1 } : {}),
+    })
+  }
+
+  activateConversationsTab(): void {
+    const onConversationsTab = this.state.calendarOpen !== true
+      && this.state.productMode !== 'contacts'
+      && CONVERSATION_TAB_MODES.has(this.state.mode)
+    if (onConversationsTab) {
+      this.showArkoHome({ resetVisit: true })
+      return
+    }
+    this.showConversations()
+  }
+
+  isEscapableToArkoHome(): boolean {
+    return this.state.calendarOpen !== true
+      && this.state.productMode !== 'contacts'
+      && ESCAPABLE_TO_ARKO_HOME_MODES.has(this.state.mode)
   }
 
   showNotifications(): void {
@@ -543,14 +630,85 @@ export class ArkmeUiController {
   showArko(): void {
     this.leaveContacts()
     this.lastConversationDestination = { kind: 'arko' }
-    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
     this.publish({ ...rest, mode: 'arko' })
+  }
+
+  showArkoThread(sessionId: number, title?: string): void {
+    if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+      this.showArko()
+      return
+    }
+    this.leaveContacts()
+    const normalizedTitle = title?.trim() || undefined
+    this.lastConversationDestination = {
+      kind: 'arko',
+      threadSessionId: sessionId,
+      ...(normalizedTitle === undefined ? {} : { threadTitle: normalizedTitle }),
+    }
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoSplitWorkroom: _arkoSplitWorkroom, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'arko',
+      arkoThreadSessionId: sessionId,
+      ...(normalizedTitle === undefined ? {} : { arkoThreadTitle: normalizedTitle }),
+    })
+  }
+
+  updateArkoThreadTitle(sessionId: number, title: string): void {
+    const normalizedTitle = title.trim()
+    let next = this.state
+    let changed = false
+    if (this.state.arkoThreadSessionId === sessionId && this.state.arkoThreadTitle !== normalizedTitle) {
+      next = { ...next, arkoThreadTitle: normalizedTitle }
+      changed = true
+      if (this.lastConversationDestination?.kind === 'arko' && this.lastConversationDestination.threadSessionId === sessionId) {
+        this.lastConversationDestination = { ...this.lastConversationDestination, threadTitle: normalizedTitle }
+      }
+    }
+    if (this.state.arkoSplitWorkroom?.sessionId === sessionId && this.state.arkoSplitWorkroom.title !== normalizedTitle) {
+      next = { ...next, arkoSplitWorkroom: { sessionId, title: normalizedTitle } }
+      changed = true
+    }
+    if (changed) this.publish(next)
+  }
+
+  openArkoSplitWorkroom(sessionId: number, title?: string): void {
+    if (!Number.isSafeInteger(sessionId) || sessionId <= 0) return
+    const normalizedTitle = title?.trim() || undefined
+    this.publish({
+      ...this.state,
+      arkoSplitWorkroom: { sessionId, ...(normalizedTitle === undefined ? {} : { title: normalizedTitle }) },
+    })
+  }
+
+  closeArkoSplitWorkroom(): void {
+    if (this.state.arkoSplitWorkroom === undefined) return
+    const { arkoSplitWorkroom: _split, ...rest } = this.state
+    this.publish(rest)
+  }
+
+  setArkoSwitcherPinned(pinned: boolean): void {
+    if ((this.state.arkoSwitcherPinned === true) === pinned) return
+    this.publish({ ...this.state, arkoSwitcherPinned: pinned })
+  }
+
+  openArkoDirectory(): void {
+    if (this.state.arkoDirectoryOpen === true) return
+    const { teamDirectory: _teamDir, ...rest } = this.state
+    this.publish({ ...rest, arkoDirectoryOpen: true })
+  }
+
+  closeArkoDirectory(): void {
+    if (!this.state.arkoDirectoryOpen) return
+    const { arkoDirectoryOpen: _arkoDir, ...rest } = this.state
+    this.publish(rest)
   }
 
   showHarness(): void {
     this.leaveContacts()
     this.lastConversationDestination = { kind: 'harness' }
-    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, ...rest } = this.state
+    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoSplitWorkroom: _arkoSplitWorkroom, ...rest } = this.state
     this.publish({ ...rest, mode: 'harness' })
   }
 
@@ -652,8 +810,11 @@ export class ArkmeUiController {
     this.publish({ ...rest, mode: 'bot', selectedBot: bot })
   }
 
-  showConversationTarget(source: ArkmeSourceItem, itemUid: string, sendAtMillis: number, recordOwnerUserId?: RecordOwnerId, momentId?: string, transientHighlight = false, openDetail = false, contextRef?: string, systemRef?: string, firstUnread = false): void {
+  showConversationTarget(source: ArkmeSourceItem, itemUid: string, sendAtMillis: number,
+    identity?: RecordOwnerId | { recordOwnerUserId?: RecordOwnerId | undefined; sequence?: number | undefined }, momentId?: string, transientHighlight = false, openDetail = false, contextRef?: string, systemRef?: string, firstUnread = false): void {
     this.leaveContacts()
+    const recordOwnerUserId = typeof identity === 'object' ? identity.recordOwnerUserId : identity
+    const sequence = typeof identity === 'object' ? identity.sequence : undefined
     const normalizedItemUid = itemUid.trim()
     if (normalizedItemUid === '') throw new TypeError('会话消息定位标识不能为空')
     // Search targets may omit metadata already confirmed by the content owner.
@@ -678,6 +839,7 @@ export class ArkmeUiController {
         ...(openDetail ? { openDetail: true } : {}),
         ...(firstUnread ? { firstUnread: true } : {}),
         itemUid: normalizedItemUid,
+        ...(sequence && Number.isSafeInteger(sequence) && sequence > 0 ? { sequence } : {}),
         ...(momentId ? { momentId } : {}),
         ...(contextRef ? { contextRef } : {}),
         ...(systemRef ? { systemRef } : {}),
@@ -707,12 +869,23 @@ export class ArkmeUiController {
       const {teamIntent:_intent,teamDirectory,...rest}=next
       next={...rest,...(next.mode==='source'&&next.selectedSource?.accessKind==='team_delegation'&&next.selectedSource.teamWorkspace&&teamDirectory?{teamDirectory}:{})}
     }
+    if (next.arkoDirectoryOpen && next.mode !== 'arko' && next.mode !== 'arko-home' && next.mode !== 'harness') {
+      const { arkoDirectoryOpen: _arkoDir, ...rest } = next
+      next = rest
+    }
     if (next.mode !== 'world') {
       const { worldInitialScope: _scope, worldNavigationRevision: _revision, worldTeamTarget: _team, ...rest } = next
       next = rest
     }
     const sameView = next.authRevision === this.state.authRevision
       && next.mode === this.state.mode
+      && next.arkoHomeVisitRevision === this.state.arkoHomeVisitRevision
+      && next.arkoThreadSessionId === this.state.arkoThreadSessionId
+      && next.arkoThreadTitle === this.state.arkoThreadTitle
+      && next.arkoSplitWorkroom?.sessionId === this.state.arkoSplitWorkroom?.sessionId
+      && next.arkoSplitWorkroom?.title === this.state.arkoSplitWorkroom?.title
+      && next.arkoSwitcherPinned === this.state.arkoSwitcherPinned
+      && next.arkoDirectoryOpen === this.state.arkoDirectoryOpen
       && next.statisticsMonth === this.state.statisticsMonth
       && next.calendarInitialDate === this.state.calendarInitialDate
       && next.exploreModule === this.state.exploreModule
@@ -729,6 +902,7 @@ export class ArkmeUiController {
       && next.conversationTarget?.itemUid === this.state.conversationTarget?.itemUid
       && next.conversationTarget?.sendAtMillis === this.state.conversationTarget?.sendAtMillis
       && next.conversationTarget?.recordOwnerUserId === this.state.conversationTarget?.recordOwnerUserId
+      && next.conversationTarget?.sequence === this.state.conversationTarget?.sequence
       && next.recordingTarget?.dateStamp === this.state.recordingTarget?.dateStamp
       && next.recordingTarget?.startAtMillis === this.state.recordingTarget?.startAtMillis
       && JSON.stringify(next.recordingTarget?.segment) === JSON.stringify(this.state.recordingTarget?.segment)
@@ -765,4 +939,4 @@ export class ArkmeUiController {
 }
 
 export const arkmeUi = new ArkmeUiController()
-export type ArkmeSettingsSection = 'arkme-account' | 'arkme-models' | 'arkme-usage' | 'arkme-data'
+export type ArkmeSettingsSection = 'arkme-account' | 'arkme-appearance' | 'arkme-models' | 'arkme-usage' | 'arkme-data'

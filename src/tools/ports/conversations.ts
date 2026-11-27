@@ -139,6 +139,9 @@ export interface ArkmeConversationToolPort {
     reportType: 1 | 2 | 3 | 4,
     options?: { sourceRef?:string;reason?: string; requestUid?: string; signal?: AbortSignal },
   ): Promise<ArkmeMessageReportResult>
+  recallPolicy(target: import('../../conversation-recall.js').RecallTarget, signal?: AbortSignal): Promise<import('../../conversation-recall.js').RecallPolicyState>
+  changeRecallPolicy(target: import('../../conversation-recall.js').RecallTarget, command: import('../../conversation-recall.js').RecallCommand, signal?: AbortSignal): Promise<import('../../conversation-recall.js').RecallPolicyEvent>
+  recallSnapshot(target: import('../../conversation-recall.js').RecallSnapshotTarget, signal?: AbortSignal): Promise<import('../../conversation-recall.js').RecallSnapshot>
   changeChatMessage(sourceRef: string, actionRef: string, action: 'delete' | 'recall', signal?: AbortSignal): Promise<import('../../chat-message-actions.js').ChatMessageActionResult>
   /** Withdraw one other member's group message after an explicit owner request. */
   withdrawGroupMessage(

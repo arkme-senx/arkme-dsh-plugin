@@ -132,3 +132,22 @@ it('keeps real zero values and uses only their available statistics',()=>{
  const html=renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} backgroundSoundSupported={false} detail={{itemUid:'opaque',textContent:'',backgroundSound:'unknown',recordDurationMillis:0,editDurationMillis:0,durationState:'complete',viewTimes:0,shareTimes:0,altitudeMeters:0,captureContext:{electric:0},locationCapture:{latitude:0,longitude:0,capturedAtMillis:1000,accuracyMeters:0}}} />)
  expect(html).toContain('00:00');expect(html).toContain('0次');expect(html).toContain('0%');expect(html).toContain('0m');expect(html).toContain('0.00000, 0.00000');expect(html).not.toContain('未记录')
 })
+
+it('uses the shared detail rows for a recalled message without showing an extra snapshot description', () => {
+  const markup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item}
+    detail={{ itemUid: item.itemUid, textContent: '撤回之前的内容', backgroundSound: 'not-recorded', viewTimes: 0 }}
+    historical recalledAtMillis={item.sendAtMillis + 60_000} />)
+  for (const label of ['撤回之前的内容', '快记统计', '发送时间', '撤回时间', '0次']) expect(markup).toContain(label)
+  expect(markup).not.toContain('发送时快照')
+  expect(markup).not.toContain('去开启')
+  const normal = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} />)
+  expect(normal).not.toContain('撤回时间')
+})
+
+it('does not compute message statistics until a recalled note has loaded', () => {
+  for (const props of [{ loading: true }, { metadataUnavailable: '原消息详情暂不可用' }, { loadError: '读取失败', onRetry: () => {} }]) {
+    const markup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent {...props} historical />)
+    expect(markup).not.toContain('快记统计')
+    expect(markup).not.toContain('记忆快照')
+  }
+})

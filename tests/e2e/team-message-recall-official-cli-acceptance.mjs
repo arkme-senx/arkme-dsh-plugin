@@ -80,7 +80,7 @@ try{
  await pane.getByRole('textbox',{name:'团队消息内容',exact:true}).fill('撤回后保留的下一条草稿');
  await bubble.getByLabel('消息操作',{exact:true}).click({button:'right'});await page.getByRole('menuitem',{name:'撤回',exact:true}).click();
  await page.screenshot({path:join(capture,'recall-confirm.png')});await page.getByRole('button',{name:'确认撤回',exact:true}).click();
- await pane.getByText(texts.ui,{exact:true}).waitFor({state:'hidden'});await pane.getByText('你撤回了一条消息',{exact:true}).first().waitFor();
+ await pane.getByText(texts.ui,{exact:true}).waitFor({state:'hidden'});await pane.getByText('此消息已撤回',{exact:true}).first().waitFor();
  assert.ok((await pane.getByRole('textbox',{name:'团队消息内容',exact:true}).innerText()).includes('撤回后保留的下一条草稿'));
  for(const text of Object.values(texts))await page.locator('.team-conversation-row').filter({hasText:text}).waitFor({state:'hidden'});
  await page.screenshot({path:join(capture,'recall-placeholder.png')});

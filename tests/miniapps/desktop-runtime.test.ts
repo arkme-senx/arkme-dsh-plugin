@@ -1,0 +1,585 @@
+import { generateKeyPairSync, sign } from 'node:crypto'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import vm from 'node:vm'
+import ts from 'typescript'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ArkmeDesktopMiniAppRuntime } from '../../src/miniapps/desktop-runtime.js'
+import { packMiniAppDirectoryToZip } from '../../src/miniapps/publisher.js'
+import { generateMiniAppTemplateFiles, MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
+
+const tempDirs: string[] = []
+const activeRuntimes: ArkmeDesktopMiniAppRuntime[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function writeSampleMiniApp(dir: string, schemaVersion = 3): void {
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+    format: 'arkme-miniapp',
+    format_version: 1,
+    name: '习惯打卡',
+    version: '1.0.0',
+    min_bridge_version: '1.0.0',
+    description: '桌面实时体验安全测试小程序',
+    entry: 'index.html',
+    icon: 'icon.png',
+    storage: { schema_version: schemaVersion },
+    permissions: [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '保存打卡记录' },
+      { scope: 'arrangement:read', required: true, default_range: 'all', reason: '读取安排' },
+      { scope: 'arrangement:write', required: false, default_range: 'created_by_app', reason: '修改安排' },
+      { scope: 'arrangement:delete', required: false, default_range: 'created_by_app', reason: '删除安排' },
+    ],
+    allowed_external_urls: [],
+  }))
+  writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head><title>Test</title></head><body><h1>Hello MiniApp</h1></body></html>')
+  writeFileSync(path.join(dir, 'icon.png'), Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
+}
+
+function makeSignedKeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+  return {
+    keyId: 'test-ed25519-unit-1',
+    pubPem,
+    signEnvelope(envelope: Record<string, unknown>): string {
+      return sign(null, Buffer.from(JSON.stringify(envelope), 'utf8'), privateKey).toString('base64')
+    },
+  }
+}
+
+afterEach(async () => {
+  while (activeRuntimes.length > 0) {
+    await activeRuntimes.pop()!.close()
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
+  it('isolates preview on a separate port, rejects top-level browser opening, enforces CSP & arkme.theme.v1, and requires explicit grants', async () => {
+    const distDir = makeTempDir('arkme-mp-local-')
+    writeSampleMiniApp(distDir, 3)
+
+    const dshHostPort = 34567
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: dshHostPort,
+    })
+    activeRuntimes.push(runtime)
+
+    const session = await runtime.openLocal({ distDir })
+    expect(session.grantsConfirmed).toBe(false)
+    expect(session.storageSchemaVersion).toBe(3)
+
+    // 1. Separate isolated origin port (never DSH host port)
+    const parsed = new URL(session.previewUrl)
+    expect(parsed.hostname).toBe('127.0.0.1')
+    expect(Number(parsed.port)).toBeGreaterThan(0)
+    expect(Number(parsed.port)).not.toBe(dshHostPort)
+
+    // 2. Reject top-level browser navigation (`Sec-Fetch-Dest: document`)
+    const topLevelRes = await fetch(session.previewUrl, { headers: { 'Sec-Fetch-Dest': 'document' } })
+    expect(topLevelRes.status).toBe(403)
+
+    // 3. Allow iframe fetch with strict CSP (no 'self' in connect-src) & arkme.theme.v1 tokens
+    const iframeRes = await fetch(session.previewUrl, { headers: { 'Sec-Fetch-Dest': 'iframe' } })
+    expect(iframeRes.status).toBe(200)
+    const csp = iframeRes.headers.get('content-security-policy') ?? ''
+    expect(csp).not.toContain("'self'")
+    expect(csp).toContain(`frame-ancestors http://127.0.0.1:${dshHostPort} http://localhost:${dshHostPort}`)
+    const html = await iframeRes.text()
+    expect(html).toContain('--arkme-page:')
+    expect(html).toContain('--arkme-primary-text:')
+    expect(html).toContain('./__arkme_desktop_mp_bridge__.js')
+
+    // 4. Before confirmGrants, bridge denies storage access
+    const denied = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'request', id: 'r1', source: 'web', target: 'host', method: 'mp.storage.get', params: { keys: ['k'] } },
+    })
+    expect((denied.reply?.result as { ok: boolean; error: { code: string } }).ok).toBe(false)
+    expect((denied.reply?.result as { error: { code: string } }).error.code).toBe('permission_denied')
+
+    // 5. After confirmGrants, local storage works
+    const granted = await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+    expect(granted.grantsConfirmed).toBe(true)
+
+    const setRes = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'request', id: 'r2', source: 'web', target: 'host', method: 'mp.storage.set', params: { items: { habit: 'done' } } },
+    })
+    expect((setRes.reply?.result as { ok: boolean }).ok).toBe(true)
+
+    const getRes = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'request', id: 'r3', source: 'web', target: 'host', method: 'mp.storage.get', params: { keys: ['habit'] } },
+    })
+    expect((getRes.reply?.result as { data: { items: Record<string, string> } }).data.items.habit).toBe('done')
+  })
+
+  it('verifies Ed25519 signature on cloud packages, blocks unsigned/tampered packages, enforces confirmation gate for delete and >5 batch writes, and passes schema_version + commitMigration', async () => {
+    const distDir = makeTempDir('arkme-mp-src-')
+    const cacheDir = makeTempDir('arkme-mp-cache-')
+    writeSampleMiniApp(distDir, 4)
+    const packed = packMiniAppDirectoryToZip(distDir)
+    const extId = 'mp-0123456789abcdef0123456789abcdef'
+    const publishedAt = 1795435200000
+    const signer = makeSignedKeyPair()
+    const validSig = signer.signEnvelope({
+      format_version: 4,
+      artifact_kind: 'arkme-miniapp',
+      extension_id: extId,
+      version: '1.0.0',
+      execution_model: 'arkme-miniapp-webview',
+      artifact_sha256: packed.artifactSha256,
+      manifest_sha256: packed.manifestSha256,
+      published_at: publishedAt,
+      signing_key_id: signer.keyId,
+    })
+
+    let returnBadSig = true
+    const publishCalls: Array<{ endpoint: string; body: Record<string, unknown> }> = []
+    const extensionPost = vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
+      publishCalls.push({ endpoint, body })
+      if (endpoint === '/api/v1/extensions/resolve-install') {
+        return {
+          extension_id: extId,
+          version: '1.0.0',
+          artifact_kind: 'arkme-miniapp',
+          artifact_url: 'https://cdn.example.test/miniapp.zip',
+          artifact_sha256: packed.artifactSha256,
+          manifest_sha256: packed.manifestSha256,
+          published_at: publishedAt,
+          signing_key_id: signer.keyId,
+          signature: returnBadSig ? 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' : validSig,
+          revoked: false,
+        }
+      }
+      if (endpoint === '/api/v1/miniapps/storage/set') {
+        return { key_count: 1, total_bytes: 12, stored_schema_version: 4 }
+      }
+      if (endpoint === '/api/v1/miniapps/storage/migration/commit') {
+        return { stored_schema_version: 4, key_count: 1, total_bytes: 12 }
+      }
+      return { ok: true }
+    })
+    const runtimeInvoke = vi.fn(async (body: Record<string, unknown>) => ({
+      ok: true as const,
+      result: { operation: body.operation_id, items: [] },
+    }))
+    const fakeFetch = vi.fn(async () => new Response(new Uint8Array(packed.zipBytes), { status: 200 }))
+
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: extensionPost as never,
+      runtimeInvoke,
+      currentUserId: async () => 42,
+      webPort: 34567,
+      trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      cacheDirectory: cacheDir,
+      fetchImpl: fakeFetch as unknown as typeof fetch,
+    })
+    activeRuntimes.push(runtime)
+
+    // 1. Tampered Ed25519 signature MUST fail closed
+    await expect(runtime.openCloud({ extensionId: extId })).rejects.toThrow('Ed25519')
+
+    // 2. Valid Ed25519 signature succeeds WITHOUT auto-granting
+    returnBadSig = false
+    const session = await runtime.openCloud({ extensionId: extId })
+    expect(session.grantsConfirmed).toBe(false)
+    expect(publishCalls.some((c) => c.endpoint === '/api/v1/miniapps/grants/upsert')).toBe(false)
+
+    // 3. Explicit user grant writes to server
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'arrangement:write', range: 'created_by_app' },
+        { scope: 'arrangement:delete', range: 'created_by_app' },
+      ],
+    })
+    expect(publishCalls.some((c) => c.endpoint === '/api/v1/miniapps/grants/upsert')).toBe(true)
+
+    // 4. Storage uses manifest schema_version=4 and real commitMigration endpoint
+    await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'request', id: 'st-1', source: 'web', target: 'host', method: 'mp.storage.set', params: { items: { a: '1' } } },
+    })
+    const setCall = publishCalls.find((c) => c.endpoint === '/api/v1/miniapps/storage/set')
+    expect(setCall?.body.client_schema_version).toBe(4)
+
+    await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'request', id: 'st-2', source: 'web', target: 'host', method: 'mp.storage.commitMigration', params: { migration_token: 'mig_tok_1' } },
+    })
+    expect(publishCalls.some((c) => c.endpoint === '/api/v1/miniapps/storage/migration/commit' && c.body.migration_token === 'mig_tok_1')).toBe(true)
+
+    // 5. arrangement.delete ALWAYS requires confirmation; zero backend calls before confirmation
+    const delEnvelope = {
+      v: 1, type: 'request', id: 'del-1', source: 'web', target: 'host',
+      method: 'mp.data.arrangement.delete', params: { items: [{ arrangement_uid: 'arr_1', expected_status: 'following' }] },
+    }
+    const delGate = await runtime.handleBridgeCall({ sessionId: session.sessionId, envelope: delEnvelope })
+    expect(delGate.requiresConfirmation).toBe(true)
+    expect(delGate.confirmation?.isDestructive).toBe(true)
+    expect(runtimeInvoke).not.toHaveBeenCalled()
+
+    // Approving with the one-time token executes once; replaying the token is rejected back to confirmation
+    const delApproved = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: delEnvelope,
+      confirmationToken: delGate.confirmation!.token,
+    })
+    expect(delApproved.requiresConfirmation).toBeUndefined()
+    expect((delApproved.reply?.result as { ok: boolean }).ok).toBe(true)
+    expect(runtimeInvoke).toHaveBeenCalledTimes(1)
+
+    const delReplay = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: delEnvelope,
+      confirmationToken: delGate.confirmation!.token,
+    })
+    expect(delReplay.requiresConfirmation).toBe(true)
+    expect(runtimeInvoke).toHaveBeenCalledTimes(1)
+
+    // 6. arrangement.update with 6 items (> 5) requires confirmation
+    const batch6 = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'upd-6', source: 'web', target: 'host',
+        method: 'mp.data.arrangement.update',
+        params: { items: [1, 2, 3, 4, 5, 6].map((n) => ({ arrangement_uid: `a_${n}`, version: 1 })) },
+      },
+    })
+    expect(batch6.requiresConfirmation).toBe(true)
+    expect(batch6.confirmation?.itemCount).toBe(6)
+    expect(runtimeInvoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('supports mp.collection.* under storage:private and never exposes mp.collection.clear', async () => {
+    const extensionPost = vi.fn(async () => ({
+      stored_schema_version: 2,
+      latest_seq: 1,
+      doc_count: 1,
+      total_bytes: 16,
+      results: [{ collection: 'expenses', doc_id: 'e1', status: 'applied', version: 1, seq: 1 }],
+    }) as never)
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      extensionPost,
+      currentUserId: async () => 1001,
+      webPort: 34568,
+    })
+    activeRuntimes.push(runtime)
+    const distDir = makeTempDir('arkme-mp-col-')
+    writeSampleMiniApp(distDir, 2)
+    const session = await runtime.openLocal({ distDir, extensionId: 'mp-0123456789abcdef0123456789abcdef' })
+
+    // Before grant confirmation -> permission_denied
+    const denied = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'col-1', source: 'web', target: 'host',
+        method: 'mp.collection.upsert',
+        params: { items: [{ collection: 'expenses', doc_id: 'e1', payload: { amount: 42 } }] },
+      },
+    })
+    expect((denied.reply?.result as { ok: boolean; error?: { code: string } })?.ok).toBe(false)
+    expect((denied.reply?.result as { error?: { code: string } })?.error?.code).toBe('permission_denied')
+
+    // Confirm storage:private grant -> upsert forwards to /api/v1/miniapps/collection/upsert
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'arrangement:read', range: 'all' },
+      ],
+    })
+    const ok = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'col-2', source: 'web', target: 'host',
+        method: 'mp.collection.upsert',
+        params: { items: [{ collection: 'expenses', doc_id: 'e1', payload: { amount: 42 } }] },
+      },
+    })
+    expect((ok.reply?.result as { ok: boolean })?.ok).toBe(true)
+    expect(extensionPost).toHaveBeenCalledWith(
+      '/api/v1/miniapps/collection/upsert',
+      expect.objectContaining({
+        extension_id: 'mp-0123456789abcdef0123456789abcdef',
+        client_schema_version: 2,
+      }),
+      undefined,
+    )
+
+    // mp.collection.clear MUST NOT be exposed to MiniApp bridge
+    const clearAttempt = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'col-clear', source: 'web', target: 'host',
+        method: 'mp.collection.clear',
+        params: {},
+      },
+    })
+    expect((clearAttempt.reply?.result as { ok: boolean })?.ok).toBe(false)
+  })
+
+  it('enforces media:* grants and returns bridge_unsupported (never method_not_found) on desktop preview for all 5 mp.media.* methods', async () => {
+    const distDir = makeTempDir('arkme-mp-media-')
+    mkdirSync(distDir, { recursive: true })
+    writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '语音拍照记录',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '测试桌面端 media 权限与降级契约',
+      entry: 'index.html',
+      icon: 'icon.png',
+      storage: { schema_version: 1 },
+      permissions: [
+        { scope: 'media:pick', required: false, default_range: 'created_by_app', reason: '选取图片或视频' },
+        { scope: 'media:camera', required: false, default_range: 'created_by_app', reason: '拍照或扫码' },
+        { scope: 'media:microphone', required: false, default_range: 'created_by_app', reason: '录制语音' },
+      ],
+      allowed_external_urls: [],
+    }))
+    writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><html><body>Media Test</body></html>')
+    writeFileSync(path.join(distDir, 'icon.png'), Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
+
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34569,
+    })
+    activeRuntimes.push(runtime)
+    const session = await runtime.openLocal({ distDir })
+
+    const methods = [
+      'mp.media.pickImage',
+      'mp.media.pickVideo',
+      'mp.media.takePhoto',
+      'mp.media.scanCode',
+      'mp.media.recordAudio',
+    ] as const
+
+    // 1. Before grant -> permission_denied for all 5
+    for (const method of methods) {
+      const denied = await runtime.handleBridgeCall({
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: `deny-${method}`, source: 'web', target: 'host', method, params: {} },
+      })
+      const result = denied.reply?.result as { ok: boolean; error?: { code: string } }
+      expect(result.ok).toBe(false)
+      expect(result.error?.code).toBe('permission_denied')
+    }
+
+    // 2. Confirm all 3 media scopes -> deterministic bridge_unsupported with unsupported_on_desktop meta
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'media:pick', range: 'created_by_app' },
+        { scope: 'media:camera', range: 'created_by_app' },
+        { scope: 'media:microphone', range: 'created_by_app' },
+      ],
+    })
+    for (const method of methods) {
+      const res = await runtime.handleBridgeCall({
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: `unsup-${method}`, source: 'web', target: 'host', method, params: {} },
+      })
+      const result = res.reply?.result as { ok: boolean; error?: { code: string; message: string }; meta?: Record<string, unknown> }
+      expect(result.ok).toBe(false)
+      expect(result.error?.code).toBe('bridge_unsupported')
+      expect(result.error?.message).toContain(method)
+      expect(result.meta?.reason).toBe('unsupported_on_desktop')
+      expect(result.meta?.platform).toBe('desktop-preview')
+    }
+  })
+
+  it('guards waitCollectionChanges by session/grant state, clamps timeout, and forwards AbortSignal to events/wait', async () => {
+    const extId = 'mp-fedcba9876543210fedcba9876543210'
+    const extensionPost = vi.fn(async (endpoint: string) => {
+      if (endpoint === '/api/v1/miniapps/collection/events/wait') {
+        return { changed: true, latest_seq: 9, collections: ['expenses'] }
+      }
+      return { ok: true }
+    })
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: extensionPost as never,
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34570,
+    })
+    activeRuntimes.push(runtime)
+    const distDir = makeTempDir('arkme-mp-wait-')
+    writeSampleMiniApp(distDir, 1)
+
+    // 1. Unknown session -> inactive, never hits upstream
+    const missing = await runtime.waitCollectionChanges({ sessionId: 'missing', lastKnownSeq: 3 })
+    expect(missing).toEqual({ changed: false, latest_seq: 3, active: false })
+    expect(extensionPost).not.toHaveBeenCalled()
+
+    // 2. Unconfirmed published session -> inactive, never hits upstream
+    const session = await runtime.openLocal({ distDir, extensionId: extId })
+    const beforeGrant = await runtime.waitCollectionChanges({ sessionId: session.sessionId, lastKnownSeq: 2 })
+    expect(beforeGrant).toEqual({ changed: false, latest_seq: 2, active: false })
+    expect(extensionPost).not.toHaveBeenCalled()
+
+    // 3. Confirmed with storage:private -> forwards clamped timeout + AbortSignal
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'arrangement:read', range: 'all' },
+      ],
+    })
+    const ac = new AbortController()
+    const res = await runtime.waitCollectionChanges({
+      sessionId: session.sessionId,
+      lastKnownSeq: 4,
+      timeoutMs: 99_999,
+      signal: ac.signal,
+    })
+    expect(res).toEqual({ changed: true, latest_seq: 9, collections: ['expenses'], active: true })
+    expect(extensionPost).toHaveBeenCalledWith(
+      '/api/v1/miniapps/collection/events/wait',
+      expect.objectContaining({
+        extension_id: extId,
+        last_known_seq: 4,
+        timeout_ms: 25_000,
+      }),
+      ac.signal,
+    )
+  })
+
+  it('replays buffered data.changed events across injected desktop bridge AND bundled template SDK (MiniAppRuntimeClient) on delayed onHostEvent subscription', async () => {
+    const distDir = makeTempDir('arkme-mp-sdk-replay-')
+    writeSampleMiniApp(distDir, 1)
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34571,
+    })
+    activeRuntimes.push(runtime)
+    const session = await runtime.openLocal({ distDir })
+
+    // Fetch real HTML served by desktop preview server and fetch the CSP-compliant external bridge script.
+    const html = await (await fetch(session.previewUrl)).text()
+    const srcMatch = html.match(/<script[^>]+src="([^"]+)"[^>]*><\/script>/)
+    expect(srcMatch?.[1]).toBeTruthy()
+    const injectedBridgeJS = await (await fetch(new URL(srcMatch![1], session.previewUrl))).text()
+    expect(injectedBridgeJS).toContain('__ARKME_BRIDGE_RECEIVE__')
+
+    // Generate real bundled SDK source from generateMiniAppTemplateFiles and transpile to CJS.
+    const templateSdkTS = generateMiniAppTemplateFiles({ name: 'ReplayTest', description: 'test' })['src/sdk/mp.ts']!
+    const templateSdkJS = ts.transpileModule(templateSdkTS, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText
+
+    // Build sandboxed iframe window with message event support.
+    const messageHandlers: Array<(ev: { source: unknown; data: unknown }) => void> = []
+    const parentWindow = { postMessage: vi.fn() }
+    const fakeWindow: Record<string, unknown> = {
+      parent: parentWindow,
+      addEventListener: (name: string, fn: (ev: { source: unknown; data: unknown }) => void) => {
+        if (name === 'message') messageHandlers.push(fn)
+      },
+      setTimeout,
+      clearTimeout,
+      TextEncoder,
+      Promise,
+    }
+    fakeWindow.window = fakeWindow
+    const mod = { exports: {} as Record<string, unknown> }
+    const sandbox: Record<string, unknown> = {
+      window: fakeWindow,
+      self: fakeWindow,
+      document: { documentElement: { style: { setProperty: () => {} } } },
+      setTimeout,
+      clearTimeout,
+      TextEncoder,
+      Promise,
+      console,
+      exports: mod.exports,
+      module: mod,
+    }
+    const ctx = vm.createContext(sandbox)
+
+    // 1. Run injected desktop bridge script first.
+    vm.runInContext(injectedBridgeJS, ctx)
+
+    // 2. Host posts data.changed #1 BEFORE template SDK registers window.__ARKME_BRIDGE_RECEIVE__.
+    for (const fn of messageHandlers) {
+      fn({
+        source: parentWindow,
+        data: {
+          __arkme_miniapp_bridge_res__: true,
+          sessionId: session.sessionId,
+          reply: {
+            v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+            payload: { category: 'collection', collections: ['expenses'], entity_uids: ['expenses'], latest_seq: 10 },
+          },
+        },
+      })
+    }
+
+    // 3. Load bundled template SDK (registers window.__ARKME_BRIDGE_RECEIVE__ setter -> receives #1 into SDK buffer).
+    vm.runInContext(templateSdkJS, ctx)
+    const sdkExports = (sandbox.module as { exports: Record<string, unknown> }).exports as {
+      onHostEvent: (event: string, fn: (payload: Record<string, unknown>) => void) => () => void
+    }
+
+    // 4. Host posts collection #2 AND arrangement change AFTER SDK loaded but BEFORE onHostEvent('data.changed').
+    for (const fn of messageHandlers) {
+      fn({
+        source: parentWindow,
+        data: {
+          __arkme_miniapp_bridge_res__: true,
+          sessionId: session.sessionId,
+          reply: {
+            v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+            payload: { category: 'collection', collections: ['notes'], entity_uids: ['notes'], latest_seq: 12 },
+          },
+        },
+      })
+      fn({
+        source: parentWindow,
+        data: {
+          __arkme_miniapp_bridge_res__: true,
+          sessionId: session.sessionId,
+          reply: {
+            v: 1, type: 'event', source: 'host', target: 'web', event: 'data.changed',
+            payload: { category: 'arrangement', entity_uids: ['arr_1'] },
+          },
+        },
+      })
+    }
+
+    // 5. Delayed subscription via bundled SDK's onHostEvent MUST receive separate replayed categories!
+    const sdkReceived: Array<Record<string, unknown>> = []
+    sdkExports.onHostEvent('data.changed', (payload) => { sdkReceived.push(payload) })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(sdkReceived).toHaveLength(2)
+    expect(sdkReceived[0]).toMatchObject({ category: 'collection', collections: ['expenses', 'notes'], latest_seq: 12 })
+    expect(sdkReceived[1]).toEqual({ category: 'arrangement', entity_uids: ['arr_1'] })
+  })
+})

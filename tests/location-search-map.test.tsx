@@ -201,3 +201,20 @@ it('updates the live map theme in place, stops observing when closed and refresh
     document.body.removeAttribute('data-ds-dark-theme')
   }
 })
+
+it('isolates SDK destroy errors and still detaches a discarded canvas', async () => {
+  const view = await mountLocationMap()
+  view.map.destroy.mockImplementation(() => { throw new Error('SDK clearData unavailable') })
+  await view.close()
+  expect(() => resetLocationMapSessions('other-account')).not.toThrow()
+  expect(view.map.destroy).toHaveBeenCalledOnce()
+})
+
+it('sizes a mounted canvas before centering and isolates different recording sessions', async () => {
+  const view = await mountLocationMap()
+  expect(view.map.checkResize.mock.invocationCallOrder[0]).toBeLessThan(view.map.centerAndZoom.mock.invocationCallOrder[0]!)
+  await act(async () => view.root.render(<ArkmeLocationSearchMap {...locationProps} account="test:location:recording:other" />))
+  expect(view.map.destroy).toHaveBeenCalledOnce()
+  expect(view.sdk.Map).toHaveBeenCalledTimes(2)
+  await view.close()
+})

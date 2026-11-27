@@ -1,3 +1,5 @@
+import { ArkmeRecallDetail, ArkmeRecallPolicyPanel } from './ArkmeConversationRecall.js'
+import { RECALL_UNAVAILABLE_CODE, type RecallSnapshotTarget } from '../conversation-recall.js'
 import { formatArkmeDateTime } from './display-time-zone.js'
 import {ArkmeMentionSuggestions} from './ArkmeMentionSuggestions.js'
 import {useMentionSuggestions} from './use-mention-suggestions.js'
@@ -310,6 +312,11 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const detailOpenRequest = useRef(0)
   const [snapshotKey, setSnapshotKey] = useState<string>()
   const [recallTarget,setRecallTarget]=useState<TeamMessage>()
+  const [recallPolicyOpen, setRecallPolicyOpen] = useState(false)
+  const [recallPolicyRevision, setRecallPolicyRevision] = useState(0)
+  const [recallDetail, setRecallDetail] = useState<{ scope: string; target: RecallSnapshotTarget }>()
+  const recallScope = JSON.stringify([accountKey, conversation.key, conversation.side])
+  useEffect(() => { setRecallPolicyOpen(false); setRecallDetail(undefined) }, [accountKey, conversation.key])
   const [captureNotice,setCaptureNotice]=useState('')
   const [teamCardOpen, setTeamCardOpen] = useState(false)
   useEffect(() => { setTeamCardOpen(false) }, [accountKey, conversation.key])
@@ -444,7 +451,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     recordCapture.sync({draftKey:recordDraftKey,isActive:false,hasUserContent:false})
     accessLost.current?.(); confirmed.current.clear(); setOutgoing(undefined);
     latest.current = undefined; setTimeline(undefined); receiptRef.current = undefined;
-    setReceiptMessage(undefined); setEditing(undefined);
+    setReceiptMessage(undefined); setEditing(undefined); setRecallDetail(undefined); setRecallPolicyOpen(false);
   }, [recordCapture,recordDraftKey])
   useEffect(() => receiptStore.subscribeReadState(state => {
     const old = latest.current
@@ -579,6 +586,10 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   }, [refresh])
   useLayoutEffect(() => subscribeTeamMessageChanges((account, receiptOnly, change) => {
     if (account !== accountKey || !teamChangeInConversation(change, conversation.key)) return
+    if (change?.kind === 'team.recall-policy.changed') {
+      setRecallPolicyRevision(value => value + 1)
+      return
+    }
     if (receiptOnly) { receiptStore.refreshVisible(true); return }
     sendReadFence.invalidate(change)
     if (change?.kind === 'team.access.revoked') {
@@ -742,7 +753,22 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       if (old) { const next={...old,messages:mergeTeamMessages(old.messages,[result.message])};latest.current=next;setTimeline(next) }
       setRecallTarget(undefined)
       invalidateTeamMessageKeys(accountKey, conversation.key, [result.message.key])
-    } catch(error) { if(scope===currentScope.current&&!ctrl.current.signal.aborted) { if(isTeamAccessDenied(error)) invalidateTeamMessageKeys(accountKey, conversation.key, [target.key]); setError(errorText(error)) } }
+    } catch (error) {
+      if (scope !== currentScope.current || ctrl.current.signal.aborted) return
+      const unavailable = (error as { body?: { code?: string } })?.body?.code === RECALL_UNAVAILABLE_CODE
+      const accessDenied = isTeamAccessDenied(error)
+      if (unavailable) {
+        const old = latest.current
+        if (old) {
+          const next = { ...old, messages: old.messages.map(message => message.key === target.key ? { ...message, canRecall: false } : message) }
+          latest.current = next
+          setTimeline(next)
+        }
+      }
+      if (unavailable || accessDenied) setRecallTarget(undefined)
+      if (accessDenied) invalidateTeamMessageKeys(accountKey, conversation.key, [target.key])
+      setError(errorText(error))
+    }
     finally {if(scope===currentScope.current)setBusy(false)}
   }
   const sendDocument = async () => {
@@ -1357,8 +1383,9 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
         </div>
         <small style={messageLayout.headerSubtitle}>{current.side === 'team' ? `${current.channel.name} · ${tr('外部用户')}` : tr('团队对话')}</small>
       </div></div>
-      <TeamConversationTools key={`${accountKey}:${conversation.key}`} conversation={current} accountKey={accountKey} host={paneHost}
-        overlayOpen={!!(teamCardOpen || detailKey || snapshotKey || visitorRecords || receiptMessage)} resolveIdentity={personName} onOpenPanel={() => { setTeamCardOpen(false); setDetailKey(undefined); setSnapshotKey(undefined); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined) }}
+      <TeamConversationTools onRecallPolicy={current.side === 'team' && current.channel.canManage
+        ? () => setRecallPolicyOpen(true) : undefined} key={`${accountKey}:${conversation.key}`} conversation={current} accountKey={accountKey} host={paneHost}
+        overlayOpen={!!(teamCardOpen || detailKey || snapshotKey || visitorRecords || receiptMessage || recallPolicyOpen || recallDetail)} resolveIdentity={personName} onOpenPanel={() => { setTeamCardOpen(false); setDetailKey(undefined); setSnapshotKey(undefined); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined) }}
         getReadingDate={() => {
           const node = scroller.current
           if (!node) return undefined
@@ -1398,7 +1425,6 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       {displayedMessages.map((m, index) => <li key={timelineRowIds[index]!.renderKey} style={{ listStyle: 'none' }}>
         {(index === 0 || dayKey(m.createdAt) !== dayKey(displayedMessages[index - 1]!.createdAt)) && <div style={{ ...messageLayout.date, textAlign: 'center' }}><ArkmeConversationDate at={m.createdAt} /></div>}
         <TeamConversationMessage onOpenPerson={openMentionPerson} attachmentNavigationKey={m.key} reactionSelfName={reactionActors.selfName} reactionSelfAvatarRef={reactionActors.selfAvatarRef} resolveReactionActor={reactionActors.resolveActor} accountKey={accountKey} conversationKey={conversation.key} message={m} conversationRef={conversation.ref} located={locatedKey === m.key}
-          followedByRecall={displayedMessages[index + 1]?.state === 'recalled' && dayKey(displayedMessages[index + 1]!.createdAt) === dayKey(m.createdAt)}
           avatar={current.side === 'team' && !selection.ids
             ? visitorActions.avatar(<TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />, m.side === 'external' ? undefined : m.sender)
             : <TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />} writable={current.channel.enabled && !current.blocked}
@@ -1409,6 +1435,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           onAsk={canAskDshTeamMessage(m)?()=>{void askMessages([m])}:undefined} askBusy={askDsh.busy}
           onReply={()=>chooseReply(m)} onOpenReply={()=>{void locateReply(m)}}
           onRecall={()=>setRecallTarget(m)}
+          onRecallDetail={() => setRecallDetail({ scope: recallScope, target: { conversationRef: conversation.ref, messageRef: m.ref } })}
           onEdit={() => {
             if (capturePreparing) return
             setError('')
@@ -1433,6 +1460,10 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       getItems={() => [...scroller.current?.querySelectorAll<HTMLElement>('[data-team-selectable]') ?? []].map(element => ({ key: element.dataset.teamSelectable!, element }))}
       onCommit={selection.enter} style={{ border: `1px solid ${arkmeTheme.accent}`, background: arkmeTheme.active }} />
     </div>
+    {recallPolicyOpen && current.side === 'team' && current.channel.canManage && <ArkmeRecallPolicyPanel
+      key={`${accountKey}:${conversation.key}`} target={{ conversationRef: conversation.ref }} context="team"
+      revision={recallPolicyRevision} onClose={() => setRecallPolicyOpen(false)} />}
+    {recallDetail?.scope === recallScope && !sourceOnly && <ArkmeRecallDetail target={recallDetail.target} onClose={() => setRecallDetail(undefined)} />}
     {recallTarget && <ArkmeConfirmDialog titleId="team-recall-title" title={tr('撤回消息')} description={tr('撤回后，此对话中将无法查看这条消息；你的原始快记会保留。')} confirmLabel={tr('确认撤回')} busyLabel={tr('正在撤回…')} confirmTone="danger" busy={busy} onConfirm={()=>{void recall()}} onClose={()=>{if(!busy)setRecallTarget(undefined)}} />}
     {selection.confirm && <ArkmeConfirmDialog titleId="team-selected-delete-title" title={tr('删除消息')}
       description={tr('仅从你的会话中删除，其他人仍可查看。')}

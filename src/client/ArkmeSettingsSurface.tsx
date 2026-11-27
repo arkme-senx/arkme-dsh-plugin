@@ -31,6 +31,8 @@ import type {
   ArkmeUserProfileSnapshot,
 } from '../types.js'
 import { callArkme } from './api.js'
+import { ArkmeExternalAi } from './ArkmeExternalAi.js'
+import type { WorkBuddyGrantTarget } from './workbuddy-authorization.js'
 import { ArkmeProfileEditor } from './ArkmeProfileEditor.js'
 import { publishProfileChange } from './profile-change-store.js'
 import { confirmPhoneBinding } from './social-access-store.js'
@@ -38,6 +40,8 @@ import { ArkmeAboutProduct, ArkmeAboutDetails } from './ArkmeAboutDetails.js'
 import type { ArkmeAppUpdateSnapshot } from './app-update-store.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { isArkmeWebRuntimeMode, useDesktopDshEngine } from './desktop-engine-store.js'
+import { useArkoNavMode } from './arko-nav-preferences.js'
 import {
   arkmeDesktopNotifications,
   type ArkmeDesktopNotificationPermission,
@@ -739,7 +743,7 @@ export function arkmeNotificationPermissionLabel(permission: ArkmeDesktopNotific
         : permission === 'system-managed' ? tr("由系统管理") : tr("不可用")
 }
 
-export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 'general' | 'about' } = {}) {
+export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { view?: 'account' | 'general' | 'about'; workBuddyGrant?: WorkBuddyGrantTarget | undefined } = {}) {
   const brand = useArkmeBrand()
   const surfaceRef = useRef<HTMLDivElement>(null)
   const authState = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
@@ -868,6 +872,10 @@ export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 
   const authenticatedAccountKey = authState.auth?.status === 'authenticated'
     ? `${authState.auth.environment}:${String(authState.auth.userId)}`
     : undefined
+  const [externalAi, setExternalAi] = useState<{ accountScope: string; grantId?: string }>()
+  useEffect(() => {
+    if (workBuddyGrant && workBuddyGrant.accountScope === authenticatedAccountKey) setExternalAi(workBuddyGrant)
+  }, [authenticatedAccountKey, workBuddyGrant])
   const subscribeBackgroundSound = useCallback(
     (listener: () => void) => subscribeArkmeBackgroundSoundCapturePreference(authenticatedAccountKey, listener),
     [authenticatedAccountKey],
@@ -1031,6 +1039,37 @@ export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 
     }
   }
 
+  const dshEngine = useDesktopDshEngine()
+  const [dshEngineBusy, setDshEngineBusy] = useState(false)
+  const [dshEngineFeedback, setDshEngineFeedback] = useState('')
+  const dshEngineStateKey = `${dshEngine.status}:${String(dshEngine.lazy)}:${String(dshEngine.warmupScheduled ?? false)}`
+  useEffect(() => {
+    setDshEngineFeedback('')
+  }, [dshEngineStateKey])
+  const runDshEngineAction = async (action: () => Promise<void>, pendingFeedback?: string, doneFeedback?: string) => {
+    if (dshEngineBusy) return
+    setDshEngineBusy(true)
+    setDshEngineFeedback(pendingFeedback ?? '')
+    try {
+      await action()
+      setDshEngineFeedback(doneFeedback ?? '')
+    } catch (caught) {
+      setDshEngineFeedback(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setDshEngineBusy(false)
+    }
+  }
+  const dshEngineStatusText = (() => {
+    const quarantinedSuffix = dshEngine.quarantinedPackages && dshEngine.quarantinedPackages.length > 0
+      ? tr(' · 已隔离扩展：{v0}', { v0: dshEngine.quarantinedPackages.join('、') })
+      : ''
+    if (dshEngine.status === 'ready') return `${tr('运行中 · 本机文件、终端与创造模式已就绪')}${quarantinedSuffix}`
+    if (dshEngine.status === 'starting') return `${tr('正在后台启动…（不影响云端 Arko 与聊天）')}${quarantinedSuffix}`
+    if (dshEngine.status === 'failed') return `${tr('启动异常 · 已与主程序隔离，日常使用不受影响')}${quarantinedSuffix}`
+    if (dshEngine.warmupScheduled) return `${tr('即将自动后台预热（启动优先保障主界面秒开）')}${quarantinedSuffix}`
+    return `${tr('按需待机 · 当前零内存占用，进入「本机电脑」时自动启动')}${quarantinedSuffix}`
+  })()
+
   return <div ref={surfaceRef} className="arkme-redesign-settings-surface" data-arkme-settings-surface data-arkme-settings-view={view} aria-label={tr("Arkme 设置")}>
     <div className="arkme-redesign-settings-shell">
       {view === 'account' && <>
@@ -1080,6 +1119,13 @@ export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 
             onClick: () => { setActiveAccountDialog('email'); setAccountFeedback('') } } : {})} />
         {accountFeedback !== '' ? <p className="arkme-account-feedback" role="status"><WarningCircle size={14} aria-hidden />{accountFeedback}</p> : null}
       </SettingsGroup>}
+      {authenticatedAccountKey && <SettingsGroup title={tr("外部 AI")}>
+        <SettingsRow title={tr("连接外部 AI")} description={tr("连接和管理可以使用即我的应用")}
+          onClick={() => setExternalAi({ accountScope: authenticatedAccountKey })} />
+        {externalAi?.accountScope === authenticatedAccountKey && <ArkmeExternalAi key={authenticatedAccountKey}
+          accountScope={authenticatedAccountKey} displayName={displayName} workBuddyGrantId={externalAi.grantId}
+          onClose={() => setExternalAi(undefined)} />}
+      </SettingsGroup>}
       {authenticated && <div className="arkme-account-logout">
         <button className="arkme-account-logout-confirm" data-arkme-feedback="danger" type="button" disabled={logoutBusy || cancellationBusy} onClick={() => { void logout() }}>{logoutBusy ? tr("正在退出…") : tr("退出登录")}</button>
         {authenticatedUserId !== undefined ? <ArkmeAccountCancellation key={authenticatedAccountKey} userId={authenticatedUserId} disabled={logoutBusy}
@@ -1107,6 +1153,49 @@ export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 
         <ArkmeScreenshotShortcutSetting />
       </SettingsGroup>
 
+      <ArkoNavStyleSettingsGroup />
+
+      {dshEngine.runtimeMode === 'desktop-upright' && <SettingsGroup title={tr("本机电脑引擎（DSH）")} id="arkme-settings-dsh-engine">
+        <SettingsRow
+          title={tr("引擎状态")}
+          description={dshEngineFeedback !== '' ? `${dshEngineFeedback} · ${dshEngineStatusText}` : dshEngineStatusText}
+        />
+        <ArkmeSettingsToggleRow
+          title={tr("启动时自动后台预热本机引擎")}
+          description={dshEngine.canConfigureLazy === true
+            ? tr("开启后在桌面端首屏渲染完成约 2 秒后静默预热；关闭后仅在进入「本机电脑」或创造模式时按需启动，进一步降低内存占用")
+            : tr("当前桌面端版本暂不支持修改本机引擎预热设置，请更新客户端后重试")}
+          checked={!dshEngine.lazy}
+          busy={dshEngineBusy}
+          disabled={dshEngine.canConfigureLazy !== true}
+          onChange={enabled => {
+            void runDshEngineAction(
+              () => dshEngine.setLazy(!enabled),
+              undefined,
+              enabled ? tr('已开启首屏后静默预热') : tr('已切换为纯按需启动模式'),
+            )
+          }}
+        />
+        {dshEngine.status === 'idle' && <SettingsRow
+          title={tr("立即启动本机电脑引擎")}
+          description={tr("手动启动 DSH 以使用本机文件、终端与 Cordis 创造模式")}
+          disabled={dshEngineBusy}
+          onClick={() => { void runDshEngineAction(dshEngine.start, tr('正在启动本机电脑引擎…')) }}
+        />}
+        {dshEngine.status !== 'idle' && <SettingsRow
+          title={tr("重启本机电脑引擎")}
+          description={tr("仅重启后台 DSH 进程，不影响当前 Arko 对话与聊天窗口")}
+          disabled={dshEngineBusy}
+          onClick={() => { void runDshEngineAction(dshEngine.restart, tr('正在重启本机电脑引擎…')) }}
+        />}
+        {dshEngine.status === 'failed' && <SettingsRow
+          title={tr("安全模式启动（隔离故障插件）")}
+          description={tr("自动隔离引发崩溃的第三方 Cordis 插件并重新启动 DSH")}
+          disabled={dshEngineBusy}
+          onClick={() => { void runDshEngineAction(dshEngine.repairSafeMode, tr('正在以安全模式恢复本机引擎…')) }}
+        />}
+      </SettingsGroup>}
+
       {authenticated && authenticatedUserId !== undefined ? <SettingsGroup title={tr("隐私与权限")}>
         {authenticatedAccountKey && <ArkmeReactionHistoryLock key={authenticatedAccountKey} scope={authenticatedAccountKey} />}
         <BackgroundSoundSettingsRow
@@ -1126,6 +1215,18 @@ export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 
 
       {view === 'about' && <>
       <ArkmeAboutProduct />
+      {isArkmeWebRuntimeMode() && <SettingsGroup title={tr("云端网页版与桌面端")}>
+        <SettingsRow
+          title={tr("下载即我桌面端")}
+          description={tr("解锁本机电脑 DSH 引擎、系统截图快捷键与离线录音")}
+          href="https://jiwo.cc/download"
+        />
+        <SettingsRow
+          title={tr("访问即我官网")}
+          description="https://jiwo.cc"
+          href="https://jiwo.cc"
+        />
+      </SettingsGroup>}
       <SettingsGroup id="arkme-settings-about">
         <SettingsRow title={tr("用户协议")} description={tr("查看 {v0} 用户协议", { v0: brand.name })} href={brand.userAgreementUrl} />
         <SettingsRow title={tr("隐私条款")} description={tr("查看 {v0} 隐私条款", { v0: brand.name })} href={brand.privacyPolicyUrl} />
@@ -1153,4 +1254,94 @@ export function ArkmeSettingsSurface({ view = 'account' }: { view?: 'account' | 
         />
       : null}
   </div>
+}
+
+function ArkoNavStyleSettingsGroup() {
+  useArkmeLocale()
+  const [navMode, setNavMode] = useArkoNavMode()
+  return <SettingsGroup title={tr("Arko 对话")} id="arkme-settings-arko-nav">
+    <div style={{
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 16,
+      padding: '12px 16px',
+    }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 14, fontWeight: 500, lineHeight: '20px' }}>{tr("对话切换方式")}</div>
+        <div style={{ fontSize: 12, lineHeight: '18px', opacity: 0.68, marginTop: 2 }}>
+          {navMode === 'dropdown'
+            ? tr("顶部下拉（默认）：点击对话顶部中间标题展开全部对话，与原 DSH 一致")
+            : tr("第二栏侧边栏：与团队对话一致，在左侧第二栏展示 Arko 全部对话列表")}
+        </div>
+      </div>
+      <div
+        role="radiogroup"
+        aria-label={tr("Arko 对话切换方式")}
+        data-arkme-settings-arko-nav-mode={navMode}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 2,
+          padding: 2,
+          borderRadius: 9,
+          border: '1px solid var(--dsw-alias-border-1, rgba(23,25,28,.12))',
+          background: 'var(--dsw-alias-bg-input, rgba(23,25,28,.04))',
+          flex: 'none',
+        }}
+      >
+        <button
+          type="button"
+          role="radio"
+          aria-checked={navMode === 'dropdown'}
+          data-arkme-arko-nav-option="dropdown"
+          style={{
+            height: 26,
+            padding: '0 10px',
+            border: 0,
+            borderRadius: 7,
+            background: navMode === 'dropdown' ? 'var(--dsw-alias-bg-layer-2, #fff)' : 'transparent',
+            color: 'inherit',
+            font: 'inherit',
+            fontSize: 12.5,
+            fontWeight: navMode === 'dropdown' ? 600 : 400,
+            cursor: 'pointer',
+            boxShadow: navMode === 'dropdown' ? '0 1px 3px rgba(23,25,28,.08)' : 'none',
+          }}
+          onClick={() => {
+            setNavMode('dropdown')
+            arkmeUi.closeArkoDirectory()
+          }}
+        >
+          {tr("顶部下拉")}
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={navMode === 'sidebar'}
+          data-arkme-arko-nav-option="sidebar"
+          style={{
+            height: 26,
+            padding: '0 10px',
+            border: 0,
+            borderRadius: 7,
+            background: navMode === 'sidebar' ? 'var(--dsw-alias-bg-layer-2, #fff)' : 'transparent',
+            color: 'inherit',
+            font: 'inherit',
+            fontSize: 12.5,
+            fontWeight: navMode === 'sidebar' ? 600 : 400,
+            cursor: 'pointer',
+            boxShadow: navMode === 'sidebar' ? '0 1px 3px rgba(23,25,28,.08)' : 'none',
+          }}
+          onClick={() => {
+            setNavMode('sidebar')
+            const mode = arkmeUi.getSnapshot().mode
+            if (mode === 'arko' || mode === 'arko-home') arkmeUi.openArkoDirectory()
+          }}
+        >
+          {tr("第二栏侧边栏")}
+        </button>
+      </div>
+    </div>
+  </SettingsGroup>
 }

@@ -36,6 +36,7 @@ import type {
   ArkmeSourceItem,
   ArkmeSourceSendResult,
   ArkmeTimelineItem,
+  ArkmeTimelinePage,
 } from '../src/types.js'
 
 // Shared shells expose consumer props and the computed host style separately.
@@ -266,7 +267,7 @@ describe('conversation send directory projection', () => {
     const pending = deferred<unknown>()
     const old = { itemUid: 'diag-existing', sequence: 8, senderName: 'peer', isMe: false, sendAtMillis: 8, textContent: 'existing', status: 1 }
     let reads = 0
-    let sentUid = ''
+    let sentUid = '', sentRelation = ''
     let revised: ArkmeTimelineItem | undefined
     vi.spyOn(api, 'callArkme').mockImplementation((operation, params, signal) => {
       if (operation === 'files.capabilities') return Promise.resolve({ version: 1 }) as any
@@ -276,7 +277,7 @@ describe('conversation send directory projection', () => {
         const page = unifiedFixture(selected, revised ? [old, revised] : [old])
         if (revised) {
           const event = page.unified.events.find(event => event.kind === 'message' && event.item.itemUid === revised!.itemUid)
-          if (event?.kind === 'message') { event.eventId = revised.timelineEventId!; event.item = revised }
+          if (event?.kind === 'message') { event.eventId = revised.timelineEventId!; event.orderTie = revised.timelineOrderTie!; event.item = revised }
         }
         return Promise.resolve(page) as any
       }
@@ -286,6 +287,7 @@ describe('conversation send directory projection', () => {
       }
       if (operation === 'source.send-text' || operation === 'source.send-rich') {
         sentUid = (params as any).recordUid
+        sentRelation = (params as any).relationUid
         return pending.promise as any
       }
       return base(operation, params, signal)
@@ -324,7 +326,7 @@ describe('conversation send directory projection', () => {
     const afterAck = visible()
     expect(findMenu()).toBe(openMenu)
     const canonical = { ...old, itemUid: sentUid, sequence: ownSequence, sendAtMillis: 48, title: '', textContent: 'in-place send', isMe: true,
-      templateKind: 1, recordVersion: 1, timelineEventId: `canonical:${sentUid}`, timelineOrderTie: '9', timelineItemKey: 'diag-new-key', messageActionRef: 'diag-action' }
+      templateKind: 1, recordVersion: 1, timelineEventId: `canonical:${sentUid}`, timelineOrderTie: sentRelation, timelineItemKey: 'diag-new-key', messageActionRef: 'diag-action' }
     await act(async () => { arkmeChatTimelineDelta.publish([{ source: { ...selected, latestSequence: ownSequence }, items: [canonical] }]) })
     const afterLive = visible()
     expect(findMenu()).toBe(openMenu)
@@ -1843,7 +1845,7 @@ describe('conversation send directory projection', () => {
       await Promise.resolve()
     })
 
-    const bubbles = renderer!.root.findAllByProps({ 'aria-label': '打开快记详情' })
+    const bubbles = renderer!.root.findAll(node => node.type === 'div' && node.props['aria-label'] === '打开快记详情')
     const chooseReedit = async (bubble: (typeof bubbles)[number]) => {
       act(() => bubble.props.onContextMenu({ preventDefault: vi.fn(), stopPropagation: vi.fn(), clientX: 120, clientY: 180 }))
       const reedit = renderer!.root.findByProps({ 'aria-label': '消息操作' }).findAllByProps({ role: 'menuitem' })
@@ -2757,11 +2759,15 @@ describe('conversation send directory projection', () => {
     let online = false
     vi.stubGlobal('navigator', { get onLine() { return online } })
     let recoveredReads = 0
+    let offlineCloudReads = 0
     vi.spyOn(memberApi, 'callArkme').mockImplementation(async (operation, params, signal) => {
       if (operation !== 'source.timeline') return base(operation, params, signal)
       const query = (params?.cursor as import('../src/types.js').ArkmeTimelineCursor | undefined)?.unified
       if (!query?.cacheOnly) {
-        if (!online) throw new ArkmeClientError({ code: 'arkme-network-error', message: '离线', retryable: true, recovery: { owner: 'host' } } as never)
+        if (!online) {
+          offlineCloudReads++
+          throw new ArkmeClientError({ code: 'arkme-network-error', message: '离线', retryable: true, recovery: { owner: 'host' } } as never)
+        }
         recoveredReads++
         return local as never
       }
@@ -2772,6 +2778,14 @@ describe('conversation send directory projection', () => {
     await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
     expect(anchors.slice(0, 2)).toEqual(['message:expired', undefined])
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'offline-entry' })).toHaveLength(1)
+    // A checkpoint scheduled after first paint must stay local while the interface is offline.
+    await act(async () => {
+      for (const [event, listener] of vi.mocked(window.addEventListener).mock.calls) {
+        if (event === 'online' && typeof listener === 'function') listener.call(window, new Event('online'))
+      }
+      await new Promise(resolve => setTimeout(resolve, 10))
+    })
+    expect(offlineCloudReads).toBe(0)
     online = true
     await act(async () => {
       for (const [event, listener] of vi.mocked(window.addEventListener).mock.calls) {
@@ -2780,6 +2794,67 @@ describe('conversation send directory projection', () => {
       await new Promise(resolve => setTimeout(resolve, 10))
     })
     expect(recoveredReads).toBe(1)
+  })
+
+  it.each([target, group])('restores slow durable $kind history when online status outlives the upstream connection', async selected => {
+    activeSource = selected
+    arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
+    vi.stubGlobal('navigator', { onLine: true })
+    const local = unifiedFixture(selected, [{ itemUid: 'last-durable', sequence: 10, senderName: '同事',
+      isMe: false, sendAtMillis: 10, textContent: '已落盘的消息', status: 1 }])
+    const base = memberApi.callArkme
+    let diskReads = 0
+    const cloud = vi.fn()
+    vi.spyOn(memberApi, 'callArkme').mockImplementation(async (operation, params, signal) => {
+      if (operation !== 'source.timeline') return base(operation, params, signal)
+      const query = (params?.cursor as import('../src/types.js').ArkmeTimelineCursor | undefined)?.unified
+      if (query?.cacheOnly) {
+        if (++diskReads === 1) return await new Promise<never>((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason), { once: true }))
+        return local as never
+      }
+      cloud()
+      throw new ArkmeClientError({ code: selected === group ? 'arkme-http-error' : 'arkme-network-error', message: '网络不可达', retryable: true, recovery: { owner: 'host' } } as never)
+    })
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+    expect(cloud).toHaveBeenCalled()
+    expect(diskReads).toBe(2)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'last-durable' })).toHaveLength(1)
+  })
+
+  it('removes the restored personal row when the Host rejects its stale privacy snapshot', async () => {
+    activeSource = sendToSelf
+    arkmeUi.selectSource(sendToSelf)
+    const row = { itemUid:'became-locked', senderName:'我', isMe:true, sendAtMillis:12, title:'', textContent:'原正文', status:1 }
+    mocks.localTimeline.mockResolvedValue({source:sendToSelf, items:[row], hasMore:false})
+    const pending = deferred<ArkmeTimelinePage>()
+    const base = mocks.callArkme.getMockImplementation()!
+    const task = {sourceRef:sendToSelf.sourceRef, taskRef:'locked-send', recordUid:'locked-draft', relationUid:'relation',
+      content:{textContent:'不应保留的任务'}, fileRefs:[], files:[], state:'uncertain', createdAtMillis:10}
+    mocks.callArkme.mockImplementation((op,...args) => op === 'source.timeline' ? pending.promise
+      : op === 'files.send.tasks' ? Promise.resolve([task]) : base(op,...args))
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+    expect(renderer!.root.findAllByProps({'data-arkme-message-item-uid':row.itemUid})).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({'data-arkme-message-item-uid':task.recordUid})).toHaveLength(1)
+    await act(async () => { pending.reject(new ArkmeClientError({code:'self-feed-read-stale',message:'权限已变化',retryable:true})) })
+    expect(renderer!.root.findAllByProps({'data-arkme-message-item-uid':row.itemUid})).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({'data-arkme-message-item-uid':task.recordUid})).toHaveLength(0)
+  })
+
+  it('pages through already synchronized personal notes offline and keeps the newer page visible', async () => {
+    activeSource = sendToSelf
+    arkmeUi.selectSource(sendToSelf)
+    vi.stubGlobal('navigator', { onLine: false })
+    const row = { itemUid: 'self-head', senderName: '我', isMe: true, sendAtMillis: 10, title: '', textContent: '缓存的新记录', status: 1 }
+    const boundary = { itemUid: row.itemUid, sendAtMillis: row.sendAtMillis, unified: { mode: 'older', cacheOnly: true, cursor: '[10,"self-head"]' } }
+    mocks.localTimeline.mockImplementation(async params => params.cursor.unified.mode === 'initial'
+      ? { source: sendToSelf, items: [row], hasMore: true, nextCursor: boundary }
+      : { source: sendToSelf, items: [{ ...row, itemUid: 'self-old', sendAtMillis: 9 }], hasMore: false })
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+    const more = renderer!.root.find(node => node.type === 'button' && renderedText(node.props.children) === '继续加载更早消息')
+    await act(async () => { more.props.onClick() })
+    for (const id of ['self-head', 'self-old']) expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': id })).toHaveLength(1)
+    expect(mocks.callArkme.mock.calls.some(([op]) => op === 'source.timeline')).toBe(false)
   })
 
   it('opens self history offline from pending local records and refreshes on reconnect', async () => {
@@ -2830,6 +2905,24 @@ describe('conversation send directory projection', () => {
     } finally {
       await act(async () => geometry.resolve([]))
     }
+  })
+
+  it('removes displayed group history after an explicit membership denial marked retryable', async () => {
+    activeSource = group
+    arkmeChatDirectory.publish([group]); arkmeUi.selectSource(group)
+    const item = { itemUid: 'revoked-history', sequence: 10, senderName: '同事',
+      isMe: false, sendAtMillis: 10, textContent: '成员可读正文', status: 1 }
+    mocks.localTimeline.mockResolvedValue(unifiedFixture(group, [item]))
+    const remote = deferred<unknown>()
+    const base = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation((operation, params, signal) => operation === 'source.timeline'
+      ? remote.promise : base(operation, params, signal))
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'revoked-history' })).toHaveLength(1)
+    await act(async () => remote.reject(new ArkmeClientError({code: 'arkme-code-2001', message: '会话成员资格已失效',
+      retryable: true, recovery: { owner: 'host', attempts: 1, exhausted: true }})))
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'revoked-history' })).toHaveLength(0)
+    expect(mocks.localTimeline).toHaveBeenCalledTimes(1)
   })
 
   it.each([target, group])('keeps cached $kind messages visible when the network checkpoint completes', async selected => {
@@ -3611,22 +3704,42 @@ describe('conversation send directory projection', () => {
     expect(mocks.callArkme.mock.calls.some(([operation]) => operation === 'files.capabilities')).toBe(false)
   })
 
-  it('keeps an old Host probe out of the sending path and uses its existing direct send', async () => {
+  it.each(['durable', 'legacy', 'unavailable', 'edited'])('resolves a cold Host capability before taking or routing the first draft: %s', async outcome => {
     activeSource = target
     arkmeChatDirectory.publish([target]); arkmeUi.selectSource(target)
     const snapshot = arkmeAuthStore.getSnapshot()
     vi.spyOn(arkmeAuthStore, 'getSnapshot').mockReturnValue({ ...snapshot, config: { environment: 'test' } as import('../src/types.js').ArkmeClientConfig })
     const baseCall = mocks.callArkme.getMockImplementation()!
-    let release!: (policy: { version: number }) => void
-    mocks.callArkme.mockImplementation((operation, params, signal) => operation === 'files.capabilities'
-      ? new Promise(resolve => { release = resolve }) : baseCall(operation, params, signal))
+    const probe = deferred<{ version: number; textMessagesVersion?: number }>()
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'files.capabilities') return probe.promise
+      if (operation === 'files.send') return { taskRef: 'first-send', sourceRef: target.sourceRef,
+        recordUid: params.recordUid, relationUid: params.relationUid, content: { textContent: params.textContent },
+        fileRefs: [], files: [], createdAtMillis: 48, state: 'queued' }
+      if (operation === 'files.send.tasks') return []
+      return baseCall(operation, params, signal)
+    })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    const writes = () => mocks.callArkme.mock.calls.filter(([op]) => ['files.send', 'source.send-text', 'source.send-rich'].includes(op))
     try {
       await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
-      act(() => arkmeComposerDraftStore.setText(arkmeSourceComposerDraftKey(42, target)!, 'legacy first message'))
-      await act(async () => renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick())
-      expect(mocks.callArkme).toHaveBeenCalledWith('source.send-text', expect.objectContaining({ textContent: 'legacy first message' }))
-      expect(mocks.callArkme.mock.calls.some(([operation]) => operation === 'files.send')).toBe(false)
-    } finally { release?.({ version: 1 }); await act(async () => {}) }
+      act(() => arkmeComposerDraftStore.setText(draftKey, 'first offline text'))
+      await act(async () => { void renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick() })
+      expect(writes()).toHaveLength(0)
+      expect(arkmeComposerDraftStore.get(draftKey).text).toBe('first offline text')
+      if (outcome === 'edited') act(() => arkmeComposerDraftStore.setText(draftKey, 'new draft'))
+      await act(async () => {
+        if (outcome === 'unavailable') probe.reject(new Error('本机服务暂时无法连接'))
+        else probe.resolve(outcome === 'legacy' ? { version: 1 } : { version: 1, textMessagesVersion: 1 })
+      })
+      if (outcome === 'unavailable' || outcome === 'edited') {
+        expect(writes()).toHaveLength(0)
+        expect(arkmeComposerDraftStore.get(draftKey).text).toBe(outcome === 'edited' ? 'new draft' : 'first offline text')
+      } else {
+        expect(writes()).toEqual([[outcome === 'legacy' ? 'source.send-text' : 'files.send', expect.objectContaining({ textContent: 'first offline text' })]])
+      }
+      expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'files.capabilities')).toHaveLength(1)
+    } finally { probe.resolve({ version: 1 }); await act(async () => {}) }
   })
 
   it.each([target, group])('uses the persistent queue for ordinary chat text and restores its failed bubble', async source => {
@@ -4139,7 +4252,7 @@ describe('conversation send directory projection', () => {
     expect(mocks.callArkme.mock.calls.some(([op, params]) => op === 'sources.list' && params?.directory === 'send_to_self')).toBe(false)
     const targetButton = dialog.findAll(node => node.type === 'button' && typeof node.props['aria-pressed'] === 'boolean')[0]!
     await act(async () => { await targetButton.props.onClick() })
-    expect(renderedText(dialog)).toContain('我和DeepSeek Harness的快记')
+    expect(renderedText(dialog)).toContain('我和Arko · 本机的快记')
     snapshot.messages[0]!.text = '后续变化不能改快照'
     await act(async () => { dialog.findByProps({ 'aria-label': '发送转发' }).props.onClick() })
     await expect(result).resolves.toEqual({ completed: true })
@@ -8156,7 +8269,7 @@ describe('conversation send directory projection', () => {
       await Promise.resolve()
     })
     const line = renderer!.root.findByProps({ 'data-arkme-message-content-line': 'forward-receipt' })
-    const bubble = line.findByProps({ 'aria-label': '打开快记详情' })
+    const bubble = line.find(node => node.type === 'div' && node.props['aria-label'] === '打开快记详情')
     expect(bubble.props['data-arkme-message-direction']).toBe('self')
     expect(typeof bubble.props.onContextMenu).toBe('function')
     const preventContextDefault = vi.fn()
@@ -10126,8 +10239,8 @@ describe('conversation send directory projection', () => {
         button: 0,
         target: {
           closest: () => ({
-            getAttribute: (name: string) => name === 'data-arkme-message-item-uid'
-              ? 'click-away-highlight-target'
+            getAttribute: (name: string) => name === 'data-arkme-conversation-row'
+              ? 'message:click-away-highlight-target'
               : null,
           }),
         },
@@ -11345,7 +11458,7 @@ describe('conversation send directory projection', () => {
     } else expect(renderer!.root.findByType(ArkmeRichComposerInput).props.value).toBe('pending text')
   })
 
-  it.each([target, group].flatMap(selected => ['latest', 'around', 'stale', 'partial', 'newer', 'around-stale', 'virtualized'].map(mode => ({ selected, mode }))))(
+  it.each([target, group].flatMap(selected => ['latest', 'around', 'stale', 'partial', 'newer', 'around-stale', 'virtualized', 'pending'].map(mode => ({ selected, mode }))))(
     'acknowledges a backdated loaded $selected.kind message only at a confirmed tail ($mode)', async ({ selected, mode }) => {
     let focused = false
     const doc = Object.assign(new EventTarget(), { body: {}, activeElement: null,
@@ -11368,6 +11481,9 @@ describe('conversation send directory projection', () => {
         ? unifiedFixture(activeSource, [{ ...previous, itemUid: 'unlocated-tail' }]) : page)
       if (operation === 'source.timeline-around') return Promise.resolve({ ...page, anchorItemUid: backdated.itemUid,
         anchorIndex: 0, anchorSequence: 3618, olderHasMore: false, newerHasMore: false })
+      if (operation === 'source.mark-read' && mode === 'pending') {
+        return Promise.reject(new ArkmeClientError({ code: 'source-read-pending', message: 'pending', retryable: true }))
+      }
       if (operation === 'source.mark-read') return Promise.resolve({ effectiveReadSequence: params.readSequence,
         latestSequence: 3618, unreadCount: 0 })
       return base(operation, params, signal)
@@ -11394,9 +11510,13 @@ describe('conversation send directory projection', () => {
       renderer!.root.findByProps({ className: 'arkme-conversation-body' }).props.onScroll()
       await new Promise(resolve => setTimeout(resolve, 20))
     })
+    if (mode === 'pending') {
+      expect(renderedText(renderer!.toJSON())).toContain('已保存阅读位置，联网后同步已读状态')
+      expect(arkmeChatDirectory.getSnapshot().sources.find(item => item.sourceRef === selected.sourceRef)?.readSequence).not.toBe(3618)
+    }
     const acknowledgements = mocks.callArkme.mock.calls.filter(([operation]) => operation === 'source.mark-read')
-    expect(acknowledgements.map(([, params]) => params.readSequence)).toEqual(['latest', 'around', 'virtualized'].includes(mode) ? [3618] : [])
-    if (['latest', 'around', 'virtualized'].includes(mode)) expect(mocks.callArkme.mock.calls.filter(([operation]) => operation === 'source.timeline')).toHaveLength(reads)
+    expect(acknowledgements.map(([, params]) => params.readSequence)).toEqual(['latest', 'around', 'virtualized', 'pending'].includes(mode) ? [3618] : [])
+    if (['latest', 'around', 'virtualized', 'pending'].includes(mode)) expect(mocks.callArkme.mock.calls.filter(([operation]) => operation === 'source.timeline')).toHaveLength(reads)
   })
 
   it.each([target, group].flatMap(selected => [false, true].flatMap(gap => ['latest', 'around'].map(mode => ({ selected, gap, mode, kind: selected.kind })))))('appends new unread bodies to a $mode $kind window that had reached the latest edge (gap: $gap)', async ({ selected, gap, mode }) => {

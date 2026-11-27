@@ -519,3 +519,68 @@ it('uses the same upload status on the file badge and on hover', async () => {
   const badge = [...host.querySelectorAll('li span[title]')].find(item => item.textContent === '上传中')
   expect(badge?.getAttribute('title')).toBe('上传中')
 })
+
+
+it('opens recording snapshot details from the file menu and preserves unknown historical fields', async () => {
+  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
+  const original = mock.call.getMockImplementation()!
+  mock.call.mockImplementation(async (operation: string, input: any) => operation === 'recordings.snapshot.get'
+    ? { start_at: day, end_at: day + 60000, duration: 60000, status: 'unknown', source: 1 }
+    : original(operation, input))
+  await render(); await openMenu(); await click('录音详情')
+  const details = document.querySelector<HTMLDialogElement>('dialog[aria-label="录音详情"]')!
+  expect(details.hasAttribute('open')).toBe(true)
+  expect(details.textContent).toContain('上传地点')
+  expect(details.textContent).toContain(`时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}`)
+  expect(details.textContent).toContain('未记录')
+  expect(details.textContent).toContain('尚未确认上传完成')
+  expect(mock.call).toHaveBeenCalledWith('recordings.snapshot.get', { accountKey: 'test:42', sessionRef: 'ref1' }, expect.any(AbortSignal))
+  await act(async () => { details.dispatchEvent(new Event('cancel', { bubbles: true, cancelable: true })) })
+  expect(document.querySelector('dialog[aria-label="录音详情"]')).toBeNull()
+})
+
+
+it('does not invent an import source, end time or zero duration for an incomplete legacy file', async () => {
+  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
+  completed = [file({ endAtMillis: day + 1, durationMillis: 0 })]
+  const original = mock.call.getMockImplementation()!
+  mock.call.mockImplementation(async (operation: string, input: any) => operation === 'recordings.snapshot.get'
+    ? { start_at: day, end_at: 0, duration: 0, source: 2, status: 'unknown' } : original(operation, input))
+  await render(); await openMenu(); await click('录音详情')
+  const details = document.querySelector('dialog[aria-label="录音详情"]')!
+  const value = (label: string) => [...details.querySelectorAll('dt')].find(node => node.textContent === label)?.nextElementSibling?.textContent
+  expect(value('录音结束时间')).toBe('未记录')
+  expect(value('时长')).toBe('未记录')
+  expect(value('来源')).toBe('上传音频')
+  expect(details.textContent).not.toContain('文件导入')
+})
+
+it('shows a local pending upload without treating an unallocated remote session as a detail failure', async () => {
+  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
+  completed = []; current = [{ kind: 'local', importRef: 'local-ref', revision: 1, phase: 'prepared', ownership: 'self', fileName: '会议.m4a', fileSize: 100, durationMillis: 60000, startAtMillis: day, endAtMillis: day + 60000, progress: 0, status: 'preparing', statusDetail: '', createdAtMillis: day, updatedAtMillis: day }]
+  const original = mock.call.getMockImplementation()!
+  mock.call.mockImplementation(async (operation: string, input: any) => {
+    if (operation === 'recordings.snapshot.get') throw Object.assign(new Error('录音正在上传，请稍后重试'), { code: 'recording-snapshot-pending' })
+    return original(operation, input)
+  })
+  await render(); await openMenu(); await click('录音详情')
+  const details = document.querySelector('dialog[aria-label="录音详情"]')!
+  expect(details.querySelector('[role="alert"]')).toBeNull()
+  const status = [...details.querySelectorAll('dt')].find(node => node.textContent === '上传状态')?.nextElementSibling?.textContent
+  expect(status).toBe('待上传')
+})
+
+it('continues file pagination past a page containing only hidden voiceprint enrollment', async () => {
+  const original = mock.call.getMockImplementation()!
+  mock.call.mockImplementation(async (operation: string, input: any) => {
+    if (operation === 'recordings.import.history') {
+      expect(input.includeLongRecordings).toBe(true)
+      return input.offset === 0 ? { items: [], hasMore: true, nextOffset: 50, offset: 0 } : { items: [file({ fileName: 'iOS录音.wav' })], hasMore: false, nextOffset: 51, offset: 50 }
+    }
+    return original(operation, input)
+  })
+  await render()
+  expect(host.textContent).toContain('iOS录音.wav')
+  expect(host.textContent).not.toContain('文件列表未能继续加载')
+  expect(mock.call.mock.calls.filter(([op]) => op === 'recordings.import.history').map(([,input]) => input.offset)).toEqual([0,50])
+})

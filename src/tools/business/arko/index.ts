@@ -53,6 +53,13 @@ function arkoTurnUidForToolCall(callId: string): string {
   return stableUidForToolCall('arko-turn', callId)
 }
 
+function dshSessionScope(exec: { agent?: unknown }): string | undefined {
+  const id = (exec.agent as { id?: unknown } | undefined)?.id
+  if (typeof id !== 'string') return undefined
+  const trimmed = id.trim()
+  return trimmed === '' ? undefined : trimmed.slice(0, 128)
+}
+
 function arkoSummary(result: ArkmeArkoAskResult): Record<string, unknown> {
   const continuation = result.status === 'waiting_user' && result.runUid !== undefined
     ? {
@@ -130,7 +137,7 @@ async function recoverRunResult(
   if (ARKO_ACTIVE_RUN_STATUSES.has(status.status)) return undefined
   let offset = 0
   for (let pageIndex = 0; pageIndex < ARKO_HISTORY_LOOKUP_MAX_PAGES; pageIndex += 1) {
-    const page = await service.arkoHistoryPage(ARKO_HISTORY_LOOKUP_PAGE_SIZE, offset, signal)
+    const page = await service.arkoHistoryPage(ARKO_HISTORY_LOOKUP_PAGE_SIZE, offset, signal, status.sessionId)
     const found = page.items.find(item => item.sessionId === status.sessionId
       && item.role === 'assistant'
       && item.messageId === status.surfaceAssistantMsgId)
@@ -205,7 +212,7 @@ export function createArkmeArkoProfileToolDefinition(service: ArkmeArkoToolPort)
 export function createArkmeArkoSessionToolDefinition(service: ArkmeArkoToolPort): ToolDefinition {
   return defineTool({
     name: 'arkme_arko_session',
-    description: 'Open or restore the current Arko AI conversation session for the signed-in Arkme user. This does not send a message.',
+    description: 'Open or restore the user\'s main Arko AI conversation session for the signed-in Arkme user. This does not send a message. For delegated calls via arkme_arko_ask, omit session_id so the request stays in an isolated thread instead of polluting the main Arko conversation.',
     parameters: {},
     output: ARKO_OUTPUT,
     isConcurrencySafe: () => false,
@@ -223,12 +230,12 @@ export function createArkmeArkoSessionToolDefinition(service: ArkmeArkoToolPort)
 export function createArkmeArkoAskToolDefinition(service: ArkmeArkoToolPort): ToolDefinition {
   return defineTool({
     name: 'arkme_arko_ask',
-    description: 'Ask Arko, Arkme\'s conversational cloud AI agent, to answer or perform Arkme business operations for the signed-in user. When a previous result is waiting_user, continue that same run with both reply_to fields from next_action. This may trigger remote business effects, so call only after an explicit current human request.',
+    description: 'Ask cloud Arko to perform cloud-only Arko capabilities (such as Arko chat themes, Arko scheduled tasks, or when the user explicitly asks to consult cloud Arko). Prefer direct arkme_* tools for routine Arkme operations (arrangements, quick notes, chats, recordings, contacts, bots, calendar, world) instead of delegating through arkme_arko_ask. When session_id is omitted, the request runs in an isolated thread session bound to this desktop session so it never pollutes the user\'s main Arko conversation. When a previous result is waiting_user, continue that same run with session_id and both reply_to fields from next_action. This may trigger remote business effects, so call only after an explicit current human request.',
     parameters: {
       text: { type: 'string', description: 'Exact user request; may be empty only with images.' },
       image_file_refs:{type:'array',items:{type:'string'},description:'Ordered opaque image file_refs staged through Arkme Files. Never local paths or URLs; at most 9.'},
       client_turn_uid:{type:'string',description:'Only when retrying an unresolved turn returned by arkme_arko_pending: preserve its exact identity and input.'},
-      session_id: { type: 'integer', description: 'Optional existing Arko session_id. When omitted, the latest Arko session is restored or created.' },
+      session_id: { type: 'integer', description: 'Optional existing Arko session_id (e.g. from a previous arkme_arko_ask result or waiting_user continuation). Omit for a new request so it runs in an isolated thread instead of the main Arko conversation.' },
       wait_seconds: { type: 'number', description: 'How long to wait for the streamed answer, 1-55 seconds. Defaults to 25. If it times out, use arkme_arko_run_status later.' },
       model_route_key: { type: 'string', description: 'Optional exact Arko model route key. Omit unless it came from a trusted Arkme model selection surface.' },
       reply_to_run_uid: { type: 'string', description: 'For waiting_user only: exact run_uid returned in next_action.' },
@@ -246,6 +253,7 @@ export function createArkmeArkoAskToolDefinition(service: ArkmeArkoToolPort): To
       if ((replyToRunUid === '') !== (replyToAssistantMsgId === undefined)) {
         throw new Error('继续 Arko 任务时必须同时提供 reply_to_run_uid 和 reply_to_assistant_msg_id')
       }
+      const scope = dshSessionScope(exec)
       const result = await service.arkoAsk(normalizeText(args.text ?? '',Boolean(args.image_file_refs?.length)), {
         ...(args.image_file_refs?.length ? {imageFileRefs:args.image_file_refs} : {}),
         ...(sessionId === undefined ? {} : { sessionId }),
@@ -254,6 +262,7 @@ export function createArkmeArkoAskToolDefinition(service: ArkmeArkoToolPort): To
         ...(modelRouteKey === '' ? {} : { modelRouteKey }),
         ...(replyToRunUid === '' ? {} : { replyToRunUid }),
         ...(replyToAssistantMsgId === undefined ? {} : { replyToAssistantMsgId }),
+        delegated: { ...(scope === undefined ? {} : { scope }), name: '本机协同' },
         signal: exec.signal,
       })
       return JSON.stringify(arkoSummary(result), undefined, 2)
@@ -413,6 +422,42 @@ export const arkoModelsToolModule=defineArkmeCoreToolModule({
  create:(service:ArkmeArkoToolPort)=>defineTool({name:'arkme_arko_models',description:'Read published Arko model routes and their actual image input capability before selecting a model.',parameters:{},output:ARKO_OUTPUT,isConcurrencySafe:()=>true,
  async execute(_args,exec){return JSON.stringify(await service.arkoModelCatalog(exec.signal))}}),
 })
+export const arkoProductGuideToolModule = defineArkmeCoreToolModule({
+  meta: {
+    id: 'business.arko.product-guide.v1',
+    toolName: 'arkme_product_guide',
+    kind: 'business',
+    phase: 'core',
+    effect: 'read',
+    profiles: ['business', 'hybrid'],
+  },
+  create: (service: ArkmeArkoToolPort) => defineTool({
+    name: 'arkme_product_guide',
+    description: 'Read versioned Arkme / Arko product guide entries for the current desktop version or another platform (toc, lookup, whats_new). Use this before answering product usage, UI path, feature availability, or release-notes questions; never guess UI paths.',
+    parameters: {
+      mode: { type: 'string', enum: ['toc', 'lookup', 'whats_new'], description: 'toc, lookup (default), or whats_new' },
+      feature_ids: { type: 'array', items: { type: 'string' }, description: 'Up to 5 exact feature IDs from mode=toc (requests with >5 IDs are rejected).' },
+      keyword: { type: 'string', description: 'Search keyword for lookup mode when feature_ids are not yet known.' },
+      target_flavor: { type: 'string', enum: ['native_ios', 'flutter_android', 'native_android', 'desktop_dsh', 'harmony_native', 'web'], description: 'Optional cross-platform flavor.' },
+      limit: { type: 'integer', description: 'Optional 1-5 release entries for whats_new mode.' },
+    },
+    output: ARKO_OUTPUT,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const mode = typeof args.mode === 'string' && args.mode.trim() !== ''
+        ? args.mode.trim().toLowerCase() as import('../../../arko-product-guide-contract.js').ArkmeProductGuideMode
+        : undefined
+      const result = await service.arkoProductGuide({
+        ...(mode === undefined ? {} : { mode }),
+        ...(Array.isArray(args.feature_ids) ? { featureIds: args.feature_ids } : {}),
+        ...(typeof args.keyword === 'string' ? { keyword: args.keyword } : {}),
+        ...(typeof args.target_flavor === 'string' ? { targetFlavor: args.target_flavor } : {}),
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+      }, exec.signal)
+      return JSON.stringify(result, undefined, 2)
+    },
+  }),
+})
 export const arkoPendingToolModule=defineArkmeCoreToolModule({
  meta:{id:'business.arko.pending.v1',toolName:'arkme_arko_pending',kind:'business',phase:'core',effect:'read',profiles:['business','hybrid']},
  create:(service:ArkmeArkoToolPort)=>defineTool({name:'arkme_arko_pending',description:'Read unresolved Arko turns in the current account. To confirm one, call arkme_arko_ask with the original text, file_refs, model or reply target and client_turn_uid; never create a replacement turn.',parameters:{},output:ARKO_OUTPUT,isConcurrencySafe:()=>true,
@@ -471,7 +516,7 @@ export const arkoTimelineCacheToolModule = defineArkmeCoreToolModule({
 export const arkoToolModules = [
   arkoInteractionsToolModule, arkoInteractionOpenToolModule, arkoTimelineCacheToolModule,
   arkoLifecycleReadToolModule, arkoLifecycleChangeToolModule,
- arkoModelsToolModule,arkoPendingToolModule,
+ arkoModelsToolModule, arkoProductGuideToolModule, arkoPendingToolModule,
   arkoProfileToolModule,
   arkoHistoryToolModule,
   arkoSessionToolModule,

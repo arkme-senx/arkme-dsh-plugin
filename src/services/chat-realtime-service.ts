@@ -27,6 +27,7 @@ import {
 } from './desktop-attention-bridge.js'
 
 export interface ArkmeChatProjectionReader {
+  invalidateSelfFeed?(userId: number, recordUids?: readonly string[]): void
   interactionSourceKeys?(userId: number, peerUserIds: readonly number[]): string[] | undefined
   chatTimelineItems(
     data: Record<string, unknown>,
@@ -362,6 +363,14 @@ export class ChatRealtimeService {
     if (notice.cause === 'team-invalidation') {
       void this.runtime.accountScopedSession().then(async session => {
         if (!session || session.userId !== notice.connectionUserId || notice.connectionSignal?.aborted) return
+        if (notice.teamChange?.kind === 'chat.recall-policy.changed' && notice.teamChange.groupUid) {
+          const sourceKey = await this.source.chatDirectorySourceKey(session.userId, notice.teamChange.groupUid)
+          const current = await this.runtime.accountScopedSession()
+          if (current?.userId === session.userId && current.refreshToken === session.refreshToken && !notice.connectionSignal?.aborted) {
+            this.emitChatClientEvent({ type: 'recall-policy-changed', revision: this.nextChatClientRevision(), sourceKey })
+          }
+          return
+        }
         if(notice.teamChange?.kind==='team.group.changed'&&notice.teamChange.groupUid) {
           const sourceKey=await this.source.chatDirectorySourceKey(session.userId,notice.teamChange.groupUid)
           if(notice.connectionSignal?.aborted)return
@@ -446,6 +455,13 @@ export class ChatRealtimeService {
       void this.runtime.accountScopedSession().then(session => {
         if (this.disposed || notice.connectionSignal?.aborted || !session || session.userId !== notice.connectionUserId) return
         this.emitChatClientEvent({ type: 'projection-invalidated', projection: 'dsh_annotations', revision: this.nextChatClientRevision() })
+      }).catch(() => undefined)
+      return
+    }
+    if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'recording_favorites') {
+      void this.runtime.accountScopedSession().then(session => {
+        if (!this.disposed && session?.userId === notice.connectionUserId && !notice.connectionSignal?.aborted)
+          this.emitChatClientEvent({ type: 'projection-invalidated', projection: 'recording_favorites', revision: this.nextChatClientRevision() })
       }).catch(() => undefined)
       return
     }
@@ -728,10 +744,15 @@ export class ChatRealtimeService {
     }
   }
 
-  async invalidateRecordProjection(options: { contentOnly?: boolean; reconnect?: boolean } = {}): Promise<void> {
+  async invalidateRecordProjection(options: { contentOnly?: boolean; reconnect?: boolean; appended?: boolean; recordUids?: readonly string[]; expectedUserId?: number } = {}): Promise<void> {
     try {
       const session = await this.runtime.sessionStore.read()
-      if (session === undefined) return
+      if (session === undefined || options.expectedUserId !== undefined && session.userId !== options.expectedUserId) return
+      // Local creates/forwards add records. Remote generic invalidations have
+      // no identity and can represent a privacy/membership/deletion change.
+      if (options.recordUids || !options.contentOnly && !options.reconnect && !options.appended) {
+        this.projectionReader.invalidateSelfFeed?.(session.userId, options.recordUids)
+      }
       this.source.invalidateSourceListCache(session.userId, 'send_to_self')
       this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'calendar:')
       this.emitChatClientEvent({

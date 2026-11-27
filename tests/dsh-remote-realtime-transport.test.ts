@@ -4,6 +4,7 @@ import {
   dshRemoteFrameByteLengths,
   type DshRemoteSocketLike,
 } from '../src/dsh-remote/realtime-transport.js'
+import { DshSessionChannelHost } from '../src/dsh-remote/session-channel.js'
 import { DshRemoteError } from '../src/dsh-remote/errors.js'
 import type { DshRemoteRuntimeTarget } from '../src/dsh-remote/types.js'
 
@@ -442,4 +443,47 @@ it('replays a channel gap on the same socket before notifying consumers of data 
   expect(receive.mock.calls.map(([value]) => value.seq)).toEqual([10, 11, 12])
   expect(failure).not.toHaveBeenCalled(); expect(socket.readyState).toBe(1)
   await transport.disconnect()
+})
+
+it('closes the transport when it cannot restore the Host command channel', async () => {
+  const { socket, transport, signal } = await connectedTransport()
+  const failed = vi.fn()
+  const disconnected = Promise.withResolvers<Error>()
+  transport.subscribeDisconnect(disconnected.resolve)
+  const host = new DshSessionChannelHost({
+    transport, target: { ...preRegistrationTarget }, epoch: () => 1, native: vi.fn(), failed,
+  })
+  const original = socket.send.bind(socket)
+  const failureReturned = Promise.withResolvers<void>()
+  let serverSubscribed = true
+  try {
+    await host.start()
+    vi.spyOn(socket, 'send').mockImplementation(raw => {
+      const frame = JSON.parse(raw)
+      if (frame.type === 'channel.unsubscribe') {
+        serverSubscribed = false
+        queueMicrotask(() => socket.serverFrame({ type: 'channel.unsubscribed', request_id: frame.request_id, namespace: 'dsh_remote', channel_ref: 'sessions_v1' }))
+      } else if (frame.type === 'channel.subscribe') {
+        queueMicrotask(() => {
+          socket.serverFrame({ type: 'error', request_id: frame.request_id, code: 'REMOTE_TRANSPORT_FAILED', message: 'temporary subscribe failure', retryable: true })
+          failureReturned.resolve()
+        })
+      } else original(raw)
+    })
+    const frame = (seq: number) => socket.serverFrame({
+      type: 'channel.event', namespace: 'dsh_remote', channel_ref: 'sessions_v1', seq,
+      event: { seq, runtime_ref: target.runtimeRef, accepted_at: 1000, target_host_lease_generation: 1,
+        sender_role: 'service', payload: { kind: 'session.presence' } },
+    })
+    frame(1)
+    frame(3)
+    await failureReturned.promise
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(serverSubscribed).toBe(false)
+    expect(socket.readyState).toBe(3)
+    await expect(disconnected.promise).resolves.toMatchObject({ code: 'REMOTE_TRANSPORT_FAILED', retryable: true })
+  } finally {
+    host.close()
+    await transport.disconnect()
+  }
 })

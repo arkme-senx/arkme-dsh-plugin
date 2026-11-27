@@ -1,5 +1,6 @@
 /** Application copy only. User-authored text is never looked up in this table. */
 export const arkmeEnglish: Record<string, string> = Object.fromEntries(`
+最近授权于 {time}|Last authorized {time}
 通话结束后自动生成 AI 总结|Automatically generate an AI summary after calls
 通话 AI 总结|Call AI summary
 呼叫阿森|Call Asen
@@ -72,6 +73,10 @@ Harness 原始错误|Original Harness error
 增量进度读取失败|Could not read incremental progress
 尚未建立完整备份|No complete backup yet
 自动保存新增、修改和移除的内容，包括补录的旧日期记录。增量不限次数，不占用全量导出额度。|Save new, changed and removed content, including backdated records. Incremental exports are unlimited and do not use the full export allowance.
+已保存阅读位置，联网后同步已读状态|Reading position saved. Read status will sync when connected.
+本机没有已保存的聊天记录，联网后重试|No chat history is saved on this device. Reconnect and try again.
+本机没有已保存的更早消息，联网后重试|No earlier messages are saved on this device. Reconnect and try again.
+当前离线，显示本机已保存的聊天记录|Offline. Showing chat history saved on this device.
 离线时无法读取云端记录|Cloud records are unavailable offline.
 当前离线，将导出上次完整保存的本地副本。|You are offline. The last complete local copy will be exported.
 复用本地备份，仅同步变化，不占用全量导出次数。|Reuse the local backup and sync changes without using the full export allowance.
@@ -2406,4 +2411,75 @@ Arko 对话|Arko conversations
 自提供模型|Custom models
 自提供模型配置|Custom model configuration
 配置保存在当前服务，同一服务的客户端共用；不会自动同步至其他服务。|Configuration is shared by clients connected to this service. It does not sync automatically to other services.
+
+桌面录音|Desktop recording
+iOS 录音|iOS recording
+上传音频|Uploaded audio
+上传地点|Upload location
+完成上传|Upload completed at
+未获得定位权限|Location permission not granted
+系统定位未开启|Location services disabled
+当前环境不支持定位|Location unavailable in this environment
+定位超时|Location timed out
+定位失败|Location failed
+定位已中断|Location interrupted
+读取录音详情失败|Failed to load recording details
+尚未确认上传完成|Upload completion not confirmed
+桌面|Desktop
+录音开始时间|Recording start
+录音结束时间|Recording end
+时长|Duration
+上传完成|Upload complete
+全天候录音|All-day recording
+已采集|Captured
+正在读取…|Loading…
+时区：{timeZone}|Time zone: {timeZone}
+本机电脑引擎（DSH）|Local computer engine (DSH)
+引擎状态|Engine status
+ · 已隔离扩展：{v0}| · Quarantined extensions: {v0}
+已安全隔离异常扩展：{v0}|Safely quarantined faulty extensions: {v0}
+运行中 · 本机文件、终端与创造模式已就绪|Running · Local files, terminal, and Create mode are ready
+正在后台启动…（不影响云端 Arko 与聊天）|Starting in the background… (Cloud Arko and chats remain available)
+启动异常 · 已与主程序隔离，日常使用不受影响|Startup error · Isolated from the main app; daily chats are unaffected
+即将自动后台预热（启动优先保障主界面秒开）|Scheduled for background warm-up (main app opens first)
+按需待机 · 当前零内存占用，进入「本机电脑」时自动启动|On-demand standby · Zero memory used until you open Local Computer
+启动时自动后台预热本机引擎|Auto-warm local engine after startup
+开启后在桌面端首屏渲染完成约 2 秒后静默预热；关闭后仅在进入「本机电脑」或创造模式时按需启动，进一步降低内存占用|When enabled, quietly warms up ~2s after first paint; when off, starts only when entering Local Computer or Create mode to save memory
+当前桌面端版本暂不支持修改本机引擎预热设置，请更新客户端后重试|This desktop version does not support changing local engine warm-up settings. Please update the desktop app and retry.
+已开启首屏后静默预热|Background warm-up after first paint enabled
+已切换为纯按需启动模式|Switched to on-demand startup mode
+立即启动本机电脑引擎|Start local computer engine now
+手动启动 DSH 以使用本机文件、终端与 Cordis 创造模式|Start DSH manually for local files, terminal, and Cordis Create mode
+正在启动本机电脑引擎…|Starting local computer engine…
+重启本机电脑引擎|Restart local computer engine
+仅重启后台 DSH 进程，不影响当前 Arko 对话与聊天窗口|Restarts only the background DSH process without disrupting Arko or chat windows
+正在重启本机电脑引擎…|Restarting local computer engine…
+安全模式启动（隔离故障插件）|Start in safe mode (quarantine faulty plugins)
+自动隔离引发崩溃的第三方 Cordis 插件并重新启动 DSH|Automatically quarantine crashing third-party Cordis plugins and restart DSH
+正在以安全模式恢复本机引擎…|Recovering local engine in safe mode…
+即将后台预热本机电脑引擎（DSH）|Local computer engine (DSH) warm-up scheduled
+即我主壳已优先秒开，本机引擎将在首屏稳定后自动预热；你也可以立刻手动启动。|The main Arkme shell opened first; the local engine will warm up once idle, or you can start it right now.
+Arko 执行环境|Arko execution environment
+云端|Cloud
+本机|Local
+全部云端对话|All cloud conversations
+新建云端分支对话|New cloud thread
+搜索对话…|Search conversations…
+清空搜索|Clear search
+没有匹配的云端对话|No matching cloud conversations
+还没有其他云端分支对话|No other cloud threads yet
+确认删除此对话？|Delete this conversation?
+加载更多对话|Load more conversations
+加载失败，点击重试|Failed to load, click to retry
+展开左侧对话列表|Open sidebar conversation list
+切换到第二栏侧边栏方式|Switch to left sidebar list
+切换为顶部下拉方式|Switch to top dropdown switcher
+返回会话列表|Back to conversations
+Arko 对话|Arko conversations
+对话切换方式|Conversation switcher style
+Arko 对话切换方式|Arko conversation switcher style
+顶部下拉|Top dropdown
+第二栏侧边栏|Left sidebar
+顶部下拉（默认）：点击对话顶部中间标题展开全部对话，与原 DSH 一致|Top dropdown (default): click the centered conversation title to browse all conversations, matching native DSH
+第二栏侧边栏：与团队对话一致，在左侧第二栏展示 Arko 全部对话列表|Left sidebar: displays Arko conversations in the second column, matching Team conversations
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

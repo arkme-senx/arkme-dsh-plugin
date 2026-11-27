@@ -66,7 +66,8 @@ describe('SearchService', () => {
     if (origin === 5) expect(result.items[0]?.routeTargetKind).toBe('record_detail')
   })
   it('uses current Record Team origin even before the search source projection catches up', async () => {
-    const runtime = { requireSession: async () => ({userId:42}), authenticatedPost:async () => ({items:[{
+    const runtime = { requireSession: async () => ({userId:42}), stateStore: {}, config: {environment:'test'},
+      authenticatedPost:async (path: string) => path.endsWith('/visibility-snapshot') ? {items:[],has_more:false} : ({items:[{
       record_uid:'r',source_kind:1,route_target_kind:'home_feed',
       record_core:{owner_user_id:42,origin_kind:5,origin_container_ref:'team-conversation',text_content:'正文'}
     }],source_aggregates:[]}) } as unknown as ServiceRuntime
@@ -173,6 +174,7 @@ describe('SearchService', () => {
     const runtime = new ServiceRuntime(config, sessions, { async uniqueCode() { return 'search-test-secret' } } as StateStore,
       vi.fn(async (input, init) => {
         urls.push(String(input))
+        if (String(input).endsWith('/api/v1/records/privacy/visibility-snapshot')) return Response.json({ code: 0, data: { items: [], has_more: false } })
         if (String(input).includes('/search/records/')) bodies.push(JSON.parse(String(init?.body)))
         return new Response(stringifyOwnerJson({ code: 0, data: { items: [{ record_uid: 'hit', source_kind: 3, source_uid: 'real-session', record_core: { owner_user_id: ownerId, text_content: '内容' } }], has_more: false } }))
       }) as typeof fetch)
@@ -266,9 +268,9 @@ describe('SearchService', () => {
       async write() {},
       async delete() {},
     }
-    const fetchImpl = async () => new Response(JSON.stringify({
+    const fetchImpl = async (input: string | URL | Request) => new Response(JSON.stringify({
       code: 0,
-      data: {
+      data: String(input).endsWith('/api/v1/records/privacy/visibility-snapshot') ? { items: [], has_more: false } : {
         items: [{
           record_uid: 'record-dsh-input',
           source_kind: 1,

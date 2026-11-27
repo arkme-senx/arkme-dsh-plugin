@@ -1015,6 +1015,26 @@ export interface ArkmeArrangementCreateInput {
   dateContext?: ArkmeArrangementDateContext
 }
 
+/** One 安排 an Agent creates on the user's explicit request; `requestId` is the stable owner UID. */
+export interface ArkmeAgentArrangementCreateInput {
+  requestId: string
+  title: string
+  description?: string
+  /** Absent: no due time, so the owner schedules no push. */
+  dueAtMillis?: number
+}
+
+/** Owner receipt for an Agent-created 安排, including whether the phone push is armed. */
+export interface ArkmeAgentArrangementCreateResult {
+  arrangementRef: string
+  title: string
+  description: string
+  dueAtMillis?: number
+  remindAtMillis?: number
+  reminderEnabled: boolean
+  reminderState: string
+}
+
 /** Browser-safe Arrangement projection. Stable owner UIDs stay inside the Provider. */
 export interface ArkmeArrangementCreationSource {
   kind: 'quick-note' | 'input' | 'none'
@@ -1432,6 +1452,7 @@ export interface ArkmeRecordingSearchSegment extends ArkmeRecordingSearchIdentit
 
 export interface ArkmeRecordingWindow { dateStamp: number; endStamp: number; timeZone: string; date: string }
 export interface ArkmeRecordingTarget {
+  identityHash?: string
   window?: ArkmeRecordingWindow
   revision?: number
   dateStamp: number
@@ -1610,6 +1631,8 @@ export interface ArkmeProviderCapabilities {
   environment: ArkmeEnvironment
   features: {
  accountModelsV1?:boolean
+ modelHubV1?:boolean
+ externalAiGrantsV1?: true
  aiPointsStatisticsV1?:boolean
 
     authStatus: true
@@ -1654,6 +1677,7 @@ arkoImagesV1?:true
     teamMessageExtensions?: 1
     teamHistoryV1?: true
     personalMessageActionsV2?: true
+    conversationRecallV1?: true
     teamMessageInteractions?: 1
     teamMessageRecall?: 1
     teamMessageSnapshot?: 1
@@ -1679,6 +1703,7 @@ arkoImagesV1?:true
     recordingEntities?: true
     recordingEntityStart?: true
     speakerPresence?: true
+    recordingFavoritesV1?: boolean
     recordingWorkflowV2?: true
 recordingAnalysisV1?: true
     recordingStrategiesV1?: true
@@ -1689,6 +1714,7 @@ recordingAnalysisV1?: true
     offlineContextV1?:true
     unifiedChatTimeline?: true
     durableChatTimeline?: true
+    durableChatReadCursor?: true
     accountMessageSync?: true
     sourceTimeline: true
     /** Forward snapshots include typed transcripts and account-bound attachment references. */
@@ -1941,6 +1967,8 @@ export interface ArkmeGroupAvatarPresentation {
 export interface ArkmeSourceItem {
   accessKind?:'personal_membership'|'team_delegation'
   teamWorkspace?:{ref:string;jotmoId:string}
+  /** The directory's current member is the active group owner. Omitted when membership is unknown. */
+  viewerIsGroupOwner?: boolean
   /** Viewer-visible private counterpart nickname, independent of the preferred remark. */
   privateNickname?: string
   /** Record-owned topic container kind; never a chat kind or creation source. */
@@ -2220,6 +2248,9 @@ export interface ArkmeTimelineMentionTarget {
 }
 
 export interface ArkmeTimelineItem {
+  /** Local delivery evidence for an item presented from the personal outbox. */
+  localState?: NonNullable<ArkmeSelfRecordItem['localState']>
+  lastError?: string
   thoughtReply?: import('./thought-reply.js').ArkmeThoughtReplySnapshot
   privateThoughtReplyRef?: string
   privateThoughtReply?: boolean
@@ -2796,6 +2827,7 @@ export interface ArkmeMessageReportResult {
 }
 
 export interface ArkmeMessageWithdrawalResult {
+  snapshotRef?: string
   messageWithdrawalRef: string
   timelineItemKey: string
   withdrawnAtMillis: number
@@ -2853,6 +2885,7 @@ export interface ArkmeMessageCopyLinkStructuredContent {
   durationMillis: number
   /** Only the server-authorized selection snapshot; never the full source session. */
   longRecordingSegments?: ArkmeForwardTranscriptSegment[]
+  recordingAudio?: import('./recording-favorite-contract.js').RecordingShareAudio
   recordingAudioUrl?: string
 }
 
@@ -4159,6 +4192,14 @@ export interface ArkmeArkoProfile {
   version: number
 }
 
+/** The Arko profile with the cloud-rendered identity and 「Arko 偏好」 text for the local agent. */
+export interface ArkmeArkoPersona {
+  profile: ArkmeArkoProfile
+  /** Empty when the cloud does not render it yet; the local identity wording is used instead. */
+  prompt: string
+  promptVersion: string
+}
+
 export interface ArkmeArkoSession {
   sessionId: number
   created: boolean
@@ -4193,6 +4234,63 @@ export interface ArkmeArkoModelCatalog {
 
 export type ArkmeArkoMessageRole = 'user' | 'assistant'
 
+export type ArkmeArkoWorkroomStatus =
+  | 'running'
+  | 'waiting_user'
+  | 'completed'
+  | 'failed'
+  | 'canceled'
+  | 'desktop_offline'
+
+export interface ArkmeArkoConversationSummary {
+  runningCount: number
+  waitingUserCount: number
+  unreadCompletedCount: number
+  unreadFailedCount: number
+}
+
+export interface ArkmeArkoConversation {
+  sessionId: number
+  title: string
+  createdAtMillis: number
+  updatedAtMillis: number
+  status: ArkmeArkoWorkroomStatus
+  waitingReason: string
+  progressHint: string
+  summaryPreview: string
+  runUid?: string
+  assistantMessageId?: number
+  unreadInMain: boolean
+  origin: string
+  executorKind: string
+}
+
+export interface ArkmeArkoConversationPage {
+  items: ArkmeArkoConversation[]
+  hasMore: boolean
+  nextOffset: number
+  summary: ArkmeArkoConversationSummary
+  unsupported?: boolean
+}
+
+export interface ArkmeArkoWorkroomReportCard {
+  sourceKind: 'workroom' | 'schedule'
+  targetSessionId?: number
+  taskUid: string
+  occurrenceUid: string
+  sourceRunUid: string
+  title: string
+  status: ArkmeArkoWorkroomStatus
+  summary: string
+  completedAtMillis: number
+  targetDeleted: boolean
+}
+
+export interface ArkmeArkoDelegatedHandoffMeta {
+  handoffBrief: string
+  instruction: string
+}
+
 export interface ArkmeArkoHistoryItem {
   lifecycleVersion?: number
   messageRef?: string
@@ -4217,11 +4315,55 @@ export interface ArkmeArkoHistoryItem {
   createdRecordUids: string[]
   /** Original user input Record identity. This is distinct from Agent-created side effects. */
   entryRecordUid?: string
+  /** Structured summary report card persisted in main conversation (`type === 4` / `card_kind === 'workroom_report'`). */
+  workroomReport?: ArkmeArkoWorkroomReportCard
+  /** Handoff metadata attached to a thread's initial message dispatched from Main Arko. */
+  delegatedFromMain?: ArkmeArkoDelegatedHandoffMeta
+  /** Pending deferred client action (e.g. `client.appearance.theme_preview.v1`) when run is `waiting_tool`. */
+  clientAction?: Record<string, unknown>
   /** Host-signed message action capability for one stable persisted message. */
   messageActionRef?: string
   /** Session-bound conversation capability paired with this historical Agent message. */
   messageActionConversationRef?: string
   messageActionCapabilities?: ArkmeMessageActionCapabilities
+}
+
+export interface ArkmeAppearanceThemeShareLink {
+  sid: string
+  url: string
+}
+
+export interface ArkmeAppearanceThemeShareDetail {
+  sid: string
+  url: string
+  theme: Record<string, unknown>
+  cardLayout?: Record<string, unknown>
+  senderDisplayName?: string
+  ownerUserId?: number
+  auditStatus?: string
+}
+
+export interface ArkmeAppearanceThemeMarketItem {
+  recordUid: string
+  publishedAtMillis: number
+  shareSid: string
+  shareUrl: string
+  name: string
+  caption?: string
+  theme: Record<string, unknown>
+  cardLayout?: Record<string, unknown>
+  author: {
+    userId?: number
+    name: string
+    avatar?: string
+  }
+}
+
+export interface ArkmeAppearanceThemeMarketPage {
+  items: ArkmeAppearanceThemeMarketItem[]
+  hasMore: boolean
+  beforeAt?: number
+  afterUid?: string
 }
 
 export interface ArkmeArkoHistoryPage {
@@ -4429,6 +4571,10 @@ export type ArkmeChatClientEvent = {
   clear?: boolean
   stream?: import('./record-thought-contract.js').ArkmeThoughtStreamUpdate
 } | {
+  type: 'recall-policy-changed'
+  revision: number
+  sourceKey: string
+} | {
   type: 'timeline-changed'
   revision: number
   sourceKey: string
@@ -4468,7 +4614,7 @@ export type ArkmeChatClientEvent = {
 } | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -4576,6 +4722,7 @@ export type ArkmePluginOperation =
   | 'recordings.person-references'
   | 'offline-context'
   | 'recordings.analysis'
+  | 'recordings.favorites'
   | 'recordings.workflow'
   | 'recordings.playback.open'
   | 'recordings.speaker.options'
@@ -4658,6 +4805,8 @@ export type ArkmePluginOperation =
   | 'chat.direct-message-refusal.set'
   | 'user-ban.ban'
   | 'user-ban.unban'
+  | 'external-ai.grants.list'
+  | 'external-ai.grants.revoke'
   | 'openapi.mcp.status'
   | 'openapi.mcp.retry'
   | 'team.external'
@@ -4682,6 +4831,7 @@ export type ArkmePluginOperation =
   | 'team.codex.change'
   | 'team.create'
   | 'team.join-by-jotmo-id'
+  | 'remote.desktops.list'
   | 'remote.sessions.list'
   | 'remote.sessions.observe'
   | 'remote.session.read'
@@ -4700,6 +4850,19 @@ export type ArkmePluginOperation =
   | 'models.usage.query'
   | 'models.connector.enroll'
   | 'models.directory'
+  | 'models.hub.catalog'
+  | 'models.hub.platform.save'
+  | 'models.hub.platform.test'
+  | 'models.hub.platform.identifyKey'
+  | 'models.hub.platform.delete'
+  | 'models.hub.custom.save'
+  | 'models.hub.custom.delete'
+  | 'models.hub.preferences.save'
+  | 'models.hub.migration.apply'
+  | 'models.hub.media.execute'
+  | 'models.hub.media.jobs'
+  | 'models.hub.media.cancel'
+  | 'models.hub.arkoCapabilities'
   | 'billing.products'
   | 'membership.current'
   | 'membership.catalog'
@@ -4939,6 +5102,7 @@ export type ArkmePluginOperation =
   | 'source.read-receipts.detail'
   | 'source.message-report'
   | 'source.message-withdraw' | 'source.chat-message-action' | 'team.messages.delete'
+  | 'conversation.recall-policy.query' | 'conversation.recall-policy.change' | 'conversation.recall-snapshot'
   | 'source.message-copy-link'
   | 'source.message-copy-link.resolve'
   | 'source.message-copy-link.extend'
@@ -5090,6 +5254,9 @@ export type ArkmePluginOperation =
   | 'topic.dissolve.status'
   | 'topic.dissolve.active'
 
+  | 'recordings.device.get'
+  | 'recordings.snapshot.get'
+  | 'recordings.snapshot.save'
   | 'recordings.files.storage'
   | 'recordings.delivery.page'
   | 'recordings.import.file'
@@ -5211,6 +5378,17 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'arko.local-mark.change'
   | 'arko.session'
   | 'arko.new-session'
+  | 'arko.conversations.list'
+  | 'arko.conversations.rename'
+  | 'arko.conversations.delete'
+  | 'arko.conversations.presence'
+  | 'arko.conversations.mark-read'
+  | 'arko.client-action.submit'
+  | 'appearance.theme.share.create'
+  | 'appearance.theme.share.resolve'
+  | 'appearance.theme.market.query'
+  | 'appearance.theme.market.publish'
+  | 'appearance.theme.market.unpublish'
   | 'arko.models'
   | 'arko.model.activate'
   | 'arko.history'
@@ -5258,6 +5436,11 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'extensions.catalog.detail'
   | 'extensions.audit.check'
   | 'extensions.my-list'
+  | 'miniapps.desktop.open'
+  | 'miniapps.desktop.latest'
+  | 'miniapps.desktop.grant'
+  | 'miniapps.desktop.bridge'
+  | 'miniapps.desktop.wait-changes'
   | 'extensions.delete'
   | 'extensions.updates'
   | 'extensions.install.preview'

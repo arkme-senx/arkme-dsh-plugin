@@ -1,0 +1,256 @@
+import { readFileSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import {
+  verifyMiniAppDirectory,
+  type MiniAppValidationIssue,
+  type MiniAppVerificationReport,
+} from './validator.js'
+import type { MiniAppPermissionScope } from './types.js'
+
+export interface MiniAppHealAction {
+  code: string
+  path?: string
+  autoFixable: boolean
+  instruction: string
+}
+
+export interface MiniAppSelfHealAttempt {
+  attempt: number
+  report: MiniAppVerificationReport
+  autoFixedCodes: string[]
+  repairedByAgent: boolean
+}
+
+export interface MiniAppSelfHealResult {
+  ok: boolean
+  attempts: MiniAppSelfHealAttempt[]
+  finalReport: MiniAppVerificationReport
+}
+
+/** High-risk scopes must NEVER be silently auto-added to manifest.json without explicit author/agent confirmation. */
+const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>(['arrangement:delete', 'ai:complete'])
+
+const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
+  'arrangement:read': '展示您的个人安排列表与详情',
+  'arrangement:write': '创建或修改您的个人安排',
+  'arrangement:delete': '删除您确认移除的安排',
+  'storage:private': '保存小程序的本地视图与偏好设置',
+  'media:pick': '从系统相册选择图片或短视频用于界面展示',
+  'media:camera': '使用原生相机拍照或扫码',
+  'media:microphone': '使用原生录音面板录制音频',
+  'ai:complete': '调用即我托管 AI 助手',
+  'topic:read': '读取您的个人主题列表',
+  'record:read': '读取已授权范围内的快记内容',
+  'record:write': '向已授权范围写入新的快记内容',
+  'quick_note:read': '读取已授权主题下的快记内容',
+  'quick_note:write': '向已授权主题写入快记内容',
+  'person:read': '读取关联联系人展示名称',
+}
+
+function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {
+  return issue.path !== undefined ? { path: issue.path } : {}
+}
+
+/**
+ * Translates a `verifyMiniAppDirectory` report into structured repair instructions
+ * suitable for both deterministic auto-patching and Arko AI self-healing (`T-P1-14`).
+ */
+export function diagnoseMiniAppIssues(report: MiniAppVerificationReport): MiniAppHealAction[] {
+  return report.errors.map((issue) => diagnoseSingleIssue(issue))
+}
+
+function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
+  const pathField = withOptionalPath(issue)
+  switch (issue.code) {
+    case 'manifest_forbids_self_id':
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: true,
+        instruction: 'Remove "id" and "extension_id" from manifest.json; authoritative ID is server-allocated.',
+      }
+    case 'manifest_external_urls_forbidden':
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: true,
+        instruction: 'Set "allowed_external_urls": [] in manifest.json.',
+      }
+    case 'undeclared_permission': {
+      const isHighRisk = [...HIGH_RISK_SCOPES].some((scope) => issue.message.includes(scope))
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: !isHighRisk,
+        instruction: isHighRisk
+          ? `High-risk permission requires explicit confirmation before declaring in manifest.json#permissions: ${issue.message}`
+          : `Declare the missing permission in manifest.json#permissions with default_range="created_by_app": ${issue.message}`,
+      }
+    }
+    case 'html_inline_script_forbidden':
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: false,
+        instruction: 'Move all inline <script> logic into external bundled JS modules referenced via <script type="module" src="./assets/..."></script>.',
+      }
+    case 'html_inline_handler_forbidden':
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: false,
+        instruction: 'Remove inline HTML event attributes (onclick/onload/etc.) and attach listeners in JS/Preact.',
+      }
+    case 'html_external_resource_forbidden':
+    case 'css_external_url_forbidden':
+    case 'js_external_fetch_forbidden':
+    case 'js_network_api_forbidden':
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: false,
+        instruction: 'Remove all external http(s)/ws(s) URLs and network APIs; bundle static assets locally or use window.mp.* bridge APIs.',
+      }
+    case 'js_eval_forbidden':
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: false,
+        instruction: 'Eliminate eval() and new Function() calls to comply with strict CSP.',
+      }
+    case 'archive_disallowed_extension':
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: false,
+        instruction: 'Remove disallowed file types (e.g. .woff/.ttf/.wasm) and use system fonts only.',
+      }
+    default:
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: false,
+        instruction: issue.message,
+      }
+  }
+}
+
+/**
+ * Applies safe, deterministic manifest repairs directly to `manifestPath`
+ * (e.g., `public/manifest.json` or `dist/manifest.json`) without weakening security.
+ * High-risk scopes (`arrangement:delete`, `ai:complete`) are deliberately never auto-added.
+ */
+export function applyDeterministicManifestFixes(
+  manifestPath: string,
+  report: MiniAppVerificationReport,
+): string[] {
+  const rawText = readFileSync(manifestPath, 'utf8')
+  const parsed = JSON.parse(rawText) as Record<string, unknown>
+  const fixedCodes: string[] = []
+
+  const forbiddenIdKeys = Object.keys(parsed).filter((k) => {
+    const lower = k.toLowerCase()
+    return lower === 'id' || lower === 'extension_id'
+  })
+  if (forbiddenIdKeys.length > 0) {
+    for (const k of forbiddenIdKeys) delete parsed[k]
+    fixedCodes.push('manifest_forbids_self_id')
+  }
+
+  if (!Array.isArray(parsed.allowed_external_urls) || parsed.allowed_external_urls.length > 0) {
+    parsed.allowed_external_urls = []
+    fixedCodes.push('manifest_external_urls_forbidden')
+  }
+
+  if (report.stats.detectedScopes.length > 0) {
+    const existing = Array.isArray(parsed.permissions)
+      ? (parsed.permissions as Array<Record<string, unknown>>)
+      : []
+    const declaredSet = new Set(existing.map((p) => String(p?.scope ?? '')))
+    let added = false
+    for (const scope of report.stats.detectedScopes) {
+      if (HIGH_RISK_SCOPES.has(scope)) continue
+      if (!declaredSet.has(scope)) {
+        existing.push({
+          scope,
+          required: true,
+          default_range: 'created_by_app',
+          reason: DEFAULT_PERMISSION_REASONS[scope] ?? `使用 ${scope} 能力`,
+        })
+        declaredSet.add(scope)
+        added = true
+      }
+    }
+    if (added) {
+      parsed.permissions = existing
+      fixedCodes.push('undeclared_permission')
+    }
+  }
+
+  if (fixedCodes.length > 0) {
+    writeFileSync(manifestPath, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8')
+  }
+  return fixedCodes
+}
+
+/**
+ * Orchestrates the automated build → verify-bundle → deterministic-fix / Arko-repair
+ * self-healing loop (`T-P1-14`) up to `maxAttempts` iterations.
+ */
+export async function runMiniAppSelfHealLoop(options: {
+  projectDir: string
+  distDir?: string
+  manifestSourcePath?: string
+  maxAttempts?: number
+  build: () => Promise<void> | void
+  agentRepair?: (prompt: string, report: MiniAppVerificationReport, actions: MiniAppHealAction[]) => Promise<boolean> | boolean
+}): Promise<MiniAppSelfHealResult> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 3)
+  const distDir = options.distDir ?? path.join(options.projectDir, 'dist')
+  const manifestSourcePath = options.manifestSourcePath ?? path.join(options.projectDir, 'public', 'manifest.json')
+  const attempts: MiniAppSelfHealAttempt[] = []
+  let lastReport: MiniAppVerificationReport = {
+    ok: false,
+    errors: [],
+    warnings: [],
+    stats: { fileCount: 0, extractedBytes: 0, detectedScopes: [] },
+  }
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await options.build()
+    const report = verifyMiniAppDirectory(distDir)
+    lastReport = report
+    if (report.ok) {
+      attempts.push({ attempt, report, autoFixedCodes: [], repairedByAgent: false })
+      return { ok: true, attempts, finalReport: report }
+    }
+
+    let autoFixedCodes: string[] = []
+    try {
+      autoFixedCodes = applyDeterministicManifestFixes(manifestSourcePath, report)
+    } catch {
+      // Source manifest may not exist yet; delegate to agentRepair.
+    }
+
+    let repairedByAgent = false
+    const remainingNonAuto = diagnoseMiniAppIssues(report).filter(
+      (a) => !a.autoFixable || !autoFixedCodes.includes(a.code),
+    )
+    if (remainingNonAuto.length > 0 && attempt < maxAttempts && options.agentRepair) {
+      const prompt = [
+        `verify-bundle failed on attempt ${attempt}/${maxAttempts} with ${remainingNonAuto.length} error(s):`,
+        ...remainingNonAuto.map((a, i) => `${i + 1}. [${a.code}] ${a.path ?? '(bundle)'}: ${a.instruction}`),
+        'Fix the source files so the next build passes verify-bundle with zero errors.',
+      ].join('\n')
+      repairedByAgent = await options.agentRepair(prompt, report, remainingNonAuto)
+    }
+
+    attempts.push({ attempt, report, autoFixedCodes, repairedByAgent })
+
+    if (autoFixedCodes.length === 0 && !repairedByAgent) {
+      break
+    }
+  }
+
+  return { ok: lastReport.ok, attempts, finalReport: lastReport }
+}

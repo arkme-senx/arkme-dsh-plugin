@@ -119,6 +119,7 @@ export interface RecordingImportOwnerGateway {
     signal?: AbortSignal
   }): Promise<string[]>
   listOwnerTasks(input: {
+    includeLongRecordings?: boolean
     viewerUserId: number
     scope: 'active' | 'completed'
     toMillis: number
@@ -127,6 +128,7 @@ export interface RecordingImportOwnerGateway {
     signal?: AbortSignal
   }): Promise<{
     tasks: RecordingImportOwnerTaskSnapshot[]
+    nextOffset?: number
     total?: number
     hasMore: boolean
   }>
