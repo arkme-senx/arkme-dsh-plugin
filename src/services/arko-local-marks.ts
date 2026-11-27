@@ -24,7 +24,7 @@ export class ArkoLocalMarks {
       || item.role === 'assistant' && item.runStatus !== undefined && !terminal.has(item.runStatus)) return undefined
     const content = { title: '', textContent: item.text, textFormat: item.role === 'assistant' ? 'markdown' as const : 'plain' as const }
     const canonical = quoteCanonicalText(content)
-    if (Buffer.byteLength(canonical, 'utf8') > 700_000) return undefined
+    if (!canonical || Buffer.byteLength(canonical, 'utf8') > 700_000) return undefined
     return this.codec.seal(PREFIX, { environment: this.runtime.config.environment, userId,
       sessionId: item.sessionId, messageId: item.messageId,
       digest: createHash('sha256').update(quoteSourceContent(content)).digest('hex'), canonical })

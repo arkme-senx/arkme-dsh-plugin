@@ -3515,6 +3515,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'cursor') === '' ? {} : { cursor: stringParam(params, 'cursor') }),
       ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 20) }),
     }, requestSignal)
+    case 'sticker-workshop.jobs.query': {
+      const payload = params.input !== undefined && params.input !== null && typeof params.input === 'object' && !Array.isArray(params.input)
+        ? params.input as Record<string, unknown>
+        : params
+      return await service.stickerWorkshopJobQuery({
+        job_uid: stringParam(payload, 'job_uid') || stringParam(payload, 'jobId'),
+      }, requestSignal)
+    }
     case 'sticker-packs.send': {
       const rawMeta = params.stickerMeta !== null && typeof params.stickerMeta === 'object' && !Array.isArray(params.stickerMeta)
         ? params.stickerMeta as Record<string, unknown>

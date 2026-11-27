@@ -3,6 +3,7 @@ import remarkParse from 'remark-parse'
 import remarkGfm from 'remark-gfm'
 import { decodeString } from 'micromark-util-decode-string'
 import { arkmeHashTagRanges, type ArkmeHashTagRange } from './hashtag.js'
+import { stripStickerWorkshopJobMarkers } from './sticker-pack-contract.js'
 
 export type ArkmeTextFormat = 'plain' | 'markdown'
 
@@ -114,18 +115,19 @@ function arkmeMarkdownTextHashTagRanges(raw: string): ArkmeHashTagRange[] {
 
 /** A display/search summary only. The canonical body is always the original Markdown. */
 export function arkmeMarkdownPlainText(source: string): string {
+  const visibleSource = stripStickerWorkshopJobMarkers(source)
   const read = (node: MarkdownNode): string => {
     if (node.type === 'definition') return ''
     if (node.type === 'image' || node.type === 'imageReference') {
       if (node.type === 'image' && arkmeArticleImageReference(node.url ?? '')) return '[图片]'
-      return source.slice(node.position?.start.offset, node.position?.end.offset)
+      return visibleSource.slice(node.position?.start.offset, node.position?.end.offset)
     }
     if (node.value !== undefined) return node.value
     return (node.children ?? []).map(read).join(
       ['root', 'blockquote', 'list', 'listItem', 'table', 'tableRow'].includes(node.type) ? '\n' : '',
     )
   }
-  return read(arkmeMarkdownTree(source)).trim()
+  return read(arkmeMarkdownTree(visibleSource)).trim()
 }
 
 /** HTML and inline images remain visible source; neither becomes an active browser element. */

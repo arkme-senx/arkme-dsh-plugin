@@ -3242,6 +3242,13 @@ export class ArkmeSdk {
     return await this.call('sticker-packs.derivatives.list', { ...request }, signal)
   }
 
+  async stickerWorkshopJobQuery(
+    request: import('../sticker-pack-contract.js').StickerWorkshopJobQueryRequest,
+    signal?: AbortSignal,
+  ): Promise<import('../sticker-pack-contract.js').StickerWorkshopJobQueryResponse> {
+    return await this.call('sticker-workshop.jobs.query', { ...request }, signal)
+  }
+
   async sendPackSticker(
     input: import('../sticker-pack-contract.js').StickerPackSendInput,
     signal?: AbortSignal,

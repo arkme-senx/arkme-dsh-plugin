@@ -2,19 +2,26 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   buildStickerMetaWire,
   buildStickerUpgradeStarterPrompt,
+  compareStickerPackSemver,
   countUnicodeRunes,
   extractStickerPackLaunchRefs,
+  extractStickerWorkshopJobRefs,
   getStickerAnimationTierCostHint,
   getStickerAnimationTierLabel,
   getStickerAnimationTierMeta,
   getStickerPackDraftReviewStatusLabel,
   isUpgradeableStickerAnimationTier,
   isValidStickerCaption,
+  isValidStickerWorkshopJobId,
   normalizeStickerMeta,
   parseStickerPackLaunchUrl,
+  parseStickerWorkshopJobUrl,
+  pickNewerStickerPackVersion,
   sanitizeStickerPackDetailResponse,
+  sanitizeStickerWorkshopJobQueryResponse,
   sanitizeWorkshopLaunchPayload,
   STICKER_ANIMATION_TIERS,
+  stripStickerWorkshopJobMarkers,
   utf8ByteLength,
   type StickerPackDetailResponse,
 } from '../src/sticker-pack-contract.js'
@@ -1005,5 +1012,245 @@ describe('parseStickerPackLaunchUrl & extractStickerPackLaunchRefs', () => {
 
     expect(extractStickerPackLaunchRefs(text, 2)).toHaveLength(2)
     expect(extractStickerPackLaunchRefs(text, 0)).toEqual([])
+  })
+})
+
+describe('parseStickerWorkshopJobUrl, extractStickerWorkshopJobRefs & stripStickerWorkshopJobMarkers', () => {
+  it('parses valid arkme://sticker-workshop/job/<job_uid>[?count=N] links and rejects malformed ones', () => {
+    expect(isValidStickerWorkshopJobId('swj_01j9abc-99')).toBe(true)
+    expect(isValidStickerWorkshopJobId('x')).toBe(false)
+    expect(isValidStickerWorkshopJobId('bad..id')).toBe(false)
+
+    expect(parseStickerWorkshopJobUrl('arkme://sticker-workshop/job/swj_01j9abc')).toEqual({
+      jobId: 'swj_01j9abc',
+      rawUrl: 'arkme://sticker-workshop/job/swj_01j9abc',
+    })
+    expect(parseStickerWorkshopJobUrl('ARKME://STICKER-WORKSHOP/JOB/job-88.v1/?count=8&from=arko')).toEqual({
+      jobId: 'job-88.v1',
+      expectedCount: 8,
+      rawUrl: 'arkme://sticker-workshop/job/job-88.v1?count=8',
+    })
+    // Invalid count is ignored without breaking valid job URL
+    expect(parseStickerWorkshopJobUrl('arkme://sticker-workshop/job/job-99?count=abc')).toEqual({
+      jobId: 'job-99',
+      rawUrl: 'arkme://sticker-workshop/job/job-99',
+    })
+
+    const invalidUrls = [
+      '',
+      'https://example.com/sticker-workshop/job/swj_1',
+      'arkme-sticker-pack://open/stk-cat-01',
+      'arkme://sticker-workshop/job/',
+      'arkme://sticker-workshop/jobs/swj_1',
+      'arkme://sticker-workshop/job/x',
+      'arkme://sticker-workshop/job/-bad',
+      'arkme://sticker-workshop/job/swj..bad',
+      'arkme://sticker-workshop/job/swj_1/extra',
+      'arkme://sticker-workshop/job/swj%2F1',
+      'arkme://user@sticker-workshop/job/swj_1',
+      'arkme://sticker-workshop:8080/job/swj_1',
+      'arkme://sticker-workshop/job/中文任务',
+    ]
+    for (const candidate of invalidUrls) {
+      expect(parseStickerWorkshopJobUrl(candidate), candidate).toBeUndefined()
+    }
+  })
+
+  it('extracts deduplicated workshop job refs from markdown links and bare URLs and merges richer metadata', () => {
+    const text = [
+      '已开始为你制作表情包：',
+      '[打工人橘猫](arkme://sticker-workshop/job/swj_cat_01)',
+      '进度链接：arkme://sticker-workshop/job/swj_cat_01?count=8。',
+      '第二套：<arkme://sticker-workshop/job/swj_dog_02?count=4>,',
+      '非法链接：arkme://sticker-workshop/job/bad..id',
+    ].join('\n')
+
+    expect(extractStickerWorkshopJobRefs(text)).toEqual([
+      {
+        jobId: 'swj_cat_01',
+        label: '打工人橘猫',
+        expectedCount: 8,
+        rawUrl: 'arkme://sticker-workshop/job/swj_cat_01?count=8',
+      },
+      {
+        jobId: 'swj_dog_02',
+        expectedCount: 4,
+        rawUrl: 'arkme://sticker-workshop/job/swj_dog_02?count=4',
+      },
+    ])
+    expect(extractStickerWorkshopJobRefs(text, 1)).toHaveLength(1)
+    expect(extractStickerWorkshopJobRefs(text, 0)).toEqual([])
+
+    // Respects cap consistently between extraction and stripping (Codex R1-F3 regression)
+    const fiveJobsText = [1, 2, 3, 4, 5].map(i => `[任务${i}](arkme://sticker-workshop/job/swj_cap_${i}?count=4)`).join('\n')
+    expect(extractStickerWorkshopJobRefs(fiveJobsText)).toHaveLength(5)
+    expect(stripStickerWorkshopJobMarkers(fiveJobsText)).toBe('')
+    expect(stripStickerWorkshopJobMarkers(fiveJobsText, 2)).toBe(
+      [3, 4, 5].map(i => `[任务${i}](arkme://sticker-workshop/job/swj_cap_${i}?count=4)`).join('\n'),
+    )
+  })
+
+  it('strips valid workshop job markers cleanly while preserving prose, punctuation, indentation, and invalid URLs', () => {
+    expect(stripStickerWorkshopJobMarkers('普通文本\n\n\n保持原样')).toBe('普通文本\n\n\n保持原样')
+    expect(stripStickerWorkshopJobMarkers('[正在制作：橘猫](arkme://sticker-workshop/job/swj_only?count=8)')).toBe('')
+
+    const mixed = [
+      '已经开始为你绘制《打工人橘猫》，请稍等！',
+      '  - 风格：软萌手绘',
+      '',
+      '- [正在制作：打工人橘猫](arkme://sticker-workshop/job/swj_cat_01?count=8)',
+      '',
+      '查看状态 arkme://sticker-workshop/job/swj_cat_02.',
+      '保留非法链接 arkme://sticker-workshop/job/bad..id',
+    ].join('\n')
+    expect(stripStickerWorkshopJobMarkers(mixed)).toBe([
+      '已经开始为你绘制《打工人橘猫》，请稍等！',
+      '  - 风格：软萌手绘',
+      '',
+      '查看状态.',
+      '保留非法链接 arkme://sticker-workshop/job/bad..id',
+    ].join('\n'))
+  })
+})
+
+describe('StickerPackService.workshopJobQuery & host-api proxy route', () => {
+  it('queries POST /api/v1/sticker-workshop/jobs/query on intelligent upstream with auth, account guard, and no cache', async () => {
+    let activeSession = { userId: 10001, accessToken: 'tok-1', refreshToken: 'ref-1' }
+    const authenticatedIntelligentPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      expect(path).toBe('/api/v1/sticker-workshop/jobs/query')
+      expect(body).toEqual({ job_uid: 'swj_01j9abc' })
+      return {
+        job_uid: 'swj_01j9abc',
+        pack_name: '打工人橘猫',
+        status: 'READY',
+        pack_mode: 'static',
+        pack_id: 'stk-cat-01',
+        published_version: '1.0.0',
+        publish_status: 'SUCCEEDED',
+        has_pending_regenerations: false,
+        is_preview_draft: false,
+        items: [
+          {
+            sticker_id: 'item_01',
+            sort_order: 0,
+            caption: '收到',
+            status: 'ready',
+            is_animated: false,
+            thumb_url: 'https://cdn.example.com/item_01_thumb.webp',
+            preview_url: 'https://cdn.example.com/item_01.webp',
+          },
+        ],
+      }
+    })
+    const runtime = {
+      config: { environment: 'test' },
+      requireSession: vi.fn(async () => activeSession),
+      authenticatedIntelligentPost,
+    }
+
+    const svc = new StickerPackService(runtime as never)
+    const signal = new AbortController().signal
+    const res = await svc.workshopJobQuery({ job_uid: 'swj_01j9abc' }, signal)
+
+    expect(authenticatedIntelligentPost).toHaveBeenCalledWith(
+      '/api/v1/sticker-workshop/jobs/query',
+      { job_uid: 'swj_01j9abc' },
+      activeSession,
+      signal,
+      { lane: 'interactive-read', bypassCache: true, cacheMs: 0 },
+    )
+    expect(res).toMatchObject({
+      job_uid: 'swj_01j9abc',
+      pack_name: '打工人橘猫',
+      status: 'ready',
+      pack_mode: 'static',
+      pack_id: 'stk-cat-01',
+      published_version: '1.0.0',
+      publish_status: 'succeeded',
+      has_pending_regenerations: false,
+      is_preview_draft: false,
+      items: [expect.objectContaining({ sticker_id: 'item_01', caption: '收到' })],
+    })
+
+    // Validation errors
+    await expect(svc.workshopJobQuery({ job_uid: '' })).rejects.toThrow(/工坊任务 ID/)
+    await expect(svc.workshopJobQuery({ job_uid: 'bad..id' })).rejects.toThrow(/工坊任务 ID/)
+
+    // Malformed upstream payload without status throws retryable 502 error
+    authenticatedIntelligentPost.mockResolvedValueOnce({} as never)
+    await expect(svc.workshopJobQuery({ job_uid: 'swj_01j9abc' })).rejects.toThrow(/工坊进度数据未完整返回/)
+
+    // Account switch mid-flight must throw 409
+    let switched = false
+    runtime.requireSession.mockImplementation(async () => {
+      if (!switched) {
+        switched = true
+        return { userId: 10001, accessToken: 'tok-1', refreshToken: 'ref-1' }
+      }
+      return { userId: 20002, accessToken: 'tok-2', refreshToken: 'ref-2' }
+    })
+    await expect(svc.workshopJobQuery({ job_uid: 'swj_01j9abc' })).rejects.toThrow(/账号已切换/)
+  })
+
+  it('dispatches sticker-workshop.jobs.query through host-api accepting job_uid, jobId, and input wrapper', async () => {
+    const stickerWorkshopJobQuery = vi.fn(async (req: { job_uid: string }) =>
+      sanitizeStickerWorkshopJobQueryResponse({ job_uid: req.job_uid, status: 'running', items: [] }),
+    )
+    await dispatchArkmeHostOperation(
+      { stickerWorkshopJobQuery } as never,
+      'sticker-workshop.jobs.query',
+      { job_uid: 'swj_direct' },
+    )
+    await dispatchArkmeHostOperation(
+      { stickerWorkshopJobQuery } as never,
+      'sticker-workshop.jobs.query',
+      { jobId: 'swj_camel' },
+    )
+    await dispatchArkmeHostOperation(
+      { stickerWorkshopJobQuery } as never,
+      'sticker-workshop.jobs.query',
+      { input: { job_uid: 'swj_wrapped' } },
+    )
+    expect(stickerWorkshopJobQuery).toHaveBeenNthCalledWith(1, { job_uid: 'swj_direct' }, undefined)
+    expect(stickerWorkshopJobQuery).toHaveBeenNthCalledWith(2, { job_uid: 'swj_camel' }, undefined)
+    expect(stickerWorkshopJobQuery).toHaveBeenNthCalledWith(3, { job_uid: 'swj_wrapped' }, undefined)
+  })
+
+  it('preserves failed_count, ready_count, base_item_count, and base_items in workshop job normalization (Codex R1-F2)', () => {
+    const normalized = sanitizeStickerWorkshopJobQueryResponse({
+      job_uid: 'swj_partial_meta',
+      pack_name: '部分成功测试',
+      status: 'partial_ready',
+      publish_status: '',
+      ready_count: 2,
+      failed_count: 6,
+      base_item_count: 4,
+      base_items: [{ sticker_id: 'b1', sort_order: 0, status: 'ready' }],
+      items: [{ sticker_id: 'n1', sort_order: 0, status: 'ready' }],
+    })
+    expect(normalized).toMatchObject({
+      job_uid: 'swj_partial_meta',
+      status: 'partial_ready',
+      ready_count: 2,
+      failed_count: 6,
+      base_item_count: 4,
+      base_items: [expect.objectContaining({ sticker_id: 'b1' })],
+      items: [expect.objectContaining({ sticker_id: 'n1' })],
+    })
+  })
+
+  it('compares SemVer pack versions monotonically including prerelease drafts (Codex R3-F1)', () => {
+    expect(compareStickerPackSemver('1.2.0', '1.1.0')).toBe(1)
+    expect(compareStickerPackSemver('1.1.0', '1.2.0')).toBe(-1)
+    expect(compareStickerPackSemver('1.1.0', '1.1.0-draft.1')).toBe(1)
+    expect(compareStickerPackSemver('1.1.0-draft.10', '1.1.0-draft.2')).toBe(1)
+    expect(compareStickerPackSemver('1.0.0+build1', '1.0.0+build2')).toBe(0)
+    expect(compareStickerPackSemver('invalid', '1.0.0')).toBeUndefined()
+
+    expect(pickNewerStickerPackVersion('1.2.0', '1.1.0')).toBe('1.2.0')
+    expect(pickNewerStickerPackVersion('1.0.0', '1.1.0-draft.1')).toBe('1.1.0-draft.1')
+    expect(pickNewerStickerPackVersion('1.1.0-draft.1', '1.1.0')).toBe('1.1.0')
+    expect(pickNewerStickerPackVersion('1.2.0', 'not-semver')).toBe('1.2.0')
+    expect(pickNewerStickerPackVersion(undefined, '1.0.0')).toBe('1.0.0')
   })
 })

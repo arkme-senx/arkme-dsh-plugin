@@ -74,9 +74,14 @@ import { focusArkmeComposerFromClick, restoreArkmeComposerFocus } from './compos
 import { ArkmeDocumentComposerInput, type ArkmeDocumentComposerHandle } from './ArkmeDocumentComposerInput.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
-import { ArkmeStickerPackLaunchCard, createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
+import { createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
+import { ArkmeMessageStickerCards } from './ArkmeStickerWorkshopJobCard.js'
 import { arkmeStickerPackStore } from './sticker-pack-store.js'
-import { extractStickerPackLaunchRefs } from '../sticker-pack-contract.js'
+import {
+  extractStickerPackLaunchRefs,
+  extractStickerWorkshopJobRefs,
+  stripStickerWorkshopJobMarkers,
+} from '../sticker-pack-contract.js'
 import { ArkmeComposerToolButton } from './ArkmeComposerToolButton.js'
 import { ArkmeComposerPlusIcon } from './ArkmeComposerToolIcon.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
@@ -2314,53 +2319,62 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                   {...(item.reasoning === undefined ? {} : { reasoning: item.reasoning })}
                   {...(activity === undefined ? {} : { activity })}
                 />}
-                {item.workroomReport !== undefined ? <ArkoWorkroomReportCardView
-                  card={item.workroomReport}
-                  onOpenTarget={(targetSessionId, targetTitle) => { openCloudWorkroomTarget(targetSessionId, targetTitle, true) }}
-                /> : item.delegatedFromMain !== undefined ? <ArkoDelegatedHandoffCardView
-                  meta={item.delegatedFromMain}
-                /> : (item.text.trim() !== '' || (item.contentBlocks?.length ?? 0) > 0 || item.status === 'error') && <div
-                  className="arkme-timed-bubble"
-                  data-arkme-bubble-role={item.role}
-                  role="button"
-                  tabIndex={messageActions.selecting ? -1 : 0}
-                  aria-description={item.role === 'user' ? '查看提问详情' : '查看回复详情'}
-                  ref={detailMessage?.id === item.id ? node => {
-                    if (node !== null) detailTriggerRef.current = node
-                  } : undefined}
-                  aria-haspopup="dialog"
-                  onClick={event => {
-                    if (messageActions.selecting || event.defaultPrevented) return
-                    if (!(event.target instanceof Element) || !event.currentTarget.contains(event.target)) return
-                    if (event.target.closest('a,button,input,textarea,select,audio,video,[contenteditable],[role=link],[role=slider]')) return
-                    if (window.getSelection()?.toString()) return
-                    openMessageDetail(item.id, event.currentTarget)
-                  }}
-                  onKeyDown={event => {
-                    if (messageActions.selecting || event.target !== event.currentTarget || event.repeat
-                      || (event.key !== 'Enter' && event.key !== ' ')) return
-                    event.preventDefault()
-                    openMessageDetail(item.id, event.currentTarget)
-                  }}
-                  onContextMenu={event => { if (actionItem !== undefined) messageActions.openMenu(actionItem, event) }}
-                  style={{
-                  ...styles.bubble, cursor: messageActions.selecting ? undefined : 'pointer',
-                  ...(item.role === 'user' ? styles.bubbleMe : styles.bubbleArko),
-                  ...(item.status === 'error' ? styles.bubbleError : {}),
-                }}>
-                  <ArkoMessageImages {...(item.contentBlocks === undefined ? {} : { blocks: item.contentBlocks })} />
-                  {item.text !== '' && <ArkmeSelectableMessageText text={item.text} target={messageActions.selecting ? undefined : arkoMessageMarkTarget(item, markSourceRef)} style={{ minWidth: 0, maxWidth: '100%' }}>
-                    {item.role === 'assistant' ? <div data-arkme-message-text-flow="true"><ArkmeMarkdownBody text={item.text} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 14, lineHeight: 1.62 }} /></div>
-                      : <p data-arkme-plain-text style={styles.text}><ArkmeRichText text={item.text} linkLabelMode="raw" highlightMentions={false} /></p>}
-                  </ArkmeSelectableMessageText>}
-                  {item.createdAtMillis !== undefined && <ArkmeMessageTimestamp at={item.createdAtMillis} />}
-                </div>}
-                {item.role === 'assistant' && extractStickerPackLaunchRefs(item.text).map(ref => <ArkmeStickerPackLaunchCard
-                  key={`${item.id}:sticker:${ref.packId}:${ref.packVersion ?? ''}`}
-                  packId={ref.packId}
-                  {...(ref.packVersion === undefined ? {} : { packVersion: ref.packVersion })}
-                  onOpenDetail={openStickerPackDetail}
-                />)}
+                {(() => {
+                  const stickerLaunchRefs = item.role === 'assistant' ? extractStickerPackLaunchRefs(item.text) : []
+                  const stickerWorkshopJobRefs = item.role === 'assistant' ? extractStickerWorkshopJobRefs(item.text) : []
+                  const displayBubbleText = item.role === 'assistant' && stickerWorkshopJobRefs.length > 0
+                    ? stripStickerWorkshopJobMarkers(item.text)
+                    : item.text
+                  return <>
+                    {item.workroomReport !== undefined ? <ArkoWorkroomReportCardView
+                      card={item.workroomReport}
+                      onOpenTarget={(targetSessionId, targetTitle) => { openCloudWorkroomTarget(targetSessionId, targetTitle, true) }}
+                    /> : item.delegatedFromMain !== undefined ? <ArkoDelegatedHandoffCardView
+                      meta={item.delegatedFromMain}
+                    /> : (displayBubbleText.trim() !== '' || (item.contentBlocks?.length ?? 0) > 0 || item.status === 'error') && <div
+                      className="arkme-timed-bubble"
+                      data-arkme-bubble-role={item.role}
+                      role="button"
+                      tabIndex={messageActions.selecting ? -1 : 0}
+                      aria-description={item.role === 'user' ? '查看提问详情' : '查看回复详情'}
+                      ref={detailMessage?.id === item.id ? node => {
+                        if (node !== null) detailTriggerRef.current = node
+                      } : undefined}
+                      aria-haspopup="dialog"
+                      onClick={event => {
+                        if (messageActions.selecting || event.defaultPrevented) return
+                        if (!(event.target instanceof Element) || !event.currentTarget.contains(event.target)) return
+                        if (event.target.closest('a,button,input,textarea,select,audio,video,[contenteditable],[role=link],[role=slider]')) return
+                        if (window.getSelection()?.toString()) return
+                        openMessageDetail(item.id, event.currentTarget)
+                      }}
+                      onKeyDown={event => {
+                        if (messageActions.selecting || event.target !== event.currentTarget || event.repeat
+                          || (event.key !== 'Enter' && event.key !== ' ')) return
+                        event.preventDefault()
+                        openMessageDetail(item.id, event.currentTarget)
+                      }}
+                      onContextMenu={event => { if (actionItem !== undefined) messageActions.openMenu(actionItem, event) }}
+                      style={{
+                      ...styles.bubble, cursor: messageActions.selecting ? undefined : 'pointer',
+                      ...(item.role === 'user' ? styles.bubbleMe : styles.bubbleArko),
+                      ...(item.status === 'error' ? styles.bubbleError : {}),
+                    }}>
+                      <ArkoMessageImages {...(item.contentBlocks === undefined ? {} : { blocks: item.contentBlocks })} />
+                      {displayBubbleText !== '' && <ArkmeSelectableMessageText text={displayBubbleText} target={messageActions.selecting ? undefined : arkoMessageMarkTarget(item, markSourceRef)} style={{ minWidth: 0, maxWidth: '100%' }}>
+                        {item.role === 'assistant' ? <div data-arkme-message-text-flow="true"><ArkmeMarkdownBody text={item.text} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 14, lineHeight: 1.62 }} /></div>
+                          : <p data-arkme-plain-text style={styles.text}><ArkmeRichText text={displayBubbleText} linkLabelMode="raw" highlightMentions={false} /></p>}
+                      </ArkmeSelectableMessageText>}
+                      {item.createdAtMillis !== undefined && <ArkmeMessageTimestamp at={item.createdAtMillis} />}
+                    </div>}
+                    <ArkmeMessageStickerCards
+                      launchRefs={stickerLaunchRefs}
+                      workshopJobRefs={stickerWorkshopJobRefs}
+                      keyPrefix={item.id}
+                      onOpenDetail={openStickerPackDetail}
+                    />
+                  </>
+                })()}
                 {item.role === 'assistant' && (() => {
                   const previewKey = item.sessionId !== undefined && item.messageId !== undefined
                     ? `${String(item.sessionId)}:${String(item.messageId)}`
@@ -2430,16 +2444,25 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {detailMessage.sourceType !== undefined && <p style={styles.detailMeta}>{tr('来源')}：{detailMessage.sourceType === 1 ? tr('历史助手') : displayName}</p>}
       {detailMessage.orderAtMillis !== undefined && detailMessage.orderAtMillis !== detailMessage.createdAtMillis && <p style={styles.detailMeta}>{tr('日历定位时间')}：{formatArkmeDateTime(detailMessage.orderAtMillis, arkmeIntlLocale())}</p>}
       <ArkoMessageImages {...(detailMessage.contentBlocks === undefined ? {} : { blocks: detailMessage.contentBlocks })} />
-      <ArkmeSelectableMessageText text={detailMessage.text} target={arkoMessageMarkTarget(detailMessage, markSourceRef)}>
-      {detailMessage.role === 'assistant' ? <ArkmeMarkdownBody text={detailMessage.text || (detailMessage.status === 'sending' ? '等待回复' : '暂无消息内容')} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 14, lineHeight: 1.7 }} />
-        : <p style={styles.detailText}><ArkmeRichText text={detailMessage.text} linkLabelMode="raw" highlightMentions={false} /></p>}
-      </ArkmeSelectableMessageText>
-      {detailMessage.role === 'assistant' && extractStickerPackLaunchRefs(detailMessage.text).map(ref => <ArkmeStickerPackLaunchCard
-        key={`detail:${detailMessage.id}:sticker:${ref.packId}:${ref.packVersion ?? ''}`}
-        packId={ref.packId}
-        {...(ref.packVersion === undefined ? {} : { packVersion: ref.packVersion })}
-        onOpenDetail={openStickerPackDetail}
-      />)}
+      {(() => {
+        const detailStickerLaunchRefs = detailMessage.role === 'assistant' ? extractStickerPackLaunchRefs(detailMessage.text) : []
+        const detailWorkshopJobRefs = detailMessage.role === 'assistant' ? extractStickerWorkshopJobRefs(detailMessage.text) : []
+        const detailDisplayText = detailMessage.role === 'assistant' && detailWorkshopJobRefs.length > 0
+          ? stripStickerWorkshopJobMarkers(detailMessage.text)
+          : detailMessage.text
+        return <>
+          {(detailDisplayText !== '' || detailWorkshopJobRefs.length === 0) && <ArkmeSelectableMessageText text={detailDisplayText} target={arkoMessageMarkTarget(detailMessage, markSourceRef)}>
+            {detailMessage.role === 'assistant' ? <ArkmeMarkdownBody text={detailDisplayText === '' ? (detailMessage.status === 'sending' ? '等待回复' : '暂无消息内容') : detailMessage.text} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 14, lineHeight: 1.7 }} />
+              : <p style={styles.detailText}><ArkmeRichText text={detailDisplayText} linkLabelMode="raw" highlightMentions={false} /></p>}
+          </ArkmeSelectableMessageText>}
+          <ArkmeMessageStickerCards
+            launchRefs={detailStickerLaunchRefs}
+            workshopJobRefs={detailWorkshopJobRefs}
+            keyPrefix={`detail:${detailMessage.id}`}
+            onOpenDetail={openStickerPackDetail}
+          />
+        </>
+      })()}
       {!!detailMessage.createdRecordUids?.length && <section aria-label={tr('关联快记')}>
         <h4 style={styles.sender}>{tr('关联快记')}</h4>
         {detailMessage.createdRecordUids.map((uid, index) => <button type="button" key={uid} style={styles.retryButton} onClick={() => { void openLinkedRecord(uid) }}>{tr('查看关联快记')} {index + 1}</button>)}
