@@ -1,7 +1,8 @@
 import { PaperPlaneRight } from '@phosphor-icons/react/dist/icons/PaperPlaneRight'
 import { StopCircle } from '@phosphor-icons/react/dist/icons/StopCircle'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
+import { extractStickerPackLaunchRefs } from '../sticker-pack-contract.js'
 import type {
   ArkmeArkoAskResult,
   ArkmeArkoCancelResult,
@@ -40,6 +41,9 @@ import {
 } from './harness-home-handoff.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
+import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
+import { ArkmeStickerPackLaunchCard, createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
+import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import {
   ArkmeArkoThemePreviewCard,
   ArkmeThemeShareDialog,
@@ -325,6 +329,15 @@ export function ArkmeArkoThreadPane({
 
   const appearanceSnap = useArkmeAppearanceTheme(accountKey)
   const [shareThemeTarget, setShareThemeTarget] = useState<{ theme: AppearanceTheme; cardLayout?: MessageCardLayout }>()
+  const [stickerPackDetailTarget, setStickerPackDetailTarget] = useState<{ packId: string; packVersion?: string }>()
+  useEffect(() => { setStickerPackDetailTarget(undefined) }, [accountKey, sessionId])
+  const openStickerPackDetail = useCallback((packId: string, packVersion?: string) => {
+    setStickerPackDetailTarget({ packId, ...(packVersion ? { packVersion } : {}) })
+  }, [])
+  const stickerPackLinkRenderer = useMemo(
+    () => createStickerPackLinkRenderer(openStickerPackDetail),
+    [openStickerPackDetail],
+  )
   const [destination, setDestination] = useState<ArkoHomeDestination>('cloud')
   const [messages, setMessages] = useState<ThreadMessageItem[]>([])
   const [loading, setLoading] = useState(true)
@@ -722,6 +735,7 @@ export function ArkmeArkoThreadPane({
           const isUser = item.role === 'user'
           const previewKey = !isUser && item.messageId !== undefined ? `${String(sessionId)}:${String(item.messageId)}` : undefined
           const themePreview = previewKey ? appearanceSnap.previews[previewKey] : undefined
+          const stickerLaunchRefs = !isUser ? extractStickerPackLaunchRefs(item.text) : []
           return <div key={item.id} style={{ ...styles.row, ...(isUser ? styles.rowMe : {}) }}>
             {!isUser && <ArkmeArkoAvatar size={28} />}
             <div style={{ display: 'flex', flexDirection: 'column', maxWidth: '82%', alignItems: isUser ? 'flex-end' : 'flex-start' }}>
@@ -738,8 +752,14 @@ export function ArkmeArkoThreadPane({
                   ? <span style={{ whiteSpace: 'pre-wrap' }}>{item.text}</span>
                   : item.status === 'sending' && item.text.trim() === ''
                     ? <span style={{ color: arkmeTheme.tertiary }}>{tr('{v0} 正在处理中…', { v0: displayName })}</span>
-                    : <ArkmeMarkdownBody text={item.text} highlightMentions={false} textStyle={{ fontSize: 13.5, lineHeight: 1.62 }} />}
+                    : <ArkmeMarkdownBody text={item.text} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 13.5, lineHeight: 1.62 }} />}
               </div>
+              {stickerLaunchRefs.map(ref => <ArkmeStickerPackLaunchCard
+                key={`${item.id}:sticker:${ref.packId}:${ref.packVersion ?? ''}`}
+                packId={ref.packId}
+                {...(ref.packVersion === undefined ? {} : { packVersion: ref.packVersion })}
+                onOpenDetail={openStickerPackDetail}
+              />)}
               {themePreview && <ArkmeArkoThemePreviewCard
                 preview={themePreview}
                 onRetune={prompt => { setDraft(prompt) }}
@@ -799,6 +819,15 @@ export function ArkmeArkoThreadPane({
       theme={shareThemeTarget.theme}
       {...(shareThemeTarget.cardLayout ? { cardLayout: shareThemeTarget.cardLayout } : {})}
       onClose={() => { setShareThemeTarget(undefined) }}
+    />}
+    {stickerPackDetailTarget !== undefined && <ArkmeStickerDetailModal
+      packId={stickerPackDetailTarget.packId}
+      {...(stickerPackDetailTarget.packVersion === undefined ? {} : { packVersion: stickerPackDetailTarget.packVersion })}
+      onClose={() => { setStickerPackDetailTarget(undefined) }}
+      onLaunchWorkshop={context => {
+        setStickerPackDetailTarget(undefined)
+        arkmeStickerPackStore.openWorkshop(context)
+      }}
     />}
   </div>
 }

@@ -6,6 +6,7 @@ import { ArkmeComposerToolButton } from './ArkmeComposerToolButton.js'
 import { ArkmeComposerPlusIcon } from './ArkmeComposerToolIcon.js'
 import { ArkmeComposerSendButton } from './ArkmeComposerSendButton.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
+import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import { ArkmeComposerInputStats, useArkmeComposerInputTimePreference } from './ArkmeComposerInputStats.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr } from './locale.js'
@@ -45,7 +46,8 @@ export function ArkmePublishComposer({ value, onChange, disabled, actionDisabled
       <div style={arkmeConversationComposerLayout.tools}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
           <ArkmeComposerToolButton aria-label={tr('添加图片')} disabled={disabled} onClick={() => onAdd()}><ArkmeComposerPlusIcon /></ArkmeComposerToolButton>
-          <ArkmeEmojiPicker mode="text" accountKey={accountKey} scopeKey={`world:${accountKey}`} disabled={disabled}
+          <ArkmeEmojiPicker mode="text" stickerPacksEnabled accountKey={accountKey} scopeKey={`world:${accountKey}`} disabled={disabled}
+            onLaunchWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
             getCaretGeometry={() => editor.current?.getCaretGeometry()} getEditorGeometry={() => editor.current?.getEditorGeometry()} onSelect={emoji => insert(emoji.unicode)} />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>{identity}

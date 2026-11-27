@@ -3,6 +3,7 @@ import {
   buildStickerMetaWire,
   buildStickerUpgradeStarterPrompt,
   countUnicodeRunes,
+  extractStickerPackLaunchRefs,
   getStickerAnimationTierCostHint,
   getStickerAnimationTierLabel,
   getStickerAnimationTierMeta,
@@ -10,6 +11,7 @@ import {
   isUpgradeableStickerAnimationTier,
   isValidStickerCaption,
   normalizeStickerMeta,
+  parseStickerPackLaunchUrl,
   sanitizeStickerPackDetailResponse,
   sanitizeWorkshopLaunchPayload,
   STICKER_ANIMATION_TIERS,
@@ -921,5 +923,87 @@ describe('StickerPackService bridge & sanitization', () => {
       { parentPackId: 'stk-parent-03' },
       undefined,
     )
+  })
+})
+
+describe('parseStickerPackLaunchUrl & extractStickerPackLaunchRefs', () => {
+  it('parses valid arkme-sticker-pack://open/<pack_id> links with optional SemVer query', () => {
+    expect(parseStickerPackLaunchUrl('arkme-sticker-pack://open/stk-cat-01')).toEqual({
+      packId: 'stk-cat-01',
+      rawUrl: 'arkme-sticker-pack://open/stk-cat-01',
+    })
+    expect(parseStickerPackLaunchUrl('arkme-sticker-pack://open/stk_cat.02?v=1.2.3')).toEqual({
+      packId: 'stk_cat.02',
+      packVersion: '1.2.3',
+      rawUrl: 'arkme-sticker-pack://open/stk_cat.02?v=1.2.3',
+    })
+    expect(parseStickerPackLaunchUrl('ARKME-STICKER-PACK://OPEN/Abc123?version=2.0.0-rc.1+b42&from=arko')).toEqual({
+      packId: 'Abc123',
+      packVersion: '2.0.0-rc.1+b42',
+      rawUrl: 'arkme-sticker-pack://open/Abc123?v=2.0.0-rc.1%2Bb42',
+    })
+    expect(parseStickerPackLaunchUrl('  arkme-sticker-pack://open/stk-trailing/  ')).toEqual({
+      packId: 'stk-trailing',
+      rawUrl: 'arkme-sticker-pack://open/stk-trailing',
+    })
+  })
+
+  it('rejects malformed, out-of-range, traversal, or invalid-SemVer launch URLs', () => {
+    const invalidUrls = [
+      '',
+      'https://example.com/open/stk-cat-01',
+      'javascript:alert(1)',
+      'arkme-sticker-pack://close/stk-cat-01',
+      'arkme-sticker-pack://open/',
+      'arkme-sticker-pack://open///stk-cat-01',
+      'arkme-sticker-pack://open/ab',
+      `arkme-sticker-pack://open/${'a'.repeat(81)}`,
+      'arkme-sticker-pack://open/-leading-dash',
+      'arkme-sticker-pack://open/.leading-dot',
+      'arkme-sticker-pack://open/stk-cat-01/extra',
+      'arkme-sticker-pack://open/stk..cat',
+      'arkme-sticker-pack://open/stk%2Fcat',
+      'arkme-sticker-pack://user@open/stk-cat-01',
+      'arkme-sticker-pack://open:8080/stk-cat-01',
+      'arkme-sticker-pack://open/stk-cat-01?v=latest',
+      'arkme-sticker-pack://open/stk-cat-01?v=1.2',
+      'arkme-sticker-pack://open/stk-cat-01?v=01.2.3',
+      'arkme-sticker-pack://open/stk-cat-01?version=',
+      'arkme-sticker-pack://open/中文包',
+    ]
+    for (const candidate of invalidUrls) {
+      expect(parseStickerPackLaunchUrl(candidate), candidate).toBeUndefined()
+    }
+  })
+
+  it('extracts deduplicated launch refs from markdown links and bare text with punctuation and limit', () => {
+    const text = [
+      '你的表情包已经生成完成！',
+      '点击查看：[打工人橘猫](arkme-sticker-pack://open/stk-cat-01)',
+      '也可以直接打开 arkme-sticker-pack://open/stk-cat-01?v=1.1.0。',
+      '第二套：arkme-sticker-pack://open/stk-dog-02?version=2.0.0,',
+      '无效链接：arkme-sticker-pack://open/x?v=bad 和 arkme-sticker-pack://open/stk-cat-03?v=invalid。',
+      '第三套：<arkme-sticker-pack://open/stk-bear-03>.',
+    ].join('\n')
+
+    expect(extractStickerPackLaunchRefs(text)).toEqual([
+      {
+        packId: 'stk-cat-01',
+        packVersion: '1.1.0',
+        rawUrl: 'arkme-sticker-pack://open/stk-cat-01?v=1.1.0',
+      },
+      {
+        packId: 'stk-dog-02',
+        packVersion: '2.0.0',
+        rawUrl: 'arkme-sticker-pack://open/stk-dog-02?v=2.0.0',
+      },
+      {
+        packId: 'stk-bear-03',
+        rawUrl: 'arkme-sticker-pack://open/stk-bear-03',
+      },
+    ])
+
+    expect(extractStickerPackLaunchRefs(text, 2)).toHaveLength(2)
+    expect(extractStickerPackLaunchRefs(text, 0)).toEqual([])
   })
 })

@@ -9,6 +9,7 @@ import type {
 } from '../sticker-pack-contract.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
+import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
 import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
 import { ArkmeStickerMedia } from './ArkmeStickerMedia.js'
 import { arkmeStickerPackStore, useArkmeStickerPackStore } from './sticker-pack-store.js'
@@ -31,6 +32,9 @@ import type { ArkmeComposerCaretGeometry } from './ArkmeRichComposerInput.js'
 const favoriteStickerLoadAttemptTimeoutMs = 6_000
 const favoriteStickerLoadAttempts = 2
 const favoriteStickerRetryDelayMs = 400
+const pickerNoticeAutoDismissMs = 3_200
+
+export const UNSUPPORTED_STICKER_SEND_MESSAGE = '当前场景暂不支持发送贴纸表情，可在私聊或群聊中使用'
 
 function waitForFavoriteStickerRetry(signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve()
@@ -101,9 +105,9 @@ const styles: Record<string, CSSProperties> = {
     appearance: 'none', WebkitAppearance: 'none',
     background: 'transparent', color: 'var(--dsw-alias-label-secondary, #68707c)', cursor: 'pointer',
   },
-  panelShell: { position: 'fixed', zIndex: 110, width: 'min(476px, calc(100vw - 24px))' },
+  panelShell: { position: 'fixed', zIndex: 1220, width: 'min(476px, calc(100vw - 24px))' },
   panel: {
-    position: 'relative', width: '100%',
+    position: 'relative', width: '100%', display: 'flex', flexDirection: 'column',
     maxHeight: 'min(368px, calc(100vh - 120px))', overflow: 'hidden', padding: 0,
     boxSizing: 'border-box', border: '1px solid var(--dsw-alias-border-l1, #e7e9ec)', borderRadius: 12,
     background: 'var(--dsw-specific-input-major, #fff)', boxShadow: '0 12px 34px rgba(20, 24, 31, .16)',
@@ -140,8 +144,8 @@ const styles: Record<string, CSSProperties> = {
     position: 'absolute', left: '50%', bottom: -4, width: 8, height: 8,
     transform: 'translateX(-50%) rotate(45deg)', background: 'rgba(30, 30, 30, .92)',
   },
-  body: { maxHeight: 306, overflowY: 'auto', padding: '14px 16px 16px', boxSizing: 'border-box' },
-  favoriteBody: { height: 278, overflowY: 'auto', padding: '16px 20px', boxSizing: 'border-box' },
+  body: { flex: '1 1 auto', minHeight: 0, maxHeight: 306, overflowY: 'auto', padding: '14px 16px 16px', boxSizing: 'border-box' },
+  favoriteBody: { flex: '1 1 auto', minHeight: 0, height: 278, overflowY: 'auto', padding: '16px 20px', boxSizing: 'border-box' },
   favoriteGrid: { display: 'grid', gridTemplateColumns: 'repeat(5, 82px)', gap: 8, alignContent: 'start' },
   stickerTile: {
     position: 'relative', width: 82, height: 82, padding: 0, overflow: 'hidden', border: 0, borderRadius: 12,
@@ -162,6 +166,18 @@ const styles: Record<string, CSSProperties> = {
     height: 48, display: 'flex', alignItems: 'center', gap: 6, padding: '0 14px', borderTop: '1px solid var(--dsw-alias-border-l1, #eceef0)',
     overflowX: 'auto', scrollbarWidth: 'none',
   },
+  toolbarDivider: {
+    width: 1, height: 22, flex: 'none', background: 'var(--dsw-alias-border-l1, #e2e5ea)', margin: '0 2px',
+  },
+  pickerNotice: {
+    padding: '7px 14px',
+    borderTop: '1px solid var(--dsw-alias-border-l1, #eceef0)',
+    background: arkmeTheme.accentSoft,
+    color: arkmeTheme.text,
+    fontSize: 12,
+    lineHeight: '17px',
+    textAlign: 'center',
+  },
   tab: {
     width: 40, height: 38, flex: 'none', display: 'grid', placeItems: 'center', padding: 0, border: 0, borderRadius: 10,
     background: 'transparent', color: '#a8adb4', cursor: 'pointer', position: 'relative',
@@ -171,9 +187,14 @@ const styles: Record<string, CSSProperties> = {
     width: 24, height: 24, borderRadius: 6, display: 'grid', placeItems: 'center',
     background: arkmeTheme.subtle, color: arkmeTheme.secondary, fontSize: 11, fontWeight: 600,
   },
-  packBody: { height: 278, overflowY: 'auto', padding: '12px 16px 16px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 10 },
+  packBody: { flex: '1 1 auto', minHeight: 0, height: 278, overflowY: 'auto', padding: '12px 16px 16px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 10 },
   packHeaderRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  packHeaderLeft: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 },
   packTitle: { fontSize: 12.5, fontWeight: 600, color: arkmeTheme.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  packDetailBtn: {
+    border: 0, padding: '2px 6px', borderRadius: 6, background: 'transparent',
+    color: arkmeTheme.accent, fontSize: 12, fontWeight: 500, cursor: 'pointer', flex: 'none',
+  },
   packGrid: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8, alignContent: 'start' },
   packStickerTile: {
     position: 'relative', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4,
@@ -280,6 +301,11 @@ interface ArkmeEmojiPickerBaseProps {
   disabled: boolean
   accountKey?: string | undefined
   scopeKey: string | undefined
+  stickerPacksEnabled?: boolean
+  onOpenStickerMarket?: () => void
+  onOpenStickerDetail?: (packId: string, packVersion?: string) => void
+  onOpenAuthorProfile?: (author: StickerPackAuthorView) => void
+  onLaunchWorkshop?: (context: StickerWorkshopStarterContext) => void
   getCaretGeometry?: () => ArkmeComposerCaretGeometry | undefined
   getEditorGeometry?: () => ArkmeComposerCaretGeometry | undefined
   onBeforeToggle?: () => void
@@ -330,27 +356,19 @@ export type ArkmeEmojiPickerProps = ArkmeEmojiPickerBaseProps & ({
   mode: 'text'
   representation?: never
   sourceRef?: never
-  stickerPacksEnabled?: never
-  onOpenStickerMarket?: never
-  onOpenAuthorProfile?: never
-  onLaunchWorkshop?: never
   onUploadSticker?: never
   onStickerSent?: never
 } | {
   mode?: 'all'
   representation?: TeamRepresentationSelection | undefined
   sourceRef?: string
-  stickerPacksEnabled?: boolean
-  onOpenStickerMarket?: () => void
-  onOpenAuthorProfile?: (author: StickerPackAuthorView) => void
-  onLaunchWorkshop?: (context: StickerWorkshopStarterContext) => void
   onUploadSticker?: (file: File) => Promise<ArkmeUploadedAsset>
   onStickerSent?: (result: ArkmeSourceSendResult) => void | Promise<void>
 })
 
 type EmojiPickerTab = 'emoji' | 'favorite' | `pack:${string}`
 
-export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey, sourceRef, stickerPacksEnabled, onOpenStickerMarket, onOpenAuthorProfile, onLaunchWorkshop, representation, getCaretGeometry, getEditorGeometry, onBeforeToggle, onSelect, onUploadSticker, onStickerSent, onError }: ArkmeEmojiPickerProps) {
+export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey, sourceRef, stickerPacksEnabled, onOpenStickerMarket, onOpenStickerDetail, onOpenAuthorProfile, onLaunchWorkshop, representation, getCaretGeometry, getEditorGeometry, onBeforeToggle, onSelect, onUploadSticker, onStickerSent, onError }: ArkmeEmojiPickerProps) {
   useArkmeLocale()
   const hostRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLElement>(null)
@@ -364,6 +382,9 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
   const [subscriptionsLoaded, setSubscriptionsLoaded] = useState(false)
   const [hoveredPackStickerId, setHoveredPackStickerId] = useState('')
   const [marketOpen, setMarketOpen] = useState(false)
+  const [detailTarget, setDetailTarget] = useState<{ packId: string; packVersion?: string } | undefined>()
+  const [pickerNotice, setPickerNotice] = useState('')
+  const pickerNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>()
   const stickerPackStoreSnap = useArkmeStickerPackStore()
   const subscriptionsLoadAbortRef = useRef<AbortController>()
   const subscriptionsGenerationRef = useRef(0)
@@ -394,6 +415,11 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
 
   useEffect(() => {
     setHoveredPackStickerId('')
+    if (pickerNoticeTimerRef.current !== undefined) {
+      clearTimeout(pickerNoticeTimerRef.current)
+      pickerNoticeTimerRef.current = undefined
+    }
+    setPickerNotice('')
   }, [open, tab])
 
   useEffect(() => {
@@ -402,8 +428,9 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
+    const favoriteMenuSelector = `[data-arkme-action-menu][aria-label=${JSON.stringify(tr('收藏表情操作'))}]`
     const closeOnPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Element && event.target.closest('[data-arkme-action-menu][aria-label="收藏表情操作"]')) return
+      if (event.target instanceof Element && event.target.closest(favoriteMenuSelector)) return
       if (event.target instanceof Node
         && hostRef.current?.contains(event.target) !== true
         && panelRef.current?.contains(event.target) !== true) setOpen(false)
@@ -468,6 +495,10 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     disposedRef.current = false
     return () => {
       disposedRef.current = true
+      if (pickerNoticeTimerRef.current !== undefined) {
+        clearTimeout(pickerNoticeTimerRef.current)
+        pickerNoticeTimerRef.current = undefined
+      }
       stickerLoadAbortRef.current?.abort()
       subscriptionsLoadAbortRef.current?.abort()
       for (const item of pendingStickersRef.current) {
@@ -493,6 +524,8 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     stickerLoadAbortRef.current = undefined
     setOpen(false)
     setMarketOpen(false)
+    setDetailTarget(undefined)
+    setPickerNotice('')
     setStickers([])
     setLoadPhase('idle')
     setSubscribedPacks([])
@@ -581,7 +614,28 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     if (stickerLoadAbortRef.current === loadController) stickerLoadAbortRef.current = undefined
   }
 
-  const shouldLoadSubscriptions = mode === 'all' && stickerPacksEnabled !== false && (sourceRef !== undefined || stickerPacksEnabled === true)
+  const shouldLoadSubscriptions = stickerPacksEnabled !== false && (sourceRef !== undefined || stickerPacksEnabled === true || mode === 'text')
+
+  const showUnsupportedStickerNotice = () => {
+    if (pickerNoticeTimerRef.current !== undefined) clearTimeout(pickerNoticeTimerRef.current)
+    setPickerNotice(tr(UNSUPPORTED_STICKER_SEND_MESSAGE))
+    pickerNoticeTimerRef.current = setTimeout(() => {
+      pickerNoticeTimerRef.current = undefined
+      if (!disposedRef.current) setPickerNotice('')
+    }, pickerNoticeAutoDismissMs)
+  }
+
+  const openPackDetail = (packId: string, packVersion?: string) => {
+    setOpen(false)
+    if (onOpenStickerDetail !== undefined) {
+      onOpenStickerDetail(packId, packVersion)
+      return
+    }
+    setDetailTarget({
+      packId,
+      ...(packVersion === undefined || packVersion.trim() === '' ? {} : { packVersion: packVersion.trim() }),
+    })
+  }
 
   const loadSubscriptions = async () => {
     if (!shouldLoadSubscriptions) return
@@ -618,8 +672,8 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
   }
 
   useEffect(() => {
-    if (mode === 'all' && open && tab === 'favorite' && loadPhase === 'idle') void loadStickers()
-  }, [mode, open, tab, loadPhase])
+    if (open && tab === 'favorite' && loadPhase === 'idle') void loadStickers()
+  }, [open, tab, loadPhase])
 
   useEffect(() => {
     if (open && shouldLoadSubscriptions && !subscriptionsLoaded) void loadSubscriptions()
@@ -632,10 +686,10 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
   }, [stickerPackStoreSnap.subscriptionsRevision, shouldLoadSubscriptions])
 
   useEffect(() => {
-    if (stickerPackStoreSnap.favoritesRevision > 0 && mode === 'all' && loadPhase !== 'idle') {
+    if (stickerPackStoreSnap.favoritesRevision > 0 && loadPhase !== 'idle') {
       void loadStickers()
     }
-  }, [stickerPackStoreSnap.favoritesRevision, mode])
+  }, [stickerPackStoreSnap.favoritesRevision])
 
   const addFavoriteSticker = async (item: ArkmeFavoriteStickerAddInput) => {
     const result = await callArkme<ArkmeFavoriteStickerList>('favorite-stickers.add', { item })
@@ -807,7 +861,7 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
         data-arkme-emoji-panel-shell="true"
         data-placement={panelGeometry?.placement ?? 'above'}
       ><section ref={panelRef} role="dialog" aria-label={tr("表情选择器")} style={styles.panel} data-arkme-emoji-panel>
-      {mode === 'text' || tab === 'emoji' ? <div style={styles.body}>
+      {tab === 'emoji' ? <div style={styles.body}>
       {recentSaveError !== undefined && <div role="alert" style={styles.title}>{tr("最近表情保存未确认")}<button data-arkme-feedback="neutral" type="button" aria-label={tr("重试保存最近表情")} style={styles.retryButton} onClick={() => { recordRecent(recentSaveError) }}>{tr("重试保存")}</button>
       </div>}
       {recentPhase === 'loading'  && <div role="status" style={styles.title}>{tr("正在加载最近表情…")}</div>}
@@ -853,7 +907,11 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
               aria-label={available ? tr("发送{v0}", { v0: sticker.fileName }) : previewFailed ? tr("重试{v0}", { v0: sticker.fileName }) : !sendSupported ? `${sticker.fileName}仅聊天可发送` : tr("{v0}不可用", { v0: sticker.fileName })}
               aria-disabled={!available}
               title={available ? sticker.fileName : previewFailed ? '预览加载失败，点击重试' : !sendSupported ? '收藏表情仅支持私聊和群聊发送' : sticker.unavailableReason}
-              onClick={event => { if (previewFailed) retryPreview(sticker, event); else if (available) void sendSticker(sticker) }}
+              onClick={event => {
+                if (previewFailed) retryPreview(sticker, event)
+                else if (!sendSupported) showUnsupportedStickerNotice()
+                else if (available) void sendSticker(sticker)
+              }}
               onContextMenu={event => { showContextMenu(event, sticker.fileAssetUid, 'remote') }}
             >{sticker.mediaRef !== undefined && !previewFailed ? <img
                 key={`${sticker.mediaRef}:${String(previewRevision)}`}
@@ -880,7 +938,16 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
         if (activePack.availability_status === 'revoked') {
           return <div style={styles.packBody} data-arkme-sticker-pack-panel={activePack.pack_id} data-arkme-sticker-pack-status="revoked">
             <div style={styles.packHeaderRow}>
-              <span style={styles.packTitle}>{packName}</span>
+              <div style={styles.packHeaderLeft}>
+                <span style={styles.packTitle}>{packName}</span>
+                <button
+                  type="button"
+                  style={styles.packDetailBtn}
+                  data-arkme-sticker-pack-detail-trigger={activePack.pack_id}
+                  aria-label={tr('查看 {v0} 详情', { v0: packName })}
+                  onClick={() => { openPackDetail(activePack.pack_id, activePack.pack_version) }}
+                >{tr('详情 ›')}</button>
+              </div>
               <button type="button" style={styles.packActionBtn} onClick={() => { void removeSubscribedPack(activePack.pack_id) }}>{tr('移出表情栏')}</button>
             </div>
             <div role="status" style={styles.packBlockedBox} data-arkme-sticker-pack-revoked="true">
@@ -897,7 +964,16 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
           data-arkme-sticker-pack-status={activePack.availability_status}
         >
           <div style={styles.packHeaderRow}>
-            <span style={styles.packTitle}>{packName}</span>
+            <div style={styles.packHeaderLeft}>
+              <span style={styles.packTitle}>{packName}</span>
+              <button
+                type="button"
+                style={styles.packDetailBtn}
+                data-arkme-sticker-pack-detail-trigger={activePack.pack_id}
+                aria-label={tr('查看 {v0} 详情', { v0: packName })}
+                onClick={() => { openPackDetail(activePack.pack_id, activePack.pack_version) }}
+              >{tr('详情 ›')}</button>
+            </div>
             <button type="button" style={styles.packActionBtn} onClick={() => { void removeSubscribedPack(activePack.pack_id) }}>{tr('移出')}</button>
           </div>
           {isAuthorUnpublished && <div role="status" style={styles.packStatusNotice} data-arkme-sticker-pack-unpublished="true">
@@ -916,18 +992,25 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
                 disabled={isAuthorUnpublished}
                 aria-disabled={!canSendItem}
                 aria-label={isAuthorUnpublished ? tr('{v0}（作者已下架）', { v0: label }) : sourceRef === undefined ? `${label}仅聊天可发送` : tr('发送{v0}', { v0: label })}
-                title={isAuthorUnpublished ? tr('作者已下架') : sourceRef === undefined ? '表情包仅支持私聊和群聊发送' : label}
+                title={isAuthorUnpublished ? tr('作者已下架') : sourceRef === undefined ? tr(UNSUPPORTED_STICKER_SEND_MESSAGE) : label}
                 style={{
                   ...styles.packStickerTile,
                   opacity: isAuthorUnpublished ? 0.45 : 1,
-                  cursor: canSendItem ? 'pointer' : 'not-allowed',
+                  cursor: isAuthorUnpublished ? 'not-allowed' : 'pointer',
                 }}
                 data-arkme-pack-sticker-id={item.sticker_id}
                 onMouseEnter={() => { if (!isAuthorUnpublished) setHoveredPackStickerId(tileHoverKey) }}
                 onMouseLeave={() => { setHoveredPackStickerId(current => current === tileHoverKey ? '' : current) }}
                 onFocus={() => { if (!isAuthorUnpublished) setHoveredPackStickerId(tileHoverKey) }}
                 onBlur={() => { setHoveredPackStickerId(current => current === tileHoverKey ? '' : current) }}
-                onClick={() => { if (canSendItem) void sendPackSticker(activePack, item) }}
+                onClick={() => {
+                  if (isAuthorUnpublished) return
+                  if (sourceRef === undefined) {
+                    showUnsupportedStickerNotice()
+                    return
+                  }
+                  if (canSendItem) void sendPackSticker(activePack, item)
+                }}
               >
                 <ArkmeStickerMedia
                   isAnimated={item.is_animated}
@@ -950,7 +1033,10 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
           </div>
         </div>
       })()}
-      {mode === 'all' && <div style={styles.toolbar} role="tablist" aria-label={tr('表情分类')}>
+      {pickerNotice !== '' && <div role="status" style={styles.pickerNotice} data-arkme-emoji-picker-notice="true">
+        {pickerNotice}
+      </div>}
+      <div style={styles.toolbar} role="tablist" aria-label={tr('表情分类')}>
         <button
           data-arkme-feedback="neutral"
           data-arkme-sticker-market-trigger="true"
@@ -964,6 +1050,7 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
             else setMarketOpen(true)
           }}
         ><MarketPlusIcon /></button>
+        <span aria-hidden style={styles.toolbarDivider} />
         <button data-arkme-feedback="neutral" data-arkme-feedback-selected={tab === 'emoji'} type="button" role="tab" aria-selected={tab === 'emoji'} style={{ ...styles.tab, ...(tab === 'emoji' ? { background: arkmeTheme.accentSoft, color: arkmeTheme.text } : {}) }} aria-label={tr("默认表情")} title={tr("默认表情")} onClick={() => { setTab('emoji') }}><SmileIcon /></button>
         <button data-arkme-feedback="neutral" data-arkme-feedback-selected={tab === 'favorite'} type="button" role="tab" aria-selected={tab === 'favorite'} style={{ ...styles.tab, ...(tab === 'favorite' ? { background: arkmeTheme.accentSoft, color: arkmeTheme.text } : {}) }} aria-label={tr("收藏表情")} title={tr("收藏表情")} onClick={() => { setTab('favorite') }}><HeartIcon /></button>
         {subscribedPacks.map(pack => {
@@ -1005,8 +1092,10 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
               : <span aria-hidden style={styles.packTabFallback}>{pack.availability_status === 'revoked' ? '!' : initial}</span>}
           </button>
         })}
-      </div>}
-      {mode === 'all' && contextMenu !== undefined && <ArkmeActionMenu label={tr("收藏表情操作")}
+      </div>
+      {contextMenu !== undefined && <>
+        <style data-arkme-favorite-menu-layer="true">{`[role="menu"][data-arkme-action-menu="true"][aria-label=${JSON.stringify(tr("收藏表情操作"))}] { z-index: 1230; }`}</style>
+        <ArkmeActionMenu label={tr("收藏表情操作")}
         point={{ x: contextMenu.x, y: contextMenu.y }} onClose={() => setContextMenu(undefined)}
         actions={contextMenu.kind === 'remote' ? (() => {
           const sticker = stickers.find(item => item.fileAssetUid === contextMenu.stickerId)
@@ -1023,7 +1112,8 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
             pending.status === 'failed' && { id: 'retry', label: '重试', onSelect: () => { setContextMenu(undefined); void persistPendingSticker(pending) } },
             { id: 'delete', label: '删除', danger: true, onSelect: () => removePendingSticker(pending) },
           ]
-        })()} />}
+        })()} />
+      </>}
       </section><span
         aria-hidden
         data-arkme-emoji-panel-arrow="true"
@@ -1037,7 +1127,7 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
       /></div>
       return typeof document === 'undefined' ? shell : createPortal(shell, document.body)
     })()}
-    {mode === 'all' && marketOpen && <ArkmeStickerMarketModal
+    {marketOpen && <ArkmeStickerMarketModal
       onClose={() => { setMarketOpen(false) }}
       {...(onOpenAuthorProfile === undefined ? {} : { onOpenAuthorProfile })}
       {...(onLaunchWorkshop === undefined ? {} : {
@@ -1048,6 +1138,25 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
       })}
       onOpenInPicker={packId => {
         setMarketOpen(false)
+        setOpen(true)
+        setTab(`pack:${packId}`)
+        void loadSubscriptions()
+      }}
+      onSubscriptionChanged={() => { void loadSubscriptions() }}
+    />}
+    {detailTarget !== undefined && <ArkmeStickerDetailModal
+      packId={detailTarget.packId}
+      {...(detailTarget.packVersion === undefined ? {} : { packVersion: detailTarget.packVersion })}
+      onClose={() => { setDetailTarget(undefined) }}
+      {...(onOpenAuthorProfile === undefined ? {} : { onOpenAuthorProfile })}
+      {...(onLaunchWorkshop === undefined ? {} : {
+        onLaunchWorkshop: context => {
+          setDetailTarget(undefined)
+          onLaunchWorkshop(context)
+        },
+      })}
+      onOpenInPicker={packId => {
+        setDetailTarget(undefined)
         setOpen(true)
         setTab(`pack:${packId}`)
         void loadSubscriptions()

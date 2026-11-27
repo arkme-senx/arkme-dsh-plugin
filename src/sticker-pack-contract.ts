@@ -7,6 +7,108 @@ export const STICKER_META_MAX_CAPTION_RUNES = 24
 export const STICKER_META_MAX_CAPTION_BYTES = 96
 export const STICKER_PACK_PUBLIC_PROMPT_MAX_CHARS = 2000
 
+export const STICKER_PACK_LAUNCH_SCHEME = 'arkme-sticker-pack:'
+const STICKER_PACK_LAUNCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,79}$/u
+const STICKER_PACK_LAUNCH_SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u
+const STICKER_PACK_LAUNCH_CANDIDATE_PATTERN = /arkme-sticker-pack:\/\/open\/[^\s<>"'`()（）【】[\]，。！？；：、“”‘’]+/giu
+const STICKER_PACK_LAUNCH_TRAILING_PUNCT_PATTERN = /[.,!?;:]+$/u
+
+export interface StickerPackLaunchRef {
+  packId: string
+  packVersion?: string
+  rawUrl: string
+}
+
+export function parseStickerPackLaunchUrl(rawUrl: string): StickerPackLaunchRef | undefined {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+  if (trimmed === '' || !/^arkme-sticker-pack:\/\/open\//iu.test(trimmed)) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol.toLowerCase() !== STICKER_PACK_LAUNCH_SCHEME) return undefined
+  if (parsed.hostname.toLowerCase() !== 'open') return undefined
+  if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') return undefined
+
+  const rawPath = parsed.pathname.replace(/^\//u, '').replace(/\/$/u, '')
+  if (rawPath === '' || rawPath.includes('/') || rawPath.includes('..')) return undefined
+  if (!STICKER_PACK_LAUNCH_ID_PATTERN.test(rawPath)) return undefined
+
+  let hasVersionParam = false
+  let rawVersionValue: string | undefined
+  if (parsed.search.length > 1) {
+    let foundV: string | undefined
+    let foundVersion: string | undefined
+    for (const part of parsed.search.slice(1).split('&')) {
+      if (part === '') continue
+      const eqIdx = part.indexOf('=')
+      const rawKey = eqIdx === -1 ? part : part.slice(0, eqIdx)
+      const rawVal = eqIdx === -1 ? '' : part.slice(eqIdx + 1)
+      let key: string
+      let val: string
+      try {
+        key = decodeURIComponent(rawKey)
+        val = decodeURIComponent(rawVal)
+      } catch {
+        return undefined
+      }
+      if (key === 'v' && foundV === undefined) foundV = val
+      else if (key === 'version' && foundVersion === undefined) foundVersion = val
+    }
+    if (foundV !== undefined) {
+      hasVersionParam = true
+      rawVersionValue = foundV
+    } else if (foundVersion !== undefined) {
+      hasVersionParam = true
+      rawVersionValue = foundVersion
+    }
+  }
+
+  let packVersion: string | undefined
+  if (hasVersionParam) {
+    const versionParam = rawVersionValue?.trim() ?? ''
+    if (versionParam === '' || utf8ByteLength(versionParam) > STICKER_META_MAX_PACK_VERSION_BYTES) return undefined
+    if (!STICKER_PACK_LAUNCH_SEMVER_PATTERN.test(versionParam)) return undefined
+    packVersion = versionParam
+  }
+
+  const canonicalUrl = `arkme-sticker-pack://open/${rawPath}${packVersion === undefined ? '' : `?v=${encodeURIComponent(packVersion)}`}`
+  return {
+    packId: rawPath,
+    ...(packVersion === undefined ? {} : { packVersion }),
+    rawUrl: canonicalUrl,
+  }
+}
+
+export function extractStickerPackLaunchRefs(text: string, limit = 4): StickerPackLaunchRef[] {
+  if (typeof text !== 'string' || text === '') return []
+  const maxRefs = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 4
+  if (maxRefs === 0) return []
+
+  const results: StickerPackLaunchRef[] = []
+  const indexByPackId = new Map<string, number>()
+
+  for (const match of text.matchAll(STICKER_PACK_LAUNCH_CANDIDATE_PATTERN)) {
+    const candidate = match[0].replace(STICKER_PACK_LAUNCH_TRAILING_PUNCT_PATTERN, '')
+    const parsed = parseStickerPackLaunchUrl(candidate)
+    if (parsed === undefined) continue
+    const existingIndex = indexByPackId.get(parsed.packId)
+    if (existingIndex !== undefined) {
+      if (results[existingIndex]!.packVersion === undefined && parsed.packVersion !== undefined) {
+        results[existingIndex] = parsed
+      }
+      continue
+    }
+    if (results.length >= maxRefs) continue
+    indexByPackId.set(parsed.packId, results.length)
+    results.push(parsed)
+  }
+
+  return results
+}
+
 const utf8Encoder = new TextEncoder()
 
 export function countUnicodeRunes(value: string): number {

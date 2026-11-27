@@ -1,14 +1,46 @@
 import { tr, useArkmeLocale } from './locale.js'
-import { Children, isValidElement, useMemo, type CSSProperties, type ReactNode } from 'react'
-import Markdown, { type Components } from 'react-markdown'
+import { Children, Fragment, isValidElement, useMemo, type CSSProperties, type ReactNode } from 'react'
+import Markdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkBreaks from 'remark-breaks'
 import { arkmeLiteralMarkdownNodes, arkmeMarkdownBusinessNodes } from '../markdown.js'
+import { parseStickerPackLaunchUrl } from '../sticker-pack-contract.js'
 import {
   ArkmeRichText, ArkmeMentionText, copyArkmeRichText, type ArkmeMentionClickHandler, type ArkmeMentionClickPredicate,
 } from './ArkmeRichText.js'
 import type { ArkmeLinkRenderer } from './ArkmeLinkText.js'
 import type { ArkmeTimelineMentionTarget } from '../types.js'
+
+const bareStickerLaunchPattern = /arkme-sticker-pack:\/\/open\/[^\s<>"'`()（）【】[\]，。！？；：、“”‘’]+/giu
+const bareStickerTrailingPunctPattern = /[.,!?;:]+$/u
+
+function arkmeMarkdownUrlTransform(url: string): string {
+  const stickerRef = parseStickerPackLaunchUrl(url)
+  if (stickerRef !== undefined) return stickerRef.rawUrl
+  return defaultUrlTransform(url)
+}
+
+function splitBareStickerPackLinks(text: string): Array<
+  | { kind: 'text'; text: string }
+  | { kind: 'sticker-link'; text: string; href: string }
+> {
+  if (!text.toLowerCase().includes('arkme-sticker-pack://')) {
+    return [{ kind: 'text', text }]
+  }
+  const runs: Array<{ kind: 'text'; text: string } | { kind: 'sticker-link'; text: string; href: string }> = []
+  let cursor = 0
+  for (const match of text.matchAll(bareStickerLaunchPattern)) {
+    const start = match.index
+    const candidate = match[0].replace(bareStickerTrailingPunctPattern, '')
+    const parsed = parseStickerPackLaunchUrl(candidate)
+    if (parsed === undefined) continue
+    if (start > cursor) runs.push({ kind: 'text', text: text.slice(cursor, start) })
+    runs.push({ kind: 'sticker-link', text: candidate, href: parsed.rawUrl })
+    cursor = start + candidate.length
+  }
+  if (cursor < text.length) runs.push({ kind: 'text', text: text.slice(cursor) })
+  return runs.length === 0 ? [{ kind: 'text', text }] : runs
+}
 
 function markdownLinkLabel(children: ReactNode): string {
   return Children.toArray(children).map(child => {
@@ -60,16 +92,30 @@ export function ArkmeMarkdownBody({ text, highlightMentions = true, renderLink, 
   // Keep component types and unchanged Markdown stable across unrelated parent
   // updates. Recreating paragraph functions remounts the reader's DOM/selection.
   const components = useMemo<Components>(() => {
-    const rich = (children: ReactNode) => Children.map(children, child => typeof child === 'string'
-      ? <ArkmeRichText
-        text={child}
-        highlightMentions={highlightMentions}
-        highlightTags={false}
-        linkLabelMode="raw"
-        {...(renderLink === undefined ? {} : { renderLink })}
-        {...(onMentionClick === undefined ? {} : { onMentionClick })}
-        {...(isMentionClickable === undefined ? {} : { isMentionClickable })}
-      /> : child)
+    const renderRichText = (value: string) => <ArkmeRichText
+      text={value}
+      highlightMentions={highlightMentions}
+      highlightTags={false}
+      linkLabelMode="raw"
+      {...(renderLink === undefined ? {} : { renderLink })}
+      {...(onMentionClick === undefined ? {} : { onMentionClick })}
+      {...(isMentionClickable === undefined ? {} : { isMentionClickable })}
+    />
+    const rich = (children: ReactNode) => Children.map(children, child => {
+      if (typeof child !== 'string') return child
+      if (renderLink === undefined || !child.toLowerCase().includes('arkme-sticker-pack://')) {
+        return renderRichText(child)
+      }
+      const runs = splitBareStickerPackLinks(child)
+      if (runs.length === 1 && runs[0]?.kind === 'text') return renderRichText(child)
+      return runs.map((run, index) => {
+        if (run.kind === 'sticker-link') {
+          const custom = renderLink({ href: run.href, text: run.text })
+          if (custom !== undefined) return <Fragment key={`sticker-link:${String(index)}:${run.href}`}>{custom}</Fragment>
+        }
+        return <Fragment key={`text:${String(index)}`}>{renderRichText(run.text)}</Fragment>
+      })
+    })
     return {
       span: ({ children, node }) => {
         const ref = node?.properties['dataArkmeImageRef'] ?? node?.properties['data-arkme-image-ref']
@@ -102,12 +148,16 @@ export function ArkmeMarkdownBody({ text, highlightMentions = true, renderLink, 
       a: ({ children, href }) => {
         if (!href) return <span>{children}</span>
         const label = markdownLinkLabel(children)
-        return renderLink?.({ href, text: label || href }) ?? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
+        const custom = renderLink?.({ href, text: label || href })
+        if (custom !== undefined) return custom
+        if (parseStickerPackLaunchUrl(href) !== undefined) return <span>{children}</span>
+        return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
       },
       input: ({ checked }) => <input type="checkbox" checked={Boolean(checked)} disabled aria-label={checked ? tr("已完成") : '未完成'} />,
     }
   }, [highlightMentions, renderLink, onMentionClick, isMentionClickable, renderImage, mentionTargets, readMentionMembers, locale])
   const body = useMemo(() => <Markdown
+    urlTransform={arkmeMarkdownUrlTransform}
     remarkPlugins={[remarkGfm, remarkBreaks, [arkmeMarkdownBusinessNodes, mentionTargets === undefined ? {} : { mentions: mentionTargets }], [arkmeLiteralMarkdownNodes, { articleImages: Boolean(renderImage), localArticleImages }]]}
     components={components}>{text}</Markdown>, [text, components, mentionTargets, renderImage, localArticleImages])
   return <div style={{ minWidth: 0, maxWidth: '100%', overflow: 'hidden' }} data-arkme-text-format="markdown" onCopy={copyArkmeRichText}>

@@ -73,6 +73,10 @@ import { ArkmeComposerInfoRow } from './ArkmeComposerInfoRow.js'
 import { focusArkmeComposerFromClick, restoreArkmeComposerFocus } from './composer-focus.js'
 import { ArkmeDocumentComposerInput, type ArkmeDocumentComposerHandle } from './ArkmeDocumentComposerInput.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
+import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
+import { ArkmeStickerPackLaunchCard, createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
+import { arkmeStickerPackStore } from './sticker-pack-store.js'
+import { extractStickerPackLaunchRefs } from '../sticker-pack-contract.js'
 import { ArkmeComposerToolButton } from './ArkmeComposerToolButton.js'
 import { ArkmeComposerPlusIcon } from './ArkmeComposerToolIcon.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
@@ -828,9 +832,20 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const addButtonRef = useRef<HTMLButtonElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const hasDraftContent = draft.trim() !== '' || draftSnapshot.attachments.length > 0
-  useEffect(() => { setAddMenuOpen(false) }, [accountKey])
+  useEffect(() => {
+    setAddMenuOpen(false)
+    setStickerPackDetailTarget(undefined)
+  }, [accountKey])
   const appearanceSnap = useArkmeAppearanceTheme(accountKey)
   const [shareThemeTarget, setShareThemeTarget] = useState<{ theme: AppearanceTheme; cardLayout?: MessageCardLayout }>()
+  const [stickerPackDetailTarget, setStickerPackDetailTarget] = useState<{ packId: string; packVersion?: string }>()
+  const openStickerPackDetail = useCallback((packId: string, packVersion?: string) => {
+    setStickerPackDetailTarget({ packId, ...(packVersion ? { packVersion } : {}) })
+  }, [])
+  const stickerPackLinkRenderer = useMemo(
+    () => createStickerPackLinkRenderer(openStickerPackDetail),
+    [openStickerPackDetail],
+  )
   const [notice, setNotice] = useState('')
   const [activeRun, setActiveRun] = useState<ActiveArkoRun>()
   const [pendingTurn, setPendingTurn] = useState<ArkmeArkoPendingTurn>()
@@ -2016,9 +2031,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         <ArkmeEmojiPicker
           key={accountKey}
           mode="text"
+          stickerPacksEnabled
           disabled={inputDisabled || messageActions.selecting}
           accountKey={accountKey}
           scopeKey={composerDraftKey}
+          onLaunchWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
           getCaretGeometry={() => textareaRef.current?.getCaretGeometry()}
           getEditorGeometry={() => textareaRef.current?.getEditorGeometry()}
           onBeforeToggle={() => { textareaRef.current?.captureSelection() }}
@@ -2333,11 +2350,17 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                 }}>
                   <ArkoMessageImages {...(item.contentBlocks === undefined ? {} : { blocks: item.contentBlocks })} />
                   {item.text !== '' && <ArkmeSelectableMessageText text={item.text} target={messageActions.selecting ? undefined : arkoMessageMarkTarget(item, markSourceRef)} style={{ minWidth: 0, maxWidth: '100%' }}>
-                    {item.role === 'assistant' ? <div data-arkme-message-text-flow="true"><ArkmeMarkdownBody text={item.text} highlightMentions={false} textStyle={{ fontSize: 14, lineHeight: 1.62 }} /></div>
+                    {item.role === 'assistant' ? <div data-arkme-message-text-flow="true"><ArkmeMarkdownBody text={item.text} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 14, lineHeight: 1.62 }} /></div>
                       : <p data-arkme-plain-text style={styles.text}><ArkmeRichText text={item.text} linkLabelMode="raw" highlightMentions={false} /></p>}
                   </ArkmeSelectableMessageText>}
                   {item.createdAtMillis !== undefined && <ArkmeMessageTimestamp at={item.createdAtMillis} />}
                 </div>}
+                {item.role === 'assistant' && extractStickerPackLaunchRefs(item.text).map(ref => <ArkmeStickerPackLaunchCard
+                  key={`${item.id}:sticker:${ref.packId}:${ref.packVersion ?? ''}`}
+                  packId={ref.packId}
+                  {...(ref.packVersion === undefined ? {} : { packVersion: ref.packVersion })}
+                  onOpenDetail={openStickerPackDetail}
+                />)}
                 {item.role === 'assistant' && (() => {
                   const previewKey = item.sessionId !== undefined && item.messageId !== undefined
                     ? `${String(item.sessionId)}:${String(item.messageId)}`
@@ -2408,9 +2431,15 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {detailMessage.orderAtMillis !== undefined && detailMessage.orderAtMillis !== detailMessage.createdAtMillis && <p style={styles.detailMeta}>{tr('日历定位时间')}：{formatArkmeDateTime(detailMessage.orderAtMillis, arkmeIntlLocale())}</p>}
       <ArkoMessageImages {...(detailMessage.contentBlocks === undefined ? {} : { blocks: detailMessage.contentBlocks })} />
       <ArkmeSelectableMessageText text={detailMessage.text} target={arkoMessageMarkTarget(detailMessage, markSourceRef)}>
-      {detailMessage.role === 'assistant' ? <ArkmeMarkdownBody text={detailMessage.text || (detailMessage.status === 'sending' ? '等待回复' : '暂无消息内容')} highlightMentions={false} textStyle={{ fontSize: 14, lineHeight: 1.7 }} />
+      {detailMessage.role === 'assistant' ? <ArkmeMarkdownBody text={detailMessage.text || (detailMessage.status === 'sending' ? '等待回复' : '暂无消息内容')} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 14, lineHeight: 1.7 }} />
         : <p style={styles.detailText}><ArkmeRichText text={detailMessage.text} linkLabelMode="raw" highlightMentions={false} /></p>}
       </ArkmeSelectableMessageText>
+      {detailMessage.role === 'assistant' && extractStickerPackLaunchRefs(detailMessage.text).map(ref => <ArkmeStickerPackLaunchCard
+        key={`detail:${detailMessage.id}:sticker:${ref.packId}:${ref.packVersion ?? ''}`}
+        packId={ref.packId}
+        {...(ref.packVersion === undefined ? {} : { packVersion: ref.packVersion })}
+        onOpenDetail={openStickerPackDetail}
+      />)}
       {!!detailMessage.createdRecordUids?.length && <section aria-label={tr('关联快记')}>
         <h4 style={styles.sender}>{tr('关联快记')}</h4>
         {detailMessage.createdRecordUids.map((uid, index) => <button type="button" key={uid} style={styles.retryButton} onClick={() => { void openLinkedRecord(uid) }}>{tr('查看关联快记')} {index + 1}</button>)}
@@ -2454,6 +2483,15 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       theme={shareThemeTarget.theme}
       {...(shareThemeTarget.cardLayout ? { cardLayout: shareThemeTarget.cardLayout } : {})}
       onClose={() => { setShareThemeTarget(undefined) }}
+    />}
+    {stickerPackDetailTarget !== undefined && <ArkmeStickerDetailModal
+      packId={stickerPackDetailTarget.packId}
+      {...(stickerPackDetailTarget.packVersion === undefined ? {} : { packVersion: stickerPackDetailTarget.packVersion })}
+      onClose={() => { setStickerPackDetailTarget(undefined) }}
+      onLaunchWorkshop={context => {
+        setStickerPackDetailTarget(undefined)
+        arkmeStickerPackStore.openWorkshop(context)
+      }}
     />}
     {modelAnchor !== null && <ArkoModelMenu
       anchor={modelAnchor} catalog={catalog} busy={selectingModel} error={modelError}

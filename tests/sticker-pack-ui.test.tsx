@@ -5,12 +5,20 @@ import type {
   StickerPackMarketListResponse,
   StickerPackSubscriptionsListResponse,
 } from '../src/sticker-pack-contract.js'
-import { ArkmeEmojiPicker } from '../src/client/ArkmeEmojiPicker.js'
+import { ArkmeEmojiPicker, UNSUPPORTED_STICKER_SEND_MESSAGE } from '../src/client/ArkmeEmojiPicker.js'
+import { ArkmeMarkdownBody } from '../src/client/ArkmeMarkdownBody.js'
 import { ArkmeMessageContent } from '../src/client/ArkmeRichContent.js'
 import { ArkmeStickerDetailModal } from '../src/client/ArkmeStickerDetailModal.js'
 import { ArkmeStickerKeywordSuggestBar } from '../src/client/ArkmeStickerKeywordSuggestBar.js'
 import { ArkmeStickerMarketModal } from '../src/client/ArkmeStickerMarketModal.js'
+import {
+  ArkmeStickerPackLaunchCard,
+  createStickerPackLinkRenderer,
+} from '../src/client/ArkmeStickerPackLaunchCard.js'
+import { ArkmeArkoThreadPane } from '../src/client/ArkmeArkoThreadPane.js'
+import { ArkmePublishComposer } from '../src/client/ArkmePublishComposer.js'
 import { ArkmeWorldContent } from '../src/client/ArkmeWorldSurface.js'
+import { arkmeAuthStore } from '../src/client/auth-store.js'
 import {
   ArkmeStickerMedia,
   resolveStickerMediaState,
@@ -2238,5 +2246,885 @@ describe('M3-C: World sticker pack modal, bidirectional lineage, and keyword sug
 
     expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-derivative-card': 'stk-stale-ghost' })).toHaveLength(0)
     expect(renderer!.root.findByProps({ 'data-arkme-sticker-derivative-card': 'stk-root-child' })).toBeDefined()
+  })
+})
+
+describe('P0 UI Closure: 3-tab market modal, Arko launch card, and unified emoji picker', () => {
+  it('supports 发现市场 styleTag + empty CTA, 已添加 reorder/detail/remove, and 我的创作 list/pagination/refresh', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+    let authorCalls = 0
+    const myPackPage1 = {
+      items: [
+        {
+          pack_id: 'stk-mine-draft',
+          version: '1.0.0',
+          draft_version: '1.1.0',
+          draft_review_status: 'pending_review',
+          name: '我的公开草稿猫',
+          visibility: 'public',
+          status: 'active',
+          pack_mode: 'mixed',
+          sticker_count: 8,
+          cover_thumb_url: 'https://cdn.example.com/mine-cover.webp',
+          preview_thumbs: [
+            {
+              sticker_id: 'm1',
+              caption: '加油',
+              is_animated: true,
+              thumb_url: 'https://cdn.example.com/m1-thumb.webp',
+              preview_url: 'https://cdn.example.com/m1.webp',
+              file_asset_uid: 'asset_m1',
+            },
+          ],
+          subscriber_count: 25,
+          is_subscribed: true,
+        },
+        {
+          pack_id: 'stk-mine-priv',
+          version: '1.0.0',
+          name: '我的私有小狗',
+          visibility: 'private',
+          status: 'active',
+          pack_mode: 'static',
+          sticker_count: 4,
+          preview_thumbs: [],
+          subscriber_count: 1,
+          is_subscribed: false,
+        },
+      ],
+      next_cursor: 'cursor-page-2',
+      has_more: true,
+    }
+    const myPackPage2 = {
+      items: [
+        {
+          pack_id: 'stk-mine-p2',
+          version: '1.0.0',
+          name: '第二页创作',
+          visibility: 'private',
+          status: 'active',
+          pack_mode: 'static',
+          sticker_count: 6,
+          preview_thumbs: [],
+          subscriber_count: 0,
+          is_subscribed: false,
+        },
+      ],
+      has_more: false,
+    }
+
+    const onLaunchWorkshop = vi.fn()
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.market.list') {
+        if (params?.style_tag === '像素风') return { items: [], has_more: false }
+        return { items: [sampleSubscriptions.items[0]!.summary!], has_more: false }
+      }
+      if (operation === 'sticker-packs.subscriptions.list') return sampleSubscriptions
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        return { revision: 9, is_subscribed: params?.action === 'add', subscriber_count: 10 }
+      }
+      if (operation === 'sticker-packs.author.list') {
+        authorCalls += 1
+        return params?.cursor === 'cursor-page-2' ? myPackPage2 : myPackPage1
+      }
+      if (operation === 'sticker-packs.detail') {
+        return { ...fullPackDetail, pack_id: String(params?.pack_id ?? 'stk-cat-ok'), is_author: true }
+      }
+      if (operation === 'sticker-packs.derivatives.list') {
+        return { parentPackId: String(params?.parentPackId ?? ''), items: [], hasMore: false, totalCount: 0 }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal onClose={() => undefined} onLaunchWorkshop={onLaunchWorkshop} />)
+    })
+
+    // Tab counts populate on mount
+    expect(renderer!.root.findByProps({ 'data-arkme-market-tab': 'subscribed' }).props.children).toBe('已添加 (3)')
+    expect(renderer!.root.findByProps({ 'data-arkme-market-tab': 'mine' }).props.children).toBe('我的创作 (2)')
+
+    // Discover styleTag filter & empty CTA ("✨ 做一套")
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-style-tag': '像素风' }).props.onClick()
+    })
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.market.list', expect.objectContaining({
+      style_tag: '像素风',
+    }), expect.any(AbortSignal))
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-empty-create': 'true' }).props.onClick()
+    })
+    expect(onLaunchWorkshop).toHaveBeenCalledTimes(1)
+
+    // Switch to 已添加 tab: verify status badges, reorder, detail, and remove
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-tab': 'subscribed' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-status': 'author_unpublished' }).props.children).toBe('作者已下架')
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-status': 'revoked' }).props.children).toBe('已违规下线')
+
+    // Move first pack down -> reorder mutate with swapped order
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-move-down': 'stk-cat-ok' }).props.onClick()
+    })
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.subscriptions.mutate', {
+      action: 'reorder',
+      ordered_pack_ids: ['stk-unpublished', 'stk-cat-ok', 'stk-revoked'],
+    })
+
+    // Move it back up
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-move-up': 'stk-cat-ok' }).props.onClick()
+    })
+    expect(callArkme).toHaveBeenLastCalledWith('sticker-packs.subscriptions.mutate', {
+      action: 'reorder',
+      ordered_pack_ids: ['stk-cat-ok', 'stk-unpublished', 'stk-revoked'],
+    })
+
+    // Remove a subscribed pack -> updates badge count to (2)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-remove': 'stk-revoked' }).props.onClick()
+    })
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.subscriptions.mutate', {
+      action: 'remove',
+      pack_id: 'stk-revoked',
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-subscribed-pack': 'stk-revoked' })).toHaveLength(0)
+
+    // Switch to 我的创作 tab: verify badges, pagination, detail modal open & close refresh
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-tab': 'mine' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-my-pack-visibility': 'public' }).props.children).toBe('已公开')
+    expect(renderer!.root.findByProps({ 'data-arkme-my-pack-visibility': 'private' }).props.children).toBe('私有')
+    expect(renderer!.root.findByProps({ 'data-arkme-my-pack-draft': '1.1.0' }).props.children).toContain('草稿 v1.1.0')
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-my-packs-load-more': 'true' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-my-pack': 'stk-mine-p2' })).toBeDefined()
+
+    // Open detail from 我的创作 and close -> triggers author list refresh
+    const callsBeforeDetail = authorCalls
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-my-pack-open': 'stk-mine-draft' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-detail-modal': 'true' })).toBeDefined()
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '关闭表情详情' }).props.onClick()
+    })
+    expect(authorCalls).toBeGreaterThan(callsBeforeDetail)
+  })
+
+  it('renders empty states in 已添加 and 我的创作 tabs with working CTAs', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+    const onLaunchWorkshop = vi.fn()
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (operation === 'sticker-packs.subscriptions.list') return { revision: 1, items: [] }
+      if (operation === 'sticker-packs.author.list') return { items: [], has_more: false }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal initialTab="subscribed" onClose={() => undefined} onLaunchWorkshop={onLaunchWorkshop} />)
+    })
+
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-empty': 'true' })).toBeDefined()
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-goto-discover': 'true' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-market-tab': 'discover' }).props['aria-selected']).toBe(true)
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-tab': 'mine' }).props.onClick()
+    })
+    const createBtn = renderer!.root.findByProps({ 'data-arkme-my-packs-empty-create': 'true' })
+    expect(createBtn.props.children).toBe('✨ 创作第一套表情包')
+    await act(async () => { createBtn.props.onClick() })
+    expect(onLaunchWorkshop).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not loop retries when 已添加 tab fails to load and recovers on explicit retry', async () => {
+    let subCalls = 0
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (operation === 'sticker-packs.subscriptions.list') {
+        subCalls += 1
+        if (subCalls <= 2) throw new Error('subscriptions offline')
+        return sampleSubscriptions
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal initialTab="discover" onClose={() => undefined} />)
+    })
+    // Silent prefetch on discover failed -> no error banner on discover
+    expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
+
+    // Switch to 已添加 -> single foreground attempt fails cleanly without looping
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-market-tab': 'subscribed' }).props.onClick()
+    })
+    expect(subCalls).toBe(2)
+    expect(renderer!.root.findByProps({ role: 'alert' })).toBeDefined()
+
+    // Explicit retry succeeds
+    await act(async () => {
+      renderer!.root.findByProps({ role: 'alert' }).findByType('button').props.onClick()
+    })
+    expect(subCalls).toBe(3)
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-pack': 'stk-cat-ok' })).toBeDefined()
+  })
+
+  it('renders unified multi-tab ArkmeEmojiPicker in mode="text" with Option B feedback and pack header 详情 ›', async () => {
+    const onOpenStickerDetail = vi.fn()
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'sticker-packs.subscriptions.list') return sampleSubscriptions
+      if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (operation === 'sticker-packs.detail') return fullPackDetail
+      if (operation === 'sticker-packs.derivatives.list') return { parentPackId: 'stk-cat-ok', items: [], hasMore: false, totalCount: 0 }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeEmojiPicker
+        mode="text"
+        stickerPacksEnabled
+        disabled={false}
+        scopeKey="arko:1"
+        onSelect={() => undefined}
+        onOpenStickerDetail={onOpenStickerDetail}
+      />)
+    })
+
+    await act(async () => { renderer!.root.findByProps({ 'aria-label': '选择表情' }).props.onClick() })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-market-trigger': 'true' })).toBeDefined()
+    expect(renderer!.root.findByProps({ 'aria-label': '默认表情' })).toBeDefined()
+    expect(renderer!.root.findByProps({ 'aria-label': '收藏表情' })).toBeDefined()
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-pack-tab': 'stk-cat-ok' })).toBeDefined()
+
+    // Clicking a pack sticker in non-chat mode shows Option B inline notice and never sends
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-pack-tab': 'stk-cat-ok' }).props.onClick() })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-pack-sticker-id': 'item_01' }).props.onClick() })
+    expect(callArkme).not.toHaveBeenCalledWith('sticker-packs.send', expect.anything())
+    expect(renderer!.root.findByProps({ 'data-arkme-emoji-picker-notice': 'true' }).props.children)
+      .toBe(UNSUPPORTED_STICKER_SEND_MESSAGE)
+
+    // Clicking pack header "详情 ›" closes picker and calls onOpenStickerDetail
+    const detailBtn = renderer!.root.findByProps({ 'data-arkme-sticker-pack-detail-trigger': 'stk-cat-ok' })
+    expect(detailBtn.props.children).toBe('详情 ›')
+    await act(async () => { detailBtn.props.onClick() })
+    expect(onOpenStickerDetail).toHaveBeenCalledWith('stk-cat-ok', '1.0.0')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-emoji-panel': true })).toHaveLength(0)
+
+    // Without custom onOpenStickerDetail, built-in ArkmeStickerDetailModal opens directly
+    await act(async () => { renderer!.unmount() })
+    renderer = undefined
+    await act(async () => {
+      renderer = create(<ArkmeEmojiPicker
+        mode="text"
+        stickerPacksEnabled
+        disabled={false}
+        scopeKey="world:1"
+        onSelect={() => undefined}
+      />)
+    })
+    await act(async () => { renderer!.root.findByProps({ 'aria-label': '选择表情' }).props.onClick() })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-pack-tab': 'stk-cat-ok' }).props.onClick() })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-pack-detail-trigger': 'stk-cat-ok' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-detail-modal': 'true' })).toBeDefined()
+
+    // Clicking "+" in mode="text" opens ArkmeStickerMarketModal directly
+    await act(async () => { renderer!.root.findByProps({ 'aria-label': '关闭表情详情' }).props.onClick() })
+    await act(async () => { renderer!.root.findByProps({ 'aria-label': '选择表情' }).props.onClick() })
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-market-trigger': 'true' }).props.onClick() })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-market-modal': 'true' })).toBeDefined()
+  })
+
+  it('wires ArkmePublishComposer unified emoji picker to open market and detail modals cleanly', async () => {
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'emoji.recent.list') return []
+      if (operation === 'sticker-packs.subscriptions.list') return sampleSubscriptions
+      if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (operation === 'sticker-packs.detail') return fullPackDetail
+      if (operation === 'sticker-packs.derivatives.list') return { parentPackId: 'stk-cat-ok', items: [], hasMore: false, totalCount: 0 }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmePublishComposer
+        value=""
+        onChange={() => undefined}
+        disabled={false}
+        canPublish={false}
+        onPublish={() => undefined}
+        onAdd={() => undefined}
+        identity={<span>我</span>}
+        destination="世界"
+        accountKey="test:20002"
+      />)
+    })
+
+    await act(async () => { renderer!.root.findByProps({ 'aria-label': '选择表情' }).props.onClick() })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-market-trigger': 'true' })).toBeDefined()
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-pack-tab': 'stk-cat-ok' })).toBeDefined()
+    await act(async () => { renderer!.root.findByProps({ 'data-arkme-sticker-market-trigger': 'true' }).props.onClick() })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-market-modal': 'true' })).toBeDefined()
+  })
+
+  it('renders ArkmeStickerPackLaunchCard across viewer/author-private/author-draft/error states and intercepts markdown links', async () => {
+    const onOpenDetail = vi.fn()
+    let failFirst = true
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        if (failFirst) {
+          failFirst = false
+          throw new Error('network error')
+        }
+        if (params?.pack_id === 'stk-draft') {
+          return {
+            ...fullPackDetail,
+            pack_id: 'stk-draft',
+            is_author: true,
+            visibility: 'public',
+            draft_version: '1.1.0',
+            draft_review_status: 'none',
+          }
+        }
+        if (params?.pack_id === 'stk-priv') {
+          return {
+            ...fullPackDetail,
+            pack_id: 'stk-priv',
+            is_author: true,
+            visibility: 'private',
+            is_subscribed: false,
+          }
+        }
+        return { ...fullPackDetail, is_author: false, is_subscribed: false }
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        return { revision: 12, is_subscribed: params?.action === 'add', subscriber_count: 129 }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    // 1. Error fallback -> retry -> ready (author private)
+    await act(async () => {
+      renderer = create(<ArkmeStickerPackLaunchCard packId="stk-priv" packVersion="1.0.0" onOpenDetail={onOpenDetail} />)
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-priv' }).props['data-state']).toBe('error')
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-retry': 'stk-priv' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-priv' }).props['data-state']).toBe('ready')
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-primary': 'stk-priv' }).props.children).toBe('查看详情 / 上架市场')
+
+    // Primary opens detail
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-primary': 'stk-priv' }).props.onClick()
+    })
+    expect(onOpenDetail).toHaveBeenCalledWith('stk-priv', '1.0.0')
+
+    // Secondary toggles subscription
+    const subBtn = () => renderer!.root.findByProps({ 'data-arkme-sticker-launch-subscribe': 'stk-priv' })
+    expect(subBtn().props.children).toBe('添加到表情栏')
+    await act(async () => { subBtn().props.onClick() })
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.subscriptions.mutate', {
+      action: 'add',
+      pack_id: 'stk-priv',
+    })
+    expect(subBtn().props.children).toBe('已添加')
+
+    // 2. Author draft CTA label
+    await act(async () => {
+      renderer!.update(<ArkmeStickerPackLaunchCard packId="stk-draft" packVersion="1.1.0" onOpenDetail={onOpenDetail} />)
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-primary': 'stk-draft' }).props.children).toBe('预览草稿 / 提审')
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-badge': 'draft' }).props.children).toContain('草稿 v1.1.0')
+
+    // 3. Markdown link & bare URL interception via ArkmeMarkdownBody + createStickerPackLinkRenderer
+    await act(async () => { renderer!.unmount() })
+    renderer = undefined
+    const onLinkOpen = vi.fn()
+    const linkRenderer = createStickerPackLinkRenderer(onLinkOpen)
+    await act(async () => {
+      renderer = create(<ArkmeMarkdownBody
+        text={'完成啦！[查看橘猫套包](arkme-sticker-pack://open/stk-cat-01?v=1.0.0) 或直接打开 arkme-sticker-pack://open/stk-cat-02'}
+        highlightMentions={false}
+        renderLink={linkRenderer}
+      />)
+    })
+    // No external <a> navigating away for arkme-sticker-pack:// links
+    expect(renderer!.root.findAllByType('a')).toHaveLength(0)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-link': 'stk-cat-01' }).props.onClick({
+        preventDefault: () => undefined,
+        stopPropagation: () => undefined,
+      })
+    })
+    expect(onLinkOpen).toHaveBeenCalledWith('stk-cat-01', '1.0.0')
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-link': 'stk-cat-02' }).props.onClick({
+        preventDefault: () => undefined,
+        stopPropagation: () => undefined,
+      })
+    })
+    expect(onLinkOpen).toHaveBeenCalledWith('stk-cat-02', undefined)
+  })
+
+  it('renders native ArkmeStickerPackLaunchCard inside ArkmeArkoThreadPane and opens detail modal on click', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'arko.messages') {
+        return {
+          items: [{
+            messageId: 701,
+            sessionId: 9001,
+            role: 'assistant',
+            text: '表情包做好了！[立即查看](arkme-sticker-pack://open/stk-cat-ok?v=1.0.0)',
+            reasoning: '',
+            status: 1,
+            createdAtMillis: 1795675200000,
+            createdRecordUids: [],
+          }],
+        }
+      }
+      if (operation === 'sticker-packs.detail') return fullPackDetail
+      if (operation === 'sticker-packs.derivatives.list') return { parentPackId: 'stk-cat-ok', items: [], hasMore: false, totalCount: 0 }
+      if (operation === 'arko.workrooms.list' || operation === 'arko.conversations') return { items: [], hasMore: false }
+      return {}
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeArkoThreadPane sessionId={9001} title="表情包工坊" embeddedSplit />)
+    })
+
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' })).toBeDefined()
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-primary': 'stk-cat-ok' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-detail-modal': 'true' })).toBeDefined()
+  })
+
+  it('preserves interleaved concurrent removes and blocks reorder while removing in 已添加 tab (Codex F2 regression)', async () => {
+    let resolveRemoveA!: (value: unknown) => void
+    let resolveRemoveB!: (value: unknown) => void
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (operation === 'sticker-packs.subscriptions.list') return sampleSubscriptions
+      if (operation === 'sticker-packs.subscriptions.mutate' && params?.action === 'remove') {
+        if (params.pack_id === 'stk-cat-ok') {
+          return await new Promise(resolve => { resolveRemoveA = resolve })
+        }
+        if (params.pack_id === 'stk-unpublished') {
+          return await new Promise(resolve => { resolveRemoveB = resolve })
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal initialTab="subscribed" onClose={() => undefined} />)
+    })
+
+    // Start removing pack A, then concurrently start removing pack B before A completes
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-remove': 'stk-cat-ok' }).props.onClick()
+    })
+    // Reorder buttons must be disabled while any remove is in-flight
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-move-up': 'stk-revoked' }).props.disabled).toBe(true)
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-remove': 'stk-unpublished' }).props.onClick()
+    })
+
+    const revBefore = arkmeStickerPackStore.getSnapshot().subscriptionsRevision
+    // Resolve A first, then B (interleaved completion)
+    await act(async () => {
+      resolveRemoveA({ revision: 11, is_subscribed: false, subscriber_count: 87 })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-subscribed-pack': 'stk-cat-ok' })).toHaveLength(0)
+
+    await act(async () => {
+      resolveRemoveB({ revision: 12, is_subscribed: false, subscriber_count: 11 })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-subscribed-pack': 'stk-unpublished' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-subscribed-pack': 'stk-revoked' })).toHaveLength(1)
+    expect(arkmeStickerPackStore.getSnapshot().subscriptionsRevision).toBe(revBefore + 2)
+  })
+
+  it('keeps concurrent launch-card subscribe mutations consistent across sibling notifications (Codex F3 regression)', async () => {
+    let resolveSubA!: (value: unknown) => void
+    let resolveSubB!: (value: unknown) => void
+    const subscribedOnServer = new Set<string>()
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.detail') {
+        const id = String(params?.pack_id ?? '')
+        return {
+          ...fullPackDetail,
+          pack_id: id,
+          is_subscribed: subscribedOnServer.has(id),
+        }
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        const id = String(params?.pack_id ?? '')
+        if (id === 'stk-card-a') {
+          return await new Promise(resolve => { resolveSubA = resolve })
+        }
+        if (id === 'stk-card-b') {
+          return await new Promise(resolve => { resolveSubB = resolve })
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<>
+        <ArkmeStickerPackLaunchCard packId="stk-card-a" onOpenDetail={() => undefined} />
+        <ArkmeStickerPackLaunchCard packId="stk-card-b" onOpenDetail={() => undefined} />
+      </>)
+    })
+
+    // Click subscribe on both cards concurrently
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-subscribe': 'stk-card-a' }).props.onClick()
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-subscribe': 'stk-card-b' }).props.onClick()
+    })
+
+    // A completes first and broadcasts subscriptionsRevision while B is still in-flight
+    subscribedOnServer.add('stk-card-a')
+    await act(async () => {
+      resolveSubA({ revision: 21, is_subscribed: true, subscriber_count: 129 })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-subscribe': 'stk-card-a' }).props.children).toBe('已添加')
+
+    const revAfterA = arkmeStickerPackStore.getSnapshot().subscriptionsRevision
+    // Now B completes: must NOT be dropped and must update B to 已添加 & notify store
+    subscribedOnServer.add('stk-card-b')
+    await act(async () => {
+      resolveSubB({ revision: 22, is_subscribed: true, subscriber_count: 130 })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-subscribe': 'stk-card-b' }).props.children).toBe('已添加')
+    expect(arkmeStickerPackStore.getSnapshot().subscriptionsRevision).toBe(revAfterA + 1)
+  })
+
+  it('transitions to error with retry if initial launch-card load is superseded by a failing background refresh (Codex F4 regression)', async () => {
+    let callCount = 0
+    let rejectReplacement!: (error: Error) => void
+    callArkme.mockImplementation(async (operation: string, _params?: unknown, signal?: AbortSignal) => {
+      if (operation !== 'sticker-packs.detail') throw new Error(`unexpected operation: ${operation}`)
+      callCount += 1
+      if (callCount === 1) {
+        return await new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+        })
+      }
+      if (callCount === 2) {
+        return await new Promise((_resolve, reject) => { rejectReplacement = reject })
+      }
+      return fullPackDetail
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerPackLaunchCard packId="stk-cat-ok" onOpenDetail={() => undefined} />)
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' }).props['data-state']).toBe('loading')
+
+    // Trigger external subscriptions notification before first detail load resolves
+    await act(async () => {
+      arkmeStickerPackStore.notifySubscriptionsChanged()
+    })
+    // Replacement fetch fails -> must transition cleanly to error state with retry button
+    await act(async () => {
+      rejectReplacement(new Error('backend temporary failure'))
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' }).props['data-state']).toBe('error')
+
+    // Clicking retry recovers cleanly
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-retry': 'stk-cat-ok' }).props.onClick()
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' }).props['data-state']).toBe('ready')
+  })
+
+  it('clears subscribedLoading when removing the last item aborts an in-flight refresh (Codex R2-F1 regression)', async () => {
+    let subCalls = 0
+    const singleSub = {
+      revision: 1,
+      items: [sampleSubscriptions.items[0]!],
+    }
+    callArkme.mockImplementation(async (operation: string, _params?: unknown, signal?: AbortSignal) => {
+      if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (operation === 'sticker-packs.subscriptions.list') {
+        subCalls += 1
+        if (subCalls === 1) return singleSub
+        // Second call (triggered by external subscriptionsRevision) stays pending until aborted
+        return await new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+        })
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        return { revision: 2, is_subscribed: false, subscriber_count: 87 }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal initialTab="subscribed" onClose={() => undefined} />)
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-pack': 'stk-cat-ok' })).toBeDefined()
+
+    // External notification kicks off a foreground refresh (sets subscribedLoading = true)
+    await act(async () => {
+      arkmeStickerPackStore.notifySubscriptionsChanged()
+    })
+
+    // While that refresh is still in-flight, remove the last remaining item
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-remove': 'stk-cat-ok' }).props.onClick()
+    })
+
+    // Must render empty state cleanly — NOT stuck on loading spinner
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-empty': 'true' })).toBeDefined()
+    expect(renderer!.root.findAllByProps({ role: 'status' })).toHaveLength(0)
+  })
+
+  it('replays skipped subscription sync after a failed mutate on a duplicate launch card (Codex R2-F2 regression)', async () => {
+    let resolveCardA!: (value: unknown) => void
+    let rejectCardB!: (error: Error) => void
+    let mutateCalls = 0
+    let serverSubscribed = false
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'sticker-packs.detail') {
+        return { ...fullPackDetail, pack_id: 'stk-dup', is_subscribed: serverSubscribed }
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        mutateCalls += 1
+        if (mutateCalls === 1) return await new Promise(resolve => { resolveCardA = resolve })
+        return await new Promise((_resolve, reject) => { rejectCardB = reject })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<>
+        <ArkmeStickerPackLaunchCard packId="stk-dup" onOpenDetail={() => undefined} />
+        <ArkmeStickerPackLaunchCard packId="stk-dup" onOpenDetail={() => undefined} />
+      </>)
+    })
+
+    const subBtns = () => renderer!.root.findAllByProps({ 'data-arkme-sticker-launch-subscribe': 'stk-dup' })
+    expect(subBtns()).toHaveLength(2)
+
+    // Both cards initiate subscribe concurrently
+    await act(async () => {
+      subBtns()[0]!.props.onClick()
+      subBtns()[1]!.props.onClick()
+    })
+
+    // Card A succeeds first & broadcasts while Card B is still busy
+    serverSubscribed = true
+    await act(async () => {
+      resolveCardA({ revision: 30, is_subscribed: true, subscriber_count: 129 })
+      await Promise.resolve()
+    })
+    expect(subBtns()[0]!.props.children).toBe('已添加')
+
+    // Card B fails -> must replay skipped sync and catch up to serverSubscribed === true
+    await act(async () => {
+      rejectCardB(new Error('duplicate subscribe conflict'))
+      await Promise.resolve()
+    })
+    expect(subBtns()[1]!.props.children).toBe('已添加')
+  })
+
+  it('replays aborted external subscription refresh after local remove finishes (Codex R3-F1 regression)', async () => {
+    let subCalls = 0
+    const packA = sampleSubscriptions.items[0]!
+    const packB = sampleSubscriptions.items[1]!
+    callArkme.mockImplementation(async (operation: string, _params?: unknown, signal?: AbortSignal) => {
+      if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (operation === 'sticker-packs.subscriptions.list') {
+        subCalls += 1
+        if (subCalls === 1) return { revision: 1, items: [packA] }
+        if (subCalls === 2) {
+          // External refresh triggered when B is added externally; stays pending until local remove A aborts it
+          return await new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+          })
+        }
+        // Final replay fetch after A removed returns { packB }
+        return { revision: 3, items: [packB] }
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        return { revision: 3, is_subscribed: false, subscriber_count: 87 }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal initialTab="subscribed" onClose={() => undefined} />)
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-pack': packA.pack_id })).toBeDefined()
+
+    // External add of B triggers refresh #2 (pending)
+    await act(async () => {
+      arkmeStickerPackStore.notifySubscriptionsChanged()
+    })
+
+    // Local remove of A aborts refresh #2; after remove commits, modal MUST replay refresh #3 to include B
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-remove': packA.pack_id }).props.onClick()
+    })
+    expect(subCalls).toBe(3)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-subscribed-pack': packA.pack_id })).toHaveLength(0)
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-pack': packB.pack_id })).toBeDefined()
+  })
+
+  it('replays external removal received while an earlier add response is delayed on launch card (Codex R3-F2 regression)', async () => {
+    let resolveDelayedAdd!: (value: unknown) => void
+    let serverSubscribed = false
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'sticker-packs.detail') {
+        return { ...fullPackDetail, pack_id: 'stk-race', is_subscribed: serverSubscribed }
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        return await new Promise(resolve => { resolveDelayedAdd = resolve })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerPackLaunchCard packId="stk-race" onOpenDetail={() => undefined} />)
+    })
+    const subBtn = () => renderer!.root.findByProps({ 'data-arkme-sticker-launch-subscribe': 'stk-race' })
+    expect(subBtn().props.children).toBe('添加到表情栏')
+
+    // Start delayed add from the card
+    await act(async () => { subBtn().props.onClick() })
+
+    // Meanwhile, detail modal completes a newer removal on the server and broadcasts
+    serverSubscribed = false
+    await act(async () => {
+      arkmeStickerPackStore.notifySubscriptionsChanged()
+    })
+
+    // Now the earlier delayed add response arrives; card MUST replay sync in finally and converge to server state (false)
+    await act(async () => {
+      resolveDelayedAdd({ revision: 40, is_subscribed: true, subscriber_count: 129 })
+      await Promise.resolve()
+    })
+    expect(subBtn().props.children).toBe('添加到表情栏')
+  })
+
+  it('replays sync when detail modal re-adds a pack while an earlier remove response is still delayed (Codex R4-F1 regression)', async () => {
+    let resolveDelayedRemove!: (value: unknown) => void
+    const packA = sampleSubscriptions.items[0]!
+    let serverHasA = true
+    let subListCalls = 0
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (operation === 'sticker-packs.subscriptions.list') {
+        subListCalls += 1
+        return { revision: subListCalls, items: serverHasA ? [packA] : [] }
+      }
+      if (operation === 'sticker-packs.detail') {
+        return { ...fullPackDetail, pack_id: packA.pack_id, is_subscribed: serverHasA }
+      }
+      if (operation === 'sticker-packs.derivatives.list') {
+        return { parentPackId: packA.pack_id, items: [], hasMore: false, totalCount: 0 }
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        if (params?.action === 'remove') {
+          serverHasA = false
+          return await new Promise(resolve => { resolveDelayedRemove = resolve })
+        }
+        if (params?.action === 'add') {
+          serverHasA = true
+          return { revision: 51, is_subscribed: true, subscriber_count: 88 }
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerMarketModal initialTab="subscribed" onClose={() => undefined} />)
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-pack': packA.pack_id })).toBeDefined()
+
+    // 1. Start delayed remove of A from 已添加 tab
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-remove': packA.pack_id }).props.onClick()
+    })
+
+    // 2. While remove is still in-flight, user opens A's detail modal and re-adds A (triggers onSubscriptionChanged)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-subscribed-detail': packA.pack_id }).props.onClick()
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-subscribe-btn': 'true' }).props.onClick()
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '关闭表情详情' }).props.onClick()
+    })
+
+    // 3. Delayed earlier remove response arrives -> modal MUST replay refresh and restore A from server truth
+    await act(async () => {
+      resolveDelayedRemove({ revision: 50, is_subscribed: false, subscriber_count: 87 })
+      await Promise.resolve()
+    })
+    expect(subListCalls).toBeGreaterThanOrEqual(2)
+    expect(renderer!.root.findByProps({ 'data-arkme-subscribed-pack': packA.pack_id })).toBeDefined()
+  })
+
+  it('replays sync when an author-revision refresh runs during a delayed subscribe response on launch card (Codex R4-F2 regression)', async () => {
+    let resolveDelayedAdd!: (value: unknown) => void
+    let serverSubscribed = false
+    let detailCalls = 0
+    callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'sticker-packs.detail') {
+        detailCalls += 1
+        return { ...fullPackDetail, pack_id: 'stk-author-race', is_subscribed: serverSubscribed }
+      }
+      if (operation === 'sticker-packs.subscriptions.mutate') {
+        return await new Promise(resolve => { resolveDelayedAdd = resolve })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeStickerPackLaunchCard packId="stk-author-race" onOpenDetail={() => undefined} />)
+    })
+    const subBtn = () => renderer!.root.findByProps({ 'data-arkme-sticker-launch-subscribe': 'stk-author-race' })
+    expect(subBtn().props.children).toBe('添加到表情栏')
+
+    // 1. Start delayed add from the card
+    await act(async () => { subBtn().props.onClick() })
+
+    // 2. External removal + visibility.update broadcasts both subscriptionsRevision and authorPacksRevision,
+    // triggering a mid-flight detail refresh that reads serverSubscribed === false
+    serverSubscribed = false
+    await act(async () => {
+      arkmeStickerPackStore.notifySubscriptionsChanged()
+      arkmeStickerPackStore.notifyAuthorPacksChanged()
+    })
+    expect(detailCalls).toBe(2)
+
+    // 3. Delayed add response arrives -> must NOT leave card stuck at 已添加; must replay detail refresh
+    await act(async () => {
+      resolveDelayedAdd({ revision: 60, is_subscribed: true, subscriber_count: 129 })
+      await Promise.resolve()
+    })
+    expect(detailCalls).toBe(3)
+    expect(subBtn().props.children).toBe('添加到表情栏')
   })
 })

@@ -284,6 +284,7 @@ import { ArkmeWideConversation } from './ArkmeWideConversation.js'
 import { useConversationResizeAnchor } from './conversation-resize-anchor.js'
 import { useResizableNoteDetail } from './use-resizable-note-detail.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
+import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
 import { ArkmeStickerKeywordSuggestBar } from './ArkmeStickerKeywordSuggestBar.js'
 import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
 import { ArkmeStickerWorkshopSheet } from './ArkmeStickerWorkshopSheet.js'
@@ -10958,6 +10959,15 @@ export function ArkmeSurface({
       onClose={() => { arkmeStickerPackStore.closeMarket() }}
       onLaunchWorkshop={context => {
         arkmeStickerPackStore.closeMarket()
+        arkmeStickerPackStore.openWorkshop(context)
+      }}
+    />}
+    {stickerPackUiState.detailTarget !== undefined && <ArkmeStickerDetailModal
+      packId={stickerPackUiState.detailTarget.packId}
+      {...(stickerPackUiState.detailTarget.packVersion === undefined ? {} : { packVersion: stickerPackUiState.detailTarget.packVersion })}
+      onClose={() => { arkmeStickerPackStore.closeDetail() }}
+      onLaunchWorkshop={context => {
+        arkmeStickerPackStore.closeDetail()
         arkmeStickerPackStore.openWorkshop(context)
       }}
     />}
