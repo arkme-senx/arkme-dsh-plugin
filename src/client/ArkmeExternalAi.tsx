@@ -351,7 +351,21 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         }
       })
       setConfirm(undefined)
-      if (!result?.localCleanupFailed) {
+      if (result?.registryPersistFailed && result?.displacedRevokePending) {
+        setError(tr('已撤销当前密钥，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。'), { consoleRecoveryLink: true })
+      } else if (result?.registryPersistFailed) {
+        setError(tr('服务端密钥已撤销，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+      } else if (result?.displacedRevokePending) {
+        const refreshed = await load(undefined, { force: true })
+        if (controller.signal.aborted || !mountedRef.current) return
+        if (refreshed?.pendingRevokes && refreshed.pendingRevokes.length > 0) {
+          setError(tr('已撤销当前密钥，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。'))
+        } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+          setError(tr('已撤销当前密钥，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。'), { consoleRecoveryLink: true })
+        } else if (!result?.localCleanupFailed) {
+          setFeedback(tr('已解除连接。'))
+        }
+      } else if (!result?.localCleanupFailed) {
         setFeedback(tr('已解除连接。'))
       }
     } catch {
@@ -390,6 +404,9 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
           }
         })
+        if (result.registryPersistFailed) {
+          setError(tr('未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+        }
       } else {
         setPage(previous => {
           if (!previous) return previous
@@ -400,7 +417,23 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
           }
         })
-        setFeedback(tr('已清理本机配置文件中的失效授权。'))
+        const refreshed = await load(undefined, { force: true })
+        if (controller.signal.aborted || !mountedRef.current) return
+        if (result?.registryPersistFailed && result?.displacedRevokePending) {
+          setError(tr('已清理本机配置，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。'), { consoleRecoveryLink: true })
+        } else if (result?.registryPersistFailed) {
+          setError(tr('已清理本机配置，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+        } else if (result?.displacedRevokePending) {
+          if (refreshed?.pendingRevokes && refreshed.pendingRevokes.length > 0) {
+            setError(tr('已清理本机配置，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。'))
+          } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+            setError(tr('已清理本机配置，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。'), { consoleRecoveryLink: true })
+          } else {
+            setFeedback(tr('已清理本机配置文件中的失效授权。'))
+          }
+        } else {
+          setFeedback(tr('已清理本机配置文件中的失效授权。'))
+        }
       }
     } catch {
       if (!controller.signal.aborted) setError(tr('暂时无法重试本机配置清理，请检查文件权限后再试。'))
@@ -439,10 +472,23 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         }
       })
       // Refresh authoritative grant/pending state so any displaced replaced key revoked or flagged pending-delete
-      // during manual retry immediately converges in the UI.
-      await load(undefined, { force: true })
+      // during manual retry immediately converges in the UI, while surfacing explicit registry persistence failures
+      // directly instead of relying solely on the next bounded auto-reconcile pass.
+      const refreshed = await load(undefined, { force: true })
       if (controller.signal.aborted || !mountedRef.current) return
-      if (!result?.localCleanupFailed) {
+      if (result?.registryPersistFailed && result?.displacedRevokePending) {
+        setError(tr('已撤销当前密钥，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。'), { consoleRecoveryLink: true })
+      } else if (result?.registryPersistFailed) {
+        setError(tr('服务端密钥已撤销，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+      } else if (result?.displacedRevokePending) {
+        if (refreshed?.pendingRevokes && refreshed.pendingRevokes.length > 0) {
+          setError(tr('已撤销当前密钥，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。'))
+        } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+          setError(tr('已撤销当前密钥，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。'), { consoleRecoveryLink: true })
+        } else if (!result?.localCleanupFailed) {
+          setFeedback(tr('已撤销待处理密钥。'))
+        }
+      } else if (!result?.localCleanupFailed) {
         setFeedback(tr('已撤销待处理密钥。'))
       }
     } catch {

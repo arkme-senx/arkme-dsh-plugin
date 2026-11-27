@@ -29,6 +29,8 @@ export interface ExternalAiRevokeResult {
   revoked: true
   localCleanupFailed?: boolean
   cleanupTarget?: 'claude-code' | 'antigravity'
+  registryPersistFailed?: boolean
+  displacedRevokePending?: boolean
 }
 export interface ExternalAiPendingOAuthRequest {
   nickname: string

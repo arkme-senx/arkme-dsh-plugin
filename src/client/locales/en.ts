@@ -57,6 +57,15 @@ Today 内置「即我」连接器仅支持正式环境，非正式环境请使�
 待撤销密钥|Revoke pending
 重试撤销密钥|Retry revoking key
 已撤销待处理密钥。|Pending key revoked.
+已撤销当前密钥，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。|Current key revoked, but revocation of the replaced key could not be confirmed and the local registry could not be updated. Check the Developer Console and delete any extra key manually.
+服务端密钥已撤销，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。|The server key was revoked, but the local authorization registry could not be updated. Check file permissions and reopen this dialog, or verify in the Developer Console.
+已撤销当前密钥，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。|Current key revoked, but revocation of the replaced key is still pending. Retry revoking it below or delete it manually in the Developer Console.
+已撤销当前密钥，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。|Current key revoked, but revocation of the replaced key could not be confirmed. Check the Developer Console and delete it manually if needed.
+未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。|Could not update the local authorization registry. Check file permissions and reopen this dialog, or verify in the Developer Console.
+已清理本机配置，但被替换的旧密钥未能确认撤销且本机登记写入失败。请前往开发者控制台检查并手动删除多余密钥。|Local config cleaned up, but revocation of the replaced key could not be confirmed and the local registry could not be updated. Check the Developer Console and delete any extra key manually.
+已清理本机配置，但未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。|Local config cleaned up, but the local authorization registry could not be updated. Check file permissions and reopen this dialog, or verify in the Developer Console.
+已清理本机配置，但被替换的旧密钥尚未确认撤销。请在下方继续重试撤销或前往开发者控制台手动删除。|Local config cleaned up, but revocation of the replaced key is still pending. Retry revoking it below or delete it manually in the Developer Console.
+已清理本机配置，但暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。|Local config cleaned up, but revocation of the replaced key could not be confirmed. Check the Developer Console and delete it manually if needed.
 暂时无法撤销该密钥，请稍后重试或前往开发者控制台手动删除。|Could not revoke this key right now. Retry shortly or delete it manually in the Developer Console.
 存在尚未确认撤销的专属连接密钥，请立即重试撤销或前往开发者控制台手动删除。|A dedicated key could not be confirmed revoked. Retry revoking it now or delete it manually in the Developer Console.
 已生成并复制 Today AI 专属密钥，并已打开 Today 凭据窗口。直接粘贴并点击「连接」即可完成。|Generated and copied your Today AI key and opened Today's credentials window. Paste and click Connect to finish.

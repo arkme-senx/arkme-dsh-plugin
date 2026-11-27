@@ -1335,7 +1335,10 @@ describe('external AI authorization surfaces', () => {
       expect.objectContaining({ id: `apikey:${crashedTodayId}`, target: 'today' }),
     ])
     failDelete = false
-    await expect(service.revokeGrant('prod:42', `apikey:${crashedTodayId}`)).resolves.toEqual({ revoked: true })
+    await expect(service.revokeGrant('prod:42', `apikey:${crashedTodayId}`)).resolves.toEqual({
+      revoked: true,
+      registryPersistFailed: true,
+    })
     expect(deletedIds).toContain(crashedTodayId)
     failRegistryWrites = false
     files.delete('/state/external-ai-today-owned-keys.json')
@@ -1401,7 +1404,10 @@ describe('external AI authorization surfaces', () => {
       deletedIds.push(kid)
       return Response.json({ code: 200, data: {} })
     }
-    await expect(zeroBudgetService.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({ revoked: true })
+    await expect(zeroBudgetService.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({
+      revoked: true,
+      displacedRevokePending: true,
+    })
     expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([
       expect.objectContaining({ keyId: oldDisplacedId, status: 'pending-delete' }),
     ])
@@ -1411,5 +1417,101 @@ describe('external AI authorization surfaces', () => {
       expect.objectContaining({ id: `apikey:${oldDisplacedId}`, target: 'antigravity' }),
     ])
     deleteHook = undefined
+
+    // R4-F01: When local config is temporarily unreadable during manual revoke of a crashed reconnect record,
+    // replacesKeyId MUST be preserved on pending-local-cleanup; once readable again, BOTH reconcilePendingLocalCleanups
+    // (via listGrants) AND manual retry revoke MUST clean newCrashedId AND revoke displaced oldDisplacedId!
+    let failLocalConfigRead = false
+    let failLocalRegistryWrite = false
+    const r4Service = new ExternalAiService(runtime as never, accountScope as never, displacedFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => {
+        if (failLocalConfigRead && filePath === '/home/.gemini/config/mcp_config.json') {
+          throw new ArkmePluginError('external-ai-config-io', 'config temporarily unreadable', false, 500)
+        }
+        return files.get(filePath) ?? null
+      },
+      writeTextFileAtomic: (filePath, content) => {
+        if (failLocalRegistryWrite && filePath === '/state/external-ai-owned-keys.json') {
+          throw new ArkmePluginError('external-ai-config-io', 'registry read-only', false, 500)
+        }
+        files.set(filePath, content)
+      },
+      ownerPid: 20001,
+      isPidAlive: () => false,
+      autoReconcileMaxDeletes: 2,
+    })
+
+    // (a) Unreadable config during manual revoke -> preserves replacesKeyId -> readable later -> listGrants auto-reconciles oldDisplacedId
+    setupDisplacedCrash()
+    await zeroBudgetService.listGrants('prod:42')
+    failLocalConfigRead = true
+    deletedIds.length = 0
+    await expect(r4Service.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({
+      revoked: true,
+      localCleanupFailed: true,
+      cleanupTarget: 'antigravity',
+    })
+    expect(deletedIds).toEqual([newCrashedId])
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ keyId: newCrashedId, status: 'pending-local-cleanup', replacesKeyId: oldDisplacedId }),
+      expect.objectContaining({ keyId: oldDisplacedId, status: 'active' }),
+    ]))
+    failLocalConfigRead = false
+    const recoveredViaList = await r4Service.listGrants('prod:42')
+    expect(deletedIds).toEqual([newCrashedId, oldDisplacedId])
+    expect(recoveredViaList.grants.some(g => g.id === `apikey:${oldDisplacedId}`)).toBe(false)
+    expect(recoveredViaList.pendingLocalCleanups).toBeUndefined()
+    expect(JSON.parse(files.get('/home/.gemini/config/mcp_config.json')!).mcpServers.jotmo).toBeUndefined()
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+
+    // (b) Unreadable config -> readable later -> explicit retry revokeGrant on pending-local-cleanup ALSO revokes oldDisplacedId!
+    setupDisplacedCrash()
+    await zeroBudgetService.listGrants('prod:42')
+    failLocalConfigRead = true
+    deletedIds.length = 0
+    await expect(r4Service.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({
+      revoked: true,
+      localCleanupFailed: true,
+      cleanupTarget: 'antigravity',
+    })
+    failLocalConfigRead = false
+    await expect(r4Service.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({ revoked: true })
+    expect(deletedIds).toEqual([newCrashedId, oldDisplacedId])
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+
+    // R4-F02: Manual revoke when displaced old key delete fails AND registry write fails MUST surface BOTH
+    // registryPersistFailed=true AND displacedRevokePending=true instead of silently returning { revoked: true }!
+    setupDisplacedCrash()
+    await zeroBudgetService.listGrants('prod:42')
+    deleteHook = async kid => {
+      if (kid === oldDisplacedId) return new Response('unavailable', { status: 503 })
+      deletedIds.push(kid)
+      return Response.json({ code: 200, data: {} })
+    }
+    failLocalRegistryWrite = true
+    await expect(r4Service.revokeGrant('prod:42', `apikey:${newCrashedId}`)).resolves.toEqual({
+      revoked: true,
+      registryPersistFailed: true,
+      displacedRevokePending: true,
+    })
+    failLocalRegistryWrite = false
+    deleteHook = undefined
+
+    // R4-F02 (Today parallel path): Today manual revoke with registry write failure surfaces registryPersistFailed=true
+    const todayPersistFailId = 'c3c3c3c3c3c3c3c3c3c3c3c3'
+    files.set('/state/external-ai-today-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: todayPersistFailId, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-delete' },
+      ],
+    }))
+    failRegistryWrites = true
+    await expect(service.revokeGrant('prod:42', `apikey:${todayPersistFailId}`)).resolves.toEqual({
+      revoked: true,
+      registryPersistFailed: true,
+    })
+    failRegistryWrites = false
   })
 })

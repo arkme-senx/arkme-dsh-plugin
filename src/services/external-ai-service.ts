@@ -173,10 +173,15 @@ export class ExternalAiService {
     }
   }
 
-  private reconcilePendingLocalCleanups(bound: {
-    scope: string
-    origin: string
-  }): { remaining: Array<{ id: string; target: ExternalAiLocalConfigTarget }>; registryDegraded: boolean } {
+  private async reconcilePendingLocalCleanups(
+    bound: {
+      session: ArkmeSessionCredentials
+      initialUserId: number
+      scope: string
+      origin: string
+    },
+    budget?: ReconcileDeleteBudget,
+  ): Promise<{ remaining: Array<{ id: string; target: ExternalAiLocalConfigTarget }>; registryDegraded: boolean }> {
     const inspected = this.readRegistryForInspection()
     if (inspected.degraded) return { remaining: [], registryDegraded: true }
     const pending = inspected.records.filter(rec =>
@@ -184,20 +189,47 @@ export class ExternalAiService {
     if (pending.length === 0) return { remaining: [], registryDegraded: false }
     const mcpUrl = new URL('/mcp', bound.origin).href
     const cleaned = new Set<string>()
+    const displacedToDelete = new Set<string>()
     const remaining: Array<{ id: string; target: ExternalAiLocalConfigTarget }> = []
     for (const rec of pending) {
+      let newKeyWasInLocalConfig = false
       try {
         const configPath = this.resolveConfigPath(rec.target)
         const updated = planLocalMcpConfigRemoval(this.readTextFile(configPath), rec.target, mcpUrl, rec.keyId)
-        if (updated !== null) this.writeTextFileAtomic(configPath, updated)
+        if (updated !== null) {
+          newKeyWasInLocalConfig = true
+          this.writeTextFileAtomic(configPath, updated)
+        }
         cleaned.add(rec.keyId)
       } catch {
         remaining.push({ id: `apikey:${rec.keyId}`, target: rec.target })
+        continue
+      }
+
+      // If this pending-local-cleanup preserved an unresolved replacesKeyId from an unreadable config file,
+      // finish resolving the displaced previous key now that the local config is readable again.
+      if (rec.replacesKeyId && rec.replacesKeyId !== rec.keyId) {
+        const oldStillPresent = this.localConfigContainsKey(rec.target, mcpUrl, rec.replacesKeyId)
+        if (newKeyWasInLocalConfig || oldStillPresent === false) {
+          const remainingMs = budget ? budget.deadlineMs - this.now() : 0
+          if (budget && !budget.signal?.aborted && budget.remainingAttempts > 0 && remainingMs > 0) {
+            budget.remainingAttempts -= 1
+            if (await this.compensateDeleteKey(rec.replacesKeyId, bound, { timeoutMs: remainingMs, signal: budget.signal })) {
+              cleaned.add(rec.replacesKeyId)
+            } else {
+              displacedToDelete.add(rec.replacesKeyId)
+            }
+          } else {
+            displacedToDelete.add(rec.replacesKeyId)
+          }
+        }
       }
     }
     let registryDegraded = false
-    if (cleaned.size > 0) {
-      if (!this.updateRegistryBestEffort(current => current.filter(rec => !cleaned.has(rec.keyId)))) {
+    if (cleaned.size > 0 || displacedToDelete.size > 0) {
+      if (!this.updateRegistryBestEffort(current => current
+        .filter(rec => !cleaned.has(rec.keyId))
+        .map(rec => displacedToDelete.has(rec.keyId) ? { ...rec, status: 'pending-delete' as const } : rec))) {
         registryDegraded = true
       }
     }
@@ -392,6 +424,7 @@ export class ExternalAiService {
     const removed = new Set<string>()
     const needsLocalCleanup = new Set<string>()
     const displacedToDelete = new Set<string>()
+    const displacedResolvedIds = new Set<string>()
     const markPendingDelete = new Set<string>()
     const pendingCleanups: Array<{ id: string; target: ExternalAiLocalConfigTarget }> = []
     for (const rec of pending) {
@@ -421,9 +454,11 @@ export class ExternalAiService {
 
         // R4-F02: If a crashed reconnect already overwrote the previous key in local config (so the previous key
         // is no longer present on disk), also revoke the displaced previous key instead of leaving a phantom "connected" grant.
+        // Only mark the replacement relation resolved when local config state was readable (preserve replacesKeyId when unknown).
         if (rec.replacesKeyId && rec.replacesKeyId !== rec.keyId) {
           const oldStillPresent = this.localConfigContainsKey(rec.target, mcpUrl, rec.replacesKeyId)
           if (newKeyWasInLocalConfig || oldStillPresent === false) {
+            displacedResolvedIds.add(rec.keyId)
             const displacedRemainingMs = budget.deadlineMs - this.now()
             if (!budget.signal?.aborted && budget.remainingAttempts > 0 && displacedRemainingMs > 0) {
               budget.remainingAttempts -= 1
@@ -435,6 +470,8 @@ export class ExternalAiService {
             } else {
               displacedToDelete.add(rec.replacesKeyId)
             }
+          } else if (oldStillPresent === true) {
+            displacedResolvedIds.add(rec.keyId)
           }
         }
       } else if (rec.status === 'creating') {
@@ -446,11 +483,19 @@ export class ExternalAiService {
       // Re-read fresh registry strictly so concurrent writes or corrupt files are never clobbered.
       const persisted = this.updateRegistryBestEffort(current => current
         .filter(rec => !removed.has(rec.keyId))
-        .map(rec => needsLocalCleanup.has(rec.keyId)
-          ? { ...rec, status: 'pending-local-cleanup' as const }
-          : (displacedToDelete.has(rec.keyId) || markPendingDelete.has(rec.keyId))
-            ? { ...rec, status: 'pending-delete' as const }
-            : rec))
+        .map(rec => {
+          if (needsLocalCleanup.has(rec.keyId)) {
+            if (displacedResolvedIds.has(rec.keyId)) {
+              const { replacesKeyId: _handled, ...rest } = rec
+              return { ...rest, status: 'pending-local-cleanup' as const }
+            }
+            return { ...rec, status: 'pending-local-cleanup' as const }
+          }
+          if (displacedToDelete.has(rec.keyId) || markPendingDelete.has(rec.keyId)) {
+            return { ...rec, status: 'pending-delete' as const }
+          }
+          return rec
+        }))
       if (!persisted) registryDegraded = true
     }
     return { pendingCleanups, registryDegraded }
@@ -606,7 +651,10 @@ export class ExternalAiService {
       if (signal?.aborted) {
         throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权列表请求已取消', true, 499)
       }
-      const localReconcile = this.reconcilePendingLocalCleanups(bound)
+      const localReconcile = await this.reconcilePendingLocalCleanups(bound, reconcileBudget)
+      if (signal?.aborted) {
+        throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权列表请求已取消', true, 499)
+      }
       const inspected = this.readRegistryForInspection()
       const todayInspected = this.readTodayRegistryForInspection()
       const registryDegraded = deletedReconcile.registryDegraded
@@ -842,28 +890,36 @@ export class ExternalAiService {
 
         // Keep manual revoke lifecycle consistent with auto-reconcile: if a crashed reconnect already displaced
         // replacesKeyId in local config, revoke the displaced key (or persist it as pending-delete) so no phantom grant remains.
+        // When local config is temporarily unreadable ('unknown'), preserve replacesKeyId on pending-local-cleanup until readable.
         const displacedKeyId = matchedLocal.replacesKeyId && matchedLocal.replacesKeyId !== parsed.keyId
           ? matchedLocal.replacesKeyId
           : undefined
+        let displacedResolved = false
         let displacedDeleted = false
         let displacedPendingDelete = false
         if (displacedKeyId) {
           const oldStillPresent = this.localConfigContainsKey(matchedLocal.target, mcpUrl, displacedKeyId)
           if (newKeyWasInLocalConfig || oldStillPresent === false) {
+            displacedResolved = true
             if (await this.compensateDeleteKey(displacedKeyId, bound, { signal })) {
               displacedDeleted = true
             } else {
               displacedPendingDelete = true
             }
+          } else if (oldStillPresent === true) {
+            displacedResolved = true
           }
         }
 
-        this.updateRegistryBestEffort(current => {
+        const registryPersisted = this.updateRegistryBestEffort(current => {
           let next = localCleanupFailed
             ? current.map(rec => {
                 if (rec.keyId !== parsed.keyId) return rec
-                const { replacesKeyId: _handled, ...rest } = rec
-                return { ...rest, status: 'pending-local-cleanup' as const }
+                if (displacedResolved) {
+                  const { replacesKeyId: _handled, ...rest } = rec
+                  return { ...rest, status: 'pending-local-cleanup' as const }
+                }
+                return { ...rec, status: 'pending-local-cleanup' as const }
               })
             : current.filter(rec => rec.keyId !== parsed.keyId)
           if (displacedKeyId) {
@@ -876,17 +932,19 @@ export class ExternalAiService {
           return next
         })
 
-        if (localCleanupFailed) {
-          return {
-            revoked: true,
-            localCleanupFailed: true,
-            cleanupTarget: matchedLocal.target,
-          }
+        return {
+          revoked: true,
+          ...(localCleanupFailed ? { localCleanupFailed: true, cleanupTarget: matchedLocal.target } : {}),
+          ...(!registryPersisted ? { registryPersistFailed: true } : {}),
+          ...(displacedPendingDelete ? { displacedRevokePending: true } : {}),
         }
       } else {
-        this.updateTodayRegistryBestEffort(current => current.filter(rec => rec.keyId !== parsed.keyId))
+        const registryPersisted = this.updateTodayRegistryBestEffort(current => current.filter(rec => rec.keyId !== parsed.keyId))
+        return {
+          revoked: true,
+          ...(!registryPersisted ? { registryPersistFailed: true } : {}),
+        }
       }
-      return { revoked: true }
     })
   }
 
@@ -1018,7 +1076,7 @@ export class ExternalAiService {
       }
 
       // Reconcile any previously failed local cleanups and read registry strictly before creating any server key.
-      this.reconcilePendingLocalCleanups(bound)
+      await this.reconcilePendingLocalCleanups(bound)
       const initialRegistry = this.readRegistryStrict()
 
       const mcpUrl = new URL('/mcp', bound.origin).href

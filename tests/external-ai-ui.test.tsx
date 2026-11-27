@@ -855,6 +855,35 @@ it('connects Today AI via Host clipboard API key handoff + Today deep link, enfo
   expect(JSON.stringify(ui.toJSON())).not.toContain('无法自动完成 Today AI 授权配置')
   act(() => ui.unmount())
 
+  // R4-F02: Manual retryPendingRevoke returning registryPersistFailed + displacedRevokePending MUST surface explicit
+  // recovery error + Developer Console link even when the subsequent bounded listGrants refresh omits apiKeyLoadFailed!
+  const oldAgGrant = {
+    id: 'apikey:a1a1a1a1a1a1a1a1a1a1a1a1',
+    platform: 'unknown' as const,
+    clientName: 'Antigravity',
+    approvedAt: new Date().toISOString(),
+    credentialKind: 'api-key' as const,
+  }
+  const agPendingItem = {
+    id: 'apikey:b2b2b2b2b2b2b2b2b2b2b2b2',
+    target: 'antigravity' as const,
+    clientName: 'Antigravity',
+    createdAt: new Date().toISOString(),
+  }
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ grants: [oldAgGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console', pendingRevokes: [agPendingItem] })
+    .mockResolvedValueOnce({ revoked: true, registryPersistFailed: true, displacedRevokePending: true })
+    .mockResolvedValueOnce({ grants: [oldAgGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console' })
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '管理 Antigravity' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '重试撤销密钥')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('被替换的旧密钥未能确认撤销且本机登记写入失败')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('已撤销待处理密钥')
+  expect(ui.root.findAllByProps({ href: 'https://openapi.jotmo.cc/console' }).length).toBeGreaterThanOrEqual(1)
+  act(() => ui.unmount())
+
   // F01: Unmounting while connect is in-flight aborts the request AbortSignal
   let capturedConnectSignal: AbortSignal | undefined
   vi.mocked(callArkme)
