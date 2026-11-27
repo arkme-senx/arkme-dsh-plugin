@@ -11919,7 +11919,7 @@ describe('conversation send directory projection', () => {
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'tail-anchor-9' })).toHaveLength(1)
   })
 
-  it.each(['has-more', 'incomplete', 'stale', 'lagging-frontier'] as const)('keeps around mode, reading position, and read-ack guard when cursorless local-around recovery is not at the latest tail (%s)', async state => {
+  it.each(['has-more', 'incomplete', 'stale', 'lagging-frontier', 'cursorless-lagging'] as const)('keeps around mode, reading position, and read-ack guard when cursorless local-around recovery is not at the latest tail (%s)', async state => {
     const selected = { ...target, latestSequence: 8, readSequence: 5, unreadCount: 0 }
     activeSource = selected; arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
     const saved = { scrollTop: 300, stickToBottom: false, anchorId: 'message:hist-anchor-8', anchorOffset: 0,
@@ -11947,7 +11947,7 @@ describe('conversation send directory projection', () => {
     })
     const recoveredAround = unifiedFixture(selected, [msg(8)])
     recoveredAround.unified.windowTokens = ['tok-around-8']
-    recoveredAround.unified.newerCursor = 'after-8'
+    recoveredAround.unified.newerCursor = state === 'cursorless-lagging' ? undefined : 'after-8'
     recoveredAround.unified.newerHasMore = state === 'has-more'
     recoveredAround.unified.complete = state !== 'incomplete'
     recoveredAround.cache = { origin: 'network', persistence: 'committed', stale: state === 'stale' }
@@ -11978,6 +11978,14 @@ describe('conversation send directory projection', () => {
         }
         if (params?.cursor?.unified?.mode === 'newer') {
           requestedNewerCursors.push(String(params.cursor.unified.cursor))
+          const tail = unifiedFixture(selected, [msg(20), msg(21)])
+          tail.unified.windowTokens = ['tok-tail-21']
+          tail.unified.newerHasMore = false
+          tail.unified.complete = true
+          tail.cache = { origin: 'network', persistence: 'committed', stale: false }
+          return tail
+        }
+        if (params?.cursor === undefined) {
           const tail = unifiedFixture(selected, [msg(20), msg(21)])
           tail.unified.windowTokens = ['tok-tail-21']
           tail.unified.newerHasMore = false
@@ -12027,9 +12035,15 @@ describe('conversation send directory projection', () => {
     await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 21, readSequence: 5, unreadCount: 16 }]) })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 1150)) })
     expect(refreshReads).toBe(0)
-    // Subsequent downward pagination via the recovered newerCursor works cleanly and reaches latest.
-    await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
-    expect(requestedNewerCursors).toEqual(['after-8'])
+    // Subsequent recovery reaches latest via newerCursor when present or explicit return-to-latest otherwise.
+    if (state === 'cursorless-lagging') {
+      const returnButton = renderer!.root.find(node => node.type === 'button'
+        && typeof node.props['aria-label'] === 'string' && node.props['aria-label'].includes('· 16'))
+      await act(async () => { returnButton.props.onClick() })
+    } else {
+      await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+      expect(requestedNewerCursors).toEqual(['after-8'])
+    }
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'hist-anchor-21' })).toHaveLength(1)
   })
 

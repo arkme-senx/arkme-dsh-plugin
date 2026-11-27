@@ -4249,7 +4249,7 @@ export function ArkmeSurface({
       setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
       if (intent === 'return-to-latest') setHighlightedTargetUid('')
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
-        && direction === 'newer' && (intent !== 'newer-refresh' || !unified.newerCursor) && !unified.newerHasMore && unified.complete
+        && direction === 'newer' && (intent !== 'newer-refresh' || mode === 'latest' && !unified.newerCursor) && !unified.newerHasMore && unified.complete
         && latestAfterRead > unifiedMessageSequence
         && (newerTailCatchupRef.current?.sourceKey !== sourceKey || newerTailCatchupRef.current.sequence < latestAfterRead)) {
         newerTailCatchupRef.current = { sourceKey, sequence: latestAfterRead }
@@ -8767,7 +8767,7 @@ export function ArkmeSurface({
   const updateScrollAffordances = useConversationScrollFrame(`${authenticatedAccountKey}:${conversationKey}:${activeConversation}`, () => {
     bottomVisibility.measure()
   })
-  const readLoadedTail = !!unifiedWindow?.complete && !newerHasMore && !!unifiedWindow.windowTokens.length && !timelineCache?.stale
+  const readLoadedTail = !!unifiedWindow?.complete && !newerHasMore && !newerTailMissing && !!unifiedWindow.windowTokens.length && !timelineCache?.stale
     && unifiedWindow.sources.find(status => status.source === 'messages')?.status === 'ready'
   const visibleReadScope = activeConversation && authenticated && sourceIsChat && timelineStateKey === conversationKey
     && timelineLoadingKey !== conversationKey && (timelineMode !== 'around' || unreadLocateReadScope.current === visibleUnreadLocateKey
