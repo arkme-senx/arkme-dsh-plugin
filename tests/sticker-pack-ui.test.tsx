@@ -15,6 +15,8 @@ import {
   ArkmeStickerPackLaunchCard,
   createStickerPackLinkRenderer,
 } from '../src/client/ArkmeStickerPackLaunchCard.js'
+import { ArkmeStickerWorkshopJobCard } from '../src/client/ArkmeStickerWorkshopJobCard.js'
+import { ArkmeClientError } from '../src/sdk/index.js'
 import { ArkmeArkoThreadPane } from '../src/client/ArkmeArkoThreadPane.js'
 import { ArkmePublishComposer } from '../src/client/ArkmePublishComposer.js'
 import { ArkmeWorldContent } from '../src/client/ArkmeWorldSurface.js'
@@ -27,7 +29,10 @@ import {
   ArkmeStickerWorkshopSheet,
   composeWorkshopSubmissionPrompt,
 } from '../src/client/ArkmeStickerWorkshopSheet.js'
-import { arkmeStickerPackStore } from '../src/client/sticker-pack-store.js'
+import {
+  ARKME_STICKER_WORKSHOP_JOB_COMPLETED_EVENT,
+  arkmeStickerPackStore,
+} from '../src/client/sticker-pack-store.js'
 
 const { callArkme } = vi.hoisted(() => ({ callArkme: vi.fn() }))
 vi.mock('../src/client/api.js', () => ({ callArkme }))
@@ -787,7 +792,7 @@ describe('ArkmeStickerDetailModal full vs degraded & provenance & workshop launc
 })
 
 describe('ArkmeStickerMarketModal & ArkmeStickerWorkshopSheet', () => {
-  it('filters market packs, supports one-click subscribe, and closes workshop without creating blank sessions', async () => {
+  it('flat-lists latest market packs without filter toolbar, supports one-click subscribe, and closes workshop without creating blank sessions', async () => {
     const marketPage: StickerPackMarketListResponse = {
       items: [sampleSubscriptions.items[0]!.summary!],
       has_more: false,
@@ -803,11 +808,14 @@ describe('ArkmeStickerMarketModal & ArkmeStickerWorkshopSheet', () => {
     })
 
     expect(renderer!.root.findByProps({ 'data-arkme-sticker-market-card': 'stk-cat-ok' })).toBeDefined()
-    await act(async () => { renderer!.root.findByProps({ 'data-arkme-market-sort': 'latest' }).props.onClick() })
-    expect(callArkme).toHaveBeenCalledWith('sticker-packs.market.list', expect.objectContaining({
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.market.list', {
       sort: 'latest',
-      pack_mode: 'all',
-    }), expect.any(AbortSignal))
+      limit: 20,
+    }, expect.any(AbortSignal))
+    expect(renderer!.root.findAllByProps({ 'data-arkme-market-search': 'true' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-market-sort': 'popular' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-market-mode': 'all' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-market-style-tag': 'all' })).toHaveLength(0)
 
     await act(async () => { renderer!.root.findByProps({ 'data-arkme-market-subscribe': 'stk-cat-ok' }).props.onClick() })
     expect(callArkme).toHaveBeenCalledWith('sticker-packs.subscriptions.mutate', {
@@ -2250,7 +2258,7 @@ describe('M3-C: World sticker pack modal, bidirectional lineage, and keyword sug
 })
 
 describe('P0 UI Closure: 3-tab market modal, Arko launch card, and unified emoji picker', () => {
-  it('supports 发现市场 styleTag + empty CTA, 已添加 reorder/detail/remove, and 我的创作 list/pagination/refresh', async () => {
+  it('supports simplified 发现市场 pagination, 已添加 reorder/detail/remove, and 我的创作 auto-reload/badges/pagination/refresh', async () => {
     arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
     let authorCalls = 0
     const myPackPage1 = {
@@ -2316,8 +2324,21 @@ describe('P0 UI Closure: 3-tab market modal, Arko launch card, and unified emoji
     const onLaunchWorkshop = vi.fn()
     callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
       if (operation === 'sticker-packs.market.list') {
-        if (params?.style_tag === '像素风') return { items: [], has_more: false }
-        return { items: [sampleSubscriptions.items[0]!.summary!], has_more: false }
+        if (params?.cursor === 'market-page-2') {
+          return {
+            items: [{
+              ...sampleSubscriptions.items[0]!.summary!,
+              pack_id: 'stk-market-p2',
+              name: '第二页公开包',
+            }],
+            has_more: false,
+          }
+        }
+        return {
+          items: [sampleSubscriptions.items[0]!.summary!],
+          next_cursor: 'market-page-2',
+          has_more: true,
+        }
       }
       if (operation === 'sticker-packs.subscriptions.list') return sampleSubscriptions
       if (operation === 'sticker-packs.subscriptions.mutate') {
@@ -2340,19 +2361,29 @@ describe('P0 UI Closure: 3-tab market modal, Arko launch card, and unified emoji
       renderer = create(<ArkmeStickerMarketModal onClose={() => undefined} onLaunchWorkshop={onLaunchWorkshop} />)
     })
 
-    // Tab counts populate on mount
+    // Tab counts populate on mount & Discover requests sort='latest' with no filter toolbar
     expect(renderer!.root.findByProps({ 'data-arkme-market-tab': 'subscribed' }).props.children).toBe('已添加 (3)')
     expect(renderer!.root.findByProps({ 'data-arkme-market-tab': 'mine' }).props.children).toBe('我的创作 (2)')
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.market.list', {
+      sort: 'latest',
+      limit: 20,
+    }, expect.any(AbortSignal))
+    expect(renderer!.root.findAllByProps({ 'data-arkme-market-style-tag': '像素风' })).toHaveLength(0)
 
-    // Discover styleTag filter & empty CTA ("✨ 做一套")
+    // Discover pagination ("加载更多") passes sort='latest' + cursor
     await act(async () => {
-      renderer!.root.findByProps({ 'data-arkme-market-style-tag': '像素风' }).props.onClick()
+      renderer!.root.findByProps({ children: '加载更多' }).props.onClick()
     })
-    expect(callArkme).toHaveBeenCalledWith('sticker-packs.market.list', expect.objectContaining({
-      style_tag: '像素风',
-    }), expect.any(AbortSignal))
+    expect(callArkme).toHaveBeenCalledWith('sticker-packs.market.list', {
+      sort: 'latest',
+      cursor: 'market-page-2',
+      limit: 20,
+    }, expect.any(AbortSignal))
+    expect(renderer!.root.findByProps({ 'data-arkme-sticker-market-card': 'stk-market-p2' })).toBeDefined()
+
+    // Header CTA ("✨ 我也要做表情包") launches workshop
     await act(async () => {
-      renderer!.root.findByProps({ 'data-arkme-market-empty-create': 'true' }).props.onClick()
+      renderer!.root.findByProps({ 'data-arkme-market-make-mine': 'true' }).props.onClick()
     })
     expect(onLaunchWorkshop).toHaveBeenCalledTimes(1)
 
@@ -2391,12 +2422,14 @@ describe('P0 UI Closure: 3-tab market modal, Arko launch card, and unified emoji
     })
     expect(renderer!.root.findAllByProps({ 'data-arkme-subscribed-pack': 'stk-revoked' })).toHaveLength(0)
 
-    // Switch to 我的创作 tab: verify badges, pagination, detail modal open & close refresh
+    // Switch to 我的创作 tab: auto-reloads fresh author list, verifies badges, pagination, detail modal open & close refresh
+    const authorCallsBeforeSwitch = authorCalls
     await act(async () => {
       renderer!.root.findByProps({ 'data-arkme-market-tab': 'mine' }).props.onClick()
     })
+    expect(authorCalls).toBe(authorCallsBeforeSwitch + 1)
     expect(renderer!.root.findByProps({ 'data-arkme-my-pack-visibility': 'public' }).props.children).toBe('已公开')
-    expect(renderer!.root.findByProps({ 'data-arkme-my-pack-visibility': 'private' }).props.children).toBe('私有')
+    expect(renderer!.root.findByProps({ 'data-arkme-my-pack-visibility': 'private' }).props.children).toBe('私有 · 可上架市场')
     expect(renderer!.root.findByProps({ 'data-arkme-my-pack-draft': '1.1.0' }).props.children).toContain('草稿 v1.1.0')
 
     await act(async () => {
@@ -3126,5 +3159,833 @@ describe('P0 UI Closure: 3-tab market modal, Arko launch card, and unified emoji
     })
     expect(detailCalls).toBe(3)
     expect(subBtn().props.children).toBe('添加到表情栏')
+  })
+})
+
+describe('P1 UX Closure: Workshop Job Live Progress Card, Auto-Transition, Deduplication & Market Auto-Refresh', () => {
+  it('polls workshop job every 3s -> renders progress & 4-col static thumbs -> transitions to ArkmeStickerPackLaunchCard & notifies store/market', async () => {
+    vi.useFakeTimers()
+    try {
+      arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+      let pollCount = 0
+      let authorListCalls = 0
+      const onOpenDetail = vi.fn()
+
+      callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+        if (operation === 'sticker-workshop.jobs.query') {
+          expect(params).toEqual({ job_uid: 'swj_live_01' })
+          pollCount += 1
+          if (pollCount === 1) {
+            return {
+              job_uid: 'swj_live_01',
+              pack_name: '打工人橘猫',
+              status: 'running',
+              pack_mode: 'static',
+              publish_status: 'none',
+              has_pending_regenerations: false,
+              is_preview_draft: false,
+              items: [
+                { sticker_id: 's1', sort_order: 0, caption: '收到', status: 'ready', thumb_url: 'https://cdn.example.com/s1.webp' },
+                { sticker_id: 's2', sort_order: 1, caption: '摸鱼中', status: 'ready', thumb_url: 'https://cdn.example.com/s2.webp' },
+              ],
+            }
+          }
+          if (pollCount === 2) {
+            return {
+              job_uid: 'swj_live_01',
+              pack_name: '打工人橘猫',
+              status: 'ready',
+              pack_mode: 'static',
+              publish_status: 'publishing',
+              has_pending_regenerations: false,
+              is_preview_draft: false,
+              items: [
+                { sticker_id: 's1', sort_order: 0, caption: '收到', status: 'ready', thumb_url: 'https://cdn.example.com/s1.webp' },
+                { sticker_id: 's2', sort_order: 1, caption: '摸鱼中', status: 'ready', thumb_url: 'https://cdn.example.com/s2.webp' },
+              ],
+            }
+          }
+          return {
+            job_uid: 'swj_live_01',
+            pack_name: '打工人橘猫',
+            status: 'ready',
+            pack_mode: 'static',
+            pack_id: 'stk-cat-ok',
+            published_version: '1.0.0',
+            publish_status: 'succeeded',
+            has_pending_regenerations: false,
+            is_preview_draft: false,
+            items: [],
+          }
+        }
+        if (operation === 'sticker-packs.detail') return fullPackDetail
+        if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+        if (operation === 'sticker-packs.subscriptions.list') return sampleSubscriptions
+        if (operation === 'sticker-packs.author.list') {
+          authorListCalls += 1
+          return { items: [], has_more: false }
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      })
+
+      await act(async () => {
+        renderer = create(<>
+          <ArkmeStickerMarketModal initialTab="mine" onClose={() => undefined} />
+          <ArkmeStickerWorkshopJobCard
+            jobId="swj_live_01"
+            label="打工人橘猫"
+            expectedCount={8}
+            onOpenDetail={onOpenDetail}
+          />
+        </>)
+      })
+
+      // Poll 1: in-progress with 2/8 progress and 2 static preview thumbnails
+      expect(pollCount).toBe(1)
+      expect(authorListCalls).toBe(1)
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_live_01' }).props['data-state']).toBe('in_progress')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-title': 'true' }).props.children).toBe('✨ 正在制作 · 打工人橘猫')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-progress': 'swj_live_01' }).props.children).toBe('已完成 2/8 张')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-thumb-id': 's1' }).props.src).toBe('https://cdn.example.com/s1.webp')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-thumb-id': 's2' }).props.src).toBe('https://cdn.example.com/s2.webp')
+
+      // Advance 3s -> Poll 2: publishing state
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000)
+      })
+      expect(pollCount).toBe(2)
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_live_01' }).props['data-state']).toBe('publishing')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-progress': 'swj_live_01' }).props.children).toBe('生成完成，正在写入「我的创作」…')
+
+      // Advance 3s -> Poll 3: publish-ready -> auto-transitions in-place to ArkmeStickerPackLaunchCard & refreshes open market modal
+      const prevSubRev = arkmeStickerPackStore.getSnapshot().subscriptionsRevision
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000)
+      })
+      expect(pollCount).toBe(3)
+      expect(arkmeStickerPackStore.getSnapshot().subscriptionsRevision).toBe(prevSubRev + 1)
+      expect(authorListCalls).toBe(2)
+      expect(renderer!.root.findAllByProps({ 'data-arkme-workshop-job-card': 'swj_live_01' })).toHaveLength(0)
+      expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' }).props['data-state']).toBe('ready')
+
+      // Polling stopped permanently after publish-ready
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(12000)
+      })
+      expect(pollCount).toBe(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('handles failed/canceled workshop jobs by stopping polling and supports bounded error retry + manual retry', async () => {
+    vi.useFakeTimers()
+    try {
+      let failedPolls = 0
+      callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+        if (operation !== 'sticker-workshop.jobs.query') throw new Error(`unexpected operation: ${operation}`)
+        if (params?.job_uid === 'swj_fail') {
+          failedPolls += 1
+          return {
+            job_uid: 'swj_fail',
+            pack_name: '失败测试包',
+            status: 'failed',
+            error_message: '图像生成额度不足',
+            items: [],
+          }
+        }
+        if (params?.job_uid === 'swj_cancel') {
+          return {
+            job_uid: 'swj_cancel',
+            pack_name: '取消测试包',
+            status: 'canceled',
+            items: [],
+          }
+        }
+        throw new Error('网络抖动')
+      })
+
+      // 1. Failed state stops polling
+      await act(async () => {
+        renderer = create(<ArkmeStickerWorkshopJobCard jobId="swj_fail" onOpenDetail={() => undefined} />)
+      })
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_fail' }).props['data-state']).toBe('failed')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-error': 'true' }).props.children).toBe('图像生成额度不足')
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+      expect(failedPolls).toBe(1)
+
+      // 2. Canceled state
+      await act(async () => {
+        renderer!.update(<ArkmeStickerWorkshopJobCard jobId="swj_cancel" onOpenDetail={() => undefined} />)
+      })
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_cancel' }).props['data-state']).toBe('canceled')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-status': 'canceled' }).props.children).toBe('已取消')
+
+      // 3. Bounded network retries -> error state -> manual retry recovers
+      let flakyCalls = 0
+      callArkme.mockImplementation(async (operation: string) => {
+        if (operation === 'sticker-workshop.jobs.query') {
+          flakyCalls += 1
+          if (flakyCalls <= 2) throw new Error('上游暂时不可用')
+          return {
+            job_uid: 'swj_flaky',
+            pack_name: '重试恢复包',
+            status: 'running',
+            items: [{ sticker_id: 'f1', sort_order: 0, status: 'ready', thumb_url: 'https://cdn.example.com/f1.webp' }],
+          }
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      })
+
+      await act(async () => {
+        renderer!.update(<ArkmeStickerWorkshopJobCard
+          jobId="swj_flaky"
+          expectedCount={4}
+          maxConsecutiveErrors={2}
+          onOpenDetail={() => undefined}
+        />)
+      })
+      expect(flakyCalls).toBe(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(flakyCalls).toBe(2)
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_flaky' }).props['data-state']).toBe('error')
+      // Stopped auto-polling after hitting bound
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+      expect(flakyCalls).toBe(2)
+
+      // Manual retry button resumes & recovers
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-arkme-workshop-job-retry': 'swj_flaky' }).props.onClick()
+      })
+      expect(flakyCalls).toBe(3)
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_flaky' }).props['data-state']).toBe('in_progress')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-progress': 'swj_flaky' }).props.children).toBe('已完成 1/4 张')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('strips raw arkme://sticker-workshop/job markers in ArkmeMarkdownBody and deduplicates against explicit launch cards in ArkmeArkoThreadPane', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+
+    // 1. ArkmeMarkdownBody strips both markdown link and bare job markers cleanly
+    await act(async () => {
+      renderer = create(<ArkmeMarkdownBody
+        text={'正在制作啦！\n\n[打工人橘猫](arkme://sticker-workshop/job/swj_strip_1?count=8)\narkme://sticker-workshop/job/swj_strip_2'}
+        highlightMentions={false}
+      />)
+    })
+    const renderedMd = JSON.stringify(renderer!.toJSON())
+    expect(renderedMd).toContain('正在制作啦！')
+    expect(renderedMd).not.toContain('arkme://sticker-workshop/job/')
+    expect(renderer!.root.findAllByType('a')).toHaveLength(0)
+
+    await act(async () => { renderer!.unmount() })
+    renderer = undefined
+
+    // 2. ArkmeArkoThreadPane deduplicates a publish-ready job card whose pack_id matches an explicit launch card in the same message
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'arko.messages') {
+        return {
+          items: [
+            {
+              messageId: 801,
+              sessionId: 9002,
+              role: 'assistant',
+              text: '制作完成！\n[进度](arkme://sticker-workshop/job/swj_dedup?count=8)\n[打工人橘猫](arkme-sticker-pack://open/stk-cat-ok?v=1.0.0)',
+              reasoning: '',
+              status: 1,
+              createdAtMillis: 1795675200000,
+              createdRecordUids: [],
+            },
+            {
+              messageId: 802,
+              sessionId: 9002,
+              role: 'assistant',
+              text: '[仅进度标记](arkme://sticker-workshop/job/swj_only?count=4)',
+              reasoning: '',
+              status: 1,
+              createdAtMillis: 1795675201000,
+              createdRecordUids: [],
+            },
+          ],
+        }
+      }
+      if (operation === 'sticker-workshop.jobs.query') {
+        if (params?.job_uid === 'swj_dedup') {
+          return {
+            job_uid: 'swj_dedup',
+            pack_name: '打工人橘猫',
+            status: 'ready',
+            pack_mode: 'static',
+            pack_id: 'stk-cat-ok',
+            published_version: '1.0.0',
+            publish_status: 'succeeded',
+            has_pending_regenerations: false,
+            is_preview_draft: false,
+            items: [],
+          }
+        }
+        return {
+          job_uid: 'swj_only',
+          pack_name: '软萌小兔',
+          status: 'running',
+          pack_mode: 'static',
+          publish_status: 'none',
+          items: [],
+        }
+      }
+      if (operation === 'sticker-packs.detail') return fullPackDetail
+      if (operation === 'arko.workrooms.list' || operation === 'arko.conversations') return { items: [], hasMore: false }
+      return {}
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeArkoThreadPane sessionId={9002} title="表情包工坊" embeddedSplit />)
+    })
+
+    // Only ONE launch card for stk-cat-ok (job card deduplicated cleanly)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-workshop-job-card': 'swj_dedup' })).toHaveLength(0)
+    // Marker-only message renders live job card without an empty assistant bubble
+    expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_only' })).toBeDefined()
+    expect(renderer!.root.findAllByProps({ 'data-arkme-bubble-role': 'assistant' })).toHaveLength(1)
+  })
+
+  it('refreshes open ArkmeStickerMarketModal immediately upon external workshop job completion window event', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+    let authorCalls = 0
+    const listeners = new Map<string, Set<(event: Event) => void>>()
+    const fakeWindow = {
+      addEventListener: vi.fn((name: string, fn: (event: Event) => void) => {
+        const set = listeners.get(name) ?? new Set()
+        set.add(fn)
+        listeners.set(name, set)
+      }),
+      removeEventListener: vi.fn((name: string, fn: (event: Event) => void) => {
+        listeners.get(name)?.delete(fn)
+      }),
+      dispatchEvent: vi.fn((event: Event) => {
+        for (const fn of listeners.get(event.type) ?? []) fn(event)
+        return true
+      }),
+    }
+    vi.stubGlobal('window', fakeWindow)
+    try {
+      callArkme.mockImplementation(async (operation: string) => {
+        if (operation === 'sticker-packs.market.list') return { items: [], has_more: false }
+        if (operation === 'sticker-packs.subscriptions.list') return sampleSubscriptions
+        if (operation === 'sticker-packs.author.list') {
+          authorCalls += 1
+          return { items: [], has_more: false }
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      })
+
+      await act(async () => {
+        renderer = create(<ArkmeStickerMarketModal initialTab="mine" onClose={() => undefined} />)
+      })
+      expect(authorCalls).toBe(1)
+
+      await act(async () => {
+        fakeWindow.dispatchEvent({ type: ARKME_STICKER_WORKSHOP_JOB_COMPLETED_EVENT, detail: { jobUid: 'swj_ext', packId: 'stk-ext' } } as unknown as Event)
+      })
+      expect(authorCalls).toBe(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('pauses ArkmeStickerWorkshopJobCard polling while document is hidden and resumes immediately when visible', async () => {
+    vi.useFakeTimers()
+    const docListeners = new Map<string, Set<() => void>>()
+    const fakeDocument = {
+      visibilityState: 'hidden' as DocumentVisibilityState,
+      addEventListener: vi.fn((name: string, fn: () => void) => {
+        const set = docListeners.get(name) ?? new Set()
+        set.add(fn)
+        docListeners.set(name, set)
+      }),
+      removeEventListener: vi.fn((name: string, fn: () => void) => {
+        docListeners.get(name)?.delete(fn)
+      }),
+    }
+    vi.stubGlobal('document', fakeDocument)
+    try {
+      let pollCalls = 0
+      callArkme.mockImplementation(async (operation: string) => {
+        if (operation === 'sticker-workshop.jobs.query') {
+          pollCalls += 1
+          return {
+            job_uid: 'swj_vis_01',
+            pack_name: '可见性测试包',
+            status: 'running',
+            items: [],
+          }
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      })
+
+      await act(async () => {
+        renderer = create(<ArkmeStickerWorkshopJobCard jobId="swj_vis_01" expectedCount={4} onOpenDetail={() => undefined} />)
+      })
+      // Hidden on mount -> zero polls even as time advances
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+      expect(pollCalls).toBe(0)
+
+      // Become visible -> immediately polls once and resumes 3s schedule
+      fakeDocument.visibilityState = 'visible'
+      await act(async () => {
+        for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+      })
+      expect(pollCalls).toBe(1)
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(pollCalls).toBe(2)
+
+      // Become hidden again -> cancels scheduled poll
+      fakeDocument.visibilityState = 'hidden'
+      await act(async () => {
+        for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+        await vi.advanceTimersByTimeAsync(9000)
+      })
+      expect(pollCalls).toBe(2)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops polling and shows partial_failed state for unpublishable partial_ready jobs (<4 stickers), while continuing publishable edit jobs (Codex R1-F2 regression)', async () => {
+    vi.useFakeTimers()
+    try {
+      let unpublishablePolls = 0
+      let editPolls = 0
+      callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+        if (operation === 'sticker-workshop.jobs.query') {
+          if (params?.job_uid === 'swj_partial_2of8') {
+            unpublishablePolls += 1
+            return {
+              job_uid: 'swj_partial_2of8',
+              pack_name: '仅成功两张包',
+              status: 'partial_ready',
+              pack_mode: 'static',
+              publish_status: '',
+              has_pending_regenerations: false,
+              is_preview_draft: false,
+              failed_count: 6,
+              items: [
+                { sticker_id: 's1', sort_order: 0, caption: '收到', status: 'ready', thumb_url: 'https://cdn.example.com/p1.webp' },
+                { sticker_id: 's2', sort_order: 1, caption: '摸鱼', status: 'ready', thumb_url: 'https://cdn.example.com/p2.webp' },
+                { sticker_id: 's3', sort_order: 2, status: 'failed' },
+                { sticker_id: 's4', sort_order: 3, status: 'failed' },
+                { sticker_id: 's5', sort_order: 4, status: 'failed' },
+                { sticker_id: 's6', sort_order: 5, status: 'failed' },
+                { sticker_id: 's7', sort_order: 6, status: 'failed' },
+                { sticker_id: 's8', sort_order: 7, status: 'failed' },
+              ],
+            }
+          }
+          if (params?.job_uid === 'swj_edit_publishable') {
+            editPolls += 1
+            if (editPolls === 1) {
+              return {
+                job_uid: 'swj_edit_publishable',
+                pack_name: '已有套包补画',
+                status: 'partial_ready',
+                pack_id: 'stk-cat-ok',
+                publish_status: 'publishing',
+                has_pending_regenerations: false,
+                is_preview_draft: false,
+                failed_count: 2,
+                base_items: [
+                  { sticker_id: 'b1', status: 'ready' },
+                  { sticker_id: 'b2', status: 'ready' },
+                  { sticker_id: 'b3', status: 'ready' },
+                  { sticker_id: 'b4', status: 'ready' },
+                ],
+                items: [
+                  { sticker_id: 'n1', sort_order: 0, status: 'ready', thumb_url: 'https://cdn.example.com/n1.webp' },
+                  { sticker_id: 'n2', sort_order: 1, status: 'failed' },
+                ],
+              }
+            }
+            return {
+              job_uid: 'swj_edit_publishable',
+              pack_name: '已有套包补画',
+              status: 'partial_ready',
+              pack_id: 'stk-cat-ok',
+              published_version: '1.1.0',
+              publish_status: 'succeeded',
+              has_pending_regenerations: false,
+              is_preview_draft: false,
+              items: [],
+            }
+          }
+        }
+        if (operation === 'sticker-packs.detail') return fullPackDetail
+        throw new Error(`unexpected operation: ${operation}`)
+      })
+
+      // 1. New pack partial_ready with only 2/8 ready -> stops polling immediately and renders partial_failed
+      await act(async () => {
+        renderer = create(<ArkmeStickerWorkshopJobCard jobId="swj_partial_2of8" expectedCount={8} onOpenDetail={() => undefined} />)
+      })
+      expect(unpublishablePolls).toBe(1)
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_partial_2of8' }).props['data-state']).toBe('partial_failed')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-status': 'partial_failed' }).props.children).toBe('部分失败')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-error': 'true' }).props.children).toContain('2/8')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-error': 'true' }).props.children).toContain('4')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-thumb-id': 's1' }).props.src).toBe('https://cdn.example.com/p1.webp')
+      await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
+      expect(unpublishablePolls).toBe(1)
+
+      // 2. Existing pack edit with base_items(4) + 1 ready + publish_status='publishing' -> keeps polling and transitions cleanly
+      await act(async () => {
+        renderer!.update(<ArkmeStickerWorkshopJobCard jobId="swj_edit_publishable" onOpenDetail={() => undefined} />)
+      })
+      expect(editPolls).toBe(1)
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_edit_publishable' }).props['data-state']).toBe('publishing')
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(editPolls).toBe(2)
+      expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' })).toBeDefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps >4 workshop jobs accessible via expand button in ArkmeArkoThreadPane without losing stripped markers (Codex R1-F3 regression)', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+    const queriedIds: string[] = []
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'arko.messages') {
+        return {
+          items: [{
+            messageId: 805,
+            sessionId: 9003,
+            role: 'assistant',
+            text: [
+              '已同时发起 5 个表情包制作任务：',
+              '[任务1](arkme://sticker-workshop/job/swj_many_1?count=4)',
+              '[任务2](arkme://sticker-workshop/job/swj_many_2?count=4)',
+              '[任务3](arkme://sticker-workshop/job/swj_many_3?count=4)',
+              '[任务4](arkme://sticker-workshop/job/swj_many_4?count=4)',
+              '[任务5](arkme://sticker-workshop/job/swj_many_5?count=4)',
+            ].join('\n'),
+            reasoning: '',
+            status: 1,
+            createdAtMillis: 1795675200000,
+            createdRecordUids: [],
+          }],
+        }
+      }
+      if (operation === 'sticker-workshop.jobs.query') {
+        const id = String(params?.job_uid ?? '')
+        queriedIds.push(id)
+        return { job_uid: id, pack_name: `套包-${id}`, status: 'running', items: [] }
+      }
+      if (operation === 'arko.workrooms.list' || operation === 'arko.conversations') return { items: [], hasMore: false }
+      return {}
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeArkoThreadPane sessionId={9003} title="多任务工坊" embeddedSplit />)
+    })
+
+    // First 4 rendered immediately; 5th gated behind expand button
+    expect(renderer!.root.findAllByProps({ 'data-arkme-workshop-job-card': 'swj_many_1' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-workshop-job-card': 'swj_many_4' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-workshop-job-card': 'swj_many_5' })).toHaveLength(0)
+    expect(queriedIds).not.toContain('swj_many_5')
+    const expandBtn = renderer!.root.findByProps({ 'data-arkme-workshop-jobs-expand': 'true' })
+    expect(expandBtn.props.children).toBe('展开其余 1 个制作任务')
+
+    await act(async () => {
+      expandBtn.props.onClick({ stopPropagation: () => undefined })
+    })
+    expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_many_5' })).toBeDefined()
+    expect(queriedIds).toContain('swj_many_5')
+  })
+
+  it('upgrades explicit launch card to newly published version when edit job completes in the same message (Codex R2-F1 regression)', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+    const detailRequests: Array<{ pack_id: string; pack_version?: string }> = []
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'arko.messages') {
+        return {
+          items: [{
+            messageId: 808,
+            sessionId: 9004,
+            role: 'assistant',
+            text: [
+              '正在基于旧版补画草稿：',
+              '[旧版套包](arkme-sticker-pack://open/stk-cat-ok?v=1.0.0)',
+              '[补画任务](arkme://sticker-workshop/job/swj_upgrade_draft?count=4)',
+            ].join('\n'),
+            reasoning: '',
+            status: 1,
+            createdAtMillis: 1795675200000,
+            createdRecordUids: [],
+          }],
+        }
+      }
+      if (operation === 'sticker-workshop.jobs.query') {
+        return {
+          job_uid: 'swj_upgrade_draft',
+          pack_name: '打工人橘猫',
+          status: 'ready',
+          pack_id: 'stk-cat-ok',
+          published_version: '1.1.0-draft.1',
+          publish_status: 'succeeded',
+          has_pending_regenerations: false,
+          is_preview_draft: false,
+          items: [],
+        }
+      }
+      if (operation === 'sticker-packs.detail') {
+        const version = typeof params?.pack_version === 'string' ? params.pack_version : undefined
+        detailRequests.push({
+          pack_id: String(params?.pack_id ?? ''),
+          ...(version === undefined ? {} : { pack_version: version }),
+        })
+        return {
+          ...fullPackDetail,
+          is_author: true,
+          version: version ?? '1.0.0',
+          ...(version === '1.1.0-draft.1' ? { draft_version: '1.1.0-draft.1', draft_review_status: 'none' } : {}),
+        }
+      }
+      if (operation === 'sticker-packs.derivatives.list') {
+        return { parentPackId: 'stk-cat-ok', items: [], hasMore: false, totalCount: 0 }
+      }
+      if (operation === 'arko.workrooms.list' || operation === 'arko.conversations') return { items: [], hasMore: false }
+      return {}
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeArkoThreadPane sessionId={9004} title="编辑草稿工坊" embeddedSplit />)
+    })
+
+    // Single deduplicated launch card upgraded to the new published draft version
+    expect(renderer!.root.findAllByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-workshop-job-card': 'swj_upgrade_draft' })).toHaveLength(0)
+    expect(detailRequests).toContainEqual({ pack_id: 'stk-cat-ok', pack_version: '1.1.0-draft.1' })
+
+    // Clicking primary opens detail modal targeting the NEW version 1.1.0-draft.1
+    detailRequests.length = 0
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-primary': 'stk-cat-ok' }).props.onClick()
+    })
+    expect(detailRequests).toContainEqual({ pack_id: 'stk-cat-ok', pack_version: '1.1.0-draft.1' })
+  })
+
+  it('shows publishing state when backend returns publish_status="pending" together with has_pending_regenerations=true (Codex R2-F2 regression)', async () => {
+    vi.useFakeTimers()
+    try {
+      let polls = 0
+      callArkme.mockImplementation(async (operation: string) => {
+        if (operation === 'sticker-workshop.jobs.query') {
+          polls += 1
+          if (polls === 1) {
+            return {
+              job_uid: 'swj_pending_flag',
+              pack_name: '真实后端待写入包',
+              status: 'ready',
+              pack_mode: 'static',
+              publish_status: 'pending',
+              has_pending_regenerations: true,
+              is_preview_draft: false,
+              items: [
+                { sticker_id: 'p1', sort_order: 0, status: 'ready', thumb_url: 'https://cdn.example.com/p1.webp' },
+              ],
+            }
+          }
+          return {
+            job_uid: 'swj_pending_flag',
+            pack_name: '真实后端待写入包',
+            status: 'ready',
+            pack_mode: 'static',
+            pack_id: 'stk-cat-ok',
+            published_version: '1.0.0',
+            publish_status: 'succeeded',
+            has_pending_regenerations: false,
+            is_preview_draft: false,
+            items: [],
+          }
+        }
+        if (operation === 'sticker-packs.detail') return fullPackDetail
+        throw new Error(`unexpected operation: ${operation}`)
+      })
+
+      await act(async () => {
+        renderer = create(<ArkmeStickerWorkshopJobCard jobId="swj_pending_flag" expectedCount={4} onOpenDetail={() => undefined} />)
+      })
+
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_pending_flag' }).props['data-state']).toBe('publishing')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-status': 'publishing' }).props.children).toBe('写入中')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-progress': 'swj_pending_flag' }).props.children).toBe('生成完成，正在写入「我的创作」…')
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(renderer!.root.findByProps({ 'data-arkme-sticker-launch-card': 'stk-cat-ok' })).toBeDefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps monotonic highest SemVer across out-of-order multi-job completions and never downgrades a newer explicit ref (Codex R3-F1 regression)', async () => {
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 20002 })
+    let resolveOlderJob!: (value: unknown) => void
+    const openedVersions: Array<string | undefined> = []
+
+    callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'arko.messages') {
+        return {
+          items: [
+            {
+              messageId: 809,
+              sessionId: 9005,
+              role: 'assistant',
+              text: [
+                '同一套包两次修订任务：',
+                '[基准版本](arkme-sticker-pack://open/stk-cat-ok?v=1.0.0)',
+                '[旧任务](arkme://sticker-workshop/job/swj_older_110?count=4)',
+                '[新任务](arkme://sticker-workshop/job/swj_newer_120?count=4)',
+              ].join('\n'),
+              reasoning: '',
+              status: 1,
+              createdAtMillis: 1795675200000,
+              createdRecordUids: [],
+            },
+            {
+              messageId: 810,
+              sessionId: 9005,
+              role: 'assistant',
+              text: [
+                '已有新版链接与历史旧任务：',
+                '[新版套包](arkme-sticker-pack://open/stk-newer-explicit?v=2.0.0)',
+                '[历史任务](arkme://sticker-workshop/job/swj_stale_100?count=4)',
+              ].join('\n'),
+              reasoning: '',
+              status: 1,
+              createdAtMillis: 1795675201000,
+              createdRecordUids: [],
+            },
+          ],
+        }
+      }
+      if (operation === 'sticker-workshop.jobs.query') {
+        if (params?.job_uid === 'swj_newer_120') {
+          return {
+            job_uid: 'swj_newer_120',
+            pack_name: '打工人橘猫',
+            status: 'ready',
+            pack_id: 'stk-cat-ok',
+            published_version: '1.2.0',
+            publish_status: 'succeeded',
+            has_pending_regenerations: false,
+            is_preview_draft: false,
+            items: [],
+          }
+        }
+        if (params?.job_uid === 'swj_older_110') {
+          return await new Promise(resolve => { resolveOlderJob = resolve })
+        }
+        if (params?.job_uid === 'swj_stale_100') {
+          return {
+            job_uid: 'swj_stale_100',
+            pack_name: '新版套包',
+            status: 'ready',
+            pack_id: 'stk-newer-explicit',
+            published_version: '1.0.0',
+            publish_status: 'succeeded',
+            has_pending_regenerations: false,
+            is_preview_draft: false,
+            items: [],
+          }
+        }
+      }
+      if (operation === 'sticker-packs.detail') {
+        const version = typeof params?.pack_version === 'string' ? params.pack_version : undefined
+        openedVersions.push(`${String(params?.pack_id)}@${version ?? 'latest'}`)
+        return {
+          ...fullPackDetail,
+          pack_id: String(params?.pack_id ?? 'stk-cat-ok'),
+          is_author: true,
+          version: version ?? '1.0.0',
+        }
+      }
+      if (operation === 'sticker-packs.derivatives.list') {
+        return { parentPackId: String(params?.parentPackId ?? ''), items: [], hasMore: false, totalCount: 0 }
+      }
+      if (operation === 'arko.workrooms.list' || operation === 'arko.conversations') return { items: [], hasMore: false }
+      return {}
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeArkoThreadPane sessionId={9005} title="乱序版本防回退" embeddedSplit />)
+    })
+
+    // Newer job 1.2.0 finished first -> launch card upgraded to 1.2.0
+    expect(openedVersions).toContain('stk-cat-ok@1.2.0')
+    // Stale job 1.0.0 must NEVER downgrade explicit 2.0.0 link
+    expect(openedVersions).toContain('stk-newer-explicit@2.0.0')
+    expect(openedVersions).not.toContain('stk-newer-explicit@1.0.0')
+
+    // Now older job 1.1.0 finishes late -> MUST NOT downgrade stk-cat-ok from 1.2.0 back to 1.1.0
+    openedVersions.length = 0
+    await act(async () => {
+      resolveOlderJob({
+        job_uid: 'swj_older_110',
+        pack_name: '打工人橘猫',
+        status: 'ready',
+        pack_id: 'stk-cat-ok',
+        published_version: '1.1.0',
+        publish_status: 'succeeded',
+        has_pending_regenerations: false,
+        is_preview_draft: false,
+        items: [],
+      })
+      await Promise.resolve()
+    })
+
+    expect(openedVersions).not.toContain('stk-cat-ok@1.1.0')
+    // Clicking primary opens detail targeting 1.2.0 (never regressed to 1.1.0)
+    openedVersions.length = 0
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-sticker-launch-primary': 'stk-cat-ok' }).props.onClick()
+    })
+    expect(openedVersions).toContain('stk-cat-ok@1.2.0')
+  })
+
+  it('stops polling immediately on first non-retryable ArkmeClientError (body.retryable === false) (Codex R3-F2 regression)', async () => {
+    vi.useFakeTimers()
+    try {
+      let queryCalls = 0
+      callArkme.mockImplementation(async (operation: string) => {
+        if (operation === 'sticker-workshop.jobs.query') {
+          queryCalls += 1
+          throw new ArkmeClientError({
+            code: 'sticker-workshop-job-not-found',
+            message: '任务不存在或无权访问',
+            retryable: false,
+          })
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      })
+
+      await act(async () => {
+        renderer = create(<ArkmeStickerWorkshopJobCard jobId="swj_forbidden" onOpenDetail={() => undefined} />)
+      })
+
+      expect(queryCalls).toBe(1)
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-card': 'swj_forbidden' }).props['data-state']).toBe('error')
+      expect(renderer!.root.findByProps({ 'data-arkme-workshop-job-error': 'true' }).props.children).toBe('任务不存在或无权访问')
+
+      // Must NOT auto-retry after non-retryable ArkmeClientError
+      await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
+      expect(queryCalls).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/sticker-p1-ux-closure.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -21,18 +22,14 @@ import { ArkmeStickerWorkshopSheet } from './ArkmeStickerWorkshopSheet.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { tr, useArkmeLocale } from './locale.js'
-import { arkmeStickerPackStore, useArkmeStickerPackStore } from './sticker-pack-store.js'
+import {
+  ARKME_STICKER_WORKSHOP_JOB_COMPLETED_EVENT,
+  arkmeStickerPackStore,
+  useArkmeStickerPackStore,
+  type StickerWorkshopJobCompletedDetail,
+} from './sticker-pack-store.js'
 
 export type StickerMarketTab = 'discover' | 'subscribed' | 'mine'
-
-export const STICKER_MARKET_STYLE_TAGS = [
-  '萌宠',
-  '职场打工人',
-  '软萌手绘',
-  '3D 盲盒',
-  '魔性简笔画',
-  '像素风',
-] as const
 
 function safeThumbUrl(url: string | undefined): string | undefined {
   const value = typeof url === 'string' ? url.trim() : ''
@@ -151,59 +148,6 @@ const styles: Record<string, CSSProperties> = {
     color: arkmeTheme.text,
     fontWeight: 600,
   },
-  toolbar: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 8,
-    padding: '10px 18px',
-    borderBottom: `1px solid ${arkmeTheme.borderSoft}`,
-    background: arkmeTheme.layer1,
-  },
-  toolbarRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-    flexWrap: 'wrap',
-  },
-  filterGroup: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-  pill: {
-    padding: '5px 11px',
-    borderRadius: 999,
-    border: `1px solid ${arkmeTheme.borderSoft}`,
-    background: 'transparent',
-    color: arkmeTheme.secondary,
-    fontSize: 12,
-    cursor: 'pointer',
-  },
-  pillActive: {
-    borderColor: arkmeTheme.accent,
-    background: arkmeTheme.accentSoft,
-    color: arkmeTheme.text,
-    fontWeight: 600,
-  },
-  searchForm: { display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 200px', maxWidth: 280 },
-  searchInput: {
-    flex: 1,
-    minWidth: 0,
-    padding: '6px 10px',
-    borderRadius: 9,
-    border: `1px solid ${arkmeTheme.borderSoft}`,
-    background: arkmeTheme.base,
-    color: arkmeTheme.text,
-    font: 'inherit',
-    fontSize: 12.5,
-    outline: 'none',
-  },
-  searchBtn: {
-    padding: '6px 10px',
-    borderRadius: 9,
-    border: `1px solid ${arkmeTheme.borderSoft}`,
-    background: arkmeTheme.layer2,
-    color: arkmeTheme.text,
-    fontSize: 12,
-    cursor: 'pointer',
-  },
   body: {
     flex: 1,
     overflowY: 'auto',
@@ -306,6 +250,10 @@ const styles: Record<string, CSSProperties> = {
   badgePublic: {
     background: 'rgba(16, 185, 129, .14)',
     color: '#0f9f6e',
+  },
+  badgePrivatePublishable: {
+    background: arkmeTheme.accentSoft,
+    color: arkmeTheme.accent,
   },
   badgeDraft: {
     background: arkmeTheme.accentSoft,
@@ -471,11 +419,6 @@ export function ArkmeStickerMarketModal({
   const [activeTab, setActiveTab] = useState<StickerMarketTab>(initialTab)
 
   // Discover tab state
-  const [sort, setSort] = useState<'popular' | 'latest'>('popular')
-  const [packMode, setPackMode] = useState<'all' | 'static' | 'animated'>('all')
-  const [styleTag, setStyleTag] = useState('')
-  const [queryInput, setQueryInput] = useState('')
-  const [submittedQuery, setSubmittedQuery] = useState('')
   const [items, setItems] = useState<StickerPackSummary[]>([])
   const [nextCursor, setNextCursor] = useState<string | undefined>()
   const [hasMore, setHasMore] = useState(false)
@@ -544,10 +487,7 @@ export function ArkmeStickerMarketModal({
     setError('')
     try {
       const page = await callArkme<StickerPackMarketListResponse>('sticker-packs.market.list', {
-        sort,
-        pack_mode: packMode,
-        ...(styleTag === '' ? {} : { style_tag: styleTag }),
-        ...(submittedQuery.trim() === '' ? {} : { query: submittedQuery.trim() }),
+        sort: 'latest',
         ...(cursor ? { cursor } : {}),
         limit: 20,
       }, controller.signal)
@@ -565,7 +505,7 @@ export function ArkmeStickerMarketModal({
         setLoadingMore(false)
       }
     }
-  }, [packMode, sort, styleTag, submittedQuery])
+  }, [])
 
   const loadSubscribedList = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent === true
@@ -708,10 +648,27 @@ export function ArkmeStickerMarketModal({
     setActiveTab(nextTab)
     if (nextTab === 'subscribed' && !subscribedLoaded && !subscribedLoading) {
       void loadSubscribedList({ silent: false })
-    } else if (nextTab === 'mine' && !myLoaded && !myLoading && effectiveUserId !== undefined) {
+    } else if (nextTab === 'mine' && !myLoading && effectiveUserId !== undefined) {
       void loadMyPacks(undefined, false, { silent: false })
     }
   }
+
+  // Listen for external workshop job completion events to refresh immediately while modal is open.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onWorkshopJobCompleted = (event: Event) => {
+      const detail = (event as CustomEvent<StickerWorkshopJobCompletedDetail | undefined>).detail
+      if (detail?.fromStore === true) return
+      if (effectiveUserId !== undefined) {
+        void loadMyPacks(undefined, false, { silent: activeTabRef.current !== 'mine' })
+      }
+      void loadSubscribedList({ silent: activeTabRef.current !== 'subscribed' })
+    }
+    window.addEventListener(ARKME_STICKER_WORKSHOP_JOB_COMPLETED_EVENT, onWorkshopJobCompleted)
+    return () => {
+      window.removeEventListener(ARKME_STICKER_WORKSHOP_JOB_COMPLETED_EVENT, onWorkshopJobCompleted)
+    }
+  }, [effectiveUserId, loadMyPacks, loadSubscribedList])
 
   // Sync when subscriptions or author packs change globally.
   useEffect(() => {
@@ -987,79 +944,12 @@ export function ArkmeStickerMarketModal({
         >{mineTabLabel}</button>
       </div>
 
-      {activeTab === 'discover' && <div style={styles.toolbar}>
-        <div style={styles.toolbarRow}>
-          <div style={styles.filterGroup} role="group" aria-label={tr('排序与类型筛选')}>
-            <button
-              type="button"
-              style={{ ...styles.pill, ...(sort === 'popular' ? styles.pillActive : {}) }}
-              aria-pressed={sort === 'popular'}
-              data-arkme-market-sort="popular"
-              onClick={() => { setSort('popular') }}
-            >{tr('热门')}</button>
-            <button
-              type="button"
-              style={{ ...styles.pill, ...(sort === 'latest' ? styles.pillActive : {}) }}
-              aria-pressed={sort === 'latest'}
-              data-arkme-market-sort="latest"
-              onClick={() => { setSort('latest') }}
-            >{tr('最新')}</button>
-            <span aria-hidden style={{ color: arkmeTheme.borderSoft }}>|</span>
-            {(['all', 'static', 'animated'] as const).map(mode => <button
-              key={mode}
-              type="button"
-              style={{ ...styles.pill, ...(packMode === mode ? styles.pillActive : {}) }}
-              aria-pressed={packMode === mode}
-              data-arkme-market-mode={mode}
-              onClick={() => { setPackMode(mode) }}
-            >{mode === 'all' ? tr('全部') : mode === 'static' ? tr('静态') : tr('动态')}</button>)}
-          </div>
-
-          <form
-            style={styles.searchForm}
-            onSubmit={event => {
-              event.preventDefault()
-              setSubmittedQuery(queryInput.trim())
-            }}
-          >
-            <input
-              type="search"
-              aria-label={tr('搜索表情包')}
-              placeholder={tr('搜索名称、风格或关键词')}
-              value={queryInput}
-              style={styles.searchInput}
-              data-arkme-market-search="true"
-              onChange={event => { setQueryInput(event.target.value) }}
-            />
-            <button type="submit" style={styles.searchBtn}>{tr('搜索')}</button>
-          </form>
-        </div>
-
-        <div style={styles.filterGroup} role="group" aria-label={tr('风格标签筛选')}>
-          <button
-            type="button"
-            style={{ ...styles.pill, ...(styleTag === '' ? styles.pillActive : {}) }}
-            aria-pressed={styleTag === ''}
-            data-arkme-market-style-tag="all"
-            onClick={() => { setStyleTag('') }}
-          >{tr('全部风格')}</button>
-          {STICKER_MARKET_STYLE_TAGS.map(tag => <button
-            key={tag}
-            type="button"
-            style={{ ...styles.pill, ...(styleTag === tag ? styles.pillActive : {}) }}
-            aria-pressed={styleTag === tag}
-            data-arkme-market-style-tag={tag}
-            onClick={() => { setStyleTag(current => current === tag ? '' : tag) }}
-          >{tr(tag)}</button>)}
-        </div>
-      </div>}
-
       <div style={styles.body}>
         {activeTab === 'discover' && <>
           {error !== '' && <div role="alert" style={{ ...styles.stateText, padding: '12px', color: arkmeTheme.danger }}>{error}</div>}
           {loading && items.length === 0 ? <div role="status" style={styles.stateText}>{tr('正在加载表情包市场…')}</div>
             : !loading && items.length === 0 ? <div style={styles.stateText} data-arkme-market-discover-empty="true">
-              <div>{tr('暂无匹配的公开表情包')}</div>
+              <div>{tr('暂无公开表情包')}</div>
               <button
                 type="button"
                 style={styles.createBtn}
@@ -1314,9 +1204,9 @@ export function ArkmeStickerMarketModal({
                             <div style={styles.cardMeta}>
                               <span style={styles.badge}>{packModeCountLabel(pack.pack_mode, pack.sticker_count)}</span>
                               <span
-                                style={{ ...styles.badge, ...(isPublic ? styles.badgePublic : {}) }}
+                                style={{ ...styles.badge, ...(isPublic ? styles.badgePublic : styles.badgePrivatePublishable) }}
                                 data-arkme-my-pack-visibility={isPublic ? 'public' : 'private'}
-                              >{isPublic ? tr('已公开') : tr('私有')}</span>
+                              >{isPublic ? tr('已公开') : tr('私有 · 可上架市场')}</span>
                               {draftVersion !== '' && <span
                                 style={{ ...styles.badge, ...styles.badgeDraft }}
                                 data-arkme-my-pack-draft={draftVersion}

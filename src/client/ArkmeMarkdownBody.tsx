@@ -4,7 +4,11 @@ import Markdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkBreaks from 'remark-breaks'
 import { arkmeLiteralMarkdownNodes, arkmeMarkdownBusinessNodes } from '../markdown.js'
-import { parseStickerPackLaunchUrl } from '../sticker-pack-contract.js'
+import {
+  parseStickerPackLaunchUrl,
+  parseStickerWorkshopJobUrl,
+  stripStickerWorkshopJobMarkers,
+} from '../sticker-pack-contract.js'
 import {
   ArkmeRichText, ArkmeMentionText, copyArkmeRichText, type ArkmeMentionClickHandler, type ArkmeMentionClickPredicate,
 } from './ArkmeRichText.js'
@@ -147,6 +151,7 @@ export function ArkmeMarkdownBody({ text, highlightMentions = true, renderLink, 
       table: ({ children }) => <div className="arkme-markdown-table"><table>{children}</table></div>,
       a: ({ children, href }) => {
         if (!href) return <span>{children}</span>
+        if (parseStickerWorkshopJobUrl(href) !== undefined) return <span>{children}</span>
         const label = markdownLinkLabel(children)
         const custom = renderLink?.({ href, text: label || href })
         if (custom !== undefined) return custom
@@ -156,10 +161,11 @@ export function ArkmeMarkdownBody({ text, highlightMentions = true, renderLink, 
       input: ({ checked }) => <input type="checkbox" checked={Boolean(checked)} disabled aria-label={checked ? tr("已完成") : '未完成'} />,
     }
   }, [highlightMentions, renderLink, onMentionClick, isMentionClickable, renderImage, mentionTargets, readMentionMembers, locale])
+  const sanitizedText = useMemo(() => stripStickerWorkshopJobMarkers(text), [text])
   const body = useMemo(() => <Markdown
     urlTransform={arkmeMarkdownUrlTransform}
     remarkPlugins={[remarkGfm, remarkBreaks, [arkmeMarkdownBusinessNodes, mentionTargets === undefined ? {} : { mentions: mentionTargets }], [arkmeLiteralMarkdownNodes, { articleImages: Boolean(renderImage), localArticleImages }]]}
-    components={components}>{text}</Markdown>, [text, components, mentionTargets, renderImage, localArticleImages])
+    components={components}>{sanitizedText}</Markdown>, [sanitizedText, components, mentionTargets, renderImage, localArticleImages])
   return <div style={{ minWidth: 0, maxWidth: '100%', overflow: 'hidden' }} data-arkme-text-format="markdown" onCopy={copyArkmeRichText}>
     <style>{arkmeMarkdownStyles}</style>
     <div className="arkme-markdown" style={textStyle}>{body}</div>

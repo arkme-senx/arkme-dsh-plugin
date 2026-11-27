@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/sticker-p1-ux-closure.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { TeamRepresentationSelection } from './team-group-contract.js'
 
 export const STICKER_META_MAX_PACK_ID_BYTES = 64
@@ -9,9 +10,64 @@ export const STICKER_PACK_PUBLIC_PROMPT_MAX_CHARS = 2000
 
 export const STICKER_PACK_LAUNCH_SCHEME = 'arkme-sticker-pack:'
 const STICKER_PACK_LAUNCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,79}$/u
-const STICKER_PACK_LAUNCH_SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u
+const STICKER_PACK_LAUNCH_SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u
 const STICKER_PACK_LAUNCH_CANDIDATE_PATTERN = /arkme-sticker-pack:\/\/open\/[^\s<>"'`()（）【】[\]，。！？；：、“”‘’]+/giu
 const STICKER_PACK_LAUNCH_TRAILING_PUNCT_PATTERN = /[.,!?;:]+$/u
+
+export function compareStickerPackSemver(left: string, right: string): number | undefined {
+  const leftMatch = STICKER_PACK_LAUNCH_SEMVER_PATTERN.exec(left.trim())
+  const rightMatch = STICKER_PACK_LAUNCH_SEMVER_PATTERN.exec(right.trim())
+  if (leftMatch === null || rightMatch === null) return undefined
+
+  for (let idx = 1; idx <= 3; idx += 1) {
+    const a = Number.parseInt(leftMatch[idx]!, 10)
+    const b = Number.parseInt(rightMatch[idx]!, 10)
+    if (a !== b) return a < b ? -1 : 1
+  }
+
+  const leftPre = leftMatch[4]
+  const rightPre = rightMatch[4]
+  if (leftPre === undefined && rightPre === undefined) return 0
+  if (leftPre === undefined) return 1
+  if (rightPre === undefined) return -1
+
+  const leftIds = leftPre.split('.')
+  const rightIds = rightPre.split('.')
+  const minLen = Math.min(leftIds.length, rightIds.length)
+  for (let i = 0; i < minLen; i += 1) {
+    const a = leftIds[i]!
+    const b = rightIds[i]!
+    if (a === b) continue
+    const aNum = /^(?:0|[1-9]\d*)$/u.test(a)
+    const bNum = /^(?:0|[1-9]\d*)$/u.test(b)
+    if (aNum && bNum) {
+      const av = Number.parseInt(a, 10)
+      const bv = Number.parseInt(b, 10)
+      return av < bv ? -1 : 1
+    }
+    if (aNum !== bNum) return aNum ? -1 : 1
+    return a < b ? -1 : 1
+  }
+  if (leftIds.length === rightIds.length) return 0
+  return leftIds.length < rightIds.length ? -1 : 1
+}
+
+export function pickNewerStickerPackVersion(
+  currentVersion: string | undefined,
+  candidateVersion: string | undefined,
+): string | undefined {
+  const current = typeof currentVersion === 'string' ? currentVersion.trim() : ''
+  const candidate = typeof candidateVersion === 'string' ? candidateVersion.trim() : ''
+  if (candidate === '') return current === '' ? undefined : current
+  if (current === '') return candidate
+  const cmp = compareStickerPackSemver(candidate, current)
+  if (cmp !== undefined) return cmp > 0 ? candidate : current
+  // If current is not valid SemVer but candidate is, upgrade to the valid SemVer; otherwise keep current.
+  if (STICKER_PACK_LAUNCH_SEMVER_PATTERN.test(candidate) && !STICKER_PACK_LAUNCH_SEMVER_PATTERN.test(current)) {
+    return candidate
+  }
+  return current
+}
 
 export interface StickerPackLaunchRef {
   packId: string
@@ -821,5 +877,352 @@ export function sanitizeWorkshopLaunchPayload(
     ...(isAuthorEdit && clean.visibility !== undefined ? { refPackVisibility: clean.visibility } : {}),
     ...(upgradeTarget === undefined ? {} : { upgradeTarget }),
     ...(initialPrompt === undefined ? {} : { initialPrompt }),
+  }
+}
+
+export const STICKER_WORKSHOP_JOB_SCHEME = 'arkme:'
+export const STICKER_WORKSHOP_JOB_DEFAULT_VISIBLE_LIMIT = 4
+export const STICKER_WORKSHOP_JOB_MAX_UNIQUE_REFS = 50
+const STICKER_WORKSHOP_JOB_HOST = 'sticker-workshop'
+const STICKER_WORKSHOP_JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/u
+const STICKER_WORKSHOP_JOB_COUNT_PATTERN = /^[1-9]\d{0,2}$/u
+const STICKER_WORKSHOP_JOB_MAX_EXPECTED_COUNT = 100
+const STICKER_WORKSHOP_JOB_TRAILING_PUNCT_PATTERN = /[.,!?;:]+$/u
+const STICKER_WORKSHOP_JOB_TOKEN_PATTERN = /\[([^\]\r\n]*)\]\(\s*(arkme:\/\/sticker-workshop\/job\/[^\s<>"'`()（）【】[\]，。！？；：、“”‘’]+)\s*\)|<\s*(arkme:\/\/sticker-workshop\/job\/[^\s<>"'`()（）【】[\]，。！？；：、“”‘’]+)\s*>|(arkme:\/\/sticker-workshop\/job\/[^\s<>"'`()（）【】[\]，。！？；：、“”‘’]+)/giu
+
+export interface StickerWorkshopJobReference {
+  jobId: string
+  label?: string
+  expectedCount?: number
+  rawUrl: string
+}
+
+export type StickerWorkshopJobStatus =
+  | 'queued'
+  | 'planning'
+  | 'running'
+  | 'generating'
+  | 'processing'
+  | 'ready'
+  | 'partial_ready'
+  | 'succeeded'
+  | 'failed'
+  | 'canceled'
+  | 'cancelled'
+  | (string & {})
+
+export type StickerWorkshopPublishStatus =
+  | 'none'
+  | 'pending'
+  | 'publishing'
+  | 'succeeded'
+  | 'failed'
+  | (string & {})
+
+export interface StickerWorkshopJobItem {
+  sticker_id?: string
+  item_id?: string
+  index?: number
+  sort_order?: number
+  caption?: string
+  status?: string
+  is_animated?: boolean
+  animation_tier?: StickerAnimationTier | (string & {})
+  thumb_url?: string
+  preview_url?: string
+  image_url?: string
+  file_asset_uid?: string
+  error_message?: string
+}
+
+export interface StickerWorkshopJobQueryRequest {
+  job_uid: string
+}
+
+export interface StickerWorkshopJobQueryResponse {
+  job_uid: string
+  pack_name?: string
+  status: StickerWorkshopJobStatus
+  pack_mode?: StickerPackMode | (string & {})
+  pack_id?: string
+  published_version?: string
+  publish_status?: StickerWorkshopPublishStatus
+  has_pending_regenerations?: boolean
+  is_preview_draft?: boolean
+  total_count?: number
+  completed_count?: number
+  ready_count?: number
+  failed_count?: number
+  base_item_count?: number
+  base_items?: StickerWorkshopJobItem[]
+  items?: StickerWorkshopJobItem[]
+  error_message?: string
+}
+
+export function isValidStickerWorkshopJobId(value: string): boolean {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  return trimmed !== '' && !trimmed.includes('..') && STICKER_WORKSHOP_JOB_ID_PATTERN.test(trimmed)
+}
+
+export function parseStickerWorkshopJobUrl(rawUrl: string): StickerWorkshopJobReference | undefined {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+  if (trimmed === '' || !/^arkme:\/\/sticker-workshop\/job\//iu.test(trimmed)) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol.toLowerCase() !== STICKER_WORKSHOP_JOB_SCHEME) return undefined
+  if (parsed.hostname.toLowerCase() !== STICKER_WORKSHOP_JOB_HOST) return undefined
+  if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') return undefined
+
+  const pathMatch = /^\/job\/([^/]+)\/?$/iu.exec(parsed.pathname)
+  if (pathMatch === null) return undefined
+  const rawJobId = pathMatch[1] ?? ''
+  if (!isValidStickerWorkshopJobId(rawJobId)) return undefined
+
+  let expectedCount: number | undefined
+  if (parsed.search.length > 1) {
+    let foundCount: string | undefined
+    for (const part of parsed.search.slice(1).split('&')) {
+      if (part === '') continue
+      const eqIdx = part.indexOf('=')
+      const rawKey = eqIdx === -1 ? part : part.slice(0, eqIdx)
+      const rawVal = eqIdx === -1 ? '' : part.slice(eqIdx + 1)
+      let key: string
+      let val: string
+      try {
+        key = decodeURIComponent(rawKey)
+        val = decodeURIComponent(rawVal)
+      } catch {
+        return undefined
+      }
+      if (key === 'count' && foundCount === undefined) foundCount = val
+    }
+    if (foundCount !== undefined) {
+      const cleanCount = foundCount.trim()
+      if (STICKER_WORKSHOP_JOB_COUNT_PATTERN.test(cleanCount)) {
+        const parsedCount = Number.parseInt(cleanCount, 10)
+        if (parsedCount >= 1 && parsedCount <= STICKER_WORKSHOP_JOB_MAX_EXPECTED_COUNT) {
+          expectedCount = parsedCount
+        }
+      }
+    }
+  }
+
+  const canonicalUrl = `arkme://sticker-workshop/job/${rawJobId}${expectedCount === undefined ? '' : `?count=${String(expectedCount)}`}`
+  return {
+    jobId: rawJobId,
+    ...(expectedCount === undefined ? {} : { expectedCount }),
+    rawUrl: canonicalUrl,
+  }
+}
+
+export function extractStickerWorkshopJobRefs(
+  text: string,
+  limit = STICKER_WORKSHOP_JOB_MAX_UNIQUE_REFS,
+): StickerWorkshopJobReference[] {
+  if (typeof text !== 'string' || text === '') return []
+  if (!text.toLowerCase().includes('arkme://sticker-workshop/job/')) return []
+  const maxRefs = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : STICKER_WORKSHOP_JOB_MAX_UNIQUE_REFS
+  if (maxRefs === 0) return []
+
+  const results: StickerWorkshopJobReference[] = []
+  const indexByJobId = new Map<string, number>()
+
+  for (const match of text.matchAll(STICKER_WORKSHOP_JOB_TOKEN_PATTERN)) {
+    const rawLabel = match[1]
+    const mdUrl = match[2]
+    const angleUrl = match[3]
+    const bareUrl = match[4]
+    const rawCandidate = mdUrl ?? angleUrl ?? bareUrl ?? ''
+    const candidate = bareUrl !== undefined
+      ? rawCandidate.replace(STICKER_WORKSHOP_JOB_TRAILING_PUNCT_PATTERN, '')
+      : rawCandidate
+    const parsed = parseStickerWorkshopJobUrl(candidate)
+    if (parsed === undefined) continue
+    const cleanLabel = typeof rawLabel === 'string' ? rawLabel.trim() : ''
+    const ref: StickerWorkshopJobReference = {
+      ...parsed,
+      ...(cleanLabel === '' ? {} : { label: cleanLabel }),
+    }
+    const existingIndex = indexByJobId.get(ref.jobId)
+    if (existingIndex !== undefined) {
+      const existing = results[existingIndex]!
+      const mergedLabel = existing.label ?? ref.label
+      const mergedExpectedCount = existing.expectedCount ?? ref.expectedCount
+      const mergedRawUrl = existing.expectedCount === undefined && ref.expectedCount !== undefined
+        ? ref.rawUrl
+        : existing.rawUrl
+      results[existingIndex] = {
+        jobId: existing.jobId,
+        ...(mergedLabel === undefined ? {} : { label: mergedLabel }),
+        ...(mergedExpectedCount === undefined ? {} : { expectedCount: mergedExpectedCount }),
+        rawUrl: mergedRawUrl,
+      }
+      continue
+    }
+    if (results.length >= maxRefs) continue
+    indexByJobId.set(ref.jobId, results.length)
+    results.push(ref)
+  }
+
+  return results
+}
+
+export function stripStickerWorkshopJobMarkers(
+  text: string,
+  maxUniqueJobs = STICKER_WORKSHOP_JOB_MAX_UNIQUE_REFS,
+): string {
+  if (typeof text !== 'string' || text === '') return ''
+  if (!text.toLowerCase().includes('arkme://sticker-workshop/job/')) return text
+  const maxJobs = Number.isFinite(maxUniqueJobs) ? Math.max(0, Math.trunc(maxUniqueJobs)) : STICKER_WORKSHOP_JOB_MAX_UNIQUE_REFS
+  if (maxJobs === 0) return text
+
+  const lines = text.split('\n')
+  const outLines: string[] = []
+  const strippedJobIds = new Set<string>()
+  let strippedAny = false
+
+  for (const line of lines) {
+    if (!line.toLowerCase().includes('arkme://sticker-workshop/job/')) {
+      outLines.push(line)
+      continue
+    }
+    let strippedOnLine = false
+    const replaced = line.replace(
+      STICKER_WORKSHOP_JOB_TOKEN_PATTERN,
+      (fullMatch, _mdLabel: string | undefined, mdUrl: string | undefined, angleUrl: string | undefined, bareUrl: string | undefined) => {
+        const rawCandidate = mdUrl ?? angleUrl ?? bareUrl ?? ''
+        const trailingMatch = bareUrl !== undefined ? STICKER_WORKSHOP_JOB_TRAILING_PUNCT_PATTERN.exec(rawCandidate) : null
+        const trailingPunct = trailingMatch?.[0] ?? ''
+        const candidate = trailingPunct !== '' ? rawCandidate.slice(0, -trailingPunct.length) : rawCandidate
+        const parsed = parseStickerWorkshopJobUrl(candidate)
+        if (parsed === undefined) return fullMatch
+        if (!strippedJobIds.has(parsed.jobId)) {
+          if (strippedJobIds.size >= maxJobs) return fullMatch
+          strippedJobIds.add(parsed.jobId)
+        }
+        strippedOnLine = true
+        strippedAny = true
+        return trailingPunct
+      },
+    )
+    if (!strippedOnLine) {
+      outLines.push(line)
+      continue
+    }
+    const normalized = replaced
+      .replace(/[ \t]{2,}/gu, ' ')
+      .replace(/[ \t]+([.,!?;:，。！？；：])/gu, '$1')
+      .trim()
+    if (normalized !== '' && !/^[-*+]$/u.test(normalized)) {
+      outLines.push(normalized)
+    }
+  }
+
+  if (!strippedAny) return text
+  return outLines.join('\n').replace(/\n{3,}/gu, '\n\n').trim()
+}
+
+function normalizeStickerWorkshopJobItems(rawList: unknown): StickerWorkshopJobItem[] {
+  if (!Array.isArray(rawList)) return []
+  const items: StickerWorkshopJobItem[] = []
+  for (const entry of rawList) {
+    const row = asRecord(entry)
+    if (row === undefined) continue
+    const stickerId = asTrimmedString(row.sticker_id ?? row.stickerId)
+    const itemId = asTrimmedString(row.item_id ?? row.itemId)
+    const caption = asTrimmedString(row.caption)
+    const itemStatus = asTrimmedString(row.status).toLowerCase()
+    const animationTier = asTrimmedString(row.animation_tier ?? row.animationTier)
+    const thumbUrl = asTrimmedString(row.thumb_url ?? row.thumbUrl)
+    const previewUrl = asTrimmedString(row.preview_url ?? row.previewUrl)
+    const imageUrl = asTrimmedString(row.image_url ?? row.imageUrl)
+    const fileAssetUid = asTrimmedString(row.file_asset_uid ?? row.fileAssetUid)
+    const itemError = asTrimmedString(row.error_message ?? row.errorMessage)
+    const indexVal = typeof row.index === 'number' && Number.isFinite(row.index) ? Math.trunc(row.index) : undefined
+    const sortOrderVal = typeof row.sort_order === 'number' && Number.isFinite(row.sort_order)
+      ? Math.trunc(row.sort_order)
+      : typeof row.sortOrder === 'number' && Number.isFinite(row.sortOrder)
+        ? Math.trunc(row.sortOrder)
+        : undefined
+    const isAnimated = typeof row.is_animated === 'boolean'
+      ? row.is_animated
+      : typeof row.isAnimated === 'boolean'
+        ? row.isAnimated
+        : undefined
+    items.push({
+      ...(stickerId === '' ? {} : { sticker_id: stickerId }),
+      ...(itemId === '' ? {} : { item_id: itemId }),
+      ...(indexVal === undefined ? {} : { index: indexVal }),
+      ...(sortOrderVal === undefined ? {} : { sort_order: sortOrderVal }),
+      ...(caption === '' ? {} : { caption }),
+      ...(itemStatus === '' ? {} : { status: itemStatus }),
+      ...(isAnimated === undefined ? {} : { is_animated: isAnimated }),
+      ...(animationTier === '' ? {} : { animation_tier: animationTier }),
+      ...(thumbUrl === '' ? {} : { thumb_url: thumbUrl }),
+      ...(previewUrl === '' ? {} : { preview_url: previewUrl }),
+      ...(imageUrl === '' ? {} : { image_url: imageUrl }),
+      ...(fileAssetUid === '' ? {} : { file_asset_uid: fileAssetUid }),
+      ...(itemError === '' ? {} : { error_message: itemError }),
+    })
+  }
+  return items
+}
+
+function readNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined
+}
+
+export function sanitizeStickerWorkshopJobQueryResponse(
+  raw: unknown,
+  fallbackJobUid = '',
+): StickerWorkshopJobQueryResponse {
+  const root = asRecord(raw)
+  const nestedJob = root !== undefined && typeof root.job_uid !== 'string' ? asRecord(root.job) : undefined
+  const src = nestedJob ?? root ?? {}
+
+  const jobUid = asTrimmedString(src.job_uid ?? src.jobId) || fallbackJobUid.trim()
+  const packName = asTrimmedString(src.pack_name ?? src.packName)
+  const status = (asTrimmedString(src.status) || 'running').toLowerCase()
+  const packMode = asTrimmedString(src.pack_mode ?? src.packMode)
+  const packId = asTrimmedString(src.pack_id ?? src.packId)
+  const publishedVersion = asTrimmedString(src.published_version ?? src.publishedVersion)
+  const publishStatus = asTrimmedString(src.publish_status ?? src.publishStatus).toLowerCase()
+  const errorMessage = asTrimmedString(src.error_message ?? src.errorMessage)
+  const hasPendingRegenerations = src.has_pending_regenerations === true || src.hasPendingRegenerations === true
+  const isPreviewDraft = src.is_preview_draft === true || src.isPreviewDraft === true
+
+  const totalCount = readNonNegativeInt(src.total_count ?? src.totalCount)
+  const completedCount = readNonNegativeInt(src.completed_count ?? src.completedCount)
+  const readyCount = readNonNegativeInt(src.ready_count ?? src.readyCount)
+  const failedCount = readNonNegativeInt(src.failed_count ?? src.failedCount)
+  const baseItemCount = readNonNegativeInt(src.base_item_count ?? src.baseItemCount)
+  const hasBaseItems = Array.isArray(src.base_items) || Array.isArray(src.baseItems)
+  const baseItems = hasBaseItems ? normalizeStickerWorkshopJobItems(src.base_items ?? src.baseItems) : undefined
+  const items = normalizeStickerWorkshopJobItems(src.items)
+
+  return {
+    job_uid: jobUid,
+    ...(packName === '' ? {} : { pack_name: packName }),
+    status,
+    ...(packMode === '' ? {} : { pack_mode: packMode }),
+    ...(packId === '' ? {} : { pack_id: packId }),
+    ...(publishedVersion === '' ? {} : { published_version: publishedVersion }),
+    ...(publishStatus === '' ? {} : { publish_status: publishStatus }),
+    has_pending_regenerations: hasPendingRegenerations,
+    is_preview_draft: isPreviewDraft,
+    ...(totalCount === undefined ? {} : { total_count: totalCount }),
+    ...(completedCount === undefined ? {} : { completed_count: completedCount }),
+    ...(readyCount === undefined ? {} : { ready_count: readyCount }),
+    ...(failedCount === undefined ? {} : { failed_count: failedCount }),
+    ...(baseItemCount === undefined ? {} : { base_item_count: baseItemCount }),
+    ...(baseItems === undefined ? {} : { base_items: baseItems }),
+    items,
+    ...(errorMessage === '' ? {} : { error_message: errorMessage }),
   }
 }

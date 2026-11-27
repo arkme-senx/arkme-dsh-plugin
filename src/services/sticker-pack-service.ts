@@ -1,7 +1,10 @@
+// PARITY_SPEC: docs/feature-parity/sticker-p1-ux-closure.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { ArkmePluginError } from './service-error.js'
 import type { ServiceRuntime } from './service.js'
 import {
+  isValidStickerWorkshopJobId,
   sanitizeStickerPackDetailResponse,
+  sanitizeStickerWorkshopJobQueryResponse,
   STICKER_PACK_PUBLIC_PROMPT_MAX_CHARS,
   type StickerPackAuthorListRequest,
   type StickerPackAuthorListResponse,
@@ -19,6 +22,8 @@ import {
   type StickerPackSummary,
   type StickerPackVisibilityUpdateRequest,
   type StickerPackVisibilityUpdateResponse,
+  type StickerWorkshopJobQueryRequest,
+  type StickerWorkshopJobQueryResponse,
 } from '../sticker-pack-contract.js'
 
 function trimmed(value: string | undefined): string {
@@ -339,5 +344,41 @@ export class StickerPackService {
       hasMore,
       totalCount,
     }
+  }
+
+  async workshopJobQuery(
+    request: StickerWorkshopJobQueryRequest,
+    signal?: AbortSignal,
+  ): Promise<StickerWorkshopJobQueryResponse> {
+    const jobUid = trimmed(request.job_uid)
+    if (!isValidStickerWorkshopJobId(jobUid)) {
+      throw new ArkmePluginError('sticker-workshop-job-id-invalid', '工坊任务 ID 不能为空或格式无效', false, 400)
+    }
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    const refreshToken = session.refreshToken
+    const resolvedScope = `${this.runtime.config.environment}:${session.userId}`
+    const raw = await this.runtime.authenticatedIntelligentPost<unknown>(
+      '/api/v1/sticker-workshop/jobs/query',
+      { job_uid: jobUid },
+      session,
+      signal,
+      { lane: 'interactive-read', bypassCache: true, cacheMs: 0 },
+    )
+    signal?.throwIfAborted()
+    const current = await this.runtime.requireSession()
+    if (`${this.runtime.config.environment}:${current.userId}` !== resolvedScope || current.refreshToken !== refreshToken) {
+      throw new ArkmePluginError('sticker-workshop-account-changed', '账号已切换，请刷新工坊进度', false, 409)
+    }
+    const root = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+      ? raw as Record<string, unknown>
+      : undefined
+    const candidate = root !== undefined && typeof root.status !== 'string' && root.job !== null && typeof root.job === 'object' && !Array.isArray(root.job)
+      ? root.job as Record<string, unknown>
+      : root
+    if (candidate === undefined || typeof candidate.status !== 'string' || candidate.status.trim() === '') {
+      throw new ArkmePluginError('sticker-workshop-job-invalid', '工坊进度数据未完整返回，请重试', true, 502)
+    }
+    return sanitizeStickerWorkshopJobQueryResponse(raw, jobUid)
   }
 }

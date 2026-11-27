@@ -5188,6 +5188,7 @@ export type ArkmePluginOperation =
   | 'sticker-packs.author.list'
   | 'sticker-packs.derivatives.list'
   | 'sticker-packs.send'
+  | 'sticker-workshop.jobs.query'
   | 'files.capabilities'
   | 'desktop.screenshot.capability'
   | 'desktop.screenshot.capture'

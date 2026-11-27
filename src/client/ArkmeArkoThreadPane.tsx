@@ -2,7 +2,11 @@ import { PaperPlaneRight } from '@phosphor-icons/react/dist/icons/PaperPlaneRigh
 import { StopCircle } from '@phosphor-icons/react/dist/icons/StopCircle'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
-import { extractStickerPackLaunchRefs } from '../sticker-pack-contract.js'
+import {
+  extractStickerPackLaunchRefs,
+  extractStickerWorkshopJobRefs,
+  stripStickerWorkshopJobMarkers,
+} from '../sticker-pack-contract.js'
 import type {
   ArkmeArkoAskResult,
   ArkmeArkoCancelResult,
@@ -42,7 +46,8 @@ import {
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
-import { ArkmeStickerPackLaunchCard, createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
+import { createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
+import { ArkmeMessageStickerCards } from './ArkmeStickerWorkshopJobCard.js'
 import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import {
   ArkmeArkoThemePreviewCard,
@@ -736,10 +741,15 @@ export function ArkmeArkoThreadPane({
           const previewKey = !isUser && item.messageId !== undefined ? `${String(sessionId)}:${String(item.messageId)}` : undefined
           const themePreview = previewKey ? appearanceSnap.previews[previewKey] : undefined
           const stickerLaunchRefs = !isUser ? extractStickerPackLaunchRefs(item.text) : []
+          const stickerWorkshopJobRefs = !isUser ? extractStickerWorkshopJobRefs(item.text) : []
+          const displayBubbleText = !isUser && stickerWorkshopJobRefs.length > 0
+            ? stripStickerWorkshopJobMarkers(item.text)
+            : item.text
+          const showBubble = isUser || displayBubbleText.trim() !== '' || stickerWorkshopJobRefs.length === 0
           return <div key={item.id} style={{ ...styles.row, ...(isUser ? styles.rowMe : {}) }}>
             {!isUser && <ArkmeArkoAvatar size={28} />}
             <div style={{ display: 'flex', flexDirection: 'column', maxWidth: '82%', alignItems: isUser ? 'flex-end' : 'flex-start' }}>
-              <div
+              {showBubble && <div
                 data-arkme-bubble-role={isUser ? 'user' : 'assistant'}
                 style={{
                   ...styles.bubble,
@@ -750,16 +760,16 @@ export function ArkmeArkoThreadPane({
               >
                 {isUser
                   ? <span style={{ whiteSpace: 'pre-wrap' }}>{item.text}</span>
-                  : item.status === 'sending' && item.text.trim() === ''
+                  : item.status === 'sending' && displayBubbleText.trim() === ''
                     ? <span style={{ color: arkmeTheme.tertiary }}>{tr('{v0} 正在处理中…', { v0: displayName })}</span>
                     : <ArkmeMarkdownBody text={item.text} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 13.5, lineHeight: 1.62 }} />}
-              </div>
-              {stickerLaunchRefs.map(ref => <ArkmeStickerPackLaunchCard
-                key={`${item.id}:sticker:${ref.packId}:${ref.packVersion ?? ''}`}
-                packId={ref.packId}
-                {...(ref.packVersion === undefined ? {} : { packVersion: ref.packVersion })}
+              </div>}
+              <ArkmeMessageStickerCards
+                launchRefs={stickerLaunchRefs}
+                workshopJobRefs={stickerWorkshopJobRefs}
+                keyPrefix={item.id}
                 onOpenDetail={openStickerPackDetail}
-              />)}
+              />
               {themePreview && <ArkmeArkoThemePreviewCard
                 preview={themePreview}
                 onRetune={prompt => { setDraft(prompt) }}
