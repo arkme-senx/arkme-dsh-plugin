@@ -119,9 +119,25 @@ export type MiniAppAuthedPost = <T>(path: string, body: Record<string, unknown>,
  * `storage`, and independent `arrangement:delete`).
  */
 export function buildServerContractManifest(manifest: MiniAppManifestV0): Record<string, unknown> {
+  const defaultRangeFor = (scope: string, explicit?: string): string => {
+    if (explicit) return explicit
+    if (scope === 'chat:read') return 'selected_chats'
+    if (
+      scope === 'person:read' ||
+      scope === 'recording:read' ||
+      scope === 'call:read' ||
+      scope === 'ai:embed' ||
+      scope === 'ai:multimodal' ||
+      scope === 'ai:media_gen' ||
+      scope === 'pipeline:run'
+    ) {
+      return 'all'
+    }
+    return 'created_by_app'
+  }
   return {
     format: ARKME_MINIAPP_FORMAT,
-    format_version: ARKME_MINIAPP_FORMAT_VERSION,
+    format_version: manifest.format_version ?? ARKME_MINIAPP_FORMAT_VERSION,
     name: manifest.name,
     version: manifest.version,
     min_bridge_version: manifest.min_bridge_version,
@@ -129,14 +145,17 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
     entry: manifest.entry,
     icon: manifest.icon,
     age_rating: '4+',
+    ...(manifest.pages ? { pages: manifest.pages } : {}),
     ...(manifest.display ? { display: manifest.display } : {}),
     storage: {
       schema_version: manifest.storage?.schema_version ?? 1,
     },
+    ...(manifest.ai ? { ai: manifest.ai } : {}),
+    ...(manifest.pipelines ? { pipelines: manifest.pipelines } : {}),
     permissions: manifest.permissions.map((entry) => ({
       scope: entry.scope,
       required: entry.required,
-      default_range: entry.scope === 'person:read' ? 'all' : (entry.default_range ?? 'created_by_app'),
+      default_range: defaultRangeFor(entry.scope, entry.default_range),
       reason: entry.reason,
     })),
     allowed_external_urls: [],

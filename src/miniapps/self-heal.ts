@@ -28,7 +28,17 @@ export interface MiniAppSelfHealResult {
 }
 
 /** High-risk scopes must NEVER be silently auto-added to manifest.json without explicit author/agent confirmation. */
-const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>(['arrangement:delete', 'ai:complete'])
+const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>([
+  'arrangement:delete',
+  'ai:complete',
+  'ai:embed',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
+  'recording:read',
+  'call:read',
+  'chat:read',
+])
 
 const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'arrangement:read': '展示您的个人安排列表与详情',
@@ -38,13 +48,20 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'media:pick': '从系统相册选择图片或短视频用于界面展示',
   'media:camera': '使用原生相机拍照或扫码',
   'media:microphone': '使用原生录音面板录制音频',
-  'ai:complete': '调用即我托管 AI 助手',
+  'ai:complete': '调用即我托管 AI 文本生成能力',
+  'ai:embed': '调用即我托管向量嵌入能力',
+  'ai:multimodal': '调用即我托管多模态理解能力',
+  'ai:media_gen': '调用即我托管媒体生成能力',
+  'pipeline:run': '运行声明式托管后台增量加工管线',
   'topic:read': '读取您的个人主题列表',
   'record:read': '读取已授权范围内的快记内容',
   'record:write': '向已授权范围写入新的快记内容',
   'quick_note:read': '读取已授权主题下的快记内容',
   'quick_note:write': '向已授权主题写入快记内容',
   'person:read': '读取关联联系人展示名称',
+  'recording:read': '读取您的个人录音记录、转写与总结',
+  'call:read': '读取您的个人通话记录与转写',
+  'chat:read': '读取已授权聊天会话的只读消息内容',
 }
 
 function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {

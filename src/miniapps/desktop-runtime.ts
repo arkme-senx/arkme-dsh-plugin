@@ -1,10 +1,27 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-ai-pipelines-v2.md (跨端对齐必读：Stage 4 SDK、静态校验与桌面预览授权契约)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { inflateRawSync } from 'node:zlib'
-import { ARKME_MINIAPP_FORMAT, type MiniAppManifestV0 } from './types.js'
+import {
+  ARKME_MINIAPP_FORMAT,
+  ARKME_MINIAPP_LIMITS,
+  type MiniAppAIDecl,
+  type MiniAppEvidenceKind,
+  type MiniAppFormatVersion,
+  type MiniAppManifestV0,
+  type MiniAppPermissionRange,
+  type MiniAppPipelineDecl,
+  type MiniAppPipelineSetting,
+} from './types.js'
+import {
+  LOCAL_EMBEDDING_DIMENSIONS,
+  cosineSimilarity,
+  decodeFloat32Base64,
+  embedTextDeterministic,
+} from './mock-bridge.js'
 import type { MiniAppAuthedPost } from './publisher.js'
 
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
@@ -34,8 +51,9 @@ export type DesktopMiniAppRuntimeInvoke = (
 
 export interface DesktopMiniAppGrantInput {
   scope: string
-  range: 'created_by_app' | 'all' | 'topics'
+  range: MiniAppPermissionRange
   allowed_topic_uids?: string[]
+  allowed_chat_session_uids?: string[]
 }
 
 export interface DesktopMiniAppConfirmationPrompt {
@@ -60,12 +78,17 @@ export interface DesktopMiniAppSessionSummary {
   name: string
   description: string
   version: string
+  formatVersion?: MiniAppFormatVersion
   entry: string
   previewUrl: string
   storageSchemaVersion: number
   grantsConfirmed: boolean
   grantedPermissions: DesktopMiniAppGrantInput[]
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
+  ai?: MiniAppAIDecl
+  pipelines?: MiniAppPipelineDecl[]
+  modelOverrides?: Record<string, string>
+  pipelineSettings?: Record<string, MiniAppPipelineSetting>
   createdAt: number
 }
 
@@ -83,7 +106,20 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   installationId: string
   shareRef?: string
   localKV: Map<string, string>
-  localCollections: Map<string, { collection: string; doc_id: string; version: number; seq: number; sort_key?: string | undefined; tags?: string[] | undefined; summary?: string | undefined; payload?: Record<string, unknown> | undefined; deleted: boolean; updated_at: number }>
+  localCollections: Map<string, {
+    collection: string
+    doc_id: string
+    version: number
+    seq: number
+    sort_key?: string | undefined
+    tags?: string[] | undefined
+    summary?: string | undefined
+    payload?: Record<string, unknown> | undefined
+    vector_hash?: string | undefined
+    vector?: Float32Array | undefined
+    deleted: boolean
+    updated_at: number
+  }>
   localCollectionSeq: number
 }
 
@@ -113,8 +149,55 @@ const MIME_BY_EXT: Record<string, string> = {
   '.svg': 'image/svg+xml',
 }
 
+const VALID_EVIDENCE_KINDS = new Set<MiniAppEvidenceKind>([
+  'record',
+  'recording',
+  'call',
+  'chat_message',
+  'arrangement',
+])
+
+const ALL_ONLY_GRANT_SCOPES = new Set([
+  'person:read',
+  'recording:read',
+  'call:read',
+  'ai:embed',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
+])
+
+const VALID_CHAT_RANGES = new Set<MiniAppPermissionRange>([
+  'selected_chats',
+  'direct_only',
+  'group_only',
+  'all',
+])
+
+const SEMANTIC_SOURCE_TO_SCOPE: Record<string, string> = {
+  record: 'record:read',
+  recording: 'recording:read',
+  chat: 'chat:read',
+}
+
+function defaultRangeForManifestScope(scope: string, explicit?: string): string {
+  if (explicit && explicit.trim() !== '') return explicit.trim()
+  if (scope === 'chat:read') return 'selected_chats'
+  if (ALL_ONLY_GRANT_SCOPES.has(scope)) return 'all'
+  return 'created_by_app'
+}
+
+function isMultimodalCompleteParams(method: string, params: Record<string, unknown>): boolean {
+  if (method === 'mp.ai.multimodalComplete') return true
+  if (typeof params.slot === 'string' && params.slot.trim() === 'multimodal.understand') return true
+  if (Array.isArray(params.attachments) && params.attachments.length > 0) return true
+  return false
+}
+
 const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.ai.complete': 'aiComplete',
+  'mp.ai.multimodalComplete': 'aiMultimodalComplete',
+  'mp.ai.embed': 'aiEmbed',
   'mp.data.topic.list': 'listRecordContainers',
   'mp.data.topic.resolve': 'resolveRecordContainers',
   'mp.data.record.query': 'queryRecordsTimeline',
@@ -128,6 +211,31 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.arrangement.update': 'updateArrangements',
   'mp.data.arrangement.transition': 'transitionArrangements',
   'mp.data.arrangement.delete': 'deleteArrangements',
+  'mp.data.semantic.search': 'semanticSearch',
+  'mp.data.recording.query': 'queryRecordings',
+  'mp.data.recording.batchGet': 'batchGetRecordings',
+  'mp.data.recording.transcript': 'queryRecordingTranscript',
+  'mp.data.recording.summaries': 'queryRecordingSummaries',
+  'mp.data.recording.summaryRead': 'readRecordingSummary',
+  'mp.data.recording.resolveSpeakers': 'resolveRecordingSpeakers',
+  'mp.data.call.query': 'queryCalls',
+  'mp.data.call.batchGet': 'batchGetCalls',
+  'mp.data.call.transcript': 'queryCallTranscript',
+  'mp.data.chat.listConversations': 'listChatConversations',
+  'mp.data.chat.queryConversations': 'queryChatConversations',
+  'mp.data.chat.resolveConversations': 'resolveChatConversations',
+  'mp.data.chat.queryMessages': 'queryChatMessages',
+  'mp.data.chat.searchMessages': 'searchChatMessages',
+  'mp.data.chat.batchGetMessages': 'batchGetChatMessages',
+  'mp.data.chat.readContext': 'readChatMessageContext',
+  'mp.data.chat.listMembers': 'listChatMembers',
+  'mp.data.chat.listMessageSources': 'listChatMessageSources',
+  'mp.data.chat.readMessageChanges': 'readChatMessageChanges',
+  'mp.data.chat.readMessageContent': 'readChatMessageContent',
+  'mp.pipeline.list': 'listMiniAppPipelines',
+  'mp.pipeline.trigger': 'triggerMiniAppPipeline',
+  'mp.pipeline.cancel': 'cancelMiniAppPipeline',
+  'mp.pipeline.getStatus': 'getMiniAppPipelineStatus',
 }
 
 const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
@@ -141,6 +249,7 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.collection.delete': 'storage:private',
   'mp.collection.query': 'storage:private',
   'mp.collection.sync': 'storage:private',
+  'mp.collection.vectorSearch': 'storage:private',
   'mp.collection.beginMigration': 'storage:private',
   'mp.collection.commitMigration': 'storage:private',
   'mp.collection.abortMigration': 'storage:private',
@@ -150,6 +259,8 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.media.scanCode': 'media:camera',
   'mp.media.recordAudio': 'media:microphone',
   'mp.ai.complete': 'ai:complete',
+  'mp.ai.multimodalComplete': 'ai:multimodal',
+  'mp.ai.embed': 'ai:embed',
   'mp.data.topic.list': 'topic:read',
   'mp.data.topic.resolve': 'topic:read',
   'mp.data.record.query': 'record:read',
@@ -163,6 +274,30 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.arrangement.update': 'arrangement:write',
   'mp.data.arrangement.transition': 'arrangement:write',
   'mp.data.arrangement.delete': 'arrangement:delete',
+  'mp.data.recording.query': 'recording:read',
+  'mp.data.recording.batchGet': 'recording:read',
+  'mp.data.recording.transcript': 'recording:read',
+  'mp.data.recording.summaries': 'recording:read',
+  'mp.data.recording.summaryRead': 'recording:read',
+  'mp.data.recording.resolveSpeakers': 'recording:read',
+  'mp.data.call.query': 'call:read',
+  'mp.data.call.batchGet': 'call:read',
+  'mp.data.call.transcript': 'call:read',
+  'mp.data.chat.listConversations': 'chat:read',
+  'mp.data.chat.queryConversations': 'chat:read',
+  'mp.data.chat.resolveConversations': 'chat:read',
+  'mp.data.chat.queryMessages': 'chat:read',
+  'mp.data.chat.searchMessages': 'chat:read',
+  'mp.data.chat.batchGetMessages': 'chat:read',
+  'mp.data.chat.readContext': 'chat:read',
+  'mp.data.chat.listMembers': 'chat:read',
+  'mp.data.chat.listMessageSources': 'chat:read',
+  'mp.data.chat.readMessageChanges': 'chat:read',
+  'mp.data.chat.readMessageContent': 'chat:read',
+  'mp.pipeline.list': 'pipeline:run',
+  'mp.pipeline.trigger': 'pipeline:run',
+  'mp.pipeline.cancel': 'pipeline:run',
+  'mp.pipeline.getStatus': 'pipeline:run',
 }
 
 const DESKTOP_UNSUPPORTED_MEDIA_MESSAGES: Record<string, string> = {
@@ -393,7 +528,8 @@ function buildDesktopBridgeScript(sessionId: string): string {
   var MAX_STORAGE_BATCH_KEYS = 20;
   var MAX_STORAGE_BATCH_BYTES = 192 * 1024;
   var DEFAULT_TIMEOUT_MS = 15000;
-  var AI_TIMEOUT_MS = 70000;
+  var AI_TIMEOUT_MS = 95000;
+  var VECTOR_TIMEOUT_MS = 30000;
   var MODAL_TIMEOUT_MS = 120000;
   var MAX_RATE_LIMIT_RETRIES = 2;
 
@@ -613,14 +749,38 @@ function buildDesktopBridgeScript(sessionId: string): string {
       method === 'mp.ui.setTitle' ||
       method === 'mp.ui.close' ||
       method === 'mp.ui.shareMiniApp' ||
-      method === 'mp.ui.saveImage'
+      method === 'mp.ui.saveImage' ||
+      method === 'mp.ui.openEvidence'
     )) {
       var params = envelope.params || {};
+      if (method === 'mp.ui.openEvidence') {
+        var evKind = typeof params.kind === 'string' ? params.kind.trim() : '';
+        var evUid = typeof params.uid === 'string' ? params.uid.trim() : '';
+        var validEv = evKind === 'record' || evKind === 'recording' || evKind === 'call' || evKind === 'chat_message' || evKind === 'arrangement';
+        if (!validEv || !evUid) {
+          notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: false, code: 'invalid_request', message: 'Invalid evidence target', durationMs: Date.now() - startedAt });
+          Promise.resolve().then(function () {
+            dispatch({
+              v: 1, type: 'response', id: envelope.id, source: 'host', target: 'web', method: method,
+              result: { ok: false, data: null, error: { code: 'invalid_request', message: 'mp.ui.openEvidence requires valid kind and non-empty uid' }, meta: {} }
+            });
+          });
+          return;
+        }
+      }
       notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: method, params: params });
       var data = method === 'mp.ui.toast' ? { shown: true }
         : method === 'mp.ui.setTitle' ? { title: String(params.title || '') }
         : method === 'mp.ui.close' ? { closed: true }
         : method === 'mp.ui.saveImage' ? { saved: true }
+        : method === 'mp.ui.openEvidence' ? Object.assign(
+            { opened: true, kind: String(params.kind).trim(), uid: String(params.uid).trim(), preview_mode: 'desktop' },
+            typeof params.sub_anchor === 'string' && params.sub_anchor.trim()
+              ? { sub_anchor: params.sub_anchor.trim() }
+              : (params.sub_anchor && typeof params.sub_anchor === 'object' && !Array.isArray(params.sub_anchor)
+                ? { sub_anchor: params.sub_anchor }
+                : {})
+          )
         : { shared: true };
       notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: true, durationMs: Date.now() - startedAt });
       Promise.resolve().then(function () {
@@ -647,13 +807,15 @@ function buildDesktopBridgeScript(sessionId: string): string {
   };
 
   function defaultTimeoutFor(method) {
-    if (method === 'mp.ai.complete') return AI_TIMEOUT_MS;
+    if (method === 'mp.ai.complete' || method === 'mp.ai.multimodalComplete') return AI_TIMEOUT_MS;
+    if (method === 'mp.ai.embed' || method === 'mp.collection.vectorSearch' || method === 'mp.data.semantic.search') return VECTOR_TIMEOUT_MS;
     if (
       method.indexOf('mp.media.') === 0 ||
       method === 'mp.data.arrangement.delete' ||
       method === 'mp.data.arrangement.update' ||
       method === 'mp.data.arrangement.transition' ||
-      method === 'mp.data.record.create'
+      method === 'mp.data.record.create' ||
+      method === 'mp.pipeline.trigger'
     ) return MODAL_TIMEOUT_MS;
     return DEFAULT_TIMEOUT_MS;
   }
@@ -769,6 +931,7 @@ function buildDesktopBridgeScript(sessionId: string): string {
         getTheme: function () { return call('mp.ui.getTheme', {}); },
         shareMiniApp: function () { return call('mp.ui.shareMiniApp', {}); },
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
+        openEvidence: function (p) { return call('mp.ui.openEvidence', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
       },
       media: {
@@ -791,6 +954,7 @@ function buildDesktopBridgeScript(sessionId: string): string {
         delete: function (p) { return call('mp.collection.delete', p || {}); },
         query: function (p) { return call('mp.collection.query', p || {}); },
         sync: function (p) { return call('mp.collection.sync', p || {}); },
+        vectorSearch: function (p) { return call('mp.collection.vectorSearch', p || {}); },
         beginMigration: function (p) { return call('mp.collection.beginMigration', p || {}); },
         commitMigration: function (p) { return call('mp.collection.commitMigration', p || {}); },
         abortMigration: function (p) { return call('mp.collection.abortMigration', p || {}); },
@@ -851,7 +1015,10 @@ function buildDesktopBridgeScript(sessionId: string): string {
           return runPass(0, initialAnchor);
         }
       },
-      ai: { complete: function (p) { return call('mp.ai.complete', p || {}); } },
+      ai: {
+        complete: function (p) { return call('mp.ai.complete', p || {}); },
+        embed: function (p) { return call('mp.ai.embed', p || {}); }
+      },
       data: {
         topic: {
           list: function (p) { return call('mp.data.topic.list', p || {}); },
@@ -873,7 +1040,42 @@ function buildDesktopBridgeScript(sessionId: string): string {
           update: function (p) { return call('mp.data.arrangement.update', p || {}); },
           transition: function (p) { return call('mp.data.arrangement.transition', p || {}); },
           delete: function (p) { return call('mp.data.arrangement.delete', p || {}); }
+        },
+        semantic: {
+          search: function (p) { return call('mp.data.semantic.search', p || {}); }
+        },
+        recording: {
+          query: function (p) { return call('mp.data.recording.query', p || {}); },
+          batchGet: function (p) { return call('mp.data.recording.batchGet', p || {}); },
+          transcript: function (p) { return call('mp.data.recording.transcript', p || {}); },
+          summaries: function (p) { return call('mp.data.recording.summaries', p || {}); },
+          summaryRead: function (p) { return call('mp.data.recording.summaryRead', p || {}); },
+          resolveSpeakers: function (p) { return call('mp.data.recording.resolveSpeakers', p || {}); }
+        },
+        call: {
+          query: function (p) { return call('mp.data.call.query', p || {}); },
+          batchGet: function (p) { return call('mp.data.call.batchGet', p || {}); },
+          transcript: function (p) { return call('mp.data.call.transcript', p || {}); }
+        },
+        chat: {
+          listConversations: function (p) { return call('mp.data.chat.listConversations', p || {}); },
+          queryConversations: function (p) { return call('mp.data.chat.queryConversations', p || {}); },
+          resolveConversations: function (p) { return call('mp.data.chat.resolveConversations', p || {}); },
+          queryMessages: function (p) { return call('mp.data.chat.queryMessages', p || {}); },
+          searchMessages: function (p) { return call('mp.data.chat.searchMessages', p || {}); },
+          batchGetMessages: function (p) { return call('mp.data.chat.batchGetMessages', p || {}); },
+          readContext: function (p) { return call('mp.data.chat.readContext', p || {}); },
+          listMembers: function (p) { return call('mp.data.chat.listMembers', p || {}); },
+          listMessageSources: function (p) { return call('mp.data.chat.listMessageSources', p || {}); },
+          readMessageChanges: function (p) { return call('mp.data.chat.readMessageChanges', p || {}); },
+          readMessageContent: function (p) { return call('mp.data.chat.readMessageContent', p || {}); }
         }
+      },
+      pipeline: {
+        list: function () { return call('mp.pipeline.list', {}); },
+        trigger: function (p) { return call('mp.pipeline.trigger', p || {}); },
+        cancel: function (p) { return call('mp.pipeline.cancel', p || {}); },
+        getStatus: function (p) { return call('mp.pipeline.getStatus', p || {}); }
       }
     };
   }
@@ -914,6 +1116,23 @@ function highRiskConfirmationInfo(method: string, params: Record<string, unknown
         title: `确认${label}`,
         summary: `该小程序请求一次性${label} ${items.length} 条（超过 ${BATCH_CONFIRM_THRESHOLD} 条安全阈值），请确认是否继续。`,
         itemCount: items.length,
+        isDestructive: false,
+      }
+    }
+  }
+  if (method === 'mp.pipeline.trigger') {
+    const mode = typeof params.mode === 'string' ? params.mode.trim() : ''
+    const rangeDays = typeof params.range_days === 'number' && Number.isFinite(params.range_days)
+      ? Math.trunc(params.range_days)
+      : 0
+    const isBackfill = mode === 'backfill' || mode === 'manual_backfill' || mode === 'full' || rangeDays > 0
+    if (isBackfill) {
+      const pipelineId = typeof params.pipeline_id === 'string' && params.pipeline_id.trim() !== '' ? params.pipeline_id.trim() : 'background'
+      const lookbackLabel = rangeDays > 0 ? `最近 ${rangeDays} 天` : '历史'
+      return {
+        title: '确认执行历史全量回溯',
+        summary: `该小程序请求对管线「${pipelineId}」执行${lookbackLabel}数据回溯，期间会消耗一定 AI 模型配额，请确认是否继续。`,
+        itemCount: 1,
         isDestructive: false,
       }
     }
@@ -1011,6 +1230,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
 
+    const formatVersion: MiniAppFormatVersion = manifest.format_version === 2 ? 2 : 1
     // Never auto-grant permissions; user must explicitly confirm via `confirmGrants` before iframe loads.
     return this.registerSession(port, {
       sourceKind: 'local',
@@ -1018,6 +1238,7 @@ export class ArkmeDesktopMiniAppRuntime {
       name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : path.basename(resolvedDir),
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
+      formatVersion,
       entry,
       rootDir: resolvedDir,
       webSha256,
@@ -1025,11 +1246,13 @@ export class ArkmeDesktopMiniAppRuntime {
       storageSchemaVersion,
       grantsConfirmed: permissions.length === 0,
       grantedPermissions: [],
+      ...(manifest.ai ? { ai: manifest.ai } : {}),
+      ...(Array.isArray(manifest.pipelines) ? { pipelines: manifest.pipelines } : {}),
       permissions: permissions.map((p) => {
         const scope = String(p.scope ?? '')
         return {
           scope,
-          default_range: String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
+          default_range: defaultRangeForManifestScope(scope, typeof p.default_range === 'string' ? p.default_range : undefined),
           reason: String(p.reason ?? ''),
           required: p.required !== false,
         }
@@ -1128,6 +1351,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
 
+    const formatVersion: MiniAppFormatVersion = manifest.format_version === 2 ? 2 : 1
     // Never auto-grant permissions; user must explicitly confirm via `confirmGrants` before iframe loads.
     return this.registerSession(port, {
       sourceKind: 'cloud',
@@ -1135,6 +1359,7 @@ export class ArkmeDesktopMiniAppRuntime {
       name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : extensionId,
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
+      formatVersion,
       entry,
       rootDir: realpathSync(extractDir),
       webSha256,
@@ -1143,11 +1368,13 @@ export class ArkmeDesktopMiniAppRuntime {
       grantsConfirmed: permissions.length === 0,
       grantedPermissions: [],
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
+      ...(manifest.ai ? { ai: manifest.ai } : {}),
+      ...(Array.isArray(manifest.pipelines) ? { pipelines: manifest.pipelines } : {}),
       permissions: permissions.map((p) => {
         const scope = String(p.scope ?? '')
         return {
           scope,
-          default_range: String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
+          default_range: defaultRangeForManifestScope(scope, typeof p.default_range === 'string' ? p.default_range : undefined),
           reason: String(p.reason ?? ''),
           required: p.required !== false,
         }
@@ -1162,6 +1389,8 @@ export class ArkmeDesktopMiniAppRuntime {
   async confirmGrants(input: {
     sessionId: string
     grants: DesktopMiniAppGrantInput[]
+    modelOverrides?: Record<string, string>
+    pipelineSettings?: Record<string, MiniAppPipelineSetting>
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
     const session = this.sessions.get(input.sessionId)
@@ -1175,14 +1404,43 @@ export class ArkmeDesktopMiniAppRuntime {
       if (!declaredScopes.has(scope)) {
         throw new Error(`权限 ${scope} 未在小程序 manifest.json 中声明`)
       }
-      if (scope === 'person:read') {
-        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) {
-          throw new Error('person:read 权限仅支持 range="all"')
+      if (ALL_ONLY_GRANT_SCOPES.has(scope)) {
+        if (
+          g.range !== 'all' ||
+          (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) ||
+          (Array.isArray(g.allowed_chat_session_uids) && g.allowed_chat_session_uids.length > 0)
+        ) {
+          throw new Error(`${scope} 权限仅支持 range="all"`)
         }
         sanitized.push({ scope, range: 'all' })
         continue
       }
-      const range = g.range === 'all' ? 'all' : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0 ? 'topics' : 'created_by_app'
+      if (scope === 'chat:read') {
+        if (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) {
+          throw new Error('chat:read 权限不支持 allowed_topic_uids')
+        }
+        if (!VALID_CHAT_RANGES.has(g.range)) {
+          throw new Error(`chat:read 权限仅支持 selected_chats/direct_only/group_only/all，收到：${String(g.range)}`)
+        }
+        if (g.range === 'selected_chats') {
+          const chatUids = Array.isArray(g.allowed_chat_session_uids)
+            ? g.allowed_chat_session_uids.map((u) => String(u).trim()).filter(Boolean)
+            : []
+          if (chatUids.length < 1 || chatUids.length > ARKME_MINIAPP_LIMITS.maxAllowedChatSessionUids) {
+            throw new Error(`chat:read 为 selected_chats 时必须提供 1..${ARKME_MINIAPP_LIMITS.maxAllowedChatSessionUids} 个非空 allowed_chat_session_uids`)
+          }
+          sanitized.push({ scope, range: 'selected_chats', allowed_chat_session_uids: chatUids })
+        } else {
+          sanitized.push({ scope, range: g.range })
+        }
+        continue
+      }
+      const range: MiniAppPermissionRange =
+        g.range === 'all'
+          ? 'all'
+          : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0
+            ? 'topics'
+            : 'created_by_app'
       sanitized.push({
         scope,
         range,
@@ -1199,6 +1457,8 @@ export class ArkmeDesktopMiniAppRuntime {
           version: session.version,
           web_sha256: session.webSha256,
           grants: sanitized,
+          ...(input.modelOverrides && Object.keys(input.modelOverrides).length > 0 ? { model_overrides: input.modelOverrides } : {}),
+          ...(input.pipelineSettings && Object.keys(input.pipelineSettings).length > 0 ? { pipeline_settings: input.pipelineSettings } : {}),
           ...(session.shareRef ? { share_ref: session.shareRef } : {}),
         },
         input.signal,
@@ -1206,6 +1466,8 @@ export class ArkmeDesktopMiniAppRuntime {
     }
 
     session.grantedPermissions = sanitized
+    if (input.modelOverrides) session.modelOverrides = { ...input.modelOverrides }
+    if (input.pipelineSettings) session.pipelineSettings = { ...input.pipelineSettings }
     session.grantsConfirmed = true
     return this.toSummary(session)
   }
@@ -1234,17 +1496,24 @@ export class ArkmeDesktopMiniAppRuntime {
     const envelope = input.envelope
     const capabilitiesPayload = {
       platform: 'desktop-preview',
-      bridgeVersion: '1.0.0',
+      bridgeVersion: '2.0.0',
       capabilities: [
-        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
+        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.openEvidence', 'mp.ui.close',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
-        'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
-        'mp.ai.complete',
+        'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.vectorSearch', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
+        'mp.ai.complete', 'mp.ai.embed',
         'mp.data.topic.list', 'mp.data.topic.resolve',
         'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
         'mp.data.person.resolve',
         'mp.data.arrangement.query', 'mp.data.arrangement.batchGet', 'mp.data.arrangement.create', 'mp.data.arrangement.update', 'mp.data.arrangement.transition', 'mp.data.arrangement.delete',
-      ].map((method) => ({ method, version: '1.0.0' })),
+        'mp.data.semantic.search',
+        'mp.data.recording.query', 'mp.data.recording.batchGet', 'mp.data.recording.transcript', 'mp.data.recording.summaries', 'mp.data.recording.summaryRead', 'mp.data.recording.resolveSpeakers',
+        'mp.data.call.query', 'mp.data.call.batchGet', 'mp.data.call.transcript',
+        'mp.data.chat.listConversations', 'mp.data.chat.queryConversations', 'mp.data.chat.resolveConversations',
+        'mp.data.chat.queryMessages', 'mp.data.chat.searchMessages', 'mp.data.chat.batchGetMessages', 'mp.data.chat.readContext',
+        'mp.data.chat.listMembers', 'mp.data.chat.listMessageSources', 'mp.data.chat.readMessageChanges', 'mp.data.chat.readMessageContent',
+        'mp.pipeline.list', 'mp.pipeline.trigger', 'mp.pipeline.cancel', 'mp.pipeline.getStatus',
+      ].map((method) => ({ method, version: '2.0.0' })),
       extension_id: session.extensionId,
       app_version: session.version,
       granted_permissions: session.grantedPermissions.map((g) => g.scope),
@@ -1280,16 +1549,59 @@ export class ArkmeDesktopMiniAppRuntime {
 
     if (method === '__bridge.capabilities.get') return okReply(capabilitiesPayload)
     if (method === 'mp.ui.getTheme') return okReply(DEFAULT_THEME_TOKENS)
+    if (method === 'mp.ui.openEvidence') {
+      const kind = typeof params.kind === 'string' ? params.kind.trim() : ''
+      const uid = typeof params.uid === 'string' ? params.uid.trim() : ''
+      const subAnchor = typeof params.sub_anchor === 'string' && params.sub_anchor.trim() !== ''
+        ? params.sub_anchor.trim()
+        : (params.sub_anchor && typeof params.sub_anchor === 'object' && !Array.isArray(params.sub_anchor)
+          ? (params.sub_anchor as Record<string, unknown>)
+          : undefined)
+      if (!VALID_EVIDENCE_KINDS.has(kind as MiniAppEvidenceKind) || !uid) {
+        return errReply('invalid_request', 'mp.ui.openEvidence 需要合法的 kind (record|recording|call|chat_message|arrangement) 与非空 uid')
+      }
+      return okReply({
+        opened: true,
+        kind,
+        uid,
+        ...(subAnchor !== undefined ? { sub_anchor: subAnchor } : {}),
+        preview_mode: 'desktop',
+      })
+    }
 
-    // Enforce explicit user-confirmed grant before any privileged capability executes
-    const requiredScope = METHOD_TO_REQUIRED_SCOPE[method]
-    if (requiredScope) {
+    // Dynamic multi-source permission verification for mp.data.semantic.search
+    if (method === 'mp.data.semantic.search') {
+      const rawSources = Array.isArray(params.sources) ? params.sources.map((s) => String(s).trim()) : []
+      if (rawSources.length < 1 || rawSources.length > 3) {
+        return errReply('invalid_request', 'mp.data.semantic.search 需要 1..3 个 sources (record|recording|chat)')
+      }
+      for (const src of rawSources) {
+        const scope = SEMANTIC_SOURCE_TO_SCOPE[src]
+        if (!scope) {
+          return errReply('invalid_request', `不支持的语义检索数据源: ${src}`)
+        }
+        const matched = session.grantedPermissions.find((g) => g.scope === scope)
+        if (!session.grantsConfirmed || !matched) {
+          return errReply('permission_denied', `用户未授予 ${scope} 权限（语义检索数据源 ${src}）`)
+        }
+      }
+    }
+
+    // Enforce explicit user-confirmed grant before any privileged capability executes.
+    // - mp.ai.complete dynamically selects ai:multimodal when slot === 'multimodal.understand' or attachments are provided.
+    // - mp.collection.vectorSearch unconditionally requires BOTH storage:private AND ai:embed (matching server VectorSearchMiniAppCollection).
+    const aiIsMultimodal = (method === 'mp.ai.complete' || method === 'mp.ai.multimodalComplete') && isMultimodalCompleteParams(method, params)
+    const primaryRequiredScope = aiIsMultimodal ? 'ai:multimodal' : METHOD_TO_REQUIRED_SCOPE[method]
+    const requiredScopes = method === 'mp.collection.vectorSearch'
+      ? ['storage:private', 'ai:embed']
+      : (primaryRequiredScope ? [primaryRequiredScope] : [])
+    for (const requiredScope of requiredScopes) {
       const matchedGrant = session.grantedPermissions.find((g) => g.scope === requiredScope)
       if (!session.grantsConfirmed || !matchedGrant) {
         return errReply('permission_denied', `用户未授予 ${requiredScope} 权限`)
       }
-      if (requiredScope === 'person:read' && matchedGrant.range !== 'all') {
-        return errReply('permission_denied', 'person:read 仅支持 range="all" 授权范围')
+      if (ALL_ONLY_GRANT_SCOPES.has(requiredScope) && matchedGrant.range !== 'all') {
+        return errReply('permission_denied', `${requiredScope} 仅支持 range="all" 授权范围`)
       }
     }
 
@@ -1353,7 +1665,7 @@ export class ArkmeDesktopMiniAppRuntime {
       })
     }
 
-    const operationId = METHOD_TO_OPERATION_ID[method]
+    const operationId = aiIsMultimodal ? 'aiMultimodalComplete' : METHOD_TO_OPERATION_ID[method]
     if (operationId) {
       if (!MINIAPP_ID_RE.test(session.extensionId)) {
         return errReply(
@@ -1423,12 +1735,17 @@ export class ArkmeDesktopMiniAppRuntime {
       name: s.name,
       description: s.description,
       version: s.version,
+      ...(s.formatVersion ? { formatVersion: s.formatVersion } : {}),
       entry: s.entry,
       previewUrl: s.previewUrl,
       storageSchemaVersion: s.storageSchemaVersion,
       grantsConfirmed: s.grantsConfirmed,
       grantedPermissions: s.grantedPermissions,
       permissions: s.permissions,
+      ...(s.ai ? { ai: s.ai } : {}),
+      ...(s.pipelines ? { pipelines: s.pipelines } : {}),
+      ...(s.modelOverrides ? { modelOverrides: s.modelOverrides } : {}),
+      ...(s.pipelineSettings ? { pipelineSettings: s.pipelineSettings } : {}),
       createdAt: s.createdAt,
     }
   }
@@ -1667,6 +1984,7 @@ export class ArkmeDesktopMiniAppRuntime {
       'mp.collection.delete': { path: '/api/v1/miniapps/collection/delete', isWrite: true },
       'mp.collection.query': { path: '/api/v1/miniapps/collection/query', isWrite: false },
       'mp.collection.sync': { path: '/api/v1/miniapps/collection/sync', isWrite: false },
+      'mp.collection.vectorSearch': { path: '/api/v1/miniapps/collection/vector-search', isWrite: false },
       'mp.collection.beginMigration': { path: '/api/v1/miniapps/collection/migration/begin', isWrite: false },
       'mp.collection.commitMigration': { path: '/api/v1/miniapps/collection/migration/commit', isWrite: false },
       'mp.collection.abortMigration': { path: '/api/v1/miniapps/collection/migration/abort', isWrite: false },
@@ -1708,6 +2026,12 @@ export class ArkmeDesktopMiniAppRuntime {
         }
         session.localCollectionSeq += 1
         const nextVer = curVer + 1
+        const vectorText = typeof item.vector_text === 'string' && item.vector_text.trim() !== '' ? item.vector_text.trim() : undefined
+        if (vectorText !== undefined && Array.from(vectorText).length > ARKME_MINIAPP_LIMITS.maxVectorTextChars) {
+          throw new Error(`vector_text 超过 ${ARKME_MINIAPP_LIMITS.maxVectorTextChars} 字符上限`)
+        }
+        const vectorHash = vectorText ? sha256Hex(Buffer.from(vectorText, 'utf8')).slice(0, 16) : undefined
+        const vector = vectorText ? embedTextDeterministic(vectorText, LOCAL_EMBEDDING_DIMENSIONS) : undefined
         session.localCollections.set(key, {
           collection: col,
           doc_id: docId,
@@ -1717,6 +2041,8 @@ export class ArkmeDesktopMiniAppRuntime {
           tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
           summary: typeof item.summary === 'string' ? item.summary : undefined,
           payload: (item.payload && typeof item.payload === 'object' ? item.payload as Record<string, unknown> : {}),
+          vector_hash: vectorHash,
+          vector,
           deleted: false,
           updated_at: now,
         })
@@ -1745,7 +2071,7 @@ export class ArkmeDesktopMiniAppRuntime {
         }
         session.localCollectionSeq += 1
         const nextVer = existing.version + 1
-        session.localCollections.set(key, { ...existing, version: nextVer, seq: session.localCollectionSeq, payload: undefined, deleted: true, updated_at: now })
+        session.localCollections.set(key, { ...existing, version: nextVer, seq: session.localCollectionSeq, payload: undefined, vector: undefined, vector_hash: undefined, deleted: true, updated_at: now })
         results.push({ collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: session.localCollectionSeq })
       }
       return {
@@ -1768,6 +2094,7 @@ export class ArkmeDesktopMiniAppRuntime {
           const cmp = ka !== kb ? (ka < kb ? -1 : 1) : (a.doc_id < b.doc_id ? -1 : a.doc_id > b.doc_id ? 1 : 0)
           return desc ? -cmp : cmp
         })
+        .map(({ vector: _omit, ...doc }) => doc)
       return {
         stored_schema_version: session.storageSchemaVersion,
         latest_seq: session.localCollectionSeq,
@@ -1782,6 +2109,7 @@ export class ArkmeDesktopMiniAppRuntime {
       const list = [...session.localCollections.values()]
         .filter((d) => (!col || d.collection === col) && d.seq > sinceSeq)
         .sort((a, b) => a.seq - b.seq)
+        .map(({ vector: _omit, ...doc }) => doc)
       return {
         stored_schema_version: session.storageSchemaVersion,
         latest_seq: session.localCollectionSeq,
@@ -1789,6 +2117,38 @@ export class ArkmeDesktopMiniAppRuntime {
         items: list.slice(0, limit),
         has_more: list.length > limit,
         full_resync_required: false,
+      }
+    }
+    if (method === 'mp.collection.vectorSearch') {
+      const col = typeof params.collection === 'string' ? params.collection.trim() : ''
+      if (!col) throw new Error('collection is required for mp.collection.vectorSearch')
+      const queryText = typeof params.query_text === 'string' ? params.query_text.trim() : ''
+      const queryVectorB64 = typeof params.query_vector_b64 === 'string' ? params.query_vector_b64.trim() : ''
+      if (!queryText && !queryVectorB64) throw new Error('query_text or query_vector_b64 is required')
+      const queryVec = queryVectorB64
+        ? decodeFloat32Base64(queryVectorB64)
+        : embedTextDeterministic(queryText, LOCAL_EMBEDDING_DIMENSIONS)
+      if (!queryVec) throw new Error('Invalid query_vector_b64')
+      const limit = typeof params.limit === 'number' && Number.isInteger(params.limit) && params.limit > 0
+        ? Math.min(params.limit, ARKME_MINIAPP_LIMITS.maxVectorSearchLimit)
+        : 10
+      const minScore = typeof params.min_score === 'number' ? params.min_score : -1
+      const filterTags = Array.isArray(params.tags) ? params.tags.map(String) : []
+      const hits: Array<{ doc: Record<string, unknown>; score: number }> = []
+      for (const entry of session.localCollections.values()) {
+        if (entry.deleted || entry.collection !== col || !entry.vector) continue
+        if (filterTags.length > 0 && !filterTags.every((t) => entry.tags?.includes(t))) continue
+        const score = cosineSimilarity(queryVec, entry.vector)
+        if (score >= minScore) {
+          const { vector: _omit, ...docPublic } = entry
+          hits.push({ doc: docPublic, score: Number(score.toFixed(6)) })
+        }
+      }
+      hits.sort((a, b) => (b.score !== a.score ? b.score - a.score : String(a.doc.doc_id).localeCompare(String(b.doc.doc_id))))
+      return {
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: session.localCollectionSeq,
+        items: hits.slice(0, limit),
       }
     }
     throw new Error(`本地未上架预览不支持 ${method}`)

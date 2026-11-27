@@ -1,9 +1,51 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-ai-pipelines-v2.md (跨端对齐必读：Stage 4 SDK、静态校验与桌面预览授权契约)
 import {
   ARKME_MINIAPP_LIMITS,
+  type MiniAppAICompleteInput,
+  type MiniAppAICompleteOutput,
+  type MiniAppAIEmbedInput,
+  type MiniAppAIEmbedOutput,
   type MiniAppArrangementItem,
   type MiniAppBridgeErrorCode,
   type MiniAppBridgeRequestEnvelope,
   type MiniAppBridgeResponseEnvelope,
+  type MiniAppCallBatchGetOutput,
+  type MiniAppCallQueryOutput,
+  type MiniAppCallTranscriptOutput,
+  type MiniAppChatBatchGetMessagesOutput,
+  type MiniAppChatListConversationsOutput,
+  type MiniAppChatListMembersOutput,
+  type MiniAppChatListMessageSourcesOutput,
+  type MiniAppChatQueryConversationsOutput,
+  type MiniAppChatQueryMessagesOutput,
+  type MiniAppChatReadContextOutput,
+  type MiniAppChatReadMessageChangesOutput,
+  type MiniAppChatReadMessageContentOutput,
+  type MiniAppChatResolveConversationsOutput,
+  type MiniAppChatSearchMessagesOutput,
+  type MiniAppCollectionMigrationBeginOutput,
+  type MiniAppCollectionMigrationCommitOutput,
+  type MiniAppCollectionQueryOutput,
+  type MiniAppCollectionSyncOutput,
+  type MiniAppCollectionUpsertItem,
+  type MiniAppCollectionVectorSearchInput,
+  type MiniAppCollectionVectorSearchOutput,
+  type MiniAppCollectionWriteOutput,
+  type MiniAppOpenEvidenceInput,
+  type MiniAppOpenEvidenceOutput,
+  type MiniAppPipelineCancelOutput,
+  type MiniAppPipelineListOutput,
+  type MiniAppPipelineStatusOutput,
+  type MiniAppPipelineTriggerInput,
+  type MiniAppPipelineTriggerOutput,
+  type MiniAppRecordingBatchGetOutput,
+  type MiniAppRecordingQueryOutput,
+  type MiniAppRecordingResolveSpeakersOutput,
+  type MiniAppRecordingSummariesOutput,
+  type MiniAppRecordingSummaryReadOutput,
+  type MiniAppRecordingTranscriptOutput,
+  type MiniAppSemanticSearchInput,
+  type MiniAppSemanticSearchOutput,
   type MiniAppThemeTokensV1,
 } from './types.js'
 import type { MockMiniAppBridge } from './mock-bridge.js'
@@ -85,7 +127,7 @@ function chunkKeys(keys: string[], maxPerBatch = ARKME_MINIAPP_LIMITS.maxStorage
 }
 
 /**
- * Browser/Node `@arkme/miniapp-sdk` envelope v1 client.
+ * Browser/Node `@arkme/miniapp-sdk` envelope v1 client (Stage 4 / MiniApp 2.0 ready).
  *
  * SDK norm for static permission alignment:
  * Every capability helper MUST invoke `client.request(...)` with a literal
@@ -190,17 +232,24 @@ export class MiniAppBridgeClient {
     const id = `mp_${this.epoch}_${this.seq}`
     return new Promise<T>((resolve, reject) => {
       const effectiveTimeoutMs =
-        method === 'mp.ai.complete'
-          ? Math.max(this.requestTimeoutMs, 70_000)
+        method === 'mp.ai.complete' || method === 'mp.ai.multimodalComplete'
+          ? Math.max(this.requestTimeoutMs, 95_000)
           : (
-              method.startsWith('mp.media.') ||
-              method === 'mp.data.arrangement.delete' ||
-              method === 'mp.data.arrangement.update' ||
-              method === 'mp.data.arrangement.transition' ||
-              method === 'mp.data.record.create'
+              method === 'mp.ai.embed' ||
+              method === 'mp.collection.vectorSearch' ||
+              method === 'mp.data.semantic.search'
             )
-            ? Math.max(this.requestTimeoutMs, 120_000)
-            : this.requestTimeoutMs
+            ? Math.max(this.requestTimeoutMs, 30_000)
+            : (
+                method.startsWith('mp.media.') ||
+                method === 'mp.data.arrangement.delete' ||
+                method === 'mp.data.arrangement.update' ||
+                method === 'mp.data.arrangement.transition' ||
+                method === 'mp.data.record.create' ||
+                method === 'mp.pipeline.trigger'
+              )
+              ? Math.max(this.requestTimeoutMs, 120_000)
+              : this.requestTimeoutMs
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(new MiniAppSDKError('timeout', `Bridge request timed out after ${effectiveTimeoutMs}ms: ${method}`))
@@ -475,6 +524,41 @@ export function storageCommitMigration(
   return client.request('mp.storage.commitMigration', params)
 }
 
+export function collectionUpsert(
+  client: MiniAppBridgeClient,
+  params: { items: MiniAppCollectionUpsertItem[]; client_schema_version?: number; migration_token?: string },
+): Promise<MiniAppCollectionWriteOutput> {
+  return client.request<MiniAppCollectionWriteOutput>('mp.collection.upsert', params as unknown as Record<string, unknown>)
+}
+
+export function collectionDelete(
+  client: MiniAppBridgeClient,
+  params: { items: Array<{ collection: string; doc_id: string; expected_version?: number; idempotency_key?: string }>; client_schema_version?: number; migration_token?: string },
+): Promise<MiniAppCollectionWriteOutput> {
+  return client.request<MiniAppCollectionWriteOutput>('mp.collection.delete', params as unknown as Record<string, unknown>)
+}
+
+export function collectionQuery(
+  client: MiniAppBridgeClient,
+  params: { collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string },
+): Promise<MiniAppCollectionQueryOutput> {
+  return client.request<MiniAppCollectionQueryOutput>('mp.collection.query', params as unknown as Record<string, unknown>)
+}
+
+export function collectionSync(
+  client: MiniAppBridgeClient,
+  params: { collection?: string; since_seq: number; limit?: number },
+): Promise<MiniAppCollectionSyncOutput> {
+  return client.request<MiniAppCollectionSyncOutput>('mp.collection.sync', params as unknown as Record<string, unknown>)
+}
+
+export function collectionVectorSearch(
+  client: MiniAppBridgeClient,
+  params: MiniAppCollectionVectorSearchInput,
+): Promise<MiniAppCollectionVectorSearchOutput> {
+  return client.request<MiniAppCollectionVectorSearchOutput>('mp.collection.vectorSearch', params as unknown as Record<string, unknown>)
+}
+
 export function uiToast(client: MiniAppBridgeClient, params: { message: string }): Promise<{ ok: boolean }> {
   return client.request('mp.ui.toast', params)
 }
@@ -491,8 +575,210 @@ export function uiShareMiniApp(client: MiniAppBridgeClient): Promise<{ shared: b
   return client.request('mp.ui.shareMiniApp', {})
 }
 
+export function uiOpenEvidence(
+  client: MiniAppBridgeClient,
+  params: MiniAppOpenEvidenceInput,
+): Promise<MiniAppOpenEvidenceOutput> {
+  return client.request<MiniAppOpenEvidenceOutput>('mp.ui.openEvidence', params as unknown as Record<string, unknown>)
+}
+
 export function uiClose(client: MiniAppBridgeClient): Promise<{ ok: boolean }> {
   return client.request('mp.ui.close', {})
+}
+
+export function aiComplete(
+  client: MiniAppBridgeClient,
+  params: MiniAppAICompleteInput,
+): Promise<MiniAppAICompleteOutput> {
+  return client.request<MiniAppAICompleteOutput>('mp.ai.complete', params as unknown as Record<string, unknown>)
+}
+
+export function aiMultimodalComplete(
+  client: MiniAppBridgeClient,
+  params: MiniAppAICompleteInput,
+): Promise<MiniAppAICompleteOutput> {
+  return client.request<MiniAppAICompleteOutput>('mp.ai.multimodalComplete', params as unknown as Record<string, unknown>)
+}
+
+export function aiEmbed(
+  client: MiniAppBridgeClient,
+  params: MiniAppAIEmbedInput,
+): Promise<MiniAppAIEmbedOutput> {
+  return client.request<MiniAppAIEmbedOutput>('mp.ai.embed', params as unknown as Record<string, unknown>)
+}
+
+export function semanticSearch(
+  client: MiniAppBridgeClient,
+  params: MiniAppSemanticSearchInput,
+): Promise<MiniAppSemanticSearchOutput> {
+  return client.request<MiniAppSemanticSearchOutput>('mp.data.semantic.search', params as unknown as Record<string, unknown>)
+}
+
+export function queryRecordings(
+  client: MiniAppBridgeClient,
+  params: { order?: 'asc' | 'desc'; speaker_user_refs?: string[]; speaker_uids?: string[]; start_at?: number; end_at?: number; limit?: number; page_cursor?: string } = {},
+): Promise<MiniAppRecordingQueryOutput> {
+  return client.request<MiniAppRecordingQueryOutput>('mp.data.recording.query', params)
+}
+
+export function batchGetRecordings(
+  client: MiniAppBridgeClient,
+  params: { recording_uids: string[] },
+): Promise<MiniAppRecordingBatchGetOutput> {
+  return client.request<MiniAppRecordingBatchGetOutput>('mp.data.recording.batchGet', params)
+}
+
+export function queryRecordingTranscript(
+  client: MiniAppBridgeClient,
+  params: { recording_uid: string; limit?: number; page_cursor?: string; text_mode?: 'bounded' | 'full'; start_at?: number; end_at?: number },
+): Promise<MiniAppRecordingTranscriptOutput> {
+  return client.request<MiniAppRecordingTranscriptOutput>('mp.data.recording.transcript', params)
+}
+
+export function queryRecordingSummaries(
+  client: MiniAppBridgeClient,
+  params: { kinds?: string[]; generation_states?: string[]; start_at?: number; end_at?: number; order?: 'asc' | 'desc'; limit?: number; page_cursor?: string } = {},
+): Promise<MiniAppRecordingSummariesOutput> {
+  return client.request<MiniAppRecordingSummariesOutput>('mp.data.recording.summaries', params)
+}
+
+export function readRecordingSummary(
+  client: MiniAppBridgeClient,
+  params: { summary_uid: string; limit?: number; page_cursor?: string },
+): Promise<MiniAppRecordingSummaryReadOutput> {
+  return client.request<MiniAppRecordingSummaryReadOutput>('mp.data.recording.summaryRead', params)
+}
+
+export function resolveRecordingSpeakers(
+  client: MiniAppBridgeClient,
+  params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> },
+): Promise<MiniAppRecordingResolveSpeakersOutput> {
+  return client.request<MiniAppRecordingResolveSpeakersOutput>('mp.data.recording.resolveSpeakers', params)
+}
+
+export function queryCalls(
+  client: MiniAppBridgeClient,
+  params: { start_at?: number; end_at?: number; directions?: string[]; connection_states?: string[]; media_types?: string[]; results?: string[]; chat_session_uids?: string[]; participant_user_refs?: string[]; limit?: number; page_cursor?: string } = {},
+): Promise<MiniAppCallQueryOutput> {
+  return client.request<MiniAppCallQueryOutput>('mp.data.call.query', params)
+}
+
+export function batchGetCalls(
+  client: MiniAppBridgeClient,
+  params: { call_uids: string[] },
+): Promise<MiniAppCallBatchGetOutput> {
+  return client.request<MiniAppCallBatchGetOutput>('mp.data.call.batchGet', params)
+}
+
+export function queryCallTranscript(
+  client: MiniAppBridgeClient,
+  params: { call_uid: string; limit?: number; page_cursor?: string },
+): Promise<MiniAppCallTranscriptOutput> {
+  return client.request<MiniAppCallTranscriptOutput>('mp.data.call.transcript', params)
+}
+
+export function listChatConversations(
+  client: MiniAppBridgeClient,
+  params: { scopes?: string[]; participant_user_ref?: string; limit?: number; page_cursor?: string } = {},
+): Promise<MiniAppChatListConversationsOutput> {
+  return client.request<MiniAppChatListConversationsOutput>('mp.data.chat.listConversations', params)
+}
+
+export function queryChatConversations(
+  client: MiniAppBridgeClient,
+  params: { scopes?: string[]; participant_user_ref?: string; last_message_from: number; last_message_before?: number; limit?: number; page_cursor?: string },
+): Promise<MiniAppChatQueryConversationsOutput> {
+  return client.request<MiniAppChatQueryConversationsOutput>('mp.data.chat.queryConversations', params)
+}
+
+export function resolveChatConversations(
+  client: MiniAppBridgeClient,
+  params: { items: Array<{ item_id: string; query: string; scopes?: string[]; limit?: number; page_cursor?: string }> },
+): Promise<MiniAppChatResolveConversationsOutput> {
+  return client.request<MiniAppChatResolveConversationsOutput>('mp.data.chat.resolveConversations', params)
+}
+
+export function queryChatMessages(
+  client: MiniAppBridgeClient,
+  params: { chat_session_uids: string[]; sender_user_refs?: string[]; start_at: number; end_at: number; order: 'asc' | 'desc'; limit?: number; page_cursor?: string },
+): Promise<MiniAppChatQueryMessagesOutput> {
+  return client.request<MiniAppChatQueryMessagesOutput>('mp.data.chat.queryMessages', params)
+}
+
+export function searchChatMessages(
+  client: MiniAppBridgeClient,
+  params: { keyword: string; chat_session_uids: string[]; sender_user_refs?: string[]; start_at?: number; end_at?: number; limit?: number; page_cursor?: string },
+): Promise<MiniAppChatSearchMessagesOutput> {
+  return client.request<MiniAppChatSearchMessagesOutput>('mp.data.chat.searchMessages', params)
+}
+
+export function batchGetChatMessages(
+  client: MiniAppBridgeClient,
+  params: { items: Array<{ item_id: string; chat_session_uid: string; sequence: number }> },
+): Promise<MiniAppChatBatchGetMessagesOutput> {
+  return client.request<MiniAppChatBatchGetMessagesOutput>('mp.data.chat.batchGetMessages', params)
+}
+
+export function readChatMessageContext(
+  client: MiniAppBridgeClient,
+  params: { chat_session_uid: string; sequences: number[]; snapshot_at?: number },
+): Promise<MiniAppChatReadContextOutput> {
+  return client.request<MiniAppChatReadContextOutput>('mp.data.chat.readContext', params)
+}
+
+export function listChatMembers(
+  client: MiniAppBridgeClient,
+  params: { chat_session_uid: string; limit?: number; page_cursor?: string },
+): Promise<MiniAppChatListMembersOutput> {
+  return client.request<MiniAppChatListMembersOutput>('mp.data.chat.listMembers', params)
+}
+
+export function listChatMessageSources(
+  client: MiniAppBridgeClient,
+  params: { page_cursor?: string } = {},
+): Promise<MiniAppChatListMessageSourcesOutput> {
+  return client.request<MiniAppChatListMessageSourcesOutput>('mp.data.chat.listMessageSources', params)
+}
+
+export function readChatMessageChanges(
+  client: MiniAppBridgeClient,
+  params: { chat_session_uid: string; checkpoint?: string; limit?: number; tail_only?: boolean },
+): Promise<MiniAppChatReadMessageChangesOutput> {
+  return client.request<MiniAppChatReadMessageChangesOutput>('mp.data.chat.readMessageChanges', params)
+}
+
+export function readChatMessageContent(
+  client: MiniAppBridgeClient,
+  params: { chat_session_uid: string; sequence: number; revision?: string; part?: string; offset?: number; limit?: number },
+): Promise<MiniAppChatReadMessageContentOutput> {
+  return client.request<MiniAppChatReadMessageContentOutput>('mp.data.chat.readMessageContent', params)
+}
+
+export function listPipelines(
+  client: MiniAppBridgeClient,
+): Promise<MiniAppPipelineListOutput> {
+  return client.request<MiniAppPipelineListOutput>('mp.pipeline.list', {})
+}
+
+export function triggerPipeline(
+  client: MiniAppBridgeClient,
+  params: MiniAppPipelineTriggerInput,
+): Promise<MiniAppPipelineTriggerOutput> {
+  return client.request<MiniAppPipelineTriggerOutput>('mp.pipeline.trigger', params as unknown as Record<string, unknown>)
+}
+
+export function cancelPipeline(
+  client: MiniAppBridgeClient,
+  params: { pipeline_id?: string; run_id?: string },
+): Promise<MiniAppPipelineCancelOutput> {
+  return client.request<MiniAppPipelineCancelOutput>('mp.pipeline.cancel', params)
+}
+
+export function getPipelineStatus(
+  client: MiniAppBridgeClient,
+  params: { pipeline_id?: string; run_id?: string; limit?: number } = {},
+): Promise<MiniAppPipelineStatusOutput> {
+  return client.request<MiniAppPipelineStatusOutput>('mp.pipeline.getStatus', params)
 }
 
 /**
@@ -535,7 +821,7 @@ export function createNodeMockTransport(bridge: MockMiniAppBridge): MiniAppBridg
 }
 
 /**
- * Full `mp` runtime facade for integration tests and host-provided injection.
+ * Full `mp` runtime facade for integration tests and host-provided injection (MiniApp 2.0).
  * Note: production mini-app bundles should import only the tree-shakeable helper
  * functions corresponding to their declared `manifest.json` permissions so unused
  * method strings do not trigger static `undeclared_permission` errors.
@@ -545,6 +831,7 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
   return {
     client,
     ready: () => client.sendReady(),
+    onEvent: (eventName: string, handler: MiniAppHostEventHandler) => client.onEvent(eventName, handler),
     events: {
       on: (eventName: string, handler: MiniAppHostEventHandler) => client.onEvent(eventName, handler),
     },
@@ -554,22 +841,13 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       getTheme: () => uiGetTheme(client),
       shareMiniApp: () => uiShareMiniApp(client),
       saveImage: (params: { data_url: string; filename?: string }) => client.request<{ saved: boolean }>('mp.ui.saveImage', params),
+      openEvidence: (params: MiniAppOpenEvidenceInput) => uiOpenEvidence(client, params),
       close: () => uiClose(client),
     },
     ai: {
-      complete: (params: {
-        system?: string
-        prompt?: string
-        messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
-        max_tokens?: number
-        temperature?: number
-        response_format?: 'text' | 'json_object'
-      }) => client.request<{
-        content: string
-        model: string
-        finish_reason?: string
-        usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
-      }>('mp.ai.complete', params),
+      complete: (params: MiniAppAICompleteInput) => aiComplete(client, params),
+      multimodalComplete: (params: MiniAppAICompleteInput) => aiMultimodalComplete(client, params),
+      embed: (params: MiniAppAIEmbedInput) => aiEmbed(client, params),
     },
     storage: {
       get: (params: { keys: string[] }) => storageGet(client, params),
@@ -578,6 +856,19 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       listKeys: (params?: { prefix?: string }) => storageListKeys(client, params),
       getMeta: () => storageGetMeta(client),
       commitMigration: (params: { from_version: number; to_version: number }) => storageCommitMigration(client, params),
+    },
+    collection: {
+      upsert: (params: Parameters<typeof collectionUpsert>[1]) => collectionUpsert(client, params),
+      delete: (params: Parameters<typeof collectionDelete>[1]) => collectionDelete(client, params),
+      query: (params: Parameters<typeof collectionQuery>[1]) => collectionQuery(client, params),
+      sync: (params: Parameters<typeof collectionSync>[1]) => collectionSync(client, params),
+      vectorSearch: (params: MiniAppCollectionVectorSearchInput) => collectionVectorSearch(client, params),
+      beginMigration: (params: { from_schema_version: number; to_schema_version: number }) =>
+        client.request<MiniAppCollectionMigrationBeginOutput>('mp.collection.beginMigration', params),
+      commitMigration: (params: { migration_token: string }) =>
+        client.request<MiniAppCollectionMigrationCommitOutput>('mp.collection.commitMigration', params),
+      abortMigration: (params: { migration_token: string }) =>
+        client.request<{ aborted: boolean }>('mp.collection.abortMigration', params),
     },
     data: {
       arrangement: {
@@ -589,18 +880,60 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         delete: (params: Parameters<typeof deleteArrangements>[1]) => deleteArrangements(client, params),
       },
       topic: {
-        list: (params?: { limit?: number; page_cursor?: string }) => client.request('mp.data.topic.list', params ?? {}),
-        resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }) => client.request('mp.data.topic.resolve', params),
+        list: (params?: { limit?: number; page_cursor?: string }): Promise<{ items: Array<{ container: { kind: 'topic'; topic_uid: string }; parent_topic_uid?: string; title: string; display_path: string; created_at?: number }>; has_more: boolean; next_page_cursor?: string }> =>
+          client.request('mp.data.topic.list', params ?? {}),
+        resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ container: { kind: 'topic'; topic_uid: string }; title: string; display_path: string }>; has_more: boolean; next_page_cursor?: string }> }> =>
+          client.request('mp.data.topic.resolve', params),
       },
       record: {
-        query: (params?: { limit?: number; page_cursor?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string }; order?: 'asc' | 'desc'; start_date?: string; end_date?: string; timezone?: string }) => client.request('mp.data.record.query', params ?? {}),
-        search: (params: { query: string; limit?: number; page_cursor?: string; start_date?: string; end_date?: string; timezone?: string }) => client.request('mp.data.record.search', params),
-        batchGet: (params: { record_uids: string[] }) => client.request('mp.data.record.batchGet', params),
-        create: (params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }) => client.request('mp.data.record.create', params),
+        query: (params?: { limit?: number; page_cursor?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string }; order?: 'asc' | 'desc'; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number; container?: { kind: string; topic_uid?: string } }>; has_more: boolean; next_page_cursor?: string }> =>
+          client.request('mp.data.record.query', params ?? {}),
+        search: (params: { query: string; limit?: number; page_cursor?: string; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record: { record_uid: string; state: string; title?: string; text_content?: string }; snippet: string }>; has_more: boolean; next_page_cursor?: string; refinement_required: boolean }> =>
+          client.request('mp.data.record.search', params),
+        batchGet: (params: { record_uids: string[] }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number }> }> =>
+          client.request('mp.data.record.batchGet', params),
+        create: (params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }): Promise<{ items: Array<{ item_id: string; record_uid: string; container: { kind: string; topic_uid?: string } }> }> =>
+          client.request('mp.data.record.create', params),
       },
       person: {
-        resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }) => client.request('mp.data.person.resolve', params),
+        resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ user_ref: string; display_name: string; jotmo_id?: string; relationships: Array<'self' | 'contact' | 'private_chat' | 'shared_group'> }>; has_more: boolean; next_page_cursor?: string }> }> =>
+          client.request('mp.data.person.resolve', params),
       },
+      semantic: {
+        search: (params: MiniAppSemanticSearchInput) => semanticSearch(client, params),
+      },
+      recording: {
+        query: (params?: Parameters<typeof queryRecordings>[1]) => queryRecordings(client, params),
+        batchGet: (params: Parameters<typeof batchGetRecordings>[1]) => batchGetRecordings(client, params),
+        transcript: (params: Parameters<typeof queryRecordingTranscript>[1]) => queryRecordingTranscript(client, params),
+        summaries: (params?: Parameters<typeof queryRecordingSummaries>[1]) => queryRecordingSummaries(client, params),
+        summaryRead: (params: Parameters<typeof readRecordingSummary>[1]) => readRecordingSummary(client, params),
+        resolveSpeakers: (params: Parameters<typeof resolveRecordingSpeakers>[1]) => resolveRecordingSpeakers(client, params),
+      },
+      call: {
+        query: (params?: Parameters<typeof queryCalls>[1]) => queryCalls(client, params),
+        batchGet: (params: Parameters<typeof batchGetCalls>[1]) => batchGetCalls(client, params),
+        transcript: (params: Parameters<typeof queryCallTranscript>[1]) => queryCallTranscript(client, params),
+      },
+      chat: {
+        listConversations: (params?: Parameters<typeof listChatConversations>[1]) => listChatConversations(client, params),
+        queryConversations: (params: Parameters<typeof queryChatConversations>[1]) => queryChatConversations(client, params),
+        resolveConversations: (params: Parameters<typeof resolveChatConversations>[1]) => resolveChatConversations(client, params),
+        queryMessages: (params: Parameters<typeof queryChatMessages>[1]) => queryChatMessages(client, params),
+        searchMessages: (params: Parameters<typeof searchChatMessages>[1]) => searchChatMessages(client, params),
+        batchGetMessages: (params: Parameters<typeof batchGetChatMessages>[1]) => batchGetChatMessages(client, params),
+        readContext: (params: Parameters<typeof readChatMessageContext>[1]) => readChatMessageContext(client, params),
+        listMembers: (params: Parameters<typeof listChatMembers>[1]) => listChatMembers(client, params),
+        listMessageSources: (params?: Parameters<typeof listChatMessageSources>[1]) => listChatMessageSources(client, params),
+        readMessageChanges: (params: Parameters<typeof readChatMessageChanges>[1]) => readChatMessageChanges(client, params),
+        readMessageContent: (params: Parameters<typeof readChatMessageContent>[1]) => readChatMessageContent(client, params),
+      },
+    },
+    pipeline: {
+      list: () => listPipelines(client),
+      trigger: (params: MiniAppPipelineTriggerInput) => triggerPipeline(client, params),
+      cancel: (params: Parameters<typeof cancelPipeline>[1]) => cancelPipeline(client, params),
+      getStatus: (params?: Parameters<typeof getPipelineStatus>[1]) => getPipelineStatus(client, params),
     },
   }
 }

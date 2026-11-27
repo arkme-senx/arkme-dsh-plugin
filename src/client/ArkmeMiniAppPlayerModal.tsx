@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-ai-pipelines-v2.md (跨端对齐必读：Stage 4 SDK、静态校验与桌面预览授权契约)
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
@@ -35,13 +36,84 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean }> = {
   'arrangement:read': { title: '读取安排' },
   'arrangement:write': { title: '创建或修改安排' },
   'arrangement:delete': { title: '删除安排（高危）', highRisk: true },
-  'ai:complete': { title: '调用托管 AI 能力' },
+  'ai:complete': { title: '调用托管 AI 文本生成能力' },
+  'ai:embed': { title: '调用托管 AI 向量嵌入能力' },
+  'ai:multimodal': { title: '调用托管 AI 多模态理解能力' },
+  'ai:media_gen': { title: '调用托管 AI 媒体生成能力' },
+  'pipeline:run': { title: '运行声明式后台增量管线（高敏）', highRisk: true },
   'topic:read': { title: '读取个人主题列表' },
   'record:read': { title: '读取快记内容' },
   'record:write': { title: '创建快记内容' },
+  'person:read': { title: '解析可见联系人展示名' },
+  'recording:read': { title: '读取个人录音与转写（高敏）', highRisk: true },
+  'call:read': { title: '读取个人通话记录与转写（高敏）', highRisk: true },
+  'chat:read': { title: '只读访问指定聊天消息（高敏）', highRisk: true },
   'media:pick': { title: '选择本地图片或短视频' },
   'media:camera': { title: '使用相机拍照或扫码' },
   'media:microphone': { title: '录制语音' },
+}
+
+const ALL_ONLY_CLIENT_SCOPES = new Set([
+  'person:read',
+  'recording:read',
+  'call:read',
+  'ai:embed',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
+])
+
+const VALID_CLIENT_CHAT_RANGES = new Set<DesktopMiniAppGrantInput['range']>([
+  'selected_chats',
+  'direct_only',
+  'group_only',
+  'all',
+])
+
+const MAX_SELECTED_CHAT_SESSION_UIDS = 200
+
+interface SelectedGrantState {
+  enabled: boolean
+  range: DesktopMiniAppGrantInput['range']
+  chatSessionUidsText: string
+}
+
+function parseChatSessionUids(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const token of raw.split(/[\s,，;；]+/)) {
+    const trimmed = token.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+function resolveChatDefaultRange(rawRange: string | undefined): DesktopMiniAppGrantInput['range'] {
+  if (rawRange && VALID_CLIENT_CHAT_RANGES.has(rawRange as DesktopMiniAppGrantInput['range'])) {
+    return rawRange as DesktopMiniAppGrantInput['range']
+  }
+  return 'selected_chats'
+}
+
+function buildInitialSelectedGrants(session: DesktopMiniAppSessionSummary): Record<string, SelectedGrantState> {
+  const existingByScope = new Map(session.grantedPermissions.map((g) => [g.scope, g]))
+  const init: Record<string, SelectedGrantState> = {}
+  for (const p of session.permissions) {
+    const existing = existingByScope.get(p.scope)
+    const range: DesktopMiniAppGrantInput['range'] = ALL_ONLY_CLIENT_SCOPES.has(p.scope)
+      ? 'all'
+      : p.scope === 'chat:read'
+        ? resolveChatDefaultRange(existing?.range ?? p.default_range)
+        : (existing?.range === 'all' || p.default_range === 'all' ? 'all' : 'created_by_app')
+    init[p.scope] = {
+      enabled: p.required || existing !== undefined,
+      range,
+      chatSessionUidsText: existing?.allowed_chat_session_uids?.join('\n') ?? '',
+    }
+  }
+  return init
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -267,17 +339,9 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const [copiedNotice, setCopiedNotice] = useState(false)
   const [grantBusy, setGrantBusy] = useState(false)
   const [grantError, setGrantError] = useState('')
-  const [selectedGrants, setSelectedGrants] = useState<Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }>>(() => {
-    const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
-    for (const p of session.permissions) {
-      init[p.scope] = {
-        enabled: p.required,
-        // Default to narrowest range (`created_by_app`) unless user explicitly widens to `all` (person:read is strictly `all`)
-        range: p.scope === 'person:read' || p.default_range === 'all' ? 'all' : 'created_by_app',
-      }
-    }
-    return init
-  })
+  const [selectedGrants, setSelectedGrants] = useState<Record<string, SelectedGrantState>>(() =>
+    buildInitialSelectedGrants(session),
+  )
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState>()
   const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
   const [confirmBusy, setConfirmBusy] = useState(false)
@@ -321,14 +385,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       lastKnownCollectionSeqRef.current = 0
       observedCollectionSessionIdRef.current = session.sessionId
     }
-    const next: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
-    for (const p of session.permissions) {
-      next[p.scope] = {
-        enabled: p.required,
-        range: p.scope === 'person:read' || p.default_range === 'all' ? 'all' : 'created_by_app',
-      }
-    }
-    setSelectedGrants(next)
+    setSelectedGrants(buildInitialSelectedGrants(session))
   }, [session])
 
   useEffect(() => {
@@ -523,6 +580,11 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           a.download = typeof params.filename === 'string' && params.filename.trim() !== '' ? params.filename : 'miniapp-image.png'
           a.click()
           showToast('已保存图片到下载目录')
+        } else if (method === 'mp.ui.openEvidence') {
+          const kind = typeof params.kind === 'string' ? params.kind.trim() : ''
+          const uid = typeof params.uid === 'string' ? params.uid.trim() : ''
+          const subAnchor = typeof params.sub_anchor === 'string' && params.sub_anchor.trim() !== '' ? `#${params.sub_anchor.trim()}` : ''
+          showToast(`桌面预览证据回跳：${kind}/${uid}${subAnchor}（移动端将直达原记录）`)
         }
         return
       }
@@ -672,14 +734,40 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const handleConfirmGrants = async () => {
     const callSessionId = activeSessionIdRef.current
     setGrantError('')
+    const grants: DesktopMiniAppGrantInput[] = []
+    for (const p of activeSession.permissions) {
+      const entry = selectedGrants[p.scope]
+      if (!p.required && entry?.enabled !== true) continue
+      if (ALL_ONLY_CLIENT_SCOPES.has(p.scope)) {
+        grants.push({ scope: p.scope, range: 'all' })
+        continue
+      }
+      if (p.scope === 'chat:read') {
+        const chatRange = resolveChatDefaultRange(entry?.range ?? p.default_range)
+        if (chatRange === 'selected_chats') {
+          const uids = parseChatSessionUids(entry?.chatSessionUidsText ?? '')
+          if (uids.length === 0) {
+            setGrantError(tr('聊天范围选择「仅选定会话」时，请至少指定 1 个聊天会话 UID（或手动切换为仅单聊 / 仅群聊 / 全部可见会话）'))
+            return
+          }
+          if (uids.length > MAX_SELECTED_CHAT_SESSION_UIDS) {
+            setGrantError(tr('「仅选定会话」最多允许指定 {v0} 个聊天会话 UID', { v0: String(MAX_SELECTED_CHAT_SESSION_UIDS) }))
+            return
+          }
+          grants.push({ scope: p.scope, range: 'selected_chats', allowed_chat_session_uids: uids })
+        } else {
+          grants.push({ scope: p.scope, range: chatRange })
+        }
+        continue
+      }
+      grants.push({
+        scope: p.scope,
+        range: entry?.range === 'all' ? 'all' : 'created_by_app',
+      })
+    }
+
     setGrantBusy(true)
     try {
-      const grants: DesktopMiniAppGrantInput[] = activeSession.permissions
-        .filter((p) => p.required || selectedGrants[p.scope]?.enabled === true)
-        .map((p) => ({
-          scope: p.scope,
-          range: p.scope === 'person:read' || selectedGrants[p.scope]?.range === 'all' ? 'all' : 'created_by_app',
-        }))
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
         sessionId: callSessionId,
         grants,
@@ -813,8 +901,16 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               )}
               {activeSession.permissions.map((perm) => {
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
-                const state = selectedGrants[perm.scope] ?? { enabled: perm.required, range: 'created_by_app' as const }
+                const state: SelectedGrantState = selectedGrants[perm.scope] ?? {
+                  enabled: perm.required,
+                  range: perm.scope === 'chat:read' ? resolveChatDefaultRange(perm.default_range) : 'created_by_app',
+                  chatSessionUidsText: '',
+                }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:')
+                const supportsChatRangeChoice = perm.scope === 'chat:read'
+                const parsedChatUids = supportsChatRangeChoice && state.range === 'selected_chats'
+                  ? parseChatSessionUids(state.chatSessionUidsText)
+                  : []
                 return (
                   <div key={perm.scope} style={styles.consentCard}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -860,6 +956,69 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                           <option value="created_by_app">{tr('仅本小程序创建')}</option>
                           <option value="all">{tr('全部（不含私密）')}</option>
                         </select>
+                      </div>
+                    )}
+                    {supportsChatRangeChoice && (perm.required || state.enabled) && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingLeft: 22, marginTop: 2 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('聊天范围：')}</span>
+                          <select
+                            data-miniapp-chat-range="true"
+                            value={state.range}
+                            onChange={(e) => {
+                              const nextRange = resolveChatDefaultRange(e.target.value)
+                              setGrantError('')
+                              setSelectedGrants((prev) => ({
+                                ...prev,
+                                [perm.scope]: { ...state, range: nextRange },
+                              }))
+                            }}
+                            style={{
+                              fontSize: 11, padding: '2px 6px', borderRadius: 6,
+                              border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text,
+                            }}
+                          >
+                            <option value="selected_chats">{tr('仅选定会话')}</option>
+                            <option value="direct_only">{tr('仅单聊')}</option>
+                            <option value="group_only">{tr('仅群聊')}</option>
+                            <option value="all">{tr('全部可见会话')}</option>
+                          </select>
+                        </div>
+                        {state.range === 'selected_chats' && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <textarea
+                              data-miniapp-chat-sessions="true"
+                              rows={2}
+                              value={state.chatSessionUidsText}
+                              placeholder={tr('输入允许访问的会话 UID（逗号或换行分隔，至少 1 个）')}
+                              onChange={(e) => {
+                                const val = e.target.value
+                                setGrantError('')
+                                setSelectedGrants((prev) => ({
+                                  ...prev,
+                                  [perm.scope]: { ...state, chatSessionUidsText: val },
+                                }))
+                              }}
+                              style={{
+                                width: '100%',
+                                boxSizing: 'border-box',
+                                fontSize: 11,
+                                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                                padding: '6px 8px',
+                                borderRadius: 6,
+                                border: `1px solid ${arkmeTheme.borderSoft}`,
+                                background: arkmeTheme.base,
+                                color: arkmeTheme.text,
+                                resize: 'vertical',
+                              }}
+                            />
+                            <div style={{ fontSize: 11, color: arkmeTheme.caption }}>
+                              {parsedChatUids.length > 0
+                                ? tr('已指定 {v0} 个会话 UID', { v0: String(parsedChatUids.length) })
+                                : tr('仅可访问此处明确列出的会话；如需放宽请手动切换上方范围')}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

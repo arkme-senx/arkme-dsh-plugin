@@ -559,4 +559,126 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
 
     expect(spy).not.toHaveBeenCalled()
   })
+
+  it('Stage4-F1: preserves selected_chats default for chat:read, blocks empty allowed_chat_session_uids, and submits explicit UIDs', async () => {
+    const grantCalls: Array<Record<string, unknown>> = []
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.grant') {
+        grantCalls.push(params)
+        return Promise.resolve({
+          ...session,
+          grantsConfirmed: true,
+          grantedPermissions: params.grants,
+        })
+      }
+      if (op === 'miniapps.desktop.wait-changes') {
+        return new Promise(() => {})
+      }
+      return Promise.resolve({})
+    })
+
+    const session = makeSession({
+      sessionId: 'sess-chat-consent',
+      grantsConfirmed: false,
+      permissions: [
+        { scope: 'chat:read', required: true, default_range: 'selected_chats', reason: '读取指定聊天中的纪念日线索' },
+      ],
+      grantedPermissions: [],
+    })
+
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={session} onClose={() => {}} />)
+    })
+
+    // (a) Default selected_chats stays selected_chats (never silently widened to direct_only)
+    const rangeSelect = document.querySelector<HTMLSelectElement>('[data-miniapp-chat-range="true"]')!
+    expect(rangeSelect).toBeTruthy()
+    expect(rangeSelect.value).toBe('selected_chats')
+    expect([...rangeSelect.options].map((o) => o.value)).toEqual(['selected_chats', 'direct_only', 'group_only', 'all'])
+
+    const sessionsTextarea = document.querySelector<HTMLTextAreaElement>('[data-miniapp-chat-sessions="true"]')!
+    expect(sessionsTextarea).toBeTruthy()
+
+    // (b) Clicking approve with empty allowed_chat_session_uids blocks submission with alert error
+    const approveBtn = document.querySelector<HTMLButtonElement>('[data-miniapp-consent-approve="true"]')!
+    await act(async () => {
+      approveBtn.click()
+    })
+    await flushMicrotasks()
+    expect(grantCalls).toHaveLength(0)
+    const alertEl = document.querySelector('[role="alert"]')
+    expect(alertEl?.textContent).toContain('会话 UID')
+
+    // (c) Filling explicit chat session UIDs submits selected_chats + deduplicated allowed_chat_session_uids
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    await act(async () => {
+      nativeSetter.call(sessionsTextarea, 'chat_alpha, chat_beta\nchat_alpha')
+      sessionsTextarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => {
+      approveBtn.click()
+    })
+    await flushMicrotasks()
+
+    expect(grantCalls).toHaveLength(1)
+    expect(grantCalls[0]).toEqual({
+      sessionId: 'sess-chat-consent',
+      grants: [
+        {
+          scope: 'chat:read',
+          range: 'selected_chats',
+          allowed_chat_session_uids: ['chat_alpha', 'chat_beta'],
+        },
+      ],
+    })
+  })
+
+  it('Stage4-F1b: defaults omitted/invalid chat:read default_range to selected_chats and allows explicit manual range change', async () => {
+    const grantCalls: Array<Record<string, unknown>> = []
+    mocks.callArkme.mockImplementation((op: string, params: Record<string, unknown>) => {
+      if (op === 'miniapps.desktop.grant') {
+        grantCalls.push(params)
+        return Promise.resolve({ ...session, grantsConfirmed: true, grantedPermissions: params.grants })
+      }
+      if (op === 'miniapps.desktop.wait-changes') return new Promise(() => {})
+      return Promise.resolve({})
+    })
+
+    const session = makeSession({
+      sessionId: 'sess-chat-omitted',
+      grantsConfirmed: false,
+      permissions: [
+        { scope: 'chat:read', required: true, default_range: '', reason: '读取聊天消息' },
+      ],
+      grantedPermissions: [],
+    })
+
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={session} onClose={() => {}} />)
+    })
+
+    const rangeSelect = document.querySelector<HTMLSelectElement>('[data-miniapp-chat-range="true"]')!
+    expect(rangeSelect.value).toBe('selected_chats')
+
+    // User explicitly switches to direct_only -> textarea hides & grant submits direct_only
+    const selectSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!
+    await act(async () => {
+      selectSetter.call(rangeSelect, 'direct_only')
+      rangeSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(document.querySelector('[data-miniapp-chat-sessions="true"]')).toBeNull()
+
+    const approveBtn = document.querySelector<HTMLButtonElement>('[data-miniapp-consent-approve="true"]')!
+    await act(async () => {
+      approveBtn.click()
+    })
+    await flushMicrotasks()
+
+    expect(grantCalls).toEqual([
+      {
+        sessionId: 'sess-chat-omitted',
+        grants: [{ scope: 'chat:read', range: 'direct_only' }],
+      },
+    ])
+  })
 })

@@ -3802,17 +3802,27 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       const sessionId = stringParam(params, 'sessionId').trim()
       const rawGrants = Array.isArray(params.grants) ? params.grants : []
+      const validRanges = new Set(['created_by_app', 'all', 'topics', 'selected_chats', 'direct_only', 'group_only'])
       const grants = rawGrants
         .filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object')
         .map((g) => ({
           scope: typeof g.scope === 'string' ? g.scope : '',
-          range: (g.range === 'all' ? 'all' : g.range === 'topics' ? 'topics' : 'created_by_app') as 'created_by_app' | 'all' | 'topics',
+          range: (typeof g.range === 'string' && validRanges.has(g.range) ? g.range : 'created_by_app') as 'created_by_app' | 'all' | 'topics' | 'selected_chats' | 'direct_only' | 'group_only',
           ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+          ...(Array.isArray(g.allowed_chat_session_uids) ? { allowed_chat_session_uids: g.allowed_chat_session_uids.map(String) } : {}),
         }))
+      const modelOverrides = params.modelOverrides && typeof params.modelOverrides === 'object' && !Array.isArray(params.modelOverrides)
+        ? Object.fromEntries(Object.entries(params.modelOverrides as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+        : undefined
+      const pipelineSettings = params.pipelineSettings && typeof params.pipelineSettings === 'object' && !Array.isArray(params.pipelineSettings)
+        ? (params.pipelineSettings as Record<string, { enabled: boolean; daily_call_cap?: number }>)
+        : undefined
       try {
         return await miniAppDesktopRuntime.confirmGrants({
           sessionId,
           grants,
+          ...(modelOverrides ? { modelOverrides } : {}),
+          ...(pipelineSettings ? { pipelineSettings } : {}),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
       } catch (error) {
