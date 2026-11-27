@@ -63,6 +63,12 @@ import { sendSelectedTextSelfNote } from './services/selected-text-self-note.js'
 import { LogoutFeedback } from './logout-feedback.js'
 import { OfficialNotificationService } from './services/official-notification-service.js'
 import type { ArkmeOfficialNotificationRead } from './official-notification-contract.js'
+import { MiniAppNotificationService } from './services/miniapp-notification-service.js'
+import type {
+  ArkmeMiniAppNotificationReadInput,
+  ArkmeMiniAppNotificationRuleDeleteInput,
+  ArkmeMiniAppNotificationRuleToggleInput,
+} from './miniapp-notification-contract.js'
 import { SpeakerDirectoryService } from './services/speaker-directory-service.js'
 import { withReactionTrace, measureReaction } from './reaction-host-diagnostics.js'
 import { readReactionNotificationContext } from './services/reaction-notification-context.js'
@@ -619,6 +625,7 @@ export class ArkmeService {
   private readonly recordingFavoriteService: RecordingFavoriteService
   private readonly recordingWorkflowService: RecordingWorkflowService
   private readonly officialNotifications: OfficialNotificationService
+  private readonly miniAppNotifications: MiniAppNotificationService
   private readonly archives: ArchiveService
   private readonly source: SourceService
   private readonly conversationDirectoryVisibility: ConversationDirectoryVisibilityService
@@ -955,6 +962,7 @@ export class ArkmeService {
     this.recordingFavoriteService = new RecordingFavoriteService(this.runtime, this.media)
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
     this.officialNotifications = new OfficialNotificationService(this.runtime)
+    this.miniAppNotifications = new MiniAppNotificationService(this.runtime)
     this.archives = new ArchiveService(this.runtime, this.source)
     this.recordDeletion = new RecordDeletionService(this.runtime, this.source, undefined,
       async userId => this.fileTransfers ? this.fileTransfers.retainedSendUids(userId) : [])
@@ -1703,6 +1711,7 @@ arkoImagesV1:true,
         selectedTextForwardV1: true,
         recordExportV1: true,
         officialNotificationsV1: true,
+        miniAppNotificationsV1: true,
         entityArchive: true,
         teamOutboundReception: 1,
         teamGroupRepresentation: 1,
@@ -2481,6 +2490,25 @@ recordingAnalysisV1: true,
   officialNotificationSummary(signal?: AbortSignal) { return this.officialNotifications.summary(signal) }
   officialNotificationDetail(id: string, signal?: AbortSignal) { return this.officialNotifications.detail(id, signal) }
   readOfficialNotifications(input: ArkmeOfficialNotificationRead, signal?: AbortSignal) { return this.officialNotifications.read(input, signal) }
+
+  listMiniAppNotifications(options?: { extensionId?: string; limit?: number; cursor?: string }, signal?: AbortSignal) {
+    return this.miniAppNotifications.list(options, signal)
+  }
+  miniAppNotificationSummary(signal?: AbortSignal) {
+    return this.miniAppNotifications.summary(signal)
+  }
+  markMiniAppNotificationsRead(input: ArkmeMiniAppNotificationReadInput, signal?: AbortSignal) {
+    return this.miniAppNotifications.markRead(input, signal)
+  }
+  listMiniAppNotificationRules(input: { extensionId: string; installationId?: string }, signal?: AbortSignal) {
+    return this.miniAppNotifications.listRules(input, signal)
+  }
+  toggleMiniAppNotificationRule(input: ArkmeMiniAppNotificationRuleToggleInput, signal?: AbortSignal) {
+    return this.miniAppNotifications.toggleRule(input, signal)
+  }
+  deleteMiniAppNotificationRule(input: ArkmeMiniAppNotificationRuleDeleteInput, signal?: AbortSignal) {
+    return this.miniAppNotifications.deleteRule(input, signal)
+  }
 
   async listArchives(cursor?: string, signal?: AbortSignal): Promise<ArkmeArchivePage> {
     return this.archives.list(cursor, signal)

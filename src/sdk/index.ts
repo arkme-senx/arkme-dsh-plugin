@@ -101,6 +101,30 @@ export type {ArkmeTeamAvatar,ArkmeTeamProfile,ArkmeTeamProfileUpdate,ArkmeTeamPr
 export type { ArkmeUnifiedTimelineQuery, ArkmeUnifiedTimelineWindow, ArkmeUnifiedTimelineEvent, ArkmeTimelineSourceStatus } from '../unified-chat-timeline.js'
 import type { ArkmeOfficialNotification, ArkmeOfficialNotificationPage, ArkmeOfficialNotificationRead, ArkmeOfficialNotificationSummary } from '../official-notification-contract.js'
 export type { ArkmeOfficialNotification, ArkmeOfficialNotificationPage, ArkmeOfficialNotificationRead, ArkmeOfficialNotificationSummary, ArkmeOfficialNotificationPort } from '../official-notification-contract.js'
+import type {
+  ArkmeMiniAppNotification,
+  ArkmeMiniAppNotificationPage,
+  ArkmeMiniAppNotificationReadInput,
+  ArkmeMiniAppNotificationReadResult,
+  ArkmeMiniAppNotificationRule,
+  ArkmeMiniAppNotificationRuleDeleteInput,
+  ArkmeMiniAppNotificationRulesResult,
+  ArkmeMiniAppNotificationRuleToggleInput,
+  ArkmeMiniAppNotificationSummary,
+} from '../miniapp-notification-contract.js'
+export type {
+  ArkmeMiniAppNotification,
+  ArkmeMiniAppNotificationPage,
+  ArkmeMiniAppNotificationPort,
+  ArkmeMiniAppNotificationReadInput,
+  ArkmeMiniAppNotificationReadResult,
+  ArkmeMiniAppNotificationRule,
+  ArkmeMiniAppNotificationRuleDeleteInput,
+  ArkmeMiniAppNotificationRulesResult,
+  ArkmeMiniAppNotificationRuleToggleInput,
+  ArkmeMiniAppNotificationSchedule,
+  ArkmeMiniAppNotificationSummary,
+} from '../miniapp-notification-contract.js'
 import type { ArkmeSelfRole, ArkmeSelfRoleSnapshot } from '../types.js'
 export type { ArkmeSelfRole, ArkmeSelfRoleSnapshot } from '../types.js'
 export type { ArkmeSelfRolePort } from '../self-role-contract.js'
@@ -2217,6 +2241,56 @@ export class ArkmeSdk {
   }
   async readOfficialNotifications(input: ArkmeOfficialNotificationRead, signal?: AbortSignal): Promise<ArkmeOfficialNotificationSummary> {
     await this.requireOfficialNotifications(signal); return this.call('official-notifications.read', { ...input }, signal)
+  }
+
+  /** MiniApp notification queries never acknowledge user reading. */
+  private async requireMiniAppNotifications(signal?: AbortSignal): Promise<void> {
+    if ((await this.capabilities(signal)).features.miniAppNotificationsV1 !== true) {
+      throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持小程序通知', retryable: false })
+    }
+  }
+  async listMiniAppNotifications(
+    options: { extensionId?: string; limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<ArkmeMiniAppNotificationPage> {
+    await this.requireMiniAppNotifications(signal)
+    return this.call('miniapps.notifications.list', {
+      ...(options.extensionId ? { extensionId: options.extensionId } : {}),
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+      ...(options.cursor ? { cursor: options.cursor } : {}),
+    }, signal)
+  }
+  async miniAppNotificationSummary(signal?: AbortSignal): Promise<ArkmeMiniAppNotificationSummary> {
+    await this.requireMiniAppNotifications(signal)
+    return this.call('miniapps.notifications.summary', undefined, signal)
+  }
+  async markMiniAppNotificationsRead(
+    input: ArkmeMiniAppNotificationReadInput,
+    signal?: AbortSignal,
+  ): Promise<ArkmeMiniAppNotificationReadResult> {
+    await this.requireMiniAppNotifications(signal)
+    return this.call('miniapps.notifications.mark-read', { ...input }, signal)
+  }
+  async listMiniAppNotificationRules(
+    input: { extensionId: string; installationId?: string },
+    signal?: AbortSignal,
+  ): Promise<ArkmeMiniAppNotificationRulesResult> {
+    await this.requireMiniAppNotifications(signal)
+    return this.call('miniapps.notifications.rules.list', { ...input }, signal)
+  }
+  async toggleMiniAppNotificationRule(
+    input: ArkmeMiniAppNotificationRuleToggleInput,
+    signal?: AbortSignal,
+  ): Promise<{ rule: ArkmeMiniAppNotificationRule }> {
+    await this.requireMiniAppNotifications(signal)
+    return this.call('miniapps.notifications.rules.toggle', { ...input }, signal)
+  }
+  async deleteMiniAppNotificationRule(
+    input: ArkmeMiniAppNotificationRuleDeleteInput,
+    signal?: AbortSignal,
+  ): Promise<{ deleted: boolean }> {
+    await this.requireMiniAppNotifications(signal)
+    return this.call('miniapps.notifications.rules.delete', { ...input }, signal)
   }
   /** List effective archives, including topics covered by an ancestor. */
   async listArchives(cursor?: string, signal?: AbortSignal): Promise<ArkmeArchivePage> {

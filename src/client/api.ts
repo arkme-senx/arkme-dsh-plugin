@@ -355,6 +355,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'miniapps.desktop.grant'
   | 'miniapps.desktop.bridge'
   | 'miniapps.desktop.wait-changes'
+  | 'miniapps.desktop.notification-decline'
   | 'extensions.delete'
   | 'extensions.installed-list'
   | 'extensions.quarantine.status'

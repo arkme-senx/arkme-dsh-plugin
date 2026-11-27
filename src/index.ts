@@ -578,6 +578,7 @@ export function apply(ctx: Context, config: Config): void {
     config.toolProfile,
     fetch,
     miniAppDesktopRuntime,
+    service,
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
   registerExternalAiGrantTool(ctx, service)

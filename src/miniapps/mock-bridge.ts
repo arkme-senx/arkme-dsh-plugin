@@ -4,6 +4,9 @@ import {
   type MiniAppBridgeErrorCode,
   type MiniAppBridgeRequestEnvelope,
   type MiniAppBridgeResponseEnvelope,
+  type MiniAppNotificationRecord,
+  type MiniAppNotificationRule,
+  type MiniAppNotificationScheduleSpec,
   type MiniAppPermissionRange,
   type MiniAppPermissionScope,
   type MiniAppStorageMigrationState,
@@ -17,10 +20,12 @@ export interface MockMiniAppBridgeOptions {
   appVersion?: string
   scenario?: MockMiniAppScenario
   grantedPermissions?: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange }>
+  declaredPermissions?: MiniAppPermissionScope[]
   storedSchemaVersion?: number
   targetSchemaVersion?: number
   now?: () => number
   confirmAction?: (action: 'delete' | 'batch_update', summary: { count: number; titles: string[] }) => boolean
+  confirmNotificationPermission?: (reason: string) => boolean
 }
 
 const DEFAULT_THEME: MiniAppThemeTokensV1 = {
@@ -95,11 +100,16 @@ export class MockMiniAppBridge {
   private readonly appVersion: string
   private readonly scenario: MockMiniAppScenario
   private readonly granted: Map<MiniAppPermissionScope, MiniAppPermissionRange | undefined>
+  private readonly declared: Set<MiniAppPermissionScope>
   private readonly confirmAction: (action: 'delete' | 'batch_update', summary: { count: number; titles: string[] }) => boolean
+  private readonly confirmNotificationPermission: (reason: string) => boolean
   private readonly now: () => number
 
   private arrangements: Map<string, MiniAppArrangementItem>
   private liveStorage = new Map<string, string>()
+  private notificationRules = new Map<string, MiniAppNotificationRule>()
+  private notifications: MiniAppNotificationRecord[] = []
+  private notificationPromptDismissedInSession = false
   private storedSchemaVersion: number
   private readonly targetSchemaVersion: number
 
@@ -118,6 +128,7 @@ export class MockMiniAppBridge {
     this.targetSchemaVersion = options.targetSchemaVersion ?? this.storedSchemaVersion
     this.now = options.now ?? (() => Date.now())
     this.confirmAction = options.confirmAction ?? (() => this.scenario !== 'fault_inject')
+    this.confirmNotificationPermission = options.confirmNotificationPermission ?? (() => this.scenario !== 'fault_inject')
 
     const defaultGrants: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange }> =
       options.grantedPermissions ??
@@ -135,6 +146,10 @@ export class MockMiniAppBridge {
           ])
 
     this.granted = new Map(defaultGrants.map((g) => [g.scope, g.range]))
+    this.declared = new Set<MiniAppPermissionScope>([
+      ...this.granted.keys(),
+      ...(options.declaredPermissions ?? []),
+    ])
     this.arrangements = new Map(buildScenarioArrangements(this.scenario, this.extensionId).map((item) => [item.arrangement_uid, item]))
 
     if (this.targetSchemaVersion > this.storedSchemaVersion) {
@@ -228,6 +243,9 @@ export class MockMiniAppBridge {
     }
     if (method.startsWith('mp.data.arrangement.')) {
       return this.handleArrangement(id, method, params)
+    }
+    if (method.startsWith('mp.notification.')) {
+      return this.handleNotification(id, method, params)
     }
     if (method === 'mp.ai.complete') {
       return this.err(id, method, 'bridge_unsupported', 'mp.ai.complete opens in P2')
@@ -538,6 +556,125 @@ export class MockMiniAppBridge {
     }
 
     return this.err(id, method, 'method_not_found', `Unknown arrangement method: ${method}`)
+  }
+
+  private handleNotification(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    if (method === 'mp.notification.getPermissionStatus') {
+      const granted = this.granted.has('notification:send')
+      return this.ok(id, method, {
+        status: granted ? 'granted' : 'denied',
+        declared: this.declared.has('notification:send'),
+        system_push_enabled: true,
+      })
+    }
+    if (method === 'mp.notification.requestPermission') {
+      if (!this.declared.has('notification:send')) {
+        return this.err(id, method, 'permission_denied', '该小程序未在 manifest 中声明通知权限（notification:send）')
+      }
+      if (this.granted.has('notification:send')) {
+        return this.ok(id, method, { granted: true, status: 'granted', system_push_enabled: true })
+      }
+      if (this.notificationPromptDismissedInSession) {
+        return this.ok(id, method, { granted: false, status: 'denied', cooldown: true, system_push_enabled: true })
+      }
+      const reason = typeof params.reason === 'string' ? params.reason.trim().slice(0, 120) : ''
+      const approved = this.confirmNotificationPermission(reason)
+      if (approved) {
+        this.granted.set('notification:send', 'all')
+        this.notificationPromptDismissedInSession = false
+        return this.ok(id, method, { granted: true, status: 'granted', system_push_enabled: true })
+      }
+      this.notificationPromptDismissedInSession = true
+      return this.ok(id, method, { granted: false, status: 'denied', system_push_enabled: true })
+    }
+
+    if (!this.granted.has('notification:send') || this.granted.get('notification:send') !== 'all') {
+      return this.err(id, method, 'permission_denied', 'Missing notification:send permission')
+    }
+
+    if (method === 'mp.notification.send') {
+      const title = typeof params.title === 'string' ? params.title.trim() : ''
+      if (!title) return this.err(id, method, 'invalid_request', '通知 title 不能为空')
+      if (this.notifications.length >= ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp) {
+        return this.err(id, method, 'notification_daily_limit_exceeded', '今日通知配额已满')
+      }
+      const now = this.now()
+      const record: MiniAppNotificationRecord = {
+        notification_uid: `mpn_mock_${now}_${this.notifications.length + 1}`,
+        extension_id: this.extensionId,
+        installation_id: `mock-${this.extensionId}`,
+        source_kind: 'direct',
+        title: title.slice(0, ARKME_MINIAPP_LIMITS.maxNotificationTitleChars),
+        ...(typeof params.body === 'string' && params.body.trim() !== '' ? { body: params.body.trim().slice(0, ARKME_MINIAPP_LIMITS.maxNotificationBodyChars) } : {}),
+        ...(typeof params.route === 'string' && params.route.startsWith('/') ? { route: params.route } : {}),
+        created_at: now,
+        read_at: 0,
+        unread: true,
+      }
+      this.notifications.unshift(record)
+      return this.ok(id, method, {
+        sent: true,
+        notification_uid: record.notification_uid,
+        notification: record,
+        daily_sent_today: this.notifications.length,
+        daily_quota: ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp,
+      })
+    }
+
+    if (method === 'mp.notification.schedule.upsert') {
+      const ruleKey = typeof params.rule_key === 'string' ? params.rule_key.trim() : ''
+      const title = typeof params.title === 'string' ? params.title.trim() : ''
+      const schedule = params.schedule && typeof params.schedule === 'object' ? params.schedule as MiniAppNotificationScheduleSpec : undefined
+      if (!ruleKey || !title || !schedule?.kind) {
+        return this.err(id, method, 'invalid_request', 'schedule.upsert 缺少必填字段 rule_key / title / schedule')
+      }
+      const existing = this.notificationRules.get(ruleKey)
+      if (!existing && this.notificationRules.size >= ARKME_MINIAPP_LIMITS.maxActiveNotificationRules) {
+        return this.err(id, method, 'notification_rule_limit_exceeded', '定时提醒规则数量已达上限')
+      }
+      const now = this.now()
+      const rule: MiniAppNotificationRule = {
+        installation_id: `mock-${this.extensionId}`,
+        extension_id: this.extensionId,
+        rule_key: ruleKey,
+        enabled: params.enabled !== false,
+        title: title.slice(0, ARKME_MINIAPP_LIMITS.maxNotificationTitleChars),
+        ...(typeof params.body === 'string' && params.body.trim() !== '' ? { body: params.body.trim().slice(0, ARKME_MINIAPP_LIMITS.maxNotificationBodyChars) } : {}),
+        ...(typeof params.route === 'string' && params.route.startsWith('/') ? { route: params.route } : {}),
+        schedule: { ...schedule, timezone: schedule.timezone || 'Asia/Shanghai' },
+        next_fire_at: schedule.kind === 'once' && typeof schedule.fire_at === 'number' ? schedule.fire_at : now + 3_600_000,
+        fire_count: existing?.fire_count ?? 0,
+        created_at: existing?.created_at ?? now,
+        updated_at: now,
+      }
+      this.notificationRules.set(ruleKey, rule)
+      return this.ok(id, method, { rule })
+    }
+
+    if (method === 'mp.notification.schedule.list') {
+      return this.ok(id, method, {
+        rules: [...this.notificationRules.values()],
+        daily_sent_today: this.notifications.length,
+        daily_quota: ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp,
+      })
+    }
+
+    if (method === 'mp.notification.schedule.delete') {
+      const ruleKey = typeof params.rule_key === 'string' ? params.rule_key.trim() : ''
+      if (!ruleKey) return this.err(id, method, 'invalid_request', 'schedule.delete 需要非空 rule_key')
+      return this.ok(id, method, { deleted: this.notificationRules.delete(ruleKey) })
+    }
+
+    if (method === 'mp.notification.history') {
+      const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(Math.trunc(params.limit), 50) : 30
+      return this.ok(id, method, {
+        items: this.notifications.slice(0, limit),
+        next_cursor: '',
+        unread_count: this.notifications.filter((n) => n.unread).length,
+      })
+    }
+
+    return this.err(id, method, 'method_not_found', `Unknown notification method: ${method}`)
   }
 
   private ok(id: string, method: string, data: unknown): MiniAppBridgeResponseEnvelope {

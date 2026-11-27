@@ -44,6 +44,7 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'quick_note:read',
   'quick_note:write',
   'person:read',
+  'notification:send',
 ])
 
 const VALID_RANGES = new Set(['created_by_app', 'topics', 'all'])
@@ -123,11 +124,15 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
       }
       if (typeof p.required !== 'boolean') {
         errors.push({ severity: 'error', code: 'manifest_permission_required', path: `manifest.json#permissions[${i}]`, message: 'required 必须为布尔值' })
+      } else if (p.scope === 'notification:send' && p.required !== false) {
+        errors.push({ severity: 'error', code: 'manifest_permission_required', path: `manifest.json#permissions[${i}]`, message: 'notification:send 权限必须声明为可选 (required: false)，禁止作为安装前置条件' })
       }
       if (p.default_range !== undefined && (typeof p.default_range !== 'string' || !VALID_RANGES.has(p.default_range))) {
         errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: `非法 default_range: ${String(p.default_range)}` })
       } else if (p.scope === 'person:read' && p.default_range !== 'all') {
         errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: 'person:read 权限仅支持显式声明 default_range="all"' })
+      } else if (p.scope === 'notification:send' && p.default_range !== undefined && p.default_range !== 'all') {
+        errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: 'notification:send 权限仅支持 default_range="all"（或不填默认 all）' })
       }
       if (typeof p.reason !== 'string' || p.reason.trim().length < 4 || p.reason.length > 80) {
         errors.push({ severity: 'error', code: 'manifest_permission_reason', path: `manifest.json#permissions[${i}]`, message: 'reason 必须为 4..80 字符用途说明' })
@@ -244,6 +249,7 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:query|batchGet|search)\b|['"]mp\.data\.quickNote\.(?:query|batchGet|search)['"]`, 'g'), 'quick_note:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:create|update|move)\b|['"]mp\.data\.quickNote\.(?:create|update|move)['"]`, 'g'), 'quick_note:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})person(?:${dot})resolve\b|['"]mp\.data\.person\.resolve['"]`, 'g'), 'person:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})notification(?:${dot})(?:send|requestPermission|history|schedule)\b|['"]mp\.notification\.(?:send|requestPermission|history|schedule(?:\.(?:upsert|list|delete))?)['"]`, 'g'), 'notification:send'],
   ]
   for (const [re, scope] of rules) {
     if (re.test(source)) scopes.add(scope)
