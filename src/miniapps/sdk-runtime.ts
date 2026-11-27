@@ -197,7 +197,9 @@ export class MiniAppBridgeClient {
               method === 'mp.data.arrangement.delete' ||
               method === 'mp.data.arrangement.update' ||
               method === 'mp.data.arrangement.transition' ||
-              method === 'mp.data.record.create'
+              method === 'mp.data.record.create' ||
+              method === 'mp.room.inviteToChat' ||
+              method === 'mp.room.createOpenRoom'
             )
             ? Math.max(this.requestTimeoutMs, 120_000)
             : this.requestTimeoutMs
@@ -600,6 +602,27 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       },
       person: {
         resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }) => client.request('mp.data.person.resolve', params),
+      },
+    },
+    room: {
+      getContext: () => client.request('mp.room.getContext', {}),
+      inviteToChat: (params?: { max_seats?: number; allow_spectators?: boolean; auto_claim_seat?: boolean; seat_labels?: string[] }) => client.request('mp.room.inviteToChat', params ?? {}),
+      createOpenRoom: (params?: { max_seats?: number; allow_spectators?: boolean; auto_claim_seat?: boolean; seat_labels?: string[] }) => client.request('mp.room.createOpenRoom', params ?? {}),
+      getSnapshot: (params?: { room_id?: string }) => client.request('mp.room.getSnapshot', params ?? {}),
+      claimSeat: (params: { room_id?: string; seat_index?: number; expected_room_version: number }) => client.request('mp.room.claimSeat', params),
+      leaveSeat: (params: { room_id?: string; expected_room_version: number }) => client.request('mp.room.leaveSeat', params),
+      setReady: (params: { room_id?: string; ready: boolean; expected_room_version: number }) => client.request('mp.room.setReady', params),
+      updateStatus: (params: { room_id?: string; target_status: 'playing' | 'finished'; expected_room_version: number }) => client.request('mp.room.updateStatus', params),
+      emitMilestone: (params: { room_id?: string; kind: 'match_result' | 'coop_achievement' | 'group_highlight'; template_key: string; stats?: Record<string, number>; winner_member_token?: string; idempotency_key: string }) => client.request('mp.room.emitMilestone', params),
+      host: {
+        kick: (params: { room_id?: string; target_member_token: string; expected_room_version: number }) => client.request('mp.room.host.kick', params),
+        lock: (params: { room_id?: string; locked: boolean; expected_room_version: number }) => client.request('mp.room.host.lock', params),
+      },
+      state: {
+        upsert: (params: { room_id?: string; items: Array<Record<string, unknown>> }) => client.request('mp.room.state.upsert', params),
+        delete: (params: { room_id?: string; items: Array<Record<string, unknown>> }) => client.request('mp.room.state.delete', params),
+        query: (params: { room_id?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.room.state.query', params),
+        sync: (params: { room_id?: string; collection?: string; since_seq: number; limit?: number }) => client.request('mp.room.state.sync', params),
       },
     },
   }

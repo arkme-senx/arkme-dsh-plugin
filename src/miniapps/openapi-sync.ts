@@ -267,8 +267,93 @@ export type MiniAppErrorCode =
   | 'migration_timeout'
   | 'app_revoked'
   | 'bridge_unsupported'
+  | 'room_not_found'
+  | 'room_access_denied'
+  | 'room_kicked'
+  | 'room_locked'
+  | 'room_full'
+  | 'room_host_only'
+  | 'room_spectator_readonly'
+  | 'room_read_only'
+  | 'seat_taken'
+  | 'milestone_limit_exceeded'
+  | 'room_version_mismatch'
 
 ${renderArrangementInterfacesDTS(snap)}
+
+export type MiniAppRoomAccessMode = 'chat_bound' | 'open_invite'
+export type MiniAppRoomStatus = 'waiting' | 'playing' | 'finished' | 'archived'
+export type MiniAppRoomRole = 'player' | 'spectator' | 'none'
+
+export interface MiniAppRoomContext {
+  in_room: boolean
+  room_id: string
+  access_mode: MiniAppRoomAccessMode | ''
+}
+
+export interface MiniAppRoomSeatInfo {
+  seat_index: number
+  label?: string
+  occupied: boolean
+  member_token?: string
+  display_name?: string
+  avatar_url?: string
+  ready: boolean
+  is_self: boolean
+  is_host: boolean
+  joined_at?: number
+  last_seen_at?: number
+}
+
+export interface MiniAppRoomSnapshot {
+  room_id: string
+  extension_id: string
+  extension_version: string
+  extension_name?: string
+  access_mode: MiniAppRoomAccessMode
+  chat_kind?: 'direct' | 'group'
+  room_code?: string
+  status: MiniAppRoomStatus
+  locked: boolean
+  room_version: number
+  max_seats: number
+  seated_count: number
+  allow_spectators: boolean
+  my_member_token: string
+  my_seat_index: number
+  is_host: boolean
+  seats: MiniAppRoomSeatInfo[]
+  latest_state_seq: number
+  milestone_count: number
+  share_url: string
+  created_at: number
+  updated_at: number
+}
+
+export interface MiniAppRoomStateDocument {
+  collection: string
+  doc_id: string
+  /** Omitted on soft-deleted tombstones (deleted: true) or empty payloads. */
+  payload?: Record<string, unknown>
+  tags?: string[]
+  sort_key?: string
+  summary?: string
+  version: number
+  seq: number
+  updated_at?: number
+  deleted?: boolean
+}
+
+export interface MiniAppRoomStateWriteResult {
+  collection: string
+  doc_id: string
+  status: 'applied' | 'rejected'
+  reason?: string
+  version?: number
+  current_version?: number
+  seq?: number
+  idempotent_replay?: boolean
+}
 
 export interface ArkmeThemeTokensV1 {
   schema: 'arkme.theme.v1'
@@ -357,7 +442,94 @@ export interface ArkmeMiniAppSDK {
       resolve(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ user_ref: string; display_name: string; jotmo_id?: string; relationships: Array<'self' | 'contact' | 'private_chat' | 'shared_group'> }>; has_more: boolean; next_page_cursor?: string }> }>
     }
   }
-  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background', listener: (payload: unknown) => void): () => void
+  room: {
+    getContext(): Promise<MiniAppRoomContext>
+    inviteToChat(params?: {
+      max_seats?: number
+      allow_spectators?: boolean
+      auto_claim_seat?: boolean
+      seat_labels?: string[]
+    }): Promise<{ room_id: string; access_mode: 'chat_bound'; share_url: string; room?: MiniAppRoomSnapshot }>
+    createOpenRoom(params?: {
+      max_seats?: number
+      allow_spectators?: boolean
+      auto_claim_seat?: boolean
+      seat_labels?: string[]
+    }): Promise<{
+      room_id: string
+      room_code: string
+      share_url: string
+      access_mode: 'open_invite'
+      room: MiniAppRoomSnapshot
+    }>
+    getSnapshot(params?: { room_id?: string }): Promise<MiniAppRoomSnapshot>
+    claimSeat(params: { room_id?: string; seat_index?: number; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    leaveSeat(params: { room_id?: string; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    setReady(params: { room_id?: string; ready: boolean; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    updateStatus(params: { room_id?: string; target_status: 'playing' | 'finished'; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    emitMilestone(params: {
+      room_id?: string
+      kind: 'match_result' | 'coop_achievement' | 'group_highlight'
+      template_key: string
+      winner_member_token?: string
+      winner_seat_index?: number
+      stats?: Record<string, number>
+      snapshot_doc_ref?: string
+      idempotency_key: string
+    }): Promise<{
+      milestone_id: string
+      room_id: string
+      extension_id: string
+      kind: string
+      template_key: string
+      rendered_summary: string
+      milestone_count: number
+      occurred_at: number
+      created_at: number
+    }>
+    host: {
+      kick(params: { room_id?: string; target_member_token: string; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+      lock(params: { room_id?: string; locked: boolean; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    }
+    state: {
+      upsert(params: {
+        room_id?: string
+        client_schema_version?: number
+        items: Array<{
+          collection: string
+          doc_id: string
+          payload: Record<string, unknown>
+          tags?: string[]
+          sort_key?: string
+          summary?: string
+          expected_version?: number
+          idempotency_key?: string
+        }>
+      }): Promise<{ stored_schema_version: number; latest_seq: number; doc_count: number; total_bytes: number; results: MiniAppRoomStateWriteResult[] }>
+      delete(params: {
+        room_id?: string
+        client_schema_version?: number
+        items: Array<{ collection: string; doc_id: string; expected_version?: number; idempotency_key?: string }>
+      }): Promise<{ stored_schema_version: number; latest_seq: number; doc_count: number; total_bytes: number; results: MiniAppRoomStateWriteResult[] }>
+      query(params: {
+        room_id?: string
+        collection: string
+        sort_start?: string
+        sort_end?: string
+        tags?: string[]
+        order?: 'asc' | 'desc'
+        limit?: number
+        cursor?: string
+      }): Promise<{ items: MiniAppRoomStateDocument[]; latest_seq: number; has_more: boolean; next_cursor?: string }>
+      sync(params: {
+        room_id?: string
+        collection?: string
+        since_seq: number
+        limit?: number
+      }): Promise<{ items: MiniAppRoomStateDocument[]; latest_seq: number; has_more: boolean; full_resync_required?: boolean }>
+    }
+  }
+  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'room.changed', listener: (payload: unknown) => void): () => void
 }
 `
 }

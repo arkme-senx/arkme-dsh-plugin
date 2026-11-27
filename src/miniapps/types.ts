@@ -51,8 +51,19 @@ export type MiniAppPermissionScope =
   | 'quick_note:read'
   | 'quick_note:write'
   | 'person:read'
+  | 'room:session'
+  | 'room:state'
 
-export type MiniAppPermissionRange = 'created_by_app' | 'topics' | 'all'
+export type MiniAppPermissionRange = 'created_by_app' | 'topics' | 'all' | 'room'
+
+export interface MiniAppRoomDecl {
+  min_seats?: number
+  max_seats?: number
+  allow_spectators?: boolean
+  allow_open_invite?: boolean
+  default_seat_labels?: string[]
+  milestone_templates?: Record<string, string>
+}
 
 export interface MiniAppPermissionDeclaration {
   scope: MiniAppPermissionScope
@@ -88,6 +99,7 @@ export interface MiniAppManifestV0 {
   storage?: {
     schema_version: number
   }
+  room?: MiniAppRoomDecl
   permissions: MiniAppPermissionDeclaration[]
   allowed_external_urls: []
 }
@@ -113,6 +125,17 @@ export type MiniAppBridgeErrorCode =
   | 'migration_timeout'
   | 'app_revoked'
   | 'bridge_unsupported'
+  | 'room_not_found'
+  | 'room_access_denied'
+  | 'room_kicked'
+  | 'room_locked'
+  | 'room_full'
+  | 'seat_taken'
+  | 'room_spectator_readonly'
+  | 'room_read_only'
+  | 'room_host_only'
+  | 'milestone_limit_exceeded'
+  | 'room_version_mismatch'
 
 export interface MiniAppBridgeRequestEnvelope {
   v: 1

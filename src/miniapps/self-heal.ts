@@ -45,6 +45,8 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'quick_note:read': '读取已授权主题下的快记内容',
   'quick_note:write': '向已授权主题写入快记内容',
   'person:read': '读取关联联系人展示名称',
+  'room:session': '加入多人房间、管理座位与房主控制',
+  'room:state': '在多人房间内同步对局与协作状态',
 }
 
 function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {
@@ -78,7 +80,9 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
       }
     case 'undeclared_permission': {
       const isHighRisk = [...HIGH_RISK_SCOPES].some((scope) => issue.message.includes(scope))
-      const defaultRange = issue.message.includes('person:read') ? 'all' : 'created_by_app'
+      const defaultRange = issue.message.includes('person:read')
+        ? 'all'
+        : (issue.message.includes('room:session') || issue.message.includes('room:state') ? 'room' : 'created_by_app')
       return {
         code: issue.code,
         ...pathField,
@@ -90,13 +94,16 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
     }
     case 'manifest_permission_range': {
       const isPersonRead = issue.message.includes('person:read')
+      const isRoomScope = issue.message.includes('room:session') || issue.message.includes('room:state')
       return {
         code: issue.code,
         ...pathField,
-        autoFixable: isPersonRead,
+        autoFixable: isPersonRead || isRoomScope,
         instruction: isPersonRead
           ? 'Set default_range="all" on the person:read entry in manifest.json#permissions.'
-          : issue.message,
+          : isRoomScope
+            ? 'Set default_range="room" on room:session and room:state entries in manifest.json#permissions.'
+            : issue.message,
       }
     }
     case 'html_inline_script_forbidden':
@@ -177,14 +184,22 @@ export function applyDeterministicManifestFixes(
   const existingPermissions = Array.isArray(parsed.permissions)
     ? (parsed.permissions as Array<Record<string, unknown>>)
     : []
-  let fixedPersonRange = false
+  let fixedRange = false
   for (const perm of existingPermissions) {
     if (perm && typeof perm === 'object' && perm.scope === 'person:read' && perm.default_range !== 'all') {
       perm.default_range = 'all'
-      fixedPersonRange = true
+      fixedRange = true
+    } else if (
+      perm &&
+      typeof perm === 'object' &&
+      (perm.scope === 'room:session' || perm.scope === 'room:state') &&
+      perm.default_range !== 'room'
+    ) {
+      perm.default_range = 'room'
+      fixedRange = true
     }
   }
-  if (fixedPersonRange) {
+  if (fixedRange) {
     parsed.permissions = existingPermissions
     fixedCodes.push('manifest_permission_range')
   }
@@ -196,10 +211,14 @@ export function applyDeterministicManifestFixes(
     for (const scope of report.stats.detectedScopes) {
       if (HIGH_RISK_SCOPES.has(scope)) continue
       if (!declaredSet.has(scope)) {
+        const defaultRange =
+          scope === 'person:read'
+            ? 'all'
+            : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
         existing.push({
           scope,
           required: true,
-          default_range: scope === 'person:read' ? 'all' : 'created_by_app',
+          default_range: defaultRange,
           reason: DEFAULT_PERMISSION_REASONS[scope] ?? `使用 ${scope} 能力`,
         })
         declaredSet.add(scope)

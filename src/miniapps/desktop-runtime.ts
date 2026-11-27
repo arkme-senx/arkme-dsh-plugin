@@ -34,7 +34,7 @@ export type DesktopMiniAppRuntimeInvoke = (
 
 export interface DesktopMiniAppGrantInput {
   scope: string
-  range: 'created_by_app' | 'all' | 'topics'
+  range: 'created_by_app' | 'all' | 'topics' | 'room'
   allowed_topic_uids?: string[]
 }
 
@@ -874,6 +874,27 @@ function buildDesktopBridgeScript(sessionId: string): string {
           transition: function (p) { return call('mp.data.arrangement.transition', p || {}); },
           delete: function (p) { return call('mp.data.arrangement.delete', p || {}); }
         }
+      },
+      room: {
+        getContext: function () { return call('mp.room.getContext', {}); },
+        inviteToChat: function (p) { return call('mp.room.inviteToChat', p || {}); },
+        createOpenRoom: function (p) { return call('mp.room.createOpenRoom', p || {}); },
+        getSnapshot: function (p) { return call('mp.room.getSnapshot', p || {}); },
+        claimSeat: function (p) { return call('mp.room.claimSeat', p || {}); },
+        leaveSeat: function (p) { return call('mp.room.leaveSeat', p || {}); },
+        setReady: function (p) { return call('mp.room.setReady', p || {}); },
+        updateStatus: function (p) { return call('mp.room.updateStatus', p || {}); },
+        emitMilestone: function (p) { return call('mp.room.emitMilestone', p || {}); },
+        host: {
+          kick: function (p) { return call('mp.room.host.kick', p || {}); },
+          lock: function (p) { return call('mp.room.host.lock', p || {}); }
+        },
+        state: {
+          upsert: function (p) { return call('mp.room.state.upsert', p || {}); },
+          delete: function (p) { return call('mp.room.state.delete', p || {}); },
+          query: function (p) { return call('mp.room.state.query', p || {}); },
+          sync: function (p) { return call('mp.room.state.sync', p || {}); }
+        }
       }
     };
   }
@@ -1027,9 +1048,13 @@ export class ArkmeDesktopMiniAppRuntime {
       grantedPermissions: [],
       permissions: permissions.map((p) => {
         const scope = String(p.scope ?? '')
+        const fallbackRange =
+          scope === 'person:read'
+            ? 'all'
+            : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
         return {
           scope,
-          default_range: String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
+          default_range: String(p.default_range ?? fallbackRange),
           reason: String(p.reason ?? ''),
           required: p.required !== false,
         }
@@ -1145,9 +1170,13 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
       permissions: permissions.map((p) => {
         const scope = String(p.scope ?? '')
+        const fallbackRange =
+          scope === 'person:read'
+            ? 'all'
+            : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
         return {
           scope,
-          default_range: String(p.default_range ?? (scope === 'person:read' ? 'all' : 'created_by_app')),
+          default_range: String(p.default_range ?? fallbackRange),
           reason: String(p.reason ?? ''),
           required: p.required !== false,
         }
@@ -1180,6 +1209,10 @@ export class ArkmeDesktopMiniAppRuntime {
           throw new Error('person:read 权限仅支持 range="all"')
         }
         sanitized.push({ scope, range: 'all' })
+        continue
+      }
+      if (scope === 'room:session' || scope === 'room:state') {
+        sanitized.push({ scope, range: 'room' })
         continue
       }
       const range = g.range === 'all' ? 'all' : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0 ? 'topics' : 'created_by_app'
@@ -1379,6 +1412,13 @@ export class ArkmeDesktopMiniAppRuntime {
         invokeRes.message,
         invokeRes.retry_after_ms === undefined ? {} : { retry_after_ms: invokeRes.retry_after_ms },
       )
+    }
+
+    if (method === 'mp.room.getContext') {
+      return okReply({ in_room: false, room_id: '', access_mode: '' })
+    }
+    if (method.startsWith('mp.room.')) {
+      return errReply('bridge_unsupported', '一期多人联机房间暂仅支持在即我 iOS 客户端内使用，桌面预览模式仅支持单机与大厅预览')
     }
 
     return errReply('method_not_found', `Desktop preview does not support bridge method: ${method}`)

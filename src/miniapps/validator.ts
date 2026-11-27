@@ -44,9 +44,16 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'quick_note:read',
   'quick_note:write',
   'person:read',
+  'room:session',
+  'room:state',
 ])
 
-const VALID_RANGES = new Set(['created_by_app', 'topics', 'all'])
+const VALID_RANGES = new Set(['created_by_app', 'topics', 'all', 'room'])
+const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
+const ROOM_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['room:session', 'room:state', 'storage:private', 'ai:complete'])
+const ROOM_TEMPLATE_KEY_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/
+const ROOM_PLACEHOLDER_RE = /\{([^{}]+)\}/g
+const ROOM_STAT_KEY_RE = /^[a-z0-9_]{1,24}$/
 const RFC1123_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
 export function isValidMiniAppExtensionID(extensionId: string): boolean {
@@ -104,10 +111,11 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
     })
   }
 
+  const declaredScopeSet = new Set<string>()
   if (!Array.isArray(obj.permissions) || obj.permissions.length > 16) {
     errors.push({ severity: 'error', code: 'manifest_permissions', path: 'manifest.json', message: 'permissions 必须为长度 ≤ 16 的数组' })
   } else {
-    const seen = new Set<string>()
+    const seen = declaredScopeSet
     for (let i = 0; i < obj.permissions.length; i++) {
       const p = obj.permissions[i] as Record<string, unknown> | undefined
       if (!p || typeof p !== 'object') {
@@ -128,9 +136,109 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
         errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: `非法 default_range: ${String(p.default_range)}` })
       } else if (p.scope === 'person:read' && p.default_range !== 'all') {
         errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: 'person:read 权限仅支持显式声明 default_range="all"' })
+      } else if (typeof p.scope === 'string' && ROOM_SCOPES.has(p.scope) && p.default_range !== undefined && p.default_range !== 'room') {
+        errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: `${p.scope} 权限仅支持 default_range="room"` })
       }
       if (typeof p.reason !== 'string' || p.reason.trim().length < 4 || p.reason.length > 80) {
         errors.push({ severity: 'error', code: 'manifest_permission_reason', path: `manifest.json#permissions[${i}]`, message: 'reason 必须为 4..80 字符用途说明' })
+      }
+    }
+
+    const hasRoomScope = [...seen].some((s) => ROOM_SCOPES.has(s))
+    if (hasRoomScope) {
+      if (seen.has('room:state') && !seen.has('room:session')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_room_permission_missing',
+          path: 'manifest.json#permissions',
+          message: '声明 room:state 权限时必须同时声明 room:session',
+        })
+      }
+      const forbidden = [...seen].filter((s) => !ROOM_ALLOWED_COEXISTENCE_SCOPES.has(s))
+      if (forbidden.length > 0) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_room_personal_data_conflict',
+          path: 'manifest.json#permissions',
+          message: `一期安全策略：多人房间小程序（room:*）禁止与个人业务数据或媒体权限共存（冲突权限: ${forbidden.join(', ')}）`,
+        })
+      }
+    }
+  }
+
+  if (obj.room !== undefined) {
+    if (!declaredScopeSet.has('room:session')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_room_permission_missing',
+        path: 'manifest.json#room',
+        message: 'manifest.json 声明 room 配置块时必须在 permissions 中声明 room:session',
+      })
+    }
+    const rm = obj.room as Record<string, unknown>
+    if (!rm || typeof rm !== 'object' || Array.isArray(rm)) {
+      errors.push({ severity: 'error', code: 'manifest_room_invalid', path: 'manifest.json#room', message: 'room 必须为对象' })
+    } else {
+      const minSeats = rm.min_seats === undefined ? 2 : rm.min_seats
+      const maxSeats = rm.max_seats === undefined ? (typeof minSeats === 'number' ? minSeats : 2) : rm.max_seats
+      if (typeof minSeats !== 'number' || !Number.isInteger(minSeats) || minSeats < 2 || minSeats > 12) {
+        errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room', message: 'room.min_seats 必须为 2..12 的整数' })
+      }
+      if (typeof maxSeats !== 'number' || !Number.isInteger(maxSeats) || maxSeats < (typeof minSeats === 'number' ? minSeats : 2) || maxSeats > 12) {
+        errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room', message: 'room.max_seats 必须为 min_seats..12 的整数' })
+      }
+      if (rm.allow_spectators !== undefined && typeof rm.allow_spectators !== 'boolean') {
+        errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room.allow_spectators', message: 'room.allow_spectators 必须为布尔值' })
+      }
+      if (rm.allow_open_invite !== undefined && typeof rm.allow_open_invite !== 'boolean') {
+        errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room.allow_open_invite', message: 'room.allow_open_invite 必须为布尔值' })
+      }
+      if (rm.default_seat_labels !== undefined) {
+        if (!Array.isArray(rm.default_seat_labels) || rm.default_seat_labels.length > (typeof maxSeats === 'number' ? maxSeats : 12)) {
+          errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room', message: 'room.default_seat_labels 数量不能超过 max_seats' })
+        } else {
+          for (let i = 0; i < rm.default_seat_labels.length; i++) {
+            const rawLabel = rm.default_seat_labels[i]
+            if (typeof rawLabel !== 'string') {
+              errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: `manifest.json#room.default_seat_labels[${i}]`, message: '座位标签必须为字符串' })
+              continue
+            }
+            const trimmed = rawLabel.trim()
+            const runeLen = [...trimmed].length
+            if (runeLen < 1 || runeLen > 16 || /[<>]/.test(trimmed) || /https?:\/\//i.test(trimmed)) {
+              errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: `manifest.json#room.default_seat_labels[${i}]`, message: '座位标签必须为 1..16 个字符且不能包含外链或 HTML' })
+            }
+          }
+        }
+      }
+      if (rm.milestone_templates !== undefined) {
+        if (!rm.milestone_templates || typeof rm.milestone_templates !== 'object' || Array.isArray(rm.milestone_templates)) {
+          errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room', message: 'room.milestone_templates 必须为键值对象' })
+        } else {
+          const entries = Object.entries(rm.milestone_templates as Record<string, unknown>)
+          if (entries.length > 8) {
+            errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room', message: 'room.milestone_templates 最多声明 8 条模板' })
+          }
+          for (const [k, v] of entries) {
+            const trimmedVal = typeof v === 'string' ? v.trim() : ''
+            const runeLen = [...trimmedVal].length
+            if (!ROOM_TEMPLATE_KEY_RE.test(k) || typeof v !== 'string' || runeLen < 4 || runeLen > 120) {
+              errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: `manifest.json#room.milestone_templates.${k}`, message: `里程碑模板 ${k} 键名或长度不合法` })
+              continue
+            }
+            if (/[<>]/.test(v) || /https?:\/\//i.test(v)) {
+              errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: `manifest.json#room.milestone_templates.${k}`, message: `里程碑模板 ${k} 禁止包含 HTML 标签或外链` })
+            }
+            for (const match of v.matchAll(ROOM_PLACEHOLDER_RE)) {
+              const rawPh = match[1]
+              if (rawPh === undefined) continue
+              const ph = rawPh.trim()
+              if (ph === 'winner' || ph === 'seat_label' || ph === 'players') continue
+              if (ph.startsWith('stat:') && ROOM_STAT_KEY_RE.test(ph.slice(5))) continue
+              errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: `manifest.json#room.milestone_templates.${k}`, message: `里程碑模板包含不支持的占位符 {${ph}}` })
+            }
+          }
+        }
       }
     }
   }
@@ -244,6 +352,8 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:query|batchGet|search)\b|['"]mp\.data\.quickNote\.(?:query|batchGet|search)['"]`, 'g'), 'quick_note:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:create|update|move)\b|['"]mp\.data\.quickNote\.(?:create|update|move)['"]`, 'g'), 'quick_note:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})person(?:${dot})resolve\b|['"]mp\.data\.person\.resolve['"]`, 'g'), 'person:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|inviteToChat|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock))\b|['"]mp\.room\.(?:getContext|inviteToChat|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|updateStatus|emitMilestone|host\.(?:kick|lock))['"]`, 'g'), 'room:session'],
+    [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})state(?:${dot})(?:upsert|delete|query|sync)\b|['"]mp\.room\.state\.(?:upsert|delete|query|sync)['"]`, 'g'), 'room:state'],
   ]
   for (const [re, scope] of rules) {
     if (re.test(source)) scopes.add(scope)

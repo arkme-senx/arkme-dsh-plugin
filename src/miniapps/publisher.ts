@@ -130,13 +130,19 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
     icon: manifest.icon,
     age_rating: '4+',
     ...(manifest.display ? { display: manifest.display } : {}),
+    ...(manifest.room ? { room: manifest.room } : {}),
     storage: {
       schema_version: manifest.storage?.schema_version ?? 1,
     },
     permissions: manifest.permissions.map((entry) => ({
       scope: entry.scope,
       required: entry.required,
-      default_range: entry.scope === 'person:read' ? 'all' : (entry.default_range ?? 'created_by_app'),
+      default_range:
+        entry.scope === 'person:read'
+          ? 'all'
+          : (entry.scope === 'room:session' || entry.scope === 'room:state'
+            ? 'room'
+            : (entry.default_range ?? 'created_by_app')),
       reason: entry.reason,
     })),
     allowed_external_urls: [],
