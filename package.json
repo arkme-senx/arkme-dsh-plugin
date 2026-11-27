@@ -108,6 +108,8 @@
     "test": "vitest run",
     "start:web": "node lib/standalone-core.js --web --port 4173",
     "pack:runtime": "node scripts/build-runtime-artifact.mjs",
+    "pack:web": "node scripts/build-web-artifact.mjs",
+    "smoke:web": "node scripts/smoke-web-artifact.mjs",
     "verify:call-assets": "node scripts/verify-call-assets.mjs",
     "verify:windows-credential-helper": "node scripts/verify-windows-credential-helper.mjs",
     "prepare": "node scripts/prepare-build.mjs",

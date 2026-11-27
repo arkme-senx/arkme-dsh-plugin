@@ -171,17 +171,34 @@ spec:
 
 ---
 
-## 6. CI 自动构建与容器冒烟（GitHub Actions）
+## 6. CI 自动制品上传 OSS 与内网 Jenkins Webhook 上线
 
-仓库已内置 `.github/workflows/build-web-image.yml`：
-* **触发条件**：
-  * `master` 分支涉及 `Dockerfile.web`、`src/**`、`assets/**`、`native/**`、`scripts/**` 或依赖/构建配置变更时自动运行；
-  * 支持在 GitHub Actions 页面手动触发 `workflow_dispatch`（可勾选 `push_image` 并填写自定义 `image_tag`）。
-* **自动化校验项**：
-  1. 使用 `Dockerfile.web` 构建生产镜像（内置静态导入 `standalone-core.js` 快速失败自检）；
-  2. 启动实时容器并依次校验：
-     * `GET /arkme-standalone/health` 返回 `ok: true`、`webMode: true` 且 `shellChunkCount > 0`；
-     * `GET /` 注入 `window.__ARKME_WEB_MODE__` 与 `/arkme-standalone/shell.js`；
-     * `GET /arkme-standalone/shell.js` 支持 Brotli 并返回 `200`；
-     * `POST /arkme-self/api`（`auth.status`）返回 `200`、合法登录态 JSON 并签发 `HttpOnly` `arkme_web_sid_prod` Cookie。
-  3. 冒烟全部通过后自动推送镜像（默认推送至 `ghcr.io/<owner>/arkme-web-bff`；如需推送至私有容器仓库，只需配置仓库变量 `ARKME_WEB_IMAGE_REPO`、`ARKME_WEB_IMAGE_USERNAME` 及密钥 `ARKME_WEB_IMAGE_PASSWORD`）。
+正式与测试发布流水线（`.github/workflows/publish-production-runtime.yml` 与 `.github/workflows/publish-pre-release-runtime.yml`）已统一接入 Web 制品构建与发布闭环：
+
+1. **构建与本地进程冒烟（零 Docker 依赖）**：
+   * `pnpm run pack:web`：打包 `dist/web-artifacts/arkme-web-<version>.tar.gz`（**不含 `node_modules`**，内含 `package.json`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、`cordis.patch.yml`、`scripts/prepare-build.mjs`、`Dockerfile.web.artifact`、`lib/` 及运行所需 `assets/`）；
+   * `pnpm run smoke:web`：解压 `.tar.gz` 并直接拉起 `node lib/standalone-core.js --web` 完成 `/arkme-standalone/health`、`/`、`shell.js` Brotli 与 `POST /arkme-self/api` (`auth.status` + `HttpOnly` Cookie) 端到端校验。
+2. **上传至阿里云 OSS（与插件包同级目录）**：
+   * 插件包：`app/arkme/<env>/plugin/<version>/<sha256>/dsh-arkme-<version>.tar.zst`
+   * Web 包：`app/arkme/<env>/web/<version>/<sha256>/arkme-web-<version>.tar.gz`
+   * 通过现有后端接口 `POST /api/public/v1/ci/arkme-plugin/runtime/upload-credentials`（传 `artifact_kind: "web"`）获取单对象精确 STS 凭证上传。
+3. **版本校验、激活与内网 Jenkins Webhook 通知**：
+   * `POST /api/public/v1/ci/arkme-plugin/runtime/versions` 附带 `web_artifact` 元数据，后端校验阶段同步下载并核验 `.tar.gz` 内容与 SHA-256；
+   * `POST /api/public/v1/ci/arkme-plugin/runtime/versions/:id/activate` 激活版本后，若后端已配置 `arkme-plugin-ci.web-deploy-webhook-url`，自动向内网 Jenkins Webhook 发送 JSON 回调：
+     ```json
+     {
+       "component": "arkme-web",
+       "version": "3.0.82",
+       "version_id": "<version_id>",
+       "version_code": 83,
+       "source_sha": "<40-hex>",
+       "artifact_url": "https://d.jiwo.cc/app/arkme/prod/web/3.0.82/<sha256>/arkme-web-3.0.82.tar.gz",
+       "object_key": "app/arkme/prod/web/3.0.82/<sha256>/arkme-web-3.0.82.tar.gz",
+       "file": "arkme-web-3.0.82.tar.gz",
+       "sha256": "<64-hex>",
+       "size": 12345678,
+       "notes": "..."
+     }
+     ```
+   * 运维 Jenkins 收到回调后拉取 `artifact_url`、校验 `sha256`、解压并用包内 `Dockerfile.web.artifact` 执行 `docker build` 推入内部 ACR 并滚动更新 K8s。
+   * `.github/workflows/build-web-image.yml` 仅保留 `workflow_dispatch` 手动按需验证，不再随 `master` 自动构建推 GHCR。
