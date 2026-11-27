@@ -1,19 +1,28 @@
 import { useSyncExternalStore } from 'react'
 import type { StickerWorkshopStarterContext } from '../sticker-pack-contract.js'
 
+export interface ArkmeStickerPackDetailTarget {
+  packId: string
+  packVersion?: string
+}
+
 export interface ArkmeStickerPackStoreSnapshot {
   subscriptionsRevision: number
   favoritesRevision: number
+  authorPacksRevision: number
   workshopContext: StickerWorkshopStarterContext | undefined
   marketOpen: boolean
+  detailTarget: ArkmeStickerPackDetailTarget | undefined
 }
 
 class ArkmeStickerPackStore {
   private state: ArkmeStickerPackStoreSnapshot = {
     subscriptionsRevision: 0,
     favoritesRevision: 0,
+    authorPacksRevision: 0,
     workshopContext: undefined,
     marketOpen: false,
+    detailTarget: undefined,
   }
   private readonly listeners = new Set<() => void>()
 
@@ -43,6 +52,13 @@ class ArkmeStickerPackStore {
     })
   }
 
+  notifyAuthorPacksChanged(): void {
+    this.emit({
+      ...this.state,
+      authorPacksRevision: this.state.authorPacksRevision + 1,
+    })
+  }
+
   openWorkshop(context: StickerWorkshopStarterContext): void {
     this.emit({
       ...this.state,
@@ -68,12 +84,32 @@ class ArkmeStickerPackStore {
     this.emit({ ...this.state, marketOpen: false })
   }
 
+  openDetail(packId: string, packVersion?: string): void {
+    const cleanId = packId.trim()
+    if (cleanId === '') return
+    const cleanVersion = packVersion?.trim()
+    this.emit({
+      ...this.state,
+      detailTarget: {
+        packId: cleanId,
+        ...(cleanVersion ? { packVersion: cleanVersion } : {}),
+      },
+    })
+  }
+
+  closeDetail(): void {
+    if (this.state.detailTarget === undefined) return
+    this.emit({ ...this.state, detailTarget: undefined })
+  }
+
   reset(): void {
     this.emit({
       subscriptionsRevision: 0,
       favoritesRevision: 0,
+      authorPacksRevision: 0,
       workshopContext: undefined,
       marketOpen: false,
+      detailTarget: undefined,
     })
   }
 }

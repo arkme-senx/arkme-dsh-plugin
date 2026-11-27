@@ -128,7 +128,7 @@ const styles: Record<string, CSSProperties> = {
   backdrop: {
     position: 'fixed',
     inset: 0,
-    zIndex: 150,
+    zIndex: 1270,
     display: 'grid',
     placeItems: 'center',
     padding: 20,

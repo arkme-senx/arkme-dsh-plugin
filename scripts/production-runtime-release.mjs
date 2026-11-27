@@ -205,10 +205,23 @@ async function main() {
     if (record.version !== env.VERSION || record.sourceSHA !== env.ARKME_RELEASE_SOURCE_SHA) throw new Error('Release record identity mismatch')
     if (await readFile(join(directory, 'notes.txt'), 'utf8') !== record.notes) throw new Error('Notes file differs from release record')
     const { publishRuntimeArtifact, readHarnessVersionCodeRangeFromEnvironment } = await import('./publish-runtime-artifact.mjs')
+    const webArtifactDirectory = env.ARKME_WEB_ARTIFACT_DIR || join(cwd, 'dist/web-artifacts')
     await publishProductionRelease(record, { ...api,
-      artifactOptions: { artifactDirectory: join(cwd, 'dist/runtime-artifacts'), backendBaseURL: env.ARKME_BACKEND_BASE_URL,
-        secret: env.ARKME_CI_TRIGGER_SECRET, verifyStoredNotes: true, harnessVersionCodeRange: readHarnessVersionCodeRangeFromEnvironment(env) },
-      publishArtifact: options => publishRuntimeArtifact(options, { log: message => process.stdout.write(`${message}\n`) }),
+      artifactOptions: {
+        artifactDirectory: join(cwd, 'dist/runtime-artifacts'),
+        webArtifactDirectory,
+        backendBaseURL: env.ARKME_BACKEND_BASE_URL,
+        secret: env.ARKME_CI_TRIGGER_SECRET,
+        verifyStoredNotes: true,
+        harnessVersionCodeRange: readHarnessVersionCodeRangeFromEnvironment(env),
+      },
+      publishArtifact: async options => {
+        const result = await publishRuntimeArtifact(options, { log: message => process.stdout.write(`${message}\n`) })
+        if (result.webDeploy?.status === 'failed') {
+          warn(`Web deploy Jenkins webhook failed (${result.webDeploy.error || 'unknown'}); desktop runtime v${result.version} was activated.`)
+        }
+        return result
+      },
     })
   } else throw new Error('Usage: production-runtime-release.mjs prepare|publish')
 }

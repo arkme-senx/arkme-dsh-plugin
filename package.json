@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.82",
+  "version": "3.0.83",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.82 更新",
-      "summary": "修复桌面端发给自己入口并发布 Arko 体验修复",
-      "publishedAt": "2026-11-26T12:52:30.855Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.82"
+      "title": "Arkme 插件 3.0.83 更新",
+      "summary": "feat(sticker-pack): 发布 Arko 表情包全链路 M1+M2+M3（市场、详情、动图、草稿隔离、世界卡片、衍生血缘与关键词联想）",
+      "publishedAt": "2026-11-26T17:50:14.752Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.83"
     },
     "localHistory": {
       "version": 1
@@ -108,6 +108,8 @@
     "test": "vitest run",
     "start:web": "node lib/standalone-core.js --web --port 4173",
     "pack:runtime": "node scripts/build-runtime-artifact.mjs",
+    "pack:web": "node scripts/build-web-artifact.mjs",
+    "smoke:web": "node scripts/smoke-web-artifact.mjs",
     "verify:call-assets": "node scripts/verify-call-assets.mjs",
     "verify:windows-credential-helper": "node scripts/verify-windows-credential-helper.mjs",
     "prepare": "node scripts/prepare-build.mjs",

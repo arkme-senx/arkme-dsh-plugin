@@ -51,7 +51,7 @@ const styles: Record<string, CSSProperties> = {
   backdrop: {
     position: 'fixed',
     inset: 0,
-    zIndex: 130,
+    zIndex: 1260,
     display: 'grid',
     placeItems: 'center',
     padding: 20,
@@ -1181,6 +1181,7 @@ export function ArkmeStickerDetailModal({
         portrait_rights_confirmed: targetVisibility === 'public' ? portraitConfirmed : false,
       })
       arkmeStickerPackStore.notifySubscriptionsChanged()
+      arkmeStickerPackStore.notifyAuthorPacksChanged()
       onVisibilityUpdated?.(res)
       if (!mountedRef.current || seq !== requestSeqRef.current) return
       setVisibilityResult(res)

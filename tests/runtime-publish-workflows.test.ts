@@ -163,7 +163,7 @@ describe('Arkme runtime publish workflow boundaries', () => {
     const source = steps.find((step: any) => step.name === '检出精确发布提交')
     expect(source.with.ref).toBe('${{ github.event.client_payload.release_sha }}')
     expect(source.with.path).toBe('runtime-source')
-    expect(steps.find((step: any) => step.name === '校验、构建并打包 Runtime')['working-directory']).toBe('runtime-source')
+    expect(steps.find((step: any) => step.name === '校验、构建并打包 Runtime 与 Web 制品')['working-directory']).toBe('runtime-source')
     expect(steps.filter((step: any) => step.env?.OPENAI_API_KEY)).toHaveLength(1)
     expect(production).not.toContain('vars.ARKME_BACKEND_BASE_URL')
     expect(production).not.toContain('request-arkme-build.sh')

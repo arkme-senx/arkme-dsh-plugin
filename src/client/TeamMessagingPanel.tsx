@@ -140,6 +140,7 @@ import { ArkmeReadReceiptPanel } from './ArkmeReadReceiptPanel.js'
 
 import { ArkmeComposerPlusIcon } from './ArkmeComposerToolIcon.js'
 import { ArkmeEmojiPicker } from './ArkmeEmojiPicker.js'
+import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import { ArkmeComposerScreenshotButton } from './ArkmeComposerScreenshotButton.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
 import { arkmeComposerPlaceholderText } from './composer-placeholder.js'
@@ -1310,7 +1311,8 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           <div style={{display:'flex',alignItems:'center',gap:2}}>
           {!editing && <><ArkmeComposerToolButton ref={addTrigger} title={tr('添加内容')} aria-label={tr('添加内容')} aria-haspopup="menu" aria-expanded={addOpen} disabled={capturePreparing || !!draft.attempt || busy || !current.channel.enabled || current.blocked} onClick={() => setAddOpen(value => !value)}><ArkmeComposerPlusIcon /></ArkmeComposerToolButton>
           <input ref={fileInput} aria-label={tr('选择附件')} hidden type="file" multiple disabled={capturePreparing || !!draft.attempt || busy || !current.channel.enabled || current.blocked} onChange={e => { selectFiles(e.target.files); e.target.value = '' }} /></>}
-          <ArkmeEmojiPicker mode="text" accountKey={accountKey} scopeKey={storageKey} disabled={capturePreparing || busy || !!editing || !current.channel.enabled || current.blocked}
+          <ArkmeEmojiPicker mode="text" stickerPacksEnabled accountKey={accountKey} scopeKey={storageKey} disabled={capturePreparing || busy || !!editing || !current.channel.enabled || current.blocked}
+            onLaunchWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
             getCaretGeometry={() => editor.current?.getCaretGeometry()} getEditorGeometry={() => editor.current?.getEditorGeometry()} onBeforeToggle={captureSelection}
             onSelect={emoji => {
               const {start,end} = editorSelection.current
