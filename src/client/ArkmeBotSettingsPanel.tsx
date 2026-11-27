@@ -10,6 +10,7 @@ import { projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { callArkme } from './api.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { botAvatarMimeType, uploadBotAvatar } from './ArkmeBotCreateDialog.js'
+import { ArkmeConfirmDialog } from './ArkmeConfirmDialog.js'
 import { arkmeTheme } from './arkme-theme.js'
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024
@@ -80,11 +81,24 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
   const [notificationLoading, setNotificationLoading] = useState(false)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
+  const [deleteConfirmName, setDeleteConfirmName] = useState('')
+  const [deleteError, setDeleteError] = useState('')
   const [detail, setDetail] = useState<'profile' | 'connection' | 'security' | 'groups'>()
   const avatarInputRef = useRef<HTMLInputElement>(null)
   const notificationInFlightRef = useRef(false)
+  const deleteInFlightRef = useRef(false)
+  const activeBotRefRef = useRef(bot.botRef)
+  const mountedRef = useRef(true)
 
   useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  useEffect(() => {
+    activeBotRefRef.current = bot.botRef
+    setDeleteConfirmOpen(false); setDeleteConfirmName(''); setDeleteError('')
     const controller = new AbortController()
     void callArkme<ArkmeBotManageProfile>('bots.manage.profile', { botRef: bot.botRef }, controller.signal).then(next => {
       if (controller.signal.aborted) return
@@ -134,16 +148,43 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
     catch (caught) { setError(errorMessage(caught)) } finally { setBusy('') }
   }
 
-  const deleteBot = async () => {
+  const expectedDeleteName = (profile?.name ?? bot.name).trim()
+  const deleteNameMatches = expectedDeleteName !== '' && deleteConfirmName.trim() === expectedDeleteName
+  const deleting = busy === '删除中…'
+
+  const openDeleteConfirm = () => {
     if (busy !== '') return
-    const confirmationName = window.prompt(tr("删除后不可恢复。请输入「{v0}」确认删除：", { v0: profile?.name ?? bot.name }))
-    if (confirmationName === null) return
-    setBusy('删除中…'); setError('')
+    setDeleteConfirmName(''); setDeleteError(''); setError('')
+    setDeleteConfirmOpen(true)
+  }
+
+  const closeDeleteConfirm = () => {
+    if (deleting) return
+    setDeleteConfirmOpen(false); setDeleteConfirmName(''); setDeleteError('')
+  }
+
+  const confirmDeleteBot = async () => {
+    if (busy !== '' || deleteInFlightRef.current || !deleteNameMatches) return
+    const targetBotRef = bot.botRef
+    const confirmationName = deleteConfirmName.trim()
+    deleteInFlightRef.current = true
+    setBusy('删除中…'); setError(''); setDeleteError('')
     try {
-      await callArkme<void>('bots.manage.delete', { botRef: bot.botRef, confirmationName })
-      window.dispatchEvent(new CustomEvent('arkme-bot-deleted', { detail: { botRef: bot.botRef } }))
+      await callArkme<void>('bots.manage.delete', { botRef: targetBotRef, confirmationName })
+      if (!mountedRef.current || activeBotRefRef.current !== targetBotRef) return
+      setDeleteConfirmOpen(false); setDeleteConfirmName('')
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('arkme-bot-deleted', { detail: { botRef: targetBotRef } }))
+      }
       onDeleted()
-    } catch (caught) { setError(errorMessage(caught)) } finally { setBusy('') }
+    } catch (caught) {
+      if (mountedRef.current && activeBotRefRef.current === targetBotRef) {
+        setDeleteError(errorMessage(caught))
+      }
+    } finally {
+      deleteInFlightRef.current = false
+      if (mountedRef.current) setBusy('')
+    }
   }
 
   const updateMuted = async (nextMuted: boolean) => {
@@ -175,7 +216,7 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
     : detail === 'connection' ? '连接信息'
       : detail === 'security' ? '安全设置'
         : detail === 'groups' ? '已加入群聊' : 'Bot 设置'
-  return <div style={styles.backdrop} role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !disabled) onClose() }}>
+  return <div style={styles.backdrop} role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !disabled && !deleteConfirmOpen) onClose() }}>
     <aside role="dialog" aria-modal="true" aria-label={tr("Bot 设置")} style={styles.panel} onMouseDown={event => { event.stopPropagation() }}>
       <ArkmeRightPanelHeader title={detailTitle} onClose={onClose} closeLabel={tr("关闭")} closeDisabled={disabled}
         onBack={detail === undefined ? undefined : leaveDetail} backLabel={tr("返回 Bot 设置")} backDisabled={disabled} />
@@ -191,7 +232,7 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
           </div></section>
           <section style={styles.section}><div style={{ ...styles.row, borderBottom: `1px solid ${arkmeTheme.borderSoft}` }}><span style={styles.rowTitle}>{tr("消息免打扰")}</span><Toggle checked={muted} disabled={disabled || notificationLoading} onChange={value => { void updateMuted(value) }} /></div></section>
           <section style={styles.section}><button data-arkme-feedback="neutral" type="button" style={styles.rowButton} onClick={() => { setDetail('connection') }}><span style={styles.rowMain}><span style={styles.rowTitle}>{tr("接入方式")}</span><span style={styles.rowValue}>{profile.provider === 'openclaw' ? 'OpenClaw' : 'Webhook'}</span></span><CaretRight size={15} color={arkmeTheme.tertiary} aria-hidden /></button><button data-arkme-feedback="neutral" type="button" style={styles.rowButton} onClick={() => { setDetail('connection') }}><span style={styles.rowMain}><span style={styles.rowTitle}>{tr("连接信息")}</span></span><CaretRight size={15} color={arkmeTheme.tertiary} aria-hidden /></button>{profile.provider === 'webhook' && <button data-arkme-feedback="neutral" type="button" style={styles.rowButton} onClick={() => { setDetail('security') }}><span style={styles.rowMain}><span style={styles.rowTitle}>{tr("安全设置")}</span></span><CaretRight size={15} color={arkmeTheme.tertiary} aria-hidden /></button>}<button data-arkme-feedback="neutral" type="button" style={styles.rowButton} onClick={() => { setDetail('groups') }}><span style={styles.rowMain}><span style={styles.rowTitle}>{tr("已加入群聊")}</span><span style={styles.rowValue}>{profile.joinedGroups.length === 0 ? '未加入群聊' : tr("{v0} 个", { v0: String(profile.joinedGroups.length) })}</span></span><CaretRight size={15} color={arkmeTheme.tertiary} aria-hidden /></button></section>
-          <section style={styles.section}><button data-arkme-feedback="danger" type="button" style={styles.danger} disabled={disabled} onClick={() => { void deleteBot() }}><span>{tr("删除 Bot")}</span><CaretRight size={15} aria-hidden /></button></section></>}
+          <section style={styles.section}><button data-arkme-feedback="danger" type="button" style={styles.danger} disabled={disabled} onClick={openDeleteConfirm}><span>{tr("删除 Bot")}</span><CaretRight size={15} aria-hidden /></button></section></>}
           {detail === 'profile' && <><section><input ref={avatarInputRef} type="file" accept=".png,.jpg,.jpeg,.webp,.heic,image/png,image/jpeg,image/webp,image/heic,image/heif" style={styles.hidden} onChange={event => { chooseAvatar(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} /><label style={styles.field}><span style={styles.label}>{tr("名称")}</span><input style={styles.input} value={name} maxLength={50} disabled={disabled} onChange={event => { setName(event.target.value) }} /></label><label style={styles.field}><span style={styles.label}>{tr("简介（可选）")}</span><textarea style={styles.textarea} value={description} maxLength={200} disabled={disabled} onChange={event => { setDescription(event.target.value) }} /></label><button data-arkme-feedback="neutral" type="button" style={{ ...styles.action, marginTop: 12 }} disabled={disabled} onClick={() => { avatarInputRef.current?.click() }}>{tr("更换头像")}</button></section><button data-arkme-feedback="primary" type="button" style={{ ...styles.primary, ...(disabled ? { opacity: .5, cursor: 'default' } : {}) }} disabled={disabled} onClick={() => { void save() }}>{busy === '' ? tr("保存") : busy}</button></>}
           {detail === 'security' && profile.provider === 'webhook' && <><section>
             <div style={styles.row}><span>{tr("启用关键词校验")}</span><Toggle checked={keywordEnabled} disabled={disabled} onChange={setKeywordEnabled} /></div>
@@ -212,5 +253,39 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
         </>}
       </div>
     </aside>
+    {deleteConfirmOpen && <ArkmeConfirmDialog
+      titleId="arkme-bot-delete-title"
+      title={tr('删除 Bot')}
+      description={tr('删除后不可恢复。请输入「{v0}」确认删除：', { v0: expectedDeleteName })}
+      confirmLabel={tr('确认删除')}
+      busyLabel={tr('删除中…')}
+      confirmTone="danger"
+      busy={deleting}
+      confirmDisabled={!deleteNameMatches}
+      error={deleteError}
+      onClose={closeDeleteConfirm}
+      onConfirm={() => { void confirmDeleteBot() }}
+    >
+      <div style={styles.field}>
+        <input
+          type="text"
+          aria-label={tr('确认 Bot 名称')}
+          placeholder={expectedDeleteName}
+          style={styles.input}
+          value={deleteConfirmName}
+          disabled={deleting}
+          onChange={event => {
+            setDeleteConfirmName(event.target.value)
+            if (deleteError !== '') setDeleteError('')
+          }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && deleteNameMatches && !deleting) {
+              event.preventDefault()
+              void confirmDeleteBot()
+            }
+          }}
+        />
+      </div>
+    </ArkmeConfirmDialog>}
   </div>
 }
