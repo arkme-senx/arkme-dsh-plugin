@@ -17,6 +17,7 @@ import { createArkmeHostApi } from '../src/host-api.js'
 import { registerExternalAiGrantTool } from '../src/openapi-mcp/status-tool.js'
 import { ArkmeSdk } from '../src/sdk/index.js'
 import { ExternalAiService } from '../src/services/external-ai-service.js'
+import { ArkmePluginError } from '../src/services/service-error.js'
 
 const id = 'a'.repeat(43)
 const approvedAt = '2026-11-23T07:00:00Z'
@@ -1139,5 +1140,156 @@ describe('external AI authorization surfaces', () => {
     expect(legacyRecords.map(r => [r.keyId, r.target])).toEqual([[keyIdAg, 'antigravity']])
     const todayRecords = parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)
     expect(todayRecords.map(r => [r.keyId, r.target])).toEqual([[keyIdTodayLive, 'today']])
+  })
+
+  it('closes R2-F01 final-check abort, R2-F02 unwritable registry & untracked rollback, and R2-F04 bounded/cancellable auto-reconcile', async () => {
+    const keyIdFinalAbort = '606060606060606060606060'
+    const rawFinalAbort = `arkme_${keyIdFinalAbort}_${'F'.repeat(43)}`
+    const keyIdUntracked = '707070707070707070707070'
+    const rawUntracked = `arkme_${keyIdUntracked}_${'G'.repeat(43)}`
+    const keyIdPending1 = '818181818181818181818181'
+    const keyIdPending2 = '828282828282828282828282'
+    const keyIdPending3 = '838383838383838383838383'
+    const keyIdPending4 = '848484848484848484848484'
+
+    const files = new Map<string, string>()
+    const deletedIds: string[] = []
+    let nextCreated: [string, string] = [keyIdFinalAbort, rawFinalAbort]
+    let failDelete = false
+    let failRegistryWrites = false
+    let failRegistryWriteAfterPreflight = false
+    let registryWriteSeq = 0
+    let onRequireSession: (() => void) | undefined
+    let nowMs = 1_700_000_000_000
+    let deleteHook: ((keyId: string, signal?: AbortSignal | null) => Promise<Response>) | undefined
+
+    const runtime = {
+      config: {
+        environment: 'prod',
+        openApiBaseUrl: 'https://openapi.jotmo.cc',
+        requestTimeoutMs: 5_000,
+        fileStateDirectory: '/state',
+      },
+      requireSession: async () => {
+        onRequireSession?.()
+        return { userId: 42, accessToken: 'tok_42', refreshToken: 'ref_42' }
+      },
+      refreshAccessToken: async (s: unknown) => s,
+    }
+    const accountScope = { readyAccountUserId: () => 42 }
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.pathname === '/oauth/grants/list') return Response.json({ items: [], next: '' })
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        const [kid, raw] = nextCreated
+        return Response.json({
+          code: 200,
+          data: { key_id: kid, name: String(body.name ?? ''), create_at: Date.parse(approvedAt), can_configure_webhook: true, key: raw },
+        })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({ code: 200, data: { items: [], next_cursor: '' } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        const kid = String(body.key_id ?? '')
+        if (deleteHook) return await deleteHook(kid, init?.signal)
+        if (failDelete) return new Response('unavailable', { status: 503 })
+        deletedIds.push(kid)
+        return Response.json({ code: 200, data: {} })
+      }
+      throw new Error(`unexpected ${url.pathname}`)
+    })
+
+    const service = new ExternalAiService(runtime as never, accountScope as never, fetchImpl as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => {
+        if (filePath === '/state/external-ai-today-owned-keys.json') {
+          registryWriteSeq += 1
+          if (failRegistryWrites || (failRegistryWriteAfterPreflight && registryWriteSeq >= 2)) {
+            throw new ArkmePluginError('external-ai-config-io', 'read-only fs', false, 500)
+          }
+        }
+        files.set(filePath, content)
+      },
+      writeClipboardText: async () => {},
+      autoReconcileMaxDeletes: 2,
+      autoReconcileBudgetMs: 1_000,
+      now: () => nowMs,
+    })
+
+    // R2-F01: Abort arriving DURING the final async requireSession() check (after clipboard write succeeds) rolls back minted key!
+    const finalAbortCtrl = new AbortController()
+    let sessionCalls = 0
+    onRequireSession = () => {
+      sessionCalls += 1
+      // Call 1: resolveBoundSession, Call 2: lock entry, Call 3: pre-clipboard, Call 4: final post-clipboard check
+      if (sessionCalls === 4) {
+        finalAbortCtrl.abort()
+      }
+    }
+    await expect(service.connectLocalClient('prod:42', 'today', finalAbortCtrl.signal)).rejects.toMatchObject({ code: 'external-ai-unavailable' })
+    expect(deletedIds).toContain(keyIdFinalAbort)
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)).toEqual([])
+    onRequireSession = undefined
+
+    // R2-F02(a): Pre-flight atomic writability check fails fast BEFORE minting any server API key
+    const createsBeforePreflightFail = fetchImpl.mock.calls.filter(([u]) => String(u).includes('/api-key/create')).length
+    failRegistryWrites = true
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-config-io' })
+    expect(fetchImpl.mock.calls.filter(([u]) => String(u).includes('/api-key/create')).length).toBe(createsBeforePreflightFail)
+    failRegistryWrites = false
+
+    // R2-F02(b): Mid-flight disk write failure + compensation delete failure distinguishes untracked rollback (never masks as generic config error)
+    nextCreated = [keyIdUntracked, rawUntracked]
+    registryWriteSeq = 0
+    failRegistryWriteAfterPreflight = true
+    failDelete = true
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-rollback-untracked' })
+    failRegistryWriteAfterPreflight = false
+    failDelete = false
+
+    // R2-F04(a): Auto-reconcile caps per-list attempts & time budget, transitions remaining crashed 'creating' records to 'pending-delete',
+    // and returns all unrevoked items in pendingRevokes without blocking the lock across every stale record!
+    files.set('/state/external-ai-today-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: keyIdPending1, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-delete' },
+        { keyId: keyIdPending2, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-delete' },
+        { keyId: keyIdPending3, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-delete' },
+        { keyId: keyIdPending4, target: 'today', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'creating', ownerPid: process.pid },
+      ],
+    }))
+    const attemptedDeletes: string[] = []
+    deleteHook = async kid => {
+      attemptedDeletes.push(kid)
+      nowMs += 400
+      return new Response('timeout', { status: 503 })
+    }
+    const boundedList = await service.listGrants('prod:42')
+    expect(attemptedDeletes).toEqual([keyIdPending1, keyIdPending2])
+    expect(boundedList.pendingRevokes?.map(p => p.id)).toEqual([
+      `apikey:${keyIdPending1}`,
+      `apikey:${keyIdPending2}`,
+      `apikey:${keyIdPending3}`,
+      `apikey:${keyIdPending4}`,
+    ])
+
+    // R2-F04(b): Aborting listGrants signal mid-reconcile aborts the in-flight delete request and stops further work
+    const listAbort = new AbortController()
+    let sawDeleteAbort = false
+    const apiKeyListCallsBefore = fetchImpl.mock.calls.filter(([u]) => String(u).includes('/api-key/list')).length
+    deleteHook = async (_kid, sig) => new Promise((_resolve, reject) => {
+      sig?.addEventListener('abort', () => {
+        sawDeleteAbort = true
+        reject(new Error('aborted'))
+      })
+      listAbort.abort()
+    })
+    await expect(service.listGrants('prod:42', '', listAbort.signal)).rejects.toMatchObject({ code: 'external-ai-unavailable' })
+    expect(sawDeleteAbort).toBe(true)
+    expect(fetchImpl.mock.calls.filter(([u]) => String(u).includes('/api-key/list')).length).toBe(apiKeyListCallsBefore)
+    deleteHook = undefined
   })
 })

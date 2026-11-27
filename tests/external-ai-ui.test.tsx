@@ -786,18 +786,26 @@ it('connects Today AI via Host clipboard API key handoff + Today deep link, enfo
   })
   expect(JSON.stringify(ui.toJSON())).toContain('无法将密钥写入系统剪贴板，本次签发的密钥已自动撤销')
 
-  // F02: Clipboard failure with unconfirmed rollback reloads pendingRevokes and renders retry revoke button
+  // F02 + R2-F03: Clipboard failure with unconfirmed rollback reloads pendingRevokes, prioritizes '待撤销密钥' even when an active key coexists, and renders retry button
   act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
   await act(async () => {
     ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
   })
   expect(JSON.stringify(ui.toJSON())).toContain('且自动撤销尚未确认')
   expect(JSON.stringify(ui.toJSON())).toContain('重试撤销密钥')
+  expect(JSON.stringify(ui.toJSON())).toContain('待撤销密钥')
+  // Platform list MUST prioritize '待撤销密钥' over '已生成密钥' when active key + pendingRevoke coexist!
+  act(() => ui.root.findAllByType('button').find(n => String(n.props.children).includes('返回平台列表'))!.props.onClick())
+  const todayPlatformRow = ui.root.findAllByProps({ className: 'arkme-external-ai-row' })[4]!
+  expect(todayPlatformRow.findAllByType('small').map(n => n.props.children)).toEqual(['待撤销密钥'])
+  act(() => ui.root.findByProps({ 'aria-label': '管理 Today AI' }).props.onClick())
   await act(async () => {
     ui.root.findAllByType('button').find(n => n.props.children === '重试撤销密钥')!.props.onClick()
   })
   expect(callArkme).toHaveBeenLastCalledWith('external-ai.grants.revoke', { expectedAccountScope: 'prod:42', id: pendingRevokeItem.id }, expect.any(AbortSignal))
   expect(JSON.stringify(ui.toJSON())).toContain('已撤销待处理密钥')
+  // Need to expand grants list again after navigating back from platform list
+  act(() => ui.root.findByProps({ 'aria-controls': 'arkme-external-ai-grant-list' }).props.onClick())
 
   // Revoke removes Today AI grant cleanly
   act(() => ui.root.findAllByType('button').find(n => n.props.children === '解除连接')!.props.onClick())
@@ -806,6 +814,43 @@ it('connects Today AI via Host clipboard API key handoff + Today deep link, enfo
   })
   expect(callArkme).toHaveBeenLastCalledWith('external-ai.grants.revoke', { expectedAccountScope: 'prod:42', id: todayGrant.id }, expect.any(AbortSignal))
   expect(JSON.stringify(ui.toJSON())).toContain('已解除连接')
+  act(() => ui.unmount())
+
+  // R2-F03 + R2-F02: Verify post-refresh rollback reconciliation states:
+  // (a) auto-reconcile succeeds on refresh -> reports confirmed auto-revoked (no phantom retry prompt)
+  // (b) refresh degraded (apiKeyLoadFailed) -> reports status unknown + Developer Console recovery link
+  // (c) untracked rollback error -> reports unconfirmed revocation + Developer Console recovery link
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ grants: [], manageUrl })
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-clipboard-rollback-pending', message: 'pending', retryable: true }))
+    .mockResolvedValueOnce({ grants: [], manageUrl })
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-clipboard-rollback-pending', message: 'pending', retryable: true }))
+    .mockResolvedValueOnce({ grants: [], manageUrl, apiKeyLoadFailed: true })
+    .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-rollback-untracked', message: 'untracked', retryable: false }))
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Today AI' }).props.onClick())
+  // (a) Auto-reconciled during refresh
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('本次签发的密钥已自动撤销')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('且自动撤销尚未确认')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('重试撤销密钥')
+  // (b) Refresh degraded -> unknown revocation status + console recovery link
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('暂时无法确认本次签发密钥是否已自动撤销')
+  expect(ui.root.findAllByProps({ href: 'https://openapi.jotmo.cc/console' }).length).toBeGreaterThanOrEqual(1)
+  // (c) Untracked rollback -> explicit unconfirmed revocation + console recovery link
+  act(() => ui.root.findByProps({ className: 'arkme-external-ai-primary' }).props.onClick())
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '同意授权')!.props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('未能确认自动撤销或保存待撤销记录')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('无法自动完成 Today AI 授权配置')
   act(() => ui.unmount())
 
   // F01: Unmounting while connect is in-flight aborts the request AbortSignal

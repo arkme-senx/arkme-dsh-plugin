@@ -67,6 +67,12 @@ Today 内置「即我」连接器仅支持正式环境，非正式环境请使�
 暂时无法打开 Today，请手动打开 Today 并进入「连接应用 → 即我」。|Could not open Today automatically. Open Today manually and go to Connectors → Arkme.
 无法将密钥写入系统剪贴板，本次签发的密钥已自动撤销。请检查剪贴板权限后重试，或展开下方手动方式。|Could not copy the key to your clipboard, so the newly minted key was automatically revoked. Check clipboard permissions and retry, or use the manual option below.
 无法将密钥写入系统剪贴板，且自动撤销尚未确认。请在下方重试撤销密钥，或前往开发者控制台手动删除。|Could not copy the key to your clipboard and automatic revocation could not be confirmed. Retry revoking it below or delete it manually in the Developer Console.
+未能完成 {name} 授权配置，且自动撤销尚未确认。请在下方重试撤销密钥，或前往开发者控制台手动删除。|Could not complete {name} setup and automatic revocation could not be confirmed. Retry revoking it below or delete it manually in the Developer Console.
+无法将密钥写入系统剪贴板，且暂时无法确认本次签发密钥是否已自动撤销。请稍后重新打开弹窗刷新，或前往开发者控制台检查并手动删除。|Could not copy the key to your clipboard and could not confirm whether the newly minted key was revoked. Reopen this dialog later to refresh or delete it in the Developer Console.
+未能完成 {name} 授权配置，且暂时无法确认本次签发密钥是否已自动撤销。请稍后重新打开弹窗刷新，或前往开发者控制台检查并手动删除。|Could not complete {name} setup and could not confirm whether the newly minted key was revoked. Reopen this dialog later to refresh or delete it in the Developer Console.
+未能完成 {name} 授权配置，本次签发的密钥已自动撤销，请重试或展开手动方式。|Could not complete {name} setup, so the newly minted key was automatically revoked. Retry or use the manual option below.
+无法将密钥写入系统剪贴板，且未能确认自动撤销或保存待撤销记录。请前往开发者控制台检查并手动删除多余的 {name} 密钥。|Could not copy the key to your clipboard, and neither automatic revocation nor local pending tracking could be confirmed. Check the Developer Console and delete any extra {name} key manually.
+未能完成 {name} 授权配置，且未能确认自动撤销或保存待撤销记录。请前往开发者控制台检查并手动删除多余的 {name} 密钥。|Could not complete {name} setup, and neither automatic revocation nor local pending tracking could be confirmed. Check the Developer Console and delete any extra {name} key manually.
 已取消本次 Today AI 授权。|Canceled this Today AI authorization.
 检测到本机已安装 Claude Code，可一键在当前即我窗口直接确认授权并写入配置，无需打开终端或重复登录。|Claude Code detected. Approve directly inside Arkme to write your local config with no terminal or second sign-in.
 可一键在当前即我窗口确认授权并写入 Claude Code 用户配置（~/.claude.json），无需打开终端或重复登录。|Approve directly inside Arkme to write your Claude Code user config (~/.claude.json) with no terminal or second sign-in.
