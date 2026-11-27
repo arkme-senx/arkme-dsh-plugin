@@ -127,6 +127,8 @@ it('hands at most five queued text bodies to the ordered owner and retains every
 
 it.each([false, true])('holds an unattempted suffix behind an unknown receipt, including restart=%s', async restart => {
   const f = await fixture(), accepted = f.send.getMockImplementation()!
+  const persisted = vi.fn()
+  f.ports.onProgressChange = persisted
   f.validateSource.mockImplementation(async () => 'private_chat:chat')
   f.ports.orderedSendsReady = () => true
   f.ports.runOrderedSends = async actions => { await Promise.all(actions.map(action => action())) }
@@ -146,6 +148,11 @@ it.each([false, true])('holds an unattempted suffix behind an unknown receipt, i
     release()
     await vi.waitFor(async () => expect((await owner.tasks()).map(task => task.state)).toEqual(['sent', 'uncertain', 'queued']))
     expect(suffixCalls).toBe(1)
+    // tasks() exposes in-memory state before the final atomic write completes.
+    // Model a restart after the unattempted receipt has actually been persisted.
+    await vi.waitFor(() => expect(persisted).toHaveBeenCalledWith(42, expect.any(String), expect.objectContaining({
+      recordUid: '00000000-0000-4000-8000-000000000012', state: 'queued',
+    })))
     if (restart) {
       owner.dispose(); owner = new FileTransfers(f.directory, f.ports, 1000)
       await owner.resume()

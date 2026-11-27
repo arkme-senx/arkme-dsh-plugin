@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 import { beforeEach, expect, it, vi } from 'vitest'
+// Load the rich-content dependency graph before per-case timeouts start.
+// A timed-out dynamic import can otherwise resume and mount into the next case.
+import { ArkmeMessageContent } from '../src/client/ArkmeRichContent.js'
 import { readUnderlineSnapshot, acceptUnderlineSnapshot, underlineCapabilities, type MessageUnderlineSnapshot } from '../src/message-annotations.js'
 import { MessageUnderlineSession, underlineTargetKey } from '../src/client/message-underline-session.js'
 import { mergeUnderlinePositions, type MarkPosition } from '../src/client/ArkmeMessageUnderlines.js'
@@ -119,7 +122,6 @@ it.each([false,true])('paints background (native=%s) and opens the shared toolba
   const {UnderlineLayer}=await import('../src/client/ArkmeMessageUnderlines.js')
   const {ArkmeMessageTextSelectionToolbar}=await import('../src/client/ArkmeMessageTextSelection.js')
   const remove=vi.fn(async()=>undefined), reply=vi.fn(),add=vi.fn(async()=>undefined)
-  const {ArkmeMessageContent}=await import('../src/client/ArkmeRichContent.js')
   const {quoteDigest}=await import('../src/client/message-quote-selection.js')
   const waitForUi = async (check: () => void) => {
     // Flush React after WebCrypto/frame work, then assert its observable result.
