@@ -10,6 +10,12 @@ export interface ExternalAiGrant {
   clientName?: string
   credentialKind?: 'oauth' | 'api-key'
 }
+export interface ExternalAiPendingRevoke {
+  id: string
+  target: 'claude-code' | 'antigravity' | 'today'
+  clientName: string
+  createdAt: string
+}
 export interface ExternalAiGrantPage {
   grants: ExternalAiGrant[]
   next?: string
@@ -17,6 +23,7 @@ export interface ExternalAiGrantPage {
   apiKeyManageUrl?: string
   apiKeyLoadFailed?: boolean
   pendingLocalCleanups?: Array<{ id: string; target: 'claude-code' | 'antigravity' }>
+  pendingRevokes?: ExternalAiPendingRevoke[]
 }
 export interface ExternalAiRevokeResult {
   revoked: true

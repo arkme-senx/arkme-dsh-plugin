@@ -23,13 +23,23 @@ const KEY_ID_PATTERN = /^[0-9a-f]{24}$/
 
 export interface ExternalAiOwnedKeyRecord {
   keyId: string
-  target: ExternalAiLocalClientTarget
+  target: ExternalAiLocalConfigTarget
   accountScope: string
   openApiOrigin: string
   createdAt: string
   status: 'creating' | 'active' | 'pending-delete' | 'pending-local-cleanup'
   ownerPid?: number
   replacesKeyId?: string
+}
+
+export interface ExternalAiTodayOwnedKeyRecord {
+  keyId: string
+  target: 'today'
+  accountScope: string
+  openApiOrigin: string
+  createdAt: string
+  status: 'creating' | 'active' | 'pending-delete'
+  ownerPid?: number
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -62,6 +72,22 @@ export function resolveOwnedKeyRegistryPath(
     ? stateDirectory.trim()
     : pathApi.join(homeDir, '.arkme-dsh', 'external-ai')
   return pathApi.join(baseDir, 'external-ai-owned-keys.json')
+}
+
+/**
+ * Keep Today AI ownership records in a dedicated sibling registry file so older plugin / Core
+ * builds that strictly allow only 'claude-code' | 'antigravity' in external-ai-owned-keys.json
+ * never reject existing local-config ownership records during mixed-version runs or rollbacks.
+ */
+export function deriveTodayOwnedKeyRegistryPath(localRegistryPath: string): string {
+  const usesWin32 = /^[A-Za-z]:\\/.test(localRegistryPath) || localRegistryPath.includes('\\')
+  const pathApi = usesWin32 ? path.win32 : path.posix
+  const dir = pathApi.dirname(localRegistryPath)
+  const base = pathApi.basename(localRegistryPath)
+  const sibling = base === 'external-ai-owned-keys.json'
+    ? 'external-ai-today-owned-keys.json'
+    : `${base}.today.json`
+  return pathApi.join(dir, sibling)
 }
 
 export type ManagedLocalMcpEntryState =
@@ -199,7 +225,7 @@ export function parseOwnedKeyRegistryStrict(rawContent: string | null): External
   for (const item of parsed.records) {
     if (!isPlainRecord(item)
       || typeof item.keyId !== 'string' || !KEY_ID_PATTERN.test(item.keyId)
-      || (item.target !== 'claude-code' && item.target !== 'antigravity' && item.target !== 'today')
+      || (item.target !== 'claude-code' && item.target !== 'antigravity')
       || typeof item.accountScope !== 'string' || item.accountScope.trim() === ''
       || typeof item.openApiOrigin !== 'string' || item.openApiOrigin.trim() === ''
       || typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) {
@@ -240,6 +266,63 @@ export function parseOwnedKeyRegistry(rawContent: string | null): ExternalAiOwne
 }
 
 export function serializeOwnedKeyRegistry(records: readonly ExternalAiOwnedKeyRecord[]): string {
+  return `${JSON.stringify({ schemaVersion: 1, records }, null, 2)}\n`
+}
+
+export function parseTodayOwnedKeyRegistryStrict(rawContent: string | null): ExternalAiTodayOwnedKeyRecord[] {
+  if (rawContent === null) return []
+  if (rawContent.trim() === '') {
+    throw new ArkmePluginError('external-ai-registry-corrupt', 'Today AI 凭据登记文件为空或已损坏，已保留原文件未覆盖', false, 500)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawContent)
+  } catch {
+    throw new ArkmePluginError('external-ai-registry-corrupt', 'Today AI 凭据登记文件损坏，已保留原文件未覆盖', false, 500)
+  }
+  if (!isPlainRecord(parsed) || !Array.isArray(parsed.records)) {
+    throw new ArkmePluginError('external-ai-registry-corrupt', 'Today AI 凭据登记文件结构无效，已保留原文件未覆盖', false, 500)
+  }
+  const out: ExternalAiTodayOwnedKeyRecord[] = []
+  for (const item of parsed.records) {
+    if (!isPlainRecord(item)
+      || typeof item.keyId !== 'string' || !KEY_ID_PATTERN.test(item.keyId)
+      || item.target !== 'today'
+      || typeof item.accountScope !== 'string' || item.accountScope.trim() === ''
+      || typeof item.openApiOrigin !== 'string' || item.openApiOrigin.trim() === ''
+      || typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', 'Today AI 凭据登记条目无效，已保留原文件未覆盖', false, 500)
+    }
+    const status = item.status === 'creating' || item.status === 'pending-delete' || item.status === 'active'
+      ? item.status : undefined
+    if (status === undefined) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', 'Today AI 凭据登记状态无效，已保留原文件未覆盖', false, 500)
+    }
+    if (item.ownerPid !== undefined && (typeof item.ownerPid !== 'number' || !Number.isSafeInteger(item.ownerPid) || item.ownerPid <= 0)) {
+      throw new ArkmePluginError('external-ai-registry-corrupt', 'Today AI 凭据登记进程标识无效，已保留原文件未覆盖', false, 500)
+    }
+    out.push({
+      keyId: item.keyId,
+      target: 'today',
+      accountScope: item.accountScope,
+      openApiOrigin: item.openApiOrigin,
+      createdAt: item.createdAt,
+      status,
+      ...(item.ownerPid !== undefined ? { ownerPid: item.ownerPid } : {}),
+    })
+  }
+  return out
+}
+
+export function parseTodayOwnedKeyRegistry(rawContent: string | null): ExternalAiTodayOwnedKeyRecord[] {
+  try {
+    return parseTodayOwnedKeyRegistryStrict(rawContent)
+  } catch {
+    return []
+  }
+}
+
+export function serializeTodayOwnedKeyRegistry(records: readonly ExternalAiTodayOwnedKeyRecord[]): string {
   return `${JSON.stringify({ schemaVersion: 1, records }, null, 2)}\n`
 }
 
@@ -392,20 +475,29 @@ export function clipboardCommandCandidates(
 /** Write a secret strictly over stdin (never argv/env/logs) so it never crosses into the browser renderer. */
 export async function writeSystemClipboardText(
   text: string,
-  options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+  options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<void> {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
-  const timeoutMs = options.timeoutMs ?? 5_000
+  const timeoutMs = options.timeoutMs ?? 2_500
+  const signal = options.signal
+  if (signal?.aborted) {
+    throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
+  }
   const candidates = clipboardCommandCandidates(platform, env)
 
   for (const candidate of candidates) {
+    if (signal?.aborted) {
+      throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
+    }
     const ok = await new Promise<boolean>(resolve => {
       let settled = false
+      let onAbort: (() => void) | undefined
       const finish = (value: boolean) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort)
         resolve(value)
       }
       let child: ReturnType<typeof spawn>
@@ -425,11 +517,25 @@ export async function writeSystemClipboardText(
         finish(false)
       }, timeoutMs)
       timer.unref?.()
+      if (signal) {
+        onAbort = () => {
+          try { child.kill() } catch { /* ignore */ }
+          finish(false)
+        }
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
       child.once('error', () => finish(false))
       child.once('exit', code => finish(code === 0))
       child.stdin?.on('error', () => finish(false))
       child.stdin?.end(text, 'utf8')
     })
+    if (signal?.aborted) {
+      throw new ArkmePluginError('external-ai-unavailable', '外部 AI 授权已取消，请重试', true, 499)
+    }
     if (ok) return
   }
 

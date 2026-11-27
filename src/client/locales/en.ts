@@ -47,14 +47,26 @@ Today AI 已连接|Today AI connected
 可一键生成 Today AI 专属连接密钥并自动复制到剪贴板，打开 Today 进入「连接应用 → 即我」粘贴即可完成连接。|Create and copy a dedicated Today AI key, then paste it under Connectors → Arkme in Today.
 先在即我开发者控制台创建个人 API Key，再在 Today 的「连接应用 → 即我」中粘贴连接。|Create a personal API Key in the Arkme Developer Console, then paste it under Connectors → Arkme in Today.
 也可在即我开发者控制台手动创建个人 API Key，并在 Today 的「连接应用 → 即我」中粘贴连接。|Or create a personal API Key in the Arkme Developer Console and paste it under Connectors → Arkme in Today.
-Today 内置「即我」默认对接正式环境。如需连接 TEST 环境，请在 Today 的「添加自定义 MCP」中填写以下 TEST 地址，并在开发者控制台创建 TEST API Key：|Today's built-in Arkme connector targets production. For TEST, add a Custom MCP in Today with this TEST URL and a TEST API Key from the Developer Console:
+Today 内置「即我」默认对接正式环境。如需连接 TEST 环境，请在 Today 的「添加自定义 MCP」中填写以下地址，并在开发者控制台创建个人 API Key：|Today's built-in Arkme connector targets production. For TEST, add a Custom MCP in Today with this URL and a personal API Key from the Developer Console:
+Today 内置「即我」默认对接官方正式环境。当前为自定义开放平台环境，请在 Today 的「添加自定义 MCP」中填写以下 MCP 地址，并在开发者控制台创建个人 API Key：|Today's built-in Arkme connector targets official production. For this custom OpenAPI environment, add a Custom MCP in Today with this URL and a personal API Key from the Developer Console:
+Today 内置「即我」连接器仅支持正式环境，非正式环境请使用自定义 MCP 配置。|Today's built-in Arkme connector only supports official production. Use Custom MCP for non-production environments.
+正在确认当前开放平台环境…|Verifying OpenAPI environment…
+复制 MCP 地址|Copy MCP URL
+已生成密钥|Key issued
+已生成专属密钥|Dedicated key issued
+待撤销密钥|Revoke pending
+重试撤销密钥|Retry revoking key
+已撤销待处理密钥。|Pending key revoked.
+暂时无法撤销该密钥，请稍后重试或前往开发者控制台手动删除。|Could not revoke this key right now. Retry shortly or delete it manually in the Developer Console.
+存在尚未确认撤销的专属连接密钥，请立即重试撤销或前往开发者控制台手动删除。|A dedicated key could not be confirmed revoked. Retry revoking it now or delete it manually in the Developer Console.
 已生成并复制 Today AI 专属密钥，并已打开 Today 凭据窗口。直接粘贴并点击「连接」即可完成。|Generated and copied your Today AI key and opened Today's credentials window. Paste and click Connect to finish.
 已生成并复制 Today AI 专属密钥，但未检测到本机 Today 客户端。打开 Today 后进入「连接应用 → 即我」粘贴即可。|Generated and copied your Today AI key, but Today is not installed locally. Open Today and paste it under Connectors → Arkme.
 已生成并复制 Today AI 专属密钥，请打开 Today 进入「连接应用 → 即我」直接粘贴连接。|Generated and copied your Today AI key. Open Today and paste it under Connectors → Arkme.
-已打开 Today「即我」凭据窗口，粘贴专属密钥并点击「连接」即可。|Opened Today's Arkme credentials window. Paste your dedicated key and click Connect.
+已打开 Today「即我」凭据窗口。请粘贴此前复制的专属密钥并点击「连接」；若剪贴板已变化，可点击「重新生成密钥并打开 Today」。|Opened Today's Arkme credentials window. Paste the key you copied and click Connect, or generate a new key if your clipboard changed.
 未检测到本机 Today 客户端，请先下载安装或手动打开 Today。|Today desktop app was not detected locally. Download or open Today manually.
 暂时无法打开 Today，请手动打开 Today 并进入「连接应用 → 即我」。|Could not open Today automatically. Open Today manually and go to Connectors → Arkme.
-无法将密钥写入系统剪贴板，本次授权已自动撤销。请检查剪贴板权限后重试，或展开下方手动方式。|Could not copy the key to your clipboard, so this authorization was revoked automatically. Check clipboard permissions and retry, or use the manual option below.
+无法将密钥写入系统剪贴板，本次签发的密钥已自动撤销。请检查剪贴板权限后重试，或展开下方手动方式。|Could not copy the key to your clipboard, so the newly minted key was automatically revoked. Check clipboard permissions and retry, or use the manual option below.
+无法将密钥写入系统剪贴板，且自动撤销尚未确认。请在下方重试撤销密钥，或前往开发者控制台手动删除。|Could not copy the key to your clipboard and automatic revocation could not be confirmed. Retry revoking it below or delete it manually in the Developer Console.
 已取消本次 Today AI 授权。|Canceled this Today AI authorization.
 检测到本机已安装 Claude Code，可一键在当前即我窗口直接确认授权并写入配置，无需打开终端或重复登录。|Claude Code detected. Approve directly inside Arkme to write your local config with no terminal or second sign-in.
 可一键在当前即我窗口确认授权并写入 Claude Code 用户配置（~/.claude.json），无需打开终端或重复登录。|Approve directly inside Arkme to write your Claude Code user config (~/.claude.json) with no terminal or second sign-in.

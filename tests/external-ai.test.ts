@@ -9,7 +9,8 @@ import {
   parseExternalAiOAuthDecisionRedirect, parseExternalAiPendingOAuthRequest, parseExternalAiRevocableId,
 } from '../src/external-ai.js'
 import {
-  acquireOwnedKeyRegistryLock, assertLocalMcpConfigWritable, clipboardCommandCandidates, parseOwnedKeyRegistry,
+  acquireOwnedKeyRegistryLock, assertLocalMcpConfigWritable, clipboardCommandCandidates,
+  parseOwnedKeyRegistry, parseOwnedKeyRegistryStrict, parseTodayOwnedKeyRegistry,
   planLocalMcpConfigRemoval, planLocalMcpConfigWrite, resolveLocalMcpConfigPath,
 } from '../src/external-ai-local-config.js'
 import { createArkmeHostApi } from '../src/host-api.js'
@@ -998,7 +999,9 @@ describe('external AI authorization surfaces', () => {
     await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-clipboard-failed' })
     expect(deletedIds).toEqual([keyIdFail])
     expect(serverKeys.has(keyId1)).toBe(true)
-    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null).map(r => r.keyId)).toEqual([keyId1])
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null).map(r => r.keyId)).toEqual([keyId1])
+    // F04: Legacy external-ai-owned-keys.json stays 100% clean (never contains 'today' records!)
+    expect(files.has('/state/external-ai-owned-keys.json')).toBe(false)
 
     // 4) Generating a second Today AI key does NOT silently break keyId1; both remain revocable individually
     failClipboard = false
@@ -1014,7 +1017,127 @@ describe('external AI authorization surfaces', () => {
     // 6) Externally deleted keyId2 reconciles cleanly from ownership registry on next listGrants
     serverKeys.delete(keyId2)
     expect((await service.listGrants('prod:42')).grants).toEqual([])
-    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)).toEqual([])
     expect(resolveConfigPath).not.toHaveBeenCalled()
+  })
+
+  it('enforces F01 async abort/account-switch rollback, F02 pending-delete visibility & retry revoke, F03 PROD-only Today guard, and F04 isolated registries', async () => {
+    const keyIdAbort = '101010101010101010101010'
+    const rawAbort = `arkme_${keyIdAbort}_${'A'.repeat(43)}`
+    const keyIdSwitch = '202020202020202020202020'
+    const rawSwitch = `arkme_${keyIdSwitch}_${'B'.repeat(43)}`
+    const keyIdPending = '303030303030303030303030'
+    const rawPending = `arkme_${keyIdPending}_${'C'.repeat(43)}`
+    const keyIdAg = '404040404040404040404040'
+    const rawAg = `arkme_${keyIdAg}_${'D'.repeat(43)}`
+    const keyIdTodayLive = '505050505050505050505050'
+    const rawTodayLive = `arkme_${keyIdTodayLive}_${'E'.repeat(43)}`
+
+    const files = new Map<string, string>()
+    const deletedIds: string[] = []
+    let activeUserId = 42
+    let activeRefresh = 'ref_42'
+    let activeEnv = 'prod'
+    let activeOrigin = 'https://openapi.jotmo.cc'
+    let failDelete = false
+    let nextCreated: [string, string] = [keyIdAbort, rawAbort]
+    let clipboardHook: ((text: string, signal?: AbortSignal) => Promise<void>) = async () => {}
+
+    const runtime = {
+      config: {
+        get environment() { return activeEnv },
+        get openApiBaseUrl() { return activeOrigin },
+        requestTimeoutMs: 5_000,
+        fileStateDirectory: '/state',
+      },
+      requireSession: async () => ({ userId: activeUserId, accessToken: `tok_${activeUserId}`, refreshToken: activeRefresh }),
+      refreshAccessToken: async (s: unknown) => s,
+    }
+    const accountScope = { readyAccountUserId: () => activeUserId }
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+      if (url.pathname === '/oauth/grants/list') return Response.json({ items: [], next: '' })
+      if (url.pathname === '/api/v1/platform/api-key/create') {
+        const [kid, raw] = nextCreated
+        return Response.json({
+          code: 200,
+          data: { key_id: kid, name: String(body.name ?? ''), create_at: Date.parse(approvedAt), can_configure_webhook: true, key: raw },
+        })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/list') {
+        return Response.json({ code: 200, data: { items: [], next_cursor: '' } })
+      }
+      if (url.pathname === '/api/v1/platform/api-key/delete') {
+        if (failDelete) return new Response('rate limited', { status: 429 })
+        deletedIds.push(String(body.key_id ?? ''))
+        return Response.json({ code: 200, data: {} })
+      }
+      throw new Error(`unexpected ${url.pathname}`)
+    })
+    const service = new ExternalAiService(runtime as never, accountScope as never, fetchImpl as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => files.get(filePath) ?? null,
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      writeClipboardText: (text, signal) => clipboardHook(text, signal),
+    })
+
+    // F03: Non-PROD environment and custom OpenAPI origin are rejected fail-closed BEFORE minting any server key
+    activeEnv = 'test'
+    activeOrigin = 'https://jotmo-openapi.senguo.me'
+    await expect(service.connectLocalClient('test:42', 'today')).rejects.toMatchObject({ code: 'external-ai-today-prod-only' })
+    activeEnv = 'prod'
+    activeOrigin = 'https://custom-openapi.example.com'
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-today-prod-only' })
+    expect(fetchImpl).not.toHaveBeenCalled()
+    activeOrigin = 'https://openapi.jotmo.cc'
+
+    // F01(a): Abort arriving DURING async clipboard write rolls back the minted server key instead of committing active
+    const abortCtrl = new AbortController()
+    nextCreated = [keyIdAbort, rawAbort]
+    clipboardHook = async () => { abortCtrl.abort() }
+    await expect(service.connectLocalClient('prod:42', 'today', abortCtrl.signal)).rejects.toMatchObject({ code: 'external-ai-unavailable' })
+    expect(deletedIds).toContain(keyIdAbort)
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)).toEqual([])
+
+    // F01(b): Account switch DURING async clipboard write rolls back the minted server key instead of committing active
+    nextCreated = [keyIdSwitch, rawSwitch]
+    clipboardHook = async () => { activeUserId = 99; activeRefresh = 'ref_99' }
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-account-changed' })
+    expect(deletedIds).toContain(keyIdSwitch)
+    expect(parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)).toEqual([])
+    activeUserId = 42
+    activeRefresh = 'ref_42'
+
+    // F02: Clipboard failure + 429 delete failure throws rollback-pending, surfaces pendingRevokes in listGrants, and allows manual retry revoke
+    nextCreated = [keyIdPending, rawPending]
+    failDelete = true
+    clipboardHook = async () => { throw new Error('clipboard denied') }
+    await expect(service.connectLocalClient('prod:42', 'today')).rejects.toMatchObject({ code: 'external-ai-clipboard-rollback-pending' })
+    const listedPending = await service.listGrants('prod:42')
+    expect(listedPending.pendingRevokes).toEqual([{
+      id: `apikey:${keyIdPending}`,
+      target: 'today',
+      clientName: 'Today AI',
+      createdAt: new Date(approvedAt).toISOString(),
+    }])
+    expect(listedPending.apiKeyManageUrl).toBe('https://openapi.jotmo.cc/console')
+    failDelete = false
+    await expect(service.revokeGrant('prod:42', `apikey:${keyIdPending}`)).resolves.toEqual({ revoked: true })
+    expect(deletedIds).toContain(keyIdPending)
+    expect((await service.listGrants('prod:42')).pendingRevokes).toBeUndefined()
+
+    // F04: Coexistence & rollback compatibility — Antigravity stays in external-ai-owned-keys.json (parseable by legacy strict parser),
+    // while Today AI lives exclusively in external-ai-today-owned-keys.json!
+    clipboardHook = async () => {}
+    nextCreated = [keyIdAg, rawAg]
+    await service.connectLocalClient('prod:42', 'antigravity')
+    nextCreated = [keyIdTodayLive, rawTodayLive]
+    await service.connectLocalClient('prod:42', 'today')
+    const legacyRecords = parseOwnedKeyRegistryStrict(files.get('/state/external-ai-owned-keys.json') ?? null)
+    expect(legacyRecords.map(r => [r.keyId, r.target])).toEqual([[keyIdAg, 'antigravity']])
+    const todayRecords = parseTodayOwnedKeyRegistry(files.get('/state/external-ai-today-owned-keys.json') ?? null)
+    expect(todayRecords.map(r => [r.keyId, r.target])).toEqual([[keyIdTodayLive, 'today']])
   })
 })
