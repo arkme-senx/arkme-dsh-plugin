@@ -428,6 +428,10 @@ export function recordBatchGet(params: { record_uids: string[] }): Promise<{ ite
 export function recordCreate(params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }): Promise<{ items: Array<{ item_id: string; record_uid: string; container: { kind: string; topic_uid?: string } }> }> {
   return defaultClient.call('mp.data.record.create', params, MODAL_TIMEOUT_MS)
 }
+
+export function personResolve(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ user_ref: string; display_name: string; jotmo_id?: string; relationships: Array<'self' | 'contact' | 'private_chat' | 'shared_group'> }>; has_more: boolean; next_page_cursor?: string }> }> {
+  return defaultClient.call('mp.data.person.resolve', params)
+}
 `
 
 const TEMPLATE_VERIFY_BUNDLE_MJS = `#!/usr/bin/env node
@@ -515,6 +519,7 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})topic(?:\${dot})(?:list|resolve)\\\\b|['"]mp\\\\.data\\\\.topic\\\\.(?:list|resolve)['"]\`, 'g'), 'topic:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})(?:query|search|batchGet)\\\\b|['"]mp\\\\.data\\\\.record\\\\.(?:query|search|batchGet)['"]\`, 'g'), 'record:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})create\\\\b|['"]mp\\\\.data\\\\.record\\\\.create['"]\`, 'g'), 'record:write'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})person(?:\${dot})resolve\\\\b|['"]mp\\\\.data\\\\.person\\\\.resolve['"]\`, 'g'), 'person:read'],
 ]
 
 const detected = new Set()
@@ -550,6 +555,11 @@ for (const rel of files) {
 
 if (manifest && Array.isArray(manifest.permissions)) {
   const declared = new Set(manifest.permissions.map((p) => p.scope))
+  for (const p of manifest.permissions) {
+    if (p && p.scope === 'person:read' && p.default_range !== 'all') {
+      errors.push('manifest.json 中 person:read 权限仅支持显式声明 default_range="all"')
+    }
+  }
   for (const used of detected) {
     if (!declared.has(used)) errors.push(\`代码调用了未在 manifest.json 声明的权限: \${used}\`)
   }
