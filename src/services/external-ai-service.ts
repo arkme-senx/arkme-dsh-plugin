@@ -195,10 +195,13 @@ export class ExternalAiService {
         remaining.push({ id: `apikey:${rec.keyId}`, target: rec.target })
       }
     }
+    let registryDegraded = false
     if (cleaned.size > 0) {
-      this.updateRegistryBestEffort(current => current.filter(rec => !cleaned.has(rec.keyId)))
+      if (!this.updateRegistryBestEffort(current => current.filter(rec => !cleaned.has(rec.keyId)))) {
+        registryDegraded = true
+      }
     }
-    return { remaining, registryDegraded: false }
+    return { remaining, registryDegraded }
   }
 
   private async resolveBoundSession(expectedScope?: string, signal?: AbortSignal): Promise<{
@@ -438,17 +441,19 @@ export class ExternalAiService {
         markPendingDelete.add(rec.keyId)
       }
     }
+    let registryDegraded = false
     if (removed.size > 0 || needsLocalCleanup.size > 0 || displacedToDelete.size > 0 || markPendingDelete.size > 0) {
       // Re-read fresh registry strictly so concurrent writes or corrupt files are never clobbered.
-      this.updateRegistryBestEffort(current => current
+      const persisted = this.updateRegistryBestEffort(current => current
         .filter(rec => !removed.has(rec.keyId))
         .map(rec => needsLocalCleanup.has(rec.keyId)
           ? { ...rec, status: 'pending-local-cleanup' as const }
           : (displacedToDelete.has(rec.keyId) || markPendingDelete.has(rec.keyId))
             ? { ...rec, status: 'pending-delete' as const }
             : rec))
+      if (!persisted) registryDegraded = true
     }
-    return { pendingCleanups, registryDegraded: false }
+    return { pendingCleanups, registryDegraded }
   }
 
   private async reconcileTodayPendingDeletes(
@@ -484,12 +489,14 @@ export class ExternalAiService {
         markPendingDelete.add(rec.keyId)
       }
     }
+    let registryDegraded = false
     if (removed.size > 0 || markPendingDelete.size > 0) {
-      this.updateTodayRegistryBestEffort(current => current
+      const persisted = this.updateTodayRegistryBestEffort(current => current
         .filter(rec => !removed.has(rec.keyId))
         .map(rec => markPendingDelete.has(rec.keyId) ? { ...rec, status: 'pending-delete' as const } : rec))
+      if (!persisted) registryDegraded = true
     }
-    return { registryDegraded: false }
+    return { registryDegraded }
   }
 
   private collectPendingRevokes(
@@ -499,7 +506,9 @@ export class ExternalAiService {
   ): ExternalAiPendingRevoke[] {
     const out: ExternalAiPendingRevoke[] = []
     for (const rec of localRecords) {
-      if (rec.accountScope === bound.scope && rec.openApiOrigin === bound.origin && rec.status === 'pending-delete') {
+      if (rec.accountScope === bound.scope
+        && rec.openApiOrigin === bound.origin
+        && (rec.status === 'pending-delete' || this.isCrashedCreatingRecord(rec))) {
         out.push({
           id: `apikey:${rec.keyId}`,
           target: rec.target,
@@ -509,7 +518,9 @@ export class ExternalAiService {
       }
     }
     for (const rec of todayRecords) {
-      if (rec.accountScope === bound.scope && rec.openApiOrigin === bound.origin && rec.status === 'pending-delete') {
+      if (rec.accountScope === bound.scope
+        && rec.openApiOrigin === bound.origin
+        && (rec.status === 'pending-delete' || this.isCrashedCreatingRecord(rec))) {
         out.push({
           id: `apikey:${rec.keyId}`,
           target: 'today',
@@ -619,7 +630,7 @@ export class ExternalAiService {
       if (ownedActiveIds.size === 0) {
         return {
           ...page,
-          ...(pendingRevokes.length > 0 ? { apiKeyManageUrl: new URL('/console', bound.origin).href } : {}),
+          ...(pendingRevokes.length > 0 || registryDegraded ? { apiKeyManageUrl: new URL('/console', bound.origin).href } : {}),
           ...(registryDegraded ? { apiKeyLoadFailed: true } : {}),
           ...(pendingLocalCleanups.length > 0 ? { pendingLocalCleanups } : {}),
           ...(pendingRevokes.length > 0 ? { pendingRevokes } : {}),
@@ -660,9 +671,11 @@ export class ExternalAiService {
                   extraPendingCleanups.push({ id: `apikey:${rec.keyId}`, target: rec.target })
                 }
               }
-              this.updateRegistryBestEffort(current => current
+              if (!this.updateRegistryBestEffort(current => current
                 .filter(rec => !cleanedIds.has(rec.keyId))
-                .map(rec => failedCleanupIds.has(rec.keyId) ? { ...rec, status: 'pending-local-cleanup' as const } : rec))
+                .map(rec => failedCleanupIds.has(rec.keyId) ? { ...rec, status: 'pending-local-cleanup' as const } : rec))) {
+                apiKeyLoadFailed = true
+              }
             }
           }
           const latestToday = this.readTodayRegistryForInspection()
@@ -679,7 +692,9 @@ export class ExternalAiService {
                 .map(rec => rec.keyId),
             )
             if (vanishedToday.size > 0) {
-              this.updateTodayRegistryBestEffort(current => current.filter(rec => !vanishedToday.has(rec.keyId)))
+              if (!this.updateTodayRegistryBestEffort(current => current.filter(rec => !vanishedToday.has(rec.keyId)))) {
+                apiKeyLoadFailed = true
+              }
             }
           }
         } else {
@@ -701,7 +716,7 @@ export class ExternalAiService {
       return {
         ...page,
         grants: merged,
-        ...(apiKeyGrants.length > 0 || pendingRevokes.length > 0 ? { apiKeyManageUrl: new URL('/console', bound.origin).href } : {}),
+        ...(apiKeyGrants.length > 0 || pendingRevokes.length > 0 || apiKeyLoadFailed ? { apiKeyManageUrl: new URL('/console', bound.origin).href } : {}),
         ...(apiKeyLoadFailed ? { apiKeyLoadFailed: true } : {}),
         ...(allPendingCleanups.length > 0 ? { pendingLocalCleanups: allPendingCleanups } : {}),
         ...(pendingRevokes.length > 0 ? { pendingRevokes } : {}),
@@ -765,7 +780,10 @@ export class ExternalAiService {
           rec.keyId === parsed.keyId
           && rec.accountScope === bound.scope
           && rec.openApiOrigin === bound.origin
-          && (rec.status === 'active' || rec.status === 'pending-local-cleanup' || rec.status === 'pending-delete'))
+          && (rec.status === 'active'
+            || rec.status === 'pending-local-cleanup'
+            || rec.status === 'pending-delete'
+            || this.isCrashedCreatingRecord(rec)))
       } catch (err) {
         localReadError = err
       }
@@ -775,7 +793,9 @@ export class ExternalAiService {
             rec.keyId === parsed.keyId
             && rec.accountScope === bound.scope
             && rec.openApiOrigin === bound.origin
-            && (rec.status === 'active' || rec.status === 'pending-delete'))
+            && (rec.status === 'active'
+              || rec.status === 'pending-delete'
+              || this.isCrashedCreatingRecord(rec)))
         } catch (err) {
           todayReadError = err
         }
@@ -792,7 +812,9 @@ export class ExternalAiService {
         )
       }
 
-      if (matchedRecord.status === 'active' || matchedRecord.status === 'pending-delete') {
+      if (matchedRecord.status === 'active'
+        || matchedRecord.status === 'pending-delete'
+        || this.isCrashedCreatingRecord(matchedRecord)) {
         const response = await this.openApiPostWithSession(
           '/api/v1/platform/api-key/delete',
           200,
@@ -805,20 +827,62 @@ export class ExternalAiService {
 
       if (matchedLocal) {
         const mcpUrl = new URL('/mcp', bound.origin).href
+        let newKeyWasInLocalConfig = false
+        let localCleanupFailed = false
         try {
           const configPath = this.resolveConfigPath(matchedLocal.target)
           const updated = planLocalMcpConfigRemoval(this.readTextFile(configPath), matchedLocal.target, mcpUrl, parsed.keyId)
-          if (updated !== null) this.writeTextFileAtomic(configPath, updated)
+          if (updated !== null) {
+            newKeyWasInLocalConfig = true
+            this.writeTextFileAtomic(configPath, updated)
+          }
         } catch {
-          this.updateRegistryBestEffort(current => current.map(rec =>
-            rec.keyId === parsed.keyId ? { ...rec, status: 'pending-local-cleanup' as const } : rec))
+          localCleanupFailed = true
+        }
+
+        // Keep manual revoke lifecycle consistent with auto-reconcile: if a crashed reconnect already displaced
+        // replacesKeyId in local config, revoke the displaced key (or persist it as pending-delete) so no phantom grant remains.
+        const displacedKeyId = matchedLocal.replacesKeyId && matchedLocal.replacesKeyId !== parsed.keyId
+          ? matchedLocal.replacesKeyId
+          : undefined
+        let displacedDeleted = false
+        let displacedPendingDelete = false
+        if (displacedKeyId) {
+          const oldStillPresent = this.localConfigContainsKey(matchedLocal.target, mcpUrl, displacedKeyId)
+          if (newKeyWasInLocalConfig || oldStillPresent === false) {
+            if (await this.compensateDeleteKey(displacedKeyId, bound, { signal })) {
+              displacedDeleted = true
+            } else {
+              displacedPendingDelete = true
+            }
+          }
+        }
+
+        this.updateRegistryBestEffort(current => {
+          let next = localCleanupFailed
+            ? current.map(rec => {
+                if (rec.keyId !== parsed.keyId) return rec
+                const { replacesKeyId: _handled, ...rest } = rec
+                return { ...rest, status: 'pending-local-cleanup' as const }
+              })
+            : current.filter(rec => rec.keyId !== parsed.keyId)
+          if (displacedKeyId) {
+            if (displacedDeleted) {
+              next = next.filter(rec => rec.keyId !== displacedKeyId)
+            } else if (displacedPendingDelete) {
+              next = next.map(rec => rec.keyId === displacedKeyId ? { ...rec, status: 'pending-delete' as const } : rec)
+            }
+          }
+          return next
+        })
+
+        if (localCleanupFailed) {
           return {
             revoked: true,
             localCleanupFailed: true,
             cleanupTarget: matchedLocal.target,
           }
         }
-        this.updateRegistryBestEffort(current => current.filter(rec => rec.keyId !== parsed.keyId))
       } else {
         this.updateTodayRegistryBestEffort(current => current.filter(rec => rec.keyId !== parsed.keyId))
       }

@@ -516,7 +516,7 @@ it('discards stale Codex handshake on view switch, forces fresh reload over in-f
   // F17: Antigravity manual fallback shows Authorization header template and /console link
   act(() => ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick())
   expect(JSON.stringify(ui.toJSON())).toContain('Bearer <YOUR_ARKME_API_KEY>')
-  expect(ui.root.findByProps({ href: 'https://openapi.jotmo.cc/console' })).toBeDefined()
+  expect(ui.root.findAllByProps({ href: 'https://openapi.jotmo.cc/console' }).length).toBeGreaterThanOrEqual(1)
 
   // F13: Trigger a slow focus reload, then approve Antigravity connect -> forced reload aborts stale load and keeps fresh grant
   window.dispatchEvent(new Event('focus'))
@@ -744,6 +744,7 @@ it('connects Today AI via Host clipboard API key handoff + Today deep link, enfo
     .mockRejectedValueOnce(new ArkmeClientError({ code: 'external-ai-clipboard-rollback-pending', message: 'rollback pending', retryable: true }))
     .mockResolvedValueOnce({ grants: [todayGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console', pendingRevokes: [pendingRevokeItem] })
     .mockResolvedValueOnce({ revoked: true })
+    .mockResolvedValueOnce({ grants: [todayGrant], manageUrl, apiKeyManageUrl: 'https://openapi.jotmo.cc/console' })
     .mockResolvedValueOnce({ revoked: true })
 
   let ui!: ReactTestRenderer
@@ -802,7 +803,8 @@ it('connects Today AI via Host clipboard API key handoff + Today deep link, enfo
   await act(async () => {
     ui.root.findAllByType('button').find(n => n.props.children === '重试撤销密钥')!.props.onClick()
   })
-  expect(callArkme).toHaveBeenLastCalledWith('external-ai.grants.revoke', { expectedAccountScope: 'prod:42', id: pendingRevokeItem.id }, expect.any(AbortSignal))
+  expect(callArkme).toHaveBeenCalledWith('external-ai.grants.revoke', { expectedAccountScope: 'prod:42', id: pendingRevokeItem.id }, expect.any(AbortSignal))
+  expect(callArkme).toHaveBeenLastCalledWith('external-ai.grants.list', { expectedAccountScope: 'prod:42' }, expect.any(AbortSignal))
   expect(JSON.stringify(ui.toJSON())).toContain('已撤销待处理密钥')
   // Need to expand grants list again after navigating back from platform list
   act(() => ui.root.findByProps({ 'aria-controls': 'arkme-external-ai-grant-list' }).props.onClick())

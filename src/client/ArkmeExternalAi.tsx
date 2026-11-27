@@ -438,6 +438,10 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
         }
       })
+      // Refresh authoritative grant/pending state so any displaced replaced key revoked or flagged pending-delete
+      // during manual retry immediately converges in the UI.
+      await load(undefined, { force: true })
+      if (controller.signal.aborted || !mountedRef.current) return
       if (!result?.localCleanupFailed) {
         setFeedback(tr('已撤销待处理密钥。'))
       }
@@ -1239,9 +1243,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
           })}
         </div>
       </section> : view === 'workbuddy' || view === 'doubao' ? <p>{tr('当前没有这项授权。')}</p> : null)}
-      {page?.apiKeyLoadFailed && <p className="arkme-external-ai-error" role="alert">
-        {tr('本机专属连接密钥状态暂时无法读取，部分已连接记录可能未完整显示，请稍后重新打开弹窗刷新。')}
-      </p>}
+      {page?.apiKeyLoadFailed && <div className="arkme-external-ai-error" role="alert">
+        <p>{tr('本机专属连接密钥状态暂时无法读取，部分已连接记录可能未完整显示，请稍后重新打开弹窗刷新。')}</p>
+        <div className="arkme-external-ai-actions">
+          <a href={consoleUrl} target="_blank" rel="noopener noreferrer">{tr('打开开发者控制台')} ↗</a>
+        </div>
+      </div>}
       {(() => {
         const activePendingRevokes = (page?.pendingRevokes ?? []).filter(item =>
           (bucket === 'claude' && item.target === 'claude-code')
