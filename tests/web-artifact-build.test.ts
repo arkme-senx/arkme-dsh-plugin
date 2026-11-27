@@ -1,0 +1,105 @@
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it } from 'vitest'
+import { buildWebArtifact, createWebArchive, webArtifactRequiredEntries } from '../scripts/build-web-artifact.mjs'
+
+const execFileAsync = promisify(execFile)
+const tempRoots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(tempRoots.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
+})
+
+async function makeTempDir(prefix: string) {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  tempRoots.push(dir)
+  return dir
+}
+
+describe('web artifact build', () => {
+  it('packs a deterministic tar.gz without node_modules or lib/types and writes metadata + SHA256SUMS', async () => {
+    const project = await makeTempDir('arkme-web-src-')
+    const out = await makeTempDir('arkme-web-out-')
+
+    await mkdir(join(project, 'lib/standalone-chunks'), { recursive: true })
+    await mkdir(join(project, 'lib/types'), { recursive: true })
+    await mkdir(join(project, 'assets/desktop_call'), { recursive: true })
+    await mkdir(join(project, 'assets/windows'), { recursive: true })
+    await mkdir(join(project, 'scripts'), { recursive: true })
+    await mkdir(join(project, 'node_modules/some-pkg'), { recursive: true })
+
+    await writeFile(join(project, 'package.json'), JSON.stringify({ name: '@senguoyun/dsh-arkme', version: '3.0.82' }))
+    await writeFile(join(project, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
+    await writeFile(join(project, 'pnpm-workspace.yaml'), 'packages:\n  - .\n')
+    await writeFile(join(project, 'cordis.patch.yml'), 'plugins: {}\n')
+    await writeFile(join(project, 'Dockerfile.web.artifact'), 'FROM node:24-bookworm-slim\n')
+    await writeFile(join(project, 'scripts/prepare-build.mjs'), 'process.exit(0)\n')
+    await writeFile(join(project, 'lib/standalone-core.js'), 'export function startArkmeStandaloneCore() {}\n')
+    await writeFile(join(project, 'lib/standalone-shell.js'), 'console.log("shell")\n')
+    await writeFile(join(project, 'lib/standalone-chunks/chunk-abc.js'), 'export const x = 1\n')
+    await writeFile(join(project, 'lib/types/index.d.ts'), 'export {}\n')
+    await writeFile(join(project, 'assets/desktop_call/index.html'), '<html></html>\n')
+    await writeFile(join(project, 'assets/windows/arkme-credential-helper.exe'), 'win-exe')
+    await writeFile(join(project, 'node_modules/some-pkg/index.js'), 'module.exports = {}\n')
+
+    const result = await buildWebArtifact({ cwd: project, outputDirectory: out })
+    expect(result.metadata.component).toBe('arkme-web')
+    expect(result.metadata.version).toBe('3.0.82')
+    expect(result.metadata.file).toBe('arkme-web-3.0.82.tar.gz')
+    expect(result.metadata.requiredEntries).toEqual(webArtifactRequiredEntries)
+
+    const archiveBytes = await readFile(result.artifactPath)
+    expect(createHash('sha256').update(archiveBytes).digest('hex')).toBe(result.metadata.sha256)
+    expect(archiveBytes.length).toBe(result.metadata.size)
+
+    const { stdout } = await execFileAsync('tar', ['-tzf', result.artifactPath], { encoding: 'utf8' })
+    const entries = stdout.trim().split('\n').filter(Boolean)
+    expect(entries).toContain('package.json')
+    expect(entries).toContain('pnpm-lock.yaml')
+    expect(entries).toContain('pnpm-workspace.yaml')
+    expect(entries).toContain('cordis.patch.yml')
+    expect(entries).toContain('Dockerfile.web.artifact')
+    expect(entries).toContain('scripts/prepare-build.mjs')
+    expect(entries).toContain('lib/standalone-core.js')
+    expect(entries).toContain('lib/standalone-shell.js')
+    expect(entries).toContain('lib/standalone-chunks/chunk-abc.js')
+    expect(entries).toContain('assets/desktop_call/index.html')
+    expect(entries.some(entry => entry.startsWith('node_modules'))).toBe(false)
+    expect(entries.some(entry => entry.startsWith('lib/types'))).toBe(false)
+    expect(entries.some(entry => entry.startsWith('assets/windows'))).toBe(false)
+
+    const metadataText = JSON.parse(await readFile(join(out, 'web-artifact-metadata.json'), 'utf8'))
+    expect(metadataText).toEqual(result.metadata)
+    const checksums = await readFile(join(out, 'SHA256SUMS'), 'utf8')
+    expect(checksums.trim()).toBe(`${result.metadata.sha256}  arkme-web-3.0.82.tar.gz`)
+  })
+
+  it('rejects missing required web entrypoints and symbolic links', async () => {
+    const incomplete = await makeTempDir('arkme-web-incomplete-')
+    const out = await makeTempDir('arkme-web-incomplete-out-')
+    await mkdir(join(incomplete, 'lib'), { recursive: true })
+    await writeFile(join(incomplete, 'package.json'), JSON.stringify({ name: '@senguoyun/dsh-arkme', version: '3.0.82' }))
+    await writeFile(join(incomplete, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
+    await writeFile(join(incomplete, 'cordis.patch.yml'), 'plugins: {}\n')
+    await writeFile(join(incomplete, 'lib/standalone-core.js'), 'export {}\n')
+
+    await expect(buildWebArtifact({ cwd: incomplete, outputDirectory: out }))
+      .rejects.toThrow('required web archive entry is missing: lib/standalone-shell.js')
+
+    const withSymlink = await makeTempDir('arkme-web-symlink-')
+    await mkdir(join(withSymlink, 'lib'), { recursive: true })
+    await writeFile(join(withSymlink, 'package.json'), JSON.stringify({ name: '@senguoyun/dsh-arkme', version: '3.0.82' }))
+    await writeFile(join(withSymlink, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
+    await writeFile(join(withSymlink, 'cordis.patch.yml'), 'plugins: {}\n')
+    await writeFile(join(withSymlink, 'lib/standalone-core.js'), 'export {}\n')
+    await writeFile(join(withSymlink, 'lib/standalone-shell.js'), 'console.log(1)\n')
+    await symlink(join(withSymlink, 'package.json'), join(withSymlink, 'link.json'))
+
+    await expect(createWebArchive({ stagingDirectory: withSymlink, outputDirectory: out }))
+      .rejects.toThrow('web artifact must not contain a symbolic link: link.json')
+  })
+})

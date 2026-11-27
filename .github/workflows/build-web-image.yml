@@ -1,5 +1,8 @@
-name: 构建并校验云端网页版镜像（Web BFF）
+name: 手动构建并校验云端网页版镜像（Web BFF）
 
+# 正式上线已切换为由 publish-pre-release-runtime.yml / publish-production-runtime.yml
+# 产出 arkme-web-<version>.tar.gz 上传 OSS，并经后端发布接口通知内网 Jenkins 自建镜像。
+# 本工作流仅保留 workflow_dispatch 供按需手动验证 Dockerfile.web。
 on:
   workflow_dispatch:
     inputs:
@@ -13,23 +16,6 @@ on:
         required: false
         type: string
         default: ''
-  push:
-    branches:
-      - master
-    paths:
-      - Dockerfile.web
-      - .dockerignore
-      - package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - tsconfig.json
-      - tsdown.config.ts
-      - cordis.patch.yml
-      - scripts/**
-      - assets/**
-      - native/**
-      - src/**
-      - .github/workflows/build-web-image.yml
 
 permissions:
   contents: read
