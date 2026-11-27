@@ -379,6 +379,6 @@ describe('activation owns tags and releases', () => {
     expect(job.permissions.contents).toBe('write')
     expect(job.steps.find(s => s.id === 'notes').run).toContain('prepare')
     expect(job.steps.at(-1).run).toContain('publish')
-    expect(job.steps.find(s => s.name === '校验、构建并打包 Runtime').if).toContain('already_activated')
+    expect(job.steps.find(s => s.name === '校验、构建并打包 Runtime 与 Web 制品').if).toContain('already_activated')
   })
 })
