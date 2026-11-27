@@ -46,3 +46,14 @@ it('chains advancing pages while the reserve is low and bounds duplicate or zero
   preload.leaveThreshold()
   expect(preload.shouldRequest('fourth', 2100)).toBe(true)
 })
+
+it('continues loading short or virtualized conversations when row progress advances at a constant scrollHeight', () => {
+  const preload = new ConversationHistoryPreload()
+  expect(preload.shouldRequest('c1', 600, [8, 1])).toBe(true)
+  expect(preload.shouldRequest('c2', 600, [9, 2])).toBe(true)
+  expect(preload.shouldRequest('c3', 600, [10, 3])).toBe(true)
+  expect(preload.shouldRequest('c4', 600, [11, 3])).toBe(true)
+  // Still stops runaway empty/filtered pages when neither height nor progress advances.
+  expect(preload.shouldRequest('c5', 600, [11, 3])).toBe(true)
+  expect(preload.shouldRequest('c6', 600, [11, 3])).toBe(false)
+})

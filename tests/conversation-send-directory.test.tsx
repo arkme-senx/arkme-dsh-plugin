@@ -11686,4 +11686,286 @@ describe('conversation send directory projection', () => {
     expect(visible).toBe(false)
   })
 
+  it('keeps loading newer pages in a short non-scrollable chat and recovers when a newer sequence arrives after empty pages', async () => {
+    const selected = { ...target, latestSequence: 8, readSequence: 8, unreadCount: 0 }
+    activeSource = selected; arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
+    const base = mocks.callArkme.getMockImplementation()!
+    const msg = (sequence: number): ArkmeTimelineItem => ({
+      itemUid: `short-${sequence}`, sequence, recordOwnerUserId: 7,
+      senderName: 'peer', isMe: false, status: 1, sendAtMillis: sequence, title: '', textContent: `short body ${sequence}`,
+    })
+    const aroundPage = unifiedFixture(selected, [msg(8)])
+    aroundPage.unified.newerCursor = 'after-8'
+    aroundPage.unified.newerHasMore = true
+    const newerObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '0px 0px 1200px') newerObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+    const newerResponses: Record<string, ReturnType<typeof unifiedFixture>> = {
+      'after-8': Object.assign(unifiedFixture(selected, [msg(9)]), { unified: { ...unifiedFixture(selected, [msg(9)]).unified, newerCursor: 'after-9', newerHasMore: true } }),
+      'after-9': Object.assign(unifiedFixture(selected, [msg(10)]), { unified: { ...unifiedFixture(selected, [msg(10)]).unified, newerCursor: 'after-10', newerHasMore: true } }),
+      'after-10': Object.assign(unifiedFixture(selected, [msg(11)]), { unified: { ...unifiedFixture(selected, [msg(11)]).unified, newerCursor: 'after-11', newerHasMore: true } }),
+      'after-11': Object.assign(unifiedFixture(selected, []), { unified: { ...unifiedFixture(selected, []).unified, newerCursor: 'after-11-empty-1', newerHasMore: true } }),
+      'after-11-empty-1': Object.assign(unifiedFixture(selected, []), { unified: { ...unifiedFixture(selected, []).unified, newerCursor: 'after-11-empty-2', newerHasMore: true } }),
+      'after-11-empty-2': Object.assign(unifiedFixture(selected, [msg(12)]), { unified: { ...unifiedFixture(selected, [msg(12)]).unified, newerCursor: 'after-12', newerHasMore: false } }),
+    }
+    const requestedCursors: string[] = []
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'source.timeline') {
+        if (params?.cursor?.unified?.cacheOnly) throw new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false })
+        if (params?.cursor?.unified?.mode === 'newer') {
+          const cursor = String(params.cursor.unified.cursor)
+          requestedCursors.push(cursor)
+          return newerResponses[cursor]!
+        }
+        return unifiedFixture(selected, [msg(7)])
+      }
+      if (operation === 'source.timeline-around') return {
+        ...aroundPage, anchorItemUid: 'short-8', anchorIndex: 0, anchorSequence: 8,
+        olderHasMore: false, newerHasMore: true, newerCursor: { unified: { mode: 'newer', cursor: 'after-8' } },
+      }
+      return base(operation, params, signal)
+    })
+    const body = { scrollTop: 0, scrollHeight: 600, clientHeight: 600,
+      ownerDocument: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false, defaultView: new EventTarget() }),
+      getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
+      scrollTo: vi.fn(),
+      querySelectorAll: () => [{ dataset: { arkmeConversationRow: 'message:short-8', arkmeMessageItemUid: 'short-8' },
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) }] }
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+      createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body
+        : element.props.style?.width === '100%' && element.props.style?.height === 1 ? {} : null,
+    }) })
+    await act(async () => { arkmeUi.showConversationTarget(selected, 'short-8', 8, 7) })
+    for (const expectedCursor of ['after-8', 'after-9', 'after-10']) {
+      await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+      expect(requestedCursors).toContain(expectedCursor)
+    }
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'short-11' })).toHaveLength(1)
+    // Two empty pages at constant scrollHeight and unchanged sequence trip the loop guard.
+    await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    expect(requestedCursors).toEqual(['after-8', 'after-9', 'after-10', 'after-11', 'after-11-empty-1'])
+    // A genuinely newer directory sequence unlocks downward loading without requiring a 2-screen scroll up.
+    await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 12, unreadCount: 1 }]) })
+    await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    expect(requestedCursors).toContain('after-11-empty-2')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'short-12' })).toHaveLength(1)
+  })
+
+  it.each(['latest', 'around'] as const)('loads unread messages when only arkmeChatDirectory advances latestSequence (%s)', async mode => {
+    const selected = { ...target, latestSequence: 8, readSequence: 8, unreadCount: 0 }
+    activeSource = selected; arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
+    const base = mocks.callArkme.getMockImplementation()!
+    const msg = (sequence: number): ArkmeTimelineItem => ({
+      itemUid: `dir-${sequence}`, sequence, recordOwnerUserId: 7,
+      senderName: 'peer', isMe: false, status: 1, sendAtMillis: sequence, title: '', textContent: `directory unread ${sequence}`,
+    })
+    const initial = unifiedFixture(selected, [msg(8)])
+    initial.unified.newerCursor = 'after-8'
+    const newerObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '0px 0px 1200px') newerObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'source.timeline') {
+        if (params?.cursor?.unified?.cacheOnly) throw new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false })
+        if (params?.cursor?.unified?.mode === 'newer') return unifiedFixture(selected, [msg(9), msg(10)])
+        if (params?.cursor?.unified?.mode === 'refresh') return unifiedFixture(selected, [msg(8), msg(9), msg(10)])
+        return mode === 'latest' ? initial : unifiedFixture(selected, [msg(7)])
+      }
+      if (operation === 'source.timeline-around') return {
+        ...initial, anchorItemUid: 'dir-8', anchorIndex: 0, anchorSequence: 8,
+        olderHasMore: false, newerHasMore: false, newerCursor: { unified: { mode: 'newer', cursor: 'after-8' } },
+      }
+      return base(operation, params, signal)
+    })
+    const body = { scrollTop: 0, scrollHeight: 600, clientHeight: 600,
+      ownerDocument: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false, defaultView: new EventTarget() }),
+      getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
+      scrollTo: vi.fn(),
+      querySelectorAll: () => [{ dataset: { arkmeConversationRow: 'message:dir-8', arkmeMessageItemUid: 'dir-8' },
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) }] }
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+      createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body
+        : element.props.style?.width === '100%' && element.props.style?.height === 1 ? {} : null,
+    }) })
+    if (mode === 'around') await act(async () => { arkmeUi.showConversationTarget(selected, 'dir-8', 8, 7) })
+    // Update only the shared chat directory (as in ArkmeConversationWindow, Contacts tab, or directory reconcile).
+    await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 10, unreadCount: 2 }]) })
+    expect(renderer!.root.findByProps({ 'data-arkme-unread-badge': true }).children.join('')).toBe('2')
+    if (mode === 'around') {
+      expect(newerObservers.length).toBeGreaterThan(0)
+      await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    } else {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 1150)) })
+    }
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'dir-10' })).toHaveLength(1)
+  })
+
+  it('recovers a local-only window without newerCursor when scrolling down for unread messages', async () => {
+    const selected = { ...target, latestSequence: 8, readSequence: 8, unreadCount: 0 }
+    activeSource = selected; arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
+    const base = mocks.callArkme.getMockImplementation()!
+    const msg = (sequence: number): ArkmeTimelineItem => ({
+      itemUid: `local-only-${sequence}`, sequence, recordOwnerUserId: 7,
+      senderName: 'peer', isMe: false, status: 1, sendAtMillis: sequence, title: '', textContent: `local body ${sequence}`,
+    })
+    const localOnly = unifiedFixture(selected, [msg(8)])
+    localOnly.cache = { origin: 'local', persistence: 'committed', stale: true }
+    localOnly.unified.complete = false
+    localOnly.unified.windowTokens = []
+    localOnly.unified.newerCursor = undefined
+    localOnly.unified.sources = localOnly.unified.sources.map(source => ({ ...source, status: 'gap' }))
+    mocks.localTimeline.mockResolvedValue(localOnly)
+    const newerObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '0px 0px 1200px') newerObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+    let failInitialRemote = true
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'source.timeline') {
+        if (params?.cursor?.unified?.cacheOnly) return localOnly
+        if (failInitialRemote) throw new ArkmeClientError({ code: 'arkme-read-exhausted', message: 'offline', retryable: true, recovery: { owner: 'host' } } as any)
+        return unifiedFixture(selected, [msg(8), msg(9), msg(10)])
+      }
+      return base(operation, params, signal)
+    })
+    const body = { scrollTop: 0, scrollHeight: 600, clientHeight: 600,
+      ownerDocument: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false, defaultView: new EventTarget() }),
+      getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
+      scrollTo: vi.fn(),
+      querySelectorAll: () => [{ dataset: { arkmeConversationRow: 'message:local-only-8', arkmeMessageItemUid: 'local-only-8' },
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) }] }
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+      createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body
+        : element.props.style?.width === '100%' && element.props.style?.height === 1 ? {} : null,
+    }) })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'local-only-8' })).toHaveLength(1)
+    failInitialRemote = false
+    await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 10, unreadCount: 2 }]) })
+    expect(newerObservers.length).toBeGreaterThan(0)
+    await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'local-only-10' })).toHaveLength(1)
+  })
+
+  it('does not trap a cold-restored tail anchor in around mode when the around window already reaches latest', async () => {
+    const selected = { ...target, latestSequence: 8, readSequence: 8, unreadCount: 0 }
+    activeSource = selected; arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
+    const saved = { scrollTop: 300, stickToBottom: false, anchorId: 'message:tail-anchor-8', anchorOffset: 0,
+      messageAnchor: { itemUid: 'tail-anchor-8', recordOwnerUserId: 7 } }
+    window.localStorage.setItem('arkme:reading:v1:main', JSON.stringify({ account: 'test:42', entries: [[selected.sourceKey, saved]] }))
+    const base = mocks.callArkme.getMockImplementation()!
+    const msg = (sequence: number): ArkmeTimelineItem => ({
+      itemUid: `tail-anchor-${sequence}`, sequence, recordOwnerUserId: 7,
+      senderName: 'peer', isMe: false, status: 1, sendAtMillis: sequence, title: '', textContent: `restored tail ${sequence}`,
+    })
+    const initialAround = unifiedFixture(selected, [msg(8)])
+    initialAround.unified.newerHasMore = false
+    initialAround.unified.newerCursor = 'after-8'
+    let refreshWithNewerCursor = 0
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'source.timeline') {
+        if (params?.cursor?.unified?.cacheOnly) throw new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false })
+        if (params?.cursor?.unified?.mode === 'around') return initialAround
+        if (params?.cursor?.unified?.mode === 'refresh') {
+          if (params.cursor.unified.newerCursor) refreshWithNewerCursor++
+          return unifiedFixture(selected, [msg(8), msg(9)])
+        }
+        return initialAround
+      }
+      return base(operation, params, signal)
+    })
+    const body = { scrollTop: 300, scrollHeight: 900, clientHeight: 600,
+      ownerDocument: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false, defaultView: new EventTarget() }),
+      getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
+      scrollTo: vi.fn(),
+      querySelectorAll: () => [{ dataset: { arkmeConversationRow: 'message:tail-anchor-8', arkmeMessageItemUid: 'tail-anchor-8' },
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) }] }
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+      createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body
+        : element.props.style?.width === '100%' && element.props.style?.height === 1 ? {} : null,
+    }) })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'tail-anchor-8' })).toHaveLength(1)
+    await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 9, unreadCount: 1 }]) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1150)) })
+    expect(refreshWithNewerCursor).toBeGreaterThan(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'tail-anchor-9' })).toHaveLength(1)
+  })
+
+  it.each([true, false])('schedules one bounded refresh when a newer read reports no more pages while still behind knownLatestSequence (delivered: %s)', async delivered => {
+    const selected = { ...target, latestSequence: 8, readSequence: 8, unreadCount: 0 }
+    activeSource = selected; arkmeChatDirectory.publish([selected]); arkmeUi.selectSource(selected)
+    const base = mocks.callArkme.getMockImplementation()!
+    const msg = (sequence: number): ArkmeTimelineItem => ({
+      itemUid: `lag-${sequence}`, sequence, recordOwnerUserId: 7,
+      senderName: 'peer', isMe: false, status: 1, sendAtMillis: sequence, title: '', textContent: `lagged body ${sequence}`,
+    })
+    const initial = unifiedFixture(selected, [msg(8)])
+    initial.unified.newerCursor = 'after-8'
+    const newerObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '0px 0px 1200px') newerObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+    let refreshReads = 0
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'source.timeline') {
+        if (params?.cursor?.unified?.cacheOnly) throw new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false })
+        if (params?.cursor?.unified?.mode === 'newer') {
+          const empty = unifiedFixture(selected, [])
+          empty.unified.newerCursor = 'after-now'
+          empty.unified.newerHasMore = false
+          return empty
+        }
+        if (params?.cursor?.unified?.mode === 'refresh') {
+          refreshReads++
+          return unifiedFixture(selected, delivered ? [msg(8), msg(10)] : [msg(8)])
+        }
+        return unifiedFixture(selected, [msg(7)])
+      }
+      if (operation === 'source.timeline-around') return {
+        ...initial, anchorItemUid: 'lag-8', anchorIndex: 0, anchorSequence: 8,
+        olderHasMore: false, newerHasMore: false, newerCursor: { unified: { mode: 'newer', cursor: 'after-8' } },
+      }
+      return base(operation, params, signal)
+    })
+    const body = { scrollTop: 0, scrollHeight: 600, clientHeight: 600,
+      ownerDocument: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false, defaultView: new EventTarget() }),
+      getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
+      scrollTo: vi.fn(),
+      querySelectorAll: () => [{ dataset: { arkmeConversationRow: 'message:lag-8', arkmeMessageItemUid: 'lag-8' },
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) }] }
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+      createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body
+        : element.props.style?.width === '100%' && element.props.style?.height === 1 ? {} : null,
+    }) })
+    await act(async () => { arkmeUi.showConversationTarget(selected, 'lag-8', 8, 7) })
+    await act(async () => { arkmeChatDirectory.publish([{ ...selected, latestSequence: 10, unreadCount: 1 }]) })
+    await act(async () => { newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+    expect(refreshReads).toBe(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'lag-10' })).toHaveLength(delivered ? 1 : 0)
+    // A second observer fire for the same sequence does not trigger an unbounded refresh loop.
+    await act(async () => { newerObservers.at(-1)?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+    expect(refreshReads).toBe(1)
+  })
+
 })
