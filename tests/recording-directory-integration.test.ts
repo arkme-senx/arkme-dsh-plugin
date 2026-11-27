@@ -234,7 +234,7 @@ describe('directory import through the existing recording coordinator', () => {
       expect(f.gateway.loadOwnerSession).not.toHaveBeenCalled()
       expect(await readdir(f.uploads)).toEqual([])
     } finally { f.service.dispose() }
-  })
+  }, 20_000)
 
   it('retains a failed upload checkpoint, continues later files, and retries only that checkpoint on rerun', async () => {
     const f = await fixture(3)

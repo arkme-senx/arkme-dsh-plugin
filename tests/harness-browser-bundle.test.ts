@@ -34,7 +34,7 @@ it.each(entries)('loads the built %s factory using only Harness platform modules
     url: 'http://example.test/arkme-self/harness-frame', runScripts: 'outside-only',
   })
   const fetch = vi.fn(async () => { throw new Error('Loading a factory must not issue network requests') })
-  Object.assign(dom.window, { fetch })
+  Object.assign(dom.window, { fetch, TextEncoder, TextDecoder })
   const platform = new Map<string, unknown>([
     ['react', React], ['react-dom', ReactDOM], ['react/jsx-runtime', jsx],
     ['@deepseek-ai/dsh-client-ui-primitives', primitives],
