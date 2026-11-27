@@ -404,8 +404,18 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             ...(nextCleanups.length > 0 ? { pendingLocalCleanups: nextCleanups } : {}),
           }
         })
-        if (result.registryPersistFailed) {
+        if (result.registryPersistFailed && result.displacedRevokePending) {
+          setError(tr('本机配置清理失败，且被替换的旧密钥未能确认撤销与更新本机登记。请前往开发者控制台检查并手动删除多余密钥。'), { consoleRecoveryLink: true })
+        } else if (result.registryPersistFailed) {
           setError(tr('未能更新本机授权登记文件。请检查文件权限后重新打开弹窗，或前往开发者控制台确认。'), { consoleRecoveryLink: true })
+        } else if (result.displacedRevokePending) {
+          const refreshed = await load(undefined, { force: true })
+          if (controller.signal.aborted || !mountedRef.current) return
+          if (refreshed?.pendingRevokes && refreshed.pendingRevokes.length > 0) {
+            setError(tr('本机配置清理尚未完成，且被替换的旧密钥尚未确认撤销。请在下方重试撤销或前往开发者控制台手动删除。'))
+          } else if (!refreshed || refreshed.apiKeyLoadFailed) {
+            setError(tr('本机配置清理尚未完成，且暂时无法确认被替换的旧密钥是否已自动撤销。请前往开发者控制台检查并手动删除。'), { consoleRecoveryLink: true })
+          }
         }
       } else {
         setPage(previous => {

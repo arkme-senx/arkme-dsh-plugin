@@ -1513,5 +1513,42 @@ describe('external AI authorization surfaces', () => {
       registryPersistFailed: true,
     })
     failRegistryWrites = false
+    files.delete('/state/external-ai-today-owned-keys.json')
+
+    // R5-F01: Local config cleanup & displaced replacesKeyId resolution reuse a SINGLE config snapshot read
+    // so a transient failure on a hypothetical second read can never lose replacesKeyId when removing the record!
+    let singleReadCount = 0
+    const singleReadService = new ExternalAiService(runtime as never, accountScope as never, displacedFetch as never, {
+      registryPath: '/state/external-ai-owned-keys.json',
+      resolveConfigPath: target => target === 'antigravity' ? '/home/.gemini/config/mcp_config.json' : '/home/.claude.json',
+      readTextFile: filePath => {
+        if (filePath === '/home/.gemini/config/mcp_config.json') {
+          singleReadCount += 1
+          if (singleReadCount > 1) {
+            throw new ArkmePluginError('external-ai-config-io', 'second read must not happen', false, 500)
+          }
+        }
+        return files.get(filePath) ?? null
+      },
+      writeTextFileAtomic: (filePath, content) => { files.set(filePath, content) },
+      ownerPid: 20001,
+      isPidAlive: () => false,
+      autoReconcileMaxDeletes: 2,
+    })
+    // Local config already lacks both newCrashedId and oldDisplacedId (empty mcpServers)
+    files.set('/home/.gemini/config/mcp_config.json', JSON.stringify({ mcpServers: {} }))
+    files.set('/state/external-ai-owned-keys.json', JSON.stringify({
+      schemaVersion: 1,
+      records: [
+        { keyId: oldDisplacedId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'active' },
+        { keyId: newCrashedId, target: 'antigravity', accountScope: 'prod:42', openApiOrigin: 'https://openapi.jotmo.cc', createdAt: approvedAt, status: 'pending-local-cleanup', replacesKeyId: oldDisplacedId },
+      ],
+    }))
+    deletedIds.length = 0
+    singleReadCount = 0
+    await singleReadService.listGrants('prod:42')
+    expect(singleReadCount).toBe(1)
+    expect(deletedIds).toEqual([oldDisplacedId])
+    expect(parseOwnedKeyRegistry(files.get('/state/external-ai-owned-keys.json') ?? null)).toEqual([])
   })
 })

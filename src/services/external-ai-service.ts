@@ -193,9 +193,12 @@ export class ExternalAiService {
     const remaining: Array<{ id: string; target: ExternalAiLocalConfigTarget }> = []
     for (const rec of pending) {
       let newKeyWasInLocalConfig = false
+      let configSnapshot: string | null | undefined
       try {
         const configPath = this.resolveConfigPath(rec.target)
-        const updated = planLocalMcpConfigRemoval(this.readTextFile(configPath), rec.target, mcpUrl, rec.keyId)
+        const raw = this.readTextFile(configPath)
+        configSnapshot = raw
+        const updated = planLocalMcpConfigRemoval(raw, rec.target, mcpUrl, rec.keyId)
         if (updated !== null) {
           newKeyWasInLocalConfig = true
           this.writeTextFileAtomic(configPath, updated)
@@ -207,9 +210,9 @@ export class ExternalAiService {
       }
 
       // If this pending-local-cleanup preserved an unresolved replacesKeyId from an unreadable config file,
-      // finish resolving the displaced previous key now that the local config is readable again.
+      // reuse the exact config snapshot read above (no second disk read) to resolve the displaced previous key.
       if (rec.replacesKeyId && rec.replacesKeyId !== rec.keyId) {
-        const oldStillPresent = this.localConfigContainsKey(rec.target, mcpUrl, rec.replacesKeyId)
+        const oldStillPresent = this.localConfigSnapshotContainsKey(configSnapshot, rec.target, mcpUrl, rec.replacesKeyId)
         if (newKeyWasInLocalConfig || oldStillPresent === false) {
           const remainingMs = budget ? budget.deadlineMs - this.now() : 0
           if (budget && !budget.signal?.aborted && budget.remainingAttempts > 0 && remainingMs > 0) {
@@ -389,9 +392,14 @@ export class ExternalAiService {
     return this.now() - Date.parse(rec.createdAt) > CREATING_STALE_MS
   }
 
-  private localConfigContainsKey(target: ExternalAiLocalConfigTarget, mcpUrl: string, keyId: string): boolean | 'unknown' {
+  private localConfigSnapshotContainsKey(
+    raw: string | null | undefined,
+    target: ExternalAiLocalConfigTarget,
+    mcpUrl: string,
+    keyId: string,
+  ): boolean | 'unknown' {
+    if (raw === undefined) return 'unknown'
     try {
-      const raw = this.readTextFile(this.resolveConfigPath(target))
       if (raw === null || raw.trim() === '') return false
       const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> }
       const entry = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.mcpServers && typeof parsed.mcpServers === 'object'
@@ -439,9 +447,12 @@ export class ExternalAiService {
       if (await this.compensateDeleteKey(rec.keyId, bound, { timeoutMs: remainingMs, signal: budget.signal })) {
         // After deleting the orphaned server key, also clean up any matching local config written before a crash/rollback.
         let newKeyWasInLocalConfig = false
+        let configSnapshot: string | null | undefined
         try {
           const configPath = this.resolveConfigPath(rec.target)
-          const updated = planLocalMcpConfigRemoval(this.readTextFile(configPath), rec.target, mcpUrl, rec.keyId)
+          const raw = this.readTextFile(configPath)
+          configSnapshot = raw
+          const updated = planLocalMcpConfigRemoval(raw, rec.target, mcpUrl, rec.keyId)
           if (updated !== null) {
             newKeyWasInLocalConfig = true
             this.writeTextFileAtomic(configPath, updated)
@@ -454,9 +465,9 @@ export class ExternalAiService {
 
         // R4-F02: If a crashed reconnect already overwrote the previous key in local config (so the previous key
         // is no longer present on disk), also revoke the displaced previous key instead of leaving a phantom "connected" grant.
-        // Only mark the replacement relation resolved when local config state was readable (preserve replacesKeyId when unknown).
+        // Reuse the single config snapshot read above so replacement state is never lost to a transient second read failure.
         if (rec.replacesKeyId && rec.replacesKeyId !== rec.keyId) {
-          const oldStillPresent = this.localConfigContainsKey(rec.target, mcpUrl, rec.replacesKeyId)
+          const oldStillPresent = this.localConfigSnapshotContainsKey(configSnapshot, rec.target, mcpUrl, rec.replacesKeyId)
           if (newKeyWasInLocalConfig || oldStillPresent === false) {
             displacedResolvedIds.add(rec.keyId)
             const displacedRemainingMs = budget.deadlineMs - this.now()
@@ -877,9 +888,12 @@ export class ExternalAiService {
         const mcpUrl = new URL('/mcp', bound.origin).href
         let newKeyWasInLocalConfig = false
         let localCleanupFailed = false
+        let configSnapshot: string | null | undefined
         try {
           const configPath = this.resolveConfigPath(matchedLocal.target)
-          const updated = planLocalMcpConfigRemoval(this.readTextFile(configPath), matchedLocal.target, mcpUrl, parsed.keyId)
+          const raw = this.readTextFile(configPath)
+          configSnapshot = raw
+          const updated = planLocalMcpConfigRemoval(raw, matchedLocal.target, mcpUrl, parsed.keyId)
           if (updated !== null) {
             newKeyWasInLocalConfig = true
             this.writeTextFileAtomic(configPath, updated)
@@ -888,9 +902,8 @@ export class ExternalAiService {
           localCleanupFailed = true
         }
 
-        // Keep manual revoke lifecycle consistent with auto-reconcile: if a crashed reconnect already displaced
-        // replacesKeyId in local config, revoke the displaced key (or persist it as pending-delete) so no phantom grant remains.
-        // When local config is temporarily unreadable ('unknown'), preserve replacesKeyId on pending-local-cleanup until readable.
+        // Keep manual revoke lifecycle consistent with auto-reconcile: reuse the single config snapshot read above
+        // (no second read) so a transient second read failure can never lose replacesKeyId when removing the record.
         const displacedKeyId = matchedLocal.replacesKeyId && matchedLocal.replacesKeyId !== parsed.keyId
           ? matchedLocal.replacesKeyId
           : undefined
@@ -898,7 +911,7 @@ export class ExternalAiService {
         let displacedDeleted = false
         let displacedPendingDelete = false
         if (displacedKeyId) {
-          const oldStillPresent = this.localConfigContainsKey(matchedLocal.target, mcpUrl, displacedKeyId)
+          const oldStillPresent = this.localConfigSnapshotContainsKey(configSnapshot, matchedLocal.target, mcpUrl, displacedKeyId)
           if (newKeyWasInLocalConfig || oldStillPresent === false) {
             displacedResolved = true
             if (await this.compensateDeleteKey(displacedKeyId, bound, { signal })) {
