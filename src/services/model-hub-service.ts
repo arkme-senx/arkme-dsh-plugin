@@ -494,7 +494,8 @@ export class ModelHubService {
     const body: Record<string, unknown> = { action: input.action }
     const optionalKeys: (keyof ModelHubMediaExecuteRequest)[] = [
       'job_uid', 'operation_uid', 'route', 'model_hint', 'confirmed',
-      'prompt', 'negative_prompt', 'question', 'text', 'lyrics', 'style',
+      'title', 'prompt', 'negative_prompt', 'question', 'text', 'lyrics', 'style',
+      'derived_from_work_id', 'origin_context', 'creation_context',
       'voice_id', 'language', 'format', 'speed', 'aspect_ratio', 'resolution',
       'count', 'duration_sec', 'with_audio', 'instrumental',
       'first_frame_image', 'last_frame_image', 'ref_images', 'asset_refs', 'audio_asset',

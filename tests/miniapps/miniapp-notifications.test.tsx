@@ -386,7 +386,7 @@ describe('SDK, Host API, and DSH Tools coverage for MiniApp notifications', () =
       toggleMiniAppNotificationRule: vi.fn(async () => ({ rule: {} as any })),
       deleteMiniAppNotificationRule: vi.fn(async () => ({ deleted: true })),
     }
-    registerArkmeMiniAppTools(ctx, vi.fn() as any, 'business', fetch, undefined, port)
+    registerArkmeMiniAppTools(ctx, vi.fn() as any, 'business', fetch, undefined, undefined, port)
 
     expect(tools.has('arkme_miniapp_notifications_list')).toBe(true)
     expect(tools.has('arkme_miniapp_notifications_read')).toBe(true)

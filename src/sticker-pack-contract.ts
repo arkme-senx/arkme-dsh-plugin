@@ -1,4 +1,5 @@
-// PARITY_SPEC: docs/feature-parity/sticker-p1-ux-closure.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/sticker-p1-ux-closure.md, docs/feature-parity/creation-context.md (跨端对齐必读：产品红线、已下线项与统一创作上下文隐私边界)
+import type { CreationContext, CreationContextMessage } from './creation-context.js'
 import type { TeamRepresentationSelection } from './team-group-contract.js'
 
 export const STICKER_META_MAX_PACK_ID_BYTES = 64
@@ -366,6 +367,7 @@ export interface CreationProvenance {
   public_recipe?: CreationProvenancePublicRecipe
   derived_from?: CreationProvenanceDerivedFrom
   origin_context?: CreationProvenanceOriginContext
+  creation_context?: CreationContext
 }
 
 export interface StickerPackItem {
@@ -436,6 +438,7 @@ export interface StickerPackDetailResponse {
   author?: StickerPackAuthorView
   manifest?: StickerPackManifest
   creation_provenance?: CreationProvenance
+  creation_context?: CreationContext
   workshop_launch_payload?: StickerWorkshopLaunchPayload
 }
 
@@ -495,6 +498,8 @@ export interface StickerPackVisibilityUpdateRequest {
   description?: string
   public_recipe_visible?: boolean
   public_recipe_prompt?: string
+  show_creation_context?: boolean
+  selected_context_message_ids?: string[]
   portrait_rights_confirmed?: boolean
 }
 
@@ -730,8 +735,73 @@ export function buildStickerMetaWire(meta: ArkmeStickerMeta | undefined): Sticke
 }
 
 /**
+ * Projects CreationContext strictly according to viewer ownership.
+ * Non-authors NEVER receive source_surface, conversation_id, message_id,
+ * extraction_status, extracted_at_ms, or unselected/hidden messages.
+ */
+export function sanitizeCreationContextForViewer(
+  raw: CreationContext | undefined,
+  isAuthor: boolean,
+): CreationContext | undefined {
+  if (raw === undefined || raw === null || typeof raw !== 'object') return undefined
+  const schemaVersion = typeof raw.schema_version === 'number' && Number.isFinite(raw.schema_version) && raw.schema_version > 0
+    ? Math.trunc(raw.schema_version)
+    : 1
+  const rawMessages = Array.isArray(raw.messages) ? raw.messages : []
+  if (isAuthor) {
+    const messages: CreationContextMessage[] = rawMessages
+      .filter((m): m is CreationContextMessage => m !== null && typeof m === 'object' && typeof m.content === 'string' && m.content.trim() !== '')
+      .map(m => ({
+        ...(typeof m.message_id === 'string' && m.message_id.trim() !== '' ? { message_id: m.message_id.trim() } : {}),
+        sent_at_ms: typeof m.sent_at_ms === 'number' && Number.isFinite(m.sent_at_ms) ? Math.trunc(m.sent_at_ms) : 0,
+        content: m.content.trim(),
+        ...(typeof m.intent_kind === 'string' && m.intent_kind.trim() !== '' ? { intent_kind: m.intent_kind.trim() } : {}),
+        selected: m.selected === true,
+      }))
+    return {
+      schema_version: schemaVersion,
+      ...(typeof raw.extraction_status === 'string' && raw.extraction_status.trim() !== '' ? { extraction_status: raw.extraction_status.trim() } : {}),
+      ...(typeof raw.source_surface === 'string' && raw.source_surface.trim() !== '' ? { source_surface: raw.source_surface.trim() } : {}),
+      ...(typeof raw.conversation_id === 'string' && raw.conversation_id.trim() !== '' ? { conversation_id: raw.conversation_id.trim() } : {}),
+      show_public: raw.show_public === true,
+      messages,
+      ...(typeof raw.extracted_at_ms === 'number' && Number.isFinite(raw.extracted_at_ms) && raw.extracted_at_ms > 0
+        ? { extracted_at_ms: Math.trunc(raw.extracted_at_ms) }
+        : {}),
+    }
+  }
+  if (raw.show_public !== true) {
+    return {
+      schema_version: schemaVersion,
+      show_public: false,
+      messages: [],
+    }
+  }
+  const publicMessages: CreationContextMessage[] = rawMessages
+    .filter((m): m is CreationContextMessage => m !== null && typeof m === 'object' && m.selected === true && typeof m.content === 'string' && m.content.trim() !== '')
+    .map(m => ({
+      sent_at_ms: typeof m.sent_at_ms === 'number' && Number.isFinite(m.sent_at_ms) ? Math.trunc(m.sent_at_ms) : 0,
+      content: m.content.trim(),
+      ...(typeof m.intent_kind === 'string' && m.intent_kind.trim() !== '' ? { intent_kind: m.intent_kind.trim() } : {}),
+      selected: true,
+    }))
+  if (publicMessages.length === 0) {
+    return {
+      schema_version: schemaVersion,
+      show_public: false,
+      messages: [],
+    }
+  }
+  return {
+    schema_version: schemaVersion,
+    show_public: true,
+    messages: publicMessages,
+  }
+}
+
+/**
  * Enforces the frozen api-v1.yaml strict whitelist for non-author degraded responses
- * and strips origin_context / hidden prompts defensively on the client/bridge side.
+ * and strips origin_context / hidden prompts / private creation_context fields defensively on the client/bridge side.
  */
 export function sanitizeStickerPackDetailResponse(raw: StickerPackDetailResponse): StickerPackDetailResponse {
   if (raw.visibility_outcome !== 'full') {
@@ -743,22 +813,46 @@ export function sanitizeStickerPackDetailResponse(raw: StickerPackDetailResponse
     }
   }
 
-  const recipeVisible = raw.creation_provenance?.public_recipe?.visible !== false
+  const rawCreationContext = raw.creation_context ?? raw.creation_provenance?.creation_context
+  const sanitizedCreationContext = sanitizeCreationContextForViewer(rawCreationContext, raw.is_author === true)
+  const hasStructuredCreationContext = sanitizedCreationContext !== undefined
+  const creationContextHidesPrompt = hasStructuredCreationContext && sanitizedCreationContext.show_public === false
+  const structuredPublicPrompt = hasStructuredCreationContext && sanitizedCreationContext.show_public
+    ? sanitizedCreationContext.messages
+      .filter(msg => msg.selected && msg.content.trim() !== '')
+      .map(msg => msg.content.trim())
+      .join('\n')
+    : ''
+  const recipeVisible = !creationContextHidesPrompt && raw.creation_provenance?.public_recipe?.visible !== false
   const sanitizedProvenance: CreationProvenance | undefined = raw.creation_provenance === undefined
     ? undefined
     : (() => {
-        const { origin_context: _originContext, public_recipe: rawRecipe, ...restProvenance } = raw.creation_provenance
+        const {
+          origin_context: _originContext,
+          public_recipe: rawRecipe,
+          creation_context: _rawProvCreationContext,
+          ...restProvenance
+        } = raw.creation_provenance
         const sanitizedRecipe: CreationProvenancePublicRecipe | undefined = rawRecipe === undefined
           ? undefined
-          : recipeVisible
-            ? { ...rawRecipe }
-            : (() => {
+          : !recipeVisible
+            ? (() => {
                 const { prompt: _hiddenPrompt, ...recipeWithoutPrompt } = rawRecipe
                 return { ...recipeWithoutPrompt, visible: false }
               })()
+            : hasStructuredCreationContext
+              ? (() => {
+                  const { prompt: _legacyPrompt, ...recipeWithoutPrompt } = rawRecipe
+                  return {
+                    ...recipeWithoutPrompt,
+                    ...(structuredPublicPrompt === '' ? {} : { prompt: structuredPublicPrompt }),
+                  }
+                })()
+              : { ...rawRecipe }
         return {
           ...restProvenance,
           ...(sanitizedRecipe === undefined ? {} : { public_recipe: sanitizedRecipe }),
+          ...(sanitizedCreationContext === undefined ? {} : { creation_context: sanitizedCreationContext }),
           ...(raw.is_author && _originContext !== undefined ? { origin_context: _originContext } : {}),
         }
       })()
@@ -767,7 +861,11 @@ export function sanitizeStickerPackDetailResponse(raw: StickerPackDetailResponse
     ? undefined
     : (() => {
         const { public_prompt: rawPublicPrompt, ...restPayload } = raw.workshop_launch_payload
-        const publicPrompt = recipeVisible ? asTrimmedString(rawPublicPrompt) : ''
+        const publicPrompt = !recipeVisible
+          ? ''
+          : hasStructuredCreationContext
+            ? structuredPublicPrompt
+            : asTrimmedString(rawPublicPrompt)
         return {
           ...restPayload,
           ...(publicPrompt === '' ? {} : { public_prompt: publicPrompt }),
@@ -786,6 +884,7 @@ export function sanitizeStickerPackDetailResponse(raw: StickerPackDetailResponse
     draftVersion: rawDraftVersionCamel,
     draftReviewStatus: rawDraftReviewStatusCamel,
     livePublicVersion: rawLivePublicVersionCamel,
+    creation_context: _droppedRawCreationContext,
     ...restRaw
   } = rawWithAliases
 
@@ -802,6 +901,7 @@ export function sanitizeStickerPackDetailResponse(raw: StickerPackDetailResponse
       ? { draft_review_status: draftReviewStatus as StickerPackReviewStatus }
       : {}),
     ...(sanitizedProvenance === undefined ? {} : { creation_provenance: sanitizedProvenance }),
+    ...(sanitizedCreationContext === undefined ? {} : { creation_context: sanitizedCreationContext }),
     ...(sanitizedWorkshop === undefined ? {} : { workshop_launch_payload: sanitizedWorkshop }),
   }
 }
@@ -826,10 +926,21 @@ export function sanitizeWorkshopLaunchPayload(
   const clean = sanitizeStickerPackDetailResponse(detail)
   const payload = clean.workshop_launch_payload
   const recipe = clean.creation_provenance?.public_recipe
-  const recipeVisible = recipe?.visible !== false
-  const promptCandidate = recipeVisible
-    ? (asTrimmedString(payload?.public_prompt) || asTrimmedString(recipe?.prompt))
+  const creationContext = clean.creation_context ?? clean.creation_provenance?.creation_context
+  const hasStructuredContext = creationContext !== undefined
+  const creationContextHidden = hasStructuredContext && creationContext.show_public === false
+  const recipeVisible = !creationContextHidden && recipe?.visible !== false
+  const contextPromptJoined = hasStructuredContext && creationContext.show_public
+    ? creationContext.messages
+      .filter(msg => msg.selected && msg.content.trim() !== '')
+      .map(msg => msg.content.trim())
+      .join('\n')
     : ''
+  const promptCandidate = !recipeVisible
+    ? ''
+    : hasStructuredContext
+      ? contextPromptJoined
+      : (asTrimmedString(payload?.public_prompt) || asTrimmedString(recipe?.prompt))
   const styleTags = Array.isArray(payload?.style_tags) && payload.style_tags.length > 0
     ? payload.style_tags.map(tag => tag.trim()).filter(Boolean).slice(0, 8)
     : Array.isArray(recipe?.style_tags)

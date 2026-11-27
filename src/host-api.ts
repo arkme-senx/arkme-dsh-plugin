@@ -3533,6 +3533,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(typeof params.description === 'string' ? { description: params.description } : {}),
       ...(typeof params.public_recipe_visible === 'boolean' ? { public_recipe_visible: params.public_recipe_visible } : {}),
       ...(typeof params.public_recipe_prompt === 'string' ? { public_recipe_prompt: params.public_recipe_prompt } : {}),
+      ...(typeof params.show_creation_context === 'boolean' ? { show_creation_context: params.show_creation_context } : {}),
+      ...(Array.isArray(params.selected_context_message_ids)
+        ? {
+          selected_context_message_ids: params.selected_context_message_ids.filter(
+            (item): item is string => typeof item === 'string',
+          ),
+        }
+        : {}),
       ...(typeof params.portrait_rights_confirmed === 'boolean' ? { portrait_rights_confirmed: params.portrait_rights_confirmed } : {}),
     }, requestSignal)
     case 'sticker-packs.subscriptions.list': return await service.stickerPackSubscriptionsList(requestSignal)

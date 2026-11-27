@@ -144,6 +144,14 @@ export class StickerPackService {
         ...(request.description === undefined ? {} : { description: request.description.trim() }),
         ...(request.public_recipe_visible === undefined ? {} : { public_recipe_visible: request.public_recipe_visible }),
         ...(request.public_recipe_prompt === undefined ? {} : { public_recipe_prompt: request.public_recipe_prompt.trim() }),
+        ...(request.show_creation_context === undefined ? {} : { show_creation_context: request.show_creation_context }),
+        ...(request.selected_context_message_ids === undefined
+          ? {}
+          : {
+            selected_context_message_ids: request.selected_context_message_ids
+              .map(id => trimmed(id))
+              .filter(Boolean),
+          }),
         portrait_rights_confirmed: request.portrait_rights_confirmed === true,
       },
       signal,
@@ -160,6 +168,8 @@ export class StickerPackService {
       description?: string
       publicRecipeVisible?: boolean
       publicRecipePrompt?: string
+      showCreationContext?: boolean
+      selectedContextMessageIds?: string[]
       portraitRightsConfirmed?: boolean
     },
     signal?: AbortSignal,
@@ -173,6 +183,10 @@ export class StickerPackService {
         ...(options.description === undefined ? {} : { description: options.description }),
         ...(options.publicRecipeVisible === undefined ? {} : { public_recipe_visible: options.publicRecipeVisible }),
         ...(options.publicRecipePrompt === undefined ? {} : { public_recipe_prompt: options.publicRecipePrompt }),
+        ...(options.showCreationContext === undefined ? {} : { show_creation_context: options.showCreationContext }),
+        ...(options.selectedContextMessageIds === undefined
+          ? {}
+          : { selected_context_message_ids: options.selectedContextMessageIds }),
         ...(options.portraitRightsConfirmed === undefined
           ? {}
           : { portrait_rights_confirmed: options.portraitRightsConfirmed }),

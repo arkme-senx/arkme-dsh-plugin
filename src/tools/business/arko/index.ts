@@ -1,5 +1,7 @@
+// PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端委托云端 Arko 自动透传人类原话候选列表)
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { buildDelegatedCreationSource } from '../../../creation-context.js'
 import type {
   ArkmeArkoAskResult,
   ArkmeArkoCancelResult,
@@ -230,7 +232,7 @@ export function createArkmeArkoSessionToolDefinition(service: ArkmeArkoToolPort)
 export function createArkmeArkoAskToolDefinition(service: ArkmeArkoToolPort): ToolDefinition {
   return defineTool({
     name: 'arkme_arko_ask',
-    description: 'Ask cloud Arko to perform cloud-only Arko capabilities (such as Arko chat themes, Arko scheduled tasks, or when the user explicitly asks to consult cloud Arko). Prefer direct arkme_* tools for routine Arkme operations (arrangements, quick notes, chats, recordings, contacts, bots, calendar, world) instead of delegating through arkme_arko_ask. When session_id is omitted, the request runs in an isolated thread session bound to this desktop session so it never pollutes the user\'s main Arko conversation. When a previous result is waiting_user, continue that same run with session_id and both reply_to fields from next_action. This may trigger remote business effects, so call only after an explicit current human request.',
+    description: 'Ask cloud Arko to perform cloud-only Arko capabilities (such as Sticker Pack Workshop / 表情包工坊, Arko chat themes, Arko scheduled tasks, or when the user explicitly asks to consult cloud Arko). Prefer direct arkme_* tools for routine Arkme operations (arrangements, quick notes, chats, recordings, contacts, bots, calendar, world, local MiniApps, local music) instead of delegating through arkme_arko_ask. When session_id is omitted, the request runs in an isolated thread session bound to this desktop session so it never pollutes the user\'s main Arko conversation, and verbatim user utterances from this desktop session are automatically forwarded as delegated creation context. When a previous result is waiting_user, continue that same run with session_id and both reply_to fields from next_action. This may trigger remote business effects, so call only after an explicit current human request.',
     parameters: {
       text: { type: 'string', description: 'Exact user request; may be empty only with images.' },
       image_file_refs:{type:'array',items:{type:'string'},description:'Ordered opaque image file_refs staged through Arkme Files. Never local paths or URLs; at most 9.'},
@@ -254,6 +256,7 @@ export function createArkmeArkoAskToolDefinition(service: ArkmeArkoToolPort): To
         throw new Error('继续 Arko 任务时必须同时提供 reply_to_run_uid 和 reply_to_assistant_msg_id')
       }
       const scope = dshSessionScope(exec)
+      const delegatedCreationSource = buildDelegatedCreationSource(exec.agent)
       const result = await service.arkoAsk(normalizeText(args.text ?? '',Boolean(args.image_file_refs?.length)), {
         ...(args.image_file_refs?.length ? {imageFileRefs:args.image_file_refs} : {}),
         ...(sessionId === undefined ? {} : { sessionId }),
@@ -263,6 +266,7 @@ export function createArkmeArkoAskToolDefinition(service: ArkmeArkoToolPort): To
         ...(replyToRunUid === '' ? {} : { replyToRunUid }),
         ...(replyToAssistantMsgId === undefined ? {} : { replyToAssistantMsgId }),
         delegated: { ...(scope === undefined ? {} : { scope }), name: '本机协同' },
+        ...(delegatedCreationSource === undefined ? {} : { delegatedCreationSource }),
         signal: exec.signal,
       })
       return JSON.stringify(arkoSummary(result), undefined, 2)
