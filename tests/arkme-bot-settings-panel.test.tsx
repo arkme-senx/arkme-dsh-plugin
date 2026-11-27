@@ -172,4 +172,67 @@ describe('ArkmeBotSettingsPanel owner-neutral notification operations', () => {
       await Promise.resolve()
     })
   })
+
+  it('mutually excludes mute updates and bot deletion while either operation is active', async () => {
+    let completeMute: ((value: unknown) => void) | undefined
+    mocks.callArkme.mockImplementation((operation: string) => {
+      if (operation === 'bots.manage.profile') return Promise.resolve(profile)
+      if (operation === 'bots.private-chat.notification.status') return Promise.resolve({ muted: false })
+      if (operation === 'bots.private-chat.notification.update') {
+        return new Promise(resolve => { completeMute = resolve })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeBotSettingsPanel bot={bot} onClose={() => undefined} onUpdated={() => undefined} onDeleted={() => undefined} />)
+      await Promise.resolve()
+    })
+
+    const notificationSwitch = renderer!.root.findAllByProps({ role: 'switch' })[0]!
+    const deleteTrigger = () => renderer!.root.findAllByProps({ type: 'button', 'data-arkme-feedback': 'danger' })[0]!
+
+    await act(async () => { notificationSwitch.props.onClick(); await Promise.resolve() })
+    expect(deleteTrigger().props.disabled).toBe(true)
+    await act(async () => { deleteTrigger().props.onClick() })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-confirm-dialog': 'true' })).toHaveLength(0)
+
+    await act(async () => { completeMute?.({ muted: true }); await Promise.resolve() })
+    expect(deleteTrigger().props.disabled).toBe(false)
+
+    await act(async () => { deleteTrigger().props.onClick() })
+    const switchAfterOpen = renderer!.root.findAllByProps({ role: 'switch' })[0]!
+    expect(switchAfterOpen.props.disabled).toBe(true)
+    await act(async () => { switchAfterOpen.props.onClick(); await Promise.resolve() })
+    expect(mocks.callArkme.mock.calls.filter(call => call[0] === 'bots.private-chat.notification.update')).toHaveLength(1)
+  })
+
+  it('propagates confirmed deletion even if the settings panel unmounts while the delete request is in flight', async () => {
+    let resolveDelete: (() => void) | undefined
+    const onDeleted = vi.fn()
+    mocks.callArkme.mockImplementation((operation: string) => {
+      if (operation === 'bots.manage.profile') return Promise.resolve(profile)
+      if (operation === 'bots.private-chat.notification.status') return Promise.resolve({ muted: false })
+      if (operation === 'bots.manage.delete') {
+        return new Promise<void>(resolve => { resolveDelete = resolve })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeBotSettingsPanel bot={bot} onClose={() => undefined} onUpdated={() => undefined} onDeleted={onDeleted} />)
+      await Promise.resolve()
+    })
+
+    const deleteTrigger = renderer!.root.findAllByProps({ type: 'button', 'data-arkme-feedback': 'danger' })[0]!
+    await act(async () => { deleteTrigger.props.onClick() })
+    const dialog = renderer!.root.findByProps({ 'data-arkme-confirm-dialog': 'true' })
+    await act(async () => { dialog.findByProps({ type: 'text' }).props.onChange({ target: { value: 'Chat Bot' } }) })
+    const confirmButton = dialog.findAllByType('button').find(button => button.props['data-arkme-feedback'] === 'primary')!
+
+    await act(async () => { confirmButton.props.onClick(); await Promise.resolve() })
+    await act(async () => { renderer?.unmount() })
+    renderer = undefined
+
+    await act(async () => { resolveDelete?.(); await Promise.resolve() })
+    expect(onDeleted).toHaveBeenCalledTimes(1)
+  })
 })

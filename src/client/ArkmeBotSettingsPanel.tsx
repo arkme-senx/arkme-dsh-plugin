@@ -153,7 +153,7 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
   const deleting = busy === '删除中…'
 
   const openDeleteConfirm = () => {
-    if (busy !== '') return
+    if (busy !== '' || notificationLoading || notificationInFlightRef.current) return
     setDeleteConfirmName(''); setDeleteError(''); setError('')
     setDeleteConfirmOpen(true)
   }
@@ -164,19 +164,22 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
   }
 
   const confirmDeleteBot = async () => {
-    if (busy !== '' || deleteInFlightRef.current || !deleteNameMatches) return
+    if (busy !== '' || deleteInFlightRef.current || notificationLoading || notificationInFlightRef.current || !deleteNameMatches) return
     const targetBotRef = bot.botRef
     const confirmationName = deleteConfirmName.trim()
     deleteInFlightRef.current = true
     setBusy('删除中…'); setError(''); setDeleteError('')
     try {
       await callArkme<void>('bots.manage.delete', { botRef: targetBotRef, confirmationName })
-      if (!mountedRef.current || activeBotRefRef.current !== targetBotRef) return
-      setDeleteConfirmOpen(false); setDeleteConfirmName('')
+      if (mountedRef.current && activeBotRefRef.current === targetBotRef) {
+        setDeleteConfirmOpen(false); setDeleteConfirmName('')
+      }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('arkme-bot-deleted', { detail: { botRef: targetBotRef } }))
       }
-      onDeleted()
+      if (activeBotRefRef.current === targetBotRef) {
+        onDeleted()
+      }
     } catch (caught) {
       if (mountedRef.current && activeBotRefRef.current === targetBotRef) {
         setDeleteError(errorMessage(caught))
@@ -188,16 +191,22 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
   }
 
   const updateMuted = async (nextMuted: boolean) => {
-    if (notificationInFlightRef.current) return
+    if (notificationInFlightRef.current || busy !== '' || deleteInFlightRef.current || deleteConfirmOpen) return
+    const targetBotRef = bot.botRef
     notificationInFlightRef.current = true
     setNotificationLoading(true); setError('')
     try {
-      const value = await callArkme<ArkmeBotNotificationPreference>('bots.private-chat.notification.update', { botRef: bot.botRef, muted: nextMuted })
+      const value = await callArkme<ArkmeBotNotificationPreference>('bots.private-chat.notification.update', { botRef: targetBotRef, muted: nextMuted })
+      if (!mountedRef.current || activeBotRefRef.current !== targetBotRef || deleteInFlightRef.current) return
       setMuted(value.muted)
       onUpdated({ ...bot, ...projectArkmeChatAttentionFromMuted(bot.unreadCount ?? 0, value.muted) })
-    } catch (caught) { setError(errorMessage(caught)) } finally {
+    } catch (caught) {
+      if (mountedRef.current && activeBotRefRef.current === targetBotRef) {
+        setError(errorMessage(caught))
+      }
+    } finally {
       notificationInFlightRef.current = false
-      setNotificationLoading(false)
+      if (mountedRef.current) setNotificationLoading(false)
     }
   }
 
@@ -230,9 +239,9 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
             </button>
             <div style={styles.summaryText}><div style={styles.nameLine}><h3 style={styles.summaryName}>{profile.name}</h3><button data-arkme-feedback="neutral" type="button" aria-label={tr("编辑 Bot 资料")} title={tr("编辑 Bot 资料")} style={styles.titleEdit} onClick={() => { setDetail('profile') }}><PencilSimpleIcon size={14} weight="bold" /></button></div>{profile.description !== '' && <p style={styles.meta}>{profile.description}</p>}</div>
           </div></section>
-          <section style={styles.section}><div style={{ ...styles.row, borderBottom: `1px solid ${arkmeTheme.borderSoft}` }}><span style={styles.rowTitle}>{tr("消息免打扰")}</span><Toggle checked={muted} disabled={disabled || notificationLoading} onChange={value => { void updateMuted(value) }} /></div></section>
+          <section style={styles.section}><div style={{ ...styles.row, borderBottom: `1px solid ${arkmeTheme.borderSoft}` }}><span style={styles.rowTitle}>{tr("消息免打扰")}</span><Toggle checked={muted} disabled={disabled || notificationLoading || deleteConfirmOpen} onChange={value => { void updateMuted(value) }} /></div></section>
           <section style={styles.section}><button data-arkme-feedback="neutral" type="button" style={styles.rowButton} onClick={() => { setDetail('connection') }}><span style={styles.rowMain}><span style={styles.rowTitle}>{tr("接入方式")}</span><span style={styles.rowValue}>{profile.provider === 'openclaw' ? 'OpenClaw' : 'Webhook'}</span></span><CaretRight size={15} color={arkmeTheme.tertiary} aria-hidden /></button><button data-arkme-feedback="neutral" type="button" style={styles.rowButton} onClick={() => { setDetail('connection') }}><span style={styles.rowMain}><span style={styles.rowTitle}>{tr("连接信息")}</span></span><CaretRight size={15} color={arkmeTheme.tertiary} aria-hidden /></button>{profile.provider === 'webhook' && <button data-arkme-feedback="neutral" type="button" style={styles.rowButton} onClick={() => { setDetail('security') }}><span style={styles.rowMain}><span style={styles.rowTitle}>{tr("安全设置")}</span></span><CaretRight size={15} color={arkmeTheme.tertiary} aria-hidden /></button>}<button data-arkme-feedback="neutral" type="button" style={styles.rowButton} onClick={() => { setDetail('groups') }}><span style={styles.rowMain}><span style={styles.rowTitle}>{tr("已加入群聊")}</span><span style={styles.rowValue}>{profile.joinedGroups.length === 0 ? '未加入群聊' : tr("{v0} 个", { v0: String(profile.joinedGroups.length) })}</span></span><CaretRight size={15} color={arkmeTheme.tertiary} aria-hidden /></button></section>
-          <section style={styles.section}><button data-arkme-feedback="danger" type="button" style={styles.danger} disabled={disabled} onClick={openDeleteConfirm}><span>{tr("删除 Bot")}</span><CaretRight size={15} aria-hidden /></button></section></>}
+          <section style={styles.section}><button data-arkme-feedback="danger" type="button" style={styles.danger} disabled={disabled || notificationLoading} onClick={openDeleteConfirm}><span>{tr("删除 Bot")}</span><CaretRight size={15} aria-hidden /></button></section></>}
           {detail === 'profile' && <><section><input ref={avatarInputRef} type="file" accept=".png,.jpg,.jpeg,.webp,.heic,image/png,image/jpeg,image/webp,image/heic,image/heif" style={styles.hidden} onChange={event => { chooseAvatar(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} /><label style={styles.field}><span style={styles.label}>{tr("名称")}</span><input style={styles.input} value={name} maxLength={50} disabled={disabled} onChange={event => { setName(event.target.value) }} /></label><label style={styles.field}><span style={styles.label}>{tr("简介（可选）")}</span><textarea style={styles.textarea} value={description} maxLength={200} disabled={disabled} onChange={event => { setDescription(event.target.value) }} /></label><button data-arkme-feedback="neutral" type="button" style={{ ...styles.action, marginTop: 12 }} disabled={disabled} onClick={() => { avatarInputRef.current?.click() }}>{tr("更换头像")}</button></section><button data-arkme-feedback="primary" type="button" style={{ ...styles.primary, ...(disabled ? { opacity: .5, cursor: 'default' } : {}) }} disabled={disabled} onClick={() => { void save() }}>{busy === '' ? tr("保存") : busy}</button></>}
           {detail === 'security' && profile.provider === 'webhook' && <><section>
             <div style={styles.row}><span>{tr("启用关键词校验")}</span><Toggle checked={keywordEnabled} disabled={disabled} onChange={setKeywordEnabled} /></div>
