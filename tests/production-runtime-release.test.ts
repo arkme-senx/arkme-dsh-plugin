@@ -48,6 +48,10 @@ async function fixture() {
 }
 
 async function validateRelease(project: Awaited<ReturnType<typeof fixture>>, env = {}) {
+  // Model checkout's authenticated full-history fetch, then remove remote access.
+  // Validation must succeed without credentials or any further network requests.
+  await git(project.checkout, 'fetch', 'origin', 'master')
+  await git(project.checkout, 'remote', 'set-url', 'origin', join(project.root, 'unavailable-private.git'))
   const definition = await workflow('publish-production-runtime.yml')
   const step = definition.jobs['publish-runtime'].steps.find((step: { name?: string }) => /验证.*版本与提交/.test(step.name ?? ''))
   return exec('bash', ['-eo', 'pipefail', '-c', step.run], {
