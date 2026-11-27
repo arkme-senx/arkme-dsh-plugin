@@ -173,10 +173,24 @@ function sanitizePlatform(raw: unknown): ModelHubPlatform | undefined {
   }
 }
 
+const VALID_BILLING_SOURCES = new Set<string>([
+  'official_points',
+  'official',
+  'official_quota',
+  'official_managed_infra',
+  'on_device',
+  'user_platform_key',
+  'user_custom_key',
+])
+
 function sanitizeChannel(raw: unknown): ModelHubChannelView | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const item = raw as Record<string, unknown>
-  if (typeof item.platform !== 'string' || typeof item.route !== 'string') return undefined
+  if (typeof item.platform !== 'string') return undefined
+  const route = typeof item.route === 'string' ? item.route : ''
+  const billingSource = typeof item.billing_source === 'string' && VALID_BILLING_SOURCES.has(item.billing_source)
+    ? item.billing_source as ModelHubChannelView['billing_source']
+    : 'user_platform_key'
   const lifecycle = sanitizeLifecycle(item.lifecycle)
   return {
     platform: item.platform,
@@ -189,13 +203,10 @@ function sanitizeChannel(raw: unknown): ModelHubChannelView | undefined {
     official_points_enabled: item.official_points_enabled === true,
     official_status: item.official_status === 'available' ? 'available' : 'coming_soon',
     ...(typeof item.pricing_hint === 'string' && item.pricing_hint !== '' ? { pricing_hint: item.pricing_hint } : {}),
-    route: item.route,
+    route,
     available: item.available === true,
-    billing_source: item.billing_source === 'official_points'
-      ? 'official_points'
-      : item.billing_source === 'user_custom_key'
-        ? 'user_custom_key'
-        : 'user_platform_key',
+    ...(item.read_only === true ? { read_only: true } : {}),
+    billing_source: billingSource,
     ...(typeof item.priority_rank === 'number' && Number.isFinite(item.priority_rank) ? { priority_rank: item.priority_rank } : {}),
     ...(typeof item.display_label === 'string' && item.display_label !== '' ? { display_label: item.display_label } : {}),
     ...(lifecycle !== undefined ? { lifecycle } : {}),
@@ -210,6 +221,7 @@ function sanitizeModel(raw: unknown): ModelHubModel | undefined {
     ? item.channels_view.map(sanitizeChannel).filter((v): v is ModelHubChannelView => v !== undefined)
     : []
   const lifecycle = sanitizeLifecycle(item.lifecycle)
+  const usedByScenes = cleanStringArray(item.used_by_scenes, 24)
   return {
     canonical_id: item.canonical_id,
     display_name: item.display_name,
@@ -220,6 +232,9 @@ function sanitizeModel(raw: unknown): ModelHubModel | undefined {
     capability_tags: cleanStringArray(item.capability_tags, 32),
     input_modalities: cleanStringArray(item.input_modalities, 16),
     output_modalities: cleanStringArray(item.output_modalities, 16),
+    ...(usedByScenes.length > 0 ? { used_by_scenes: usedByScenes } : {}),
+    ...(typeof item.deployment_mode === 'string' && item.deployment_mode !== '' ? { deployment_mode: item.deployment_mode } : {}),
+    ...(item.read_only_transparency === true ? { read_only_transparency: true } : {}),
     ...(typeof item.context_tokens === 'number' && Number.isFinite(item.context_tokens) ? { context_tokens: item.context_tokens } : {}),
     ...(typeof item.max_output_tokens === 'number' && Number.isFinite(item.max_output_tokens) ? { max_output_tokens: item.max_output_tokens } : {}),
     ...(typeof item.max_duration_sec === 'number' && Number.isFinite(item.max_duration_sec) ? { max_duration_sec: item.max_duration_sec } : {}),

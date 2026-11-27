@@ -29,9 +29,17 @@ import {
   MODEL_HUB_DEFAULT_SLOTS,
   defaultDriverForCategoryPlatform,
   inferModelHubPlatformRegionFromKey,
+  modelHubAvailableChannels,
+  modelHubChannelSupportsDshChat,
   modelHubDeprecationLabel,
+  modelHubHasOfficialPoints,
   modelHubIsNew,
+  modelHubModelMatchesSlot,
   modelHubPlatformRegionLabel,
+  modelHubPreferredRoute,
+  modelHubPrimaryOfficialBadgeLabel,
+  modelHubSlotForModel,
+  modelHubVisibleAvailableChannels,
   type CatalogQueryResponse,
 } from '../src/model-hub.js'
 
@@ -666,6 +674,7 @@ it('matches Go backend enum constants for categories, capability slots, custom p
     'video_gen',
     'speech',
     'music_gen',
+    'system_infra',
   ])
   expect(MODEL_HUB_DEFAULT_SLOTS.map(s => [s.key, s.category])).toEqual([
     ['slot.chat.main', 'text'],
@@ -690,4 +699,133 @@ it('matches Go backend enum constants for categories, capability slots, custom p
   expect(defaultDriverForCategoryPlatform('speech', 'tencent-tokenhub')).toBe('tokenhub_audio_sync')
   expect(defaultDriverForCategoryPlatform('image_gen', 'custom-openai')).toBe('openai_media_compat')
   expect(defaultDriverForCategoryPlatform('speech', 'custom-openai')).toBe('openai_media_compat')
+})
+
+it('preserves transparency metadata, empty-route read-only channels, and all official billing sources while excluding read-only models from slots and DSH chat', async () => {
+  const f = createServiceFixture()
+  const base = makeCatalog()
+  f.post.mockResolvedValueOnce({
+    ...base,
+    categories: [...MODEL_HUB_DEFAULT_CATEGORIES],
+    models: [
+      ...base.models,
+      {
+        canonical_id: 'qwen3-tts-instruct-flash',
+        display_name: '通义千问 3-TTS 风格朗读',
+        vendor: '阿里通义',
+        summary: '系统默认朗读模型',
+        primary_category: 'speech',
+        categories: ['speech'],
+        capability_tags: ['tts'],
+        input_modalities: ['text'],
+        output_modalities: ['audio'],
+        used_by_scenes: ['Arko 对话朗读默认引擎'],
+        deployment_mode: 'cloud_api',
+        available: true,
+        official_available: true,
+        channels_view: [
+          {
+            platform: 'official',
+            upstream_model: 'qwen3-tts-instruct-flash',
+            driver: 'dashscope_multimodal_gen',
+            official_points_enabled: false,
+            official_status: 'available',
+            pricing_hint: '系统内置官方朗读 · 免配置 Key · 不扣积分',
+            route: 'official/qwen3-tts-instruct-flash',
+            available: true,
+            billing_source: 'official',
+            priority_rank: 1,
+            display_label: '即我官方 · 默认免费',
+          },
+        ],
+      },
+      {
+        canonical_id: 'volcengine-saasr',
+        display_name: '火山豆包录音文件识别 2.0',
+        vendor: '火山引擎豆包语音',
+        summary: '长音频转写引擎',
+        primary_category: 'speech',
+        categories: ['speech'],
+        capability_tags: ['asr'],
+        input_modalities: ['audio'],
+        output_modalities: ['text'],
+        used_by_scenes: ['录音文件转写'],
+        deployment_mode: 'cloud_api',
+        read_only_transparency: true,
+        available: true,
+        official_available: true,
+        channels_view: [
+          {
+            platform: 'volcengine-speech',
+            upstream_model: 'bigmodel-saasr',
+            driver: 'volc_saasr',
+            official_points_enabled: false,
+            official_status: 'available',
+            pricing_hint: '按录制/转写会员时长权益计费 · 免配置 Key',
+            available: true,
+            read_only: true,
+            billing_source: 'official_quota',
+            display_label: '即我官方 · 时长权益',
+          },
+        ],
+      },
+      {
+        canonical_id: 'selfhosted-voiceprint',
+        display_name: '自托管声纹识别与分离',
+        vendor: '即我自托管',
+        summary: '多说话人分离与声纹聚类',
+        primary_category: 'system_infra',
+        categories: ['system_infra'],
+        capability_tags: ['voiceprint', 'diarization'],
+        input_modalities: ['audio'],
+        output_modalities: ['text'],
+        used_by_scenes: ['录音说话人分离'],
+        deployment_mode: 'self_hosted',
+        read_only_transparency: true,
+        available: true,
+        official_available: true,
+        channels_view: [
+          {
+            platform: 'jotmo-self-hosted',
+            upstream_model: 'campp-3dspeaker',
+            driver: 'self_hosted_voiceprint',
+            official_points_enabled: false,
+            official_status: 'available',
+            available: true,
+            read_only: true,
+            billing_source: 'official_managed_infra',
+            display_label: '系统内置 · 免费',
+          },
+        ],
+      },
+    ],
+  } as never)
+
+  const catalog = await f.service.catalog('production:11')
+  const tts = catalog.models.find(m => m.canonical_id === 'qwen3-tts-instruct-flash')!
+  expect(tts.used_by_scenes).toEqual(['Arko 对话朗读默认引擎'])
+  expect(tts.channels_view[0]?.billing_source).toBe('official')
+  expect(modelHubHasOfficialPoints(tts)).toBe(true)
+  expect(modelHubPrimaryOfficialBadgeLabel(tts)).toBe('即我官方 · 免费')
+  expect(modelHubPreferredRoute(tts)).toBe('official/qwen3-tts-instruct-flash')
+
+  const saasr = catalog.models.find(m => m.canonical_id === 'volcengine-saasr')!
+  expect(saasr.read_only_transparency).toBe(true)
+  expect(saasr.channels_view).toHaveLength(1)
+  expect(saasr.channels_view[0]?.billing_source).toBe('official_quota')
+  expect(saasr.channels_view[0]?.read_only).toBe(true)
+  expect(saasr.channels_view[0]?.route).toBe('')
+  expect(modelHubPrimaryOfficialBadgeLabel(saasr)).toBe('即我官方 · 时长权益')
+  expect(modelHubAvailableChannels(saasr)).toHaveLength(0)
+  expect(modelHubVisibleAvailableChannels(saasr)).toHaveLength(1)
+  expect(modelHubPreferredRoute(saasr)).toBeUndefined()
+  const asrSlot = MODEL_HUB_DEFAULT_SLOTS.find(s => s.key === 'slot.speech.asr')!
+  expect(modelHubModelMatchesSlot(saasr, asrSlot)).toBe(false)
+  expect(modelHubSlotForModel(saasr, MODEL_HUB_DEFAULT_SLOTS, 'speech')).toBeUndefined()
+
+  const vp = catalog.models.find(m => m.canonical_id === 'selfhosted-voiceprint')!
+  expect(vp.deployment_mode).toBe('self_hosted')
+  expect(vp.channels_view[0]?.billing_source).toBe('official_managed_infra')
+  expect(modelHubPrimaryOfficialBadgeLabel(vp)).toBe('系统内置 · 免费')
+  expect(modelHubChannelSupportsDshChat(vp, vp.channels_view[0]!)).toBe(false)
 })

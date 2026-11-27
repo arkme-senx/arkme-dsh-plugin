@@ -368,8 +368,8 @@ it('filters across 6 categories, sets slot defaults, smart-identifies keys in mo
   const slotSelects = host.querySelectorAll('.arkme-model-hub-slots select')
   expect(slotSelects).toHaveLength(9)
 
-  // Official points badge rendered natively on DeepSeek V3 card; 官方积分 filter hides locked non-official qwen-max
-  const officialFilter = [...host.querySelectorAll<HTMLButtonElement>('.arkme-model-hub-filters button')].find(b => b.textContent === '官方积分')!
+  // Official points badge rendered natively on DeepSeek V3 card; 即我官方 filter hides locked non-official qwen-max
+  const officialFilter = [...host.querySelectorAll<HTMLButtonElement>('.arkme-model-hub-filters button')].find(b => b.textContent === '即我官方')!
   await act(async () => officialFilter.click())
   expect(host.querySelector('[data-canonical-id="deepseek-v3"]')?.textContent).toContain('即我官方 · 积分')
   expect(host.querySelector('[data-canonical-id="qwen-max"]')).toBeNull()
@@ -1195,4 +1195,216 @@ it('rejects stale Quick Try media-card refresh updates after closing and opening
   })
   expect(dialogB.querySelector('img')?.getAttribute('src')).toBe('https://oss.example/model-b.png')
   expect(dialogB.textContent).not.toContain('混元生图 3.5')
+})
+
+it('renders system_infra category, differentiated official badges, used_by_scenes, and read-only detail without API Key or slot binding', async () => {
+  const catalog = makeCatalog({
+    categories: [
+      ...makeCatalog().categories,
+      { key: 'system_infra', label: '系统内置引擎', description: '语义向量、声纹与审核', sort_order: 70 },
+    ],
+  })
+  catalog.models.push(
+    {
+      canonical_id: 'qwen3-tts-instruct-flash',
+      display_name: '通义千问 3-TTS 风格朗读',
+      vendor: '阿里通义',
+      summary: '系统默认语音朗读',
+      primary_category: 'speech',
+      categories: ['speech'],
+      capability_tags: ['tts'],
+      input_modalities: ['text'],
+      output_modalities: ['audio'],
+      used_by_scenes: ['Arko 对话朗读默认引擎'],
+      available: true,
+      official_available: true,
+      official_pricing_hint: '系统内置官方朗读 · 免配置 Key · 不扣积分',
+      active_route: 'official/qwen3-tts-instruct-flash',
+      channels_view: [
+        {
+          platform: 'official',
+          upstream_model: 'qwen3-tts-instruct-flash',
+          driver: 'dashscope_multimodal_gen',
+          official_points_enabled: false,
+          official_status: 'available',
+          pricing_hint: '系统内置官方朗读 · 免配置 Key · 不扣积分',
+          route: 'official/qwen3-tts-instruct-flash',
+          available: true,
+          billing_source: 'official',
+          priority_rank: 1,
+          display_label: '即我官方 · 默认免费',
+        },
+      ],
+    },
+    {
+      canonical_id: 'volcengine-saasr',
+      display_name: '火山豆包录音文件识别 2.0',
+      vendor: '火山引擎豆包语音',
+      summary: '长音频转写引擎',
+      primary_category: 'speech',
+      categories: ['speech'],
+      capability_tags: ['asr'],
+      input_modalities: ['audio'],
+      output_modalities: ['text'],
+      used_by_scenes: ['录音文件转写', '多语种会议纪要转写'],
+      deployment_mode: 'cloud_api',
+      read_only_transparency: true,
+      available: true,
+      official_available: true,
+      channels_view: [
+        {
+          platform: 'volcengine-speech',
+          upstream_model: 'bigmodel-saasr',
+          driver: 'volc_saasr',
+          official_points_enabled: false,
+          official_status: 'available',
+          pricing_hint: '按录制/转写会员时长权益计费 · 免配置 Key',
+          route: '',
+          available: true,
+          read_only: true,
+          billing_source: 'official_quota',
+          display_label: '即我官方 · 时长权益',
+        },
+      ],
+    },
+    {
+      canonical_id: 'selfhosted-voiceprint',
+      display_name: '自托管声纹识别与分离',
+      vendor: '即我自托管',
+      summary: '声纹分离与多说话人聚类',
+      primary_category: 'system_infra',
+      categories: ['system_infra'],
+      capability_tags: ['voiceprint', 'diarization'],
+      input_modalities: ['audio'],
+      output_modalities: ['text'],
+      used_by_scenes: ['录音说话人分离'],
+      deployment_mode: 'self_hosted',
+      read_only_transparency: true,
+      available: true,
+      official_available: true,
+      channels_view: [
+        {
+          platform: 'jotmo-self-hosted',
+          upstream_model: 'campp-3dspeaker',
+          driver: 'self_hosted_voiceprint',
+          official_points_enabled: false,
+          official_status: 'available',
+          route: '',
+          available: true,
+          read_only: true,
+          billing_source: 'official_managed_infra',
+          display_label: '系统内置 · 免费',
+        },
+      ],
+    },
+  )
+
+  mocks.call.mockImplementation(async (method: string) => {
+    if (method === 'models.hub.catalog') return catalog
+    return catalog
+  })
+
+  await act(async () => root.render(<ModelHubPanel scope="prod:11" />))
+  expect(host.querySelectorAll('[role="tab"]')).toHaveLength(7)
+
+  // Switch to 语音模型 tab: check free official TTS badge & read-only quota ASR card
+  const speechTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.includes('语音模型'))!
+  await act(async () => speechTab.click())
+
+  const ttsCard = host.querySelector<HTMLElement>('[data-canonical-id="qwen3-tts-instruct-flash"]')!
+  expect(ttsCard.textContent).toContain('即我官方 · 免费')
+  expect(ttsCard.textContent).toContain('平台在用：Arko 对话朗读默认引擎')
+  expect(ttsCard.textContent).toContain('设为默认')
+
+  const asrCard = host.querySelector<HTMLElement>('[data-canonical-id="volcengine-saasr"]')!
+  expect(asrCard.textContent).toContain('即我官方 · 时长权益')
+  expect(asrCard.textContent).toContain('平台在用：录音文件转写、多语种会议纪要转写')
+  expect(asrCard.textContent).toContain('查看说明')
+  expect(asrCard.textContent).not.toContain('输入 API Key')
+  expect(asrCard.textContent).not.toContain('快速试用')
+  expect(asrCard.textContent).not.toContain('设为默认')
+
+  // ASR slot selector MUST NOT include read-only volcengine-saasr
+  const asrSelect = host.querySelector<HTMLSelectElement>('select[aria-label="语音识别"]')!
+  expect([...asrSelect.options].some(opt => opt.textContent?.includes('火山豆包录音文件识别'))).toBe(false)
+
+  // Open read-only ASR detail modal -> shows used_by_scenes, 平台内置 badge, no Smart API Key form
+  const viewInfoBtn = [...asrCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '查看说明')!
+  await act(async () => viewInfoBtn.click())
+  const asrDetail = host.querySelector<HTMLElement>('[data-model-detail-modal="volcengine-saasr"]')!
+  expect(asrDetail.querySelector('[data-detail-used-by-scenes]')?.textContent).toContain('录音文件转写')
+  expect(asrDetail.textContent).toContain('按时长权益计费')
+  expect(asrDetail.textContent).toContain('平台内置')
+  expect(asrDetail.querySelector('[data-detail-readonly-note]')).not.toBeNull()
+  expect(asrDetail.querySelector('.arkme-model-hub-smart-key-box')).toBeNull()
+  const closeAsrBtn = [...asrDetail.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '完成')!
+  await act(async () => closeAsrBtn.click())
+
+  // Switch to 系统内置引擎 tab & verify search by used_by_scenes
+  const infraTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.includes('系统内置引擎'))!
+  await act(async () => infraTab.click())
+  const vpCard = host.querySelector<HTMLElement>('[data-canonical-id="selfhosted-voiceprint"]')!
+  expect(vpCard.textContent).toContain('系统内置 · 免费')
+  expect(vpCard.textContent).toContain('查看说明')
+
+  // Open Custom Model modal while on system_infra tab -> category defaults away from system_infra & excludes it
+  const moreBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-more]')!
+  await act(async () => moreBtn.click())
+  const customMenuBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-menu-custom]')!
+  await act(async () => customMenuBtn.click())
+  const addCustomBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('添加自定义模型'))!
+  await act(async () => addCustomBtn.click())
+  const catOptions = [...host.querySelectorAll<HTMLOptionElement>('[role="dialog"] select option')].map(o => o.value)
+  expect(catOptions).not.toContain('system_infra')
+})
+
+it('hides channel reorder controls when model-level read_only_transparency is set even if channels carry non-empty routes', async () => {
+  const catalog = makeCatalog()
+  catalog.models.push({
+    canonical_id: 'readonly-dual-route',
+    display_name: '只读双渠道测试模型',
+    vendor: '即我内置',
+    summary: '模型级只读边界测试',
+    primary_category: 'text',
+    categories: ['text'],
+    capability_tags: ['chat'],
+    input_modalities: ['text'],
+    output_modalities: ['text'],
+    read_only_transparency: true,
+    available: true,
+    official_available: true,
+    channels_view: [
+      {
+        platform: 'official',
+        upstream_model: 'readonly-a',
+        driver: 'openai_chat_compat',
+        official_points_enabled: false,
+        official_status: 'available',
+        route: 'official/readonly-a',
+        available: true,
+        billing_source: 'official_managed_infra',
+      },
+      {
+        platform: 'tencent-tokenhub',
+        upstream_model: 'readonly-b',
+        driver: 'openai_chat_compat',
+        official_points_enabled: false,
+        official_status: 'available',
+        route: 'platform-key/tencent-tokenhub/readonly-b',
+        available: true,
+        billing_source: 'user_platform_key',
+      },
+    ],
+  })
+  mocks.call.mockImplementation(async (method: string) => (method === 'models.hub.catalog' ? catalog : catalog))
+
+  await act(async () => root.render(<ModelHubPanel scope="prod:11" />))
+  const card = host.querySelector<HTMLElement>('[data-canonical-id="readonly-dual-route"]')!
+  const viewBtn = [...card.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '查看说明')!
+  await act(async () => viewBtn.click())
+
+  const detail = host.querySelector<HTMLElement>('[data-model-detail-modal="readonly-dual-route"]')!
+  expect(detail.textContent).not.toContain('设为首选')
+  expect(detail.textContent).not.toContain('首选扣减')
+  expect(detail.textContent).toContain('平台内置')
 })

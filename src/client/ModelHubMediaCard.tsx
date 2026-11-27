@@ -130,6 +130,10 @@ function extractMediaOutputs(job: ModelHubMediaJob | undefined): {
 
 function billingLabel(billingSource: string | undefined, platform: string | undefined): string {
   if (billingSource === 'official_points') return tr('即我官方积分')
+  if (billingSource === 'official') return tr('即我官方免费')
+  if (billingSource === 'official_quota') return tr('即我官方时长权益')
+  if (billingSource === 'official_managed_infra') return tr('系统内置免费')
+  if (billingSource === 'on_device') return tr('端侧本地')
   if (billingSource === 'user_platform_key') {
     const plat = platform ? MODEL_HUB_PLATFORM_LABELS[platform] ?? platform : ''
     return plat ? `${tr('自有 API')} · ${plat}` : tr('自有平台 API')

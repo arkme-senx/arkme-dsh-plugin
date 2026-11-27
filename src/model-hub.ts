@@ -86,6 +86,15 @@ export interface ModelHubPlatform {
   unlocked_model_count: number
 }
 
+export type ModelHubBillingSource =
+  | 'official_points'
+  | 'official'
+  | 'official_quota'
+  | 'official_managed_infra'
+  | 'on_device'
+  | 'user_platform_key'
+  | 'user_custom_key'
+
 export interface ModelHubChannelView {
   platform: string
   upstream_model: string
@@ -99,7 +108,8 @@ export interface ModelHubChannelView {
   pricing_hint?: string
   route: string
   available: boolean
-  billing_source: 'official_points' | 'user_platform_key' | 'user_custom_key'
+  read_only?: boolean
+  billing_source: ModelHubBillingSource
   priority_rank?: number
   display_label?: string
   lifecycle?: ModelHubLifecycleInfo
@@ -115,6 +125,9 @@ export interface ModelHubModel {
   capability_tags: string[]
   input_modalities: string[]
   output_modalities: string[]
+  used_by_scenes?: string[]
+  deployment_mode?: string
+  read_only_transparency?: boolean
   context_tokens?: number
   max_output_tokens?: number
   max_duration_sec?: number
@@ -406,8 +419,9 @@ export const MODEL_HUB_DEFAULT_CATEGORIES: readonly ModelHubCategory[] = [
   { key: 'multimodal_understand', label: '多模态理解', description: '图片、视频、音频与文档综合理解', sort_order: 20 },
   { key: 'image_gen', label: '图片生成', description: '文生图、图生图与视觉创作', sort_order: 30 },
   { key: 'video_gen', label: '视频生成', description: '文生视频、首尾帧生视频与音画同出', sort_order: 40 },
-  { key: 'speech', label: '语音模型', description: '语音合成（TTS）与语音识别（ASR）', sort_order: 50 },
+  { key: 'speech', label: '语音模型', description: '语音合成（TTS）、语音识别（ASR）与声纹复刻', sort_order: 50 },
   { key: 'music_gen', label: '音乐生成', description: '作词作曲、人声歌曲与配乐生成', sort_order: 60 },
+  { key: 'system_infra', label: '系统内置引擎', description: '语义向量检索、声纹分离、内容安全审核与端侧本地能力', sort_order: 70 },
 ]
 
 export const MODEL_HUB_DEFAULT_SLOTS: readonly ModelHubSlot[] = [
@@ -428,6 +442,12 @@ export const MODEL_HUB_PLATFORM_LABELS: Record<string, string> = {
   'volcengine-ark': '火山方舟',
   'meituan-longcat': '美团 LongCat',
   'xiaomi-mimo': '小米 MiMo',
+  'deepseek': 'DeepSeek 官方直连',
+  'volcengine-speech': '火山豆包语音',
+  'tencent-trtc': '腾讯云 TRTC',
+  'jotmo-self-hosted': '即我自托管 GPU',
+  'aliyun-green': '阿里云绿网',
+  'apple-on-device': 'Apple 端侧本地',
   'custom-openai': '自定义 OpenAI 兼容端点',
 }
 
@@ -535,7 +555,51 @@ function normalizedTagSet(tags: readonly string[] | undefined): Set<string> {
   return new Set((tags ?? []).map(tag => tag.trim().toLowerCase()).filter(Boolean))
 }
 
+export function modelHubChannelIsOfficial(channel: ModelHubChannelView): boolean {
+  return channel.platform === 'official'
+    || channel.billing_source === 'official_points'
+    || channel.billing_source === 'official'
+    || channel.billing_source === 'official_quota'
+    || channel.billing_source === 'official_managed_infra'
+    || channel.billing_source === 'on_device'
+}
+
+export function modelHubChannelIsExecutable(channel: ModelHubChannelView): boolean {
+  return channel.available && channel.read_only !== true && Boolean(channel.route)
+}
+
+export function modelHubOfficialBadgeLabel(channel: ModelHubChannelView): string | undefined {
+  if (!modelHubChannelIsOfficial(channel) || !channel.available || channel.official_status === 'coming_soon') {
+    return undefined
+  }
+  switch (channel.billing_source) {
+    case 'on_device':
+      return '端侧本地 · 免费'
+    case 'official_managed_infra':
+      return '系统内置 · 免费'
+    case 'official_quota':
+      return '即我官方 · 时长权益'
+    case 'official':
+      return '即我官方 · 免费'
+    case 'official_points':
+      return '即我官方 · 积分'
+    default:
+      return channel.official_points_enabled ? '即我官方 · 积分' : '即我官方 · 免费'
+  }
+}
+
+export function modelHubPrimaryOfficialChannel(model: ModelHubModel): ModelHubChannelView | undefined {
+  return model.channels_view.find(ch => modelHubOfficialBadgeLabel(ch) !== undefined)
+}
+
+export function modelHubPrimaryOfficialBadgeLabel(model: ModelHubModel): string | undefined {
+  const ch = modelHubPrimaryOfficialChannel(model)
+  if (ch) return modelHubOfficialBadgeLabel(ch)
+  return model.official_available === true ? '即我官方 · 积分' : undefined
+}
+
 export function modelHubModelMatchesSlot(model: ModelHubModel, slot: ModelHubSlot): boolean {
+  if (model.read_only_transparency === true) return false
   if (!modelHubModelMatchesCategory(model, slot.category)) return false
   if (!slot.required_tags || slot.required_tags.length === 0) return true
   const modelTags = normalizedTagSet([
@@ -564,6 +628,7 @@ export function modelHubSlotForModel(
   slots: readonly ModelHubSlot[],
   activeCategory?: string,
 ): ModelHubSlot | undefined {
+  if (model.read_only_transparency === true) return undefined
   const ordered = [...slots].sort((a, b) => a.sort_order - b.sort_order)
   if (activeCategory) {
     const inActive = ordered.find(slot => slot.category === activeCategory && modelHubModelMatchesSlot(model, slot))
@@ -586,9 +651,7 @@ export function modelHubSlotForCustomModel(
 
 export function modelHubHasOfficialPoints(model: ModelHubModel): boolean {
   if (model.official_available === true) return true
-  return model.channels_view.some(
-    ch => ch.billing_source === 'official_points' && ch.official_points_enabled && ch.available,
-  )
+  return modelHubPrimaryOfficialChannel(model) !== undefined
 }
 
 export function modelHubHasUserKey(model: ModelHubModel): boolean {
@@ -599,11 +662,13 @@ export function modelHubHasUserKey(model: ModelHubModel): boolean {
 
 export function modelHubOfficialPricingHint(model: ModelHubModel): string | undefined {
   if (model.official_pricing_hint) return model.official_pricing_hint
-  return model.channels_view.find(ch => ch.billing_source === 'official_points' && ch.pricing_hint)?.pricing_hint
+  return model.channels_view.find(ch => modelHubChannelIsOfficial(ch) && ch.available && ch.pricing_hint)?.pricing_hint
+    ?? model.channels_view.find(ch => modelHubChannelIsOfficial(ch) && ch.pricing_hint)?.pricing_hint
 }
 
 export function modelHubAvailableChannels(model: ModelHubModel): ModelHubChannelView[] {
-  const available = model.channels_view.filter(channel => channel.available && channel.route)
+  if (model.read_only_transparency === true) return []
+  const available = model.channels_view.filter(channel => modelHubChannelIsExecutable(channel))
   return [...available].sort((lhs, rhs) => {
     const lRank = typeof lhs.priority_rank === 'number' && lhs.priority_rank > 0 ? lhs.priority_rank : 999
     const rRank = typeof rhs.priority_rank === 'number' && rhs.priority_rank > 0 ? rhs.priority_rank : 999
@@ -612,7 +677,22 @@ export function modelHubAvailableChannels(model: ModelHubModel): ModelHubChannel
   })
 }
 
+export function modelHubVisibleAvailableChannels(model: ModelHubModel): ModelHubChannelView[] {
+  const available = model.channels_view.filter(channel => channel.available)
+  if (model.read_only_transparency === true) return [...available]
+  return [...available].sort((lhs, rhs) => {
+    const lExec = modelHubChannelIsExecutable(lhs)
+    const rExec = modelHubChannelIsExecutable(rhs)
+    if (lExec !== rExec) return lExec ? -1 : 1
+    const lRank = typeof lhs.priority_rank === 'number' && lhs.priority_rank > 0 ? lhs.priority_rank : 999
+    const rRank = typeof rhs.priority_rank === 'number' && rhs.priority_rank > 0 ? rhs.priority_rank : 999
+    if (lRank !== rRank) return lRank - rRank
+    return 0
+  })
+}
+
 export function modelHubPreferredRoute(model: ModelHubModel): string | undefined {
+  if (model.read_only_transparency === true) return undefined
   const availableChannels = modelHubAvailableChannels(model)
   if (availableChannels.length === 0) return undefined
   if (model.active_route && availableChannels.some(ch => ch.route === model.active_route)) {
@@ -645,6 +725,7 @@ export function modelHubPlatformForSetup(
 }
 
 export function modelHubChannelSupportsDshChat(model: ModelHubModel, channel: ModelHubChannelView): boolean {
+  if (model.read_only_transparency === true || channel.read_only === true) return false
   if (!channel.available || !channel.route) return false
   if (channel.billing_source !== 'user_platform_key' || !isPlatformKeyRoute(channel.route)) return false
   if (model.supports_streaming === false) return false
