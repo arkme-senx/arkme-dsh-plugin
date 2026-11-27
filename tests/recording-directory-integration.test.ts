@@ -234,7 +234,7 @@ describe('directory import through the existing recording coordinator', () => {
       expect(f.gateway.loadOwnerSession).not.toHaveBeenCalled()
       expect(await readdir(f.uploads)).toEqual([])
     } finally { f.service.dispose() }
-  }, 30_000) // Two passes over 23 real files and durable import checkpoints under shared CI disk contention.
+  }, 20_000) // Two passes over 23 real files and durable import checkpoints under shared CI disk contention.
 
   it('retains a failed upload checkpoint, continues later files, and retries only that checkpoint on rerun', async () => {
     const f = await fixture(3)
