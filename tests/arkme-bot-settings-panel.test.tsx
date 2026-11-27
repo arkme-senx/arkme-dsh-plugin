@@ -77,6 +77,10 @@ describe('ArkmeBotSettingsPanel owner-neutral notification operations', () => {
     await act(async () => { confirmInput.props.onChange({ target: { value: '  Chat Bot  ' } }) })
     expect(findConfirmButton().props.disabled).toBe(false)
 
+    // Destructive confirmation must require explicit button click, never Enter/IME submission.
+    expect(confirmInput.props.onKeyDown).toBeUndefined()
+    expect(mocks.callArkme.mock.calls.filter(call => call[0] === 'bots.manage.delete')).toHaveLength(0)
+
     await act(async () => { findConfirmButton().props.onClick(); await Promise.resolve() })
 
     expect(mocks.callArkme).toHaveBeenCalledWith('bots.manage.delete', { botRef: 'chat-bot', confirmationName: 'Chat Bot' })

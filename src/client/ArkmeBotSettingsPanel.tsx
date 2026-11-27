@@ -278,12 +278,6 @@ export function ArkmeBotSettingsPanel({ bot, onClose, onUpdated, onDeleted }: {
             setDeleteConfirmName(event.target.value)
             if (deleteError !== '') setDeleteError('')
           }}
-          onKeyDown={event => {
-            if (event.key === 'Enter' && deleteNameMatches && !deleting) {
-              event.preventDefault()
-              void confirmDeleteBot()
-            }
-          }}
         />
       </div>
     </ArkmeConfirmDialog>}
