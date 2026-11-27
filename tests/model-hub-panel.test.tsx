@@ -1274,7 +1274,7 @@ it('renders system_infra category, differentiated official badges, used_by_scene
       summary: '声纹分离与多说话人聚类',
       primary_category: 'system_infra',
       categories: ['system_infra'],
-      capability_tags: ['voiceprint', 'diarization'],
+      capability_tags: ['voiceprint', 'diarization', 'self-hosted'],
       input_modalities: ['audio'],
       output_modalities: ['text'],
       used_by_scenes: ['录音说话人分离'],
@@ -1294,6 +1294,36 @@ it('renders system_infra category, differentiated official badges, used_by_scene
           read_only: true,
           billing_source: 'official_managed_infra',
           display_label: '系统内置 · 免费',
+        },
+      ],
+    },
+    {
+      canonical_id: 'apple-sound-analysis-v1',
+      display_name: 'Apple SoundAnalysis 环境声识别',
+      vendor: 'Apple',
+      summary: '设备本地环境声识别',
+      primary_category: 'system_infra',
+      categories: ['system_infra'],
+      capability_tags: ['sound-analysis', 'on-device'],
+      input_modalities: ['audio'],
+      output_modalities: ['text'],
+      used_by_scenes: ['录制背景环境音自动打标'],
+      deployment_mode: 'on_device',
+      read_only_transparency: true,
+      available: true,
+      official_available: true,
+      channels_view: [
+        {
+          platform: 'apple-on-device',
+          upstream_model: 'SNClassifySoundRequest.version1',
+          driver: 'apple_sound_analysis',
+          official_points_enabled: false,
+          official_status: 'available',
+          route: '',
+          available: true,
+          read_only: true,
+          billing_source: 'on_device',
+          display_label: '端侧本地 · 免费',
         },
       ],
     },
@@ -1340,12 +1370,31 @@ it('renders system_infra category, differentiated official badges, used_by_scene
   const closeAsrBtn = [...asrDetail.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '完成')!
   await act(async () => closeAsrBtn.click())
 
-  // Switch to 系统内置引擎 tab & verify search by used_by_scenes
+  // Switch to 系统内置引擎 tab & verify zero duplicate deployment tags
   const infraTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.includes('系统内置引擎'))!
   await act(async () => infraTab.click())
   const vpCard = host.querySelector<HTMLElement>('[data-canonical-id="selfhosted-voiceprint"]')!
   expect(vpCard.textContent).toContain('系统内置 · 免费')
   expect(vpCard.textContent).toContain('查看说明')
+  expect(vpCard.querySelector('.arkme-model-hub-status-pill.deployment')).toBeNull()
+  const vpTags = [...vpCard.querySelectorAll('.arkme-model-hub-tag')].map(el => el.textContent)
+  expect(vpTags).toEqual(['voiceprint', 'diarization'])
+
+  const soundCard = host.querySelector<HTMLElement>('[data-canonical-id="apple-sound-analysis-v1"]')!
+  expect(soundCard.textContent).toContain('端侧本地 · 免费')
+  expect(soundCard.querySelector('.arkme-model-hub-status-pill.deployment')).toBeNull()
+  const soundTags = [...soundCard.querySelectorAll('.arkme-model-hub-tag')].map(el => el.textContent)
+  expect(soundTags).toEqual(['sound-analysis'])
+  const onDeviceOccurrences = (soundCard.textContent ?? '').split('端侧本地').length - 1
+  expect(onDeviceOccurrences).toBe(1)
+
+  // Open on-device detail modal -> channel row must NOT duplicate 端侧本地 badge next to 端侧本地 · 免费
+  const soundViewBtn = [...soundCard.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '查看说明')!
+  await act(async () => soundViewBtn.click())
+  const soundDetail = host.querySelector<HTMLElement>('[data-model-detail-modal="apple-sound-analysis-v1"]')!
+  expect(soundDetail.querySelector('.arkme-model-hub-status-pill.builtin')).toBeNull()
+  const closeSoundBtn = [...soundDetail.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '完成')!
+  await act(async () => closeSoundBtn.click())
 
   // Open Custom Model modal while on system_infra tab -> category defaults away from system_infra & excludes it
   const moreBtn = host.querySelector<HTMLButtonElement>('[data-model-hub-more]')!

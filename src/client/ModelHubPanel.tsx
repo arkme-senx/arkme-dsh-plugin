@@ -243,10 +243,37 @@ function officialBannerCopy(model: ModelHubModel, pricingHint?: string): { headl
   return { headline, subtitle }
 }
 
-function deploymentBadgeLabel(mode?: string): string | undefined {
-  if (mode === 'self_hosted') return tr('自托管')
-  if (mode === 'on_device') return tr('端侧本地')
-  return undefined
+const DEPLOYMENT_CAPABILITY_TAG_KEYS = new Set([
+  'on-device',
+  'on_device',
+  'self-hosted',
+  'self_hosted',
+])
+
+function distinctDeploymentBadgeLabel(
+  model: ModelHubModel,
+  officialBadge?: string,
+): string | undefined {
+  const mode = model.deployment_mode?.trim().toLowerCase()
+  let label: string | undefined
+  let keyword: string | undefined
+  if (mode === 'self_hosted') {
+    label = tr('自托管')
+    keyword = tr('自托管')
+  } else if (mode === 'on_device') {
+    label = tr('端侧本地')
+    keyword = tr('端侧')
+  }
+  if (!label || !keyword) return undefined
+  const officialText = officialBadge ? tr(officialBadge) : ''
+  if (officialText && (officialText.includes(label) || officialText.includes(keyword))) {
+    return undefined
+  }
+  const vendor = model.vendor ?? ''
+  if (vendor.includes(label) || vendor.includes(keyword)) {
+    return undefined
+  }
+  return label
 }
 
 function matchesFilter(model: ModelHubModel, filter: AvailabilityFilter): boolean {
@@ -276,6 +303,7 @@ function compactCapabilityPills(model: ModelHubModel): string[] {
     pills.push(tr('最长 {v0}s', { v0: model.max_duration_sec }))
   }
   for (const tag of model.capability_tags) {
+    if (DEPLOYMENT_CAPABILITY_TAG_KEYS.has(tag.trim().toLowerCase())) continue
     if (!pills.includes(tag)) pills.push(tag)
     if (pills.length >= 4) break
   }
@@ -1262,7 +1290,7 @@ export function ModelHubPanel({
                 const preferredRoute = modelHubPreferredRoute(model)
                 const hasOfficial = modelHubHasOfficialPoints(model)
                 const officialBadge = modelHubPrimaryOfficialBadgeLabel(model)
-                const deploymentLabel = deploymentBadgeLabel(model.deployment_mode)
+                const deploymentLabel = distinctDeploymentBadgeLabel(model, officialBadge)
                 const hasUserKey = modelHubHasUserKey(model)
                 const pricingHint = modelHubOfficialPricingHint(model)
                 const currentSlotRoute = targetSlot ? catalog.preferences.capability_slots[targetSlot.key] : undefined
@@ -1294,19 +1322,12 @@ export function ModelHubPanel({
                       onClick={() => openModelDetail(model)}
                     >
                       <div className="arkme-model-hub-card-head">
-                        <div className="arkme-model-hub-card-title">
-                          <div className="arkme-model-hub-card-title-row">
-                            <strong>{model.display_name}</strong>
-                            {isNewModel && (
-                              <span className="arkme-model-hub-status-pill new" data-badge-new="">NEW</span>
-                            )}
-                            {deploymentLabel && !model.vendor.includes(deploymentLabel) && (
-                              <span className="arkme-model-hub-status-pill deployment">{deploymentLabel}</span>
-                            )}
-                          </div>
+                        <strong className="arkme-model-hub-card-name">{model.display_name}</strong>
+                        <div className="arkme-model-hub-card-meta">
                           {model.vendor && <span className="arkme-model-hub-card-vendor">{model.vendor}</span>}
-                        </div>
-                        <div className="arkme-model-hub-card-badges">
+                          {isNewModel && (
+                            <span className="arkme-model-hub-status-pill new" data-badge-new="">NEW</span>
+                          )}
                           {deprecationBadge && (
                             <span className="arkme-model-hub-status-pill deprecation" data-badge-deprecation="">
                               {deprecationBadge}
@@ -1314,6 +1335,9 @@ export function ModelHubPanel({
                           )}
                           {officialBadge && (
                             <span className="arkme-model-hub-status-pill official">{tr(officialBadge)}</span>
+                          )}
+                          {deploymentLabel && (
+                            <span className="arkme-model-hub-status-pill deployment">{deploymentLabel}</span>
                           )}
                           {hasUserKey && (
                             <span className="arkme-model-hub-status-pill ready">{tr('自有 Key 可用')}</span>
@@ -1712,6 +1736,13 @@ export function ModelHubPanel({
                       const isExec = !isReadOnly && modelHubChannelIsExecutable(ch)
                       const execIdx = isExec ? executableChannels.findIndex(c => c.route === ch.route) : -1
                       const rowKey = ch.route || `${ch.platform}:${ch.upstream_model}:${ch.billing_source}`
+                      const chLabel = channelDisplayLabel(ch, catalog.platforms)
+                      const isOnDeviceChannel = ch.billing_source === 'on_device'
+                      const builtinTag = isOnDeviceChannel ? tr('端侧本地') : tr('平台内置')
+                      const showBuiltinTag = !isExec
+                        && (isReadOnly || ch.read_only)
+                        && !chLabel.includes(builtinTag)
+                        && !(isOnDeviceChannel && chLabel.includes(tr('端侧')))
                       return (
                         <div key={rowKey} className="arkme-model-hub-priority-row" data-channel-route={ch.route}>
                           <span className={`arkme-model-hub-priority-rank${execIdx === 0 ? ' first' : ''}`}>
@@ -1719,13 +1750,13 @@ export function ModelHubPanel({
                           </span>
                           <div className="arkme-model-hub-priority-info">
                             <strong>
-                              {channelDisplayLabel(ch, catalog.platforms)}
+                              {chLabel}
                               {execIdx === 0 && (
                                 <span className="arkme-model-hub-status-pill official">{tr('首选扣减')}</span>
                               )}
-                              {!isExec && (isReadOnly || ch.read_only) && (
+                              {showBuiltinTag && (
                                 <span className="arkme-model-hub-status-pill builtin">
-                                  {ch.billing_source === 'on_device' ? tr('端侧本地') : tr('平台内置')}
+                                  {builtinTag}
                                 </span>
                               )}
                             </strong>
