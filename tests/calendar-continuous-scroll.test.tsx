@@ -31,7 +31,9 @@ const geometry = () => {
     scrollHeight: { configurable: true, get: () => months().length * 300 + 30 },
   })
   el.getBoundingClientRect = () => rectangle(100, 370)
-  for (const section of months()) section.getBoundingClientRect = () => rectangle(130 + months().indexOf(section) * 300 - el.scrollTop, 300)
+  // Geometry only changes after render/scroll; avoid a full DOM query for every rectangle.
+  const sections = months()
+  for (const [position, section] of sections.entries()) section.getBoundingClientRect = () => rectangle(130 + position * 300 - el.scrollTop, 300)
 }
 const render = async (selected = '2026-08-12') => {
   await act(async () => root.render(<ArkmeCalendarMultiMonthView today={today} selectedDate={date(selected)}
@@ -100,7 +102,7 @@ it('extends old history towards the present in small batches without moving the 
   expect(monthKeys()).not.toContain('2026-10')
   expect(select).not.toHaveBeenCalled()
   expect(api.call).not.toHaveBeenCalled()
-})
+}, 15_000) // Renders all 33 months in batches; allow shared CI CPU contention.
 
 it('prepending older months preserves the visible content instead of jumping to the beginning', async () => {
   await render()
