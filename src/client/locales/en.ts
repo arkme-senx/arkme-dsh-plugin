@@ -2744,4 +2744,82 @@ DeepSeek Harness 运行时下载或完整性校验未完成，已保留即我主
 已保留你的截图（{v0}），完成本机引擎准备后将自动填入 DSH 输入框。|Your screenshot ({v0}) is saved and will be attached to the DSH composer automatically once the local engine is ready.
 取消保留|Discard
 下载并启动本机引擎后，将自动打开项目目录选择器。|The project directory picker will open automatically once the local engine is downloaded and started.
+即我豆|Jiwo Beans
+豆|Beans
+充值即我豆 ›|Top up Beans ›
+即我通用货币 · 全端互通|Universal currency · shared across devices
+兑换 AI 积分|Redeem AI Points
+账单明细|Ledger
+用即我豆购买 AI 积分|Buy AI Points with Jiwo Beans
+充值即我豆|Top up Jiwo Beans
+即我豆账单明细|Jiwo Beans Ledger
+即我豆全端互通，兑换后的 AI 积分永久有效|Jiwo Beans work across all devices; redeemed AI points never expire
+即我豆为即我通用货币，1 元 = {v0} 即我豆，全端互通|Universal currency: ¥1 = {v0} Jiwo Beans, shared across devices
+查看即我豆充值与兑换记录|View Jiwo Beans top-ups and redemptions
+即我豆与 AI 积分|Jiwo Beans & AI Points
+购买 AI 积分|Buy AI Points
+即我豆余额|Jiwo Beans Balance
+AI 积分|AI Points
+兑换成功|Redeemed
+已消耗 {v0} 豆|{v0} Beans spent
+积分发放中，请稍候…|Delivering AI points, please wait…
+积分发放未完成，已自动退回 {v0} 即我豆|Delivery failed; {v0} Jiwo Beans refunded automatically
+选择 AI 积分套餐|Select AI Points Package
+正在加载套餐…|Loading packages…
+当前暂无可兑换的 AI 积分套餐|No AI points packages available right now
+AI 积分套餐|AI Points Packages
+正在兑换…|Redeeming…
+即我豆不足（差 {v0} 豆），去充值|Insufficient Beans ({v0} short), top up
+使用 {v0} 即我豆购买 {v1}|Spend {v0} Beans for {v1}
+选择即我豆充值档位|Select Top-up Tier
+正在加载充值档位…|Loading top-up tiers…
+当前暂无可用的即我豆充值档位|No top-up tiers available right now
+即我豆充值档位|Jiwo Beans Top-up Tiers
+微信扫码支付|WeChat QR Pay
+支付宝网页支付|Alipay Web Pay
+正在创建订单…|Creating order…
+充值成功|Top-up Complete
+即我豆已到账|Jiwo Beans credited
+返回继续购买 AI 积分|Back to buy AI Points
+该笔充值订单已退款或撤销|This top-up order was refunded or revoked
+二维码生成失败，请重新生成支付订单|Failed to render QR code, please regenerate
+支付宝收银台已在浏览器中打开，支付完成后将自动到账|Alipay checkout opened in browser; balance updates automatically after payment
+剩余支付时间|Time remaining
+支付订单已过期或关闭|Payment order expired or closed
+返回选择档位|Back to tiers
+账单类型筛选|Ledger filter
+暂无即我豆记录|No Jiwo Beans records yet
+余额|Balance
+即我豆充值|Jiwo Beans Top-up
+兑换失败退回|Redemption Refund
+充值退款扣回|Refund Clawback
+系统调整|System Adjustment
+微信支付|WeChat Pay
+支付宝|Alipay
+消费|Spent
+兑换成功：{v0}（已消耗 {v1} 豆）|Redeemed: {v0} ({v1} Beans spent)
+充值成功，{v0} 即我豆已到账|Top-up complete: {v0} Jiwo Beans credited
+剩余支付时间：{v0}|Time remaining: {v0}
+我已完成支付，刷新状态|I have paid — check status
+重新检查状态|Check status again
+刷新兑换状态|Refresh redemption status
+继续其他操作|Continue
+积分发放仍在进行中，可点击下方按钮手动刷新状态，或稍后在账单明细查看。|Points delivery is still in progress. Refresh status below or check the ledger later.
+确认兑换 AI 积分|Confirm AI Points Redemption
+将消耗 {v0} 即我豆兑换「{v1}」，兑换后 AI 积分永久有效且不可退回即我豆。|Spend {v0} Jiwo Beans to redeem "{v1}". Redeemed AI points never expire and cannot be refunded back to Jiwo Beans.
+确认兑换|Confirm Redemption
+Apple 支付|Apple Pay
+服务暂时异常，请稍后重试|Service temporarily unavailable. Please try again later.
+网络连接异常，请稍后重试|Network error. Please try again later.
+即我豆余额不足，请先充值|Not enough Jiwo Beans. Please top up first.
+当前档位暂不可用，请刷新后重选|This package is currently unavailable. Please refresh and choose again.
+未找到对应订单，请刷新后重试|Order not found. Please refresh and try again.
+订单已关闭或过期，请重新发起|This order has expired or closed. Please start again.
+订单状态已变更，请重新发起|Order status changed. Please start again.
+支付校验未通过，请稍后重试|Payment verification failed. Please try again later.
+操作未能完成，请刷新后重试|Action could not be completed. Please refresh and try again.
+支付结果确认中，请稍候|Confirming payment. Please wait.
+订单正在处理中，请稍候重试|Order is being processed. Please wait and try again.
+账号已切换，请重新读取即我豆余额|Account changed. Please reload your Jiwo Beans balance.
+操作暂时失败，请稍后重试|Something went wrong. Please try again later.
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

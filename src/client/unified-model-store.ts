@@ -27,7 +27,11 @@ export class UnifiedModelStore {
   }
   refresh(scope: string, force = false): Promise<void> {
     if (this.state.scope !== scope) return Promise.resolve()
-    if (this.pending) return this.pending
+    if (this.pending) {
+      if (!force) return this.pending
+      this.controller?.abort()
+      this.pending = undefined
+    }
     if (!force && this.refreshedAt && this.now() - this.refreshedAt < 30_000) return Promise.resolve()
     const controller = new AbortController(); this.controller = controller
     this.publish({ ...this.state, loading: true })

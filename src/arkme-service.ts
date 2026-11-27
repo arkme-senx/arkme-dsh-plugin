@@ -80,6 +80,12 @@ import type { TeamSendInput } from './team-send-contract.js'
 import { SelfRoleService } from './services/self-role-service.js'
 import { teamCodexPost, teamCodexBytes } from './services/team-codex-transport.js'
 import { AiPointsService } from './services/ai-points-service.js'
+import { JiwoBeansService } from './services/jiwo-beans-service.js'
+import type {
+  ArkmeBeansLedgerQuery,
+  ArkmeBeansPurchaseAiPointsInput,
+  ArkmeBeansTopupCreateInput,
+} from './jiwo-beans.js'
 import { ModelDirectoryService } from './services/model-directory-service.js'
 import { ThoughtRealtimeService } from './services/thought-realtime-service.js'
 import { readRecordThoughts } from './services/record-thought-service.js'
@@ -1375,6 +1381,14 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   async aiPointsConsumption(query: ArkmeAiPointsQuery, expectedScope?: string, signal?: AbortSignal) { return await new AiPointsService(this.runtime).consumption(query, expectedScope, signal) }
   async aiPointsStatistics(query: ArkmeAiPointsStatisticsQuery, expectedScope?: string, signal?: AbortSignal) { return await new AiPointsService(this.runtime).statistics(query, expectedScope, signal) }
   async aiPointsConsumptionRange(query: ArkmeAiPointsRangeQuery, expectedScope?: string, signal?: AbortSignal) { return await new AiPointsService(this.runtime).consumptionRange(query, expectedScope, signal) }
+  async beansWallet(expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).wallet(expectedScope, signal) }
+  async beansLedger(query: ArkmeBeansLedgerQuery = {}, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).ledger(query, expectedScope, signal) }
+  async beansTopupProducts(expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).topupProducts(expectedScope, signal) }
+  async createBeansTopupOrder(input: ArkmeBeansTopupCreateInput, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).createTopupOrder(input, expectedScope, signal) }
+  async beansTopupOrderStatus(orderId: string, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).topupOrderStatus(orderId, expectedScope, signal) }
+  async beansAiPointsProducts(expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).aiPointsProducts(expectedScope, signal) }
+  async purchaseAiPointsWithBeans(input: ArkmeBeansPurchaseAiPointsInput, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).purchaseAiPoints(input, expectedScope, signal) }
+  async beansSpendOrderStatus(orderId: string, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).spendOrderStatus(orderId, expectedScope, signal) }
 
   async accountTokenUsage(expectedScope: string) { return await new AccountUsageService(this.runtime).tokens(expectedScope) }
   async accountStorageUsage(expectedScope: string) { return await new AccountUsageService(this.runtime).storage(expectedScope) }
@@ -1745,6 +1759,7 @@ arkoImagesV1:true,
         accountModelsV1:true,
         modelHubV1:true,
         aiPointsStatisticsV1:true,
+        jiwoBeansV1: true,
         automaticCapabilitiesV1: true,
         loginDevicesV1: true,
         recordingVoiceTriggersV2: true,

@@ -134,6 +134,48 @@ import type { ArkmeAiPointsAccount, ArkmeAiPointsPage, ArkmeAiPointsQuery } from
 import type { ArkmeAiPointsStatistics, ArkmeAiPointsStatisticsQuery, ArkmeAiPointsRangePage, ArkmeAiPointsRangeQuery } from '../ai-points-statistics.js'
 export type { ArkmeAiPointsStatistics, ArkmeAiPointsStatisticsQuery, ArkmeAiPointsRangePage, ArkmeAiPointsRangeQuery } from '../ai-points-statistics.js'
 export type { ArkmeAiPointsAccount, ArkmeAiPointsPage, ArkmeAiPointsQuery, ArkmeAiPointsConsumption } from '../ai-points.js'
+import type {
+  ArkmeBeansAiPointsProduct,
+  ArkmeBeansAiPointsProductList,
+  ArkmeBeansLedgerEntryType,
+  ArkmeBeansLedgerItem,
+  ArkmeBeansLedgerPage,
+  ArkmeBeansLedgerQuery,
+  ArkmeBeansPurchaseAiPointsInput,
+  ArkmeBeansPurchaseAiPointsResult,
+  ArkmeBeansSpendOrder,
+  ArkmeBeansSpendOrderStatus,
+  ArkmeBeansTopupCreateInput,
+  ArkmeBeansTopupOrder,
+  ArkmeBeansTopupOrderStatus,
+  ArkmeBeansTopupProduct,
+  ArkmeBeansTopupProductList,
+  ArkmeBeansWallet,
+} from '../jiwo-beans.js'
+export type {
+  ArkmeBeansAiPointsProduct,
+  ArkmeBeansAiPointsProductList,
+  ArkmeBeansLedgerEntryType,
+  ArkmeBeansLedgerItem,
+  ArkmeBeansLedgerPage,
+  ArkmeBeansLedgerQuery,
+  ArkmeBeansPurchaseAiPointsInput,
+  ArkmeBeansPurchaseAiPointsResult,
+  ArkmeBeansSpendOrder,
+  ArkmeBeansSpendOrderStatus,
+  ArkmeBeansTopupCreateInput,
+  ArkmeBeansTopupOrder,
+  ArkmeBeansTopupOrderStatus,
+  ArkmeBeansTopupProduct,
+  ArkmeBeansTopupProductList,
+  ArkmeBeansWallet,
+} from '../jiwo-beans.js'
+export { formatJiwoBeans } from '../jiwo-beans.js'
+export type {
+  ArkmeBillingPaymentAction,
+  ArkmeBillingPaymentMethod,
+  ArkmeBillingPaymentMethodOption,
+} from '../types.js'
 import { observeDshAccountSession } from '../dsh-remote/account-session-observer.js'
 import type { ArkmeCommonGroupPage } from '../common-groups.js'
 export type { ArkmeCommonGroupPage } from '../common-groups.js'
@@ -1079,6 +1121,63 @@ export class ArkmeSdk {
   }
   async aiPointsConsumptionRange(expectedAccountScope: string, query: ArkmeAiPointsRangeQuery, signal?: AbortSignal): Promise<ArkmeAiPointsRangePage> {
     signal=this.scopedAccountSignal(signal);await this.requirePointsStatistics(signal); return this.call('account.points.consumption.range', { expectedAccountScope, ...query }, signal)
+  }
+
+  private async requireJiwoBeans(expectedAccountScope: string, signal?: AbortSignal): Promise<void> {
+    if (typeof expectedAccountScope !== 'string' || expectedAccountScope.trim() === '') {
+      throw new ArkmeClientError({ code: 'beans-account-changed', message: '账号标识无效，请重新读取即我豆余额', retryable: false })
+    }
+    if ((await this.capabilities(signal)).features.jiwoBeansV1 !== true) {
+      throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持即我豆，请升级', retryable: false })
+    }
+  }
+
+  async beansWallet(expectedAccountScope: string, signal?: AbortSignal): Promise<ArkmeBeansWallet> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.wallet.query', { expectedAccountScope }, signal)
+  }
+
+  async beansLedger(expectedAccountScope: string, query: ArkmeBeansLedgerQuery = {}, signal?: AbortSignal): Promise<ArkmeBeansLedgerPage> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.ledger.query', { expectedAccountScope, ...query }, signal)
+  }
+
+  async beansTopupProducts(expectedAccountScope: string, signal?: AbortSignal): Promise<ArkmeBeansTopupProductList> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.topup.products', { expectedAccountScope }, signal)
+  }
+
+  async createBeansTopupOrder(expectedAccountScope: string, input: ArkmeBeansTopupCreateInput, signal?: AbortSignal): Promise<ArkmeBeansTopupOrder> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.topup.create', { expectedAccountScope, ...input }, signal)
+  }
+
+  async beansTopupOrderStatus(expectedAccountScope: string, orderId: string, signal?: AbortSignal): Promise<ArkmeBeansTopupOrder> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.topup.status', { expectedAccountScope, orderId }, signal)
+  }
+
+  async beansAiPointsProducts(expectedAccountScope: string, signal?: AbortSignal): Promise<ArkmeBeansAiPointsProductList> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.aiPoints.products', { expectedAccountScope }, signal)
+  }
+
+  async purchaseAiPointsWithBeans(expectedAccountScope: string, input: ArkmeBeansPurchaseAiPointsInput, signal?: AbortSignal): Promise<ArkmeBeansPurchaseAiPointsResult> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.aiPoints.purchase', { expectedAccountScope, ...input }, signal)
+  }
+
+  async beansSpendOrderStatus(expectedAccountScope: string, orderId: string, signal?: AbortSignal): Promise<ArkmeBeansSpendOrder> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.aiPoints.status', { expectedAccountScope, orderId }, signal)
   }
 
   async state(signal?: AbortSignal): Promise<ArkmeProviderState> {

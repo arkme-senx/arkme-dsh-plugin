@@ -37,6 +37,9 @@ beforeEach(() => {
     if (op === 'account.points.query') return { accountScope: 'production:42', unit: 'ai_points', availablePoints: '123.45', reservedPoints: '7.9' }
     if (op === 'billing.quota') return { availableNanoCny: '1234500000', totalNanoCny: '1234500000', reservedNanoCny: '0', currency: 'CNY' }
     if (op === 'billing.products') return { items: [] }
+    if (op === 'beans.wallet.query') return { accountScope: 'production:42', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 180, accountVersion: 1, updatedAt: 1 }
+    if (op === 'beans.aiPoints.products') return { accountScope: 'production:42', unit: 'jiwo_beans', pointsPerBean: 10, products: [] }
+    if (op === 'beans.topup.products') return { accountScope: 'production:42', currency: 'CNY', unit: 'jiwo_beans', beansPerCny: 10, products: [] }
     throw Error('Unexpected ' + op)
   })
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)

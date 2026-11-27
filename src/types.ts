@@ -1637,6 +1637,7 @@ export interface ArkmeProviderCapabilities {
  modelHubV1?:boolean
  externalAiGrantsV1?: true
  aiPointsStatisticsV1?:boolean
+ jiwoBeansV1?: true
 
     authStatus: true
     realtimeDictationV1?: true
@@ -4962,6 +4963,14 @@ export type ArkmePluginOperation =
   | 'data.recover'
   | 'billing.order.create'
   | 'billing.order.status'
+  | 'beans.wallet.query'
+  | 'beans.ledger.query'
+  | 'beans.topup.products'
+  | 'beans.topup.create'
+  | 'beans.topup.status'
+  | 'beans.aiPoints.products'
+  | 'beans.aiPoints.purchase'
+  | 'beans.aiPoints.status'
   | 'contacts.search'
   | 'directory.list'
   | 'private-interaction.summary'

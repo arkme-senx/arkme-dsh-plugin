@@ -352,6 +352,24 @@ describe('user-ban Host API dispatch', () => {
       })
       expect(accepted.status).toBe(200)
       expect(service.banPrivateChatUser).toHaveBeenCalledWith('source-ref', '私聊复核', expect.any(AbortSignal))
+
+      for (const operation of ['beans.topup.create', 'beans.aiPoints.purchase'] as const) {
+        const beansRes = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            operation,
+            params: {
+              expectedAccountScope: 'test:42',
+              productCode: 'beans-cny-6',
+              paymentMethod: 'wechat_native',
+              clientRequestId: '8e37aebc-e2ba-4db2-b589-da729867410c',
+            },
+          }),
+        })
+        expect(beansRes.status).toBe(403)
+        await expect(beansRes.json()).resolves.toMatchObject({ ok: false, error: { code: 'origin-required' } })
+      }
     } finally {
       server.close()
       await once(server, 'close')

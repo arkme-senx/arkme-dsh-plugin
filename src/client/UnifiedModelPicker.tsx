@@ -6,7 +6,7 @@ import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
 import { Check } from '@phosphor-icons/react/dist/icons/Check'
 import { formatAiPoints, pointsUnits } from '../ai-points.js'
 import { modelSceneBilling, modelAvailable, sceneReference, type ModelChoice, type ModelScene, type ModelOrigin } from '../model-directory.js'
-import { ArkmeBillingSettings } from './ArkmeBillingSettings.js'
+import { ArkmeBeansDialog } from './ArkmeBeansDialog.js'
 import { ArkmePointsConsumption } from './ArkmePointsConsumption.js'
 import { ThinkingEffortSlider } from './ThinkingEffortSlider.js'
 import { useUnifiedModels } from './use-unified-models.js'
@@ -137,7 +137,10 @@ export function UnifiedModelPicker({ scene, scopeLabel, models: localModels, cur
     : tr(data.accountError ? 'Arkme 积分暂不可用' : data.scope ? 'Arkme 积分加载中…' : '登录后查看 Arkme 积分')
   const billing = selected ? modelSceneBilling(selected, scene) : 'unknown'
   const billingHint = tr(billing === 'arkme-points' ? '使用 Arkme 积分' : billing === 'provider-account' ? '使用已绑定账户' : '此场景计费待确认')
-  const body = <ArkmeBillingSettings key={data.scope ?? 'guest'} active={false} modal onCreditsChanged={() => { void data.refresh() }} renderTrigger={({ onOpen }) =>
+  const [beansDialogOpen, setBeansDialogOpen] = useState(false)
+  useEffect(() => { setBeansDialogOpen(false) }, [data.scope])
+  const onOpen = () => setBeansDialogOpen(true)
+  const body = <>
     <div className={'arkme-unified-model-backdrop' + (anchor ? ' is-anchored' : '')} onPointerDown={event => { if (event.target === event.currentTarget) onClose() }}>
       <section ref={panel} tabIndex={-1} className="arkme-unified-model-panel" style={position} role="dialog" aria-modal="true" aria-label={ariaLabel} aria-labelledby={ariaLabel ? undefined : title}
         onKeyDown={event => {
@@ -228,6 +231,14 @@ export function UnifiedModelPicker({ scene, scopeLabel, models: localModels, cur
           {hasReadError && <div className="arkme-unified-model-read-error" role="status"><span>{tr('部分信息暂不可用')}</span><button type="button" disabled={data.loading} onClick={retry}>{tr('重试')}</button></div>}
         </div>}
       </section>
-    </div>} />
+    </div>
+    {beansDialogOpen && data.scope && <ArkmeBeansDialog
+      key={data.scope}
+      accountScope={data.scope}
+      initialMode="buy-ai-points"
+      onClose={() => setBeansDialogOpen(false)}
+      onChanged={() => { void data.refresh() }}
+    />}
+  </>
   return <><style>{css}{usageCss}</style>{typeof document === 'undefined' ? body : createPortal(body, document.body)}</>
 }
