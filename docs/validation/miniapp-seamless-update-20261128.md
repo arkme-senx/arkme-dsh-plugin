@@ -1,8 +1,8 @@
-# 小程序无感更新验证记录 v1
+# 小程序无感更新验证记录 v2
 
-更新时间：2026-11-28 02:35 PST (UTC-08:00)
+更新时间：2026-11-28 04:14 PST (UTC-08:00)
 测试源码：`4c69f6e1`，整合基线 `origin/dev` `8b122c67`。
-状态：桌面源码与浏览器验证完成，未合并/发布生产 Runtime；配套 iOS 未完成真机验收。
+状态：桌面源码与浏览器验证完成，未合并/发布生产 Runtime；配套 iOS 已完成 TEST 真机验收，完整结果见下方。
 
 ## 自动回归
 
@@ -34,3 +34,11 @@
 - 原独立静态评审覆盖授权持久化与并发撤权；本轮补充真实服务端续期/取消/确认回读。未执行生产更新或 installed-client 升级验收。
 
 配套草稿：[PR #1490](https://github.com/arkme-senx/arkme-dsh-plugin/pull/1490)。
+
+## 配套 iOS 验收更新
+
+- iOS 源码 `5468f3b87` 完整 Swift：7147 tests / 24 skipped / 0 failures。
+- TEST404 / iPhone15 已完成首次安装、冷启动普通更新、手动回退、权限扩张预填/取消/确认；服务端 grants 回读与本地版本一致。
+- 本轮额外发现并修复恢复记录编辑回执的墓碑别名冲突，真机完成删除→恢复→编辑→再次删除及冷启动核对；设备已归还。
+- [iOS MR #141](https://codeup.aliyun.com/senguo/jotmo/jotmo-frontend-ios/change/141) 内 `docs/validation/miniapp-seamless-update-20261128.md` 区分真机包和最新 master 集成提交；完整证据保存在对应任务 artifact。
+- 桌面生产 Runtime 与 iOS TestFlight 均未发布，不把源代码自测通过写成生产上线。
