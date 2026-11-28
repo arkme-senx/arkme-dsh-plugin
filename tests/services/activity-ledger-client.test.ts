@@ -216,6 +216,28 @@ describe('ActivityLedgerClient', () => {
     expect(statSync(stateFilePath).size).toBeLessThanOrEqual(ACTIVITY_LEDGER_MAX_QUEUE_BYTES)
   })
 
+  it('evicts oldest offline events when the byte budget is reached before the count limit', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ledger-byte-budget-'))
+    tempDirs.push(dir)
+    const stateFilePath = path.join(dir, 'test.json')
+    const fake = createFakeRuntime({ postImpl: async () => { throw new Error('offline') } })
+    const client = trackClient(new ActivityLedgerClient(fake.runtime, { stateFilePath, flushThreshold: 10_000 }))
+    await client.persistPending()
+    for (let i = 0; i < 500; i += 1) {
+      expect(client.enqueue({ domain: 'miniapp', kind: 'miniapp.close', event_id: `budget-${i}`,
+        target_id: `mp-budget-${i}`, target_name: '名'.repeat(120), summary: '好'.repeat(240),
+        metrics: Object.fromEntries(Array.from({ length: 10 }, (_, n) => [`metric_${n}`, 'x'.repeat(120)])),
+      }, { userId: 1001 })).toBe(true)
+    }
+    await client.persistPending()
+    const stored = JSON.parse(readFileSync(stateFilePath, 'utf8'))
+    expect(statSync(stateFilePath).size).toBeLessThanOrEqual(ACTIVITY_LEDGER_MAX_QUEUE_BYTES)
+    expect(stored.items.length).toBeGreaterThan(0)
+    expect(stored.items.length).toBeLessThan(500)
+    expect(stored.items[0].event.event_id).not.toBe('budget-0')
+    expect(stored.items.at(-1).event.event_id).toBe('budget-499')
+  }, 15_000)
+
   it('emits exact OpenSpec JSON schema for MiniApp and Music convenience methods and strips forbidden/nested metrics', async () => {
     const fake = createFakeRuntime()
     let seq = 0
