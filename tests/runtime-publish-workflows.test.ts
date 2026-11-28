@@ -24,6 +24,12 @@ describe('Arkme runtime publish workflow boundaries', () => {
     const report = job.steps.find((step: any) => step.uses === 'actions/upload-artifact@v4')
     expect(report.if).toBe('${{ !cancelled() }}')
     expect(report.with['if-no-files-found']).toBe('error')
+    expect(report['continue-on-error']).toBe(true)
+    expect(job['continue-on-error']).toBeUndefined()
+    expect(test['continue-on-error']).toBeUndefined()
+    const summary = job.steps.find((step: any) => step.name === '写入分片结果摘要')
+    expect(summary.run).toContain('node scripts/test-shard-summary.mjs')
+    expect(summary['continue-on-error']).toBeUndefined()
   })
 
   it.each([
