@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import type { ArkmeMiniAppSDK } from './sdk-types.generated.js'
 import {
   ARKME_MINIAPP_LIMITS,
   type MiniAppArrangementItem,
@@ -195,7 +197,9 @@ export class MiniAppBridgeClient {
     const id = `mp_${this.epoch}_${this.seq}`
     return new Promise<T>((resolve, reject) => {
       const effectiveTimeoutMs =
-        method === 'mp.ai.complete'
+        ['mp.ui.confirm','mp.ui.actionSheet','mp.ui.pickTime','mp.ui.pickDate','mp.ui.pickOption'].includes(method)
+          ? Math.max(this.requestTimeoutMs, 600_000)
+          : method === 'mp.ai.complete'
           ? Math.max(this.requestTimeoutMs, 70_000)
           : (
               method.startsWith('mp.media.') ||
@@ -618,6 +622,13 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       on: (eventName: string, handler: MiniAppHostEventHandler) => client.onEvent(eventName, handler),
     },
     ui: {
+      confirm: (params: Parameters<ArkmeMiniAppSDK['ui']['confirm']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['confirm']>>>('mp.ui.confirm', params),
+      actionSheet: (params: Parameters<ArkmeMiniAppSDK['ui']['actionSheet']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['actionSheet']>>>('mp.ui.actionSheet', params),
+      pickTime: (params: Parameters<ArkmeMiniAppSDK['ui']['pickTime']>[0] = {}) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['pickTime']>>>('mp.ui.pickTime', params),
+      pickDate: (params: Parameters<ArkmeMiniAppSDK['ui']['pickDate']>[0] = {}) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['pickDate']>>>('mp.ui.pickDate', params),
+      pickOption: (params: Parameters<ArkmeMiniAppSDK['ui']['pickOption']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['pickOption']>>>('mp.ui.pickOption', params),
+      setBackButton: (params: Parameters<ArkmeMiniAppSDK['ui']['setBackButton']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['setBackButton']>>>('mp.ui.setBackButton', params),
+      stopPullRefresh: () => client.request<{ stopped: boolean }>('mp.ui.stopPullRefresh', {}),
       toast: (params: { message: string }) => uiToast(client, params),
       setTitle: (params: { title: string }) => uiSetTitle(client, params),
       getTheme: () => uiGetTheme(client),

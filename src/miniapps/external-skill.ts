@@ -16,6 +16,9 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 你正在使用外部高能力 Agent 为用户开发 **即我（Jotmo / Arkme）离线隐私小程序（\`arkme-miniapp\`）**。
 即我小程序采用 **「代码与数据彻底分离」** 范式：代码运行在 100% 离线零外网沙箱中，永远绑定使用者本人的即我个人数据与私有云同步存储。
 
+
+原生组件：DSH/CLI 默认 display.ui_kit="none"，按需开启 arkme-v1；CLI init --blueprint 可选 habit-tracker / ledger-list / insight-dashboard / ai-utility / arcade-game / party-room。窗口 UI 优先使用随包 window.arkmeUI.confirm({title,message})->{confirmed}、actionSheet/pickOption({options:[{id,label}]})->{cancelled,value?}、pickTime({value:"09:00"})、pickDate({value:"2026-11-28"})，自动兼容旧宿主。二级页 setBackButton({visible:true})+onBack(fn)，根页隐藏，禁止双顶栏。底层原生接口是 mp.ui 同名方法。verify --fix 可修复 viewport 建议，不修改业务布局与权限。
+
 ## 1. 不可妥协的安全与沙箱红线
 
 1. **100% 离线零外网沙箱**：
