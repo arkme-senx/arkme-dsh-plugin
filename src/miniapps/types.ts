@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：notification:send 强制可选、SDK 协议与防骚扰配额红线)
 export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
 export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
 export const ARKME_MINIAPP_SCHEME = 'arkme-mp' as const
@@ -21,6 +22,14 @@ export const ARKME_MINIAPP_LIMITS = {
   aiRatePerMinute: 5,
   migrationClientTimeoutMs: 5_000,
   migrationServerStagingTtlMs: 30_000,
+  maxDailyNotificationsPerApp: 12,
+  maxHourlyDirectSendsPerApp: 3,
+  maxActiveNotificationRules: 10,
+  minNotificationIntervalMinutes: 30,
+  maxNotificationIntervalMinutes: 1440,
+  maxNotificationTitleChars: 60,
+  maxNotificationBodyChars: 200,
+  maxNotificationRouteBytes: 256,
 } as const
 
 export const ARKME_MINIAPP_ALLOWED_EXTENSIONS = new Set([
@@ -53,6 +62,7 @@ export type MiniAppPermissionScope =
   | 'person:read'
   | 'room:session'
   | 'room:state'
+  | 'notification:send'
 
 export type MiniAppPermissionRange = 'created_by_app' | 'topics' | 'all' | 'room'
 
@@ -136,6 +146,10 @@ export type MiniAppBridgeErrorCode =
   | 'room_host_only'
   | 'milestone_limit_exceeded'
   | 'room_version_mismatch'
+  | 'host_busy'
+  | 'not_found'
+  | 'notification_daily_limit_exceeded'
+  | 'notification_rule_limit_exceeded'
 
 export interface MiniAppBridgeRequestEnvelope {
   v: 1
@@ -208,4 +222,67 @@ export interface MiniAppStorageMigrationState {
   target_schema_version: number
   migration_required: boolean
   migration_timeout_ms: number
+}
+
+export type MiniAppNotificationScheduleKind = 'once' | 'daily' | 'interval'
+
+export interface MiniAppNotificationScheduleSpec {
+  kind: MiniAppNotificationScheduleKind
+  fire_at?: number
+  times?: string[]
+  every_minutes?: number
+  window_start?: string
+  window_end?: string
+  weekdays?: number[]
+  anchor_at?: number
+  timezone?: string
+}
+
+export interface MiniAppNotificationRule {
+  user_id?: number
+  installation_id: string
+  extension_id: string
+  rule_key: string
+  app_name?: string
+  enabled: boolean
+  paused_reason?: string
+  title: string
+  body?: string
+  route?: string
+  schedule: MiniAppNotificationScheduleSpec
+  next_fire_at: number
+  last_fired_at?: number
+  fire_count: number
+  created_at: number
+  updated_at: number
+}
+
+export interface MiniAppNotificationRecord {
+  notification_uid: string
+  user_id?: number
+  extension_id: string
+  installation_id?: string
+  app_name?: string
+  source_kind: 'direct' | 'schedule' | 'pipeline' | (string & {})
+  rule_key?: string
+  pipeline_id?: string
+  title: string
+  body?: string
+  route?: string
+  created_at: number
+  read_at: number
+  unread: boolean
+}
+
+export interface MiniAppNotificationPermissionStatus {
+  status: 'granted' | 'denied'
+  declared: boolean
+  system_push_enabled: boolean
+}
+
+export interface MiniAppNotificationRequestPermissionResult {
+  granted: boolean
+  status: 'granted' | 'denied'
+  cooldown?: boolean
+  system_push_enabled: boolean
 }

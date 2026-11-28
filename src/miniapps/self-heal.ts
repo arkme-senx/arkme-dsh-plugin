@@ -47,6 +47,7 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'person:read': '读取关联联系人展示名称',
   'room:session': '加入多人房间、管理座位与房主控制',
   'room:state': '在多人房间内同步对局与协作状态',
+  'notification:send': '向即我「通知」对话发送提醒与系统推送',
 }
 
 function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {
@@ -80,30 +81,48 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
       }
     case 'undeclared_permission': {
       const isHighRisk = [...HIGH_RISK_SCOPES].some((scope) => issue.message.includes(scope))
-      const defaultRange = issue.message.includes('person:read')
-        ? 'all'
-        : (issue.message.includes('room:session') || issue.message.includes('room:state') ? 'room' : 'created_by_app')
+      const isNotification = issue.message.includes('notification:send')
+      const defaultRange =
+        issue.message.includes('person:read') || isNotification
+          ? 'all'
+          : (issue.message.includes('room:session') || issue.message.includes('room:state') ? 'room' : 'created_by_app')
       return {
         code: issue.code,
         ...pathField,
         autoFixable: !isHighRisk,
         instruction: isHighRisk
           ? `High-risk permission requires explicit confirmation before declaring in manifest.json#permissions: ${issue.message}`
-          : `Declare the missing permission in manifest.json#permissions with default_range="${defaultRange}": ${issue.message}`,
+          : isNotification
+            ? `Declare notification:send in manifest.json#permissions with required=false and default_range="all": ${issue.message}`
+            : `Declare the missing permission in manifest.json#permissions with default_range="${defaultRange}": ${issue.message}`,
+      }
+    }
+    case 'manifest_permission_required': {
+      const isNotification = issue.message.includes('notification:send')
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: isNotification,
+        instruction: isNotification
+          ? 'Set required=false on the notification:send entry in manifest.json#permissions.'
+          : issue.message,
       }
     }
     case 'manifest_permission_range': {
       const isPersonRead = issue.message.includes('person:read')
       const isRoomScope = issue.message.includes('room:session') || issue.message.includes('room:state')
+      const isNotification = issue.message.includes('notification:send')
       return {
         code: issue.code,
         ...pathField,
-        autoFixable: isPersonRead || isRoomScope,
+        autoFixable: isPersonRead || isRoomScope || isNotification,
         instruction: isPersonRead
           ? 'Set default_range="all" on the person:read entry in manifest.json#permissions.'
           : isRoomScope
             ? 'Set default_range="room" on room:session and room:state entries in manifest.json#permissions.'
-            : issue.message,
+            : isNotification
+              ? 'Set default_range="all" on the notification:send entry in manifest.json#permissions.'
+              : issue.message,
       }
     }
     case 'html_inline_script_forbidden':
@@ -184,24 +203,38 @@ export function applyDeterministicManifestFixes(
   const existingPermissions = Array.isArray(parsed.permissions)
     ? (parsed.permissions as Array<Record<string, unknown>>)
     : []
-  let fixedRange = false
+  let fixedPermissionRange = false
+  let fixedNotificationRequired = false
   for (const perm of existingPermissions) {
-    if (perm && typeof perm === 'object' && perm.scope === 'person:read' && perm.default_range !== 'all') {
+    if (!perm || typeof perm !== 'object') continue
+    if (perm.scope === 'person:read' && perm.default_range !== 'all') {
       perm.default_range = 'all'
-      fixedRange = true
+      fixedPermissionRange = true
     } else if (
-      perm &&
-      typeof perm === 'object' &&
       (perm.scope === 'room:session' || perm.scope === 'room:state') &&
       perm.default_range !== 'room'
     ) {
       perm.default_range = 'room'
-      fixedRange = true
+      fixedPermissionRange = true
+    }
+    if (perm.scope === 'notification:send') {
+      if (perm.required !== false) {
+        perm.required = false
+        fixedNotificationRequired = true
+      }
+      if (perm.default_range !== 'all') {
+        perm.default_range = 'all'
+        fixedPermissionRange = true
+      }
     }
   }
-  if (fixedRange) {
+  if (fixedPermissionRange) {
     parsed.permissions = existingPermissions
     fixedCodes.push('manifest_permission_range')
+  }
+  if (fixedNotificationRequired) {
+    parsed.permissions = existingPermissions
+    fixedCodes.push('manifest_permission_required')
   }
 
   if (report.stats.detectedScopes.length > 0) {
@@ -212,12 +245,12 @@ export function applyDeterministicManifestFixes(
       if (HIGH_RISK_SCOPES.has(scope)) continue
       if (!declaredSet.has(scope)) {
         const defaultRange =
-          scope === 'person:read'
+          scope === 'person:read' || scope === 'notification:send'
             ? 'all'
             : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
         existing.push({
           scope,
-          required: true,
+          required: scope === 'notification:send' ? false : true,
           default_range: defaultRange,
           reason: DEFAULT_PERMISSION_REASONS[scope] ?? `使用 ${scope} 能力`,
         })

@@ -934,6 +934,7 @@ export class ArkoService {
         scope?: string
         name?: string
       }
+      delegatedCreationSource?: import('../creation-context.js').DelegatedCreationSource
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
@@ -1025,6 +1026,7 @@ export class ArkoService {
       } : {}),
       client_capabilities: ['dsh.arko.v1', ...(attachments.length ? ['dsh.arko.images.v1'] : [])],
       ...(clientContext === undefined ? {} : { client_context: clientContext }),
+      ...(options.delegatedCreationSource === undefined ? {} : { delegated_creation_source: options.delegatedCreationSource }),
       ...(attachments.length === 0 ? {} : {
         attachments_protocol_version: 1,
         attachments: attachments.map(asset => ({ type: 'image', file_asset_uid: asset.fileAssetUid,
