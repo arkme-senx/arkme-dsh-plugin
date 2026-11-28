@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.86",
+  "version": "3.0.87",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.86 更新",
-      "summary": "feat(miniapps): 发布桌面端小程序可选通知能力与「通知」对话聚合",
-      "publishedAt": "2026-11-28T02:11:08.292Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.86"
+      "title": "Arkme 插件 3.0.87 更新",
+      "summary": "feat(miniapps): 发布 @senguoyun/jotmo-miniapp CLI 自动发版流水线并修复私有仓 OIDC 发版",
+      "publishedAt": "2026-11-28T06:56:08.677Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.87"
     },
     "localHistory": {
       "version": 1
