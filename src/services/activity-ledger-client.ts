@@ -1,5 +1,8 @@
 // PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：个人行为账本批量采集、30s 去重、账号隔离与零敏感原文红线)
 import { randomUUID } from 'node:crypto'
+import { mkdir, open, rename, unlink, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { securePrivateDirectory, securePrivateFile } from '../private-filesystem.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import { ArkmePluginError } from './service-error.js'
 
@@ -11,6 +14,8 @@ export const ACTIVITY_LEDGER_FLUSH_INTERVAL_MS = 60_000
 export const ACTIVITY_LEDGER_DEDUPE_WINDOW_MS = 30_000
 export const ACTIVITY_LEDGER_BASE_BACKOFF_MS = 5_000
 export const ACTIVITY_LEDGER_MAX_BACKOFF_MS = 300_000
+export const ACTIVITY_LEDGER_MAX_QUEUE_BYTES = 512 * 1024
+const MAX_EVENT_BYTES = 4096
 
 const MAX_TARGET_ID_CHARS = 128
 const MAX_TARGET_NAME_CHARS = 120
@@ -118,6 +123,8 @@ export interface ActivityLedgerRuntime {
 }
 
 export interface ActivityLedgerClientOptions {
+  /** Environment-scoped private path; credentials are never persisted. */
+  stateFilePath?: string
   maxQueueSize?: number
   flushThreshold?: number
   maxBatchSize?: number
@@ -346,6 +353,12 @@ export class ActivityLedgerClient {
   private retryTimer: ReturnType<typeof setTimeout> | undefined
   private inFlightFlush: Promise<ActivityLedgerFlushResult> | undefined
   private unsubscribeAccountScope: (() => void) | undefined
+  private readonly stateFilePath: string | undefined
+  private storageReady: Promise<void> = Promise.resolve()
+  private persistenceTail: Promise<void> = Promise.resolve()
+  private lastPersistedData: string | undefined
+  private restoring = false
+  private accountScopeResolved = false
 
   constructor(
     private readonly runtime: ActivityLedgerRuntime,
@@ -363,11 +376,19 @@ export class ActivityLedgerClient {
     )
     this.now = options.now ?? (() => Date.now())
     this.idGenerator = options.idGenerator ?? (() => randomUUID())
+    this.stateFilePath = options.stateFilePath
+    if (this.stateFilePath !== undefined) {
+      this.storageReady = this.restoreQueue()
+      void this.storageReady.then(() => {
+        if (!this.disposed && this.queue.length > 0) void this.flushInternal('interval')
+      })
+    }
 
     if (typeof runtime.subscribeAccountScope === 'function') {
       let initialNotification = true
       this.unsubscribeAccountScope = runtime.subscribeAccountScope(() => {
-        if (initialNotification) {
+        if (initialNotification || (this.stateFilePath !== undefined && !this.accountScopeResolved
+          && this.activeUserId === undefined && this.queue.length === 0)) {
           initialNotification = false
           void this.refreshActiveAccountScope()
           return
@@ -414,6 +435,7 @@ export class ActivityLedgerClient {
     }
     this.signedOut = false
     this.activeUserId = normalized
+    void this.persistQueue()
   }
 
   clear(): void {
@@ -423,15 +445,21 @@ export class ActivityLedgerClient {
     this.consecutiveFailures = 0
     this.nextRetryAtMs = 0
     this.stopTimers()
+    void this.persistQueue()
   }
 
   dispose(): void {
     this.disposed = true
     this.unsubscribeAccountScope?.()
     this.unsubscribeAccountScope = undefined
-    this.activeUserId = undefined
-    this.signedOut = false
-    this.clear()
+    this.stopTimers()
+    // Disposal is a process shutdown, not a sign-out: retain unacknowledged events.
+    void this.persistQueue()
+  }
+
+  async persistPending(): Promise<void> {
+    await this.storageReady
+    await this.persistQueue()
   }
 
   enqueue(
@@ -502,16 +530,20 @@ export class ActivityLedgerClient {
       ...(tags === undefined ? {} : { tags }),
       ...(dedupeKey === '' ? {} : { dedupe_key: dedupeKey }),
     }
+    if (Buffer.byteLength(JSON.stringify(event), 'utf8') > MAX_EVENT_BYTES) return false
 
     while (this.queue.length >= this.maxQueueSize) {
       this.queue.shift()
     }
     this.queue.push({
       event,
-      ...(ownerUserId === undefined ? {} : { ownerUserId }),
+      ...((ownerUserId ?? this.activeUserId) === undefined ? {} : { ownerUserId: ownerUserId ?? this.activeUserId }),
     })
+    this.trimQueueToBudget()
+    void this.persistQueue()
     this.ensureFlushInterval()
 
+    if (this.restoring) return true
     if (options.flushImmediately === true) {
       void this.flush()
     } else if (this.queue.length >= this.flushThreshold) {
@@ -690,6 +722,7 @@ export class ActivityLedgerClient {
     trigger: 'explicit' | 'threshold' | 'interval' | 'backoff',
     signal?: AbortSignal,
   ): Promise<ActivityLedgerFlushResult> {
+    await this.storageReady
     if (this.disposed) {
       return { ok: true, sent: 0, dropped: 0, remaining: 0, retryScheduled: false }
     }
@@ -789,7 +822,8 @@ export class ActivityLedgerClient {
     }
 
     while (this.queue.length > 0 && !this.disposed && this.epoch === startEpoch && !isAborted()) {
-      const batchItems = this.queue.splice(0, this.maxBatchSize)
+      // Keep in-flight events in the durable queue until the server acknowledges them.
+      const batchItems = this.queue.slice(0, this.maxBatchSize)
       if (batchItems.length === 0) break
       const eligibleItems: QueuedActivityLedgerItem[] = []
       for (const item of batchItems) {
@@ -799,9 +833,14 @@ export class ActivityLedgerClient {
         }
         eligibleItems.push(item)
       }
-      if (eligibleItems.length === 0) continue
+      if (eligibleItems.length === 0) {
+        this.removeBatch(batchItems)
+        continue
+      }
 
       try {
+        await this.persistQueue()
+        if (this.disposed || this.epoch !== startEpoch || isAborted()) break
         await this.runtime.authenticatedMemoryCorePost<ActivityLedgerBatchResponse>(
           ACTIVITY_LEDGER_BATCH_PATH,
           { events: eligibleItems.map(item => item.event) },
@@ -811,6 +850,7 @@ export class ActivityLedgerClient {
         )
         totalSent += eligibleItems.length
         if (this.epoch === startEpoch) {
+          this.removeBatch(batchItems)
           this.consecutiveFailures = 0
           this.nextRetryAtMs = 0
           this.clearRetryTimer()
@@ -820,7 +860,6 @@ export class ActivityLedgerClient {
         const disposition = classifyFlushError(error)
         if (disposition.action === 'retry') {
           if (!this.disposed && this.epoch === startEpoch) {
-            this.requeueFront(eligibleItems)
             this.scheduleRetryBackoff(disposition.retryAfterMs)
             retryScheduled = true
           }
@@ -828,6 +867,7 @@ export class ActivityLedgerClient {
         }
         // 4xx / invalid payload / session revoked: drop rejected batch silently.
         totalDropped += eligibleItems.length
+        if (this.epoch === startEpoch) this.removeBatch(batchItems)
         if (disposition.clearQueue && this.epoch === startEpoch) {
           totalDropped += this.queue.length
           this.activeUserId = undefined
@@ -839,6 +879,7 @@ export class ActivityLedgerClient {
     }
 
     this.stopTimersIfIdle()
+    await this.persistQueue()
     return {
       ok: !hadFailure,
       sent: totalSent,
@@ -857,6 +898,7 @@ export class ActivityLedgerClient {
       return
     }
     if (this.disposed || this.epoch !== startEpoch) return
+    this.accountScopeResolved = true
     if (session === undefined) {
       this.signedOut = true
       this.activeUserId = undefined
@@ -866,6 +908,7 @@ export class ActivityLedgerClient {
     this.signedOut = false
     this.activeUserId = session.userId
     this.pruneQueueForUser(session.userId)
+    void this.persistQueue()
   }
 
   private pruneQueueForUser(userId: number): number {
@@ -877,6 +920,7 @@ export class ActivityLedgerClient {
         dropped += 1
         continue
       }
+      item.ownerUserId = userId
       this.queue[writeIdx] = item
       writeIdx += 1
     }
@@ -898,12 +942,76 @@ export class ActivityLedgerClient {
     }
   }
 
-  private requeueFront(batch: readonly QueuedActivityLedgerItem[]): void {
-    if (batch.length === 0) return
-    this.queue.unshift(...batch)
-    if (this.queue.length > this.maxQueueSize) {
-      this.queue.splice(0, this.queue.length - this.maxQueueSize)
+  private removeBatch(batch: readonly QueuedActivityLedgerItem[]): void {
+    const acknowledged = new Set(batch)
+    for (let i = this.queue.length - 1; i >= 0; i -= 1) {
+      if (acknowledged.has(this.queue[i]!)) this.queue.splice(i, 1)
     }
+  }
+
+  private trimQueueToBudget(): void {
+    while (this.queue.length > this.maxQueueSize
+      || Buffer.byteLength(JSON.stringify({ version: 1, userId: this.activeUserId, items: this.queue }), 'utf8') > ACTIVITY_LEDGER_MAX_QUEUE_BYTES) {
+      this.queue.shift()
+    }
+  }
+
+  private async restoreQueue(): Promise<void> {
+    const startEpoch = this.epoch
+    try {
+      const file = await open(this.stateFilePath!, 'r')
+      let raw: unknown
+      try {
+        if ((await file.stat()).size > ACTIVITY_LEDGER_MAX_QUEUE_BYTES) return
+        raw = JSON.parse(await file.readFile('utf8'))
+      } finally { await file.close() }
+      const saved = raw as { version?: unknown; userId?: unknown; items?: unknown }
+      const session = await this.resolveSession()
+      if (this.disposed || this.epoch !== startEpoch) return
+      if (!saved || saved.version !== 1 || !session || saved.userId !== session.userId || !Array.isArray(saved.items)) return
+      this.activeUserId = session.userId
+      const newlyQueued = this.queue.splice(0)
+      this.restoring = true
+      try {
+        for (const rawItem of saved.items.slice(-this.maxQueueSize)) {
+          const item = rawItem as Partial<QueuedActivityLedgerItem> | null
+          const event = item?.event
+          if (!event || item?.ownerUserId !== session.userId || typeof event.event_id !== 'string'
+            || event.event_id === '' || event.platform !== 'dsh' || typeof event.occurred_at !== 'number'
+            || !Number.isSafeInteger(event.occurred_at) || event.occurred_at <= 0) continue
+          this.enqueue(event, { userId: session.userId })
+        }
+      } finally { this.restoring = false }
+      const ids = new Set(this.queue.map(item => item.event.event_id))
+      this.queue.push(...newlyQueued.filter(item => !ids.has(item.event.event_id)))
+      this.trimQueueToBudget()
+    } catch {
+      // Missing/corrupt local state or a temporarily unavailable session never blocks UI.
+    }
+  }
+
+  private persistQueue(): Promise<void> {
+    if (this.stateFilePath === undefined || this.restoring) return Promise.resolve()
+    const path = this.stateFilePath
+    const write = this.persistenceTail.then(async () => {
+      await this.storageReady
+      const userId = this.activeUserId
+      const items = this.queue.filter(item => userId !== undefined && item.ownerUserId === userId)
+      const data = JSON.stringify({ version: 1, userId, items })
+      if (data === this.lastPersistedData) return
+      const directory = dirname(path)
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      await securePrivateDirectory(directory)
+      const temporary = `${path}.${randomUUID()}.tmp`
+      try {
+        await writeFile(temporary, data, { mode: 0o600, flag: 'wx' })
+        await securePrivateFile(temporary)
+        await rename(temporary, path)
+        this.lastPersistedData = data
+      } finally { await unlink(temporary).catch(() => {}) }
+    })
+    this.persistenceTail = write.catch(() => {})
+    return this.persistenceTail
   }
 
   private scheduleRetryBackoff(retryAfterMs?: number): void {

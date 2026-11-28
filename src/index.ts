@@ -1050,6 +1050,7 @@ export function apply(ctx: Context, config: Config): void {
   })
   ctx.effect(() => async () => {
     await miniAppDesktopRuntime.close().catch(() => undefined)
+    await service.activityLedger.persistPending()
     await localRecorder.dispose()
     service.dispose()
     localDatabase.close()

@@ -1,6 +1,6 @@
-# Arko 个人行为账本自动采集（桌面端 DSH 跨端契约） v4
+# Arko 个人行为账本自动采集（桌面端 DSH 跨端契约） v5
 
-> 最新编辑时间：2026-11-27 22:36 (UTC-08:00)
+> 最新编辑时间：2026-11-28 03:49 (UTC-08:00)
 
 本契约记录 `arkme-dsh-plugin` 在 Phase 1 对「个人行为账本（Personal Activity Ledger）」客户端自动上报的实现口径、接口结构与避坑红线，与 `jotmo-memory-core` (`internal/activityledger`) 及 iOS 端保持一致。
 
@@ -24,10 +24,11 @@
 - **Schema（`ActivityLedgerEvent`）**：
   - `event_id`, `occurred_at`（epoch ms）, `platform: "dsh"`, `domain`（`"miniapp" | "music" | "notification" | "app"`）, `target_id`, `target_name?`, `session_id?`, `launch_source?`, `kind`, `summary?`, `duration_ms?`（上限 `86,400,000`）, `metrics?`（最多 16 键、键长 ≤ 64、单字符串 ≤ 128 字符、序列化 UTF-8 ≤ 1536 字节）, `tags?`（最多 8 个、单个 ≤ 32 字符）, `dedupe_key?`。
 - **队列与刷盘策略（`ActivityLedgerClient`）**：
-  - 内存队列上限 `500` 条（超出淘汰最旧），单批最多 `50` 条；
+  - 按环境/服务地址隔离的私有磁盘队列，最多 `500` 条 / `512 KiB`（超限淘汰最旧）；单条最多 `4096` 字节，单批最多 `50` 条；
   - 30s 真实滑动窗口本地去重（与服务端时间桶 `dedupe_key` 解耦，跨 30s 时钟边界不穿透）；
   - 攒满 `20` 条 / 间隔 `60s` / 显式 `flush()`（小程序关闭、宿主退出）自动触发上报；
   - `5xx` / `408` / `429` / 网络异常静默放回队头并指数退避重传（5s 起步、封顶 5min）；`4xx` 业务拒收直接静默丢弃；`401/403` 鉴权失效清空队列。
+- **持久化与冷启恢复**：`files/activity-ledger/<env>-<service-hash>.json` 只存同账号事件（不存凭据）；串行原子替换、目录 `0700` / 文件 `0600`（Windows 私有 ACL）。冷启校验当前账号后立即刷盘/补传，不等新事件；请求中的事件保留至服务端确认，进程退出后沿用原 `event_id` 幂等重试；退出宿主先 `persistPending()`，登出/切号清空磁盘与内存。重复快照合并，避免突发事件造成重复磁盘写入。
 - **桌面端自动接入范围**：
   - `miniapp.open` / `miniapp.close`：`ArkmeMiniAppPlayerModal` 每次挂载生成唯一 `visitId`，挂载时发送 `miniapps.desktop.visit-open({ sessionId, visitId })`、卸载/关闭时发送 `miniapps.desktop.close({ sessionId, visitId, durationMs })`；`ArkmeDesktopMiniAppRuntime` 按 `activeVisits: Map<visitId, ...>` 独立追踪每次访问，即使旧关闭延迟于新挂载到达也不互相覆盖，宿主退出先顺序 `await miniAppDesktopRuntime.close()` 关停所有活跃访问并有限超时刷盘，再调用 `service.dispose()`。
   - `music.play` / `music.complete` / `music.skip`：桌面端暂无独立音乐作品播放器，已在 `ActivityLedgerClient` 完整实现并完成单测覆盖，待桌面音乐播放页上线即接。
@@ -48,8 +49,12 @@
 5. **`ArkmeNotificationCenter` 调用 `miniapps.desktop.open` 参数勿随意增字段**：既有 UI 单测断言精确入参，由 Host 侧依据 `launchParams.notification_uid` 自动推导 `launch_source: "notification"`。
 6. **新增 `src/services/*.ts` 须同步登记 `tests/service-architecture.test.ts`**：将 `activity-ledger-client.ts` 加入 `expectedServiceFiles`。
 
+7. **账号域首次认证不是切号**：启动期账号权威完成首次 attestation 的通知不得清空尚未恢复的磁盘队列；真正切号仍立即清空内存并覆盖磁盘，防迟到请求反洗新账号。
+
 ## 5. 跨端验收检查项
 
 - [ ] 仅准备预览会话未打开弹窗时零上报；弹窗真实挂载与重开按 `visitId` 独立上报 `miniapp.open` / `miniapp.close` 与准确 `duration_ms`，乱序到达不互踩。
 - [ ] `5xx` 退避重试不丢事件，`4xx` 静默丢弃不死循环，切号/登出清空队列且旧账号迟到事件不污染/不清空新账号队列。
 - [ ] 宿主退出先完成有界刷盘再执行 `service.dispose()`，`metrics` 序列化严格 ≤ 1536 UTF-8 字节，`music.play` 固定 `duration_ms: 0`。
+
+- [x] 2026-11-28 接手回归：离线冷启自动补传、请求中退出保留原事件 ID、跨账号拒绝恢复与登出清理、首次账号 attestation 不丢积压事件。

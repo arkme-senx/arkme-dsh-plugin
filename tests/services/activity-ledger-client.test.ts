@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, statSync, copyFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,6 +10,7 @@ import {
   ACTIVITY_LEDGER_FLUSH_THRESHOLD,
   ACTIVITY_LEDGER_MAX_BATCH_SIZE,
   ACTIVITY_LEDGER_MAX_QUEUE_SIZE,
+  ACTIVITY_LEDGER_MAX_QUEUE_BYTES,
   ActivityLedgerClient,
   type ActivityLedgerEvent,
   type ActivityLedgerRuntime,
@@ -128,6 +129,93 @@ afterEach(async () => {
 })
 
 describe('ActivityLedgerClient', () => {
+  it('restores offline events on cold start and flushes without another user action', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ledger-durable-'))
+    tempDirs.push(dir)
+    const stateFilePath = path.join(dir, 'private', 'test.json')
+    const offline = createFakeRuntime({ postImpl: async () => { throw new Error('offline') } })
+    const first = trackClient(new ActivityLedgerClient(offline.runtime, { stateFilePath }))
+    first.recordMiniAppOpen({ extensionId: 'mp-offline', sessionId: 'visit-offline', userId: 1001 })
+    await first.persistPending()
+    first.dispose()
+    await first.persistPending()
+    const snapshot = readFileSync(stateFilePath, 'utf8')
+    expect(JSON.parse(snapshot).items).toHaveLength(1)
+    expect(snapshot).not.toContain('tok-')
+    expect(snapshot).not.toContain('ref-')
+    if (process.platform !== 'win32') expect(statSync(stateFilePath).mode & 0o777).toBe(0o600)
+
+    const online = createFakeRuntime()
+    const restored = trackClient(new ActivityLedgerClient(online.runtime, { stateFilePath }))
+    await vi.waitFor(() => expect(online.sent).toHaveLength(1))
+    await restored.persistPending()
+    expect(online.sent[0]!.events[0]).toMatchObject({ target_id: 'mp-offline', session_id: 'visit-offline' })
+    expect(JSON.parse(readFileSync(stateFilePath, 'utf8')).items).toEqual([])
+  })
+
+  it('keeps a request in durable storage until acknowledged and replays the same event identity', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ledger-inflight-'))
+    tempDirs.push(dir)
+    const stateFilePath = path.join(dir, 'test.json')
+    let complete!: (data: Record<string, unknown>) => void
+    const slow = createFakeRuntime({ postImpl: async () => await new Promise(resolve => { complete = resolve }) })
+    const first = trackClient(new ActivityLedgerClient(slow.runtime, { stateFilePath }))
+    first.recordMiniAppOpen({ extensionId: 'mp-inflight', sessionId: 'visit-inflight', userId: 1001 })
+    const flushing = first.flush()
+    await vi.waitFor(() => expect(slow.postFn).toHaveBeenCalledTimes(1))
+    const stored = JSON.parse(readFileSync(stateFilePath, 'utf8'))
+    expect(stored.items).toHaveLength(1)
+    const restartFile = path.join(dir, 'crash-copy.json')
+    copyFileSync(stateFilePath, restartFile)
+    const online = createFakeRuntime()
+    trackClient(new ActivityLedgerClient(online.runtime, { stateFilePath: restartFile }))
+    await vi.waitFor(() => expect(online.sent).toHaveLength(1))
+    expect(online.sent[0]!.events[0]!.event_id).toBe(stored.items[0].event.event_id)
+    complete({ accepted: 1 })
+    await flushing
+    expect(JSON.parse(readFileSync(stateFilePath, 'utf8')).items).toEqual([])
+  })
+
+  it('never restores a previous account and clears durable events on logout', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ledger-account-'))
+    tempDirs.push(dir)
+    const stateFilePath = path.join(dir, 'test.json')
+    writeFileSync(stateFilePath, JSON.stringify({ version: 1, userId: 101, items: [{ ownerUserId: 101,
+      event: { event_id: 'old-event', platform: 'dsh', occurred_at: Date.now(), domain: 'miniapp', kind: 'miniapp.open', target_id: 'mp-old' },
+    }] }))
+    const fake = createFakeRuntime({ initialSession: makeSession(202), postImpl: async () => { throw new Error('offline') } })
+    const client = trackClient(new ActivityLedgerClient(fake.runtime, { stateFilePath }))
+    await client.persistPending()
+    expect(fake.sent).toEqual([])
+    expect(client.pendingCount()).toBe(0)
+    client.recordMiniAppOpen({ extensionId: 'mp-new', userId: 202 })
+    await client.persistPending()
+    expect(JSON.parse(readFileSync(stateFilePath, 'utf8')).items[0].ownerUserId).toBe(202)
+    fake.setSession(undefined)
+    await client.persistPending()
+    expect(JSON.parse(readFileSync(stateFilePath, 'utf8')).items).toEqual([])
+  })
+
+  it('bounds persisted bytes and survives startup account attestation without dropping offline events', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ledger-startup-'))
+    tempDirs.push(dir)
+    const stateFilePath = path.join(dir, 'test.json')
+    const event = { event_id: 'saved-event', platform: 'dsh', occurred_at: Date.now(), domain: 'miniapp', kind: 'miniapp.open', target_id: 'mp-saved' }
+    writeFileSync(stateFilePath, JSON.stringify({ version: 1, userId: 1001, items: [{ ownerUserId: 1001, event }] }))
+    const fake = createFakeRuntime()
+    let notify!: () => void
+    let firstScope = true
+    fake.runtime.subscribeAccountScope = listener => { notify = listener; listener(); return () => {} }
+    fake.runtime.accountScopedSession = async () => {
+      if (firstScope) { firstScope = false; notify() }
+      return makeSession(1001)
+    }
+    trackClient(new ActivityLedgerClient(fake.runtime, { stateFilePath }))
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(1))
+    expect(fake.sent[0]!.events[0]!.event_id).toBe('saved-event')
+    expect(statSync(stateFilePath).size).toBeLessThanOrEqual(ACTIVITY_LEDGER_MAX_QUEUE_BYTES)
+  })
+
   it('emits exact OpenSpec JSON schema for MiniApp and Music convenience methods and strips forbidden/nested metrics', async () => {
     const fake = createFakeRuntime()
     let seq = 0

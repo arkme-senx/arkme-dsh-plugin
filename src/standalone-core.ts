@@ -951,6 +951,7 @@ function createArkmeCoreRuntime(params: {
     dictationSocket?.close()
     migrationManager.dispose()
     if (localRecorder) await localRecorder.dispose().catch(() => undefined)
+    await service.activityLedger.persistPending()
     service.dispose()
     localDatabase.close()
     if (startupScavengeTask) await startupScavengeTask
