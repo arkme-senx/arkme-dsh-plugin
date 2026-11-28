@@ -524,6 +524,14 @@ export interface ArkmeMiniAppSDK {
   /** Read-only launch parameters injected by host (e.g. notification_uid, notification_route). */
   launchParams?: Readonly<Record<string, string>>
   ui: {
+    confirm(params: { title?: string; message?: string; confirm_text?: string; cancel_text?: string; destructive?: boolean }): Promise<{ confirmed: boolean }>
+    actionSheet(params: { title?: string; options: Array<{ id: string; label: string; destructive?: boolean }>; cancel_text?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
+    pickTime(params?: { title?: string; value?: string; minute_interval?: number }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
+    pickDate(params?: { title?: string; value?: string; min?: string; max?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
+    pickOption(params: { title?: string; options: Array<{ id: string; label: string }>; value?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
+    setBackButton(params: { visible: boolean }): Promise<{ visible: boolean }>
+    stopPullRefresh(): Promise<{ stopped: boolean }>
+
     toast(params: { message: string }): Promise<{ shown: boolean }>
     setTitle(params: { title: string }): Promise<{ title: string }>
     getTheme(): Promise<ArkmeThemeTokensV1>
@@ -780,11 +788,17 @@ export interface ArkmeMiniAppSDK {
     getMeta(): Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
     clear(): Promise<{ cleared: boolean; key_count: number; bytes_used: number }>
   }
-  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed', listener: (payload: unknown) => void): () => void
+  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
+}
+
+export type ArkmeMiniAppUI = Pick<ArkmeMiniAppSDK['ui'], 'confirm' | 'actionSheet' | 'pickTime' | 'pickDate' | 'pickOption' | 'setBackButton' | 'stopPullRefresh'> & {
+  readonly version: 'arkme-v1'
+  onBack(listener: (event: { source: 'button' | 'edge_swipe' }) => void): () => void
 }
 
 declare global {
   interface Window {
     mp?: ArkmeMiniAppSDK
+    arkmeUI?: ArkmeMiniAppUI
   }
 }
