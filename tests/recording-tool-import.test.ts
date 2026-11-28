@@ -311,6 +311,7 @@ describe('recording import tool integration', () => {
     } finally {
       release()
       service.dispose()
+      await service.activityLedger.persistPending()
       vi.restoreAllMocks()
     }
   })

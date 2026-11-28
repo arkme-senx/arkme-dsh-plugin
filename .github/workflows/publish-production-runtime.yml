@@ -127,6 +127,8 @@ jobs:
           path: .production-release
           key: production-release-notes-v1-${{ github.event.client_payload.version }}-${{ github.event.client_payload.release_sha }}
       - name: 保存说明与证据
+        # 说明同时经精确 cache 与 Backend 持久化；artifact 只作备份。
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: production-release-notes-${{ github.event.client_payload.version }}-${{ github.run_attempt }}

@@ -99,3 +99,9 @@ Runtime 发布默认不设置兼容范围，Backend 会从当前环境中最高�
 - `patch`：修复和小优化，如 `0.1.19 → 0.1.20`。
 - `minor`：新增一组用户可见能力，如 `0.1.19 → 0.2.0`。
 - `major`：存在不兼容变更时使用。
+
+## 分片测试报告存储
+
+全量测试步骤和 JSON 结果摘要校验均为强制门禁。每个分片把真实 passed/failed/skipped 数量写入 Actions Job Summary；无报告、空报告、计数不一致或失败用例都会保持失败。JSON artifact 另作一天备份，上传存储额度或传输失败只产生警告，不能把测试失败转为成功。生产 Runtime 的说明 artifact 亦为备份（同一说明仍须经精确 cache / Backend 校验和持久化）；待发布 Runtime 制品上传、校验与激活不适用这项容错。
+
+服务测试销毁 `ArkmeService` 后若要删除其临时状态目录，须等待 `service.activityLedger.persistPending()`，与真实宿主退出流程保持一致；同步 dispose 只发起落盘，不代表异步目录写入已结束。

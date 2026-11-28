@@ -74,7 +74,12 @@ jobs:
           pnpm exec vitest run --shard=${{ matrix.shard }}/8 --maxWorkers=4
           --reporter=default --reporter=json
           --outputFile.json=test-results/shard-${{ matrix.shard }}.json
+      - name: 写入分片结果摘要
+        if: ${{ !cancelled() }}
+        run: node scripts/test-shard-summary.mjs test-results/shard-${{ matrix.shard }}.json ${{ matrix.shard }}
       - name: 保存分片报告
+        # JSON 备份不可用不改变前面测试与摘要校验的失败状态。
+        continue-on-error: true
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
