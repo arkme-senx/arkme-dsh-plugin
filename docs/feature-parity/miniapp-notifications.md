@@ -1,6 +1,6 @@
-# 小程序开放通知能力与「通知」对话聚合（桌面端 DSH 跨端契约） v5
+# 小程序开放通知能力与「通知」对话聚合（桌面端 DSH 跨端契约） v6
 
-> 最新编辑时间：2026-11-28 02:05 (UTC-08:00)
+> 最新编辑时间：2026-11-28 02:36 (UTC-08:00)
 
 本契约记录 `arkme-dsh-plugin` 在本机 Arko 小程序创作、桌面端体验运行容器、桌面端「通知」对话聚合、公共 SDK 与 DSH 会话 Tools 中的小程序通知实现边界与避坑约定，与 iOS 端（`jotmo-frontend-ios/docs/feature-parity/miniapp-notifications.md`）及后端 5 仓保持一致。
 
@@ -53,3 +53,5 @@
 - [ ] 多窗口撤权与更新确认交错不能复活旧授权；续期失败不得宣称已授权。
 - 2026-11-28 整合最新 dev 时，`openLocal` 与 `openCloud` 必须同时保留 `manifestCapabilities` 和 `display`：前者决定重授权，后者决定全屏/方向等原生体感，两者不可互相覆盖。
 - 本地新代码验证与生产 Runtime 激活分别验收；此阶段未经生产发布不得把 Phase 3 标为已上线。
+
+本次源码、真实账号与 TEST 三阶段验证及未发布边界见 [验证记录](../validation/miniapp-seamless-update-20261128.md)。
