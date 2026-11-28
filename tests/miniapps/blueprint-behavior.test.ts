@@ -39,6 +39,7 @@ it('insight renders named live-contract metrics and retries failures',async()=>{
  const summary=vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({days:3,record_count:7,words_count:12,record_min:5})
  await boot('insight-dashboard',{data:{stats:{summary}}});await vi.waitFor(()=>expect(document.body.textContent).toContain('offline'));button('刷新统计').click()
  await vi.waitFor(()=>expect(document.body.textContent).toContain('记录天数 · 3 天'));expect(document.body.textContent).toContain('记录数量 · 7 条')
+ summary.mockRejectedValueOnce(new Error('refresh failed'));button('刷新统计').click();await vi.waitFor(()=>expect(document.body.textContent).toContain('refresh failed'));expect(document.body.textContent).toContain('记录数量 · 7 条');expect(document.querySelector('[aria-busy="true"]')).toBeNull()
 })
 it('AI utility keeps input on error and shows returned text on retry',async()=>{
  const complete=vi.fn().mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue({text:'一、整理笔记'})

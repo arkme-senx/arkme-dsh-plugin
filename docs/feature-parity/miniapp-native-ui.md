@@ -47,6 +47,7 @@
 - SDK 类型须修改 openapi-sync 生成源再同步 sdk-types.generated.d.ts，inline React SDK/独立 CLI 一起核验。
 - `init --blueprint habit-tracker|ledger-list|insight-dashboard|ai-utility|arcade-game|party-room` 无构建依赖。
 - 打卡/账本只用 mp.local 本机存储，不宣称云同步/通知；统计与 AI 走真实 SDK；房间使用 expected_room_version。
+- 统计模板刷新失败保留已加载指标；缺少 stats 聚合能力的旧宿主显示明确提示，不伪造数据。
 - Blueprint 显式 --ui-kit none 不链接组件 CSS；helper 保留跨版本面板能力，作者自定页面样式。
 - Blueprint 的 run 串行处理异步操作；保存成功后才改内存，失败保留输入；游戏可一步通关验证再复位。
 - verify --fix / pack --fix / publish --fix 只确定性补 viewport，不自动修改产品布局/权限；手感警告不阻断发布。
