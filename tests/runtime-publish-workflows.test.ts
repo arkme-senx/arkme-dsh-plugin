@@ -14,7 +14,7 @@ describe('Arkme runtime publish workflow boundaries', () => {
     const backup = job.steps.find((step: any) => step.name === '保存说明与证据')
     expect(backup['continue-on-error']).toBe(true)
     expect(job['continue-on-error']).toBeUndefined()
-    expect(job.steps.filter((step: any) => step['continue-on-error'] === true)).toEqual([backup])
+    expect(job.steps.filter((step: any) => step['continue-on-error'] === true).map((step: any) => step.name)).toEqual(['通知生产构建开始', '保存说明与证据'])
   })
 
   it('covers all eight shards without cancelling siblings and keeps tests away from publishing secrets', async () => {
