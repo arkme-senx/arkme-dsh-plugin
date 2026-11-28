@@ -7,8 +7,18 @@ import { startArkmeStandaloneCore, type StandaloneCoreHandle } from '../../src/s
 import { ArkmeDesktopMiniAppRuntime } from '../../src/miniapps/desktop-runtime.js'
 import { MiniAppPublishClient, MiniAppPublishRejectedError } from '../../src/miniapps/publisher.js'
 import { MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
+import type { ArkmeSessionCredentials, ArkmeSessionStore } from '../../src/keychain-store.js'
 
 const cleanupFns: Array<() => Promise<void> | void> = []
+
+function createMemorySessionStore(): ArkmeSessionStore {
+  let stored: ArkmeSessionCredentials | undefined
+  return {
+    async read() { return stored },
+    async write(credentials) { stored = { ...credentials } },
+    async delete() { stored = undefined },
+  }
+}
 
 afterEach(async () => {
   while (cleanupFns.length > 0) {
@@ -46,6 +56,8 @@ describe('Desktop standalone-core miniapps forwarding & CSP frame-ancestors', ()
     cleanupFns.push(() => rmSync(tmpDir, { recursive: true, force: true }))
     const core = await startArkmeStandaloneCore({
       port: 0,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
       stateDirectory: path.join(tmpDir, 'state'),
       dshHome: path.join(tmpDir, 'dsh'),
     })
@@ -125,6 +137,8 @@ describe('Desktop standalone-core miniapps forwarding & CSP frame-ancestors', ()
 
     const core: StandaloneCoreHandle = await startArkmeStandaloneCore({
       port: 0,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
       stateDirectory: path.join(tmpDir, 'state'),
       dshHome: path.join(tmpDir, 'dsh'),
       initialDshTarget: { origin: `http://127.0.0.1:${dshPort}` },
