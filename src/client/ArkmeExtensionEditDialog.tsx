@@ -30,9 +30,13 @@ export function ArkmeExtensionEditDialog({ item, busy, error, onCancel, onSubmit
   )
   const [iconFile, setIconFile] = useState<File>()
   const legacyVisibility = initialVisibility === 'unlisted'
+  const isMiniApp = item.published?.artifactKind === 'arkme-miniapp' || (item.published?.extensionId?.startsWith('mp-') ?? false)
+  const hasPublishedVersion = (item.published?.version?.trim() ?? '') !== ''
+  const publicOptionDisabled = (isMiniApp && initialVisibility !== 'public') || (!hasPublishedVersion && initialVisibility !== 'public')
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (busy || visibility === '' || name.trim() === '' || [...name.trim()].length > 120 || [...description.trim()].length > 2_000) return
+    if (visibility === 'public' && publicOptionDisabled) return
     onSubmit({
       name: name.trim(), description: description.trim(), visibility,
       ...(iconFile === undefined ? {} : { iconFile }),
@@ -56,8 +60,10 @@ export function ArkmeExtensionEditDialog({ item, busy, error, onCancel, onSubmit
           onChange={event => { setVisibility(event.target.value as ArkmeExtensionEditableVisibility | '') }}
         >
           {visibility === '' && <option value="">{tr("请选择可见范围")}</option>}
-          <option value="private">{tr("仅自己")}</option><option value="public">{tr("公开")}</option>
+          <option value="private">{tr("仅自己")}</option><option value="public" disabled={publicOptionDisabled}>{tr("公开")}</option>
         </select></label>
+        {!hasPublishedVersion && initialVisibility !== 'public' && <div role="status" style={styles.notice}>{tr("尚无通过审核的可用版本，审核通过后才可设为公开。")}</div>}
+        {hasPublishedVersion && isMiniApp && initialVisibility !== 'public' && <div role="status" style={styles.notice}>{tr("移动端小程序公开上架请使用手机端小程序信息页或 Arko 上架流程。")}</div>}
         {legacyVisibility && visibility === '' && <div role="status" style={styles.notice}>{tr("该历史可见范围已隐藏，请选择仅自己或公开后保存。")}</div>}
         {error !== '' && <div role="alert" style={styles.error}>{error}</div>}
         <div style={styles.actions}>

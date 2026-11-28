@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md (跨端对齐必读：扩展时间展示与发布审核异常态直出)
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -41,8 +42,10 @@ import { resolveExtensionSharePresentation } from './extension-share-presentatio
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeExtensionPublishHistory } from './ArkmeExtensionPublishHistory.js'
-import { myExtensionBadges, myExtensionPrimaryAction, myExtensionWarningText, nextExtensionPublishMutation,
-  type ExtensionPublishMutation,
+import {
+  myExtensionBadges, myExtensionPrimaryAction, myExtensionWarningText, nextExtensionPublishMutation,
+  resolveExtensionPublishHealth, resolveMyExtensionPublishHealth,
+  type ExtensionPublishMutation, type ExtensionPublishTone,
 } from './my-extension-model.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
@@ -465,6 +468,19 @@ const styles: Record<string, CSSProperties> = {
   },
   name: { overflow: 'hidden', color: colors.text, fontSize: 13, fontWeight: 600, lineHeight: '19px', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   meta: { display: 'block', marginTop: 2, color: colors.secondary, fontSize: 11, lineHeight: '16px', wordBreak: 'break-word' },
+  communityMetaRow: {
+    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0, flexWrap: 'wrap',
+  },
+  communityTime: {
+    color: colors.caption, fontSize: 11, lineHeight: '16px', whiteSpace: 'nowrap', flex: 'none',
+  },
+  publishAlert: {
+    display: 'block', marginTop: 6, padding: '6px 9px', borderRadius: 8,
+    fontSize: 11, lineHeight: '16px', wordBreak: 'break-word',
+  },
+  publishAlertDanger: { background: arkmeTheme.dangerSoft, color: colors.danger },
+  publishAlertWarning: { background: arkmeTheme.warningSoft, color: colors.warning },
+  publishAlertInfo: { background: colors.accentSoft, color: colors.accent },
   description: {
     display: '-webkit-box', overflow: 'hidden', marginTop: 4, color: colors.secondary,
     fontSize: 12, lineHeight: '17px', WebkitBoxOrient: 'vertical', WebkitLineClamp: 3,
@@ -1046,6 +1062,55 @@ export function formatMarketplaceDate(value: number): string {
   return formatArkmeDateTime(date, arkmeIntlLocale(), { year: 'numeric', month: '2-digit', day: '2-digit' })
 }
 
+export function formatMarketplaceDateTime(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return ''
+  const millis = value < 10_000_000_000 ? value * 1000 : value
+  const date = new Date(millis)
+  if (Number.isNaN(date.getTime())) return ''
+  return formatArkmeDateTime(date, arkmeIntlLocale(), {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
+}
+
+export function formatExtensionTimeMeta(input: {
+  createdAt?: number | undefined
+  updatedAt?: number | undefined
+  installedAt?: number | undefined
+}): { label: string; title: string } {
+  const created = formatMarketplaceDateTime(input.createdAt)
+  const updated = formatMarketplaceDateTime(input.updatedAt)
+  const installed = formatMarketplaceDateTime(input.installedAt)
+  const preferUpdated = updated !== '' && (
+    created === ''
+    || (input.updatedAt !== undefined && input.createdAt !== undefined && input.updatedAt > input.createdAt)
+  )
+  const label = preferUpdated
+    ? tr('更新于 {v0}', { v0: updated })
+    : created !== ''
+      ? tr('创建于 {v0}', { v0: created })
+      : installed !== ''
+        ? tr('安装于 {v0}', { v0: installed })
+        : ''
+  const titleParts: string[] = []
+  if (created !== '') titleParts.push(tr('创建时间：{v0}', { v0: created }))
+  if (updated !== '') titleParts.push(tr('更新时间：{v0}', { v0: updated }))
+  if (titleParts.length === 0 && installed !== '') titleParts.push(tr('安装时间：{v0}', { v0: installed }))
+  return { label, title: titleParts.join(' · ') }
+}
+
+function publishToneBadgeStyle(tone: ExtensionPublishTone): CSSProperties {
+  if (tone === 'danger') return { background: arkmeTheme.dangerSoft, color: colors.danger }
+  if (tone === 'warning') return { background: arkmeTheme.warningSoft, color: colors.warning }
+  if (tone === 'info') return { background: colors.accentSoft, color: colors.accent }
+  return {}
+}
+
+function publishAlertStyle(tone: 'danger' | 'warning' | 'info'): CSSProperties {
+  if (tone === 'danger') return { ...styles.publishAlert, ...styles.publishAlertDanger }
+  if (tone === 'warning') return { ...styles.publishAlert, ...styles.publishAlertWarning }
+  return { ...styles.publishAlert, ...styles.publishAlertInfo }
+}
+
 export function extensionCommunityAuthor(item: ArkmeExtensionCatalogItem): { name: string; github: boolean } {
   if (effectiveExtensionPublisherRole(item) === 'importer' && item.source?.type === 'github_repository') {
     return { name: 'GitHub', github: true }
@@ -1329,6 +1394,7 @@ export function ExtensionCard({ item, installed, actionLabel, status, statusColo
   presentation?: 'list' | 'community'
 }) {
   const metadata = extensionCardMetadata(item)
+  const timeMeta = formatExtensionTimeMeta({ createdAt: item.created_at, updatedAt: item.updated_at })
   const miniApp = isMiniAppArtifact(item)
   if (presentation === 'community') {
     return <article
@@ -1344,14 +1410,17 @@ export function ExtensionCard({ item, installed, actionLabel, status, statusColo
         event.currentTarget.style.boxShadow = 'none'
       }}
     >
-      <button type="button" style={styles.communityPrimary} title={item.name} aria-label={tr("查看扩展：{v0}", { v0: item.name })} onClick={onClick}>
+      <button type="button" style={styles.communityPrimary} title={timeMeta.title ? `${item.name} · ${timeMeta.title}` : item.name} aria-label={tr("查看扩展：{v0}", { v0: item.name })} onClick={onClick}>
         <ArkmeExtensionAvatar extensionId={item.extension_id} iconRef={item.icon_ref} size={34} />
         <span style={styles.communityTitleRow} data-extension-title-row="true">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             <span style={styles.communityTitle}>{item.name}</span>
             {miniApp && <span style={{ ...styles.stateBadge, background: colors.accentSoft, color: colors.accent, flex: 'none' }}>{tr("移动端小程序")}</span>}
           </span>
-          <ArkmeExtensionAuthorIdentity item={item} />
+          <span style={styles.communityMetaRow}>
+            <ArkmeExtensionAuthorIdentity item={item} />
+            {timeMeta.label !== '' && <span style={styles.communityTime} data-extension-time="true" title={timeMeta.title}>{timeMeta.label}</span>}
+          </span>
         </span>
       </button>
     </article>
@@ -1370,7 +1439,7 @@ export function ExtensionCard({ item, installed, actionLabel, status, statusColo
           {miniApp && <span style={{ ...styles.stateBadge, background: colors.accentSoft, color: colors.accent }}>{tr("移动端小程序")}</span>}
         </span>
         <span style={styles.description}>{item.description || '这个扩展还没有填写说明。'}</span>
-        {metadata !== '' && <span style={styles.meta}>{metadata}</span>}
+        {metadata !== '' && <span style={styles.meta} data-extension-time={timeMeta.label !== '' ? 'true' : undefined} title={timeMeta.title || undefined}>{metadata}</span>}
         {item.rating_summary !== undefined && <span style={styles.meta}>★ {extensionRatingLabel(item.rating_summary)}</span>}
         {status !== undefined && <span style={{ ...styles.meta, color: statusColor ?? colors.secondary }}>{status}</span>}
       </span>
@@ -1424,6 +1493,11 @@ export function ArkmeExtensionLifecycleRow({
   quarantineReason?: string | undefined
 }) {
   const processing = (installTask !== undefined && !installTask.done) || actionBusy
+  const timeMeta = formatExtensionTimeMeta({
+    createdAt: item.created_at,
+    updatedAt: item.updated_at,
+    installedAt: installed.installedAtMillis,
+  })
   return <article style={styles.lifecycleRow} data-extension-lifecycle-row={kind}>
     <button type="button" style={styles.lifecyclePrimary} onClick={onOpen} aria-label={tr("查看扩展：{v0}", { v0: item.name })}>
       <ArkmeExtensionAvatar extensionId={item.extension_id} iconRef={item.icon_ref} size={38} />
@@ -1433,6 +1507,7 @@ export function ArkmeExtensionLifecycleRow({
         {extensionHasAuthorIdentity(item) && <span style={styles.lifecycleAuthor}>
           <ArkmeExtensionAuthorIdentity item={item} size={20} />
         </span>}
+        {timeMeta.label !== '' && <span style={styles.meta} data-extension-time="true" title={timeMeta.title}>{timeMeta.label}</span>}
       </span>
     </button>
     {kind === 'installed' && onToggle !== undefined && <span style={styles.lifecycleActions}>
@@ -1453,26 +1528,53 @@ export function ArkmeExtensionLifecycleRow({
   </article>
 }
 
-export function MyExtensionCard({ item, installed, toggleBusy = false, experienceBusy = false, onPublish, onEdit, onOpen, onExperience, onToggle }: {
+export function MyExtensionCard({
+  item, installed, toggleBusy = false, experienceBusy = false, deleteBusy = false,
+  onPublish, onEdit, onOpen, onExperience, onRefresh, onDelete, onToggle,
+}: {
   item: ArkmeMyExtensionItem
   installed?: ArkmeInstalledExtensionView | undefined
   toggleBusy?: boolean | undefined
   experienceBusy?: boolean | undefined
+  deleteBusy?: boolean | undefined
   onPublish?(): void
   onEdit?(): void
-	onOpen?(): void
+  onOpen?(): void
   onExperience?(): void
+  onRefresh?(): void
+  onDelete?(): void
   onToggle?(enabled: boolean): void
 }) {
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const action = myExtensionPrimaryAction(item)
+  const health = resolveMyExtensionPublishHealth(item)
   const version = displayVersion(item.published?.version ?? item.persisted?.version)
+  const timeMeta = formatExtensionTimeMeta({
+    createdAt: item.published?.createdAt,
+    updatedAt: item.published?.updatedAt ?? item.published?.latestPublish?.updated_at,
+  })
+  const metaText = [version, timeMeta.label].filter(Boolean).join(' · ')
   const miniApp = isMiniAppArtifact({
     ...(item.published?.artifactKind === undefined ? {} : { artifact_kind: item.published.artifactKind }),
     ...(item.published?.extensionId === undefined ? {} : { extension_id: item.published.extensionId }),
   })
+  const badges: Array<{ label: string; style?: CSSProperties }> = []
+  for (const state of item.states) {
+    if (state === 'published' && health.statusBadge !== undefined) {
+      badges.push({
+        label: tr(health.statusBadge.label),
+        style: publishToneBadgeStyle(health.statusBadge.tone),
+      })
+    } else {
+      badges.push({ label: myExtensionBadges([state])[0] ?? state })
+    }
+  }
+  const showEditAction = action?.kind === 'edit' && !health.isBlocked
+  const showPublishAction = action?.kind === 'publish'
   return <div
     style={styles.card}
     data-extension-scope={miniApp ? 'miniapp' : 'desktop'}
+    data-extension-publish-blocked={health.isBlocked ? 'true' : undefined}
     onMouseEnter={event => { event.currentTarget.style.background = colors.hover }}
     onMouseLeave={event => { event.currentTarget.style.background = 'transparent' }}
   >
@@ -1485,22 +1587,40 @@ export function MyExtensionCard({ item, installed, toggleBusy = false, experienc
             ...styles.stateBadge,
             ...(miniApp ? { background: colors.accentSoft, color: colors.accent } : {}),
           }}>{miniApp ? tr("移动端小程序") : tr("桌面端插件")}</span>
-          {myExtensionBadges(item.states).map(label => <span key={label} style={styles.stateBadge}>{label}</span>)}
+          {badges.map(badge => <span key={badge.label} style={{ ...styles.stateBadge, ...badge.style }}>{badge.label}</span>)}
           {item.persisted?.artifactContractVersion === 3 && <span style={styles.stateBadge}>{tr("V3 原生")}</span>}
         </span>
       </span>
       <span style={styles.description}>{item.description || '这个扩展还没有填写说明。'}</span>
-      {version !== '' && <span style={styles.meta}>{version}</span>}
+      {metaText !== '' && <span style={styles.meta} data-extension-time={timeMeta.label !== '' ? 'true' : undefined} title={timeMeta.title || undefined}>{metaText}</span>}
+      {health.alert !== undefined && (
+        <span
+          role={health.alert.tone === 'danger' ? 'alert' : 'status'}
+          data-extension-publish-alert={health.alert.tone}
+          style={publishAlertStyle(health.alert.tone)}
+        >{health.alert.text}</span>
+      )}
     </span>
     <span style={styles.actionGroup}>
-		{miniApp && item.published !== undefined && onExperience !== undefined && <button data-arkme-feedback="primary" type="button" style={{ ...styles.installSmall, background: ARKME_EXTENSION_PRIMARY_ACTION_BG, color: ARKME_EXTENSION_PRIMARY_ACTION_FG }} disabled={experienceBusy} onClick={onExperience}>{experienceBusy ? tr("启动中…") : tr("体验")}</button>}
-		{item.published !== undefined && <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={onOpen}>{tr("详情")}</button>}
-      {action !== undefined && <button data-arkme-feedback="neutral"
+      {miniApp && item.published !== undefined && onExperience !== undefined && health.canExperience && (
+        <button data-arkme-feedback="primary" type="button" style={{ ...styles.installSmall, background: ARKME_EXTENSION_PRIMARY_ACTION_BG, color: ARKME_EXTENSION_PRIMARY_ACTION_FG }} disabled={experienceBusy} onClick={onExperience}>{experienceBusy ? tr("启动中…") : tr("体验")}</button>
+      )}
+      {health.isPending && onRefresh !== undefined && (
+        <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={onRefresh}>{tr("刷新状态")}</button>
+      )}
+      {item.published !== undefined && <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={onOpen}>{tr("详情")}</button>}
+      {(showPublishAction || showEditAction) && action !== undefined && <button data-arkme-feedback="neutral"
         type="button"
         style={{ ...styles.installSmall, ...((action.kind === 'publish' ? onPublish : onEdit) === undefined ? { opacity: .45, cursor: 'not-allowed' } : {}) }}
         disabled={(action.kind === 'publish' ? onPublish : onEdit) === undefined}
         onClick={action.kind === 'publish' ? onPublish : onEdit}
       >{action.label}</button>}
+      {health.isBlocked && item.published !== undefined && onDelete !== undefined && (confirmDelete
+        ? <>
+            <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} disabled={deleteBusy} onClick={() => setConfirmDelete(false)}>{tr("取消")}</button>
+            <button data-arkme-feedback="danger" type="button" style={{ ...styles.installSmall, background: colors.danger, color: '#fff' }} disabled={deleteBusy} onClick={() => { setConfirmDelete(false); onDelete() }}>{deleteBusy ? tr("删除中…") : tr("确认删除")}</button>
+          </>
+        : <button data-arkme-feedback="danger" type="button" style={{ ...styles.restartLater, color: colors.danger, borderColor: arkmeTheme.dangerSoft }} disabled={deleteBusy} onClick={() => setConfirmDelete(true)}>{tr("删除")}</button>)}
       {installed !== undefined && onToggle !== undefined && <ArkmeExtensionToggle
         item={installed} busy={toggleBusy} onChange={onToggle}
       />}
@@ -1581,9 +1701,11 @@ export function extensionVersionLabel(
 }
 
 export function extensionCardMetadata(
-  item: Pick<ArkmeExtensionCatalogItem, 'latest_stable_version' | 'version' | 'manifest'>,
+  item: Pick<ArkmeExtensionCatalogItem, 'latest_stable_version' | 'version' | 'manifest' | 'created_at' | 'updated_at'>,
 ): string {
-  return extensionVersionLabel(item)
+  const version = extensionVersionLabel(item)
+  const timeMeta = formatExtensionTimeMeta({ createdAt: item.created_at, updatedAt: item.updated_at })
+  return [version, timeMeta.label].filter(Boolean).join(' · ')
 }
 
 export function extensionUpdateCardStatus(item: ArkmeExtensionUpdateResolution): string | undefined {
@@ -2972,6 +3094,7 @@ export function ArkmeMarketplace({
             key={item.ownedRef}
             item={item}
             experienceBusy={extensionId !== undefined && miniAppOpeningId === extensionId}
+            deleteBusy={extensionId !== undefined && actionBusyExtensionId === extensionId}
             {...(local === undefined ? {} : {
               installed: local,
               toggleBusy: actionBusyExtensionId === extensionId,
@@ -2979,6 +3102,10 @@ export function ArkmeMarketplace({
             })}
             {...(miniApp && extensionId !== undefined ? {
               onExperience: () => { void openMiniAppExperience(extensionId, item.published?.share?.url) },
+            } : {})}
+            onRefresh={() => { void load('mine', 'refresh') }}
+            {...(extensionId !== undefined ? {
+              onDelete: () => { void deletePublishedExtension(extensionId) },
             } : {})}
             onPublish={() => { publishMutation.current = undefined; setPublishError(''); setPublishItem(item) }}
             onEdit={() => {
@@ -2995,6 +3122,11 @@ export function ArkmeMarketplace({
 					name: item.name,
 					description: item.description,
 					visibility: published.visibility,
+					...(published.status === undefined ? {} : { status: published.status }),
+					...(published.revocationReason === undefined ? {} : { revocation_reason: published.revocationReason }),
+					...(published.createdAt === undefined ? {} : { created_at: published.createdAt }),
+					...(published.updatedAt === undefined ? {} : { updated_at: published.updatedAt }),
+					...(published.latestPublish === undefined ? {} : { latest_publish: published.latestPublish }),
 					...(published.artifactKind === undefined ? {} : { artifact_kind: published.artifactKind }),
 					...(published.version === undefined ? {} : { version: published.version, latest_stable_version: published.version }),
 					...(published.iconRef === undefined ? {} : { icon_ref: published.iconRef }),
@@ -3116,10 +3248,25 @@ export function ArkmeMarketplace({
               </div>
             </div>
           </div>}
-          {!detailBusy && detailError === '' && detail !== undefined && <div style={styles.detail}>
+          {!detailBusy && detailError === '' && detail !== undefined && (() => {
+            const detailHealth = resolveExtensionPublishHealth({
+              version: detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version,
+              status: detail.status,
+              revocationReason: detail.revocation_reason,
+              latestPublish: detail.latest_publish,
+              hasCloudRecord: true,
+            })
+            return <div style={styles.detail}>
             {installError !== '' && <div style={styles.error} role="alert">{installError}</div>}
             {restartNotice !== '' && <div style={styles.restartNotice} role="status">{restartNotice}</div>}
             {detailTask !== undefined && !detailTask.done && <div style={styles.installStatus} role="status">{detailTask.message}</div>}
+            {detailHealth.alert !== undefined && (
+              <div
+                role={detailHealth.alert.tone === 'danger' ? 'alert' : 'status'}
+                data-extension-detail-publish-alert={detailHealth.alert.tone}
+                style={{ ...publishAlertStyle(detailHealth.alert.tone), marginTop: 0, marginBottom: 12, padding: '10px 12px', fontSize: 12 }}
+              >{detailHealth.alert.text}</div>
+            )}
 
             <div style={{ ...styles.detailLead, ...(detailHasPreviews ? {} : styles.detailLeadWithoutPreview) }} data-detail-has-preview={detailHasPreviews ? 'true' : 'false'}>
               <div style={styles.detailIdentity}>
@@ -3132,8 +3279,13 @@ export function ArkmeMarketplace({
                         ...styles.stateBadge,
                         ...(isMiniAppArtifact(detail) ? { background: colors.accentSoft, color: colors.accent } : {}),
                       }}>{tr(extensionScopeLabel(detail))}</span>
+                      {detailHealth.statusBadge !== undefined && (
+                        <span style={{ ...styles.stateBadge, ...publishToneBadgeStyle(detailHealth.statusBadge.tone) }}>
+                          {tr(detailHealth.statusBadge.label)}
+                        </span>
+                      )}
                       {isMiniAppArtifact(detail) ? (
-                        <div style={styles.detailTitleActions} data-extension-lifecycle-actions="title">
+                        detailHealth.canExperience ? <div style={styles.detailTitleActions} data-extension-lifecycle-actions="title">
                           <button
                             data-arkme-feedback="primary"
                             type="button"
@@ -3141,7 +3293,7 @@ export function ArkmeMarketplace({
                             disabled={miniAppOpeningId === detail.extension_id}
                             onClick={() => { void openMiniAppExperience(detail.extension_id, detail.share?.url) }}
                           >{miniAppOpeningId === detail.extension_id ? tr("启动中…") : tr("立即体验")}</button>
-                        </div>
+                        </div> : null
                       ) : ((detailInstalled !== undefined || detailPrimaryActionVisible) && <div
                         style={styles.detailTitleActions}
                         data-extension-lifecycle-actions="title"
@@ -3221,7 +3373,8 @@ export function ArkmeMarketplace({
                 </section>
                 {detailInstalled !== undefined && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("已安装版本")}</div><div style={styles.detailValue}>{displayVersion(detailInstalled.installedVersion)}</div></section>}
                 {(detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version) !== undefined && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("市场最新版本")}</div><div style={styles.detailValue}>{displayVersion(detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version)}</div></section>}
-                {detail.created_at !== undefined && formatMarketplaceDate(detail.created_at) !== '' && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("创建时间")}</div><div style={styles.detailValue}>{formatMarketplaceDate(detail.created_at)}</div></section>}
+                {detail.created_at !== undefined && formatMarketplaceDateTime(detail.created_at) !== '' && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("创建时间")}</div><div style={styles.detailValue}>{formatMarketplaceDateTime(detail.created_at)}</div></section>}
+                {detail.updated_at !== undefined && formatMarketplaceDateTime(detail.updated_at) !== '' && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("更新时间")}</div><div style={styles.detailValue}>{formatMarketplaceDateTime(detail.updated_at)}</div></section>}
                 {detail.source !== undefined && <section style={styles.detailSection}>
                   <div style={styles.detailLabel}>{tr("来源")}</div>
                   <div style={styles.detailValue}><ArkmeExtensionSourceLink source={detail.source} /></div>
@@ -3257,7 +3410,8 @@ export function ArkmeMarketplace({
               canCreateTopLevelReview={detail.owner_user_id === undefined || detail.owner_user_id !== currentUserId}
               {...(detail.rating_summary === undefined ? {} : { initialRatingSummary: detail.rating_summary })}
             />}
-          </div>}
+          </div>
+          })()}
         </div>
       </section>
     </div>}
