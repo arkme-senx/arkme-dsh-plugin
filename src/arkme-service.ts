@@ -8,6 +8,7 @@ import { WorldSoundService } from './services/world-sound-service.js'
 import { WorldSuggestionsService } from './services/world-suggestions-service.js'
 import { AccountModelService } from './services/account-model-service.js'
 import { ModelHubService } from './services/model-hub-service.js'
+import { CreationContextService } from './services/creation-context-service.js'
 import { AppearanceThemeService } from './services/appearance-theme-service.js'
 import { WorldSubscriptionService } from './services/world-subscription-service.js'
 import { WorldPublicationService } from './services/world-publication-service.js'
@@ -600,13 +601,7 @@ export class ArkmeService {
     input: import('./creation-context.js').CreationContextExtractRequest,
     signal?: AbortSignal,
   ): Promise<import('./creation-context.js').CreationContextExtractResponse> {
-    const session = await this.runtime.requireSession()
-    return await this.runtime.authenticatedIntelligentPost<import('./creation-context.js').CreationContextExtractResponse>(
-      '/api/v1/creation-context/extract',
-      input as unknown as Record<string, unknown>,
-      session,
-      signal,
-    )
+    return await new CreationContextService(this.runtime).extractCreationContext(input, signal)
   }
   async persistMusicWorkFromJob(
     input: {
@@ -617,13 +612,7 @@ export class ArkmeService {
     },
     signal?: AbortSignal,
   ): Promise<{ work?: Record<string, unknown> }> {
-    const session = await this.runtime.requireSession()
-    return await this.runtime.authenticatedWorldPost<{ work?: Record<string, unknown> }>(
-      '/api/v1/music-works/persist-job',
-      input as unknown as Record<string, unknown>,
-      session,
-      signal,
-    )
+    return await new CreationContextService(this.runtime).persistMusicWorkFromJob(input, signal)
   }
   private readonly aiVideo: AiVideoService
   private readonly aiLetter: AiLetterService
