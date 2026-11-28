@@ -5459,9 +5459,13 @@ describe('conversation send directory projection', () => {
     const dialog = await openForwardPicker()
     act(() => { dialog.findAll(node => node.type === 'button' && renderedText(node).includes('其他会话'))[0]!.props.onClick() })
     act(() => { dialog.findByType('header').findByProps({ 'aria-label': '关闭转发对象选择' }).props.onClick() })
-    const before = renderedText(renderer!.root)
+    const sourceBefore = arkmeUi.getSnapshot().selectedSource?.sourceRef
     await act(async () => { admission.resolve({ canSend: false, state: 'refused_by_counterpart' }) })
-    expect(renderedText(renderer!.root)).toBe(before)
+    // Unrelated resource loading indicators may settle while the promise resolves.
+    // The closed picker must remain closed and must not send or navigate.
+    expect(renderer!.root.findAllByProps({ 'aria-labelledby': 'arkme-forward-target-title' })).toHaveLength(0)
+    expect(mocks.callArkme.mock.calls.filter(([operation]) => operation === 'source.forward-messages')).toHaveLength(0)
+    expect(arkmeUi.getSnapshot().selectedSource?.sourceRef).toBe(sourceBefore)
   })
 
   it('does not select a removed target when its admission check finishes late', async () => {

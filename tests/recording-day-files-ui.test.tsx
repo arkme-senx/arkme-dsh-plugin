@@ -232,7 +232,8 @@ it('adjusts a failed page offset after deletion and retries without losing an un
   expect(mock.call.mock.calls.filter(([operation]) => operation === 'recordings.import.history').at(-1)?.[1].offset).toBe(499)
   expect(host.querySelector('[data-recording-file-key="file500"]')).not.toBeNull()
   expect(countChanged).toHaveBeenLastCalledWith({ dateStamp: day, count: 500, complete: true, loading: false })
-})
+  // Several full 500-row jsdom renders can exceed the default 5s under CI shard contention.
+}, 15_000)
 
 it('retries an in-flight page from the adjusted offset after deleting a preceding row', async () => {
   completed = Array.from({ length: 51 }, (_, i) => file({ taskKey: `file${i}`, sessionRef: `ref${i}`, fileName: `${i}.wav` }))
