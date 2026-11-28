@@ -492,9 +492,27 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const distDir = path.resolve(process.argv[2] || 'dist')
-const ALLOWED_EXT = new Set(['html', 'js', 'mjs', 'css', 'json', 'png', 'jpg', 'jpeg', 'webp', 'svg'])
+const ALLOWED_EXT = new Set([
+  'html', 'js', 'mjs', 'css', 'json',
+  'png', 'jpg', 'jpeg', 'webp', 'svg',
+  'mp3', 'm4a', 'wav', 'ogg', 'woff2',
+])
 const MAX_FILES = 200
-const MAX_EXTRACTED_BYTES = 6 * 1024 * 1024
+const MAX_EXTRACTED_BYTES = 12 * 1024 * 1024
+const ALL_ONLY_SCOPES = new Set([
+  'recording:read', 'call:read', 'person:read',
+  'ai:embed', 'ai:multimodal', 'ai:media_gen',
+  'pipeline:run', 'notification:send',
+])
+const CHAT_RANGES = new Set(['selected_chats', 'direct_only', 'group_only', 'all'])
+const STD_RANGES = new Set(['created_by_app', 'topics', 'all'])
+
+function validGrantRangeForScope(scope, range) {
+  if (scope === 'chat:read') return CHAT_RANGES.has(range)
+  if (scope === 'ai:complete') return range === 'all' || range === 'created_by_app'
+  if (ALL_ONLY_SCOPES.has(scope)) return range === 'all'
+  return STD_RANGES.has(range)
+}
 
 const errors = []
 const warnings = []
@@ -546,11 +564,37 @@ if (!files.includes('manifest.json')) {
 } else {
   manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'))
   if ('id' in manifest || 'extension_id' in manifest) errors.push('manifest.json 禁止自填 id / extension_id')
-  if (manifest.format !== 'arkme-miniapp' || manifest.format_version !== 1) errors.push('manifest.json format/format_version 非法')
+  if (manifest.format !== 'arkme-miniapp' || (manifest.format_version !== 1 && manifest.format_version !== 2)) {
+    errors.push('manifest.json format/format_version 非法（仅支持 1 或 2）')
+  }
   if (!Array.isArray(manifest.allowed_external_urls) || manifest.allowed_external_urls.length !== 0) {
     errors.push('allowed_external_urls 必须为空数组 []')
   }
   if (!manifest.icon || !files.includes(manifest.icon)) errors.push(\`缺少图标文件: \${manifest.icon}\`)
+  if (Array.isArray(manifest.permissions) && manifest.permissions.length > 24) {
+    errors.push('manifest.json permissions 数量超过 24 项上限')
+  }
+  if (manifest.display !== undefined) {
+    const d = manifest.display
+    if (!d || typeof d !== 'object' || Array.isArray(d)) {
+      errors.push('manifest.json display 必须为对象')
+    } else {
+      if (d.theme !== undefined && d.theme !== 'auto' && d.theme !== 'light' && d.theme !== 'dark') {
+        errors.push('manifest.json display.theme 仅支持 auto / light / dark')
+      }
+      if (d.orientation !== undefined && d.orientation !== 'portrait' && d.orientation !== 'landscape' && d.orientation !== 'auto') {
+        errors.push('manifest.json display.orientation 仅支持 portrait / landscape / auto')
+      }
+      if (d.navigation_title !== undefined && (typeof d.navigation_title !== 'string' || [...d.navigation_title.trim()].length > 32)) {
+        errors.push('manifest.json display.navigation_title 必须为 ≤ 32 字字符串')
+      }
+      for (const k of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection']) {
+        if (d[k] !== undefined && typeof d[k] !== 'boolean') {
+          errors.push(\`manifest.json display.\${k} 必须为布尔值\`)
+        }
+      }
+    }
+  }
 }
 if (!files.includes('index.html')) errors.push('缺少入口 index.html')
 
@@ -560,17 +604,61 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})(?:create|update|transition)\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.(?:create|update|transition)['"]\`, 'g'), 'arrangement:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})delete\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.delete['"]\`, 'g'), 'arrangement:delete'],
   [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
-  [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:pickImage|pickVideo)\\\\b|['"]mp\\\\.media\\\\.(?:pickImage|pickVideo)['"]\`, 'g'), 'media:pick'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:takePhoto|scanCode)\\\\b|['"]mp\\\\.media\\\\.(?:takePhoto|scanCode)['"]\`, 'g'), 'media:camera'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})recordAudio\\\\b|['"]mp\\\\.media\\\\.recordAudio['"]\`, 'g'), 'media:microphone'],
-  [new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete\\\\b|['"]mp\\\\.ai\\\\.complete['"]\`, 'g'), 'ai:complete'],
+  [/['"]mp\\\\.ai\\\\.complete['"]/g, 'ai:complete'],
+  [new RegExp(\`\\\\bmp(?:\${dot})(?:ai(?:\${dot})embed|collection(?:\${dot})vectorSearch)\\\\b|['"]mp\\\\.(?:ai\\\\.embed|collection\\\\.vectorSearch)['"]\`, 'g'), 'ai:embed'],
+  [new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})multimodalComplete\\\\b|['"]mp\\\\.ai\\\\.multimodalComplete['"]\`, 'g'), 'ai:multimodal'],
+  [new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})media(?:\${dot})(?:submit|getJob|cancelJob)\\\\b|['"]mp\\\\.ai\\\\.media\\\\.(?:submit|getJob|cancelJob)['"]\`, 'g'), 'ai:media_gen'],
+  [new RegExp(\`\\\\bmp(?:\${dot})pipeline(?:\${dot})(?:list|trigger|cancel|getStatus)\\\\b|['"]mp\\\\.pipeline\\\\.(?:list|trigger|cancel|getStatus)['"]\`, 'g'), 'pipeline:run'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})topic(?:\${dot})(?:list|resolve)\\\\b|['"]mp\\\\.data\\\\.topic\\\\.(?:list|resolve)['"]\`, 'g'), 'topic:read'],
-  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})(?:query|search|batchGet)\\\\b|['"]mp\\\\.data\\\\.record\\\\.(?:query|search|batchGet)['"]\`, 'g'), 'record:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})(?:record(?:\${dot})(?:query|search|batchGet)|stats(?:\${dot})(?:summary|activeTime|longRecords|keywords)|calendar(?:\${dot})buckets)\\\\b|['"]mp\\\\.data\\\\.(?:record\\\\.(?:query|search|batchGet)|stats\\\\.(?:summary|activeTime|longRecords|keywords)|calendar\\\\.buckets)['"]\`, 'g'), 'record:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})record(?:\${dot})create\\\\b|['"]mp\\\\.data\\\\.record\\\\.create['"]\`, 'g'), 'record:write'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})quickNote(?:\${dot})(?:query|batchGet|search)\\\\b|['"]mp\\\\.data\\\\.quickNote\\\\.(?:query|batchGet|search)['"]\`, 'g'), 'quick_note:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})quickNote(?:\${dot})(?:create|update|move)\\\\b|['"]mp\\\\.data\\\\.quickNote\\\\.(?:create|update|move)['"]\`, 'g'), 'quick_note:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})person(?:\${dot})resolve\\\\b|['"]mp\\\\.data\\\\.person\\\\.resolve['"]\`, 'g'), 'person:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})recording(?:\${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\\\\b|['"]mp\\\\.data\\\\.recording\\\\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]\`, 'g'), 'recording:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})call(?:\${dot})(?:query|batchGet|transcript)\\\\b|['"]mp\\\\.data\\\\.call\\\\.(?:query|batchGet|transcript)['"]\`, 'g'), 'call:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})chat(?:\${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\\\\b|['"]mp\\\\.data\\\\.chat\\\\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]\`, 'g'), 'chat:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})notification(?:\${dot})(?:send|requestPermission|history|schedule)\\\\b|['"]mp\\\\.notification\\\\.(?:send|requestPermission|history|schedule(?:\\\\.(?:upsert|list|delete))?)['"]\`, 'g'), 'notification:send'],
 ]
+
+function extractCallArgSlice(src, openIdx) {
+  let depth = 1, q = '', esc = false
+  for (let i = openIdx; i < src.length; i++) {
+    const c = src[i]
+    if (q) { if (esc) { esc = false; continue } if (c === '\\\\') { esc = true; continue } if (c === q) q = ''; continue }
+    if (c === '"' || c === "'" || c === '\`') { q = c; continue }
+    if (c === '(') depth++
+    else if (c === ')') { depth--; if (depth === 0) return src.slice(openIdx, i) }
+  }
+  return ''
+}
+
+function isMultimodalArgs(args) {
+  let bd = 0, sq = 0, pd = 0, q = '', esc = false
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i]
+    if (q) { if (esc) { esc = false; continue } if (c === '\\\\') { esc = true; continue } if (c === q) q = ''; continue }
+    if (c === '"' || c === "'" || c === '\`') { q = c; continue }
+    if (c === '{') bd++; else if (c === '}') { if (bd > 0) bd-- }
+    else if (c === '[') sq++; else if (c === ']') { if (sq > 0) sq-- }
+    else if (c === '(') pd++; else if (c === ')') { if (pd > 0) pd-- }
+    else if (bd === 1 && sq === 0 && pd === 0 && /[a-zA-Z_$]/.test(c)) {
+      let e = i + 1; while (e < args.length && /[a-zA-Z0-9_$]/.test(args[e])) e++
+      const k = args.slice(i, e), rest = args.slice(e).trimStart()
+      if (rest.startsWith(':')) {
+        const v = rest.slice(1).trimStart()
+        if (k === 'slot' && (v.startsWith('"multimodal.understand"') || v.startsWith("'multimodal.understand'"))) return true
+        if (k === 'attachments' && v && !/^(?:undefined|null|false|\\[\\s*\\])/.test(v)) return true
+      }
+      i = e - 1
+    }
+  }
+  return false
+}
 
 const detected = new Set()
 for (const rel of files) {
@@ -593,6 +681,25 @@ for (const rel of files) {
     for (const [re, scope] of scopeRules) {
       if (re.test(content)) detected.add(scope)
     }
+    const aiRe = new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete(?:\\\\?\\\\.)?\\\\s*\\\\(\`, 'g')
+    let m
+    let sawAi = false
+    while ((m = aiRe.exec(content)) !== null) {
+      sawAi = true
+      const args = extractCallArgSlice(content, m.index + m[0].length)
+      detected.add(args && isMultimodalArgs(args) ? 'ai:multimodal' : 'ai:complete')
+    }
+    if (!sawAi && new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete\\\\b\`).test(content)) detected.add('ai:complete')
+    const semRe = new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})semantic(?:\${dot})search(?:\\\\?\\\\.)?\\\\s*\\\\(\`, 'g')
+    while ((m = semRe.exec(content)) !== null) {
+      const args = extractCallArgSlice(content, m.index + m[0].length)
+      const sm = args.match(/\\bsources\\s*:\\s*\\[([^\\]]*)\\]/)
+      if (sm && sm[1]) {
+        if (sm[1].includes('"record"') || sm[1].includes("'record'")) detected.add('record:read')
+        if (sm[1].includes('"recording"') || sm[1].includes("'recording'")) detected.add('recording:read')
+        if (sm[1].includes('"chat"') || sm[1].includes("'chat'")) detected.add('chat:read')
+      }
+    }
   } else if (ext === 'css') {
     if (/url\\s*\\(\\s*["']?\\s*(?:https?:|\\/\\/)/i.test(content)) errors.push(\`CSS 禁止外链 url(): \${rel}\`)
     if (/@scope\\b|:has\\s*\\(|color-mix\\s*\\(/i.test(content)) errors.push(\`CSS 包含 iOS 15.5 不支持的语法: \${rel}\`)
@@ -606,12 +713,14 @@ for (const rel of files) {
 if (manifest && Array.isArray(manifest.permissions)) {
   const declared = new Set(manifest.permissions.map((p) => p.scope))
   for (const p of manifest.permissions) {
-    if (p && p.scope === 'person:read' && p.default_range !== 'all') {
+    if (!p || typeof p.scope !== 'string') continue
+    if (p.scope === 'person:read' && p.default_range !== 'all') {
       errors.push('manifest.json 中 person:read 权限仅支持显式声明 default_range="all"')
+    } else if (p.default_range !== undefined && !validGrantRangeForScope(p.scope, p.default_range)) {
+      errors.push(\`manifest.json 中 \${p.scope} 权限的 default_range 不合法: \${p.default_range}\`)
     }
-    if (p && p.scope === 'notification:send') {
-      if (p.required !== false) errors.push('manifest.json 中 notification:send 权限必须声明为可选 (required: false)')
-      if (p.default_range !== undefined && p.default_range !== 'all') errors.push('manifest.json 中 notification:send 权限仅支持 default_range="all"')
+    if (p.scope === 'notification:send' && p.required !== false) {
+      errors.push('manifest.json 中 notification:send 权限必须声明为可选 (required: false)')
     }
   }
   for (const used of detected) {
@@ -761,6 +870,12 @@ export default defineConfig({
   --arkme-corner-radius: 12px;
 }
 
+*, *::before, *::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 根横向滚动、防误选与防误放大由宿主 @layer arkme-baseline 按 manifest.display 自动托管 */
 html, body {
   margin: 0;
   padding: 0;
@@ -768,6 +883,7 @@ html, body {
   color: var(--arkme-primary-text);
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
 }
 `,
     'src/sdk/mp.ts': TEMPLATE_SDK_MP_TS,

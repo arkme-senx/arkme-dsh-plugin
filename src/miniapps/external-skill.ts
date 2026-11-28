@@ -1,0 +1,102 @@
+// PARITY_SPEC: docs/feature-parity/external-agent-miniapp-open-platform.md (跨端对齐必读：外部 Agent 标准 SKILL.md、22 项权限与私有/草稿发布边界)
+import { ARKME_MINIAPP_LIMITS } from './types.js'
+
+/**
+ * Standard Agent Skill (`SKILL.md`) for external high-capability coding agents
+ * (Claude Code, Cursor, Codex, Antigravity, Windsurf, OpenClaw, and MCP hosts).
+ * Completely independent of internal Jotmo repositories and DSH desktop runtime.
+ */
+export const EXTERNAL_AGENT_MINIAPP_SKILL_MD = `---
+name: jotmo-miniapp-developer
+description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigravity / Windsurf / OpenClaw）中，无需即我内部代码库，开发、静态校验、打包并私有/草稿发布「即我小程序（arkme-miniapp）」。
+---
+
+# 即我小程序外部 Agent 开发指南（Contract v4）
+
+你正在使用外部高能力 Agent 为用户开发 **即我（Jotmo / Arkme）离线隐私小程序（\`arkme-miniapp\`）**。
+即我小程序采用 **「代码与数据彻底分离」** 范式：代码运行在 100% 离线零外网沙箱中，永远绑定使用者本人的即我个人数据与私有云同步存储。
+
+## 1. 不可妥协的安全与沙箱红线
+
+1. **100% 离线零外网沙箱**：
+   - iOS / 桌面端容器阻断一切 \`http(s)\` / \`ws(s)\` / WebRTC / \`sendBeacon\` / 外部 CDN / 外链图片 / 外部字体 / 外部 CSS \`url()\` / \`@import\`。
+   - 严禁调用 \`fetch("https://...")\`、\`XMLHttpRequest\`、\`WebSocket\`、\`eval\`、\`new Function\`、\`Worker\`、\`ServiceWorker\`。
+   - 允许 \`fetch("./assets/...")\` 读取同包内相对路径静态资源。
+2. **严格 CSP 与静态产物约束**：
+   - \`index.html\` 严禁内联 \`<script>\`、内联 \`on*=\` 事件属性、\`<iframe>\`、\`<input type="file">\`、\`dns-prefetch\` / \`preconnect\`。
+   - JS 禁止动态创建 \`type="file"\` 或调用 \`showPicker()\`（媒体采集必须走 \`window.mp.media.*\`）；禁止 iOS 15.5 不支持的正则后行断言 \`(?<= / (?<!\`。
+   - CSS 禁止 iOS 15.5 不支持的 \`@scope\` / \`:has()\` / \`color-mix()\`。
+   - SVG 禁止 \`<script>\`、\`<foreignObject>\`、SMIL 动画、\`@import\`、\`on*=\`、\`javascript:\` 或外部 \`href\`/\`url()\`。
+   - 包体上限：ZIP ≤ **${ARKME_MINIAPP_LIMITS.maxArchiveBytes / (1024 * 1024)} MiB**，解包总计 ≤ **${ARKME_MINIAPP_LIMITS.maxExtractedBytes / (1024 * 1024)} MiB**，文件数 ≤ **${ARKME_MINIAPP_LIMITS.maxExtractedFiles}**。
+   - 允许后缀（15 种）：\`.html\` \`.js\` \`.mjs\` \`.css\` \`.json\` \`.png\` \`.jpg\` \`.jpeg\` \`.webp\` \`.svg\` \`.mp3\` \`.m4a\` \`.wav\` \`.ogg\` \`.woff2\`（禁止 \`.ttf\`/\`.otf\`/\`.wasm\`）。
+3. **禁止自填权威 ID**：
+   - \`manifest.json\` **严禁**包含 \`id\` 或 \`extension_id\`（由发布服务分配权威 \`mp-<32位小写十六进制>\`）。
+   - \`allowed_external_urls\` 必须为空数组 \`[]\`。
+4. **权限声明与字面量调用严格对齐**：
+   - 所有宿主能力必须通过字面量路径调用（如 \`window.mp.storage.get\`、\`window.mp.collection.upsert\`、\`window.mp.data.arrangement.query\`），**严禁动态拼接方法名**，否则静态体检会判漏权或线上拒权。
+   - 严禁依赖 \`localStorage\` / Cookie 持久化（iOS WebView 使用非持久存储）；持久化必须用 \`window.mp.storage.*\` 或 \`window.mp.collection.*\`。
+   - 使用 \`--arkme-*\` 主题 CSS 变量（\`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`）与 \`--arkme-safe-*\` / \`--arkme-keyboard-height\` / \`env(safe-area-inset-bottom)\` 适配原生暗黑模式、安全区与软键盘。
+5. **移动端原生 App 手感默认接管与高阶显式解锁（\`manifest.display\`）**：
+   - **默认即原生**：iOS 与桌面预览容器默认注入最低层 \`@layer arkme-baseline\` + 零特异度 \`:where(...)\` 基线（不含 \`!important\`），默认锁死整页横向晃动（内部 \`overflow-x: auto\` 横向滚动条/轮播不受影响）、禁浏览器双击/双指缩放、禁卡片/按钮网页长按选字菜单（\`input\`/\`textarea\`/\`[contenteditable]\`/\`[data-selectable]\` 自动放行）、禁链接预览；作者普通 CSS 与 \`@layer\` 分层 CSS（含 Tailwind）均可零阻碍覆盖。
+   - **高阶显式解锁（按需写在 \`manifest.json#display\`）**：
+     - 全屏游戏/画板：\`{ "immersive": true, "disable_bounce": true, "disable_selection": true, "orientation": "portrait" | "landscape" | "auto" }\`；
+     - 宽画布/思维导图/大表格整页横滚：\`"horizontal_scroll": true\`；
+     - 文档/阅读类整页选字：\`"allow_selection": true\`（或局部元素加 \`data-selectable\` / \`user-select: text\`）；
+     - 图纸/地图整页捏合缩放：\`"allow_zoom": true\`。
+   - **推荐消费级体验习惯（非硬阻断，按产品形态选用）**：顶栏由宿主托管（\`mp.ui.setTitle\`，避免双顶栏）；竖屏 \`375–430px\` 无横向溢出；触控热区 ≥ \`44px\`；输入框 \`font-size >= 16px\`；底部弹层打开时锁背景滚动；打卡/开关/操作成功可用 \`window.mp?.device?.haptic?.({ style: 'light' | 'success' })\`（免权限，桌面端安全降级）提升原生手感；避免在首页堆砌“测试/手动同步”等工程调试按钮。
+
+## 2. \`window.mp\` 核心能力速查（22 项合法权限 Scope）
+
+| 能力域 | 权限 Scope | 常用方法 | 关键边界 |
+| :--- | :--- | :--- | :--- |
+| **原生 UI（免声明权限）** | 无需声明 | \`mp.ui.toast / setTitle / getTheme / shareMiniApp / saveImage / close\` | \`shareMiniApp()\` 零参数；\`saveImage\` data_url ≤ 200 KiB |
+| **私有 KV 存储** | \`storage:private\` | \`mp.storage.get / set / remove / listKeys / getMeta / commitMigration\` | 单值 ≤ 64 KiB，总计 ≤ 1 MiB / 500 keys |
+| **结构化多端同步集合** | \`storage:private\` | \`mp.collection.upsert / delete / query / sync / resync\` | 适合账本/打卡/清单/存档；写操作带 \`expected_version\` 与 \`idempotency_key\` |
+| **安排（日程/待办）** | \`arrangement:read\` / \`write\` / \`delete\` | \`mp.data.arrangement.query / batchGet / create / update / transition / delete\` | 批量 1..10 条；每项须带 \`item_id\` + 幂等键/CAS 版本；删改 >5 条会弹原生确认 |
+| **记录、统计与日历** | \`topic:read\` / \`record:read\` / \`record:write\` | \`mp.data.topic.*\` / \`mp.data.record.*\` / \`mp.data.stats.*\` / \`mp.data.calendar.buckets\` | 私密主题与上锁记录服务端强制过滤 |
+| **快记与只读人物** | \`quick_note:read\` / \`write\` / \`person:read\` | \`mp.data.quickNote.*\` / \`mp.data.person.resolve\` | \`person:read\` 须声明 \`default_range: "all"\` 且零 PII |
+| **录音/通话/聊天只读** | \`recording:read\` / \`call:read\` / \`chat:read\` | \`mp.data.recording.*\` / \`mp.data.call.*\` / \`mp.data.chat.*\` | \`recording:read\`/\`call:read\` 须 \`default_range: "all"\`；\`chat:read\` 支持 \`selected_chats\` / \`direct_only\` / \`group_only\` / \`all\` |
+| **单次媒体采集** | \`media:pick\` / \`media:camera\` / \`media:microphone\` | \`mp.media.pickImage / pickVideo / takePhoto / scanCode / recordAudio\` | 替代 \`<input type="file">\` |
+| **受控托管 AI** | \`ai:complete\` / \`ai:embed\` / \`ai:multimodal\` / \`ai:media_gen\` | \`mp.ai.complete({ slot, prompt, attachments })\` / \`mp.ai.embed\` / \`mp.ai.media.*\` | \`slot: "multimodal.understand"\` 或带非空 \`attachments\` 需声明 \`ai:multimodal\`；\`ai:embed\`/\`multimodal\`/\`media_gen\` 须 \`default_range: "all"\` |
+| **后台分析管线** | \`pipeline:run\` | \`mp.pipeline.list / trigger / cancel / getStatus\` | 须 \`format_version: 2\`，且与 \`storage:private\` 一同声明（\`default_range: "all"\`） |
+| **可选通知与定时提醒** | \`notification:send\` | \`mp.notification.getPermissionStatus / requestPermission / send / schedule.*\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；启动先查状态，拒绝不得阻塞核心功能 |
+
+## 3. 标准开发与发布工作流
+
+### 路径 A：有本地终端（推荐，支持 React / Vite / Tailwind / Canvas 复杂工程）
+
+1. **初始化工程**：
+   \`\`\`bash
+   npx @senguoyun/jotmo-miniapp init ./my-miniapp --template react-vite --name "应用名" --desc "一句话介绍"
+   # 或零构建纯静态工程：--template zero-build
+   \`\`\`
+2. **编写与构建**：完善源码后执行构建产出静态目录（含 \`manifest.json\`、\`index.html\`、\`icon.png\`、\`assets/*\`）。
+3. **本地静态体检与自愈（必跑直至 \`ok: true\`）**：
+   \`\`\`bash
+   npx @senguoyun/jotmo-miniapp verify ./my-miniapp/dist --fix --json
+   \`\`\`
+4. **打包与私有发布（二选一）**：
+   - **方式 1（已接即我 MCP \`https://openapi.jotmo.cc/mcp\`）**：
+     1. 跑 \`npx @senguoyun/jotmo-miniapp pack ./my-miniapp/dist --json\` 取得 \`zip_path\`、\`artifact_size\`、\`artifact_sha256\`、\`manifest_sha256\`；
+     2. 调 MCP 工具 \`create_miniapp_publish_session\`（新建或私有更新用 \`channel: "stable"\`；更新本人已公开小程序**必须**用 \`channel: "draft"\`）；
+     3. 在本地向返回的 \`artifact_upload.url\` 执行 \`PUT\` 直传 ZIP（带上 \`artifact_upload.headers\`，**严禁携带 Authorization / API Key / OAuth Token**）；
+     4. 调 MCP 工具 \`complete_miniapp_publish_session\`；若返回 \`validation_error_code\`，按 \`validation_error_message\` 修复重传。
+   - **方式 2（纯 CLI 一键登录发布，无需配置 MCP）**：
+     \`\`\`bash
+     npx @senguoyun/jotmo-miniapp login   # 浏览器 OAuth 2.1 仅授 miniapps:author 最小权限
+     npx @senguoyun/jotmo-miniapp publish ./my-miniapp/dist --fix --json
+     \`\`\`
+
+### 路径 B：无本地终端（纯对话 MCP 客户端，如 Claude.ai / 豆包）
+
+1. 先调 \`get_miniapp_development_contract\` 确认最新限制与权限白名单；
+2. 迭代已有作品前先调 \`query_miniapps({ scope: "mine" })\` 查准确的 \`extension_id\`；
+3. 直接调用 \`publish_miniapp_inline\` 提交 \`app_js\`、\`style_css\`、\`permissions\`（更新已公开小程序传 \`draft_preview: true\`）；
+4. 若返回 \`validation_error_code\`，根据 \`validation_error_message\` 自动修复代码并重调；若返回 \`execution_state: "running"\` 与 \`publish_session_id\`，按 \`retry_after_millis\` 轮询 \`get_miniapp_publish_status\` 直至 \`published\`（切勿重复发起新发布）。
+
+## 4. 交付与上架边界
+
+- 外部 Agent 仅可推送 **私有版（\`private\`）** 或 **公开小程序的作者隔离预览草稿（\`draft\`）**，**无法直接公开上架到市集**。
+- 发布成功后，请直接告知用户：
+  > **「已私有/草稿发布到你的即我账号（\`extension_id\` / \`vX.Y.Z\`）！请打开即我 App「探索 → 小程序 → 我的」（或桌面端「市集 → 我的」）立即绑定你自己的真实数据体验；确认满意后在小程序信息页点击「公开上架」即可提交审核发布到市集。」**
+`

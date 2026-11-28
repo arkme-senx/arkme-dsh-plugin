@@ -6,8 +6,8 @@ import { deflateRawSync } from 'node:zlib'
 import type { CreationContext } from '../creation-context.js'
 import {
   ARKME_MINIAPP_FORMAT,
-  ARKME_MINIAPP_FORMAT_VERSION,
   ARKME_MINIAPP_LIMITS,
+  defaultMiniAppGrantRangeForScope,
   type MiniAppManifestV0,
 } from './types.js'
 import {
@@ -122,26 +122,30 @@ export type MiniAppAuthedPost = <T>(path: string, body: Record<string, unknown>,
  * `storage`, and independent `arrangement:delete`).
  */
 export function buildServerContractManifest(manifest: MiniAppManifestV0): Record<string, unknown> {
+  const formatVersion = manifest.format_version === 2 ? 2 : 1
   return {
     format: ARKME_MINIAPP_FORMAT,
-    format_version: ARKME_MINIAPP_FORMAT_VERSION,
+    format_version: formatVersion,
     name: manifest.name,
     version: manifest.version,
     min_bridge_version: manifest.min_bridge_version,
     description: manifest.description,
     entry: manifest.entry,
     icon: manifest.icon,
-    age_rating: '4+',
+    age_rating: manifest.age_rating ?? '4+',
     ...(manifest.display ? { display: manifest.display } : {}),
+    ...(manifest.room ? { room: manifest.room } : {}),
     storage: {
       schema_version: manifest.storage?.schema_version ?? 1,
     },
     permissions: manifest.permissions.map((entry) => ({
       scope: entry.scope,
       required: entry.required,
-      default_range: entry.scope === 'person:read' ? 'all' : (entry.default_range ?? 'created_by_app'),
+      default_range: entry.default_range ?? defaultMiniAppGrantRangeForScope(entry.scope),
       reason: entry.reason,
     })),
+    ...(manifest.ai ? { ai: manifest.ai } : {}),
+    ...(manifest.pipelines && manifest.pipelines.length > 0 ? { pipelines: manifest.pipelines } : {}),
     allowed_external_urls: [],
   }
 }
@@ -296,7 +300,7 @@ export function packMiniAppDirectoryToZip(distDir: string): MiniAppPackedArtifac
   const zipBytes = buildDeterministicZip(entries)
   if (zipBytes.byteLength > ARKME_MINIAPP_LIMITS.maxArchiveBytes) {
     throw new Error(
-      `MiniApp ZIP size (${zipBytes.byteLength} bytes) exceeds ${ARKME_MINIAPP_LIMITS.maxArchiveBytes} bytes (2 MiB) limit`,
+      `MiniApp ZIP size (${zipBytes.byteLength} bytes) exceeds ${ARKME_MINIAPP_LIMITS.maxArchiveBytes} bytes (4 MiB) limit`,
     )
   }
 

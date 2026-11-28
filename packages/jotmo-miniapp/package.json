@@ -1,0 +1,48 @@
+{
+  "name": "@senguoyun/jotmo-miniapp",
+  "version": "0.1.1",
+  "description": "Public CLI, offline validator, Contract v4 packer, SDK types, and Agent Skill for building Jotmo (即我) MiniApps in any external AI agent.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arkme-senx/arkme-dsh-plugin.git",
+    "directory": "packages/jotmo-miniapp"
+  },
+  "bin": {
+    "jotmo-miniapp": "dist/cli.mjs"
+  },
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts"
+    },
+    "./skill": "./SKILL.md",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "SKILL.md",
+    "README.md"
+  ],
+  "keywords": [
+    "jotmo",
+    "arkme",
+    "miniapp",
+    "mcp",
+    "agent-skill",
+    "cli"
+  ],
+  "dependencies": {}
+}

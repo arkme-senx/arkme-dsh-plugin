@@ -23,9 +23,22 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
 3. **Server-Allocated Authoritative ID**:
    - \`manifest.json\` MUST NOT include \`id\` or \`extension_id\`.
    - \`allowed_external_urls\` MUST be \`[]\`.
-4. **Native Theme Integration (\`arkme.theme.v1\`)**:
+4. **Native Theme, Display Escape Hatches & Mobile App-Feel UX (\`arkme.theme.v1\`)**:
    - Style surfaces and text using injected CSS variables:
-     \`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`.
+     \`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`, plus \`--arkme-safe-top/bottom/left/right\`, \`--arkme-capsule-top/right/width/height\`, and \`--arkme-keyboard-height\`.
+   - **Host Native-Feel Defaults + Explicit Escape Hatches (\`manifest.display\`)**:
+     - By default, the iOS container locks vertical-only root scrolling (no horizontal rubber-banding; inner \`overflow-x: auto\` carousels/tabs still work), disables accidental double-tap/pinch zoom, disables Safari long-press text selection callouts on cards/buttons (automatically allowing \`input\`, \`textarea\`, \`[contenteditable]\`, and \`[data-selectable]\`), and disables link previews.
+     - Advanced/specialized MiniApps retain 100% freedom via \`manifest.display\`:
+       - Single-player games / canvases / full-screen interactive apps: set \`{ "immersive": true, "disable_bounce": true, "disable_selection": true }\` (plus \`"orientation": "landscape"\` for landscape games).
+       - Wide boards / mind-maps / spreadsheets needing root horizontal scroll: set \`"horizontal_scroll": true\`.
+       - Readers / note viewers needing whole-page text selection: set \`"allow_selection": true\` (or mark specific elements with \`data-selectable\` / CSS \`user-select: text\`).
+       - Blueprint / map / image viewers needing full-page pinch-zoom: set \`"allow_zoom": true\`.
+   - **Mobile Native-App Quality Guidelines (Recommended for consumer polish)**:
+     - Let the native shell own the top title (\`mp.ui.setTitle\`); NEVER draw a duplicate web navbar right below the host bar.
+     - Design 100% responsive portrait layouts (\`375px\`–\`430px\`), no horizontal overflow, tap targets ≥ \`44×44px\`, input \`font-size >= 16px\`, safe-area bottom padding (\`env(safe-area-inset-bottom)\`), and lock background scroll while bottom sheets/modals are open.
+     - Use \`window.mp?.device?.haptic?.({ style: 'light' | 'medium' | 'success' | 'error' })\` and optional \`window.mp?.audio?.playSfx?.({ preset })\` (Tier 0, no permissions required; desktop preview safely no-ops) with optional chaining for tactile native feedback on check-ins, toggles, and confirmations; prefer optimistic UI updates + skeleton/empty states.
+     - NEVER place developer/debug actions (e.g., "测试通知", "手动同步规则", raw debug panels) prominently on the home screen; keep syncing automatic and tuck diagnostics into a secondary settings sheet if needed.
+     - For offline-first local-only saves (single-player games, drafts), \`window.mp?.local?.{get,set,remove,listKeys,getMeta,clear}\` provides zero-permission 2 MiB host persistence on mobile (ephemeral in desktop preview); for multi-device synced data use \`mp.storage.*\` or \`mp.collection.*\`.
 5. **Bridge & OpenAPI V1 Data Contract**:
    - Always call named literal SDK methods (\`window.mp.data.arrangement.query\`, \`window.mp.storage.get\`, etc.) so static permission extraction aligns with \`manifest.json#permissions\`. NEVER construct method strings dynamically. Note \`mp.ui.*\` methods require NO permission declaration.
    - Arrangements use \`arrangement_uid\`, integer \`version\` (CAS optimistic lock), string status (\`'identified' | 'following' | 'completed' | 'deleted'\`), and millisecond timestamps.
@@ -69,7 +82,11 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
      - \`mp.notification.schedule.list()\` → \`{ rules, daily_sent_today, daily_quota }\`; \`mp.notification.schedule.delete({ rule_key })\` → \`{ deleted }\`; \`mp.notification.history({ limit?, cursor? })\`.
      - Deep link launch context: inspect \`window.mp.launchParams\` (\`notification_uid\`, \`notification_route\`) when opened from a notification card.
    - **Standard Safe Pattern (e.g. Drink-Water / Habit Check-In)**: On startup call \`mp.notification.getPermissionStatus()\` first; ONLY call \`schedule.list()\` or push-forward \`schedule.upsert\` when \`status === 'granted'\`; wrap all notification calls in \`try/catch\` so \`permission_denied\`, \`rate_limited\`, or \`notification_daily_limit_exceeded\` never break core features.
-11. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
+11. **Multiplayer Session Rooms & Turn-Based Sync (\`room:session\`, \`room:state\`)**:
+   - **STRICT ISOLATION RED LINE**: Any MiniApp declaring \`room:session\` or \`room:state\` (\`default_range: "room"\`) may ONLY coexist with \`storage:private\` and \`ai:complete\`. It MUST NEVER combine with personal business data (\`record:*\`, \`arrangement:*\`, \`topic:*\`, \`person:read\`, \`chat:read\`, \`recording:read\`, \`call:read\`), \`media:*\`, \`pipeline:run\`, or \`notification:send\`.
+   - Declare \`room: { min_seats, max_seats, allow_spectators, allow_open_invite, default_seat_labels, milestone_templates }\` in \`manifest.json\`. Milestone template placeholders only allow \`{winner}\`, \`{seat_label}\`, \`{players}\`, \`{stat:<key>}\`.
+   - Use \`mp.room.getContext()\` / \`inviteToChat()\` (private/group chat card) / \`createOpenRoom()\` (6-char room code) / \`getSnapshot()\` / \`claimSeat\` / \`leaveSeat\` / \`setReady\` / \`updateStatus({ target_status, expected_room_version })\` / \`host.kick\` / \`host.lock\` / \`emitMilestone\` and \`mp.room.state.{upsert,delete,query,sync}\` with CAS \`expected_version\` + \`mp.onEvent('room.changed', ...)\`. Note: Phase 1 Desktop preview runs lobby/offline mode (\`getContext()\` returns \`in_room: false\`, live multiplayer actions return \`bridge_unsupported\`); full live multiplayer runs in the iOS Arkme client.
+12. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
    - Arkme Desktop has a built-in sandboxed MiniApp Player with real \`window.mp\` bridge, permission consent UI, high-risk confirmation modal, and live API diagnostic drawer.
    - **NEVER** start an ad-hoc Node/Python/Vite HTTP server (\`http.createServer\`, \`127.0.0.1:xxxxx\`, \`vite preview\`) or export fake \`data.json\` snapshots when the user asks to preview or experience a MiniApp on Desktop.
    - Instead, ALWAYS call \`arkme_miniapp_preview\` (with \`dist_dir\` or \`extension_id\`) or \`arkme_miniapp_publish\`, and instruct the user directly:
