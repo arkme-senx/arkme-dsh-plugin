@@ -3935,6 +3935,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       const extensionId = stringParam(params, 'extensionId').trim()
       const shareRef = stringParam(params, 'shareRef').trim()
+      const launchSource = stringParam(params, 'launchSource').trim()
       const launchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
         ? params.launchParams as Record<string, unknown>
         : undefined
@@ -3945,6 +3946,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         return await miniAppDesktopRuntime.openCloud({
           extensionId,
           ...(shareRef === '' ? {} : { shareRef }),
+          ...(launchSource === '' ? {} : { launchSource }),
           ...(launchParams === undefined ? {} : { launchParams }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
@@ -3958,6 +3960,40 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           { cause: error },
         )
       }
+    }
+    case 'miniapps.desktop.visit-open': {
+      if (!miniAppDesktopRuntime) {
+        return { opened: false }
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        return { opened: false }
+      }
+      const visitId = stringParam(params, 'visitId').trim()
+      const launchSource = stringParam(params, 'launchSource').trim()
+      return miniAppDesktopRuntime.openUsageSession({
+        sessionId,
+        ...(visitId === '' ? {} : { visitId }),
+        ...(launchSource === '' ? {} : { launchSource }),
+      })
+    }
+    case 'miniapps.desktop.close': {
+      if (!miniAppDesktopRuntime) {
+        return { closed: false }
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        return { closed: false }
+      }
+      const visitId = stringParam(params, 'visitId').trim()
+      const rawDuration = typeof params.durationMs === 'number' && Number.isFinite(params.durationMs) && params.durationMs >= 0
+        ? Math.round(params.durationMs)
+        : undefined
+      return miniAppDesktopRuntime.closeSession({
+        sessionId,
+        ...(visitId === '' ? {} : { visitId }),
+        ...(rawDuration === undefined ? {} : { durationMs: rawDuration }),
+      })
     }
     case 'extensions.metadata.update': return await requireExtensionManager(extensionManager).updateMetadata({
       extensionId: stringParam(params, 'extensionId'),

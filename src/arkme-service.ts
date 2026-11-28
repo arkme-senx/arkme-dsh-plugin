@@ -166,6 +166,9 @@ import { AiLetterService } from './services/ai-letter-service.js'
 import { ArkoTimelineService } from './services/arko-timeline-service.js'
 import { ArkoService } from './services/arko-service.js'
 import {
+  ActivityLedgerClient,
+} from './services/activity-ledger-client.js'
+import {
   MemoryService,
   type ArkmeMemoryLayer,
   type ArkmeMemoryMutateResult,
@@ -456,6 +459,7 @@ export class ArkmeService {
   private readonly runtime: ServiceRuntime
   private readonly externalAi: ExternalAiService
   readonly accountScope: ReturnType<typeof createArkmeAccountSessionOwner>
+  readonly activityLedger: ActivityLedgerClient
   private readonly billingGateway: ArkmeBillingGateway
   private modelDirectoryReader: (() => Promise<import('./dsh-remote/types.js').DshRemoteModelCatalog>) | undefined
   attachModelDirectoryReader(reader: () => Promise<import('./dsh-remote/types.js').DshRemoteModelCatalog>): () => void {
@@ -1077,6 +1081,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       project: (raw, userId) => this.media.richContentBlocks(raw, userId),
     }, (userId, chatSessionUid) => this.source.chatDirectorySourceKey(userId, chatSessionUid))
     this.memory = new MemoryService(this.runtime)
+    this.activityLedger = new ActivityLedgerClient(this.runtime)
     this.commonGroups = new CommonGroupService(this.runtime, this.source)
     this.group = new GroupService(this.runtime, this.source, this.profile, {
       sendPrivateText: async (sourceRef, chatSessionUid, text, recordUid, relationUid, session, signal) => {
@@ -1399,6 +1404,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.contactDirectory.dispose()
     this.unmarkedSpeaker.dispose()
     this.bot.clearAccountRefs()
+    this.activityLedger.clear()
   }
 
   startChatRealtime(): () => void {
@@ -1955,6 +1961,7 @@ recordingAnalysisV1: true,
     this.relatedQuickNote.dispose()
     this.world.dispose()
     this.linkMetadata.dispose()
+    this.activityLedger.dispose()
   }
 
   requestStats(): Record<string, ArkmeRequestStats> { return this.runtime.requestStats() }

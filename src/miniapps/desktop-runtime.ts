@@ -90,17 +90,57 @@ interface PendingConfirmation {
   expiresAt: number
 }
 
+interface DesktopMiniAppActiveVisit {
+  visitId: string
+  openedAtMs: number
+  launchSource: string
+}
+
+interface DesktopMiniAppPendingEarlyClose {
+  closedAtMs: number
+  durationMs?: number
+}
+
 interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   rootDir: string
   webSha256: string
   installationId: string
   shareRef?: string
+  userId?: number
+  launchSource: string
+  activeVisits: Map<string, DesktopMiniAppActiveVisit>
+  pendingEarlyCloses: Map<string, DesktopMiniAppPendingEarlyClose>
+  closedVisitIds: Set<string>
   localKV: Map<string, string>
   localCollections: Map<string, { collection: string; doc_id: string; version: number; seq: number; sort_key?: string | undefined; tags?: string[] | undefined; summary?: string | undefined; payload?: Record<string, unknown> | undefined; deleted: boolean; updated_at: number }>
   localCollectionSeq: number
   localNotifications: MiniAppNotificationRecord[]
   localNotificationRules: Map<string, MiniAppNotificationRule>
   notificationPromptDismissedInSession: boolean
+}
+
+export interface DesktopMiniAppActivityReporter {
+  recordMiniAppOpen(input: {
+    extensionId: string
+    targetName?: string
+    sessionId?: string
+    launchSource?: string
+    version?: string
+    sourceKind?: 'local' | 'cloud'
+    userId?: number
+  }): boolean
+  recordMiniAppClose(input: {
+    extensionId: string
+    targetName?: string
+    sessionId?: string
+    durationMs?: number
+    launchSource?: string
+    version?: string
+    sourceKind?: 'local' | 'cloud'
+    userId?: number
+    flushImmediately?: boolean
+  }): boolean
+  flush?(): Promise<unknown>
 }
 
 export interface ArkmeDesktopMiniAppRuntimeOptions {
@@ -113,6 +153,10 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   trustedSigningKeys?: string | Readonly<Record<string, string>>
   cacheDirectory?: string
   fetchImpl?: typeof fetch
+  /** Optional Personal Activity Ledger reporter for automatic miniapp.open / miniapp.close events. */
+  activityLedger?: DesktopMiniAppActivityReporter
+  /** Bounded wait for flushing pending activity ledger events during `close()` (default 1500ms). */
+  shutdownFlushTimeoutMs?: number
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -1172,6 +1216,31 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   async close(): Promise<void> {
+    for (const session of this.sessions.values()) {
+      for (const visitId of [...session.activeVisits.keys()]) {
+        this.closeSession({ sessionId: session.sessionId, visitId })
+      }
+      session.pendingEarlyCloses.clear()
+    }
+    if (typeof this.options.activityLedger?.flush === 'function') {
+      const timeoutMs = typeof this.options.shutdownFlushTimeoutMs === 'number'
+        && Number.isFinite(this.options.shutdownFlushTimeoutMs)
+        && this.options.shutdownFlushTimeoutMs > 0
+        ? Math.trunc(this.options.shutdownFlushTimeoutMs)
+        : 1_500
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          this.options.activityLedger.flush().catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
     const init = this.serverInitPromise
     this.serverInitPromise = undefined
     if (init) {
@@ -1185,6 +1254,161 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
+  /**
+   * Starts a tracked visible usage visit when `ArkmeMiniAppPlayerModal` actually mounts.
+   * Preview preparation (`registerSession`) never emits `miniapp.open` on its own; each
+   * real modal mount is keyed by its own `visitId` so delayed closes never clobber a newer mount.
+   */
+  openUsageSession(input: { sessionId: string; visitId?: string; launchSource?: string }): { opened: boolean; visitId?: string } {
+    const session = this.sessions.get(input.sessionId)
+    if (!session) {
+      return { opened: false }
+    }
+    const rawVisitId = input.visitId?.trim() ?? ''
+    const visitId = (rawVisitId !== '' ? rawVisitId : `${session.sessionId}:v:${randomBytes(6).toString('hex')}`).slice(0, 128)
+    if (session.activeVisits.has(visitId) || session.closedVisitIds.has(visitId)) {
+      return { opened: false, visitId }
+    }
+    const launchSource = input.launchSource?.trim() || session.launchSource
+    const nowMs = Date.now()
+    const earlyClose = session.pendingEarlyCloses.get(visitId)
+    if (earlyClose !== undefined) {
+      session.pendingEarlyCloses.delete(visitId)
+      this.rememberClosedVisitId(session, visitId)
+      const durationMs = earlyClose.durationMs ?? Math.max(0, earlyClose.closedAtMs - nowMs)
+      if (session.extensionId !== '') {
+        try {
+          this.options.activityLedger?.recordMiniAppOpen({
+            extensionId: session.extensionId,
+            targetName: session.name,
+            sessionId: visitId,
+            launchSource,
+            version: session.version,
+            sourceKind: session.sourceKind,
+            ...(session.userId === undefined ? {} : { userId: session.userId }),
+          })
+          this.options.activityLedger?.recordMiniAppClose({
+            extensionId: session.extensionId,
+            targetName: session.name,
+            sessionId: visitId,
+            durationMs,
+            launchSource,
+            version: session.version,
+            sourceKind: session.sourceKind,
+            ...(session.userId === undefined ? {} : { userId: session.userId }),
+            flushImmediately: true,
+          })
+        } catch {
+          // Activity ledger reporting is strictly non-blocking.
+        }
+      }
+      return { opened: true, visitId }
+    }
+
+    session.activeVisits.set(visitId, {
+      visitId,
+      openedAtMs: nowMs,
+      launchSource,
+    })
+    if (session.extensionId !== '') {
+      try {
+        this.options.activityLedger?.recordMiniAppOpen({
+          extensionId: session.extensionId,
+          targetName: session.name,
+          sessionId: visitId,
+          launchSource,
+          version: session.version,
+          sourceKind: session.sourceKind,
+          ...(session.userId === undefined ? {} : { userId: session.userId }),
+        })
+      } catch {
+        // Activity ledger reporting is strictly non-blocking.
+      }
+    }
+    return { opened: true, visitId }
+  }
+
+  closeSession(input: { sessionId: string; visitId?: string; durationMs?: number }): { closed: boolean; durationMs?: number; visitId?: string } {
+    const session = this.sessions.get(input.sessionId)
+    if (!session) {
+      return { closed: false }
+    }
+    const explicitDurationMs = typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) && input.durationMs >= 0
+      ? Math.round(input.durationMs)
+      : undefined
+    const requestedVisitId = input.visitId?.trim() ?? ''
+    let visit: DesktopMiniAppActiveVisit | undefined
+    if (requestedVisitId !== '') {
+      if (session.closedVisitIds.has(requestedVisitId)) {
+        return { closed: false }
+      }
+      visit = session.activeVisits.get(requestedVisitId)
+      if (!visit) {
+        if (session.pendingEarlyCloses.has(requestedVisitId)) {
+          return { closed: false }
+        }
+        this.rememberPendingEarlyClose(session, requestedVisitId, {
+          closedAtMs: Date.now(),
+          ...(explicitDurationMs === undefined ? {} : { durationMs: explicitDurationMs }),
+        })
+        return {
+          closed: true,
+          visitId: requestedVisitId,
+          ...(explicitDurationMs === undefined ? {} : { durationMs: explicitDurationMs }),
+        }
+      }
+    } else {
+      const oldest = session.activeVisits.values().next().value
+      if (!oldest) {
+        return { closed: false }
+      }
+      visit = oldest
+    }
+
+    session.activeVisits.delete(visit.visitId)
+    this.rememberClosedVisitId(session, visit.visitId)
+
+    const durationMs = explicitDurationMs ?? Math.max(0, Date.now() - visit.openedAtMs)
+    if (session.extensionId !== '') {
+      try {
+        this.options.activityLedger?.recordMiniAppClose({
+          extensionId: session.extensionId,
+          targetName: session.name,
+          sessionId: visit.visitId,
+          durationMs,
+          launchSource: visit.launchSource,
+          version: session.version,
+          sourceKind: session.sourceKind,
+          ...(session.userId === undefined ? {} : { userId: session.userId }),
+          flushImmediately: true,
+        })
+      } catch {
+        // Activity ledger reporting is strictly non-blocking.
+      }
+    }
+    return { closed: true, durationMs, visitId: visit.visitId }
+  }
+
+  private rememberPendingEarlyClose(
+    session: DesktopMiniAppSessionInternal,
+    visitId: string,
+    entry: DesktopMiniAppPendingEarlyClose,
+  ): void {
+    session.pendingEarlyCloses.set(visitId, entry)
+    if (session.pendingEarlyCloses.size > 64) {
+      const oldest = session.pendingEarlyCloses.keys().next().value
+      if (oldest !== undefined) session.pendingEarlyCloses.delete(oldest)
+    }
+  }
+
+  private rememberClosedVisitId(session: DesktopMiniAppSessionInternal, visitId: string): void {
+    session.closedVisitIds.add(visitId)
+    if (session.closedVisitIds.size > 64) {
+      const oldest = session.closedVisitIds.values().next().value
+      if (oldest !== undefined) session.closedVisitIds.delete(oldest)
+    }
+  }
+
   getLatestSession(): DesktopMiniAppSessionSummary | undefined {
     if (!this.latestSessionId) return undefined
     const session = this.sessions.get(this.latestSessionId)
@@ -1195,6 +1419,7 @@ export class ArkmeDesktopMiniAppRuntime {
     distDir: string
     extensionId?: string
     version?: string
+    launchSource?: string
     launchParams?: Record<string, unknown>
   }): Promise<DesktopMiniAppSessionSummary> {
     const resolvedDir = realpathSync(input.distDir)
@@ -1251,6 +1476,8 @@ export class ArkmeDesktopMiniAppRuntime {
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
       grantedPermissions: restored.grantedPermissions,
+      launchSource: input.launchSource?.trim() || 'local_preview',
+      ...(userId > 0 ? { userId } : {}),
       ...(launchParams ? { launchParams } : {}),
       permissions: normalizedPermissions,
     })
@@ -1260,6 +1487,7 @@ export class ArkmeDesktopMiniAppRuntime {
     extensionId: string
     version?: string
     shareRef?: string
+    launchSource?: string
     launchParams?: Record<string, unknown>
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
@@ -1368,6 +1596,8 @@ export class ArkmeDesktopMiniAppRuntime {
     )
 
     // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
+    const launchSource = input.launchSource?.trim()
+      || (launchParams?.notification_uid ? 'notification' : input.shareRef?.trim() ? 'share' : 'desktop')
     return this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
@@ -1381,6 +1611,8 @@ export class ArkmeDesktopMiniAppRuntime {
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
       grantedPermissions: restored.grantedPermissions,
+      launchSource,
+      ...(userId > 0 ? { userId } : {}),
       ...(launchParams ? { launchParams } : {}),
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
       permissions: normalizedPermissions,
@@ -2027,16 +2259,20 @@ export class ArkmeDesktopMiniAppRuntime {
     isolatedPort: number,
     input: Omit<
       DesktopMiniAppSessionInternal,
-      'sessionId' | 'previewUrl' | 'createdAt' | 'localKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession'
+      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'localKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession'
     >,
   ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
     const previewUrl = `http://127.0.0.1:${isolatedPort}/miniapp-preview/${sessionId}/${input.entry}`
+    const now = Date.now()
     const session: DesktopMiniAppSessionInternal = {
       ...input,
       sessionId,
       previewUrl,
-      createdAt: Date.now(),
+      createdAt: now,
+      activeVisits: new Map(),
+      pendingEarlyCloses: new Map(),
+      closedVisitIds: new Set(),
       localKV: new Map(),
       localCollections: new Map(),
       localCollectionSeq: 0,

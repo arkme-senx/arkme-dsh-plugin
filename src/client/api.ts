@@ -351,6 +351,8 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'extensions.audit.check'
   | 'extensions.my-list'
   | 'miniapps.desktop.open'
+  | 'miniapps.desktop.visit-open'
+  | 'miniapps.desktop.close'
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
   | 'miniapps.desktop.bridge'

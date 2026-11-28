@@ -570,8 +570,8 @@ export function apply(ctx: Context, config: Config): void {
     webPort,
     trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
+    activityLedger: service.activityLedger,
   })
-  ctx.effect(() => () => { void miniAppDesktopRuntime.close() }, 'dsh-arkme: isolated desktop MiniApp preview server lifecycle')
   registerArkmeMiniAppTools(
     ctx,
     async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
@@ -1045,12 +1045,13 @@ export function apply(ctx: Context, config: Config): void {
     },
   })
   ctx.effect(() => async () => {
+    await miniAppDesktopRuntime.close().catch(() => undefined)
     await localRecorder.dispose()
     service.dispose()
     localDatabase.close()
     extensionStore.close()
     ownedExtensionStore.close()
-  }, 'dsh-arkme: local cache database')
+  }, 'dsh-arkme: local cache database and desktop MiniApp lifecycle')
   ctx.effect(() => {
     openApiMcpController.start()
     return async () => { await openApiMcpController.dispose() }

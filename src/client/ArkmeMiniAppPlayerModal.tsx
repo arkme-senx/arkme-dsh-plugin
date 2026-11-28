@@ -38,6 +38,14 @@ export interface ArkmeMiniAppPlayerModalProps {
 const PUBLISHED_MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 const COLLECTION_WAIT_TIMEOUT_MS = 20_000
 
+let desktopMiniAppVisitSeq = 0
+function createMiniAppVisitId(sessionId: string): string {
+  const rand = typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+    : `${Date.now().toString(36)}_${(++desktopMiniAppVisitSeq).toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+  return `${sessionId.slice(0, 48)}:${rand}`
+}
+
 const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosure?: string }> = {
   'storage:private': { title: '小程序私有存储' },
   'arrangement:read': { title: '读取安排' },
@@ -393,6 +401,23 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     }
     setSelectedGrants(buildInitialSelectedGrants(session))
   }, [session])
+
+  useEffect(() => {
+    const sid = session.sessionId
+    const visitId = createMiniAppVisitId(sid)
+    const mountedAt = Date.now()
+    const openPromise = Promise.resolve(
+      callArkme('miniapps.desktop.visit-open', { sessionId: sid, visitId }),
+    ).catch(() => undefined)
+    return () => {
+      const durationMs = Math.max(0, Date.now() - mountedAt)
+      void openPromise.finally(() => {
+        void Promise.resolve(
+          callArkme('miniapps.desktop.close', { sessionId: sid, visitId, durationMs }),
+        ).catch(() => undefined)
+      })
+    }
+  }, [session.sessionId])
 
   useEffect(() => {
     bridgeGenRef.current += 1
