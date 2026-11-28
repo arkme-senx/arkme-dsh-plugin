@@ -1,7 +1,7 @@
-# 小程序原生体验组件 Phase 2 v2
+# 小程序原生体验组件 Phase 2 v3
 
-> 更新时间：2026-11-28 04:45 PST (UTC-08:00)
-> 状态：本仓开发与回归完成，等待整套功能发布，未合并、未部署 PROD、未上传本阶段 TestFlight。
+> 更新时间：2026-11-28 06:55 PST (UTC-08:00)
+> 状态：PR1489→dev、PR1492→master 已合并；发布服务 TEST112/PROD68 成功。本仓发版正在进行，npm/Runtime 尚未激活。
 
 ## 产品决策与禁止事项
 - `display.ui_kit` 仅允许省略、`none`、`arkme-v1`；省略/none 不注入宿主组件样式，历史包不批量升级。
@@ -52,6 +52,9 @@
 - Blueprint 的 run 串行处理异步操作；保存成功后才改内存，失败保留输入；游戏可一步通关验证再复位。
 - verify --fix / pack --fix / publish --fix 只确定性补 viewport，不自动修改产品布局/权限；手感警告不阻断发布。
 - Web 验收固定3217与该聊天隔离profile，登录取已安装桌面 Keychain 会话，仅内存复用；未改安装版。
+- 跨平台测试须同时注入 `sessionStore` 与 `pendingSessionStore`；只注入前者会使 Linux CI 访问不支持的原生凭据存储。测试对原生工厂设为立即失败，避免 Mac 本机掩盖夹具遗漏。
+- PR1492 发版 CI 同时遇到 Actions 制品存储额度耗尽、上述夹具遗漏，以及两个既有用例波动；定向复验不能冒充全量云端 PASS。额度恢复后须沿原流水线验收 npm 与 Runtime。
+- 独立 CLI 本阶段使用 `@senguoyun/jotmo-miniapp@0.1.2`；递增其 package.json 才会触发独立 npm 工作流，插件版本递增不替代该工具包发布。
 
 ## 本仓主锚点
 - `src/miniapps/desktop-runtime.ts`

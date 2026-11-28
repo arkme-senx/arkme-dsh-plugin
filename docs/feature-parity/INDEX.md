@@ -1,6 +1,6 @@
-# 跨端功能契约与避坑索引 v13
+# 跨端功能契约与避坑索引 v14
 
-> 最新编辑时间：2026-11-28 01:42 (UTC-08:00)
+> 最新编辑时间：2026-11-28 06:55 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
@@ -12,4 +12,4 @@
 | 桌面端小程序开放通知能力与「通知」对话聚合 | 已完成 | v3 | [miniapp-notifications.md](./miniapp-notifications.md) | `src/miniapps/arko-skill.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/services/miniapp-notification-service.ts`, `src/client/ArkmeNotificationCenter.tsx` | 2026-11-27 12:20 |
 | 桌面端 DSH 工具链 PATH、小程序体验与发布审核状态直出 | 待整合验收与发布 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/standalone-core.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/client/my-extension-model.ts`, `src/client/ArkmeMarketplace.tsx` | 2026-11-28 00:39 |
 
-- 小程序原生体验 Phase 2 v2（本仓开发与回归完成，未发布）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景与验收边界。
+- 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
