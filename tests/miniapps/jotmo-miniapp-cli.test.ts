@@ -25,6 +25,8 @@ import {
   verifyMiniAppDirectory,
   writeMiniAppTemplateProject,
 } from '../../src/miniapps/external-index.js'
+import { buildDesktopAppShellBaselineCSS } from '../../src/miniapps/desktop-runtime.js'
+import { writeZeroBuildMiniAppTemplate } from '../../src/miniapps/cli.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -707,5 +709,163 @@ describe('@senguoyun/jotmo-miniapp Wave A alignment & CLI workflow', () => {
     expect(verifyMiniAppDirectory(distDir).ok).toBe(true)
     const out = execFileSync(process.execPath, [path.join(projDir, 'scripts', 'verify-bundle.mjs'), distDir], { encoding: 'utf8' })
     expect(out).toContain('[verify-bundle] OK')
+  })
+
+  it('validates display escape hatches, emits non-blocking mobile UX warnings, and aligns desktop preview baseline CSS', () => {
+    const distDir = makeTempDir('jotmo-miniapp-mobile-ux-')
+    mkdirSync(path.join(distDir, 'assets'), { recursive: true })
+    writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><html><body><script type="module" src="./assets/app.js"></script></body></html>')
+    writeFileSync(path.join(distDir, 'icon.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'))
+    writeFileSync(path.join(distDir, 'assets', 'app.js'), 'export const ok = true;')
+    writeFileSync(path.join(distDir, 'assets', 'style.css'), 'body { min-width: 600px; } input { font-size: 14px; }')
+    writeFileSync(
+      path.join(distDir, 'manifest.json'),
+      JSON.stringify({
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name: '体验校验测试',
+        version: '1.0.0',
+        min_bridge_version: '1.0.0',
+        description: '验证移动端非阻断体验告警',
+        entry: 'index.html',
+        icon: 'icon.png',
+        display: { theme: 'auto', horizontal_scroll: false, allow_selection: false, allow_zoom: false },
+        permissions: [],
+        allowed_external_urls: [],
+      }),
+    )
+
+    const report = verifyMiniAppDirectory(distDir)
+    expect(report.ok).toBe(true)
+    const warnCodes = report.warnings.map((w) => w.code)
+    expect(warnCodes).toContain('mobile_viewport_missing')
+    expect(warnCodes).toContain('mobile_input_font_too_small')
+    expect(warnCodes).toContain('mobile_fixed_wide_body')
+
+    // Escape hatches suppress wide-body / small-input warnings and unlock desktop preview CSS.
+    writeFileSync(
+      path.join(distDir, 'manifest.json'),
+      JSON.stringify({
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name: '宽画布阅读器',
+        version: '1.0.0',
+        min_bridge_version: '1.0.0',
+        description: '验证显式逃生舱不误报',
+        entry: 'index.html',
+        icon: 'icon.png',
+        display: { horizontal_scroll: true, allow_selection: true, allow_zoom: true },
+        permissions: [],
+        allowed_external_urls: [],
+      }),
+    )
+    const unlockedReport = verifyMiniAppDirectory(distDir)
+    expect(unlockedReport.ok).toBe(true)
+    expect(unlockedReport.warnings.map((w) => w.code)).not.toContain('mobile_fixed_wide_body')
+    expect(unlockedReport.warnings.map((w) => w.code)).not.toContain('mobile_input_font_too_small')
+
+    // Invalid display boolean fails fast.
+    writeFileSync(
+      path.join(distDir, 'manifest.json'),
+      JSON.stringify({
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name: '非法配置',
+        version: '1.0.0',
+        min_bridge_version: '1.0.0',
+        description: '验证非法 display 类型拒检',
+        entry: 'index.html',
+        icon: 'icon.png',
+        display: { horizontal_scroll: 'yes' },
+        permissions: [],
+        allowed_external_urls: [],
+      }),
+    )
+    const badReport = verifyMiniAppDirectory(distDir)
+    expect(badReport.ok).toBe(false)
+    expect(badReport.errors.some((e) => e.code === 'manifest_display_invalid')).toBe(true)
+
+    const defaultCss = buildDesktopAppShellBaselineCSS()
+    expect(defaultCss).toContain('@layer arkme-baseline{')
+    expect(defaultCss).toContain(':where(html, body)')
+    expect(defaultCss).toContain('overflow-x:clip')
+    expect(defaultCss).toContain('-webkit-user-select:none')
+    expect(defaultCss).toContain('[data-selectable]')
+    expect(defaultCss).toContain('font-size:16px')
+    expect(defaultCss).not.toContain('!important')
+
+    const unlockedCss = buildDesktopAppShellBaselineCSS({
+      horizontal_scroll: true,
+      allow_selection: true,
+      allow_zoom: true,
+    })
+    expect(unlockedCss).not.toContain('overflow-x:clip')
+    expect(unlockedCss).not.toContain('-webkit-user-select:none')
+    expect(unlockedCss).not.toContain('font-size:16px')
+
+    // Linear-time CSS scanner: huge repeated comments must stay O(N) (<150ms) and avoid false positives
+    // on max-width, descendant/sibling selectors, CSS custom properties, and desktop @media breakpoints.
+    writeFileSync(
+      path.join(distDir, 'manifest.json'),
+      JSON.stringify({
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name: '合法响应式测试',
+        version: '1.0.0',
+        min_bridge_version: '1.0.0',
+        description: '验证 CSS 体验扫描线性性能与零误报',
+        entry: 'index.html',
+        icon: 'icon.png',
+        permissions: [],
+        allowed_external_urls: [],
+      }),
+    )
+    writeFileSync(
+      path.join(distDir, 'index.html'),
+      '<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"></head><body><script type="module" src="./assets/app.js"></script></body></html>',
+    )
+    const trickyCss = [
+      `/* ${'input '.repeat(16000)} body { width: 999px; } */`,
+      ':root { --input-font-size: 12px; }',
+      'body { max-width: 680px; margin: 0 auto; }',
+      'body .modal { width: 640px; }',
+      'input + label { font-size: 12px; }',
+      '@media (min-width: 768px) { body { width: 720px; } }',
+    ].join('\n')
+    writeFileSync(path.join(distDir, 'assets', 'style.css'), trickyCss)
+    const t0 = performance.now()
+    const cleanReport = verifyMiniAppDirectory(distDir)
+    const elapsedMs = performance.now() - t0
+    expect(cleanReport.ok).toBe(true)
+    expect(cleanReport.warnings).toEqual([])
+    expect(elapsedMs).toBeLessThan(200)
+
+    // Verify true positive on >430px (e.g. 480px) fixed body width.
+    writeFileSync(path.join(distDir, 'assets', 'style.css'), 'body { width: 480px; }')
+    const wide480 = verifyMiniAppDirectory(distDir)
+    expect(wide480.ok).toBe(true)
+    expect(wide480.warnings.map((w) => w.code)).toContain('mobile_fixed_wide_body')
+
+    // F2 + F3 linear-time ReDoS regression: unclosed repeated <meta tags and deeply nested @layer blocks stay strictly O(N).
+    writeFileSync(path.join(distDir, 'index.html'), `${'<meta '.repeat(40_000)}<script type="module" src="./assets/app.js"></script>`)
+    writeFileSync(path.join(distDir, 'assets', 'style.css'), `${'@layer a{'.repeat(20_000)}${'}'.repeat(20_000)}`)
+    const tLin = performance.now()
+    const linReport = verifyMiniAppDirectory(distDir)
+    const linMs = performance.now() - tLin
+    expect(linReport.ok).toBe(true)
+    expect(linReport.warnings.map((w) => w.code)).toContain('mobile_viewport_missing')
+    expect(linMs).toBeLessThan(200)
+
+    // F4: starter templates must not hardcode root overflow-x clipping so manifest.display.horizontal_scroll works alone.
+    const tplDir = makeTempDir('jotmo-miniapp-tpl-escape-')
+    writeMiniAppTemplateProject(tplDir, { name: '模板横滚测试', description: '验证模板不锁死根横滚' })
+    const reactThemeCss = readFileSync(path.join(tplDir, 'src', 'styles', 'theme.css'), 'utf8')
+    expect(reactThemeCss).not.toContain('overflow-x:')
+    expect(reactThemeCss).not.toContain('max-width: 100%')
+    const zeroDir = makeTempDir('jotmo-miniapp-zero-escape-')
+    writeZeroBuildMiniAppTemplate(zeroDir, { name: '零构建横滚测试', description: '验证零构建模板不锁死根横滚' })
+    const zeroCss = readFileSync(path.join(zeroDir, 'assets', 'style.css'), 'utf8')
+    expect(zeroCss).not.toContain('overflow-x:')
+    expect(zeroCss).not.toContain('max-width: 100%')
   })
 })

@@ -443,6 +443,28 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
     }
   }
 
+  if (obj.display !== undefined) {
+    const disp = obj.display as Record<string, unknown>
+    if (!disp || typeof disp !== 'object' || Array.isArray(disp)) {
+      errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display', message: 'display 必须为对象' })
+    } else {
+      if (disp.theme !== undefined && disp.theme !== 'auto' && disp.theme !== 'light' && disp.theme !== 'dark') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.theme', message: 'display.theme 仅支持 auto / light / dark' })
+      }
+      if (disp.orientation !== undefined && disp.orientation !== 'portrait' && disp.orientation !== 'landscape' && disp.orientation !== 'auto') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.orientation', message: 'display.orientation 仅支持 portrait / landscape / auto' })
+      }
+      if (disp.navigation_title !== undefined && (typeof disp.navigation_title !== 'string' || [...disp.navigation_title.trim()].length > 32)) {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.navigation_title', message: 'display.navigation_title 必须为 ≤ 32 字字符串' })
+      }
+      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection'] as const) {
+        if (disp[boolKey] !== undefined && typeof disp[boolKey] !== 'boolean') {
+          errors.push({ severity: 'error', code: 'manifest_display_invalid', path: `manifest.json#display.${boolKey}`, message: `display.${boolKey} 必须为布尔值` })
+        }
+      }
+    }
+  }
+
   if (obj.storage !== undefined) {
     const st = obj.storage as Record<string, unknown>
     if (!st || typeof st !== 'object' || typeof st.schema_version !== 'number' || !Number.isInteger(st.schema_version) || st.schema_version < 1) {
@@ -733,6 +755,231 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
   return [...scopes].sort()
 }
 
+function findViewportMetaTag(html: string): string | null {
+  const lower = html.toLowerCase()
+  let pos = 0
+  while (pos < lower.length) {
+    const start = lower.indexOf('<meta', pos)
+    if (start === -1) return null
+    const after = lower[start + 5]
+    if (after !== undefined && after !== ' ' && after !== '\t' && after !== '\n' && after !== '\r' && after !== '/' && after !== '>') {
+      pos = start + 5
+      continue
+    }
+    const end = lower.indexOf('>', start + 5)
+    if (end === -1) return null
+    const tag = html.slice(start, end + 1)
+    if (/\bname\s*=\s*(?:["']\s*viewport\s*["']|viewport(?:\s|\/|>))/i.test(tag)) {
+      return tag
+    }
+    pos = end + 1
+  }
+  return null
+}
+
+function stripHTMLComments(html: string): string {
+  let out = ''
+  let pos = 0
+  while (pos < html.length) {
+    const start = html.indexOf('<!--', pos)
+    if (start === -1) {
+      out += html.slice(pos)
+      break
+    }
+    out += html.slice(pos, start)
+    const end = html.indexOf('-->', start + 4)
+    if (end === -1) break
+    pos = end + 3
+  }
+  return out
+}
+
+function stripCSSComments(css: string): string {
+  let out = ''
+  let chunkStart = 0
+  let quote = ''
+  let escaped = false
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i]!
+    if (quote) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === quote) {
+        quote = ''
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      out += css.slice(chunkStart, i)
+      const end = css.indexOf('*/', i + 2)
+      if (end === -1) {
+        chunkStart = css.length
+        break
+      }
+      out += ' '
+      i = end + 1
+      chunkStart = end + 2
+    }
+  }
+  if (chunkStart < css.length) out += css.slice(chunkStart)
+  return out
+}
+
+function splitTopLevelCSV(input: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  let paren = 0
+  let bracket = 0
+  let quote = ''
+  let escaped = false
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!
+    if (quote) {
+      if (escaped) { escaped = false } else if (ch === '\\') { escaped = true } else if (ch === quote) { quote = '' }
+      continue
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue }
+    if (ch === '(') { paren++; continue }
+    if (ch === ')') { if (paren > 0) paren--; continue }
+    if (ch === '[') { bracket++; continue }
+    if (ch === ']') { if (bracket > 0) bracket--; continue }
+    if (ch === ',' && paren === 0 && bracket === 0) {
+      parts.push(input.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(input.slice(start))
+  return parts
+}
+
+function extractSubjectCompoundSelector(selector: string): string {
+  const trimmed = selector.trim()
+  let lastSplit = -1
+  let paren = 0
+  let bracket = 0
+  let quote = ''
+  let escaped = false
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!
+    if (quote) {
+      if (escaped) { escaped = false } else if (ch === '\\') { escaped = true } else if (ch === quote) { quote = '' }
+      continue
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue }
+    if (ch === '(') { paren++; continue }
+    if (ch === ')') { if (paren > 0) paren--; continue }
+    if (ch === '[') { bracket++; continue }
+    if (ch === ']') { if (bracket > 0) bracket--; continue }
+    if (paren === 0 && bracket === 0 && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '>' || ch === '+' || ch === '~')) {
+      lastSplit = i
+    }
+  }
+  return trimmed.slice(lastSplit + 1).trim()
+}
+
+function scanCSSMobileUXWarnings(
+  css: string,
+  options: { allowZoom: boolean; horizontalScroll: boolean },
+): { smallInputFont: boolean; fixedWideBody: boolean } {
+  if (options.allowZoom && options.horizontalScroll) {
+    return { smallInputFont: false, fixedWideBody: false }
+  }
+  const clean = stripCSSComments(css)
+  let smallInputFont = false
+  let fixedWideBody = false
+
+  type Frame =
+    | { kind: 'at'; skip: boolean }
+    | { kind: 'rule'; selector: string; declStart: number; skip: boolean }
+
+  const stack: Frame[] = []
+  let preludeStart = 0
+  let quote = ''
+  let escaped = false
+
+  const inspectRule = (selectorList: string, declBlock: string): void => {
+    let targetsInput = false
+    let targetsRoot = false
+    for (const rawSel of splitTopLevelCSV(selectorList)) {
+      const subject = extractSubjectCompoundSelector(rawSel)
+      if (!subject) continue
+      if (!options.allowZoom && !smallInputFont && /^(?:input|textarea|select)(?:$|[.#:\[])/i.test(subject)) {
+        targetsInput = true
+      }
+      if (!options.horizontalScroll && !fixedWideBody && /^(?:html|body)(?:$|[.#:\[])/i.test(subject)) {
+        targetsRoot = true
+      }
+    }
+    if (!targetsInput && !targetsRoot) return
+
+    for (const rawDecl of declBlock.split(';')) {
+      const colonIdx = rawDecl.indexOf(':')
+      if (colonIdx === -1) continue
+      const prop = rawDecl.slice(0, colonIdx).trim().toLowerCase()
+      const val = rawDecl.slice(colonIdx + 1).trim()
+      if (targetsInput && !smallInputFont && prop === 'font-size') {
+        const m = /^(\d+(?:\.\d+)?)px(?:\s*!important)?$/i.exec(val)
+        if (m) {
+          const px = Number(m[1])
+          if (px > 0 && px < 16) smallInputFont = true
+        }
+      } else if (targetsRoot && !fixedWideBody && (prop === 'width' || prop === 'min-width')) {
+        const m = /^(\d+(?:\.\d+)?)px(?:\s*!important)?$/i.exec(val)
+        if (m) {
+          const px = Number(m[1])
+          if (px > 430) fixedWideBody = true
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < clean.length; i++) {
+    if ((options.allowZoom || smallInputFont) && (options.horizontalScroll || fixedWideBody)) break
+    const ch = clean[i]!
+    if (quote) {
+      if (escaped) { escaped = false } else if (ch === '\\') { escaped = true } else if (ch === quote) { quote = '' }
+      continue
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue }
+    const top = stack[stack.length - 1]
+    if (ch === ';' && (!top || top.kind === 'at')) {
+      preludeStart = i + 1
+      continue
+    }
+    if (ch === '{') {
+      const prelude = clean.slice(preludeStart, i).trim()
+      const inheritedSkip = top ? top.skip : false
+      if (prelude.startsWith('@')) {
+        const lowerPrelude = prelude.toLowerCase()
+        const isNonStyleAt = /^@(?:(?:-webkit-)?keyframes|font-face|page|property)\b/.test(lowerPrelude)
+        let isDesktopMedia = false
+        if (lowerPrelude.startsWith('@media')) {
+          const minW = /\bmin-width\s*:\s*(\d+(?:\.\d+)?)px\b/.exec(lowerPrelude)
+          if (minW && Number(minW[1]) >= 500) isDesktopMedia = true
+        }
+        stack.push({ kind: 'at', skip: inheritedSkip || isNonStyleAt || isDesktopMedia })
+      } else {
+        stack.push({ kind: 'rule', selector: prelude, declStart: i + 1, skip: inheritedSkip || (top?.kind === 'rule') })
+      }
+      preludeStart = i + 1
+    } else if (ch === '}') {
+      const popped = stack.pop()
+      if (popped && popped.kind === 'rule' && !popped.skip) {
+        inspectRule(popped.selector, clean.slice(popped.declStart, i))
+      }
+      preludeStart = i + 1
+    }
+  }
+
+  return { smallInputFont, fixedWideBody }
+}
+
 export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes?: number }): MiniAppVerificationReport {
   const errors: MiniAppValidationIssue[] = []
   const warnings: MiniAppValidationIssue[] = []
@@ -840,6 +1087,13 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       if (/<\s*iframe\b/i.test(html)) {
         errors.push({ severity: 'error', code: 'miniapp_iframe_forbidden', path: rel, message: 'HTML 禁止 <iframe>（CSP 拦截会导致白屏）' })
       }
+      const htmlVisible = stripHTMLComments(html)
+      const viewportTag = findViewportMetaTag(htmlVisible)
+      if (!viewportTag) {
+        warnings.push({ severity: 'warning', code: 'mobile_viewport_missing', path: rel, message: '建议在 <head> 中声明 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"> 以保证手机端满屏与安全区适配' })
+      } else if (!/viewport-fit\s*=\s*cover/i.test(viewportTag)) {
+        warnings.push({ severity: 'warning', code: 'mobile_viewport_fit_cover', path: rel, message: '建议 viewport 增加 viewport-fit=cover 以正确适配 iPhone 刘海屏与底部安全区' })
+      }
     } else if (ext === 'js' || ext === 'mjs') {
       const code = readFileSync(full, 'utf8')
       if (/\b(?:XMLHttpRequest|WebSocket|sendBeacon)\b/.test(code)) {
@@ -870,6 +1124,16 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       }
       if (/@scope\b|:has\s*\(|color-mix\s*\(/i.test(css)) {
         errors.push({ severity: 'error', code: 'miniapp_css_ios15_unsupported', path: rel, message: 'CSS 包含 iOS 15.5 不支持的语法（@scope / :has() / color-mix()）' })
+      }
+      const uxHints = scanCSSMobileUXWarnings(css, {
+        allowZoom: manifest?.display?.allow_zoom === true,
+        horizontalScroll: manifest?.display?.horizontal_scroll === true,
+      })
+      if (uxHints.smallInputFont) {
+        warnings.push({ severity: 'warning', code: 'mobile_input_font_too_small', path: rel, message: '检测到 input/textarea/select 字号小于 16px，建议 ≥ 16px 以避免 iOS 输入聚焦视觉跳动' })
+      }
+      if (uxHints.fixedWideBody) {
+        warnings.push({ severity: 'warning', code: 'mobile_fixed_wide_body', path: rel, message: '检测到 html/body 设置了大于 430px 的固定宽度，手机竖屏易出现裁剪或横向溢出（若确需宽画布请声明 display.horizontal_scroll=true）' })
       }
     } else if (ext === 'svg') {
       const svg = readFileSync(full, 'utf8')

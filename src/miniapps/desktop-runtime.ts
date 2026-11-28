@@ -8,6 +8,7 @@ import { inflateRawSync } from 'node:zlib'
 import {
   ARKME_MINIAPP_FORMAT,
   ARKME_MINIAPP_LIMITS,
+  type MiniAppDisplayDeclaration,
   type MiniAppManifestV0,
   type MiniAppNotificationRecord,
   type MiniAppNotificationRule,
@@ -94,8 +95,10 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   rootDir: string
   webSha256: string
   installationId: string
+  display?: MiniAppDisplayDeclaration
   shareRef?: string
   localKV: Map<string, string>
+  localOnlyKV: Map<string, string>
   localCollections: Map<string, { collection: string; doc_id: string; version: number; seq: number; sort_key?: string | undefined; tags?: string[] | undefined; summary?: string | undefined; payload?: Record<string, unknown> | undefined; deleted: boolean; updated_at: number }>
   localCollectionSeq: number
   localNotifications: MiniAppNotificationRecord[]
@@ -667,14 +670,20 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
       method === 'mp.ui.setTitle' ||
       method === 'mp.ui.close' ||
       method === 'mp.ui.shareMiniApp' ||
-      method === 'mp.ui.saveImage'
+      method === 'mp.ui.saveImage' ||
+      method === 'mp.device.haptic' ||
+      method === 'mp.audio.playSfx'
     )) {
       var params = envelope.params || {};
-      notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: method, params: params });
+      if (method.indexOf('mp.ui.') === 0) {
+        notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: method, params: params });
+      }
       var data = method === 'mp.ui.toast' ? { shown: true }
         : method === 'mp.ui.setTitle' ? { title: String(params.title || '') }
         : method === 'mp.ui.close' ? { closed: true }
         : method === 'mp.ui.saveImage' ? { saved: true }
+        : method === 'mp.device.haptic' ? { ok: true, supported: false }
+        : method === 'mp.audio.playSfx' ? { ok: true, supported: false }
         : { shared: true };
       notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: true, durationMs: Date.now() - startedAt });
       Promise.resolve().then(function () {
@@ -767,13 +776,21 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
 
   function ready() { postEnvelope({ v: 1, type: 'ready', source: 'web', target: 'host' }); }
 
-  function storageGet(params) {
-    var keys = Array.isArray(params) ? params : (params && Array.isArray(params.keys) ? params.keys : []);
+  function kvBatchGet(method, params) {
+    var keys = typeof params === 'string'
+      ? [params]
+      : (Array.isArray(params) ? params : (params && Array.isArray(params.keys) ? params.keys : []));
     var merged = {};
     function fetchChunk(chunk) {
       if (chunk.length === 0) return Promise.resolve();
-      return call('mp.storage.get', { keys: chunk }).then(function (res) {
+      return call(method, { keys: chunk }).then(function (res) {
         if (res && res.items && typeof res.items === 'object') Object.assign(merged, res.items);
+      }, function (err) {
+        if (err && err.code === 'payload_too_large' && chunk.length > 1) {
+          var mid = Math.ceil(chunk.length / 2);
+          return fetchChunk(chunk.slice(0, mid)).then(function () { return fetchChunk(chunk.slice(mid)); });
+        }
+        throw err;
       });
     }
     var chain = Promise.resolve();
@@ -783,7 +800,7 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
     return chain.then(function () { return { items: merged }; });
   }
 
-  function storageSet(params, maybeValue) {
+  function kvBatchSet(method, params, maybeValue) {
     var itemsObj = typeof params === 'string' && typeof maybeValue === 'string'
       ? (function () { var o = {}; o[params] = maybeValue; return o; })()
       : (params && params.items && typeof params.items === 'object' ? params.items : {});
@@ -806,11 +823,31 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
     var chain = Promise.resolve();
     batches.forEach(function (b) {
       chain = chain.then(function () {
-        return call('mp.storage.set', { items: b }).then(function (res) { latest = res || latest; });
+        return call(method, { items: b }).then(function (res) { latest = res || latest; });
       });
     });
     return chain.then(function () { return latest; });
   }
+
+  function kvBatchRemove(method, params) {
+    var keys = typeof params === 'string'
+      ? [params]
+      : (Array.isArray(params) ? params : (params && Array.isArray(params.keys) ? params.keys : []));
+    if (keys.length === 0) return call(method, { keys: [] });
+    var latest = { bytes_used: 0, key_count: 0 };
+    var chain = Promise.resolve();
+    for (var i = 0; i < keys.length; i += MAX_STORAGE_BATCH_KEYS) {
+      (function (slice) {
+        chain = chain.then(function () {
+          return call(method, { keys: slice }).then(function (res) { latest = res || latest; });
+        });
+      })(keys.slice(i, i + MAX_STORAGE_BATCH_KEYS));
+    }
+    return chain.then(function () { return latest; });
+  }
+
+  function storageGet(params) { return kvBatchGet('mp.storage.get', params); }
+  function storageSet(params, maybeValue) { return kvBatchSet('mp.storage.set', params, maybeValue); }
 
   if (!window.mp) {
     window.mp = {
@@ -826,6 +863,20 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
         shareMiniApp: function () { return call('mp.ui.shareMiniApp', {}); },
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
+      },
+      device: {
+        haptic: function (p) { return call('mp.device.haptic', typeof p === 'string' ? { style: p } : (p || {})); }
+      },
+      audio: {
+        playSfx: function (p) { return call('mp.audio.playSfx', typeof p === 'string' ? { preset: p } : (p || {})); }
+      },
+      local: {
+        get: function (p) { return kvBatchGet('mp.local.get', p); },
+        set: function (p, maybeVal) { return kvBatchSet('mp.local.set', p, maybeVal); },
+        remove: function (p) { return kvBatchRemove('mp.local.remove', p); },
+        listKeys: function (p) { return call('mp.local.listKeys', p || {}); },
+        getMeta: function () { return call('mp.local.getMeta', {}); },
+        clear: function () { return call('mp.local.clear', {}); }
       },
       media: {
         pickImage: function () { return call('mp.media.pickImage', {}); },
@@ -968,8 +1019,28 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
 })();`
 }
 
-function injectDesktopPreviewHead(html: string): string {
-  const themeStyle = `<style data-arkme-theme="v1">:root{--arkme-page:${DEFAULT_THEME_TOKENS.page};--arkme-surface:${DEFAULT_THEME_TOKENS.surface};--arkme-primary-text:${DEFAULT_THEME_TOKENS.primary_text};--arkme-secondary-text:${DEFAULT_THEME_TOKENS.secondary_text};--arkme-tertiary-text:${DEFAULT_THEME_TOKENS.tertiary_text};--arkme-chip:${DEFAULT_THEME_TOKENS.chip};--arkme-border:${DEFAULT_THEME_TOKENS.border};--arkme-accent:${DEFAULT_THEME_TOKENS.accent};--arkme-corner-radius:${DEFAULT_THEME_TOKENS.corner_radius}px;}</style>`
+export function buildDesktopAppShellBaselineCSS(display?: MiniAppDisplayDeclaration): string {
+  const layeredRules: string[] = [
+    ':where(html, body){-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;}',
+  ]
+  if (!display?.horizontal_scroll) {
+    layeredRules.push(':where(html, body){max-width:100%;overflow-x:hidden;overflow-x:clip;overscroll-behavior-x:none;}')
+  }
+  if (!display?.disable_selection && !display?.allow_selection) {
+    layeredRules.push(':where(html, body){-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;}:where(input, textarea, [contenteditable]:not([contenteditable="false"]), [data-selectable], .arkme-selectable){-webkit-user-select:text;user-select:text;-webkit-touch-callout:default;}')
+  }
+  if (!display?.allow_zoom) {
+    layeredRules.push(':where(input, textarea, select){font-size:16px;}')
+  }
+  let css = `@layer arkme-baseline{${layeredRules.join('')}}`
+  if (display?.disable_selection) {
+    css += 'html, body, *{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important;}input, textarea, [contenteditable]:not([contenteditable="false"]){-webkit-user-select:text !important;user-select:text !important;}'
+  }
+  return css
+}
+
+function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration): string {
+  const themeStyle = `<style data-arkme-theme="v1">:root{--arkme-page:${DEFAULT_THEME_TOKENS.page};--arkme-surface:${DEFAULT_THEME_TOKENS.surface};--arkme-primary-text:${DEFAULT_THEME_TOKENS.primary_text};--arkme-secondary-text:${DEFAULT_THEME_TOKENS.secondary_text};--arkme-tertiary-text:${DEFAULT_THEME_TOKENS.tertiary_text};--arkme-chip:${DEFAULT_THEME_TOKENS.chip};--arkme-border:${DEFAULT_THEME_TOKENS.border};--arkme-accent:${DEFAULT_THEME_TOKENS.accent};--arkme-corner-radius:${DEFAULT_THEME_TOKENS.corner_radius}px;--arkme-safe-top:0px;--arkme-safe-bottom:0px;--arkme-safe-left:0px;--arkme-safe-right:0px;--arkme-keyboard-height:0px;}${buildDesktopAppShellBaselineCSS(display)}</style>`
   const bridgeTag = `<script src="./__arkme_desktop_mp_bridge__.js"></script>`
   const injection = `${themeStyle}${bridgeTag}`
   if (/<head\b[^>]*>/i.test(html)) {
@@ -1273,6 +1344,7 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir: resolvedDir,
       webSha256,
       installationId,
+      ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
       grantedPermissions: restored.grantedPermissions,
@@ -1407,6 +1479,7 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir: realpathSync(extractDir),
       webSha256,
       installationId,
+      ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
       grantedPermissions: restored.grantedPermissions,
@@ -1711,6 +1784,8 @@ export class ArkmeDesktopMiniAppRuntime {
       bridgeVersion: '1.0.0',
       capabilities: [
         'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
+        'mp.device.haptic', 'mp.audio.playSfx',
+        'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
         'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
         'mp.ai.complete',
@@ -1756,6 +1831,13 @@ export class ArkmeDesktopMiniAppRuntime {
 
     if (method === '__bridge.capabilities.get') return okReply(capabilitiesPayload)
     if (method === 'mp.ui.getTheme') return okReply(DEFAULT_THEME_TOKENS)
+    if (method === 'mp.device.haptic' || method === 'mp.audio.playSfx') {
+      return okReply({ ok: true, supported: false })
+    }
+    if (method.startsWith('mp.local.')) {
+      const localRes = this.handleLocalStoreMethod(session, method, params)
+      return localRes.ok ? okReply(localRes.data) : errReply(localRes.code, localRes.message)
+    }
 
     if (method === 'mp.notification.getPermissionStatus') {
       const declared = session.permissions.some((p) => p.scope === 'notification:send')
@@ -2072,7 +2154,7 @@ export class ArkmeDesktopMiniAppRuntime {
     isolatedPort: number,
     input: Omit<
       DesktopMiniAppSessionInternal,
-      'sessionId' | 'previewUrl' | 'createdAt' | 'localKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession'
+      'sessionId' | 'previewUrl' | 'createdAt' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession'
     >,
   ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
@@ -2083,6 +2165,7 @@ export class ArkmeDesktopMiniAppRuntime {
       previewUrl,
       createdAt: Date.now(),
       localKV: new Map(),
+      localOnlyKV: new Map(),
       localCollections: new Map(),
       localCollectionSeq: 0,
       localNotifications: [],
@@ -2223,7 +2306,7 @@ export class ArkmeDesktopMiniAppRuntime {
     ].join('; ')
 
     if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
-      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'))
+      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display)
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Security-Policy': csp,
@@ -2243,6 +2326,130 @@ export class ArkmeDesktopMiniAppRuntime {
       'X-Content-Type-Options': 'nosniff',
     })
     res.end(req.method === 'HEAD' ? undefined : body)
+  }
+
+  private handleLocalStoreMethod(
+    session: DesktopMiniAppSessionInternal,
+    method: string,
+    params: Record<string, unknown>,
+  ): { ok: true; data: unknown } | { ok: false; code: string; message: string } {
+    const MAX_KEY_BYTES = 128
+    const MAX_VALUE_BYTES = 64 * 1024
+    const MAX_BATCH_KEYS = 20
+    const MAX_BATCH_BYTES = 192 * 1024
+    const MAX_TOTAL_KEYS = 500
+    const MAX_TOTAL_BYTES = 2 * 1024 * 1024
+
+    const store = session.localOnlyKV
+    const isValidKey = (k: string): boolean => {
+      if (!k || k.includes('\0')) return false
+      const b = Buffer.byteLength(k, 'utf8')
+      return b >= 1 && b <= MAX_KEY_BYTES
+    }
+    const bytesOfMap = (m: Map<string, string>): number => {
+      let total = 0
+      for (const [k, v] of m.entries()) total += Buffer.byteLength(k, 'utf8') + Buffer.byteLength(v, 'utf8')
+      return total
+    }
+
+    if (method === 'mp.local.get') {
+      if (!Array.isArray(params.keys) || params.keys.length === 0) {
+        return { ok: false, code: 'invalid_request', message: 'mp.local.get 需要非空 keys 数组' }
+      }
+      if (params.keys.length > MAX_BATCH_KEYS) {
+        return { ok: false, code: 'invalid_request', message: '单批本地存储读写键数必须在 1..20 之间' }
+      }
+      const items: Record<string, string | null> = {}
+      let responseBytes = 2
+      for (const rawKey of params.keys) {
+        if (typeof rawKey !== 'string' || !isValidKey(rawKey)) {
+          return { ok: false, code: 'invalid_request', message: '本地存储键名不合法（1..128 字节且不含空字符）' }
+        }
+        const val = store.get(rawKey) ?? null
+        responseBytes += Buffer.byteLength(JSON.stringify(rawKey), 'utf8') + Buffer.byteLength(JSON.stringify(val), 'utf8') + 2
+        if (responseBytes > MAX_BATCH_BYTES) {
+          return { ok: false, code: 'payload_too_large', message: '单批本地存储读取总大小超过 192 KiB 上限' }
+        }
+        items[rawKey] = val
+      }
+      return { ok: true, data: { items } }
+    }
+    if (method === 'mp.local.set') {
+      const rawItems = params.items
+      if (!rawItems || typeof rawItems !== 'object' || Array.isArray(rawItems)) {
+        return { ok: false, code: 'invalid_request', message: 'mp.local.set 需要非空 items 对象（Record<string, string>）' }
+      }
+      const entries = Object.entries(rawItems as Record<string, unknown>)
+      if (entries.length === 0) {
+        return { ok: false, code: 'invalid_request', message: 'mp.local.set 需要非空 items 对象（Record<string, string>）' }
+      }
+      if (entries.length > MAX_BATCH_KEYS) {
+        return { ok: false, code: 'invalid_request', message: '单批本地存储读写键数必须在 1..20 之间' }
+      }
+      let batchBytes = 2
+      const validated: Array<[string, string]> = []
+      for (const [k, v] of entries) {
+        if (!isValidKey(k)) {
+          return { ok: false, code: 'invalid_request', message: '本地存储键名不合法（1..128 字节且不含空字符）' }
+        }
+        if (typeof v !== 'string') {
+          return { ok: false, code: 'invalid_request', message: 'mp.local.set 所有值必须为字符串（对象请先 JSON.stringify）' }
+        }
+        if (Buffer.byteLength(v, 'utf8') > MAX_VALUE_BYTES) {
+          return { ok: false, code: 'payload_too_large', message: '单条本地存储值超过 64 KiB 上限' }
+        }
+        batchBytes += Buffer.byteLength(JSON.stringify(k), 'utf8') + Buffer.byteLength(JSON.stringify(v), 'utf8') + 2
+        if (batchBytes > MAX_BATCH_BYTES) {
+          return { ok: false, code: 'payload_too_large', message: '单批本地存储写入总大小超过 192 KiB 上限' }
+        }
+        validated.push([k, v])
+      }
+      // Atomic candidate check before mutating store
+      const candidate = new Map(store)
+      for (const [k, v] of validated) candidate.set(k, v)
+      const nextBytes = bytesOfMap(candidate)
+      if (candidate.size > MAX_TOTAL_KEYS || nextBytes > MAX_TOTAL_BYTES) {
+        return { ok: false, code: 'quota_exceeded', message: '本地离线存储已达上限（2 MiB / 500 键）' }
+      }
+      for (const [k, v] of validated) store.set(k, v)
+      return {
+        ok: true,
+        data: { key_count: store.size, bytes_used: nextBytes, max_bytes: MAX_TOTAL_BYTES, max_keys: MAX_TOTAL_KEYS },
+      }
+    }
+    if (method === 'mp.local.remove') {
+      if (!Array.isArray(params.keys) || params.keys.length === 0) {
+        return { ok: false, code: 'invalid_request', message: 'mp.local.remove 需要非空 keys 数组' }
+      }
+      if (params.keys.length > MAX_BATCH_KEYS) {
+        return { ok: false, code: 'invalid_request', message: '单批本地存储读写键数必须在 1..20 之间' }
+      }
+      const validKeys: string[] = []
+      for (const rawKey of params.keys) {
+        if (typeof rawKey !== 'string' || !isValidKey(rawKey)) {
+          return { ok: false, code: 'invalid_request', message: '本地存储键名不合法（1..128 字节且不含空字符）' }
+        }
+        validKeys.push(rawKey)
+      }
+      for (const k of validKeys) store.delete(k)
+      return { ok: true, data: { key_count: store.size, bytes_used: bytesOfMap(store) } }
+    }
+    if (method === 'mp.local.listKeys') {
+      const prefix = typeof params.prefix === 'string' ? params.prefix : ''
+      const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort()
+      return { ok: true, data: { keys, key_count: store.size, bytes_used: bytesOfMap(store) } }
+    }
+    if (method === 'mp.local.getMeta') {
+      return {
+        ok: true,
+        data: { key_count: store.size, bytes_used: bytesOfMap(store), max_bytes: MAX_TOTAL_BYTES, max_keys: MAX_TOTAL_KEYS },
+      }
+    }
+    if (method === 'mp.local.clear') {
+      store.clear()
+      return { ok: true, data: { cleared: true, key_count: 0, bytes_used: 0 } }
+    }
+    return { ok: false, code: 'method_not_found', message: `不支持的 local 存储方法: ${method}` }
   }
 
   private async handleStorageMethod(

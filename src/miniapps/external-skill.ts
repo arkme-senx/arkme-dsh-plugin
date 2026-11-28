@@ -35,7 +35,15 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 4. **权限声明与字面量调用严格对齐**：
    - 所有宿主能力必须通过字面量路径调用（如 \`window.mp.storage.get\`、\`window.mp.collection.upsert\`、\`window.mp.data.arrangement.query\`），**严禁动态拼接方法名**，否则静态体检会判漏权或线上拒权。
    - 严禁依赖 \`localStorage\` / Cookie 持久化（iOS WebView 使用非持久存储）；持久化必须用 \`window.mp.storage.*\` 或 \`window.mp.collection.*\`。
-   - 使用 \`--arkme-*\` 主题 CSS 变量（\`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`）与 \`env(safe-area-inset-bottom)\` 适配原生暗黑模式与安全区。
+   - 使用 \`--arkme-*\` 主题 CSS 变量（\`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`）与 \`--arkme-safe-*\` / \`--arkme-keyboard-height\` / \`env(safe-area-inset-bottom)\` 适配原生暗黑模式、安全区与软键盘。
+5. **移动端原生 App 手感默认接管与高阶显式解锁（\`manifest.display\`）**：
+   - **默认即原生**：iOS 与桌面预览容器默认注入最低层 \`@layer arkme-baseline\` + 零特异度 \`:where(...)\` 基线（不含 \`!important\`），默认锁死整页横向晃动（内部 \`overflow-x: auto\` 横向滚动条/轮播不受影响）、禁浏览器双击/双指缩放、禁卡片/按钮网页长按选字菜单（\`input\`/\`textarea\`/\`[contenteditable]\`/\`[data-selectable]\` 自动放行）、禁链接预览；作者普通 CSS 与 \`@layer\` 分层 CSS（含 Tailwind）均可零阻碍覆盖。
+   - **高阶显式解锁（按需写在 \`manifest.json#display\`）**：
+     - 全屏游戏/画板：\`{ "immersive": true, "disable_bounce": true, "disable_selection": true, "orientation": "portrait" | "landscape" | "auto" }\`；
+     - 宽画布/思维导图/大表格整页横滚：\`"horizontal_scroll": true\`；
+     - 文档/阅读类整页选字：\`"allow_selection": true\`（或局部元素加 \`data-selectable\` / \`user-select: text\`）；
+     - 图纸/地图整页捏合缩放：\`"allow_zoom": true\`。
+   - **推荐消费级体验习惯（非硬阻断，按产品形态选用）**：顶栏由宿主托管（\`mp.ui.setTitle\`，避免双顶栏）；竖屏 \`375–430px\` 无横向溢出；触控热区 ≥ \`44px\`；输入框 \`font-size >= 16px\`；底部弹层打开时锁背景滚动；打卡/开关/操作成功可用 \`window.mp?.device?.haptic?.({ style: 'light' | 'success' })\`（免权限，桌面端安全降级）提升原生手感；避免在首页堆砌“测试/手动同步”等工程调试按钮。
 
 ## 2. \`window.mp\` 核心能力速查（22 项合法权限 Scope）
 
