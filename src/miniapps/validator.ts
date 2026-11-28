@@ -2,10 +2,12 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import semver from 'semver'
 import {
+  ARKME_MINIAPP_AI_SLOTS,
   ARKME_MINIAPP_ALLOWED_EXTENSIONS,
   ARKME_MINIAPP_FORMAT,
-  ARKME_MINIAPP_FORMAT_VERSION,
   ARKME_MINIAPP_LIMITS,
+  ARKME_MINIAPP_PIPELINE_STEP_KINDS,
+  isValidMiniAppGrantRangeForScope,
   type MiniAppManifestV0,
   type MiniAppPermissionScope,
 } from './types.js'
@@ -38,24 +40,59 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'media:camera',
   'media:microphone',
   'ai:complete',
+  'ai:embed',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
   'topic:read',
   'record:read',
   'record:write',
   'quick_note:read',
   'quick_note:write',
   'person:read',
+  'recording:read',
+  'call:read',
+  'chat:read',
   'room:session',
   'room:state',
   'notification:send',
 ])
 
-const VALID_RANGES = new Set(['created_by_app', 'topics', 'all', 'room'])
 const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
 const ROOM_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['room:session', 'room:state', 'storage:private', 'ai:complete'])
 const ROOM_TEMPLATE_KEY_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/
 const ROOM_PLACEHOLDER_RE = /\{([^{}]+)\}/g
 const ROOM_STAT_KEY_RE = /^[a-z0-9_]{1,24}$/
+const VALID_AGE_RATINGS = new Set(['4+', '9+', '12+', '17+'])
+const VALID_AI_SLOTS = new Set<string>(ARKME_MINIAPP_AI_SLOTS)
+const VALID_PIPELINE_STEP_KINDS = new Set<string>(ARKME_MINIAPP_PIPELINE_STEP_KINDS)
+const PIPELINE_SOURCE_SCOPE_MAP: Readonly<Record<string, MiniAppPermissionScope>> = {
+  record: 'record:read',
+  recording: 'recording:read',
+  call: 'call:read',
+  chat: 'chat:read',
+  arrangement: 'arrangement:read',
+}
+const PIPELINE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/
+const PIPELINE_STEP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
+const COLLECTION_NAME_RE = /^[a-zA-Z0-9_-]{1,48}$/
 const RFC1123_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+
+function extractPipelineStepSources(st: Record<string, unknown>): string[] | undefined {
+  if (Array.isArray(st.sources)) {
+    return st.sources.filter((x): x is string => typeof x === 'string')
+  }
+  for (const bagKey of ['params', 'config'] as const) {
+    const bag = st[bagKey]
+    if (bag && typeof bag === 'object' && !Array.isArray(bag)) {
+      const raw = (bag as Record<string, unknown>).sources
+      if (Array.isArray(raw)) {
+        return raw.filter((x): x is string => typeof x === 'string')
+      }
+    }
+  }
+  return undefined
+}
 
 export function isValidMiniAppExtensionID(extensionId: string): boolean {
   return extensionId.length >= 2 && extensionId.length <= 63 && RFC1123_LABEL_RE.test(extensionId)
@@ -81,8 +118,8 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
   if (obj.format !== ARKME_MINIAPP_FORMAT) {
     errors.push({ severity: 'error', code: 'manifest_format', path: 'manifest.json', message: `format 必须为 "${ARKME_MINIAPP_FORMAT}"` })
   }
-  if (obj.format_version !== ARKME_MINIAPP_FORMAT_VERSION) {
-    errors.push({ severity: 'error', code: 'manifest_format_version', path: 'manifest.json', message: `format_version 必须为 ${ARKME_MINIAPP_FORMAT_VERSION}` })
+  if (obj.format_version !== 1 && obj.format_version !== 2) {
+    errors.push({ severity: 'error', code: 'manifest_format_version', path: 'manifest.json', message: 'format_version 必须为 1 或 2' })
   }
   if (typeof obj.name !== 'string' || obj.name.trim().length < 1 || obj.name.length > 24) {
     errors.push({ severity: 'error', code: 'manifest_name', path: 'manifest.json', message: 'name 必须为 1..24 字符字符串' })
@@ -112,37 +149,42 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
     })
   }
 
-  const declaredScopeSet = new Set<string>()
-  if (!Array.isArray(obj.permissions) || obj.permissions.length > 16) {
-    errors.push({ severity: 'error', code: 'manifest_permissions', path: 'manifest.json', message: 'permissions 必须为长度 ≤ 16 的数组' })
+  if (obj.age_rating !== undefined && (typeof obj.age_rating !== 'string' || !VALID_AGE_RATINGS.has(obj.age_rating))) {
+    errors.push({ severity: 'error', code: 'manifest_age_rating', path: 'manifest.json', message: 'age_rating 必须为 4+ / 9+ / 12+ / 17+' })
+  }
+
+  const declaredScopes = new Set<string>()
+  const declaredScopeSet = declaredScopes
+  if (!Array.isArray(obj.permissions) || obj.permissions.length > 24) {
+    errors.push({ severity: 'error', code: 'manifest_permissions', path: 'manifest.json', message: 'permissions 必须为长度 ≤ 24 的数组' })
   } else {
-    const seen = declaredScopeSet
+    const seen = declaredScopes
     for (let i = 0; i < obj.permissions.length; i++) {
       const p = obj.permissions[i] as Record<string, unknown> | undefined
       if (!p || typeof p !== 'object') {
         errors.push({ severity: 'error', code: 'manifest_permission_item', path: `manifest.json#permissions[${i}]`, message: '权限项必须为对象' })
         continue
       }
-      if (typeof p.scope !== 'string' || !VALID_SCOPES.has(p.scope as MiniAppPermissionScope)) {
+      const validScope = typeof p.scope === 'string' && VALID_SCOPES.has(p.scope as MiniAppPermissionScope)
+      if (!validScope) {
         errors.push({ severity: 'error', code: 'manifest_permission_scope', path: `manifest.json#permissions[${i}]`, message: `未知权限 scope: ${String(p.scope)}` })
-      } else if (seen.has(p.scope)) {
-        errors.push({ severity: 'error', code: 'manifest_permission_duplicate', path: `manifest.json#permissions[${i}]`, message: `重复声明权限: ${p.scope}` })
+      } else if (declaredScopes.has(p.scope as string)) {
+        errors.push({ severity: 'error', code: 'manifest_permission_duplicate', path: `manifest.json#permissions[${i}]`, message: `重复声明权限: ${p.scope as string}` })
       } else {
-        seen.add(p.scope)
+        declaredScopes.add(p.scope as string)
       }
       if (typeof p.required !== 'boolean') {
         errors.push({ severity: 'error', code: 'manifest_permission_required', path: `manifest.json#permissions[${i}]`, message: 'required 必须为布尔值' })
       } else if (p.scope === 'notification:send' && p.required !== false) {
         errors.push({ severity: 'error', code: 'manifest_permission_required', path: `manifest.json#permissions[${i}]`, message: 'notification:send 权限必须声明为可选 (required: false)，禁止作为安装前置条件' })
       }
-      if (p.default_range !== undefined && (typeof p.default_range !== 'string' || !VALID_RANGES.has(p.default_range))) {
-        errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: `非法 default_range: ${String(p.default_range)}` })
-      } else if (p.scope === 'person:read' && p.default_range !== 'all') {
-        errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: 'person:read 权限仅支持显式声明 default_range="all"' })
-      } else if (typeof p.scope === 'string' && ROOM_SCOPES.has(p.scope) && p.default_range !== undefined && p.default_range !== 'room') {
-        errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: `${p.scope} 权限仅支持 default_range="room"` })
-      } else if (p.scope === 'notification:send' && p.default_range !== undefined && p.default_range !== 'all') {
-        errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: 'notification:send 权限仅支持 default_range="all"（或不填默认 all）' })
+      if (validScope) {
+        const scope = p.scope as MiniAppPermissionScope
+        if (scope === 'person:read' && p.default_range !== 'all') {
+          errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: 'person:read 权限仅支持显式声明 default_range="all"' })
+        } else if (p.default_range !== undefined && (typeof p.default_range !== 'string' || !isValidMiniAppGrantRangeForScope(scope, p.default_range))) {
+          errors.push({ severity: 'error', code: 'manifest_permission_range', path: `manifest.json#permissions[${i}]`, message: `权限 ${scope} 的 default_range 不合法: ${String(p.default_range)}` })
+        }
       }
       if (typeof p.reason !== 'string' || p.reason.trim().length < 4 || p.reason.length > 80) {
         errors.push({ severity: 'error', code: 'manifest_permission_reason', path: `manifest.json#permissions[${i}]`, message: 'reason 必须为 4..80 字符用途说明' })
@@ -248,6 +290,159 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
     }
   }
 
+  if (obj.ai !== undefined) {
+    if (!obj.ai || typeof obj.ai !== 'object' || Array.isArray(obj.ai)) {
+      errors.push({ severity: 'error', code: 'manifest_ai_invalid', path: 'manifest.json#ai', message: 'ai 必须为对象' })
+    } else {
+      const aiObj = obj.ai as Record<string, unknown>
+      const seenSlots = new Set<string>()
+      for (const field of ['required_slots', 'optional_slots'] as const) {
+        const list = aiObj[field]
+        if (list === undefined) continue
+        if (!Array.isArray(list)) {
+          errors.push({ severity: 'error', code: 'manifest_ai_slot_invalid', path: `manifest.json#ai.${field}`, message: `ai.${field} 必须为字符串数组` })
+          continue
+        }
+        for (const rawSlot of list) {
+          const slot = typeof rawSlot === 'string' ? rawSlot.trim() : ''
+          if (!VALID_AI_SLOTS.has(slot)) {
+            errors.push({ severity: 'error', code: 'manifest_ai_slot_invalid', path: `manifest.json#ai.${field}`, message: `manifest.json ai.${field} 包含不支持的能力槽位: ${String(rawSlot)}` })
+          } else if (seenSlots.has(slot)) {
+            errors.push({ severity: 'error', code: 'manifest_ai_slot_invalid', path: `manifest.json#ai.${field}`, message: `manifest.json ai 槽位重复声明: ${slot}` })
+          } else {
+            seenSlots.add(slot)
+          }
+        }
+      }
+    }
+  }
+
+  if (obj.pipelines !== undefined) {
+    if (!Array.isArray(obj.pipelines) || obj.pipelines.length > 4) {
+      errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: 'manifest.json#pipelines', message: 'pipelines 必须为长度 ≤ 4 的数组' })
+    } else if (obj.pipelines.length > 0) {
+      if (!declaredScopes.has('pipeline:run')) {
+        errors.push({ severity: 'error', code: 'manifest_pipeline_permission_missing', path: 'manifest.json#pipelines', message: '声明 pipelines 时必须在 permissions 中声明 pipeline:run' })
+      }
+      if (!declaredScopes.has('storage:private')) {
+        errors.push({ severity: 'error', code: 'manifest_pipeline_permission_missing', path: 'manifest.json#pipelines', message: '声明 pipelines 时必须在 permissions 中声明 storage:private' })
+      }
+      const seenPipelineIds = new Set<string>()
+      for (let i = 0; i < obj.pipelines.length; i++) {
+        const pipe = obj.pipelines[i] as Record<string, unknown> | undefined
+        if (!pipe || typeof pipe !== 'object') {
+          errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `manifest.json#pipelines[${i}]`, message: 'pipeline 项必须为对象' })
+          continue
+        }
+        const pid = typeof pipe.id === 'string' ? pipe.id.trim() : ''
+        if (!PIPELINE_ID_RE.test(pid)) {
+          errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `manifest.json#pipelines[${i}]`, message: `pipeline.id 必须匹配 ^[a-z0-9][a-z0-9_-]{1,47}$: ${pid}` })
+        } else if (seenPipelineIds.has(pid)) {
+          errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `manifest.json#pipelines[${i}]`, message: `pipeline.id 重复: ${pid}` })
+        } else {
+          seenPipelineIds.add(pid)
+        }
+        const pname = typeof pipe.name === 'string' ? pipe.name.trim() : ''
+        if (pname.length < 2 || pname.length > 40) {
+          errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `manifest.json#pipelines[${i}]`, message: `pipeline.name 必须为 2..40 个字符: ${pid}` })
+        }
+        if (!Array.isArray(pipe.triggers) || pipe.triggers.length < 1 || pipe.triggers.length > 3) {
+          errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `manifest.json#pipelines[${i}].triggers`, message: `pipeline.triggers 数量必须为 1..3 项: ${pid}` })
+        } else {
+          for (let j = 0; j < pipe.triggers.length; j++) {
+            const tr = pipe.triggers[j] as Record<string, unknown> | undefined
+            const ttype = typeof tr?.type === 'string' ? tr.type.trim() : ''
+            if (ttype !== 'manual_backfill' && ttype !== 'on_data_change' && ttype !== 'schedule') {
+              errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `manifest.json#pipelines[${i}].triggers[${j}]`, message: `不支持的 pipeline trigger 类型: ${ttype || '(empty)'}` })
+            }
+          }
+        }
+        if (!Array.isArray(pipe.steps) || pipe.steps.length < 1 || pipe.steps.length > 8) {
+          errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `manifest.json#pipelines[${i}].steps`, message: `pipeline.steps 数量必须为 1..8 步: ${pid}` })
+        } else {
+          const seenStepIds = new Set<string>()
+          for (let j = 0; j < pipe.steps.length; j++) {
+            const st = pipe.steps[j] as Record<string, unknown> | undefined
+            const stepPath = `manifest.json#pipelines[${i}].steps[${j}]`
+            if (!st || typeof st !== 'object' || Array.isArray(st)) {
+              errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: stepPath, message: `pipeline.steps[${j}] 必须为对象: ${pid}` })
+              continue
+            }
+            const sid = typeof st.id === 'string' ? st.id.trim() : ''
+            if (!PIPELINE_STEP_ID_RE.test(sid)) {
+              errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `${stepPath}.id`, message: `pipeline ${pid} 步骤 id 不合法: ${sid || '(empty)'}` })
+            } else if (seenStepIds.has(sid)) {
+              errors.push({ severity: 'error', code: 'manifest_pipeline_invalid', path: `${stepPath}.id`, message: `pipeline ${pid} 步骤 id 重复: ${sid}` })
+            } else {
+              seenStepIds.add(sid)
+            }
+            const kind = typeof st.kind === 'string' ? st.kind.trim() : ''
+            if (!VALID_PIPELINE_STEP_KINDS.has(kind)) {
+              errors.push({
+                severity: 'error',
+                code: 'manifest_pipeline_invalid',
+                path: `${stepPath}.kind`,
+                message: `pipeline ${pid} 步骤 ${sid || j} 使用了不支持的 kind（合法值：${ARKME_MINIAPP_PIPELINE_STEP_KINDS.join(', ')}）: ${kind || '(empty)'}`,
+              })
+            }
+            if (st.slot !== undefined) {
+              const stepSlot = typeof st.slot === 'string' ? st.slot.trim() : ''
+              if (!VALID_AI_SLOTS.has(stepSlot)) {
+                errors.push({
+                  severity: 'error',
+                  code: 'manifest_ai_slot_invalid',
+                  path: `${stepPath}.slot`,
+                  message: `pipeline ${pid} 步骤 ${sid || j} 指定了不支持的 AI 槽位: ${String(st.slot)}`,
+                })
+              }
+            }
+            if (kind === 'fetch_source' || kind === 'semantic_recall') {
+              const sources = extractPipelineStepSources(st)
+              if (kind === 'fetch_source' && (!sources || sources.length === 0)) {
+                errors.push({
+                  severity: 'error',
+                  code: 'manifest_pipeline_invalid',
+                  path: `${stepPath}.sources`,
+                  message: `pipeline ${pid} 步骤 ${sid || j} (fetch_source) 缺少 sources`,
+                })
+              } else if (sources && sources.length > 0) {
+                for (const rawSrc of sources) {
+                  const src = rawSrc.trim()
+                  const reqScope = PIPELINE_SOURCE_SCOPE_MAP[src]
+                  if (!reqScope) {
+                    errors.push({
+                      severity: 'error',
+                      code: 'manifest_pipeline_source_invalid',
+                      path: `${stepPath}.sources`,
+                      message: `pipeline ${pid} 步骤 ${sid || j} 包含不支持的数据源: ${src}`,
+                    })
+                  } else if (!declaredScopes.has(reqScope)) {
+                    errors.push({
+                      severity: 'error',
+                      code: 'manifest_pipeline_permission_missing',
+                      path: `${stepPath}.sources`,
+                      message: `pipeline ${pid} 步骤 ${sid || j} 使用数据源 ${src} 必须声明权限 ${reqScope}`,
+                    })
+                  }
+                }
+              }
+            }
+            if (kind === 'collection_write' && typeof st.collection === 'string' && st.collection.trim() !== '') {
+              if (!COLLECTION_NAME_RE.test(st.collection.trim())) {
+                errors.push({
+                  severity: 'error',
+                  code: 'manifest_pipeline_invalid',
+                  path: `${stepPath}.collection`,
+                  message: `pipeline ${pid} 步骤 ${sid || j} 集合名称不合法: ${st.collection}`,
+                })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (obj.storage !== undefined) {
     const st = obj.storage as Record<string, unknown>
     if (!st || typeof st !== 'object' || typeof st.schema_version !== 'number' || !Number.isInteger(st.schema_version) || st.schema_version < 1) {
@@ -338,6 +533,138 @@ export function validateMiniAppSVG(svgText: string, filePath: string): MiniAppVa
  * `'mp....'` bridge method names) so identifiers like `openai.complete` or
  * `localStorage.get` never cause false positives.
  */
+function extractCallArgSlice(source: string, openParenIdx: number): string {
+  // openParenIdx points right after the opening '('
+  let depth = 1
+  let inQuote = ''
+  let escaped = false
+  for (let i = openParenIdx; i < source.length; i++) {
+    const ch = source[i]!
+    if (inQuote) {
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (ch === inQuote) {
+        inQuote = ''
+      }
+      continue
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i + 2)
+      if (nl === -1) return ''
+      i = nl
+      continue
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2)
+      if (end === -1) return ''
+      i = end + 1
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inQuote = ch
+      continue
+    }
+    if (ch === '(') {
+      depth++
+    } else if (ch === ')') {
+      depth--
+      if (depth === 0) {
+        return source.slice(openParenIdx, i)
+      }
+    }
+  }
+  return ''
+}
+
+function isMultimodalTopLevelProp(key: string, val: string): boolean {
+  if (key === 'slot') {
+    return val.startsWith('"multimodal.understand"') || val.startsWith("'multimodal.understand'")
+  }
+  if (key === 'attachments') {
+    if (!val || val.startsWith('undefined') || val.startsWith('null') || val.startsWith('false')) {
+      return false
+    }
+    if (val.startsWith('[')) {
+      const inner = val.slice(1).trimStart()
+      if (inner.startsWith(']')) return false
+    }
+    return true
+  }
+  return false
+}
+
+function isMultimodalAICompleteArgs(callArgs: string): boolean {
+  let braceDepth = 0
+  let bracketDepth = 0
+  let parenDepth = 0
+  let inQuote = ''
+  let escaped = false
+  for (let i = 0; i < callArgs.length; i++) {
+    const ch = callArgs[i]!
+    if (inQuote) {
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (ch === inQuote) {
+        inQuote = ''
+      }
+      continue
+    }
+    if (ch === '/' && callArgs[i + 1] === '/') {
+      const nl = callArgs.indexOf('\n', i + 2)
+      if (nl === -1) break
+      i = nl
+      continue
+    }
+    if (ch === '/' && callArgs[i + 1] === '*') {
+      const end = callArgs.indexOf('*/', i + 2)
+      if (end === -1) break
+      i = end + 1
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inQuote = ch
+      continue
+    }
+    if (ch === '{') {
+      braceDepth++
+    } else if (ch === '}') {
+      if (braceDepth > 0) braceDepth--
+    } else if (ch === '[') {
+      bracketDepth++
+    } else if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth--
+    } else if (ch === '(') {
+      parenDepth++
+    } else if (ch === ')') {
+      if (parenDepth > 0) parenDepth--
+    } else if (braceDepth === 1 && bracketDepth === 0 && parenDepth === 0 && /[a-zA-Z_$]/.test(ch)) {
+      let end = i + 1
+      while (end < callArgs.length && /[a-zA-Z0-9_$]/.test(callArgs[end]!)) end++
+      const key = callArgs.slice(i, end)
+      const rest = callArgs.slice(end).trimStart()
+      if (rest.startsWith(':')) {
+        if (isMultimodalTopLevelProp(key, rest.slice(1).trimStart())) {
+          return true
+        }
+      }
+      i = end - 1
+    }
+  }
+  return false
+}
+
 export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionScope[] {
   const scopes = new Set<MiniAppPermissionScope>()
   const dot = String.raw`(?:\?\.)|\.`
@@ -346,17 +673,24 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})(?:create|update|transition)\b|['"]mp\.data\.arrangement\.(?:create|update|transition)['"]`, 'g'), 'arrangement:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})delete\b|['"]mp\.data\.arrangement\.delete['"]`, 'g'), 'arrangement:delete'],
     [new RegExp(String.raw`\bmp(?:${dot})storage(?:${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\b|['"]mp\.storage\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]`, 'g'), 'storage:private'],
-    [new RegExp(String.raw`\bmp(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)\b|['"]mp\.collection\.(?:upsert|delete|query|sync|resync|beginMigration|commitMigration|abortMigration)['"]`, 'g'), 'storage:private'],
+    [new RegExp(String.raw`\bmp(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\b|['"]mp\.collection\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]`, 'g'), 'storage:private'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:pickImage|pickVideo)\b|['"]mp\.media\.(?:pickImage|pickVideo)['"]`, 'g'), 'media:pick'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:takePhoto|scanCode)\b|['"]mp\.media\.(?:takePhoto|scanCode)['"]`, 'g'), 'media:camera'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})recordAudio\b|['"]mp\.media\.recordAudio['"]`, 'g'), 'media:microphone'],
-    [new RegExp(String.raw`\bmp(?:${dot})ai(?:${dot})complete\b|['"]mp\.ai\.complete['"]`, 'g'), 'ai:complete'],
+    [/['"]mp\.ai\.complete['"]/g, 'ai:complete'],
+    [new RegExp(String.raw`\bmp(?:${dot})(?:ai(?:${dot})embed|collection(?:${dot})vectorSearch)\b|['"]mp\.(?:ai\.embed|collection\.vectorSearch)['"]`, 'g'), 'ai:embed'],
+    [new RegExp(String.raw`\bmp(?:${dot})ai(?:${dot})multimodalComplete\b|['"]mp\.ai\.multimodalComplete['"]`, 'g'), 'ai:multimodal'],
+    [new RegExp(String.raw`\bmp(?:${dot})ai(?:${dot})media(?:${dot})(?:submit|getJob|cancelJob)\b|['"]mp\.ai\.media\.(?:submit|getJob|cancelJob)['"]`, 'g'), 'ai:media_gen'],
+    [new RegExp(String.raw`\bmp(?:${dot})pipeline(?:${dot})(?:list|trigger|cancel|getStatus)\b|['"]mp\.pipeline\.(?:list|trigger|cancel|getStatus)['"]`, 'g'), 'pipeline:run'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})topic(?:${dot})(?:list|resolve)\b|['"]mp\.data\.topic\.(?:list|resolve)['"]`, 'g'), 'topic:read'],
-    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})record(?:${dot})(?:query|search|batchGet)\b|['"]mp\.data\.record\.(?:query|search|batchGet)['"]`, 'g'), 'record:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})(?:record(?:${dot})(?:query|search|batchGet)|stats(?:${dot})(?:summary|activeTime|longRecords|keywords)|calendar(?:${dot})buckets)\b|['"]mp\.data\.(?:record\.(?:query|search|batchGet)|stats\.(?:summary|activeTime|longRecords|keywords)|calendar\.buckets)['"]`, 'g'), 'record:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})record(?:${dot})create\b|['"]mp\.data\.record\.create['"]`, 'g'), 'record:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:query|batchGet|search)\b|['"]mp\.data\.quickNote\.(?:query|batchGet|search)['"]`, 'g'), 'quick_note:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:create|update|move)\b|['"]mp\.data\.quickNote\.(?:create|update|move)['"]`, 'g'), 'quick_note:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})person(?:${dot})resolve\b|['"]mp\.data\.person\.resolve['"]`, 'g'), 'person:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|inviteToChat|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock))\b|['"]mp\.room\.(?:getContext|inviteToChat|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|updateStatus|emitMilestone|host\.(?:kick|lock))['"]`, 'g'), 'room:session'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})state(?:${dot})(?:upsert|delete|query|sync)\b|['"]mp\.room\.state\.(?:upsert|delete|query|sync)['"]`, 'g'), 'room:state'],
     [new RegExp(String.raw`\bmp(?:${dot})notification(?:${dot})(?:send|requestPermission|history|schedule)\b|['"]mp\.notification\.(?:send|requestPermission|history|schedule(?:\.(?:upsert|list|delete))?)['"]`, 'g'), 'notification:send'],
@@ -364,6 +698,38 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
   for (const [re, scope] of rules) {
     if (re.test(source)) scopes.add(scope)
   }
+
+  // Match server extractMiniAppBridgePermissions: inspect mp.ai.complete(...) calls to distinguish
+  // multimodal.understand / non-empty attachments (ai:multimodal) from text completion (ai:complete).
+  const aiCompleteCallRe = new RegExp(String.raw`\bmp(?:${dot})ai(?:${dot})complete(?:\?\.)?\s*\(`, 'g')
+  let match: RegExpExecArray | null
+  let sawAiCompleteCall = false
+  while ((match = aiCompleteCallRe.exec(source)) !== null) {
+    sawAiCompleteCall = true
+    const args = extractCallArgSlice(source, match.index + match[0].length)
+    if (args && isMultimodalAICompleteArgs(args)) {
+      scopes.add('ai:multimodal')
+    } else {
+      scopes.add('ai:complete')
+    }
+  }
+  if (!sawAiCompleteCall && new RegExp(String.raw`\bmp(?:${dot})ai(?:${dot})complete\b`).test(source)) {
+    scopes.add('ai:complete')
+  }
+
+  // Match server semantic.search source extraction (mp.data.semantic.search).
+  const semanticSearchRe = new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})semantic(?:${dot})search(?:\?\.)?\s*\(`, 'g')
+  while ((match = semanticSearchRe.exec(source)) !== null) {
+    const args = extractCallArgSlice(source, match.index + match[0].length)
+    const srcMatch = args.match(/\bsources\s*:\s*\[([^\]]*)\]/)
+    if (srcMatch?.[1]) {
+      const inner = srcMatch[1]
+      if (inner.includes('"record"') || inner.includes("'record'")) scopes.add('record:read')
+      if (inner.includes('"recording"') || inner.includes("'recording'")) scopes.add('recording:read')
+      if (inner.includes('"chat"') || inner.includes("'chat'")) scopes.add('chat:read')
+    }
+  }
+
   return [...scopes].sort()
 }
 
@@ -380,7 +746,7 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
     errors.push({
       severity: 'error',
       code: 'archive_too_large',
-      message: `zip 包体积 (${options.archiveBytes} bytes) 超过上限 ${ARKME_MINIAPP_LIMITS.maxArchiveBytes} bytes (2 MB)`,
+      message: `zip 包体积 (${options.archiveBytes} bytes) 超过上限 ${ARKME_MINIAPP_LIMITS.maxArchiveBytes} bytes (4 MiB)`,
     })
   }
 

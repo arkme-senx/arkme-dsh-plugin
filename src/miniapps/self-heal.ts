@@ -5,7 +5,11 @@ import {
   type MiniAppValidationIssue,
   type MiniAppVerificationReport,
 } from './validator.js'
-import type { MiniAppPermissionScope } from './types.js'
+import {
+  defaultMiniAppGrantRangeForScope,
+  isValidMiniAppGrantRangeForScope,
+  type MiniAppPermissionScope,
+} from './types.js'
 
 export interface MiniAppHealAction {
   code: string
@@ -28,7 +32,16 @@ export interface MiniAppSelfHealResult {
 }
 
 /** High-risk scopes must NEVER be silently auto-added to manifest.json without explicit author/agent confirmation. */
-const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>(['arrangement:delete', 'ai:complete'])
+const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>([
+  'arrangement:delete',
+  'ai:complete',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
+  'recording:read',
+  'call:read',
+  'chat:read',
+])
 
 const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'arrangement:read': '展示您的个人安排列表与详情',
@@ -39,12 +52,19 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'media:camera': '使用原生相机拍照或扫码',
   'media:microphone': '使用原生录音面板录制音频',
   'ai:complete': '调用即我托管 AI 助手',
+  'ai:embed': '为小程序集合数据生成语义检索向量',
+  'ai:multimodal': '调用多模态 AI 分析图片或音视频内容',
+  'ai:media_gen': '调用受控 AI 媒体生成能力',
+  'pipeline:run': '运行小程序声明的后台分析管线',
   'topic:read': '读取您的个人主题列表',
   'record:read': '读取已授权范围内的快记内容',
   'record:write': '向已授权范围写入新的快记内容',
   'quick_note:read': '读取已授权主题下的快记内容',
   'quick_note:write': '向已授权主题写入快记内容',
   'person:read': '读取关联联系人展示名称',
+  'recording:read': '只读查询已授权范围内的录音与转写',
+  'call:read': '只读查询已授权范围内的通话与转写',
+  'chat:read': '只读查询已授权范围内的聊天记录与统计',
   'room:session': '加入多人房间、管理座位与房主控制',
   'room:state': '在多人房间内同步对局与协作状态',
   'notification:send': '向即我「通知」对话发送提醒与系统推送',
@@ -80,12 +100,12 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
         instruction: 'Set "allowed_external_urls": [] in manifest.json.',
       }
     case 'undeclared_permission': {
-      const isHighRisk = [...HIGH_RISK_SCOPES].some((scope) => issue.message.includes(scope))
-      const isNotification = issue.message.includes('notification:send')
-      const defaultRange =
-        issue.message.includes('person:read') || isNotification
-          ? 'all'
-          : (issue.message.includes('room:session') || issue.message.includes('room:state') ? 'room' : 'created_by_app')
+      const matchedScope = (Object.keys(DEFAULT_PERMISSION_REASONS) as MiniAppPermissionScope[]).find((scope) =>
+        issue.message.includes(scope),
+      )
+      const isHighRisk = matchedScope ? HIGH_RISK_SCOPES.has(matchedScope) : false
+      const isNotification = matchedScope === 'notification:send'
+      const defaultRange = matchedScope ? defaultMiniAppGrantRangeForScope(matchedScope) : 'created_by_app'
       return {
         code: issue.code,
         ...pathField,
@@ -109,20 +129,17 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
       }
     }
     case 'manifest_permission_range': {
-      const isPersonRead = issue.message.includes('person:read')
-      const isRoomScope = issue.message.includes('room:session') || issue.message.includes('room:state')
-      const isNotification = issue.message.includes('notification:send')
+      const matchedScope = (Object.keys(DEFAULT_PERMISSION_REASONS) as MiniAppPermissionScope[]).find((scope) =>
+        issue.message.includes(scope),
+      )
+      const expectedRange = matchedScope ? defaultMiniAppGrantRangeForScope(matchedScope) : undefined
       return {
         code: issue.code,
         ...pathField,
-        autoFixable: isPersonRead || isRoomScope || isNotification,
-        instruction: isPersonRead
-          ? 'Set default_range="all" on the person:read entry in manifest.json#permissions.'
-          : isRoomScope
-            ? 'Set default_range="room" on room:session and room:state entries in manifest.json#permissions.'
-            : isNotification
-              ? 'Set default_range="all" on the notification:send entry in manifest.json#permissions.'
-              : issue.message,
+        autoFixable: Boolean(expectedRange),
+        instruction: expectedRange
+          ? `Set default_range="${expectedRange}" on the ${matchedScope} entry in manifest.json#permissions.`
+          : issue.message,
       }
     }
     case 'html_inline_script_forbidden':
@@ -207,25 +224,27 @@ export function applyDeterministicManifestFixes(
   let fixedNotificationRequired = false
   for (const perm of existingPermissions) {
     if (!perm || typeof perm !== 'object') continue
-    if (perm.scope === 'person:read' && perm.default_range !== 'all') {
-      perm.default_range = 'all'
+    const scope = typeof perm.scope === 'string' && perm.scope in DEFAULT_PERMISSION_REASONS
+      ? (perm.scope as MiniAppPermissionScope)
+      : undefined
+    if (!scope) continue
+    if (scope === 'notification:send' && perm.required !== false) {
+      perm.required = false
+      fixedNotificationRequired = true
+    }
+    const defaultRange = defaultMiniAppGrantRangeForScope(scope)
+    if (
+      (scope === 'person:read' || scope === 'notification:send' || scope === 'room:session' || scope === 'room:state') &&
+      perm.default_range !== defaultRange
+    ) {
+      perm.default_range = defaultRange
       fixedPermissionRange = true
     } else if (
-      (perm.scope === 'room:session' || perm.scope === 'room:state') &&
-      perm.default_range !== 'room'
+      perm.default_range !== undefined &&
+      (typeof perm.default_range !== 'string' || !isValidMiniAppGrantRangeForScope(scope, perm.default_range))
     ) {
-      perm.default_range = 'room'
+      perm.default_range = defaultRange
       fixedPermissionRange = true
-    }
-    if (perm.scope === 'notification:send') {
-      if (perm.required !== false) {
-        perm.required = false
-        fixedNotificationRequired = true
-      }
-      if (perm.default_range !== 'all') {
-        perm.default_range = 'all'
-        fixedPermissionRange = true
-      }
     }
   }
   if (fixedPermissionRange) {
@@ -244,14 +263,10 @@ export function applyDeterministicManifestFixes(
     for (const scope of report.stats.detectedScopes) {
       if (HIGH_RISK_SCOPES.has(scope)) continue
       if (!declaredSet.has(scope)) {
-        const defaultRange =
-          scope === 'person:read' || scope === 'notification:send'
-            ? 'all'
-            : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
         existing.push({
           scope,
           required: scope === 'notification:send' ? false : true,
-          default_range: defaultRange,
+          default_range: defaultMiniAppGrantRangeForScope(scope),
           reason: DEFAULT_PERMISSION_REASONS[scope] ?? `使用 ${scope} 能力`,
         })
         declaredSet.add(scope)
