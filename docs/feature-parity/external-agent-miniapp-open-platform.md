@@ -1,7 +1,7 @@
-# 跨端功能契约：外部高能力 Agent 制作即我小程序 CLI/SDK 与标准 Skill（`@senguoyun/jotmo-miniapp`） v1
+# 跨端功能契约：外部高能力 Agent 制作即我小程序 CLI/SDK 与标准 Skill（`@senguoyun/jotmo-miniapp`） v2
 
-> 最新编辑时间：2026-11-27 20:19 (UTC-08:00)
-> 状态：`Codex 评审收敛中 · 待合入与公开 npm 发版` ｜ 基准分支：`feat/c20261127-jotmo-miniapp-cli` ｜ 配套仓：`jotmo-extension-publish` · `jotmo-openapi`
+> 最新编辑时间：2026-11-27 21:43 (UTC-08:00)
+> 状态：`已合入 dev · 配套后端 PROD 已上线 · 待运维首次 npm 建包绑定 OIDC` ｜ 基准分支：`dev` ｜ 配套仓：`jotmo-extension-publish` (`PROD #61`) · `jotmo-openapi` (`PROD #62`)
 
 ---
 
@@ -29,7 +29,8 @@
 - `src/miniapps/cli.ts`（独立 CLI 入口、布尔参数解析、零构建模板、防覆盖 `init` 与 `skill install`）
 - `src/miniapps/openapi-client.ts`（OAuth 2.1 PKCE、并发刷新锁、Streamable HTTP `/mcp` 与预签名 PUT 隔离）
 - `src/miniapps/external-skill.ts`（标准外部 Agent `SKILL.md`，覆盖 22 项权限与 `mp.ai.complete` 多模态契约）
-- `src/miniapps/types.ts`、`src/miniapps/validator.ts`、`src/miniapps/publisher.ts`、`src/miniapps/self-heal.ts`、`src/miniapps/template.ts`（与服务端 Wave A / Stage 4 单一事实源对齐）
+- `src/miniapps/types.ts`、`src/miniapps/validator.ts`、`src/miniapps/publisher.ts`、`src/miniapps/self-heal.ts`、`src/miniapps/template.ts`（与服务端 Wave A / Stage 4 / Phase 1 Room 单一事实源对齐）
+- `.github/workflows/publish-miniapp-cli.yml`（`@senguoyun/jotmo-miniapp` 独立 GitHub Actions OIDC Trusted Publishing 发版工作流，仅 `master` 放行正式发布并复用 `.github/scripts/wait-for-npm-release.mjs` 回读 provenance）
 
 ---
 
