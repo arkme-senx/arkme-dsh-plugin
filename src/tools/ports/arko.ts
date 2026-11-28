@@ -33,6 +33,7 @@ export interface ArkmeArkoToolPort extends ArkmeArkoTimelinePort, ArkmeArkoHisto
         scope?: string
         name?: string
       }
+      delegatedCreationSource?: import('../../creation-context.js').DelegatedCreationSource
       signal?: AbortSignal
     },
   ): Promise<ArkmeArkoAskResult>

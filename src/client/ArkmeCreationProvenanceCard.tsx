@@ -1,4 +1,6 @@
-import { useEffect, useState, type CSSProperties } from 'react'
+// PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：统一创作上下文只读时间线展示与隐私边界)
+import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import type { CreationContext, CreationContextMessage } from '../creation-context.js'
 import type {
   CreationProvenance,
   CreationProvenanceDerivedFrom,
@@ -7,6 +9,8 @@ import type {
 } from '../sticker-pack-contract.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
+
+const TIMELINE_FOLD_LIMIT = 3
 
 const MODEL_ROLE_LABELS: Record<string, string> = {
   text_plan: '策划',
@@ -37,6 +41,22 @@ function formatCreatedAt(millis: number | undefined): string {
     const month = String(date.getMonth() + 1).padStart(2, '0')
     const day = String(date.getDate()).padStart(2, '0')
     return `${year}-${month}-${day}`
+  } catch {
+    return ''
+  }
+}
+
+export function formatCreationContextTimestamp(millis: number | undefined, nowYear = new Date().getFullYear()): string {
+  if (typeof millis !== 'number' || !Number.isFinite(millis) || millis <= 0) return ''
+  try {
+    const date = new Date(millis)
+    if (Number.isNaN(date.getTime())) return ''
+    const year = date.getFullYear()
+    const month = String(date.getMonth() + 1).padStart(2, '0')
+    const day = String(date.getDate()).padStart(2, '0')
+    const hours = String(date.getHours()).padStart(2, '0')
+    const minutes = String(date.getMinutes()).padStart(2, '0')
+    return year === nowYear ? `${month}-${day} ${hours}:${minutes}` : `${year}-${month}-${day} ${hours}:${minutes}`
   } catch {
     return ''
   }
@@ -205,6 +225,106 @@ const styles: Record<string, CSSProperties> = {
     fontSize: 12,
     lineHeight: '18px',
   },
+  timelineList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 0,
+    padding: '8px 10px',
+    borderRadius: 10,
+    background: arkmeTheme.subtle,
+  },
+  timelineRow: {
+    display: 'flex',
+    alignItems: 'stretch',
+    gap: 10,
+  },
+  timelineRail: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    width: 12,
+    flex: 'none',
+    paddingTop: 5,
+  },
+  timelineDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+    background: arkmeTheme.accent,
+    flex: 'none',
+  },
+  timelineDotMuted: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+    background: arkmeTheme.tertiary,
+    opacity: 0.55,
+    flex: 'none',
+  },
+  timelineLine: {
+    width: 1.5,
+    flex: 1,
+    minHeight: 14,
+    marginTop: 4,
+    background: arkmeTheme.borderSoft,
+  },
+  timelineContentCol: {
+    flex: 1,
+    minWidth: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    paddingBottom: 10,
+  },
+  timelineMeta: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+    fontSize: 11,
+    lineHeight: '15px',
+    color: arkmeTheme.tertiary,
+  },
+  intentCreatePill: {
+    padding: '1px 6px',
+    borderRadius: 999,
+    fontSize: 10.5,
+    fontWeight: 500,
+    background: arkmeTheme.accentSoft,
+    color: arkmeTheme.accent,
+  },
+  intentRefinePill: {
+    padding: '1px 6px',
+    borderRadius: 999,
+    fontSize: 10.5,
+    fontWeight: 500,
+    background: arkmeTheme.layer2,
+    color: arkmeTheme.secondary,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+  },
+  privatePill: {
+    padding: '1px 6px',
+    borderRadius: 999,
+    fontSize: 10.5,
+    background: arkmeTheme.layer2,
+    color: arkmeTheme.tertiary,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+  },
+  timelineText: {
+    fontSize: 12.5,
+    lineHeight: '19px',
+    color: arkmeTheme.text,
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+  },
+  timelineTextMuted: {
+    fontSize: 12.5,
+    lineHeight: '19px',
+    color: arkmeTheme.secondary,
+    opacity: 0.72,
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+  },
   derivedRow: {
     display: 'flex',
     alignItems: 'center',
@@ -228,6 +348,8 @@ const styles: Record<string, CSSProperties> = {
 
 export interface ArkmeCreationProvenanceCardProps {
   provenance?: CreationProvenance
+  creationContext?: CreationContext
+  isAuthor?: boolean
   author?: StickerPackAuthorView
   subscriberCount?: number
   onAuthorClick?: (author: StickerPackAuthorView) => void
@@ -237,10 +359,13 @@ export interface ArkmeCreationProvenanceCardProps {
 /**
  * Cross-modal reusable AI creation provenance card shared by arkme-sticker-pack,
  * planned arkme-music, and arkme-miniapp detail sheets.
- * Never renders author-private origin_context or ref_image_asset_uids.
+ * Never renders author-private origin_context, source_surface, conversation_id,
+ * message_id, or ref_image_asset_uids.
  */
 export function ArkmeCreationProvenanceCard({
   provenance,
+  creationContext,
+  isAuthor = false,
   author,
   subscriberCount,
   onAuthorClick,
@@ -248,22 +373,39 @@ export function ArkmeCreationProvenanceCard({
 }: ArkmeCreationProvenanceCardProps) {
   useArkmeLocale()
   const [promptExpanded, setPromptExpanded] = useState(false)
+  const [timelineExpanded, setTimelineExpanded] = useState(false)
   const [copyFeedback, setCopyFeedback] = useState<'idle' | 'copied' | 'failed'>('idle')
   const [avatarFailed, setAvatarFailed] = useState(false)
 
   const modelsUsed = provenance?.models_used ?? []
   const recipe = provenance?.public_recipe
   const styleTags = (recipe?.style_tags ?? []).filter(tag => tag.trim() !== '')
+  const effectiveContext = creationContext ?? provenance?.creation_context
+  const contextMessages = useMemo<CreationContextMessage[]>(() => {
+    if (!effectiveContext || !Array.isArray(effectiveContext.messages)) return []
+    const cleaned = effectiveContext.messages.filter(m => typeof m.content === 'string' && m.content.trim() !== '')
+    if (isAuthor) return cleaned
+    if (!effectiveContext.show_public) return []
+    return cleaned.filter(m => m.selected)
+  }, [effectiveContext, isAuthor])
+  const hasStructuredContext = effectiveContext !== undefined
+    && (contextMessages.length > 0 || effectiveContext.show_public === false || effectiveContext.messages.length > 0)
+
   const promptVisible = recipe?.visible !== false
   const publicPrompt = promptVisible && typeof recipe?.prompt === 'string' ? recipe.prompt.trim() : ''
   const derivedFrom = provenance?.derived_from
   const createdLabel = formatCreatedAt(provenance?.created_at)
   const avatarSrc = !avatarFailed ? safeHttpUrl(author?.avatar_url) : undefined
 
+  const copyPayload = hasStructuredContext
+    ? contextMessages.map(m => m.content.trim()).filter(Boolean).join('\n\n')
+    : publicPrompt
+
   useEffect(() => {
     setPromptExpanded(false)
+    setTimelineExpanded(false)
     setCopyFeedback('idle')
-  }, [publicPrompt, promptVisible])
+  }, [copyPayload, promptVisible, effectiveContext?.show_public])
 
   useEffect(() => {
     setAvatarFailed(false)
@@ -275,11 +417,11 @@ export function ArkmeCreationProvenanceCard({
     return () => { clearTimeout(timer) }
   }, [copyFeedback])
 
-  const copyPrompt = async () => {
-    if (publicPrompt === '') return
+  const copyText = async (text: string) => {
+    if (text === '') return
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(publicPrompt)
+        await navigator.clipboard.writeText(text)
         setCopyFeedback('copied')
         return
       }
@@ -292,11 +434,14 @@ export function ArkmeCreationProvenanceCard({
   const authorNickname = author?.nickname?.trim() || tr('创作者')
   const authorInitial = [...authorNickname][0] || '创'
   const shouldShowExpand = publicPrompt.length > 90 || publicPrompt.includes('\n')
+  const visibleTimeline = timelineExpanded ? contextMessages : contextMessages.slice(0, TIMELINE_FOLD_LIMIT)
+  const hasMoreTimeline = contextMessages.length > TIMELINE_FOLD_LIMIT
 
   if (
     author === undefined
     && modelsUsed.length === 0
     && styleTags.length === 0
+    && !hasStructuredContext
     && recipe === undefined
     && derivedFrom === undefined
   ) {
@@ -362,9 +507,62 @@ export function ArkmeCreationProvenanceCard({
       </div>
     </div>}
 
-    {recipe !== undefined && <div style={styles.section}>
+    {hasStructuredContext ? <div style={styles.section} data-arkme-creation-context-section="true">
       <div style={styles.sectionLabel}>
-        <span>{tr('创作提示词')}</span>
+        <span>{tr('创作上下文')}</span>
+        {contextMessages.length > 0 && <div style={styles.promptActions}>
+          {hasMoreTimeline && <button
+            type="button"
+            style={styles.textButton}
+            data-arkme-creation-context-expand="true"
+            onClick={() => { setTimelineExpanded(value => !value) }}
+          >{timelineExpanded ? tr('收起') : tr('展开全部 {v0} 条', { v0: String(contextMessages.length) })}</button>}
+          <button
+            type="button"
+            style={styles.textButton}
+            data-arkme-provenance-copy-prompt="true"
+            onClick={() => { void copyText(copyPayload) }}
+          >{copyFeedback === 'copied' ? tr('已复制') : copyFeedback === 'failed' ? tr('复制失败') : tr('复制全部')}</button>
+        </div>}
+      </div>
+      {contextMessages.length === 0 ? <div style={styles.softNotice} data-arkme-provenance-prompt-hidden="true">
+        {tr('作者未公开创作上下文')}
+      </div> : <div style={styles.timelineList} data-arkme-creation-context-timeline="true">
+        {visibleTimeline.map((msg, index) => {
+          const isLast = index === visibleTimeline.length - 1
+          const isUnpublishedForAuthor = isAuthor && (!effectiveContext.show_public || !msg.selected)
+          const timeLabel = formatCreationContextTimestamp(msg.sent_at_ms)
+          const isCreate = msg.intent_kind === 'create' || (msg.intent_kind !== 'refine' && index === 0)
+          return <div
+            key={`${msg.message_id ?? String(msg.sent_at_ms)}:${String(index)}`}
+            style={styles.timelineRow}
+            data-arkme-creation-context-item={String(index)}
+            data-arkme-creation-context-unpublished={isUnpublishedForAuthor ? 'true' : 'false'}
+          >
+            <div style={styles.timelineRail} aria-hidden>
+              <span style={isUnpublishedForAuthor ? styles.timelineDotMuted : styles.timelineDot} />
+              {!isLast && <span style={styles.timelineLine} />}
+            </div>
+            <div style={{ ...styles.timelineContentCol, ...(isLast ? { paddingBottom: 0 } : {}) }}>
+              <div style={styles.timelineMeta}>
+                {timeLabel !== '' && <span>{timeLabel}</span>}
+                <span style={isCreate ? styles.intentCreatePill : styles.intentRefinePill}>
+                  {isCreate ? tr('发起创作') : tr('调整改进')}
+                </span>
+                {isUnpublishedForAuthor && <span style={styles.privatePill} data-arkme-creation-context-private-badge="true">
+                  {tr('未公开')}
+                </span>}
+              </div>
+              <div style={isUnpublishedForAuthor ? styles.timelineTextMuted : styles.timelineText}>
+                {msg.content}
+              </div>
+            </div>
+          </div>
+        })}
+      </div>}
+    </div> : recipe !== undefined && <div style={styles.section}>
+      <div style={styles.sectionLabel}>
+        <span>{tr('历史创作记录')}</span>
         {promptVisible && publicPrompt !== '' && <div style={styles.promptActions}>
           {shouldShowExpand && <button
             type="button"
@@ -376,8 +574,8 @@ export function ArkmeCreationProvenanceCard({
             type="button"
             style={styles.textButton}
             data-arkme-provenance-copy-prompt="true"
-            onClick={() => { void copyPrompt() }}
-          >{copyFeedback === 'copied' ? tr('已复制') : copyFeedback === 'failed' ? tr('复制失败') : tr('复制提示词')}</button>
+            onClick={() => { void copyText(publicPrompt) }}
+          >{copyFeedback === 'copied' ? tr('已复制') : copyFeedback === 'failed' ? tr('复制失败') : tr('复制全部')}</button>
         </div>}
       </div>
       {!promptVisible ? <div style={styles.softNotice} data-arkme-provenance-prompt-hidden="true">

@@ -1,7 +1,9 @@
+// PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端小程序发布透传统一 creation_context)
 import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { deflateRawSync } from 'node:zlib'
+import type { CreationContext } from '../creation-context.js'
 import {
   ARKME_MINIAPP_FORMAT,
   ARKME_MINIAPP_FORMAT_VERSION,
@@ -107,6 +109,7 @@ export interface MiniAppDetailResult {
   derivatives_count?: number
   installers_count?: number
   origin_context?: Record<string, unknown>
+  creation_context?: CreationContext
   version_origin_contexts?: Array<Record<string, unknown>>
 }
 
@@ -325,6 +328,7 @@ export class MiniAppPublishClient {
     channel?: MiniAppPublishChannel
     derivedFrom?: MiniAppDerivedFromInput
     originContext?: MiniAppOriginContextInput
+    creationContext?: CreationContext
     changelog?: string
     idempotencyKey?: string
     signal?: AbortSignal
@@ -375,6 +379,7 @@ export class MiniAppPublishClient {
           },
         } : {}),
         ...(options.originContext ? { origin_context: options.originContext } : {}),
+        ...(options.creationContext ? { creation_context: options.creationContext } : {}),
         ...(options.changelog ? { changelog: options.changelog } : {}),
         artifact_size: packed.artifactSize,
         artifact_sha256: packed.artifactSha256,
@@ -434,6 +439,8 @@ export class MiniAppPublishClient {
     version?: string
     name?: string
     description?: string
+    showCreationContext?: boolean
+    selectedContextMessageIds?: readonly string[]
     signal?: AbortSignal
   }): Promise<MiniAppPublishPublicResult> {
     if (!SERVER_ALLOCATED_MINIAPP_ID_RE.test(options.extensionId)) {
@@ -446,6 +453,10 @@ export class MiniAppPublishClient {
         ...(options.version?.trim() ? { version: options.version.trim() } : {}),
         ...(options.name?.trim() ? { name: options.name.trim() } : {}),
         ...(options.description?.trim() ? { description: options.description.trim() } : {}),
+        ...(options.showCreationContext !== undefined ? { show_creation_context: options.showCreationContext } : {}),
+        ...(options.selectedContextMessageIds !== undefined
+          ? { selected_context_message_ids: [...options.selectedContextMessageIds] }
+          : {}),
       },
       options.signal,
     )

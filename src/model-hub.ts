@@ -267,6 +267,17 @@ export type ModelHubMediaAction =
   | 'synthesize_speech'
   | 'transcribe_audio'
 
+export interface ModelHubMusicOriginContext {
+  source_surface?: string
+  conversation_id?: string
+  anchor_message_id?: string
+  run_uid?: string
+  prompt_summary?: string
+  raw_user_text?: string
+  recorded_at?: number
+  candidate_messages?: import('./creation-context.js').CreationContextCandidateMessage[]
+}
+
 export interface ModelHubMediaExecuteRequest {
   job_uid?: string
   operation_uid?: string
@@ -274,12 +285,16 @@ export interface ModelHubMediaExecuteRequest {
   route?: string
   model_hint?: string
   confirmed?: boolean
+  title?: string
   prompt?: string
   negative_prompt?: string
   question?: string
   text?: string
   lyrics?: string
   style?: string
+  derived_from_work_id?: string
+  origin_context?: ModelHubMusicOriginContext
+  creation_context?: import('./creation-context.js').CreationContext
   voice_id?: string
   language?: string
   format?: string
@@ -312,6 +327,12 @@ export interface ModelHubMediaJob {
   estimated_nano_cny?: number
   charged_nano_cny?: number
   title?: string
+  style?: string
+  lyrics?: string
+  duration_ms?: number
+  music_work_id?: string
+  origin_context?: ModelHubMusicOriginContext
+  creation_context?: import('./creation-context.js').CreationContext
   status: string
   progress?: number
   progress_pct?: number

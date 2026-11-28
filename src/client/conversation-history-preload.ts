@@ -1,23 +1,40 @@
 import { MAX_ACTIVE_TIMELINE_TOKENS } from './unified-timeline-window.js'
 
+export type ConversationHistoryPreloadProgress = number | readonly number[]
+
+function hasPreloadProgress(
+  previous: ConversationHistoryPreloadProgress | undefined,
+  next: ConversationHistoryPreloadProgress | undefined,
+): boolean {
+  if (previous === undefined || next === undefined) return false
+  if (typeof next === 'number') return typeof previous === 'number' && next > previous
+  return Array.isArray(previous) && next.some((value, index) => value > (previous[index] ?? 0))
+}
+
 export class ConversationHistoryPreload {
   private readonly requested = new Set<string>()
   private lastHeight: number | undefined
+  private lastProgress: ConversationHistoryPreloadProgress | undefined
   private noGrowth = 0
 
   leaveThreshold(): void {
     this.requested.clear()
     this.lastHeight = undefined
+    this.lastProgress = undefined
     this.noGrowth = 0
   }
 
-  shouldRequest(cursor: string, scrollHeight: number): boolean {
+  shouldRequest(cursor: string, scrollHeight: number, progress?: ConversationHistoryPreloadProgress): boolean {
     if (this.requested.has(cursor) || this.requested.size >= MAX_ACTIVE_TIMELINE_TOKENS) return false
     // Filtered or overlapping pages may advance the cursor without extending the view.
-    const noGrowth = this.lastHeight === undefined || scrollHeight > this.lastHeight ? 0 : this.noGrowth + 1
+    // Short or virtualized lists can load real rows without increasing scrollHeight.
+    const grew = this.lastHeight === undefined || scrollHeight > this.lastHeight
+      || hasPreloadProgress(this.lastProgress, progress)
+    const noGrowth = grew ? 0 : this.noGrowth + 1
     if (noGrowth >= 2) return false
     this.noGrowth = noGrowth
     this.lastHeight = scrollHeight
+    this.lastProgress = Array.isArray(progress) ? [...progress] : progress
     this.requested.add(cursor)
     return true
   }

@@ -473,6 +473,14 @@ export class ChatRealtimeService {
       }).catch(() => undefined)
       return
     }
+    if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'miniapp_notifications') {
+      void this.runtime.sessionStore.read().then(session => {
+        if (!session || notice.connectionSignal?.aborted || (notice.connectionUserId !== undefined && notice.connectionUserId !== session.userId)) return
+        this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'owner-read:miniapp-notifications:')
+        this.emitChatClientEvent({ type: 'projection-invalidated', projection: 'miniapp_notifications', revision: this.nextChatClientRevision() })
+      }).catch(() => undefined)
+      return
+    }
     if (notice.cause === 'projection-invalidation'
       && notice.projectionInvalidation?.projection === 'record') {
       void this.invalidateRecordProjection()
