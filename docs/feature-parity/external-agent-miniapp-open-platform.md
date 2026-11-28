@@ -1,7 +1,7 @@
-# 跨端功能契约：外部高能力 Agent 制作即我小程序 CLI/SDK 与标准 Skill（`@senguoyun/jotmo-miniapp`） v1
+# 跨端功能契约：外部高能力 Agent 制作即我小程序 CLI/SDK 与标准 Skill（`@senguoyun/jotmo-miniapp`） v3
 
-> 最新编辑时间：2026-11-27 20:19 (UTC-08:00)
-> 状态：`Codex 评审收敛中 · 待合入与公开 npm 发版` ｜ 基准分支：`feat/c20261127-jotmo-miniapp-cli` ｜ 配套仓：`jotmo-extension-publish` · `jotmo-openapi`
+> 最新编辑时间：2026-11-27 22:15 (UTC-08:00)
+> 状态：`已合入 dev（含 Phase 1 原生体感基线与 Tier-0 桌面桥）· 配套后端发版中` ｜ 基准分支：`dev` ｜ 配套仓：`jotmo-frontend-ios` · `jotmo-extension-publish` · `jotmo-camellia` · `jotmo-intelligent` · `jotmo-openapi` (`PROD #62`)
 
 ---
 
@@ -10,7 +10,8 @@
 - **[DO NOT — 严禁引入 Cordis / DSH 内部运行时依赖]** `@senguoyun/jotmo-miniapp` 位于公开仓 `packages/jotmo-miniapp/`，通过 `scripts/build-miniapp-cli.mjs` 从 `src/miniapps/` 独立打包，必须保持 **`dependencies: {}`（零运行时外部依赖，仅内联 `semver`）**，供无即我内部代码库的普通用户与外部 Agent 直接 `npx` 运行。
 - **[DO NOT — 严禁使用全权 `app-scan-login` JWT 或对预签名 PUT 发送认证头]** CLI 登录强制走 `https://openapi.jotmo.cc` 标准 OAuth 2.1 + PKCE + 动态客户端注册（`client_name: "Jotmo MiniApp CLI"`、`scope: "miniapps:author"`）或 `JOTMO_API_KEY`，经 Stateless Streamable HTTP `POST /mcp` 调用 9 个小程序工具 + `get_current_user_profile`；向对象存储 `artifact_upload.url` 执行 `PUT` 时严格剥离任何 `Authorization` 头。
 - **[DO NOT — 严禁 `init` 静默覆盖已有工程文件]** `jotmo-miniapp init` 写入前必须全量扫描冲突文件，默认拒绝覆盖；仅显式传入 `--force` 才允许覆盖。
-- **[DO NOT — 严禁降级 Manifest v2 或错配权限范围]** `buildServerContractManifest` 必须完整保留 `format_version: 1 | 2`、`age_rating`、`ai`、`pipelines` 与 `display`；按 `isValidMiniAppGrantRangeForScope` / `defaultMiniAppGrantRangeForScope` 精确校验与补齐每项权限的 `default_range`（`chat:read` 默认 `selected_chats`；`recording:read`/`call:read`/`person:read`/`ai:embed`/`ai:multimodal`/`ai:media_gen`/`pipeline:run`/`notification:send` 仅允许 `all`；`permissions` 上限 24 项）。
+- **[DO NOT — 严禁降级 Manifest v2 或错配权限范围]** `buildServerContractManifest` 必须完整保留 `format_version: 1 | 2`、`age_rating`、`ai`、`pipelines` 与 `display`（含 `allow_zoom` / `horizontal_scroll` / `allow_selection` 逃生舱）；按 `isValidMiniAppGrantRangeForScope` / `defaultMiniAppGrantRangeForScope` 精确校验与补齐每项权限的 `default_range`（`chat:read` 默认 `selected_chats`；`recording:read`/`call:read`/`person:read`/`ai:embed`/`ai:multimodal`/`ai:media_gen`/`pipeline:run`/`notification:send` 仅允许 `all`；`permissions` 上限 24 项）。
+- **[DO NOT — 移动端体验告警一律非阻断，不得限制高级作者]** `verifyMiniAppDirectory` 新增的移动端体验建议（`mobile_viewport_missing` / `mobile_viewport_fit_cover` / `mobile_input_font_too_small` / `mobile_fixed_wide_body`）必须作为 `warnings` 输出，严禁升级为阻断发布的 `errors`；且桌面预览默认注入与 iOS 对齐的 `@layer arkme-baseline` 零特异度基线 CSS（无 `!important`），高级作者可随时用普通或 `@layer` CSS 与 `display.{horizontal_scroll,allow_selection,allow_zoom}` 全量覆盖。
 
 ---
 
@@ -29,7 +30,8 @@
 - `src/miniapps/cli.ts`（独立 CLI 入口、布尔参数解析、零构建模板、防覆盖 `init` 与 `skill install`）
 - `src/miniapps/openapi-client.ts`（OAuth 2.1 PKCE、并发刷新锁、Streamable HTTP `/mcp` 与预签名 PUT 隔离）
 - `src/miniapps/external-skill.ts`（标准外部 Agent `SKILL.md`，覆盖 22 项权限与 `mp.ai.complete` 多模态契约）
-- `src/miniapps/types.ts`、`src/miniapps/validator.ts`、`src/miniapps/publisher.ts`、`src/miniapps/self-heal.ts`、`src/miniapps/template.ts`（与服务端 Wave A / Stage 4 单一事实源对齐）
+- `src/miniapps/types.ts`、`src/miniapps/validator.ts`、`src/miniapps/publisher.ts`、`src/miniapps/self-heal.ts`、`src/miniapps/template.ts`（与服务端 Wave A / Stage 4 / Phase 1 Room 单一事实源对齐）
+- `.github/workflows/publish-miniapp-cli.yml`（`@senguoyun/jotmo-miniapp` 独立 GitHub Actions OIDC Trusted Publishing 发版工作流，仅 `master` 放行正式发布并复用 `.github/scripts/wait-for-npm-release.mjs` 回读 provenance）
 
 ---
 

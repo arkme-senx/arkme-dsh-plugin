@@ -1,4 +1,11 @@
-import type { ArkmeExtensionPreviewItem, ArkmeExtensionShare, ArkmeExtensionSource, ArkmeExtensionVisibility } from './types.js'
+import type {
+  ArkmeExtensionCatalogItem,
+  ArkmeExtensionLatestPublish,
+  ArkmeExtensionPreviewItem,
+  ArkmeExtensionShare,
+  ArkmeExtensionSource,
+  ArkmeExtensionVisibility,
+} from './types.js'
 
 export type ArkmeMyExtensionState = 'cordis' | 'persisted' | 'published'
 export type ArkmeMyExtensionWarning = 'cloud-unavailable' | 'cordis-unavailable' | 'profile-entry-invalid'
@@ -27,6 +34,11 @@ export interface ArkmeMyExtensionItem {
     extensionId: string
     version?: string
     visibility: ArkmeExtensionVisibility
+    status?: ArkmeExtensionCatalogItem['status']
+    revocationReason?: string
+    createdAt?: number
+    updatedAt?: number
+    latestPublish?: ArkmeExtensionLatestPublish
     artifactKind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz' | 'arkme-miniapp'
     iconRef?: string
     previewImages?: ArkmeExtensionPreviewItem[]

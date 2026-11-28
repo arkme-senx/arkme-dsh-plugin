@@ -160,6 +160,9 @@ export interface MiniAppDisplayDeclaration {
   orientation?: 'portrait' | 'landscape' | 'auto'
   disable_bounce?: boolean
   disable_selection?: boolean
+  allow_zoom?: boolean
+  horizontal_scroll?: boolean
+  allow_selection?: boolean
 }
 
 export const ARKME_MINIAPP_AI_SLOTS = [

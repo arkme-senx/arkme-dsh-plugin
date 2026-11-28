@@ -217,9 +217,15 @@ jobs:
         env:
           RELEASE_TARBALL: ${{ steps.pack.outputs.tarball }}
           RELEASE_INTEGRITY: ${{ steps.pack.outputs.integrity }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           package_name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
+          if [ "${REPO_PRIVATE:-false}" = "true" ]; then
+            provenance_flag=--provenance=false
+          else
+            provenance_flag=--provenance
+          fi
           if npm view "${package_name}@${version}" version >/dev/null 2>&1; then
             registry_integrity=$(npm view "${package_name}@${version}" dist.integrity)
             if [ "$registry_integrity" != "$RELEASE_INTEGRITY" ]; then
@@ -231,7 +237,7 @@ jobs:
             publish_log=$(mktemp)
             # npm 可能已接受请求，但精确版本尚不可读；重跑会返回 staged 409。
             # 超时也不代表服务端未接受，交给下一步严格回读判定最终结果。
-            if timeout 180s npm publish "$RELEASE_TARBALL" --access public --provenance >"$publish_log" 2>&1; then
+            if timeout 180s npm publish "$RELEASE_TARBALL" --access public "$provenance_flag" >"$publish_log" 2>&1; then
               cat "$publish_log"
             else
               publish_status=$?
@@ -240,7 +246,7 @@ jobs:
                 || grep -Eq '^npm error code (ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET)$' "$publish_log" \
                 || { grep -Eq '^npm error code E(409|403)$' "$publish_log" \
                   && grep -Eiq 'cannot publish over (the previously published versions|previously staged version)' "$publish_log"; }; then
-                echo "::warning::npm 发布结果待确认（exit ${publish_status}），继续回读 ${package_name}@${version} 的 integrity 与 provenance。"
+                echo "::warning::npm 发布结果待确认（exit ${publish_status}），继续回读 ${package_name}@${version} 的 Registry 校验。"
               else
                 rm -f "$publish_log"
                 exit "$publish_status"
@@ -256,6 +262,7 @@ jobs:
           PACKAGE_NAME: ${{ steps.npm.outputs.package_name }}
           RELEASE_INTEGRITY: ${{ steps.pack.outputs.integrity }}
           VERSION: ${{ steps.npm.outputs.version }}
+          REQUIRE_PROVENANCE: ${{ github.event.repository.private && 'false' || 'true' }}
         run: node .github/scripts/wait-for-npm-release.mjs
 
   dispatch-runtime-publish:

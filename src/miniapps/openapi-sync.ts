@@ -914,6 +914,20 @@ export interface ArkmeMiniAppSDK {
       }): Promise<{ items: MiniAppRoomStateDocument[]; latest_seq: number; has_more: boolean; full_resync_required?: boolean }>
     }
   }
+  device?: {
+    haptic(params?: { style?: 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning' | 'error' } | string): Promise<{ ok?: boolean; supported?: boolean }>
+  }
+  audio?: {
+    playSfx(params?: { preset?: string; volume?: number } | string): Promise<{ ok?: boolean; supported?: boolean }>
+  }
+  local?: {
+    get(params: { keys: string[] } | string[] | string): Promise<{ items: Record<string, string | null> }>
+    set(params: { items: Record<string, string> } | string, value?: string): Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
+    remove(params: { keys: string[] } | string[] | string): Promise<{ key_count: number; bytes_used: number }>
+    listKeys(params?: { prefix?: string }): Promise<{ keys: string[]; key_count: number; bytes_used: number }>
+    getMeta(): Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
+    clear(): Promise<{ cleared: boolean; key_count: number; bytes_used: number }>
+  }
   onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed', listener: (payload: unknown) => void): () => void
 }
 

@@ -121,8 +121,17 @@ export function writeZeroBuildMiniAppTemplate(
       content: `:root {
   color-scheme: light dark;
 }
-body {
+*, *::before, *::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+/* 根横向滚动、防误选与防误放大由宿主 @layer arkme-baseline 按 manifest.display 自动托管 */
+html, body {
   margin: 0;
+  padding: 0;
+  -webkit-text-size-adjust: 100%;
+}
+body {
   padding: 16px 16px calc(24px + env(safe-area-inset-bottom));
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   background: var(--arkme-page, #f7f8f7);

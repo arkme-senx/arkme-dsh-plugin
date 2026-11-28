@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.84",
+  "version": "3.0.88",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.84 更新",
-      "summary": "fix(ci): 对齐 publish-production-runtime 步骤名称单测断言以恢复自动发版",
-      "publishedAt": "2026-11-27T04:13:57.910Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.84"
+      "title": "Arkme 插件 3.0.88 更新",
+      "summary": "test(miniapps): 修复 Linux 云端发布回归的凭据依赖",
+      "publishedAt": "2026-11-28T09:03:23.394Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.88"
     },
     "localHistory": {
       "version": 1

@@ -365,8 +365,9 @@ export function registerArkmeMiniAppTools(
         ...(args.changelog?.trim() ? { changelog: args.changelog.trim() } : {}),
         ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
       })
+      const isPublished = result.status === 'published'
       let desktopPreview: { session_id: string } | undefined
-      if (desktopRuntime) {
+      if (isPublished && desktopRuntime) {
         try {
           const session = await desktopRuntime.openLocal({
             distDir: targetDir,
@@ -379,6 +380,14 @@ export function registerArkmeMiniAppTools(
         } catch {
           // Non-fatal: publish already succeeded
         }
+      }
+      if (!isPublished) {
+        return JSON.stringify({
+          ok: false,
+          pending: true,
+          ...result,
+          install_hint: '发布已提交，云端安全审核仍在进行中，尚未完成上架。请勿告诉用户“已上架”或“可去手机安装”，请稍后查询发布状态确认通过后再通知用户。',
+        }, null, 2)
       }
       const installHint = channel === 'draft'
         ? '已生成仅你可见的预览草稿！可在桌面端「市集 → 我的 → 体验」或移动端 App 小程序信息页预览验证，确认无误后再调用上架发布替换线上版本。'

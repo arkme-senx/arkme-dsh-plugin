@@ -574,6 +574,27 @@ if (!files.includes('manifest.json')) {
   if (Array.isArray(manifest.permissions) && manifest.permissions.length > 24) {
     errors.push('manifest.json permissions 数量超过 24 项上限')
   }
+  if (manifest.display !== undefined) {
+    const d = manifest.display
+    if (!d || typeof d !== 'object' || Array.isArray(d)) {
+      errors.push('manifest.json display 必须为对象')
+    } else {
+      if (d.theme !== undefined && d.theme !== 'auto' && d.theme !== 'light' && d.theme !== 'dark') {
+        errors.push('manifest.json display.theme 仅支持 auto / light / dark')
+      }
+      if (d.orientation !== undefined && d.orientation !== 'portrait' && d.orientation !== 'landscape' && d.orientation !== 'auto') {
+        errors.push('manifest.json display.orientation 仅支持 portrait / landscape / auto')
+      }
+      if (d.navigation_title !== undefined && (typeof d.navigation_title !== 'string' || [...d.navigation_title.trim()].length > 32)) {
+        errors.push('manifest.json display.navigation_title 必须为 ≤ 32 字字符串')
+      }
+      for (const k of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection']) {
+        if (d[k] !== undefined && typeof d[k] !== 'boolean') {
+          errors.push(\`manifest.json display.\${k} 必须为布尔值\`)
+        }
+      }
+    }
+  }
 }
 if (!files.includes('index.html')) errors.push('缺少入口 index.html')
 
@@ -849,6 +870,12 @@ export default defineConfig({
   --arkme-corner-radius: 12px;
 }
 
+*, *::before, *::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 根横向滚动、防误选与防误放大由宿主 @layer arkme-baseline 按 manifest.display 自动托管 */
 html, body {
   margin: 0;
   padding: 0;
@@ -856,6 +883,7 @@ html, body {
   color: var(--arkme-primary-text);
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
 }
 `,
     'src/sdk/mp.ts': TEMPLATE_SDK_MP_TS,

@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
+// PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
