@@ -64,6 +64,19 @@ export interface DesktopMiniAppBridgeCallResult {
   session?: DesktopMiniAppSessionSummary
 }
 
+export interface DesktopMiniAppPermissionChange {
+  scope: string
+  kind: 'added' | 'became_required' | 'range_expanded'
+  previousDefaultRange?: string
+  newDefaultRange?: string
+}
+
+export interface DesktopMiniAppCapabilityChanges {
+  addedAISlots?: string[]
+  addedOrExpandedPipelines?: string[]
+  addedRoomCapability?: boolean
+}
+
 export interface DesktopMiniAppSessionSummary {
   sessionId: string
   sourceKind: 'local' | 'cloud'
@@ -76,6 +89,10 @@ export interface DesktopMiniAppSessionSummary {
   storageSchemaVersion: number
   grantsConfirmed: boolean
   grantRevision?: number
+  isUpgradeReconsent?: boolean
+  previousVersion?: string
+  permissionChanges?: DesktopMiniAppPermissionChange[]
+  capabilityChanges?: DesktopMiniAppCapabilityChanges
   grantedPermissions: DesktopMiniAppGrantInput[]
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
   launchParams?: Record<string, string>
@@ -95,6 +112,8 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   webSha256: string
   installationId: string
   shareRef?: string
+  openedGrantRevision: number
+  manifestCapabilities?: PersistedManifestCapabilities
   localKV: Map<string, string>
   localCollections: Map<string, { collection: string; doc_id: string; version: number; seq: number; sort_key?: string | undefined; tags?: string[] | undefined; summary?: string | undefined; payload?: Record<string, unknown> | undefined; deleted: boolean; updated_at: number }>
   localCollectionSeq: number
@@ -1009,13 +1028,433 @@ function highRiskConfirmationInfo(method: string, params: Record<string, unknown
   return undefined
 }
 
+interface PersistedPermissionDecl {
+  scope: string
+  required: boolean
+  default_range: string
+}
+
+interface PersistedPipelineTriggerSnapshot {
+  kind: string
+  sources: string[]
+  cron?: string
+  timezone?: string
+  debounceMinutes?: number
+  lookbackDays?: number
+  maxLookbackDays?: number
+  rangeDays?: number
+  maxRangeDays?: number
+  extraCanonical?: string
+}
+
+interface PersistedPipelineStepSnapshot {
+  id: string
+  kind: string
+  dependsOn: string[]
+  sources: string[]
+  slot?: string
+  collection?: string
+  mode?: string
+  lookbackDays?: number
+  batchSize?: number
+  limit?: number
+  topK?: number
+  extraCanonical?: string
+}
+
+interface PersistedPipelineSnapshot {
+  id: string
+  triggerKinds: string[]
+  stepKinds: string[]
+  triggers?: PersistedPipelineTriggerSnapshot[]
+  steps?: PersistedPipelineStepSnapshot[]
+}
+
+interface PersistedManifestCapabilities {
+  aiSlots: string[]
+  pipelines: PersistedPipelineSnapshot[]
+  hasRoom: boolean
+}
+
+function stableCanonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((v) => stableCanonicalJson(v)).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableCanonicalJson(v)}`).join(',')}}`
+}
+
+function readFinitePositiveNumber(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.filter((s): s is string => typeof s === 'string' && s.trim() !== '').map((s) => s.trim()))].sort()
+}
+
+function normalizePipelineTriggerSnapshot(t: unknown): PersistedPipelineTriggerSnapshot | undefined {
+  if (typeof t === 'string' && t.trim() !== '') {
+    return { kind: t.trim(), sources: [] }
+  }
+  if (!t || typeof t !== 'object' || Array.isArray(t)) return undefined
+  const obj = t as Record<string, unknown>
+  const kind = typeof obj.type === 'string'
+    ? obj.type.trim()
+    : typeof obj.kind === 'string'
+      ? obj.kind.trim()
+      : ''
+  if (!kind) return undefined
+  const schedObj = obj.schedule && typeof obj.schedule === 'object' && !Array.isArray(obj.schedule)
+    ? obj.schedule as Record<string, unknown>
+    : undefined
+  const cron = typeof obj.cron === 'string' && obj.cron.trim() !== ''
+    ? obj.cron.trim()
+    : typeof schedObj?.cron === 'string' && schedObj.cron.trim() !== ''
+      ? schedObj.cron.trim()
+      : typeof obj.schedule === 'string' && obj.schedule.trim() !== ''
+        ? obj.schedule.trim()
+        : undefined
+  const timezone = typeof obj.timezone === 'string' && obj.timezone.trim() !== ''
+    ? obj.timezone.trim()
+    : typeof schedObj?.timezone === 'string' && schedObj.timezone.trim() !== ''
+      ? schedObj.timezone.trim()
+      : undefined
+  const debounceMinutes = readFinitePositiveNumber(obj.debounce_minutes)
+  const lookbackDays = readFinitePositiveNumber(obj.default_lookback_days)
+  const maxLookbackDays = readFinitePositiveNumber(obj.max_lookback_days)
+  const rangeDays = readFinitePositiveNumber(obj.default_range_days)
+  const maxRangeDays = readFinitePositiveNumber(obj.max_range_days)
+  const sources = normalizeStringList(obj.sources)
+  const knownKeys = new Set([
+    'type', 'kind', 'sources', 'cron', 'timezone', 'schedule',
+    'debounce_minutes', 'default_lookback_days', 'max_lookback_days',
+    'default_range_days', 'max_range_days', 'name', 'description',
+  ])
+  const extra: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(obj)) {
+    if (!knownKeys.has(k) && v !== undefined) extra[k] = v
+  }
+  const extraCanonical = Object.keys(extra).length > 0 ? stableCanonicalJson(extra) : undefined
+  return {
+    kind,
+    sources,
+    ...(cron !== undefined ? { cron } : {}),
+    ...(timezone !== undefined ? { timezone } : {}),
+    ...(debounceMinutes !== undefined ? { debounceMinutes } : {}),
+    ...(lookbackDays !== undefined ? { lookbackDays } : {}),
+    ...(maxLookbackDays !== undefined ? { maxLookbackDays } : {}),
+    ...(rangeDays !== undefined ? { rangeDays } : {}),
+    ...(maxRangeDays !== undefined ? { maxRangeDays } : {}),
+    ...(extraCanonical !== undefined ? { extraCanonical } : {}),
+  }
+}
+
+function normalizePipelineStepSnapshot(st: unknown): PersistedPipelineStepSnapshot | undefined {
+  if (!st || typeof st !== 'object' || Array.isArray(st)) return undefined
+  const obj = st as Record<string, unknown>
+  const nestedConfig = obj.config && typeof obj.config === 'object' && !Array.isArray(obj.config)
+    ? obj.config as Record<string, unknown>
+    : undefined
+  const merged: Record<string, unknown> = { ...(nestedConfig ?? {}), ...obj }
+  const id = typeof merged.id === 'string' ? merged.id.trim() : ''
+  const kind = typeof merged.kind === 'string'
+    ? merged.kind.trim()
+    : typeof merged.type === 'string'
+      ? merged.type.trim()
+      : ''
+  if (!kind) return undefined
+  const dependsOn = normalizeStringList(merged.depends_on)
+  const sources = normalizeStringList(merged.sources)
+  const slot = typeof merged.slot === 'string' && merged.slot.trim() !== '' ? merged.slot.trim() : undefined
+  const collection = typeof merged.collection === 'string' && merged.collection.trim() !== '' ? merged.collection.trim() : undefined
+  const mode = typeof merged.mode === 'string' && merged.mode.trim() !== '' ? merged.mode.trim() : undefined
+  const lookbackDays = readFinitePositiveNumber(merged.lookback_days)
+  const batchSize = readFinitePositiveNumber(merged.batch_size)
+  const limit = readFinitePositiveNumber(merged.limit)
+  const topK = readFinitePositiveNumber(merged.top_k)
+  const ignoredKeys = new Set([
+    'id', 'kind', 'type', 'depends_on', 'sources', 'slot', 'collection', 'mode',
+    'lookback_days', 'batch_size', 'limit', 'top_k', 'config', 'name', 'description',
+  ])
+  const extra: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(merged)) {
+    if (!ignoredKeys.has(k) && v !== undefined) extra[k] = v
+  }
+  const extraCanonical = Object.keys(extra).length > 0 ? stableCanonicalJson(extra) : undefined
+  return {
+    id,
+    kind,
+    dependsOn,
+    sources,
+    ...(slot !== undefined ? { slot } : {}),
+    ...(collection !== undefined ? { collection } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(lookbackDays !== undefined ? { lookbackDays } : {}),
+    ...(batchSize !== undefined ? { batchSize } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(topK !== undefined ? { topK } : {}),
+    ...(extraCanonical !== undefined ? { extraCanonical } : {}),
+  }
+}
+
+function isUpperBoundNumericCapCovered(next: number | undefined, prev: number | undefined): boolean {
+  if (prev === undefined && next === undefined) return true
+  if (prev === undefined || next === undefined) return false
+  if (prev <= 0 || next <= 0) return next === prev
+  return next <= prev
+}
+
+const DEFAULT_ON_DATA_CHANGE_DEBOUNCE_MINUTES = 15
+
+function arePipelineSourcesCovered(next: string[], prev: string[], emptyMeansWildcard: boolean): boolean {
+  if (emptyMeansWildcard) {
+    if (prev.length === 0) return true
+    if (next.length === 0) return false
+  }
+  const prevSet = new Set(prev)
+  return !next.some((s) => !prevSet.has(s))
+}
+
+function effectiveOnDataChangeDebounceMinutes(raw: number | undefined): number | undefined {
+  if (raw === undefined || raw === 0) return DEFAULT_ON_DATA_CHANGE_DEBOUNCE_MINUTES
+  return raw > 0 ? raw : undefined
+}
+
+function isTriggerCoveredByPrevious(
+  next: PersistedPipelineTriggerSnapshot,
+  prev: PersistedPipelineTriggerSnapshot,
+): boolean {
+  if (next.kind !== prev.kind) return false
+  if ((next.cron ?? '') !== (prev.cron ?? '')) return false
+  if ((next.timezone ?? '') !== (prev.timezone ?? '')) return false
+  if ((next.extraCanonical ?? '') !== (prev.extraCanonical ?? '')) return false
+  if (!arePipelineSourcesCovered(next.sources, prev.sources, next.kind === 'on_data_change')) return false
+  // Shortening debounce increases execution frequency; on_data_change defaults omitted/0 to 15 min per backend contract.
+  if (next.kind === 'on_data_change') {
+    const prevEff = effectiveOnDataChangeDebounceMinutes(prev.debounceMinutes)
+    const nextEff = effectiveOnDataChangeDebounceMinutes(next.debounceMinutes)
+    if (prevEff === undefined || nextEff === undefined || nextEff < prevEff) return false
+  } else if (prev.debounceMinutes !== undefined && prev.debounceMinutes > 0) {
+    if (next.debounceMinutes === undefined || next.debounceMinutes < prev.debounceMinutes) return false
+  } else if (prev.debounceMinutes !== undefined) {
+    if (next.debounceMinutes !== prev.debounceMinutes) return false
+  } else if (next.debounceMinutes !== undefined && next.debounceMinutes <= 0) {
+    return false
+  }
+  // Expanding, removing, or zeroing lookback/range caps widens data scope via server default fallback -> requires re-consent.
+  if (!isUpperBoundNumericCapCovered(next.lookbackDays, prev.lookbackDays)) return false
+  if (!isUpperBoundNumericCapCovered(next.maxLookbackDays, prev.maxLookbackDays)) return false
+  if (!isUpperBoundNumericCapCovered(next.rangeDays, prev.rangeDays)) return false
+  if (!isUpperBoundNumericCapCovered(next.maxRangeDays, prev.maxRangeDays)) return false
+  return true
+}
+
+function isStepCoveredByPrevious(
+  next: PersistedPipelineStepSnapshot,
+  prev: PersistedPipelineStepSnapshot,
+): boolean {
+  if (next.kind !== prev.kind) return false
+  if ((next.slot ?? '') !== (prev.slot ?? '')) return false
+  if ((next.collection ?? '') !== (prev.collection ?? '')) return false
+  if ((next.mode ?? '') !== (prev.mode ?? '')) return false
+  if ((next.extraCanonical ?? '') !== (prev.extraCanonical ?? '')) return false
+  if (next.dependsOn.join(',') !== prev.dependsOn.join(',')) return false
+  if (!arePipelineSourcesCovered(next.sources, prev.sources, next.kind === 'semantic_recall')) return false
+  if (!isUpperBoundNumericCapCovered(next.lookbackDays, prev.lookbackDays)) return false
+  if (!isUpperBoundNumericCapCovered(next.batchSize, prev.batchSize)) return false
+  if (!isUpperBoundNumericCapCovered(next.limit, prev.limit)) return false
+  if (!isUpperBoundNumericCapCovered(next.topK, prev.topK)) return false
+  return true
+}
+
 interface PersistedDesktopGrantRecord {
   installationId: string
   extensionId: string
   version: string
   webSha256: string
   grants: DesktopMiniAppGrantInput[]
+  manifestPermissions?: PersistedPermissionDecl[]
+  manifestCapabilities?: PersistedManifestCapabilities
   updatedAt: number
+}
+
+const DESKTOP_ALL_ONLY_SCOPES = new Set([
+  'notification:send',
+  'person:read',
+  'recording:read',
+  'call:read',
+  'ai:embed',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
+])
+
+function normalizeDesktopDeclRange(scope: string, rawRange: unknown): string {
+  const s = scope.trim()
+  if (DESKTOP_ALL_ONLY_SCOPES.has(s)) return 'all'
+  if (s === 'room:session' || s === 'room:state') return 'room'
+  const r = typeof rawRange === 'string' ? rawRange.trim().toLowerCase() : ''
+  if (r === 'all' || r === 'topics' || r === 'selected_chats' || r === 'direct_only' || r === 'group_only' || r === 'created_by_app') {
+    return r
+  }
+  return 'created_by_app'
+}
+
+function extractManifestCapabilities(manifest: Partial<MiniAppManifestV0>): PersistedManifestCapabilities {
+  const aiSlotSet = new Set<string>()
+  const aiObj = manifest.ai
+  if (aiObj && typeof aiObj === 'object') {
+    for (const slot of [...(Array.isArray(aiObj.required_slots) ? aiObj.required_slots : []), ...(Array.isArray(aiObj.optional_slots) ? aiObj.optional_slots : [])]) {
+      if (typeof slot === 'string' && slot.trim() !== '') aiSlotSet.add(slot.trim())
+    }
+  }
+  const pipelines: PersistedPipelineSnapshot[] = []
+  if (Array.isArray(manifest.pipelines)) {
+    for (const p of manifest.pipelines) {
+      if (!p || typeof p !== 'object') continue
+      const id = typeof p.id === 'string' ? p.id.trim() : ''
+      if (!id) continue
+      const triggers: PersistedPipelineTriggerSnapshot[] = []
+      if (Array.isArray(p.triggers)) {
+        for (const t of p.triggers as unknown[]) {
+          const snap = normalizePipelineTriggerSnapshot(t)
+          if (snap) triggers.push(snap)
+        }
+      }
+      const steps: PersistedPipelineStepSnapshot[] = []
+      if (Array.isArray(p.steps)) {
+        for (const st of p.steps as unknown[]) {
+          const snap = normalizePipelineStepSnapshot(st)
+          if (snap) steps.push(snap)
+        }
+      }
+      pipelines.push({
+        id,
+        triggerKinds: [...new Set(triggers.map((t) => t.kind))].sort(),
+        stepKinds: [...new Set(steps.map((s) => s.kind))].sort(),
+        triggers,
+        steps,
+      })
+    }
+  }
+  pipelines.sort((a, b) => a.id.localeCompare(b.id))
+  return {
+    aiSlots: [...aiSlotSet].sort(),
+    pipelines,
+    hasRoom: Boolean(manifest.room && typeof manifest.room === 'object'),
+  }
+}
+
+function diffManifestCapabilities(
+  prev: PersistedManifestCapabilities | undefined,
+  next: PersistedManifestCapabilities,
+): DesktopMiniAppCapabilityChanges | undefined {
+  const prevSlots = new Set(prev?.aiSlots ?? [])
+  const addedAISlots = next.aiSlots.filter((slot) => !prevSlots.has(slot))
+  const prevPipeById = new Map((prev?.pipelines ?? []).map((p) => [p.id, p]))
+  const addedOrExpandedPipelines: string[] = []
+  for (const p of next.pipelines) {
+    const oldP = prevPipeById.get(p.id)
+    if (!oldP) {
+      addedOrExpandedPipelines.push(p.id)
+      continue
+    }
+    const nextTriggers = p.triggers ?? []
+    const nextSteps = p.steps ?? []
+    // Fail closed if persisted snapshot predates structured triggers/steps capture and new manifest defines non-empty pipelines.
+    if (!Array.isArray(oldP.triggers) || !Array.isArray(oldP.steps)) {
+      if (nextTriggers.length > 0 || nextSteps.length > 0) {
+        addedOrExpandedPipelines.push(p.id)
+      }
+      continue
+    }
+    const triggerExpanded =
+      nextTriggers.length > oldP.triggers.length ||
+      nextTriggers.some((nt) => !oldP.triggers!.some((ot) => isTriggerCoveredByPrevious(nt, ot)))
+    if (triggerExpanded) {
+      addedOrExpandedPipelines.push(p.id)
+      continue
+    }
+    if (nextSteps.length > oldP.steps.length) {
+      addedOrExpandedPipelines.push(p.id)
+      continue
+    }
+    const usedOldStepIdx = new Set<number>()
+    let stepExpanded = false
+    for (const ns of nextSteps) {
+      let matchedIdx = -1
+      // Prefer exact ID match first, then fallback to unused compatible step if ID was empty.
+      if (ns.id !== '') {
+        matchedIdx = oldP.steps.findIndex((os, idx) => !usedOldStepIdx.has(idx) && os.id === ns.id && isStepCoveredByPrevious(ns, os))
+      }
+      if (matchedIdx < 0) {
+        matchedIdx = oldP.steps.findIndex((os, idx) => !usedOldStepIdx.has(idx) && isStepCoveredByPrevious(ns, os))
+      }
+      if (matchedIdx < 0) {
+        stepExpanded = true
+        break
+      }
+      usedOldStepIdx.add(matchedIdx)
+    }
+    if (stepExpanded) {
+      addedOrExpandedPipelines.push(p.id)
+    }
+  }
+  const addedRoomCapability = !(prev?.hasRoom ?? false) && next.hasRoom
+  if (addedAISlots.length === 0 && addedOrExpandedPipelines.length === 0 && !addedRoomCapability) {
+    return undefined
+  }
+  return {
+    ...(addedAISlots.length > 0 ? { addedAISlots } : {}),
+    ...(addedOrExpandedPipelines.length > 0 ? { addedOrExpandedPipelines } : {}),
+    ...(addedRoomCapability ? { addedRoomCapability: true } : {}),
+  }
+}
+
+function desktopPermissionRangeRank(range: string): number {
+  switch (range.trim().toLowerCase()) {
+    case 'all': return 4
+    case 'direct_only':
+    case 'group_only': return 3
+    case 'topics':
+    case 'selected_chats': return 2
+    default: return 1
+  }
+}
+
+function isDesktopRangeExpansion(scope: string, baselineRange: string, requestedRange: string): boolean {
+  const base = normalizeDesktopDeclRange(scope, baselineRange)
+  const req = normalizeDesktopDeclRange(scope, requestedRange)
+  if (base === req) return false
+  if (
+    (base === 'direct_only' && req === 'group_only') ||
+    (base === 'group_only' && req === 'direct_only')
+  ) {
+    return true
+  }
+  return desktopPermissionRangeRank(req) > desktopPermissionRangeRank(base)
+}
+
+function toPersistedPermissionDecls(
+  permissions: DesktopMiniAppSessionSummary['permissions'],
+): PersistedPermissionDecl[] {
+  return permissions.map((p) => ({
+    scope: p.scope,
+    required: p.scope === 'notification:send' ? false : p.required,
+    default_range: normalizeDesktopDeclRange(p.scope, p.default_range),
+  }))
+}
+
+interface EvaluatedPersistedGrants {
+  mode: 'none' | 'exact' | 'silent_upgrade' | 'reconsent'
+  grantedPermissions: DesktopMiniAppGrantInput[]
+  grantsConfirmed: boolean
+  isUpgradeReconsent?: boolean
+  previousVersion?: string
+  permissionChanges?: DesktopMiniAppPermissionChange[]
+  capabilityChanges?: DesktopMiniAppCapabilityChanges
 }
 
 export class ArkmeDesktopMiniAppRuntime {
@@ -1072,7 +1511,10 @@ export class ArkmeDesktopMiniAppRuntime {
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue
           const g = item as Record<string, unknown>
           const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
-          const range = g.range === 'all' || g.range === 'topics' || g.range === 'created_by_app' ? g.range : undefined
+          const range =
+            g.range === 'all' || g.range === 'topics' || g.range === 'created_by_app' || g.range === 'room'
+              ? g.range
+              : undefined
           if (!scope || !range) continue
           const allowedTopics = Array.isArray(g.allowed_topic_uids)
             ? g.allowed_topic_uids.filter((t): t is string => typeof t === 'string' && t.trim() !== '').map((t) => t.trim())
@@ -1083,12 +1525,100 @@ export class ArkmeDesktopMiniAppRuntime {
             ...(range === 'topics' && allowedTopics && allowedTopics.length > 0 ? { allowed_topic_uids: allowedTopics } : {}),
           })
         }
+        let manifestPermissions: PersistedPermissionDecl[] | undefined
+        if (Array.isArray(rec.manifestPermissions)) {
+          const parsedDecls: PersistedPermissionDecl[] = []
+          for (const item of rec.manifestPermissions) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+            const p = item as Record<string, unknown>
+            const scope = typeof p.scope === 'string' ? p.scope.trim() : ''
+            if (!scope) continue
+            parsedDecls.push({
+              scope,
+              required: scope === 'notification:send' ? false : p.required !== false,
+              default_range: normalizeDesktopDeclRange(scope, p.default_range),
+            })
+          }
+          manifestPermissions = parsedDecls
+        }
+        let manifestCapabilities: PersistedManifestCapabilities | undefined
+        if (rec.manifestCapabilities && typeof rec.manifestCapabilities === 'object' && !Array.isArray(rec.manifestCapabilities)) {
+          const cap = rec.manifestCapabilities as Record<string, unknown>
+          const aiSlots = Array.isArray(cap.aiSlots)
+            ? cap.aiSlots.filter((s): s is string => typeof s === 'string' && s.trim() !== '').map((s) => s.trim()).sort()
+            : []
+          const pipelines: PersistedPipelineSnapshot[] = []
+          if (Array.isArray(cap.pipelines)) {
+            for (const item of cap.pipelines) {
+              if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+              const p = item as Record<string, unknown>
+              const id = typeof p.id === 'string' ? p.id.trim() : ''
+              if (!id) continue
+              const triggerKinds = Array.isArray(p.triggerKinds)
+                ? p.triggerKinds.filter((s): s is string => typeof s === 'string' && s.trim() !== '').map((s) => s.trim()).sort()
+                : []
+              const stepKinds = Array.isArray(p.stepKinds)
+                ? p.stepKinds.filter((s): s is string => typeof s === 'string' && s.trim() !== '').map((s) => s.trim()).sort()
+                : []
+              const parsedTriggers = Array.isArray(p.triggers)
+                ? p.triggers
+                    .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object' && !Array.isArray(t)))
+                    .map((t) => ({
+                      kind: typeof t.kind === 'string' ? t.kind.trim() : '',
+                      sources: normalizeStringList(t.sources),
+                      ...(typeof t.cron === 'string' ? { cron: t.cron } : {}),
+                      ...(typeof t.timezone === 'string' ? { timezone: t.timezone } : {}),
+                      ...(readFinitePositiveNumber(t.debounceMinutes) !== undefined ? { debounceMinutes: readFinitePositiveNumber(t.debounceMinutes)! } : {}),
+                      ...(readFinitePositiveNumber(t.lookbackDays) !== undefined ? { lookbackDays: readFinitePositiveNumber(t.lookbackDays)! } : {}),
+                      ...(readFinitePositiveNumber(t.maxLookbackDays) !== undefined ? { maxLookbackDays: readFinitePositiveNumber(t.maxLookbackDays)! } : {}),
+                      ...(readFinitePositiveNumber(t.rangeDays) !== undefined ? { rangeDays: readFinitePositiveNumber(t.rangeDays)! } : {}),
+                      ...(readFinitePositiveNumber(t.maxRangeDays) !== undefined ? { maxRangeDays: readFinitePositiveNumber(t.maxRangeDays)! } : {}),
+                      ...(typeof t.extraCanonical === 'string' ? { extraCanonical: t.extraCanonical } : {}),
+                    }))
+                    .filter((t) => t.kind !== '')
+                : undefined
+              const parsedSteps = Array.isArray(p.steps)
+                ? p.steps
+                    .filter((st): st is Record<string, unknown> => Boolean(st && typeof st === 'object' && !Array.isArray(st)))
+                    .map((st) => ({
+                      id: typeof st.id === 'string' ? st.id.trim() : '',
+                      kind: typeof st.kind === 'string' ? st.kind.trim() : '',
+                      dependsOn: normalizeStringList(st.dependsOn),
+                      sources: normalizeStringList(st.sources),
+                      ...(typeof st.slot === 'string' ? { slot: st.slot } : {}),
+                      ...(typeof st.collection === 'string' ? { collection: st.collection } : {}),
+                      ...(typeof st.mode === 'string' ? { mode: st.mode } : {}),
+                      ...(readFinitePositiveNumber(st.lookbackDays) !== undefined ? { lookbackDays: readFinitePositiveNumber(st.lookbackDays)! } : {}),
+                      ...(readFinitePositiveNumber(st.batchSize) !== undefined ? { batchSize: readFinitePositiveNumber(st.batchSize)! } : {}),
+                      ...(readFinitePositiveNumber(st.limit) !== undefined ? { limit: readFinitePositiveNumber(st.limit)! } : {}),
+                      ...(readFinitePositiveNumber(st.topK) !== undefined ? { topK: readFinitePositiveNumber(st.topK)! } : {}),
+                      ...(typeof st.extraCanonical === 'string' ? { extraCanonical: st.extraCanonical } : {}),
+                    }))
+                    .filter((st) => st.kind !== '')
+                : undefined
+              pipelines.push({
+                id,
+                triggerKinds,
+                stepKinds,
+                ...(parsedTriggers !== undefined ? { triggers: parsedTriggers } : {}),
+                ...(parsedSteps !== undefined ? { steps: parsedSteps } : {}),
+              })
+            }
+          }
+          manifestCapabilities = {
+            aiSlots,
+            pipelines: pipelines.sort((a, b) => a.id.localeCompare(b.id)),
+            hasRoom: cap.hasRoom === true,
+          }
+        }
         this.persistedGrants.set(installationId, {
           installationId,
           extensionId,
           version,
           webSha256,
           grants,
+          ...(manifestPermissions !== undefined ? { manifestPermissions } : {}),
+          ...(manifestCapabilities !== undefined ? { manifestCapabilities } : {}),
           updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
         })
       }
@@ -1116,23 +1646,43 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
-  private restorePersistedGrants(
+  private evaluatePersistedGrants(
     installationId: string,
     extensionId: string,
     version: string,
     webSha256: string,
     normalizedPermissions: DesktopMiniAppSessionSummary['permissions'],
-  ): { grantedPermissions: DesktopMiniAppGrantInput[]; grantsConfirmed: boolean } {
-    if (normalizedPermissions.length === 0) {
-      return { grantedPermissions: [], grantsConfirmed: true }
-    }
-    if (!MINIAPP_ID_RE.test(extensionId)) {
-      return { grantedPermissions: [], grantsConfirmed: false }
-    }
+    manifestCapabilities: PersistedManifestCapabilities,
+  ): EvaluatedPersistedGrants {
     this.ensurePersistedGrantsLoaded()
-    const saved = this.persistedGrants.get(installationId)
+    const saved = MINIAPP_ID_RE.test(extensionId) ? this.persistedGrants.get(installationId) : undefined
+    if (normalizedPermissions.length === 0) {
+      const capChanges = saved && saved.extensionId === extensionId
+        ? diffManifestCapabilities(saved.manifestCapabilities, manifestCapabilities)
+        : undefined
+      if (saved && saved.extensionId === extensionId && (saved.version !== version || saved.webSha256 !== webSha256.toLowerCase())) {
+        if (capChanges) {
+          return {
+            mode: 'reconsent',
+            grantedPermissions: [],
+            grantsConfirmed: false,
+            isUpgradeReconsent: true,
+            previousVersion: saved.version,
+            permissionChanges: [],
+            capabilityChanges: capChanges,
+          }
+        }
+        return {
+          mode: 'silent_upgrade',
+          grantedPermissions: [],
+          grantsConfirmed: true,
+          previousVersion: saved.version,
+        }
+      }
+      return { mode: 'exact', grantedPermissions: [], grantsConfirmed: true }
+    }
     if (!saved || saved.extensionId !== extensionId) {
-      return { grantedPermissions: [], grantsConfirmed: false }
+      return { mode: 'none', grantedPermissions: [], grantsConfirmed: false }
     }
     const declaredScopes = new Set(normalizedPermissions.map((p) => p.scope))
     const seen = new Set<string>()
@@ -1143,6 +1693,11 @@ export class ArkmeDesktopMiniAppRuntime {
         if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) continue
         seen.add(g.scope)
         restored.push({ scope: g.scope, range: 'all' })
+        continue
+      }
+      if (g.scope === 'room:session' || g.scope === 'room:state') {
+        seen.add(g.scope)
+        restored.push({ scope: g.scope, range: 'room' })
         continue
       }
       const range = g.range === 'all'
@@ -1159,10 +1714,209 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     const allRequiredSatisfied = normalizedPermissions.every((p) => !p.required || seen.has(p.scope))
     const exactPackageMatch = saved.version === version && saved.webSha256 === webSha256.toLowerCase()
-    return {
-      grantedPermissions: restored,
-      grantsConfirmed: exactPackageMatch && allRequiredSatisfied,
+    if (exactPackageMatch && allRequiredSatisfied) {
+      return {
+        mode: 'exact',
+        grantedPermissions: restored,
+        grantsConfirmed: true,
+      }
     }
+
+    const grantedByScope = new Map(restored.map((g) => [g.scope, g]))
+    const prevDeclByScope = saved.manifestPermissions
+      ? new Map(saved.manifestPermissions.map((p) => [p.scope, p]))
+      : undefined
+    const changes: DesktopMiniAppPermissionChange[] = []
+
+    for (const perm of normalizedPermissions) {
+      const scope = perm.scope
+      const requestedRange = normalizeDesktopDeclRange(scope, perm.default_range)
+      const existingGrant = grantedByScope.get(scope)
+
+      if (prevDeclByScope !== undefined) {
+        const prevDecl = prevDeclByScope.get(scope)
+        if (!prevDecl) {
+          // Product rule: newly added optional `notification:send` starts OFF silently and uses on-demand in-app prompt.
+          if (scope === 'notification:send' && !perm.required) {
+            continue
+          }
+          changes.push({ scope, kind: 'added', newDefaultRange: requestedRange })
+          continue
+        }
+        const prevDeclRange = normalizeDesktopDeclRange(scope, prevDecl.default_range)
+        // Promoting an optional permission to required ALWAYS requires re-consent (even if currently enabled),
+        // because the user loses the ability to turn it off later.
+        if (!prevDecl.required && perm.required) {
+          changes.push({
+            scope,
+            kind: 'became_required',
+            previousDefaultRange: prevDeclRange,
+            newDefaultRange: requestedRange,
+          })
+          continue
+        }
+        if (existingGrant) {
+          const manifestWidened = isDesktopRangeExpansion(scope, prevDeclRange, requestedRange)
+          const exceedsGrant = isDesktopRangeExpansion(scope, existingGrant.range, requestedRange)
+          if (manifestWidened && exceedsGrant) {
+            changes.push({
+              scope,
+              kind: 'range_expanded',
+              previousDefaultRange: prevDeclRange,
+              newDefaultRange: requestedRange,
+            })
+          }
+          continue
+        }
+        if (perm.required) {
+          changes.push({ scope, kind: 'became_required', newDefaultRange: requestedRange })
+          continue
+        }
+        if (isDesktopRangeExpansion(scope, prevDeclRange, requestedRange)) {
+          changes.push({
+            scope,
+            kind: 'range_expanded',
+            previousDefaultRange: prevDeclRange,
+            newDefaultRange: requestedRange,
+          })
+        }
+        continue
+      }
+
+      // Legacy grants-v1.json entry without manifestPermissions: fail closed unless already covered by user's grant.
+      if (existingGrant) {
+        if (isDesktopRangeExpansion(scope, existingGrant.range, requestedRange)) {
+          changes.push({
+            scope,
+            kind: 'range_expanded',
+            previousDefaultRange: existingGrant.range,
+            newDefaultRange: requestedRange,
+          })
+        }
+        continue
+      }
+      if (scope === 'notification:send' && !perm.required) {
+        continue
+      }
+      changes.push({ scope, kind: 'added', newDefaultRange: requestedRange })
+    }
+
+    const capabilityChanges = diffManifestCapabilities(saved.manifestCapabilities, manifestCapabilities)
+
+    if (changes.length === 0 && !capabilityChanges && allRequiredSatisfied) {
+      return {
+        mode: 'silent_upgrade',
+        grantedPermissions: restored,
+        grantsConfirmed: true,
+        previousVersion: saved.version,
+      }
+    }
+    return {
+      mode: 'reconsent',
+      grantedPermissions: restored,
+      grantsConfirmed: false,
+      isUpgradeReconsent: true,
+      previousVersion: saved.version,
+      permissionChanges: changes,
+      ...(capabilityChanges ? { capabilityChanges } : {}),
+    }
+  }
+
+  private async resolvePersistedGrantsForOpen(input: {
+    installationId: string
+    extensionId: string
+    version: string
+    webSha256: string
+    shareRef?: string
+    normalizedPermissions: DesktopMiniAppSessionSummary['permissions']
+    manifestCapabilities: PersistedManifestCapabilities
+    signal?: AbortSignal
+  }): Promise<{
+    grantedPermissions: DesktopMiniAppGrantInput[]
+    grantsConfirmed: boolean
+    snapshotGrantRevision: number
+    isUpgradeReconsent?: boolean
+    previousVersion?: string
+    permissionChanges?: DesktopMiniAppPermissionChange[]
+    capabilityChanges?: DesktopMiniAppCapabilityChanges
+  }> {
+    return await this.withInstallationGrantLock(input.installationId, async () => {
+      const fresh = this.evaluatePersistedGrants(
+        input.installationId,
+        input.extensionId,
+        input.version,
+        input.webSha256,
+        input.normalizedPermissions,
+        input.manifestCapabilities,
+      )
+      if (fresh.mode !== 'silent_upgrade') {
+        return {
+          ...fresh,
+          snapshotGrantRevision: this.currentGrantRevision(input.installationId),
+        }
+      }
+      if (!MINIAPP_ID_RE.test(input.extensionId)) {
+        return {
+          grantedPermissions: fresh.grantedPermissions,
+          grantsConfirmed: true,
+          snapshotGrantRevision: this.currentGrantRevision(input.installationId),
+        }
+      }
+      const targetHash = input.webSha256.toLowerCase()
+      try {
+        await this.options.extensionPost(
+          '/api/v1/miniapps/grants/upsert',
+          {
+            installation_id: input.installationId,
+            extension_id: input.extensionId,
+            version: input.version,
+            web_sha256: targetHash,
+            grants: fresh.grantedPermissions,
+            ...(input.shareRef ? { share_ref: input.shareRef } : {}),
+          },
+          input.signal,
+        )
+      } catch {
+        // Fail closed when server grant renewal cannot complete: keep all prior settings pre-filled for explicit confirmation.
+        return {
+          grantedPermissions: fresh.grantedPermissions,
+          grantsConfirmed: false,
+          snapshotGrantRevision: this.currentGrantRevision(input.installationId),
+          isUpgradeReconsent: true,
+          ...(fresh.previousVersion ? { previousVersion: fresh.previousVersion } : {}),
+          permissionChanges: [],
+        }
+      }
+
+      const nextRevision = this.currentGrantRevision(input.installationId) + 1
+      this.grantRevisions.set(input.installationId, nextRevision)
+      this.savePersistedGrant({
+        installationId: input.installationId,
+        extensionId: input.extensionId,
+        version: input.version,
+        webSha256: targetHash,
+        grants: fresh.grantedPermissions.map((g) => ({
+          scope: g.scope,
+          range: g.range,
+          ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
+        })),
+        manifestPermissions: toPersistedPermissionDecls(input.normalizedPermissions),
+        manifestCapabilities: input.manifestCapabilities,
+        updatedAt: Date.now(),
+      })
+      this.syncSiblingSessionGrants(
+        input.installationId,
+        input.extensionId,
+        input.version,
+        targetHash,
+        fresh.grantedPermissions,
+      )
+      return {
+        grantedPermissions: fresh.grantedPermissions,
+        grantsConfirmed: true,
+        snapshotGrantRevision: nextRevision,
+      }
+    })
   }
 
   async ensureIsolatedServer(): Promise<number> {
@@ -1216,7 +1970,9 @@ export class ArkmeDesktopMiniAppRuntime {
     distDir: string
     extensionId?: string
     version?: string
+    webSha256?: string
     launchParams?: Record<string, unknown>
+    signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
     const resolvedDir = realpathSync(input.distDir)
     const manifestPath = path.join(resolvedDir, 'manifest.json')
@@ -1234,7 +1990,8 @@ export class ArkmeDesktopMiniAppRuntime {
     const userId = (await this.options.currentUserId()) ?? 0
     const extensionId = input.extensionId?.trim() ?? ''
     const version = input.version?.trim() || (typeof manifest.version === 'string' ? manifest.version : '0.1.0')
-    const webSha256 = sha256Hex(readFileSync(entryFullPath))
+    const suppliedSha256 = input.webSha256?.trim().toLowerCase() ?? ''
+    const webSha256 = SHA256_RE.test(suppliedSha256) ? suppliedSha256 : sha256Hex(readFileSync(entryFullPath))
     const installationId = extensionId ? `dsh-preview-${userId}-${extensionId}` : `dsh-local-${userId}-${randomBytes(4).toString('hex')}`
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
@@ -1244,25 +2001,28 @@ export class ArkmeDesktopMiniAppRuntime {
       const scope = String(p.scope ?? '')
       const isNotification = scope === 'notification:send'
       const fallbackRange =
-        scope === 'person:read' || isNotification
+        DESKTOP_ALL_ONLY_SCOPES.has(scope)
           ? 'all'
           : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
-        default_range: isNotification ? 'all' : String(p.default_range ?? fallbackRange),
+        default_range: DESKTOP_ALL_ONLY_SCOPES.has(scope) ? 'all' : String(p.default_range ?? fallbackRange),
         reason: String(p.reason ?? ''),
         required: isNotification ? false : p.required !== false,
       }
     })
-    const restored = this.restorePersistedGrants(
+    const manifestCapabilities = extractManifestCapabilities(manifest)
+    const restored = await this.resolvePersistedGrantsForOpen({
       installationId,
       extensionId,
       version,
       webSha256,
       normalizedPermissions,
-    )
+      manifestCapabilities,
+      ...(input.signal ? { signal: input.signal } : {}),
+    })
 
-    // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
+    // First-time open never auto-grants; reopening or permission-unchanged upgrades preserve prior grants silently.
     return this.registerSession(port, {
       sourceKind: 'local',
       extensionId,
@@ -1273,8 +2033,14 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir: resolvedDir,
       webSha256,
       installationId,
+      manifestCapabilities,
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
+      openedGrantRevision: restored.snapshotGrantRevision,
+      ...(restored.isUpgradeReconsent ? { isUpgradeReconsent: true } : {}),
+      ...(restored.previousVersion ? { previousVersion: restored.previousVersion } : {}),
+      ...(restored.permissionChanges ? { permissionChanges: restored.permissionChanges } : {}),
+      ...(restored.capabilityChanges ? { capabilityChanges: restored.capabilityChanges } : {}),
       grantedPermissions: restored.grantedPermissions,
       ...(launchParams ? { launchParams } : {}),
       permissions: normalizedPermissions,
@@ -1378,25 +2144,29 @@ export class ArkmeDesktopMiniAppRuntime {
       const scope = String(p.scope ?? '')
       const isNotification = scope === 'notification:send'
       const fallbackRange =
-        scope === 'person:read' || isNotification
+        DESKTOP_ALL_ONLY_SCOPES.has(scope)
           ? 'all'
           : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
-        default_range: isNotification ? 'all' : String(p.default_range ?? fallbackRange),
+        default_range: DESKTOP_ALL_ONLY_SCOPES.has(scope) ? 'all' : String(p.default_range ?? fallbackRange),
         reason: String(p.reason ?? ''),
         required: isNotification ? false : p.required !== false,
       }
     })
-    const restored = this.restorePersistedGrants(
+    const manifestCapabilities = extractManifestCapabilities(manifest)
+    const restored = await this.resolvePersistedGrantsForOpen({
       installationId,
       extensionId,
       version,
       webSha256,
+      ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
       normalizedPermissions,
-    )
+      manifestCapabilities,
+      ...(input.signal ? { signal: input.signal } : {}),
+    })
 
-    // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
+    // First-time open never auto-grants; reopening or permission-unchanged upgrades preserve prior grants silently.
     return this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
@@ -1407,8 +2177,14 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir: realpathSync(extractDir),
       webSha256,
       installationId,
+      manifestCapabilities,
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
+      openedGrantRevision: restored.snapshotGrantRevision,
+      ...(restored.isUpgradeReconsent ? { isUpgradeReconsent: true } : {}),
+      ...(restored.previousVersion ? { previousVersion: restored.previousVersion } : {}),
+      ...(restored.permissionChanges ? { permissionChanges: restored.permissionChanges } : {}),
+      ...(restored.capabilityChanges ? { capabilityChanges: restored.capabilityChanges } : {}),
       grantedPermissions: restored.grantedPermissions,
       ...(launchParams ? { launchParams } : {}),
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
@@ -1597,6 +2373,9 @@ export class ArkmeDesktopMiniAppRuntime {
         ) {
           throw new Error('权限已在其他窗口更新，请刷新后重试')
         }
+        if (!session.grantsConfirmed && session.openedGrantRevision !== currentRevision) {
+          throw new Error('权限已在其他窗口更新，请刷新后重试')
+        }
         const rawList = Array.isArray(input.grants) ? input.grants : []
         const seen = new Set<string>()
         for (const g of rawList) {
@@ -1642,6 +2421,11 @@ export class ArkmeDesktopMiniAppRuntime {
       }
 
       session.grantsConfirmed = true
+      session.openedGrantRevision = currentRevision + 1
+      delete session.isUpgradeReconsent
+      delete session.previousVersion
+      delete session.permissionChanges
+      delete session.capabilityChanges
       this.grantRevisions.set(session.installationId, currentRevision + 1)
       if (MINIAPP_ID_RE.test(session.extensionId)) {
         this.savePersistedGrant({
@@ -1654,6 +2438,8 @@ export class ArkmeDesktopMiniAppRuntime {
             range: g.range,
             ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
           })),
+          manifestPermissions: toPersistedPermissionDecls(session.permissions),
+          ...(session.manifestCapabilities ? { manifestCapabilities: session.manifestCapabilities } : {}),
           updatedAt: Date.now(),
         })
       }
@@ -2110,7 +2896,11 @@ export class ArkmeDesktopMiniAppRuntime {
       previewUrl: s.previewUrl,
       storageSchemaVersion: s.storageSchemaVersion,
       grantsConfirmed: s.grantsConfirmed,
-      grantRevision: this.currentGrantRevision(s.installationId),
+      grantRevision: s.grantsConfirmed ? this.currentGrantRevision(s.installationId) : s.openedGrantRevision,
+      ...(s.isUpgradeReconsent ? { isUpgradeReconsent: true } : {}),
+      ...(s.previousVersion ? { previousVersion: s.previousVersion } : {}),
+      ...(s.permissionChanges ? { permissionChanges: s.permissionChanges } : {}),
+      ...(s.capabilityChanges ? { capabilityChanges: s.capabilityChanges } : {}),
       grantedPermissions: s.grantedPermissions,
       permissions: s.permissions,
       ...(s.launchParams ? { launchParams: s.launchParams } : {}),

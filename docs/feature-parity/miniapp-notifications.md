@@ -1,6 +1,6 @@
-# 小程序开放通知能力与「通知」对话聚合（桌面端 DSH 跨端契约） v3
+# 小程序开放通知能力与「通知」对话聚合（桌面端 DSH 跨端契约） v4
 
-> 最新编辑时间：2026-11-27 12:20 (UTC-08:00)
+> 最新编辑时间：2026-11-27 21:22 (UTC-08:00)
 
 本契约记录 `arkme-dsh-plugin` 在本机 Arko 小程序创作、桌面端体验运行容器、桌面端「通知」对话聚合、公共 SDK 与 DSH 会话 Tools 中的小程序通知实现边界与避坑约定，与 iOS 端（`jotmo-frontend-ios/docs/feature-parity/miniapp-notifications.md`）及后端 5 仓保持一致。
 
@@ -33,7 +33,9 @@
 ## 4. 实测与交叉评审已踩坑清单（Gotchas）
 
 1. **权限设置单权更新 + 同安装多会话同步与冲突拦截**：权限设置抽屉与 `requestPermission` 统一走单权限原子 `toggle: { scope, enabled }`，由 Host 按 `installationId` 权威持久化授权状态串行合并并同步所有同安装活动会话，防止旧会话全量覆盖复活已撤销通知或扩大非目标权限范围；全量授权页显式展示既有 `topics` 范围、支持用户显式缩权为 `created_by_app`，并携带 `expectedGrantRevision` 防并发覆盖。
-2. **禁止重开小程序覆盖已保存的通知授权**：`ArkmeDesktopMiniAppRuntime` 复用稳定的 `dsh-preview-${userId}-${extensionId}` 作为 `installationId`，必须在本地持久保存已确认授权（`grants-v1.json`）；同版本/同包哈希重开或从通知卡片直达时自动恢复既有授权与 `grantsConfirmed=true`；版本升级需重新确认时预填历史已授权限（保留已开的 `notification:send` 与缩窄后的数据范围），避免把已有通知授权静默清零导致云端规则自动暂停。
+2. **禁止小程序小版本更新重弹授权或重置通知与数据范围设置**：`ArkmeDesktopMiniAppRuntime` 复用稳定的 `dsh-preview-${userId}-${extensionId}` 作为 `installationId`，在 `grants-v1.json` 中同步持久化 `grants` 与上一版 `manifestPermissions` 快照。更新到新版本/新包哈希时，按「新版 manifest vs 上一版 manifest」精确比对：
+   - **权限与默认范围无扩张**（含界面微调、权限缩减/删除、用户主动调窄数据范围后新版清单未再扩张、或新版仅首次新增可选 `notification:send` 保持关闭）：在安装级锁内静默调用 `/api/v1/miniapps/grants/upsert` 续期新 `(version, web_sha256)`，100% 保留上次所有已开设置（含 `notification:send` 与调窄范围）直接 `grantsConfirmed=true` 打开，避免云端定时提醒中断；续期请求失败则 fail-closed 回退确认页并保留全部旧设置。
+   - **权限新增 / 可选升必需 / 清单默认范围扩张**：才弹出「权限变更确认」页，保留全部未变设置并在变更项展示 `新增 / 升级为必需 / 范围扩大` 徽标；`arkme_miniapp_publish` 调用 `openLocal` 时透传 `result.artifact_sha256`，消除本地预览与云端打开哈希不一致导致的重复弹窗。
 3. **规则列表并发加载乱序防覆盖**：`ArkmeMiniAppPlayerModal` 拉取云端提醒规则必须携带递增 `requestSeq` 与 `AbortController` 信号并校验当前 `sessionId`，防止并发暂停/删除规则时较早返回的旧响应覆盖最新规则列表。
 4. **`sdk-types.generated.d.ts` 必须通过 `openapi-sync.ts` 同步生成**：修改 SDK 类型时须同步更新 `src/miniapps/openapi-sync.ts#generateMiniAppSDKTypesDTS()`，否则 `T-P1-13` 漂移检测单测失败；新增 `ArkmeService` 域服务与方法须同步登记到 `tests/service-architecture.test.ts`。
 

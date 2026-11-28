@@ -82,24 +82,39 @@ function formatNextFireLabel(millis: number): string {
   })
 }
 
+function formatDesktopRangeLabel(range?: string): string {
+  switch ((range ?? '').trim().toLowerCase()) {
+    case 'all': return tr('全部（不含私密）')
+    case 'topics': return tr('指定主题')
+    case 'selected_chats': return tr('指定会话')
+    case 'direct_only': return tr('仅私聊')
+    case 'group_only': return tr('仅群聊')
+    case 'room': return tr('房间内')
+    default: return tr('仅本小程序创建')
+  }
+}
+
 function buildInitialSelectedGrants(
   session: DesktopMiniAppSessionSummary,
-): Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> {
+): Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' | 'room' }> {
   const grantedByScope = new Map(session.grantedPermissions.map((g) => [g.scope, g]))
-  const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> = {}
+  const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' | 'room' }> = {}
   for (const p of session.permissions) {
     const existing = grantedByScope.get(p.scope)
     const isNotification = p.scope === 'notification:send'
-    const range: 'created_by_app' | 'topics' | 'all' =
-      isNotification || p.scope === 'person:read'
-        ? 'all'
-        : existing !== undefined
-          ? (existing.range === 'all'
-              ? 'all'
-              : existing.range === 'topics' && Array.isArray(existing.allowed_topic_uids) && existing.allowed_topic_uids.length > 0
-                ? 'topics'
-                : 'created_by_app')
-          : (p.default_range === 'all' ? 'all' : 'created_by_app')
+    const isRoom = p.scope === 'room:session' || p.scope === 'room:state'
+    const range: 'created_by_app' | 'topics' | 'all' | 'room' =
+      isRoom
+        ? 'room'
+        : isNotification || p.scope === 'person:read'
+          ? 'all'
+          : existing !== undefined
+            ? (existing.range === 'all'
+                ? 'all'
+                : existing.range === 'topics' && Array.isArray(existing.allowed_topic_uids) && existing.allowed_topic_uids.length > 0
+                  ? 'topics'
+                  : 'created_by_app')
+            : (p.default_range === 'all' ? 'all' : 'created_by_app')
     init[p.scope] = {
       enabled: existing !== undefined ? true : (session.grantsConfirmed ? false : (isNotification ? false : p.required)),
       range,
@@ -336,7 +351,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const [rulesError, setRulesError] = useState('')
   const [rulesData, setRulesData] = useState<ArkmeMiniAppNotificationRulesResult>()
   const [ruleBusyKey, setRuleBusyKey] = useState<string>()
-  const [selectedGrants, setSelectedGrants] = useState<Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }>>(
+  const [selectedGrants, setSelectedGrants] = useState<Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' | 'room' }>>(
     () => buildInitialSelectedGrants(session),
   )
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState>()
@@ -899,6 +914,9 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         .map((p) => {
           const existing = currentByScope.get(p.scope)
           const selectedRange = selectedGrants[p.scope]?.range
+          if (p.scope === 'room:session' || p.scope === 'room:state') {
+            return { scope: p.scope, range: 'room' as const }
+          }
           if (
             selectedRange === 'topics' &&
             existing?.range === 'topics' &&
@@ -992,7 +1010,47 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     }
   }
 
-  const needsConsent = !activeSession.grantsConfirmed && activeSession.permissions.length > 0
+  const capabilityChanges = activeSession.capabilityChanges
+  const hasCapabilityChanges = Boolean(
+    (capabilityChanges?.addedAISlots?.length ?? 0) > 0 ||
+    (capabilityChanges?.addedOrExpandedPipelines?.length ?? 0) > 0 ||
+    capabilityChanges?.addedRoomCapability === true,
+  )
+  const needsConsent = !activeSession.grantsConfirmed && (
+    activeSession.permissions.length > 0 ||
+    hasCapabilityChanges ||
+    activeSession.isUpgradeReconsent === true
+  )
+  const isUpgradeReconsent = activeSession.isUpgradeReconsent === true
+  const permissionChangeByScope = new Map(
+    (activeSession.permissionChanges ?? []).map((change) => [change.scope, change]),
+  )
+  const renderPermissionChangeBadge = (scope: string) => {
+    const change = permissionChangeByScope.get(scope)
+    if (!change) return null
+    const label =
+      change.kind === 'added'
+        ? tr('新增')
+        : change.kind === 'became_required'
+          ? tr('升级为必需')
+          : tr('范围扩大')
+    return (
+      <span
+        data-miniapp-perm-change={change.kind}
+        style={{
+          fontSize: 10,
+          fontWeight: 650,
+          padding: '1px 6px',
+          borderRadius: 999,
+          background: 'rgba(245, 158, 11, 0.16)',
+          color: '#b45309',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {label}
+      </span>
+    )
+  }
   const failCount = diagEntries.filter((e) => !e.ok).length
   const iframeSrc = `${activeSession.previewUrl}${activeSession.previewUrl.includes('?') ? '&' : '?'}r=${reloadSeq}`
 
@@ -1073,12 +1131,49 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
 
         {needsConsent ? (
           <>
-            <div style={styles.consentPane} data-miniapp-consent="true">
+            <div style={styles.consentPane} data-miniapp-consent="true" data-miniapp-upgrade-reconsent={isUpgradeReconsent ? 'true' : undefined}>
               <div>
-                <div style={{ fontSize: 15, fontWeight: 650, color: arkmeTheme.text }}>{tr('启动前权限确认')}</div>
-                <div style={{ fontSize: 12, color: arkmeTheme.secondary, marginTop: 4, lineHeight: '18px' }}>
-                  {tr('「{v0}」申请以下权限。小程序在独立沙箱中运行，仅能访问你明确同意的权限范围；删除和批量修改操作每次仍会弹出确认。', { v0: activeSession.name })}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ fontSize: 15, fontWeight: 650, color: arkmeTheme.text }}>
+                    {isUpgradeReconsent ? tr('权限变更确认') : tr('启动前权限确认')}
+                  </div>
+                  {isUpgradeReconsent && activeSession.previousVersion && activeSession.previousVersion !== activeSession.version && (
+                    <span style={{ fontSize: 11, fontWeight: 600, color: arkmeTheme.caption }}>
+                      v{activeSession.previousVersion} → v{activeSession.version}
+                    </span>
+                  )}
                 </div>
+                <div style={{ fontSize: 12, color: arkmeTheme.secondary, marginTop: 4, lineHeight: '18px' }}>
+                  {isUpgradeReconsent
+                    ? ((permissionChangeByScope.size > 0 || hasCapabilityChanges)
+                        ? tr('「{v0}」新版本新增或扩大了以下权限或能力，请确认后继续；你之前开启的通知与数据范围设置已全部保留。', { v0: activeSession.name })
+                        : tr('「{v0}」已更新至新版本，自动同步授权未完成，请确认后继续；你之前的设置已全部保留。', { v0: activeSession.name }))
+                    : tr('「{v0}」申请以下权限。小程序在独立沙箱中运行，仅能访问你明确同意的权限范围；删除和批量修改操作每次仍会弹出确认。', { v0: activeSession.name })}
+                </div>
+                {hasCapabilityChanges && (
+                  <div
+                    data-miniapp-capability-changes="true"
+                    style={{
+                      marginTop: 8,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'rgba(245, 158, 11, 0.12)',
+                      color: '#b45309',
+                      fontSize: 11,
+                      lineHeight: '17px',
+                    }}
+                  >
+                    {(capabilityChanges?.addedAISlots?.length ?? 0) > 0 && (
+                      <div>{tr('新增 AI 能力槽位：{v0}', { v0: capabilityChanges!.addedAISlots!.join('、') })}</div>
+                    )}
+                    {(capabilityChanges?.addedOrExpandedPipelines?.length ?? 0) > 0 && (
+                      <div>{tr('新增或扩展后台管线：{v0}', { v0: capabilityChanges!.addedOrExpandedPipelines!.join('、') })}</div>
+                    )}
+                    {capabilityChanges?.addedRoomCapability && (
+                      <div>{tr('新增多人联机房间能力')}</div>
+                    )}
+                  </div>
+                )}
               </div>
               {grantError !== '' && (
                 <div role="alert" style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(229,72,77,0.1)', color: arkmeTheme.danger, fontSize: 12 }}>
@@ -1090,6 +1185,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               )}
               {activeSession.permissions.filter((p) => p.required).map((perm) => {
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
+                const change = permissionChangeByScope.get(perm.scope)
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const state = selectedGrants[perm.scope] ?? { enabled: true, range: 'created_by_app' as const }
@@ -1100,11 +1196,20 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                       <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.text }}>
                         <input type="checkbox" checked disabled />
                         <span>{info.title}</span>
+                        {renderPermissionChangeBadge(perm.scope)}
                       </label>
                       <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('必需')}</span>
                     </div>
                     {perm.reason && (
                       <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
+                    )}
+                    {change?.kind === 'range_expanded' && (
+                      <div style={{ fontSize: 11, fontWeight: 600, color: '#b45309', paddingLeft: 22 }}>
+                        {tr('申请范围扩大：{v0} → {v1}（已保留你上次选择的范围）', {
+                          v0: formatDesktopRangeLabel(change.previousDefaultRange),
+                          v1: formatDesktopRangeLabel(change.newDefaultRange),
+                        })}
+                      </div>
                     )}
                     {supportsRangeChoice && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
@@ -1142,6 +1247,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               )}
               {activeSession.permissions.filter((p) => !p.required).map((perm) => {
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
+                const change = permissionChangeByScope.get(perm.scope)
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const state = selectedGrants[perm.scope] ?? { enabled: false, range: perm.scope === 'notification:send' ? 'all' as const : 'created_by_app' as const }
@@ -1163,11 +1269,20 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                           }}
                         />
                         <span>{info.title}</span>
+                        {renderPermissionChangeBadge(perm.scope)}
                       </label>
                       <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('可选')}</span>
                     </div>
                     {perm.reason && (
                       <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
+                    )}
+                    {change?.kind === 'range_expanded' && (
+                      <div style={{ fontSize: 11, fontWeight: 600, color: '#b45309', paddingLeft: 22 }}>
+                        {tr('申请范围扩大：{v0} → {v1}', {
+                          v0: formatDesktopRangeLabel(change.previousDefaultRange),
+                          v1: formatDesktopRangeLabel(change.newDefaultRange),
+                        })}
+                      </div>
                     )}
                     {info.disclosure && (
                       <div style={{ fontSize: 11, color: arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
@@ -1225,7 +1340,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                   font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
                 }}
               >
-                {grantBusy ? tr('授权中…') : tr('同意授权并启动')}
+                {grantBusy ? tr('授权中…') : (isUpgradeReconsent ? tr('确认更新并启动') : tr('同意授权并启动'))}
               </button>
             </div>
           </>

@@ -1086,29 +1086,718 @@ describe('Desktop Notification Center MiniApp aggregation & Player Modal rules U
       expect(afterRestart.grantsConfirmed).toBe(true)
       expect(afterRestart.grantedPermissions.some((g) => g.scope === 'notification:send')).toBe(true)
 
-      // 4. Version upgrade requires re-confirming grants, while pre-populating prior notification:send & narrowed range
+      // 4. Permission-unchanged version upgrade (even with UI HTML change & user-narrowed record:read)
+      //    silently renews server grants and opens directly WITHOUT re-prompting, keeping notification:send ON!
+      writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head></head><body>OK v1.0.1 tweaked UI</body></html>')
+      const upsertCountBeforeUpgrade = extensionPost.mock.calls.filter(([p]) => p === '/api/v1/miniapps/grants/upsert').length
       const upgraded = await runtime2.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.1' })
-      expect(upgraded.grantsConfirmed).toBe(false)
+      expect(upgraded.grantsConfirmed).toBe(true)
+      expect(upgraded.isUpgradeReconsent).toBeUndefined()
       expect(upgraded.grantedPermissions).toEqual([
         { scope: 'storage:private', range: 'created_by_app' },
         { scope: 'record:read', range: 'created_by_app' },
         { scope: 'notification:send', range: 'all' },
       ])
-      await act(async () => { root.render(<ArkmeMiniAppPlayerModal session={upgraded} onClose={vi.fn()} />) })
-      const optCheckbox = document.querySelector<HTMLInputElement>('[data-miniapp-optional-scope="notification:send"]')!
-      expect(optCheckbox.checked).toBe(true)
-
-      // 5. Explicitly turning notification:send OFF persists removal across future reopens
-      await runtime2.confirmGrants({
-        sessionId: upgraded.sessionId,
+      const upsertCallsAfterUpgrade = extensionPost.mock.calls.filter(([p]) => p === '/api/v1/miniapps/grants/upsert')
+      expect(upsertCallsAfterUpgrade.length).toBe(upsertCountBeforeUpgrade + 1)
+      expect(upsertCallsAfterUpgrade.at(-1)?.[1]).toMatchObject({
+        extension_id: VALID_EXT_ID,
+        version: '1.0.1',
         grants: [
           { scope: 'storage:private', range: 'created_by_app' },
           { scope: 'record:read', range: 'created_by_app' },
+          { scope: 'notification:send', range: 'all' },
         ],
       })
-      const afterRevoke = await runtime2.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.1' })
+
+      // 5. Permission-expanding upgrade (adds new required ai:complete) MUST require re-consent,
+      //    show change badge, and STILL preserve prior notification:send ON + narrowed record:read!
+      writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name: '喝水提醒 Pro',
+        version: '1.0.2',
+        min_bridge_version: '1.0.0',
+        description: '定时喝水提醒',
+        entry: 'index.html',
+        icon: 'icon.png',
+        storage: { schema_version: 1 },
+        permissions: [
+          { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '保存打卡记录' },
+          { scope: 'record:read', required: true, default_range: 'all', reason: '读取记录' },
+          { scope: 'ai:complete', required: true, default_range: 'created_by_app', reason: '新增智能饮水建议' },
+          { scope: 'notification:send', required: false, default_range: 'all', reason: '定时提醒喝水' },
+        ],
+        allowed_external_urls: [],
+      }))
+      const expanded = await runtime2.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.2' })
+      expect(expanded.grantsConfirmed).toBe(false)
+      expect(expanded.isUpgradeReconsent).toBe(true)
+      expect(expanded.previousVersion).toBe('1.0.1')
+      expect(expanded.permissionChanges).toEqual([
+        { scope: 'ai:complete', kind: 'added', newDefaultRange: 'created_by_app' },
+      ])
+      expect(expanded.grantedPermissions).toEqual([
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'record:read', range: 'created_by_app' },
+        { scope: 'notification:send', range: 'all' },
+      ])
+      await act(async () => { root.render(<ArkmeMiniAppPlayerModal session={expanded} onClose={vi.fn()} />) })
+      expect(document.querySelector('[data-miniapp-upgrade-reconsent="true"]')).not.toBeNull()
+      expect(document.querySelector('[data-miniapp-perm-change="added"]')?.textContent).toContain('新增')
+      const optCheckbox = document.querySelector<HTMLInputElement>('[data-miniapp-optional-scope="notification:send"]')!
+      expect(optCheckbox.checked).toBe(true)
+      const rangeSelect = document.querySelector<HTMLSelectElement>('[data-miniapp-range-scope="record:read"]')!
+      expect(rangeSelect.value).toBe('created_by_app')
+
+      // 6. Explicitly turning notification:send OFF persists removal across future reopens AND future silent upgrades
+      await runtime2.confirmGrants({
+        sessionId: expanded.sessionId,
+        grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'record:read', range: 'created_by_app' },
+          { scope: 'ai:complete', range: 'created_by_app' },
+        ],
+      })
+      const afterRevoke = await runtime2.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.3' })
       expect(afterRevoke.grantsConfirmed).toBe(true)
       expect(afterRevoke.grantedPermissions.some((g) => g.scope === 'notification:send')).toBe(false)
+    } finally {
+      for (const rt of runtimes) await rt.close()
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(cacheDir, { recursive: true, force: true })
+    }
+  })
+
+  it('seamless upgrade edge cases: newly added optional notification stays OFF silently, range expansion triggers re-consent, upsert failure fails closed, legacy v3.0.86 cache migrates, and supplied webSha256 matches cloud', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'arkme-mp-seamless-edges-'))
+    const cacheDir = mkdtempSync(path.join(os.tmpdir(), 'arkme-mp-seamless-edges-cache-'))
+    const runtimes: ArkmeDesktopMiniAppRuntime[] = []
+    try {
+      writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head></head><body>v1</body></html>')
+      writeFileSync(path.join(dir, 'icon.png'), Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
+      const writeManifest = (version: string, permissions: Array<Record<string, unknown>>) => {
+        writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 1,
+          name: '习惯打卡',
+          version,
+          min_bridge_version: '1.0.0',
+          description: '打卡',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions,
+          allowed_external_urls: [],
+        }))
+      }
+
+      let failNextUpsert = false
+      const extensionPost = vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
+        if (endpoint === '/api/v1/miniapps/grants/upsert' && failNextUpsert) {
+          failNextUpsert = false
+          throw new Error('network offline')
+        }
+        return { ok: true, body }
+      })
+      const runtime = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: extensionPost as never,
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 742,
+        webPort: 34567,
+        cacheDirectory: cacheDir,
+      })
+      runtimes.push(runtime)
+
+      // A. v1.0.0 has storage:private + arrangement:read(created_by_app)
+      writeManifest('1.0.0', [
+        { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '本地数据' },
+        { scope: 'arrangement:read', required: true, default_range: 'created_by_app', reason: '读取安排' },
+      ])
+      const zipShaV1 = 'a'.repeat(64)
+      const s1 = await runtime.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.0', webSha256: zipShaV1 })
+      expect(s1.grantsConfirmed).toBe(false)
+      await runtime.confirmGrants({
+        sessionId: s1.sessionId,
+        grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'arrangement:read', range: 'created_by_app' },
+        ],
+      })
+
+      // B. v1.0.1 adds optional notification:send ONLY -> silent upgrade, keeps notification:send OFF!
+      writeManifest('1.0.1', [
+        { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '本地数据' },
+        { scope: 'arrangement:read', required: true, default_range: 'created_by_app', reason: '读取安排' },
+        { scope: 'notification:send', required: false, default_range: 'all', reason: '按需开启提醒' },
+      ])
+      const zipShaV101 = 'b'.repeat(64)
+      const s2 = await runtime.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.1', webSha256: zipShaV101 })
+      expect(s2.grantsConfirmed).toBe(true)
+      expect(s2.grantedPermissions.map((g) => g.scope)).toEqual(['storage:private', 'arrangement:read'])
+
+      // C. v1.0.2 widens arrangement:read default_range created_by_app -> all -> MUST re-consent with range_expanded!
+      writeManifest('1.0.2', [
+        { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '本地数据' },
+        { scope: 'arrangement:read', required: true, default_range: 'all', reason: '读取全部安排' },
+        { scope: 'notification:send', required: false, default_range: 'all', reason: '按需开启提醒' },
+      ])
+      const s3 = await runtime.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.2', webSha256: 'c'.repeat(64) })
+      expect(s3.grantsConfirmed).toBe(false)
+      expect(s3.isUpgradeReconsent).toBe(true)
+      expect(s3.permissionChanges).toEqual([
+        {
+          scope: 'arrangement:read',
+          kind: 'range_expanded',
+          previousDefaultRange: 'created_by_app',
+          newDefaultRange: 'all',
+        },
+      ])
+      // Confirm keeping narrowed created_by_app & enabling notification:send
+      await runtime.confirmGrants({
+        sessionId: s3.sessionId,
+        grants: [
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'arrangement:read', range: 'created_by_app' },
+          { scope: 'notification:send', range: 'all' },
+        ],
+      })
+
+      // D. v1.0.3 keeps manifest identical (default_range: all) while user kept narrowed created_by_app,
+      //    but server upsert fails -> MUST fail closed (grantsConfirmed=false) while preserving all settings!
+      failNextUpsert = true
+      const s4Failed = await runtime.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.3', webSha256: 'd'.repeat(64) })
+      expect(s4Failed.grantsConfirmed).toBe(false)
+      expect(s4Failed.isUpgradeReconsent).toBe(true)
+      expect(s4Failed.grantedPermissions).toEqual([
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'arrangement:read', range: 'created_by_app' },
+        { scope: 'notification:send', range: 'all' },
+      ])
+
+      // Retry when network recovers -> silently succeeds & opens directly!
+      const s4Ok = await runtime.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.3', webSha256: 'd'.repeat(64) })
+      expect(s4Ok.grantsConfirmed).toBe(true)
+      expect(s4Ok.grantedPermissions).toEqual([
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'arrangement:read', range: 'created_by_app' },
+        { scope: 'notification:send', range: 'all' },
+      ])
+
+      // E. Legacy v3.0.86 grants-v1.json (no manifestPermissions field) migrates seamlessly when existing grants cover new manifest
+      const legacyCacheDir = mkdtempSync(path.join(os.tmpdir(), 'arkme-mp-legacy-cache-'))
+      try {
+        writeFileSync(path.join(legacyCacheDir, 'grants-v1.json'), JSON.stringify({
+          schemaVersion: 1,
+          entries: {
+            [`dsh-preview-742-${VALID_EXT_ID}`]: {
+              installationId: `dsh-preview-742-${VALID_EXT_ID}`,
+              extensionId: VALID_EXT_ID,
+              version: '1.0.0',
+              webSha256: '1'.repeat(64),
+              grants: [
+                { scope: 'storage:private', range: 'created_by_app' },
+                { scope: 'notification:send', range: 'all' },
+              ],
+              updatedAt: 1795800000000,
+            },
+          },
+        }))
+        writeManifest('1.0.1', [
+          { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '本地数据' },
+          { scope: 'notification:send', required: false, default_range: 'all', reason: '按需开启提醒' },
+        ])
+        const legacyRuntime = new ArkmeDesktopMiniAppRuntime({
+          extensionPost: extensionPost as never,
+          runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+          currentUserId: async () => 742,
+          webPort: 34567,
+          cacheDirectory: legacyCacheDir,
+        })
+        runtimes.push(legacyRuntime)
+        const migrated = await legacyRuntime.openLocal({ distDir: dir, extensionId: VALID_EXT_ID, version: '1.0.1', webSha256: '2'.repeat(64) })
+        expect(migrated.grantsConfirmed).toBe(true)
+        expect(migrated.grantedPermissions).toEqual([
+          { scope: 'storage:private', range: 'created_by_app' },
+          { scope: 'notification:send', range: 'all' },
+        ])
+      } finally {
+        rmSync(legacyCacheDir, { recursive: true, force: true })
+      }
+
+      // F. Manifest v2 AI slot / pipeline / room capability expansion triggers re-consent while keeping prior settings
+      const capDir = mkdtempSync(path.join(os.tmpdir(), 'arkme-mp-cap-diff-'))
+      const capCacheDir = mkdtempSync(path.join(os.tmpdir(), 'arkme-mp-cap-cache-'))
+      try {
+        writeFileSync(path.join(capDir, 'index.html'), '<!doctype html><html><head></head><body>cap</body></html>')
+        writeFileSync(path.join(capDir, 'icon.png'), Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.0.0',
+          min_bridge_version: '1.0.0',
+          description: 'v1',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+            { scope: 'notification:send', required: false, default_range: 'all', reason: '提醒' },
+          ],
+          ai: { required_slots: ['text.fast'] },
+          pipelines: [{
+            id: 'daily_digest',
+            name: '每日摘要',
+            triggers: [{ type: 'manual_backfill' }],
+            steps: [{ id: 's1', kind: 'llm_extract' }],
+          }],
+          allowed_external_urls: [],
+        }))
+        const capRt = new ArkmeDesktopMiniAppRuntime({
+          extensionPost: extensionPost as never,
+          runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+          currentUserId: async () => 742,
+          webPort: 34567,
+          cacheDirectory: capCacheDir,
+        })
+        runtimes.push(capRt)
+        const c1 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.0.0', webSha256: '3'.repeat(64) })
+        await capRt.confirmGrants({
+          sessionId: c1.sessionId,
+          grants: [
+            { scope: 'ai:complete', range: 'all' },
+            { scope: 'notification:send', range: 'all' },
+          ],
+        })
+        // Description/UI tweak with same AI slots & pipeline kinds -> silent upgrade!
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.0.1',
+          min_bridge_version: '1.0.0',
+          description: 'v1.0.1 UI polish',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+            { scope: 'notification:send', required: false, default_range: 'all', reason: '提醒' },
+          ],
+          ai: { required_slots: ['text.fast'] },
+          pipelines: [{
+            id: 'daily_digest',
+            name: '每日摘要优化版',
+            triggers: [{ type: 'manual_backfill' }],
+            steps: [{ id: 's1', kind: 'llm_extract' }],
+          }],
+          allowed_external_urls: [],
+        }))
+        const c2 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.0.1', webSha256: '4'.repeat(64) })
+        expect(c2.grantsConfirmed).toBe(true)
+        expect(c2.grantedPermissions.some((g) => g.scope === 'notification:send')).toBe(true)
+
+        // Adding new AI slot + schedule trigger + notify step + room -> MUST trigger re-consent!
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.1.0',
+          min_bridge_version: '1.0.0',
+          description: 'v1.1.0 capability expansion',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+            { scope: 'notification:send', required: false, default_range: 'all', reason: '提醒' },
+          ],
+          ai: { required_slots: ['text.fast'], optional_slots: ['image.gen'] },
+          pipelines: [{
+            id: 'daily_digest',
+            name: '每日摘要优化版',
+            triggers: [{ type: 'manual_backfill' }, { type: 'schedule' }],
+            steps: [{ id: 's1', kind: 'llm_extract' }, { id: 's2', kind: 'notify' }],
+          }],
+          room: { min_seats: 2, max_seats: 4 },
+          allowed_external_urls: [],
+        }))
+        const c3 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.1.0', webSha256: '5'.repeat(64) })
+        expect(c3.grantsConfirmed).toBe(false)
+        expect(c3.isUpgradeReconsent).toBe(true)
+        expect(c3.capabilityChanges).toEqual({
+          addedAISlots: ['image.gen'],
+          addedOrExpandedPipelines: ['daily_digest'],
+          addedRoomCapability: true,
+        })
+        expect(c3.grantedPermissions.some((g) => g.scope === 'notification:send')).toBe(true)
+
+        // G. Codex R1-F2 regression: same pipeline ID, trigger type, and step kind, but widening fetch_source.sources
+        //    or shortening debounce or changing cron or adding a 2nd step MUST require re-consent!
+        await capRt.confirmGrants({
+          sessionId: c3.sessionId,
+          grants: [
+            { scope: 'ai:complete', range: 'all' },
+            { scope: 'notification:send', range: 'all' },
+          ],
+        })
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.1.1',
+          min_bridge_version: '1.0.0',
+          description: 'v1.1.1 same kinds but expanded sources & cron',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+            { scope: 'notification:send', required: false, default_range: 'all', reason: '提醒' },
+          ],
+          ai: { required_slots: ['text.fast'], optional_slots: ['image.gen'] },
+          pipelines: [{
+            id: 'daily_digest',
+            name: '每日摘要优化版',
+            triggers: [{ type: 'manual_backfill' }, { type: 'schedule', cron: '0 8 * * *' }],
+            steps: [
+              { id: 's1', kind: 'llm_extract', sources: ['record', 'recording'] },
+              { id: 's2', kind: 'notify' },
+            ],
+          }],
+          room: { min_seats: 2, max_seats: 4 },
+          allowed_external_urls: [],
+        }))
+        const c4 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.1.1', webSha256: '6'.repeat(64) })
+        expect(c4.grantsConfirmed).toBe(false)
+        expect(c4.capabilityChanges?.addedOrExpandedPipelines).toEqual(['daily_digest'])
+
+        // G2. Removing or zeroing numeric upper-bound caps (top_k: 1 -> omitted / 0) MUST require re-consent!
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.1.2',
+          min_bridge_version: '1.0.0',
+          description: 'v1.1.2 explicit top_k',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+          ],
+          ai: { required_slots: ['text.fast'] },
+          pipelines: [{
+            id: 'recall_pipe',
+            name: '召回',
+            triggers: [{ type: 'manual_backfill' }],
+            steps: [{ id: 'r1', kind: 'semantic_recall', top_k: 1, limit: 5 }],
+          }],
+          allowed_external_urls: [],
+        }))
+        const c5 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.1.2', webSha256: '61'.repeat(32) })
+        await capRt.confirmGrants({ sessionId: c5.sessionId, grants: [{ scope: 'ai:complete', range: 'all' }] })
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.1.3',
+          min_bridge_version: '1.0.0',
+          description: 'v1.1.3 omitted top_k falls back to server default',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+          ],
+          ai: { required_slots: ['text.fast'] },
+          pipelines: [{
+            id: 'recall_pipe',
+            name: '召回',
+            triggers: [{ type: 'manual_backfill' }],
+            steps: [{ id: 'r1', kind: 'semantic_recall', limit: 5 }],
+          }],
+          allowed_external_urls: [],
+        }))
+        const c6 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.1.3', webSha256: '62'.repeat(32) })
+        expect(c6.grantsConfirmed).toBe(false)
+        expect(c6.capabilityChanges?.addedOrExpandedPipelines).toEqual(['recall_pipe'])
+
+        // G3. on_data_change wildcard sources (specific -> omitted/empty) & default debounce (omitted/0 == 15 -> 5)
+        //     MUST require re-consent, while omitted -> 15 (server normalized) stays silent!
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.1.4',
+          min_bridge_version: '1.0.0',
+          description: 'v1.1.4 specific sources + default debounce',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+          ],
+          ai: { required_slots: ['text.fast'] },
+          pipelines: [{
+            id: 'inc_pipe',
+            name: '增量',
+            triggers: [{ type: 'on_data_change', sources: ['record'] }],
+            steps: [{ id: 's1', kind: 'notify' }],
+          }],
+          allowed_external_urls: [],
+        }))
+        const c7 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.1.4', webSha256: '63'.repeat(32) })
+        await capRt.confirmGrants({ sessionId: c7.sessionId, grants: [{ scope: 'ai:complete', range: 'all' }] })
+        // Omitted debounce -> explicit 15 (same effective default) -> SILENT!
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.1.5',
+          min_bridge_version: '1.0.0',
+          description: 'v1.1.5 explicit 15 debounce',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+          ],
+          ai: { required_slots: ['text.fast'] },
+          pipelines: [{
+            id: 'inc_pipe',
+            name: '增量',
+            triggers: [{ type: 'on_data_change', sources: ['record'], debounce_minutes: 15 }],
+            steps: [{ id: 's1', kind: 'notify' }],
+          }],
+          allowed_external_urls: [],
+        }))
+        const c8 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.1.5', webSha256: '64'.repeat(32) })
+        expect(c8.grantsConfirmed).toBe(true)
+        // Specific sources ["record"] -> omitted wildcard sources -> MUST require re-consent!
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.1.6',
+          min_bridge_version: '1.0.0',
+          description: 'v1.1.6 wildcard sources',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+          ],
+          ai: { required_slots: ['text.fast'] },
+          pipelines: [{
+            id: 'inc_pipe',
+            name: '增量',
+            triggers: [{ type: 'on_data_change', debounce_minutes: 15 }],
+            steps: [{ id: 's1', kind: 'notify' }],
+          }],
+          allowed_external_urls: [],
+        }))
+        const c9 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.1.6', webSha256: '65'.repeat(32) })
+        expect(c9.grantsConfirmed).toBe(false)
+        expect(c9.capabilityChanges?.addedOrExpandedPipelines).toEqual(['inc_pipe'])
+        // Default 15 -> 5 min debounce -> MUST require re-consent!
+        writeFileSync(path.join(capDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 2,
+          name: 'AI管线测试',
+          version: '1.1.7',
+          min_bridge_version: '1.0.0',
+          description: 'v1.1.7 shortened debounce 5',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'ai:complete', required: true, default_range: 'all', reason: 'AI' },
+          ],
+          ai: { required_slots: ['text.fast'] },
+          pipelines: [{
+            id: 'inc_pipe',
+            name: '增量',
+            triggers: [{ type: 'on_data_change', sources: ['record'], debounce_minutes: 5 }],
+            steps: [{ id: 's1', kind: 'notify' }],
+          }],
+          allowed_external_urls: [],
+        }))
+        const c10 = await capRt.openLocal({ distDir: capDir, extensionId: VALID_EXT_ID, version: '1.1.7', webSha256: '66'.repeat(32) })
+        expect(c10.grantsConfirmed).toBe(false)
+        expect(c10.capabilityChanges?.addedOrExpandedPipelines).toEqual(['inc_pipe'])
+      } finally {
+        rmSync(capDir, { recursive: true, force: true })
+        rmSync(capCacheDir, { recursive: true, force: true })
+      }
+
+      // H. Codex R1-F1 + R1-F3 + stale cross-window consent regressions:
+      //    (1) Already-enabled optional permission promoted to required MUST trigger became_required re-consent;
+      //    (2) Shrinking permissions to [] when silent upsert fails MUST still render consent/retry UI and accept retry;
+      //    (3) Stale unconfirmed consent session cannot resurrect a grant revoked in another window even without expectedGrantRevision.
+      const edgeDir = mkdtempSync(path.join(os.tmpdir(), 'arkme-mp-r1-fixes-'))
+      const edgeCacheDir = mkdtempSync(path.join(os.tmpdir(), 'arkme-mp-r1-fixes-cache-'))
+      try {
+        writeFileSync(path.join(edgeDir, 'index.html'), '<!doctype html><html><head></head><body>edge</body></html>')
+        writeFileSync(path.join(edgeDir, 'icon.png'), Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
+        writeFileSync(path.join(edgeDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 1,
+          name: '升级边界测试',
+          version: '1.0.0',
+          min_bridge_version: '1.0.0',
+          description: 'v1',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存档' },
+            { scope: 'record:read', required: false, default_range: 'created_by_app', reason: '可选读快记' },
+            { scope: 'notification:send', required: false, default_range: 'all', reason: '提醒' },
+          ],
+          allowed_external_urls: [],
+        }))
+        const edgeRt = new ArkmeDesktopMiniAppRuntime({
+          extensionPost: extensionPost as never,
+          runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+          currentUserId: async () => 742,
+          webPort: 34567,
+          cacheDirectory: edgeCacheDir,
+        })
+        runtimes.push(edgeRt)
+        const e1 = await edgeRt.openLocal({ distDir: edgeDir, extensionId: VALID_EXT_ID, version: '1.0.0', webSha256: '7'.repeat(64) })
+        await edgeRt.confirmGrants({
+          sessionId: e1.sessionId,
+          grants: [
+            { scope: 'storage:private', range: 'created_by_app' },
+            { scope: 'record:read', range: 'created_by_app' },
+            { scope: 'notification:send', range: 'all' },
+          ],
+        })
+
+        // (1) Promote already-enabled optional record:read -> required: true
+        writeFileSync(path.join(edgeDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 1,
+          name: '升级边界测试',
+          version: '1.0.1',
+          min_bridge_version: '1.0.0',
+          description: 'v1.0.1',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [
+            { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存档' },
+            { scope: 'record:read', required: true, default_range: 'created_by_app', reason: '现在为必需' },
+            { scope: 'notification:send', required: false, default_range: 'all', reason: '提醒' },
+          ],
+          allowed_external_urls: [],
+        }))
+        const promoted = await edgeRt.openLocal({ distDir: edgeDir, extensionId: VALID_EXT_ID, version: '1.0.1', webSha256: '8'.repeat(64) })
+        expect(promoted.grantsConfirmed).toBe(false)
+        expect(promoted.isUpgradeReconsent).toBe(true)
+        expect(promoted.permissionChanges).toEqual([
+          { scope: 'record:read', kind: 'became_required', previousDefaultRange: 'created_by_app', newDefaultRange: 'created_by_app' },
+        ])
+
+        // (3) While `promoted` consent screen is open, Window A (e1) revokes notification:send -> stale `promoted` cannot confirm
+        //     either WITH expectedGrantRevision OR WITHOUT expectedGrantRevision!
+        const promotedRevisionBeforeRevoke = promoted.grantRevision!
+        await edgeRt.confirmGrants({ sessionId: e1.sessionId, toggle: { scope: 'notification:send', enabled: false } })
+        await expect(edgeRt.confirmGrants({
+          sessionId: promoted.sessionId,
+          expectedGrantRevision: promotedRevisionBeforeRevoke,
+          grants: [
+            { scope: 'storage:private', range: 'created_by_app' },
+            { scope: 'record:read', range: 'created_by_app' },
+            { scope: 'notification:send', range: 'all' },
+          ],
+        })).rejects.toThrow('权限已在其他窗口更新')
+        await expect(edgeRt.confirmGrants({
+          sessionId: promoted.sessionId,
+          grants: [
+            { scope: 'storage:private', range: 'created_by_app' },
+            { scope: 'record:read', range: 'created_by_app' },
+            { scope: 'notification:send', range: 'all' },
+          ],
+        })).rejects.toThrow('权限已在其他窗口更新')
+
+        // (3b) Codex R2-F1 concurrency regression: if a revoke interleaves while openLocal is awaiting
+        //      (between grant snapshot evaluation and registerSession), snapshotGrantRevision MUST match the
+        //      pre-revoke snapshot so BOTH expectedGrantRevision and omitted-revision submissions are rejected!
+        await edgeRt.confirmGrants({ sessionId: e1.sessionId, toggle: { scope: 'notification:send', enabled: true } })
+        let releaseRevoke!: () => void
+        const revokeGate = new Promise<void>((resolve) => { releaseRevoke = resolve })
+        const origRegister = (edgeRt as unknown as { registerSession: (...args: unknown[]) => unknown }).registerSession.bind(edgeRt)
+        let intercepted = false
+        ;(edgeRt as unknown as { registerSession: (...args: unknown[]) => unknown }).registerSession = (...args: unknown[]) => {
+          if (!intercepted) {
+            intercepted = true
+            releaseRevoke()
+          }
+          return origRegister(...args)
+        }
+        const concurrentRevoke = revokeGate.then(async () => {
+          await edgeRt.confirmGrants({ sessionId: e1.sessionId, toggle: { scope: 'notification:send', enabled: false } })
+        })
+        const racedPromoted = await edgeRt.openLocal({ distDir: edgeDir, extensionId: VALID_EXT_ID, version: '1.0.1', webSha256: '8'.repeat(64) })
+        await concurrentRevoke
+        await expect(edgeRt.confirmGrants({
+          sessionId: racedPromoted.sessionId,
+          expectedGrantRevision: racedPromoted.grantRevision!,
+          grants: [
+            { scope: 'storage:private', range: 'created_by_app' },
+            { scope: 'record:read', range: 'created_by_app' },
+            { scope: 'notification:send', range: 'all' },
+          ],
+        })).rejects.toThrow('权限已在其他窗口更新')
+        await expect(edgeRt.confirmGrants({
+          sessionId: racedPromoted.sessionId,
+          grants: [
+            { scope: 'storage:private', range: 'created_by_app' },
+            { scope: 'record:read', range: 'created_by_app' },
+            { scope: 'notification:send', range: 'all' },
+          ],
+        })).rejects.toThrow('权限已在其他窗口更新')
+
+        // Re-open 1.0.1 fresh: notification:send stays OFF; confirm cleanly
+        const promotedFresh = await edgeRt.openLocal({ distDir: edgeDir, extensionId: VALID_EXT_ID, version: '1.0.1', webSha256: '8'.repeat(64) })
+        expect(promotedFresh.grantedPermissions.some((g) => g.scope === 'notification:send')).toBe(false)
+        await edgeRt.confirmGrants({
+          sessionId: promotedFresh.sessionId,
+          grants: [
+            { scope: 'storage:private', range: 'created_by_app' },
+            { scope: 'record:read', range: 'created_by_app' },
+          ],
+        })
+
+        // (2) Shrink to 0 permissions when upsert fails -> fail-closed consent/retry screen MUST render even with permissions=[]!
+        writeFileSync(path.join(edgeDir, 'manifest.json'), JSON.stringify({
+          format: 'arkme-miniapp',
+          format_version: 1,
+          name: '升级边界测试',
+          version: '1.0.2',
+          min_bridge_version: '1.0.0',
+          description: 'zero permissions',
+          entry: 'index.html',
+          icon: 'icon.png',
+          storage: { schema_version: 1 },
+          permissions: [],
+          allowed_external_urls: [],
+        }))
+        failNextUpsert = true
+        const zeroFailed = await edgeRt.openLocal({ distDir: edgeDir, extensionId: VALID_EXT_ID, version: '1.0.2', webSha256: '9'.repeat(64) })
+        expect(zeroFailed.grantsConfirmed).toBe(false)
+        expect(zeroFailed.isUpgradeReconsent).toBe(true)
+        expect(zeroFailed.permissions).toEqual([])
+        await act(async () => { root.render(<ArkmeMiniAppPlayerModal session={zeroFailed} onClose={vi.fn()} />) })
+        expect(document.querySelector('[data-miniapp-consent="true"]')).not.toBeNull()
+        expect(document.querySelector('[data-miniapp-consent-approve="true"]')).not.toBeNull()
+      } finally {
+        rmSync(edgeDir, { recursive: true, force: true })
+        rmSync(edgeCacheDir, { recursive: true, force: true })
+      }
     } finally {
       for (const rt of runtimes) await rt.close()
       rmSync(dir, { recursive: true, force: true })

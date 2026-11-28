@@ -372,6 +372,8 @@ export function registerArkmeMiniAppTools(
             distDir: targetDir,
             extensionId: result.extension_id,
             version: result.version,
+            webSha256: result.artifact_sha256,
+            ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
           })
           desktopPreview = { session_id: session.sessionId }
         } catch {
