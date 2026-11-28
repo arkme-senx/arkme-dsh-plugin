@@ -1,6 +1,6 @@
-# Arko 个人行为账本自动采集（桌面端 DSH 跨端契约） v7
+# Arko 个人行为账本自动采集（桌面端 DSH 跨端契约） v8
 
-> 最新编辑时间：2026-11-28 04:17 (UTC-08:00)
+> 最新编辑时间：2026-11-28 07:17 (UTC-08:00)
 
 本契约记录 `arkme-dsh-plugin` 在 Phase 1 对「个人行为账本（Personal Activity Ledger）」客户端自动上报的实现口径、接口结构与避坑红线，与 `jotmo-memory-core` (`internal/activityledger`) 及 iOS 端保持一致。
 
@@ -65,3 +65,6 @@
 - 详细证据与未完成的 iOS 真机门禁：`jotmo-meta/openspec/changes/c20261128-arko-activity-ledger/validation.md`。
 
 - 2026-11-28 集成 dev `dbfddc75` 原生 UI 与 Linux 凭据隔离修复；冲突仅 INDEX 时间。保留 iframe 私有资产 origin/CSP、原生 UI fallback、返回/刷新 opt-in 与本契约的每次挂载独立visit ID、唯一close、持久化ACK/账号栅栏。不得因播放器控件更新把预览/详情计为使用；会话结束必须仍关联原挂载。
+
+- 最终联合基线 `8cdf75c6`：类型检查、完整bundle与存储worker检查通过；14个相关文件119 passed / 1原有skip。严格optional属性检查要求先把 `ownerUserId ?? activeUserId` 保存到局部常量后收窄，不能把可选undefined写入队列；同步归属语义不变。
+- 同一TEST38673、固定3197/ledger-acceptance profile，重启新源码后在内置浏览器实点发现→详情→运行→关闭，两次真实iframe截图已目视。新增2open/2close、53,355+8,032=61,387ms；独立session、open=0、唯一close均服务端回读，Arko run `ec2c1b5c…` 精确时间与汇总一致。原Chrome首轮4事件/735ms检查点另存，不把包准备计为使用。
