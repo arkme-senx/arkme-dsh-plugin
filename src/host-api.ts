@@ -81,7 +81,8 @@ const MAX_MESSAGE_WITHDRAWAL_REF_CHARS = 4_096
 const MAX_RELATED_QUICK_NOTE_REQUEST_BYTES = MAX_MESSAGE_ACTION_REF_CHARS + (64 * 1024)
 const MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES = 10 * 1024 * 1024
 const MAX_NATIVE_REQUEST_BYTES = 64 * 1024 * 1024
-const MAX_REQUEST_BYTES = MAX_NATIVE_REQUEST_BYTES
+export const MAX_HOST_API_REQUEST_BYTES = MAX_NATIVE_REQUEST_BYTES
+const MAX_REQUEST_BYTES = MAX_HOST_API_REQUEST_BYTES
 
 function modelHubPayload<T>(params: Record<string, unknown>): T {
   if (params.input !== undefined && params.input !== null && typeof params.input === 'object' && !Array.isArray(params.input)) {
@@ -1167,6 +1168,14 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         if (!options.localRecorder) throw new ArkmePluginError('local-recorder-unavailable', '请升级桌面端以使用本地设备', false, 501)
         writeJson(res, 200, { ok: true, value: await callLocalRecorder(options.localRecorder, request.operation, params, controller.signal) }, started)
         return
+      }
+
+      if (request.operation.startsWith('miniapps.desktop.') && isLoopback(req.socket.remoteAddress) && options.miniAppDesktopRuntime) {
+        const rawAncestor = req.headers['x-arkme-frame-ancestor-origin']
+        const ancestorHeader = Array.isArray(rawAncestor) ? rawAncestor[0] : rawAncestor
+        if (typeof ancestorHeader === 'string' && ancestorHeader.trim() !== '') {
+          options.miniAppDesktopRuntime.registerAllowedFrameAncestor(ancestorHeader)
+        }
       }
 
       const dispatch = () => measureConversationRead(request.operation, () => dispatchArkmeHostOperation(

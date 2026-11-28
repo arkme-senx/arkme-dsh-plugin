@@ -101,6 +101,7 @@ import { ArkmeStateStore } from './state-store.js'
 import { registerArkmeExtensionTools } from './tools/extensions/index.js'
 import { registerArkmeMiniAppTools } from './tools/miniapps/index.js'
 import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import { ensureDshProcessPathHydrated } from './login-shell-path.js'
 import { registerArkmeTools } from './tools/index.js'
 import type { ArkmeToolProfile } from './tools/index.js'
 import { ARKME_DEFAULT_SHARE_WEBSITE, type ArkmeEnvironment } from './types.js'
@@ -556,6 +557,9 @@ export function apply(ctx: Context, config: Config): void {
     onAccountChange: listener => service.accountScope.subscribe(listener),
     onModelHubChanged: listener => service.onModelHubChanged(listener),
   })
+  // Hydrate DSH process PATH asynchronously from the user's login shell (DSH-only; never runs
+  // in standalone-core or Electron cold start) so local bash tool calls see npm/node/brew/etc.
+  void ensureDshProcessPathHydrated(ctx.logger)
   const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
     extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
       path,

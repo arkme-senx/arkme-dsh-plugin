@@ -577,6 +577,11 @@ export class ArkmeOwnedExtensionInventory {
             ? {}
             : { version: row.published.version ?? row.published.latest_stable_version }),
           visibility: row.published.visibility,
+          ...(row.published.status === undefined ? {} : { status: row.published.status }),
+          ...(row.published.revocation_reason === undefined ? {} : { revocationReason: row.published.revocation_reason }),
+          ...(row.published.created_at === undefined ? {} : { createdAt: row.published.created_at }),
+          ...(row.published.updated_at === undefined ? {} : { updatedAt: row.published.updated_at }),
+          ...(row.published.latest_publish === undefined ? {} : { latestPublish: row.published.latest_publish }),
           ...(row.published.artifact_kind === undefined ? {} : { artifactKind: row.published.artifact_kind }),
           ...(row.published.icon_ref === undefined ? {} : { iconRef: row.published.icon_ref }),
           ...(row.published.preview_images === undefined ? {} : { previewImages: row.published.preview_images }),

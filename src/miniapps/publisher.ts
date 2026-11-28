@@ -6,8 +6,8 @@ import { deflateRawSync } from 'node:zlib'
 import type { CreationContext } from '../creation-context.js'
 import {
   ARKME_MINIAPP_FORMAT,
-  ARKME_MINIAPP_FORMAT_VERSION,
   ARKME_MINIAPP_LIMITS,
+  defaultMiniAppGrantRangeForScope,
   type MiniAppManifestV0,
 } from './types.js'
 import {
@@ -66,6 +66,54 @@ export interface MiniAppPrivatePublishResult {
   manifest_sha256: string
   artifact_size: number
   status: string
+  execution_state?: string
+  audit_status?: string
+  audit_risk_level?: string
+  audit_reason?: string
+  audit_categories?: string[]
+  audit_evidence?: string[]
+  validation_error_code?: string
+  validation_error_message?: string
+  error_code?: string
+  error_message?: string
+  can_resume?: boolean
+}
+
+export class MiniAppPublishRejectedError extends Error {
+  readonly status: string
+  readonly publishSessionId: string
+  readonly extensionId: string
+  readonly version: string
+  readonly errorCode?: string
+  readonly auditReason?: string
+  readonly auditCategories?: string[]
+  readonly auditEvidence?: string[]
+  readonly validationErrorMessage?: string
+
+  constructor(input: {
+    message: string
+    status: string
+    publishSessionId: string
+    extensionId: string
+    version: string
+    errorCode?: string
+    auditReason?: string
+    auditCategories?: string[]
+    auditEvidence?: string[]
+    validationErrorMessage?: string
+  }) {
+    super(input.message)
+    this.name = 'MiniAppPublishRejectedError'
+    this.status = input.status
+    this.publishSessionId = input.publishSessionId
+    this.extensionId = input.extensionId
+    this.version = input.version
+    if (input.errorCode !== undefined) this.errorCode = input.errorCode
+    if (input.auditReason !== undefined) this.auditReason = input.auditReason
+    if (input.auditCategories !== undefined) this.auditCategories = input.auditCategories
+    if (input.auditEvidence !== undefined) this.auditEvidence = input.auditEvidence
+    if (input.validationErrorMessage !== undefined) this.validationErrorMessage = input.validationErrorMessage
+  }
 }
 
 export interface MiniAppPublishPublicResult {
@@ -122,26 +170,30 @@ export type MiniAppAuthedPost = <T>(path: string, body: Record<string, unknown>,
  * `storage`, and independent `arrangement:delete`).
  */
 export function buildServerContractManifest(manifest: MiniAppManifestV0): Record<string, unknown> {
+  const formatVersion = manifest.format_version === 2 ? 2 : 1
   return {
     format: ARKME_MINIAPP_FORMAT,
-    format_version: ARKME_MINIAPP_FORMAT_VERSION,
+    format_version: formatVersion,
     name: manifest.name,
     version: manifest.version,
     min_bridge_version: manifest.min_bridge_version,
     description: manifest.description,
     entry: manifest.entry,
     icon: manifest.icon,
-    age_rating: '4+',
+    age_rating: manifest.age_rating ?? '4+',
     ...(manifest.display ? { display: manifest.display } : {}),
+    ...(manifest.room ? { room: manifest.room } : {}),
     storage: {
       schema_version: manifest.storage?.schema_version ?? 1,
     },
     permissions: manifest.permissions.map((entry) => ({
       scope: entry.scope,
       required: entry.required,
-      default_range: entry.scope === 'person:read' ? 'all' : (entry.default_range ?? 'created_by_app'),
+      default_range: entry.default_range ?? defaultMiniAppGrantRangeForScope(entry.scope),
       reason: entry.reason,
     })),
+    ...(manifest.ai ? { ai: manifest.ai } : {}),
+    ...(manifest.pipelines && manifest.pipelines.length > 0 ? { pipelines: manifest.pipelines } : {}),
     allowed_external_urls: [],
   }
 }
@@ -296,7 +348,7 @@ export function packMiniAppDirectoryToZip(distDir: string): MiniAppPackedArtifac
   const zipBytes = buildDeterministicZip(entries)
   if (zipBytes.byteLength > ARKME_MINIAPP_LIMITS.maxArchiveBytes) {
     throw new Error(
-      `MiniApp ZIP size (${zipBytes.byteLength} bytes) exceeds ${ARKME_MINIAPP_LIMITS.maxArchiveBytes} bytes (2 MiB) limit`,
+      `MiniApp ZIP size (${zipBytes.byteLength} bytes) exceeds ${ARKME_MINIAPP_LIMITS.maxArchiveBytes} bytes (4 MiB) limit`,
     )
   }
 
@@ -312,6 +364,78 @@ export function packMiniAppDirectoryToZip(distDir: string): MiniAppPackedArtifac
   }
 }
 
+interface MiniAppPublishCompletionReceipt {
+  publish_session_id?: string
+  status?: string
+  execution_state?: string
+  extension_id?: string
+  version?: string
+  audit_status?: string
+  audit_risk_level?: string
+  audit_reason?: string
+  audit_categories?: string[]
+  audit_evidence?: string[]
+  validation_error_code?: string
+  validation_error_message?: string
+  error_code?: string
+  error_message?: string
+  can_resume?: boolean
+}
+
+const MINIAPP_PUBLISH_POLL_INTERVAL_MS = 2_000
+const MINIAPP_PUBLISH_MAX_POLL_READS = 50
+const MINIAPP_PUBLISH_TERMINAL_FAILURE_STATUSES = new Set(['audit_rejected', 'rejected', 'expired', 'revoked'])
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('MiniApp publish polling aborted'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('MiniApp publish polling aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function formatMiniAppPublishFailureMessage(receipt: MiniAppPublishCompletionReceipt): string {
+  const status = receipt.status ?? ''
+  const reason = [
+    receipt.audit_reason,
+    receipt.validation_error_message,
+    receipt.error_message,
+  ].find((v) => typeof v === 'string' && v.trim() !== '')?.trim()
+  const evidenceSuffix = Array.isArray(receipt.audit_evidence) && receipt.audit_evidence.length > 0
+    ? `（证据：${receipt.audit_evidence.slice(0, 3).join('；')}）`
+    : ''
+  if (status === 'audit_rejected') {
+    return reason
+      ? `小程序上架安全审核未通过：${reason}${evidenceSuffix}。请根据原因修改代码并重新校验后再发布。`
+      : '小程序上架安全审核未通过，请检查代码是否违反离线沙箱与 SDK 规范后重新发布。'
+  }
+  if (status === 'rejected') {
+    return reason
+      ? `小程序发布校验未通过：${reason}。请修复后重新发布。`
+      : '小程序发布校验未通过，请修复后重新发布。'
+  }
+  if (status === 'expired' || receipt.execution_state === 'expired') {
+    return '小程序发布会话已过期，请重新发布。'
+  }
+  if (status === 'revoked') {
+    return reason ? `小程序版本已被撤销：${reason}` : '小程序版本已被撤销。'
+  }
+  return reason
+    ? `小程序发布未完成（${status || receipt.execution_state || 'failed'}）：${reason}`
+    : `小程序发布未完成（${status || receipt.execution_state || 'failed'}），请重试。`
+}
+
 /**
  * One-click `private` MiniApp publisher targeting `jotmo-extension-publish` Contract v4 (`T-P1-15`).
  */
@@ -319,6 +443,7 @@ export class MiniAppPublishClient {
   constructor(
     private readonly post: MiniAppAuthedPost,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly pollOptions: { intervalMs?: number; maxReads?: number } = {},
   ) {}
 
   async publishDirectory(options: {
@@ -408,11 +533,53 @@ export class MiniAppPublishClient {
       throw new Error(`MiniApp ZIP upload failed with HTTP ${uploadResp.status}`)
     }
 
-    const completed = await this.post<{ status?: string; extension_id?: string; version?: string }>(
+    let completed = await this.post<MiniAppPublishCompletionReceipt>(
       '/api/v1/extensions/publish-session/complete',
       { publish_session_id: session.publish_session_id },
       options.signal,
     )
+
+    // Gateway waits up to 2s and returns HTTP 202 with status=validating & execution_state=running
+    // while async AI safety audit executes. Poll durable status until terminal settlement so
+    // callers never mistake an in-flight or rejected audit for a published MiniApp.
+    const intervalMs = this.pollOptions.intervalMs ?? MINIAPP_PUBLISH_POLL_INTERVAL_MS
+    const maxReads = this.pollOptions.maxReads ?? MINIAPP_PUBLISH_MAX_POLL_READS
+    for (
+      let reads = 0;
+      reads < maxReads
+      && completed.status !== 'published'
+      && (completed.execution_state === 'running' || (completed.status === 'validating' && completed.execution_state === undefined));
+      reads += 1
+    ) {
+      await sleepWithAbort(intervalMs, options.signal)
+      const polled = await this.post<MiniAppPublishCompletionReceipt>(
+        '/api/v1/extensions/publish-session/status',
+        { publish_session_id: session.publish_session_id },
+        options.signal,
+      )
+      completed = { ...completed, ...polled }
+    }
+
+    const finalStatus = completed.status || 'validating'
+    const finalExecutionState = completed.execution_state
+    const isFailure = MINIAPP_PUBLISH_TERMINAL_FAILURE_STATUSES.has(finalStatus)
+      || finalExecutionState === 'failed'
+      || finalExecutionState === 'interrupted'
+      || finalExecutionState === 'expired'
+    if (isFailure) {
+      throw new MiniAppPublishRejectedError({
+        message: formatMiniAppPublishFailureMessage(completed),
+        status: finalStatus,
+        publishSessionId: session.publish_session_id,
+        extensionId: completed.extension_id || session.extension_id,
+        version: completed.version || packed.sourceManifest.version,
+        ...(completed.error_code !== undefined ? { errorCode: completed.error_code } : {}),
+        ...(completed.audit_reason !== undefined ? { auditReason: completed.audit_reason } : {}),
+        ...(completed.audit_categories !== undefined ? { auditCategories: completed.audit_categories } : {}),
+        ...(completed.audit_evidence !== undefined ? { auditEvidence: completed.audit_evidence } : {}),
+        ...(completed.validation_error_message !== undefined ? { validationErrorMessage: completed.validation_error_message } : {}),
+      })
+    }
 
     return {
       publish_session_id: session.publish_session_id,
@@ -423,7 +590,18 @@ export class MiniAppPublishClient {
       artifact_sha256: packed.artifactSha256,
       manifest_sha256: packed.manifestSha256,
       artifact_size: packed.artifactSize,
-      status: completed.status || 'published',
+      status: finalStatus,
+      ...(finalExecutionState !== undefined ? { execution_state: finalExecutionState } : {}),
+      ...(completed.audit_status !== undefined ? { audit_status: completed.audit_status } : {}),
+      ...(completed.audit_risk_level !== undefined ? { audit_risk_level: completed.audit_risk_level } : {}),
+      ...(completed.audit_reason !== undefined ? { audit_reason: completed.audit_reason } : {}),
+      ...(completed.audit_categories !== undefined ? { audit_categories: completed.audit_categories } : {}),
+      ...(completed.audit_evidence !== undefined ? { audit_evidence: completed.audit_evidence } : {}),
+      ...(completed.validation_error_code !== undefined ? { validation_error_code: completed.validation_error_code } : {}),
+      ...(completed.validation_error_message !== undefined ? { validation_error_message: completed.validation_error_message } : {}),
+      ...(completed.error_code !== undefined ? { error_code: completed.error_code } : {}),
+      ...(completed.error_message !== undefined ? { error_message: completed.error_message } : {}),
+      ...(completed.can_resume !== undefined ? { can_resume: completed.can_resume } : {}),
     }
   }
 

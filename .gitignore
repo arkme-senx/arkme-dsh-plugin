@@ -4,6 +4,8 @@ node_modules/
 coverage/
 .codegraph/
 dist/
+packages/jotmo-miniapp/dist/
+packages/jotmo-miniapp/SKILL.md
 design-audit/**/*.png
 .codex-artifacts/
 

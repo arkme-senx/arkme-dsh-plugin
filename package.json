@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.86",
+  "version": "3.0.88",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.86 更新",
-      "summary": "feat(miniapps): 发布桌面端小程序可选通知能力与「通知」对话聚合",
-      "publishedAt": "2026-11-28T02:11:08.292Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.86"
+      "title": "Arkme 插件 3.0.88 更新",
+      "summary": "test(miniapps): 修复 Linux 云端发布回归的凭据依赖",
+      "publishedAt": "2026-11-28T09:03:23.394Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.88"
     },
     "localHistory": {
       "version": 1
@@ -104,6 +104,7 @@
     "clean:build": "node scripts/clean-lib.mjs",
     "build:types": "tsc --project tsconfig.json --emitDeclarationOnly",
     "bundle": "node scripts/clean-bundle.mjs && tsdown && node scripts/build-local-session-profile.mjs && node scripts/verify-executable-entrypoints.mjs",
+    "build:miniapp-cli": "node scripts/build-miniapp-cli.mjs",
     "typecheck": "tsc --project tsconfig.json --noEmit",
     "test": "vitest run",
     "start:web": "node lib/standalone-core.js --web --port 4173",

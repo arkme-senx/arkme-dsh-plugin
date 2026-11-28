@@ -136,7 +136,7 @@ describe('MiniApp P0 manifest, archive, SVG & verifier', () => {
       writeFileSync(path.join(tmp, 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
       writeFileSync(
         path.join(tmp, 'index.html'),
-        '<!DOCTYPE html><html><body><script type="module" src="./assets/index.js"></script></body></html>',
+        '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"></head><body><script type="module" src="./assets/index.js"></script></body></html>',
       )
       writeFileSync(
         path.join(tmp, 'assets/index.js'),
