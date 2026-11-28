@@ -8,6 +8,15 @@ const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 const workflow = (name: string) => readFile(path.join(repositoryRoot, '.github', 'workflows', name), 'utf8')
 
 describe('Arkme runtime publish workflow boundaries', () => {
+  it('keeps only the notes artifact backup optional in the production runtime', async () => {
+    const definition = parse(await workflow('publish-production-runtime.yml'))
+    const job = definition.jobs['publish-runtime']
+    const backup = job.steps.find((step: any) => step.name === '保存说明与证据')
+    expect(backup['continue-on-error']).toBe(true)
+    expect(job['continue-on-error']).toBeUndefined()
+    expect(job.steps.filter((step: any) => step['continue-on-error'] === true).map((step: any) => step.name)).toEqual(['通知生产构建开始', '保存说明与证据'])
+  })
+
   it('covers all eight shards without cancelling siblings and keeps tests away from publishing secrets', async () => {
     const definition = parse(await workflow('test-shards.yml'))
     const job = definition.jobs.test
@@ -24,6 +33,12 @@ describe('Arkme runtime publish workflow boundaries', () => {
     const report = job.steps.find((step: any) => step.uses === 'actions/upload-artifact@v4')
     expect(report.if).toBe('${{ !cancelled() }}')
     expect(report.with['if-no-files-found']).toBe('error')
+    expect(report['continue-on-error']).toBe(true)
+    expect(job['continue-on-error']).toBeUndefined()
+    expect(test['continue-on-error']).toBeUndefined()
+    const summary = job.steps.find((step: any) => step.name === '写入分片结果摘要')
+    expect(summary.run).toContain('node scripts/test-shard-summary.mjs')
+    expect(summary['continue-on-error']).toBeUndefined()
   })
 
   it.each([
