@@ -1,6 +1,6 @@
-# Arko 个人行为账本自动采集（桌面端 DSH 跨端契约） v5
+# Arko 个人行为账本自动采集（桌面端 DSH 跨端契约） v6
 
-> 最新编辑时间：2026-11-28 03:49 (UTC-08:00)
+> 最新编辑时间：2026-11-28 04:17 (UTC-08:00)
 
 本契约记录 `arkme-dsh-plugin` 在 Phase 1 对「个人行为账本（Personal Activity Ledger）」客户端自动上报的实现口径、接口结构与避坑红线，与 `jotmo-memory-core` (`internal/activityledger`) 及 iOS 端保持一致。
 
@@ -51,6 +51,8 @@
 
 7. **账号域首次认证不是切号**：启动期账号权威完成首次 attestation 的通知不得清空尚未恢复的磁盘队列；真正切号仍立即清空内存并覆盖磁盘，防迟到请求反洗新账号。
 
+8. **事件到达时间不是会话计时器**：真实 Web 两次访问为 514ms / 221ms；`duration_ms` 按可见会话实际计时，异步 Host 接收 `open`/`close` 的 `occurred_at` 差值不保证逐毫秒相等，禁止用该差值覆写已测时长。
+
 ## 5. 跨端验收检查项
 
 - [ ] 仅准备预览会话未打开弹窗时零上报；弹窗真实挂载与重开按 `visitId` 独立上报 `miniapp.open` / `miniapp.close` 与准确 `duration_ms`，乱序到达不互踩。
@@ -58,3 +60,6 @@
 - [ ] 宿主退出先完成有界刷盘再执行 `service.dispose()`，`metrics` 序列化严格 ≤ 1536 UTF-8 字节，`music.play` 固定 `duration_ms: 0`。
 
 - [x] 2026-11-28 接手回归：离线冷启自动补传、请求中退出保留原事件 ID、跨账号拒绝恢复与登出清理、首次账号 attestation 不丢积压事件。
+
+- [x] 真实 TEST 账号 38673（桌面现有 Keychain）、固定 Web 端口 3197：实际点击发现/详情/体验/关闭，独立 iframe 运行；2 open + 2 close / 735ms，服务端与 Arko 回读一致。
+- 详细证据与未完成的 iOS 真机门禁：`jotmo-meta/openspec/changes/c20261128-arko-activity-ledger/validation.md`。
