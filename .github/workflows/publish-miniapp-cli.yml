@@ -109,17 +109,23 @@ jobs:
           VERSION: ${{ steps.pack.outputs.version }}
           RELEASE_TARBALL: ${{ steps.pack.outputs.tarball }}
           RELEASE_INTEGRITY: ${{ steps.pack.outputs.integrity }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
+          if [ "${REPO_PRIVATE:-false}" = "true" ]; then
+            provenance_flag=--provenance=false
+          else
+            provenance_flag=--provenance
+          fi
           if npm view "${PACKAGE_NAME}@${VERSION}" version >/dev/null 2>&1; then
             registry_integrity=$(npm view "${PACKAGE_NAME}@${VERSION}" dist.integrity)
             if [ "$registry_integrity" != "$RELEASE_INTEGRITY" ]; then
               echo "npm 包 ${PACKAGE_NAME}@${VERSION} 已存在，但 Registry integrity 与当前发布包不一致。" >&2
               exit 1
             fi
-            echo "npm 包 ${PACKAGE_NAME}@${VERSION} 已发布且内容一致，跳过重复上传，继续回读 integrity 与 provenance。"
+            echo "npm 包 ${PACKAGE_NAME}@${VERSION} 已发布且内容一致，跳过重复上传，继续回读 Registry 校验。"
           else
             publish_log=$(mktemp)
-            if timeout 180s npm publish "$RELEASE_TARBALL" --access public --provenance >"$publish_log" 2>&1; then
+            if timeout 180s npm publish "$RELEASE_TARBALL" --access public "$provenance_flag" >"$publish_log" 2>&1; then
               cat "$publish_log"
             else
               publish_status=$?
@@ -128,7 +134,7 @@ jobs:
                 || grep -Eq '^npm error code (ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET)$' "$publish_log" \
                 || { grep -Eq '^npm error code E(409|403)$' "$publish_log" \
                   && grep -Eiq 'cannot publish over (the previously published versions|previously staged version)' "$publish_log"; }; then
-                echo "::warning::npm 发布结果待确认（exit ${publish_status}），继续回读 ${PACKAGE_NAME}@${VERSION} 的 integrity 与 provenance。"
+                echo "::warning::npm 发布结果待确认（exit ${publish_status}），继续回读 ${PACKAGE_NAME}@${VERSION} 的 Registry 校验。"
               else
                 rm -f "$publish_log"
                 exit "$publish_status"
@@ -143,4 +149,5 @@ jobs:
           PACKAGE_NAME: ${{ steps.pack.outputs.package_name }}
           VERSION: ${{ steps.pack.outputs.version }}
           RELEASE_INTEGRITY: ${{ steps.pack.outputs.integrity }}
+          REQUIRE_PROVENANCE: ${{ github.event.repository.private && 'false' || 'true' }}
         run: node .github/scripts/wait-for-npm-release.mjs

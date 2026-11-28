@@ -148,4 +148,30 @@ describe('npm release Registry readback', () => {
 
     expect(fetch).not.toHaveBeenCalled()
   })
+
+  it('allows private-repo releases without provenance attestations when requireProvenance is false while still enforcing integrity', async () => {
+    const withoutAttestations = {
+      name: '@senguoyun/jotmo-miniapp',
+      version: '0.1.1',
+      dist: { integrity: 'sha512-release-tarball' },
+    }
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(withoutAttestations)))
+
+    await expect(waitForNpmRelease({
+      packageName: '@senguoyun/jotmo-miniapp',
+      version: '0.1.1',
+      integrity: 'sha512-release-tarball',
+      requireProvenance: false,
+    })).resolves.toBeUndefined()
+
+    const wrongIntegrity = expect(waitForNpmRelease({
+      packageName: '@senguoyun/jotmo-miniapp',
+      version: '0.1.1',
+      integrity: 'sha512-expected-other',
+      requireProvenance: false,
+    })).rejects.toThrow('dist.integrity 不一致')
+
+    await Promise.all([wrongIntegrity, vi.advanceTimersByTimeAsync(900_000)])
+    expect(vi.getTimerCount()).toBe(0)
+  })
 })

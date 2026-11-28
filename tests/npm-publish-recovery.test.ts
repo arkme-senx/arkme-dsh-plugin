@@ -49,4 +49,31 @@ exit "$TEST_NPM_STATUS"
       expect(existsSync(join(dir, 'published'))).toBe(!existingIntegrity)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
+
+  it.each([
+    ['private repository disables provenance', 'true', '--provenance=false'],
+    ['public repository enables provenance', 'false', '--provenance'],
+  ])('%s', (_label, repoPrivate, expectedFlag) => {
+    const dir = mkdtempSync(join(tmpdir(), 'npm-provenance-flag-'))
+    try {
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: '@senguoyun/dsh-arkme', version: '0.1.58' }))
+      const argsFile = join(dir, 'npm-args.txt')
+      writeFileSync(join(dir, 'npm'), `#!/bin/sh
+if [ "$1" = view ]; then
+  exit 1
+fi
+printf "%s\\n" "$*" > "$TEST_ARGS_FILE"
+exit 0
+`, { mode: 0o755 })
+      writeFileSync(join(dir, 'timeout'), '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o755 })
+      const output = join(dir, 'output')
+      writeFileSync(output, '')
+      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', command], {
+        cwd: dir, encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GITHUB_OUTPUT: output,
+          TEST_ARGS_FILE: argsFile, REPO_PRIVATE: repoPrivate, RELEASE_TARBALL: 'release.tgz', RELEASE_INTEGRITY: 'sha512-match' },
+      })
+      expect(result.status, result.stderr).toBe(0)
+      expect(readFileSync(argsFile, 'utf8').trim()).toBe(`publish release.tgz --access public ${expectedFlag}`)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
 })
