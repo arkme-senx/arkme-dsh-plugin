@@ -1104,6 +1104,7 @@ export class ArkmeDesktopMiniAppRuntime {
   private server: http.Server | undefined
   private serverInitPromise: Promise<number> | undefined
   private isolatedPort = 0
+  private readonly extraFrameAncestors = new Set<string>()
 
   constructor(private readonly options: ArkmeDesktopMiniAppRuntimeOptions) {
     this.persistGrantsToDisk = typeof options.cacheDirectory === 'string' && options.cacheDirectory.trim() !== ''
@@ -1274,6 +1275,30 @@ export class ArkmeDesktopMiniAppRuntime {
     this.isolatedPort = 0
     if (s) {
       await new Promise<void>((resolve) => s.close(() => resolve()))
+    }
+  }
+
+  /**
+   * Registers an additional loopback host origin (e.g. desktop `standalone-core` UI port)
+   * allowed to embed the isolated MiniApp preview iframe via CSP `frame-ancestors`.
+   * Rejects non-loopback, non-http, credentialed, or malformed origins fail-closed.
+   */
+  registerAllowedFrameAncestor(rawOrigin: string): boolean {
+    const trimmed = rawOrigin.trim()
+    if (trimmed === '' || this.extraFrameAncestors.size >= 16) return false
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol !== 'http:') return false
+      if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') return false
+      if (parsed.username !== '' || parsed.password !== '') return false
+      if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return false
+      const port = Number(parsed.port)
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) return false
+      this.extraFrameAncestors.add(`http://127.0.0.1:${port}`)
+      this.extraFrameAncestors.add(`http://localhost:${port}`)
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -2293,6 +2318,11 @@ export class ArkmeDesktopMiniAppRuntime {
     const ext = path.extname(safeRel).toLowerCase()
     const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream'
     const sessionBase = `http://127.0.0.1:${this.isolatedPort}${prefix}/${sessionId}/`
+    const frameAncestors = [...new Set([
+      `http://127.0.0.1:${this.options.webPort}`,
+      `http://localhost:${this.options.webPort}`,
+      ...this.extraFrameAncestors,
+    ])].join(' ')
     const csp = [
       `default-src ${sessionBase}`,
       `script-src ${sessionBase}`,
@@ -2302,7 +2332,7 @@ export class ArkmeDesktopMiniAppRuntime {
       `connect-src ${sessionBase}`,
       "object-src 'none'",
       "base-uri 'none'",
-      `frame-ancestors http://127.0.0.1:${this.options.webPort} http://localhost:${this.options.webPort}`,
+      `frame-ancestors ${frameAncestors}`,
     ].join('; ')
 
     if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
