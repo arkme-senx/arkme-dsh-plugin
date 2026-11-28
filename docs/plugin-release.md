@@ -103,3 +103,5 @@ Runtime 发布默认不设置兼容范围，Backend 会从当前环境中最高�
 ## 分片测试报告存储
 
 全量测试步骤和 JSON 结果摘要校验均为强制门禁。每个分片把真实 passed/failed/skipped 数量写入 Actions Job Summary；无报告、空报告、计数不一致或失败用例都会保持失败。JSON artifact 另作一天备份，上传存储额度或传输失败只产生警告，不能把测试失败转为成功。生产 Runtime 的待发布制品上传与校验不适用这项容错。
+
+服务测试销毁 `ArkmeService` 后若要删除其临时状态目录，须等待 `service.activityLedger.persistPending()`，与真实宿主退出流程保持一致；同步 dispose 只发起落盘，不代表异步目录写入已结束。
