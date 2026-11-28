@@ -12,4 +12,4 @@
 | 桌面端小程序开放通知能力与「通知」对话聚合 | 已完成 | v3 | [miniapp-notifications.md](./miniapp-notifications.md) | `src/miniapps/arko-skill.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/services/miniapp-notification-service.ts`, `src/client/ArkmeNotificationCenter.tsx` | 2026-11-27 12:20 |
 | 桌面端 DSH 工具链 PATH、小程序体验与发布审核状态直出 | 待整合验收与发布 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/standalone-core.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/client/my-extension-model.ts`, `src/client/ArkmeMarketplace.tsx` | 2026-11-28 00:39 |
 
-- 小程序原生体验 Phase 2 v1（开发自测中，未发布）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景与验收边界。
+- 小程序原生体验 Phase 2 v2（本仓开发与回归完成，未发布）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景与验收边界。
