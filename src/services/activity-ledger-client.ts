@@ -535,9 +535,10 @@ export class ActivityLedgerClient {
     while (this.queue.length >= this.maxQueueSize) {
       this.queue.shift()
     }
+    const queuedOwnerUserId = ownerUserId ?? this.activeUserId
     this.queue.push({
       event,
-      ...((ownerUserId ?? this.activeUserId) === undefined ? {} : { ownerUserId: ownerUserId ?? this.activeUserId }),
+      ...(queuedOwnerUserId === undefined ? {} : { ownerUserId: queuedOwnerUserId }),
     })
     this.trimQueueToBudget()
     void this.persistQueue()

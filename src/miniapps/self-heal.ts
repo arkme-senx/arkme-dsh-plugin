@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+// PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { readFileSync, writeFileSync, lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import {
   verifyMiniAppDirectory,
@@ -16,6 +17,38 @@ export interface MiniAppHealAction {
   path?: string
   autoFixable: boolean
   instruction: string
+}
+
+/** Only deterministic, non-business viewport repairs. Never rewrite author layout or grants. */
+export function applyMobileViewportFixes(root: string, report: MiniAppVerificationReport): string[] {
+  const changed: string[] = [], realRoot = realpathSync(root)
+  for (const issue of report.warnings) {
+    if (!['mobile_viewport_missing', 'mobile_viewport_fit_cover'].includes(issue.code) || !issue.path) continue
+    const file = path.resolve(root, issue.path)
+    const relative = path.relative(realRoot, realpathSync(file))
+    if (relative.startsWith('..') || path.isAbsolute(relative) || lstatSync(file).isSymbolicLink()) continue
+    const html = readFileSync(file, 'utf8')
+    let next = html
+    // Keep offsets while excluding commented-out tags from deterministic edits.
+    const visible = html.replace(/<!--[\s\S]*?-->/g, (comment) => ' '.repeat(comment.length))
+    const viewport = /<meta\b[^>]*\bname\s*=\s*["']viewport["'][^>]*>/i.exec(visible)
+    if (!viewport) {
+      const head = /<head\b[^>]*>/i.exec(visible)
+      if (head) { const end = head.index + head[0].length; next = html.slice(0, end) + '\n<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">' + html.slice(end) }
+    } else {
+      const tag = html.slice(viewport.index, viewport.index + viewport[0].length)
+      if (!/viewport-fit\s*=\s*cover/i.test(tag)) {
+        const content = /\bcontent\s*=\s*(["'])(.*?)\1/i
+        const patched = content.test(tag) ? tag.replace(content, (_all, quote: string, value: string) => {
+          const updated = /viewport-fit\s*=/i.test(value) ? value.replace(/viewport-fit\s*=\s*[^,\s]+/ig, 'viewport-fit=cover') : `${value}, viewport-fit=cover`
+          return `content=${quote}${updated}${quote}`
+        }) : tag.replace(/\/?>(\s*)$/, ' content="width=device-width, initial-scale=1, viewport-fit=cover">$1')
+        next = html.slice(0, viewport.index) + patched + html.slice(viewport.index + tag.length)
+      }
+    }
+    if (next !== html) { writeFileSync(file, next); changed.push(`${issue.code}:${issue.path}`) }
+  }
+  return changed
 }
 
 export interface MiniAppSelfHealAttempt {

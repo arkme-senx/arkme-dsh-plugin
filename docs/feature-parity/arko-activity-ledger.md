@@ -1,4 +1,4 @@
-# Arko 个人行为账本自动采集（桌面端 DSH 跨端契约） v6
+# Arko 个人行为账本自动采集（桌面端 DSH 跨端契约） v7
 
 > 最新编辑时间：2026-11-28 04:17 (UTC-08:00)
 
@@ -63,3 +63,5 @@
 
 - [x] 真实 TEST 账号 38673（桌面现有 Keychain）、固定 Web 端口 3197：实际点击发现/详情/体验/关闭，独立 iframe 运行；2 open + 2 close / 735ms，服务端与 Arko 回读一致。
 - 详细证据与未完成的 iOS 真机门禁：`jotmo-meta/openspec/changes/c20261128-arko-activity-ledger/validation.md`。
+
+- 2026-11-28 集成 dev `dbfddc75` 原生 UI 与 Linux 凭据隔离修复；冲突仅 INDEX 时间。保留 iframe 私有资产 origin/CSP、原生 UI fallback、返回/刷新 opt-in 与本契约的每次挂载独立visit ID、唯一close、持久化ACK/账号栅栏。不得因播放器控件更新把预览/详情计为使用；会话结束必须仍关联原挂载。

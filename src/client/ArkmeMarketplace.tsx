@@ -3056,8 +3056,7 @@ export function ArkmeMarketplace({
               <span style={styles.emptyDesc}>{tr("该作者暂未发布公开插件")}</span>
             </div>)}
       </>}
-      {!busy && error === '' && sharedDetail === undefined && (displayMode === 'page' || detail === undefined) && tab === 'mine' && <>
-        {latestMiniAppSession !== undefined && (
+      {sharedDetail === undefined && (displayMode === 'page' || detail === undefined) && tab === 'mine' && latestMiniAppSession !== undefined && (
           <div
             data-latest-miniapp-banner="true"
             style={{
@@ -3082,6 +3081,7 @@ export function ArkmeMarketplace({
             >{tr('立即体验')}</button>
           </div>
         )}
+      {!busy && error === '' && sharedDetail === undefined && (displayMode === 'page' || detail === undefined) && tab === 'mine' && <>
         <ArkmeExtensionPublishHistory sdk={extensionSdk} onPublished={() => { setRestartNotice('扩展已发布。'); void load('mine', 'refresh') }} />
         {myExtensions.map(item => {
           const extensionId = item.published?.extensionId

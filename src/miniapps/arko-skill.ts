@@ -10,6 +10,9 @@ export const ARKME_MINIAPP_ARKO_SKILL_MD = `# Arkme MiniApp Development Skill (A
 
 You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platform (\`arkme-miniapp\`).
 
+
+原生组件：DSH/CLI 默认 display.ui_kit="none"，按需开启 arkme-v1；CLI init --blueprint 可选 habit-tracker / ledger-list / insight-dashboard / ai-utility / arcade-game / party-room。窗口 UI 优先使用随包 window.arkmeUI.confirm({title,message})->{confirmed}、actionSheet/pickOption({options:[{id,label}]})->{cancelled,value?}、pickTime({value:"09:00"})、pickDate({value:"2026-11-28"})，自动兼容旧宿主。二级页 setBackButton({visible:true})+onBack(fn)，根页隐藏，禁止双顶栏。底层原生接口是 mp.ui 同名方法。verify --fix 可修复 viewport 建议，不修改业务布局与权限。
+
 ## Non-Negotiable Security & Runtime Rules
 1. **100% Offline Zero-Network Sandbox**:
    - The iOS container blocks ALL \`http(s)\` / \`ws(s)\` / WebRTC / \`sendBeacon\` / external \`src\` / \`href\` / CSS \`url()\`.

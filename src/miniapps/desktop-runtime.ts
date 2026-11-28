@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序通知桥接、原生按需授权与 launchParams 注入)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
@@ -74,6 +76,7 @@ export interface DesktopMiniAppSessionSummary {
   version: string
   entry: string
   previewUrl: string
+  display?: MiniAppDisplayDeclaration
   storageSchemaVersion: number
   grantsConfirmed: boolean
   grantRevision?: number
@@ -651,6 +654,15 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
 
   function dispatch(raw) {
     var msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (msg && msg.type === 'event' && msg.event === 'ui.hostModalBusy') {
+      externalModalBusy = !!(msg.payload && msg.payload.busy);
+      if (externalModalBusy && window.arkmeUI) window.arkmeUI.cancelPending();
+      return;
+    }
+    if (msg && msg.type === 'event' && msg.event === 'ui.pullRefresh') {
+      localPullRefresh = true; clearTimeout(localPullRefreshTimer);
+      localPullRefreshTimer = setTimeout(function () { localPullRefresh = false; }, 30000);
+    }
     try { handleIncoming(msg); } catch (_) {}
     if (typeof externalReceiver === 'function') {
       try { externalReceiver(msg); } catch (_) {}
@@ -692,6 +704,7 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
     window.__ARKME_BRIDGE_RECEIVE__ = dispatch;
   }
 
+  var localUIModal = false, externalModalBusy = false, localPullRefresh = false, localPullRefreshTimer;
   function postEnvelope(rawOrObj) {
     var envelope = typeof rawOrObj === 'string' ? JSON.parse(rawOrObj) : rawOrObj;
     var startedAt = Date.now();
@@ -706,6 +719,23 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
           });
         });
       }
+      return;
+    }
+
+    if (envelope && envelope.type === 'request' && (localUIModal || externalModalBusy || ['mp.ui.confirm','mp.ui.actionSheet','mp.ui.pickDate','mp.ui.pickTime','mp.ui.pickOption','mp.ui.setBackButton','mp.ui.stopPullRefresh'].indexOf(method) >= 0)) {
+      var p = envelope.params || {}, kind = method.slice(6);
+      var work;
+      if (localUIModal || externalModalBusy) work = Promise.reject(makeBridgeError('host_busy', '请先完成当前操作'));
+      else if (kind === 'setBackButton') {
+        if (typeof p.visible !== 'boolean') work = Promise.reject(makeBridgeError('invalid_request', 'visible 须为布尔值'));
+        else { notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: method, params: p }); work = Promise.resolve({ visible: p.visible }); }
+      } else if (kind === 'stopPullRefresh') {
+        var wasRefreshing = localPullRefresh; localPullRefresh = false; clearTimeout(localPullRefreshTimer);
+        notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: method, params: {} }); work = Promise.resolve({ stopped: wasRefreshing });
+      } else if (!window.arkmeUI) work = Promise.reject(makeBridgeError('bridge_unsupported', '预览 UI 尚未就绪'));
+      else { localUIModal = true; notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: 'mp.ui.modalState', params: {active:true} });
+        work = window.arkmeUI.presentFallback(kind, p).finally(function () { localUIModal = false; notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: 'mp.ui.modalState', params: {active:false} }); }); }
+      work.then(function (data) { dispatch({ v:1, type:'response', id:envelope.id, source:'host', target:'web', method:method, result:{ok:true,data:data,error:null,meta:{}} }); }, function (error) { dispatch({ v:1,type:'response',id:envelope.id,source:'host',target:'web',method:method,result:{ok:false,data:null,error:{code:error.code||'handler_error',message:error.message},meta:{}} }); });
       return;
     }
 
@@ -754,6 +784,7 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
   };
 
   function defaultTimeoutFor(method) {
+    if (['mp.ui.confirm','mp.ui.actionSheet','mp.ui.pickDate','mp.ui.pickTime','mp.ui.pickOption'].indexOf(method) >= 0) return 600000;
     if (method === 'mp.ai.complete') return AI_TIMEOUT_MS;
     if (
       method.indexOf('mp.media.') === 0 ||
@@ -901,6 +932,13 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
       launchParams: LAUNCH_PARAMS,
       capabilities: function () { return call('__bridge.capabilities.get', {}); },
       ui: {
+        confirm: function (p) { return call('mp.ui.confirm', p || {}, 600000); },
+        actionSheet: function (p) { return call('mp.ui.actionSheet', p || {}, 600000); },
+        pickTime: function (p) { return call('mp.ui.pickTime', p || {}, 600000); },
+        pickDate: function (p) { return call('mp.ui.pickDate', p || {}, 600000); },
+        pickOption: function (p) { return call('mp.ui.pickOption', p || {}, 600000); },
+        setBackButton: function (p) { return call('mp.ui.setBackButton', p || {}, 600000); },
+        stopPullRefresh: function () { return call('mp.ui.stopPullRefresh', {}); },
         toast: function (p) { return call('mp.ui.toast', typeof p === 'string' ? { message: p } : (p || {})); },
         setTitle: function (p) { return call('mp.ui.setTitle', typeof p === 'string' ? { title: p } : (p || {})); },
         getTheme: function () { return call('mp.ui.getTheme', {}); },
@@ -1086,7 +1124,7 @@ export function buildDesktopAppShellBaselineCSS(display?: MiniAppDisplayDeclarat
 function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration): string {
   const themeStyle = `<style data-arkme-theme="v1">:root{--arkme-page:${DEFAULT_THEME_TOKENS.page};--arkme-surface:${DEFAULT_THEME_TOKENS.surface};--arkme-primary-text:${DEFAULT_THEME_TOKENS.primary_text};--arkme-secondary-text:${DEFAULT_THEME_TOKENS.secondary_text};--arkme-tertiary-text:${DEFAULT_THEME_TOKENS.tertiary_text};--arkme-chip:${DEFAULT_THEME_TOKENS.chip};--arkme-border:${DEFAULT_THEME_TOKENS.border};--arkme-accent:${DEFAULT_THEME_TOKENS.accent};--arkme-corner-radius:${DEFAULT_THEME_TOKENS.corner_radius}px;--arkme-safe-top:0px;--arkme-safe-bottom:0px;--arkme-safe-left:0px;--arkme-safe-right:0px;--arkme-keyboard-height:0px;}${buildDesktopAppShellBaselineCSS(display)}</style>`
   const bridgeTag = `<script src="./__arkme_desktop_mp_bridge__.js"></script>`
-  const injection = `${themeStyle}${bridgeTag}`
+  const injection = `${themeStyle}${display?.ui_kit === 'arkme-v1' ? `<style data-arkme-ui="v1">${ARKME_UI_CSS}</style>` : ''}${bridgeTag}<script src="./__arkme_native_ui__.js"></script>`
   if (/<head\b[^>]*>/i.test(html)) {
     return html.replace(/<head\b[^>]*>/i, (match) => `${match}${injection}`)
   }
@@ -2040,6 +2078,7 @@ export class ArkmeDesktopMiniAppRuntime {
       platform: 'desktop-preview',
       bridgeVersion: '1.0.0',
       capabilities: [
+        'mp.ui.confirm', 'mp.ui.actionSheet', 'mp.ui.pickDate', 'mp.ui.pickTime', 'mp.ui.pickOption', 'mp.ui.setBackButton', 'mp.ui.stopPullRefresh',
         'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
         'mp.device.haptic', 'mp.audio.playSfx',
         'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
@@ -2452,6 +2491,7 @@ export class ArkmeDesktopMiniAppRuntime {
       version: s.version,
       entry: s.entry,
       previewUrl: s.previewUrl,
+      ...(s.display ? { display: s.display } : {}),
       storageSchemaVersion: s.storageSchemaVersion,
       grantsConfirmed: s.grantsConfirmed,
       grantRevision: this.currentGrantRevision(s.installationId),
@@ -2501,6 +2541,11 @@ export class ArkmeDesktopMiniAppRuntime {
       return
     }
 
+    if (relAsset === '__arkme_native_ui__.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+      res.end(req.method === 'HEAD' ? undefined : ARKME_UI_SCRIPT)
+      return
+    }
     if (relAsset === '__arkme_desktop_mp_bridge__.js') {
       const js = buildDesktopBridgeScript(sessionId, session.launchParams)
       res.writeHead(200, {

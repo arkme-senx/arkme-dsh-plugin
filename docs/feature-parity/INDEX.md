@@ -1,6 +1,6 @@
-# 跨端功能契约与避坑索引 v12
+# 跨端功能契约与避坑索引 v15
 
-> 最新编辑时间：2026-11-28 04:17 (UTC-08:00)
+> 最新编辑时间：2026-11-28 07:04 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
@@ -10,5 +10,7 @@
 | 桌面端表情包 P1 体验闭环（简化发现市场 + 异步制作实时进度卡） | 已完成 | v4 | [sticker-p1-ux-closure.md](./sticker-p1-ux-closure.md) | `src/sticker-pack-contract.ts`, `src/services/sticker-pack-service.ts`, `src/client/ArkmeStickerMarketModal.tsx`, `src/client/ArkmeStickerWorkshopJobCard.tsx`, `src/client/sticker-pack-store.ts` | 2026-11-26 22:47 |
 | 桌面端本机 Agent（DSH）统一「创作上下文」写入与详情 UI | 🧪 待发版验收 | v1 | [creation-context.md](./creation-context.md) | `src/creation-context.ts`, `src/tools/miniapps/index.ts`, `src/model-hub-tools.ts`, `src/tools/business/arko/index.ts`, `src/sticker-pack-contract.ts`, `src/client/ArkmeCreationProvenanceCard.tsx`, `src/client/ArkmeStickerDetailModal.tsx` | 2026-11-27 12:12 |
 | 桌面端小程序开放通知能力与「通知」对话聚合 | 已完成 | v3 | [miniapp-notifications.md](./miniapp-notifications.md) | `src/miniapps/arko-skill.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/services/miniapp-notification-service.ts`, `src/client/ArkmeNotificationCenter.tsx` | 2026-11-27 12:20 |
-| Arko 个人行为账本桌面端自动采集（Phase 1） | 🧪 开发中 | v6 | [arko-activity-ledger.md](./arko-activity-ledger.md) | `src/services/activity-ledger-client.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/host-api.ts`, `src/arkme-service.ts`, `src/index.ts` | 2026-11-28 04:16 |
+| Arko 个人行为账本桌面端自动采集（Phase 1） | 🧪 开发中 | v7 | [arko-activity-ledger.md](./arko-activity-ledger.md) | `src/services/activity-ledger-client.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/host-api.ts`, `src/arkme-service.ts`, `src/index.ts` | 2026-11-28 04:16 |
 | 桌面端 DSH 工具链 PATH、小程序体验与发布审核状态直出 | 待整合验收与发布 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/standalone-core.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/client/my-extension-model.ts`, `src/client/ArkmeMarketplace.tsx` | 2026-11-28 00:39 |
+
+- 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。

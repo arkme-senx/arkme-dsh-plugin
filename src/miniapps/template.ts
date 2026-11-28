@@ -398,6 +398,28 @@ export function uiSaveImage(params: { data_url: string; filename?: string }): Pr
   return defaultClient.call('mp.ui.saveImage', params)
 }
 
+export function uiConfirm(params: { title?: string; message?: string; destructive?: boolean; confirm_text?: string; cancel_text?: string }): Promise<{ confirmed: boolean }> {
+  return defaultClient.call('mp.ui.confirm', params, 600_000)
+}
+export function uiActionSheet(params: { title?: string; options: Array<{ id: string; label: string; destructive?: boolean }> }): Promise<{ cancelled: true } | { cancelled: false; value: string }> {
+  return defaultClient.call('mp.ui.actionSheet', params, 600_000)
+}
+export function uiPickTime(params: { title?: string; value?: string; minute_interval?: number } = {}): Promise<{ cancelled: true } | { cancelled: false; value: string }> {
+  return defaultClient.call('mp.ui.pickTime', params, 600_000)
+}
+export function uiPickDate(params: { title?: string; value?: string; min?: string; max?: string } = {}): Promise<{ cancelled: true } | { cancelled: false; value: string }> {
+  return defaultClient.call('mp.ui.pickDate', params, 600_000)
+}
+export function uiPickOption(params: { title?: string; options: Array<{ id: string; label: string }>; value?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }> {
+  return defaultClient.call('mp.ui.pickOption', params, 600_000)
+}
+export function uiSetBackButton(params: { visible: boolean }): Promise<{ visible: boolean }> {
+  return defaultClient.call('mp.ui.setBackButton', params)
+}
+export function uiStopPullRefresh(): Promise<{ stopped: boolean }> {
+  return defaultClient.call('mp.ui.stopPullRefresh', {})
+}
+
 export function aiComplete(params: {
   system?: string
   prompt?: string

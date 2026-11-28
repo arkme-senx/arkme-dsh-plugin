@@ -154,6 +154,8 @@ export interface MiniAppPageDeclaration {
 }
 
 export interface MiniAppDisplayDeclaration {
+  ui_kit?: 'arkme-v1' | 'none'
+  pull_to_refresh?: boolean
   theme?: 'auto' | 'light' | 'dark'
   navigation_title?: string
   immersive?: boolean
