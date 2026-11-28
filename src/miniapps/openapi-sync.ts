@@ -939,9 +939,15 @@ export interface ArkmeMiniAppSDK {
   onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
 }
 
+export type ArkmeMiniAppUI = Pick<ArkmeMiniAppSDK['ui'], 'confirm' | 'actionSheet' | 'pickTime' | 'pickDate' | 'pickOption' | 'setBackButton' | 'stopPullRefresh'> & {
+  readonly version: 'arkme-v1'
+  onBack(listener: (event: { source: 'button' | 'edge_swipe' }) => void): () => void
+}
+
 declare global {
   interface Window {
     mp?: ArkmeMiniAppSDK
+    arkmeUI?: ArkmeMiniAppUI
   }
 }
 `
