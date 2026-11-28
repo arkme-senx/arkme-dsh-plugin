@@ -12,7 +12,7 @@ import { DshAccountSessions } from './dsh-remote/account-sessions.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
-import { createArkmeHostApi } from './host-api.js'
+import { createArkmeHostApi, MAX_HOST_API_REQUEST_BYTES } from './host-api.js'
 import { resolveHostPolicy } from './host-policy.js'
 import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
 import { ArkmeLocalDatabase } from './local-database.js'
@@ -126,9 +126,12 @@ interface ArkmeCoreRuntime {
 const DSH_FORWARDED_OPERATIONS_PREFIXES = [
   'remote.',
   'extensions.',
+  'miniapps.',
   'mcp.',
   'openclaw.',
 ]
+
+const FRAME_ANCESTOR_ORIGIN_HEADER = 'x-arkme-frame-ancestor-origin'
 
 const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'remote.desktops.list',
@@ -442,13 +445,15 @@ ${webModeScript}  ${bootWatchdogScript}
 `
 }
 
-async function readRequestBody(req: IncomingMessage, maxBytes = 16 * 1024 * 1024): Promise<Buffer> {
+async function readRequestBody(req: IncomingMessage, maxBytes = MAX_HOST_API_REQUEST_BYTES): Promise<Buffer> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer)
     total += buf.byteLength
-    if (total > maxBytes) throw new Error('Request body too large')
+    if (total > maxBytes) {
+      throw new ArkmePluginError('request-too-large', '请求内容过大', false, 413)
+    }
     chunks.push(buf)
   }
   return Buffer.concat(chunks)
@@ -460,8 +465,10 @@ function proxyHttpRequest(
   target: DshEngineProxyTarget,
   bufferedBody?: Buffer,
   onUpstreamError?: (error: NodeJS.ErrnoException) => boolean,
+  extraHeaders?: Readonly<Record<string, string>>,
 ): void {
-  const targetUrl = new URL(req.url ?? '/', target.origin)
+  const safeReqUrl = (req.url ?? '/').replace(/^\/+/, '/')
+  const targetUrl = new URL(safeReqUrl, target.origin)
   const headers: Record<string, string | string[] | undefined> = { ...req.headers }
   headers.host = targetUrl.host
   if (headers.origin) headers.origin = targetUrl.origin
@@ -474,6 +481,11 @@ function proxyHttpRequest(
   if (target.cookieHeader) {
     const existing = typeof headers.cookie === 'string' && headers.cookie.trim() !== '' ? `${headers.cookie}; ` : ''
     headers.cookie = `${existing}${target.cookieHeader}`
+  }
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      headers[key] = value
+    }
   }
   if (bufferedBody !== undefined) {
     headers['content-length'] = String(bufferedBody.byteLength)
@@ -512,7 +524,8 @@ function proxyUpgradeRequest(
   head: Buffer,
   target: DshEngineProxyTarget,
 ): void {
-  const targetUrl = new URL(req.url ?? '/', target.origin)
+  const safeReqUrl = (req.url ?? '/').replace(/^\/+/, '/')
+  const targetUrl = new URL(safeReqUrl, target.origin)
   const headers: Record<string, string | string[] | undefined> = { ...req.headers }
   headers.host = targetUrl.host
   if (headers.origin) headers.origin = targetUrl.origin
@@ -1350,8 +1363,8 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
           runtime.reconcileWebRequest()
         }
 
-        // Forward DSH-specific operations on /arkme-self/api to DSH engine when connected (Desktop mode).
-        if (!webMode && pathname === routePath && req.method === 'POST' && dshTarget !== undefined) {
+        // Forward DSH-specific operations on /arkme-self/api to DSH engine in Desktop mode.
+        if (!webMode && pathname === routePath && req.method === 'POST') {
           try {
             const rawBody = await readRequestBody(req)
             let parsedOp: unknown
@@ -1359,31 +1372,77 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
               parsedOp = (JSON.parse(rawBody.toString('utf8')) as { operation?: unknown }).operation
             } catch { /* fall through */ }
             if (shouldForwardOperationToDsh(parsedOp)) {
-              proxyHttpRequest(req, res, dshTarget, rawBody, error => {
-                if (!canFallbackOperationToCloud(parsedOp, error)) return false
-                void replayBodyToLocalHandler(runtime, req, res, rawBody, pathname).catch(fallbackError => {
-                  if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-                    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
-                      ok: false,
-                      error: {
-                        code: 'standalone-core-error',
-                        message: fallbackError instanceof Error ? fallbackError.message : '云端降级请求失败',
-                        retryable: true,
-                      },
-                    }))
-                  }
+              // Validate original request Origin BEFORE rewriting Origin/Host in proxyHttpRequest
+              // so untrusted cross-site requests (e.g. text/plain CSRF) can never bypass DSH host-api checks.
+              if (req.headers.origin !== undefined) {
+                const trust = isOriginTrusted(req.headers.origin, req.headers.host, {
+                  expectedPort: boundPort,
+                  allowNonLoopback,
+                  ...(allowedOrigins ? { allowedOrigins } : {}),
                 })
-                return true
-              })
+                if (trust !== 'ok') {
+                  res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+                    ok: false,
+                    error: {
+                      code: trust === 'invalid' ? 'origin-invalid' : 'origin-rejected',
+                      message: trust === 'invalid' ? '请求来源无效' : '请求来源不受信任',
+                      retryable: false,
+                    },
+                  }))
+                  return
+                }
+              }
+              if (dshTarget === undefined) {
+                if (typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.')) {
+                  res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+                    ok: false,
+                    error: {
+                      code: 'dsh-engine-not-ready',
+                      message: '本机 DSH 引擎正在启动中，请稍候片刻再点击「体验」',
+                      retryable: true,
+                    },
+                  }))
+                  return
+                }
+                if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
+              } else {
+                const extraHeaders = typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && boundPort > 0
+                  ? { [FRAME_ANCESTOR_ORIGIN_HEADER]: `http://127.0.0.1:${boundPort}` }
+                  : undefined
+                proxyHttpRequest(req, res, dshTarget, rawBody, error => {
+                  if (!canFallbackOperationToCloud(parsedOp, error)) return false
+                  void replayBodyToLocalHandler(runtime, req, res, rawBody, pathname).catch(fallbackError => {
+                    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+                      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+                        ok: false,
+                        error: {
+                          code: 'standalone-core-error',
+                          message: fallbackError instanceof Error ? fallbackError.message : '云端降级请求失败',
+                          retryable: true,
+                        },
+                      }))
+                    }
+                  })
+                  return true
+                }, extraHeaders)
+                return
+              }
+            } else if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) {
               return
             }
-            if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
           } catch (error) {
             if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-              res.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-                ok: false,
-                error: { code: 'standalone-core-error', message: error instanceof Error ? error.message : '请求失败', retryable: true },
-              }))
+              if (error instanceof ArkmePluginError) {
+                res.writeHead(error.httpStatus, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+                  ok: false,
+                  error: { code: error.code, message: error.message, retryable: error.retryable },
+                }))
+              } else {
+                res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
+                  ok: false,
+                  error: { code: 'standalone-core-error', message: error instanceof Error ? error.message : '请求失败', retryable: true },
+                }))
+              }
             }
             return
           }
