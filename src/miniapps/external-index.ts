@@ -45,7 +45,8 @@ export {
   type MiniAppPublishChannel,
 } from './publisher.js'
 
-export { applyDeterministicManifestFixes } from './self-heal.js'
+export { applyDeterministicManifestFixes, applyMobileViewportFixes } from './self-heal.js'
+export { MINIAPP_BLUEPRINTS, generateMiniAppBlueprintFiles, writeMiniAppBlueprint, type MiniAppBlueprint } from './blueprints.js'
 export { writeMiniAppTemplateProject, type MiniAppTemplateOptions } from './template.js'
 export { EXTERNAL_AGENT_MINIAPP_SKILL_MD } from './external-skill.js'
 export {

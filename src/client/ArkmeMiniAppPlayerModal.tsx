@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
@@ -324,6 +325,10 @@ interface PendingConfirmState {
 export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMiniAppPlayerModalProps) {
   const [activeSession, setActiveSession] = useState<DesktopMiniAppSessionSummary>(session)
   const [title, setTitle] = useState(session.name)
+  const [backVisible, setBackVisible] = useState(false)
+  const [pullRefreshing, setPullRefreshing] = useState(false)
+  const [nativeModalBusy, setNativeModalBusy] = useState(false)
+  const nativeModalBusyRef = useRef(false)
   const [toast, setToast] = useState('')
   const [reloadSeq, setReloadSeq] = useState(0)
   const [diagOpen, setDiagOpen] = useState(false)
@@ -372,6 +377,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     activeSessionIdRef.current = session.sessionId
     setActiveSession(session)
     setTitle(session.name)
+    setBackVisible(false)
     if (switchedSession) {
       setDiagEntries([])
       setPendingConfirm(undefined)
@@ -413,6 +419,13 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     }
   }, [activeSession.sessionId, reloadSeq])
 
+  useEffect(() => { setBackVisible(false); setPullRefreshing(false); setNativeModalBusy(false); nativeModalBusyRef.current = false }, [activeSession.sessionId, reloadSeq])
+  useEffect(() => {
+    if (!pullRefreshing) return
+    const timer = window.setTimeout(() => setPullRefreshing(false), 30_000)
+    return () => window.clearTimeout(timer)
+  }, [pullRefreshing])
+
   const pushDiag = (entry: Omit<MiniAppDiagEntry, 'id' | 'at'>) => {
     diagSeqRef.current += 1
     const next: MiniAppDiagEntry = { ...entry, id: diagSeqRef.current, at: Date.now() }
@@ -426,6 +439,10 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       '*',
     )
   }
+
+  useEffect(() => {
+    postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.hostModalBusy', payload: { busy: pendingConfirm !== undefined || settingsOpen } })
+  }, [pendingConfirm, settingsOpen, activeSession.sessionId, reloadSeq])
 
   const deliverCollectionChanged = (
     targetSessionId: string,
@@ -494,7 +511,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         return
       }
       if (res.requiresConfirmation && res.confirmation) {
-        if (pendingConfirmRef.current !== undefined) {
+        if (pendingConfirmRef.current !== undefined || nativeModalBusyRef.current) {
           pushDiag({ method, ok: false, code: 'confirmation_rejected', message: '已有待确认的高危操作', durationMs: Math.max(0, Date.now() - startedAt) })
           if (typeof envelope.id === 'string') {
             postReplyToIframe({
@@ -578,7 +595,13 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       if (data.__arkme_miniapp_ui__ === true) {
         const method = String(data.method ?? '')
         const params = (data.params && typeof data.params === 'object' ? data.params : {}) as Record<string, unknown>
-        if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
+        if (method === 'mp.ui.modalState' && typeof params.active === 'boolean') {
+          nativeModalBusyRef.current = params.active; setNativeModalBusy(params.active)
+        } else if (method === 'mp.ui.setBackButton' && typeof params.visible === 'boolean') {
+          setBackVisible(params.visible)
+        } else if (method === 'mp.ui.stopPullRefresh') {
+          setPullRefreshing(false)
+        } else if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
           setTitle(params.title.trim())
         } else if (method === 'mp.ui.toast' && typeof params.message === 'string') {
           showToast(params.message)
@@ -1013,6 +1036,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         <header style={styles.header}>
           <div style={styles.titleGroup}>
             <div style={styles.titleRow}>
+              {backVisible && <button type="button" aria-label={tr('返回')} disabled={nativeModalBusy} style={{ ...styles.actionBtn, minWidth: 44, minHeight: 44 }} onClick={() => postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'nav.back', payload: { source: 'button' } }, activeSessionIdRef.current)}>‹ {tr('返回')}</button>}
               <h3 style={styles.title}>{title}</h3>
               <span style={styles.scopePill}>{tr('移动端小程序')}</span>
             </div>
@@ -1024,6 +1048,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
             <button
               type="button"
               data-miniapp-settings-toggle="true"
+              disabled={nativeModalBusy}
               style={{
                 ...styles.actionBtn,
                 ...(settingsOpen ? { borderColor: arkmeTheme.accent, color: arkmeTheme.accent } : {}),
@@ -1034,6 +1059,10 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               {settingsOpen ? tr('返回') : tr('权限设置')}
             </button>
           )}
+          {!needsConsent && activeSession.display?.pull_to_refresh === true && activeSession.display?.immersive !== true && activeSession.display?.orientation !== 'landscape' && <button type="button" style={styles.actionBtn} disabled={nativeModalBusy || pullRefreshing || !iframeReadyRef.current} onClick={() => {
+            setPullRefreshing(true)
+            postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.pullRefresh', payload: {} })
+          }}>{pullRefreshing ? tr('刷新中…') : tr('模拟下拉刷新')}</button>}
           {!needsConsent && (
             <button
               type="button"

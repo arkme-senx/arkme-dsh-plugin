@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import semver from 'semver'
@@ -457,7 +458,10 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
       if (disp.navigation_title !== undefined && (typeof disp.navigation_title !== 'string' || [...disp.navigation_title.trim()].length > 32)) {
         errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.navigation_title', message: 'display.navigation_title 必须为 ≤ 32 字字符串' })
       }
-      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection'] as const) {
+      if (disp.ui_kit !== undefined && disp.ui_kit !== 'none' && disp.ui_kit !== 'arkme-v1') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.ui_kit', message: 'display.ui_kit 仅支持 none / arkme-v1' })
+      }
+      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection', 'pull_to_refresh'] as const) {
         if (disp[boolKey] !== undefined && typeof disp[boolKey] !== 'boolean') {
           errors.push({ severity: 'error', code: 'manifest_display_invalid', path: `manifest.json#display.${boolKey}`, message: `display.${boolKey} 必须为布尔值` })
         }
@@ -1114,6 +1118,9 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       if (/\(\?<[=!]/.test(code)) {
         errors.push({ severity: 'error', code: 'miniapp_js_ios15_unsupported', path: rel, message: 'JS 包含 iOS 15.5 不支持的正则后行断言 (?<= / (?<!（会导致白屏）' })
       }
+      if (/\bwindow\s*\.\s*(?:alert|confirm|prompt)\s*\(/.test(code)) {
+        warnings.push({ severity: 'warning', code: 'mobile_native_dialog_recommended', path: rel, message: '检测到浏览器阻塞式弹窗；建议使用 arkmeUI / mp.ui 原生面板并显式处理取消，保持跨宿主行为一致' })
+      }
       for (const scope of extractMiniAppScopesFromCode(code)) {
         detectedScopes.add(scope)
       }
@@ -1139,6 +1146,10 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       const svg = readFileSync(full, 'utf8')
       errors.push(...validateMiniAppSVG(svg, rel))
     }
+  }
+
+  if (manifest?.display?.pull_to_refresh === true && (manifest.display.immersive || manifest.display.orientation === 'landscape' || manifest.display.horizontal_scroll || manifest.display.disable_bounce)) {
+    warnings.push({ severity: 'warning', code: 'mobile_pull_refresh_ignored', path: 'manifest.json#display.pull_to_refresh', message: '沉浸、横屏、横滚或禁回弹页面不会接管下拉刷新手势；请确认该显式配置符合交互预期' })
   }
 
   // Bidirectional mp.* permission alignment

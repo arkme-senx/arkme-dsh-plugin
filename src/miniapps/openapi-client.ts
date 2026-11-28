@@ -19,7 +19,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { packMiniAppDirectoryToZip, type MiniAppDerivedFromInput, type MiniAppPublishChannel } from './publisher.js'
-import { applyDeterministicManifestFixes } from './self-heal.js'
+import { applyDeterministicManifestFixes, applyMobileViewportFixes } from './self-heal.js'
 import { verifyMiniAppDirectory } from './validator.js'
 
 export const DEFAULT_JOTMO_OPENAPI_BASE_URL = 'https://openapi.jotmo.cc'
@@ -583,6 +583,7 @@ export class JotmoMiniAppOpenAPIClient {
     const absDist = path.resolve(options.distDir)
     if (options.autoFixManifest) {
       const report = verifyMiniAppDirectory(absDist)
+      applyMobileViewportFixes(absDist, report)
       const manifestPath = path.join(absDist, 'manifest.json')
       if (!report.ok && existsSync(manifestPath)) {
         applyDeterministicManifestFixes(manifestPath, report)

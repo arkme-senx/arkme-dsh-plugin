@@ -1,10 +1,11 @@
 // PARITY_SPEC: docs/feature-parity/external-agent-miniapp-open-platform.md (跨端对齐必读：外部 Agent 小程序 CLI、防覆盖 init、布尔参数与零构建存储契约)
+import { writeMiniAppBlueprint, MINIAPP_BLUEPRINTS, type MiniAppBlueprint } from './blueprints.js'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { EXTERNAL_AGENT_MINIAPP_SKILL_MD } from './external-skill.js'
 import { JotmoMiniAppOpenAPIClient, defaultCredentialsPath, readStoredCredentials } from './openapi-client.js'
 import { packMiniAppDirectoryToZip, type MiniAppPublishChannel } from './publisher.js'
-import { applyDeterministicManifestFixes } from './self-heal.js'
+import { applyDeterministicManifestFixes, applyMobileViewportFixes } from './self-heal.js'
 import {
   MINIAPP_PLACEHOLDER_ICON_PNG_BASE64,
   generateMiniAppTemplateFiles,
@@ -287,7 +288,7 @@ export interface CliIO {
 const HELP_TEXT = `@senguoyun/jotmo-miniapp — 即我小程序外部 Agent 开放工具套件 (Contract v4)
 
 用法:
-  jotmo-miniapp init <dir> [--template zero-build|react-vite] [--name <名称>] [--desc <说明>] [--version 0.1.0] [--force] [--json]
+  jotmo-miniapp init <dir> [--template zero-build|react-vite] [--blueprint habit-tracker|ledger-list|insight-dashboard|ai-utility|arcade-game|party-room] [--ui-kit arkme-v1|none] [--name <名称>] [--desc <说明>] [--version 0.1.0] [--force] [--json]
   jotmo-miniapp verify <distDir> [--fix] [--json]
   jotmo-miniapp pack <distDir> [--out <file.zip>] [--fix] [--json]
   jotmo-miniapp login [--base-url https://openapi.jotmo.cc] [--no-open] [--json]
@@ -334,7 +335,15 @@ export async function runCli(argv: string[], io: CliIO = {
       const version = stringFlag(flags, 'version') || '0.1.0'
       const force = boolFlag(flags, 'force')
       let files: string[]
-      if (template === 'react-vite' || template === 'vite') {
+      const blueprint = stringFlag(flags, 'blueprint')
+      if (!blueprint && stringFlag(flags, 'ui-kit')) throw new Error('--ui-kit 当前须配合 --blueprint；高级工程可直接配置 manifest.display.ui_kit 与包内样式')
+      if (blueprint) {
+        if (template !== 'zero-build' && template !== 'static') throw new Error('--blueprint 当前支持 zero-build；高级工程可从生成包自行迁移')
+        if (!MINIAPP_BLUEPRINTS.includes(blueprint as MiniAppBlueprint)) throw new Error(`blueprint 可选：${MINIAPP_BLUEPRINTS.join(', ')}`)
+        const uiKit = stringFlag(flags, 'ui-kit') || 'arkme-v1'
+        if (uiKit !== 'none' && uiKit !== 'arkme-v1') throw new Error('--ui-kit 仅支持 none / arkme-v1')
+        files = writeMiniAppBlueprint(targetDir, { name, description, version, blueprint: blueprint as MiniAppBlueprint, uiKit, force })
+      } else if (template === 'react-vite' || template === 'vite') {
         if (!force) {
           const planned = [...Object.keys(generateMiniAppTemplateFiles({ name, description, version })), 'public/icon.png']
           const conflicts = planned.filter((rel) => existsSync(path.join(targetDir, rel)))
@@ -345,6 +354,7 @@ export async function runCli(argv: string[], io: CliIO = {
         files = writeMiniAppTemplateProject(targetDir, { name, description, version })
       } else if (template === 'zero-build' || template === 'static') {
         files = writeZeroBuildMiniAppTemplate(targetDir, { name, description, version, force })
+
       } else {
         throw new Error(`不支持的模板类型：${template}（可选 zero-build | react-vite）`)
       }
@@ -364,10 +374,10 @@ export async function runCli(argv: string[], io: CliIO = {
       const absDir = path.resolve(io.cwd(), dirArg)
       let report = verifyMiniAppDirectory(absDir)
       let appliedFixes: string[] = []
-      if (boolFlag(flags, 'fix') && !report.ok) {
+      if (boolFlag(flags, 'fix')) {
         const manifestPath = path.join(absDir, 'manifest.json')
         if (existsSync(manifestPath)) {
-          appliedFixes = applyDeterministicManifestFixes(manifestPath, report)
+          appliedFixes = [...applyDeterministicManifestFixes(manifestPath, report), ...applyMobileViewportFixes(absDir, report)]
           if (appliedFixes.length > 0) {
             report = verifyMiniAppDirectory(absDir)
           }
@@ -401,6 +411,7 @@ export async function runCli(argv: string[], io: CliIO = {
       const absDir = path.resolve(io.cwd(), dirArg)
       if (boolFlag(flags, 'fix')) {
         const report = verifyMiniAppDirectory(absDir)
+        applyMobileViewportFixes(absDir, report)
         const manifestPath = path.join(absDir, 'manifest.json')
         if (!report.ok && existsSync(manifestPath)) {
           applyDeterministicManifestFixes(manifestPath, report)

@@ -10,6 +10,7 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:z
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
+import type { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
@@ -66,6 +67,8 @@ export interface DshEngineProxyTarget {
 }
 
 export interface StandaloneCoreOptions {
+  /** Existing account-scoped owner for desktop integration previews. Never shared by Web SIDs. */
+  miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime
   environment?: 'prod' | 'test'
   port?: number
   host?: string
@@ -564,6 +567,7 @@ function proxyUpgradeRequest(
 }
 
 function createArkmeCoreRuntime(params: {
+  miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime
   environment: 'prod' | 'test'
   stateDirectory: string
   dshHome: string
@@ -856,6 +860,7 @@ function createArkmeCoreRuntime(params: {
   })
 
   const hostApiHandler = createArkmeHostApi(service, {
+    ...(!webMode && params.miniAppDesktopRuntime ? { miniAppDesktopRuntime: params.miniAppDesktopRuntime } : {}),
     ...(localRecorder ? { localRecorder } : {}),
     expectedPort: boundPort,
     allowNonLoopback,
@@ -985,6 +990,7 @@ function createArkmeCoreRuntime(params: {
 
 export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = {}): Promise<StandaloneCoreHandle> {
   const webMode = options.webMode === true
+  if (webMode && options.miniAppDesktopRuntime) throw new Error('Desktop MiniApp owner cannot be shared across Web sessions')
   const allowNonLoopback = options.allowNonLoopback ?? webMode
   const allowedOrigins = options.allowedOrigins
   const compressAssets = options.compressAssets ?? webMode
@@ -1372,6 +1378,9 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
             try {
               parsedOp = (JSON.parse(rawBody.toString('utf8')) as { operation?: unknown }).operation
             } catch { /* fall through */ }
+            if (options.miniAppDesktopRuntime && typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.desktop.')) {
+              if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
+            }
             if (shouldForwardOperationToDsh(parsedOp)) {
               // Validate original request Origin BEFORE rewriting Origin/Host in proxyHttpRequest
               // so untrusted cross-site requests (e.g. text/plain CSRF) can never bypass DSH host-api checks.
@@ -1518,6 +1527,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
 
   if (!webMode) {
     desktopRuntime = createArkmeCoreRuntime({
+      ...(options.miniAppDesktopRuntime ? { miniAppDesktopRuntime: options.miniAppDesktopRuntime } : {}),
       environment,
       stateDirectory,
       dshHome,
