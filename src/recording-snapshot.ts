@@ -1,5 +1,5 @@
 /** Immutable facts captured once; absent historical facts remain unknown. */
-export interface RecordingDevice { platform: string; model?: string; name?: string }
+export interface RecordingDevice { platform: string; model?: string; name?: string; serial_number?: string }
 export interface RecordingUploadLocation {
   status: 'available' | 'denied' | 'disabled' | 'unsupported' | 'timeout' | 'failed' | 'interrupted'
   coordinate_system: 'wgs84'
@@ -27,4 +27,11 @@ export interface RecordingSnapshotInput {
   accountKey: string
   recording_device?: RecordingDevice
   upload_location?: RecordingUploadLocation
+}
+
+/** Hardware identity is provided by Audio's accepted capture projection. */
+export function recordingDeviceLabel(device: RecordingDevice | undefined, missing: string): string {
+ const name = device?.name?.trim() || missing
+ const serial = device?.serial_number?.trim()
+ return serial ? `${name}\nSN：${serial}` : name
 }

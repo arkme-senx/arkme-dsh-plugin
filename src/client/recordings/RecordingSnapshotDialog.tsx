@@ -10,7 +10,7 @@ import { RecordingDetailRow } from './RecordingDetailRow.js'
 import mapCss from '../location-quick-view.css?inline'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { RecordingSnapshot, RecordingUploadLocation } from '../../recording-snapshot.js'
+import { recordingDeviceLabel, type RecordingSnapshot, type RecordingUploadLocation } from '../../recording-snapshot.js'
 import { recordingFileStatusLabel, type RecordingFile } from './recording-day-files.js'
 import { recordingDisplayName } from './recording-display-name.js'
 import { recordingAudioDurationLabel } from './recording-audio-duration.js'
@@ -62,7 +62,7 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
     : ['preparing', 'paused', 'uploading', 'failed', 'cancelled', 'incomplete'].includes(file.status) ? tr(recordingFileStatusLabel(file)) : tr('尚未确认上传完成')
   const rows = [
     [tr('上传地点'), validPoint ? location?.address || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}` : tr(recordingLocationStatus(location))],
-    [tr('录音设备'), data?.recording_device ? data.recording_device.name?.trim() || tr('未记录') : tr('未记录')],
+    [tr('录音设备'), recordingDeviceLabel(data?.recording_device, tr('未记录'))],
     [tr('录音开始时间'), instant(startAt)],
     [tr('录音结束时间'), instant(endAt)],
     [tr('完成上传'), instant(data?.upload_completed_at)],
