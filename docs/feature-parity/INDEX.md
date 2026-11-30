@@ -1,4 +1,4 @@
-# 跨端功能契约与避坑索引 v16
+# 跨端功能契约与避坑索引 v17
 
 > 最新编辑时间：2026-11-28 07:17 (UTC-08:00)
 
@@ -14,3 +14,5 @@
 | 桌面端 DSH 工具链 PATH、小程序体验与发布审核状态直出 | 待整合验收与发布 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/standalone-core.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/client/my-extension-model.ts`, `src/client/ArkmeMarketplace.tsx` | 2026-11-28 00:39 |
 
 - 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
+
+- Web 与桌面共用浮层主题 v1（本地实现，未发布）：[shared-overlay-theme.md](shared-overlay-theme.md)；菜单、Tooltip、HoverCard 与 Modal，共用入口及浅深色独立文档验证。
