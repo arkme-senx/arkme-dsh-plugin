@@ -36,13 +36,18 @@ function currentAccount() {
   return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
 }
 
+const DEFINITE_PRE_WRITE_EXTENSION_ERROR_CODES = new Set([
+  'source-message-parent-audit-pending',
+  'source-message-extension-target-invalid',
+])
+
 function isDefinitePreWriteExtensionFailure(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false
   const body = 'body' in error && typeof error.body === 'object' && error.body !== null
-    ? error.body as { code?: unknown; retryable?: unknown; writeOutcomeUnknown?: unknown }
+    ? error.body as { code?: unknown; writeOutcomeUnknown?: unknown }
     : undefined
   if (body === undefined || body.writeOutcomeUnknown === true) return false
-  return body.retryable === false || body.code === 'source-message-extension-target-invalid'
+  return typeof body.code === 'string' && DEFINITE_PRE_WRITE_EXTENSION_ERROR_CODES.has(body.code)
 }
 
 /** One task owns the write and its files, independently of either mounted view. */

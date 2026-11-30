@@ -1,8 +1,11 @@
 import { createHmac } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeService } from '../../src/arkme-service.js'
+import { createArkmeHostApi } from '../../src/host-api.js'
 import { ChatService } from '../../src/services/chat-service.js'
-import { ArkmeUpstreamResponseError } from '../../src/services/service.js'
+import { ArkmePluginError, ArkmeUpstreamResponseError } from '../../src/services/service.js'
 
 const config = {
   environment: 'test' as const,
@@ -282,7 +285,25 @@ describe('chat extension pending parent short-backoff retry', () => {
     expect(chatPost).toHaveBeenCalledTimes(2)
   })
 
-  it('propagates 2001 as non-retryable when parent is rejected or withdrawn during the 400ms backoff', async () => {
+  it('translates pre-write parent_not_found 2001 after audit backoff into source-message-extension-target-invalid', async () => {
+    vi.useFakeTimers()
+    const chatPost = vi.fn()
+      .mockRejectedValueOnce(parentAuditPendingError())
+      .mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2001', '资源不存在', false, 502, { reason: 'parent_not_found' }))
+    const { chat } = createChatFixture(chatPost)
+
+    const promise = chat.extendSourceMessage(
+      'opaque-source', signedActionRef(), '补一句', '11111111-1111-4111-8111-111111111117', [],
+    )
+    const caught = promise.catch(error => error)
+    await vi.advanceTimersByTimeAsync(450)
+    const error = await caught
+
+    expect(chatPost).toHaveBeenCalledTimes(2)
+    expect(error).toMatchObject({ code: 'source-message-extension-target-invalid', retryable: false, httpStatus: 409 })
+  })
+
+  it('preserves bare post-write 2001 from children/create without misclassifying it as pre-write target-invalid', async () => {
     vi.useFakeTimers()
     const chatPost = vi.fn()
       .mockRejectedValueOnce(parentAuditPendingError())
@@ -290,7 +311,7 @@ describe('chat extension pending parent short-backoff retry', () => {
     const { chat } = createChatFixture(chatPost)
 
     const promise = chat.extendSourceMessage(
-      'opaque-source', signedActionRef(), '补一句', '11111111-1111-4111-8111-111111111117', [],
+      'opaque-source', signedActionRef(), '补一句', '11111111-1111-4111-8111-111111111119', [],
     )
     const caught = promise.catch(error => error)
     await vi.advanceTimersByTimeAsync(450)
@@ -428,6 +449,48 @@ describe('chat extension pending parent short-backoff retry', () => {
     expect(context.extensions).toEqual([])
   })
 
+  it('immediately refreshes root tree without a second 400ms wait when second nested probe returns ready', async () => {
+    vi.useFakeTimers()
+    const nestedChildUid = '33333333-3333-4333-8333-333333333337'
+    const chatPost = vi.fn()
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockRejectedValueOnce(parentAuditPendingError())
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockResolvedValueOnce({
+        total: 1,
+        children: [treeChildWire(nestedChildUid)],
+        has_more: false,
+        private_thought_reply_protocol: 0,
+        audit_pending_protocol: 1,
+      })
+    const { chat } = createChatFixture(chatPost)
+
+    const promise = chat.sourceMessageExtensionContext('opaque-source', signedActionRef(), { parentRecordUid: nestedChildUid })
+    await vi.advanceTimersByTimeAsync(399)
+    expect(chatPost).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    const context = await promise
+
+    expect(chatPost).toHaveBeenCalledTimes(5)
+    expect(chatPost.mock.calls[4]?.[4]).toEqual({ bypassCache: true, cacheMs: 0 })
+    expect(context.extensions.map(item => item.recordUid)).toEqual([nestedChildUid])
+  })
+
+  it('rethrows technical probe errors instead of turning them into target-invalid', async () => {
+    const nestedChildUid = '33333333-3333-4333-8333-333333333338'
+    const busyError = new ArkmeUpstreamResponseError('arkme-code-1002', '服务繁忙，请稍后重试', true, 503, null)
+    const chatPost = vi.fn()
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockRejectedValueOnce(busyError)
+    const { chat } = createChatFixture(chatPost)
+
+    await expect(
+      chat.sourceMessageExtensionContext('opaque-source', signedActionRef(), { parentRecordUid: nestedChildUid }),
+    ).rejects.toBe(busyError)
+    expect(chatPost).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps sourceMessageExtensionContext precheck on root text-only replies in ArkmeService', async () => {
     const service = new ArkmeService(
       config as never,
@@ -446,5 +509,75 @@ describe('chat extension pending parent short-backoff retry', () => {
     expect(sourceMessageExtensionContext).toHaveBeenCalledTimes(1)
     expect(extendSourceMessage).toHaveBeenCalledTimes(1)
     service.dispose()
+  })
+
+  it('translates read-only tree/page 2001 during ArkmeService precheck into pre-write target-invalid', async () => {
+    const service = new ArkmeService(
+      config as never,
+      { read: async () => undefined, write: async () => undefined, delete: async () => undefined } as never,
+      { uniqueCode: async () => 'pending-parent-test-key' } as never,
+    )
+    const sourceMessageExtensionContext = vi.fn(async () => {
+      throw new ArkmeUpstreamResponseError('arkme-code-2001', '资源不存在', false, 502, null)
+    })
+    const extendSourceMessage = vi.fn()
+    const uploadRefs = vi.fn(async () => [])
+    Object.assign(service as unknown as Record<string, unknown>, {
+      chat: { sourceMessageExtensionContext, extendSourceMessage },
+      fileTransfers: { uploadRefs, cancelActive: vi.fn(), dispose: vi.fn() },
+    })
+
+    await expect(service.extendSourceMessage(
+      'opaque-source', 'signed-action', '纯文本直接回复', '11111111-1111-4111-8111-111111111120', ['file-ref-1'],
+    )).rejects.toMatchObject({ code: 'source-message-extension-target-invalid', retryable: false, httpStatus: 409 })
+    expect(uploadRefs).not.toHaveBeenCalled()
+    expect(extendSourceMessage).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('transports writeOutcomeUnknown=true across the real Host API HTTP error boundary', async () => {
+    const service = {
+      extendSourceMessage: vi.fn()
+        .mockRejectedValueOnce(new ArkmePluginError('message-quote-receipt-missing', '结果待核对', true, 502, { writeOutcomeUnknown: true }))
+        .mockRejectedValueOnce(new ArkmePluginError('source-message-parent-audit-pending', '原消息正在审核中，请稍后重试', false, 409)),
+    }
+    const options = { expectedPort: 0, allowNonLoopback: false }
+    const server = createServer(createArkmeHostApi(service as never, options))
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('missing loopback server address')
+    options.expectedPort = address.port
+    const url = `http://127.0.0.1:${address.port}/arkme-self/api`
+    const payload = JSON.stringify({
+      operation: 'source.message-extension.extend',
+      params: {
+        sourceRef: 'opaque-source',
+        messageActionRef: 'signed-action',
+        textContent: '补一句',
+        recordUid: '11111111-1111-4111-8111-111111111121',
+        fileRefs: [],
+      },
+    })
+    try {
+      const unknownRes = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload })
+      expect(unknownRes.status).toBe(502)
+      expect(await unknownRes.json()).toMatchObject({
+        ok: false,
+        error: { code: 'message-quote-receipt-missing', writeOutcomeUnknown: true },
+      })
+
+      const preWriteRes = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload })
+      expect(preWriteRes.status).toBe(409)
+      const preWriteBody = await preWriteRes.json() as { ok: boolean; error: Record<string, unknown> }
+      expect(preWriteBody).toMatchObject({
+        ok: false,
+        error: { code: 'source-message-parent-audit-pending', retryable: false },
+      })
+      expect(preWriteBody.error.writeOutcomeUnknown).toBeUndefined()
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
   })
 })

@@ -1452,6 +1452,12 @@ function isChatExtensionParentAuditPendingError(error: unknown): error is ArkmeU
     || stringValue(objectValue(error.responseData).reason).trim() === 'parent_audit_pending'
 }
 
+function isChatExtensionParentNotFoundError(error: unknown): error is ArkmeUpstreamResponseError {
+  if (!(error instanceof ArkmeUpstreamResponseError) || error.writeOutcomeUnknown === true) return false
+  return error.code === 'arkme-code-2001'
+    && stringValue(objectValue(error.responseData).reason).trim() === 'parent_not_found'
+}
+
 function waitWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted()
   if (delayMs <= 0) return Promise.resolve()
@@ -3748,7 +3754,8 @@ export class ChatService {
     } catch (error) {
       if (signal?.aborted) throw error
       if (isChatExtensionParentAuditPendingError(error)) return 'pending'
-      return 'unavailable'
+      if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2001') return 'unavailable'
+      throw error
     }
   }
 
@@ -3840,6 +3847,14 @@ nextPublic = next
       && auditPendingProtocol
       && !hasRequestedNestedParent()
     ) {
+      const resetAndCollectPublicTree = async () => {
+        after = undefined
+        publicDone = false
+        seen.clear()
+        children.clear()
+        total = 0
+        await collectPublicTree(true)
+      }
       const probe = await this.probePendingNestedExtensionParent(
         source, chatSessionUid, parentRecordOwnerUserId, parentRecordUid, requestedNestedParentUid, session, signal,
       )
@@ -3851,12 +3866,7 @@ nextPublic = next
             throw new ArkmePluginError('source-read-account-changed', '账号已切换，请重试', false, 409)
           }
         }
-        after = undefined
-        publicDone = false
-        seen.clear()
-        children.clear()
-        total = 0
-        await collectPublicTree(true)
+        await resetAndCollectPublicTree()
         if (!hasRequestedNestedParent() && probe === 'pending') {
           const nextProbe = await this.probePendingNestedExtensionParent(
             source, chatSessionUid, parentRecordOwnerUserId, parentRecordUid, requestedNestedParentUid, session, signal,
@@ -3868,6 +3878,9 @@ nextPublic = next
               false,
               409,
             )
+          }
+          if (nextProbe === 'ready') {
+            await resetAndCollectPublicTree()
           }
         }
       }
@@ -4486,18 +4499,26 @@ nextPublic = next
       const createOptions = options.quote === undefined && options.representation === undefined && !options.thoughtReplyRef && !options.privateThoughtReplyRef
         ? undefined
         : { trackWriteOutcome: true }
-      const data = await this.withParentAuditPendingRetry(
-        () => this.sourceMessageCreation<Record<string, unknown>>(
-          source,
-          '/api/v1/chats/extensions/children/create',
-          createBody,
+      let data: Record<string, unknown>
+      try {
+        data = await this.withParentAuditPendingRetry(
+          () => this.sourceMessageCreation<Record<string, unknown>>(
+            source,
+            '/api/v1/chats/extensions/children/create',
+            createBody,
+            session,
+            options.signal,
+            createOptions,
+          ),
           session,
           options.signal,
-          createOptions,
-        ),
-        session,
-        options.signal,
-      )
+        )
+      } catch (error) {
+        if (isChatExtensionParentNotFoundError(error)) {
+          throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
+        }
+        throw error
+      }
       const createdRecordUid = stringValue(data.child_record_uid).trim() || normalizedUid
       const sequence = numberValue(data.seq)
       if (!source.groupDelegation) this.realtime.scheduleChatSessionProjection(reference.chatSessionUid, sequence)
