@@ -43,6 +43,7 @@ async function waitForHealth(baseUrl, timeoutMs = 15_000) {
 export async function smokeWebArtifact({
   artifactDirectory = resolve(process.cwd(), 'dist/web-artifacts'),
   nodeModulesDirectory = resolve(process.cwd(), 'node_modules'),
+  prodInstall = process.env.ARKME_SMOKE_WEB_PROD_INSTALL === '1',
 } = {}) {
   const metadata = JSON.parse(await readFile(join(artifactDirectory, 'web-artifact-metadata.json'), 'utf8'))
   const archivePath = join(artifactDirectory, metadata.file)
@@ -51,7 +52,21 @@ export async function smokeWebArtifact({
   let child
   try {
     await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
-    await symlink(nodeModulesDirectory, join(extractDir, 'node_modules'), 'dir')
+    const coreSource = await readFile(join(extractDir, 'lib/standalone-core.js'), 'utf8')
+    const forbiddenDeepseekImports = [...coreSource.matchAll(/^import(?!\s*\()[\s\S]*?(?:from\s+)?['"](@deepseek-ai\/[^'"]+)['"];?$/gm)]
+      .map(match => match[1])
+    if (forbiddenDeepseekImports.length > 0) {
+      throw new Error(`standalone-core.js must not statically import @deepseek-ai/* packages: ${forbiddenDeepseekImports.join(', ')}`)
+    }
+    if (prodInstall) {
+      const pnpmCommand = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
+      await execFileAsync(pnpmCommand, ['install', '--prod', '--frozen-lockfile'], {
+        cwd: extractDir,
+        env: { ...process.env, ARKME_SKIP_PREPARE_BUILD: 'true' },
+      })
+    } else {
+      await symlink(nodeModulesDirectory, join(extractDir, 'node_modules'), 'dir')
+    }
 
     const secret = randomBytes(32).toString('hex')
     const port = await pickFreePort()

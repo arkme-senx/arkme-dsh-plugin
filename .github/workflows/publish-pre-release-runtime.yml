@@ -60,7 +60,7 @@ jobs:
           pnpm --config.verifyDepsBeforeRun=warn run build
           pnpm --config.verifyDepsBeforeRun=warn run pack:runtime
           pnpm --config.verifyDepsBeforeRun=warn run pack:web
-          pnpm --config.verifyDepsBeforeRun=warn run smoke:web
+          ARKME_SMOKE_WEB_PROD_INSTALL=1 pnpm --config.verifyDepsBeforeRun=warn run smoke:web
       - name: 传递待发布 Runtime 制品
         uses: actions/upload-artifact@v4
         with:

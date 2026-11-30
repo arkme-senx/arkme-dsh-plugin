@@ -2,7 +2,7 @@ import type { HistorySyncEvent } from '../local-history-cloud-repair.js'
 import { LocalHistoryCoverage, type LocalAliasReader } from './local-history-coverage.js'
 import { DshSessionChannelClient } from './session-channel.js'
 import type { DshDirectoryDelta } from './account-session-directory.js'
-import { DshCloudNativeTransport } from './cloud-native-transport.js'
+import { DshCloudNativeTransport, type CloudSurfaceValidators } from './cloud-native-transport.js'
 import { DshNativeHistoryCache } from './native-history-cache.js'
 import type { NativeHistoryPage, NativeHistoryRecord } from './native-history.js'
 import { DshRemoteFragmentReader, dshRemoteOutboundPayloads } from './transport-fragment.js'
@@ -76,8 +76,9 @@ export class DshAccountSessions {
     observeLocalHistorySync?: (notify: (event: HistorySyncEvent) => void, signal: AbortSignal) => Promise<void>
     observeLocalIdentity?: (row: Record<string, unknown>) => void
     localAccess?: (runtimeRef: string, sessionRef: string) => import('./account-session-types.js').LocalSessionAccess | undefined
+    cloudHistoryValidators?: CloudSurfaceValidators
   }) {
-    this.cloud = new DshCloudNativeTransport(options.request)
+    this.cloud = new DshCloudNativeTransport(options.request, undefined, options.cloudHistoryValidators)
     if (options.localAliasReader) this.coverage = new LocalHistoryCoverage(options.localAliasReader)
   }
 
