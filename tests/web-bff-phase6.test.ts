@@ -1022,6 +1022,7 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
     const staticImports = [...source.matchAll(/^import(?!\s*\()[\s\S]*?(?:from\s+)?['"]([^'"]+)['"];?$/gm)]
       .map(match => match[1])
     expect(staticImports.length).toBeGreaterThan(0)
+    expect(staticImports.filter(specifier => specifier.startsWith('@deepseek-ai/'))).toEqual([])
     expect(staticImports).not.toContain('@deepseek-ai/cordis')
     expect(staticImports).not.toContain('@deepseek-ai/dsh-session')
     expect(staticImports).not.toContain('@deepseek-ai/dsh-tools')

@@ -152,7 +152,7 @@ jobs:
           pnpm run build
           pnpm run pack:runtime
           pnpm run pack:web
-          pnpm run smoke:web
+          ARKME_SMOKE_WEB_PROD_INSTALL=1 pnpm run smoke:web
       - name: 上传并激活生产 Runtime 与 Web 后创建 Tag 与 Release
         env:
           DEBUG: ""

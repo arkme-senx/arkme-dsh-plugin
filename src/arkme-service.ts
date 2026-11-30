@@ -98,12 +98,11 @@ import { StickerPackService } from './services/sticker-pack-service.js'
 import { WorldLocalReactionService } from './services/world-local-reaction-service.js'
 import { RecordingVoiceTriggerService } from './services/recording-voice-trigger-service.js'
 import { WORLD_REACTION_CONTRACT, WORLD_REACTION_PREFIX } from './world-reaction-contract.js'
-import { DayRecapService } from './services/day-recap-service.js'
+import type { DayRecapResult } from './day-recap.js'
 import { ConversationActivityService } from './services/conversation-activity-service.js'
 import { ConversationWordFrequencyService } from './services/conversation-word-frequency-service.js'
 import { RecordingSpeechStatisticsService } from './services/recording-speech-statistics-service.js'
 import { CalendarDayReviewService } from './services/calendar-day-review-service.js'
-import { createManagedAiLlmAdapter } from './managed-ai/adapter.js'
 import { ArkmeDesktopScreenshot } from './desktop-screenshot.js'
 import { RecordEditHistoryService } from './services/record-edit-history-service.js'
 import type { ArkmeRecordEditHistoryPage } from './record-edit-history.js'
@@ -878,7 +877,8 @@ export class ArkmeService {
   private localFileOpener?: (path: string, signal: AbortSignal) => Promise<void>
   private readonly nativeAnnotationService: NativeAnnotationsService
   private worldVoiceprintInviteVariantIndex = 0
-  private dayRecapService?: DayRecapService
+  private dayRecapService: { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> } | undefined
+  private dayRecapFactory: ((assertAccount: (scope: string) => Promise<void>) => { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> }) | undefined
   private readonly conversationActivity: ConversationActivityService
   private readonly conversationWords: ConversationWordFrequencyService
   private readonly speechStatistics: RecordingSpeechStatisticsService
@@ -901,7 +901,9 @@ export class ArkmeService {
     billingGateway?: ArkmeBillingGateway,
     linkDocumentReader?: ArkmeLinkDocumentReader,
     localDshQuery?: () => unknown,
+    dayRecapFactory?: (assertAccount: (scope: string) => Promise<void>) => { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> },
   ) {
+    this.dayRecapFactory = dayRecapFactory
     this.accountScope = createArkmeAccountSessionOwner(sessionStore, fetchImpl)
     this.runtime = new ServiceRuntime(config, sessionStore, stateStore, fetchImpl, pendingSessionStore, this.accountScope)
     this.externalAi = new ExternalAiService(this.runtime, this.accountScope, fetchImpl)
@@ -1463,10 +1465,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       const session = await this.runtime.requireSession()
       if (`${this.config.environment}:${session.userId}` !== scope) throw new ArkmePluginError('day-recap-account-changed', '账号已变化，请重新打开日历', false, 409)
     }
-    this.dayRecapService ??= new DayRecapService({ assertAccount, adapter: scope => createManagedAiLlmAdapter({
-      intelligentBaseUrl: this.config.intelligentBaseUrl,
-      credentialOwner: { resolveManagedAccessCredential: async () => { await assertAccount(scope); return await this.resolveManagedAccessCredential() } },
-    }) })
+    if (!this.dayRecapFactory) {
+      throw new ArkmePluginError('day-recap-unavailable', '当前环境暂不支持 AI 每日小结，请在桌面端启用本机引擎或使用日历回顾', false, 422)
+    }
+    this.dayRecapService ??= this.dayRecapFactory(assertAccount)
     return await this.dayRecapService.generate(input, signal)
   }
   async reconcileDayReview(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.reconcile(input, signal) }
