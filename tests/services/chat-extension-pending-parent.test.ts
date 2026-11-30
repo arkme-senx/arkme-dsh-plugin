@@ -62,7 +62,40 @@ function parentAuditPendingError() {
   )
 }
 
-function createChatFixture(chatPost: ReturnType<typeof vi.fn>, sessionRef?: { current: { userId: number; accessToken: string; refreshToken: string } }) {
+function treeChildWire(recordUid: string, parentRecordUid = 'record-parent-1', ownerUserId = 42, sequence = 11) {
+  return {
+    edge: {
+      parent_record_owner_user_id: ownerUserId,
+      parent_record_uid: parentRecordUid,
+      child_record_owner_user_id: ownerUserId,
+      child_record_uid: recordUid,
+      root_record_owner_user_id: ownerUserId,
+      root_record_uid: parentRecordUid,
+      created_at: 1_786_000_004_000,
+    },
+    item: {
+      relation: {
+        rel_uid: `rel-${recordUid}`,
+        seq: sequence,
+        record_uid: recordUid,
+        display_name_snapshot: '我',
+      },
+      record: {
+        payload: {
+          record_uid: recordUid,
+          text_content: '刚发的一级回复',
+          nick_name: '我',
+        },
+      },
+    },
+  }
+}
+
+function createChatFixture(
+  chatPost: ReturnType<typeof vi.fn>,
+  sessionRef?: { current: { userId: number; accessToken: string; refreshToken: string } },
+  sourceOverrides: Record<string, unknown> = {},
+) {
   const sessionHolder = sessionRef ?? { current: { userId: 42, accessToken: 'access-1', refreshToken: 'refresh-1' } }
   const runtime = {
     config,
@@ -73,7 +106,9 @@ function createChatFixture(chatPost: ReturnType<typeof vi.fn>, sessionRef?: { cu
   const source = {
     openSourceRef: vi.fn(async () => ({
       version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-group-1', displayName: '测试群',
+      ...sourceOverrides,
     })),
+    sourceScopeKey: vi.fn(async () => 'team-scope-1'),
     invalidateSourceListCache: vi.fn(),
   }
   const profile = {
@@ -247,7 +282,153 @@ describe('chat extension pending parent short-backoff retry', () => {
     expect(chatPost).toHaveBeenCalledTimes(2)
   })
 
-  it('skips redundant sourceMessageExtensionContext precheck on root text-only replies in ArkmeService', async () => {
+  it('propagates 2001 as non-retryable when parent is rejected or withdrawn during the 400ms backoff', async () => {
+    vi.useFakeTimers()
+    const chatPost = vi.fn()
+      .mockRejectedValueOnce(parentAuditPendingError())
+      .mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2001', '资源不存在', false, 502, null))
+    const { chat } = createChatFixture(chatPost)
+
+    const promise = chat.extendSourceMessage(
+      'opaque-source', signedActionRef(), '补一句', '11111111-1111-4111-8111-111111111117', [],
+    )
+    const caught = promise.catch(error => error)
+    await vi.advanceTimersByTimeAsync(450)
+    const error = await caught
+
+    expect(chatPost).toHaveBeenCalledTimes(2)
+    expect(error).toMatchObject({ code: 'arkme-code-2001', retryable: false })
+  })
+
+  it('probes a missing nested parent on audit_pending_protocol=1, waits 400ms, and succeeds once public', async () => {
+    vi.useFakeTimers()
+    const nestedChildUid = '33333333-3333-4333-8333-333333333331'
+    const chatPost = vi.fn()
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockRejectedValueOnce(parentAuditPendingError())
+      .mockResolvedValueOnce({
+        total: 1,
+        children: [treeChildWire(nestedChildUid)],
+        has_more: false,
+        private_thought_reply_protocol: 0,
+        audit_pending_protocol: 1,
+      })
+    const { chat } = createChatFixture(chatPost)
+
+    const promise = chat.sourceMessageExtensionContext('opaque-source', signedActionRef(), { parentRecordUid: nestedChildUid })
+    await vi.advanceTimersByTimeAsync(399)
+    expect(chatPost).toHaveBeenCalledTimes(2)
+    expect(chatPost.mock.calls[1]?.[1]).toEqual({
+      chat_session_uid: 'chat-group-1',
+      parent_record_owner_user_id: 42,
+      parent_record_uid: nestedChildUid,
+      expected_root_record_owner_user_id: 42,
+      expected_root_record_uid: 'record-parent-1',
+      limit: 1,
+    })
+    await vi.advanceTimersByTimeAsync(1)
+    const context = await promise
+
+    expect(chatPost).toHaveBeenCalledTimes(3)
+    expect(chatPost.mock.calls[2]?.[4]).toEqual({ bypassCache: true, cacheMs: 0 })
+    expect(context.extensions.map(item => item.recordUid)).toEqual([nestedChildUid])
+  })
+
+  it('refreshes root tree immediately when nested parent becomes public between root read and probe', async () => {
+    const nestedChildUid = '33333333-3333-4333-8333-333333333336'
+    const chatPost = vi.fn()
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockResolvedValueOnce({
+        total: 1,
+        children: [treeChildWire(nestedChildUid)],
+        has_more: false,
+        private_thought_reply_protocol: 0,
+        audit_pending_protocol: 1,
+      })
+    const { chat } = createChatFixture(chatPost)
+
+    const context = await chat.sourceMessageExtensionContext('opaque-source', signedActionRef(), { parentRecordUid: nestedChildUid })
+
+    expect(chatPost).toHaveBeenCalledTimes(3)
+    expect(context.extensions.map(item => item.recordUid)).toEqual([nestedChildUid])
+  })
+
+  it('throws source-message-parent-audit-pending when nested parent stays pending after 400ms', async () => {
+    vi.useFakeTimers()
+    const nestedChildUid = '33333333-3333-4333-8333-333333333332'
+    const chatPost = vi.fn()
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockRejectedValueOnce(parentAuditPendingError())
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockRejectedValueOnce(parentAuditPendingError())
+    const { chat } = createChatFixture(chatPost)
+
+    const promise = chat.sourceMessageExtensionContext('opaque-source', signedActionRef(), { parentRecordUid: nestedChildUid })
+    const caught = promise.catch(error => error)
+    await vi.advanceTimersByTimeAsync(450)
+    const error = await caught
+
+    expect(chatPost).toHaveBeenCalledTimes(4)
+    expect(error).toMatchObject({
+      code: 'source-message-parent-audit-pending',
+      message: '原消息正在审核中，请稍后重试',
+      retryable: false,
+      httpStatus: 409,
+    })
+  })
+
+  it('falls back to missing target when nested parent is rejected during the 400ms backoff', async () => {
+    vi.useFakeTimers()
+    const nestedChildUid = '33333333-3333-4333-8333-333333333333'
+    const chatPost = vi.fn()
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockRejectedValueOnce(parentAuditPendingError())
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+      .mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2001', '资源不存在', false, 502, null))
+    const { chat } = createChatFixture(chatPost)
+
+    const promise = chat.extendSourceMessage(
+      'opaque-source', signedActionRef(), '回复二级消息', '11111111-1111-4111-8111-111111111118', [],
+      { parentRecordUid: nestedChildUid },
+    )
+    const caught = promise.catch(error => error)
+    await vi.advanceTimersByTimeAsync(450)
+    const error = await caught
+
+    expect(chatPost).toHaveBeenCalledTimes(4)
+    expect(error).toMatchObject({ code: 'source-message-extension-target-invalid', httpStatus: 409 })
+  })
+
+  it('never probes nested parent when server does not advertise audit_pending_protocol=1', async () => {
+    const nestedChildUid = '33333333-3333-4333-8333-333333333334'
+    const chatPost = vi.fn()
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0 })
+    const { chat } = createChatFixture(chatPost)
+
+    const context = await chat.sourceMessageExtensionContext('opaque-source', signedActionRef(), { parentRecordUid: nestedChildUid })
+
+    expect(chatPost).toHaveBeenCalledTimes(1)
+    expect(context.extensions).toEqual([])
+  })
+
+  it('never probes nested parent in delegated team-group contexts', async () => {
+    const nestedChildUid = '33333333-3333-4333-8333-333333333335'
+    const chatPost = vi.fn()
+      .mockResolvedValueOnce({ total: 0, children: [], has_more: false, private_thought_reply_protocol: 0, audit_pending_protocol: 1 })
+    const { chat } = createChatFixture(chatPost, undefined, {
+      groupDelegation: { accessRef: 'team-access-ref-1', teamId: 'team-1' },
+    })
+
+    const context = await chat.sourceMessageExtensionContext(
+      'opaque-source', signedActionRef({ audienceKey: 'team-scope-1' }), { parentRecordUid: nestedChildUid },
+    )
+
+    expect(chatPost).toHaveBeenCalledTimes(1)
+    expect(context.extensions).toEqual([])
+  })
+
+  it('keeps sourceMessageExtensionContext precheck on root text-only replies in ArkmeService', async () => {
     const service = new ArkmeService(
       config as never,
       { read: async () => undefined, write: async () => undefined, delete: async () => undefined } as never,
@@ -262,7 +443,7 @@ describe('chat extension pending parent short-backoff retry', () => {
     await service.extendSourceMessage(
       'opaque-source', 'signed-action', '纯文本直接回复', '11111111-1111-4111-8111-111111111116', [],
     )
-    expect(sourceMessageExtensionContext).not.toHaveBeenCalled()
+    expect(sourceMessageExtensionContext).toHaveBeenCalledTimes(1)
     expect(extendSourceMessage).toHaveBeenCalledTimes(1)
     service.dispose()
   })

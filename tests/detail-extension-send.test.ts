@@ -112,4 +112,31 @@ describe('independent detail extension sends', () => {
     expect(mocks.call.mock.calls.filter(([operation]) => operation === 'source.message-extension.extend')).toHaveLength(2)
     expect(mocks.call).toHaveBeenLastCalledWith('source.message-extension.extend', expect.objectContaining({ recordUid: 'record', relationUid: 'relation' }), expect.any(AbortSignal))
   })
+  it('persists a definite pre-write failure as failed across reload so retry works after restart', async () => {
+    const storage = journal(), queue = new DetailExtensionSendQueue(storage)
+    const pendingError = Object.assign(new Error('原消息正在审核中，请稍后重试'), {
+      body: { code: 'source-message-parent-audit-pending', message: '原消息正在审核中，请稍后重试', retryable: false },
+    })
+    mocks.call.mockRejectedValueOnce(pendingError).mockResolvedValueOnce(result)
+    const task = queue.enqueue({ ...input, sourceKind: 'group_chat' }); await flush()
+    expect(task.state).toBe('failed')
+
+    const restored = new DetailExtensionSendQueue(storage)
+    const restoredTask = restored.views('test:11', 'self')[0]!
+    expect(restoredTask).toMatchObject({ state: 'failed', error: '原消息正在审核中，请稍后重试', recordUid: 'record', relationUid: 'relation' })
+    restored.retry(restoredTask); await flush()
+    expect(restoredTask.state).toBe('sent')
+    expect(mocks.call).toHaveBeenCalledTimes(2)
+  })
+  it('treats a non-retryable 2001 rejection after audit backoff as failed instead of uncertain', async () => {
+    const queue = new DetailExtensionSendQueue()
+    const rejectedParentError = Object.assign(new Error('资源不存在'), {
+      body: { code: 'arkme-code-2001', message: '资源不存在', retryable: false },
+    })
+    mocks.call.mockRejectedValueOnce(rejectedParentError)
+    const task = queue.enqueue({ ...input, sourceKind: 'group_chat' }); await flush()
+    expect(task.state).toBe('failed')
+    expect(task.error).toBe('资源不存在')
+    expect(mocks.call.mock.calls.map(([operation]) => operation)).toEqual(['source.message-extension.extend'])
+  })
 })

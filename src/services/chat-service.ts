@@ -3719,12 +3719,45 @@ export class ChatService {
     return { created_at: createdAt, child_record_owner_user_id: owner, child_record_uid: uid }
   }
 
+  private async probePendingNestedExtensionParent(
+    source: ArkmeSourceRefPayload,
+    chatSessionUid: string,
+    rootOwnerUserId: RecordOwnerId,
+    rootRecordUid: string,
+    targetChildRecordUid: string,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<'ready' | 'pending' | 'unavailable'> {
+    try {
+      await this.sourceChatPost<Record<string, unknown>>(
+        source,
+        '/api/v1/chats/extensions/tree/page',
+        {
+          chat_session_uid: chatSessionUid,
+          parent_record_owner_user_id: session.userId,
+          parent_record_uid: targetChildRecordUid,
+          expected_root_record_owner_user_id: rootOwnerUserId,
+          expected_root_record_uid: rootRecordUid,
+          limit: 1,
+        },
+        session,
+        signal,
+        { bypassCache: true, cacheMs: 0 },
+      )
+      return 'ready'
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (isChatExtensionParentAuditPendingError(error)) return 'pending'
+      return 'unavailable'
+    }
+  }
+
   private async loadChatMessageExtensions(
     source: ArkmeSourceRefPayload,
     reference: ArkmeMessageActionRefPayload,
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
-    options: { paginated?: boolean; pageCursor?: string } = {},
+    options: { paginated?: boolean; pageCursor?: string; parentRecordUid?: string } = {},
   ): Promise<(ArkmeMessageCopyLinkRecordContext & { nextCursor?: string }) | undefined> {
     const chatSessionUid = reference.chatSessionUid.trim()
     const parentRecordUid = reference.recordUid.trim()
@@ -3751,41 +3784,94 @@ export class ChatService {
     const children = new Map<string, unknown>()
     let total = publicTotal, nextCursor: string | undefined
  let nextPublic: Record<string, unknown> | undefined
-    if (!publicDone) do {
-      signal?.throwIfAborted()
-      const treeRequestBody = {
-        chat_session_uid: chatSessionUid, parent_record_owner_user_id: parentRecordOwnerUserId,
-        parent_record_uid: parentRecordUid, limit: 100, ...(after ? { after_cursor: after } : {}),
-      }
-      const fetchTreePage = (attempt: number) => this.sourceChatPost<Record<string, unknown>>(
-        source,
-        '/api/v1/chats/extensions/tree/page',
-        treeRequestBody,
-        session,
-        signal,
-        ...(attempt > 0 ? [{ bypassCache: true, cacheMs: 0 }] : []),
-      )
-      const data = after === undefined
-        ? await this.withParentAuditPendingRetry(fetchTreePage, session, signal)
-        : await fetchTreePage(0)
-      signal?.throwIfAborted()
-      privateSupported = !source.groupDelegation && data.private_thought_reply_protocol === 1
-      total = Math.max(total, integerLikeValue(data.total))
-      for (const child of listValue(data.children)) {
-        const projected = chatExtensionTreeItemFromData(child, parentRecordUid)
-        if (!projected) continue
-        children.set(JSON.stringify([String(projected.recordOwnerUserId ?? ''), projected.recordUid, projected.sequence ?? '', projected.parentRecordUid]), child)
-      }
-      if (data.has_more !== true) { publicDone = true; break }
-      const next = this.chatExtensionPageCursor(data.next_after_cursor), key = JSON.stringify(next)
-      if (seen.has(key)) throw new ArkmePluginError('extension-pagination-invalid', '延展分页未前进，请重试', true, 502)
-      seen.add(key)
-      if (options.paginated) {
+    let auditPendingProtocol = false
+    const collectPublicTree = async (bypassFirstPageCache: boolean) => {
+      if (!publicDone) do {
+        signal?.throwIfAborted()
+        const treeRequestBody = {
+          chat_session_uid: chatSessionUid, parent_record_owner_user_id: parentRecordOwnerUserId,
+          parent_record_uid: parentRecordUid, limit: 100, ...(after ? { after_cursor: after } : {}),
+        }
+        const fetchTreePage = (attempt: number) => this.sourceChatPost<Record<string, unknown>>(
+          source,
+          '/api/v1/chats/extensions/tree/page',
+          treeRequestBody,
+          session,
+          signal,
+          ...(attempt > 0 || (bypassFirstPageCache && after === undefined) ? [{ bypassCache: true, cacheMs: 0 }] : []),
+        )
+        const data = after === undefined && !bypassFirstPageCache
+          ? await this.withParentAuditPendingRetry(fetchTreePage, session, signal)
+          : await fetchTreePage(0)
+        signal?.throwIfAborted()
+        privateSupported = !source.groupDelegation && data.private_thought_reply_protocol === 1
+        if (data.audit_pending_protocol === 1) auditPendingProtocol = true
+        total = Math.max(total, integerLikeValue(data.total))
+        for (const child of listValue(data.children)) {
+          const projected = chatExtensionTreeItemFromData(child, parentRecordUid)
+          if (!projected) continue
+          children.set(JSON.stringify([String(projected.recordOwnerUserId ?? ''), projected.recordUid, projected.sequence ?? '', projected.parentRecordUid]), child)
+        }
+        if (data.has_more !== true) { publicDone = true; break }
+        const next = this.chatExtensionPageCursor(data.next_after_cursor), key = JSON.stringify(next)
+        if (seen.has(key)) throw new ArkmePluginError('extension-pagination-invalid', '延展分页未前进，请重试', true, 502)
+        seen.add(key)
+        if (options.paginated) {
 nextPublic = next
-        break
+          break
+        }
+        after = next
+      } while (true)
+    }
+    await collectPublicTree(false)
+    const requestedNestedParentUid = options.parentRecordUid?.trim() ?? ''
+    const hasRequestedNestedParent = () => {
+      for (const child of children.values()) {
+        const projected = chatExtensionTreeItemFromData(child, parentRecordUid)
+        if (projected?.recordUid === requestedNestedParentUid) return true
       }
-      after = next
-    } while (true)
+      return false
+    }
+    if (
+      requestedNestedParentUid !== ''
+      && requestedNestedParentUid !== parentRecordUid
+      && !source.groupDelegation
+      && !options.paginated
+      && auditPendingProtocol
+      && !hasRequestedNestedParent()
+    ) {
+      const probe = await this.probePendingNestedExtensionParent(
+        source, chatSessionUid, parentRecordOwnerUserId, parentRecordUid, requestedNestedParentUid, session, signal,
+      )
+      if (probe === 'ready' || probe === 'pending') {
+        if (probe === 'pending') {
+          await waitWithAbort(CHAT_EXTENSION_PARENT_AUDIT_PENDING_RETRY_DELAY_MS, signal)
+          const active = await this.runtime.requireSession()
+          if (active !== undefined && (active.userId !== session.userId || active.refreshToken !== session.refreshToken)) {
+            throw new ArkmePluginError('source-read-account-changed', '账号已切换，请重试', false, 409)
+          }
+        }
+        after = undefined
+        publicDone = false
+        seen.clear()
+        children.clear()
+        total = 0
+        await collectPublicTree(true)
+        if (!hasRequestedNestedParent() && probe === 'pending') {
+          const nextProbe = await this.probePendingNestedExtensionParent(
+            source, chatSessionUid, parentRecordOwnerUserId, parentRecordUid, requestedNestedParentUid, session, signal,
+          )
+          if (nextProbe === 'pending') {
+            throw new ArkmePluginError(
+              CHAT_EXTENSION_PARENT_AUDIT_PENDING_ERROR_CODE,
+              CHAT_EXTENSION_PARENT_AUDIT_PENDING_MESSAGE,
+              false,
+              409,
+            )
+          }
+        }
+      }
+    }
     if (!privateSupported) privateDone = true
     let privateTotal = savedPrivateTotal, nextPrivate = ''
     try {
@@ -4268,7 +4354,7 @@ nextPublic = next
   async sourceMessageExtensionContext(
     sourceRef: string,
     messageActionRef: string,
-    options: { signal?: AbortSignal; paginated?: boolean; pageCursor?: string } = {},
+    options: { signal?: AbortSignal; paginated?: boolean; pageCursor?: string; parentRecordUid?: string } = {},
   ): Promise<ArkmeSourceMessageExtensionContext> {
     const session = await this.runtime.requireSession()
     const source = await this.source.openSourceRef(sourceRef.trim(), session.userId)
@@ -4324,7 +4410,7 @@ nextPublic = next
     let extensionLevel = 2
     if (requestedParentRecordUid !== '' && requestedParentRecordUid !== rootReference.recordUid) {
       const rootContext = source.kind === 'private_chat' || source.kind === 'group_chat'
-        ? await this.loadChatMessageExtensions(source, rootReference, session, options.signal)
+        ? await this.loadChatMessageExtensions(source, rootReference, session, options.signal, { parentRecordUid: requestedParentRecordUid })
         : await this.loadOwnedRecordExtensions(rootReference.recordUid, session, options.signal)
       const target = rootContext?.extensions.find(extension => extension.recordUid === requestedParentRecordUid)
       if (target === undefined) {

@@ -39,11 +39,10 @@ function currentAccount() {
 function isDefinitePreWriteExtensionFailure(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false
   const body = 'body' in error && typeof error.body === 'object' && error.body !== null
-    ? error.body as { code?: unknown; writeOutcomeUnknown?: unknown }
+    ? error.body as { code?: unknown; retryable?: unknown; writeOutcomeUnknown?: unknown }
     : undefined
-  if (body?.writeOutcomeUnknown === true) return false
-  const code = typeof body?.code === 'string' ? body.code : ('code' in error && typeof error.code === 'string' ? error.code : '')
-  return code === 'source-message-parent-audit-pending'
+  if (body === undefined || body.writeOutcomeUnknown === true) return false
+  return body.retryable === false || body.code === 'source-message-extension-target-invalid'
 }
 
 /** One task owns the write and its files, independently of either mounted view. */
@@ -61,8 +60,17 @@ export class DetailExtensionSendQueue {
           || typeof task.sourceRef !== 'string' || typeof task.recordUid !== 'string'
           || typeof task.messageActionRef !== 'string' || !task.parent?.itemUid || !task.extension?.recordUid
           || !Array.isArray(task.fileRefs)) continue
-        this.tasks.set(this.key(task), { ...task, state: task.state === 'sent' ? 'sent' : 'uncertain',
-          error: task.state === 'sent' ? undefined : '发送被中断，内容已保留，请核对发送结果' })
+        const restoredState = task.state === 'sent'
+          ? 'sent'
+          : task.state === 'failed'
+            ? 'failed'
+            : 'uncertain'
+        const restoredError = restoredState === 'sent'
+          ? undefined
+          : restoredState === 'failed'
+            ? (typeof task.error === 'string' && task.error.trim() !== '' ? task.error : '延展发送失败，内容已保留')
+            : '发送被中断，内容已保留，请核对发送结果'
+        this.tasks.set(this.key(task), { ...task, state: restoredState, error: restoredError })
       }
     } catch { /* An unavailable journal never supplies message content. */ }
   }
