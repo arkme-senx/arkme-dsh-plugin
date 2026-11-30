@@ -6297,11 +6297,19 @@ export function ArkmeSurface({
           await callArkme('self-roles.unbind', { expectedUserId: targetUserId, recordUid, roleId: roleAtSendStart.roleId })
         } catch { roleCleanupFailed = true }
       }
-      const failedItems = durableFileSendUncertain ? []
-        : messageMerge.fail(sendingSourceKey, recordUid, errorMessage(caught), !definitelyNotWritten, [])
-      if (sameTargetComposer()) setItems(current => durableFileSendUncertain
-        ? current.filter(item => item.itemUid !== recordUid)
-        : mergeItems(current, failedItems))
+      const restoreComposerDraft = sameTargetAccount() && !durableFileSendUncertain
+      if (definitelyNotWritten && restoreComposerDraft) {
+        // The draft is restored right back into the composer; remove the un-written optimistic bubble
+        // instead of leaving an un-retryable dead bubble above the composer.
+        messageMerge.forget(sendingSourceKey, [recordUid])
+        if (sameTargetComposer()) setItems(current => current.filter(item => item.itemUid !== recordUid))
+      } else {
+        const failedItems = durableFileSendUncertain ? []
+          : messageMerge.fail(sendingSourceKey, recordUid, errorMessage(caught), !definitelyNotWritten, [])
+        if (sameTargetComposer()) setItems(current => durableFileSendUncertain
+          ? current.filter(item => item.itemUid !== recordUid)
+          : mergeItems(current, failedItems))
+      }
       if (caught instanceof ArkmeClientError && caught.body.directMessageAdmission !== undefined) invalidateDirectMessageAdmission()
       if (sameTargetAccount()) {
         // restore() preserves any newer text entered after this send started.

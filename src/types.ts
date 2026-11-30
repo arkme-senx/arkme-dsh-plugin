@@ -2336,6 +2336,8 @@ export interface ArkmeTimelineItem {
   /** Safe rich preview retained from raw Chat metadata even when media delivery URLs are unavailable. */
   conversationPreview?: string
   status: number
+  /** Server-side moderation status (0/2=pass, 1=pending, 3=rejected), separated from delivery/hydration status. */
+  auditStatus?: number
   sequence?: number
   recordVersion?: number
   aiPolish?: ArkmeTimelineAiPolish
@@ -3075,6 +3077,8 @@ export interface ArkmeSourceSendResult {
   /** Observed membership for a confirmed personal Record creation. */
   recordTopicAssignmentRef?: string
   status: number
+  /** Server-side moderation status (0/2=pass, 1=pending, 3=rejected), separated from delivery/hydration status. */
+  auditStatus?: number
   sequence?: number
   localState: 'synced' | 'failed'
   error?: string

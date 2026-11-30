@@ -64,6 +64,8 @@ export function mergeConversationMessages(current: ArkmeTimelineItem[], incoming
         ? { mentions: previous.mentions } : {}),
       ...(previous?.selfRole !== undefined && item.selfRole === undefined
         ? { selfRole: previous.selfRole } : {}),
+      ...(previous?.auditStatus !== undefined && item.auditStatus === undefined
+        ? { auditStatus: previous.auditStatus } : {}),
     })
   }
   return [...map.values()].sort(compareTimelineMessages)
@@ -98,6 +100,7 @@ export function applyConversationSendResult(
     [localSubmission]: result.localState === 'failed' ? undefined : (base as PresentedMessage)[localSubmission],
     itemUid: result.itemUid,
     status: result.status,
+    ...(result.auditStatus === undefined ? {} : { auditStatus: result.auditStatus }),
     ...(result.messageActionRef === undefined ? {} : { messageActionRef: result.messageActionRef }),
     ...(result.recordTopicAssignmentRef === undefined ? {} : { recordTopicAssignmentRef: result.recordTopicAssignmentRef }),
     ...(result.sequence === undefined ? {} : { sequence: result.sequence }),
