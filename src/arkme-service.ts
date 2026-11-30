@@ -245,6 +245,7 @@ import { SearchService } from './services/search-service.js'
 import { createArkmeFileTransfers, type ArkmeFileSendInput, type ArkmeLocalFile, type FileTransfers } from './file-transfer-owner.js'
 import {
   ArkmePluginError,
+  ArkmeUpstreamResponseError,
   ServiceRuntime,
   type ArkmeRemoteRequestOptions,
   type ArkmeServiceConfig,
@@ -3429,7 +3430,15 @@ recordingAnalysisV1: true,
     if (fileRefs.length + (options.assets?.length ?? 0) > 9) throw new ArkmePluginError('record-file-assets-invalid', '附件数量超限', false, 400)
     if (options.thoughtReplyRef || options.privateThoughtReplyRef) await this.chat.requireThoughtReplyCapability(sourceRef,options.signal)
     if (options.quote !== undefined) await this.chat.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
-    const context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+    let context: Awaited<ReturnType<ChatService['sourceMessageExtensionContext']>>
+    try {
+      context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+    } catch (error) {
+      if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2001' && error.writeOutcomeUnknown !== true) {
+        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
+      }
+      throw error
+    }
     const requestedParentRecordUid = options.parentRecordUid?.trim() ?? ''
     if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409)
     const uploaded = fileRefs.length === 0 ? [] : await this.filesOwner().uploadRefs(fileRefs, options.signal)

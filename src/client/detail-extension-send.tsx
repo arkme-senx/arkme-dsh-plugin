@@ -36,6 +36,20 @@ function currentAccount() {
   return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
 }
 
+const DEFINITE_PRE_WRITE_EXTENSION_ERROR_CODES = new Set([
+  'source-message-parent-audit-pending',
+  'source-message-extension-target-invalid',
+])
+
+function isDefinitePreWriteExtensionFailure(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const body = 'body' in error && typeof error.body === 'object' && error.body !== null
+    ? error.body as { code?: unknown; writeOutcomeUnknown?: unknown }
+    : undefined
+  if (body === undefined || body.writeOutcomeUnknown === true) return false
+  return typeof body.code === 'string' && DEFINITE_PRE_WRITE_EXTENSION_ERROR_CODES.has(body.code)
+}
+
 /** One task owns the write and its files, independently of either mounted view. */
 export class DetailExtensionSendQueue {
   private tasks = new Map<string, DetailExtensionSend>()
@@ -51,8 +65,17 @@ export class DetailExtensionSendQueue {
           || typeof task.sourceRef !== 'string' || typeof task.recordUid !== 'string'
           || typeof task.messageActionRef !== 'string' || !task.parent?.itemUid || !task.extension?.recordUid
           || !Array.isArray(task.fileRefs)) continue
-        this.tasks.set(this.key(task), { ...task, state: task.state === 'sent' ? 'sent' : 'uncertain',
-          error: task.state === 'sent' ? undefined : '发送被中断，内容已保留，请核对发送结果' })
+        const restoredState = task.state === 'sent'
+          ? 'sent'
+          : task.state === 'failed'
+            ? 'failed'
+            : 'uncertain'
+        const restoredError = restoredState === 'sent'
+          ? undefined
+          : restoredState === 'failed'
+            ? (typeof task.error === 'string' && task.error.trim() !== '' ? task.error : '延展发送失败，内容已保留')
+            : '发送被中断，内容已保留，请核对发送结果'
+        this.tasks.set(this.key(task), { ...task, state: restoredState, error: restoredError })
       }
     } catch { /* An unavailable journal never supplies message content. */ }
   }
@@ -130,10 +153,11 @@ export class DetailExtensionSendQueue {
       await this.finish(task, roleSnapshot ? { ...result, extension: { ...result.extension, selfRole: roleSnapshot } } : result)
     } catch (error) {
       if (this.tasks.get(key) !== task) return
-      task.state = writeStarted ? 'uncertain' : 'failed'
+      const definitePreWriteFailure = !writeStarted || isDefinitePreWriteExtensionFailure(error)
+      task.state = definitePreWriteFailure ? 'failed' : 'uncertain'
       task.error = error instanceof Error ? error.message : '延展发送失败，内容已保留'
       this.publish()
-      if (writeStarted && currentAccount() === task.accountKey) void this.reconcile(task)
+      if (!definitePreWriteFailure && currentAccount() === task.accountKey) void this.reconcile(task)
     } finally {
       unsubscribe()
       if (this.controllers.get(key) === controller) this.controllers.delete(key)
