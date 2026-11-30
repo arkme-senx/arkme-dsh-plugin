@@ -96,4 +96,20 @@ describe('independent detail extension sends', () => {
     expect(detailExtensionSendTimelineItem(task)).toMatchObject({ extensionParentRecordUid: 'nested-parent', selfRole: { roleId: 'role' },
       contentBlocks: [{ fileName: '附件.pdf' }], mentions: [{ kind: 'all' }] })
   })
+  it('treats source-message-parent-audit-pending as a definite pre-write failure so manual retry works with original IDs', async () => {
+    const queue = new DetailExtensionSendQueue()
+    const pendingError = Object.assign(new Error('原消息正在审核中，请稍后重试'), {
+      body: { code: 'source-message-parent-audit-pending', message: '原消息正在审核中，请稍后重试', retryable: false },
+    })
+    mocks.call.mockRejectedValueOnce(pendingError).mockResolvedValueOnce(result)
+    const task = queue.enqueue({ ...input, sourceKind: 'group_chat' }); await flush()
+    expect(task.state).toBe('failed')
+    expect(task.error).toBe('原消息正在审核中，请稍后重试')
+    expect(mocks.remove).not.toHaveBeenCalled()
+    expect(mocks.call.mock.calls.map(([operation]) => operation)).toEqual(['source.message-extension.extend'])
+    queue.retry(task); await flush()
+    expect(task.state).toBe('sent')
+    expect(mocks.call.mock.calls.filter(([operation]) => operation === 'source.message-extension.extend')).toHaveLength(2)
+    expect(mocks.call).toHaveBeenLastCalledWith('source.message-extension.extend', expect.objectContaining({ recordUid: 'record', relationUid: 'relation' }), expect.any(AbortSignal))
+  })
 })

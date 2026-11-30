@@ -36,6 +36,16 @@ function currentAccount() {
   return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
 }
 
+function isDefinitePreWriteExtensionFailure(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const body = 'body' in error && typeof error.body === 'object' && error.body !== null
+    ? error.body as { code?: unknown; writeOutcomeUnknown?: unknown }
+    : undefined
+  if (body?.writeOutcomeUnknown === true) return false
+  const code = typeof body?.code === 'string' ? body.code : ('code' in error && typeof error.code === 'string' ? error.code : '')
+  return code === 'source-message-parent-audit-pending'
+}
+
 /** One task owns the write and its files, independently of either mounted view. */
 export class DetailExtensionSendQueue {
   private tasks = new Map<string, DetailExtensionSend>()
@@ -130,10 +140,11 @@ export class DetailExtensionSendQueue {
       await this.finish(task, roleSnapshot ? { ...result, extension: { ...result.extension, selfRole: roleSnapshot } } : result)
     } catch (error) {
       if (this.tasks.get(key) !== task) return
-      task.state = writeStarted ? 'uncertain' : 'failed'
+      const definitePreWriteFailure = !writeStarted || isDefinitePreWriteExtensionFailure(error)
+      task.state = definitePreWriteFailure ? 'failed' : 'uncertain'
       task.error = error instanceof Error ? error.message : '延展发送失败，内容已保留'
       this.publish()
-      if (writeStarted && currentAccount() === task.accountKey) void this.reconcile(task)
+      if (!definitePreWriteFailure && currentAccount() === task.accountKey) void this.reconcile(task)
     } finally {
       unsubscribe()
       if (this.controllers.get(key) === controller) this.controllers.delete(key)

@@ -3427,9 +3427,11 @@ recordingAnalysisV1: true,
     if (fileRefs.length + (options.assets?.length ?? 0) > 9) throw new ArkmePluginError('record-file-assets-invalid', '附件数量超限', false, 400)
     if (options.thoughtReplyRef || options.privateThoughtReplyRef) await this.chat.requireThoughtReplyCapability(sourceRef,options.signal)
     if (options.quote !== undefined) await this.chat.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
-    const context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
     const requestedParentRecordUid = options.parentRecordUid?.trim() ?? ''
-    if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409)
+    if (fileRefs.length > 0 || requestedParentRecordUid !== '') {
+      const context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+      if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409)
+    }
     const uploaded = fileRefs.length === 0 ? [] : await this.filesOwner().uploadRefs(fileRefs, options.signal)
     const assets = [...(options.assets ?? []), ...uploaded]
     if (options.attachmentOrder) {

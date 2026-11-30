@@ -131,7 +131,7 @@ import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
 import { arkmeRecordCaptureContextPayload, RecordService } from './record-service.js'
 import type { ArkmeRelatedQuickNoteSourceLocator } from './related-quick-note-service.js'
-import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type ArkmeRemoteRequestOptions } from './service.js'
+import { ArkmePluginError, ArkmeUpstreamResponseError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type ArkmeRemoteRequestOptions } from './service.js'
 import { arkmeMentionMetadataFromRecord, arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
 import { arkmeRichBackgroundSound, arkmeBackgroundSoundContent } from '../record-background-sound.js'
 import { arkmeHashTagContentPayload, arkmeHashTagPayload } from '../hashtag.js'
@@ -1442,10 +1442,68 @@ function timelineSenderBotUid(relation: Record<string, unknown>): string {
   return sender.kind === 'bot' ? sender.botUid : ''
 }
 
+const CHAT_EXTENSION_PARENT_AUDIT_PENDING_RETRY_DELAY_MS = 400
+const CHAT_EXTENSION_PARENT_AUDIT_PENDING_ERROR_CODE = 'source-message-parent-audit-pending'
+const CHAT_EXTENSION_PARENT_AUDIT_PENDING_MESSAGE = '原消息正在审核中，请稍后重试'
+
+function isChatExtensionParentAuditPendingError(error: unknown): error is ArkmeUpstreamResponseError {
+  if (!(error instanceof ArkmeUpstreamResponseError) || error.writeOutcomeUnknown === true) return false
+  return error.code === 'arkme-code-2005'
+    || stringValue(objectValue(error.responseData).reason).trim() === 'parent_audit_pending'
+}
+
+function waitWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  if (delayMs <= 0) return Promise.resolve()
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, delayMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export class ChatService {
   readonly readRecovery?: ChatReadRecovery<ArkmeSourceReadResult>
   readonly memberEvents: MemberEventService
   private favoriteStickerMutationTail: Promise<void> = Promise.resolve()
+
+  /** Bounded 1-retry short backoff when the sender replies to or opens extensions on their own audit-pending message. */
+  private async withParentAuditPendingRetry<T>(
+    operation: (attempt: number) => Promise<T>,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    try {
+      return await operation(0)
+    } catch (error) {
+      if (!isChatExtensionParentAuditPendingError(error)) throw error
+      await waitWithAbort(CHAT_EXTENSION_PARENT_AUDIT_PENDING_RETRY_DELAY_MS, signal)
+      const active = await this.runtime.requireSession()
+      if (active !== undefined && (active.userId !== session.userId || active.refreshToken !== session.refreshToken)) {
+        throw new ArkmePluginError('source-read-account-changed', '账号已切换，请重试', false, 409)
+      }
+      try {
+        return await operation(1)
+      } catch (retryError) {
+        if (isChatExtensionParentAuditPendingError(retryError)) {
+          throw new ArkmePluginError(
+            CHAT_EXTENSION_PARENT_AUDIT_PENDING_ERROR_CODE,
+            CHAT_EXTENSION_PARENT_AUDIT_PENDING_MESSAGE,
+            false,
+            409,
+            { cause: retryError },
+          )
+        }
+        throw retryError
+      }
+    }
+  }
 
   private sourceChatPost<T>(source:ArkmeSourceRefPayload,path:string,body:Record<string,unknown>,session?:ArkmeSessionCredentials,signal?:AbortSignal,options?:ArkmeRemoteRequestOptions & {refreshOnUnauthorized?:boolean}) {
     const request=source.groupDelegation?{...options,chatAccessRef:source.groupDelegation.accessRef,cacheMs:0,bypassCache:true}:options
@@ -3695,12 +3753,21 @@ export class ChatService {
  let nextPublic: Record<string, unknown> | undefined
     if (!publicDone) do {
       signal?.throwIfAborted()
-      const data = await this.sourceChatPost<Record<string, unknown>>(source,
+      const treeRequestBody = {
+        chat_session_uid: chatSessionUid, parent_record_owner_user_id: parentRecordOwnerUserId,
+        parent_record_uid: parentRecordUid, limit: 100, ...(after ? { after_cursor: after } : {}),
+      }
+      const fetchTreePage = (attempt: number) => this.sourceChatPost<Record<string, unknown>>(
+        source,
         '/api/v1/chats/extensions/tree/page',
-        { chat_session_uid: chatSessionUid, parent_record_owner_user_id: parentRecordOwnerUserId,
-          parent_record_uid: parentRecordUid, limit: 100, ...(after ? { after_cursor: after } : {}) },
-        session, signal,
+        treeRequestBody,
+        session,
+        signal,
+        ...(attempt > 0 ? [{ bypassCache: true, cacheMs: 0 }] : []),
       )
+      const data = after === undefined
+        ? await this.withParentAuditPendingRetry(fetchTreePage, session, signal)
+        : await fetchTreePage(0)
       signal?.throwIfAborted()
       privateSupported = !source.groupDelegation && data.private_thought_reply_protocol === 1
       total = Math.max(total, integerLikeValue(data.total))
@@ -4314,27 +4381,36 @@ nextPublic = next
         const evidence = await this.mentionContentPayload(source, textContent, normalizedText, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, options.textFormat,options.teamMentions)
         Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
       }
-      const data = await this.sourceMessageCreation<Record<string, unknown>>(source,
-        '/api/v1/chats/extensions/children/create',
-        {
-          chat_session_uid: reference.chatSessionUid,
-          parent_record_owner_user_id: reference.recordOwnerUserId,
-          parent_record_uid: reference.recordUid,
+      const createBody: Record<string, unknown> = {
+        chat_session_uid: reference.chatSessionUid,
+        parent_record_owner_user_id: reference.recordOwnerUserId,
+        parent_record_uid: reference.recordUid,
  ...(options.thoughtReplyRef ? { thought_reply_ref: options.thoughtReplyRef } : {}),
  ...(options.privateThoughtReplyRef ? { private_thought_reply_ref: options.privateThoughtReplyRef } : {}),
-          ...(options.quote === undefined ? {} : { quote_reply: options.quote, quote_reply_source: { relation_uid: reference.relationUid, sequence: reference.sourceSequence } }),
-          ...(options.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(options.representation,session.userId)}),
-          child_record_uid: normalizedUid,
-          child_rel_uid: relationUid,
-          template_kind: assets.length === 0 ? 1 : 2,
-          ...(profile.avatarRef.trim() === '' ? {} : { sender_avatar_url: profile.avatarRef.trim() }),
-          text_content: normalizedText,
-          ...(contentPayload === undefined ? {} : { content_payload: contentPayload }),
-          create_at: sendAtMillis,
-        },
+        ...(options.quote === undefined ? {} : { quote_reply: options.quote, quote_reply_source: { relation_uid: reference.relationUid, sequence: reference.sourceSequence } }),
+        ...(options.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(options.representation,session.userId)}),
+        child_record_uid: normalizedUid,
+        child_rel_uid: relationUid,
+        template_kind: assets.length === 0 ? 1 : 2,
+        ...(profile.avatarRef.trim() === '' ? {} : { sender_avatar_url: profile.avatarRef.trim() }),
+        text_content: normalizedText,
+        ...(contentPayload === undefined ? {} : { content_payload: contentPayload }),
+        create_at: sendAtMillis,
+      }
+      const createOptions = options.quote === undefined && options.representation === undefined && !options.thoughtReplyRef && !options.privateThoughtReplyRef
+        ? undefined
+        : { trackWriteOutcome: true }
+      const data = await this.withParentAuditPendingRetry(
+        () => this.sourceMessageCreation<Record<string, unknown>>(
+          source,
+          '/api/v1/chats/extensions/children/create',
+          createBody,
+          session,
+          options.signal,
+          createOptions,
+        ),
         session,
         options.signal,
-        ...(options.quote === undefined && options.representation === undefined && !options.thoughtReplyRef && !options.privateThoughtReplyRef ? [] : [{ trackWriteOutcome: true }]),
       )
       const createdRecordUid = stringValue(data.child_record_uid).trim() || normalizedUid
       const sequence = numberValue(data.seq)
