@@ -127,6 +127,8 @@ jobs:
           path: .production-release
           key: production-release-notes-v1-${{ github.event.client_payload.version }}-${{ github.event.client_payload.release_sha }}
       - name: 保存说明与证据
+        # 说明同时经精确 cache 与 Backend 持久化；artifact 只作备份。
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: production-release-notes-${{ github.event.client_payload.version }}-${{ github.run_attempt }}
@@ -150,7 +152,7 @@ jobs:
           pnpm run build
           pnpm run pack:runtime
           pnpm run pack:web
-          pnpm run smoke:web
+          ARKME_SMOKE_WEB_PROD_INSTALL=1 pnpm run smoke:web
       - name: 上传并激活生产 Runtime 与 Web 后创建 Tag 与 Release
         env:
           DEBUG: ""
@@ -159,6 +161,32 @@ jobs:
           ARKME_CI_TRIGGER_SECRET: ${{ secrets.ARKME_CI_TRIGGER_SECRET }}
           ARKME_HARNESS_VERSION_CODE_RANGE: ${{ vars.ARKME_HARNESS_VERSION_CODE_RANGE }}
         run: node scripts/production-runtime-release.mjs publish
+
+  cleanup-artifacts:
+    name: 清理已发布的 GitHub Artifacts（保留 OSS）
+    needs: publish-runtime
+    if: ${{ !cancelled() && needs.publish-runtime.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        env:
+          RELEASE_ENVIRONMENT: production
+          RELEASE_VERSION: ${{ github.event.client_payload.version }}
+        with:
+          script: |
+            const cleanup = require('./.github/scripts/cleanup-release-artifacts.cjs');
+            await cleanup({github, context, core,
+              environment: process.env.RELEASE_ENVIRONMENT,
+              version: process.env.RELEASE_VERSION});
 
   notify-finish:
     name: 通知生产构建结果

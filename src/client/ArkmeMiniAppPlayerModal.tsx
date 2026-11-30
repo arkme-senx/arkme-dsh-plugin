@@ -1,9 +1,18 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+// PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { callArkme } from './api.js'
-import { tr } from './locale.js'
+import { arkmeAuthStore } from './auth-store.js'
+import { formatArkmeDateTime } from './display-time-zone.js'
+import { arkmeIntlLocale, tr } from './locale.js'
+import { miniAppNotifications } from './miniapp-notification-store.js'
+import type {
+  ArkmeMiniAppNotificationRule,
+  ArkmeMiniAppNotificationRulesResult,
+} from '../miniapp-notification-contract.js'
 import type {
   DesktopMiniAppBridgeCallResult,
   DesktopMiniAppConfirmationPrompt,
@@ -30,7 +39,15 @@ export interface ArkmeMiniAppPlayerModalProps {
 const PUBLISHED_MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 const COLLECTION_WAIT_TIMEOUT_MS = 20_000
 
-const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean }> = {
+let desktopMiniAppVisitSeq = 0
+function createMiniAppVisitId(sessionId: string): string {
+  const rand = typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+    : `${Date.now().toString(36)}_${(++desktopMiniAppVisitSeq).toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+  return `${sessionId.slice(0, 48)}:${rand}`
+}
+
+const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosure?: string }> = {
   'storage:private': { title: '小程序私有存储' },
   'arrangement:read': { title: '读取安排' },
   'arrangement:write': { title: '创建或修改安排' },
@@ -39,9 +56,65 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean }> = {
   'topic:read': { title: '读取个人主题列表' },
   'record:read': { title: '读取快记内容' },
   'record:write': { title: '创建快记内容' },
+  'person:read': { title: '读取关联联系人展示名称' },
+  'notification:send': {
+    title: '发送通知',
+    disclosure: '允许此小程序向「通知」对话发送提醒和系统推送（默认每日上限 12 条）；你可随时在小程序设置中关闭。',
+  },
   'media:pick': { title: '选择本地图片或短视频' },
   'media:camera': { title: '使用相机拍照或扫码' },
   'media:microphone': { title: '录制语音' },
+}
+
+function formatRuleScheduleSummary(rule: ArkmeMiniAppNotificationRule): string {
+  const s = rule.schedule
+  if (s.kind === 'once') {
+    if (s.fireAtMillis && s.fireAtMillis > 0) {
+      return `单次 · ${formatArkmeDateTime(new Date(s.fireAtMillis), arkmeIntlLocale(), { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}`
+    }
+    return '单次提醒'
+  }
+  if (s.kind === 'daily') {
+    const slots = (s.times ?? []).join('、')
+    return slots ? `每天 ${slots}` : '每日定时提醒'
+  }
+  const mins = s.everyMinutes ?? 60
+  const intervalLabel = mins >= 60 && mins % 60 === 0 ? `每 ${mins / 60} 小时` : `每 ${mins} 分钟`
+  const windowLabel = s.windowStart && s.windowEnd ? ` (${s.windowStart}-${s.windowEnd})` : ''
+  return `${intervalLabel}${windowLabel}`
+}
+
+function formatNextFireLabel(millis: number): string {
+  if (!Number.isFinite(millis) || millis <= 0) return ''
+  return formatArkmeDateTime(new Date(millis), arkmeIntlLocale(), {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
+}
+
+function buildInitialSelectedGrants(
+  session: DesktopMiniAppSessionSummary,
+): Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> {
+  const grantedByScope = new Map(session.grantedPermissions.map((g) => [g.scope, g]))
+  const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> = {}
+  for (const p of session.permissions) {
+    const existing = grantedByScope.get(p.scope)
+    const isNotification = p.scope === 'notification:send'
+    const range: 'created_by_app' | 'topics' | 'all' =
+      isNotification || p.scope === 'person:read'
+        ? 'all'
+        : existing !== undefined
+          ? (existing.range === 'all'
+              ? 'all'
+              : existing.range === 'topics' && Array.isArray(existing.allowed_topic_uids) && existing.allowed_topic_uids.length > 0
+                ? 'topics'
+                : 'created_by_app')
+          : (p.default_range === 'all' ? 'all' : 'created_by_app')
+    init[p.scope] = {
+      enabled: existing !== undefined ? true : (session.grantsConfirmed ? false : (isNotification ? false : p.required)),
+      range,
+    }
+  }
+  return init
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -260,6 +333,10 @@ interface PendingConfirmState {
 export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMiniAppPlayerModalProps) {
   const [activeSession, setActiveSession] = useState<DesktopMiniAppSessionSummary>(session)
   const [title, setTitle] = useState(session.name)
+  const [backVisible, setBackVisible] = useState(false)
+  const [pullRefreshing, setPullRefreshing] = useState(false)
+  const [nativeModalBusy, setNativeModalBusy] = useState(false)
+  const nativeModalBusyRef = useRef(false)
   const [toast, setToast] = useState('')
   const [reloadSeq, setReloadSeq] = useState(0)
   const [diagOpen, setDiagOpen] = useState(false)
@@ -267,17 +344,14 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const [copiedNotice, setCopiedNotice] = useState(false)
   const [grantBusy, setGrantBusy] = useState(false)
   const [grantError, setGrantError] = useState('')
-  const [selectedGrants, setSelectedGrants] = useState<Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }>>(() => {
-    const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
-    for (const p of session.permissions) {
-      init[p.scope] = {
-        enabled: p.required,
-        // Default to narrowest range (`created_by_app`) unless user explicitly widens to `all` (person:read is strictly `all`)
-        range: p.scope === 'person:read' || p.default_range === 'all' ? 'all' : 'created_by_app',
-      }
-    }
-    return init
-  })
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [rulesLoading, setRulesLoading] = useState(false)
+  const [rulesError, setRulesError] = useState('')
+  const [rulesData, setRulesData] = useState<ArkmeMiniAppNotificationRulesResult>()
+  const [ruleBusyKey, setRuleBusyKey] = useState<string>()
+  const [selectedGrants, setSelectedGrants] = useState<Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }>>(
+    () => buildInitialSelectedGrants(session),
+  )
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState>()
   const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
   const [confirmBusy, setConfirmBusy] = useState(false)
@@ -287,6 +361,8 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const activeSessionIdRef = useRef<string>(session.sessionId)
   const bridgeGenRef = useRef<number>(0)
   const bridgeAbortRef = useRef<AbortController | null>(null)
+  const rulesRequestSeqRef = useRef<number>(0)
+  const rulesAbortRef = useRef<AbortController | null>(null)
   const iframeReadyRef = useRef<boolean>(false)
   const lastKnownCollectionSeqRef = useRef<number>(0)
   const observedCollectionSessionIdRef = useRef<string>(session.sessionId)
@@ -309,6 +385,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     activeSessionIdRef.current = session.sessionId
     setActiveSession(session)
     setTitle(session.name)
+    setBackVisible(false)
     if (switchedSession) {
       setDiagEntries([])
       setPendingConfirm(undefined)
@@ -316,20 +393,37 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       setConfirmBusy(false)
       setGrantError('')
       setGrantBusy(false)
+      setSettingsOpen(false)
+      rulesRequestSeqRef.current += 1
+      rulesAbortRef.current?.abort()
+      rulesAbortRef.current = null
+      setRulesLoading(false)
+      setRulesData(undefined)
+      setRulesError('')
       iframeReadyRef.current = false
       pendingCollectionNoticeRef.current = null
       lastKnownCollectionSeqRef.current = 0
       observedCollectionSessionIdRef.current = session.sessionId
     }
-    const next: Record<string, { enabled: boolean; range: 'created_by_app' | 'all' }> = {}
-    for (const p of session.permissions) {
-      next[p.scope] = {
-        enabled: p.required,
-        range: p.scope === 'person:read' || p.default_range === 'all' ? 'all' : 'created_by_app',
-      }
-    }
-    setSelectedGrants(next)
+    setSelectedGrants(buildInitialSelectedGrants(session))
   }, [session])
+
+  useEffect(() => {
+    const sid = session.sessionId
+    const visitId = createMiniAppVisitId(sid)
+    const mountedAt = Date.now()
+    const openPromise = Promise.resolve(
+      callArkme('miniapps.desktop.visit-open', { sessionId: sid, visitId }),
+    ).catch(() => undefined)
+    return () => {
+      const durationMs = Math.max(0, Date.now() - mountedAt)
+      void openPromise.finally(() => {
+        void Promise.resolve(
+          callArkme('miniapps.desktop.close', { sessionId: sid, visitId, durationMs }),
+        ).catch(() => undefined)
+      })
+    }
+  }, [session.sessionId])
 
   useEffect(() => {
     bridgeGenRef.current += 1
@@ -350,6 +444,13 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     }
   }, [activeSession.sessionId, reloadSeq])
 
+  useEffect(() => { setBackVisible(false); setPullRefreshing(false); setNativeModalBusy(false); nativeModalBusyRef.current = false }, [activeSession.sessionId, reloadSeq])
+  useEffect(() => {
+    if (!pullRefreshing) return
+    const timer = window.setTimeout(() => setPullRefreshing(false), 30_000)
+    return () => window.clearTimeout(timer)
+  }, [pullRefreshing])
+
   const pushDiag = (entry: Omit<MiniAppDiagEntry, 'id' | 'at'>) => {
     diagSeqRef.current += 1
     const next: MiniAppDiagEntry = { ...entry, id: diagSeqRef.current, at: Date.now() }
@@ -363,6 +464,10 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       '*',
     )
   }
+
+  useEffect(() => {
+    postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.hostModalBusy', payload: { busy: pendingConfirm !== undefined || settingsOpen } })
+  }, [pendingConfirm, settingsOpen, activeSession.sessionId, reloadSeq])
 
   const deliverCollectionChanged = (
     targetSessionId: string,
@@ -431,7 +536,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         return
       }
       if (res.requiresConfirmation && res.confirmation) {
-        if (pendingConfirmRef.current !== undefined) {
+        if (pendingConfirmRef.current !== undefined || nativeModalBusyRef.current) {
           pushDiag({ method, ok: false, code: 'confirmation_rejected', message: '已有待确认的高危操作', durationMs: Math.max(0, Date.now() - startedAt) })
           if (typeof envelope.id === 'string') {
             postReplyToIframe({
@@ -451,6 +556,10 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         setPendingConfirm(nextConfirm)
         return
       }
+      if (res.session) {
+        setActiveSession(res.session)
+        setSelectedGrants(buildInitialSelectedGrants(res.session))
+      }
       if (res.reply) {
         const result = res.reply.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
         const ok = result?.ok !== false
@@ -463,6 +572,12 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           durationMs: Math.max(0, Date.now() - startedAt),
         })
         postReplyToIframe(res.reply, callSessionId)
+        if (ok && method === 'mp.notification.send' && PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) {
+          const auth = arkmeAuthStore.getSnapshot().auth
+          if (auth?.status === 'authenticated') {
+            miniAppNotifications.invalidate(`${auth.environment}:${auth.userId}`, 'foreground')
+          }
+        }
         if (envelope.type === 'ready' && bridgeGenRef.current === callGen && activeSessionIdRef.current === callSessionId) {
           iframeReadyRef.current = true
           flushPendingCollectionNotice(callSessionId)
@@ -505,7 +620,13 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       if (data.__arkme_miniapp_ui__ === true) {
         const method = String(data.method ?? '')
         const params = (data.params && typeof data.params === 'object' ? data.params : {}) as Record<string, unknown>
-        if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
+        if (method === 'mp.ui.modalState' && typeof params.active === 'boolean') {
+          nativeModalBusyRef.current = params.active; setNativeModalBusy(params.active)
+        } else if (method === 'mp.ui.setBackButton' && typeof params.visible === 'boolean') {
+          setBackVisible(params.visible)
+        } else if (method === 'mp.ui.stopPullRefresh') {
+          setPullRefreshing(false)
+        } else if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
           setTitle(params.title.trim())
         } else if (method === 'mp.ui.toast' && typeof params.message === 'string') {
           showToast(params.message)
@@ -669,23 +790,184 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     }
   }, [activeSession.sessionId, activeSession.extensionId, activeSession.grantsConfirmed, hasStoragePrivateGrant])
 
+  const declaresNotification = activeSession.permissions.some((p) => p.scope === 'notification:send')
+  const isPublishedMiniApp = PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)
+
+  const loadNotificationRules = useCallback(async () => {
+    if (!declaresNotification || !isPublishedMiniApp) return
+    const callSessionId = activeSessionIdRef.current
+    const requestSeq = ++rulesRequestSeqRef.current
+    rulesAbortRef.current?.abort()
+    const controller = new AbortController()
+    rulesAbortRef.current = controller
+    setRulesLoading(true)
+    setRulesError('')
+    try {
+      const result = await callArkme<ArkmeMiniAppNotificationRulesResult>(
+        'miniapps.notifications.rules.list',
+        { extensionId: activeSession.extensionId },
+        controller.signal,
+      )
+      if (
+        controller.signal.aborted ||
+        rulesRequestSeqRef.current !== requestSeq ||
+        activeSessionIdRef.current !== callSessionId
+      ) {
+        return
+      }
+      setRulesData(result)
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        rulesRequestSeqRef.current !== requestSeq ||
+        activeSessionIdRef.current !== callSessionId
+      ) {
+        return
+      }
+      setRulesError(err instanceof Error ? err.message : tr('无法加载提醒规则'))
+    } finally {
+      if (
+        rulesRequestSeqRef.current === requestSeq &&
+        activeSessionIdRef.current === callSessionId
+      ) {
+        if (rulesAbortRef.current === controller) {
+          rulesAbortRef.current = null
+        }
+        setRulesLoading(false)
+      }
+    }
+  }, [activeSession.extensionId, declaresNotification, isPublishedMiniApp])
+
+  useEffect(() => {
+    if (settingsOpen && declaresNotification && isPublishedMiniApp) {
+      void loadNotificationRules()
+    }
+    return () => {
+      rulesRequestSeqRef.current += 1
+      rulesAbortRef.current?.abort()
+      rulesAbortRef.current = null
+    }
+  }, [settingsOpen, declaresNotification, isPublishedMiniApp, loadNotificationRules])
+
+  const handleTogglePermissionInSettings = async (scope: string, enabled: boolean) => {
+    const callSessionId = activeSessionIdRef.current
+    setGrantError('')
+    setGrantBusy(true)
+    try {
+      const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
+        sessionId: callSessionId,
+        toggle: { scope, enabled },
+      })
+      if (activeSessionIdRef.current !== callSessionId) return
+      setActiveSession(updated)
+      setSelectedGrants(buildInitialSelectedGrants(updated))
+      postReplyToIframe({
+        v: 1,
+        type: 'capabilities',
+        source: 'host',
+        target: 'web',
+        method: 'capabilities.changed',
+        params: {
+          granted_permissions: updated.grantedPermissions.map((g) => g.scope),
+          grants: updated.grantedPermissions,
+        },
+      }, callSessionId)
+      if (scope === 'notification:send' && isPublishedMiniApp) {
+        void loadNotificationRules()
+      }
+    } catch (err) {
+      if (activeSessionIdRef.current !== callSessionId) return
+      setGrantError(err instanceof Error ? err.message : tr('权限更新失败'))
+    } finally {
+      if (activeSessionIdRef.current === callSessionId) {
+        setGrantBusy(false)
+      }
+    }
+  }
+
+  const handleToggleRule = async (rule: ArkmeMiniAppNotificationRule, enabled: boolean) => {
+    const auth = arkmeAuthStore.getSnapshot().auth
+    if (auth?.status !== 'authenticated') return
+    const callSessionId = activeSessionIdRef.current
+    setRuleBusyKey(rule.ruleKey)
+    setRulesError('')
+    try {
+      await callArkme('miniapps.notifications.rules.toggle', {
+        accountKey: `${auth.environment}:${auth.userId}`,
+        extensionId: rule.extensionId,
+        installationId: rule.installationId,
+        ruleKey: rule.ruleKey,
+        enabled,
+      })
+      if (activeSessionIdRef.current !== callSessionId) return
+      await loadNotificationRules()
+    } catch (err) {
+      if (activeSessionIdRef.current !== callSessionId) return
+      setRulesError(err instanceof Error ? err.message : tr('切换提醒规则失败'))
+    } finally {
+      if (activeSessionIdRef.current === callSessionId) {
+        setRuleBusyKey(undefined)
+      }
+    }
+  }
+
+  const handleDeleteRule = async (rule: ArkmeMiniAppNotificationRule) => {
+    const auth = arkmeAuthStore.getSnapshot().auth
+    if (auth?.status !== 'authenticated') return
+    const callSessionId = activeSessionIdRef.current
+    setRuleBusyKey(rule.ruleKey)
+    setRulesError('')
+    try {
+      await callArkme('miniapps.notifications.rules.delete', {
+        accountKey: `${auth.environment}:${auth.userId}`,
+        extensionId: rule.extensionId,
+        installationId: rule.installationId,
+        ruleKey: rule.ruleKey,
+      })
+      if (activeSessionIdRef.current !== callSessionId) return
+      await loadNotificationRules()
+    } catch (err) {
+      if (activeSessionIdRef.current !== callSessionId) return
+      setRulesError(err instanceof Error ? err.message : tr('删除提醒规则失败'))
+    } finally {
+      if (activeSessionIdRef.current === callSessionId) {
+        setRuleBusyKey(undefined)
+      }
+    }
+  }
+
   const handleConfirmGrants = async () => {
     const callSessionId = activeSessionIdRef.current
     setGrantError('')
     setGrantBusy(true)
     try {
+      const currentByScope = new Map(activeSession.grantedPermissions.map((g) => [g.scope, g]))
       const grants: DesktopMiniAppGrantInput[] = activeSession.permissions
         .filter((p) => p.required || selectedGrants[p.scope]?.enabled === true)
-        .map((p) => ({
-          scope: p.scope,
-          range: p.scope === 'person:read' || selectedGrants[p.scope]?.range === 'all' ? 'all' : 'created_by_app',
-        }))
+        .map((p) => {
+          const existing = currentByScope.get(p.scope)
+          const selectedRange = selectedGrants[p.scope]?.range
+          if (
+            selectedRange === 'topics' &&
+            existing?.range === 'topics' &&
+            Array.isArray(existing.allowed_topic_uids) &&
+            existing.allowed_topic_uids.length > 0
+          ) {
+            return { scope: p.scope, range: 'topics' as const, allowed_topic_uids: [...existing.allowed_topic_uids] }
+          }
+          return {
+            scope: p.scope,
+            range: p.scope === 'person:read' || p.scope === 'notification:send' || selectedRange === 'all' ? 'all' : 'created_by_app',
+          }
+        })
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
         sessionId: callSessionId,
         grants,
+        ...(typeof activeSession.grantRevision === 'number' ? { expectedGrantRevision: activeSession.grantRevision } : {}),
       })
       if (activeSessionIdRef.current !== callSessionId) return
       setActiveSession(updated)
+      setSelectedGrants(buildInitialSelectedGrants(updated))
     } catch (err) {
       if (activeSessionIdRef.current !== callSessionId) return
       setGrantError(err instanceof Error ? err.message : '权限授权保存失败')
@@ -698,9 +980,35 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
 
   const handleRejectConfirmation = () => {
     if (!pendingConfirm) return
-    const { envelope, method, startedAt } = pendingConfirm
+    const { prompt, envelope, method, startedAt } = pendingConfirm
+    const callSessionId = activeSessionIdRef.current
     setPendingConfirm(undefined)
     pendingConfirmRef.current = undefined
+    if (prompt.kind === 'notification_permission') {
+      void callArkme('miniapps.desktop.notification-decline', {
+        sessionId: callSessionId,
+        confirmationToken: prompt.token,
+      }).catch(() => undefined).finally(() => {
+        pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+        if (typeof envelope.id === 'string') {
+          postReplyToIframe({
+            v: 1,
+            type: 'response',
+            id: envelope.id,
+            source: 'host',
+            target: 'web',
+            method,
+            result: {
+              ok: true,
+              data: { granted: false, status: 'denied', system_push_enabled: true },
+              error: null,
+              meta: {},
+            },
+          }, callSessionId)
+        }
+      })
+      return
+    }
     pushDiag({ method, ok: false, code: 'confirmation_rejected', message: '用户已取消高危操作', durationMs: Math.max(0, Date.now() - startedAt) })
     if (typeof envelope.id === 'string') {
       postReplyToIframe({
@@ -753,6 +1061,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         <header style={styles.header}>
           <div style={styles.titleGroup}>
             <div style={styles.titleRow}>
+              {backVisible && <button type="button" aria-label={tr('返回')} disabled={nativeModalBusy} style={{ ...styles.actionBtn, minWidth: 44, minHeight: 44 }} onClick={() => postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'nav.back', payload: { source: 'button' } }, activeSessionIdRef.current)}>‹ {tr('返回')}</button>}
               <h3 style={styles.title}>{title}</h3>
               <span style={styles.scopePill}>{tr('移动端小程序')}</span>
             </div>
@@ -760,6 +1069,25 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               v{activeSession.version} · {activeSession.sourceKind === 'local' ? tr('独立源本地体验') : tr('独立源云端体验')}
             </div>
           </div>
+          {!needsConsent && activeSession.permissions.length > 0 && (
+            <button
+              type="button"
+              data-miniapp-settings-toggle="true"
+              disabled={nativeModalBusy}
+              style={{
+                ...styles.actionBtn,
+                ...(settingsOpen ? { borderColor: arkmeTheme.accent, color: arkmeTheme.accent } : {}),
+              }}
+              onClick={() => setSettingsOpen((open) => !open)}
+              title={tr('管理权限与提醒规则')}
+            >
+              {settingsOpen ? tr('返回') : tr('权限设置')}
+            </button>
+          )}
+          {!needsConsent && activeSession.display?.pull_to_refresh === true && activeSession.display?.immersive !== true && activeSession.display?.orientation !== 'landscape' && <button type="button" style={styles.actionBtn} disabled={nativeModalBusy || pullRefreshing || !iframeReadyRef.current} onClick={() => {
+            setPullRefreshing(true)
+            postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.pullRefresh', payload: {} })
+          }}>{pullRefreshing ? tr('刷新中…') : tr('模拟下拉刷新')}</button>}
           {!needsConsent && (
             <button
               type="button"
@@ -811,42 +1139,35 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                   {grantError}
                 </div>
               )}
-              {activeSession.permissions.map((perm) => {
+              {activeSession.permissions.some((p) => p.required) && (
+                <div style={{ fontSize: 11, fontWeight: 600, color: arkmeTheme.caption }}>{tr('必需权限')}</div>
+              )}
+              {activeSession.permissions.filter((p) => p.required).map((perm) => {
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
-                const state = selectedGrants[perm.scope] ?? { enabled: perm.required, range: 'created_by_app' as const }
-                const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:')
+                const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
+                const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
+                const state = selectedGrants[perm.scope] ?? { enabled: true, range: 'created_by_app' as const }
+                const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
                 return (
                   <div key={perm.scope} style={styles.consentCard}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.text }}>
-                        <input
-                          type="checkbox"
-                          checked={perm.required ? true : state.enabled}
-                          disabled={perm.required}
-                          onChange={(e) => {
-                            const checked = e.target.checked
-                            setSelectedGrants((prev) => ({
-                              ...prev,
-                              [perm.scope]: { ...state, enabled: checked },
-                            }))
-                          }}
-                        />
+                        <input type="checkbox" checked disabled />
                         <span>{info.title}</span>
                       </label>
-                      <span style={{ fontSize: 11, color: arkmeTheme.caption }}>
-                        {perm.required ? tr('必需') : tr('可选')}
-                      </span>
+                      <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('必需')}</span>
                     </div>
                     {perm.reason && (
                       <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
                     )}
-                    {supportsRangeChoice && (perm.required || state.enabled) && (
+                    {supportsRangeChoice && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
                         <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('数据范围：')}</span>
                         <select
+                          data-miniapp-range-scope={perm.scope}
                           value={state.range}
                           onChange={(e) => {
-                            const nextRange = e.target.value === 'all' ? 'all' : 'created_by_app'
+                            const nextRange = e.target.value === 'all' ? 'all' : e.target.value === 'topics' ? 'topics' : 'created_by_app'
                             setSelectedGrants((prev) => ({
                               ...prev,
                               [perm.scope]: { ...state, range: nextRange },
@@ -857,6 +1178,75 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                             border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text,
                           }}
                         >
+                          {existingTopicCount > 0 && (
+                            <option value="topics">{tr('指定主题（{v0} 个）', { v0: String(existingTopicCount) })}</option>
+                          )}
+                          <option value="created_by_app">{tr('仅本小程序创建')}</option>
+                          <option value="all">{tr('全部（不含私密）')}</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+              {activeSession.permissions.some((p) => !p.required) && (
+                <div style={{ fontSize: 11, fontWeight: 600, color: arkmeTheme.caption, marginTop: 4 }}>
+                  {tr('可选权限（默认关闭，按需开启）')}
+                </div>
+              )}
+              {activeSession.permissions.filter((p) => !p.required).map((perm) => {
+                const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
+                const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
+                const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
+                const state = selectedGrants[perm.scope] ?? { enabled: false, range: perm.scope === 'notification:send' ? 'all' as const : 'created_by_app' as const }
+                const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
+                return (
+                  <div key={perm.scope} style={styles.consentCard}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.text }}>
+                        <input
+                          type="checkbox"
+                          data-miniapp-optional-scope={perm.scope}
+                          checked={state.enabled}
+                          onChange={(e) => {
+                            const checked = e.target.checked
+                            setSelectedGrants((prev) => ({
+                              ...prev,
+                              [perm.scope]: { ...state, enabled: checked },
+                            }))
+                          }}
+                        />
+                        <span>{info.title}</span>
+                      </label>
+                      <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('可选')}</span>
+                    </div>
+                    {perm.reason && (
+                      <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
+                    )}
+                    {info.disclosure && (
+                      <div style={{ fontSize: 11, color: arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
+                    )}
+                    {supportsRangeChoice && state.enabled && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
+                        <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('数据范围：')}</span>
+                        <select
+                          data-miniapp-range-scope={perm.scope}
+                          value={state.range}
+                          onChange={(e) => {
+                            const nextRange = e.target.value === 'all' ? 'all' : e.target.value === 'topics' ? 'topics' : 'created_by_app'
+                            setSelectedGrants((prev) => ({
+                              ...prev,
+                              [perm.scope]: { ...state, range: nextRange },
+                            }))
+                          }}
+                          style={{
+                            fontSize: 11, padding: '2px 6px', borderRadius: 6,
+                            border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text,
+                          }}
+                        >
+                          {existingTopicCount > 0 && (
+                            <option value="topics">{tr('指定主题（{v0} 个）', { v0: String(existingTopicCount) })}</option>
+                          )}
                           <option value="created_by_app">{tr('仅本小程序创建')}</option>
                           <option value="all">{tr('全部（不含私密）')}</option>
                         </select>
@@ -905,6 +1295,123 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 sandbox="allow-scripts allow-forms allow-downloads"
               />
               {toast !== '' && <div style={styles.toast} role="status">{toast}</div>}
+              {settingsOpen && (
+                <div
+                  data-miniapp-settings-panel="true"
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    zIndex: 8,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    background: arkmeTheme.base,
+                    overflowY: 'auto',
+                    padding: '16px 16px 20px',
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ fontSize: 14, fontWeight: 650, color: arkmeTheme.text }}>{tr('权限与通知设置')}</div>
+                  {grantError !== '' && (
+                    <div role="alert" style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(229,72,77,0.1)', color: arkmeTheme.danger, fontSize: 12 }}>
+                      {grantError}
+                    </div>
+                  )}
+                  {activeSession.permissions.map((perm) => {
+                    const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
+                    const granted = activeSession.grantedPermissions.some((g) => g.scope === perm.scope)
+                    return (
+                      <div key={perm.scope} style={styles.consentCard}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: arkmeTheme.text }}>
+                            <input
+                              type="checkbox"
+                              data-miniapp-settings-scope={perm.scope}
+                              checked={granted}
+                              disabled={perm.required || grantBusy}
+                              onChange={(e) => { void handleTogglePermissionInSettings(perm.scope, e.target.checked) }}
+                            />
+                            <span>{info.title}</span>
+                          </label>
+                          <span style={{ fontSize: 11, color: granted ? '#16A34A' : arkmeTheme.caption }}>
+                            {perm.required ? tr('必需') : granted ? tr('已开启') : tr('已关闭')}
+                          </span>
+                        </div>
+                        {perm.reason && (
+                          <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
+                        )}
+                      </div>
+                    )
+                  })}
+                  {declaresNotification && (
+                    <div style={{ ...styles.consentCard, gap: 8 }} data-miniapp-notification-rules="true">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span style={{ fontSize: 13, fontWeight: 650, color: arkmeTheme.text }}>{tr('通知提醒规则')}</span>
+                        {rulesData && (
+                          <span style={{ fontSize: 11, color: arkmeTheme.secondary }}>
+                            {tr('今日已发 {v0}/{v1} 条', { v0: String(rulesData.dailySentToday), v1: String(rulesData.dailyQuota) })}
+                          </span>
+                        )}
+                      </div>
+                      {!isPublishedMiniApp ? (
+                        <div style={{ fontSize: 12, color: arkmeTheme.caption }}>
+                          {tr('本地未上架预览模式的提醒规则仅保存在当前会话内存；私有上架后可跨端管理云端提醒规则。')}
+                        </div>
+                      ) : rulesLoading && !rulesData ? (
+                        <div style={{ fontSize: 12, color: arkmeTheme.caption }}>{tr('正在加载提醒规则…')}</div>
+                      ) : rulesError !== '' ? (
+                        <div style={{ fontSize: 12, color: arkmeTheme.danger }}>
+                          {rulesError}{' '}
+                          <button type="button" style={styles.actionBtn} onClick={() => { void loadNotificationRules() }}>{tr('重试')}</button>
+                        </div>
+                      ) : !rulesData || rulesData.rules.length === 0 ? (
+                        <div style={{ fontSize: 12, color: arkmeTheme.caption }}>{tr('暂无云端定时提醒规则')}</div>
+                      ) : (
+                        rulesData.rules.map((rule) => (
+                          <div
+                            key={`${rule.installationId}:${rule.ruleKey}`}
+                            data-miniapp-rule-key={rule.ruleKey}
+                            style={{
+                              padding: '8px 10px',
+                              borderRadius: 10,
+                              border: `1px solid ${arkmeTheme.borderSoft}`,
+                              background: arkmeTheme.base,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 4,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                              <strong style={{ fontSize: 12, color: arkmeTheme.text }}>{rule.title}</strong>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <button
+                                  type="button"
+                                  disabled={ruleBusyKey === rule.ruleKey}
+                                  style={styles.actionBtn}
+                                  onClick={() => { void handleToggleRule(rule, !rule.enabled) }}
+                                >
+                                  {rule.enabled ? tr('暂停') : tr('开启')}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={ruleBusyKey === rule.ruleKey}
+                                  style={{ ...styles.actionBtn, color: arkmeTheme.danger }}
+                                  onClick={() => { void handleDeleteRule(rule) }}
+                                >
+                                  {tr('删除')}
+                                </button>
+                              </div>
+                            </div>
+                            <div style={{ fontSize: 11, color: arkmeTheme.secondary }}>
+                              {formatRuleScheduleSummary(rule)}
+                              {rule.enabled && rule.nextFireAtMillis > 0 ? ` · ${tr('下次提醒')}：${formatNextFireLabel(rule.nextFireAtMillis)}` : !rule.enabled ? ` · ${tr('已暂停')}` : ''}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               {pendingConfirm && (
                 <div style={styles.confirmOverlay} data-miniapp-confirm="true">
                   <div style={styles.confirmDialog} role="alertdialog" aria-modal="true">
@@ -924,7 +1431,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                           background: 'transparent', color: arkmeTheme.text, font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
                         }}
                       >
-                        {tr('取消')}
+                        {pendingConfirm.prompt.kind === 'notification_permission' ? tr('暂不开启') : tr('取消')}
                       </button>
                       <button
                         type="button"
@@ -936,7 +1443,11 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                           color: '#FFFFFF', font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
                         }}
                       >
-                        {confirmBusy ? tr('执行中…') : tr('确认执行')}
+                        {confirmBusy
+                          ? tr('执行中…')
+                          : pendingConfirm.prompt.kind === 'notification_permission'
+                            ? tr('允许通知')
+                            : tr('确认执行')}
                       </button>
                     </div>
                   </div>

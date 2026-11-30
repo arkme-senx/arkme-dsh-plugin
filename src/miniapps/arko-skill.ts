@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：Arko 本机小程序通知权限与 SDK 规范)
 import { ARKME_MINIAPP_LIMITS } from './types.js'
 
 /**
@@ -8,6 +9,9 @@ import { ARKME_MINIAPP_LIMITS } from './types.js'
 export const ARKME_MINIAPP_ARKO_SKILL_MD = `# Arkme MiniApp Development Skill (Arko Constraints v1)
 
 You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platform (\`arkme-miniapp\`).
+
+
+原生组件：DSH/CLI 默认 display.ui_kit="none"，按需开启 arkme-v1；CLI init --blueprint 可选 habit-tracker / ledger-list / insight-dashboard / ai-utility / arcade-game / party-room。窗口 UI 优先使用随包 window.arkmeUI.confirm({title,message})->{confirmed}、actionSheet/pickOption({options:[{id,label}]})->{cancelled,value?}、pickTime({value:"09:00"})、pickDate({value:"2026-11-28"})，自动兼容旧宿主。二级页 setBackButton({visible:true})+onBack(fn)，根页隐藏，禁止双顶栏。底层原生接口是 mp.ui 同名方法。verify --fix 可修复 viewport 建议，不修改业务布局与权限。
 
 ## Non-Negotiable Security & Runtime Rules
 1. **100% Offline Zero-Network Sandbox**:
@@ -22,9 +26,22 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
 3. **Server-Allocated Authoritative ID**:
    - \`manifest.json\` MUST NOT include \`id\` or \`extension_id\`.
    - \`allowed_external_urls\` MUST be \`[]\`.
-4. **Native Theme Integration (\`arkme.theme.v1\`)**:
+4. **Native Theme, Display Escape Hatches & Mobile App-Feel UX (\`arkme.theme.v1\`)**:
    - Style surfaces and text using injected CSS variables:
-     \`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`.
+     \`--arkme-page\`, \`--arkme-surface\`, \`--arkme-primary-text\`, \`--arkme-secondary-text\`, \`--arkme-tertiary-text\`, \`--arkme-chip\`, \`--arkme-border\`, \`--arkme-accent\`, \`--arkme-corner-radius\`, plus \`--arkme-safe-top/bottom/left/right\`, \`--arkme-capsule-top/right/width/height\`, and \`--arkme-keyboard-height\`.
+   - **Host Native-Feel Defaults + Explicit Escape Hatches (\`manifest.display\`)**:
+     - By default, the iOS container locks vertical-only root scrolling (no horizontal rubber-banding; inner \`overflow-x: auto\` carousels/tabs still work), disables accidental double-tap/pinch zoom, disables Safari long-press text selection callouts on cards/buttons (automatically allowing \`input\`, \`textarea\`, \`[contenteditable]\`, and \`[data-selectable]\`), and disables link previews.
+     - Advanced/specialized MiniApps retain 100% freedom via \`manifest.display\`:
+       - Single-player games / canvases / full-screen interactive apps: set \`{ "immersive": true, "disable_bounce": true, "disable_selection": true }\` (plus \`"orientation": "landscape"\` for landscape games).
+       - Wide boards / mind-maps / spreadsheets needing root horizontal scroll: set \`"horizontal_scroll": true\`.
+       - Readers / note viewers needing whole-page text selection: set \`"allow_selection": true\` (or mark specific elements with \`data-selectable\` / CSS \`user-select: text\`).
+       - Blueprint / map / image viewers needing full-page pinch-zoom: set \`"allow_zoom": true\`.
+   - **Mobile Native-App Quality Guidelines (Recommended for consumer polish)**:
+     - Let the native shell own the top title (\`mp.ui.setTitle\`); NEVER draw a duplicate web navbar right below the host bar.
+     - Design 100% responsive portrait layouts (\`375px\`–\`430px\`), no horizontal overflow, tap targets ≥ \`44×44px\`, input \`font-size >= 16px\`, safe-area bottom padding (\`env(safe-area-inset-bottom)\`), and lock background scroll while bottom sheets/modals are open.
+     - Use \`window.mp?.device?.haptic?.({ style: 'light' | 'medium' | 'success' | 'error' })\` and optional \`window.mp?.audio?.playSfx?.({ preset })\` (Tier 0, no permissions required; desktop preview safely no-ops) with optional chaining for tactile native feedback on check-ins, toggles, and confirmations; prefer optimistic UI updates + skeleton/empty states.
+     - NEVER place developer/debug actions (e.g., "测试通知", "手动同步规则", raw debug panels) prominently on the home screen; keep syncing automatic and tuck diagnostics into a secondary settings sheet if needed.
+     - For offline-first local-only saves (single-player games, drafts), \`window.mp?.local?.{get,set,remove,listKeys,getMeta,clear}\` provides zero-permission 2 MiB host persistence on mobile (ephemeral in desktop preview); for multi-device synced data use \`mp.storage.*\` or \`mp.collection.*\`.
 5. **Bridge & OpenAPI V1 Data Contract**:
    - Always call named literal SDK methods (\`window.mp.data.arrangement.query\`, \`window.mp.storage.get\`, etc.) so static permission extraction aligns with \`manifest.json#permissions\`. NEVER construct method strings dynamically. Note \`mp.ui.*\` methods require NO permission declaration.
    - Arrangements use \`arrangement_uid\`, integer \`version\` (CAS optimistic lock), string status (\`'identified' | 'following' | 'completed' | 'deleted'\`), and millisecond timestamps.
@@ -54,7 +71,25 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - Locked records and private topics are ALWAYS excluded server-side.
    - \`mp.data.topic.list\` / \`resolve\` (\`topic:read\`), \`mp.data.record.query\` / \`search\` / \`batchGet\` (\`record:read\`), \`mp.data.record.create\` (\`record:write\`; each item requires \`item_id\`, \`idempotency_key\`, \`text_content\`, \`send_at\` in Unix ms; > 5 items triggers native confirmation).
    - \`mp.data.person.resolve\` (\`person:read\`, \`default_range: "all"\`): read-only visible people resolution returning \`user_ref\`, \`display_name\`, \`jotmo_id\`, \`relationships\` only (never phone/email PII or full contact dump).
-10. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
+10. **Optional Notifications & Cloud Reminder Schedules (\`notification:send\`)**:
+   - **Jiwo MiniApps DO natively support optional notifications and cloud-scheduled reminders** — ALL delivered notifications persist and aggregate in the user's unified **「通知」** conversation and trigger system push notifications even when the MiniApp is closed. **NEVER** tell the user that MiniApps lack notification permission, and **NEVER** misuse \`mp.data.arrangement.*\` as a workaround for MiniApp reminders!
+   - **Mandatory Optional Declaration**: When a MiniApp needs notifications/reminders, declare \`{ scope: "notification:send", required: false, default_range: "all", reason: "..." }\` in \`manifest.json#permissions\`. \`required\` MUST be \`false\` (default OFF on install; declining notification permission MUST NEVER block install or core check-in/app flows).
+   - **SDK Surface (\`window.mp.notification.*\` + \`window.mp.launchParams\`)**:
+     - \`mp.notification.getPermissionStatus()\` (no grant needed) → \`{ status: 'granted' | 'denied', declared: boolean, system_push_enabled: boolean }\`.
+     - \`mp.notification.requestPermission({ reason? })\` (ONLY call on explicit user button click like "开启提醒", NEVER auto-prompt on page load!) → opens unforgeable native consent dialog; returns \`{ granted: boolean, status: 'granted' | 'denied', cooldown?: boolean, system_push_enabled: boolean }\`.
+     - \`mp.notification.send({ title, body, route?, dedupe_key? })\`: immediate notification (max **${ARKME_MINIAPP_LIMITS.maxHourlyDirectSendsPerApp}/hour**, shared **${ARKME_MINIAPP_LIMITS.maxDailyNotificationsPerApp}/day** quota per MiniApp per user; plain text title ≤ ${ARKME_MINIAPP_LIMITS.maxNotificationTitleChars} chars, body ≤ ${ARKME_MINIAPP_LIMITS.maxNotificationBodyChars} chars, \`route\` starts with \`/\` ≤ ${ARKME_MINIAPP_LIMITS.maxNotificationRouteBytes} bytes).
+     - \`mp.notification.schedule.upsert({ rule_key, title, body, route?, enabled?, schedule })\`: cloud reminder rule (max **${ARKME_MINIAPP_LIMITS.maxActiveNotificationRules} active rules** per installation):
+       - \`once\`: \`{ kind: 'once', fire_at: <unix_ms> }\` (at least 60s in the future, ≤ 365 days).
+       - \`daily\`: \`{ kind: 'daily', times: ['09:00', '14:00'], weekdays?: [1,2,3,4,5], timezone? }\` (1..12 slots, ≥ 30 min gap).
+       - \`interval\`: \`{ kind: 'interval', every_minutes: 120, window_start: '09:00', window_end: '21:00', weekdays?: [...], anchor_at?: Date.now(), timezone? }\` (\`every_minutes\` ${ARKME_MINIAPP_LIMITS.minNotificationIntervalMinutes}..${ARKME_MINIAPP_LIMITS.maxNotificationIntervalMinutes}; pass \`anchor_at: Date.now()\` after a check-in to push the next reminder forward cleanly!).
+     - \`mp.notification.schedule.list()\` → \`{ rules, daily_sent_today, daily_quota }\`; \`mp.notification.schedule.delete({ rule_key })\` → \`{ deleted }\`; \`mp.notification.history({ limit?, cursor? })\`.
+     - Deep link launch context: inspect \`window.mp.launchParams\` (\`notification_uid\`, \`notification_route\`) when opened from a notification card.
+   - **Standard Safe Pattern (e.g. Drink-Water / Habit Check-In)**: On startup call \`mp.notification.getPermissionStatus()\` first; ONLY call \`schedule.list()\` or push-forward \`schedule.upsert\` when \`status === 'granted'\`; wrap all notification calls in \`try/catch\` so \`permission_denied\`, \`rate_limited\`, or \`notification_daily_limit_exceeded\` never break core features.
+11. **Multiplayer Session Rooms & Turn-Based Sync (\`room:session\`, \`room:state\`)**:
+   - **STRICT ISOLATION RED LINE**: Any MiniApp declaring \`room:session\` or \`room:state\` (\`default_range: "room"\`) may ONLY coexist with \`storage:private\` and \`ai:complete\`. It MUST NEVER combine with personal business data (\`record:*\`, \`arrangement:*\`, \`topic:*\`, \`person:read\`, \`chat:read\`, \`recording:read\`, \`call:read\`), \`media:*\`, \`pipeline:run\`, or \`notification:send\`.
+   - Declare \`room: { min_seats, max_seats, allow_spectators, allow_open_invite, default_seat_labels, milestone_templates }\` in \`manifest.json\`. Milestone template placeholders only allow \`{winner}\`, \`{seat_label}\`, \`{players}\`, \`{stat:<key>}\`.
+   - Use \`mp.room.getContext()\` / \`inviteToChat()\` (private/group chat card) / \`createOpenRoom()\` (6-char room code) / \`getSnapshot()\` / \`claimSeat\` / \`leaveSeat\` / \`setReady\` / \`updateStatus({ target_status, expected_room_version })\` / \`host.kick\` / \`host.lock\` / \`emitMilestone\` and \`mp.room.state.{upsert,delete,query,sync}\` with CAS \`expected_version\` + \`mp.onEvent('room.changed', ...)\`. Note: Phase 1 Desktop preview runs lobby/offline mode (\`getContext()\` returns \`in_room: false\`, live multiplayer actions return \`bridge_unsupported\`); full live multiplayer runs in the iOS Arkme client.
+12. **Built-In Desktop Experience (NEVER Spin Up Ad-Hoc Local Servers!)**:
    - Arkme Desktop has a built-in sandboxed MiniApp Player with real \`window.mp\` bridge, permission consent UI, high-risk confirmation modal, and live API diagnostic drawer.
    - **NEVER** start an ad-hoc Node/Python/Vite HTTP server (\`http.createServer\`, \`127.0.0.1:xxxxx\`, \`vite preview\`) or export fake \`data.json\` snapshots when the user asks to preview or experience a MiniApp on Desktop.
    - Instead, ALWAYS call \`arkme_miniapp_preview\` (with \`dist_dir\` or \`extension_id\`) or \`arkme_miniapp_publish\`, and instruct the user directly:

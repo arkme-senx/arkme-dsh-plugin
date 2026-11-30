@@ -1675,6 +1675,7 @@ arkoImagesV1?:true
     arkoHistoryReadsV1?: true
     arkoInteractionTimelineV1?: true
     officialNotificationsV1?: true
+    miniAppNotificationsV1?: true
     entityArchive?: true
     /** Paged five-section directory, including coverage and Host-owned recovery. */
     teamMessageExtensions?: 1
@@ -4627,7 +4628,7 @@ export type ArkmeChatClientEvent = {
 } | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -5272,6 +5273,12 @@ export type ArkmePluginOperation =
   | 'official-notifications.summary'
   | 'official-notifications.detail'
   | 'official-notifications.read'
+  | 'miniapps.notifications.list'
+  | 'miniapps.notifications.summary'
+  | 'miniapps.notifications.mark-read'
+  | 'miniapps.notifications.rules.list'
+  | 'miniapps.notifications.rules.toggle'
+  | 'miniapps.notifications.rules.delete'
   | 'archives.list'
   | 'archives.state'
   | 'archives.set'
@@ -5462,10 +5469,13 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'extensions.audit.check'
   | 'extensions.my-list'
   | 'miniapps.desktop.open'
+  | 'miniapps.desktop.visit-open'
+  | 'miniapps.desktop.close'
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
   | 'miniapps.desktop.bridge'
   | 'miniapps.desktop.wait-changes'
+  | 'miniapps.desktop.notification-decline'
   | 'extensions.delete'
   | 'extensions.updates'
   | 'extensions.install.preview'
@@ -5498,6 +5508,7 @@ export interface ArkmePluginErrorBody {
   code: string
   message: string
   retryable: boolean
+  writeOutcomeUnknown?: true
   failureKind?: 'rate_limited' | 'concurrency_limited' | 'service_unavailable'
   retryAfterMillis?: number
   retryScope?: 'request' | 'route'

@@ -1,0 +1,153 @@
+name: 发布 @senguoyun/jotmo-miniapp CLI
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'packages/jotmo-miniapp/package.json'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 仅构建、测试并校验打包产物，不执行 npm publish
+        required: false
+        type: boolean
+        default: false
+
+env:
+  ARKME_SKIP_PREPARE_BUILD: 'true'
+
+concurrency:
+  group: jotmo-miniapp-cli-npm-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: 构建、测试并预检打包产物
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: 安装依赖、测试并预检打包
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm exec vitest run tests/miniapps/ tests/miniapp-room.test.ts tests/service-architecture.test.ts
+          pnpm run build:miniapp-cli
+          (cd packages/jotmo-miniapp && npm pack --dry-run)
+
+  publish:
+    name: 通过 npm Trusted Publishing 发布 @senguoyun/jotmo-miniapp
+    needs: verify
+    if: github.ref == 'refs/heads/master' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: npm-miniapp-cli-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: 安装支持 Trusted Publishing 的 npm CLI
+        run: npm install --global npm@latest
+
+      - name: 安装依赖并构建发布包
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm run build:miniapp-cli
+
+      - name: 生成固定发布包与完整性校验值
+        id: pack
+        run: |
+          pack_directory=$(mktemp -d)
+          (
+            cd packages/jotmo-miniapp
+            npm pack --pack-destination "$pack_directory" >/dev/null
+          )
+          tarball_count=$(find "$pack_directory" -maxdepth 1 -type f -name '*.tgz' | wc -l | tr -d ' ')
+          if [ "$tarball_count" -ne 1 ]; then
+            echo "固定打包目录中应当恰好生成一个 .tgz，实际为 $tarball_count 个。" >&2
+            exit 1
+          fi
+          tarball=$(find "$pack_directory" -maxdepth 1 -type f -name '*.tgz' -print -quit)
+          package_name=$(node -p "require('./packages/jotmo-miniapp/package.json').name")
+          version=$(node -p "require('./packages/jotmo-miniapp/package.json').version")
+          integrity=$(node -e "const fs = require('node:fs'); const crypto = require('node:crypto'); const data = fs.readFileSync(process.argv[1]); process.stdout.write('sha512-' + crypto.createHash('sha512').update(data).digest('base64'))" "$tarball")
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "package_name=$package_name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
+
+      - name: 发布 npm 包
+        id: npm
+        env:
+          PACKAGE_NAME: ${{ steps.pack.outputs.package_name }}
+          VERSION: ${{ steps.pack.outputs.version }}
+          RELEASE_TARBALL: ${{ steps.pack.outputs.tarball }}
+          RELEASE_INTEGRITY: ${{ steps.pack.outputs.integrity }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "${REPO_PRIVATE:-false}" = "true" ]; then
+            provenance_flag=--provenance=false
+          else
+            provenance_flag=--provenance
+          fi
+          if npm view "${PACKAGE_NAME}@${VERSION}" version >/dev/null 2>&1; then
+            registry_integrity=$(npm view "${PACKAGE_NAME}@${VERSION}" dist.integrity)
+            if [ "$registry_integrity" != "$RELEASE_INTEGRITY" ]; then
+              echo "npm 包 ${PACKAGE_NAME}@${VERSION} 已存在，但 Registry integrity 与当前发布包不一致。" >&2
+              exit 1
+            fi
+            echo "npm 包 ${PACKAGE_NAME}@${VERSION} 已发布且内容一致，跳过重复上传，继续回读 Registry 校验。"
+          else
+            publish_log=$(mktemp)
+            if timeout 180s npm publish "$RELEASE_TARBALL" --access public "$provenance_flag" >"$publish_log" 2>&1; then
+              cat "$publish_log"
+            else
+              publish_status=$?
+              cat "$publish_log"
+              if [ "$publish_status" -eq 124 ] \
+                || grep -Eq '^npm error code (ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET)$' "$publish_log" \
+                || { grep -Eq '^npm error code E(409|403)$' "$publish_log" \
+                  && grep -Eiq 'cannot publish over (the previously published versions|previously staged version)' "$publish_log"; }; then
+                echo "::warning::npm 发布结果待确认（exit ${publish_status}），继续回读 ${PACKAGE_NAME}@${VERSION} 的 Registry 校验。"
+              else
+                rm -f "$publish_log"
+                exit "$publish_status"
+              fi
+            fi
+            rm -f "$publish_log"
+          fi
+
+      - name: 回读 Registry integrity 与 provenance
+        timeout-minutes: 17
+        env:
+          PACKAGE_NAME: ${{ steps.pack.outputs.package_name }}
+          VERSION: ${{ steps.pack.outputs.version }}
+          RELEASE_INTEGRITY: ${{ steps.pack.outputs.integrity }}
+          REQUIRE_PROVENANCE: ${{ github.event.repository.private && 'false' || 'true' }}
+        run: node .github/scripts/wait-for-npm-release.mjs

@@ -89,6 +89,25 @@ export interface ArkmeExtensionArtifact {
   manifest: ArkmeExtensionManifest
 }
 
+export interface ArkmeExtensionLatestPublish {
+  publish_session_id?: string
+  version?: string
+  status: 'published' | 'validating' | 'pending_review' | 'uploading' | 'audit_rejected' | 'rejected' | 'expired' | 'revoked' | 'suspended' | string
+  execution_state?: string
+  error_code?: string
+  error_message?: string
+  validation_error_code?: string
+  validation_error_message?: string
+  audit_status?: string
+  audit_risk_level?: string
+  audit_reason?: string
+  audit_categories?: string[]
+  audit_evidence?: string[]
+  revocation_reason?: string
+  can_resume?: boolean
+  updated_at?: number
+}
+
 export interface ArkmeExtensionCatalogItem {
   extension_id: string
   name: string
@@ -101,13 +120,15 @@ export interface ArkmeExtensionCatalogItem {
   source_author?: ArkmeExtensionSourceAuthor
   publisher_role?: ArkmeExtensionPublisherRole
   visibility: ArkmeExtensionVisibility
-  status?: 'active' | 'suspended' | 'deleted'
+  status?: 'active' | 'pending_review' | 'audit_rejected' | 'suspended' | 'revoked' | 'trashed' | 'deleted'
+  revocation_reason?: string
   latest_stable_version?: string
   version?: string
   channel?: ArkmeExtensionChannel
   manifest?: ArkmeExtensionManifest
   updated_at?: number
   created_at?: number
+  latest_publish?: ArkmeExtensionLatestPublish
   comment_count?: number
   open_count?: number
   view_count?: number

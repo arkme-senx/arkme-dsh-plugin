@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：个人行为账本持久化、账号隔离与退出恢复)
+import { createHash } from 'node:crypto'
 import { findConversationRecord } from './timeline-record-target.js'
 import { GameService } from './services/game-service.js'
 import { RecordingDeletionConfirmations } from './recording-deletion-confirmation.js'
@@ -8,6 +10,7 @@ import { WorldSoundService } from './services/world-sound-service.js'
 import { WorldSuggestionsService } from './services/world-suggestions-service.js'
 import { AccountModelService } from './services/account-model-service.js'
 import { ModelHubService } from './services/model-hub-service.js'
+import { CreationContextService } from './services/creation-context-service.js'
 import { AppearanceThemeService } from './services/appearance-theme-service.js'
 import { WorldSubscriptionService } from './services/world-subscription-service.js'
 import { WorldPublicationService } from './services/world-publication-service.js'
@@ -63,6 +66,12 @@ import { sendSelectedTextSelfNote } from './services/selected-text-self-note.js'
 import { LogoutFeedback } from './logout-feedback.js'
 import { OfficialNotificationService } from './services/official-notification-service.js'
 import type { ArkmeOfficialNotificationRead } from './official-notification-contract.js'
+import { MiniAppNotificationService } from './services/miniapp-notification-service.js'
+import type {
+  ArkmeMiniAppNotificationReadInput,
+  ArkmeMiniAppNotificationRuleDeleteInput,
+  ArkmeMiniAppNotificationRuleToggleInput,
+} from './miniapp-notification-contract.js'
 import { SpeakerDirectoryService } from './services/speaker-directory-service.js'
 import { withReactionTrace, measureReaction } from './reaction-host-diagnostics.js'
 import { readReactionNotificationContext } from './services/reaction-notification-context.js'
@@ -89,12 +98,11 @@ import { StickerPackService } from './services/sticker-pack-service.js'
 import { WorldLocalReactionService } from './services/world-local-reaction-service.js'
 import { RecordingVoiceTriggerService } from './services/recording-voice-trigger-service.js'
 import { WORLD_REACTION_CONTRACT, WORLD_REACTION_PREFIX } from './world-reaction-contract.js'
-import { DayRecapService } from './services/day-recap-service.js'
+import type { DayRecapResult } from './day-recap.js'
 import { ConversationActivityService } from './services/conversation-activity-service.js'
 import { ConversationWordFrequencyService } from './services/conversation-word-frequency-service.js'
 import { RecordingSpeechStatisticsService } from './services/recording-speech-statistics-service.js'
 import { CalendarDayReviewService } from './services/calendar-day-review-service.js'
-import { createManagedAiLlmAdapter } from './managed-ai/adapter.js'
 import { ArkmeDesktopScreenshot } from './desktop-screenshot.js'
 import { RecordEditHistoryService } from './services/record-edit-history-service.js'
 import type { ArkmeRecordEditHistoryPage } from './record-edit-history.js'
@@ -158,6 +166,9 @@ import { AiVideoService } from './services/ai-video-service.js'
 import { AiLetterService } from './services/ai-letter-service.js'
 import { ArkoTimelineService } from './services/arko-timeline-service.js'
 import { ArkoService } from './services/arko-service.js'
+import {
+  ActivityLedgerClient,
+} from './services/activity-ledger-client.js'
 import {
   MemoryService,
   type ArkmeMemoryLayer,
@@ -234,6 +245,7 @@ import { SearchService } from './services/search-service.js'
 import { createArkmeFileTransfers, type ArkmeFileSendInput, type ArkmeLocalFile, type FileTransfers } from './file-transfer-owner.js'
 import {
   ArkmePluginError,
+  ArkmeUpstreamResponseError,
   ServiceRuntime,
   type ArkmeRemoteRequestOptions,
   type ArkmeServiceConfig,
@@ -449,6 +461,7 @@ export class ArkmeService {
   private readonly runtime: ServiceRuntime
   private readonly externalAi: ExternalAiService
   readonly accountScope: ReturnType<typeof createArkmeAccountSessionOwner>
+  readonly activityLedger: ActivityLedgerClient
   private readonly billingGateway: ArkmeBillingGateway
   private modelDirectoryReader: (() => Promise<import('./dsh-remote/types.js').DshRemoteModelCatalog>) | undefined
   attachModelDirectoryReader(reader: () => Promise<import('./dsh-remote/types.js').DshRemoteModelCatalog>): () => void {
@@ -590,6 +603,23 @@ export class ArkmeService {
   async modelHubArkoCapabilities(scope?: string, signal?: AbortSignal) {
     return await new ModelHubService(this.runtime).arkoCapabilities(scope, signal)
   }
+  async extractCreationContext(
+    input: import('./creation-context.js').CreationContextExtractRequest,
+    signal?: AbortSignal,
+  ): Promise<import('./creation-context.js').CreationContextExtractResponse> {
+    return await new CreationContextService(this.runtime).extractCreationContext(input, signal)
+  }
+  async persistMusicWorkFromJob(
+    input: {
+      job_uid: string
+      title?: string
+      origin_context?: import('./model-hub.js').ModelHubMusicOriginContext
+      creation_context?: import('./creation-context.js').CreationContext
+    },
+    signal?: AbortSignal,
+  ): Promise<{ work?: Record<string, unknown> }> {
+    return await new CreationContextService(this.runtime).persistMusicWorkFromJob(input, signal)
+  }
   private readonly aiVideo: AiVideoService
   private readonly aiLetter: AiLetterService
   private readonly conversationArrangement: ConversationArrangementService
@@ -619,6 +649,7 @@ export class ArkmeService {
   private readonly recordingFavoriteService: RecordingFavoriteService
   private readonly recordingWorkflowService: RecordingWorkflowService
   private readonly officialNotifications: OfficialNotificationService
+  private readonly miniAppNotifications: MiniAppNotificationService
   private readonly archives: ArchiveService
   private readonly source: SourceService
   private readonly conversationDirectoryVisibility: ConversationDirectoryVisibilityService
@@ -847,7 +878,8 @@ export class ArkmeService {
   private localFileOpener?: (path: string, signal: AbortSignal) => Promise<void>
   private readonly nativeAnnotationService: NativeAnnotationsService
   private worldVoiceprintInviteVariantIndex = 0
-  private dayRecapService?: DayRecapService
+  private dayRecapService: { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> } | undefined
+  private dayRecapFactory: ((assertAccount: (scope: string) => Promise<void>) => { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> }) | undefined
   private readonly conversationActivity: ConversationActivityService
   private readonly conversationWords: ConversationWordFrequencyService
   private readonly speechStatistics: RecordingSpeechStatisticsService
@@ -870,7 +902,9 @@ export class ArkmeService {
     billingGateway?: ArkmeBillingGateway,
     linkDocumentReader?: ArkmeLinkDocumentReader,
     localDshQuery?: () => unknown,
+    dayRecapFactory?: (assertAccount: (scope: string) => Promise<void>) => { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> },
   ) {
+    this.dayRecapFactory = dayRecapFactory
     this.accountScope = createArkmeAccountSessionOwner(sessionStore, fetchImpl)
     this.runtime = new ServiceRuntime(config, sessionStore, stateStore, fetchImpl, pendingSessionStore, this.accountScope)
     this.externalAi = new ExternalAiService(this.runtime, this.accountScope, fetchImpl)
@@ -955,6 +989,7 @@ export class ArkmeService {
     this.recordingFavoriteService = new RecordingFavoriteService(this.runtime, this.media)
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
     this.officialNotifications = new OfficialNotificationService(this.runtime)
+    this.miniAppNotifications = new MiniAppNotificationService(this.runtime)
     this.archives = new ArchiveService(this.runtime, this.source)
     this.recordDeletion = new RecordDeletionService(this.runtime, this.source, undefined,
       async userId => this.fileTransfers ? this.fileTransfers.retainedSendUids(userId) : [])
@@ -1051,6 +1086,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       project: (raw, userId) => this.media.richContentBlocks(raw, userId),
     }, (userId, chatSessionUid) => this.source.chatDirectorySourceKey(userId, chatSessionUid))
     this.memory = new MemoryService(this.runtime)
+    this.activityLedger = new ActivityLedgerClient(this.runtime, {
+      stateFilePath: join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'activity-ledger',
+        `${config.environment}-${createHash('sha256').update(config.memoryCoreBaseUrl ?? config.environment).digest('hex').slice(0, 16)}.json`),
+    })
     this.commonGroups = new CommonGroupService(this.runtime, this.source)
     this.group = new GroupService(this.runtime, this.source, this.profile, {
       sendPrivateText: async (sourceRef, chatSessionUid, text, recordUid, relationUid, session, signal) => {
@@ -1373,6 +1412,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.contactDirectory.dispose()
     this.unmarkedSpeaker.dispose()
     this.bot.clearAccountRefs()
+    this.activityLedger.clear()
   }
 
   startChatRealtime(): () => void {
@@ -1426,10 +1466,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       const session = await this.runtime.requireSession()
       if (`${this.config.environment}:${session.userId}` !== scope) throw new ArkmePluginError('day-recap-account-changed', '账号已变化，请重新打开日历', false, 409)
     }
-    this.dayRecapService ??= new DayRecapService({ assertAccount, adapter: scope => createManagedAiLlmAdapter({
-      intelligentBaseUrl: this.config.intelligentBaseUrl,
-      credentialOwner: { resolveManagedAccessCredential: async () => { await assertAccount(scope); return await this.resolveManagedAccessCredential() } },
-    }) })
+    if (!this.dayRecapFactory) {
+      throw new ArkmePluginError('day-recap-unavailable', '当前环境暂不支持 AI 每日小结，请在桌面端启用本机引擎或使用日历回顾', false, 422)
+    }
+    this.dayRecapService ??= this.dayRecapFactory(assertAccount)
     return await this.dayRecapService.generate(input, signal)
   }
   async reconcileDayReview(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.reconcile(input, signal) }
@@ -1703,6 +1743,7 @@ arkoImagesV1:true,
         selectedTextForwardV1: true,
         recordExportV1: true,
         officialNotificationsV1: true,
+        miniAppNotificationsV1: true,
         entityArchive: true,
         teamOutboundReception: 1,
         teamGroupRepresentation: 1,
@@ -1928,6 +1969,7 @@ recordingAnalysisV1: true,
     this.relatedQuickNote.dispose()
     this.world.dispose()
     this.linkMetadata.dispose()
+    this.activityLedger.dispose()
   }
 
   requestStats(): Record<string, ArkmeRequestStats> { return this.runtime.requestStats() }
@@ -2310,6 +2352,7 @@ recordingAnalysisV1: true,
         scope?: string
         name?: string
       }
+      delegatedCreationSource?: import('./creation-context.js').DelegatedCreationSource
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
@@ -2481,6 +2524,25 @@ recordingAnalysisV1: true,
   officialNotificationSummary(signal?: AbortSignal) { return this.officialNotifications.summary(signal) }
   officialNotificationDetail(id: string, signal?: AbortSignal) { return this.officialNotifications.detail(id, signal) }
   readOfficialNotifications(input: ArkmeOfficialNotificationRead, signal?: AbortSignal) { return this.officialNotifications.read(input, signal) }
+
+  listMiniAppNotifications(options?: { extensionId?: string; limit?: number; cursor?: string }, signal?: AbortSignal) {
+    return this.miniAppNotifications.list(options, signal)
+  }
+  miniAppNotificationSummary(signal?: AbortSignal) {
+    return this.miniAppNotifications.summary(signal)
+  }
+  markMiniAppNotificationsRead(input: ArkmeMiniAppNotificationReadInput, signal?: AbortSignal) {
+    return this.miniAppNotifications.markRead(input, signal)
+  }
+  listMiniAppNotificationRules(input: { extensionId: string; installationId?: string }, signal?: AbortSignal) {
+    return this.miniAppNotifications.listRules(input, signal)
+  }
+  toggleMiniAppNotificationRule(input: ArkmeMiniAppNotificationRuleToggleInput, signal?: AbortSignal) {
+    return this.miniAppNotifications.toggleRule(input, signal)
+  }
+  deleteMiniAppNotificationRule(input: ArkmeMiniAppNotificationRuleDeleteInput, signal?: AbortSignal) {
+    return this.miniAppNotifications.deleteRule(input, signal)
+  }
 
   async listArchives(cursor?: string, signal?: AbortSignal): Promise<ArkmeArchivePage> {
     return this.archives.list(cursor, signal)
@@ -3368,7 +3430,15 @@ recordingAnalysisV1: true,
     if (fileRefs.length + (options.assets?.length ?? 0) > 9) throw new ArkmePluginError('record-file-assets-invalid', '附件数量超限', false, 400)
     if (options.thoughtReplyRef || options.privateThoughtReplyRef) await this.chat.requireThoughtReplyCapability(sourceRef,options.signal)
     if (options.quote !== undefined) await this.chat.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
-    const context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+    let context: Awaited<ReturnType<ChatService['sourceMessageExtensionContext']>>
+    try {
+      context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+    } catch (error) {
+      if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2001' && error.writeOutcomeUnknown !== true) {
+        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
+      }
+      throw error
+    }
     const requestedParentRecordUid = options.parentRecordUid?.trim() ?? ''
     if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409)
     const uploaded = fileRefs.length === 0 ? [] : await this.filesOwner().uploadRefs(fileRefs, options.signal)

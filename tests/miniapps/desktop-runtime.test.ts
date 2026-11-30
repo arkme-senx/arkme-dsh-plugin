@@ -711,4 +711,122 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     expect(fixed2).toContain('manifest_permission_range')
     expect(verifyMiniAppDirectory(dir).ok).toBe(true)
   })
+
+  it('exposes Tier-0 mp.device.haptic, mp.audio.playSfx, and mp.local.* in desktop preview bridge without TypeError (F1)', async () => {
+    const distDir = makeTempDir('arkme-mp-tier0-')
+    writeSampleMiniApp(distDir)
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34568,
+    })
+    activeRuntimes.push(runtime)
+    const session = await runtime.openLocal({ distDir })
+
+    // Fetch live injected desktop bridge JS and execute it in a sandboxed VM window.
+    const bridgeUrl = new URL('./__arkme_desktop_mp_bridge__.js', session.previewUrl).toString()
+    const bridgeRes = await fetch(bridgeUrl, { headers: { 'Sec-Fetch-Dest': 'script' } })
+    expect(bridgeRes.status).toBe(200)
+    const bridgeJs = await bridgeRes.text()
+
+    const listeners: Array<(ev: { source: unknown; data: unknown }) => void> = []
+    const observedPayloadSizes: number[] = []
+    const HOST_REQUEST_LIMIT_BYTES = 300 * 1024
+    const sandboxWindow: Record<string, unknown> = {
+      addEventListener: (_type: string, fn: (ev: { source: unknown; data: unknown }) => void) => listeners.push(fn),
+      parent: {
+        postMessage: (msg: { __arkme_miniapp_bridge_req__?: boolean; envelope?: Record<string, unknown> }) => {
+          if (msg?.__arkme_miniapp_bridge_req__ && msg.envelope) {
+            const wireBytes = Buffer.byteLength(JSON.stringify(msg.envelope), 'utf8')
+            observedPayloadSizes.push(wireBytes)
+            expect(wireBytes).toBeLessThan(HOST_REQUEST_LIMIT_BYTES)
+            void runtime.handleBridgeCall({
+              sessionId: session.sessionId,
+              envelope: msg.envelope,
+            }).then((res) => {
+              if (res.reply) {
+                for (const fn of listeners) fn({ source: sandboxWindow.parent, data: { __arkme_miniapp_bridge_res__: true, sessionId: session.sessionId, reply: res.reply } })
+              }
+            })
+          }
+        },
+      },
+    }
+    sandboxWindow.window = sandboxWindow
+    vm.runInNewContext(bridgeJs, {
+      window: sandboxWindow,
+      Promise,
+      TextEncoder,
+      setTimeout,
+      clearTimeout,
+      Date,
+      Math,
+      JSON,
+      Object,
+      Array,
+      String,
+    })
+
+    const mp = sandboxWindow.mp as {
+      device: { haptic: (p: { style: string }) => Promise<{ ok: boolean; supported: boolean }> }
+      audio: { playSfx: (p: { preset: string }) => Promise<{ ok: boolean; supported: boolean }> }
+      local: {
+        set: (p: string | { items: Record<string, string> }, v?: string) => Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
+        get: (p: string | string[] | { keys: string[] }) => Promise<{ items: Record<string, string | null> }>
+        listKeys: () => Promise<{ keys: string[]; key_count: number; bytes_used: number }>
+        getMeta: () => Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
+        remove: (p: string | string[]) => Promise<{ key_count: number; bytes_used: number }>
+        clear: () => Promise<{ cleared: boolean; key_count: number; bytes_used: number }>
+      }
+    }
+    expect(await mp.device.haptic({ style: 'light' })).toEqual({ ok: true, supported: false })
+    expect(await mp.audio.playSfx({ preset: 'tap' })).toEqual({ ok: true, supported: false })
+
+    // F3: Exact iOS return contract parity (bytes_used / max_bytes / max_keys, no total_bytes or has_more)
+    const setRes = await mp.local.set('streak', '7')
+    expect(setRes).toEqual({ key_count: 1, bytes_used: 7, max_bytes: 2 * 1024 * 1024, max_keys: 500 })
+    expect((await mp.local.get('streak')).items.streak).toBe('7')
+    const listRes = await mp.local.listKeys()
+    expect(listRes).toEqual({ keys: ['streak'], key_count: 1, bytes_used: 7 })
+    expect('has_more' in listRes).toBe(false)
+    const metaRes = await mp.local.getMeta()
+    expect(metaRes).toEqual({ key_count: 1, bytes_used: 7, max_bytes: 2 * 1024 * 1024, max_keys: 500 })
+    expect('total_bytes' in metaRes).toBe(false)
+
+    // F2: Multi-key large write (10 x 60 KiB = 600 KiB) transparently chunks into <= 192 KiB batches (< 300 KiB host limit)
+    const bigItems: Record<string, string> = {}
+    const chunkVal = 'x'.repeat(60 * 1024)
+    for (let i = 0; i < 10; i++) bigItems[`k_${i}`] = chunkVal
+    const beforeCount = observedPayloadSizes.length
+    const bigSetRes = await mp.local.set({ items: bigItems })
+    expect(bigSetRes.key_count).toBe(11)
+    expect(observedPayloadSizes.length - beforeCount).toBeGreaterThanOrEqual(4)
+    // Transparent split-on-payload_too_large when reading all 10 large keys at once
+    const bigGetRes = await mp.local.get(Object.keys(bigItems))
+    expect(Object.keys(bigGetRes.items)).toHaveLength(10)
+    expect(bigGetRes.items.k_9?.length).toBe(60 * 1024)
+
+    // F1: Atomic quota & validation enforcement (single value > 64 KiB, > 2 MiB cumulative, > 500 keys)
+    await expect(mp.local.set('too_big', 'a'.repeat(64 * 1024 + 1))).rejects.toMatchObject({ code: 'payload_too_large' })
+    expect((await mp.local.get('too_big')).items.too_big).toBeNull()
+
+    // Fill close to 2 MiB then push over 2 MiB atomically — rejected write must leave existing keys untouched
+    const moreItems: Record<string, string> = {}
+    for (let i = 10; i < 36; i++) moreItems[`k_${i}`] = 'y'.repeat(63 * 1024)
+    await expect(mp.local.set({ items: moreItems })).rejects.toMatchObject({ code: 'quota_exceeded' })
+    expect((await mp.local.getMeta()).bytes_used).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect((await mp.local.get('streak')).items.streak).toBe('7')
+
+    expect((await mp.local.clear())).toEqual({ cleared: true, key_count: 0, bytes_used: 0 })
+
+    // Exceed 500-key quota cleanly rejected atomically
+    const many500: Record<string, string> = {}
+    for (let i = 0; i < 500; i++) many500[`m_${i}`] = '1'
+    expect((await mp.local.set({ items: many500 })).key_count).toBe(500)
+    await expect(mp.local.set('m_500', '1')).rejects.toMatchObject({ code: 'quota_exceeded' })
+    expect((await mp.local.getMeta()).key_count).toBe(500)
+    expect((await mp.local.remove('m_0')).key_count).toBe(499)
+    expect((await mp.local.clear())).toEqual({ cleared: true, key_count: 0, bytes_used: 0 })
+  })
 })

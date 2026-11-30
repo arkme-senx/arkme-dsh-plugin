@@ -267,8 +267,97 @@ export type MiniAppErrorCode =
   | 'migration_timeout'
   | 'app_revoked'
   | 'bridge_unsupported'
+  | 'room_not_found'
+  | 'room_access_denied'
+  | 'room_kicked'
+  | 'room_locked'
+  | 'room_full'
+  | 'room_host_only'
+  | 'room_spectator_readonly'
+  | 'room_read_only'
+  | 'seat_taken'
+  | 'milestone_limit_exceeded'
+  | 'room_version_mismatch'
+  | 'host_busy'
+  | 'not_found'
+  | 'notification_daily_limit_exceeded'
+  | 'notification_rule_limit_exceeded'
 
 ${renderArrangementInterfacesDTS(snap)}
+
+export type MiniAppRoomAccessMode = 'chat_bound' | 'open_invite'
+export type MiniAppRoomStatus = 'waiting' | 'playing' | 'finished' | 'archived'
+export type MiniAppRoomRole = 'player' | 'spectator' | 'none'
+
+export interface MiniAppRoomContext {
+  in_room: boolean
+  room_id: string
+  access_mode: MiniAppRoomAccessMode | ''
+}
+
+export interface MiniAppRoomSeatInfo {
+  seat_index: number
+  label?: string
+  occupied: boolean
+  member_token?: string
+  display_name?: string
+  avatar_url?: string
+  ready: boolean
+  is_self: boolean
+  is_host: boolean
+  joined_at?: number
+  last_seen_at?: number
+}
+
+export interface MiniAppRoomSnapshot {
+  room_id: string
+  extension_id: string
+  extension_version: string
+  extension_name?: string
+  access_mode: MiniAppRoomAccessMode
+  chat_kind?: 'direct' | 'group'
+  room_code?: string
+  status: MiniAppRoomStatus
+  locked: boolean
+  room_version: number
+  max_seats: number
+  seated_count: number
+  allow_spectators: boolean
+  my_member_token: string
+  my_seat_index: number
+  is_host: boolean
+  seats: MiniAppRoomSeatInfo[]
+  latest_state_seq: number
+  milestone_count: number
+  share_url: string
+  created_at: number
+  updated_at: number
+}
+
+export interface MiniAppRoomStateDocument {
+  collection: string
+  doc_id: string
+  /** Omitted on soft-deleted tombstones (deleted: true) or empty payloads. */
+  payload?: Record<string, unknown>
+  tags?: string[]
+  sort_key?: string
+  summary?: string
+  version: number
+  seq: number
+  updated_at?: number
+  deleted?: boolean
+}
+
+export interface MiniAppRoomStateWriteResult {
+  collection: string
+  doc_id: string
+  status: 'applied' | 'rejected'
+  reason?: string
+  version?: number
+  current_version?: number
+  seq?: number
+  idempotent_replay?: boolean
+}
 
 export interface ArkmeThemeTokensV1 {
   schema: 'arkme.theme.v1'
@@ -295,8 +384,302 @@ export interface StorageMeta {
   max_keys: number
 }
 
+export interface MiniAppNotificationScheduleSpec {
+  kind: 'once' | 'daily' | 'interval'
+  fire_at?: number
+  times?: string[]
+  every_minutes?: number
+  window_start?: string
+  window_end?: string
+  weekdays?: number[]
+  anchor_at?: number
+  timezone?: string
+}
+
+export interface MiniAppNotificationRule {
+  installation_id: string
+  extension_id: string
+  rule_key: string
+  app_name?: string
+  enabled: boolean
+  paused_reason?: string
+  title: string
+  body?: string
+  route?: string
+  schedule: MiniAppNotificationScheduleSpec
+  next_fire_at: number
+  last_fired_at?: number
+  fire_count: number
+  created_at: number
+  updated_at: number
+}
+
+export interface MiniAppNotificationRecord {
+  notification_uid: string
+  extension_id: string
+  installation_id?: string
+  app_name?: string
+  source_kind: 'direct' | 'schedule' | 'pipeline' | string
+  rule_key?: string
+  pipeline_id?: string
+  title: string
+  body?: string
+  route?: string
+  created_at: number
+  read_at: number
+  unread: boolean
+}
+
+export type MiniAppAISlot =
+  | 'text.fast'
+  | 'text.balanced'
+  | 'text.reasoning'
+  | 'embedding'
+  | 'multimodal.understand'
+  | 'image.gen'
+  | 'speech.tts'
+  | 'music.gen'
+  | 'video.gen'
+
+export interface MiniAppAIAttachment {
+  type?: 'image' | 'audio'
+  data_url?: string
+  asset_ref?: string
+  mime_type?: string
+}
+
+export interface MiniAppAICompleteInput {
+  slot?: MiniAppAISlot
+  system?: string
+  prompt?: string
+  messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  attachments?: MiniAppAIAttachment[]
+  max_tokens?: number
+  temperature?: number
+  response_format?: 'text' | 'json_object' | 'json_schema'
+  response_schema?: Record<string, unknown>
+  stream?: boolean
+}
+
+export interface MiniAppAICompleteOutput {
+  request_id?: string
+  slot?: MiniAppAISlot
+  route?: string
+  route_source?: string
+  billing_source?: string
+  content: string
+  parsed_json?: unknown
+  model: string
+  finish_reason?: string
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+}
+
+export interface MiniAppAIEmbedInput {
+  /** 1..32 non-empty texts to embed. */
+  texts: string[]
+  encoding?: 'float32' | 'base64_f32'
+  slot?: 'embedding'
+}
+
+export interface MiniAppAIEmbedOutput {
+  request_id?: string
+  model: string
+  dimensions: number
+  encoding: 'float32' | 'base64_f32'
+  vectors?: number[][]
+  vectors_b64?: string[]
+}
+
+export interface CollectionDoc {
+  collection: string
+  doc_id: string
+  version: number
+  seq: number
+  sort_key?: string
+  tags?: string[]
+  summary?: string
+  ref_topic_uid?: string
+  ref_arrangement_uid?: string
+  payload?: Record<string, unknown>
+  vector_hash?: string
+  deleted: boolean
+  created_at?: number
+  updated_at: number
+}
+
+export interface CollectionUpsertItem {
+  collection: string
+  doc_id: string
+  expected_version?: number
+  idempotency_key?: string
+  sort_key?: string
+  tags?: string[]
+  summary?: string
+  ref_topic_uid?: string
+  ref_arrangement_uid?: string
+  payload: Record<string, unknown>
+  /** Optional text (<= 2,000 chars) indexed into managed vector storage. */
+  vector_text?: string
+}
+
+export interface CollectionDeleteItem {
+  collection: string
+  doc_id: string
+  expected_version?: number
+  idempotency_key?: string
+}
+
+export interface CollectionItemResult {
+  collection: string
+  doc_id: string
+  status: 'applied' | 'rejected'
+  reason?: string
+  version?: number
+  current_version?: number
+  seq?: number
+  idempotent_replay?: boolean
+}
+
+export interface CollectionWriteResult {
+  stored_schema_version: number
+  latest_seq: number
+  doc_count: number
+  total_bytes: number
+  results: CollectionItemResult[]
+}
+
+export interface CollectionVectorSearchInput {
+  collection: string
+  query_text?: string
+  query_vector_b64?: string
+  tags?: string[]
+  /** 1..50 matched documents. */
+  limit?: number
+  min_score?: number
+}
+
+export interface CollectionVectorSearchOutput {
+  stored_schema_version: number
+  latest_seq: number
+  items: Array<{ doc: CollectionDoc; score: number }>
+}
+
+export type ChatConversationScope = 'contact' | 'private_chat' | 'group_chat'
+
+export interface ChatConversationItem {
+  chat_session_uid: string
+  kind: 'direct' | 'pending' | 'group' | string
+  scopes: ChatConversationScope[]
+  display_name?: string
+  participant_user_ref?: string
+}
+
+export interface ChatMessageSender {
+  sender_kind: 'user' | 'bot' | string
+  sender_user_ref?: string
+  sender_bot_uid?: string
+  sender_name?: string
+}
+
+export interface ChatMessageEvidence {
+  sequence: number
+  sender_index: number
+  message_at: number
+  record_state: 'available' | 'missing' | 'unavailable' | 'protected' | string
+  title?: string
+  text_content?: string
+  content_truncated?: boolean
+}
+
+export interface ChatMessageExact {
+  chat_session_uid: string
+  sequence: number
+  sender_kind: 'user' | 'bot' | string
+  sender_user_ref?: string
+  sender_bot_uid?: string
+  sender_name?: string
+  message_at: number
+  record_state: 'available' | 'missing' | 'unavailable' | 'protected' | string
+  record_uid?: string
+  record_version?: number
+  mutable?: boolean
+  title?: string
+  text_content?: string
+  content_truncated?: boolean
+}
+
+export type PipelineRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'paused_budget'
+export type PipelineTriggerMode = 'incremental' | 'backfill' | 'manual_backfill' | 'full' | 'schedule'
+
+export interface PipelineRun {
+  run_id: string
+  user_id?: number
+  installation_id?: string
+  extension_id?: string
+  pipeline_id: string
+  mode: PipelineTriggerMode | string
+  status: PipelineRunStatus
+  progress_pct: number
+  processed_items: number
+  total_items: number
+  llm_calls: number
+  new_docs_count: number
+  range_days?: number
+  idempotency_key?: string
+  cancel_requested?: boolean
+  has_more_backlog?: boolean
+  backlog_deferred_until_ms?: number
+  error_code?: string
+  error_message?: string
+  started_at: number
+  finished_at?: number
+  updated_at: number
+}
+
+export interface PipelineState {
+  user_id?: number
+  installation_id?: string
+  extension_id?: string
+  pipeline_id: string
+  enabled: boolean
+  daily_call_cap: number
+  daily_calls_used: number
+  daily_bucket_utc: string
+  notify_bucket_utc?: string
+  notify_count_today?: number
+  consecutive_failures: number
+  paused_reason?: string
+  watermarks?: Record<string, Record<string, unknown>>
+  last_run_id?: string
+  last_run_status?: string
+  last_run_at?: number
+  next_schedule_at?: number
+  has_backlog?: boolean
+  backlog_next_wake_at?: number
+  total_docs_written: number
+  version: number
+  updated_at: number
+}
+
+export interface PipelineSummary {
+  pipeline_id: string
+  name?: string
+  state: PipelineState
+  latest_run?: PipelineRun
+}
+
 export interface ArkmeMiniAppSDK {
+  /** Read-only launch parameters injected by host (e.g. notification_uid, notification_route). */
+  launchParams?: Readonly<Record<string, string>>
   ui: {
+    confirm(params: { title?: string; message?: string; confirm_text?: string; cancel_text?: string; destructive?: boolean }): Promise<{ confirmed: boolean }>
+    actionSheet(params: { title?: string; options: Array<{ id: string; label: string; destructive?: boolean }>; cancel_text?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
+    pickTime(params?: { title?: string; value?: string; minute_interval?: number }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
+    pickDate(params?: { title?: string; value?: string; min?: string; max?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
+    pickOption(params: { title?: string; options: Array<{ id: string; label: string }>; value?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
+    setBackButton(params: { visible: boolean }): Promise<{ visible: boolean }>
+    stopPullRefresh(): Promise<{ stopped: boolean }>
+
     toast(params: { message: string }): Promise<{ shown: boolean }>
     setTitle(params: { title: string }): Promise<{ title: string }>
     getTheme(): Promise<ArkmeThemeTokensV1>
@@ -307,24 +690,67 @@ export interface ArkmeMiniAppSDK {
     close(): Promise<{ closed: boolean }>
   }
   ai: {
-    /** Controlled managed-AI completion (requires ai:complete; 10/min, 60/day). */
-    complete(params: {
-      system?: string
-      prompt?: string
-      messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
-      max_tokens?: number
-      temperature?: number
-      response_format?: 'text' | 'json_object'
-    }): Promise<{
-      content: string
-      model: string
-      finish_reason?: string
-      usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+    /** Controlled managed-AI completion (requires ai:complete; multimodal slot or attachments requires ai:multimodal). */
+    complete(params: MiniAppAICompleteInput): Promise<MiniAppAICompleteOutput>
+    /** Controlled text embedding generation (requires ai:embed). */
+    embed(params: MiniAppAIEmbedInput): Promise<MiniAppAIEmbedOutput>
+    /** Controlled asynchronous AI media generation (requires ai:media_gen). */
+    media: {
+      submit(params: { slot?: 'image.gen' | 'speech.tts' | 'music.gen' | 'video.gen'; kind?: 'image' | 'audio_tts' | (string & {}); prompt: string; [key: string]: unknown }): Promise<{ job_id: string; status: string }>
+      getJob(params: { job_id: string }): Promise<{ job_id: string; status: string; url?: string; error?: string; [key: string]: unknown }>
+      cancelJob(params: { job_id: string }): Promise<{ job_id: string; cancelled: boolean }>
+    }
+  }
+  collection: {
+    upsert(params: { items: CollectionUpsertItem[]; client_schema_version?: number; migration_token?: string }): Promise<CollectionWriteResult>
+    delete(params: { items: CollectionDeleteItem[]; client_schema_version?: number; migration_token?: string }): Promise<CollectionWriteResult>
+    query(params: { collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }): Promise<{ stored_schema_version: number; latest_seq: number; items: CollectionDoc[]; has_more: boolean; next_cursor?: string }>
+    sync(params: { collection?: string; since_seq: number; limit?: number }): Promise<{ stored_schema_version: number; latest_seq: number; min_available_seq: number; items: CollectionDoc[]; has_more: boolean; full_resync_required: boolean }>
+    resync(params: { collection: string; limit?: number; anchor_seq?: number }): Promise<{ items: CollectionDoc[]; latest_seq: number; stored_schema_version: number }>
+    /** Vector similarity search over collection records (requires storage:private + ai:embed). */
+    vectorSearch(params: CollectionVectorSearchInput): Promise<CollectionVectorSearchOutput>
+    beginMigration(params: { from_schema_version: number; to_schema_version: number }): Promise<{ migration_token: string; from_schema_version: number; to_schema_version: number; expires_at: number }>
+    commitMigration(params: { migration_token: string }): Promise<{ stored_schema_version: number; latest_seq: number; doc_count: number; total_bytes: number }>
+    abortMigration(params: { migration_token: string }): Promise<{ aborted: boolean }>
+  }
+  pipeline: {
+    /** Manage background analysis pipelines declared in manifest.json#pipelines (requires pipeline:run + storage:private). */
+    list(): Promise<{ pipelines: PipelineSummary[] }>
+    trigger(params: { pipeline_id: string; mode?: PipelineTriggerMode; range_days?: number; reset_watermark?: boolean; async?: true; idempotency_key?: string }): Promise<{ run: PipelineRun }>
+    cancel(params: { pipeline_id?: string; run_id?: string }): Promise<{ run: PipelineRun }>
+    getStatus(params?: { pipeline_id?: string; run_id?: string; limit?: number }): Promise<{ run?: PipelineRun; state?: PipelineState; runs?: PipelineRun[] }>
+  }
+  notification: {
+    /** Query current notification permission status (no grant required). */
+    getPermissionStatus(): Promise<{ status: 'granted' | 'denied'; declared: boolean; system_push_enabled: boolean }>
+    /** Trigger unforgeable native permission consent modal (requires manifest declaration; session cooldown on decline). */
+    requestPermission(params?: { reason?: string }): Promise<{ granted: boolean; status: 'granted' | 'denied'; cooldown?: boolean; system_push_enabled: boolean }>
+    /** Send immediate notification to unified 「通知」 conversation (requires notification:send; max 3/hour, 12/day). */
+    send(params: { title: string; body?: string; route?: string; dedupe_key?: string }): Promise<{
+      sent: boolean
+      deduplicated?: boolean
+      notification_uid: string
+      notification?: MiniAppNotificationRecord
+      daily_sent_today: number
+      daily_quota: number
     }>
+    schedule: {
+      upsert(params: {
+        rule_key: string
+        title: string
+        body?: string
+        route?: string
+        enabled?: boolean
+        schedule: MiniAppNotificationScheduleSpec
+      }): Promise<{ rule: MiniAppNotificationRule }>
+      list(): Promise<{ rules: MiniAppNotificationRule[]; daily_sent_today: number; daily_quota: number }>
+      delete(params: { rule_key: string }): Promise<{ deleted: boolean }>
+    }
+    history(params?: { limit?: number; cursor?: string }): Promise<{ items: MiniAppNotificationRecord[]; next_cursor: string; unread_count: number }>
   }
   storage: {
     get(params: { keys: string[] }): Promise<{ items: Record<string, string | null>; stored_schema_version?: number }>
-    set(params: { items: Record<string, string> }): Promise<{ bytes_used: number; key_count: number; stored_schema_version?: number }>
+    set(params: { items: Record<string, string>; client_schema_version?: number }): Promise<{ bytes_used: number; key_count: number; stored_schema_version?: number }>
     remove(params: { keys: string[] }): Promise<{ bytes_used: number; key_count: number }>
     listKeys(params?: { prefix?: string }): Promise<{ keys: string[]; key_count: number; bytes_used: number }>
     getMeta(): Promise<StorageMeta>
@@ -332,6 +758,10 @@ export interface ArkmeMiniAppSDK {
   }
   media: {
     pickImage(): Promise<{ url: string; mime_type: string; width: number; height: number; byte_size: number }>
+    pickVideo(): Promise<{ url: string; mime_type: string; duration_ms?: number; byte_size: number }>
+    takePhoto(): Promise<{ url: string; mime_type: string; width: number; height: number; byte_size: number }>
+    scanCode(): Promise<{ value: string; format?: string }>
+    recordAudio(params?: { max_duration_seconds?: number; transcribe?: boolean }): Promise<{ url?: string; transcript?: string; duration_ms?: number; mime_type?: string }>
   }
   data: {
     arrangement: {
@@ -347,17 +777,178 @@ export interface ArkmeMiniAppSDK {
       resolve(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ container: { kind: 'topic'; topic_uid: string }; title: string; display_path: string }>; has_more: boolean; next_page_cursor?: string }> }>
     }
     record: {
-      query(params?: { limit?: number; page_cursor?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string }; order?: 'asc' | 'desc'; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number; container?: { kind: string; topic_uid?: string } }>; has_more: boolean; next_page_cursor?: string }>
+      query(params?: { limit?: number; page_cursor?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string }; order?: 'asc' | 'desc'; start_date?: string; end_date?: string; start_at?: number; end_at?: number; timezone?: string }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number; container?: { kind: string; topic_uid?: string } }>; has_more: boolean; next_page_cursor?: string }>
       search(params: { query: string; limit?: number; page_cursor?: string; start_date?: string; end_date?: string; timezone?: string }): Promise<{ items: Array<{ record: { record_uid: string; state: string; title?: string; text_content?: string }; snippet: string }>; has_more: boolean; next_page_cursor?: string; refinement_required: boolean }>
       batchGet(params: { record_uids: string[] }): Promise<{ items: Array<{ record_uid: string; state: string; title?: string; text_content?: string; send_at?: number }> }>
       create(params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }): Promise<{ items: Array<{ item_id: string; record_uid: string; container: { kind: string; topic_uid?: string } }> }>
+    }
+    quickNote: {
+      query(params?: { limit?: number; page_cursor?: string; topic_uid?: string }): Promise<{ items: Array<Record<string, unknown>>; has_more: boolean; next_page_cursor?: string }>
+      batchGet(params: { record_uids: string[] }): Promise<{ items: Array<Record<string, unknown>> }>
+      search(params: { query: string; limit?: number; page_cursor?: string }): Promise<{ items: Array<Record<string, unknown>>; has_more: boolean; next_page_cursor?: string }>
+      create(params: { items: Array<Record<string, unknown>> }): Promise<{ items: Array<Record<string, unknown>> }>
+      update(params: { items: Array<Record<string, unknown>> }): Promise<{ items: Array<Record<string, unknown>> }>
+      move(params: { items: Array<Record<string, unknown>> }): Promise<{ items: Array<Record<string, unknown>> }>
+    }
+    stats: {
+      summary(params?: { start_date?: string; end_date?: string; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+      activeTime(params?: { start_date?: string; end_date?: string; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+      longRecords(params?: { start_date?: string; end_date?: string; limit?: number; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+      keywords(params?: { start_date?: string; end_date?: string; limit?: number; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+    }
+    calendar: {
+      buckets(params: { start_date: string; end_date: string; topic_uid?: string; include_descendants?: boolean; granularity?: 'day' | 'week' | 'month'; timezone?: string }): Promise<Record<string, unknown>>
     }
     person: {
       /** Read-only visible people resolution (requires person:read; returns display_name, user_ref, jotmo_id, relationships only — never phone/email PII). */
       resolve(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: Array<{ user_ref: string; display_name: string; jotmo_id?: string; relationships: Array<'self' | 'contact' | 'private_chat' | 'shared_group'> }>; has_more: boolean; next_page_cursor?: string }> }>
     }
+    recording: {
+      query(params?: { order?: 'asc' | 'desc'; speaker_user_refs?: string[]; speaker_uids?: string[]; start_at?: number; end_at?: number; limit?: number; page_cursor?: string }): Promise<{ items: Array<Record<string, unknown>>; has_more: boolean; next_page_cursor?: string }>
+      batchGet(params: { recording_uids: string[] }): Promise<{ items: Array<Record<string, unknown>> }>
+      transcript(params: { recording_uid: string; limit?: number; page_cursor?: string; text_mode?: 'bounded' | 'full'; start_at?: number; end_at?: number }): Promise<Record<string, unknown>>
+      summaries(params?: { kinds?: string[]; generation_states?: string[]; start_at?: number; end_at?: number; order?: 'asc' | 'desc'; limit?: number; page_cursor?: string }): Promise<{ items: Array<Record<string, unknown>>; has_more: boolean; next_page_cursor?: string }>
+      summaryRead(params: { summary_uid: string; limit?: number; page_cursor?: string }): Promise<Record<string, unknown>>
+      resolveSpeakers(params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<Record<string, unknown>> }>
+    }
+    call: {
+      query(params?: { start_at?: number; end_at?: number; directions?: string[]; connection_states?: string[]; media_types?: string[]; results?: string[]; chat_session_uids?: string[]; participant_user_refs?: string[]; limit?: number; page_cursor?: string }): Promise<{ items: Array<Record<string, unknown>>; has_more: boolean; next_page_cursor?: string }>
+      batchGet(params: { call_uids: string[] }): Promise<{ items: Array<Record<string, unknown>> }>
+      transcript(params: { call_uid: string; limit?: number; page_cursor?: string }): Promise<Record<string, unknown>>
+    }
+    chat: {
+      listConversations(params?: { scopes?: ChatConversationScope[]; participant_user_ref?: string; limit?: number; page_cursor?: string }): Promise<{ items: ChatConversationItem[]; has_more: boolean; next_page_cursor?: string }>
+      queryConversations(params: { scopes?: ChatConversationScope[]; participant_user_ref?: string; last_message_from: number; last_message_before?: number; limit?: number; page_cursor?: string }): Promise<{ items: Array<ChatConversationItem & { last_message_at: number }>; has_more: boolean; next_page_cursor?: string }>
+      resolveConversations(params: { items: Array<{ item_id: string; query: string; scopes?: ChatConversationScope[]; limit?: number; page_cursor?: string }> }): Promise<{ items: Array<{ item_id: string; candidates: ChatConversationItem[]; has_more: boolean; next_page_cursor?: string }> }>
+      queryMessages(params: { chat_session_uids: string[]; sender_user_refs?: string[]; start_at: number; end_at: number; order: 'session_time_asc' | 'session_time_desc'; limit?: number; page_cursor?: string }): Promise<{ items: Array<{ chat_session_uid: string; senders: ChatMessageSender[]; messages: ChatMessageEvidence[] }>; has_more: boolean; next_page_cursor?: string }>
+      searchMessages(params: { keyword: string; chat_session_uids: string[]; sender_user_refs?: string[]; start_at?: number; end_at?: number; limit?: number; page_cursor?: string }): Promise<{ items: Array<{ chat_session_uid: string; sequence: number; sender_kind: 'user' | 'bot' | string; sender_user_ref?: string; sender_bot_uid?: string; sender_name?: string; message_at: number; matched_fields: Array<'title' | 'body' | string>; snippet: string }>; has_more: boolean; next_page_cursor?: string }>
+      batchGetMessages(params: { items: Array<{ item_id: string; chat_session_uid: string; sequence: number }> }): Promise<{ items: Array<{ item_id: string; lookup_status: 'found' | 'not_found' | string; message?: ChatMessageExact }> }>
+      readContext(params: { chat_session_uid: string; sequences: number[]; snapshot_at?: number }): Promise<{ chat_session_uid: string; senders: ChatMessageSender[]; messages: ChatMessageEvidence[]; anchor_sequences: number[] }>
+      listMembers(params: { chat_session_uid: string; limit?: number; page_cursor?: string }): Promise<{ items: Array<{ user_ref: string; display_name?: string; role: 'owner' | 'admin' | 'participant' | string; joined_at: number }>; has_more: boolean; next_page_cursor?: string }>
+      listMessageSources(params?: { page_cursor?: string }): Promise<{ items: Array<{ chat_session_uid: string; kind: 'direct' | 'group' | 'pending' | string; accessible: boolean; version: string; last_sequence: number }>; has_more: boolean; next_page_cursor?: string }>
+      readMessageChanges(params: { chat_session_uid: string; checkpoint?: string; limit?: number; tail_only?: boolean }): Promise<{ state: 'available' | 'revoked' | 'reset_required' | string; mode: 'snapshot' | 'changes' | 'baseline' | string; items: Array<{ sequence: number; revision: number; state: 'current' | 'removed' | 'pending' | string; reasons: string[] }>; has_more: boolean; checkpoint?: string }>
+      readMessageContent(params: { chat_session_uid: string; sequence: number; revision?: string; part?: string; offset?: number; limit?: number }): Promise<{ state: string; revision?: string; reasons?: string[]; content?: Record<string, unknown> }>
+      stats(params: { chat_session_uid: string; tz_offset_millis?: number; start_date?: string; end_date?: string; timezone?: string }): Promise<Record<string, unknown>>
+    }
+    semantic: {
+      /** Cross-domain semantic search; sources determines required read scopes (record -> record:read, recording -> recording:read, chat -> chat:read). */
+      search(params: { query: string; sources: Array<'record' | 'recording' | 'chat'>; limit?: number; start_at?: number; end_at?: number; min_score?: number }): Promise<{ items: Array<Record<string, unknown>>; backend?: string }>
+    }
   }
-  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background', listener: (payload: unknown) => void): () => void
+  room: {
+    getContext(): Promise<MiniAppRoomContext>
+    inviteToChat(params?: {
+      max_seats?: number
+      allow_spectators?: boolean
+      auto_claim_seat?: boolean
+      seat_labels?: string[]
+    }): Promise<{ room_id: string; access_mode: 'chat_bound'; share_url: string; room?: MiniAppRoomSnapshot }>
+    createOpenRoom(params?: {
+      max_seats?: number
+      allow_spectators?: boolean
+      auto_claim_seat?: boolean
+      seat_labels?: string[]
+    }): Promise<{
+      room_id: string
+      room_code: string
+      share_url: string
+      access_mode: 'open_invite'
+      room: MiniAppRoomSnapshot
+    }>
+    getSnapshot(params?: { room_id?: string }): Promise<MiniAppRoomSnapshot>
+    claimSeat(params: { room_id?: string; seat_index?: number; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    leaveSeat(params: { room_id?: string; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    setReady(params: { room_id?: string; ready: boolean; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    updateStatus(params: { room_id?: string; target_status: 'playing' | 'finished'; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    emitMilestone(params: {
+      room_id?: string
+      kind: 'match_result' | 'coop_achievement' | 'group_highlight'
+      template_key: string
+      winner_member_token?: string
+      winner_seat_index?: number
+      stats?: Record<string, number>
+      snapshot_doc_ref?: string
+      idempotency_key: string
+    }): Promise<{
+      milestone_id: string
+      room_id: string
+      extension_id: string
+      kind: string
+      template_key: string
+      rendered_summary: string
+      milestone_count: number
+      occurred_at: number
+      created_at: number
+    }>
+    host: {
+      kick(params: { room_id?: string; target_member_token: string; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+      lock(params: { room_id?: string; locked: boolean; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    }
+    state: {
+      upsert(params: {
+        room_id?: string
+        client_schema_version?: number
+        items: Array<{
+          collection: string
+          doc_id: string
+          payload: Record<string, unknown>
+          tags?: string[]
+          sort_key?: string
+          summary?: string
+          expected_version?: number
+          idempotency_key?: string
+        }>
+      }): Promise<{ stored_schema_version: number; latest_seq: number; doc_count: number; total_bytes: number; results: MiniAppRoomStateWriteResult[] }>
+      delete(params: {
+        room_id?: string
+        client_schema_version?: number
+        items: Array<{ collection: string; doc_id: string; expected_version?: number; idempotency_key?: string }>
+      }): Promise<{ stored_schema_version: number; latest_seq: number; doc_count: number; total_bytes: number; results: MiniAppRoomStateWriteResult[] }>
+      query(params: {
+        room_id?: string
+        collection: string
+        sort_start?: string
+        sort_end?: string
+        tags?: string[]
+        order?: 'asc' | 'desc'
+        limit?: number
+        cursor?: string
+      }): Promise<{ items: MiniAppRoomStateDocument[]; latest_seq: number; has_more: boolean; next_cursor?: string }>
+      sync(params: {
+        room_id?: string
+        collection?: string
+        since_seq: number
+        limit?: number
+      }): Promise<{ items: MiniAppRoomStateDocument[]; latest_seq: number; has_more: boolean; full_resync_required?: boolean }>
+    }
+  }
+  device?: {
+    haptic(params?: { style?: 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning' | 'error' } | string): Promise<{ ok?: boolean; supported?: boolean }>
+  }
+  audio?: {
+    playSfx(params?: { preset?: string; volume?: number } | string): Promise<{ ok?: boolean; supported?: boolean }>
+  }
+  local?: {
+    get(params: { keys: string[] } | string[] | string): Promise<{ items: Record<string, string | null> }>
+    set(params: { items: Record<string, string> } | string, value?: string): Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
+    remove(params: { keys: string[] } | string[] | string): Promise<{ key_count: number; bytes_used: number }>
+    listKeys(params?: { prefix?: string }): Promise<{ keys: string[]; key_count: number; bytes_used: number }>
+    getMeta(): Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
+    clear(): Promise<{ cleared: boolean; key_count: number; bytes_used: number }>
+  }
+  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
+}
+
+export type ArkmeMiniAppUI = Pick<ArkmeMiniAppSDK['ui'], 'confirm' | 'actionSheet' | 'pickTime' | 'pickDate' | 'pickOption' | 'setBackButton' | 'stopPullRefresh'> & {
+  readonly version: 'arkme-v1'
+  onBack(listener: (event: { source: 'button' | 'edge_swipe' }) => void): () => void
+}
+
+declare global {
+  interface Window {
+    mp?: ArkmeMiniAppSDK
+    arkmeUI?: ArkmeMiniAppUI
+  }
 }
 `
 }

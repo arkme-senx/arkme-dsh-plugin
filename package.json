@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.84",
+  "version": "3.0.89",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.84 更新",
-      "summary": "fix(ci): 对齐 publish-production-runtime 步骤名称单测断言以恢复自动发版",
-      "publishedAt": "2026-11-27T04:13:57.910Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.84"
+      "title": "Arkme 插件 3.0.89 更新",
+      "summary": "fix: unblock activity ledger release with strict CI result retention",
+      "publishedAt": "2026-11-28T16:31:59.659Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.89"
     },
     "localHistory": {
       "version": 1
@@ -104,6 +104,7 @@
     "clean:build": "node scripts/clean-lib.mjs",
     "build:types": "tsc --project tsconfig.json --emitDeclarationOnly",
     "bundle": "node scripts/clean-bundle.mjs && tsdown && node scripts/build-local-session-profile.mjs && node scripts/verify-executable-entrypoints.mjs",
+    "build:miniapp-cli": "node scripts/build-miniapp-cli.mjs",
     "typecheck": "tsc --project tsconfig.json --noEmit",
     "test": "vitest run",
     "start:web": "node lib/standalone-core.js --web --port 4173",

@@ -8,6 +8,15 @@ const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 const workflow = (name: string) => readFile(path.join(repositoryRoot, '.github', 'workflows', name), 'utf8')
 
 describe('Arkme runtime publish workflow boundaries', () => {
+  it('keeps only the notes artifact backup optional in the production runtime', async () => {
+    const definition = parse(await workflow('publish-production-runtime.yml'))
+    const job = definition.jobs['publish-runtime']
+    const backup = job.steps.find((step: any) => step.name === '保存说明与证据')
+    expect(backup['continue-on-error']).toBe(true)
+    expect(job['continue-on-error']).toBeUndefined()
+    expect(job.steps.filter((step: any) => step['continue-on-error'] === true).map((step: any) => step.name)).toEqual(['通知生产构建开始', '保存说明与证据'])
+  })
+
   it('covers all eight shards without cancelling siblings and keeps tests away from publishing secrets', async () => {
     const definition = parse(await workflow('test-shards.yml'))
     const job = definition.jobs.test
@@ -24,6 +33,12 @@ describe('Arkme runtime publish workflow boundaries', () => {
     const report = job.steps.find((step: any) => step.uses === 'actions/upload-artifact@v4')
     expect(report.if).toBe('${{ !cancelled() }}')
     expect(report.with['if-no-files-found']).toBe('error')
+    expect(report['continue-on-error']).toBe(true)
+    expect(job['continue-on-error']).toBeUndefined()
+    expect(test['continue-on-error']).toBeUndefined()
+    const summary = job.steps.find((step: any) => step.name === '写入分片结果摘要')
+    expect(summary.run).toContain('node scripts/test-shard-summary.mjs')
+    expect(summary['continue-on-error']).toBeUndefined()
   })
 
   it.each([
@@ -79,14 +94,28 @@ describe('Arkme runtime publish workflow boundaries', () => {
     const definition = parse(source)
     const prepare = definition.jobs.prepare.steps.map((step: any) => step.run ?? '').join('\n')
     const publish = definition.jobs.publish.steps.map((step: any) => step.run ?? '').join('\n')
+    const npmStep = definition.jobs.publish.steps.find((step: any) => step.id === 'npm')
+    const readbackStep = definition.jobs.publish.steps.find((step: any) => step.run?.includes('wait-for-npm-release.mjs'))
     const pack = 'pnpm --config.verifyDepsBeforeRun=warn --config.ignore-scripts=true pack --pack-destination "$pack_directory"'
     expect(prepare).toContain(pack)
     expect(publish).toContain(pack)
     expect(source).not.toMatch(/\bnpm pack\b/)
-    expect(publish).toContain('npm publish "$RELEASE_TARBALL" --access public --provenance')
+    expect(publish).toContain('npm publish "$RELEASE_TARBALL" --access public "$provenance_flag"')
+    expect(publish).toContain('provenance_flag=--provenance=false')
+    expect(publish).toContain('provenance_flag=--provenance')
+    expect(npmStep.env.REPO_PRIVATE).toBe('${{ github.event.repository.private }}')
+    expect(readbackStep.env.REQUIRE_PROVENANCE).toBe("${{ github.event.repository.private && 'false' || 'true' }}")
     expect(publish).toContain('registry_integrity')
     expect(publish).toContain('RELEASE_INTEGRITY')
     expect(prepare.indexOf('pnpm run build')).toBeLessThan(prepare.indexOf(pack))
+
+    const miniapp = parse(await workflow('publish-miniapp-cli.yml'))
+    const miniappNpmStep = miniapp.jobs.publish.steps.find((step: any) => step.id === 'npm')
+    const miniappReadbackStep = miniapp.jobs.publish.steps.find((step: any) => step.run?.includes('wait-for-npm-release.mjs'))
+    expect(miniappNpmStep.env.REPO_PRIVATE).toBe('${{ github.event.repository.private }}')
+    expect(miniappNpmStep.run).toContain('npm publish "$RELEASE_TARBALL" --access public "$provenance_flag"')
+    expect(miniappNpmStep.run).toContain('provenance_flag=--provenance=false')
+    expect(miniappReadbackStep.env.REQUIRE_PROVENANCE).toBe("${{ github.event.repository.private && 'false' || 'true' }}")
   })
 
   it.each(['publish-plugin-release.yml', 'prepare-plugin-release.yml'])(

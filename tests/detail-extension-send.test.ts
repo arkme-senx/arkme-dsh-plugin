@@ -96,4 +96,84 @@ describe('independent detail extension sends', () => {
     expect(detailExtensionSendTimelineItem(task)).toMatchObject({ extensionParentRecordUid: 'nested-parent', selfRole: { roleId: 'role' },
       contentBlocks: [{ fileName: '附件.pdf' }], mentions: [{ kind: 'all' }] })
   })
+  it('treats source-message-parent-audit-pending as a definite pre-write failure so manual retry works with original IDs', async () => {
+    const queue = new DetailExtensionSendQueue()
+    const pendingError = Object.assign(new Error('原消息正在审核中，请稍后重试'), {
+      body: { code: 'source-message-parent-audit-pending', message: '原消息正在审核中，请稍后重试', retryable: false },
+    })
+    mocks.call.mockRejectedValueOnce(pendingError).mockResolvedValueOnce(result)
+    const task = queue.enqueue({ ...input, sourceKind: 'group_chat' }); await flush()
+    expect(task.state).toBe('failed')
+    expect(task.error).toBe('原消息正在审核中，请稍后重试')
+    expect(mocks.remove).not.toHaveBeenCalled()
+    expect(mocks.call.mock.calls.map(([operation]) => operation)).toEqual(['source.message-extension.extend'])
+    queue.retry(task); await flush()
+    expect(task.state).toBe('sent')
+    expect(mocks.call.mock.calls.filter(([operation]) => operation === 'source.message-extension.extend')).toHaveLength(2)
+    expect(mocks.call).toHaveBeenLastCalledWith('source.message-extension.extend', expect.objectContaining({ recordUid: 'record', relationUid: 'relation' }), expect.any(AbortSignal))
+  })
+  it('persists a definite pre-write failure as failed across reload so retry works after restart', async () => {
+    const storage = journal(), queue = new DetailExtensionSendQueue(storage)
+    const pendingError = Object.assign(new Error('原消息正在审核中，请稍后重试'), {
+      body: { code: 'source-message-parent-audit-pending', message: '原消息正在审核中，请稍后重试', retryable: false },
+    })
+    mocks.call.mockRejectedValueOnce(pendingError).mockResolvedValueOnce(result)
+    const task = queue.enqueue({ ...input, sourceKind: 'group_chat' }); await flush()
+    expect(task.state).toBe('failed')
+
+    const restored = new DetailExtensionSendQueue(storage)
+    const restoredTask = restored.views('test:11', 'self')[0]!
+    expect(restoredTask).toMatchObject({ state: 'failed', error: '原消息正在审核中，请稍后重试', recordUid: 'record', relationUid: 'relation' })
+    restored.retry(restoredTask); await flush()
+    expect(restoredTask.state).toBe('sent')
+    expect(mocks.call).toHaveBeenCalledTimes(2)
+  })
+  it('treats source-message-extension-target-invalid as a definite pre-write failure without reconciling', async () => {
+    const queue = new DetailExtensionSendQueue()
+    const targetInvalidError = Object.assign(new Error('延展目标已变化，请刷新后重试'), {
+      body: { code: 'source-message-extension-target-invalid', message: '延展目标已变化，请刷新后重试', retryable: false },
+    })
+    mocks.call.mockRejectedValueOnce(targetInvalidError)
+    const task = queue.enqueue({ ...input, sourceKind: 'group_chat' }); await flush()
+    expect(task.state).toBe('failed')
+    expect(task.error).toBe('延展目标已变化，请刷新后重试')
+    expect(mocks.call.mock.calls.map(([operation]) => operation)).toEqual(['source.message-extension.extend'])
+  })
+  it.each([
+    ['arkme-code-2001', '资源不存在'],
+    ['arkme-code-2002', '延展冲突'],
+  ])('keeps non-retryable post-write %s failures uncertain and reconciles instead of marking failed', async (code, message) => {
+    const queue = new DetailExtensionSendQueue()
+    const partialWriteError = Object.assign(new Error(message), {
+      body: { code, message, retryable: false },
+    })
+    mocks.call.mockImplementation(async operation => {
+      if (operation === 'source.message-extension.extend') throw partialWriteError
+      return { parentRecordUid: 'parent', extensions: [] }
+    })
+    const task = queue.enqueue({ ...input, sourceKind: 'group_chat' }); await flush()
+    expect(task.state).toBe('uncertain')
+    expect(mocks.call.mock.calls.map(([operation]) => operation)).toEqual([
+      'source.message-extension.extend',
+      'source.message-extension.context',
+    ])
+    queue.retry(task); await flush()
+    expect(mocks.call.mock.calls.filter(([operation]) => operation === 'source.message-extension.extend')).toHaveLength(1)
+  })
+  it('never marks an error with writeOutcomeUnknown=true as failed even for pre-write error codes', async () => {
+    const queue = new DetailExtensionSendQueue()
+    const unknownOutcomeError = Object.assign(new Error('发送结果需要核对'), {
+      body: { code: 'source-message-extension-target-invalid', message: '发送结果需要核对', retryable: false, writeOutcomeUnknown: true },
+    })
+    mocks.call.mockImplementation(async operation => {
+      if (operation === 'source.message-extension.extend') throw unknownOutcomeError
+      return { parentRecordUid: 'parent', extensions: [] }
+    })
+    const task = queue.enqueue({ ...input, sourceKind: 'group_chat' }); await flush()
+    expect(task.state).toBe('uncertain')
+    expect(mocks.call.mock.calls.map(([operation]) => operation)).toEqual([
+      'source.message-extension.extend',
+      'source.message-extension.context',
+    ])
+  })
 })

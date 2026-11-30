@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端「通知」对话聚合小程序通知与点卡直达)
 import type { RecordingFavorite } from '../recording-favorite-contract.js'
 import { recordingFavoriteNotifications, useRecordingFavoriteNotifications } from './recording-favorite-notification-store.js'
 import { arkmeDayDelta, formatArkmeDateTime } from './display-time-zone.js'
@@ -13,6 +14,11 @@ import conversationCss from './notification-conversation.css?inline'
 import { readWorldNotifications, type WorldNotificationInteraction } from './world-notification-reader.js'
 import { officialNotifications, useOfficialNotifications } from './official-notification-store.js'
 import type { OfficialNotificationSnapshot } from './official-notification-store.js'
+import { miniAppNotifications, useMiniAppNotifications } from './miniapp-notification-store.js'
+import type { MiniAppNotificationSnapshot } from './miniapp-notification-store.js'
+import type { ArkmeMiniAppNotification } from '../miniapp-notification-contract.js'
+import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
+import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type {
   ArkmeArrangementReminderEvent,
@@ -27,7 +33,7 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { tr, arkmeIntlLocale } from './locale.js'
 
-export type ArkmeNotificationKind = 'official' | 'arrangement' | 'world' | 'ai' | 'recording' | 'recording-favorite' | 'subscription'
+export type ArkmeNotificationKind = 'official' | 'arrangement' | 'miniapp' | 'world' | 'ai' | 'recording' | 'recording-favorite' | 'subscription'
 
 export interface ArkmeNotificationItem {
   id: string
@@ -38,6 +44,7 @@ export interface ArkmeNotificationItem {
   atMillis: number
   unread: boolean
   arrangement?: ArkmeArrangementReminderEvent
+  miniApp?: ArkmeMiniAppNotification
   favorite?: RecordingFavorite
   recording?: RecordingWorkflowNotice
   aiLetter?: ArkmeAiLetterItem
@@ -364,6 +371,7 @@ function useNotificationItems(): {
   scope: string | undefined
   snapshot: NotificationSnapshot
   official: OfficialNotificationSnapshot
+  miniApp: MiniAppNotificationSnapshot
   favorites: ReturnType<typeof useRecordingFavoriteNotifications>
   recording: ReturnType<typeof useRecordingNotifications>
   items: ArkmeNotificationItem[]
@@ -371,6 +379,7 @@ function useNotificationItems(): {
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot).auth
   const scope = auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
   const official = useOfficialNotifications(scope)
+  const miniApp = useMiniAppNotifications(scope)
   const recording = useRecordingNotifications(scope)
   const favorites = useRecordingFavoriteNotifications(scope)
   const storedSnapshot = useSyncExternalStore(arkmeNotificationStore.subscribe, arkmeNotificationStore.getSnapshot, arkmeNotificationStore.getSnapshot)
@@ -384,26 +393,50 @@ function useNotificationItems(): {
   }, [scope])
   const items = useMemo(() => [
     ...official.items.map(item => ({ id: `official:${item.id}`, kind: 'official' as const, title: item.title, preview: item.summary, atMillis: item.publishedAtMillis, unread: item.readAtMillis === 0 })),
+    ...miniApp.items.map(item => ({
+      id: `miniapp:${item.notificationUid}`,
+      kind: 'miniapp' as const,
+      title: item.title,
+      preview: item.body || item.title,
+      sourceLabel: item.appName,
+      atMillis: item.createdAtMillis,
+      unread: item.unread,
+      miniApp: item,
+    })),
     ...favorites.items.map(item => ({ id: `recording-favorite:${item.favoriteRef}`, kind: 'recording-favorite' as const, title: tr('{name} 收藏了你分享的录音', { name: item.collector?.name ?? tr('有人') }), preview: item.available ? item.preview : tr('该录音已不可访问'), atMillis: item.createdAtMillis, unread: item.readAtMillis === 0, favorite: item })),
     ...recording.items.map(item => ({ id: `recording:${item.id}`, kind: 'recording' as const, title: recordingNoticeTitle(item), preview: recordingNoticePreview(item), atMillis: item.atMillis, unread: item.readAtMillis === 0, recording: item })),
     ...snapshot.arrangementItems.map(arrangementItem),
     ...snapshot.subscriptionItems,
     ...snapshot.worldItems,
     ...snapshot.aiItems,
-  ].sort((left, right) => right.atMillis - left.atMillis), [official.items, recording.items, favorites.items, snapshot.subscriptionItems, snapshot.aiItems, snapshot.arrangementItems, snapshot.worldItems])
-  return { scope, snapshot, official, recording, favorites, items }
+  ].sort((left, right) => right.atMillis - left.atMillis), [official.items, miniApp.items, recording.items, favorites.items, snapshot.subscriptionItems, snapshot.aiItems, snapshot.arrangementItems, snapshot.worldItems])
+  return { scope, snapshot, official, miniApp, recording, favorites, items }
 }
 
 export function useArkmeNotificationSummary(): { ready: boolean; hasNotifications: boolean; unreadCount: number; preview: string; atMillis: number } {
-  const { items, snapshot, official, recording, favorites } = useNotificationItems()
-  const unread = items.filter(item => item.kind !== 'official' && item.kind !== 'recording' && item.kind !== 'subscription' && item.kind !== 'recording-favorite' && item.unread)
+  const { items, snapshot, official, miniApp, recording, favorites } = useNotificationItems()
+  const unread = items.filter(item => item.kind !== 'official' && item.kind !== 'miniapp' && item.kind !== 'recording' && item.kind !== 'subscription' && item.kind !== 'recording-favorite' && item.unread)
   const officialLatest = official.summary.latest
-  let latest = officialLatest !== undefined && officialLatest.publishedAtMillis > (items[0]?.atMillis ?? 0) ? { title: officialLatest.title, preview: officialLatest.summary, atMillis: officialLatest.publishedAtMillis } : items[0]
+  const firstItem = items[0]
+  let latest: { title: string; preview: string; atMillis: number } | undefined =
+    officialLatest !== undefined && officialLatest.publishedAtMillis > (firstItem?.atMillis ?? 0)
+      ? { title: officialLatest.title, preview: officialLatest.summary, atMillis: officialLatest.publishedAtMillis }
+      : firstItem
+        ? {
+          title: firstItem.kind === 'miniapp' && firstItem.sourceLabel ? `${firstItem.sourceLabel} · ${firstItem.title}` : firstItem.title,
+          preview: firstItem.preview,
+          atMillis: firstItem.atMillis,
+        }
+        : undefined
+  if (miniApp.summary.latest && miniApp.summary.latest.createdAtMillis > (latest?.atMillis ?? 0)) {
+    const m = miniApp.summary.latest
+    latest = { title: `${m.appName} · ${m.title}`, preview: m.body || m.title, atMillis: m.createdAtMillis }
+  }
   if (recording.latest && recording.latest.atMillis > (latest?.atMillis ?? 0)) latest = { title: recordingNoticeTitle(recording.latest), preview: recordingNoticePreview(recording.latest), atMillis: recording.latest.atMillis }
   return {
-    ready: snapshot.scope !== undefined && (snapshot.ready || official.ready || recording.ready),
-    hasNotifications: recording.total > 0 || official.summary.total > 0 || items.length > 0 || snapshot.worldUnreadCount > 0 || snapshot.aiUnreadCount > 0,
-    unreadCount: favorites.unreadCount + recording.unreadCount + official.summary.unreadCount + unread.length + snapshot.subscriptionUnreadCount + snapshot.worldUnreadCount + snapshot.aiUnreadCount,
+    ready: snapshot.scope !== undefined && (snapshot.ready || official.ready || miniApp.ready || recording.ready),
+    hasNotifications: recording.total > 0 || official.summary.total > 0 || miniApp.summary.unreadCount > 0 || miniApp.items.length > 0 || items.length > 0 || snapshot.worldUnreadCount > 0 || snapshot.aiUnreadCount > 0,
+    unreadCount: favorites.unreadCount + recording.unreadCount + official.summary.unreadCount + miniApp.summary.unreadCount + unread.length + snapshot.subscriptionUnreadCount + snapshot.worldUnreadCount + snapshot.aiUnreadCount,
     preview: latest === undefined ? tr('官方、安排和互动通知') : `${latest.title}：${compactText(latest.preview)}`,
     atMillis: latest?.atMillis ?? 0,
   }
@@ -415,6 +448,7 @@ function notificationKindLabel(kind: ArkmeNotificationKind): string {
     case 'recording': return tr('录音')
     case 'official': return tr('官方')
     case 'arrangement': return tr('安排')
+    case 'miniapp': return tr('小程序')
     case 'subscription': return tr('订阅')
     case 'world': return tr('世界')
     case 'ai': return tr('AI 来信')
@@ -422,7 +456,7 @@ function notificationKindLabel(kind: ArkmeNotificationKind): string {
 }
 
 const notificationFilterKinds: readonly (ArkmeNotificationKind | 'all')[] = [
-  'all', 'official', 'arrangement', 'world', 'subscription', 'ai', 'recording', 'recording-favorite',
+  'all', 'official', 'arrangement', 'miniapp', 'world', 'subscription', 'ai', 'recording', 'recording-favorite',
 ]
 
 function notificationFilterLabel(kind: ArkmeNotificationKind | 'all'): string {
@@ -435,11 +469,12 @@ export function ArkmeNotificationCenter({ preview = false, headerAction }: { pre
 }
 
 function NotificationConversation({ data, preview, headerAction }: { data: ReturnType<typeof useNotificationItems>; preview: boolean; headerAction?: ReactNode }) {
-  const { scope, snapshot, official, recording, favorites, items } = data
+  const { scope, snapshot, official, miniApp, recording, favorites, items } = data
   const [actionError, setActionError] = useState('')
   const [busyId, setBusyId] = useState<string>()
   const [activeKind, setActiveKind] = useState<ArkmeNotificationKind | 'all'>('all')
   const [filterOpen, setFilterOpen] = useState(false)
+  const [miniAppSession, setMiniAppSession] = useState<DesktopMiniAppSessionSummary>()
   const filterRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -449,8 +484,11 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
     .sort((a, b) => a.atMillis - b.atMillis || a.id.localeCompare(b.id)), [items, activeKind])
   const viewKey = `${scope}:${activeKind}`
   const scroll = useNotificationScroll(listRef, filteredItems, viewKey)
-  const filterLoading = activeKind === 'recording-favorite' ? favorites.loading && !favorites.ready : activeKind === 'recording' ? recording.loading && !recording.ready
-    : activeKind === 'official' ? official.loading && !official.ready : snapshot.loading || official.loading || (recording.loading && !recording.ready)
+  const filterLoading = activeKind === 'recording-favorite' ? favorites.loading && !favorites.ready
+    : activeKind === 'recording' ? recording.loading && !recording.ready
+      : activeKind === 'miniapp' ? miniApp.loading && !miniApp.ready
+        : activeKind === 'official' ? official.loading && !official.ready
+          : snapshot.loading || official.loading || (recording.loading && !recording.ready) || (miniApp.loading && !miniApp.ready)
 
   useEffect(() => {
     if (!filterOpen) return
@@ -487,6 +525,8 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
     submit(recordingRows.map(item => `recording:${item.id}:${item.sequence}`), () => recordingNotifications.read(scope, recordingRows))
     const officialRows = visible.filter(item => item.kind === 'official' && item.unread)
     submit(officialRows.map(item => item.id), () => officialNotifications.read(scope, officialRows.map(item => item.id.slice('official:'.length))))
+    const miniAppRows = visible.filter(item => item.kind === 'miniapp' && item.unread && item.miniApp !== undefined).slice(0, 100)
+    submit(miniAppRows.map(item => item.id), () => miniAppNotifications.read(scope, miniAppRows.map(item => item.miniApp!.notificationUid)))
     for (const item of visible) {
       if (item.arrangement && item.unread) submit([item.id], () => arkmeNotificationStore.markArrangementRead(item.arrangement!.eventRef, scope, signal))
       if (item.aiLetter?.unread) submit([item.id], () => arkmeNotificationStore.markAiRead([item.aiLetter!.letterId], scope, signal))
@@ -511,6 +551,24 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
         const row = item.subscription
         if (row.kind === 'publication') { if (!row.publication) throw new Error(tr('这条内容已不可查看')); arkmeUi.showWorldInteraction(row.publication.recordRef) }
         else arkmeUi.showUserWorld({ userId: row.actor.userId, displayName: row.actor.name })
+      }
+      else if (item.miniApp) {
+        const notice = item.miniApp
+        if (notice.unread && scope) {
+          void miniAppNotifications.read(scope, [notice.notificationUid]).catch(() => undefined)
+        }
+        try {
+          const session = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', {
+            extensionId: notice.extensionId,
+            launchParams: {
+              notification_uid: notice.notificationUid,
+              ...(notice.route ? { notification_route: notice.route } : {}),
+            },
+          })
+          if (accountScope() === scope) setMiniAppSession(session)
+        } catch {
+          throw new Error(tr('该小程序已下架或暂不可用，历史通知已为你保留'))
+        }
       }
       else if (item.kind === 'world' && item.worldInteractionRef) arkmeUi.showWorldInteraction(item.worldInteractionRef)
     } catch (error) {
@@ -545,6 +603,7 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
     {favorites.error && (activeKind === 'all' || activeKind === 'recording-favorite') && <div role="status" className="arkme-notification-status">{favorites.error} <button onClick={() => { void recordingFavoriteNotifications.refresh() }}>{tr('重试')}</button></div>}
     {recording.error && (activeKind === 'all' || activeKind === 'recording') && <div role="status" className="arkme-notification-status">{tr('录音通知暂时不可用')} <button onClick={() => { void recordingNotifications.refresh() }}>{tr('重试录音通知')}</button></div>}
     {official.error && (activeKind === 'all' || activeKind === 'official') && <div role="status" className="arkme-notification-status">{tr('官方通知暂时不可用')} <button onClick={() => { void officialNotifications.refresh() }}>{tr('重试')}</button></div>}
+    {miniApp.error && (activeKind === 'all' || activeKind === 'miniapp') && <div role="status" className="arkme-notification-status">{tr('小程序通知暂时不可用')} <button onClick={() => { void miniAppNotifications.refresh() }}>{tr('重试')}</button></div>}
     {snapshot.error && (activeKind === 'all' || activeKind === 'arrangement') && <div role="alert" className="arkme-notification-status">{snapshot.error}</div>}
     {snapshot.worldError && (activeKind === 'all' || activeKind === 'world') && <div role="status" className="arkme-notification-status">{tr('世界互动暂时无法加载')}</div>}
     {snapshot.subscriptionError && (activeKind === 'all' || activeKind === 'subscription') && <div role="status" className="arkme-notification-status">{snapshot.subscriptionError} <button type="button" disabled={snapshot.subscriptionLoading} onClick={() => { void arkmeNotificationStore.refreshSubscriptions(scope) }}>{tr('重试')}</button></div>}
@@ -558,6 +617,7 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
             {(activeKind === 'recording-favorite' || activeKind === 'all') && favorites.nextCursor && <button type="button" className="arkme-notification-link" disabled={favorites.loading} onClick={() => { void recordingFavoriteNotifications.refresh(true) }}>{tr('加载更多收藏通知')}</button>}
             {(activeKind === 'recording' || activeKind === 'all') && recording.nextCursor && <button type="button" className="arkme-notification-link" disabled={recording.loading} onClick={() => { void recordingNotifications.refresh(true) }}>{tr('加载更多录音通知')}</button>}
             {(activeKind === 'official' || activeKind === 'all') && official.nextCursor && <button type="button" className="arkme-notification-link" disabled={official.foregroundLoading} onClick={() => { void officialNotifications.more() }}>{tr('加载更多官方通知')}</button>}
+            {(activeKind === 'miniapp' || activeKind === 'all') && miniApp.nextCursor && <button type="button" className="arkme-notification-link" disabled={miniApp.foregroundLoading} onClick={() => { void miniAppNotifications.more() }}>{tr('加载更多小程序通知')}</button>}
           </div>
           <div role="list" aria-label={tr('通知消息')}>
             {filteredItems.length === 0 && !filterLoading && <div className="arkme-notification-empty">{activeKind === 'all' ? tr('暂时没有通知') : `${notificationFilterLabel(activeKind)}${tr('暂时没有通知')}`}<br />{tr('新的通知会显示在这里')}</div>}
@@ -569,5 +629,6 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
       </div>
       {scroll.newMessages > 0 && <button className="arkme-notification-latest" type="button" onClick={scroll.toLatest}>{tr('新消息')} ↓</button>}
     </div>
+    {miniAppSession !== undefined && <ArkmeMiniAppPlayerModal session={miniAppSession} onClose={() => setMiniAppSession(undefined)} />}
   </section>
 }

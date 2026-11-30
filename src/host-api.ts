@@ -81,7 +81,8 @@ const MAX_MESSAGE_WITHDRAWAL_REF_CHARS = 4_096
 const MAX_RELATED_QUICK_NOTE_REQUEST_BYTES = MAX_MESSAGE_ACTION_REF_CHARS + (64 * 1024)
 const MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES = 10 * 1024 * 1024
 const MAX_NATIVE_REQUEST_BYTES = 64 * 1024 * 1024
-const MAX_REQUEST_BYTES = MAX_NATIVE_REQUEST_BYTES
+export const MAX_HOST_API_REQUEST_BYTES = MAX_NATIVE_REQUEST_BYTES
+const MAX_REQUEST_BYTES = MAX_HOST_API_REQUEST_BYTES
 
 function modelHubPayload<T>(params: Record<string, unknown>): T {
   if (params.input !== undefined && params.input !== null && typeof params.input === 'object' && !Array.isArray(params.input)) {
@@ -1169,6 +1170,14 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         return
       }
 
+      if (request.operation.startsWith('miniapps.desktop.') && isLoopback(req.socket.remoteAddress) && options.miniAppDesktopRuntime) {
+        const rawAncestor = req.headers['x-arkme-frame-ancestor-origin']
+        const ancestorHeader = Array.isArray(rawAncestor) ? rawAncestor[0] : rawAncestor
+        if (typeof ancestorHeader === 'string' && ancestorHeader.trim() !== '') {
+          options.miniAppDesktopRuntime.registerAllowedFrameAncestor(ancestorHeader)
+        }
+      }
+
       const dispatch = () => measureConversationRead(request.operation, () => dispatchArkmeHostOperation(
         service,
         request.operation,
@@ -1210,6 +1219,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       writeJson(res, known.httpStatus, {
         ok: false,
         error: { code: known.code, message: known.message, retryable: known.retryable,
+          ...(known.writeOutcomeUnknown === true ? { writeOutcomeUnknown: true } : {}),
           ...(known.failureKind === undefined ? {} : { failureKind: known.failureKind }),
           ...(known.retryAfterMillis === undefined ? {} : { retryAfterMillis: known.retryAfterMillis }),
           ...(known.retryScope === undefined ? {} : { retryScope: known.retryScope }),
@@ -2293,6 +2303,46 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'official-notifications.summary': return service.officialNotificationSummary(requestSignal)
     case 'official-notifications.detail': return service.officialNotificationDetail(stringParam(params, 'id'), requestSignal)
     case 'official-notifications.read': return service.readOfficialNotifications({ accountKey: stringParam(params, 'accountKey'), ...(params?.all === true ? { all: true } : { ids: stringListParam(params, 'ids') }) }, requestSignal)
+    case 'miniapps.notifications.list': {
+      const extensionId = stringParam(params, 'extensionId').trim()
+      const cursor = stringParam(params, 'cursor').trim()
+      const rawLimit = numberParam(params, 'limit', 30)
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(50, Math.max(1, Math.trunc(rawLimit))) : 30
+      return service.listMiniAppNotifications({
+        ...(extensionId ? { extensionId } : {}),
+        ...(cursor ? { cursor } : {}),
+        limit,
+      }, requestSignal)
+    }
+    case 'miniapps.notifications.summary': return service.miniAppNotificationSummary(requestSignal)
+    case 'miniapps.notifications.mark-read': return service.markMiniAppNotificationsRead({
+      accountKey: stringParam(params, 'accountKey'),
+      ...(params?.all === true ? { all: true } : { notificationUids: stringListParam(params, 'notificationUids') }),
+    }, requestSignal)
+    case 'miniapps.notifications.rules.list': {
+      const extensionId = stringParam(params, 'extensionId').trim()
+      const installationId = stringParam(params, 'installationId').trim()
+      return service.listMiniAppNotificationRules({
+        extensionId,
+        ...(installationId ? { installationId } : {}),
+      }, requestSignal)
+    }
+    case 'miniapps.notifications.rules.toggle': return service.toggleMiniAppNotificationRule({
+      accountKey: stringParam(params, 'accountKey'),
+      extensionId: stringParam(params, 'extensionId').trim(),
+      installationId: stringParam(params, 'installationId').trim(),
+      ruleKey: stringParam(params, 'ruleKey').trim(),
+      enabled: params?.enabled === true,
+    }, requestSignal)
+    case 'miniapps.notifications.rules.delete': {
+      const installationId = stringParam(params, 'installationId').trim()
+      return service.deleteMiniAppNotificationRule({
+        accountKey: stringParam(params, 'accountKey'),
+        extensionId: stringParam(params, 'extensionId').trim(),
+        ...(installationId ? { installationId } : {}),
+        ruleKey: stringParam(params, 'ruleKey').trim(),
+      }, requestSignal)
+    }
     case 'ai-letter.list': return await service.listAiLetters({
       periodType: numberParam(params, 'periodType', 0),
       cursorStartAt: numberParam(params, 'cursorStartAt', 0),
@@ -3493,6 +3543,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(typeof params.description === 'string' ? { description: params.description } : {}),
       ...(typeof params.public_recipe_visible === 'boolean' ? { public_recipe_visible: params.public_recipe_visible } : {}),
       ...(typeof params.public_recipe_prompt === 'string' ? { public_recipe_prompt: params.public_recipe_prompt } : {}),
+      ...(typeof params.show_creation_context === 'boolean' ? { show_creation_context: params.show_creation_context } : {}),
+      ...(Array.isArray(params.selected_context_message_ids)
+        ? {
+          selected_context_message_ids: params.selected_context_message_ids.filter(
+            (item): item is string => typeof item === 'string',
+          ),
+        }
+        : {}),
       ...(typeof params.portrait_rights_confirmed === 'boolean' ? { portrait_rights_confirmed: params.portrait_rights_confirmed } : {}),
     }, requestSignal)
     case 'sticker-packs.subscriptions.list': return await service.stickerPackSubscriptionsList(requestSignal)
@@ -3802,6 +3860,15 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       const sessionId = stringParam(params, 'sessionId').trim()
       const rawGrants = Array.isArray(params.grants) ? params.grants : []
+      const rawToggle = params.toggle && typeof params.toggle === 'object' && !Array.isArray(params.toggle)
+        ? params.toggle as Record<string, unknown>
+        : undefined
+      const toggle = rawToggle && typeof rawToggle.scope === 'string' && typeof rawToggle.enabled === 'boolean'
+        ? { scope: rawToggle.scope.trim(), enabled: rawToggle.enabled }
+        : undefined
+      const expectedGrantRevision = typeof params.expectedGrantRevision === 'number' && Number.isFinite(params.expectedGrantRevision)
+        ? Math.trunc(params.expectedGrantRevision)
+        : undefined
       const grants = rawGrants
         .filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object')
         .map((g) => ({
@@ -3812,16 +3879,19 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       try {
         return await miniAppDesktopRuntime.confirmGrants({
           sessionId,
-          grants,
+          ...(toggle ? { toggle } : { grants }),
+          ...(expectedGrantRevision === undefined ? {} : { expectedGrantRevision }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
+        const message = error instanceof Error ? error.message : '小程序权限授权失败'
+        const isConflict = message.includes('其他窗口')
         throw new ArkmePluginError(
-          'miniapp-grant-failed',
-          error instanceof Error ? error.message : '小程序权限授权失败',
+          isConflict ? 'miniapp-grant-conflict' : 'miniapp-grant-failed',
+          message,
           false,
-          400,
+          isConflict ? 409 : 400,
           { cause: error },
         )
       }
@@ -3858,12 +3928,27 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
     }
+    case 'miniapps.desktop.notification-decline': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const confirmationToken = stringParam(params, 'confirmationToken').trim()
+      return miniAppDesktopRuntime.declineNotificationPermission({
+        sessionId,
+        ...(confirmationToken === '' ? {} : { confirmationToken }),
+      })
+    }
     case 'miniapps.desktop.open': {
       if (!miniAppDesktopRuntime) {
         throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
       }
       const extensionId = stringParam(params, 'extensionId').trim()
       const shareRef = stringParam(params, 'shareRef').trim()
+      const launchSource = stringParam(params, 'launchSource').trim()
+      const launchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
+        ? params.launchParams as Record<string, unknown>
+        : undefined
       if (extensionId === '') {
         throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID', false, 400)
       }
@@ -3871,6 +3956,8 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         return await miniAppDesktopRuntime.openCloud({
           extensionId,
           ...(shareRef === '' ? {} : { shareRef }),
+          ...(launchSource === '' ? {} : { launchSource }),
+          ...(launchParams === undefined ? {} : { launchParams }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
       } catch (error) {
@@ -3883,6 +3970,40 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           { cause: error },
         )
       }
+    }
+    case 'miniapps.desktop.visit-open': {
+      if (!miniAppDesktopRuntime) {
+        return { opened: false }
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        return { opened: false }
+      }
+      const visitId = stringParam(params, 'visitId').trim()
+      const launchSource = stringParam(params, 'launchSource').trim()
+      return miniAppDesktopRuntime.openUsageSession({
+        sessionId,
+        ...(visitId === '' ? {} : { visitId }),
+        ...(launchSource === '' ? {} : { launchSource }),
+      })
+    }
+    case 'miniapps.desktop.close': {
+      if (!miniAppDesktopRuntime) {
+        return { closed: false }
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        return { closed: false }
+      }
+      const visitId = stringParam(params, 'visitId').trim()
+      const rawDuration = typeof params.durationMs === 'number' && Number.isFinite(params.durationMs) && params.durationMs >= 0
+        ? Math.round(params.durationMs)
+        : undefined
+      return miniAppDesktopRuntime.closeSession({
+        sessionId,
+        ...(visitId === '' ? {} : { visitId }),
+        ...(rawDuration === undefined ? {} : { durationMs: rawDuration }),
+      })
     }
     case 'extensions.metadata.update': return await requireExtensionManager(extensionManager).updateMetadata({
       extensionId: stringParam(params, 'extensionId'),

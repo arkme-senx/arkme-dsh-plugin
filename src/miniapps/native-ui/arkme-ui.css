@@ -1,0 +1,38 @@
+/* arkme-ui v1: copied byte-for-byte to iOS and publication; author styles always win. */
+@layer arkme-ui {
+  :root {
+    --arkme-space-1: 4px; --arkme-space-2: 8px; --arkme-space-3: 12px; --arkme-space-4: 16px; --arkme-space-6: 24px;
+    --arkme-radius-sm: 10px; --arkme-radius-md: 16px; --arkme-radius-lg: 24px;
+    --arkme-text-sm: .875rem; --arkme-text-body: 1rem; --arkme-text-title: 1.5rem;
+    --arkme-danger: #c7353b; --arkme-success: #188452;
+  }
+  :where(.arkme-page) { box-sizing: border-box; min-height: 100%; margin: 0; padding: 16px 16px calc(24px + var(--arkme-safe-bottom, env(safe-area-inset-bottom, 0px))); background: var(--arkme-page, #f3f4f6); color: var(--arkme-primary-text, #202124); font: -apple-system-body; overflow-wrap: anywhere; }
+  :where(.arkme-page *, .arkme-page *::before, .arkme-page *::after) { box-sizing: border-box; }
+  :where(.arkme-stack) { display: flex; flex-direction: column; gap: 16px; }
+  :where(.arkme-card) { background: var(--arkme-surface, #fff); border: 1px solid var(--arkme-border, #e2e4e8); border-radius: var(--arkme-radius-md); padding: 16px; }
+  :where(.arkme-title) { margin: 0 0 12px; font-size: var(--arkme-text-title); font-weight: 700; line-height: 1.25; }
+  :where(.arkme-caption) { color: var(--arkme-secondary-text, #656972); font-size: var(--arkme-text-sm); line-height: 1.5; }
+  :where(.arkme-row) { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 8px 0; }
+  :where(.arkme-row + .arkme-row) { border-top: 1px solid var(--arkme-border, #e2e4e8); }
+  :where(.arkme-button) { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-width: 44px; min-height: 44px; padding: 10px 16px; border: 0; border-radius: var(--arkme-radius-sm); background: var(--arkme-accent, #356ae6); color: var(--arkme-on-accent, #fff); font: inherit; font-weight: 600; cursor: pointer; touch-action: manipulation; text-decoration: none; }
+  :where(.arkme-button-secondary) { background: var(--arkme-surface, #fff); color: var(--arkme-accent, #356ae6); border: 1px solid var(--arkme-border, #e2e4e8); }
+  :where(.arkme-button-danger) { background: var(--arkme-danger); color: #fff; }
+  :where(.arkme-button:disabled, .arkme-input:disabled) { opacity: .5; cursor: default; }
+  :where(.arkme-input) { width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid var(--arkme-border, #d1d5db); border-radius: var(--arkme-radius-sm); background: var(--arkme-surface, #fff); color: var(--arkme-primary-text, #202124); font: inherit; font-size: max(16px, 1em); }
+  :where(.arkme-switch) { appearance: none; -webkit-appearance: none; flex: 0 0 52px; width: 52px; height: 44px; margin: 0; border: 0; border-radius: 22px; background: var(--arkme-border, #d2d5da); position: relative; cursor: pointer; }
+  :where(.arkme-switch::after) { content: ''; position: absolute; width: 24px; height: 24px; top: 10px; left: 5px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px #0003; transition: transform .15s; }
+  :where(.arkme-switch:checked) { background: var(--arkme-accent, #356ae6); }
+  :where(.arkme-switch:checked::after) { transform: translateX(18px); }
+  :where(.arkme-tag) { display: inline-block; border-radius: 999px; padding: 4px 10px; font-size: var(--arkme-text-sm); background: var(--arkme-page, #f3f4f6); color: var(--arkme-secondary-text, #656972); }
+  :where(.arkme-segment, .arkme-tabs) { display: flex; gap: 4px; padding: 4px; border-radius: var(--arkme-radius-sm); background: var(--arkme-page, #f3f4f6); }
+  :where(.arkme-segment > button, .arkme-tabs > button) { flex: 1; min-height: 44px; border: 0; border-radius: 8px; background: transparent; color: var(--arkme-secondary-text, #656972); font: inherit; }
+  :where(.arkme-segment > [aria-selected="true"], .arkme-tabs > [aria-selected="true"]) { background: var(--arkme-surface, #fff); color: var(--arkme-accent, #356ae6); font-weight: 600; }
+  :where(.arkme-bottom-bar) { position: sticky; bottom: 0; display: flex; gap: 12px; padding: 12px 0 calc(12px + var(--arkme-safe-bottom, env(safe-area-inset-bottom, 0px))); background: var(--arkme-page, #f3f4f6); }
+  :where(.arkme-bottom-bar > .arkme-button) { flex: 1; }
+  :where(.arkme-empty) { padding: 40px 16px; text-align: center; color: var(--arkme-secondary-text, #656972); }
+  :where(.arkme-error) { color: var(--arkme-danger); padding: 12px; border: 1px solid currentColor; border-radius: 10px; }
+  :where(.arkme-skeleton) { min-height: 24px; border-radius: 8px; background: var(--arkme-border, #e2e4e8); opacity: .55; animation: arkme-pulse 1.5s ease-in-out infinite alternate; }
+  :where(.arkme-page :focus-visible) { outline: 3px solid var(--arkme-accent, #356ae6); outline-offset: 3px; }
+  @keyframes arkme-pulse { to { opacity: .25; } }
+  @media (prefers-reduced-motion: reduce) { :where(.arkme-skeleton) { animation: none; } :where(.arkme-switch::after) { transition: none; } }
+}

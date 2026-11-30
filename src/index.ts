@@ -67,7 +67,9 @@ import { FileOpenApiMcpReconcileLock, managedOpenApiMcpReconcileLockPath } from 
 import { ObservedArkmeSessionStore } from './openapi-mcp/session-observer.js'
 import { registerOpenApiMcpLifecycleTools, registerExternalAiGrantTool } from './openapi-mcp/status-tool.js'
 import { ArkmeLocalDatabase } from './local-database.js'
-import { registerManagedAiProvider } from './managed-ai/adapter.js'
+import * as dshSessionSurface from '@deepseek-ai/dsh-session/surface'
+import { createManagedAiLlmAdapter, registerManagedAiProvider } from './managed-ai/adapter.js'
+import { DayRecapService } from './services/day-recap-service.js'
 import {
   ArkmePluginUpdateManager,
   validatePluginUpdateArtifactOrigin,
@@ -101,6 +103,7 @@ import { ArkmeStateStore } from './state-store.js'
 import { registerArkmeExtensionTools } from './tools/extensions/index.js'
 import { registerArkmeMiniAppTools } from './tools/miniapps/index.js'
 import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import { ensureDshProcessPathHydrated } from './login-shell-path.js'
 import { registerArkmeTools } from './tools/index.js'
 import type { ArkmeToolProfile } from './tools/index.js'
 import { ARKME_DEFAULT_SHARE_WEBSITE, type ArkmeEnvironment } from './types.js'
@@ -330,7 +333,29 @@ export function apply(ctx: Context, config: Config): void {
   const rawSessionStore = createArkmeSessionStore(`${config.keychainServicePrefix}.${config.environment}`)
   const sessionStore = new ObservedArkmeSessionStore(rawSessionStore)
   const pendingSessionStore = createArkmeSessionStore(`${config.keychainServicePrefix}.${config.environment}.pending-binding`)
-  const service = new ArkmeService({ ...config, ...(appVersion === undefined ? {} : { appVersion }), fileStateDirectory: join(stateDirectory, 'files'), recordingImportDirectory: join(stateDirectory, 'recording-imports') }, sessionStore, localDatabase, fetch, pendingSessionStore, undefined, undefined, undefined, () => ctx.get('sessionQuery'))
+  const service: ArkmeService = new ArkmeService(
+    { ...config, ...(appVersion === undefined ? {} : { appVersion }), fileStateDirectory: join(stateDirectory, 'files'), recordingImportDirectory: join(stateDirectory, 'recording-imports') },
+    sessionStore,
+    localDatabase,
+    fetch,
+    pendingSessionStore,
+    undefined,
+    undefined,
+    undefined,
+    () => ctx.get('sessionQuery'),
+    assertAccount => new DayRecapService({
+      assertAccount,
+      adapter: scope => createManagedAiLlmAdapter({
+        intelligentBaseUrl: config.intelligentBaseUrl,
+        credentialOwner: {
+          resolveManagedAccessCredential: async () => {
+            await assertAccount(scope)
+            return await service.resolveManagedAccessCredential()
+          },
+        },
+      }),
+    }),
+  )
   service.attachExportDirectoryPicker(signal => pickDshHostDirectory(ctx, signal))
   const openApiMcpCredentialNamespace = `${config.keychainServicePrefix}.${config.environment}.openapi-mcp`
   const openApiMcpController = new ManagedOpenApiMcpController({
@@ -556,6 +581,9 @@ export function apply(ctx: Context, config: Config): void {
     onAccountChange: listener => service.accountScope.subscribe(listener),
     onModelHubChanged: listener => service.onModelHubChanged(listener),
   })
+  // Hydrate DSH process PATH asynchronously from the user's login shell (DSH-only; never runs
+  // in standalone-core or Electron cold start) so local bash tool calls see npm/node/brew/etc.
+  void ensureDshProcessPathHydrated(ctx.logger)
   const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
     extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
       path,
@@ -570,14 +598,16 @@ export function apply(ctx: Context, config: Config): void {
     webPort,
     trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
+    activityLedger: service.activityLedger,
   })
-  ctx.effect(() => () => { void miniAppDesktopRuntime.close() }, 'dsh-arkme: isolated desktop MiniApp preview server lifecycle')
   registerArkmeMiniAppTools(
     ctx,
     async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
     config.toolProfile,
     fetch,
     miniAppDesktopRuntime,
+    (req, signal) => service.extractCreationContext(req, signal),
+    service,
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
   registerExternalAiGrantTool(ctx, service)
@@ -788,6 +818,7 @@ export function apply(ctx: Context, config: Config): void {
     try { historyCache = new DshNativeHistoryCache(join(stateDirectory, 'dsh-remote', 'native-cache', config.environment)) }
     catch { ctx.logger.warn('dsh-arkme: local remote-history cache unavailable') }
     const directory = new DshAccountSessions({
+      cloudHistoryValidators: dshSessionSurface as unknown as import('./dsh-remote/cloud-native-transport.js').CloudSurfaceValidators,
       ...(localSessions ? { observeLocalHistorySync: (notify, signal) => localSessions.observeHistorySync(notify, signal), observeLocalIdentity: row => { localSessions.identities.observe(row) }, localNative: (params: Record<string, unknown>, signal: AbortSignal) => localSessions.carrier(params, signal), localSession: (runtime: string, session: string) => localSessions.hasSession(runtime, session), localAccess: (runtime: string, session: string) => localSessions.sessionAccess(runtime, session) } : {}),
       ...(historyCache ? { historyCache } : {}),
       onCacheError: () => ctx.logger.warn('dsh-arkme: local remote-history cache read/write failed'),
@@ -1043,12 +1074,14 @@ export function apply(ctx: Context, config: Config): void {
     },
   })
   ctx.effect(() => async () => {
+    await miniAppDesktopRuntime.close().catch(() => undefined)
+    await service.activityLedger.persistPending()
     await localRecorder.dispose()
     service.dispose()
     localDatabase.close()
     extensionStore.close()
     ownedExtensionStore.close()
-  }, 'dsh-arkme: local cache database')
+  }, 'dsh-arkme: local cache database and desktop MiniApp lifecycle')
   ctx.effect(() => {
     openApiMcpController.start()
     return async () => { await openApiMcpController.dispose() }

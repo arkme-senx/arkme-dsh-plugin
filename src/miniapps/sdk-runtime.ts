@@ -1,9 +1,16 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import type { ArkmeMiniAppSDK } from './sdk-types.generated.js'
 import {
   ARKME_MINIAPP_LIMITS,
   type MiniAppArrangementItem,
   type MiniAppBridgeErrorCode,
   type MiniAppBridgeRequestEnvelope,
   type MiniAppBridgeResponseEnvelope,
+  type MiniAppNotificationPermissionStatus,
+  type MiniAppNotificationRecord,
+  type MiniAppNotificationRequestPermissionResult,
+  type MiniAppNotificationRule,
+  type MiniAppNotificationScheduleSpec,
   type MiniAppThemeTokensV1,
 } from './types.js'
 import type { MockMiniAppBridge } from './mock-bridge.js'
@@ -190,14 +197,19 @@ export class MiniAppBridgeClient {
     const id = `mp_${this.epoch}_${this.seq}`
     return new Promise<T>((resolve, reject) => {
       const effectiveTimeoutMs =
-        method === 'mp.ai.complete'
+        ['mp.ui.confirm','mp.ui.actionSheet','mp.ui.pickTime','mp.ui.pickDate','mp.ui.pickOption'].includes(method)
+          ? Math.max(this.requestTimeoutMs, 600_000)
+          : method === 'mp.ai.complete'
           ? Math.max(this.requestTimeoutMs, 70_000)
           : (
               method.startsWith('mp.media.') ||
+              method === 'mp.notification.requestPermission' ||
               method === 'mp.data.arrangement.delete' ||
               method === 'mp.data.arrangement.update' ||
               method === 'mp.data.arrangement.transition' ||
-              method === 'mp.data.record.create'
+              method === 'mp.data.record.create' ||
+              method === 'mp.room.inviteToChat' ||
+              method === 'mp.room.createOpenRoom'
             )
             ? Math.max(this.requestTimeoutMs, 120_000)
             : this.requestTimeoutMs
@@ -495,6 +507,67 @@ export function uiClose(client: MiniAppBridgeClient): Promise<{ ok: boolean }> {
   return client.request('mp.ui.close', {})
 }
 
+export function notificationGetPermissionStatus(
+  client: MiniAppBridgeClient,
+): Promise<MiniAppNotificationPermissionStatus> {
+  return client.request('mp.notification.getPermissionStatus', {})
+}
+
+export function notificationRequestPermission(
+  client: MiniAppBridgeClient,
+  params: { reason?: string } = {},
+): Promise<MiniAppNotificationRequestPermissionResult> {
+  return client.request('mp.notification.requestPermission', params)
+}
+
+export function notificationSend(
+  client: MiniAppBridgeClient,
+  params: { title: string; body?: string; route?: string; dedupe_key?: string },
+): Promise<{
+  sent: boolean
+  deduplicated?: boolean
+  notification_uid: string
+  notification?: MiniAppNotificationRecord
+  daily_sent_today: number
+  daily_quota: number
+}> {
+  return client.request('mp.notification.send', params)
+}
+
+export function notificationScheduleUpsert(
+  client: MiniAppBridgeClient,
+  params: {
+    rule_key: string
+    title: string
+    body?: string
+    route?: string
+    enabled?: boolean
+    schedule: MiniAppNotificationScheduleSpec
+  },
+): Promise<{ rule: MiniAppNotificationRule }> {
+  return client.request('mp.notification.schedule.upsert', params)
+}
+
+export function notificationScheduleList(
+  client: MiniAppBridgeClient,
+): Promise<{ rules: MiniAppNotificationRule[]; daily_sent_today: number; daily_quota: number }> {
+  return client.request('mp.notification.schedule.list', {})
+}
+
+export function notificationScheduleDelete(
+  client: MiniAppBridgeClient,
+  params: { rule_key: string },
+): Promise<{ deleted: boolean }> {
+  return client.request('mp.notification.schedule.delete', params)
+}
+
+export function notificationHistory(
+  client: MiniAppBridgeClient,
+  params: { limit?: number; cursor?: string } = {},
+): Promise<{ items: MiniAppNotificationRecord[]; next_cursor: string; unread_count: number }> {
+  return client.request('mp.notification.history', params)
+}
+
 /**
  * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
  */
@@ -549,6 +622,13 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       on: (eventName: string, handler: MiniAppHostEventHandler) => client.onEvent(eventName, handler),
     },
     ui: {
+      confirm: (params: Parameters<ArkmeMiniAppSDK['ui']['confirm']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['confirm']>>>('mp.ui.confirm', params),
+      actionSheet: (params: Parameters<ArkmeMiniAppSDK['ui']['actionSheet']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['actionSheet']>>>('mp.ui.actionSheet', params),
+      pickTime: (params: Parameters<ArkmeMiniAppSDK['ui']['pickTime']>[0] = {}) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['pickTime']>>>('mp.ui.pickTime', params),
+      pickDate: (params: Parameters<ArkmeMiniAppSDK['ui']['pickDate']>[0] = {}) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['pickDate']>>>('mp.ui.pickDate', params),
+      pickOption: (params: Parameters<ArkmeMiniAppSDK['ui']['pickOption']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['pickOption']>>>('mp.ui.pickOption', params),
+      setBackButton: (params: Parameters<ArkmeMiniAppSDK['ui']['setBackButton']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['setBackButton']>>>('mp.ui.setBackButton', params),
+      stopPullRefresh: () => client.request<{ stopped: boolean }>('mp.ui.stopPullRefresh', {}),
       toast: (params: { message: string }) => uiToast(client, params),
       setTitle: (params: { title: string }) => uiSetTitle(client, params),
       getTheme: () => uiGetTheme(client),
@@ -570,6 +650,17 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         finish_reason?: string
         usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
       }>('mp.ai.complete', params),
+    },
+    notification: {
+      getPermissionStatus: () => notificationGetPermissionStatus(client),
+      requestPermission: (params?: { reason?: string }) => notificationRequestPermission(client, params),
+      send: (params: { title: string; body?: string; route?: string; dedupe_key?: string }) => notificationSend(client, params),
+      schedule: {
+        upsert: (params: Parameters<typeof notificationScheduleUpsert>[1]) => notificationScheduleUpsert(client, params),
+        list: () => notificationScheduleList(client),
+        delete: (params: { rule_key: string }) => notificationScheduleDelete(client, params),
+      },
+      history: (params?: { limit?: number; cursor?: string }) => notificationHistory(client, params),
     },
     storage: {
       get: (params: { keys: string[] }) => storageGet(client, params),
@@ -600,6 +691,27 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       },
       person: {
         resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }) => client.request('mp.data.person.resolve', params),
+      },
+    },
+    room: {
+      getContext: () => client.request('mp.room.getContext', {}),
+      inviteToChat: (params?: { max_seats?: number; allow_spectators?: boolean; auto_claim_seat?: boolean; seat_labels?: string[] }) => client.request('mp.room.inviteToChat', params ?? {}),
+      createOpenRoom: (params?: { max_seats?: number; allow_spectators?: boolean; auto_claim_seat?: boolean; seat_labels?: string[] }) => client.request('mp.room.createOpenRoom', params ?? {}),
+      getSnapshot: (params?: { room_id?: string }) => client.request('mp.room.getSnapshot', params ?? {}),
+      claimSeat: (params: { room_id?: string; seat_index?: number; expected_room_version: number }) => client.request('mp.room.claimSeat', params),
+      leaveSeat: (params: { room_id?: string; expected_room_version: number }) => client.request('mp.room.leaveSeat', params),
+      setReady: (params: { room_id?: string; ready: boolean; expected_room_version: number }) => client.request('mp.room.setReady', params),
+      updateStatus: (params: { room_id?: string; target_status: 'playing' | 'finished'; expected_room_version: number }) => client.request('mp.room.updateStatus', params),
+      emitMilestone: (params: { room_id?: string; kind: 'match_result' | 'coop_achievement' | 'group_highlight'; template_key: string; stats?: Record<string, number>; winner_member_token?: string; idempotency_key: string }) => client.request('mp.room.emitMilestone', params),
+      host: {
+        kick: (params: { room_id?: string; target_member_token: string; expected_room_version: number }) => client.request('mp.room.host.kick', params),
+        lock: (params: { room_id?: string; locked: boolean; expected_room_version: number }) => client.request('mp.room.host.lock', params),
+      },
+      state: {
+        upsert: (params: { room_id?: string; items: Array<Record<string, unknown>> }) => client.request('mp.room.state.upsert', params),
+        delete: (params: { room_id?: string; items: Array<Record<string, unknown>> }) => client.request('mp.room.state.delete', params),
+        query: (params: { room_id?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.room.state.query', params),
+        sync: (params: { room_id?: string; collection?: string; since_seq: number; limit?: number }) => client.request('mp.room.state.sync', params),
       },
     },
   }

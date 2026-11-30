@@ -1,0 +1,92 @@
+/* PARITY_SPEC: docs/feature-parity/shared-overlay-theme.md */
+:root {
+  color-scheme: light;
+  --dsw-alias-bg-base: #ffffff;
+  --dsw-alias-bg-layer-1: #f8f9fa;
+  --dsw-alias-bg-layer-2: #f3f4f6;
+  --dsw-alias-bg-layer-3: #ffffff;
+  --dsw-specific-sidebar-fill: #f6f7f9;
+  --dsw-specific-input-major: #f5f6f8;
+  --dsw-alias-bg-module-platform: #f5f6f8;
+  --dsw-alias-fill-secondary: #f2f3f5;
+  --dsw-alias-button-elevated-fill: #ffffff;
+  --dsw-alias-button-primary-fill: #17191c;
+  --dsw-alias-label-primary-inverted: #ffffff;
+  --dsw-alias-interactive-bg-hover: rgba(38, 49, 72, 0.06);
+  --dsw-alias-interactive-bg-active: rgba(38, 49, 72, 0.10);
+  --dsw-alias-label-primary: #17191c;
+  --dsw-alias-label-secondary: #5c6470;
+  --dsw-alias-label-tertiary: #8d95a0;
+  --dsw-alias-label-caption: #a3a8ae;
+  --dsw-static-neutral-bluish-00: #ffffff;
+  --dsw-alias-border-l2: rgba(0, 0, 0, 0.10);
+  --dsw-alias-border-l1: rgba(0, 0, 0, 0.05);
+  --dsw-alias-state-business-primary: #4f79ff;
+  --dsw-alias-state-business-tertiary: #eef2ff;
+  --dsw-alias-state-success-primary: #52c41a;
+  --dsw-alias-state-error-primary: #c2413b;
+  --dsw-alias-interactive-bg-hover-danger: rgba(194, 65, 59, 0.10);
+  --dsw-alias-state-warn-label: #a16207;
+  --dsw-alias-state-warn-tertiary: #fff8e6;
+  --dsw-specific-bubble: #f3f4f6;
+  --dsw-specific-bubble-highlight: #e5e9f2;
+  --dsw-shadow-lv2: 0 4px 16px rgba(0, 0, 0, 0.12);
+}
+body[data-ds-dark-theme="dark"] {
+  color-scheme: dark;
+  --dsw-alias-bg-base: #15171b;
+  --dsw-alias-bg-layer-1: #1b1e24;
+  --dsw-alias-bg-layer-2: #232730;
+  --dsw-alias-bg-layer-3: #262b35;
+  --dsw-specific-sidebar-fill: #191c22;
+  --dsw-specific-input-major: #20242c;
+  --dsw-alias-bg-module-platform: #1e222a;
+  --dsw-alias-fill-secondary: #252a34;
+  --dsw-alias-button-elevated-fill: #242933;
+  --dsw-alias-button-primary-fill: #f3f5f8;
+  --dsw-alias-label-primary-inverted: #15171b;
+  --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.07);
+  --dsw-alias-interactive-bg-active: rgba(255, 255, 255, 0.12);
+  --dsw-alias-label-primary: #eceff4;
+  --dsw-alias-label-secondary: #a8b0bc;
+  --dsw-alias-label-tertiary: #7c8594;
+  --dsw-alias-label-caption: #67707e;
+  --dsw-static-neutral-bluish-00: #ffffff;
+  --dsw-alias-border-l2: rgba(255, 255, 255, 0.12);
+  --dsw-alias-border-l1: rgba(255, 255, 255, 0.06);
+  --dsw-alias-state-business-primary: #6c92ff;
+  --dsw-alias-state-business-tertiary: rgba(108, 146, 255, 0.16);
+  --dsw-alias-state-success-primary: #52c41a;
+  --dsw-alias-state-error-primary: #ef6461;
+  --dsw-alias-interactive-bg-hover-danger: rgba(239, 100, 97, 0.16);
+  --dsw-alias-state-warn-label: #f5b942;
+  --dsw-alias-state-warn-tertiary: rgba(245, 185, 66, 0.14);
+  --dsw-specific-bubble: #232730;
+  --dsw-specific-bubble-highlight: #2b313d;
+  --dsw-shadow-lv2: 0 8px 28px rgba(0, 0, 0, 0.36);
+}
+
+/* Define aliases on body as well: portals and custom themes inherit the
+ * current document's surface, not a value resolved on the light-mode root. */
+:root, body {
+  --dsw-menu-surface-fill: var(--dsw-alias-bg-layer-3);
+  --dsw-specific-menu: var(--dsw-alias-bg-layer-3);
+  --dsw-menu-backdrop-filter: none;
+  --dsw-alias-tooltip-bg: #30343b;
+  --dsw-radius-sm: 6px;
+  --dsw-radius-md: 8px;
+  --dsw-radius-lg: 12px;
+  --dsw-radius-panel: 16px;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  --dsw-elevation-stroke: 0 0 0 1px var(--dsw-elevation-stroke-color);
+  --dsw-elevation-panel: var(--dsw-elevation-stroke), var(--dsw-shadow-lv2);
+  --dsw-elevation-prominent: var(--dsw-elevation-panel);
+  --dsw-shadow-lv3: var(--dsw-shadow-lv2);
+  --dsw-alias-bg-mask-1: rgba(0, 0, 0, .32);
+  --dsw-mask-blur: none;
+  --ds-transition-duration: 150ms;
+  --ds-ease-in-out: ease-in-out;
+}
+body[data-ds-dark-theme="dark"] {
+  --dsw-alias-bg-mask-1: rgba(0, 0, 0, .56);
+}

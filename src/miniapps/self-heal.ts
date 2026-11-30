@@ -1,17 +1,54 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+// PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { readFileSync, writeFileSync, lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import {
   verifyMiniAppDirectory,
   type MiniAppValidationIssue,
   type MiniAppVerificationReport,
 } from './validator.js'
-import type { MiniAppPermissionScope } from './types.js'
+import {
+  defaultMiniAppGrantRangeForScope,
+  isValidMiniAppGrantRangeForScope,
+  type MiniAppPermissionScope,
+} from './types.js'
 
 export interface MiniAppHealAction {
   code: string
   path?: string
   autoFixable: boolean
   instruction: string
+}
+
+/** Only deterministic, non-business viewport repairs. Never rewrite author layout or grants. */
+export function applyMobileViewportFixes(root: string, report: MiniAppVerificationReport): string[] {
+  const changed: string[] = [], realRoot = realpathSync(root)
+  for (const issue of report.warnings) {
+    if (!['mobile_viewport_missing', 'mobile_viewport_fit_cover'].includes(issue.code) || !issue.path) continue
+    const file = path.resolve(root, issue.path)
+    const relative = path.relative(realRoot, realpathSync(file))
+    if (relative.startsWith('..') || path.isAbsolute(relative) || lstatSync(file).isSymbolicLink()) continue
+    const html = readFileSync(file, 'utf8')
+    let next = html
+    // Keep offsets while excluding commented-out tags from deterministic edits.
+    const visible = html.replace(/<!--[\s\S]*?-->/g, (comment) => ' '.repeat(comment.length))
+    const viewport = /<meta\b[^>]*\bname\s*=\s*["']viewport["'][^>]*>/i.exec(visible)
+    if (!viewport) {
+      const head = /<head\b[^>]*>/i.exec(visible)
+      if (head) { const end = head.index + head[0].length; next = html.slice(0, end) + '\n<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">' + html.slice(end) }
+    } else {
+      const tag = html.slice(viewport.index, viewport.index + viewport[0].length)
+      if (!/viewport-fit\s*=\s*cover/i.test(tag)) {
+        const content = /\bcontent\s*=\s*(["'])(.*?)\1/i
+        const patched = content.test(tag) ? tag.replace(content, (_all, quote: string, value: string) => {
+          const updated = /viewport-fit\s*=/i.test(value) ? value.replace(/viewport-fit\s*=\s*[^,\s]+/ig, 'viewport-fit=cover') : `${value}, viewport-fit=cover`
+          return `content=${quote}${updated}${quote}`
+        }) : tag.replace(/\/?>(\s*)$/, ' content="width=device-width, initial-scale=1, viewport-fit=cover">$1')
+        next = html.slice(0, viewport.index) + patched + html.slice(viewport.index + tag.length)
+      }
+    }
+    if (next !== html) { writeFileSync(file, next); changed.push(`${issue.code}:${issue.path}`) }
+  }
+  return changed
 }
 
 export interface MiniAppSelfHealAttempt {
@@ -28,7 +65,16 @@ export interface MiniAppSelfHealResult {
 }
 
 /** High-risk scopes must NEVER be silently auto-added to manifest.json without explicit author/agent confirmation. */
-const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>(['arrangement:delete', 'ai:complete'])
+const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>([
+  'arrangement:delete',
+  'ai:complete',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
+  'recording:read',
+  'call:read',
+  'chat:read',
+])
 
 const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'arrangement:read': '展示您的个人安排列表与详情',
@@ -39,12 +85,22 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'media:camera': '使用原生相机拍照或扫码',
   'media:microphone': '使用原生录音面板录制音频',
   'ai:complete': '调用即我托管 AI 助手',
+  'ai:embed': '为小程序集合数据生成语义检索向量',
+  'ai:multimodal': '调用多模态 AI 分析图片或音视频内容',
+  'ai:media_gen': '调用受控 AI 媒体生成能力',
+  'pipeline:run': '运行小程序声明的后台分析管线',
   'topic:read': '读取您的个人主题列表',
   'record:read': '读取已授权范围内的快记内容',
   'record:write': '向已授权范围写入新的快记内容',
   'quick_note:read': '读取已授权主题下的快记内容',
   'quick_note:write': '向已授权主题写入快记内容',
   'person:read': '读取关联联系人展示名称',
+  'recording:read': '只读查询已授权范围内的录音与转写',
+  'call:read': '只读查询已授权范围内的通话与转写',
+  'chat:read': '只读查询已授权范围内的聊天记录与统计',
+  'room:session': '加入多人房间、管理座位与房主控制',
+  'room:state': '在多人房间内同步对局与协作状态',
+  'notification:send': '向即我「通知」对话发送提醒与系统推送',
 }
 
 function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {
@@ -77,25 +133,45 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
         instruction: 'Set "allowed_external_urls": [] in manifest.json.',
       }
     case 'undeclared_permission': {
-      const isHighRisk = [...HIGH_RISK_SCOPES].some((scope) => issue.message.includes(scope))
-      const defaultRange = issue.message.includes('person:read') ? 'all' : 'created_by_app'
+      const matchedScope = (Object.keys(DEFAULT_PERMISSION_REASONS) as MiniAppPermissionScope[]).find((scope) =>
+        issue.message.includes(scope),
+      )
+      const isHighRisk = matchedScope ? HIGH_RISK_SCOPES.has(matchedScope) : false
+      const isNotification = matchedScope === 'notification:send'
+      const defaultRange = matchedScope ? defaultMiniAppGrantRangeForScope(matchedScope) : 'created_by_app'
       return {
         code: issue.code,
         ...pathField,
         autoFixable: !isHighRisk,
         instruction: isHighRisk
           ? `High-risk permission requires explicit confirmation before declaring in manifest.json#permissions: ${issue.message}`
-          : `Declare the missing permission in manifest.json#permissions with default_range="${defaultRange}": ${issue.message}`,
+          : isNotification
+            ? `Declare notification:send in manifest.json#permissions with required=false and default_range="all": ${issue.message}`
+            : `Declare the missing permission in manifest.json#permissions with default_range="${defaultRange}": ${issue.message}`,
       }
     }
-    case 'manifest_permission_range': {
-      const isPersonRead = issue.message.includes('person:read')
+    case 'manifest_permission_required': {
+      const isNotification = issue.message.includes('notification:send')
       return {
         code: issue.code,
         ...pathField,
-        autoFixable: isPersonRead,
-        instruction: isPersonRead
-          ? 'Set default_range="all" on the person:read entry in manifest.json#permissions.'
+        autoFixable: isNotification,
+        instruction: isNotification
+          ? 'Set required=false on the notification:send entry in manifest.json#permissions.'
+          : issue.message,
+      }
+    }
+    case 'manifest_permission_range': {
+      const matchedScope = (Object.keys(DEFAULT_PERMISSION_REASONS) as MiniAppPermissionScope[]).find((scope) =>
+        issue.message.includes(scope),
+      )
+      const expectedRange = matchedScope ? defaultMiniAppGrantRangeForScope(matchedScope) : undefined
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: Boolean(expectedRange),
+        instruction: expectedRange
+          ? `Set default_range="${expectedRange}" on the ${matchedScope} entry in manifest.json#permissions.`
           : issue.message,
       }
     }
@@ -177,16 +253,40 @@ export function applyDeterministicManifestFixes(
   const existingPermissions = Array.isArray(parsed.permissions)
     ? (parsed.permissions as Array<Record<string, unknown>>)
     : []
-  let fixedPersonRange = false
+  let fixedPermissionRange = false
+  let fixedNotificationRequired = false
   for (const perm of existingPermissions) {
-    if (perm && typeof perm === 'object' && perm.scope === 'person:read' && perm.default_range !== 'all') {
-      perm.default_range = 'all'
-      fixedPersonRange = true
+    if (!perm || typeof perm !== 'object') continue
+    const scope = typeof perm.scope === 'string' && perm.scope in DEFAULT_PERMISSION_REASONS
+      ? (perm.scope as MiniAppPermissionScope)
+      : undefined
+    if (!scope) continue
+    if (scope === 'notification:send' && perm.required !== false) {
+      perm.required = false
+      fixedNotificationRequired = true
+    }
+    const defaultRange = defaultMiniAppGrantRangeForScope(scope)
+    if (
+      (scope === 'person:read' || scope === 'notification:send' || scope === 'room:session' || scope === 'room:state') &&
+      perm.default_range !== defaultRange
+    ) {
+      perm.default_range = defaultRange
+      fixedPermissionRange = true
+    } else if (
+      perm.default_range !== undefined &&
+      (typeof perm.default_range !== 'string' || !isValidMiniAppGrantRangeForScope(scope, perm.default_range))
+    ) {
+      perm.default_range = defaultRange
+      fixedPermissionRange = true
     }
   }
-  if (fixedPersonRange) {
+  if (fixedPermissionRange) {
     parsed.permissions = existingPermissions
     fixedCodes.push('manifest_permission_range')
+  }
+  if (fixedNotificationRequired) {
+    parsed.permissions = existingPermissions
+    fixedCodes.push('manifest_permission_required')
   }
 
   if (report.stats.detectedScopes.length > 0) {
@@ -198,8 +298,8 @@ export function applyDeterministicManifestFixes(
       if (!declaredSet.has(scope)) {
         existing.push({
           scope,
-          required: true,
-          default_range: scope === 'person:read' ? 'all' : 'created_by_app',
+          required: scope === 'notification:send' ? false : true,
+          default_range: defaultMiniAppGrantRangeForScope(scope),
           reason: DEFAULT_PERMISSION_REASONS[scope] ?? `使用 ${scope} 能力`,
         })
         declaredSet.add(scope)
