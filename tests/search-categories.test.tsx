@@ -43,12 +43,14 @@ describe('Flutter search category presentation', () => {
     await act(async () => root.root.findByType('button').props.onClick())
     expect(open).toHaveBeenCalledOnce()
   })
-  it('preserves media activation after thumbnail failure and displays measured video duration', async () => {
+  it('preserves media activation after poster failure and displays formatted video duration without <video>', async () => {
     const open = vi.fn()
-    await render(<SearchMediaTile video url="/video" name="演示" onOpen={open} />)
-    await act(async () => root.root.findByType('video').props.onLoadedMetadata({ currentTarget: { duration: 3661 } }))
+    await render(<SearchMediaTile video url="/video" posterUrl="/poster.jpg" durationSec={3661} name="演示" onOpen={open} />)
+    expect(root.root.findAllByType('video')).toHaveLength(0)
     expect(JSON.stringify(root.toJSON())).toContain('01:01:01')
-    await act(async () => root.root.findByType('video').props.onError())
+    const posterImg = root.root.findAllByType('img').find(node => node.props.src === '/poster.jpg')!
+    await act(async () => posterImg.props.onError())
+    expect(root.root.findAllByProps({ 'data-search-video-placeholder': true })).toHaveLength(1)
     await act(async () => root.root.findByType('button').props.onClick())
     expect(open).toHaveBeenCalledOnce()
     expect(searchDuration(61.9)).toBe('01:01')
