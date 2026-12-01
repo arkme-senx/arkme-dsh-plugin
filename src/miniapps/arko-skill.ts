@@ -111,5 +111,5 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
      **「已准备好桌面端实时体验，请打开即我桌面端「市集 → 我的」，点击顶部「立即体验」快捷条或该小程序卡片上的「体验」按钮，即可在内置手机沙箱中确认权限、运行真实数据并展开底部「接口诊断」面板排查任何接口问题。」**
 
 ## Verification & Self-Heal Loop
-After every build, run \`npm run verify\` (\`verify-bundle\`). Fix every reported error code until \`ok: true\` before publishing via \`private\` push.
+After every build, run \`arkme_miniapp_audit\` (with \`auto_fix: true\`) — or \`npm run verify\` when offline — to check all 8 domains (mobile viewport/overflow/dark-mode contrast, Phase 2 native UI & old-host fallback, \`activity:write\` ledger, \`conversation:mount/state\` collaborative permissions & search payload, \`room:realtime\` authority/spectator guards, \`notification:send\` gesture-only rules, non-persistent storage, and AI budget error handling). Fix all \`error\` items and actionable mobile UX \`warning\` items until \`ok: true\` and zero horizontal overflow before publishing via \`private\` push.
 `

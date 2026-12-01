@@ -83,10 +83,13 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
    # 或零构建纯静态工程：--template zero-build
    \`\`\`
 2. **编写与构建**：完善源码后执行构建产出静态目录（含 \`manifest.json\`、\`index.html\`、\`icon.png\`、\`assets/*\`）。
-3. **本地静态体检与自愈（必跑直至 \`ok: true\`）**：
+3. **本地全维度自动体检与自愈（必跑直至 \`ok: true\` 且零竖屏横溢）**：
    \`\`\`bash
+   npx @senguoyun/jotmo-miniapp audit ./my-miniapp/dist --fix --json
+   # 纯离线/无浏览器环境可加 --static-only，或先跑快速静态核验：
    npx @senguoyun/jotmo-miniapp verify ./my-miniapp/dist --fix --json
    \`\`\`
+   - 覆盖 8 大体检域（原生手感/横溢/深浅色对比度、Phase 2 原生 UI 老宿主兼容、行为账本、对话挂载协同权限与搜索索引、多人实时房间权威席/旁观护栏、可选通知手势触发、禁 \`localStorage\` 持久化、AI 预算降级与 2.5s 白屏探针）；体验建议可通过 \`display\` 逃生舱或 \`/* arkme-audit-ignore: code */\` 显式豁免，绝不卡死高级自定义作品。
 4. **打包与私有发布（二选一）**：
    - **方式 1（已接即我 MCP \`https://openapi.jotmo.cc/mcp\`）**：
      1. 跑 \`npx @senguoyun/jotmo-miniapp pack ./my-miniapp/dist --json\` 取得 \`zip_path\`、\`artifact_size\`、\`artifact_sha256\`、\`manifest_sha256\`；

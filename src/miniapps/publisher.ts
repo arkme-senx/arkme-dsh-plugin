@@ -200,6 +200,7 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
     age_rating: manifest.age_rating ?? '4+',
     ...(manifest.display ? { display: manifest.display } : {}),
     ...(manifest.room ? { room: manifest.room } : {}),
+    ...(manifest.conversation ? { conversation: manifest.conversation } : {}),
     storage: {
       schema_version: manifest.storage?.schema_version ?? 1,
     },

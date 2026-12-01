@@ -1,5 +1,15 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面预览实时体验体检探针与深浅色主题切换)
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
+import {
+  MINIAPP_AUDIT_DARK_THEME,
+  MINIAPP_AUDIT_LIGHT_THEME,
+  buildDesktopAppShellBaselineCSS,
+  buildLiveDomAuditEvaluatorSource,
+  buildThemeVariablesCss,
+} from './audit-probe.js'
+import { auditMiniAppDirectory, type MiniAppAuditIssue } from './audit.js'
+export { buildDesktopAppShellBaselineCSS }
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序通知桥接、原生按需授权与 launchParams 注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：resolve-install 透传平台能力支持与待升级列表)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
@@ -107,6 +117,7 @@ export interface DesktopMiniAppSessionSummary {
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
   platformCapabilities?: MiniAppPlatformCapability[]
   pendingCapabilityUpgrades?: string[]
+  staticAuditIssues?: MiniAppAuditIssue[]
   launchParams?: Record<string, string>
   createdAt: number
 }
@@ -875,8 +886,110 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
   window.addEventListener('message', function (event) {
     if (event.source !== window.parent) return;
     var data = event.data;
-    if (!data || typeof data !== 'object' || data.__arkme_miniapp_bridge_res__ !== true || data.sessionId !== SESSION_ID) return;
-    if (data.reply) dispatch(data.reply);
+    if (!data || typeof data !== 'object' || data.sessionId !== SESSION_ID) return;
+    if (data.__arkme_miniapp_bridge_res__ === true) {
+      if (data.reply) dispatch(data.reply);
+      return;
+    }
+    if (data.__arkme_miniapp_audit_cmd__ === 'set_theme') {
+      var mode = data.themeMode === 'dark' ? 'dark' : 'light';
+      var tokens = mode === 'dark' ? ${JSON.stringify(MINIAPP_AUDIT_DARK_THEME)} : ${JSON.stringify(MINIAPP_AUDIT_LIGHT_THEME)};
+      try {
+        var rootStyle = document.documentElement && document.documentElement.style;
+        if (rootStyle) {
+          rootStyle.colorScheme = mode;
+          rootStyle.setProperty('--arkme-page', tokens.page);
+          rootStyle.setProperty('--arkme-surface', tokens.surface);
+          rootStyle.setProperty('--arkme-primary-text', tokens.primary_text);
+          rootStyle.setProperty('--arkme-secondary-text', tokens.secondary_text);
+          rootStyle.setProperty('--arkme-tertiary-text', tokens.tertiary_text);
+          rootStyle.setProperty('--arkme-chip', tokens.chip);
+          rootStyle.setProperty('--arkme-border', tokens.border);
+          rootStyle.setProperty('--arkme-accent', tokens.accent);
+        }
+      } catch (_) {}
+      dispatch({ v: 1, type: 'event', source: 'host', target: 'web', event: 'theme.changed', payload: tokens });
+      return;
+    }
+    if (data.__arkme_miniapp_audit_cmd__ === 'run') {
+      try {
+        var evaluator = ${buildLiveDomAuditEvaluatorSource()};
+        var snapshot = evaluator({
+          appName: typeof data.appName === 'string' ? data.appName : '',
+          themeMode: data.themeMode === 'dark' ? 'dark' : 'light',
+          highlightOverflow: data.highlightOverflow === true
+        });
+        notifyParent({
+          __arkme_miniapp_audit_result__: true,
+          sessionId: SESSION_ID,
+          requestId: data.requestId || 0,
+          snapshot: snapshot
+        });
+      } catch (err) {
+        notifyParent({
+          __arkme_miniapp_audit_event__: true,
+          sessionId: SESSION_ID,
+          kind: 'page_error',
+          detail: 'Live audit failed: ' + String(err && err.message ? err.message : err)
+        });
+      }
+      return;
+    }
+  });
+
+  window.addEventListener('error', function (ev) {
+    var msg = String((ev && ev.message) || 'Script error').slice(0, 240);
+    if (/localStorage|sessionStorage/i.test(msg) && /security|denied|access/i.test(msg)) {
+      notifyParent({
+        __arkme_miniapp_audit_event__: true,
+        sessionId: SESSION_ID,
+        kind: 'local_storage_write',
+        detail: msg
+      });
+    }
+    notifyParent({
+      __arkme_miniapp_audit_event__: true,
+      sessionId: SESSION_ID,
+      kind: 'page_error',
+      detail: msg
+    });
+  });
+  window.addEventListener('unhandledrejection', function (ev) {
+    var reason = ev && ev.reason;
+    var msg = reason && reason.message ? String(reason.message) : String(reason || 'Unhandled rejection');
+    notifyParent({
+      __arkme_miniapp_audit_event__: true,
+      sessionId: SESSION_ID,
+      kind: 'unhandled_rejection',
+      detail: msg.slice(0, 240)
+    });
+  });
+  window.addEventListener('securitypolicyviolation', function (ev) {
+    notifyParent({
+      __arkme_miniapp_audit_event__: true,
+      sessionId: SESSION_ID,
+      kind: 'csp_violation',
+      detail: String((ev.violatedDirective || 'csp') + ' -> ' + (ev.blockedURI || 'inline')).slice(0, 240)
+    });
+  });
+  ['localStorage', 'sessionStorage'].forEach(function (name) {
+    try {
+      var store = window[name];
+      if (!store || typeof store.setItem !== 'function') return;
+      var origSet = store.setItem.bind(store);
+      store.setItem = function (k, v) {
+        notifyParent({
+          __arkme_miniapp_audit_event__: true,
+          sessionId: SESSION_ID,
+          kind: 'local_storage_write',
+          detail: name + ':' + String(k).slice(0, 64)
+        });
+        return origSet(k, v);
+      };
+    } catch (_) {
+      // Under opaque sandbox iframe, accessing window.localStorage throws SecurityError;
+      // the window 'error' handler above maps Storage SecurityErrors into local_storage_write.
+    }
   });
 
   try {
@@ -1317,28 +1430,9 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
 })();`
 }
 
-export function buildDesktopAppShellBaselineCSS(display?: MiniAppDisplayDeclaration): string {
-  const layeredRules: string[] = [
-    ':where(html, body){-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;}',
-  ]
-  if (!display?.horizontal_scroll) {
-    layeredRules.push(':where(html, body){max-width:100%;overflow-x:hidden;overflow-x:clip;overscroll-behavior-x:none;}')
-  }
-  if (!display?.disable_selection && !display?.allow_selection) {
-    layeredRules.push(':where(html, body){-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;}:where(input, textarea, [contenteditable]:not([contenteditable="false"]), [data-selectable], .arkme-selectable){-webkit-user-select:text;user-select:text;-webkit-touch-callout:default;}')
-  }
-  if (!display?.allow_zoom) {
-    layeredRules.push(':where(input, textarea, select){font-size:16px;}')
-  }
-  let css = `@layer arkme-baseline{${layeredRules.join('')}}`
-  if (display?.disable_selection) {
-    css += 'html, body, *{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important;}input, textarea, [contenteditable]:not([contenteditable="false"]){-webkit-user-select:text !important;user-select:text !important;}'
-  }
-  return css
-}
-
-function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration): string {
-  const themeStyle = `<style data-arkme-theme="v1">:root{--arkme-page:${DEFAULT_THEME_TOKENS.page};--arkme-surface:${DEFAULT_THEME_TOKENS.surface};--arkme-primary-text:${DEFAULT_THEME_TOKENS.primary_text};--arkme-secondary-text:${DEFAULT_THEME_TOKENS.secondary_text};--arkme-tertiary-text:${DEFAULT_THEME_TOKENS.tertiary_text};--arkme-chip:${DEFAULT_THEME_TOKENS.chip};--arkme-border:${DEFAULT_THEME_TOKENS.border};--arkme-accent:${DEFAULT_THEME_TOKENS.accent};--arkme-corner-radius:${DEFAULT_THEME_TOKENS.corner_radius}px;--arkme-safe-top:0px;--arkme-safe-bottom:0px;--arkme-safe-left:0px;--arkme-safe-right:0px;--arkme-keyboard-height:0px;}${buildDesktopAppShellBaselineCSS(display)}</style>`
+function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration, themeMode: 'light' | 'dark' = 'light'): string {
+  const themeTokens = themeMode === 'dark' ? MINIAPP_AUDIT_DARK_THEME : MINIAPP_AUDIT_LIGHT_THEME
+  const themeStyle = `<style data-arkme-theme="v1">${buildThemeVariablesCss(themeTokens)}${buildDesktopAppShellBaselineCSS(display)}</style>`
   const bridgeTag = `<script src="./__arkme_desktop_mp_bridge__.js"></script>`
   const injection = `${themeStyle}${display?.ui_kit === 'arkme-v1' ? `<style data-arkme-ui="v1">${ARKME_UI_CSS}</style>` : ''}${bridgeTag}<script src="./__arkme_native_ui__.js"></script>`
   if (/<head\b[^>]*>/i.test(html)) {
@@ -1921,6 +2015,16 @@ export class ArkmeDesktopMiniAppRuntime {
       normalizedPermissions,
     )
 
+    let staticAuditIssues: MiniAppAuditIssue[] | undefined
+    try {
+      const staticAudit = await auditMiniAppDirectory(resolvedDir, { staticOnly: true })
+      if (staticAudit.issues.length > 0) {
+        staticAuditIssues = staticAudit.issues.slice(0, 24)
+      }
+    } catch {
+      // Non-fatal: local preview should never fail because static audit threw
+    }
+
     // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
     return this.registerSession(port, {
       sourceKind: 'local',
@@ -1942,6 +2046,7 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(eventSpecVersion === undefined ? {} : { eventSpecVersion }),
       ...(manifestMetricAgg === undefined ? {} : { manifestMetricAgg }),
       ...(userId > 0 ? { userId } : {}),
+      ...(staticAuditIssues ? { staticAuditIssues } : {}),
       ...(launchParams ? { launchParams } : {}),
       permissions: normalizedPermissions,
     })
@@ -3317,6 +3422,7 @@ export class ArkmeDesktopMiniAppRuntime {
       permissions: s.permissions,
       ...(s.platformCapabilities && s.platformCapabilities.length > 0 ? { platformCapabilities: s.platformCapabilities } : {}),
       ...(s.pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades: s.pendingCapabilityUpgrades } : {}),
+      ...(s.staticAuditIssues && s.staticAuditIssues.length > 0 ? { staticAuditIssues: s.staticAuditIssues } : {}),
       ...(s.launchParams ? { launchParams: s.launchParams } : {}),
       createdAt: s.createdAt,
     }
@@ -3437,7 +3543,8 @@ export class ArkmeDesktopMiniAppRuntime {
     ].join('; ')
 
     if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
-      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display)
+      const themeMode = parsedUrl.searchParams.get('theme') === 'dark' ? 'dark' : 'light'
+      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display, themeMode)
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Security-Policy': csp,
