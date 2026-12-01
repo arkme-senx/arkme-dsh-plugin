@@ -31,7 +31,7 @@ async function metadata(node: ReturnType<typeof videoNode>) {
 }
 
 describe('returning to a video message', () => {
-  it('paints the prior thumbnail before a returning video decodes and drops it on a failed read', async () => {
+  it('renders a static poster image without remounting <video> on return and drops it if poster fails', async () => {
     arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 })
     const canvas = { width: 0, height: 0, getContext: () => ({ drawImage: vi.fn() }), toDataURL: vi.fn(() => 'data:image/jpeg;base64,cached-frame') }
     vi.stubGlobal('document', { createElement: () => canvas })
@@ -46,10 +46,12 @@ describe('returning to a video message', () => {
     await mount(videoNode())
     const poster = view!.root.findByType('img')
     expect(poster.props.src).toBe('data:image/jpeg;base64,cached-frame')
+    expect(view!.root.findAllByType('video')).toHaveLength(0)
     expect(JSON.stringify(view!.toJSON())).toContain('00:12')
-    const returned = view!.root.findByType('video')
-    await act(async () => returned.props.onError({ currentTarget: videoNode() }))
+    await act(async () => poster.props.onError?.())
     expect(view!.root.findAllByType('img')).toHaveLength(0)
+    const fallbackVideo = view!.root.findByType('video')
+    await act(async () => fallbackVideo.props.onError({ currentTarget: videoNode() }))
     await act(async () => view!.unmount()); view = undefined
     await mount(videoNode())
     expect(view!.root.findAllByType('img')).toHaveLength(0)

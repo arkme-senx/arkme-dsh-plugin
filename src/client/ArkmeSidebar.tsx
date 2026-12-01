@@ -248,7 +248,7 @@ import {
 } from './ArkmeChatMemberActions.js'
 import { ArkmeLogin, type ArkmeLoginMode } from './ArkmeLogin.js'
 import { ArkmeMuteIcon } from './ArkmeMuteIcon.js'
-import { ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
+import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
 import { ArkmeMessagePreparingIndicator } from './ArkmeMessagePreparingIndicator.js'
 import { useMessagePreparing } from './use-message-preparing.js'
 import {
@@ -6297,11 +6297,19 @@ export function ArkmeSurface({
           await callArkme('self-roles.unbind', { expectedUserId: targetUserId, recordUid, roleId: roleAtSendStart.roleId })
         } catch { roleCleanupFailed = true }
       }
-      const failedItems = durableFileSendUncertain ? []
-        : messageMerge.fail(sendingSourceKey, recordUid, errorMessage(caught), !definitelyNotWritten, [])
-      if (sameTargetComposer()) setItems(current => durableFileSendUncertain
-        ? current.filter(item => item.itemUid !== recordUid)
-        : mergeItems(current, failedItems))
+      const restoreComposerDraft = sameTargetAccount() && !durableFileSendUncertain
+      if (definitelyNotWritten && restoreComposerDraft) {
+        // The draft is restored right back into the composer; remove the un-written optimistic bubble
+        // instead of leaving an un-retryable dead bubble above the composer.
+        messageMerge.forget(sendingSourceKey, [recordUid])
+        if (sameTargetComposer()) setItems(current => current.filter(item => item.itemUid !== recordUid))
+      } else {
+        const failedItems = durableFileSendUncertain ? []
+          : messageMerge.fail(sendingSourceKey, recordUid, errorMessage(caught), !definitelyNotWritten, [])
+        if (sameTargetComposer()) setItems(current => durableFileSendUncertain
+          ? current.filter(item => item.itemUid !== recordUid)
+          : mergeItems(current, failedItems))
+      }
       if (caught instanceof ArkmeClientError && caught.body.directMessageAdmission !== undefined) invalidateDirectMessageAdmission()
       if (sameTargetAccount()) {
         // restore() preserves any newer text entered after this send started.
@@ -7295,8 +7303,11 @@ export function ArkmeSurface({
         || (seenTextReceipts.current.scope === fileAdmissionScope && seenTextReceipts.current.ids.has(uid))) return []
       sendPlaceholders.set(uid, 'confirmed')
       const receipt = task.result
-      return live ? [{ ...live, itemUid: uid, status: receipt?.status ?? 1,
-        ...(receipt?.sequence === undefined ? {} : { sequence: receipt.sequence }) }] : []
+      if (!live) return []
+      const { auditStatus: _liveAuditStatus, ...liveBase } = live
+      return [{ ...liveBase, itemUid: uid, status: receipt?.status ?? 1,
+        ...(receipt?.auditStatus === undefined ? {} : { auditStatus: receipt.auditStatus }),
+        ...(receipt?.sequence === undefined ? {} : { sequence: receipt.sequence }) }]
     })
     const displayItems = [...remoteItems, ...extensionItems, ...taskItems].sort(compareTimelineMessages)
     const visible = hideSyncWindow ? [] : syncChanges?.size
@@ -9496,6 +9507,9 @@ export function ArkmeSurface({
                           const textSendStatus = sendFailure && <ArkmeSendTaskStatus label={tr('消息发送状态')} state={sendFailure.state} own={presentationIsMe}>
                             {sendFailure.state === 'uncertain' ? '发送结果待确认' : '发送失败'}：{sendFailure.message}
                           </ArkmeSendTaskStatus>
+                          const auditStatusNode = !sendingLabel && !sendFailure
+                            ? <ArkmeMessageAuditStatus source={source} item={item} own={presentationIsMe} />
+                            : null
                           const messageContentLine = isSharedRecordingCard
                             ? messageBubble
                             : <ArkmeMessageReadReceiptLine
@@ -9530,6 +9544,7 @@ export function ArkmeSurface({
                             {reactionMessageLine}
                             {fileSendStatus}
                             {textSendStatus}
+                            {auditStatusNode}
                             {topicBadge}
                           </>
                           return <div
@@ -9562,6 +9577,7 @@ export function ArkmeSurface({
                                 {reactionMessageLine}
                                 {fileSendStatus}
                                 {textSendStatus}
+                                {auditStatusNode}
                                 {topicBadge}
                               </div>
                             </div>

@@ -61,6 +61,10 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosu
     title: '发送通知',
     disclosure: '允许此小程序向「通知」对话发送提醒和系统推送（默认每日上限 12 条）；你可随时在小程序设置中关闭。',
   },
+  'activity:write': {
+    title: '记录应用内活动足迹',
+    disclosure: '允许此小程序记录你在其中的操作过程与结果（仅本人与私密 Arko 可见，可随时关闭或删除）',
+  },
   'media:pick': { title: '选择本地图片或短视频' },
   'media:camera': { title: '使用相机拍照或扫码' },
   'media:microphone': { title: '录制语音' },
@@ -91,7 +95,7 @@ function formatNextFireLabel(millis: number): string {
   })
 }
 
-function buildInitialSelectedGrants(
+export function buildInitialSelectedGrants(
   session: DesktopMiniAppSessionSummary,
 ): Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> {
   const grantedByScope = new Map(session.grantedPermissions.map((g) => [g.scope, g]))
@@ -99,8 +103,9 @@ function buildInitialSelectedGrants(
   for (const p of session.permissions) {
     const existing = grantedByScope.get(p.scope)
     const isNotification = p.scope === 'notification:send'
+    const isActivityWrite = p.scope === 'activity:write'
     const range: 'created_by_app' | 'topics' | 'all' =
-      isNotification || p.scope === 'person:read'
+      isNotification || isActivityWrite || p.scope === 'person:read'
         ? 'all'
         : existing !== undefined
           ? (existing.range === 'all'
@@ -110,7 +115,9 @@ function buildInitialSelectedGrants(
                 : 'created_by_app')
           : (p.default_range === 'all' ? 'all' : 'created_by_app')
     init[p.scope] = {
-      enabled: existing !== undefined ? true : (session.grantsConfirmed ? false : (isNotification ? false : p.required)),
+      enabled: session.grantsConfirmed
+        ? existing !== undefined
+        : (existing !== undefined ? true : (isActivityWrite ? true : (isNotification ? false : p.required))),
       range,
     }
   }
@@ -359,6 +366,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const toastTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
   const activeSessionIdRef = useRef<string>(session.sessionId)
+  const activeVisitIdRef = useRef<string>('')
   const bridgeGenRef = useRef<number>(0)
   const bridgeAbortRef = useRef<AbortController | null>(null)
   const rulesRequestSeqRef = useRef<number>(0)
@@ -411,11 +419,15 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   useEffect(() => {
     const sid = session.sessionId
     const visitId = createMiniAppVisitId(sid)
+    activeVisitIdRef.current = visitId
     const mountedAt = Date.now()
     const openPromise = Promise.resolve(
       callArkme('miniapps.desktop.visit-open', { sessionId: sid, visitId }),
     ).catch(() => undefined)
     return () => {
+      if (activeVisitIdRef.current === visitId) {
+        activeVisitIdRef.current = ''
+      }
       const durationMs = Math.max(0, Date.now() - mountedAt)
       void openPromise.finally(() => {
         void Promise.resolve(
@@ -520,6 +532,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     confirmationToken?: string,
   ) => {
     const callSessionId = activeSessionIdRef.current
+    const callVisitId = activeVisitIdRef.current
     const callGen = bridgeGenRef.current
     const signal = bridgeAbortRef.current?.signal
     try {
@@ -527,6 +540,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         'miniapps.desktop.bridge',
         {
           sessionId: callSessionId,
+          ...(callVisitId ? { visitId: callVisitId } : {}),
           envelope,
           ...(confirmationToken ? { confirmationToken } : {}),
         },
@@ -957,7 +971,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           }
           return {
             scope: p.scope,
-            range: p.scope === 'person:read' || p.scope === 'notification:send' || selectedRange === 'all' ? 'all' : 'created_by_app',
+            range: p.scope === 'person:read' || p.scope === 'notification:send' || p.scope === 'activity:write' || selectedRange === 'all' ? 'all' : 'created_by_app',
           }
         })
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
@@ -1191,14 +1205,19 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               })}
               {activeSession.permissions.some((p) => !p.required) && (
                 <div style={{ fontSize: 11, fontWeight: 600, color: arkmeTheme.caption, marginTop: 4 }}>
-                  {tr('可选权限（默认关闭，按需开启）')}
+                  {activeSession.permissions.some((p) => !p.required && p.scope === 'activity:write')
+                    ? tr('可选权限（可按需勾选，随时在设置中关闭）')
+                    : tr('可选权限（默认关闭，按需开启）')}
                 </div>
               )}
               {activeSession.permissions.filter((p) => !p.required).map((perm) => {
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
-                const state = selectedGrants[perm.scope] ?? { enabled: false, range: perm.scope === 'notification:send' ? 'all' as const : 'created_by_app' as const }
+                const state = selectedGrants[perm.scope] ?? {
+                  enabled: !activeSession.grantsConfirmed && perm.scope === 'activity:write',
+                  range: perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
+                }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
                 return (
                   <div key={perm.scope} style={styles.consentCard}>
@@ -1338,6 +1357,9 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                         </div>
                         {perm.reason && (
                           <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
+                        )}
+                        {info.disclosure && (
+                          <div style={{ fontSize: 11, color: arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                         )}
                       </div>
                     )

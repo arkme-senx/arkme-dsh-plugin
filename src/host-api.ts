@@ -3901,10 +3901,12 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
       }
       const sessionId = stringParam(params, 'sessionId').trim()
+      const visitId = stringParam(params, 'visitId').trim()
       const envelope = params.envelope && typeof params.envelope === 'object' ? params.envelope as Record<string, unknown> : {}
       const confirmationToken = stringParam(params, 'confirmationToken').trim()
       return await miniAppDesktopRuntime.handleBridgeCall({
         sessionId,
+        ...(visitId === '' ? {} : { visitId }),
         envelope,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),

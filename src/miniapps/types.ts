@@ -75,6 +75,7 @@ export type MiniAppPermissionScope =
   | 'room:session'
   | 'room:state'
   | 'notification:send'
+  | 'activity:write'
 
 export type MiniAppPermissionRange =
   | 'created_by_app'
@@ -103,6 +104,7 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'ai:media_gen',
   'pipeline:run',
   'notification:send',
+  'activity:write',
 ])
 
 const CHAT_READ_RANGES = new Set<MiniAppPermissionRange>([
@@ -256,6 +258,32 @@ export interface MiniAppPipelineDeclaration {
   [key: string]: unknown
 }
 
+export type MiniAppActivitySpecMode = 'semantic' | 'lifecycle_only'
+export type MiniAppActivityMetricAggMode = 'delta_sum' | 'count' | 'max' | 'last' | 'none'
+
+export interface MiniAppActivitySpecEntry {
+  kind: string
+  label: string
+  metrics?: string[]
+  metric_keys?: string[]
+}
+
+export interface MiniAppActivityActionSpecEntry {
+  kind: string
+  label: string
+  activity_kind?: string
+  metrics?: string[]
+  metric_keys?: string[]
+}
+
+export interface MiniAppActivitySpecDeclaration {
+  spec_version: 1
+  mode: MiniAppActivitySpecMode
+  activities?: MiniAppActivitySpecEntry[]
+  actions?: MiniAppActivityActionSpecEntry[]
+  metric_agg?: Record<string, MiniAppActivityMetricAggMode>
+}
+
 /**
  * Manifest for `arkme-miniapp` (format_version 1 or 2).
  * Deliberately omits `id`: authoritative `extension_id` is allocated by
@@ -278,6 +306,7 @@ export interface MiniAppManifestV0 {
   }
   room?: MiniAppRoomDecl
   permissions: MiniAppPermissionDeclaration[]
+  activity_spec?: MiniAppActivitySpecDeclaration
   ai?: MiniAppAIDeclaration
   pipelines?: MiniAppPipelineDeclaration[]
   allowed_external_urls: []

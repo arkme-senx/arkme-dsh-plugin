@@ -22,6 +22,7 @@ export interface ArkmeLocalFile {
   fileKind: 1 | 2 | 3 | 4
   imageDimensions?: ArkmeContentBlock['imageDimensions']
   inlinePhotoPreview?: string
+  durationSec?: number
   /** Set by the file owner. Missing on legacy files; never evidence of current remote access. */
   origin?: 'local' | 'received'
 }

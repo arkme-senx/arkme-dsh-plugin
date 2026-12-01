@@ -3807,6 +3807,60 @@ describe('conversation send directory projection', () => {
     expect(taskReads).toHaveLength(reads)
   })
 
+  it.each([
+    { auditStatus: 1, expectedState: 'pending', expectedText: '已发送，待审核' },
+    { auditStatus: 3, expectedState: 'rejected', expectedText: '审核未通过，仅自己可见' },
+  ])('propagates durable text receipt auditStatus=$auditStatus into confirmed bubble, blocks read receipts, and clears on omitted authoritative pass', async ({ auditStatus, expectedState, expectedText }) => {
+    activeSource = group
+    arkmeChatDirectory.publish([group])
+    arkmeUi.selectSource(group)
+    const base = mocks.callArkme.getMockImplementation()!
+    const existing: ArkmeTimelineItem = { itemUid: 'existing', sequence: 8, sendAtMillis: 8,
+      senderName: '成员', isMe: false, status: 1, title: '', textContent: '原有消息' }
+    let task: import('../src/file-transfer-contract.js').ArkmeFileSendTask | undefined
+    let authoritativePassed = false
+    const receiptQueries: unknown[] = []
+    mocks.callArkme.mockImplementation(async (op, params, signal) => {
+      if (op === 'source.timeline') {
+        const rows = authoritativePassed
+          ? [existing, { itemUid: 'record-new', sequence: 9, sendAtMillis: 48, senderName: '我', isMe: true, status: 1, title: '', textContent: '待审聊天文字', timelineEventId: 'ev:relation-new', timelineOrderTie: 'relation-new', messageActionRef: 'act:relation-new' }]
+          : [existing]
+        return unifiedFixture(group, rows)
+      }
+      if (op === 'files.capabilities') return { version: 1, textMessagesVersion: 1 }
+      if (op === 'files.send.tasks') return task ? [task] : []
+      if (op === 'files.send') {
+        task = { taskRef: 'accepted-audit-task', sourceRef: group.sourceRef, recordUid: params.recordUid,
+          relationUid: params.relationUid, content: {}, fileRefs: [], files: [], createdAtMillis: 48, state: 'sent',
+          result: { sourceRef: group.sourceRef, itemUid: params.recordUid, status: 1, auditStatus, sequence: 9, localState: 'synced' } }
+        return task
+      }
+      if (op === 'source.read-receipts.summary-list') {
+        receiptQueries.push(params)
+        return { sourceRef: group.sourceRef, conversationKind: 'group_chat', items: [] }
+      }
+      return base(op, params, signal)
+    })
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+    await act(async () => { arkmeComposerDraftStore.setText(arkmeSourceComposerDraftKey(42, group)!, '待审聊天文字') })
+    await act(async () => renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick())
+
+    const auditNode = renderer!.root.findByProps({ 'data-arkme-message-audit-status': expectedState })
+    expect(auditNode.props.children).toBe(expectedText)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-read-receipt-indicator': 'unread' })).toHaveLength(0)
+    expect(JSON.stringify(receiptQueries)).not.toContain('record-new')
+
+    // Authoritative timeline delta arrives after audit pass (omits audit_status)
+    authoritativePassed = true
+    const passedItem: ArkmeTimelineItem = {
+      itemUid: 'record-new', sequence: 9, sendAtMillis: 48, senderName: '我', isMe: true,
+      status: 1, title: '', textContent: '待审聊天文字',
+      timelineEventId: 'ev:relation-new', timelineOrderTie: 'relation-new', messageActionRef: 'act:relation-new',
+    }
+    await act(async () => { arkmeChatTimelineDelta.publish([{ source: { ...group, latestSequence: 9 }, items: [passedItem] }]) })
+    expect(renderer!.root.findAllByProps({ 'aria-label': '消息审核状态' })).toHaveLength(0)
+  })
+
   it('queues a self note and retries its original task from the pending bubble', async () => {
     activeSource = sendToSelf
     arkmeUi.selectSource(sendToSelf)
