@@ -691,6 +691,476 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     const notifCheckbox = document.querySelector<HTMLInputElement>('[data-miniapp-optional-scope="notification:send"]')!
     expect(actCheckbox.checked).toBe(true)
     expect(notifCheckbox.checked).toBe(false)
+
+    // Upgrade from pre-Wave-A (previouslyDeclaredScopes lacks activity:write): newly introduced activity:write defaults ON!
+    const upgradedFromPreWaveA = buildInitialSelectedGrants({
+      ...baseSession,
+      grantsConfirmed: false,
+      grantedPermissions: [],
+      previouslyDeclaredScopes: ['storage:private'],
+    })
+    expect(upgradedFromPreWaveA['activity:write']).toEqual({ enabled: true, range: 'all' })
+
+    // Upgrade from Wave-A where user PREVIOUSLY saw and explicitly DECLINED activity:write: MUST stay OFF!
+    const upgradedPreservingDeclineSession: DesktopMiniAppSessionSummary = {
+      ...baseSession,
+      version: '1.0.2',
+      grantsConfirmed: false,
+      grantedPermissions: [],
+      previouslyDeclaredScopes: ['storage:private', 'activity:write'],
+    }
+    const upgradedPreservingDecline = buildInitialSelectedGrants(upgradedPreservingDeclineSession)
+    expect(upgradedPreservingDecline['activity:write']).toEqual({ enabled: false, range: 'all' })
+
+    act(() => {
+      root.render(React.createElement(ArkmeMiniAppPlayerModal, {
+        session: upgradedPreservingDeclineSession,
+        onClose: () => {},
+      }))
+    })
+    const declinedCheckbox = document.querySelector<HTMLInputElement>('[data-miniapp-optional-scope="activity:write"]')!
+    expect(declinedCheckbox.checked).toBe(false)
+  })
+
+  it('persists declaredScopes across upgrades so newly added activity:write defaults ON while prior decline stays OFF', async () => {
+    const appDir = makeTempDir('runtime-upgrade-consent-app-')
+    const cacheDir = makeTempDir('runtime-upgrade-consent-cache-')
+    const extId = 'mp-20261201000000000000000000000001'
+    const writeManifest = (version: string, permissions: Array<Record<string, unknown>>) => {
+      writeFileSync(path.join(appDir, 'index.html'), `<!doctype html><html><body>v${version}</body></html>`, 'utf8')
+      writeFileSync(
+        path.join(appDir, 'manifest.json'),
+        JSON.stringify({
+          format_version: 2,
+          name: '升级授权测试',
+          description: '验证升级时 activity:write 默认勾选与拒授继承',
+          version,
+          entry: 'index.html',
+          permissions,
+        }),
+        'utf8',
+      )
+    }
+
+    const makeRuntime = () => {
+      const rt = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 5001,
+        webPort: 34567,
+        cacheDirectory: cacheDir,
+      })
+      activeRuntimes.push(rt)
+      return rt
+    }
+
+    // 1. User installs pre-Wave-A v1.0.0 declaring only storage:private and confirms.
+    writeManifest('1.0.0', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '保存本地状态' },
+    ])
+    const rt1 = makeRuntime()
+    const s1 = await rt1.openLocal({ distDir: appDir, extensionId: extId })
+    await rt1.confirmGrants({
+      sessionId: s1.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+
+    // 2. Author upgrades to Wave-A v1.0.1 adding optional activity:write -> restart runtime from grants-v1.json
+    writeManifest('1.0.1', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '保存本地状态' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '记录使用足迹' },
+    ])
+    const rt2 = makeRuntime()
+    const s2 = await rt2.openLocal({ distDir: appDir, extensionId: extId })
+    expect(s2.grantsConfirmed).toBe(false)
+    expect(s2.previouslyDeclaredScopes).toEqual(['storage:private'])
+    expect(buildInitialSelectedGrants(s2)['activity:write']).toEqual({ enabled: true, range: 'all' })
+
+    // 3. User explicitly declines activity:write on v1.0.1 (only grants storage:private).
+    await rt2.confirmGrants({
+      sessionId: s2.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+
+    // 4. Author ships v1.0.2 still declaring activity:write -> restarted runtime MUST keep activity:write OFF!
+    writeManifest('1.0.2', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '保存本地状态' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '记录使用足迹' },
+    ])
+    const rt3 = makeRuntime()
+    const s3 = await rt3.openLocal({ distDir: appDir, extensionId: extId })
+    expect(s3.grantsConfirmed).toBe(false)
+    expect(s3.previouslyDeclaredScopes).toEqual(['storage:private', 'activity:write'])
+    expect(s3.grantedPermissions.some((g) => g.scope === 'activity:write')).toBe(false)
+    expect(buildInitialSelectedGrants(s3)['activity:write']).toEqual({ enabled: false, range: 'all' })
+
+    // 5. If user later opts IN on v1.0.2 and upgrades to v1.0.3 -> stays ON!
+    await rt3.confirmGrants({
+      sessionId: s3.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'activity:write', range: 'all' },
+      ],
+    })
+    writeManifest('1.0.3', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '保存本地状态' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '记录使用足迹' },
+    ])
+    const rt4 = makeRuntime()
+    const s4 = await rt4.openLocal({ distDir: appDir, extensionId: extId })
+    expect(s4.grantsConfirmed).toBe(false)
+    expect(buildInitialSelectedGrants(s4)['activity:write']).toEqual({ enabled: true, range: 'all' })
+  })
+
+  it('Codex R1-F1/F2: legacy grants-v1.json without declaredScopes fails closed when history is unknown, recovers from cache or exact reopen, and syncs sibling sessions on decline', async () => {
+    const appDir = makeTempDir('runtime-legacy-consent-app-')
+    const cacheDir = makeTempDir('runtime-legacy-consent-cache-')
+    const extId = 'mp-20261201000000000000000000000002'
+    const installationId = `dsh-preview-5001-${extId}`
+    const writeManifest = (version: string, permissions: Array<Record<string, unknown>>) => {
+      writeFileSync(path.join(appDir, 'index.html'), `<!doctype html><html><body>legacy-v${version}</body></html>`, 'utf8')
+      writeFileSync(
+        path.join(appDir, 'manifest.json'),
+        JSON.stringify({
+          format_version: 2,
+          name: '旧记录迁移测试',
+          description: '验证旧 grants-v1.json 无 declaredScopes 与双会话同步',
+          version,
+          entry: 'index.html',
+          permissions,
+        }),
+        'utf8',
+      )
+    }
+
+    const makeRuntime = () => {
+      const rt = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 5001,
+        webPort: 34567,
+        cacheDirectory: cacheDir,
+      })
+      activeRuntimes.push(rt)
+      return rt
+    }
+
+    // A. Legacy grants-v1.json (written before declaredScopes existed) with NO cached old manifest -> fail-closed OFF!
+    const oldSha = 'a'.repeat(64)
+    writeFileSync(
+      path.join(cacheDir, 'grants-v1.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        entries: {
+          [installationId]: {
+            installationId,
+            extensionId: extId,
+            version: '1.0.0',
+            webSha256: oldSha,
+            grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+            updatedAt: Date.now() - 1000,
+          },
+        },
+      }),
+      'utf8',
+    )
+    writeManifest('1.0.1', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '保存本地状态' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '记录使用足迹' },
+    ])
+    const rtUnknown = makeRuntime()
+    const sUnknown = await rtUnknown.openLocal({ distDir: appDir, extensionId: extId })
+    expect(sUnknown.grantsConfirmed).toBe(false)
+    expect(sUnknown.priorDeclaredScopesUnknown).toBe(true)
+    expect(buildInitialSelectedGrants(sUnknown)['activity:write']).toEqual({ enabled: false, range: 'all' })
+
+    // B. Legacy grants-v1.json WITH cached old manifest lacking activity:write -> recovers history & defaults ON!
+    const oldCachePkgDir = path.join(cacheDir, `${extId}-1.0.0-${oldSha.slice(0, 12)}`)
+    mkdirSync(oldCachePkgDir, { recursive: true })
+    writeFileSync(
+      path.join(oldCachePkgDir, 'manifest.json'),
+      JSON.stringify({
+        format_version: 2,
+        name: '旧记录迁移测试',
+        version: '1.0.0',
+        entry: 'index.html',
+        permissions: [{ scope: 'storage:private', required: true, default_range: 'created_by_app' }],
+      }),
+      'utf8',
+    )
+    const rtRecovered = makeRuntime()
+    const sRecovered = await rtRecovered.openLocal({ distDir: appDir, extensionId: extId })
+    expect(sRecovered.priorDeclaredScopesUnknown).toBeUndefined()
+    expect(sRecovered.previouslyDeclaredScopes).toEqual(['storage:private'])
+    expect(buildInitialSelectedGrants(sRecovered)['activity:write']).toEqual({ enabled: true, range: 'all' })
+
+    // C. Dual unconfirmed sibling sessions (F2): declining activity:write in A immediately syncs B!
+    const siblingA = await rtRecovered.openLocal({ distDir: appDir, extensionId: extId })
+    const siblingB = await rtRecovered.openLocal({ distDir: appDir, extensionId: extId })
+    expect(siblingA.grantsConfirmed).toBe(false)
+    expect(siblingB.grantsConfirmed).toBe(false)
+
+    await rtRecovered.confirmGrants({
+      sessionId: siblingA.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+    const latestAfterDecline = rtRecovered.getLatestSession()
+    expect(latestAfterDecline?.sessionId).toBe(siblingB.sessionId)
+    expect(latestAfterDecline?.grantsConfirmed).toBe(true)
+    expect(latestAfterDecline?.previouslyDeclaredScopes).toEqual(['storage:private', 'activity:write'])
+    expect(buildInitialSelectedGrants(latestAfterDecline!)['activity:write']).toEqual({ enabled: false, range: 'all' })
+  })
+
+  it('Codex R2-F1/F2/F3: strips stale candidate activity:write on cross-version sibling, preserves declined history across remove+readd, and refuses false confirmation when local manifest permissions diverge', async () => {
+    const appDirA = makeTempDir('runtime-r2-app-a-')
+    const appDirB = makeTempDir('runtime-r2-app-b-')
+    const cacheDir = makeTempDir('runtime-r2-cache-')
+    const extId = 'mp-20261201000000000000000000000003'
+    const writeApp = (dir: string, version: string, html: string, permissions: Array<Record<string, unknown>>) => {
+      writeFileSync(path.join(dir, 'index.html'), html, 'utf8')
+      writeFileSync(
+        path.join(dir, 'manifest.json'),
+        JSON.stringify({
+          format_version: 2,
+          name: 'R2 回归测试',
+          description: '验证跨版本兄弟会话、移除再加权与本地 manifest 变化',
+          version,
+          entry: 'index.html',
+          permissions,
+        }),
+        'utf8',
+      )
+    }
+
+    const makeRuntime = () => {
+      const rt = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 5001,
+        webPort: 34567,
+        cacheDirectory: cacheDir,
+      })
+      activeRuntimes.push(rt)
+      return rt
+    }
+
+    // F1: Fresh install opens v1.0.0 (A) and v1.0.1 (B) simultaneously -> both start with unconfirmed default activity:write
+    writeApp(appDirA, '1.0.0', '<!doctype html><html><body>v1.0.0</body></html>', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '足迹' },
+    ])
+    writeApp(appDirB, '1.0.1', '<!doctype html><html><body>v1.0.1</body></html>', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '足迹' },
+    ])
+    const rt = makeRuntime()
+    const sessA = await rt.openLocal({ distDir: appDirA, extensionId: extId })
+    const sessB = await rt.openLocal({ distDir: appDirB, extensionId: extId })
+    expect(sessA.grantedPermissions).toEqual([{ scope: 'activity:write', range: 'all' }])
+    expect(sessB.grantedPermissions).toEqual([{ scope: 'activity:write', range: 'all' }])
+
+    // User declines activity:write on A -> B must stay unconfirmed (different version) AND strip stale activity:write!
+    await rt.confirmGrants({
+      sessionId: sessA.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+    const latestB = rt.getLatestSession()
+    expect(latestB?.sessionId).toBe(sessB.sessionId)
+    expect(latestB?.grantsConfirmed).toBe(false)
+    expect(latestB?.grantedPermissions.some((g) => g.scope === 'activity:write')).toBe(false)
+    expect(buildInitialSelectedGrants(latestB!)['activity:write']).toEqual({ enabled: false, range: 'all' })
+
+    // F2: v2.0.0 removes activity:write and confirms; v3.0.0 re-adds activity:write -> MUST remain OFF!
+    writeApp(appDirA, '2.0.0', '<!doctype html><html><body>v2.0.0</body></html>', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+    ])
+    const sV2 = await rt.openLocal({ distDir: appDirA, extensionId: extId })
+    await rt.confirmGrants({
+      sessionId: sV2.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+    writeApp(appDirA, '3.0.0', '<!doctype html><html><body>v3.0.0</body></html>', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '足迹' },
+    ])
+    const rtReload = makeRuntime()
+    const sV3 = await rtReload.openLocal({ distDir: appDirA, extensionId: extId })
+    expect(sV3.previouslyDeclaredScopes).toContain('activity:write')
+    expect(buildInitialSelectedGrants(sV3)['activity:write']).toEqual({ enabled: false, range: 'all' })
+
+    // F3: Same entry HTML & version, but local manifest adds required record:write in dir B -> confirming A MUST NOT mark B confirmed!
+    const sharedHtml = '<!doctype html><html><body>same-entry</body></html>'
+    writeApp(appDirA, '4.0.0', sharedHtml, [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+    ])
+    writeApp(appDirB, '4.0.0', sharedHtml, [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+      { scope: 'record:write', required: true, default_range: 'created_by_app', reason: '写入快记' },
+    ])
+    const localA = await rtReload.openLocal({ distDir: appDirA, extensionId: extId })
+    const localB = await rtReload.openLocal({ distDir: appDirB, extensionId: extId })
+    await rtReload.confirmGrants({
+      sessionId: localA.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+    const refreshedB = rtReload.getLatestSession()
+    expect(refreshedB?.sessionId).toBe(localB.sessionId)
+    expect(refreshedB?.grantsConfirmed).toBe(false)
+  })
+
+  it('Codex R3-F1/F2: propagates activity:write revocation to confirmed sibling with different permissions, and preserves incomplete legacy history across intermediate removal', async () => {
+    const appDirA = makeTempDir('runtime-r3-app-a-')
+    const appDirB = makeTempDir('runtime-r3-app-b-')
+    const cacheDir = makeTempDir('runtime-r3-cache-')
+    const extId = 'mp-20261201000000000000000000000004'
+    const installationId = `dsh-preview-5001-${extId}`
+    const writeApp = (dir: string, version: string, html: string, permissions: Array<Record<string, unknown>>) => {
+      writeFileSync(path.join(dir, 'index.html'), html, 'utf8')
+      writeFileSync(
+        path.join(dir, 'manifest.json'),
+        JSON.stringify({
+          format_version: 2,
+          name: 'R3 回归测试',
+          description: '验证不同权限契约兄弟撤权与旧记录跨中间版本保持未知',
+          version,
+          entry: 'index.html',
+          permissions,
+        }),
+        'utf8',
+      )
+    }
+
+    const makeRuntime = () => {
+      const rt = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 5001,
+        webPort: 34567,
+        cacheDirectory: cacheDir,
+      })
+      activeRuntimes.push(rt)
+      return rt
+    }
+
+    // F1: Confirmed siblings A and B with same entry/version but B declares extra optional record:read.
+    // Revoking activity:write in A MUST immediately revoke activity:write on B as well!
+    const sharedHtml = '<!doctype html><html><body>r3-shared</body></html>'
+    writeApp(appDirA, '1.0.0', sharedHtml, [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '足迹' },
+    ])
+    writeApp(appDirB, '1.0.0', sharedHtml, [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '足迹' },
+      { scope: 'record:read', required: false, default_range: 'created_by_app', reason: '读快记' },
+    ])
+    const rt = makeRuntime()
+    const sA = await rt.openLocal({ distDir: appDirA, extensionId: extId })
+    const sB = await rt.openLocal({ distDir: appDirB, extensionId: extId })
+    await rt.confirmGrants({
+      sessionId: sA.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'activity:write', range: 'all' },
+      ],
+    })
+    await rt.confirmGrants({
+      sessionId: sB.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'activity:write', range: 'all' },
+      ],
+    })
+    // Now revoke activity:write in A -> B must immediately lose activity:write!
+    await rt.confirmGrants({
+      sessionId: sA.sessionId,
+      toggle: { scope: 'activity:write', enabled: false },
+    })
+    const capsB = await rt.handleBridgeCall({
+      sessionId: sB.sessionId,
+      envelope: { v: 1, type: 'request', id: 'caps-b', source: 'web', target: 'host', method: 'mp.activity.capabilities', params: {} },
+    })
+    expect((capsB.reply?.result as { data?: { granted?: boolean } }).data?.granted).toBe(false)
+
+    // F2: Legacy grants-v1.json (no declaredScopes, no cached manifest) -> v2 removes activity:write & confirms -> v3 re-adds activity:write -> MUST remain OFF!
+    const cacheDir2 = makeTempDir('runtime-r3-cache2-')
+    const extId2 = 'mp-20261201000000000000000000000005'
+    const inst2 = `dsh-preview-5001-${extId2}`
+    writeFileSync(
+      path.join(cacheDir2, 'grants-v1.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        entries: {
+          [inst2]: {
+            installationId: inst2,
+            extensionId: extId2,
+            version: '1.0.0',
+            webSha256: 'b'.repeat(64),
+            grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+            updatedAt: Date.now() - 1000,
+          },
+        },
+      }),
+      'utf8',
+    )
+    const makeRuntime2 = () => {
+      const r = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: vi.fn(async () => ({ ok: true }) as never),
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 5001,
+        webPort: 34567,
+        cacheDirectory: cacheDir2,
+      })
+      activeRuntimes.push(r)
+      return r
+    }
+    writeApp(appDirA, '2.0.0', '<!doctype html><html><body>r3-v2</body></html>', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+    ])
+    const rt2 = makeRuntime2()
+    const sV2 = await rt2.openLocal({ distDir: appDirA, extensionId: extId2 })
+    expect(sV2.priorDeclaredScopesUnknown).toBe(true)
+    await rt2.confirmGrants({
+      sessionId: sV2.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+    writeApp(appDirA, '3.0.0', '<!doctype html><html><body>r3-v3</body></html>', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+      { scope: 'activity:write', required: false, default_range: 'all', reason: '足迹' },
+    ])
+    const rt3 = makeRuntime2()
+    const sV3 = await rt3.openLocal({ distDir: appDirA, extensionId: extId2 })
+    expect(sV3.priorDeclaredScopesUnknown).toBe(true)
+    expect(buildInitialSelectedGrants(sV3)['activity:write']).toEqual({ enabled: false, range: 'all' })
+
+    // R4-F1: Confirmed sibling B has required record:write; confirming A without record:write drops B's
+    // required scope and MUST flip B.grantsConfirmed to false so UI re-prompts instead of failing silently!
+    const extId3 = 'mp-20261201000000000000000000000006'
+    writeApp(appDirA, '1.0.0', '<!doctype html><html><body>r4-a</body></html>', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+    ])
+    writeApp(appDirB, '1.1.0', '<!doctype html><html><body>r4-b</body></html>', [
+      { scope: 'storage:private', required: true, default_range: 'created_by_app', reason: '存储' },
+      { scope: 'record:write', required: true, default_range: 'created_by_app', reason: '写入快记' },
+    ])
+    const rt4 = makeRuntime2()
+    const r4A = await rt4.openLocal({ distDir: appDirA, extensionId: extId3 })
+    const r4B = await rt4.openLocal({ distDir: appDirB, extensionId: extId3 })
+    await rt4.confirmGrants({
+      sessionId: r4B.sessionId,
+      grants: [
+        { scope: 'storage:private', range: 'created_by_app' },
+        { scope: 'record:write', range: 'created_by_app' },
+      ],
+    })
+    expect(rt4.getLatestSession()?.grantsConfirmed).toBe(true)
+    await rt4.confirmGrants({
+      sessionId: r4A.sessionId,
+      grants: [{ scope: 'storage:private', range: 'created_by_app' }],
+    })
+    const bAfterDrop = rt4.getLatestSession()
+    expect(bAfterDrop?.sessionId).toBe(r4B.sessionId)
+    expect(bAfterDrop?.grantsConfirmed).toBe(false)
   })
 
   it('Codex R1-F3: mp.activity.capabilities refreshes stale paused policy and resumes recording', async () => {

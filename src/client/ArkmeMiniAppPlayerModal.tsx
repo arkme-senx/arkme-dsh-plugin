@@ -96,10 +96,20 @@ function formatNextFireLabel(millis: number): string {
   })
 }
 
+function isActivityWriteDefaultEnabled(session: DesktopMiniAppSessionSummary): boolean {
+  if (session.grantsConfirmed) return false
+  if (session.priorDeclaredScopesUnknown) return false
+  if (session.previouslyDeclaredScopes !== undefined && session.previouslyDeclaredScopes.includes('activity:write')) {
+    return false
+  }
+  return true
+}
+
 export function buildInitialSelectedGrants(
   session: DesktopMiniAppSessionSummary,
 ): Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> {
   const grantedByScope = new Map(session.grantedPermissions.map((g) => [g.scope, g]))
+  const activityWriteDefaultOn = isActivityWriteDefaultEnabled(session)
   const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> = {}
   for (const p of session.permissions) {
     const existing = grantedByScope.get(p.scope)
@@ -118,7 +128,7 @@ export function buildInitialSelectedGrants(
     init[p.scope] = {
       enabled: session.grantsConfirmed
         ? existing !== undefined
-        : (existing !== undefined ? true : (isActivityWrite ? true : (isNotification ? false : p.required))),
+        : (existing !== undefined ? true : (isActivityWrite ? activityWriteDefaultOn : (isNotification ? false : p.required))),
       range,
     }
   }
@@ -1208,6 +1218,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               {activeSession.permissions.some((p) => !p.required) && (
                 <div style={{ fontSize: 11, fontWeight: 600, color: arkmeTheme.caption, marginTop: 4 }}>
                   {activeSession.permissions.some((p) => !p.required && p.scope === 'activity:write')
+                    && (isActivityWriteDefaultEnabled(activeSession) || activeSession.grantedPermissions.some((g) => g.scope === 'activity:write'))
                     ? tr('可选权限（可按需勾选，随时在设置中关闭）')
                     : tr('可选权限（默认关闭，按需开启）')}
                 </div>
@@ -1217,7 +1228,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const state = selectedGrants[perm.scope] ?? {
-                  enabled: !activeSession.grantsConfirmed && perm.scope === 'activity:write',
+                  enabled: existingGrant !== undefined || (perm.scope === 'activity:write' && isActivityWriteDefaultEnabled(activeSession)),
                   range: perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
                 }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
