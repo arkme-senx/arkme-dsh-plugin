@@ -5011,11 +5011,13 @@ nextPublic = next
         const sequence = numberValue(data.seq ?? data.sequence)
         if (!targetSource.groupDelegation) this.realtime.scheduleChatSessionProjection(targetSource.ownerRef, sequence)
         const representation = await new GroupRepresentationCodec(this.runtime).snapshot(data.representation,session.userId)
+        const auditStatus = data.audit_status === undefined || data.audit_status === null ? undefined : numberValue(data.audit_status)
         return {
           ...(representation === undefined ? {} : { representation }),
           sourceRef: targetSourceRef,
           itemUid: stringValue(data.record_uid).trim() || recordUid,
-          status: numberValue(data.audit_status ?? data.status) || 1,
+          status: 1,
+          ...(auditStatus === undefined ? {} : { auditStatus }),
           ...(sequence > 0 ? { sequence } : {}),
           localState: 'synced',
         }
@@ -5599,11 +5601,13 @@ nextPublic = next
         },
       )
       const sequence = numberValue(result.seq)
+      const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
       if (!source.groupDelegation) this.realtime.scheduleChatSessionProjection(chatSessionUid, sequence)
       return await this.withConfirmedSendReferences({
         sourceRef,
         itemUid: stringValue(result.record_uid).trim() || recordUid,
-        status: numberValue(result.audit_status),
+        status: 1,
+        ...(auditStatus === undefined ? {} : { auditStatus }),
         sequence,
         localState: 'synced',
       }, session, {
@@ -5830,11 +5834,13 @@ nextPublic = next
         { trackWriteOutcome: true },
       )
       const sequence = numberValue(result.seq)
+      const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
       if (!source.groupDelegation) this.realtime.scheduleChatSessionProjection(source.ownerRef, sequence)
       return await this.withConfirmedSendReferences({
         sourceRef,
         itemUid: stringValue(result.record_uid).trim() || recordUid,
-        status: numberValue(result.audit_status ?? result.status),
+        status: 1,
+        ...(auditStatus === undefined ? {} : { auditStatus }),
         sequence,
         localState: 'synced',
       }, session, {
@@ -6036,10 +6042,12 @@ nextPublic = next
       }, session, options.signal,
     )
     const representation = await new GroupRepresentationCodec(this.runtime).snapshot(result.representation, session.userId)
+    const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
     return {
       sourceRef,
       itemUid: stringValue(result.record_uid).trim() || recordUid,
-      status: numberValue(result.audit_status ?? result.status),
+      status: 1,
+      ...(auditStatus === undefined ? {} : { auditStatus }),
       sequence: numberValue(result.seq),
       localState: 'synced',
       ...(representation === undefined ? {} : { representation }),
@@ -6103,10 +6111,12 @@ nextPublic = next
       }, session, signal,
     )
     const representation = await new GroupRepresentationCodec(this.runtime).snapshot(result.representation, session.userId)
+    const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
     return {
       sourceRef: input.sourceRef,
       itemUid: stringValue(result.record_uid).trim() || recordUid,
-      status: numberValue(result.audit_status ?? result.status),
+      status: 1,
+      ...(auditStatus === undefined ? {} : { auditStatus }),
       sequence: numberValue(result.seq),
       localState: 'synced',
       ...(representation === undefined ? {} : { representation }),
@@ -6139,7 +6149,8 @@ nextPublic = next
     const actual=objectValue(result.representation)
     if(expected?Object.entries(expected).some(([key,value])=>actual[key]!==value):result.representation!==undefined&&result.representation!==null)throw new ArkmePluginError('team-identity-receipt-conflict','该发送标识已接受另一身份，请核对原消息',false,409)
     const representation=await new GroupRepresentationCodec(this.runtime).snapshot(result.representation,session.userId)
-    return {sourceRef:input.sourceRef,itemUid:input.recordUid,status:numberValue(result.audit_status),sequence:numberValue(result.seq),localState:'synced',...(representation===undefined?{}:{representation})}
+    const auditStatus=result.audit_status===undefined||result.audit_status===null?undefined:numberValue(result.audit_status)
+    return {sourceRef:input.sourceRef,itemUid:input.recordUid,status:1,...(auditStatus===undefined?{}:{auditStatus}),sequence:numberValue(result.seq),localState:'synced',...(representation===undefined?{}:{representation})}
   }
   async confirmLongArticlePublication(sourceRef: string, input: import('../types.js').ArkmeLongArticlePublishInput, userId: number, signal?: AbortSignal): Promise<ArkmeSourceSendResult> {
     const session = await this.runtime.requireSession()
@@ -6212,6 +6223,7 @@ nextPublic = next
       ...this.record.recordTimelineItemFromRaw({ record_core: core }, session.userId), contentBlocks,
       ...(data.message_actions_v2 === true ? { messageActionsV2: true } : {}),
       ...(representation ? { representation } : {}),
+      ...(relation.audit_status === undefined || relation.audit_status === null ? {} : { auditStatus: numberValue(relation.audit_status) }),
       senderName: stringValue(relation.display_name_snapshot)||reference.senderName, isMe: reference.senderUserId === session.userId,
       recordOwnerUserId: reference.recordOwnerUserId,
       messageActionRef: this.sealMessageActionRef(this.messageActionRefPayload({ ...reference,
@@ -6674,6 +6686,7 @@ nextPublic = next
           textFormat: arkmeRecordTextFormat(payload),
           ...(conversationPreview === '' ? {} : { conversationPreview }),
           status: numberValue(record.status),
+          ...(relation.audit_status === undefined || relation.audit_status === null ? {} : { auditStatus: numberValue(relation.audit_status) }),
           sequence: numberValue(relation.seq),
           ...(numberValue(record.version ?? payload.version) > 0 ? { recordVersion: numberValue(record.version ?? payload.version) } : {}),
           ...(aiPolish === undefined ? {} : { aiPolish }),
@@ -7775,6 +7788,7 @@ nextPublic = next
         textFormat: arkmeRecordTextFormat(payload),
         ...(conversationPreview === '' ? {} : { conversationPreview }),
         status: recordStatus,
+        ...(relation.audit_status === undefined || relation.audit_status === null ? {} : { auditStatus: numberValue(relation.audit_status) }),
         sequence: numberValue(relation.seq),
         ...(numberValue(record.version ?? payload.version) > 0 ? { recordVersion: numberValue(record.version ?? payload.version) } : {}),
         ...(aiPolish === undefined ? {} : { aiPolish }),
