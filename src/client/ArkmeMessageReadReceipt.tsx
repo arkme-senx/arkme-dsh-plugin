@@ -11,7 +11,9 @@ import type {
   ArkmeSourceItem,
   ArkmeTimelineItem,
 } from '../types.js'
+import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { conversationMessageAuditDisposition, isConversationMessagePubliclyVisible } from './conversation-message-merge.js'
 import { useConversationMembers } from './use-conversation-members.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { ArkmeMentionReadProvider } from './mention-read-status.js'
@@ -105,8 +107,10 @@ export function ArkmeMessageReadReceipt(props: {
   const hostRef = useRef<HTMLSpanElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const [detailOpen, setDetailOpen] = useState(false)
+  const publiclyVisible = isConversationMessagePubliclyVisible(props.item)
   const target = useMemo<ArkmeMessageReadReceiptTarget | undefined>(() => {
-    if (props.source.accessKind === 'team_delegation' || !props.item.isMe || props.item.sequence === undefined || props.item.sequence <= 0
+    if (props.source.accessKind === 'team_delegation' || !props.item.isMe || !publiclyVisible
+      || props.item.sequence === undefined || props.item.sequence <= 0
       || (props.source.kind !== 'private_chat' && props.source.kind !== 'group_chat')) return undefined
     return {
       sourceRef: props.source.sourceRef,
@@ -115,7 +119,7 @@ export function ArkmeMessageReadReceipt(props: {
       itemUid: props.item.itemUid,
       sequence: props.item.sequence,
     }
-  }, [props.item.isMe, props.item.itemUid, props.item.sequence, props.source.kind, props.source.accessKind, props.source.sourceKey, props.source.sourceRef])
+  }, [props.item.isMe, props.item.itemUid, props.item.sequence, publiclyVisible, props.source.kind, props.source.accessKind, props.source.sourceKey, props.source.sourceRef])
   useSyncExternalStore(
     arkmeMessageReadReceipts.subscribe,
     arkmeMessageReadReceipts.getSnapshot,
@@ -143,7 +147,8 @@ export function ArkmeMessageReadReceipt(props: {
     }
   }, [target])
 
-  const defaultUnread = props.source.accessKind !== 'team_delegation' && props.defaultUnread === true && props.item.isMe
+  const defaultUnread = props.source.accessKind !== 'team_delegation' && props.defaultUnread === true
+    && props.item.isMe && publiclyVisible
     && (props.source.kind === 'private_chat' || props.source.kind === 'group_chat')
   if (target === undefined && !defaultUnread) return null
   const entry = target === undefined ? undefined : arkmeMessageReadReceipts.get(target)
@@ -217,4 +222,34 @@ export function ArkmeMessageReadReceiptLine(props: {
   </div>
   return props.source.accessKind === 'team_delegation' ? line
     : <ArkmeMentionReadProvider source={props.source} item={props.item} elementRef={elementRef}>{line}</ArkmeMentionReadProvider>
+}
+
+export function ArkmeMessageAuditStatus(props: {
+  source: ArkmeSourceItem
+  item: ArkmeTimelineItem
+  own?: boolean
+}) {
+  useArkmeLocale()
+  if (props.source.accessKind === 'team_delegation'
+    || (props.source.kind !== 'private_chat' && props.source.kind !== 'group_chat')
+    || props.item.status !== 1) return null
+  const disposition = conversationMessageAuditDisposition(props.item)
+  if (disposition === 'public') return null
+  const own = props.own ?? props.item.isMe
+  const rejected = disposition === 'rejected'
+  return <div
+    role="status"
+    aria-label={tr('消息审核状态')}
+    data-arkme-message-audit-status={disposition}
+    style={{
+      fontSize: 12,
+      lineHeight: 1.5,
+      color: rejected ? arkmeTheme.danger : arkmeTheme.secondary,
+      maxWidth: '100%',
+      overflowWrap: 'anywhere',
+      textAlign: own ? 'right' : 'left',
+    }}
+  >
+    {rejected ? tr('审核未通过，仅自己可见') : tr('已发送，待审核')}
+  </div>
 }

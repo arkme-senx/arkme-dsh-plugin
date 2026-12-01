@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
 import type { ArkmeSourceItem, ArkmeTimelineItem } from '../types.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { isConversationMessagePubliclyVisible } from './conversation-message-merge.js'
 import { arkmeMessageReadReceipts, type ArkmeMessageReadReceiptTarget } from './message-read-receipt-store.js'
 
 const emptyMembers: ReadonlySet<string> = new Set()
@@ -21,6 +22,7 @@ export function ArkmeMentionReadProvider(props: {
 }) {
   const { source, item } = props
   const eligible = source.kind === 'group_chat' && item.isMe && item.status === 1
+    && isConversationMessagePubliclyVisible(item)
     && Number.isSafeInteger(item.sequence) && item.sequence! > 0
     && item.mentions?.some(mention => mention.kind === 'member' && Boolean(mention.memberRef))
   return eligible ? <AccountMentionReadProvider {...props} />

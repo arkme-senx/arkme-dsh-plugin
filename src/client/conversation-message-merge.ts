@@ -26,8 +26,21 @@ export function retainFileMessageRenderKey(item: ArkmeTimelineItem): ArkmeTimeli
 export function conversationMessageSendFailure(item: ArkmeTimelineItem): SendFailure | undefined {
   return (item as PresentedMessage)[sendFailure]
 }
+export function conversationMessageAuditDisposition(item: Pick<ArkmeTimelineItem, 'auditStatus'>): 'pending' | 'rejected' | 'public' {
+  if (item.auditStatus === 1) return 'pending'
+  if (item.auditStatus === 3) return 'rejected'
+  return 'public'
+}
+export function isConversationMessagePubliclyVisible(item: Pick<ArkmeTimelineItem, 'auditStatus'>): boolean {
+  return conversationMessageAuditDisposition(item) === 'public'
+}
+function isAuthoritativeTimelineItem(item: ArkmeTimelineItem): boolean {
+  return item.timelineEventId !== undefined || item.messageActionRef !== undefined
+}
 export function conversationMessageDefaultUnread(item: ArkmeTimelineItem): boolean {
-  return (item as PresentedMessage)[localSubmission] === true && item.status >= 0 && conversationMessageSendFailure(item) === undefined
+  return (item as PresentedMessage)[localSubmission] === true && item.status >= 0
+    && isConversationMessagePubliclyVisible(item)
+    && conversationMessageSendFailure(item) === undefined
 }
 
 export function mergeConversationMessages(current: ArkmeTimelineItem[], incoming: ArkmeTimelineItem[]): ArkmeTimelineItem[] {
@@ -64,7 +77,7 @@ export function mergeConversationMessages(current: ArkmeTimelineItem[], incoming
         ? { mentions: previous.mentions } : {}),
       ...(previous?.selfRole !== undefined && item.selfRole === undefined
         ? { selfRole: previous.selfRole } : {}),
-      ...(previous?.auditStatus !== undefined && item.auditStatus === undefined
+      ...(previous?.auditStatus !== undefined && item.auditStatus === undefined && !isAuthoritativeTimelineItem(item)
         ? { auditStatus: previous.auditStatus } : {}),
     })
   }
@@ -81,9 +94,10 @@ export function applyConversationSendResult(
   const optimistic = current.find(item => item.itemUid === optimisticItemUid)
   const candidate = returned ?? optimistic ?? fallback
   if (candidate === undefined) return current
-  const { aiPolish: _optimisticAiPolish, ...candidateBase } = candidate
+  const { aiPolish: _optimisticAiPolish, auditStatus: previousAuditStatus, ...candidateBase } = candidate
   const base = {
     ...candidateBase,
+    ...(result.status !== 1 && previousAuditStatus !== undefined ? { auditStatus: previousAuditStatus } : {}),
     ...(candidate.recordDurationMillis === undefined && optimistic?.recordDurationMillis !== undefined
       ? { recordDurationMillis: optimistic.recordDurationMillis } : {}),
     ...(candidate.editDurationMillis === undefined && optimistic?.editDurationMillis !== undefined

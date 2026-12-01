@@ -248,7 +248,7 @@ import {
 } from './ArkmeChatMemberActions.js'
 import { ArkmeLogin, type ArkmeLoginMode } from './ArkmeLogin.js'
 import { ArkmeMuteIcon } from './ArkmeMuteIcon.js'
-import { ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
+import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
 import { ArkmeMessagePreparingIndicator } from './ArkmeMessagePreparingIndicator.js'
 import { useMessagePreparing } from './use-message-preparing.js'
 import {
@@ -9504,6 +9504,9 @@ export function ArkmeSurface({
                           const textSendStatus = sendFailure && <ArkmeSendTaskStatus label={tr('消息发送状态')} state={sendFailure.state} own={presentationIsMe}>
                             {sendFailure.state === 'uncertain' ? '发送结果待确认' : '发送失败'}：{sendFailure.message}
                           </ArkmeSendTaskStatus>
+                          const auditStatusNode = !sendingLabel && !sendFailure
+                            ? <ArkmeMessageAuditStatus source={source} item={item} own={presentationIsMe} />
+                            : null
                           const messageContentLine = isSharedRecordingCard
                             ? messageBubble
                             : <ArkmeMessageReadReceiptLine
@@ -9538,6 +9541,7 @@ export function ArkmeSurface({
                             {reactionMessageLine}
                             {fileSendStatus}
                             {textSendStatus}
+                            {auditStatusNode}
                             {topicBadge}
                           </>
                           return <div
@@ -9570,6 +9574,7 @@ export function ArkmeSurface({
                                 {reactionMessageLine}
                                 {fileSendStatus}
                                 {textSendStatus}
+                                {auditStatusNode}
                                 {topicBadge}
                               </div>
                             </div>
