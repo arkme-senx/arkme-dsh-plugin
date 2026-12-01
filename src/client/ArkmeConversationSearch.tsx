@@ -171,7 +171,8 @@ export function ArkmeConversationSearchPanel({ source, scene, global, onScene, o
           }} /> : <button data-arkme-feedback="neutral" type="button" style={button} onClick={() => selectHit(item)}>{tr("查看媒体消息")}</button> : <div style={{ display: 'contents' }}>
           {item.media.map(asset => { const display = search.assets.get(asset.fileAssetUid); const url = display?.previewUrl ?? display?.downloadUrl
             const video = (display?.mimeType ?? asset.mimeType ?? '').startsWith('video/') || asset.fileKind === 3
-            return <SearchMediaTile key={asset.fileAssetUid} url={url} unavailable={url === undefined} name={display?.fileName ?? asset.fileName ?? ''} video={video} durationSec={asset.durationMillis === undefined ? undefined : asset.durationMillis / 1000} onOpen={() => selectHit(item, asset.fileAssetUid)} />
+            const posterUrl = video && display?.previewUrl && display.previewUrl !== display.downloadUrl ? display.previewUrl : undefined
+            return <SearchMediaTile key={asset.fileAssetUid} url={url} posterUrl={posterUrl} unavailable={url === undefined} name={display?.fileName ?? asset.fileName ?? ''} video={video} durationSec={asset.durationMillis === undefined ? undefined : asset.durationMillis / 1000} onOpen={() => selectHit(item, asset.fileAssetUid)} />
           })}
           {item.media.length === 0 && <button data-arkme-feedback="neutral" type="button" style={button} onClick={() => selectHit(item)}>{tr("查看媒体消息")}</button>}
         </div> : !keyword && scene === 'file' ? <>
@@ -204,8 +205,11 @@ function ChatSearchMedia({ item, active, onSelect, failures, onRetry }: { item: 
       const block = blocks.find(value => value.fileAssetUid === asset.fileAssetUid && value.mediaRef)
       const failed = failures.has(mediaFailureKey(item, asset.fileAssetUid))
       const reload = () => { if (!loading) { onRetry(asset.fileAssetUid); retry() } }
+      const videoPosterUrl = block?.videoVariants?.posterUrl
+        ?? (block?.thumbnailRef && !block.localFileRef ? `/arkme-self/api/media?ref=${encodeURIComponent(block.thumbnailRef)}` : undefined)
       return <SearchMediaTile key={asset.fileAssetUid} name={block?.fileName ?? asset.fileName ?? ''}
         url={block === undefined || failed ? undefined : arkmeContentMediaUrl(block)}
+        posterUrl={failed ? undefined : videoPosterUrl}
         video={block !== undefined ? block.kind === 'video' : asset.fileKind === 3 || (asset.mimeType ?? '').startsWith('video/')}
         durationSec={block?.durationSec ?? (asset.durationMillis === undefined ? undefined : asset.durationMillis / 1000)}
         unavailable={failed || error !== '' || detail !== undefined && block === undefined} onRetry={reload} loading={loading}

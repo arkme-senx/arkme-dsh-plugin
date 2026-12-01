@@ -89,7 +89,7 @@ interface ArkmeWorldExtensionShareCacheEntry {
   expiresAtMillis: number
 }
 
-const ARKME_WORLD_IMAGE_REF_TTL_MILLIS = 15 * 60 * 1000
+const ARKME_WORLD_IMAGE_REF_TTL_MILLIS = 2 * 60 * 60 * 1000
 const MAX_ARKME_WORLD_IMAGE_REFS = 2048
 const ARKME_WORLD_AVATAR_RESOLUTION_CACHE_TTL_MILLIS = 5 * 60 * 1000
 const MAX_ARKME_WORLD_AVATAR_RESOLUTION_CACHE_ENTRIES = 2048
@@ -308,10 +308,15 @@ function stableWorldPublishRecordUid(userId: number, clientMutationId: string): 
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`
 }
 
+function allowedCdnMediaHost(environment: 'test' | 'prod', hostname: string): boolean {
+  const allowed = environment === 'prod' ? ['media.jotmo.cc'] : ['jotmo-media.senguo.me']
+  return allowed.includes(hostname.toLowerCase())
+}
+
 function allowedSignedImageHost(environment: 'test' | 'prod', hostname: string): boolean {
   const allowed = environment === 'prod'
-    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc']
-    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me']
+    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'media.jotmo.cc']
+    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-media.senguo.me']
   return allowed.includes(hostname.toLowerCase())
 }
 
@@ -325,8 +330,11 @@ function trustedWorldImageUrl(environment: 'test' | 'prod', raw: string, worldBa
     && (parsed.searchParams.get('record_uid')?.length ?? 0) > 0
     && ['image', 'preview', 'file', 'extension-icon', 'extension-preview'].includes(parsed.searchParams.get('kind') ?? '')
     && /^\d{1,4}$/.test(parsed.searchParams.get('index') ?? '')
+  const trustedHost = publication
+    ? allowedCdnMediaHost(environment, parsed.hostname)
+    : allowedSignedImageHost(environment, parsed.hostname)
   if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
-    || !(controlled || !publication && allowedSignedImageHost(environment, parsed.hostname)) || parsed.pathname.replace(/^\/+/, '') === '') {
+    || !(controlled || trustedHost) || parsed.pathname.replace(/^\/+/, '') === '') {
     throw new ArkmePluginError('world-image-target-rejected', '世界图片目标不受信任', false, 502)
   }
   return parsed

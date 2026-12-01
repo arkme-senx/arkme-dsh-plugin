@@ -213,18 +213,22 @@ export function createArkmeMediaHandler(service: ArkmeService, options: ArkmeRic
       const ref = new URL(req.url ?? '/', `http://127.0.0.1:${String(options.expectedPort)}`).searchParams.get('ref') ?? ''
       const { response, descriptor } = await service.fetchMedia(ref, headerText(req, 'range') || undefined, controller.signal, req.method === 'HEAD' ? 'HEAD' : 'GET')
       clearTimeout(timeout)
-      const contentType = response.headers.get('content-type') ?? descriptor.mimeType
+      const upstreamContentType = response.headers.get('content-type')?.trim() ?? ''
+      const concreteDescriptorType = /^(image|video|audio)\//i.test(descriptor.mimeType.trim()) ? descriptor.mimeType.trim() : ''
+      const contentType = (upstreamContentType === '' || upstreamContentType.toLowerCase().startsWith('application/octet-stream')) && concreteDescriptorType !== ''
+        ? concreteDescriptorType
+        : (upstreamContentType || descriptor.mimeType)
       const cacheableImage = contentType.toLowerCase().startsWith('image/') && response.status === 200
       const headers: Record<string, string> = {
         'Content-Type': contentType,
         'Cache-Control': response.headers.get('cache-control')?.includes('no-store')
-          ? 'private, no-store' : cacheableImage ? 'private, max-age=86400, immutable' : 'private, max-age=60',
+          ? 'private, no-store' : cacheableImage ? 'private, max-age=86400, immutable' : 'private, max-age=3600',
         'Content-Disposition': `${descriptor.sourceBound&&!/^(image|audio|video)\//i.test(contentType)?'attachment':'inline'}; filename*=UTF-8''${encodeURIComponent(descriptor.fileName)}`,
         'X-Content-Type-Options': 'nosniff',
         'Accept-Ranges': response.headers.get('accept-ranges') ?? 'bytes',
       }
       if(descriptor.sourceBound)headers['Content-Security-Policy']="sandbox; default-src 'none'"
-      for (const name of ['content-length', 'content-range']) {
+      for (const name of ['content-length', 'content-range', 'etag', 'last-modified']) {
         const value = response.headers.get(name)
         if (value !== null) headers[name] = value
       }

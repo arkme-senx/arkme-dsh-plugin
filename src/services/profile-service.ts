@@ -154,10 +154,15 @@ function fileAssetAvatarRef(raw: string): string | undefined {
   return /^file_asset:\/\/[A-Za-z0-9_-]{8,128}$/.test(normalized) ? normalized : undefined
 }
 
+function allowedCdnMediaHost(environment: ArkmeEnvironment, hostname: string): boolean {
+  const allowed = environment === 'prod' ? ['media.jotmo.cc'] : ['jotmo-media.senguo.me']
+  return allowed.includes(hostname.toLowerCase())
+}
+
 function allowedSignedImageHost(environment: ArkmeEnvironment, hostname: string): boolean {
   const allowed = environment === 'prod'
-    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc']
-    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me']
+    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'media.jotmo.cc']
+    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-media.senguo.me']
   return allowed.includes(hostname.toLowerCase())
 }
 
@@ -168,9 +173,10 @@ function trustedSignedImageUrl(environment: ArkmeEnvironment, raw: string): URL 
     throw new ArkmePluginError('image-ref-invalid', 'Arkme头像授权地址无效', false, 400, { cause: error })
   }
   const signature = parsed.searchParams.get('x-oss-signature')?.trim() ?? ''
+  const cdnAuthKey = allowedCdnMediaHost(environment, parsed.hostname) ? (parsed.searchParams.get('auth_key')?.trim() ?? '') : ''
   if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
     || !allowedSignedImageHost(environment, parsed.hostname) || parsed.pathname.replace(/^\/+/, '') === ''
-    || signature === '') {
+    || (signature === '' && cdnAuthKey === '')) {
     throw new ArkmePluginError('image-sign-target-rejected', 'Arkme头像授权目标不受信任', false, 502)
   }
   return parsed

@@ -16,8 +16,10 @@ export interface OriginalFile {
 /** Identity excludes expiring signatures, and never conflates a thumbnail with
  * an original. The signed URL itself is not persisted. */
 export function originalFileKey(environment: string, user: number, input: URL): string | undefined {
-    const suffix = environment === 'prod' ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'jotmo-useraudio.oss-cn-hangzhou.aliyuncs.com'] : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-useraudio-test.oss-cn-hangzhou.aliyuncs.com'];
-    if (!suffix.includes(input.hostname) || input.protocol !== 'https:' || input.username || input.password || input.port || input.hash || input.searchParams.has('x-oss-process'))
+    const suffix = environment === 'prod'
+        ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'jotmo-useraudio.oss-cn-hangzhou.aliyuncs.com', 'media.jotmo.cc']
+        : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-useraudio-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-media.senguo.me'];
+    if (!suffix.includes(input.hostname) || input.protocol !== 'https:' || input.username || input.password || input.port || input.hash || input.searchParams.has('x-oss-process') || /\/[^/]+![a-z0-9_-]+$/i.test(input.pathname))
         return undefined;
     const bucket = input.hostname.includes('useraudio') ? 'audio' : 'files';
     return createHash('sha256').update(`${environment}:${user}:${bucket}:${input.pathname}`).digest('hex');
