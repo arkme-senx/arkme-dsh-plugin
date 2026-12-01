@@ -111,5 +111,6 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
      **「已准备好桌面端实时体验，请打开即我桌面端「市集 → 我的」，点击顶部「立即体验」快捷条或该小程序卡片上的「体验」按钮，即可在内置手机沙箱中确认权限、运行真实数据并展开底部「接口诊断」面板排查任何接口问题。」**
 
 ## Verification & Self-Heal Loop
-After every build, run \`npm run verify\` (\`verify-bundle\`). Fix every reported error code until \`ok: true\` before publishing via \`private\` push.
+When modifying or customizing an existing cloud MiniApp (especially multi-file or large MiniApps delegated from mobile Arko), ALWAYS call \`arkme_miniapp_pull\` first to download and verify the signed bundle into \`.arkme-miniapps/<extension_id>\` without polluting unrelated workspace repos.
+After every build, run \`npm run verify\` (\`verify-bundle\`) or \`arkme_miniapp_verify\`. Fix every reported error code until \`ok: true\` before publishing via \`arkme_miniapp_publish\`.
 `

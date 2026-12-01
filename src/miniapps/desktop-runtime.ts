@@ -1,9 +1,10 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：手机端主对话智能调度桌面端 Arko 与 arkme_miniapp_pull 契约)
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序通知桥接、原生按需授权与 launchParams 注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：resolve-install 透传平台能力支持与待升级列表)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -42,8 +43,8 @@ import type { MiniAppAuthedPost } from './publisher.js'
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 const SESSION_ID_RE = /^[a-f0-9]{24,64}$/
 const SHA256_RE = /^[a-f0-9]{64}$/
-const MAX_ZIP_FILES = 200
-const MAX_ZIP_EXTRACTED_BYTES = 6 * 1024 * 1024
+const MAX_ZIP_FILES = ARKME_MINIAPP_LIMITS.maxExtractedFiles
+const MAX_ZIP_EXTRACTED_BYTES = ARKME_MINIAPP_LIMITS.maxExtractedBytes
 const BATCH_CONFIRM_THRESHOLD = 5
 const CONFIRMATION_TTL_MS = 60_000
 
@@ -86,6 +87,22 @@ export interface DesktopMiniAppBridgeCallResult {
   confirmation?: DesktopMiniAppConfirmationPrompt
   reply?: Record<string, unknown>
   session?: DesktopMiniAppSessionSummary
+}
+
+export interface DesktopMiniAppPullResult {
+  extensionId: string
+  version: string
+  artifactSha256: string
+  manifestSha256: string
+  destDir: string
+  files: string[]
+  manifest: {
+    name: string
+    description: string
+    version: string
+    entry: string
+    permissions: string[]
+  }
 }
 
 export interface DesktopMiniAppSessionSummary {
@@ -1882,6 +1899,147 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(launchParams ? { launchParams } : {}),
       permissions: normalizedPermissions,
     })
+  }
+
+  async pullCloudBundle(input: {
+    extensionId: string
+    version?: string
+    destDir: string
+    overwrite?: boolean
+    signal?: AbortSignal
+  }): Promise<DesktopMiniAppPullResult> {
+    const extensionId = input.extensionId.trim()
+    if (!MINIAPP_ID_RE.test(extensionId)) {
+      throw new Error(`无效的小程序 ID：${extensionId}`)
+    }
+    const destDir = path.resolve(input.destDir)
+    if (existsSync(destDir)) {
+      const stat = statSync(destDir)
+      if (!stat.isDirectory()) {
+        throw new Error(`目标路径已存在且不是目录：${destDir}`)
+      }
+      if (input.overwrite !== true && readdirSync(destDir).length > 0) {
+        throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
+      }
+    }
+
+    interface ResolveInstallPayload {
+      extension_id?: string
+      version?: string
+      artifact_kind?: string
+      artifact_url?: string
+      artifact_headers?: Record<string, string>
+      artifact_sha256?: string
+      manifest_sha256?: string
+      published_at?: number
+      signing_key_id?: string
+      signature?: string
+      revoked?: boolean
+    }
+    const resolved = await this.options.extensionPost<ResolveInstallPayload>(
+      '/api/v1/extensions/resolve-install',
+      {
+        extension_id: extensionId,
+        ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+      },
+      input.signal,
+    )
+    if (resolved.revoked === true) {
+      throw new Error('该小程序已被撤销或下架，无法拉取源码')
+    }
+    if (resolved.artifact_kind && resolved.artifact_kind !== ARKME_MINIAPP_FORMAT) {
+      throw new Error(`该扩展不是移动端小程序（artifact_kind=${resolved.artifact_kind}）`)
+    }
+    if (!resolved.artifact_url) {
+      throw new Error('服务端未返回小程序安装包下载地址')
+    }
+
+    const artifactSha256 = (resolved.artifact_sha256 ?? '').toLowerCase()
+    const manifestSha256 = (resolved.manifest_sha256 ?? '').toLowerCase()
+    verifyMiniAppResolutionSignature(
+      {
+        extension_id: resolved.extension_id?.trim() || extensionId,
+        version: resolved.version?.trim() || '',
+        artifact_sha256: artifactSha256,
+        manifest_sha256: manifestSha256,
+        published_at: Number(resolved.published_at ?? 0),
+        signing_key_id: resolved.signing_key_id?.trim() || '',
+        signature: resolved.signature?.trim() || '',
+      },
+      this.trustedKeys,
+    )
+
+    const response = await this.fetchImpl(resolved.artifact_url, {
+      method: 'GET',
+      headers: resolved.artifact_headers ?? {},
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (!response.ok) {
+      throw new Error(`下载小程序安装包失败（HTTP ${response.status}）`)
+    }
+    const zipBuffer = Buffer.from(await response.arrayBuffer())
+    if (sha256Hex(zipBuffer) !== artifactSha256) {
+      throw new Error('小程序安装包 SHA-256 校验失败')
+    }
+
+    const parentDir = path.dirname(destDir)
+    mkdirSync(parentDir, { recursive: true })
+    const stagingDir = path.join(parentDir, `.arkme-miniapp-pull-${randomBytes(6).toString('hex')}`)
+    let extractedFiles: string[]
+    try {
+      extractedFiles = extractMiniAppZipSafely(zipBuffer, stagingDir)
+      const stagedManifestPath = path.join(stagingDir, 'manifest.json')
+      if (!existsSync(stagedManifestPath)) {
+        throw new Error('小程序安装包缺少 manifest.json')
+      }
+      if (sha256Hex(readFileSync(stagedManifestPath)) !== manifestSha256) {
+        throw new Error('小程序 manifest.json SHA-256 校验失败')
+      }
+      let backupDir: string | undefined
+      if (existsSync(destDir)) {
+        if (input.overwrite === true || readdirSync(destDir).length === 0) {
+          backupDir = path.join(parentDir, `.arkme-miniapp-prev-${randomBytes(6).toString('hex')}`)
+          renameSync(destDir, backupDir)
+        } else {
+          throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
+        }
+      }
+      try {
+        renameSync(stagingDir, destDir)
+      } catch (swapErr) {
+        if (backupDir && existsSync(backupDir)) {
+          try { renameSync(backupDir, destDir) } catch { /* ignore */ }
+        }
+        throw swapErr
+      }
+      if (backupDir && existsSync(backupDir)) {
+        try { rmSync(backupDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+    } catch (err) {
+      try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      throw err
+    }
+
+    const manifest = JSON.parse(readFileSync(path.join(destDir, 'manifest.json'), 'utf8')) as Partial<MiniAppManifestV0>
+    const permissions = Array.isArray(manifest.permissions)
+      ? manifest.permissions.map(p => String(p?.scope ?? '').trim()).filter(s => s !== '')
+      : []
+    const version = resolved.version!.trim()
+    return {
+      extensionId: resolved.extension_id?.trim() || extensionId,
+      version,
+      artifactSha256,
+      manifestSha256,
+      destDir,
+      files: extractedFiles,
+      manifest: {
+        name: typeof manifest.name === 'string' ? manifest.name : '',
+        description: typeof manifest.description === 'string' ? manifest.description : '',
+        version: typeof manifest.version === 'string' && manifest.version.trim() !== '' ? manifest.version.trim() : version,
+        entry: typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry.trim() : 'index.html',
+        permissions,
+      },
+    }
   }
 
   async openCloud(input: {

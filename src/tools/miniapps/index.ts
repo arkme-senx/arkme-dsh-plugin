@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端小程序发布智能提取创作上下文)
+// PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：arkme_miniapp_pull 拉取云端小程序源码与桌面委托闭环)
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -30,6 +31,7 @@ const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 export const ARKME_MINIAPP_AUTHORING_PROMPT = [
   'When the user asks to create, edit, customize ("改一改"), validate, or publish a Jiwo/Arkme mobile MiniApp (即我小程序), use the dedicated `arkme_miniapp_*` tools rather than the desktop Cordis extension tools:',
   '- `arkme_miniapp_scaffold`: create a buildable MiniApp template project inside the current workspace (relative `project_dir`). You may also author a zero-build static bundle directory directly containing `manifest.json`, `index.html`, `icon.png`, and local `./assets/*` files.',
+  '- `arkme_miniapp_pull`: download, verify (Ed25519 signature + SHA-256), and safely unzip an already-published or draft cloud MiniApp (`extension_id`, optional `version`) into an isolated subdirectory of the current workspace (defaults to `.arkme-miniapps/<extension_id>` so user business repositories are not polluted). ALWAYS call `arkme_miniapp_pull` first when asked to modify, debug, or customize ("改一改") an existing cloud MiniApp — especially for large/multi-file MiniApp tasks delegated from mobile Arko.',
   '- `arkme_miniapp_verify`: statically validate a built bundle directory (`manifest.json`, zero external URLs, no inline scripts, icon, size limits). Set `auto_fix_manifest=true` to apply safe deterministic manifest fixes.',
   '- `arkme_miniapp_preview`: launch a live built-in Desktop experience session for either a local built bundle directory (`dist_dir`) or a published/draft cloud MiniApp (`extension_id`, plus optional `version` to preview a specific draft version). NEVER start an ad-hoc HTTP server or mock data.json snapshot when the user asks to preview on Desktop — ALWAYS call `arkme_miniapp_preview` (or `arkme_miniapp_publish`) and guide the user to **桌面端「市集 → 我的」→ 顶部「立即体验」或卡片上的「体验」按钮**.',
   '- `arkme_miniapp_list_mine`: list the signed-in user\'s existing MiniApps (`artifact_kind="arkme-miniapp"`) to obtain the exact `extension_id` (`mp-...`) when publishing an update.',
@@ -177,6 +179,63 @@ export function registerArkmeMiniAppTools(
         project_dir: path.relative(workspace, targetDir),
         files_written: files.length,
         next_step: '编辑源码并构建出静态产物目录（包含 manifest.json、index.html、icon.png）后，调用 arkme_miniapp_verify 校验，再调用 arkme_miniapp_publish 私有上架。',
+      }, null, 2)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'arkme_miniapp_pull',
+    description: 'Download, Ed25519-verify, and safely unzip a published or draft cloud Jiwo/Arkme MiniApp bundle into an isolated subdirectory inside the current Agent workspace (defaults to ".arkme-miniapps/<extension_id>") so you can inspect, edit, verify, and republish large/multi-file MiniApps locally without polluting user business repos.',
+    parameters: {
+      extension_id: { type: 'string', required: true, description: 'Published MiniApp ID (mp-<32hex>).' },
+      version: { type: 'string', description: 'Optional exact version (e.g. latest draft version) to pull. Omit to pull the latest version resolved by the server.' },
+      dest_dir: { type: 'string', description: 'Optional relative directory inside the current workspace. Defaults to ".arkme-miniapps/<extension_id>".' },
+      overwrite: { type: 'boolean', description: 'When true, replaces an existing non-empty destination directory safely. Defaults to false.' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      if (!desktopRuntime) {
+        throw new Error('桌面端小程序运行时暂不可用，无法拉取云端源码')
+      }
+      const extId = args.extension_id.trim()
+      if (!MINIAPP_ID_RE.test(extId)) {
+        throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${extId}`)
+      }
+      const workspace = requireAgentWorkspace(exec as { agent?: Agent })
+      const rawDestDir = args.dest_dir?.trim() || path.join('.arkme-miniapps', extId)
+      const targetDir = resolveWorkspaceMiniAppDir(workspace, rawDestDir)
+      const version = args.version?.trim()
+      const pulled = await desktopRuntime.pullCloudBundle({
+        extensionId: extId,
+        ...(version ? { version } : {}),
+        destDir: targetDir,
+        overwrite: args.overwrite === true,
+        ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+      })
+      let detailSummary: Record<string, unknown> | undefined
+      try {
+        const detail = await publisher.getDetail(extId, exec.signal)
+        detailSummary = {
+          visibility: detail.visibility,
+          is_owner: detail.is_owner,
+          ...(detail.latest_version ? { latest_version: detail.latest_version } : {}),
+          ...(detail.latest_draft_version ? { latest_draft_version: detail.latest_draft_version } : {}),
+        }
+      } catch {
+        // Non-fatal: pull already succeeded; caller can call arkme_miniapp_detail separately if needed.
+      }
+      const relDestDir = path.relative(workspace, pulled.destDir)
+      return JSON.stringify({
+        ok: true,
+        extension_id: pulled.extensionId,
+        version: pulled.version,
+        dest_dir: relDestDir,
+        artifact_sha256: pulled.artifactSha256,
+        file_count: pulled.files.length,
+        files: pulled.files,
+        manifest: pulled.manifest,
+        ...(detailSummary ? { detail: detailSummary } : {}),
+        next_step: `源码已安全解压到 ${relDestDir}。完成修改后请先调用 arkme_miniapp_verify(dist_dir="${relDestDir}", auto_fix_manifest=true) 校验，再按发布 3 分支规则调用 arkme_miniapp_publish（本人私有传 extension_id+channel="stable"；本人已公开传 extension_id+channel="draft" 生成预览草稿；改版他人公开小程序省略 extension_id 并传 derived_from_extension_id/derived_from_version）。`,
       }, null, 2)
     },
   }))

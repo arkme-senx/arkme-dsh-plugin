@@ -136,6 +136,7 @@ describe('DSH MiniApp tool and prompt wiring', () => {
       'arkme_miniapp_preview',
       'arkme_miniapp_publish',
       'arkme_miniapp_publish_public',
+      'arkme_miniapp_pull',
       'arkme_miniapp_scaffold',
       'arkme_miniapp_unpublish',
       'arkme_miniapp_verify',
@@ -460,5 +461,69 @@ describe('DSH MiniApp tool and prompt wiring', () => {
     ))
     expect(unpubOut.ok).toBe(true)
     expect(unpubOut.visibility).toBe('private')
+  })
+
+  it('pulls cloud MiniApp into isolated .arkme-miniapps/<id> subdir via arkme_miniapp_pull and enforces workspace confinement', async () => {
+    const workspace = makeTempDir('miniapp-pull-ws-')
+    const fakeAgent = { id: 'agent-pull', session: { header: { cwd: workspace } } }
+    const extId = 'mp-0123456789abcdef0123456789abcdef'
+    const pullCalls: Array<{ extensionId: string; version?: string; destDir: string; overwrite?: boolean }> = []
+    const fakeDesktopRuntime = {
+      async pullCloudBundle(input: { extensionId: string; version?: string; destDir: string; overwrite?: boolean }) {
+        pullCalls.push(input)
+        return {
+          extensionId: input.extensionId,
+          version: input.version ?? '2.1.0',
+          artifactSha256: 'a'.repeat(64),
+          manifestSha256: 'b'.repeat(64),
+          destDir: input.destDir,
+          files: ['manifest.json', 'index.html', 'assets/app.js', 'icon.png'],
+          manifest: {
+            name: '超级五子棋',
+            description: 'AI 五子棋小程序',
+            version: input.version ?? '2.1.0',
+            entry: 'index.html',
+            permissions: ['storage:private'],
+          },
+        }
+      },
+    } as unknown as Parameters<typeof registerArkmeMiniAppTools>[4]
+
+    const post = async <T>(apiPath: string): Promise<T> => {
+      if (apiPath === '/api/v1/miniapps/detail') {
+        return {
+          extension_id: extId,
+          visibility: 'public',
+          is_owner: true,
+          latest_version: '2.1.0',
+          latest_draft_version: '2.2.0',
+        } as T
+      }
+      throw new Error(`unexpected path ${apiPath}`)
+    }
+    const { ctx, tools } = makeFakeContext()
+    registerArkmeMiniAppTools(ctx, post, 'business', fetch, fakeDesktopRuntime)
+
+    const out = JSON.parse(await tools.get('arkme_miniapp_pull')!.execute(
+      { extension_id: extId, version: '2.2.0', overwrite: true },
+      { agent: fakeAgent },
+    ))
+    expect(out.ok).toBe(true)
+    expect(out.dest_dir).toBe(path.join('.arkme-miniapps', extId))
+    expect(out.file_count).toBe(4)
+    expect(out.detail).toEqual({
+      visibility: 'public',
+      is_owner: true,
+      latest_version: '2.1.0',
+      latest_draft_version: '2.2.0',
+    })
+    expect(pullCalls).toHaveLength(1)
+    expect(pullCalls[0]?.overwrite).toBe(true)
+    expect(pullCalls[0]?.destDir).toContain(path.join('.arkme-miniapps', extId))
+
+    await expect(tools.get('arkme_miniapp_pull')!.execute(
+      { extension_id: extId, dest_dir: '../escape' },
+      { agent: fakeAgent },
+    )).rejects.toThrow(/工作区子目录/)
   })
 })

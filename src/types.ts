@@ -4295,7 +4295,12 @@ export interface ArkmeArkoConversationPage {
 
 export interface ArkmeArkoWorkroomReportCard {
   sourceKind: 'workroom' | 'schedule'
+  executorKind?: 'cloud_camellia' | 'desktop_dsh'
   targetSessionId?: number
+  workroomId?: string
+  runtimeRef?: string
+  sessionRef?: string
+  desktopName?: string
   taskUid: string
   occurrenceUid: string
   sourceRunUid: string

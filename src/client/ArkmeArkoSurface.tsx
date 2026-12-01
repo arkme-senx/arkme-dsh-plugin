@@ -126,6 +126,7 @@ import {
   arkoWorkroomsStore,
   useUnifiedArkoWorkrooms,
   type ArkmeArkoDesktopWorkroom,
+  resolveDesktopWorkroomReportTargetAsync,
 } from './arko-workrooms-store.js'
 import {
   handoffPromptToLocalHarness,
@@ -554,6 +555,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const draft = draftSnapshot.text
   const accountKey = authSnapshot.auth?.status === 'authenticated' && profileUserId !== undefined
     ? `${authSnapshot.auth.environment}:${String(profileUserId)}` : undefined
+  const accountKeyRef = useRef(accountKey)
+  accountKeyRef.current = accountKey
   const harnessActivity = useHarnessActivity(accountKey)
   const unifiedWorkrooms = useUnifiedArkoWorkrooms(accountKey, harnessActivity)
   const desktopEngine = useDesktopDshEngine()
@@ -2341,6 +2344,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                     {item.workroomReport !== undefined ? <ArkoWorkroomReportCardView
                       card={item.workroomReport}
                       onOpenTarget={(targetSessionId, targetTitle) => { openCloudWorkroomTarget(targetSessionId, targetTitle, true) }}
+                      onOpenDesktopTarget={(runtimeRef, sessionRef, targetTitle, desktopName) => {
+                        const clickAccountKey = accountKey
+                        void resolveDesktopWorkroomReportTargetAsync(clickAccountKey, {
+                          runtimeRef,
+                          sessionRef,
+                          title: targetTitle,
+                          ...(desktopName === undefined ? {} : { desktopName }),
+                        }).then(target => {
+                          if (accountKeyRef.current !== clickAccountKey) return
+                          openDesktopWorkroom(target)
+                        })
+                      }}
                     /> : item.delegatedFromMain !== undefined ? <ArkoDelegatedHandoffCardView
                       meta={item.delegatedFromMain}
                     /> : (displayBubbleText.trim() !== '' || (item.contentBlocks?.length ?? 0) > 0 || item.status === 'error') && <div

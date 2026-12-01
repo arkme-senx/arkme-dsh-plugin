@@ -29,6 +29,43 @@ export interface ArkmeArkoDesktopWorkroom {
   updatedAtMillis: number
 }
 
+/**
+ * Resolves a Main-Conversation desktop workroom report target against the live
+ * desktop workroom snapshot. Because `mapDshAccountSessionsToDesktopWorkrooms`
+ * normalizes local sessions' `runtimeRef` to `""`, this helper compares the
+ * report's `runtimeRef` against `localRuntimeRef` so local sessions open via
+ * their bare `sessionRef` instead of a non-existent `arkme:<rt>:<sess>` key.
+ */
+export function resolveDesktopWorkroomReportTarget(input: {
+  runtimeRef: string
+  sessionRef: string
+  title: string
+  desktopName?: string
+  desktopItems: readonly ArkmeArkoDesktopWorkroom[]
+  localRuntimeRef?: string
+}): ArkmeArkoDesktopWorkroom {
+  const runtimeRef = input.runtimeRef.trim()
+  const sessionRef = input.sessionRef.trim()
+  const isLocalRuntime = Boolean(input.localRuntimeRef && runtimeRef === input.localRuntimeRef)
+  const matched = input.desktopItems.find(
+    d => d.sessionRef === sessionRef && ((isLocalRuntime && d.local) || d.runtimeRef === runtimeRef),
+  )
+  if (matched) return matched
+  return {
+    key: isLocalRuntime ? `local:${sessionRef}` : `dsh:${runtimeRef}:${sessionRef}`,
+    runtimeRef: isLocalRuntime ? '' : runtimeRef,
+    sessionRef,
+    title: input.title,
+    desktopName: input.desktopName ?? '',
+    status: 'completed',
+    unread: false,
+    updatedAtMillis: Date.now(),
+    local: isLocalRuntime,
+    sameDesktop: isLocalRuntime,
+    online: true,
+  }
+}
+
 export interface ArkoDesktopTarget {
   runtimeRef: string
   desktopRef?: string
@@ -485,6 +522,7 @@ export class ArkoWorkroomsStore {
   private snapshot: ArkoWorkroomsSnapshot = emptySnapshot()
   private readonly listeners = new Set<() => void>()
   private activeRefresh: Promise<void> | undefined
+  private activeRefreshAccountKey: string | undefined
   private activePollTimer: ReturnType<typeof setInterval> | undefined
 
   readonly getSnapshot = (): ArkoWorkroomsSnapshot => this.snapshot
@@ -610,17 +648,42 @@ export class ArkoWorkroomsStore {
         desktopTargets: mergedTargets.targets,
         localRuntimeRef: mergedTargets.localRuntimeRef ?? mappedSessions.localRuntimeRef ?? next.localRuntimeRef,
         localDesktopName: mergedTargets.localDesktopName ?? sessionLocalName ?? deviceComputerName ?? next.localDesktopName,
-        desktopLoaded: true,
+        desktopLoaded: next.desktopLoaded || desktopOutcome.status === 'fulfilled' || desktopsListOutcome.status === 'fulfilled',
       }
       this.emit(next)
     })()
 
     this.activeRefresh = run
+    this.activeRefreshAccountKey = accountKey
     try {
       await run
     } finally {
-      if (this.activeRefresh === run) this.activeRefresh = undefined
+      if (this.activeRefresh === run) {
+        this.activeRefresh = undefined
+        this.activeRefreshAccountKey = undefined
+      }
     }
+  }
+
+  /**
+   * Ensures `localRuntimeRef` and the initial desktop directory snapshot have
+   * resolved at least once for `accountKey`, coalescing with any in-flight
+   * refresh so cold-start clicks on cached local desktop report cards resolve
+   * to `{ local: true, runtimeRef: '' }` instead of a remote key.
+   */
+  async ensureDesktopIdentity(accountKey: string): Promise<ArkoWorkroomsSnapshot> {
+    if (!accountKey) return this.snapshot
+    if (this.snapshot.accountKey === accountKey && (this.snapshot.desktopLoaded || this.snapshot.localRuntimeRef !== undefined)) {
+      return this.snapshot
+    }
+    if (this.activeRefresh !== undefined && this.activeRefreshAccountKey === accountKey) {
+      await this.activeRefresh
+      if (this.snapshot.accountKey === accountKey && (this.snapshot.desktopLoaded || this.snapshot.localRuntimeRef !== undefined)) {
+        return this.snapshot
+      }
+    }
+    await this.refresh(accountKey, { silent: true })
+    return this.snapshot
   }
 
   async loadMore(accountKey: string): Promise<void> {
@@ -842,6 +905,27 @@ export class ArkoWorkroomsStore {
 }
 
 export const arkoWorkroomsStore = new ArkoWorkroomsStore()
+
+export async function resolveDesktopWorkroomReportTargetAsync(
+  accountKey: string | undefined,
+  input: {
+    runtimeRef: string
+    sessionRef: string
+    title: string
+    desktopName?: string
+  },
+  store: ArkoWorkroomsStore = arkoWorkroomsStore,
+): Promise<ArkmeArkoDesktopWorkroom> {
+  const snap = accountKey ? await store.ensureDesktopIdentity(accountKey) : store.getSnapshot()
+  return resolveDesktopWorkroomReportTarget({
+    runtimeRef: input.runtimeRef,
+    sessionRef: input.sessionRef,
+    title: input.title,
+    ...(input.desktopName === undefined ? {} : { desktopName: input.desktopName }),
+    desktopItems: snap.desktopItems,
+    ...(snap.localRuntimeRef === undefined ? {} : { localRuntimeRef: snap.localRuntimeRef }),
+  })
+}
 
 export function useArkoWorkrooms(accountKey: string | undefined): ArkoWorkroomsSnapshot {
   const snapshot = useSyncExternalStore(

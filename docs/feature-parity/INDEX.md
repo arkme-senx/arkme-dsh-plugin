@@ -1,6 +1,6 @@
-# 跨端功能契约与避坑索引 v23
+# 跨端功能契约与避坑索引 v24
 
-> 最新编辑时间：2026-12-01 04:52 (UTC-08:00)
+> 最新编辑时间：2026-12-01 09:30 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
@@ -13,6 +13,7 @@
 | Arko 个人行为账本自动采集与小程序语义足迹（Phase 1 + Wave A） | 🟢 Wave A 懒同步策略修复就绪待发 v3.0.91 | v12 | [arko-activity-ledger.md](./arko-activity-ledger.md) | `src/services/activity-ledger-client.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/sdk-runtime.ts`, `src/miniapps/blueprints.ts`, `src/miniapps/validator.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-01 03:25 |
 | 平台能力演进与存量小程序兼容治理（Milestone C） | 🧪 已修复 string[] 契约与缓存覆盖待复审 | v2 | [miniapp-capability-compat.md](./miniapp-capability-compat.md) | `src/extensions/types.ts`, `src/extensions/owned-inventory.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapp-notification-contract.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/client/ArkmeMarketplace.tsx`, `src/client/ArkmeNotificationCenter.tsx` | 2026-12-01 04:52 |
 | 桌面端 DSH 工具链 PATH、小程序体验与发布审核状态直出 | 待整合验收与发布 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/standalone-core.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/client/my-extension-model.ts`, `src/client/ArkmeMarketplace.tsx` | 2026-11-28 00:39 |
+| 手机端主对话智能调度桌面端 Arko（`arkme_miniapp_pull` 拉取与桌面汇报卡） | 🧪 开发完成待评审 | v1 | [arko-desktop-delegation.md](./arko-desktop-delegation.md) | `src/miniapps/desktop-runtime.ts`, `src/tools/miniapps/index.ts`, `src/client/ArkmeArkoWorkroomUI.tsx` | 2026-12-01 09:30 |
 
 - 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
 
