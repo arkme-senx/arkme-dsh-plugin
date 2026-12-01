@@ -5011,11 +5011,13 @@ nextPublic = next
         const sequence = numberValue(data.seq ?? data.sequence)
         if (!targetSource.groupDelegation) this.realtime.scheduleChatSessionProjection(targetSource.ownerRef, sequence)
         const representation = await new GroupRepresentationCodec(this.runtime).snapshot(data.representation,session.userId)
+        const auditStatus = data.audit_status === undefined || data.audit_status === null ? undefined : numberValue(data.audit_status)
         return {
           ...(representation === undefined ? {} : { representation }),
           sourceRef: targetSourceRef,
           itemUid: stringValue(data.record_uid).trim() || recordUid,
-          status: numberValue(data.audit_status ?? data.status) || 1,
+          status: 1,
+          ...(auditStatus === undefined ? {} : { auditStatus }),
           ...(sequence > 0 ? { sequence } : {}),
           localState: 'synced',
         }
