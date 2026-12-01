@@ -358,6 +358,42 @@ describe('Stage 0 + Stage 1 UI media preload reduction, cache headers, and recei
     expect(view!.root.findAllByType('video')).toHaveLength(0)
     const img = view!.root.findByType('img')
     expect(img.props.src).toBe('/arkme-self/api/media?ref=poster')
+    expect(JSON.stringify(view!.toJSON())).toContain('00:15')
+
+    const noDurationItem: ArkmeTimelineItem = {
+      ...item,
+      itemUid: 'video-poster-no-duration',
+      contentBlocks: [{
+        ...item.contentBlocks![0]!,
+        fileAssetUid: 'v-no-dur',
+        mediaRef: 'ref-v-no-dur',
+        durationSec: undefined,
+      }],
+    }
+    await act(async () => { view!.update(<ArkmeMessageContent item={noDurationItem} />) })
+    const noDurMarkup = JSON.stringify(view!.toJSON())
+    expect(noDurMarkup).not.toContain('00:00')
+    expect(noDurMarkup).toContain('视频')
+  })
+
+  it('parses duration_millis into durationSec in richContentBlocks', () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'a', refreshToken: 'r' } },
+      async write() {}, async delete() {},
+    }
+    const runtime = new ServiceRuntime(baseConfig, sessions, {} as StateStore, vi.fn() as typeof fetch)
+    const media = new MediaService(runtime, new ProfileService(runtime), {} as never)
+    const blocks = media.richContentBlocks({}, 42, [{
+      file_asset_uid: 'vid-ms',
+      file_name: 'clip.mp4',
+      file_kind: 3,
+      mime_type: 'video/mp4',
+      size: 100,
+      duration_millis: 6000,
+      download_url: 'https://jotmo-media.senguo.me/v/orig.mp4?auth_key=1-0-0-abc',
+    }])
+    expect(blocks[0]?.durationSec).toBe(6)
+    media.dispose()
   })
 
   it('uses poster <img> or play placeholder in SearchMediaTile (zero <video>) and preload="none" in ArkmeVoiceContent', async () => {

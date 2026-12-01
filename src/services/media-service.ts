@@ -2012,7 +2012,7 @@ export class MediaService {
         file_kind: numberValue(file.type ?? file.file_kind ?? file.fileKind),
         mime_type: stringValue(file.mime_type ?? file.mimeType),
         size: numberValue(file.size), sort_order: options.longArticle ? index : numberValue(file.order ?? file.sort_order ?? index),
-        duration_sec: numberValue(file.duration_sec ?? file.durationSec),
+        duration_sec: numberValue(file.duration_sec ?? file.durationSec) || (numberValue(file.duration_millis ?? file.durationMillis ?? file.duration_ms) / 1_000),
         ...(downloadUrl === undefined ? {} : { download_url: downloadUrl }),
         ...(previewUrl === undefined ? {} : { preview_url: previewUrl }),
       }]
@@ -2238,13 +2238,15 @@ export class MediaService {
         ? Math.trunc(numberValue(item.render_role)) as 1 | 3
         : undefined
       const stickerMeta = parsedRenderRole === 3 ? normalizeStickerMeta(item.sticker_meta ?? item.stickerMeta) : undefined
+      const resolvedDurationSec = numberValue(item.duration_sec ?? item.durationSec)
+        || (numberValue(item.duration_millis ?? item.durationMillis ?? item.duration_ms) / 1_000)
       if(source) {
         const attachment=stringValue(item.source_attachment_ref)
         if(!attachment||!source.accessRef||!source.chatSessionUid||!source.relationUid||!source.recordUid||!source.recordOwnerUserId||source.version<1||!Number.isSafeInteger(source.version)||!source.audienceKey)return []
         const chatSource={access_ref:source.accessRef,chat_session_uid:source.chatSessionUid,relation_uid:source.relationUid,record_owner_user_id:source.recordOwnerUserId,record_uid:source.recordUid,version:source.version,attachment}
         const stableIdentity=JSON.stringify(['source-media',source.audienceKey,source.relationUid,source.recordUid,source.version,attachment])
         const ref=this.issueMediaRef(viewerUserId,{chatSource,sourceBound:true,purpose:'original',mimeType,fileName,size:Math.max(0,Math.trunc(numberValue(item.size)))},stableIdentity)
-        return [{kind,...(kind === 'image' ? photoPresentation : {}),...(thumbnailRef ? { thumbnailRef } : {}),mediaRef:ref,originalRef:ref,...(stringValue(upload.attachment_uid)===''?{}:{attachmentUid:stringValue(upload.attachment_uid)}),...(fileAssetUid?{fileAssetUid}:{}),fileName,mimeType,size:Math.max(0,Math.trunc(numberValue(item.size))),sortOrder:Math.trunc(numberValue(item.sort_order??index)),...(numberValue(item.duration_sec)>0?{durationSec:numberValue(item.duration_sec)}:{}),...(parsedRenderRole === undefined ? {} : { renderRole: parsedRenderRole }),...(stickerMeta === undefined ? {} : { stickerMeta })}]
+        return [{kind,...(kind === 'image' ? photoPresentation : {}),...(thumbnailRef ? { thumbnailRef } : {}),mediaRef:ref,originalRef:ref,...(stringValue(upload.attachment_uid)===''?{}:{attachmentUid:stringValue(upload.attachment_uid)}),...(fileAssetUid?{fileAssetUid}:{}),fileName,mimeType,size:Math.max(0,Math.trunc(numberValue(item.size))),sortOrder:Math.trunc(numberValue(item.sort_order??index)),...(resolvedDurationSec>0?{durationSec:resolvedDurationSec}:{}),...(parsedRenderRole === undefined ? {} : { renderRole: parsedRenderRole }),...(stickerMeta === undefined ? {} : { stickerMeta })}]
       }
       const remoteUrl = (kind === 'image' ? stringValue(item.preview_url).trim() : '') || stringValue(item.download_url).trim()
       if (remoteUrl === '') return []
@@ -2311,7 +2313,7 @@ export class MediaService {
         fileName,
         mimeType,
         size: Math.max(0, Math.trunc(numberValue(item.size))),
-        ...(numberValue(item.duration_sec) > 0 ? { durationSec: numberValue(item.duration_sec) } : {}),
+        ...(resolvedDurationSec > 0 ? { durationSec: resolvedDurationSec } : {}),
         sortOrder: Math.trunc(numberValue(item.sort_order ?? index)),
         ...(parsedRenderRole === undefined ? {} : { renderRole: parsedRenderRole }),
         ...(stickerMeta === undefined ? {} : { stickerMeta }),

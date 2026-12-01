@@ -308,6 +308,46 @@ function durationLabel(durationSec?: number): string {
   return `${String(minutes).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
 }
 
+function videoBadgeLabel(durationSec?: number): string {
+  if (durationSec !== undefined && Number.isFinite(durationSec) && durationSec > 0) {
+    return durationLabel(durationSec)
+  }
+  return tr('视频')
+}
+
+const MAX_REMEMBERED_VIDEO_DURATIONS = 200
+const rememberedVideoDurations = new Map<string, number>()
+const videoDurationListeners = new Set<() => void>()
+let videoDurationVersion = 0
+
+function videoDurationCacheKey(scope: string | undefined, block: ArkmeContentBlock): string | undefined {
+  if (!scope) return undefined
+  const id = block.fileAssetUid ?? block.mediaRef
+  return id ? `${scope}\0${id}` : undefined
+}
+
+function subscribeVideoDurations(listener: () => void): () => void {
+  videoDurationListeners.add(listener)
+  return () => { videoDurationListeners.delete(listener) }
+}
+
+function videoDurationSnapshot(): number {
+  return videoDurationVersion
+}
+
+function rememberVideoDuration(scope: string | undefined, block: ArkmeContentBlock, durationSec: number): void {
+  const key = videoDurationCacheKey(scope, block)
+  if (!key || !Number.isFinite(durationSec) || durationSec <= 0) return
+  if (rememberedVideoDurations.get(key) === durationSec) return
+  if (rememberedVideoDurations.size >= MAX_REMEMBERED_VIDEO_DURATIONS && !rememberedVideoDurations.has(key)) {
+    const oldest = rememberedVideoDurations.keys().next().value
+    if (oldest !== undefined) rememberedVideoDurations.delete(oldest)
+  }
+  rememberedVideoDurations.set(key, durationSec)
+  videoDurationVersion += 1
+  for (const listener of videoDurationListeners) listener()
+}
+
 function normalizedTextLength(value: string): number {
   return Array.from(value.replace(/\[(?:jm_emoji|im_emoji):[^\]\r\n]+\]/gu, '●').trim()).length
 }
@@ -426,7 +466,7 @@ function VisualMediaFallback({ block, failure, onRetry, onOpenAsFile, style }: {
       </svg>
       <span>{unsupported ? tr("接收{v0}", { v0: label }) : `${label}加载失败，点击重试`}</span>
     </span>
-    {video && <span style={styles.videoBadge} aria-hidden>▶ {durationLabel(block.durationSec)}</span>}
+    {video && <span style={styles.videoBadge} aria-hidden>▶ {videoBadgeLabel(block.durationSec)}</span>}
   </button>
 }
 
@@ -542,8 +582,18 @@ function GalleryVideoPreview({ src, block, onFailure }: {
   // Independent read-state owners keep their existing access/revocation lifecycle.
   const frameScope = access?.subscribeReadState ? undefined : accountKey
   const frame = videoPreviewFrame(frameScope, src)
+  useSyncExternalStore(subscribeVideoDurations, videoDurationSnapshot, videoDurationSnapshot)
+  const durationKey = videoDurationCacheKey(frameScope, block)
+  const rememberedDuration = durationKey ? rememberedVideoDurations.get(durationKey) : undefined
   const [posterFailed, setPosterFailed] = useState(false)
   const [measuredDuration, setMeasuredDuration] = useState<number>()
+  const effectiveDuration = block.durationSec && Number.isFinite(block.durationSec) && block.durationSec > 0
+    ? block.durationSec
+    : (measuredDuration && Number.isFinite(measuredDuration) && measuredDuration > 0
+      ? measuredDuration
+      : (frame?.duration && Number.isFinite(frame.duration) && frame.duration > 0
+        ? frame.duration
+        : rememberedDuration))
   const explicitPosterUrl = block.videoVariants?.posterUrl
     ?? (block.thumbnailRef !== undefined && !block.localFileRef
       ? `${mediaRoute}?ref=${encodeURIComponent(block.thumbnailRef)}`
@@ -580,7 +630,7 @@ function GalleryVideoPreview({ src, block, onFailure }: {
           setPosterFailed(true)
         }}
       />
-      <span style={styles.videoBadge} aria-hidden>▶ {durationLabel(block.durationSec && Number.isFinite(block.durationSec) ? block.durationSec : measuredDuration ?? frame?.duration)}</span>
+      <span style={styles.videoBadge} aria-hidden>▶ {videoBadgeLabel(effectiveDuration)}</span>
     </>
   }
   return <>
@@ -590,6 +640,7 @@ function GalleryVideoPreview({ src, block, onFailure }: {
         const video = event.currentTarget
         if (!Number.isFinite(video.duration) || video.duration <= 0) return
         setMeasuredDuration(video.duration)
+        rememberVideoDuration(frameScope, block, video.duration)
         if (!requestedFrame.current) { requestedFrame.current = true; video.currentTime = Math.min(0.1, video.duration / 2) }
       }}
       onSeeked={event => {
@@ -602,11 +653,14 @@ function GalleryVideoPreview({ src, block, onFailure }: {
           onFailure(block, event.currentTarget.error?.code === 4 || !arkmeCanInlineLocalFile(block.mimeType, block.fileName) ? 'unsupported' : 'retryable')
         }
       }} />
-    <span style={styles.videoBadge} aria-hidden>▶ {durationLabel(block.durationSec && Number.isFinite(block.durationSec) ? block.durationSec : measuredDuration ?? frame?.duration)}</span>
+    <span style={styles.videoBadge} aria-hidden>▶ {videoBadgeLabel(effectiveDuration)}</span>
   </>
 }
 
 function PreviewVideoPlayer({ originalUrl, block }: { originalUrl: string; block: ArkmeContentBlock }) {
+  const accountKey = useSyncExternalStore(arkmeAuthStore.subscribe, videoPreviewAccountKey, videoPreviewAccountKey)
+  const access = useContext(ArkmeMediaAccessContext)
+  const frameScope = access?.subscribeReadState ? undefined : accountKey
   const needsHevcProbe = Boolean(block.videoVariants?.hevcUrl)
   const [hevcSupported, setHevcSupported] = useState<boolean | undefined>(() =>
     needsHevcProbe ? getCachedHevcCapability() : false,
@@ -666,6 +720,12 @@ function PreviewVideoPlayer({ originalUrl, block }: { originalUrl: string; block
     playsInline
     style={styles.previewMedia}
     aria-label={block.fileName}
+    onLoadedMetadata={event => {
+      const duration = event.currentTarget.duration
+      if (Number.isFinite(duration) && duration > 0) {
+        rememberVideoDuration(frameScope, block, duration)
+      }
+    }}
     onLoadedData={event => {
       if (activeSrc === block.videoVariants?.hevcUrl && event.currentTarget.videoWidth === 0) {
         handleError()
