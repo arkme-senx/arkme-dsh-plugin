@@ -102,6 +102,8 @@ export interface DesktopMiniAppSessionSummary {
   grantsConfirmed: boolean
   grantRevision?: number
   grantedPermissions: DesktopMiniAppGrantInput[]
+  previouslyDeclaredScopes?: string[]
+  priorDeclaredScopesUnknown?: boolean
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
   platformCapabilities?: MiniAppPlatformCapability[]
   pendingCapabilityUpgrades?: string[]
@@ -1382,6 +1384,8 @@ interface PersistedDesktopGrantRecord {
   version: string
   webSha256: string
   grants: DesktopMiniAppGrantInput[]
+  declaredScopes?: string[]
+  declaredScopesIncomplete?: boolean
   updatedAt: number
 }
 
@@ -1451,12 +1455,23 @@ export class ArkmeDesktopMiniAppRuntime {
             ...(range === 'topics' && allowedTopics && allowedTopics.length > 0 ? { allowed_topic_uids: allowedTopics } : {}),
           })
         }
+        const declaredScopes = Array.isArray(rec.declaredScopes)
+          ? Array.from(
+              new Set(
+                rec.declaredScopes
+                  .filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+                  .map((s) => s.trim()),
+              ),
+            )
+          : undefined
         this.persistedGrants.set(installationId, {
           installationId,
           extensionId,
           version,
           webSha256,
           grants,
+          ...(declaredScopes !== undefined ? { declaredScopes } : {}),
+          ...(rec.declaredScopesIncomplete === true ? { declaredScopesIncomplete: true } : {}),
           updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
         })
       }
@@ -1484,13 +1499,44 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
+  private recoverLegacyDeclaredScopes(saved: PersistedDesktopGrantRecord): string[] | undefined {
+    if (!this.persistGrantsToDisk) return undefined
+    const shaPrefix = saved.webSha256.slice(0, 12)
+    if (!shaPrefix || !MINIAPP_ID_RE.test(saved.extensionId) || !/^[0-9A-Za-z._-]+$/.test(saved.version)) {
+      return undefined
+    }
+    const baseDir = path.resolve(this.cacheDir)
+    const cachedManifestPath = path.resolve(baseDir, `${saved.extensionId}-${saved.version}-${shaPrefix}`, 'manifest.json')
+    if (!cachedManifestPath.startsWith(`${baseDir}${path.sep}`) || !existsSync(cachedManifestPath)) {
+      return undefined
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(cachedManifestPath, 'utf8')) as { permissions?: unknown }
+      if (!Array.isArray(parsed.permissions)) return []
+      return Array.from(
+        new Set(
+          parsed.permissions
+            .map((p) => (p && typeof p === 'object' && !Array.isArray(p) ? String((p as { scope?: unknown }).scope ?? '').trim() : ''))
+            .filter((s) => s !== ''),
+        ),
+      )
+    } catch {
+      return undefined
+    }
+  }
+
   private restorePersistedGrants(
     installationId: string,
     extensionId: string,
     version: string,
     webSha256: string,
     normalizedPermissions: DesktopMiniAppSessionSummary['permissions'],
-  ): { grantedPermissions: DesktopMiniAppGrantInput[]; grantsConfirmed: boolean } {
+  ): {
+    grantedPermissions: DesktopMiniAppGrantInput[]
+    grantsConfirmed: boolean
+    previouslyDeclaredScopes?: string[]
+    priorDeclaredScopesUnknown?: boolean
+  } {
     if (normalizedPermissions.length === 0) {
       return { grantedPermissions: [], grantsConfirmed: true }
     }
@@ -1535,9 +1581,24 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     const allRequiredSatisfied = normalizedPermissions.every((p) => !p.required || seen.has(p.scope))
     const exactPackageMatch = saved.version === version && saved.webSha256 === webSha256.toLowerCase()
+    let resolvedPrevDeclared = saved.declaredScopes
+    if (resolvedPrevDeclared === undefined) {
+      if (exactPackageMatch) {
+        resolvedPrevDeclared = Array.from(declaredScopes)
+        this.savePersistedGrant({
+          ...saved,
+          declaredScopes: resolvedPrevDeclared,
+        })
+      } else {
+        resolvedPrevDeclared = this.recoverLegacyDeclaredScopes(saved)
+      }
+    }
+    const historyIncomplete = resolvedPrevDeclared === undefined || saved.declaredScopesIncomplete === true
     return {
       grantedPermissions: restored,
       grantsConfirmed: exactPackageMatch && allRequiredSatisfied,
+      ...(resolvedPrevDeclared !== undefined ? { previouslyDeclaredScopes: [...resolvedPrevDeclared] } : {}),
+      ...(historyIncomplete ? { priorDeclaredScopesUnknown: true } : {}),
     }
   }
 
@@ -1875,6 +1936,8 @@ export class ArkmeDesktopMiniAppRuntime {
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
       grantedPermissions: restored.grantedPermissions,
+      ...(restored.previouslyDeclaredScopes !== undefined ? { previouslyDeclaredScopes: restored.previouslyDeclaredScopes } : {}),
+      ...(restored.priorDeclaredScopesUnknown ? { priorDeclaredScopesUnknown: true } : {}),
       launchSource: input.launchSource?.trim() || 'local_preview',
       ...(eventSpecVersion === undefined ? {} : { eventSpecVersion }),
       ...(manifestMetricAgg === undefined ? {} : { manifestMetricAgg }),
@@ -2030,6 +2093,8 @@ export class ArkmeDesktopMiniAppRuntime {
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
       grantedPermissions: restored.grantedPermissions,
+      ...(restored.previouslyDeclaredScopes !== undefined ? { previouslyDeclaredScopes: restored.previouslyDeclaredScopes } : {}),
+      ...(restored.priorDeclaredScopesUnknown ? { priorDeclaredScopesUnknown: true } : {}),
       launchSource,
       ...(eventSpecVersion === undefined ? {} : { eventSpecVersion }),
       ...(manifestMetricAgg === undefined ? {} : { manifestMetricAgg }),
@@ -2104,21 +2169,34 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   private syncSiblingSessionGrants(
+    confirmingSessionId: string,
     installationId: string,
     extensionId: string,
     version: string,
     webSha256: string,
     authoritative: readonly DesktopMiniAppGrantInput[],
+    cumulativeDeclaredScopes: readonly string[],
+    declaredScopesIncomplete: boolean,
+    confirmedPermissions: DesktopMiniAppSessionSummary['permissions'],
   ): void {
     const targetHash = webSha256.toLowerCase()
+    const confirmedContractKey = confirmedPermissions
+      .map((p) => `${p.scope}:${p.required ? '1' : '0'}:${p.default_range}`)
+      .sort()
+      .join('|')
     for (const sibling of this.sessions.values()) {
       if (
+        sibling.sessionId === confirmingSessionId ||
         sibling.installationId !== installationId ||
-        sibling.extensionId !== extensionId ||
-        sibling.version !== version ||
-        sibling.webSha256.toLowerCase() !== targetHash
+        sibling.extensionId !== extensionId
       ) {
         continue
+      }
+      sibling.previouslyDeclaredScopes = [...cumulativeDeclaredScopes]
+      if (declaredScopesIncomplete) {
+        sibling.priorDeclaredScopesUnknown = true
+      } else {
+        delete sibling.priorDeclaredScopesUnknown
       }
       const declared = new Set(sibling.permissions.map((p) => p.scope))
       const filtered = authoritative
@@ -2128,9 +2206,25 @@ export class ArkmeDesktopMiniAppRuntime {
           range: g.range,
           ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
         }))
+      // Always propagate authoritative grants & revocations immediately across all sibling sessions
+      // (regardless of version or manifest divergence) so revoking `activity:write` stops recording everywhere.
       sibling.grantedPermissions = filtered
       if (filtered.some((g) => g.scope === 'notification:send')) {
         sibling.notificationPromptDismissedInSession = false
+      }
+      const exactPackageMatch =
+        sibling.version === version && sibling.webSha256.toLowerCase() === targetHash
+      const siblingContractKey = sibling.permissions
+        .map((p) => `${p.scope}:${p.required ? '1' : '0'}:${p.default_range}`)
+        .sort()
+        .join('|')
+      const filteredScopes = new Set(filtered.map((g) => g.scope))
+      const allRequiredSatisfied = sibling.permissions.every((p) => !p.required || filteredScopes.has(p.scope))
+      // Auto-confirm only matching contract siblings; if required scopes are no longer satisfied, require re-consent.
+      if (exactPackageMatch && siblingContractKey === confirmedContractKey && allRequiredSatisfied) {
+        sibling.grantsConfirmed = true
+      } else if (!allRequiredSatisfied) {
+        sibling.grantsConfirmed = false
       }
       if (!this.hasActivityWriteGrant(sibling)) {
         this.discardTrackedActivities(sibling)
@@ -2192,9 +2286,6 @@ export class ArkmeDesktopMiniAppRuntime {
       const sanitized: DesktopMiniAppGrantInput[] = []
 
       if (input.toggle) {
-        if (!session.grantsConfirmed) {
-          throw new Error('请先完成小程序权限确认后再调整单个权限')
-        }
         if (MINIAPP_ID_RE.test(session.extensionId)) {
           this.ensurePersistedGrantsLoaded()
           const saved = this.persistedGrants.get(session.installationId)
@@ -2205,6 +2296,9 @@ export class ArkmeDesktopMiniAppRuntime {
           ) {
             throw new Error('小程序已在其他窗口更新到新版本，请重新打开后再修改权限')
           }
+        }
+        if (!session.grantsConfirmed) {
+          throw new Error('请先完成小程序权限确认后再调整单个权限')
         }
         const targetScope = String(input.toggle.scope ?? '').trim()
         const targetPerm = declaredByScope.get(targetScope)
@@ -2298,6 +2392,38 @@ export class ArkmeDesktopMiniAppRuntime {
       }
 
       session.grantsConfirmed = true
+      session.grantedPermissions = sanitized.map((g) => ({
+        scope: g.scope,
+        range: g.range,
+        ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
+      }))
+      if (sanitized.some((g) => g.scope === 'notification:send')) {
+        session.notificationPromptDismissedInSession = false
+      }
+      if (!this.hasActivityWriteGrant(session)) {
+        this.discardTrackedActivities(session)
+      }
+      this.ensurePersistedGrantsLoaded()
+      const existingSaved = MINIAPP_ID_RE.test(session.extensionId)
+        ? this.persistedGrants.get(session.installationId)
+        : undefined
+      const recoveredPriorDeclared = existingSaved && existingSaved.extensionId === session.extensionId
+        ? (existingSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(existingSaved))
+        : undefined
+      const priorUnknown = existingSaved && existingSaved.extensionId === session.extensionId
+        ? (existingSaved.declaredScopesIncomplete === true || recoveredPriorDeclared === undefined)
+        : Boolean(session.priorDeclaredScopesUnknown)
+      const priorDeclared = recoveredPriorDeclared ?? session.previouslyDeclaredScopes ?? []
+      const cumulativeDeclaredScopes = Array.from(
+        new Set([...priorDeclared, ...session.permissions.map((p) => p.scope)]),
+      )
+      const stillIncomplete = priorUnknown && !cumulativeDeclaredScopes.includes('activity:write')
+      session.previouslyDeclaredScopes = cumulativeDeclaredScopes
+      if (stillIncomplete) {
+        session.priorDeclaredScopesUnknown = true
+      } else {
+        delete session.priorDeclaredScopesUnknown
+      }
       this.grantRevisions.set(session.installationId, currentRevision + 1)
       if (MINIAPP_ID_RE.test(session.extensionId)) {
         this.savePersistedGrant({
@@ -2310,10 +2436,22 @@ export class ArkmeDesktopMiniAppRuntime {
             range: g.range,
             ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
           })),
+          declaredScopes: cumulativeDeclaredScopes,
+          ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
           updatedAt: Date.now(),
         })
       }
-      this.syncSiblingSessionGrants(session.installationId, session.extensionId, session.version, session.webSha256, sanitized)
+      this.syncSiblingSessionGrants(
+        session.sessionId,
+        session.installationId,
+        session.extensionId,
+        session.version,
+        session.webSha256,
+        sanitized,
+        cumulativeDeclaredScopes,
+        stillIncomplete,
+        session.permissions,
+      )
       return this.toSummary(session)
     })
   }
@@ -3174,6 +3312,8 @@ export class ArkmeDesktopMiniAppRuntime {
       grantsConfirmed: s.grantsConfirmed,
       grantRevision: this.currentGrantRevision(s.installationId),
       grantedPermissions: s.grantedPermissions,
+      ...(s.previouslyDeclaredScopes !== undefined ? { previouslyDeclaredScopes: [...s.previouslyDeclaredScopes] } : {}),
+      ...(s.priorDeclaredScopesUnknown ? { priorDeclaredScopesUnknown: true } : {}),
       permissions: s.permissions,
       ...(s.platformCapabilities && s.platformCapabilities.length > 0 ? { platformCapabilities: s.platformCapabilities } : {}),
       ...(s.pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades: s.pendingCapabilityUpgrades } : {}),
