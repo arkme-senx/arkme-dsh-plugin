@@ -192,6 +192,7 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
       default_range: entry.default_range ?? defaultMiniAppGrantRangeForScope(entry.scope),
       reason: entry.reason,
     })),
+    ...(manifest.activity_spec ? { activity_spec: manifest.activity_spec } : {}),
     ...(manifest.ai ? { ai: manifest.ai } : {}),
     ...(manifest.pipelines && manifest.pipelines.length > 0 ? { pipelines: manifest.pipelines } : {}),
     allowed_external_urls: [],

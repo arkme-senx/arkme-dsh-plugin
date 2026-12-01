@@ -101,6 +101,7 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'room:session': '加入多人房间、管理座位与房主控制',
   'room:state': '在多人房间内同步对局与协作状态',
   'notification:send': '向即我「通知」对话发送提醒与系统推送',
+  'activity:write': '记录你在小程序内的操作过程与结果（仅本人与私密 Arko 可见）',
 }
 
 function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {
@@ -137,7 +138,7 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
         issue.message.includes(scope),
       )
       const isHighRisk = matchedScope ? HIGH_RISK_SCOPES.has(matchedScope) : false
-      const isNotification = matchedScope === 'notification:send'
+      const isOptionalAllScope = matchedScope === 'notification:send' || matchedScope === 'activity:write'
       const defaultRange = matchedScope ? defaultMiniAppGrantRangeForScope(matchedScope) : 'created_by_app'
       return {
         code: issue.code,
@@ -145,19 +146,20 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
         autoFixable: !isHighRisk,
         instruction: isHighRisk
           ? `High-risk permission requires explicit confirmation before declaring in manifest.json#permissions: ${issue.message}`
-          : isNotification
-            ? `Declare notification:send in manifest.json#permissions with required=false and default_range="all": ${issue.message}`
+          : isOptionalAllScope
+            ? `Declare ${matchedScope} in manifest.json#permissions with required=false and default_range="all": ${issue.message}`
             : `Declare the missing permission in manifest.json#permissions with default_range="${defaultRange}": ${issue.message}`,
       }
     }
     case 'manifest_permission_required': {
-      const isNotification = issue.message.includes('notification:send')
+      const isOptionalOnlyScope = issue.message.includes('notification:send') || issue.message.includes('activity:write')
+      const scopeName = issue.message.includes('activity:write') ? 'activity:write' : 'notification:send'
       return {
         code: issue.code,
         ...pathField,
-        autoFixable: isNotification,
-        instruction: isNotification
-          ? 'Set required=false on the notification:send entry in manifest.json#permissions.'
+        autoFixable: isOptionalOnlyScope,
+        instruction: isOptionalOnlyScope
+          ? `Set required=false on the ${scopeName} entry in manifest.json#permissions.`
           : issue.message,
       }
     }
@@ -261,13 +263,13 @@ export function applyDeterministicManifestFixes(
       ? (perm.scope as MiniAppPermissionScope)
       : undefined
     if (!scope) continue
-    if (scope === 'notification:send' && perm.required !== false) {
+    if ((scope === 'notification:send' || scope === 'activity:write') && perm.required !== false) {
       perm.required = false
       fixedNotificationRequired = true
     }
     const defaultRange = defaultMiniAppGrantRangeForScope(scope)
     if (
-      (scope === 'person:read' || scope === 'notification:send' || scope === 'room:session' || scope === 'room:state') &&
+      (scope === 'person:read' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state') &&
       perm.default_range !== defaultRange
     ) {
       perm.default_range = defaultRange
@@ -298,7 +300,7 @@ export function applyDeterministicManifestFixes(
       if (!declaredSet.has(scope)) {
         existing.push({
           scope,
-          required: scope === 'notification:send' ? false : true,
+          required: scope === 'notification:send' || scope === 'activity:write' ? false : true,
           default_range: defaultMiniAppGrantRangeForScope(scope),
           reason: DEFAULT_PERMISSION_REASONS[scope] ?? `使用 ${scope} 能力`,
         })

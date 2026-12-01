@@ -48,7 +48,7 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
      - 图纸/地图整页捏合缩放：\`"allow_zoom": true\`。
    - **推荐消费级体验习惯（非硬阻断，按产品形态选用）**：顶栏由宿主托管（\`mp.ui.setTitle\`，避免双顶栏）；竖屏 \`375–430px\` 无横向溢出；触控热区 ≥ \`44px\`；输入框 \`font-size >= 16px\`；底部弹层打开时锁背景滚动；打卡/开关/操作成功可用 \`window.mp?.device?.haptic?.({ style: 'light' | 'success' })\`（免权限，桌面端安全降级）提升原生手感；避免在首页堆砌“测试/手动同步”等工程调试按钮。
 
-## 2. \`window.mp\` 核心能力速查（22 项合法权限 Scope）
+## 2. \`window.mp\` 核心能力速查（25 项合法权限 Scope）
 
 | 能力域 | 权限 Scope | 常用方法 | 关键边界 |
 | :--- | :--- | :--- | :--- |
@@ -63,6 +63,15 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 | **受控托管 AI** | \`ai:complete\` / \`ai:embed\` / \`ai:multimodal\` / \`ai:media_gen\` | \`mp.ai.complete({ slot, prompt, attachments })\` / \`mp.ai.embed\` / \`mp.ai.media.*\` | \`slot: "multimodal.understand"\` 或带非空 \`attachments\` 需声明 \`ai:multimodal\`；\`ai:embed\`/\`multimodal\`/\`media_gen\` 须 \`default_range: "all"\` |
 | **后台分析管线** | \`pipeline:run\` | \`mp.pipeline.list / trigger / cancel / getStatus\` | 须 \`format_version: 2\`，且与 \`storage:private\` 一同声明（\`default_range: "all"\`） |
 | **可选通知与定时提醒** | \`notification:send\` | \`mp.notification.getPermissionStatus / requestPermission / send / schedule.*\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；启动先查状态，拒绝不得阻塞核心功能 |
+| **多人房间（一期）** | \`room:session\` / \`room:state\` | \`mp.room.getContext / createOpenRoom / claimSeat / setReady / state.*\` | \`default_range: "room"\`；仅允许与 \`storage:private\` / \`ai:complete\` / \`activity:write\` 共存 |
+| **应用内活动足迹（默认推荐）** | \`activity:write\` | \`mp.activity.capabilities / begin / emit / end\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；配合 \`manifest.json#activity_spec\` 使用；仅写本人命名空间、零读取权、未授权静默降级不阻断主流程 |
+
+### 默认接入应用内活动足迹（\`activity:write\` + \`activity_spec\`）
+
+为了让你开发的小程序能自动把真实业务结果与关键操作步骤沉淀到用户私密「个人行为账本」（仅本人与私密 Arko 可见），建议所有互动类小程序默认完成 3 步接入：
+1. **声明可选权限**：在 \`manifest.json#permissions\` 添加 \`{ "scope": "activity:write", "required": false, "default_range": "all", "reason": "..." }\`（首次授权页默认勾选、用户随时可关；多人房间仅记录本人动作，严禁采集对手昵称或私有数据）。
+2. **声明 \`activity_spec\`**：在 \`manifest.json\` 中增加 \`activity_spec: { "spec_version": 1, "mode": "semantic", "activities": [{ "kind": "...", "label": "..." }], "actions": [{ "kind": "...", "label": "...", "activity_kind": "..." }] }\`（严禁出现 \`password\` / \`token\` / \`secret\` / \`api_key\` 等敏感指标键）。
+3. **在真实业务节点调用 \`mp?.activity\`**：先 \`begin({ kind, summary })\` → 关键步骤 \`emit({ activity_id, action_key?, kind, summary, metrics })\` → 结束 \`end({ activity_id, status, duration_ms?, metrics })\`；始终做好 \`if (mp && mp.activity)\` 特性检测与 \`try/catch\`，兼容旧宿主及用户关闭权限场景。\`verify\` 会静态核验非注释代码确实调用了 \`mp.activity.*\` 并引用了已声明的语义类型。
 
 ## 3. 标准开发与发布工作流
 

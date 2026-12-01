@@ -520,6 +520,70 @@ export interface PipelineSummary {
   latest_run?: PipelineRun
 }
 
+export type MiniAppActivityMetricScalar = string | number | boolean
+export type MiniAppActivityMetricAggMode = 'delta_sum' | 'count' | 'max' | 'last' | 'none'
+
+export interface MiniAppActivityCapabilities {
+  supported: boolean
+  version: number
+  granted: boolean
+  paused: boolean
+}
+
+export interface MiniAppActivityBeginInput {
+  kind: string
+  operation_key?: string
+  summary?: string
+  metrics?: Record<string, MiniAppActivityMetricScalar>
+  metric_agg?: Record<string, MiniAppActivityMetricAggMode>
+  tags?: string[]
+}
+
+export interface MiniAppActivityBeginResult {
+  ok: boolean
+  activity_id?: string
+  queued: boolean
+  granted: boolean
+  reason?: string
+}
+
+export interface MiniAppActivityEmitInput {
+  activity_id?: string
+  action_key?: string
+  kind: string
+  summary?: string
+  duration_ms?: number
+  metrics?: Record<string, MiniAppActivityMetricScalar>
+  tags?: string[]
+}
+
+export interface MiniAppActivityEmitResult {
+  ok: boolean
+  queued: boolean
+  seq?: number
+  granted: boolean
+  reason?: string
+}
+
+export interface MiniAppActivityEndInput {
+  activity_id: string
+  status?: 'completed' | 'abandoned' | 'failed' | (string & {})
+  summary?: string
+  duration_ms?: number
+  metrics?: Record<string, MiniAppActivityMetricScalar>
+  metric_agg?: Record<string, MiniAppActivityMetricAggMode>
+  tags?: string[]
+}
+
+export interface MiniAppActivityEndResult {
+  ok: boolean
+  activity_id: string
+  queued: boolean
+  total_actions?: number
+  granted: boolean
+  reason?: string
+}
+
 export interface ArkmeMiniAppSDK {
   /** Read-only launch parameters injected by host (e.g. notification_uid, notification_route). */
   launchParams?: Readonly<Record<string, string>>
@@ -787,6 +851,16 @@ export interface ArkmeMiniAppSDK {
     listKeys(params?: { prefix?: string }): Promise<{ keys: string[]; key_count: number; bytes_used: number }>
     getMeta(): Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
     clear(): Promise<{ cleared: boolean; key_count: number; bytes_used: number }>
+  }
+  activity?: {
+    /** Query host activity telemetry capabilities, grant state, and global pause state (no permission required). */
+    capabilities(): Promise<MiniAppActivityCapabilities>
+    /** Begin a semantic activity session (optional activity:write; gracefully returns ok=false when denied/paused). */
+    begin(params: MiniAppActivityBeginInput): Promise<MiniAppActivityBeginResult>
+    /** Emit a step-by-step action within an activity (optional activity:write; gracefully returns ok=false when denied/paused). */
+    emit(params: MiniAppActivityEmitInput): Promise<MiniAppActivityEmitResult>
+    /** End an activity and flush its summary and action chunks (optional activity:write; gracefully returns ok=false when denied/paused). */
+    end(params: MiniAppActivityEndInput): Promise<MiniAppActivityEndResult>
   }
   onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
 }

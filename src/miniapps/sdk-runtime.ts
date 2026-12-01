@@ -1,5 +1,14 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import type { ArkmeMiniAppSDK } from './sdk-types.generated.js'
+import type {
+  ArkmeMiniAppSDK,
+  MiniAppActivityBeginInput,
+  MiniAppActivityBeginResult,
+  MiniAppActivityCapabilities,
+  MiniAppActivityEmitInput,
+  MiniAppActivityEmitResult,
+  MiniAppActivityEndInput,
+  MiniAppActivityEndResult,
+} from './sdk-types.generated.js'
 import {
   ARKME_MINIAPP_LIMITS,
   type MiniAppArrangementItem,
@@ -568,6 +577,33 @@ export function notificationHistory(
   return client.request('mp.notification.history', params)
 }
 
+export function activityCapabilities(
+  client: MiniAppBridgeClient,
+): Promise<MiniAppActivityCapabilities> {
+  return client.request('mp.activity.capabilities', {})
+}
+
+export function activityBegin(
+  client: MiniAppBridgeClient,
+  params: MiniAppActivityBeginInput,
+): Promise<MiniAppActivityBeginResult> {
+  return client.request('mp.activity.begin', params as unknown as Record<string, unknown>)
+}
+
+export function activityEmit(
+  client: MiniAppBridgeClient,
+  params: MiniAppActivityEmitInput,
+): Promise<MiniAppActivityEmitResult> {
+  return client.request('mp.activity.emit', params as unknown as Record<string, unknown>)
+}
+
+export function activityEnd(
+  client: MiniAppBridgeClient,
+  params: MiniAppActivityEndInput,
+): Promise<MiniAppActivityEndResult> {
+  return client.request('mp.activity.end', params as unknown as Record<string, unknown>)
+}
+
 /**
  * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
  */
@@ -661,6 +697,12 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         delete: (params: { rule_key: string }) => notificationScheduleDelete(client, params),
       },
       history: (params?: { limit?: number; cursor?: string }) => notificationHistory(client, params),
+    },
+    activity: {
+      capabilities: () => activityCapabilities(client),
+      begin: (params: MiniAppActivityBeginInput) => activityBegin(client, params),
+      emit: (params: MiniAppActivityEmitInput) => activityEmit(client, params),
+      end: (params: MiniAppActivityEndInput) => activityEnd(client, params),
     },
     storage: {
       get: (params: { keys: string[] }) => storageGet(client, params),
