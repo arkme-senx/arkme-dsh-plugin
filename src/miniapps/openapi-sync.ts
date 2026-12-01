@@ -907,6 +907,14 @@ export interface ArkmeMiniAppSDK {
       auto_claim_seat?: boolean
       seat_labels?: string[]
     }): Promise<{ room_id: string; access_mode: 'chat_bound'; share_url: string; room?: MiniAppRoomSnapshot }>
+    shareCurrentRoom(params?: { room_id?: string }): Promise<{
+      shared: boolean
+      room_id: string
+      access_mode: 'chat_bound' | 'open_invite'
+      room_code?: string
+      share_url: string
+      room?: MiniAppRoomSnapshot
+    }>
     createOpenRoom(params?: {
       max_seats?: number
       allow_spectators?: boolean
@@ -923,7 +931,7 @@ export interface ArkmeMiniAppSDK {
     claimSeat(params: { room_id?: string; seat_index?: number; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
     leaveSeat(params: { room_id?: string; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
     setReady(params: { room_id?: string; ready: boolean; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
-    updateStatus(params: { room_id?: string; target_status: 'playing' | 'finished'; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    updateStatus(params: { room_id?: string; target_status: 'waiting' | 'playing' | 'finished'; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
     emitMilestone(params: {
       room_id?: string
       kind: 'match_result' | 'coop_achievement' | 'group_highlight'
@@ -985,6 +993,12 @@ export interface ArkmeMiniAppSDK {
         limit?: number
       }): Promise<{ items: MiniAppRoomStateDocument[]; latest_seq: number; has_more: boolean; full_resync_required?: boolean }>
     }
+    realtime?: {
+      connect(params?: { room_id?: string; transport?: 'ws' | 'sse' }): Promise<Record<string, unknown>>
+      send(params: { kind: 'input' | 'state' | 'event'; target?: 'all' | 'others' | 'authority'; seq?: number; payload: Record<string, unknown> }): Promise<{ ok: boolean; transport?: 'ws' | 'sse'; relay_seq?: number; authority_seat?: number; authority_epoch?: number }>
+      disconnect(): Promise<{ ok: boolean; state: string }>
+      getStatus(): Promise<{ state: string; transport: string; room_id?: string; conn_id?: string; authority_seat: number; authority_epoch: number; connected_seats: number[]; seat_index: number; is_host: boolean }>
+    }
   }
   device?: {
     haptic(params?: { style?: 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning' | 'error' } | string): Promise<{ ok?: boolean; supported?: boolean }>
@@ -1010,7 +1024,7 @@ export interface ArkmeMiniAppSDK {
     /** End an activity and flush its summary and action chunks (optional activity:write; gracefully returns ok=false when denied/paused). */
     end(params: MiniAppActivityEndInput): Promise<MiniAppActivityEndResult>
   }
-  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
+  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'room.realtime' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
 }
 
 export type ArkmeMiniAppUI = Pick<ArkmeMiniAppSDK['ui'], 'confirm' | 'actionSheet' | 'pickTime' | 'pickDate' | 'pickOption' | 'setBackButton' | 'stopPullRefresh'> & {

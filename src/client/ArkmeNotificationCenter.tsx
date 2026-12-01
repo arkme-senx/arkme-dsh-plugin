@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端「通知」对话聚合小程序通知与点卡直达)
+// PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：平台作者升级通知跳转市集可升级小程序列表)
 import type { RecordingFavorite } from '../recording-favorite-contract.js'
 import { recordingFavoriteNotifications, useRecordingFavoriteNotifications } from './recording-favorite-notification-store.js'
 import { arkmeDayDelta, formatArkmeDateTime } from './display-time-zone.js'
@@ -16,7 +17,11 @@ import { officialNotifications, useOfficialNotifications } from './official-noti
 import type { OfficialNotificationSnapshot } from './official-notification-store.js'
 import { miniAppNotifications, useMiniAppNotifications } from './miniapp-notification-store.js'
 import type { MiniAppNotificationSnapshot } from './miniapp-notification-store.js'
-import type { ArkmeMiniAppNotification } from '../miniapp-notification-contract.js'
+import {
+  isPlatformCapabilityNotice,
+  parsePlatformCapabilityNoticeRoute,
+  type ArkmeMiniAppNotification,
+} from '../miniapp-notification-contract.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
@@ -556,6 +561,16 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
         const notice = item.miniApp
         if (notice.unread && scope) {
           void miniAppNotifications.read(scope, [notice.notificationUid]).catch(() => undefined)
+        }
+        const platformUpgradeRoute = parsePlatformCapabilityNoticeRoute(notice.route)
+        if (platformUpgradeRoute !== undefined || isPlatformCapabilityNotice(notice)) {
+          arkmeUi.showMarketplace({
+            tab: 'mine',
+            scope: 'miniapp',
+            upgradeOnly: true,
+            ...(platformUpgradeRoute?.capabilityId ? { capabilityId: platformUpgradeRoute.capabilityId } : {}),
+          })
+          return
         }
         try {
           const session = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', {

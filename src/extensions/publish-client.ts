@@ -20,8 +20,28 @@ import { ARKME_EXTENSION_FORMAT, ARKME_EXTENSION_FORMAT_VERSION,
 	type ArkmeExtensionShare,
 	type ArkmeSharedExtensionDetail,
   type ArkmeInstalledExtension,
+  mergeFreshCapabilityCompat,
+  normalizePendingCapabilityUpgrades,
+  resolvePendingCapabilityDetails,
   type ArkmeExtensionManifest,
   type ArkmeExtensionAuditResult, type ArkmeExtensionAuditTrigger,
+  type MiniAppPlatformCapability,
+  type MiniAppPlatformCapabilityStatus,
+  type MiniAppPlatformCapabilityTier,
+  type MiniAppCapabilityUpgradeOverview,
+  type MiniAppPendingCapabilityUpgradeSummary,
+} from './types.js'
+export {
+  mergeFreshCapabilityCompat,
+  normalizePendingCapabilityUpgrades,
+  resolvePendingCapabilityDetails,
+} from './types.js'
+export type {
+  MiniAppPlatformCapability,
+  MiniAppPlatformCapabilityStatus,
+  MiniAppPlatformCapabilityTier,
+  MiniAppCapabilityUpgradeOverview,
+  MiniAppPendingCapabilityUpgradeSummary,
 } from './types.js'
 import { assertExtensionArtifactSize } from './artifact.js'
 import {
@@ -412,6 +432,8 @@ export class ExtensionPublishClient {
   async detail(extensionId: string, signal?: AbortSignal): Promise<ArkmeExtensionCatalogItem> {
     const response = await this.post<ArkmeExtensionCatalogItem | {
       extension: ArkmeExtensionCatalogItem
+      platform_capabilities?: MiniAppPlatformCapability[]
+      pending_capability_upgrades?: string[]
       latest_version?: string | {
         version?: string
         manifest?: ArkmeExtensionCatalogItem['manifest']
@@ -419,28 +441,52 @@ export class ExtensionPublishClient {
         artifact_kind?: 'dsh-bundle-tgz' | 'dsh-native-package-tgz' | 'arkme-miniapp'
         execution_model?: 'arkme-sandboxed' | 'dsh-native' | 'arkme-miniapp-webview'
         native_capabilities?: import('./types.js').ArkmeNativeCapability[]
+        platform_capabilities?: MiniAppPlatformCapability[]
+        pending_capability_upgrades?: string[]
       }
     }>('/api/public/v1/extensions/detail', { extension_id: extensionId }, signal)
-    if (!('extension' in response)) return catalogItemWithSafeManifest(response)
+    if (!('extension' in response)) {
+      const normalized = catalogItemWithSafeManifest(response)
+      return {
+        ...normalized,
+        ...mergeFreshCapabilityCompat(normalized),
+      }
+    }
     const latest = response.latest_version
     const extension = catalogItemWithSafeManifest(response.extension)
-    const latestManifest = latest !== null && typeof latest === 'object'
-      ? legacyManifest(latest.manifest)
+    const latestObj = latest !== null && typeof latest === 'object' ? latest : undefined
+    const latestManifest = latestObj !== undefined
+      ? legacyManifest(latestObj.manifest)
       : undefined
+    const hasLatestCaps = latestObj !== undefined
+      && (latestObj.platform_capabilities !== undefined || latestObj.pending_capability_upgrades !== undefined)
+    const hasExtensionCaps = extension.platform_capabilities !== undefined
+      || extension.pending_capability_upgrades !== undefined
+    const hasTopCaps = response.platform_capabilities !== undefined
+      || response.pending_capability_upgrades !== undefined
+    const capSource = hasLatestCaps
+      ? latestObj
+      : hasExtensionCaps
+        ? extension
+        : hasTopCaps
+          ? response
+          : undefined
+    const mergedCaps = capSource === undefined ? {} : mergeFreshCapabilityCompat(capSource)
     return {
       ...extension,
       ...(typeof latest === 'string' ? { latest_stable_version: latest } : {}),
-      ...(latest !== null && typeof latest === 'object' && typeof latest.version === 'string'
+      ...(latestObj !== undefined && typeof latestObj.version === 'string'
         ? {
-            latest_stable_version: latest.version,
-            version: latest.version,
+            latest_stable_version: latestObj.version,
+            version: latestObj.version,
             ...(latestManifest === undefined ? {} : { manifest: latestManifest }),
-            ...(latest.artifact_contract_version === undefined ? {} : { artifact_contract_version: latest.artifact_contract_version }),
-            ...(latest.artifact_kind === undefined ? {} : { artifact_kind: latest.artifact_kind }),
-            ...(latest.execution_model === undefined ? {} : { execution_model: latest.execution_model }),
-            ...(latest.native_capabilities === undefined ? {} : { native_capabilities: [...latest.native_capabilities] }),
+            ...(latestObj.artifact_contract_version === undefined ? {} : { artifact_contract_version: latestObj.artifact_contract_version }),
+            ...(latestObj.artifact_kind === undefined ? {} : { artifact_kind: latestObj.artifact_kind }),
+            ...(latestObj.execution_model === undefined ? {} : { execution_model: latestObj.execution_model }),
+            ...(latestObj.native_capabilities === undefined ? {} : { native_capabilities: [...latestObj.native_capabilities] }),
           }
         : {}),
+      ...mergedCaps,
     }
   }
 

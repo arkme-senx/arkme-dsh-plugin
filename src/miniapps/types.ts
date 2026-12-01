@@ -91,6 +91,7 @@ export interface MiniAppRoomDecl {
   max_seats?: number
   allow_spectators?: boolean
   allow_open_invite?: boolean
+  realtime?: boolean
   default_seat_labels?: string[]
   milestone_templates?: Record<string, string>
 }
@@ -461,7 +462,7 @@ export interface MiniAppNotificationRecord {
   extension_id: string
   installation_id?: string
   app_name?: string
-  source_kind: 'direct' | 'schedule' | 'pipeline' | (string & {})
+  source_kind: 'direct' | 'schedule' | 'pipeline' | 'platform' | (string & {})
   rule_key?: string
   pipeline_id?: string
   title: string
