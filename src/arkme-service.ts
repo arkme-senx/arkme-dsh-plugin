@@ -98,12 +98,11 @@ import { StickerPackService } from './services/sticker-pack-service.js'
 import { WorldLocalReactionService } from './services/world-local-reaction-service.js'
 import { RecordingVoiceTriggerService } from './services/recording-voice-trigger-service.js'
 import { WORLD_REACTION_CONTRACT, WORLD_REACTION_PREFIX } from './world-reaction-contract.js'
-import { DayRecapService } from './services/day-recap-service.js'
+import type { DayRecapResult } from './day-recap.js'
 import { ConversationActivityService } from './services/conversation-activity-service.js'
 import { ConversationWordFrequencyService } from './services/conversation-word-frequency-service.js'
 import { RecordingSpeechStatisticsService } from './services/recording-speech-statistics-service.js'
 import { CalendarDayReviewService } from './services/calendar-day-review-service.js'
-import { createManagedAiLlmAdapter } from './managed-ai/adapter.js'
 import { ArkmeDesktopScreenshot } from './desktop-screenshot.js'
 import { RecordEditHistoryService } from './services/record-edit-history-service.js'
 import type { ArkmeRecordEditHistoryPage } from './record-edit-history.js'
@@ -246,6 +245,7 @@ import { SearchService } from './services/search-service.js'
 import { createArkmeFileTransfers, type ArkmeFileSendInput, type ArkmeLocalFile, type FileTransfers } from './file-transfer-owner.js'
 import {
   ArkmePluginError,
+  ArkmeUpstreamResponseError,
   ServiceRuntime,
   type ArkmeRemoteRequestOptions,
   type ArkmeServiceConfig,
@@ -878,7 +878,8 @@ export class ArkmeService {
   private localFileOpener?: (path: string, signal: AbortSignal) => Promise<void>
   private readonly nativeAnnotationService: NativeAnnotationsService
   private worldVoiceprintInviteVariantIndex = 0
-  private dayRecapService?: DayRecapService
+  private dayRecapService: { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> } | undefined
+  private dayRecapFactory: ((assertAccount: (scope: string) => Promise<void>) => { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> }) | undefined
   private readonly conversationActivity: ConversationActivityService
   private readonly conversationWords: ConversationWordFrequencyService
   private readonly speechStatistics: RecordingSpeechStatisticsService
@@ -901,7 +902,9 @@ export class ArkmeService {
     billingGateway?: ArkmeBillingGateway,
     linkDocumentReader?: ArkmeLinkDocumentReader,
     localDshQuery?: () => unknown,
+    dayRecapFactory?: (assertAccount: (scope: string) => Promise<void>) => { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> },
   ) {
+    this.dayRecapFactory = dayRecapFactory
     this.accountScope = createArkmeAccountSessionOwner(sessionStore, fetchImpl)
     this.runtime = new ServiceRuntime(config, sessionStore, stateStore, fetchImpl, pendingSessionStore, this.accountScope)
     this.externalAi = new ExternalAiService(this.runtime, this.accountScope, fetchImpl)
@@ -1463,10 +1466,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       const session = await this.runtime.requireSession()
       if (`${this.config.environment}:${session.userId}` !== scope) throw new ArkmePluginError('day-recap-account-changed', '账号已变化，请重新打开日历', false, 409)
     }
-    this.dayRecapService ??= new DayRecapService({ assertAccount, adapter: scope => createManagedAiLlmAdapter({
-      intelligentBaseUrl: this.config.intelligentBaseUrl,
-      credentialOwner: { resolveManagedAccessCredential: async () => { await assertAccount(scope); return await this.resolveManagedAccessCredential() } },
-    }) })
+    if (!this.dayRecapFactory) {
+      throw new ArkmePluginError('day-recap-unavailable', '当前环境暂不支持 AI 每日小结，请在桌面端启用本机引擎或使用日历回顾', false, 422)
+    }
+    this.dayRecapService ??= this.dayRecapFactory(assertAccount)
     return await this.dayRecapService.generate(input, signal)
   }
   async reconcileDayReview(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.reconcile(input, signal) }
@@ -3427,7 +3430,15 @@ recordingAnalysisV1: true,
     if (fileRefs.length + (options.assets?.length ?? 0) > 9) throw new ArkmePluginError('record-file-assets-invalid', '附件数量超限', false, 400)
     if (options.thoughtReplyRef || options.privateThoughtReplyRef) await this.chat.requireThoughtReplyCapability(sourceRef,options.signal)
     if (options.quote !== undefined) await this.chat.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
-    const context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+    let context: Awaited<ReturnType<ChatService['sourceMessageExtensionContext']>>
+    try {
+      context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+    } catch (error) {
+      if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2001' && error.writeOutcomeUnknown !== true) {
+        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
+      }
+      throw error
+    }
     const requestedParentRecordUid = options.parentRecordUid?.trim() ?? ''
     if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409)
     const uploaded = fileRefs.length === 0 ? [] : await this.filesOwner().uploadRefs(fileRefs, options.signal)

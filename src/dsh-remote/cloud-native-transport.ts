@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
-import * as surface from '@deepseek-ai/dsh-session/surface'
 import { snapshotDshHistoryEntry } from './dsh-event-contract.js'
 import { DshRemoteError } from './errors.js'
 import { nativeRecord as object } from './native-transport.js'
@@ -10,6 +9,26 @@ import { readCloudTurnHistory } from './cloud-turn-history.js'
 import { DSH_REMOTE_MAX_FRAGMENTED_PAYLOAD_BYTES } from './types.js'
 import type { DshRemoteHttpRequester } from './control-plane.js'
 import type { DshNativeHistoryCache } from './native-history-cache.js'
+
+export interface CloudSurfaceValidators {
+  validateSurfaceMetadata?: (event: unknown) => void
+  validateSessionEventData?: (event: unknown, subject: string) => void
+}
+
+const SURFACE_MODULE_SPECIFIER = ['@deepseek-ai', 'dsh-session', 'surface'].join('/')
+let cachedSurfaceValidatorsPromise: Promise<CloudSurfaceValidators | undefined> | undefined
+
+async function loadOptionalSurfaceValidators(): Promise<CloudSurfaceValidators | undefined> {
+  if (cachedSurfaceValidatorsPromise === undefined) {
+    cachedSurfaceValidatorsPromise = import(SURFACE_MODULE_SPECIFIER)
+      .then(mod => mod as unknown as CloudSurfaceValidators)
+      .catch(() => {
+        cachedSurfaceValidatorsPromise = undefined
+        return undefined
+      })
+  }
+  return await cachedSurfaceValidatorsPromise
+}
 
 const BASE = '/api/v1/dsh-remote'
 const unavailable = () => new DshRemoteError('CAPABILITY_UNSUPPORTED', '云端原始历史不完整或与当前 DSH 不兼容，需要源电脑补齐')
@@ -31,24 +50,29 @@ function watchRevision(row: Record<string, unknown>): string {
 type Cache = { store: Pick<DshNativeHistoryCache, 'snapshot' | 'page' | 'write'>; key(session: string): string }
 type Lease = { runtime: string; sessionRef: string | undefined; controller: AbortController; touched: number; busy: boolean; watch?: { runtime: string; session: string; revision: string; body: Record<string, unknown>; cache: Cache | undefined } }
 
-function nativeHistoryRecord(raw: unknown): NativeHistoryRecord {
-  const validators = surface as unknown as { validateSurfaceMetadata?: (event: unknown) => void; validateSessionEventData?: (event: unknown, subject: string) => void }
-  if (!validators.validateSurfaceMetadata || !validators.validateSessionEventData) {
-    throw new DshRemoteError('CAPABILITY_UNSUPPORTED', '当前 DSH 不支持原生日志校验，请更新当前客户端')
+function buildNativeHistoryRecordParser(validators: CloudSurfaceValidators | undefined): (raw: unknown) => NativeHistoryRecord {
+  return (raw: unknown): NativeHistoryRecord => {
+    if (!validators?.validateSurfaceMetadata || !validators?.validateSessionEventData) {
+      throw new DshRemoteError('CAPABILITY_UNSUPPORTED', '当前 DSH 不支持原生日志校验，请更新当前客户端')
+    }
+    try {
+      const entry = snapshotDshHistoryEntry(object(raw) as { event: unknown })
+      if (!Number.isSafeInteger(entry.event.time) || Object.is(entry.event.seq, -0)) throw unavailable()
+      validators.validateSurfaceMetadata(entry.event)
+      validators.validateSessionEventData(entry.event, 'cloud session event')
+      return { type: 'event', event: { ...entry.event } }
+    } catch { throw unavailable() }
   }
-  try {
-    const entry = snapshotDshHistoryEntry(object(raw) as { event: unknown })
-    if (!Number.isSafeInteger(entry.event.time) || Object.is(entry.event.seq, -0)) throw unavailable()
-    validators.validateSurfaceMetadata(entry.event)
-    validators.validateSessionEventData(entry.event, 'cloud session event')
-    return { type: 'event', event: { ...entry.event } }
-  } catch { throw unavailable() }
 }
 
 /** Read-only native bootstrap for account-owned cloud sessions. Execution stays on the source Host. */
 export class DshCloudNativeTransport {
   private readonly streams = new Map<string, Lease>()
-  constructor(private readonly request: DshRemoteHttpRequester, private readonly wait: (milliseconds: number, signal: AbortSignal) => Promise<void> = (milliseconds, signal) => delay(milliseconds, undefined, { signal })) {}
+  constructor(
+    private readonly request: DshRemoteHttpRequester,
+    private readonly wait: (milliseconds: number, signal: AbortSignal) => Promise<void> = (milliseconds, signal) => delay(milliseconds, undefined, { signal }),
+    private readonly validators?: CloudSurfaceValidators,
+  ) {}
   has(id: string): boolean { return this.streams.has(id) }
   release(id: string, reason?: unknown): void { this.streams.get(id)?.controller.abort(reason); this.streams.delete(id) }
   resume(runtime: string, sessionRef: string): void {
@@ -82,6 +106,8 @@ export class DshCloudNativeTransport {
 
   private async history(runtime: string, session: string, signal: AbortSignal, through?: number, before?: number, turnObjects = false, formatVersion?: number): Promise<{ page: NativeHistoryPage; complete: boolean; header?: Record<string, unknown> }> {
     signal = AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+    const resolvedValidators = this.validators ?? await loadOptionalSurfaceValidators()
+    const nativeHistoryRecord = buildNativeHistoryRecordParser(resolvedValidators)
     const identity = { runtime_ref: runtime, session_ref: session }
     if (formatVersion === 4) {
       let header: Record<string, unknown> | undefined, completeThrough: number | undefined

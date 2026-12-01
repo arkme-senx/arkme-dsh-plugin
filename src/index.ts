@@ -67,7 +67,9 @@ import { FileOpenApiMcpReconcileLock, managedOpenApiMcpReconcileLockPath } from 
 import { ObservedArkmeSessionStore } from './openapi-mcp/session-observer.js'
 import { registerOpenApiMcpLifecycleTools, registerExternalAiGrantTool } from './openapi-mcp/status-tool.js'
 import { ArkmeLocalDatabase } from './local-database.js'
-import { registerManagedAiProvider } from './managed-ai/adapter.js'
+import * as dshSessionSurface from '@deepseek-ai/dsh-session/surface'
+import { createManagedAiLlmAdapter, registerManagedAiProvider } from './managed-ai/adapter.js'
+import { DayRecapService } from './services/day-recap-service.js'
 import {
   ArkmePluginUpdateManager,
   validatePluginUpdateArtifactOrigin,
@@ -331,7 +333,29 @@ export function apply(ctx: Context, config: Config): void {
   const rawSessionStore = createArkmeSessionStore(`${config.keychainServicePrefix}.${config.environment}`)
   const sessionStore = new ObservedArkmeSessionStore(rawSessionStore)
   const pendingSessionStore = createArkmeSessionStore(`${config.keychainServicePrefix}.${config.environment}.pending-binding`)
-  const service = new ArkmeService({ ...config, ...(appVersion === undefined ? {} : { appVersion }), fileStateDirectory: join(stateDirectory, 'files'), recordingImportDirectory: join(stateDirectory, 'recording-imports') }, sessionStore, localDatabase, fetch, pendingSessionStore, undefined, undefined, undefined, () => ctx.get('sessionQuery'))
+  const service: ArkmeService = new ArkmeService(
+    { ...config, ...(appVersion === undefined ? {} : { appVersion }), fileStateDirectory: join(stateDirectory, 'files'), recordingImportDirectory: join(stateDirectory, 'recording-imports') },
+    sessionStore,
+    localDatabase,
+    fetch,
+    pendingSessionStore,
+    undefined,
+    undefined,
+    undefined,
+    () => ctx.get('sessionQuery'),
+    assertAccount => new DayRecapService({
+      assertAccount,
+      adapter: scope => createManagedAiLlmAdapter({
+        intelligentBaseUrl: config.intelligentBaseUrl,
+        credentialOwner: {
+          resolveManagedAccessCredential: async () => {
+            await assertAccount(scope)
+            return await service.resolveManagedAccessCredential()
+          },
+        },
+      }),
+    }),
+  )
   service.attachExportDirectoryPicker(signal => pickDshHostDirectory(ctx, signal))
   const openApiMcpCredentialNamespace = `${config.keychainServicePrefix}.${config.environment}.openapi-mcp`
   const openApiMcpController = new ManagedOpenApiMcpController({
@@ -794,6 +818,7 @@ export function apply(ctx: Context, config: Config): void {
     try { historyCache = new DshNativeHistoryCache(join(stateDirectory, 'dsh-remote', 'native-cache', config.environment)) }
     catch { ctx.logger.warn('dsh-arkme: local remote-history cache unavailable') }
     const directory = new DshAccountSessions({
+      cloudHistoryValidators: dshSessionSurface as unknown as import('./dsh-remote/cloud-native-transport.js').CloudSurfaceValidators,
       ...(localSessions ? { observeLocalHistorySync: (notify, signal) => localSessions.observeHistorySync(notify, signal), observeLocalIdentity: row => { localSessions.identities.observe(row) }, localNative: (params: Record<string, unknown>, signal: AbortSignal) => localSessions.carrier(params, signal), localSession: (runtime: string, session: string) => localSessions.hasSession(runtime, session), localAccess: (runtime: string, session: string) => localSessions.sessionAccess(runtime, session) } : {}),
       ...(historyCache ? { historyCache } : {}),
       onCacheError: () => ctx.logger.warn('dsh-arkme: local remote-history cache read/write failed'),
