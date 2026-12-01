@@ -316,14 +316,50 @@ function videoBadgeLabel(durationSec?: number): string {
 }
 
 const MAX_REMEMBERED_VIDEO_DURATIONS = 200
+const VIDEO_DURATIONS_STORAGE_KEY = 'arkme:video-durations:v1'
 const rememberedVideoDurations = new Map<string, number>()
 const videoDurationListeners = new Set<() => void>()
 let videoDurationVersion = 0
+let videoDurationsHydrated = false
+
+function hydrateRememberedVideoDurations(): void {
+  if (videoDurationsHydrated) return
+  videoDurationsHydrated = true
+  try {
+    const raw = typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage.getItem(VIDEO_DURATIONS_STORAGE_KEY) : null
+    if (!raw) return
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return
+    for (const entry of parsed) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] > 0) {
+        rememberedVideoDurations.set(entry[0], entry[1])
+        if (rememberedVideoDurations.size >= MAX_REMEMBERED_VIDEO_DURATIONS) break
+      }
+    }
+  } catch {
+    // Ignore unavailable or corrupted localStorage.
+  }
+}
+
+function persistRememberedVideoDurations(): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return
+    globalThis.localStorage.setItem(VIDEO_DURATIONS_STORAGE_KEY, JSON.stringify([...rememberedVideoDurations.entries()]))
+  } catch {
+    // Ignore storage quota or privacy-mode errors.
+  }
+}
 
 function videoDurationCacheKey(scope: string | undefined, block: ArkmeContentBlock): string | undefined {
   if (!scope) return undefined
   const id = block.fileAssetUid ?? block.mediaRef
   return id ? `${scope}\0${id}` : undefined
+}
+
+function getRememberedVideoDuration(scope: string | undefined, block: ArkmeContentBlock): number | undefined {
+  hydrateRememberedVideoDurations()
+  const key = videoDurationCacheKey(scope, block)
+  return key ? rememberedVideoDurations.get(key) : undefined
 }
 
 function subscribeVideoDurations(listener: () => void): () => void {
@@ -336,14 +372,17 @@ function videoDurationSnapshot(): number {
 }
 
 function rememberVideoDuration(scope: string | undefined, block: ArkmeContentBlock, durationSec: number): void {
+  hydrateRememberedVideoDurations()
   const key = videoDurationCacheKey(scope, block)
   if (!key || !Number.isFinite(durationSec) || durationSec <= 0) return
-  if (rememberedVideoDurations.get(key) === durationSec) return
+  const rounded = Math.max(1, Math.round(durationSec))
+  if (rememberedVideoDurations.get(key) === rounded) return
   if (rememberedVideoDurations.size >= MAX_REMEMBERED_VIDEO_DURATIONS && !rememberedVideoDurations.has(key)) {
     const oldest = rememberedVideoDurations.keys().next().value
     if (oldest !== undefined) rememberedVideoDurations.delete(oldest)
   }
-  rememberedVideoDurations.set(key, durationSec)
+  rememberedVideoDurations.set(key, rounded)
+  persistRememberedVideoDurations()
   videoDurationVersion += 1
   for (const listener of videoDurationListeners) listener()
 }
@@ -583,8 +622,7 @@ function GalleryVideoPreview({ src, block, onFailure }: {
   const frameScope = access?.subscribeReadState ? undefined : accountKey
   const frame = videoPreviewFrame(frameScope, src)
   useSyncExternalStore(subscribeVideoDurations, videoDurationSnapshot, videoDurationSnapshot)
-  const durationKey = videoDurationCacheKey(frameScope, block)
-  const rememberedDuration = durationKey ? rememberedVideoDurations.get(durationKey) : undefined
+  const rememberedDuration = getRememberedVideoDuration(frameScope, block)
   const [posterFailed, setPosterFailed] = useState(false)
   const [measuredDuration, setMeasuredDuration] = useState<number>()
   const effectiveDuration = block.durationSec && Number.isFinite(block.durationSec) && block.durationSec > 0

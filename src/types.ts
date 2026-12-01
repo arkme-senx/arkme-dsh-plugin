@@ -2658,6 +2658,7 @@ export interface ArkmeUploadedAsset {
   mimeType: string
   size: number
   fileKind: 1 | 2 | 3 | 4
+  durationSec?: number
 }
 
 /** Explicit background-audio role. Ordinary `audio/*` assets never acquire this role implicitly. */

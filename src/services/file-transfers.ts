@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
 import { chmod, copyFile, lstat, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { CustomSource, Input, MATROSKA, MP4, QTFF, WEBM } from 'mediabunny'
 import { arkmeNormalizedFileMimeType, arkmePickedFileKind, type ArkmeFileOpenResult, type ArkmeFilePolicy, type ArkmeFileProgress, type ArkmeFileReception, type ArkmeFileSendInput, type ArkmeFileSendTask, type ArkmeLocalFile } from '../file-transfer-contract.js'
 import type { ArkmeUploadedAsset, ArkmeSourceSendResult } from '../types.js'
 import { ArkmePluginError } from './service.js'
@@ -78,9 +79,47 @@ async function readPhotoPresentation(path: string): Promise<Pick<ArkmeLocalFile,
   }
   return {}
 }
+const MAX_VIDEO_PROBE_READ_BYTES = 32 * 1024 * 1024
+async function readVideoDurationSec(filePath: string): Promise<Pick<ArkmeLocalFile, 'durationSec'>> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined
+  let input: Input | undefined
+  try {
+    handle = await open(filePath, 'r')
+    const fileSize = (await handle.stat()).size
+    if (fileSize <= 0) return {}
+    const fileHandle = handle
+    input = new Input({
+      source: new CustomSource({
+        getSize: () => fileSize,
+        read: async (start, end) => {
+          const length = Math.max(0, end - start)
+          if (length > MAX_VIDEO_PROBE_READ_BYTES) throw new Error('video-metadata-read-too-large')
+          const bytes = new Uint8Array(length)
+          const { bytesRead } = await fileHandle.read(bytes, 0, length, start)
+          return bytes.subarray(0, bytesRead)
+        },
+        prefetchProfile: 'fileSystem',
+      }),
+      formats: [MP4, QTFF, WEBM, MATROSKA],
+    })
+    if (!await input.canRead()) return {}
+    const tracks = await input.getTracks()
+    const durationSeconds = await input.getDurationFromMetadata(tracks) ?? await input.computeDuration(tracks)
+    if (typeof durationSeconds === 'number' && Number.isFinite(durationSeconds) && durationSeconds > 0) {
+      return { durationSec: Math.max(1, Math.round(durationSeconds)) }
+    }
+  } catch {
+    // Video uploads must succeed even if container metadata cannot be probed locally.
+  } finally {
+    input?.dispose()
+    await handle?.close().catch(() => {})
+  }
+  return {}
+}
 const publicFile = (file: ArkmeLocalFile): ArkmeLocalFile => ({ fileRef: file.fileRef, fileName: file.fileName, mimeType: file.mimeType, size: file.size, fileKind: file.fileKind,
   ...(file.imageDimensions ? { imageDimensions: file.imageDimensions } : {}),
   ...(file.inlinePhotoPreview ? { inlinePhotoPreview: file.inlinePhotoPreview } : {}),
+  ...(file.durationSec && Number.isFinite(file.durationSec) && file.durationSec > 0 ? { durationSec: Math.round(file.durationSec) } : {}),
   ...(file.origin === 'local' || file.origin === 'received' ? { origin: file.origin } : {}) })
 const nativeOpenFileName = (fileName: string): string => {
   const cleaned = fileName.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_').trim().replace(/^[. ]+|[. ]+$/g, '')
@@ -445,9 +484,10 @@ export class FileTransfers {
       for await (const chunk of createReadStream(temporaryPath)) hash.update(chunk)
       const fileKind = arkmePickedFileKind(normalizedMetadata.mimeType, normalizedMetadata.fileName)
       const photoPresentation = fileKind === 1 && origin === 'local' && !longArticle ? await readPhotoPresentation(temporaryPath) : {}
+      const videoMetadata = fileKind === 3 && origin === 'local' && !longArticle ? await readVideoDurationSec(temporaryPath) : {}
       await this.assertUser(userId)
       const ref = `arkme-file-v1.${randomUUID()}`
-      const file: StoredFile = { ...normalizedMetadata, origin, fileRef: ref, fileKind, ...photoPresentation, sha256: hash.digest('hex'), createdAtMillis: Date.now(), ...(retention ? { retention } : {}), ...(longArticle ? { longArticle: true as const } : {}) }
+      const file: StoredFile = { ...normalizedMetadata, origin, fileRef: ref, fileKind, ...photoPresentation, ...videoMetadata, sha256: hash.digest('hex'), createdAtMillis: Date.now(), ...(retention ? { retention } : {}), ...(longArticle ? { longArticle: true as const } : {}) }
       await copyFile(temporaryPath, this.path(userId, ref))
       await chmod(this.path(userId, ref), 0o600)
       state.files[ref] = file
@@ -840,7 +880,7 @@ export class FileTransfers {
             }
           }
           await this.assertUser(userId, controller.signal)
-          asset = { ...asset, fileName: stored.fileName }
+          asset = { ...asset, fileName: stored.fileName, ...(stored.durationSec && stored.durationSec > 0 ? { durationSec: Math.round(stored.durationSec) } : {}) }
           await this.exclusive(async () => {
             stored.asset = asset
             await this.save(userId, state)
@@ -1130,7 +1170,7 @@ export class FileTransfers {
               controller.signal,
             )
             // A reused blob retains this attachment's display name and original ordering.
-            file.asset = { ...file.asset, fileName: file.fileName }
+            file.asset = { ...file.asset, fileName: file.fileName, ...(stored.durationSec && stored.durationSec > 0 ? { durationSec: Math.round(stored.durationSec) } : {}) }
             stored.asset = file.asset
             file.progress = { phase: 'ready', sentBytes: file.size, totalBytes: file.size }
             await this.saveTask(userId, state, task)
