@@ -1232,6 +1232,7 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
       room: {
         getContext: function () { return call('mp.room.getContext', {}); },
         inviteToChat: function (p) { return call('mp.room.inviteToChat', p || {}); },
+        shareCurrentRoom: function (p) { return call('mp.room.shareCurrentRoom', p || {}); },
         createOpenRoom: function (p) { return call('mp.room.createOpenRoom', p || {}); },
         getSnapshot: function (p) { return call('mp.room.getSnapshot', p || {}); },
         claimSeat: function (p) { return call('mp.room.claimSeat', p || {}); },
@@ -1248,6 +1249,12 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
           delete: function (p) { return call('mp.room.state.delete', p || {}); },
           query: function (p) { return call('mp.room.state.query', p || {}); },
           sync: function (p) { return call('mp.room.state.sync', p || {}); }
+        },
+        realtime: {
+          connect: function (p) { return call('mp.room.realtime.connect', p || {}); },
+          send: function (p) { return call('mp.room.realtime.send', p || {}); },
+          disconnect: function () { return call('mp.room.realtime.disconnect', {}); },
+          getStatus: function () { return call('mp.room.realtime.getStatus', {}); }
         }
       }
     };

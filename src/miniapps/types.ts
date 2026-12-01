@@ -91,6 +91,7 @@ export interface MiniAppRoomDecl {
   max_seats?: number
   allow_spectators?: boolean
   allow_open_invite?: boolean
+  realtime?: boolean
   default_seat_labels?: string[]
   milestone_templates?: Record<string, string>
 }

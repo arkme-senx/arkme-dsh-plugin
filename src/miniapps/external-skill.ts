@@ -63,7 +63,7 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 | **受控托管 AI** | \`ai:complete\` / \`ai:embed\` / \`ai:multimodal\` / \`ai:media_gen\` | \`mp.ai.complete({ slot, prompt, attachments })\` / \`mp.ai.embed\` / \`mp.ai.media.*\` | \`slot: "multimodal.understand"\` 或带非空 \`attachments\` 需声明 \`ai:multimodal\`；\`ai:embed\`/\`multimodal\`/\`media_gen\` 须 \`default_range: "all"\` |
 | **后台分析管线** | \`pipeline:run\` | \`mp.pipeline.list / trigger / cancel / getStatus\` | 须 \`format_version: 2\`，且与 \`storage:private\` 一同声明（\`default_range: "all"\`） |
 | **可选通知与定时提醒** | \`notification:send\` | \`mp.notification.getPermissionStatus / requestPermission / send / schedule.*\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；启动先查状态，拒绝不得阻塞核心功能 |
-| **多人房间（一期）** | \`room:session\` / \`room:state\` | \`mp.room.getContext / createOpenRoom / claimSeat / setReady / state.*\` | \`default_range: "room"\`；仅允许与 \`storage:private\` / \`ai:complete\` / \`activity:write\` 共存 |
+| **多人房间与实时信道（一期 + 二期）** | \`room:session\` / \`room:state\` | \`mp.room.getContext / createOpenRoom / shareCurrentRoom / claimSeat / state.* / realtime.*\` | \`default_range: "room"\`；\`room.realtime: true\` 启用 WS+SSE 双模实时帧中继；仅允许与 \`storage:private\` / \`ai:complete\` / \`activity:write\` 共存 |
 | **应用内活动足迹（默认推荐）** | \`activity:write\` | \`mp.activity.capabilities / begin / emit / end\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；配合 \`manifest.json#activity_spec\` 使用；仅写本人命名空间、零读取权、未授权静默降级不阻断主流程 |
 
 ### 默认接入应用内活动足迹（\`activity:write\` + \`activity_spec\`）
