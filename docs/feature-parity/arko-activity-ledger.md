@@ -1,6 +1,6 @@
-# Arko 个人行为账本自动采集与小程序语义足迹（桌面端 DSH 跨端契约） v11
+# Arko 个人行为账本自动采集与小程序语义足迹（桌面端 DSH 跨端契约） v12
 
-> 最新编辑时间：2026-12-01 01:10 (UTC-08:00)
+> 最新编辑时间：2026-12-01 03:25 (UTC-08:00)
 
 本契约记录 `arkme-dsh-plugin` 在 Phase 1 与 **Wave A（v2 信封 + 分块动作明细 + 策略同步 + 小程序 `mp.activity.*` 与 6 套蓝图默认接入）** 对「个人行为账本（Personal Activity Ledger）」的实现口径、接口结构与避坑红线，与 `jotmo-memory-core` (`internal/activityledger`)、`jotmo-extension-publish` 及 iOS 端保持一致。
 
@@ -74,7 +74,7 @@
 1. **客户端 v2 信封、动作分块与策略同步（`ActivityLedgerClient`）**：
    - `ActivityLedgerEvent` 新增可选 v2 字段：`schema_version`、`module`、`activity_id`、`parent_activity_id`、`operation_id`、`sequence`、`origin`、`authority`（用户态绝不允许自证 `platform_confirmed`，自动降级为 `client_confirmed`）、`app_version`、`manifest_version`、`event_spec_version`、`policy_epoch`、`action_stream_ref`、`metric_agg`。
    - 新增独立离线持久化 Action Chunk 队列（`POST /api/v1/activity-ledger/action-chunks`，旁路文件 `<state>.action-chunks.json`，0700/0600 私有权限，不含凭据）：`sanitizePlainText` 与 `computeActionChunkContentHash` 1:1 对齐 Go `jotmo-memory-core`（去 `<script>`/`<style>`/注释/HTML 标签、Unicode 空白折合与 rune 截断、按字母序 `omitempty` 省略 `duration_ms<=0` 与空字段、键按 UTF-8 字典序、不转义 HTML）；单块 `64 KiB` 拆块预算按 Go `json.Marshal` 对 `&`/`<`/`>`/`\u2028`/`\u2029` 转义 `\uXXXX` 后的保守字节数计算（不影响未转义 `content_hash`）；单批同时受 ≤ 10 块与总请求体 ≤ `240 KiB`（严守后端 256 KiB 上限）双约束，遇多块 4xx/413 自动二分拆批重试且原 `chunk_id`/`content_hash` 不变；单块 ≤ 100 actions、本地总上限 10,000 actions / 8 MiB；40 actions / 15s / `end` / `close()` 自动刷盘，ACK-only 出队，`stale_deleted_fence` 干净丢弃同活动旧块并刷新策略；切号/登出同步清空。
-   - 新增 `syncPolicy()`（`GET /api/v1/activity-ledger/policy`，经 `ServiceRuntime.authenticatedMemoryCoreGet`）缓存 `policy_epoch`、`paused`、`disabled_domains`、`disabled_targets`（默认开启 `paused: false`）；即使当前处于 `paused=true` 或域/目标禁用态，`isRecordingAllowed` / `enqueue` / `recordMiniAppActivity*` / `mp.activity.capabilities` 均会在 TTL 过期后触发去重后台刷新并在恢复后自动续采，且按账号隔离记录失败尝试时间（首次 `GET /policy` 失败同样遵守 TTL 节流，不逐事件风暴请求）。
+   - 新增 `syncPolicy()`（`GET /api/v1/activity-ledger/policy`，经 `ServiceRuntime.authenticatedMemoryCoreGet`）缓存 `policy_epoch`、`paused`、`disabled_domains`、`disabled_targets`（默认开启 `paused: false`）；即使当前处于 `paused=true` 或域/目标禁用态，`isRecordingAllowed` / `enqueue` / `recordMiniAppActivity*` / `mp.activity.capabilities` 均会在 TTL 过期后触发去重后台刷新并在恢复后自动续采，且按账号隔离记录失败尝试时间（首次 `GET /policy` 失败同样遵守 TTL 节流，不逐事件风暴请求）；**冷启动/账号作用域变更且本地待上报队列为空时严禁主动发 `GET /policy`**（仅当本地存在待补传队列，或首次调用 `isRecordingAllowed()`/`syncPolicy()`/`mp.activity.capabilities` 时按需拉取，避免污染无关只读接口与单测请求契约）。
 2. **桌面运行时、`activity:write` 授权红线与 `mp.activity.*` SDK**：
    - `activity:write` 强制 `required: false`、`default_range: "all"`，允许与 `room:session` / `room:state` 共存（仅记录本人动作，严禁采对手昵称/token/头像等私有数据）。
    - `ArkmeMiniAppPlayerModal` 新增 `SCOPE_LABELS['activity:write']`（标题「记录应用内活动足迹」，说明「允许此小程序记录你在其中的操作过程与结果（仅本人与私密 Arko 可见，可随时关闭或删除）」）；当 `!session.grantsConfirmed` 时默认勾选开启（`enabled: true, range: 'all'`）；当 `session.grantsConfirmed === true` 时严格尊重已保存授权（绝不覆盖用户已拒绝的既有安装）。

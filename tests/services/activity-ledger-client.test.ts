@@ -1840,7 +1840,12 @@ describe('ActivityLedgerClient', () => {
       now: () => nowMs,
     }))
 
-    // Wait for the initial account-scope policy attempt to fail cleanly
+    // Cold initialization & account scope setup with an empty queue MUST NOT fire unsolicited GET /policy requests.
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(fake.policyGets).toHaveLength(0)
+
+    // First isRecordingAllowed() lazily initiates GET /policy (which fails cleanly with 503).
+    expect(client.isRecordingAllowed('miniapp', 'mp-init')).toBe(true)
     await vi.waitFor(() => expect(fake.policyGets).toHaveLength(1))
     await new Promise(resolve => setTimeout(resolve, 10))
     expect(fake.policyGets).toHaveLength(1)
@@ -1861,8 +1866,11 @@ describe('ActivityLedgerClient', () => {
     await vi.waitFor(() => expect(fake.policyGets).toHaveLength(2))
     await vi.waitFor(() => expect(client.getPolicy().policy_epoch).toBe(2))
 
-    // Switching account immediately bypasses TTL and fetches fresh policy for the new user
+    // Switching account resets policy without unsolicited network traffic; next recording check immediately bypasses TTL.
     fake.setSession(makeSession(4102))
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(fake.policyGets).toHaveLength(2)
+    expect(client.isRecordingAllowed('miniapp', 'mp-new-user')).toBe(true)
     await vi.waitFor(() => expect(fake.policyGets).toHaveLength(3))
     await vi.waitFor(() => expect(client.getPolicy().policy_epoch).toBe(7))
   })
