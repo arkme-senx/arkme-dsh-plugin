@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.91",
+  "version": "3.0.92",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.91 更新",
-      "summary": "release: merge dev to master (Wave A activity ledger lazy policy sync & v3.0.91)",
-      "publishedAt": "2026-12-01T11:34:17.957Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.91"
+      "title": "Arkme 插件 3.0.92 更新",
+      "summary": "小程序平台能力透明展示与存量一键升级兼容、实时联机房间二期",
+      "publishedAt": "2026-12-01T15:14:33.385Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.92"
     },
     "localHistory": {
       "version": 1
