@@ -1943,6 +1943,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const splitWorkroom = surfaceStage !== 'home' ? uiView.arkoSplitWorkroom : undefined
 
   useEffect(() => {
+    const prefill = uiView.arkoPrefillDraft
+    if (!prefill || !composerDraftKey) return
+    const text = prefill.text.trim()
+    arkmeUi.consumeArkoPrefillDraft(prefill.revision)
+    if (!text) return
+    arkmeUi.setArkoHomeExecutionMode('cloud')
+    setDestination('cloud')
+    arkmeComposerDraftStore.setRichText(composerDraftKey, text, [])
+    requestAnimationFrame(() => { textareaRef.current?.focus() })
+  }, [composerDraftKey, uiView.arkoPrefillDraft?.revision])
+
+  useEffect(() => {
     if (typeof document === 'undefined' || !composerDraftKey) return
     const onPrefill = (event: Event) => {
       const detail = (event as CustomEvent<{ text?: string }>).detail
