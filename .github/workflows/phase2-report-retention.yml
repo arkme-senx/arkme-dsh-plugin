@@ -1,0 +1,82 @@
+name: Phase 2 test report retention
+run-name: Phase 2 reports · 220c7cde · no release
+
+on:
+  push:
+    branches: ['codex/ts1130-01-测试报告补存']
+    paths: ['.github/workflows/phase2-report-retention.yml']
+
+permissions:
+  contents: read
+
+env:
+  ARKME_SKIP_PREPARE_BUILD: 'true'
+  PHASE2_TEST_SHA: '220c7cded81fb69655ea88259574315e79c1e865'
+
+jobs:
+  reports:
+    name: Phase 2 report ${{ matrix.shard }}/8
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PHASE2_TEST_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify immutable source
+        run: test "$(git rev-parse HEAD)" = "$PHASE2_TEST_SHA"
+      - name: Install locked dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          zstd --version
+      - name: Run original test shard
+        run: >-
+          pnpm exec vitest run --shard=${{ matrix.shard }}/8 --maxWorkers=4
+          --reporter=default --reporter=json
+          --outputFile.json=test-results/shard-${{ matrix.shard }}.json
+      - name: Validate original JSON summary
+        if: ${{ !cancelled() }}
+        run: node scripts/test-shard-summary.mjs test-results/shard-${{ matrix.shard }}.json ${{ matrix.shard }}
+      - name: Record source and recovery identity
+        if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          node --input-type=module <<'JS'
+          import { writeFileSync, mkdirSync } from 'node:fs'
+          import { execFileSync } from 'node:child_process'
+          mkdirSync('test-results', { recursive: true })
+          const actual = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+          if (actual !== process.env.PHASE2_TEST_SHA) throw new Error('Source mismatch')
+          writeFileSync(`test-results/source-${process.env.SHARD}.json`, JSON.stringify({
+            kind: 'regenerated report for original Phase 2 test source',
+            original_run: 46164601964,
+            source_sha: actual,
+            delivered_release_sha: 'ee2efb105bf264a8a182a6e31621a5e1493beda1',
+            run_id: process.env.GITHUB_RUN_ID,
+            attempt: process.env.GITHUB_RUN_ATTEMPT,
+            runner_sha: process.env.GITHUB_SHA,
+            shard: Number(process.env.SHARD),
+            generated_at: new Date().toISOString(),
+          }, null, 2) + '\n')
+          JS
+      - name: Retain report (required)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-report-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: |
+            test-results/shard-${{ matrix.shard }}.json
+            test-results/source-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 1
