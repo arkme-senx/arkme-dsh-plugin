@@ -5809,9 +5809,6 @@ export function ArkmeSurface({
       contentBlocks: pendingAttachments.flatMap((attachment, index) => { const block = composerAttachmentBlock(attachment, index); return block ? [block] : [] }),
       ...(optimisticMentions.length === 0 ? {} : { mentions: optimisticMentions }),
       ...(inputStartedAtMillis === undefined ? {} : { recordDurationMillis: Math.max(0, now - inputStartedAtMillis) }),
-      ...(targetSource.kind === 'group_chat' && aiPolishSettings?.enabled === true
-        ? { aiPolish: { state: 'polishing' as const, originalText: textContent } }
-        : {}),
       ...(extensionTarget === undefined ? {} : {
         extensionParentRecordUid: extensionTarget.item.itemUid,
         extensionParent: {

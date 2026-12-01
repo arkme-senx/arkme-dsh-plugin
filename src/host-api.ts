@@ -3304,6 +3304,29 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'source.ai-polish.retry': return await service.retryGroupAiPolish(
       stringParam(params, 'retryRef'),
     )
+    case 'source.ai-polish.models': return await service.listGroupAiPolishModels(
+      stringParam(params, 'sourceRef'),
+    )
+    case 'source.ai-polish.update-owner-options': return await service.updateGroupAiPolishOwnerOptions(
+      stringParam(params, 'sourceRef'),
+      {
+        ...(typeof params.allowMemberManage === 'boolean' ? { allowMemberManage: params.allowMemberManage } : {}),
+        ...(typeof params.modelRoute === 'string' ? { modelRoute: params.modelRoute } : {}),
+      },
+    )
+    case 'source.ai-polish.delete-rule': return await service.deleteGroupAiPolishRule(
+      stringParam(params, 'sourceRef'),
+      stringParam(params, 'ruleRef'),
+    )
+    case 'source.ai-polish.preview': return await service.previewGroupAiPolishText(
+      stringParam(params, 'sourceRef'),
+      {
+        sampleText: stringParam(params, 'sampleText'),
+        ...(stringParam(params, 'ruleRef').trim() === '' ? {} : { ruleRef: stringParam(params, 'ruleRef').trim() }),
+        ...(stringParam(params, 'ruleText').trim() === '' ? {} : { ruleText: stringParam(params, 'ruleText').trim() }),
+        ...(stringParam(params, 'modelRoute').trim() === '' ? {} : { modelRoute: stringParam(params, 'modelRoute').trim() }),
+      },
+    )
     case 'group.common.list': return await service.listCommonGroups(stringParam(params, 'sourceRef'), {
       ...(typeof params.cursor === 'string' ? { cursor: params.cursor } : {}), ...(requestSignal ? { signal: requestSignal } : {}),
     })

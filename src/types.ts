@@ -2591,11 +2591,46 @@ export interface ArkmeGroupAiPolishThreadMessage {
   ruleRef?: string
 }
 
+export interface ArkmeGroupAiPolishModelOption {
+  routeKey: string
+  displayName: string
+  provider: string
+  providerLabel: string
+  isOfficial: boolean
+  recommended: boolean
+  isDefault: boolean
+  costDescription?: string
+}
+
+export interface ArkmeGroupAiPolishModelsResult {
+  defaultRouteKey: string
+  items: ArkmeGroupAiPolishModelOption[]
+}
+
+export interface ArkmeGroupAiPolishPreviewResult {
+  action: number
+  polishedText: string
+  modelVersion?: string
+  promptVersion?: string
+}
+
+export interface ArkmeGroupAiPolishOwnerAlert {
+  reason: string
+  message: string
+  occurredAtMillis: number
+}
+
 export interface ArkmeGroupAiPolishSnapshot {
   sourceRef: string
   groupName: string
   enabled: boolean
   canManage: boolean
+  canManageModel?: boolean
+  allowMemberManage?: boolean
+  modelRoute?: string
+  modelDisplayName?: string
+  defaultModelRoute?: string
+  ownerBillingAlert?: ArkmeGroupAiPolishOwnerAlert
   viewerRole: number
   activeRuleName: string
   rules: ArkmeGroupAiPolishRule[]
@@ -5155,6 +5190,10 @@ export type ArkmePluginOperation =
   | 'source.ai-polish.prepare-disable'
   | 'source.ai-polish.confirm-disable'
   | 'source.ai-polish.retry'
+  | 'source.ai-polish.models'
+  | 'source.ai-polish.update-owner-options'
+  | 'source.ai-polish.delete-rule'
+  | 'source.ai-polish.preview'
   | 'group.members'
   | 'group.common.list'
   | 'group.common.sync'
