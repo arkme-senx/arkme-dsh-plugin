@@ -1051,7 +1051,12 @@ export class ActivityLedgerClient {
     this.activeUserId = normalized
     void this.persistQueue()
     void this.persistActionQueue()
-    this.maybeRefreshPolicyInBackground()
+    // Avoid unsolicited /policy traffic during cold service init/auth-only flows;
+    // refresh eagerly only when persisted activity items are waiting to flush,
+    // otherwise policy refreshes lazily on first isRecordingAllowed()/syncPolicy().
+    if (this.queue.length > 0 || this.pendingActionCount() > 0) {
+      this.maybeRefreshPolicyInBackground()
+    }
   }
 
   clear(): void {
@@ -2172,7 +2177,9 @@ export class ActivityLedgerClient {
     this.pruneActionQueuesForUser(session.userId)
     void this.persistQueue()
     void this.persistActionQueue()
-    this.maybeRefreshPolicyInBackground()
+    if (this.queue.length > 0 || this.pendingActionCount() > 0) {
+      this.maybeRefreshPolicyInBackground()
+    }
   }
 
   private pruneQueueForUser(userId: number): number {
