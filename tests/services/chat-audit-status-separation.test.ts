@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto'
+import { tmpdir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
 import {
   ArkmeConversationMessageMergeOwner,
@@ -8,6 +9,7 @@ import {
   mergeConversationMessages,
 } from '../../src/client/conversation-message-merge.js'
 import { ChatService } from '../../src/services/chat-service.js'
+import { createArkmeFileTransfers } from '../../src/file-transfer-owner.js'
 import { ArkmeMessageActionGateway } from '../../src/services/message-action-infrastructure.js'
 import type { ArkmeSourceSendResult, ArkmeTimelineItem } from '../../src/types.js'
 
@@ -294,5 +296,121 @@ describe('chat send/read status vs auditStatus orthogonal separation', () => {
     const afterLateAck = owner.confirm(sourceKey, 'rec-3', latePendingAck, local, afterRead)
     expect(afterLateAck[0]?.status).toBe(1)
     expect(afterLateAck[0]?.auditStatus).toBeUndefined()
+  })
+
+  it.each([
+    { label: 'pending (1)', auditStatus: 1 as number | undefined },
+    { label: 'rejected (3)', auditStatus: 3 as number | undefined },
+    { label: 'omitted (public)', auditStatus: undefined as number | undefined },
+  ])('preserves auditStatus on file-transfer-owner reconcile fallback and longArticleDetail actionItem ($label)', async ({ auditStatus }) => {
+    const reconcileChat = {
+      confirmSourceSend: vi.fn(async () => null),
+      readSource: vi.fn(async () => ({
+        items: [{
+          itemUid: 'rec-reconcile-1',
+          isMe: true,
+          senderName: '我',
+          textContent: '重查消息',
+          sendAtMillis: 100,
+          status: 1,
+          sequence: 19,
+          ...(auditStatus === undefined ? {} : { auditStatus }),
+        }],
+      })),
+      sendSourceRich: vi.fn(),
+      saveMessageLocation: vi.fn(),
+    }
+    const transferOwner = createArkmeFileTransfers({
+      directory: tmpdir(),
+      maxUploadBytes: undefined,
+      runtime: {} as never,
+      media: {} as never,
+      chat: reconcileChat as never,
+      source: {} as never,
+    })!
+    const reconciled = await (transferOwner as unknown as {
+      ports: { reconcile: (input: Record<string, unknown>) => Promise<ArkmeSourceSendResult | null | undefined> }
+    }).ports.reconcile({
+      sourceRef: 'source:group-1',
+      recordUid: 'rec-reconcile-1',
+      relationUid: 'rel-reconcile-1',
+      fileRefs: [],
+      content: { textContent: '重查消息' },
+    })
+    expect(reconciled?.status).toBe(1)
+    expect(reconciled?.auditStatus).toBe(auditStatus)
+    expect(reconciled?.sequence).toBe(19)
+
+    const authenticatedChatPost = vi.fn(async (path: string) => {
+      if (path === '/api/v1/chats/records/detail') {
+        return {
+          item: {
+            relation: {
+              chat_session_uid: 'chat-group-1',
+              rel_uid: 'rel-source-1',
+              record_uid: 'rec-source-1',
+              record_owner_user_id: 42,
+              sender_user_id: 42,
+              display_name_snapshot: '我',
+              seq: 5,
+              attach_at: 500,
+              ...(auditStatus === undefined ? {} : { audit_status: auditStatus }),
+            },
+            record: {
+              status: 1,
+              payload: {
+                record_uid: 'rec-source-1',
+                owner_user_id: 42,
+                creator_user_id: 42,
+                title: '长文标题',
+                text_content: '长文正文',
+                template_kind: 8,
+                display_kind: 1,
+                status: 1,
+                version: 1,
+                send_at: 500,
+                update_at: 500,
+              },
+            },
+          },
+        }
+      }
+      throw new Error(`unexpected path: ${path}`)
+    })
+    const runtime = {
+      requireSession: vi.fn(async () => session),
+      authenticatedChatPost,
+      stateStore: { uniqueCode: vi.fn(async () => signingKey) },
+      config: { maxTextLength: 20_000 },
+    }
+    const source = {
+      openSourceRef: vi.fn(async () => ({ kind: 'group_chat' as const, ownerRef: 'chat-group-1', title: '测试群' })),
+    }
+    const media = { richContentBlocks: vi.fn(() => []) }
+    const record = {
+      recordTimelineItemFromRaw: vi.fn(() => ({
+        itemUid: 'rec-art-1',
+        senderName: '我',
+        isMe: true,
+        sendAtMillis: 500,
+        title: '长文标题',
+        textContent: '长文正文',
+        status: 1,
+      })),
+    }
+    const chat = new ChatService(
+      runtime as never,
+      source as never,
+      {} as never,
+      media as never,
+      record as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    )
+    const detail = await chat.longArticleDetail('source:group-1', 'rec-source-1', undefined, makeActionRef())
+    expect(detail.actionItem?.status).toBe(1)
+    expect(detail.actionItem?.auditStatus).toBe(auditStatus)
   })
 })

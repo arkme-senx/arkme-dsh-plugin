@@ -51,6 +51,7 @@ export function fileTaskTimelineItem(task: ArkmeFileSendTask): ArkmeTimelineItem
   return {
     itemUid: task.result?.itemUid ?? task.recordUid, ...(task.relationUid ? { timelineOrderTie: task.relationUid } : {}), title: task.content.title ?? '', textContent: task.content.textContent ?? '', textFormat: task.content.textFormat ?? 'plain',
     sendAtMillis: task.content.sendAtMillis ?? task.createdAtMillis, senderName: '我', isMe: true, status: task.result?.status ?? 0, displayKind: 0,
+    ...(task.result?.auditStatus === undefined ? {} : { auditStatus: task.result.auditStatus }),
     ...(task.content.recordDurationMillis === undefined ? {} : { recordDurationMillis: task.content.recordDurationMillis }),
     ...(task.content.captureContext === undefined ? {} : { captureContext: task.content.captureContext }),
     ...(task.result?.sequence === undefined ? {} : { sequence: task.result.sequence }),

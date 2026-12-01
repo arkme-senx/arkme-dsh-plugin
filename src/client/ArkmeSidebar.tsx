@@ -7303,8 +7303,11 @@ export function ArkmeSurface({
         || (seenTextReceipts.current.scope === fileAdmissionScope && seenTextReceipts.current.ids.has(uid))) return []
       sendPlaceholders.set(uid, 'confirmed')
       const receipt = task.result
-      return live ? [{ ...live, itemUid: uid, status: receipt?.status ?? 1,
-        ...(receipt?.sequence === undefined ? {} : { sequence: receipt.sequence }) }] : []
+      if (!live) return []
+      const { auditStatus: _liveAuditStatus, ...liveBase } = live
+      return [{ ...liveBase, itemUid: uid, status: receipt?.status ?? 1,
+        ...(receipt?.auditStatus === undefined ? {} : { auditStatus: receipt.auditStatus }),
+        ...(receipt?.sequence === undefined ? {} : { sequence: receipt.sequence }) }]
     })
     const displayItems = [...remoteItems, ...extensionItems, ...taskItems].sort(compareTimelineMessages)
     const visible = hideSyncWindow ? [] : syncChanges?.size
