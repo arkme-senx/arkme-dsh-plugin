@@ -251,11 +251,19 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     opScopeAbortRef.current?.abort()
     opScopeAbortRef.current = new AbortController()
     balancesAbortRef.current?.abort()
+    ledgerRequestAbortRef.current?.abort()
+    setWallet(undefined)
+    setPoints(undefined)
+    setWalletError('')
+    setReturnToBuyAfterTopup(false)
+    pendingDeficitRef.current = 0
     setActiveTopupOrder(undefined)
     activeTopupProductCodeRef.current = undefined
     settledTopupOrdersRef.current.clear()
     settledSpendOrdersRef.current.clear()
     setCreatingMethod(undefined)
+    setCheckingTopupStatus(false)
+    setCheckingSpendStatus(false)
     setConfirmingAiCode(undefined)
     setSpendOrder(undefined)
     setBuyingAi(false)
@@ -267,6 +275,10 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     setTopupCreateError('')
     setBuyAiError('')
     setTopupStatusError('')
+    setLedgerItems([])
+    setLedgerNextBefore(0)
+    setLedgerHasMore(false)
+    setLedgerLoading(false)
     setLedgerError('')
     setLedgerMoreError('')
     return () => {
@@ -972,6 +984,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                   key={product.productCode}
                   disabled={buyingAi || spendOrder?.status === 'delivering'}
                   onClick={() => {
+                    if (product.productCode === selectedAiCode) return
                     setSelectedAiCode(product.productCode)
                     setConfirmingAiCode(undefined)
                     buyClientIdRef.current = null
@@ -990,7 +1003,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                   <p style={{ margin: '0 0 10px' }}>
                     {tr('将消耗 {v0} 即我豆兑换「{v1}」，兑换后 AI 积分永久有效且不可退回即我豆。', { v0: formatJiwoBeans(selectedAi.beanCost), v1: selectedAi.title })}
                   </p>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  <div className="arkme-beans-confirm-actions">
                     <button
                       type="button"
                       className="arkme-billing-primary-action"
@@ -1057,7 +1070,12 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                   className={product.productCode === selectedTopupCode ? 'is-selected' : ''}
                   key={product.productCode}
                   disabled={creatingMethod !== undefined}
-                  onClick={() => { setSelectedTopupCode(product.productCode); topupClientIdRef.current = null; setTopupCreateError('') }}
+                  onClick={() => {
+                    if (product.productCode === selectedTopupCode) return
+                    setSelectedTopupCode(product.productCode)
+                    topupClientIdRef.current = null
+                    setTopupCreateError('')
+                  }}
                 >
                   <span>{formatJiwoBeans(product.beanAmount)} {tr('即我豆')}</span>
                   <strong>{formatArkmeBillingPrice(product.priceMinor, product.currency)}</strong>

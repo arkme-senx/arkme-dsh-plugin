@@ -160,7 +160,9 @@
   cursor: pointer;
 }
 .arkme-billing-dialog-actions > .arkme-billing-primary-action,
-.arkme-billing-payment-content > .arkme-billing-primary-action { border-color: #20232d; background: #20232d; color: #fff; }
+.arkme-billing-payment-content > .arkme-billing-primary-action,
+.arkme-beans-confirm-actions > .arkme-billing-primary-action { border-color: #20232d; background: #20232d; color: #fff; }
+.arkme-beans-confirm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .arkme-beans-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -246,4 +248,9 @@ body[data-ds-dark-theme] .arkme-beans-tabs > button[aria-selected="true"],
 body[data-ds-dark-theme] .arkme-billing-product-grid > button.is-selected {
   border-color: var(--dsw-alias-state-business-primary, #5b82ff);
   box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary, #5b82ff);
+}
+body[data-ds-dark-theme] .arkme-beans-confirm-actions > .arkme-billing-primary-action {
+  border-color: var(--dsw-alias-state-business-primary, #5b82ff);
+  background: var(--dsw-alias-state-business-primary, #3964fe);
+  color: #fff;
 }

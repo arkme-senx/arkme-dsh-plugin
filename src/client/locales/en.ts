@@ -2822,4 +2822,6 @@ Apple 支付|Apple Pay
 订单正在处理中，请稍候重试|Order is being processed. Please wait and try again.
 账号已切换，请重新读取即我豆余额|Account changed. Please reload your Jiwo Beans balance.
 操作暂时失败，请稍后重试|Something went wrong. Please try again later.
+积分充值|Top up Jiwo Beans & AI Points
+关闭充值弹窗|Close top-up dialog
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
