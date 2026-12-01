@@ -1,12 +1,33 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序通知桥接、原生按需授权与 launchParams 注入)
+// PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：resolve-install 透传平台能力支持与待升级列表)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { inflateRawSync } from 'node:zlib'
+import {
+  normalizePendingCapabilityUpgrades,
+  type MiniAppCapabilityUpgradeOverview,
+  type MiniAppPendingCapabilityUpgradeSummary,
+  type MiniAppPlatformCapability,
+  type MiniAppPlatformCapabilityStatus,
+  type MiniAppPlatformCapabilityTier,
+} from '../extensions/types.js'
+export {
+  mergeFreshCapabilityCompat,
+  normalizePendingCapabilityUpgrades,
+  resolvePendingCapabilityDetails,
+} from '../extensions/types.js'
+export type {
+  MiniAppCapabilityUpgradeOverview,
+  MiniAppPendingCapabilityUpgradeSummary,
+  MiniAppPlatformCapability,
+  MiniAppPlatformCapabilityStatus,
+  MiniAppPlatformCapabilityTier,
+} from '../extensions/types.js'
 import {
   ARKME_MINIAPP_FORMAT,
   ARKME_MINIAPP_LIMITS,
@@ -82,6 +103,8 @@ export interface DesktopMiniAppSessionSummary {
   grantRevision?: number
   grantedPermissions: DesktopMiniAppGrantInput[]
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
+  platformCapabilities?: MiniAppPlatformCapability[]
+  pendingCapabilityUpgrades?: string[]
   launchParams?: Record<string, string>
   createdAt: number
 }
@@ -605,6 +628,36 @@ export function extractMiniAppZipSafely(zipBuffer: Buffer, destDir: string): str
   }
 
   return extracted
+}
+
+function normalizePlatformCapabilities(raw: unknown): MiniAppPlatformCapability[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: MiniAppPlatformCapability[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const rec = entry as Record<string, unknown>
+    const capabilityId = typeof rec.capability_id === 'string' ? rec.capability_id.trim() : ''
+    const title = typeof rec.title === 'string' ? rec.title.trim() : ''
+    const tier = rec.tier === 'recommended' || rec.tier === 'optional' || rec.tier === 'required_migration'
+      ? rec.tier
+      : undefined
+    const status = rec.status === 'supported' || rec.status === 'not_adopted'
+      ? rec.status
+      : undefined
+    if (!capabilityId || !title || !tier || !status) continue
+    out.push({
+      capability_id: capabilityId,
+      title,
+      tier,
+      status,
+      ...(typeof rec.introduced_at === 'string' && rec.introduced_at.trim() !== '' ? { introduced_at: rec.introduced_at.trim() } : {}),
+      ...(typeof rec.summary === 'string' && rec.summary.trim() !== '' ? { summary: rec.summary.trim() } : {}),
+      ...(typeof rec.user_missing_hint === 'string' && rec.user_missing_hint.trim() !== '' ? { user_missing_hint: rec.user_missing_hint.trim() } : {}),
+      ...(typeof rec.author_upgrade_hint === 'string' && rec.author_upgrade_hint.trim() !== '' ? { author_upgrade_hint: rec.author_upgrade_hint.trim() } : {}),
+      ...(typeof rec.arko_upgrade_prompt === 'string' && rec.arko_upgrade_prompt.trim() !== '' ? { arko_upgrade_prompt: rec.arko_upgrade_prompt.trim() } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
 }
 
 function sanitizeLaunchParams(raw: Record<string, unknown> | undefined): Record<string, string> | undefined {
@@ -1857,6 +1910,8 @@ export class ArkmeDesktopMiniAppRuntime {
       signature?: string
       manifest?: Partial<MiniAppManifestV0>
       revoked?: boolean
+      platform_capabilities?: MiniAppPlatformCapability[]
+      pending_capability_upgrades?: string[]
     }
     const resolved = await this.options.extensionPost<ResolveInstallPayload>(
       '/api/v1/extensions/resolve-install',
@@ -1957,6 +2012,10 @@ export class ArkmeDesktopMiniAppRuntime {
     // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
     const launchSource = input.launchSource?.trim()
       || (launchParams?.notification_uid ? 'notification' : input.shareRef?.trim() ? 'share' : 'desktop')
+    const platformCapabilities = normalizePlatformCapabilities(resolved.platform_capabilities)
+    const pendingCapabilityUpgrades = resolved.pending_capability_upgrades !== undefined
+      ? (normalizePendingCapabilityUpgrades(resolved.pending_capability_upgrades) ?? [])
+      : (platformCapabilities !== undefined ? [] : undefined)
     return this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
@@ -1977,6 +2036,8 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(userId > 0 ? { userId } : {}),
       ...(launchParams ? { launchParams } : {}),
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
+      ...(platformCapabilities ? { platformCapabilities } : {}),
+      ...(pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades } : {}),
       permissions: normalizedPermissions,
     })
   }
@@ -3114,6 +3175,8 @@ export class ArkmeDesktopMiniAppRuntime {
       grantRevision: this.currentGrantRevision(s.installationId),
       grantedPermissions: s.grantedPermissions,
       permissions: s.permissions,
+      ...(s.platformCapabilities && s.platformCapabilities.length > 0 ? { platformCapabilities: s.platformCapabilities } : {}),
+      ...(s.pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades: s.pendingCapabilityUpgrades } : {}),
       ...(s.launchParams ? { launchParams: s.launchParams } : {}),
       createdAt: s.createdAt,
     }

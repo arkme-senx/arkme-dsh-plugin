@@ -10130,6 +10130,7 @@ export function ArkmeSurface({
             {...(ui.extensionShareAction === undefined ? {} : { shareAction: ui.extensionShareAction })}
             {...(ui.extensionDetailId === undefined ? {} : { initialExtensionId: ui.extensionDetailId })}
             {...(ui.extensionAuthorFilter === undefined ? {} : { initialAuthorFilter: ui.extensionAuthorFilter })}
+            {...(ui.extensionMarketplaceIntent === undefined ? {} : { initialMarketplaceIntent: ui.extensionMarketplaceIntent })}
             onShareResolved={extensionId => { arkmeUi.showExtensionDetail(extensionId) }}
             onShareExit={() => { arkmeUi.dismissExtensionShare() }}
             onPrivateChatOpened={activateSource}

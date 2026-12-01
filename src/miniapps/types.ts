@@ -462,7 +462,7 @@ export interface MiniAppNotificationRecord {
   extension_id: string
   installation_id?: string
   app_name?: string
-  source_kind: 'direct' | 'schedule' | 'pipeline' | (string & {})
+  source_kind: 'direct' | 'schedule' | 'pipeline' | 'platform' | (string & {})
   rule_key?: string
   pipeline_id?: string
   title: string

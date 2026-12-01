@@ -1,5 +1,6 @@
-import type {
-  ArkmeExtensionCatalogItem, ArkmeExtensionIconResult, ArkmeExtensionMetadataUpdateInput, ArkmeExtensionPreviewGallery,
+import {
+  mergeFreshCapabilityCompat,
+  type ArkmeExtensionCatalogItem, type ArkmeExtensionIconResult, type ArkmeExtensionMetadataUpdateInput, type ArkmeExtensionPreviewGallery,
 } from '../extensions/types.js'
 import type { ArkmeExtensionEditFormValue } from './ArkmeExtensionEditDialog.js'
 import type { ArkmeMyExtensionItem } from '../extensions/owned-types.js'
@@ -66,6 +67,16 @@ export function applyEditedMyExtension(
       ...(extension.icon_ref === undefined ? {} : { iconRef: extension.icon_ref }),
       ...(extension.preview_images === undefined ? {} : { previewImages: extension.preview_images }),
       ...(extension.preview_revision === undefined ? {} : { previewRevision: extension.preview_revision }),
+      ...(() => {
+        if (extension.platform_capabilities === undefined && extension.pending_capability_upgrades === undefined) {
+          return {}
+        }
+        const caps = mergeFreshCapabilityCompat(extension)
+        return {
+          ...(caps.platform_capabilities === undefined ? {} : { platformCapabilities: caps.platform_capabilities }),
+          ...(caps.pending_capability_upgrades === undefined ? {} : { pendingCapabilityUpgrades: caps.pending_capability_upgrades }),
+        }
+      })(),
     },
   }
 }

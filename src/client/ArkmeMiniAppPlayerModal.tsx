@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
+// PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：未适配 activity:write 只读态与平台能力支持清单)
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
@@ -805,6 +806,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   }, [activeSession.sessionId, activeSession.extensionId, activeSession.grantsConfirmed, hasStoragePrivateGrant])
 
   const declaresNotification = activeSession.permissions.some((p) => p.scope === 'notification:send')
+  const declaresActivityWrite = activeSession.permissions.some((p) => p.scope === 'activity:write')
   const isPublishedMiniApp = PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)
 
   const loadNotificationRules = useCallback(async () => {
@@ -1083,7 +1085,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
               v{activeSession.version} · {activeSession.sourceKind === 'local' ? tr('独立源本地体验') : tr('独立源云端体验')}
             </div>
           </div>
-          {!needsConsent && activeSession.permissions.length > 0 && (
+          {!needsConsent && (
             <button
               type="button"
               data-miniapp-settings-toggle="true"
@@ -1364,6 +1366,81 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                       </div>
                     )
                   })}
+                  {!declaresActivityWrite && (
+                    <div
+                      data-miniapp-capability-unadapted="activity_semantic_v1"
+                      style={{
+                        ...styles.consentCard,
+                        opacity: 0.78,
+                        background: arkmeTheme.subtle,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span style={{ fontSize: 13, fontWeight: 600, color: arkmeTheme.secondary }}>
+                          {tr('记录应用内活动足迹')}
+                        </span>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            padding: '1px 7px',
+                            borderRadius: 999,
+                            background: arkmeTheme.layer2,
+                            border: `1px solid ${arkmeTheme.borderSoft}`,
+                            fontSize: 10,
+                            lineHeight: '16px',
+                            fontWeight: 500,
+                            color: arkmeTheme.caption,
+                          }}
+                        >
+                          {tr('暂未适配')}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: arkmeTheme.caption, lineHeight: '16px' }}>
+                        {tr('当前版本未接入应用内操作明细，仅记录打开、关闭与停留时长')}
+                      </div>
+                    </div>
+                  )}
+                  {activeSession.platformCapabilities && activeSession.platformCapabilities.length > 0 && (
+                    <div style={{ ...styles.consentCard, gap: 8 }} data-miniapp-platform-capabilities="true">
+                      <div style={{ fontSize: 13, fontWeight: 650, color: arkmeTheme.text }}>
+                        {tr('平台能力支持')}
+                      </div>
+                      {activeSession.platformCapabilities.map((cap) => {
+                        const supported = cap.status === 'supported'
+                        return (
+                          <div
+                            key={cap.capability_id}
+                            data-miniapp-platform-capability={cap.capability_id}
+                            data-miniapp-platform-capability-status={cap.status}
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 3,
+                              padding: '6px 8px',
+                              borderRadius: 8,
+                              background: arkmeTheme.base,
+                              border: `1px solid ${arkmeTheme.borderSoft}`,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                              <span style={{ fontSize: 12, fontWeight: 600, color: supported ? arkmeTheme.text : arkmeTheme.secondary }}>
+                                {cap.title}
+                              </span>
+                              <span style={{ fontSize: 11, fontWeight: 500, color: supported ? '#16A34A' : arkmeTheme.caption }}>
+                                {supported ? `✓ ${tr('已支持')}` : `○ ${tr('暂未适配')}`}
+                              </span>
+                            </div>
+                            {!supported && cap.user_missing_hint && (
+                              <div style={{ fontSize: 11, color: arkmeTheme.caption, lineHeight: '16px' }}>
+                                {cap.user_missing_hint}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                   {declaresNotification && (
                     <div style={{ ...styles.consentCard, gap: 8 }} data-miniapp-notification-rules="true">
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
