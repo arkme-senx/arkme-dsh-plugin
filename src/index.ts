@@ -180,8 +180,12 @@ export interface Config {
   dshRemoteRealtimeBaseUrl: string
 }
 
-export { ARKME_TEST_TRUSTED_SIGNING_KEYS, resolveExtensionTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
-export const ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS = '{"prod-ed25519-20260819-1":"m1MKKU16hyu1b1KKIXMG+zKEr/GmhmvyUEreJzthTxs="}'
+export {
+  ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
+  ARKME_TEST_TRUSTED_SIGNING_KEYS,
+  resolveExtensionTrustedSigningKeys,
+} from './extensions/trusted-signing-keys.js'
+import { ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS } from './extensions/trusted-signing-keys.js'
 export const Config: Schema<Config> = Schema.object({
   environment: Schema.union(['test', 'prod']).default('test'),
   authBaseUrl: Schema.string().default('https://jotmo.senguo.me'),

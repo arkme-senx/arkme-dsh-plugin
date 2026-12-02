@@ -702,6 +702,7 @@ export interface MiniAppActivityEmitInput {
   summary?: string
   duration_ms?: number
   metrics?: Record<string, MiniAppActivityMetricScalar>
+  metric_agg?: Record<string, MiniAppActivityMetricAggMode>
   tags?: string[]
 }
 

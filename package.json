@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.93",
+  "version": "3.0.95",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.93 更新",
-      "summary": "Release v3.0.93: align activity:write upgrade consent with declaredScopes",
-      "publishedAt": "2026-12-01T18:19:57.300Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.93"
+      "title": "Arkme 插件 3.0.95 更新",
+      "summary": "release: merge dev (desktop unified market + aria-label CI fix) into master",
+      "publishedAt": "2026-12-02T04:37:06.564Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.95"
     },
     "localHistory": {
       "version": 1

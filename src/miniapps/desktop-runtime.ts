@@ -189,6 +189,35 @@ function extractActivityMetricAggRecord(raw: unknown): Record<string, DesktopMin
   return count > 0 ? out : undefined
 }
 
+function extractManifestActionMetricAgg(
+  activitySpec: unknown,
+): Record<string, Record<string, DesktopMiniAppMetricAggMode>> | undefined {
+  if (!activitySpec || typeof activitySpec !== 'object' || Array.isArray(activitySpec)) return undefined
+  const actions = (activitySpec as { actions?: unknown }).actions
+  if (!Array.isArray(actions)) return undefined
+  const out: Record<string, Record<string, DesktopMiniAppMetricAggMode>> = {}
+  for (const item of actions) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rawKind = (item as { kind?: unknown }).kind
+    const kind = typeof rawKind === 'string' ? rawKind.trim().toLowerCase() : ''
+    const metricsList = (item as { metrics?: unknown }).metrics
+    if (!kind || !Array.isArray(metricsList)) continue
+    const perAction: Record<string, DesktopMiniAppMetricAggMode> = {}
+    for (const metricDef of metricsList) {
+      if (!metricDef || typeof metricDef !== 'object' || Array.isArray(metricDef)) continue
+      const key = typeof (metricDef as { key?: unknown }).key === 'string' ? (metricDef as { key: string }).key.trim() : ''
+      const agg = typeof (metricDef as { agg?: unknown }).agg === 'string' ? (metricDef as { agg: string }).agg.trim().toLowerCase() : ''
+      if (key && VALID_ACTIVITY_METRIC_AGG_MODES.has(agg as DesktopMiniAppMetricAggMode)) {
+        perAction[key] = agg as DesktopMiniAppMetricAggMode
+      }
+    }
+    if (Object.keys(perAction).length > 0) {
+      out[kind] = perAction
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 function extractActivityTags(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const seen = new Set<string>()
@@ -250,6 +279,7 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   launchSource: string
   eventSpecVersion?: number
   manifestMetricAgg?: Record<string, DesktopMiniAppMetricAggMode>
+  manifestActionMetricAgg?: Record<string, Record<string, DesktopMiniAppMetricAggMode>>
   activeVisits: Map<string, DesktopMiniAppActiveVisit>
   pendingEarlyCloses: Map<string, DesktopMiniAppPendingEarlyClose>
   closedVisitIds: Set<string>
@@ -341,6 +371,26 @@ export interface DesktopMiniAppActivityReporter {
       chunk_count?: number
       status?: 'complete' | 'syncing' | 'partial' | 'expired'
     }
+    dedupeKey?: string
+    userId?: number
+    flushImmediately?: boolean
+  }): boolean
+  recordMiniAppStandaloneEvent?(input: {
+    extensionId: string
+    targetName?: string
+    sessionId?: string
+    launchSource?: string
+    actionKey?: string
+    kind: string
+    summary?: string
+    durationMs?: number
+    occurredAt?: number
+    metrics?: Readonly<Record<string, unknown>>
+    metricAgg?: Readonly<Record<string, 'delta_sum' | 'count' | 'max' | 'last' | 'none'>>
+    tags?: readonly string[]
+    manifestVersion?: string
+    eventSpecVersion?: number
+    origin?: 'user' | 'agent' | 'background' | 'sync'
     dedupeKey?: string
     userId?: number
     flushImmediately?: boolean
@@ -1524,6 +1574,11 @@ export class ArkmeDesktopMiniAppRuntime {
     this.trustedKeys = parseTrustedKeys(options.trustedSigningKeys)
   }
 
+  hasSession(sessionId: string): boolean {
+    const trimmed = sessionId.trim()
+    return trimmed !== '' && this.sessions.has(trimmed)
+  }
+
   private grantsStorePath(): string {
     return path.join(this.cacheDir, 'grants-v1.json')
   }
@@ -2024,6 +2079,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const manifestMetricAgg = manifest.activity_spec?.metric_agg && typeof manifest.activity_spec.metric_agg === 'object' && !Array.isArray(manifest.activity_spec.metric_agg)
       ? manifest.activity_spec.metric_agg
       : undefined
+    const manifestActionMetricAgg = extractManifestActionMetricAgg(manifest.activity_spec)
     const restored = this.restorePersistedGrants(
       installationId,
       extensionId,
@@ -2062,6 +2118,7 @@ export class ArkmeDesktopMiniAppRuntime {
       launchSource: input.launchSource?.trim() || 'local_preview',
       ...(eventSpecVersion === undefined ? {} : { eventSpecVersion }),
       ...(manifestMetricAgg === undefined ? {} : { manifestMetricAgg }),
+      ...(manifestActionMetricAgg === undefined ? {} : { manifestActionMetricAgg }),
       ...(userId > 0 ? { userId } : {}),
       ...(staticAuditIssues ? { staticAuditIssues } : {}),
       ...(launchParams ? { launchParams } : {}),
@@ -2327,6 +2384,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const manifestMetricAgg = manifest.activity_spec?.metric_agg && typeof manifest.activity_spec.metric_agg === 'object' && !Array.isArray(manifest.activity_spec.metric_agg)
       ? manifest.activity_spec.metric_agg
       : undefined
+    const manifestActionMetricAgg = extractManifestActionMetricAgg(manifest.activity_spec)
     const restored = this.restorePersistedGrants(
       installationId,
       extensionId,
@@ -2361,6 +2419,7 @@ export class ArkmeDesktopMiniAppRuntime {
       launchSource,
       ...(eventSpecVersion === undefined ? {} : { eventSpecVersion }),
       ...(manifestMetricAgg === undefined ? {} : { manifestMetricAgg }),
+      ...(manifestActionMetricAgg === undefined ? {} : { manifestActionMetricAgg }),
       ...(userId > 0 ? { userId } : {}),
       ...(launchParams ? { launchParams } : {}),
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
@@ -3143,7 +3202,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
     if (method === 'mp.activity.emit') {
       if (!granted) return denyGracefully('permission_denied')
-      if (!ledger || typeof ledger.recordMiniAppActivityAction !== 'function') return denyGracefully('unavailable')
+      if (!ledger) return denyGracefully('unavailable')
       if (!signedIn) return denyGracefully('unauthenticated')
       if (policyPaused) return denyGracefully('policy_paused')
       if (!allowedByPolicy) return denyGracefully('policy_disabled')
@@ -3153,35 +3212,6 @@ export class ArkmeDesktopMiniAppRuntime {
         return denyGracefully('invalid_kind')
       }
       const requestedActivityId = typeof params.activity_id === 'string' ? params.activity_id.trim() : ''
-      let activity: DesktopMiniAppActiveActivity | undefined
-      if (requestedActivityId !== '') {
-        activity = session.activeActivities.get(requestedActivityId)
-        if (!activity || activity.ended) {
-          return denyGracefully('unknown_activity')
-        }
-      } else {
-        const latestId = session.latestActivityByVisit.get(visitKey)
-        const latest = latestId ? session.activeActivities.get(latestId) : undefined
-        if (latest && !latest.ended) {
-          activity = latest
-        } else {
-          const implicitId = `act_${randomBytes(12).toString('hex')}`
-          activity = {
-            activityId: implicitId,
-            ...(effectiveVisitId === undefined ? {} : { visitId: effectiveVisitId }),
-            kind,
-            startedAtMs: Date.now(),
-            lastSeq: 0,
-            totalActions: 0,
-            ended: false,
-            explicitBegin: false,
-          }
-          session.activeActivities.set(implicitId, activity)
-          session.latestActivityByVisit.set(visitKey, implicitId)
-        }
-      }
-
-      const nextSeq = activity.lastSeq + 1
       const nowMs = Date.now()
       const actionKey = typeof params.action_key === 'string' && params.action_key.trim() !== ''
         ? params.action_key.trim().slice(0, 128)
@@ -3192,13 +3222,69 @@ export class ArkmeDesktopMiniAppRuntime {
       const rawDurationMs = typeof params.duration_ms === 'number' && Number.isFinite(params.duration_ms) && params.duration_ms >= 0
         ? Math.min(86_400_000, Math.round(params.duration_ms))
         : undefined
-      const metrics = params.metrics && typeof params.metrics === 'object' && !Array.isArray(params.metrics)
-        ? params.metrics as Record<string, unknown>
-        : undefined
-      const tags = Array.isArray(params.tags)
-        ? params.tags.filter((t): t is string => typeof t === 'string')
-        : undefined
+      const metrics = extractActivityMetricsRecord(params.metrics)
+      const tags = extractActivityTags(params.tags)
 
+      if (requestedActivityId === '') {
+        // Standalone semantic tool action (activity_id omitted -> v2 event in user_activity_events,
+        // aligned 1:1 with iOS `MiniAppBridge.handleActivityEmit` so summary & details share one real-time path).
+        if (typeof ledger.recordMiniAppStandaloneEvent !== 'function') {
+          return denyGracefully('unavailable')
+        }
+        const explicitMetricAgg = extractActivityMetricAggRecord(params.metric_agg)
+        const baseStandaloneAgg = session.manifestMetricAgg || session.manifestActionMetricAgg?.[kind]
+          ? {
+              ...(session.manifestMetricAgg ?? {}),
+              ...(session.manifestActionMetricAgg?.[kind] ?? {}),
+            }
+          : undefined
+        const manifestAggForMetrics = baseStandaloneAgg && metrics
+          ? Object.fromEntries(
+              Object.entries(baseStandaloneAgg).filter(([k]) => Object.prototype.hasOwnProperty.call(metrics, k)),
+            ) as Record<string, DesktopMiniAppMetricAggMode>
+          : undefined
+        const mergedStandaloneAgg: Record<string, DesktopMiniAppMetricAggMode> | undefined = (
+          (manifestAggForMetrics && Object.keys(manifestAggForMetrics).length > 0) || explicitMetricAgg
+        )
+          ? {
+              ...(manifestAggForMetrics ?? {}),
+              ...(explicitMetricAgg ?? {}),
+            }
+          : undefined
+        const queued = ledger.recordMiniAppStandaloneEvent({
+          extensionId: targetId,
+          targetName: session.name,
+          sessionId: effectiveVisitId ?? session.sessionId,
+          launchSource: session.launchSource,
+          kind,
+          ...(actionKey === undefined ? {} : { actionKey }),
+          occurredAt: nowMs,
+          ...(rawDurationMs === undefined ? {} : { durationMs: rawDurationMs }),
+          ...(summary === undefined ? {} : { summary }),
+          ...(metrics === undefined ? {} : { metrics }),
+          ...(mergedStandaloneAgg === undefined ? {} : { metricAgg: mergedStandaloneAgg }),
+          ...(tags === undefined ? {} : { tags }),
+          manifestVersion: session.version,
+          eventSpecVersion: session.eventSpecVersion ?? 1,
+          origin: 'user',
+          ...(session.userId === undefined ? {} : { userId: session.userId }),
+          flushImmediately: true,
+        })
+        if (!queued) {
+          return denyGracefully('rejected')
+        }
+        return ok({ ok: true, queued: true, granted: true })
+      }
+
+      if (typeof ledger.recordMiniAppActivityAction !== 'function') {
+        return denyGracefully('unavailable')
+      }
+      const activity = session.activeActivities.get(requestedActivityId)
+      if (!activity || activity.ended) {
+        return denyGracefully('unknown_activity')
+      }
+
+      const nextSeq = activity.lastSeq + 1
       const queued = ledger.recordMiniAppActivityAction({
         extensionId: targetId,
         targetName: session.name,
@@ -3350,16 +3436,35 @@ export class ArkmeDesktopMiniAppRuntime {
       if (targetVisitId !== undefined && activity.visitId !== targetVisitId) continue
       activity.ended = true
       if (!activity.explicitBegin && activity.totalActions === 0) continue
-      const mergedMetrics: Record<string, unknown> = {
-        ...(activity.beginMetrics ?? {}),
-        status: 'abandoned',
+      const rawBeginMetrics = activity.beginMetrics ?? {}
+      const mergedMetrics: Record<string, unknown> = {}
+      if (activity.totalActions > 0) {
+        // Strip stale numeric initial placeholders passed at `mp.activity.begin()` time
+        // (e.g. score: 0, range_switches: 0, records_opened: 0) so auto-finalized summaries
+        // and daily rollups never report contradictory "0" counters alongside N real action items.
+        for (const [k, v] of Object.entries(rawBeginMetrics)) {
+          if (typeof v === 'number') continue
+          mergedMetrics[k] = v
+        }
+        mergedMetrics.recorded_actions = activity.totalActions
+      } else {
+        Object.assign(mergedMetrics, rawBeginMetrics)
       }
-      const mergedMetricAgg = session.manifestMetricAgg || activity.beginMetricAgg
+      mergedMetrics.status = 'abandoned'
+      const baseMetricAgg = session.manifestMetricAgg || activity.beginMetricAgg
         ? {
             ...(session.manifestMetricAgg ?? {}),
             ...(activity.beginMetricAgg ?? {}),
           }
         : undefined
+      const mergedMetricAgg: Record<string, DesktopMiniAppMetricAggMode> | undefined = activity.totalActions > 0
+        ? {
+            ...Object.fromEntries(
+              Object.entries(baseMetricAgg ?? {}).filter(([k]) => Object.prototype.hasOwnProperty.call(mergedMetrics, k)),
+            ),
+            recorded_actions: 'none' as const,
+          }
+        : baseMetricAgg
       if (typeof ledger.recordMiniAppActivitySummary === 'function' && session.userId !== undefined && session.userId > 0) {
         try {
           ledger.recordMiniAppActivitySummary({

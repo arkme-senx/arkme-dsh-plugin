@@ -88,6 +88,7 @@ import type { ArkmeAiPointsStatisticsQuery, ArkmeAiPointsRangeQuery } from './ai
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { SelfRoleAvatarStore } from './self-role-avatar-store.js'
+import { MusicWorkService } from './services/music-work-service.js'
 import { RecordingPresenceWriter, type CapturePresenceFact } from './services/recording-presence-writer.js'
 import { TeamAppService } from './services/team-app-service.js'
 import type { TeamAppOperation } from './team-app-contract.js'
@@ -2301,6 +2302,41 @@ recordingAnalysisV1: true,
 
   async unpublishAppearanceThemeMarket(recordUid: string, signal?: AbortSignal): Promise<{ ok: true }> {
     return await new AppearanceThemeService(this.runtime).unpublishMarket(recordUid, signal)
+  }
+
+  async listPublicMusicWorks(
+    options: { sort?: import('./music-work-contract.js').MusicWorkPublicSort; query?: string; cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkListPage> {
+    return await new MusicWorkService(this.runtime).listPublic(options, signal)
+  }
+
+  async listMyMusicWorks(
+    options: { visibility?: '' | 'all' | 'public' | 'private'; cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkListPage> {
+    return await new MusicWorkService(this.runtime).listMine(options, signal)
+  }
+
+  async getMusicWorkDetail(
+    workId: string,
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkDetailView> {
+    return await new MusicWorkService(this.runtime).detail(workId, signal)
+  }
+
+  async publishMusicWork(
+    input: import('./music-work-contract.js').MusicWorkPublishInput,
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkPublishResult> {
+    return await new MusicWorkService(this.runtime).publish(input, signal)
+  }
+
+  async unpublishMusicWork(
+    workId: string,
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkDetailView | undefined> {
+    return await new MusicWorkService(this.runtime).unpublish(workId, signal)
   }
 
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {

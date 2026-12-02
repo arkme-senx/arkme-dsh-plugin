@@ -88,6 +88,7 @@ export default defineConfig([
         'micromark-util-decode-string',
         'ws',
         'semver',
+        'yaml',
       ],
     },
     outputOptions: {

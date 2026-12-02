@@ -411,6 +411,7 @@ export {
   ArkmeMarketplace,
   ArkmeMarketplace as ArkmeExtensionCenter,
 } from './ArkmeMarketplace.js'
+export { ArkmeUnifiedMarketPage } from './ArkmeUnifiedMarketPage.js'
 export { ArkmeSharedExtensionDetail } from './ArkmeSharedExtensionDetail.js'
 export {
 	consumeExtensionShareDeepLink,
