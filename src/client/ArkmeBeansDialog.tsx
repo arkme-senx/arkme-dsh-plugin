@@ -121,8 +121,8 @@ function providerLabel(provider?: string): string {
 function entryTypeLabel(entryType: ArkmeBeansLedgerEntryType): string {
   switch (entryType) {
     case 'topup': return tr('即我豆充值')
-    case 'spend': return tr('购买 AI 积分')
-    case 'spend_refund': return tr('兑换失败退回')
+    case 'spend': return tr('充值 AI 额度')
+    case 'spend_refund': return tr('额度充值退回')
     case 'topup_revoke': return tr('充值退款扣回')
     case 'admin_adjust': return tr('系统调整')
   }
@@ -151,6 +151,7 @@ const POLL_BACKOFF_MILLIS = [1_500, 3_000, 6_000, 10_000] as const
 export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   useArkmeLocale()
   const timeZone = useArkmeEffectiveTimeZone()
+  const isAiQuotaScene = props.initialMode === 'buy-ai-points'
   const [mode, setMode] = useState<ArkmeBeansDialogMode>(props.initialMode)
   const modeRef = useRef(mode)
   modeRef.current = mode
@@ -169,14 +170,21 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   const [selectedTopupCode, setSelectedTopupCode] = useState<string>()
   const [creatingMethod, setCreatingMethod] = useState<ArkmeBillingPaymentMethod>()
   const [activeTopupOrder, setActiveTopupOrder] = useState<ArkmeBeansTopupOrder>()
+  const activeTopupOrderIdRef = useRef<string | undefined>(undefined)
+  activeTopupOrderIdRef.current = activeTopupOrder?.orderId
   const [topupStatusError, setTopupStatusError] = useState('')
   const [checkingTopupStatus, setCheckingTopupStatus] = useState(false)
   const [nowMillis, setNowMillis] = useState(() => Date.now())
   const topupClientIdRef = useRef<{ key: string; id: string } | null>(null)
+  const regeneratedFromOrderIdRef = useRef<string | undefined>(undefined)
   const activeTopupProductCodeRef = useRef<string | undefined>(undefined)
   const settledTopupOrdersRef = useRef<Set<string>>(new Set())
   const settledSpendOrdersRef = useRef<Set<string>>(new Set())
   const pendingDeficitRef = useRef(0)
+  const topupCatalogAbortRef = useRef<AbortController | null>(null)
+  const topupCatalogGenRef = useRef(0)
+  const aiCatalogAbortRef = useRef<AbortController | null>(null)
+  const aiCatalogGenRef = useRef(0)
 
   // AI-points purchase state
   const [aiProducts, setAiProducts] = useState<ArkmeBeansAiPointsProduct[]>([])
@@ -187,6 +195,8 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   const [buyingAi, setBuyingAi] = useState(false)
   const [buyAiError, setBuyAiError] = useState('')
   const [spendOrder, setSpendOrder] = useState<ArkmeBeansSpendOrder>()
+  const spendOrderIdRef = useRef<string | undefined>(undefined)
+  spendOrderIdRef.current = spendOrder?.orderId
   const [spendPollTimedOut, setSpendPollTimedOut] = useState(false)
   const [spendPollError, setSpendPollError] = useState('')
   const [checkingSpendStatus, setCheckingSpendStatus] = useState(false)
@@ -239,6 +249,8 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       opScopeAbortRef.current?.abort()
       balancesAbortRef.current?.abort()
       ledgerRequestAbortRef.current?.abort()
+      topupCatalogAbortRef.current?.abort()
+      aiCatalogAbortRef.current?.abort()
       if (dialog?.open) dialog.close()
       if (previousFocus && previousFocus.isConnected) {
         previousFocus.focus()
@@ -252,6 +264,9 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     opScopeAbortRef.current = new AbortController()
     balancesAbortRef.current?.abort()
     ledgerRequestAbortRef.current?.abort()
+    topupCatalogAbortRef.current?.abort()
+    aiCatalogAbortRef.current?.abort()
+    regeneratedFromOrderIdRef.current = undefined
     setWallet(undefined)
     setPoints(undefined)
     setWalletError('')
@@ -299,7 +314,9 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     try {
       const [w, p] = await Promise.all([
         callArkme<ArkmeBeansWallet>('beans.wallet.query', { expectedAccountScope: props.accountScope }, controller.signal),
-        callArkme<ArkmeAiPointsAccount>('account.points.query', { expectedAccountScope: props.accountScope }, controller.signal).catch(() => undefined),
+        isAiQuotaScene
+          ? callArkme<ArkmeAiPointsAccount>('account.points.query', { expectedAccountScope: props.accountScope }, controller.signal).catch(() => undefined)
+          : Promise.resolve(undefined),
       ])
       if (controller.signal.aborted || gen !== loadBalancesGenRef.current) return
       setWallet(w)
@@ -310,42 +327,71 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       externalSignal?.removeEventListener('abort', onExternalAbort)
       if (!controller.signal.aborted && gen === loadBalancesGenRef.current) setWalletLoading(false)
     }
-  }, [props.accountScope])
+  }, [props.accountScope, isAiQuotaScene])
 
-  const loadTopupProducts = useCallback(async (neededBeans = 0, signal?: AbortSignal) => {
+  const loadTopupProducts = useCallback(async (neededBeans = 0, parentSignal?: AbortSignal) => {
+    topupCatalogAbortRef.current?.abort()
+    const controller = new AbortController()
+    topupCatalogAbortRef.current = controller
+    const gen = ++topupCatalogGenRef.current
+    const onParentAbort = () => controller.abort()
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        controller.abort()
+        return
+      }
+      parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
     setTopupLoading(true)
     setTopupCatalogError('')
     try {
-      const res = await callArkme<ArkmeBeansTopupProductList>('beans.topup.products', { expectedAccountScope: props.accountScope }, signal)
-      if (signal?.aborted) return
-      setTopupProducts(res.products)
+      const res = await callArkme<ArkmeBeansTopupProductList>('beans.topup.products', { expectedAccountScope: props.accountScope }, controller.signal)
+      if (controller.signal.aborted || gen !== topupCatalogGenRef.current) return
+      const products = Array.isArray(res?.products) ? res.products : []
+      setTopupProducts(products)
+      if (neededBeans > 0) pendingDeficitRef.current = 0
       setSelectedTopupCode(current => {
-        if (neededBeans > 0) return selectSmallestCoveringTopupProduct(res.products, neededBeans)
-        if (current && res.products.some(p => p.productCode === current && p.enabled)) return current
-        return selectSmallestCoveringTopupProduct(res.products, 0)
+        if (neededBeans > 0) return selectSmallestCoveringTopupProduct(products, neededBeans)
+        if (current && products.some(p => p.productCode === current && p.enabled)) return current
+        return selectSmallestCoveringTopupProduct(products, 0)
       })
     } catch (error) {
-      if (!signal?.aborted) setTopupCatalogError(errorMessage(error))
+      if (!controller.signal.aborted && gen === topupCatalogGenRef.current) setTopupCatalogError(errorMessage(error))
     } finally {
-      if (!signal?.aborted) setTopupLoading(false)
+      parentSignal?.removeEventListener('abort', onParentAbort)
+      if (!controller.signal.aborted && gen === topupCatalogGenRef.current) setTopupLoading(false)
     }
   }, [props.accountScope])
 
-  const loadAiProducts = useCallback(async (signal?: AbortSignal) => {
+  const loadAiProducts = useCallback(async (parentSignal?: AbortSignal) => {
+    aiCatalogAbortRef.current?.abort()
+    const controller = new AbortController()
+    aiCatalogAbortRef.current = controller
+    const gen = ++aiCatalogGenRef.current
+    const onParentAbort = () => controller.abort()
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        controller.abort()
+        return
+      }
+      parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
     setAiProductsLoading(true)
     setAiProductsError('')
     try {
-      const res = await callArkme<ArkmeBeansAiPointsProductList>('beans.aiPoints.products', { expectedAccountScope: props.accountScope }, signal)
-      if (signal?.aborted) return
-      setAiProducts(res.products)
+      const res = await callArkme<ArkmeBeansAiPointsProductList>('beans.aiPoints.products', { expectedAccountScope: props.accountScope }, controller.signal)
+      if (controller.signal.aborted || gen !== aiCatalogGenRef.current) return
+      const products = Array.isArray(res?.products) ? res.products : []
+      setAiProducts(products)
       setSelectedAiCode(current => {
-        if (current && res.products.some(p => p.productCode === current && p.enabled)) return current
-        return res.products.find(p => p.enabled)?.productCode
+        if (current && products.some(p => p.productCode === current && p.enabled)) return current
+        return products.find(p => p.enabled)?.productCode
       })
     } catch (error) {
-      if (!signal?.aborted) setAiProductsError(errorMessage(error))
+      if (!controller.signal.aborted && gen === aiCatalogGenRef.current) setAiProductsError(errorMessage(error))
     } finally {
-      if (!signal?.aborted) setAiProductsLoading(false)
+      parentSignal?.removeEventListener('abort', onParentAbort)
+      if (!controller.signal.aborted && gen === aiCatalogGenRef.current) setAiProductsLoading(false)
     }
   }, [props.accountScope])
 
@@ -370,13 +416,14 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
         signal,
       )
       if (signal?.aborted) return
+      const items = Array.isArray(res?.items) ? res.items : []
       setLedgerItems(prev => {
-        if (!append) return res.items
+        if (!append) return items
         const seen = new Set(prev.map(i => i.ledgerUid))
-        return [...prev, ...res.items.filter(i => !seen.has(i.ledgerUid))]
+        return [...prev, ...items.filter(i => !seen.has(i.ledgerUid))]
       })
-      setLedgerNextBefore(res.nextBeforeId)
-      setLedgerHasMore(res.hasMore && res.nextBeforeId > 0)
+      setLedgerNextBefore(res?.nextBeforeId ?? 0)
+      setLedgerHasMore(Boolean(res?.hasMore) && (res?.nextBeforeId ?? 0) > 0)
     } catch (error) {
       if (!signal?.aborted) {
         if (append) setLedgerMoreError(errorMessage(error))
@@ -419,15 +466,20 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     return () => controller.abort()
   }, [loadBalances])
 
+  // Sync mode if a non-keyed caller switches initialMode
+  useEffect(() => {
+    setMode(props.initialMode)
+    setReturnToBuyAfterTopup(false)
+    pendingDeficitRef.current = 0
+  }, [props.initialMode])
+
   // Load mode-specific catalog
   useEffect(() => {
     const controller = new AbortController()
     if (mode === 'buy-ai-points') {
       void loadAiProducts(controller.signal)
     } else if (mode === 'topup') {
-      const deficit = pendingDeficitRef.current
-      pendingDeficitRef.current = 0
-      void loadTopupProducts(deficit, controller.signal)
+      void loadTopupProducts(pendingDeficitRef.current, controller.signal)
     }
     return () => controller.abort()
   }, [mode, loadAiProducts, loadTopupProducts])
@@ -666,24 +718,33 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
 
   const checkActiveTopupStatus = useCallback(async () => {
     if (!activeTopupOrder || activeTopupOrder.status === 'paid' || activeTopupOrder.status === 'revoked' || checkingTopupStatus) return
+    const targetOrderId = activeTopupOrder.orderId
     const opSignal = opScopeAbortRef.current?.signal
     setCheckingTopupStatus(true)
     setTopupStatusError('')
     try {
       const updated = await callArkme<ArkmeBeansTopupOrder>('beans.topup.status', {
         expectedAccountScope: props.accountScope,
-        orderId: activeTopupOrder.orderId,
+        orderId: targetOrderId,
       }, opSignal)
       if (opSignal?.aborted) return
-      setActiveTopupOrder(updated)
+      const stillViewing = activeTopupOrderIdRef.current === targetOrderId
+      if (stillViewing) {
+        setActiveTopupOrder(updated)
+      }
       if (updated.status !== 'pending') {
-        topupClientIdRef.current = null
+        if (stillViewing) {
+          topupClientIdRef.current = null
+          regeneratedFromOrderIdRef.current = undefined
+        }
         if (updated.status === 'paid') {
           applyPaidTopupOptimistic(updated.orderId, updated.beanAmount)
         }
       }
     } catch (error) {
-      if (!opSignal?.aborted) setTopupStatusError(errorMessage(error))
+      if (!opSignal?.aborted && activeTopupOrderIdRef.current === targetOrderId) {
+        setTopupStatusError(errorMessage(error))
+      }
     } finally {
       if (!opSignal?.aborted) setCheckingTopupStatus(false)
     }
@@ -691,34 +752,51 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
 
   const checkDeliveringSpendStatus = useCallback(async () => {
     if (!spendOrder || spendOrder.status !== 'delivering' || checkingSpendStatus) return
+    const targetOrderId = spendOrder.orderId
     const opSignal = opScopeAbortRef.current?.signal
     setCheckingSpendStatus(true)
     setSpendPollError('')
     try {
       const updated = await callArkme<ArkmeBeansSpendOrder>('beans.aiPoints.status', {
         expectedAccountScope: props.accountScope,
-        orderId: spendOrder.orderId,
+        orderId: targetOrderId,
       }, opSignal)
       if (opSignal?.aborted) return
-      setSpendOrder(updated)
+      const stillViewing = spendOrderIdRef.current === targetOrderId
+      if (stillViewing) {
+        setSpendOrder(updated)
+      }
       if (updated.status === 'completed' || updated.status === 'refunded') {
-        buyClientIdRef.current = null
-        setSpendPollTimedOut(false)
+        if (stillViewing) {
+          buyClientIdRef.current = null
+          setSpendPollTimedOut(false)
+        }
         notifySpendSettledOnce(updated.orderId, opSignal)
       }
     } catch (error) {
-      if (!opSignal?.aborted) setSpendPollError(errorMessage(error))
+      if (!opSignal?.aborted && spendOrderIdRef.current === targetOrderId) {
+        setSpendPollError(errorMessage(error))
+      }
     } finally {
       if (!opSignal?.aborted) setCheckingSpendStatus(false)
     }
   }, [spendOrder, checkingSpendStatus, props.accountScope, notifySpendSettledOnce])
 
-  const startTopup = async (paymentMethod: ArkmeBillingPaymentMethod, forceNew = false, explicitProductCode?: string) => {
+  const startTopup = async (
+    paymentMethod: ArkmeBillingPaymentMethod,
+    regenerateFromOrderId?: string,
+    explicitProductCode?: string,
+  ) => {
     const targetProductCode = explicitProductCode ?? selectedTopup?.productCode
     if (!targetProductCode || creatingMethod !== undefined) return
     const opSignal = opScopeAbortRef.current?.signal
     const attemptKey = `${targetProductCode}:${paymentMethod}`
-    const clientRequestId = (!forceNew && topupClientIdRef.current?.key === attemptKey)
+    const shouldMintFresh = regenerateFromOrderId !== undefined
+      && regeneratedFromOrderIdRef.current !== regenerateFromOrderId
+    if (shouldMintFresh) {
+      regeneratedFromOrderIdRef.current = regenerateFromOrderId
+    }
+    const clientRequestId = (!shouldMintFresh && topupClientIdRef.current?.key === attemptKey)
       ? topupClientIdRef.current.id
       : createBillingClientRequestId()
     topupClientIdRef.current = { key: attemptKey, id: clientRequestId }
@@ -736,6 +814,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
         }, opSignal),
       )
       if (opSignal?.aborted) return
+      regeneratedFromOrderIdRef.current = undefined
       activeTopupProductCodeRef.current = targetProductCode
       setActiveTopupOrder(order)
       setNowMillis(Date.now())
@@ -752,6 +831,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       if (opSignal?.aborted) return
       if (['order_closed', 'request_conflict', 'product_unavailable', 'invalid_payment'].includes(errorCodeOf(error))) {
         topupClientIdRef.current = null
+        regeneratedFromOrderIdRef.current = undefined
       }
       setTopupCreateError(errorMessage(error))
     } finally {
@@ -764,6 +844,8 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     const opSignal = opScopeAbortRef.current?.signal
     if (wallet && wallet.availableBeans < selectedAi.beanCost) {
       pendingDeficitRef.current = selectedAi.beanCost - wallet.availableBeans
+      setBuyAiError('')
+      setSpendOrder(prev => prev?.status === 'delivering' ? prev : undefined)
       setReturnToBuyAfterTopup(true)
       setActiveTopupOrder(prev => prev?.status === 'pending' ? prev : undefined)
       setMode('topup')
@@ -825,7 +907,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   const hasActivePendingTopup = activeTopupOrder?.status === 'pending' && !orderExpired
 
   const dialogTitle = mode === 'buy-ai-points'
-    ? tr('用即我豆购买 AI 积分')
+    ? tr('充值 AI 额度')
     : mode === 'topup'
       ? tr('充值即我豆')
       : tr('即我豆账单明细')
@@ -847,7 +929,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     ref={dialogRef}
     role="dialog"
     aria-modal="true"
-    aria-label={tr('积分充值')}
+    aria-label={dialogTitle}
     className="arkme-billing-modal-host"
     data-arkme-notification-blocking-overlay="true"
     onCancel={event => { event.preventDefault(); event.stopPropagation(); onCloseRef.current() }}
@@ -859,7 +941,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       onClick={event => {
         if (event.target === event.currentTarget) {
           event.stopPropagation()
-          if (!hasActivePendingTopup) {
+          if (!(mode === 'topup' && hasActivePendingTopup)) {
             onCloseRef.current()
           }
         }
@@ -869,57 +951,80 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
         <header className="arkme-billing-dialog-header">
           <div>
             <h2>{dialogTitle}</h2>
-            <p>{mode === 'buy-ai-points'
-              ? tr('即我豆全端互通，兑换后的 AI 积分永久有效')
-              : mode === 'topup'
-                ? tr('即我豆为即我通用货币，1 元 = {v0} 即我豆，全端互通', { v0: String(wallet?.beansPerCny ?? 10) })
-                : tr('查看即我豆充值与兑换记录')}</p>
           </div>
           <ArkmeCloseButton type="button" data-modal-autofocus="" aria-label={tr('关闭充值弹窗')} onClick={() => onCloseRef.current()} />
         </header>
 
         <div className="arkme-billing-dialog-body">
-          <div role="tablist" aria-label={tr('即我豆与 AI 积分')} className="arkme-beans-tabs">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'buy-ai-points'}
-              className={mode === 'buy-ai-points' ? 'is-selected' : ''}
-              onClick={() => { if (mode !== 'buy-ai-points') setMode('buy-ai-points') }}
-            >
-              {tr('购买 AI 积分')}
-            </button>
+          {!isAiQuotaScene && <div role="tablist" aria-label={tr('即我豆')} className="arkme-beans-tabs">
             <button
               type="button"
               role="tab"
               aria-selected={mode === 'topup'}
               className={mode === 'topup' ? 'is-selected' : ''}
+              disabled={creatingMethod !== undefined}
               onClick={() => {
                 if (mode !== 'topup') {
                   setReturnToBuyAfterTopup(false)
+                  pendingDeficitRef.current = 0
                   setMode('topup')
                 }
               }}
             >
-              {tr('充值即我豆')}
+              {tr('充值')}
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={mode === 'ledger'}
               className={mode === 'ledger' ? 'is-selected' : ''}
+              disabled={creatingMethod !== undefined}
               onClick={() => { if (mode !== 'ledger') setMode('ledger') }}
             >
               {tr('账单明细')}
             </button>
-          </div>
+          </div>}
 
-          <div className="arkme-billing-dialog-balance">
-            <span>{tr('即我豆余额')}</span>
-            <strong>{wallet ? `${formatJiwoBeans(wallet.availableBeans)} ${tr('豆')}` : walletError ? tr('读取失败') : tr('正在加载…')}</strong>
-            {points && <span style={{ gridColumn: 1, opacity: 0.78 }}>{tr('AI 积分')}: {formatAiPoints(points.availablePoints)}</span>}
-            <button type="button" disabled={walletLoading} onClick={handleHeaderRefresh}>{tr('刷新')}</button>
-          </div>
+          {isAiQuotaScene && mode === 'topup' && !activeTopupOrder && (
+            <div style={{ marginBottom: 4 }}>
+              <button
+                type="button"
+                className="arkme-beans-secondary-btn"
+                disabled={creatingMethod !== undefined}
+                onClick={() => {
+                  pendingDeficitRef.current = 0
+                  setReturnToBuyAfterTopup(false)
+                  setTopupCreateError('')
+                  setBuyAiError('')
+                  setSpendOrder(prev => prev?.status === 'delivering' ? prev : undefined)
+                  setMode('buy-ai-points')
+                }}
+              >
+                {tr('‹ 返回充值 AI 额度')}
+              </button>
+            </div>
+          )}
+
+          {isAiQuotaScene && mode === 'buy-ai-points' ? (
+            <div className="arkme-billing-dialog-balance">
+              <div className="arkme-billing-balance-text">
+                <span>{tr('AI 额度')}</span>
+                <strong>{points ? `${formatAiPoints(points.availablePoints)} ${tr('积分')}` : walletLoading ? tr('正在加载…') : '—'}</strong>
+                <span style={{ opacity: 0.78 }}>
+                  {tr('即我豆余额：{v0}', { v0: wallet ? `${formatJiwoBeans(wallet.availableBeans)} ${tr('即我豆')}` : walletError ? tr('读取失败') : tr('正在加载…') })}
+                </span>
+              </div>
+              <button type="button" disabled={walletLoading} onClick={handleHeaderRefresh}>{tr('刷新')}</button>
+            </div>
+          ) : (
+            <div className="arkme-billing-dialog-balance">
+              <div className="arkme-billing-balance-text">
+                <span>{tr('即我豆余额')}</span>
+                <strong>{wallet ? `${formatJiwoBeans(wallet.availableBeans)} ${tr('即我豆')}` : walletError ? tr('读取失败') : tr('正在加载…')}</strong>
+              </div>
+              <button type="button" disabled={walletLoading} onClick={handleHeaderRefresh}>{tr('刷新')}</button>
+            </div>
+          )}
           {walletError && <div className="arkme-billing-error" role="alert">
             <span>{walletError}</span>
             <button type="button" onClick={() => { void loadBalances(opScopeAbortRef.current?.signal) }}>{tr('重试')}</button>
@@ -927,12 +1032,12 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
 
           {mode === 'buy-ai-points' && <>
             {spendOrder?.status === 'completed' && <div className="arkme-billing-state" role="status">
-              <strong>{tr('兑换成功：{v0}（已消耗 {v1} 豆）', { v0: spendOrder.title, v1: formatJiwoBeans(spendOrder.beanCost) })}</strong>
+              <strong>{tr('充值成功，已增加 {v0}（消耗 {v1} 即我豆）', { v0: `${formatJiwoBeans(spendOrder.points)} ${tr('积分')}`, v1: formatJiwoBeans(spendOrder.beanCost) })}</strong>
             </div>}
             {spendOrder?.status === 'delivering' && <div className="arkme-billing-state" role="status">
               <div>{spendPollTimedOut
-                ? tr('积分发放仍在进行中，可点击下方按钮手动刷新状态，或稍后在账单明细查看。')
-                : tr('积分发放中，请稍候…')}</div>
+                ? tr('AI 额度仍在到账中，可点击下方按钮刷新状态。')
+                : tr('AI 额度到账中，请稍候…')}</div>
               {spendPollError && <div className="arkme-billing-error" role="alert"><span>{spendPollError}</span></div>}
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
                 <button
@@ -941,13 +1046,14 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                   disabled={checkingSpendStatus}
                   onClick={() => { void checkDeliveringSpendStatus() }}
                 >
-                  {tr('刷新兑换状态')}
+                  {tr('刷新状态')}
                 </button>
                 {spendPollTimedOut && <button
                   type="button"
                   className="arkme-beans-secondary-btn"
                   onClick={() => {
                     buyClientIdRef.current = null
+                    spendOrderIdRef.current = undefined
                     setSpendOrder(undefined)
                     setSpendPollTimedOut(false)
                     setSpendPollError('')
@@ -958,22 +1064,22 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
               </div>
             </div>}
             {spendOrder?.status === 'refunded' && <div className="arkme-billing-error" role="alert">
-              <span>{tr('积分发放未完成，已自动退回 {v0} 即我豆', { v0: formatJiwoBeans(spendOrder.beanCost) })}</span>
+              <span>{tr('充值未完成，已自动退回 {v0} 即我豆', { v0: formatJiwoBeans(spendOrder.beanCost) })}</span>
             </div>}
             <div className="arkme-billing-products-section">
-              <h3>{tr('选择 AI 积分套餐')}</h3>
-              {aiProductsLoading && <p className="arkme-billing-state" aria-busy="true">{tr('正在加载套餐…')}</p>}
+              <h3>{tr('选择充值档位')}</h3>
+              {aiProductsLoading && <p className="arkme-billing-state" aria-busy="true">{tr('正在加载充值档位…')}</p>}
               {aiProductsError && <div className="arkme-billing-error" role="alert">
                 <span>{aiProductsError}</span>
                 <button type="button" onClick={() => { void loadAiProducts(opScopeAbortRef.current?.signal) }}>{tr('重试')}</button>
               </div>}
               {!aiProductsLoading && !aiProductsError && enabledAiProducts.length === 0 && (
-                <p className="arkme-billing-state">{tr('当前暂无可兑换的 AI 积分套餐')}</p>
+                <p className="arkme-billing-state">{tr('当前暂无可用的充值档位')}</p>
               )}
               {enabledAiProducts.length > 0 && <div
                 role="radiogroup"
-                aria-label={tr('AI 积分套餐')}
-                style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))', gap: 10 }}
+                aria-label={tr('AI 额度充值档位')}
+                style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(156px, 1fr))', gap: 10 }}
                 className="arkme-billing-product-grid"
               >
                 {enabledAiProducts.map(product => <button
@@ -992,16 +1098,16 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                     if (spendOrder?.status !== 'delivering') setSpendOrder(undefined)
                   }}
                 >
-                  <span>{product.title}</span>
+                  <span>{formatJiwoBeans(product.points)} {tr('积分')}</span>
                   <strong>{formatJiwoBeans(product.beanCost)} {tr('即我豆')}</strong>
                 </button>)}
               </div>}
             </div>
             {selectedAi && <div className="arkme-billing-payment-section">
               {confirmingAiCode === selectedAi.productCode && deficitBeans === 0 && !buyingAi && spendOrder?.status !== 'delivering' ? (
-                <div className="arkme-billing-state" role="alertdialog" aria-label={tr('确认兑换 AI 积分')} style={{ marginTop: 0, padding: 12, borderRadius: 10, border: '1px solid var(--dsw-alias-border-l2, #dfe1e5)' }}>
+                <div className="arkme-billing-state" role="alertdialog" aria-label={tr('确认充值 AI 额度')} style={{ marginTop: 0, padding: 12, borderRadius: 10, border: '1px solid var(--dsw-alias-border-l2, #dfe1e5)' }}>
                   <p style={{ margin: '0 0 10px' }}>
-                    {tr('将消耗 {v0} 即我豆兑换「{v1}」，兑换后 AI 积分永久有效且不可退回即我豆。', { v0: formatJiwoBeans(selectedAi.beanCost), v1: selectedAi.title })}
+                    {tr('将使用 {v0} 即我豆为 AI 额度充值 {v1}，到账后永久有效且不可退回即我豆。', { v0: formatJiwoBeans(selectedAi.beanCost), v1: `${formatJiwoBeans(selectedAi.points)} ${tr('积分')}` })}
                   </p>
                   <div className="arkme-beans-confirm-actions">
                     <button
@@ -1009,7 +1115,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                       className="arkme-billing-primary-action"
                       onClick={() => { setConfirmingAiCode(undefined); void buyAiPoints() }}
                     >
-                      {tr('确认兑换')}
+                      {tr('确认充值')}
                     </button>
                     <button
                       type="button"
@@ -1024,6 +1130,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                 <div className="arkme-billing-payment-actions">
                   <button
                     type="button"
+                    className="arkme-beans-primary-cta"
                     disabled={buyingAi || spendOrder?.status === 'delivering' || !wallet}
                     onClick={() => {
                       if (deficitBeans > 0) {
@@ -1035,10 +1142,10 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                     }}
                   >
                     {buyingAi || spendOrder?.status === 'delivering'
-                      ? tr('正在兑换…')
+                      ? tr('正在充值…')
                       : deficitBeans > 0
                         ? tr('即我豆不足（差 {v0} 豆），去充值', { v0: formatJiwoBeans(deficitBeans) })
-                        : tr('使用 {v0} 即我豆购买 {v1}', { v0: formatJiwoBeans(selectedAi.beanCost), v1: selectedAi.title })}
+                        : tr('使用 {v0} 即我豆充值 {v1}', { v0: formatJiwoBeans(selectedAi.beanCost), v1: `${formatJiwoBeans(selectedAi.points)} ${tr('积分')}` })}
                   </button>
                 </div>
               )}
@@ -1048,19 +1155,19 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
 
           {mode === 'topup' && !activeTopupOrder && <>
             <div className="arkme-billing-products-section">
-              <h3>{tr('选择即我豆充值档位')}</h3>
+              <h3>{tr('选择充值档位')}</h3>
               {topupLoading && <p className="arkme-billing-state" aria-busy="true">{tr('正在加载充值档位…')}</p>}
               {topupCatalogError && <div className="arkme-billing-error" role="alert">
                 <span>{topupCatalogError}</span>
-                <button type="button" onClick={() => { void loadTopupProducts(0, opScopeAbortRef.current?.signal) }}>{tr('重试')}</button>
+                <button type="button" onClick={() => { void loadTopupProducts(pendingDeficitRef.current, opScopeAbortRef.current?.signal) }}>{tr('重试')}</button>
               </div>}
               {!topupLoading && !topupCatalogError && enabledTopupProducts.length === 0 && (
-                <p className="arkme-billing-state">{tr('当前暂无可用的即我豆充值档位')}</p>
+                <p className="arkme-billing-state">{tr('当前暂无可用的充值档位')}</p>
               )}
               {enabledTopupProducts.length > 0 && <div
                 role="radiogroup"
                 aria-label={tr('即我豆充值档位')}
-                style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))', gap: 10 }}
+                style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(156px, 1fr))', gap: 10 }}
                 className="arkme-billing-product-grid"
               >
                 {enabledTopupProducts.map(product => <button
@@ -1104,47 +1211,89 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
             </div>}
           </>}
 
-          {mode === 'topup' && activeTopupOrder && <div className="arkme-billing-products-section">
-            <h3>{activeTopupOrder.paymentMethod === 'wechat_native' ? tr('微信扫码支付') : tr('支付宝网页支付')}</h3>
-            <p className="arkme-billing-state">
+          {mode === 'topup' && activeTopupOrder && <div className="arkme-billing-products-section arkme-beans-checkout-card">
+            <p className="arkme-beans-checkout-method">{activeTopupOrder.paymentMethod === 'wechat_native' ? tr('微信扫码支付') : tr('支付宝网页支付')}</p>
+            <p className="arkme-beans-checkout-summary">
               {formatJiwoBeans(activeTopupOrder.beanAmount)} {tr('即我豆')} · {formatArkmeBillingPrice(activeTopupOrder.priceMinor, activeTopupOrder.currency)}
             </p>
-            {activeTopupOrder.status === 'paid' && <div className="arkme-billing-state" role="status">
+            {activeTopupOrder.status === 'paid' && <div className="arkme-billing-state" role="status" style={{ margin: '6px 0' }}>
               <strong>{tr('充值成功，{v0} 即我豆已到账', { v0: formatJiwoBeans(activeTopupOrder.beanAmount) })}</strong>
-              {returnToBuyAfterTopup && <div style={{ marginTop: 10 }}>
-                <button
-                  type="button"
-                  className="arkme-beans-secondary-btn"
-                  onClick={() => { setActiveTopupOrder(undefined); setReturnToBuyAfterTopup(false); setMode('buy-ai-points') }}
-                >
-                  {tr('返回继续购买 AI 积分')}
-                </button>
-              </div>}
             </div>}
-            {activeTopupOrder.status === 'revoked' && <div className="arkme-billing-error" role="alert">
+            {activeTopupOrder.status === 'revoked' && <div className="arkme-billing-error" role="alert" style={{ justifyContent: 'center' }}>
               <span>{tr('该笔充值订单已退款或撤销')}</span>
             </div>}
             {activeTopupOrder.status === 'pending' && !orderExpired && <>
               {activeTopupOrder.paymentAction?.type === 'display_qr' && (
                 qrDataUrl !== '' ? (
-                  <div style={{ textAlign: 'center', margin: '12px 0' }}>
-                    <img src={qrDataUrl} alt={tr('微信支付二维码')} style={{ width: 196, height: 196, borderRadius: 10 }} />
+                  <div className="arkme-beans-qr-frame">
+                    <img src={qrDataUrl} alt={tr('微信支付二维码')} style={{ width: 196, height: 196, borderRadius: 6, display: 'block' }} />
                   </div>
                 ) : (
-                  <div className="arkme-billing-error" role="alert">
+                  <div className="arkme-billing-error" role="alert" style={{ justifyContent: 'center' }}>
                     <span>{tr('二维码生成失败，请重新生成支付订单')}</span>
                     <button
                       type="button"
                       disabled={creatingMethod !== undefined}
-                      onClick={() => { void startTopup(activeTopupOrder.paymentMethod, true, activeTopupProductCodeRef.current) }}
+                      onClick={() => { void startTopup(activeTopupOrder.paymentMethod, activeTopupOrder.orderId, activeTopupProductCodeRef.current) }}
                     >
-                      {tr('重新生成')}
+                      {creatingMethod !== undefined ? tr('正在创建订单…') : tr('重新生成')}
                     </button>
                   </div>
                 )
               )}
-              {activeTopupOrder.paymentAction?.type === 'open_url' && <div className="arkme-billing-state">
-                <p>{tr('支付宝收银台已在浏览器中打开，支付完成后将自动到账')}</p>
+              {activeTopupOrder.paymentAction?.type === 'open_url' && (
+                <p className="arkme-billing-state" style={{ margin: '6px 0 2px' }}>
+                  {tr('支付宝收银台已在浏览器中打开，支付完成后将自动到账')}
+                </p>
+              )}
+              {activeTopupOrder.expiresAtMillis !== undefined && <p className="arkme-billing-state" style={{ margin: '2px 0' }}>
+                {tr('剩余支付时间：{v0}', { v0: countdownText(activeTopupOrder.expiresAtMillis - nowMillis) })}
+              </p>}
+            </>}
+            {(orderExpired || activeTopupOrder.status === 'closed') && <div className="arkme-billing-error" role="alert" style={{ justifyContent: 'center' }}>
+              <span>{tr('支付订单已过期或关闭')}</span>
+            </div>}
+            {(topupCreateError || topupStatusError) && <div className="arkme-billing-error" role="alert" style={{ justifyContent: 'center' }}>
+              <span>{topupCreateError || topupStatusError}</span>
+            </div>}
+            <div className="arkme-beans-checkout-actions">
+              <button
+                type="button"
+                className="arkme-beans-secondary-btn"
+                disabled={creatingMethod !== undefined}
+                onClick={() => {
+                  if (orderExpired || activeTopupOrder.status !== 'pending') {
+                    topupClientIdRef.current = null
+                    regeneratedFromOrderIdRef.current = undefined
+                  }
+                  setTopupCreateError('')
+                  setTopupStatusError('')
+                  activeTopupOrderIdRef.current = undefined
+                  setActiveTopupOrder(undefined)
+                }}
+              >
+                {tr('返回选择档位')}
+              </button>
+              {activeTopupOrder.status === 'paid' && returnToBuyAfterTopup && (
+                <button
+                  type="button"
+                  className="arkme-billing-primary-action"
+                  onClick={() => {
+                    pendingDeficitRef.current = 0
+                    topupClientIdRef.current = null
+                    regeneratedFromOrderIdRef.current = undefined
+                    activeTopupOrderIdRef.current = undefined
+                    setActiveTopupOrder(undefined)
+                    setReturnToBuyAfterTopup(false)
+                    setBuyAiError('')
+                    setSpendOrder(prev => prev?.status === 'delivering' ? prev : undefined)
+                    setMode('buy-ai-points')
+                  }}
+                >
+                  {tr('返回继续充值 AI 额度')}
+                </button>
+              )}
+              {activeTopupOrder.status === 'pending' && !orderExpired && activeTopupOrder.paymentAction?.type === 'open_url' && (
                 <button
                   type="button"
                   className="arkme-beans-secondary-btn"
@@ -1152,24 +1301,18 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                 >
                   {tr('重新打开支付页面')}
                 </button>
-              </div>}
-              {activeTopupOrder.expiresAtMillis !== undefined && <p className="arkme-billing-state">
-                {tr('剩余支付时间：{v0}', { v0: countdownText(activeTopupOrder.expiresAtMillis - nowMillis) })}
-              </p>}
-              <div style={{ marginTop: 8 }}>
+              )}
+              {activeTopupOrder.status === 'pending' && !orderExpired && (
                 <button
                   type="button"
-                  className="arkme-beans-secondary-btn"
+                  className="arkme-billing-primary-action"
                   disabled={checkingTopupStatus}
                   onClick={() => { void checkActiveTopupStatus() }}
                 >
                   {tr('我已完成支付，刷新状态')}
                 </button>
-              </div>
-            </>}
-            {(orderExpired || activeTopupOrder.status === 'closed') && <div className="arkme-billing-error" role="alert">
-              <span>{tr('支付订单已过期或关闭')}</span>
-              <div style={{ display: 'flex', gap: 8, flex: 'none' }}>
+              )}
+              {(orderExpired || activeTopupOrder.status === 'closed') && <>
                 <button
                   type="button"
                   className="arkme-beans-secondary-btn"
@@ -1180,39 +1323,13 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                 </button>
                 <button
                   type="button"
-                  className="arkme-beans-secondary-btn"
+                  className="arkme-billing-primary-action"
                   disabled={creatingMethod !== undefined}
-                  onClick={() => { void startTopup(activeTopupOrder.paymentMethod, true, activeTopupProductCodeRef.current) }}
+                  onClick={() => { void startTopup(activeTopupOrder.paymentMethod, activeTopupOrder.orderId, activeTopupProductCodeRef.current) }}
                 >
-                  {tr('重新生成')}
+                  {creatingMethod !== undefined ? tr('正在创建订单…') : tr('重新生成')}
                 </button>
-              </div>
-            </div>}
-            {(topupCreateError || topupStatusError) && <div className="arkme-billing-error" role="alert">
-              <span>{topupCreateError || topupStatusError}</span>
-              {topupStatusError && activeTopupOrder.status === 'pending' && <button
-                type="button"
-                disabled={checkingTopupStatus}
-                onClick={() => { void checkActiveTopupStatus() }}
-              >
-                {tr('重新检查状态')}
-              </button>}
-            </div>}
-            <div style={{ marginTop: 10 }}>
-              <button
-                type="button"
-                className="arkme-beans-secondary-btn"
-                onClick={() => {
-                  if (orderExpired || activeTopupOrder.status !== 'pending') {
-                    topupClientIdRef.current = null
-                  }
-                  setTopupCreateError('')
-                  setTopupStatusError('')
-                  setActiveTopupOrder(undefined)
-                }}
-              >
-                {tr('返回选择档位')}
-              </button>
+              </>}
             </div>
           </div>}
 
@@ -1242,7 +1359,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
             {ledgerItems.length > 0 && <ul className="arkme-beans-ledger-list">
               {ledgerItems.map(item => <li key={item.ledgerUid} className="arkme-beans-ledger-item">
                 <div>
-                  <div><strong>{item.title || entryTypeLabel(item.entryType)}</strong> {providerLabel(item.paymentProvider) ? `· ${providerLabel(item.paymentProvider)}` : ''}</div>
+                  <div><strong>{arkmeIntlLocale().startsWith('zh') ? (item.title || entryTypeLabel(item.entryType)) : entryTypeLabel(item.entryType)}</strong> {providerLabel(item.paymentProvider) ? `· ${providerLabel(item.paymentProvider)}` : ''}</div>
                   <small style={{ opacity: 0.72 }}>
                     {item.createdAt > 0
                       ? `${new Intl.DateTimeFormat(arkmeIntlLocale(), { dateStyle: 'short', timeStyle: 'short', timeZone }).format(item.createdAt)} · `

@@ -237,7 +237,6 @@ export function UnifiedModelPicker({ scene, scopeLabel, models: localModels, cur
       accountScope={data.scope}
       initialMode="buy-ai-points"
       onClose={() => setBeansDialogOpen(false)}
-      onChanged={() => { void data.refresh() }}
     />}
   </>
   return <><style>{css}{usageCss}</style>{typeof document === 'undefined' ? body : createPortal(body, document.body)}</>

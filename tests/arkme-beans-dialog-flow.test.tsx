@@ -85,6 +85,13 @@ describe('ArkmeBeansDialog end-to-end checkout & exchange flows', () => {
       root.render(<ArkmeBeansDialog accountScope="prod:11" initialMode="topup" onClose={onClose} />)
     })
 
+    // Pure Jiwo Beans wallet view must NOT mix AI quota tabs, AI balance, or redundant exchange-rate subtitle
+    const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map(el => el.textContent?.trim())
+    expect(tabs).toEqual(['充值', '账单明细'])
+    expect(document.body.textContent).not.toContain('购买 AI 积分')
+    expect(document.body.textContent).not.toContain('即我通用货币')
+    expect(document.body.textContent).not.toContain('AI 积分')
+
     const alipayBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('支付宝'))!
     await act(async () => { alipayBtn.click() })
 
@@ -171,6 +178,10 @@ describe('ArkmeBeansDialog end-to-end checkout & exchange flows', () => {
       root.render(<ArkmeBeansDialog accountScope="prod:11" initialMode="buy-ai-points" onChanged={onChanged} onClose={() => {}} />)
     })
 
+    // Dedicated AI quota recharge dialog has no mixed Jiwo Beans tabs
+    expect(document.querySelectorAll('[role="tab"]').length).toBe(0)
+    expect(document.body.textContent).toContain('充值 AI 额度')
+
     // User lacks 90 beans (has 10, needs 100) -> clicks go topup -> preselects beans_180
     const deficitBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('差 90 豆'))!
     await act(async () => { deficitBtn.click() })
@@ -178,17 +189,17 @@ describe('ArkmeBeansDialog end-to-end checkout & exchange flows', () => {
     const wxBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('微信扫码支付'))!
     await act(async () => { wxBtn.click() })
 
-    const backToBuyBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('返回继续购买 AI 积分'))!
+    const backToBuyBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('返回继续充值 AI 额度'))!
     await act(async () => { backToBuyBtn.click() })
 
-    const exchangeBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('使用 100 即我豆购买'))!
+    const exchangeBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('使用 100 即我豆充值'))!
     await act(async () => { exchangeBtn.click() })
 
-    expect(document.body.textContent).toContain('兑换后 AI 积分永久有效且不可退回即我豆')
-    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === '确认兑换')!
+    expect(document.body.textContent).toContain('为 AI 额度充值 1,000 积分，到账后永久有效且不可退回即我豆')
+    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === '确认充值')!
     await act(async () => { confirmBtn.click() })
 
-    expect(document.body.textContent).toContain('兑换成功：1,000 积分（已消耗 100 豆）')
+    expect(document.body.textContent).toContain('充值成功，已增加 1,000 积分（消耗 100 即我豆）')
     expect(onChanged).toHaveBeenCalled()
   })
 })

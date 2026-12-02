@@ -173,6 +173,17 @@ export function ArkmeAccountUsageDetails(props: UsageDetailsProps) {
   const [beansDialogMode, setBeansDialogMode] = useState<ArkmeBeansDialogMode>()
   useEffect(() => { setBeansDialogMode(undefined) }, [props.accountScope])
   const onCreditsChanged = useCallback(() => setCreditsRevision(value => value + 1), [])
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ accountScope?: string }>).detail
+      if (!detail?.accountScope || detail.accountScope === props.accountScope) {
+        onCreditsChanged()
+      }
+    }
+    window.addEventListener(ARKME_BEANS_CHANGED_EVENT, handler)
+    return () => window.removeEventListener(ARKME_BEANS_CHANGED_EVENT, handler)
+  }, [props.accountScope, onCreditsChanged])
   return <>
     <UsageDetailsContent
       {...props}
@@ -211,17 +222,16 @@ function UsageDetailsContent({ accountScope, onViewMembership, onOpenBeans, cred
   return <section className="arkme-account-usage" aria-label={tr("用量与额度")}>
     <header><h3>{tr("用量与额度")}</h3></header>
     <div className="arkme-usage-metric" data-usage-kind="jiwo-beans" aria-live="polite">
-      <div className="arkme-usage-label"><strong>{tr('即我豆')}</strong><button type="button" className="arkme-usage-action" onClick={() => onOpenBeans('topup')}>{tr('充值即我豆 ›')}</button></div>
+      <div className="arkme-usage-label"><strong>{tr('即我豆')}</strong><button type="button" className="arkme-usage-action" aria-haspopup="dialog" aria-label={tr('充值即我豆')} onClick={() => onOpenBeans('topup')}>{tr('充值 ›')}</button></div>
       {beans.status !== 'ready' ? <Pending status={beans.status} onRetry={retry} /> : (
-        <p className="arkme-usage-beans-balance"><span>{tr('可用')} <strong>{formatJiwoBeans(beans.value.availableBeans)}</strong> {tr('即我豆')}</span>{' '}<span className="arkme-usage-points-sources">{tr('即我通用货币 · 全端互通')}</span></p>
+        <p className="arkme-usage-beans-balance"><span>{tr('可用')} <strong>{formatJiwoBeans(beans.value.availableBeans)}</strong> {tr('即我豆')}</span></p>
       )}
       <div className="arkme-points-links">
-        <button type="button" className="arkme-beans-disclosure" onClick={() => onOpenBeans('buy-ai-points')}>{tr('兑换 AI 积分')} <span aria-hidden>›</span></button>
         <button type="button" className="arkme-beans-disclosure" aria-haspopup="dialog" onClick={() => onOpenBeans('ledger')}>{tr('账单明细')} <span aria-hidden>›</span></button>
       </div>
     </div>
     <div className="arkme-usage-metric" data-usage-kind="ai-points" aria-live="polite">
-      <div className="arkme-usage-label"><strong>{tr('AI 额度')}</strong><button type="button" className="arkme-usage-action" onClick={() => onOpenBeans('buy-ai-points')}>{tr('充值 ›')}</button></div>
+      <div className="arkme-usage-label"><strong>{tr('AI 额度')}</strong><button type="button" className="arkme-usage-action" aria-haspopup="dialog" aria-label={tr('充值 AI 额度')} onClick={() => onOpenBeans('buy-ai-points')}>{tr('充值 ›')}</button></div>
       {points.status !== 'ready' ? <Pending status={points.status} onRetry={retry} /> : <>
         <p className="arkme-usage-points-balance"><span>{tr('可用')} <strong>{formatWholePoints(points.value.availablePoints)}</strong> {tr('积分')}</span><span className="arkme-usage-points-sources">
           {grantSummary ? <GrantDetails key={grantSummary} label={tr('赠送 {v0}', { v0: formatWholePoints(points.value.grantedPoints) })} summary={grantSummary} /> : tr('赠送 {v0}', { v0: formatWholePoints(points.value.grantedPoints) })}

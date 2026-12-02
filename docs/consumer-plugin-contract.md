@@ -307,6 +307,6 @@ Pass the Consumer lifecycle `AbortSignal` to calls; abort on account/Profile ret
 | --- | --- | --- | --- | --- |
 | Read Jiwo Beans wallet | Profile popover, Settings → 用量与额度, Recharge modal | `beansWallet()` | `arkme_beans_wallet` | `JiwoBeansService.wallet()` |
 | Read Jiwo Beans ledger | Settings → 用量与额度 → 账单明细 | `beansLedger()` | `arkme_beans_ledger` | `JiwoBeansService.ledger()` |
-| List top-up & AI points catalogs | 即我豆充值 / 用即我豆购买 AI 积分弹窗 | `beansTopupProducts()`, `beansAiPointsProducts()` | `arkme_beans_catalog` | `JiwoBeansService.topupProducts()` / `aiPointsProducts()` |
-| Buy AI points with Jiwo Beans | 用即我豆购买 AI 积分弹窗（余额不足一键引导充值回流） | `purchaseAiPointsWithBeans()`, `beansSpendOrderStatus()` | `arkme_beans_buy_ai_points` (`CORE_CONFIRMATION_TOOLS` human confirmation) | `JiwoBeansService.purchaseAiPoints()` |
+| List top-up & AI points catalogs | 即我豆充值 / 充值 AI 额度弹窗 | `beansTopupProducts()`, `beansAiPointsProducts()` | `arkme_beans_catalog` | `JiwoBeansService.topupProducts()` / `aiPointsProducts()` |
+| Buy AI points with Jiwo Beans | 充值 AI 额度弹窗（余额不足一键引导充值回流） | `purchaseAiPointsWithBeans()`, `beansSpendOrderStatus()` | `arkme_beans_buy_ai_points` (`CORE_CONFIRMATION_TOOLS` human confirmation) | `JiwoBeansService.purchaseAiPoints()` |
 | Create real-money top-up order (WeChat QR / Alipay PC Web) | 即我豆充值收银台（微信扫码 + 支付宝网页 + 状态轮询） | `createBeansTopupOrder()`, `beansTopupOrderStatus()` (explicit human click only) | **Blocked**: real-money checkout URLs / QR codes must not be model-initiated to prevent prompt-injection payment phishing; direct users to the built-in UI | `JiwoBeansService.createTopupOrder()` / `topupOrderStatus()` |

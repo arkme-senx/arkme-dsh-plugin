@@ -293,11 +293,21 @@ describe('account points and independent usage', () => {
     const recharge = document.querySelector<HTMLButtonElement>('[data-usage-kind="ai-points"] button')!
     recharge.focus(); await act(async () => recharge.click())
     expect(document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')?.open).toBe(true)
-    expect(document.querySelector('[aria-label="积分充值"]')).not.toBeNull()
-    expect(mocks.call.mock.calls.some(call => call[0].startsWith('billing.order.'))).toBe(false)
+    expect(document.querySelector('[aria-label="充值 AI 额度"]')).not.toBeNull()
+    expect(mocks.call.mock.calls.some(call => call[0].startsWith('billing.order.') || call[0] === 'beans.topup.create' || call[0] === 'beans.aiPoints.purchase')).toBe(false)
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭充值弹窗"]')!.click())
     expect(document.querySelector('.arkme-billing-modal-host')).toBeNull()
     expect(document.activeElement).toBe(recharge)
+
+    const beansTopup = document.querySelector<HTMLButtonElement>('[data-usage-kind="jiwo-beans"] button.arkme-usage-action')!
+    await act(async () => beansTopup.click())
+    expect(document.querySelector('[aria-label="充值即我豆"]')).not.toBeNull()
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭充值弹窗"]')!.click())
+
+    const beansLedger = document.querySelector<HTMLButtonElement>('[data-usage-kind="jiwo-beans"] button.arkme-beans-disclosure')!
+    await act(async () => beansLedger.click())
+    expect(document.querySelector('[aria-label="即我豆账单明细"]')).not.toBeNull()
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭充值弹窗"]')!.click())
   })
   it('retains exact unrelated duration/storage formatting and depletion thresholds', () => {
     for (const [value, text] of [[0, '0 秒'], [1, '1 秒'], [61, '1 分 1 秒'], [3661, '1 小时 1 分 1 秒']] as const) expect(formatUsageSeconds(value)).toBe(text)
