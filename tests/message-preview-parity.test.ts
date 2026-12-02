@@ -2644,12 +2644,323 @@ describe('R1 client closure regressions (privacy lock, confirmed_empty, scan_exh
       const clearedRow = afterFail.items.find(item => item.displayName === '漂移联系人')
       expect(clearedRow).toBeDefined()
       expect(clearedRow?.latestPreview).toBeUndefined()
+      expect(clearedRow?.latestPreviewState).toBeUndefined()
+      expect(clearedRow?.previewClearedUnverified).toBe(true)
       expect(sourceService.cachedChatSource(42, 'chat-drift')).toBeUndefined()
     } finally {
       directory.dispose()
       runtime.dispose()
       localDb.close()
       await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Clients R4-002] end-to-end Host directory-update -> ArkmeChatDirectoryStore clears unverified plaintext without reviving activity or faking confirmed_empty, persists to SQLite, and recovers on retry', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'arkme-r4-002-e2e-store-'))
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }
+    let failDetail = true
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/api/v1/chats/list') {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            has_more: false,
+            items: [{
+              session: { chat_session_uid: 'chat-a', session_kind: 1, status: 1, last_seq: 3, last_active_at: 2000 },
+              current_member: { status: 1 },
+              private_counterpart: { user_id: 101, display_name_snapshot: '首页联系人' },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 2000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 3, read_seq: 3 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 3, attach_at: 2000 }, record: { status: 1, payload: { text_content: '首页消息' } } },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/chats/display-snapshots') {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [{
+              session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+              current_member: { status: 1 },
+              private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+              current_policy: { user_id: 42, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 6000 },
+              unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/chats/detail') {
+        if (failDetail) {
+          return new Response(JSON.stringify({ code: 500, message: 'detail temporary failure' }), { status: 500 })
+        }
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+            current_member: { status: 1 },
+            private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+            current_policy: { user_id: 42, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 6000 },
+            unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+            latest_preview_state: 'has_preview',
+            latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 4 } },
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [], users: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const operational = new ArkmeStateStore(tempDir)
+    const localDb = new ArkmeLocalDatabase(tempDir, operational)
+    const stateStore = {
+      uniqueCode: () => operational.uniqueCode(),
+      readDirectoryCache: (userId: number) => localDb.readDirectoryCache(userId),
+      writeDirectoryCache: (userId: number, page: ArkmeSourceList) => localDb.writeDirectoryCache(userId, page),
+    } as unknown as StateStore
+    const runtime = new ServiceRuntime(testConfig, sessions, stateStore, fetchImpl)
+    const sourceService = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+    const seededDrift = await sourceService.chatSourceFromBundle({
+      session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+      current_member: { status: 1 },
+      private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+      current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 5000 },
+      unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+      latest_preview_state: 'has_preview',
+      latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 1, payload: { text_content: '未核验旧明文' } } },
+      latest_activity: { kind: 2, activity_uid: 'rec-9', activity_at: 5000 },
+      world_subscription_alert: { record_uid: 'w-1', preview_text: '世界旧提醒', published_at: 5500, unread_count: 1 },
+    }, { userId: 42, accessToken: 'access', refreshToken: 'refresh' }, undefined, [], { previewSnapshot: true })
+    await localDb.writeDirectoryCache(42, {
+      directory: 'root',
+      items: [seededDrift],
+      hasMore: false,
+      projection: { revision: 2, phase: 'complete', cachedAtMillis: 1, bots: [], visibility: [] },
+    })
+
+    // Wire real client ArkmeChatDirectoryStore directly to Host ConversationDirectoryService directory-update emissions.
+    const clientStore = new ArkmeChatDirectoryStore()
+    clientStore.activateAccount('test:42')
+    const deliveries: Promise<void>[] = []
+    const prefs = {
+      queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+      query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })),
+    }
+    const directory = new ConversationDirectoryService(
+      runtime,
+      sourceService,
+      prefs as never,
+      vi.fn(async () => ({ items: [] })),
+      vi.fn(async () => undefined),
+      page => { deliveries.push(clientStore.receiveHostPage(page)) },
+    )
+
+    try {
+      // 1) Initial cached load populates client store with plaintext + activity + world alert.
+      const initialPage = await directory.read()
+      await clientStore.receiveHostPage(initialPage)
+      expect(clientStore.getSnapshot().sources.find(item => item.displayName === '漂移联系人')?.latestPreview).toBe('[世界动态] 世界旧提醒')
+
+      // 2) Wait for scan where drifted /detail fails transiently; Host emits directory-update -> clientStore.receiveHostPage.
+      await directory.settled()
+      await Promise.all(deliveries)
+
+      const clientRowAfterFail = clientStore.getSnapshot().sources.find(item => item.displayName === '漂移联系人')
+      expect(clientRowAfterFail).toBeDefined()
+      expect(clientRowAfterFail?.previewClearedUnverified).toBe(true)
+      expect(clientRowAfterFail?.latestPreview).toBeUndefined()
+      expect(clientRowAfterFail?.latestPreviewState).toBeUndefined()
+      expect(clientRowAfterFail?.latestActivityAtMillis).toBeUndefined()
+      expect(clientRowAfterFail?.worldSubscriptionAlertAtMillis).toBeUndefined()
+      expect(JSON.stringify(clientStore.getSnapshot())).not.toContain('未核验旧明文')
+      expect(JSON.stringify(clientStore.getSnapshot())).not.toContain('世界旧提醒')
+
+      // Persisted SQLite cache also reflects the unverified-cleared state without old plaintext.
+      const persisted = await localDb.readDirectoryCache(42)
+      const persistedDrift = persisted?.items.find(item => item.displayName === '漂移联系人')
+      expect(persistedDrift?.previewClearedUnverified).toBe(true)
+      expect(persistedDrift?.latestPreview).toBeUndefined()
+      expect(persistedDrift?.latestPreviewState).toBeUndefined()
+
+      // 3) Retry succeeds -> Host verifies /detail ("已隐藏") -> client store restores authoritative preview and clears flag.
+      failDetail = false
+      await directory.read(true)
+      await directory.settled()
+      await Promise.all(deliveries)
+
+      const clientRowAfterRecover = clientStore.getSnapshot().sources.find(item => item.displayName === '漂移联系人')
+      expect(clientRowAfterRecover?.latestPreview).toBe(ARKME_PROTECTED_MESSAGE_PREVIEW)
+      expect(clientRowAfterRecover?.latestPreviewState).toBe('has_preview')
+      expect(clientRowAfterRecover?.previewClearedUnverified).toBeUndefined()
+    } finally {
+      directory.dispose()
+      runtime.dispose()
+      localDb.close()
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Clients R4-003] real SourceService + ConversationDirectoryService prevents slow /chats/detail from overwriting concurrent same-sequence live recall or protected update in both directory owner and chatSourceCache', async () => {
+    for (const mode of ['recalled', 'protected'] as const) {
+      const tempDir = await mkdtemp(join(tmpdir(), `arkme-r4-003-real-${mode}-`))
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {},
+        async delete() {},
+      }
+      let releaseSlowDetail!: (response: Response) => void
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/api/v1/chats/list') {
+          return new Response(JSON.stringify({
+            code: 200,
+            data: {
+              has_more: false,
+              items: [{
+                session: { chat_session_uid: 'chat-a', session_kind: 1, status: 1, last_seq: 3, last_active_at: 2000 },
+                current_member: { status: 1 },
+                private_counterpart: { user_id: 101, display_name_snapshot: '首页联系人' },
+                current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 2000 },
+                unread_snapshot: { unread_count: 0, session_last_seq: 3, read_seq: 3 },
+                latest_preview_state: 'has_preview',
+                latest_preview: { relation: { seq: 3, attach_at: 2000 }, record: { status: 1, payload: { text_content: '首页消息' } } },
+              }],
+            },
+          }), { status: 200 })
+        }
+        if (url.pathname === '/api/v1/chats/display-snapshots') {
+          return new Response(JSON.stringify({
+            code: 200,
+            data: {
+              items: [{
+                session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+                current_member: { status: 1 },
+                private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+                current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 5000 },
+                unread_snapshot: { unread_count: 0, session_last_seq: 9, read_seq: 9 },
+              }],
+            },
+          }), { status: 200 })
+        }
+        if (url.pathname === '/api/v1/chats/detail') {
+          return await new Promise<Response>(resolve => { releaseSlowDetail = resolve })
+        }
+        return new Response(JSON.stringify({ code: 200, data: { items: [], users: [] } }), { status: 200 })
+      }) as typeof fetch
+
+      const operational = new ArkmeStateStore(tempDir)
+      const localDb = new ArkmeLocalDatabase(tempDir, operational)
+      const stateStore = {
+        uniqueCode: () => operational.uniqueCode(),
+        readDirectoryCache: (userId: number) => localDb.readDirectoryCache(userId),
+        writeDirectoryCache: (userId: number, page: ArkmeSourceList) => localDb.writeDirectoryCache(userId, page),
+      } as unknown as StateStore
+      const runtime = new ServiceRuntime(testConfig, sessions, stateStore, fetchImpl)
+      const sourceService = new SourceService(runtime, new ProfileService(runtime), {
+        async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+        recordItem() { return undefined },
+      })
+      const session = { userId: 42, accessToken: 'access', refreshToken: 'refresh' }
+      const seededDrift = await sourceService.chatSourceFromBundle({
+        session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+        current_member: { status: 1 },
+        private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+        current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 5000 },
+        unread_snapshot: { unread_count: 0, session_last_seq: 9, read_seq: 9 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 1, payload: { text_content: '旧可读明文' } } },
+        latest_activity: { kind: 2, activity_uid: 'rec-9', activity_at: 5000 },
+      }, session, undefined, [], { previewSnapshot: true })
+      await localDb.writeDirectoryCache(42, {
+        directory: 'root',
+        items: [seededDrift],
+        hasMore: false,
+        projection: { revision: 2, phase: 'complete', cachedAtMillis: 1, bots: [], visibility: [] },
+      })
+
+      const prefs = {
+        queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+        query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })),
+      }
+      const directory = new ConversationDirectoryService(
+        runtime,
+        sourceService,
+        prefs as never,
+        vi.fn(async () => ({ items: [] })),
+        vi.fn(async () => undefined),
+        () => undefined,
+      )
+
+      try {
+        // t0: scan starts and issues /api/v1/chats/detail for drifted chat-drift.
+        await directory.read()
+        await vi.waitFor(() => { expect(releaseSlowDetail).toBeTypeOf('function') })
+
+        // t1: live same-sequence recall or protected update commits while /chats/detail is in flight.
+        const liveBundle = mode === 'recalled'
+          ? {
+              session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 6000 },
+              current_member: { status: 1 },
+              private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 5000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 9, read_seq: 9 },
+              latest_preview_state: 'confirmed_empty',
+              latest_activity: { kind: 3, activity_at: 6000, activity_uid: 'recall-9', message_recalled: { sender_user_id: 105 } },
+            }
+          : {
+              session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+              current_member: { status: 1 },
+              private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 5000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 9, read_seq: 9 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 4 } },
+            }
+        const liveSource = await sourceService.chatSourceFromBundle(liveBundle, session, seededDrift, [], { previewSnapshot: true })
+        await directory.accept({
+          type: 'sessions-delta',
+          revision: 9,
+          updates: [{ sourceKey: liveSource.sourceKey!, source: liveSource, timelineItems: [] }],
+        })
+
+        // t2: slow /chats/detail resolves with pre-t1 readable plaintext at the same sequence 9.
+        releaseSlowDetail(new Response(JSON.stringify({
+          code: 200,
+          data: {
+            session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+            current_member: { status: 1 },
+            private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+            current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 5000 },
+            unread_snapshot: { unread_count: 0, session_last_seq: 9, read_seq: 9 },
+            latest_preview_state: 'has_preview',
+            latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 1, payload: { text_content: '旧可读明文' } } },
+            latest_activity: { kind: 2, activity_uid: 'rec-9', activity_at: 5000 },
+          },
+        }), { status: 200 }))
+        await directory.settled()
+
+        const expectedPreview = mode === 'recalled' ? '对方撤回了一条消息' : ARKME_PROTECTED_MESSAGE_PREVIEW
+        const after = await directory.read()
+        expect(after.projection?.phase).toBe('complete')
+        const dirRow = after.items.find(item => item.displayName === '漂移联系人')
+        expect(dirRow?.latestPreview).toBe(expectedPreview)
+        expect(sourceService.cachedChatSource(42, 'chat-drift')?.latestPreview).toBe(expectedPreview)
+        expect(JSON.stringify(after)).not.toContain('旧可读明文')
+        expect(JSON.stringify(sourceService.cachedChatSource(42, 'chat-drift'))).not.toContain('旧可读明文')
+      } finally {
+        directory.dispose()
+        runtime.dispose()
+        localDb.close()
+        await rm(tempDir, { recursive: true, force: true })
+      }
     }
   })
 })

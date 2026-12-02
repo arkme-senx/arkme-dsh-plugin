@@ -1,5 +1,5 @@
 import type { ChatSyncProjection } from '../chat-message-sync.js'
-import { retainNewerArkmeChatActivity } from '../chat-activity-preview.js'
+import { retainNewerArkmeChatActivity, stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { mergeBotDirectorySnapshots } from '../bot-chat-directory-projection.js'
 import { projectArkmeConversationAttention } from '../conversation-attention.js'
 import type { ArkmeChatPinProjection, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
@@ -204,9 +204,18 @@ function mergeSourceProjection(
   // removed only by a complete directory baseline, which bypasses this merge.
   const sourceWithMetadata = retainRealtimeSourceMetadata(existing, source)
   const stale = existing !== undefined && sourceSequence < existingSequence
-  const merged: ArkmeSourceItem = stale
+  let merged: ArkmeSourceItem = stale
     ? (() => {
-        const latestPreview = existing.latestPreview ?? sourceWithMetadata.latestPreview
+        if (existing.previewClearedUnverified === true) {
+          return stripUnverifiedClearedChatPreview({
+            ...sourceWithMetadata,
+            activeAtMillis: existing.activeAtMillis,
+            unreadCount: existing.unreadCount,
+            ...(existing.hasUnreadMention === undefined ? {} : { hasUnreadMention: existing.hasUnreadMention }),
+            ...(existing.latestSequence === undefined ? {} : { latestSequence: existing.latestSequence }),
+          })
+        }
+        const latestPreview = existing.latestPreview ?? (existing.latestPreviewState === 'confirmed_empty' ? undefined : sourceWithMetadata.latestPreview)
         const next: ArkmeSourceItem = {
           ...sourceWithMetadata,
           ...(latestPreview === undefined ? {} : { latestPreview }),
@@ -215,10 +224,20 @@ function mergeSourceProjection(
           ...(existing.hasUnreadMention === undefined ? {} : { hasUnreadMention: existing.hasUnreadMention }),
           ...(existing.latestSequence === undefined ? {} : { latestSequence: existing.latestSequence }),
         }
-        if (existing.latestPreviewState === undefined) delete next.latestPreviewState
-        else next.latestPreviewState = existing.latestPreviewState
-        if (existing.latestPreviewUnavailable === undefined) delete next.latestPreviewUnavailable
-        else next.latestPreviewUnavailable = existing.latestPreviewUnavailable
+        delete next.previewClearedUnverified
+        if (latestPreview === undefined) delete next.latestPreview
+        for (const field of [
+          'latestPreviewState',
+          'latestPreviewUnavailable',
+          'latestActivityAtMillis',
+          'latestActivityKind',
+          'latestPreviewUpdatedAtMillis',
+          'worldSubscriptionAlertAtMillis',
+          'worldSubscriptionAlertUnreadCount',
+        ] as const) {
+          if (existing[field] !== undefined) Object.assign(next, { [field]: existing[field] })
+          else delete next[field]
+        }
         return next
       })()
     : {
@@ -226,7 +245,7 @@ function mergeSourceProjection(
           const hasUnreadMention = mergeUnreadMention(existing, source)
           const worldAlertRevoked = existing?.worldSubscriptionAlertAtMillis !== undefined
             && source.worldSubscriptionAlertAtMillis === undefined
-            && (source.latestPreviewState !== undefined || source.latestPreviewUpdatedAtMillis !== undefined)
+            && (source.latestPreviewState !== undefined || source.latestPreviewUpdatedAtMillis !== undefined || source.previewClearedUnverified === true)
           const confirmedEmpty = source.latestPreviewState === 'confirmed_empty'
           const activeAtMillis = confirmedEmpty || worldAlertRevoked
             ? source.activeAtMillis
@@ -239,14 +258,26 @@ function mergeSourceProjection(
         })(),
       }
   if (!stale) {
+    const incomingCarriesVerifiedPreview = source.previewClearedUnverified !== true && (
+      source.privacyLocked === true
+      || source.latestPreview !== undefined
+      || source.latestPreviewState !== undefined
+      || source.latestPreviewUnavailable !== undefined
+      || source.latestActivityAtMillis !== undefined
+      || source.worldSubscriptionAlertAtMillis !== undefined
+    )
     const confirmedEmptyCarriedOverByNewMessage = existing !== undefined
+      && source.previewClearedUnverified !== true
       && source.latestPreviewState === 'confirmed_empty'
       && sourceSequence > existingSequence
       && source.latestPreview !== undefined
       && source.latestPreview !== ''
       && source.latestActivityKind === undefined
       && source.worldSubscriptionAlertAtMillis === undefined
-    if (source.latestPreviewState === 'confirmed_empty' && !confirmedEmptyCarriedOverByNewMessage) {
+    if (source.previewClearedUnverified === true) {
+      merged = stripUnverifiedClearedChatPreview(merged)
+    } else if (source.latestPreviewState === 'confirmed_empty' && !confirmedEmptyCarriedOverByNewMessage) {
+      delete merged.previewClearedUnverified
       if (source.latestPreview === undefined || source.latestPreview === '') delete merged.latestPreview
       else merged.latestPreview = source.latestPreview
       if (source.latestActivityAtMillis === undefined) {
@@ -268,6 +299,7 @@ function mergeSourceProjection(
       merged.latestPreviewUnavailable = false
       merged.latestPreviewState = 'confirmed_empty'
     } else if (source.privacyLocked !== true && source.latestPreview !== undefined && source.latestPreview !== '') {
+      delete merged.previewClearedUnverified
       const hasMessagePreview = source.latestActivityKind === 'record'
         || (existing !== undefined && sourceSequence > existingSequence)
         || (source.latestActivityKind === undefined && source.worldSubscriptionAlertAtMillis === undefined)
@@ -280,6 +312,10 @@ function mergeSourceProjection(
         merged.latestPreviewState = 'has_preview'
         merged.latestPreviewUnavailable = false
       }
+    } else if (existing?.previewClearedUnverified === true && !incomingCarriesVerifiedPreview) {
+      merged = stripUnverifiedClearedChatPreview(merged)
+    } else if (incomingCarriesVerifiedPreview) {
+      delete merged.previewClearedUnverified
     }
   }
   if (existing && sourceSequence <= existingSequence && (source.readSequence ?? -1) < (existing.readSequence ?? -1)) {
@@ -326,6 +362,7 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   latestPreview: true,
   latestPreviewUnavailable: true,
   latestPreviewState: true,
+  previewClearedUnverified: true,
   latestActivityAtMillis: true,
   latestActivityKind: true,
   latestPreviewUpdatedAtMillis: true,

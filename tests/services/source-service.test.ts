@@ -1699,4 +1699,150 @@ describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coa
       runtime.dispose()
     }
   })
+
+  it('[Backend R5-001] blocks stale in-flight listGroupSources from repopulating chatSourceCache after pruneChatSourceCache so chatSourcesBySessionUids never hits pre-lock snapshots', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    let releaseGroupList!: (response: Response) => void
+    let displaySnapshotsCalls = 0
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (path === '/api/v1/chats/list' && body.session_kind === 2) {
+        return await new Promise<Response>(resolve => { releaseGroupList = resolve })
+      }
+      if (path === '/api/v1/chats/display-snapshots') {
+        displaySnapshotsCalls += 1
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [{
+              session: { chat_session_uid: 'group-secret', session_kind: 2, status: 1, title: '绝密群', last_seq: 12, last_active_at: 4000 },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 2, mute_state: 1, notify_state: 1, update_at: 5000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 12, read_seq: 12 },
+            }],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [], users: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore, fetchImpl)
+    const service = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+
+    try {
+      const otherUserItem = {
+        ...await service.sourceItem({ version: 1, userId: 99, kind: 'group_chat', ownerRef: 'other-group', displayName: '他账号群' }),
+        latestPreview: '其他账号内容',
+      }
+      service.setChatSource(99, 'other-group', otherUserItem)
+      const publicItem = {
+        ...await service.sourceItem({ version: 1, userId: 42, kind: 'private_chat', ownerRef: 'chat-public', displayName: '公开私聊' }),
+        latestPreview: '公开内容',
+      }
+      service.setChatSource(42, 'chat-public', publicItem)
+
+      // 1) Start listGroupSources (which calls listSourcesUncached directly without SharedReadGroup isCurrent) while group-secret is unlocked.
+      const staleGroupList = service.listGroupSources({ limit: 30, firstPaint: true })
+      await vi.waitFor(() => { expect(releaseGroupList).toBeTypeOf('function') })
+
+      // 2) While listGroupSources is in flight, group-secret is privacy-locked and directory scan prunes chatSourceCache.
+      service.pruneChatSourceCache(42, new Set(['chat-public']))
+      expect(service.cachedChatSource(42, 'chat-public')?.latestPreview).toBe('公开内容')
+      expect(service.cachedChatSource(99, 'other-group')?.latestPreview).toBe('其他账号内容')
+
+      // 3) Release the pre-lock listGroupSources response containing group-secret plaintext.
+      releaseGroupList(new Response(JSON.stringify({
+        code: 200,
+        data: {
+          has_more: false,
+          items: [{
+            session: { chat_session_uid: 'group-secret', session_kind: 2, status: 1, title: '绝密群', last_seq: 12, last_active_at: 4000 },
+            current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 4000 },
+            unread_snapshot: { unread_count: 2, session_last_seq: 12, read_seq: 10 },
+            latest_preview_state: 'has_preview',
+            latest_preview: { relation: { seq: 12, attach_at: 4000 }, record: { status: 1, payload: { text_content: '绝密群明文' } } },
+          }],
+        },
+      }), { status: 200 }))
+      await staleGroupList
+
+      // Stale in-flight listGroupSources MUST NOT re-populate chatSourceCache!
+      expect(service.cachedChatSource(42, 'group-secret')).toBeUndefined()
+
+      // 4) Subsequent chatSourcesBySessionUids MUST miss cache, query server, and never return pre-lock plaintext!
+      const resolved = await service.chatSourcesBySessionUids(['group-secret'])
+      expect(displaySnapshotsCalls).toBe(1)
+      expect(resolved.get('group-secret')?.privacyLocked).toBe(true)
+      expect(resolved.get('group-secret')?.latestPreview).toBeUndefined()
+      expect(JSON.stringify(resolved.get('group-secret'))).not.toContain('绝密群明文')
+    } finally {
+      runtime.dispose()
+    }
+  })
+
+  it('[Backend R5-001] prevents in-flight chatSourcesBySessionUids from polluting cache or returning evicted cached rows across privacy epoch advance', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    let releaseSnapshots!: (response: Response) => void
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === '/api/v1/chats/display-snapshots') {
+        return await new Promise<Response>(resolve => { releaseSnapshots = resolve })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore, fetchImpl)
+    const service = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+
+    try {
+      const cachedLocked = {
+        ...await service.sourceItem({ version: 1, userId: 42, kind: 'private_chat', ownerRef: 'chat-cached', displayName: '已缓存旧私聊' }),
+        latestPreview: '缓存绝密明文',
+      }
+      service.setChatSource(42, 'chat-cached', cachedLocked)
+
+      // Request both a cached UID and a cache-miss UID; the cache-miss batch suspends in flight.
+      const pending = service.chatSourcesBySessionUids(['chat-cached', 'chat-inflight'])
+      await vi.waitFor(() => { expect(releaseSnapshots).toBeTypeOf('function') })
+
+      // While in flight, privacy lock evicts both entries and advances user 42's privacy epoch.
+      service.pruneChatSourceCache(42, new Set())
+
+      releaseSnapshots(new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [{
+            session: { chat_session_uid: 'chat-inflight', session_kind: 1, status: 1, last_seq: 5, last_active_at: 3000 },
+            private_counterpart: { user_id: 201, display_name_snapshot: '在途旧私聊' },
+            current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 3000 },
+            unread_snapshot: { unread_count: 1, session_last_seq: 5, read_seq: 4 },
+          }],
+        },
+      }), { status: 200 }))
+
+      const result = await pending
+      expect(service.cachedChatSource(42, 'chat-inflight')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'chat-cached')).toBeUndefined()
+      expect(result.has('chat-cached')).toBe(false)
+      expect(result.has('chat-inflight')).toBe(false)
+    } finally {
+      runtime.dispose()
+    }
+  })
 })

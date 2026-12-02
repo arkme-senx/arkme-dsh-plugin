@@ -50,6 +50,7 @@ export function watchPrivateInteractionDirectory({ read, publish, subscribe, sub
     const {
       latestPreview: _preview,
       latestPreviewState: _previewState,
+      previewClearedUnverified: _previewClearedUnverified,
       latestActivityAtMillis: _activityAt,
       latestActivityKind: _activityKind,
       worldSubscriptionAlertAtMillis: _worldAlertAt,

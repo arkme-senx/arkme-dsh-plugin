@@ -10,6 +10,7 @@ import { arkmeSourceIdentityKey } from './source-identity.js'
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { arkmeTopicDisplayName, isArkmeDSHInputTopic } from '../topic-policy.js'
 import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
+import { stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 
 const POINTER_KEY = 'dsh-arkme:navigation:v1:last-user'
 const CACHE_KEY_PREFIX = 'dsh-arkme:navigation:v1:user:'
@@ -114,6 +115,7 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
     ...(typeof item.latestPreview === 'string' ? { latestPreview: item.latestPreview } : {}),
     ...(item.latestPreviewState === 'has_preview' || item.latestPreviewState === 'confirmed_empty' || item.latestPreviewState === 'scan_exhausted'
       ? { latestPreviewState: item.latestPreviewState } : {}),
+    ...(item.previewClearedUnverified === true ? { previewClearedUnverified: true as const } : {}),
     ...(typeof item.latestActivityAtMillis === 'number' && Number.isSafeInteger(item.latestActivityAtMillis) && item.latestActivityAtMillis > 0
       && (item.latestActivityKind === 'member_joined' || item.latestActivityKind === 'record'
         || item.latestActivityKind === 'message_recalled' || item.latestActivityKind === 'recall_policy')
@@ -152,7 +154,8 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
       : {}),
     ...(item.hasPendingChildren === true ? { hasPendingChildren: true } : {}),
   }
-  return projected.privacyLocked === true ? stripPrivacyLockedChatPreview(projected) : projected
+  if (projected.privacyLocked === true) return stripPrivacyLockedChatPreview(projected)
+  return projected.previewClearedUnverified === true ? stripUnverifiedClearedChatPreview(projected) : projected
 }
 
 function parseCache(raw: string | null, expectedUserId?: number): ArkmeNavigationCache | undefined {

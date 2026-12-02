@@ -1425,6 +1425,8 @@ describe('authoritative full-scan pruning', () => {
       unreadCount: 1,
     })
     expect(strippedRow?.latestPreview).toBeUndefined()
+    expect(strippedRow?.latestPreviewState).toBeUndefined()
+    expect(strippedRow?.previewClearedUnverified).toBe(true)
     expect(strippedRow?.latestActivityAtMillis).toBeUndefined()
     expect(JSON.stringify(failedSnapshot)).not.toContain('未验证敏感明文')
     expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '2')
@@ -1435,8 +1437,133 @@ describe('authoritative full-scan pruning', () => {
     const recoveredBaseline = await test.owner.complete()
     expect(recoveredBaseline.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
     expect(recoveredBaseline.items.find(item => item.sourceKey === 'key-2')?.latestPreview).toBe('已隐藏')
+    expect(recoveredBaseline.items.find(item => item.sourceKey === 'key-2')?.previewClearedUnverified).toBeUndefined()
     await test.owner.settled()
     expect((await test.owner.read()).projection?.phase).toBe('complete')
+    expect((await test.owner.read()).items.find(item => item.sourceKey === 'key-2')?.previewClearedUnverified).toBeUndefined()
     expect(test.source.pruneChatSourceCache).toHaveBeenLastCalledWith(1, new Set(['1', '2']))
+  })
+
+  it.each([
+    {
+      name: 'live same-sequence recall',
+      liveUpdate: {
+        latestPreview: '对方撤回了一条消息',
+        latestPreviewState: 'confirmed_empty' as const,
+        latestActivityAtMillis: 6000,
+        latestActivityKind: 'message_recalled' as const,
+        activeAtMillis: 6000,
+      },
+      expectedPreview: '对方撤回了一条消息',
+      expectedState: 'confirmed_empty' as const,
+    },
+    {
+      name: 'live same-sequence protected message (已隐藏)',
+      liveUpdate: {
+        latestPreview: '已隐藏',
+        latestPreviewState: 'has_preview' as const,
+        latestPreviewUnavailable: false,
+        activeAtMillis: 5000,
+      },
+      expectedPreview: '已隐藏',
+      expectedState: 'has_preview' as const,
+    },
+    {
+      name: 'live same-sequence confirmed_empty deletion rolling activeAtMillis backward',
+      liveUpdate: {
+        latestPreview: undefined,
+        latestPreviewState: 'confirmed_empty' as const,
+        latestPreviewUnavailable: false,
+        activeAtMillis: 4000,
+      },
+      expectedPreview: undefined,
+      expectedState: 'confirmed_empty' as const,
+    },
+  ])('[Clients R4-003] adjudicates slow in-flight /api/v1/chats/detail against concurrent $name before updating directory owner and SourceService cache', async ({ liveUpdate, expectedPreview, expectedState }) => {
+    const drifted = row(2, {
+      displayName: '漂移联系人',
+      latestPreview: '旧可读明文',
+      latestActivityAtMillis: 5000,
+      latestActivityKind: 'record',
+      latestSequence: 5,
+      activeAtMillis: 5000,
+      privacyLocked: false,
+    })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话', latestSequence: 10 }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const detailGate = gate<Record<string, unknown>>()
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话', latestSequence: 10 })]), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+            unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+          }],
+        }
+      }
+      expect(path).toBe('/api/v1/chats/detail')
+      return await detailGate.promise
+    })
+
+    // t0: start directory scan; drifted chat 2 enters /api/v1/chats/detail in-flight.
+    await test.owner.read()
+    await vi.waitFor(() => {
+      expect(test.runtime.authenticatedChatPost).toHaveBeenCalledWith(
+        '/api/v1/chats/detail',
+        { chat_session_uid: '2' },
+        expect.anything(),
+        expect.any(AbortSignal),
+        expect.objectContaining({ bypassCache: true }),
+      )
+    })
+
+    // t1: while /chats/detail is in flight, realtime lifecycle event commits same-sequence recall/protected/empty state.
+    const liveRow: ArkmeSourceItem = {
+      sourceRef: 'ref-2',
+      sourceKey: 'key-2',
+      kind: 'private_chat',
+      displayName: '漂移联系人',
+      unreadCount: 0,
+      latestSequence: 5,
+      privacyLocked: false,
+      ...liveUpdate,
+    }
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 10,
+      updates: [{ sourceKey: 'key-2', source: liveRow, timelineItems: [] }],
+    })
+
+    // t2: slow /chats/detail returns pre-t1 readable plaintext at the same sequence 5.
+    detailGate.resolve({
+      session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+      current_member: { status: 1 },
+      current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+      unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+      latest_preview_state: 'has_preview',
+      latest_preview: { relation: { seq: 5, attach_at: 5000 }, record: { status: 1, payload: { text_content: '旧可读明文' } } },
+    })
+    await test.owner.settled()
+
+    // Both directory owner and SourceService.setChatSource must keep t1's adjudicated state!
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    const rowAfter = after.items.find(item => item.sourceKey === 'key-2')
+    expect(rowAfter?.latestPreview).toBe(expectedPreview)
+    expect(rowAfter?.latestPreviewState).toBe(expectedState)
+    expect(JSON.stringify(after)).not.toContain('旧可读明文')
+    expect(test.source.setChatSource).toHaveBeenCalledWith(1, '2', expect.objectContaining({
+      sourceKey: 'key-2',
+      latestPreviewState: expectedState,
+      ...(expectedPreview === undefined ? {} : { latestPreview: expectedPreview }),
+    }))
+    const cachedWritten = test.source.setChatSource.mock.calls.at(-1)?.[2] as ArkmeSourceItem | undefined
+    expect(cachedWritten?.latestPreview).toBe(expectedPreview)
+    expect(JSON.stringify(cachedWritten)).not.toContain('旧可读明文')
   })
 })

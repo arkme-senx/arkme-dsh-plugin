@@ -2012,6 +2012,8 @@ export interface ArkmeSourceItem {
   latestPreviewUnavailable?: boolean
   /** Authoritative 3-state preview completeness contract from Chat/Team list/detail. */
   latestPreviewState?: 'has_preview' | 'confirmed_empty' | 'scan_exhausted'
+  /** Authoritative Host clear when a drifted chat's preview could not be re-verified; distinct from confirmed_empty. */
+  previewClearedUnverified?: true
   /** Server-selected activity freshness, independent of the message/read sequence. No participant IDs. */
   latestActivityAtMillis?: number
   latestActivityKind?: 'member_joined' | 'record' | 'message_recalled' | 'recall_policy'

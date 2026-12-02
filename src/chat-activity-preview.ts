@@ -253,6 +253,24 @@ export function arkmeActivityPreviewWins(
   return activityAt > regularPreviewAtMillis
 }
 
+/**
+ * Authoritatively strip unverified preview/activity/world-alert material when a drifted
+ * conversation cannot be re-verified, marking it explicitly as unverified-cleared rather
+ * than `confirmed_empty` so downstream Host/Client merges never resurrect stale plaintext.
+ */
+export function stripUnverifiedClearedChatPreview(source: ArkmeSourceItem): ArkmeSourceItem {
+  const next: ArkmeSourceItem = { ...source, previewClearedUnverified: true }
+  delete next.latestPreview
+  delete next.latestPreviewUnavailable
+  delete next.latestPreviewState
+  delete next.latestActivityAtMillis
+  delete next.latestActivityKind
+  delete next.latestPreviewUpdatedAtMillis
+  delete next.worldSubscriptionAlertAtMillis
+  delete next.worldSubscriptionAlertUnreadCount
+  return next
+}
+
 /** Member/policy/recall activities do not advance message sequence. Keep their freshness separate. */
 export function retainNewerArkmeChatActivity(
   previous: ArkmeSourceItem | undefined,
@@ -260,6 +278,8 @@ export function retainNewerArkmeChatActivity(
 ): ArkmeSourceItem {
   // Authoritative privacy lock strips all preview/activity/alert material and never resurrects cache.
   if (incoming.privacyLocked === true) return stripPrivacyLockedChatPreview(incoming)
+  // Authoritative unverified-preview clear strips stale preview/activity/alert without claiming confirmed_empty.
+  if (incoming.previewClearedUnverified === true) return stripUnverifiedClearedChatPreview(incoming)
   // Authoritative confirmed_empty clears stale preview and activity without resurrecting cache.
   if (incoming.latestPreviewState === 'confirmed_empty') return incoming
   if (!previous?.latestActivityAtMillis) return incoming

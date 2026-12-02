@@ -7,6 +7,7 @@ export function stripPrivacyLockedChatPreview(source: ArkmeSourceItem): ArkmeSou
   const next: ArkmeSourceItem = { ...source, privacyLocked: true }
   delete next.latestPreview
   delete next.latestPreviewState
+  delete next.previewClearedUnverified
   delete next.latestActivityAtMillis
   delete next.latestActivityKind
   delete next.latestPreviewUpdatedAtMillis

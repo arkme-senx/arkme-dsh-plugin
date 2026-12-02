@@ -100,7 +100,7 @@ export interface ArkmePrivateChatViewerLabel {
   remark: string
 }
 
-interface CacheEntry<T> { value: T; expiresAtMillis: number }
+interface CacheEntry<T> { value: T; expiresAtMillis: number; privacyEpoch?: number }
 interface SelfDirectoryContext {
   hierarchyData: Record<string, unknown> | undefined
   summaryResult: PromiseSettledResult<ArkmeSelfSummary>
@@ -395,8 +395,16 @@ function cloneSourceList(value: ArkmeSourceList): ArkmeSourceList {
   return { ...value, items: value.items.map(cloneSourceItem) }
 }
 
+function parseCacheKeyUserId(cacheKey: string): number | undefined {
+  const separator = cacheKey.indexOf(':')
+  if (separator <= 0) return undefined
+  const parsed = Number(cacheKey.slice(0, separator))
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+}
+
 export class SourceService {
   private readonly chatSourceCache = new Map<string, ArkmeSourceItem>()
+  private readonly chatPrivacyEpochs = new Map<number, number>()
   private readonly sourceListCache = new Map<string, CacheEntry<ArkmeSourceList>>()
   private readonly sourceListInFlight = new SharedReadGroup<ArkmeSourceList>()
   private readonly selfDirectoryContexts = new Map<number, CacheEntry<SelfDirectoryContext>>()
@@ -598,12 +606,15 @@ export class SourceService {
     }
     const pending = new Set(uids.filter(uid => uid.trim() !== ''))
     const result = new Map<string, ArkmeSourceItem>()
+    const cachedUids = new Set<string>()
+    const initialEpoch = this.currentPrivacyEpoch(session.userId)
     for (const uid of pending) {
       const cached = this.cachedChatSource(session.userId, uid)
-      if (cached !== undefined) { result.set(uid, cached); pending.delete(uid) }
+      if (cached !== undefined) { result.set(uid, cached); cachedUids.add(uid); pending.delete(uid) }
     }
     for (const batch of chunksOf([...pending].sort(), 50)) {
       await assertCurrent()
+      const capturedEpoch = this.currentPrivacyEpoch(session.userId)
       const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
         '/api/v1/chats/display-snapshots', { chat_session_uids: batch }, session, signal, { lane: 'interactive-read' },
       )
@@ -622,23 +633,56 @@ export class SourceService {
         await this.chatSourceFromBundle(bundle, session, this.cachedChatSource(session.userId, uid), []))
       await assertCurrent()
       for (const [uid, source] of resolved) {
-        this.setChatSource(session.userId, uid, source)
-        result.set(uid, this.cachedChatSource(session.userId, uid)!)
+        if (this.setChatSource(session.userId, uid, source, capturedEpoch)) {
+          result.set(uid, this.cachedChatSource(session.userId, uid)!)
+        } else {
+          const currentCached = this.cachedChatSource(session.userId, uid)
+          if (currentCached !== undefined) result.set(uid, currentCached)
+        }
       }
     }
     await assertCurrent()
+    if (cachedUids.size > 0 && initialEpoch !== this.currentPrivacyEpoch(session.userId)) {
+      for (const uid of cachedUids) {
+        const current = this.cachedChatSource(session.userId, uid)
+        if (current === undefined) result.delete(uid)
+        else result.set(uid, current)
+      }
+    }
     return result
   }
 
-  setChatSource(userId: number, chatSessionUid: string, source: ArkmeSourceItem): void {
-    this.storeChatSourceByKey(`${String(userId)}:${chatSessionUid}`, source)
+  currentPrivacyEpoch(userId: number): number {
+    return this.chatPrivacyEpochs.get(userId) ?? 0
   }
 
-  setChatSourceByKey(cacheKey: string, source: ArkmeSourceItem): void {
+  private bumpPrivacyEpoch(userId: number): number {
+    const next = this.currentPrivacyEpoch(userId) + 1
+    this.chatPrivacyEpochs.set(userId, next)
+    return next
+  }
+
+  setChatSource(userId: number, chatSessionUid: string, source: ArkmeSourceItem, expectedEpoch?: number): boolean {
+    if (expectedEpoch !== undefined && expectedEpoch !== this.currentPrivacyEpoch(userId)) {
+      return false
+    }
+    this.storeChatSourceByKey(`${String(userId)}:${chatSessionUid}`, source)
+    return true
+  }
+
+  setChatSourceByKey(cacheKey: string, source: ArkmeSourceItem, expectedEpoch?: number): boolean {
+    if (expectedEpoch !== undefined) {
+      const userId = parseCacheKeyUserId(cacheKey)
+      if (userId !== undefined && expectedEpoch !== this.currentPrivacyEpoch(userId)) {
+        return false
+      }
+    }
     this.storeChatSourceByKey(cacheKey, source)
+    return true
   }
 
   deleteChatSource(userId: number, chatSessionUid: string): void {
+    this.bumpPrivacyEpoch(userId)
     this.chatSourceCache.delete(`${String(userId)}:${chatSessionUid}`)
   }
 
@@ -648,6 +692,7 @@ export class SourceService {
    * otherwise clear every cached direct/group chat entry owned by `userId`.
    */
   pruneChatSourceCache(userId: number, authorizedUids?: ReadonlySet<string>): void {
+    this.bumpPrivacyEpoch(userId)
     const prefix = `${String(userId)}:`
     for (const key of this.chatSourceCache.keys()) {
       if (!key.startsWith(prefix)) continue
@@ -818,6 +863,7 @@ export class SourceService {
   }
 
   dispose(): void {
+    for (const userId of this.chatPrivacyEpochs.keys()) this.bumpPrivacyEpoch(userId)
     this.chatSourceCache.clear()
     this.sourceListCache.clear()
     this.sourceListInFlight.clear()
@@ -1374,7 +1420,14 @@ export class SourceService {
     const cacheKey = `${pageCachePrefix}${options.firstPaint === true ? 'first' : 'full'}`
     this.pruneSourceListCache()
     const cached = this.sourceListCache.get(cacheKey)
-    if (options.refresh !== true && cached !== undefined && cached.expiresAtMillis > Date.now()) return cloneSourceList(cached.value)
+    const currentEpoch = directory === 'root' ? this.currentPrivacyEpoch(session.userId) : undefined
+    if (options.refresh !== true && cached !== undefined && cached.expiresAtMillis > Date.now()
+      && (currentEpoch === undefined || cached.privacyEpoch === currentEpoch)) {
+      return cloneSourceList(cached.value)
+    }
+    if (cached !== undefined && currentEpoch !== undefined && cached.privacyEpoch !== currentEpoch) {
+      this.sourceListCache.delete(cacheKey)
+    }
     if (options.refresh === true) {
       this.sourceListCache.delete(`${pageCachePrefix}first`)
       this.sourceListCache.delete(`${pageCachePrefix}full`)
@@ -1386,13 +1439,19 @@ export class SourceService {
     }
     const flightKey = options.refresh === true && directory !== 'root' ? `${cacheKey}:refresh` : cacheKey
     return cloneSourceList(await this.sourceListInFlight.run(flightKey, async (signal, isCurrent) => {
+      const capturedEpoch = directory === 'root' ? this.currentPrivacyEpoch(session.userId) : undefined
       const result = await this.listSourcesUncached(session, directory, {
         ...options, signal, ...(cursor === '' ? {} : { cursor }), isCurrent,
+        ...(capturedEpoch === undefined ? {} : { expectedEpoch: capturedEpoch }),
       }, limit)
       signal.throwIfAborted()
-      if (isCurrent()) {
+      if (isCurrent() && (capturedEpoch === undefined || capturedEpoch === this.currentPrivacyEpoch(session.userId))) {
         this.sourceListCache.delete(cacheKey)
-        this.sourceListCache.set(cacheKey, { value: cloneSourceList(result), expiresAtMillis: Date.now() + SOURCE_LIST_CACHE_TTL_MS })
+        this.sourceListCache.set(cacheKey, {
+          value: cloneSourceList(result),
+          expiresAtMillis: Date.now() + SOURCE_LIST_CACHE_TTL_MS,
+          ...(capturedEpoch === undefined ? {} : { privacyEpoch: capturedEpoch }),
+        })
         this.pruneSourceListCache()
       }
       return result
@@ -1591,7 +1650,7 @@ export class SourceService {
   private async listSourcesUncached(
     session: ArkmeSessionCredentials,
     directory: ArkmeSourceDirectory,
-    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; firstPaint?: boolean; background?: boolean; isCurrent?: () => boolean },
+    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; firstPaint?: boolean; background?: boolean; isCurrent?: () => boolean; expectedEpoch?: number },
     limit: number,
     sessionKind?: number,
   ): Promise<ArkmeSourceList> {
@@ -1793,6 +1852,7 @@ export class SourceService {
       }
     }
     if (directory !== 'root') throw new ArkmePluginError('source-directory-invalid', 'Arkme 数据源目录无效', false)
+    const capturedEpoch = options.expectedEpoch ?? this.currentPrivacyEpoch(session.userId)
     const pageCursor = options.cursor === undefined || options.cursor.trim() === ''
       ? undefined
       : this.decodeCursor(options.cursor)
@@ -1936,10 +1996,10 @@ export class SourceService {
     }
     // Cache the final hydrated projection as an owned snapshot. Realtime updates
     // must not depend on later mutation of the directory row object.
-    if (options.isCurrent?.() !== false) {
+    if (options.isCurrent?.() !== false && capturedEpoch === this.currentPrivacyEpoch(session.userId)) {
       for (const [index, uid] of chatSessionUidByIndex) {
         const item = items[index]
-        if (item !== undefined) this.storeChatSourceByKey(`${String(session.userId)}:${uid}`, item)
+        if (item !== undefined) this.setChatSource(session.userId, uid, item, capturedEpoch)
       }
     }
     const hasMore = data.has_more === true
@@ -1963,6 +2023,7 @@ export class SourceService {
       this.selfDirectoryContextReads.invalidate(key => key === String(userId))
     }
     if (directory === undefined || directory === 'root') {
+      this.bumpPrivacyEpoch(userId)
       const scope = this.runtime.requestScope(userId)
       this.runtime.invalidateKey(scope, 'directory:root:')
       const chatBaseUrl = this.runtime.config?.chatBaseUrl?.replace(/\/+$/, '')

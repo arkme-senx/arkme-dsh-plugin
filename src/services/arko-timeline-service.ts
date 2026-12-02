@@ -65,11 +65,12 @@ export class ArkoTimelineService {
     const needed = missing.filter(uid => !chatNames.has(uid))
     if (needed.length) {
       try {
+        const capturedEpoch = this.source.currentPrivacyEpoch?.(session.userId)
         const data = await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/display-snapshots', { chat_session_uids: needed }, session, signal, { lane:'background-read' })
         for (const raw of Array.isArray(data.items) ? data.items : []) { const bundle=objectValue(raw), uid=str(objectValue(bundle.session).chat_session_uid)
           if (!needed.includes(uid)) continue
           const source = await this.source.chatSourceFromBundle(bundle,session,undefined,[])
-          chatNames.set(uid,source.displayName); this.source.setChatSource(session.userId,uid,source)
+          chatNames.set(uid,source.displayName); this.source.setChatSource(session.userId,uid,source,capturedEpoch)
         }
       } catch { signal?.throwIfAborted() }
       await this.check(scope)

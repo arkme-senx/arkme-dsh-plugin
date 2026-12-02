@@ -102,6 +102,7 @@ export class PublicSocialService {
   }
   private async open(uidValue: string, scope: string, expectedKind: 'group_chat' | 'private_chat', signal?: AbortSignal): Promise<ArkmeSourceItem> {
     const session = await this.session(scope)
+    const capturedEpoch = this.source.currentPrivacyEpoch?.(session.userId)
     const bundle = await this.runtime.authenticatedChatPost<Record<string, unknown>>('/api/v1/chats/detail', { chat_session_uid: uidValue }, session, signal)
     await this.session(scope); signal?.throwIfAborted()
     const member = objectValue(bundle.current_member), identity = objectValue(bundle.session)
@@ -109,7 +110,7 @@ export class PublicSocialService {
     const result = await this.source.chatSourceFromBundle(bundle, session, this.source.cachedChatSource(session.userId, uidValue), [])
     if (result.kind !== expectedKind) return invalid()
     await this.session(scope); signal?.throwIfAborted()
-    this.source.setChatSource(session.userId, uidValue, result)
+    this.source.setChatSource(session.userId, uidValue, result, capturedEpoch)
     this.source.invalidateSourceListCache(session.userId, 'root')
     return result
   }

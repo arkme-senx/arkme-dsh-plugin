@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import { retainNewerArkmeChatActivity } from '../chat-activity-preview.js'
+import { retainNewerArkmeChatActivity, stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { projectArkmeConversationAttention } from '../conversation-attention.js'
 import type { ArkmeBotSummary, ArkmeChatClientEvent, ArkmeConversationDirectoryVisibilityItem, ArkmeSourceItem, ArkmeSourceList, ArkmeTimelinePage } from '../types.js'
 import { projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
@@ -62,7 +62,7 @@ function compareTimelineRecoveryOrder(
 }
 
 function recoverTimelinePreview(source: ArkmeSourceItem, page: ArkmeTimelinePage): ArkmeSourceItem {
-  if (source.privacyLocked === true || source.latestPreviewState === 'confirmed_empty') return source
+  if (source.privacyLocked === true || source.previewClearedUnverified === true || source.latestPreviewState === 'confirmed_empty') return source
   if (!source.latestSequence || (!source.latestPreviewUnavailable && source.latestPreviewState !== 'scan_exhausted') || keyOf(source) !== keyOf(page.source)) return source
   const minActivityAtMillis = Math.max(source.latestActivityAtMillis ?? 0, source.worldSubscriptionAlertAtMillis ?? 0)
   const exact = page.items.find(item => item.sequence === source.latestSequence)
@@ -93,16 +93,7 @@ function recoverTimelinePreview(source: ArkmeSourceItem, page: ArkmeTimelinePage
 }
 
 function stripUnverifiedPreviewFields(source: ArkmeSourceItem): ArkmeSourceItem {
-  const next: ArkmeSourceItem = { ...source }
-  delete next.latestPreview
-  delete next.latestPreviewUnavailable
-  delete next.latestPreviewState
-  delete next.latestActivityAtMillis
-  delete next.latestActivityKind
-  delete next.latestPreviewUpdatedAtMillis
-  delete next.worldSubscriptionAlertAtMillis
-  delete next.worldSubscriptionAlertUnreadCount
-  return next
+  return stripUnverifiedClearedChatPreview(source)
 }
 
 function isAuthoritativeChatDetailDenial(error: unknown): boolean {
@@ -196,9 +187,8 @@ function projectAuthoritativeDetailSnapshot(
   strippedCurrent: ArkmeSourceItem,
   bundle: Record<string, unknown>,
   viewerUserId: number,
-  previewUpdatedAtMillis: number,
 ): ArkmeSourceItem {
-  const base = projectAuthoritativeDisplaySnapshot(strippedCurrent, bundle)
+  const { previewClearedUnverified: _cleared, ...base } = projectAuthoritativeDisplaySnapshot(strippedCurrent, bundle)
   const latestSequence = base.latestSequence ?? 0
   const projection = projectChatBundlePreview(bundle, base.kind, viewerUserId, latestSequence, undefined)
   if (projection.privacyLocked) {
@@ -207,7 +197,6 @@ function projectAuthoritativeDetailSnapshot(
   return {
     ...base,
     ...projection.activity,
-    latestPreviewUpdatedAtMillis: previewUpdatedAtMillis,
     ...(projection.latestPreview === '' ? {} : { latestPreview: projection.latestPreview }),
     latestPreviewUnavailable: projection.latestPreviewUnavailable,
     ...(projection.latestPreviewState === undefined ? {} : { latestPreviewState: projection.latestPreviewState }),
@@ -238,26 +227,56 @@ function isDirectoryRateLimit(error: unknown): error is ArkmePluginError {
 
 /** Merge pages and live changes without interpreting page absence as removal. */
 export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, incoming: ArkmeSourceItem, keepLive = false, keepLiveName = false): ArkmeSourceItem {
-  if (previous === undefined) return incoming.privacyLocked === true ? stripPrivacyLockedChatPreview(incoming) : incoming
+  if (previous === undefined) {
+    if (incoming.privacyLocked === true) return stripPrivacyLockedChatPreview(incoming)
+    return incoming.previewClearedUnverified === true ? stripUnverifiedClearedChatPreview(incoming) : incoming
+  }
   const newerLifecyclePreview = (incoming.latestPreviewUpdatedAtMillis ?? 0) > Math.max(previous.latestPreviewUpdatedAtMillis ?? 0, previous.latestActivityAtMillis ?? 0)
   const stale = (incoming.latestSequence ?? 0) < (previous.latestSequence ?? 0)
-    || keepLive && !newerLifecyclePreview && (incoming.latestSequence ?? 0) <= (previous.latestSequence ?? 0) && incoming.activeAtMillis <= previous.activeAtMillis
-  const merged = { ...previous, ...incoming }
+    || keepLive && !newerLifecyclePreview && (incoming.latestSequence ?? 0) <= (previous.latestSequence ?? 0)
+  let merged: ArkmeSourceItem = { ...previous, ...incoming }
   if (stale) {
     merged.sourceRef = previous.sourceRef
-    for (const field of ['latestSequence', 'latestPreview', 'latestPreviewState', 'latestPreviewUnavailable', 'activeAtMillis', 'unreadCount', 'badgeUnreadCount', 'hasUnreadMention'] as const) {
+    for (const field of [
+      'latestSequence',
+      'latestPreview',
+      'latestPreviewState',
+      'latestPreviewUnavailable',
+      'previewClearedUnverified',
+      'latestActivityAtMillis',
+      'latestActivityKind',
+      'latestPreviewUpdatedAtMillis',
+      'worldSubscriptionAlertAtMillis',
+      'worldSubscriptionAlertUnreadCount',
+      'activeAtMillis',
+      'unreadCount',
+      'badgeUnreadCount',
+      'hasUnreadMention',
+    ] as const) {
       if (previous[field] !== undefined) Object.assign(merged, { [field]: previous[field] })
-      else if (field === 'latestPreviewState' || field === 'latestPreviewUnavailable') delete merged[field]
+      else delete merged[field]
     }
   }
+  const incomingCarriesVerifiedPreview = incoming.previewClearedUnverified !== true && (
+    incoming.privacyLocked === true
+    || incoming.latestPreview !== undefined
+    || incoming.latestPreviewState !== undefined
+    || incoming.latestPreviewUnavailable !== undefined
+    || incoming.latestActivityAtMillis !== undefined
+    || incoming.worldSubscriptionAlertAtMillis !== undefined
+  )
   const confirmedEmptyCarriedOverByNewMessage = !stale
+    && incoming.previewClearedUnverified !== true
     && incoming.latestPreviewState === 'confirmed_empty'
     && (incoming.latestSequence ?? 0) > (previous.latestSequence ?? 0)
     && incoming.latestPreview !== undefined
     && incoming.latestPreview !== ''
     && incoming.latestActivityKind === undefined
     && incoming.worldSubscriptionAlertAtMillis === undefined
-  if (!stale && incoming.latestPreviewState === 'confirmed_empty' && !confirmedEmptyCarriedOverByNewMessage) {
+  if (!stale && incoming.previewClearedUnverified === true) {
+    merged = stripUnverifiedClearedChatPreview(merged)
+  } else if (!stale && incoming.latestPreviewState === 'confirmed_empty' && !confirmedEmptyCarriedOverByNewMessage) {
+    delete merged.previewClearedUnverified
     if (incoming.latestPreview === undefined || incoming.latestPreview === '') delete merged.latestPreview
     else merged.latestPreview = incoming.latestPreview
     if (incoming.latestActivityAtMillis === undefined) {
@@ -279,6 +298,7 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
     merged.latestPreviewUnavailable = false
     merged.latestPreviewState = 'confirmed_empty'
   } else if (!stale) {
+    if (incomingCarriesVerifiedPreview) delete merged.previewClearedUnverified
     if (incoming.worldSubscriptionAlertAtMillis === undefined
       && (incoming.latestPreviewState !== undefined || incoming.latestPreviewUpdatedAtMillis !== undefined)) {
       delete merged.worldSubscriptionAlertAtMillis
@@ -456,7 +476,11 @@ export class ConversationDirectoryService {
           }
         }
         const items = await this.recoverLocalPreviews(
-          visible.map(item => item.privacyLocked === true ? stripPrivacyLockedChatPreview(item) : item),
+          visible.map(item => item.privacyLocked === true
+            ? stripPrivacyLockedChatPreview(item)
+            : item.previewClearedUnverified === true
+              ? stripUnverifiedClearedChatPreview(item)
+              : item),
           this.controller.signal,
         )
         if (generation !== this.generation) return
@@ -508,6 +532,7 @@ export class ConversationDirectoryService {
     if (!read) return items
     const pending = items.filter(item =>
       item.privacyLocked !== true
+      && item.previewClearedUnverified !== true
       && item.latestPreviewState !== 'confirmed_empty'
       && (item.latestPreviewUnavailable || item.latestPreviewState === 'scan_exhausted')
       && !item.latestPreview && isDirectChat(item))
@@ -653,8 +678,9 @@ export class ConversationDirectoryService {
             itemRevisions = new Map<string, number>()
             for (const retained of verified.retained) {
               const key = keyOf(retained)
-              rawSources.set(key, { item: retained, revision: verifiedRevision })
-              itemRevisions.set(key, verifiedRevision)
+              const revision = verified.retainedRevisions.get(key) ?? verifiedRevision
+              rawSources.set(key, { item: retained, revision })
+              itemRevisions.set(key, revision)
             }
             pageItems = [...page.items, ...verified.retained]
           }
@@ -979,14 +1005,14 @@ export class ConversationDirectoryService {
     seenSources: ReadonlyMap<string, unknown>,
     signal: AbortSignal,
     generation: number,
-  ): Promise<{ retained: ArkmeSourceItem[]; cleared: ArkmeSourceItem[]; evicted: number; failed: boolean }> {
+  ): Promise<{ retained: ArkmeSourceItem[]; retainedRevisions: Map<string, number>; cleared: ArkmeSourceItem[]; evicted: number; failed: boolean }> {
     const absentEntries: Array<{ key: string; source: ArkmeSourceItem }> = []
     for (const [key, source] of this.sources) {
       if (!isDirectChat(source)) continue
       if (seenSources.has(key) || this.restrictedSources.has(key)) continue
       absentEntries.push({ key, source })
     }
-    if (absentEntries.length === 0) return { retained: [], cleared: [], evicted: 0, failed: false }
+    if (absentEntries.length === 0) return { retained: [], retainedRevisions: new Map(), cleared: [], evicted: 0, failed: false }
 
     const entryByUid = new Map<string, { key: string; source: ArkmeSourceItem }>()
     let failed = false
@@ -994,7 +1020,7 @@ export class ConversationDirectoryService {
       signal.throwIfAborted()
       try {
         const opened = await this.source.openSourceRef(entry.source.sourceRef, userId)
-        if (generation !== this.generation) return { retained: [], cleared: [], evicted: 0, failed: false }
+        if (generation !== this.generation) return { retained: [], retainedRevisions: new Map(), cleared: [], evicted: 0, failed: false }
         const uid = typeof opened?.ownerRef === 'string' ? opened.ownerRef.trim() : ''
         if (uid === '') {
           failed = true
@@ -1009,6 +1035,7 @@ export class ConversationDirectoryService {
 
     const uids = [...entryByUid.keys()]
     const retained: ArkmeSourceItem[] = []
+    const retainedRevisions = new Map<string, number>()
     const cleared: ArkmeSourceItem[] = []
     const activeCandidates: Array<{
       uid: string
@@ -1030,7 +1057,7 @@ export class ConversationDirectoryService {
           { lane: 'interactive-read', bypassCache: true },
         )
         signal.throwIfAborted()
-        if (generation !== this.generation) return { retained: [], cleared: [], evicted: 0, failed: false }
+        if (generation !== this.generation) return { retained: [], retainedRevisions: new Map(), cleared: [], evicted: 0, failed: false }
         if (!Array.isArray(data.items) || data.items.length > batch.length) {
           throw new ArkmePluginError('chat-display-snapshot-invalid', '会话展示信息不完整，请重试', true, 502)
         }
@@ -1138,6 +1165,9 @@ export class ConversationDirectoryService {
         if (generation !== this.generation || fatalError !== undefined) return
         const currentRow = this.sources.get(entry.key)
         if (currentRow === undefined || this.restrictedSources.has(entry.key)) return
+        const startMutationRevision = this.mutations.get(entry.key) ?? 0
+        const startNameMutationRevision = this.nameMutations.get(entry.key) ?? 0
+        const startRevision = this.revision
         try {
           const session = await this.runtime.requireSession()
           if (generation !== this.generation || session.userId !== userId) throw new DOMException('Account changed', 'AbortError')
@@ -1203,31 +1233,43 @@ export class ConversationDirectoryService {
           const normalizedDetail = detailSeq === undefined && displaySeq > 0
             ? { ...detail, session: { ...detailSession, last_seq: displaySeq } }
             : detail
-          const previewUpdatedAtMillis = Math.max(
-            Date.now(),
-            (latestRow.latestActivityAtMillis ?? 0) + 1,
-            (latestRow.latestPreviewUpdatedAtMillis ?? 0) + 1,
-          )
           const sessionKind = Number(detailSession.session_kind ?? objectValue(displayBundle.session).session_kind)
-          const refreshed = typeof this.source.chatSourceFromBundle === 'function' && [1, 2, 3].includes(sessionKind)
+          const detailProjected = typeof this.source.chatSourceFromBundle === 'function' && [1, 2, 3].includes(sessionKind)
             ? await this.source.chatSourceFromBundle(
               normalizedDetail,
               session,
               strippedBase,
               [],
-              { previewSnapshot: true, previewUpdatedAtMillis },
+              { previewSnapshot: true },
             )
-            : projectAuthoritativeDetailSnapshot(strippedBase, normalizedDetail, userId, previewUpdatedAtMillis)
+            : projectAuthoritativeDetailSnapshot(strippedBase, normalizedDetail, userId)
           if (generation !== this.generation) return
-          if (refreshed.privacyLocked === true) {
+          const liveRow = this.sources.get(entry.key)
+          if (liveRow === undefined || this.restrictedSources.has(entry.key)) return
+          if (detailProjected.privacyLocked === true) {
             this.source.deleteChatSource?.(userId, uid)
-            this.removeSource(entry.key, latestRow.sourceRef)
+            this.removeSource(entry.key, liveRow.sourceRef)
             evicted++
             return
           }
-          this.source.setChatSource?.(userId, uid, refreshed)
-          if (latestRow.privacyLocked === true && refreshed.privacyLocked === false) this.recoveryScan = true
-          retained.push(refreshed)
+          const liveMutatedWhileInFlight = (this.mutations.get(entry.key) ?? 0) > startMutationRevision
+          const liveNameMutatedWhileInFlight = (this.nameMutations.get(entry.key) ?? 0) > startNameMutationRevision
+          const adjudicatedRow = mergeDirectorySource(
+            liveRow,
+            detailProjected,
+            liveMutatedWhileInFlight,
+            liveNameMutatedWhileInFlight,
+          )
+          if (adjudicatedRow.privacyLocked === true) {
+            this.source.deleteChatSource?.(userId, uid)
+            this.removeSource(entry.key, liveRow.sourceRef)
+            evicted++
+            return
+          }
+          this.source.setChatSource?.(userId, uid, adjudicatedRow)
+          if (liveRow.privacyLocked === true && adjudicatedRow.privacyLocked === false) this.recoveryScan = true
+          retained.push(adjudicatedRow)
+          retainedRevisions.set(entry.key, startRevision)
         } catch (error) {
           if (signal.aborted) {
             fatalError = error
@@ -1269,7 +1311,7 @@ export class ConversationDirectoryService {
       ))
       if (fatalError !== undefined) throw fatalError
     }
-    return { retained, cleared, evicted, failed }
+    return { retained, retainedRevisions, cleared, evicted, failed }
   }
 
   private removeSource(key: string, sourceRef?: string): void {

@@ -1374,3 +1374,83 @@ it('invalidates every audience of one canonical group while retaining unrelated 
  expect(store.getSnapshotForSource('team-B-epoch4','canonical-group').revision).toBeGreaterThan(second.revision)
  expect(store.getSnapshotForSource('private-chat')).toBe(other)
 })
+
+it('[Clients R4-002] honors previewClearedUnverified in receiveHostPage/applyHostPage without reviving prior plaintext/activity or faking confirmed_empty, then recovers on verified preview', async () => {
+  const store = new ArkmeChatDirectoryStore()
+  store.activateAccount('test:42')
+  const baseProjection = { revision: 1, phase: 'complete' as const, cachedAtMillis: 1000, bots: [], visibility: [] }
+  const initialRow: ArkmeSourceItem = {
+    sourceRef: 'ref-drift',
+    sourceKey: 'key-drift',
+    kind: 'private_chat',
+    displayName: '漂移联系人',
+    activeAtMillis: 6000,
+    unreadCount: 1,
+    latestSequence: 9,
+    latestPreview: '旧明文绝密内容',
+    latestPreviewState: 'has_preview',
+    latestActivityAtMillis: 5000,
+    latestActivityKind: 'record',
+    latestPreviewUpdatedAtMillis: 5500,
+    worldSubscriptionAlertAtMillis: 6000,
+    worldSubscriptionAlertUnreadCount: 1,
+    privacyLocked: false,
+  }
+  await store.receiveHostPage({ directory: 'root', items: [initialRow], hasMore: false, projection: baseProjection })
+  expect(store.getSnapshot().sources[0]?.latestPreview).toBe('旧明文绝密内容')
+
+  // Host strips unverified preview on drifted /detail failure and pushes directory-update with previewClearedUnverified=true.
+  const clearedRow: ArkmeSourceItem = {
+    sourceRef: 'ref-drift',
+    sourceKey: 'key-drift',
+    kind: 'private_chat',
+    displayName: '漂移联系人',
+    activeAtMillis: 5000,
+    unreadCount: 1,
+    latestSequence: 9,
+    previewClearedUnverified: true,
+    privacyLocked: false,
+  }
+  await store.receiveHostPage({
+    directory: 'root',
+    items: [clearedRow],
+    hasMore: false,
+    projection: { ...baseProjection, revision: 2, phase: 'failed' },
+  })
+  const afterClear = store.getSnapshot().sources[0]
+  expect(afterClear).toBeDefined()
+  expect(afterClear?.previewClearedUnverified).toBe(true)
+  expect(afterClear?.latestPreview).toBeUndefined()
+  expect(afterClear?.latestPreviewState).toBeUndefined()
+  expect(afterClear?.latestActivityAtMillis).toBeUndefined()
+  expect(afterClear?.latestActivityKind).toBeUndefined()
+  expect(afterClear?.latestPreviewUpdatedAtMillis).toBeUndefined()
+  expect(afterClear?.worldSubscriptionAlertAtMillis).toBeUndefined()
+  expect(afterClear?.worldSubscriptionAlertUnreadCount).toBeUndefined()
+  expect(JSON.stringify(store.getSnapshot())).not.toContain('旧明文绝密内容')
+
+  // Subsequent authoritative Host retry restores verified preview and clears previewClearedUnverified.
+  const verifiedRow: ArkmeSourceItem = {
+    sourceRef: 'ref-drift',
+    sourceKey: 'key-drift',
+    kind: 'private_chat',
+    displayName: '漂移联系人',
+    activeAtMillis: 5000,
+    unreadCount: 1,
+    latestSequence: 9,
+    latestPreview: '已隐藏',
+    latestPreviewState: 'has_preview',
+    latestPreviewUnavailable: false,
+    privacyLocked: false,
+  }
+  await store.receiveHostPage({
+    directory: 'root',
+    items: [verifiedRow],
+    hasMore: false,
+    projection: { ...baseProjection, revision: 3, phase: 'complete' },
+  })
+  const afterRecover = store.getSnapshot().sources[0]
+  expect(afterRecover?.latestPreview).toBe('已隐藏')
+  expect(afterRecover?.latestPreviewState).toBe('has_preview')
+  expect(afterRecover?.previewClearedUnverified).toBeUndefined()
+})
