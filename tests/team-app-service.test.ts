@@ -489,11 +489,11 @@ describe('Team App owner adapter', () => {
         preview_record: record, preview_sender: '同事' },
     } : { items: [{ ...conversation, side, preview: { status: 'available', text: '旧摘要', record } }] })
     const result = await f.service.execute('team.app.conversations', { side }) as { items: TeamConversation[] }
-    expect(result.items[0]?.preview?.summary).toBe('[视频]说明[jm_emoji:thumb_up]')
+    expect(result.items[0]?.preview?.summary).toBe('[视频] 说明[jm_emoji:thumb_up]')
     const notification = await f.service.resolveMessageNotification({
       eventUid: 'event', messageUid: 'message', conversationUid: conversation.conversation_uid,
     }, await f.runtime.requireSession(), new AbortController().signal)
-    expect(notification?.body).toBe(side === 'team' ? '同事：[视频]说明👍' : '[视频]说明👍')
+    expect(notification?.body).toBe(side === 'team' ? '同事：[视频] 说明👍' : '[视频] 说明👍')
   })
 
   it('cancels by original send identity using current conversation authority without sending content', async () => {

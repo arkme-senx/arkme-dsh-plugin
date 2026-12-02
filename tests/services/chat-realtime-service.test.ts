@@ -201,7 +201,7 @@ describe('ChatRealtimeService', () => {
     expect(JSON.stringify(events[0])).not.toContain('raw-group')
     expect(timeline).not.toHaveBeenCalled()
     if (kind === 'memberJoined') expect(schedule).toHaveBeenCalledExactlyOnceWith('raw-group', 0, undefined, false, true, 1234)
-    else expect(schedule).not.toHaveBeenCalled()
+    else expect(schedule).toHaveBeenCalledExactlyOnceWith('raw-group', 0, undefined, false, true, 0, 1234)
     expect(attention).not.toHaveBeenCalled()
     service.dispose()
   })

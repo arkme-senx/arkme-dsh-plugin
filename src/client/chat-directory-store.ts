@@ -218,13 +218,29 @@ function mergeSourceProjection(
     : {
         ...(() => {
           const hasUnreadMention = mergeUnreadMention(existing, source)
+          const worldAlertRevoked = existing?.worldSubscriptionAlertAtMillis !== undefined
+            && source.worldSubscriptionAlertAtMillis === undefined
+            && (source.latestPreviewState !== undefined || source.latestPreviewUpdatedAtMillis !== undefined)
+          const confirmedEmpty = source.latestPreviewState === 'confirmed_empty'
+          const activeAtMillis = confirmedEmpty || worldAlertRevoked
+            ? source.activeAtMillis
+            : Math.max(existing?.activeAtMillis ?? 0, source.activeAtMillis)
           return {
             ...sourceWithMetadata,
-            activeAtMillis: Math.max(existing?.activeAtMillis ?? 0, source.activeAtMillis),
+            activeAtMillis,
             ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
           }
         })(),
       }
+  if (existing && sourceSequence >= existingSequence && source.latestPreviewState === 'confirmed_empty') {
+    delete merged.latestPreview
+    delete merged.latestActivityAtMillis
+    delete merged.latestActivityKind
+    delete merged.worldSubscriptionAlertAtMillis
+    delete merged.worldSubscriptionAlertUnreadCount
+    merged.latestPreviewUnavailable = false
+    merged.latestPreviewState = 'confirmed_empty'
+  }
   if (existing && sourceSequence <= existingSequence && (source.readSequence ?? -1) < (existing.readSequence ?? -1)) {
     if (existing.readSequence !== undefined) merged.readSequence = existing.readSequence
     merged.unreadCount = existing.unreadCount
@@ -268,9 +284,12 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   avatarRef: true,
   latestPreview: true,
   latestPreviewUnavailable: true,
+  latestPreviewState: true,
   latestActivityAtMillis: true,
   latestActivityKind: true,
   latestPreviewUpdatedAtMillis: true,
+  worldSubscriptionAlertAtMillis: true,
+  worldSubscriptionAlertUnreadCount: true,
   activeAtMillis: true,
   unreadCount: true,
   badgeUnreadCount: true,

@@ -367,6 +367,15 @@ export class ChatRealtimeService {
           const sourceKey = await this.source.chatDirectorySourceKey(session.userId, notice.teamChange.groupUid)
           const current = await this.runtime.accountScopedSession()
           if (current?.userId === session.userId && current.refreshToken === session.refreshToken && !notice.connectionSignal?.aborted) {
+            this.scheduleChatSessionProjection(
+              notice.teamChange.groupUid,
+              0,
+              undefined,
+              false,
+              true,
+              0,
+              notice.teamEventAtMillis ?? Date.now(),
+            )
             this.emitChatClientEvent({ type: 'recall-policy-changed', revision: this.nextChatClientRevision(), sourceKey })
           }
           return
@@ -669,6 +678,8 @@ export class ChatRealtimeService {
         this.memberJoinEvents.add(key)
         if (this.memberJoinEvents.size > 1024) this.memberJoinEvents.delete(this.memberJoinEvents.values().next().value!)
         this.scheduleChatSessionProjection(hint.chatSessionUid, 0, undefined, false, true, hint.joinAtMillis ?? hint.eventAtMillis)
+      } else if (notice.memberEvent !== undefined) {
+        this.scheduleChatSessionProjection(hint.chatSessionUid, 0, undefined, false, true, 0, hint.eventAtMillis)
       }
       if (notice.memberJoined !== undefined) this.emitChatClientEvent({ type: 'members-invalidated', revision: this.nextChatClientRevision(), sourceKey })
       else this.emitChatClientEvent({ type:'member-events-invalidated', revision:this.nextChatClientRevision(),

@@ -111,11 +111,22 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
       : {}),
     ...(groupAvatar === undefined ? {} : { groupAvatar }),
     ...(typeof item.latestPreview === 'string' ? { latestPreview: item.latestPreview } : {}),
+    ...(item.latestPreviewState === 'has_preview' || item.latestPreviewState === 'confirmed_empty' || item.latestPreviewState === 'scan_exhausted'
+      ? { latestPreviewState: item.latestPreviewState } : {}),
     ...(typeof item.latestActivityAtMillis === 'number' && Number.isSafeInteger(item.latestActivityAtMillis) && item.latestActivityAtMillis > 0
-      && (item.latestActivityKind === 'member_joined' || item.latestActivityKind === 'record')
+      && (item.latestActivityKind === 'member_joined' || item.latestActivityKind === 'record'
+        || item.latestActivityKind === 'message_recalled' || item.latestActivityKind === 'recall_policy')
       ? { latestActivityAtMillis: item.latestActivityAtMillis, latestActivityKind: item.latestActivityKind } : {}),
     ...(typeof item.latestPreviewUpdatedAtMillis === 'number' && Number.isSafeInteger(item.latestPreviewUpdatedAtMillis) && item.latestPreviewUpdatedAtMillis > 0
       ? { latestPreviewUpdatedAtMillis: item.latestPreviewUpdatedAtMillis } : {}),
+    ...(typeof item.worldSubscriptionAlertAtMillis === 'number' && Number.isSafeInteger(item.worldSubscriptionAlertAtMillis) && item.worldSubscriptionAlertAtMillis > 0
+      ? {
+          worldSubscriptionAlertAtMillis: item.worldSubscriptionAlertAtMillis,
+          ...(typeof item.worldSubscriptionAlertUnreadCount === 'number' && Number.isFinite(item.worldSubscriptionAlertUnreadCount)
+            ? { worldSubscriptionAlertUnreadCount: Math.max(0, Math.trunc(item.worldSubscriptionAlertUnreadCount)) }
+            : {}),
+        }
+      : {}),
     activeAtMillis: item.activeAtMillis,
     unreadCount: Math.max(0, Math.trunc(item.unreadCount)),
     ...(typeof item.badgeUnreadCount === 'number' && Number.isFinite(item.badgeUnreadCount)

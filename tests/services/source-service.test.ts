@@ -171,7 +171,7 @@ describe('SourceService', () => {
     for (const status of ['unavailable', 'missing', 3, 2, 4]) {
       const updated = await service.chatSourceFromBundle({ ...bundle, session: { ...bundle.session, last_seq: 10 },
         latest_preview: { record: { status, payload: { text_content: '不得使用的正文' } } } }, session, cached, [], { previewSnapshot: true })
-      expect(updated.latestPreview ?? '').toBe(status === 'unavailable' || status === 3 ? '新消息' : '')
+      expect(updated.latestPreview ?? '').toBe(status === 'unavailable' || status === 3 ? '新消息' : status === 4 ? '已隐藏' : '')
     }
   })
 
@@ -508,7 +508,7 @@ describe('SourceService', () => {
           text_content: '  图文\n正文  ',
           content_payload: { media_refs: [{ file_type: 1, file_name: 'photo.png' }] },
         },
-        expected: '[图片]图文 正文',
+        expected: '[图片] 图文 正文',
       },
       {
         name: 'media and rich emoji token',
@@ -516,7 +516,7 @@ describe('SourceService', () => {
           text_content: '说明[jm_emoji:red_angry_face]',
           content_payload: { media_refs: [{ file_type: 1, file_name: 'photo.png' }] },
         },
-        expected: '[图片]说明[jm_emoji:red_angry_face]',
+        expected: '[图片] 说明[jm_emoji:red_angry_face]',
       },
       {
         name: 'media priority ignores payload order',
@@ -529,7 +529,7 @@ describe('SourceService', () => {
             { file_type: 6, file_name: 'contract.pdf' },
           ] },
         },
-        expected: '[文件]混合',
+        expected: '[文件] 混合',
       },
       {
         name: 'business file type wins over misleading MIME',
@@ -584,7 +584,7 @@ describe('SourceService', () => {
           text_content: '[jm_emoji:not_exists]',
           content_payload: { media_refs: [{ render_role: 3, file_type: 1, file_name: 'sticker.webp' }] },
         },
-        expected: '[表情][jm_emoji:not_exists]',
+        expected: '[表情] [jm_emoji:not_exists]',
       },
     ]
 
@@ -606,7 +606,7 @@ describe('SourceService', () => {
         text_format: 'markdown',
         media_refs: [{ file_type: 1, file_name: 'photo.png' }],
       },
-    })).toBe('[图片]发布 正文')
+    })).toBe('[图片] 发布 正文')
     expect(arkmeChatConversationPreview({
       record: {
         summary: '旧摘要',
@@ -615,7 +615,7 @@ describe('SourceService', () => {
           media_refs: [{ file_type: 6, file_name: 'contract.pdf' }],
         },
       },
-    })).toBe('[文件]新的 内容')
+    })).toBe('[文件] 新的 内容')
   })
 
   it('keeps Markdown summaries in legacy timeline media previews', () => {
@@ -623,7 +623,7 @@ describe('SourceService', () => {
       itemUid: 'markdown-image', title: '', textContent: '# 标题\n\n**正文**', textFormat: 'markdown',
       sendAtMillis: 1, senderName: '我', isMe: true, status: 1, displayKind: 0,
       contentBlocks: [{ kind: 'image', mediaRef: 'image-ref', sortOrder: 0 }],
-    })).toBe('[图片]标题 正文')
+    })).toBe('[图片] 标题 正文')
   })
 
   it('does not interpret plain-text preview punctuation as Markdown', () => {
@@ -634,14 +634,14 @@ describe('SourceService', () => {
     expect(arkmeTimelineConversationPreview({
       itemUid: 'rich-item', title: '', textContent: '正文', sendAtMillis: 1, senderName: '我', isMe: true,
       status: 1, displayKind: 0,
-      conversationPreview: '[图片]正文',
+      conversationPreview: '[图片] 正文',
       contentBlocks: [],
-    })).toBe('[图片]正文')
+    })).toBe('[图片] 正文')
     expect(arkmeTimelineConversationPreview({
       itemUid: 'legacy-file-item', title: '', textContent: '正文', sendAtMillis: 1, senderName: '我', isMe: true,
       status: 1, displayKind: 0,
       contentBlocks: [{ kind: 'file', mediaRef: 'file-ref', fileName: '方案.pdf', mimeType: 'application/pdf', size: 1, sortOrder: 0 }],
-    })).toBe('[文件]正文')
+    })).toBe('[文件] 正文')
   })
 
   it('updates only the chat pin while preserving unrelated policy fields', async () => {
@@ -1113,11 +1113,11 @@ describe('SourceService', () => {
     const defaultCategory = result.items.find(item => item.kind === 'default_category')
     expect(result.items.some(item => item.topicKind === 3)).toBe(false)
     expect(result.items.filter(item => item.kind === 'topic')).toMatchObject([{ displayName: 'DSH Agent Input', recordCount: 1 }])
-    expect(result.items[0]).toMatchObject({ latestPreview: '[视频]普通发给自己', activeAtMillis: 190 })
+    expect(result.items[0]).toMatchObject({ latestPreview: '[视频] 普通发给自己', activeAtMillis: 190 })
 
     expect(defaultCategory).toMatchObject({
       displayName: '未分类',
-      latestPreview: '[视频]普通发给自己',
+      latestPreview: '[视频] 普通发给自己',
       activeAtMillis: 190,
     })
   })

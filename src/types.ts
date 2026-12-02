@@ -2010,11 +2010,16 @@ export interface ArkmeSourceItem {
   groupAvatar?: ArkmeGroupAvatarPresentation
   latestPreview?: string
   latestPreviewUnavailable?: boolean
+  /** Authoritative 3-state preview completeness contract from Chat/Team list/detail. */
+  latestPreviewState?: 'has_preview' | 'confirmed_empty' | 'scan_exhausted'
   /** Server-selected activity freshness, independent of the message/read sequence. No participant IDs. */
   latestActivityAtMillis?: number
-  latestActivityKind?: 'member_joined' | 'record'
+  latestActivityKind?: 'member_joined' | 'record' | 'message_recalled' | 'recall_policy'
   /** Server mutation time when a lifecycle change reselects an earlier activity. */
   latestPreviewUpdatedAtMillis?: number
+  /** Private-chat world subscription alert publish timestamp and unread count (cleared when revoked). */
+  worldSubscriptionAlertAtMillis?: number
+  worldSubscriptionAlertUnreadCount?: number
   activeAtMillis: number
   unreadCount: number
   /** Attention count after applying mute/notification policy; raw unreadCount remains authoritative. */

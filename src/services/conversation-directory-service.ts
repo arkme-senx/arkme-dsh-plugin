@@ -24,10 +24,11 @@ const MAX_ROWS = 20_000
 const keyOf = (source: ArkmeSourceItem) => source.sourceKey ?? source.sourceRef
 
 function recoverTimelinePreview(source: ArkmeSourceItem, page: ArkmeTimelinePage): ArkmeSourceItem {
-  if (!source.latestSequence || !source.latestPreviewUnavailable || keyOf(source) !== keyOf(page.source)) return source
+  if (source.latestPreviewState === 'confirmed_empty') return source
+  if (!source.latestSequence || (!source.latestPreviewUnavailable && source.latestPreviewState !== 'scan_exhausted') || keyOf(source) !== keyOf(page.source)) return source
   const item = page.items.find(item => item.sequence === source.latestSequence)
   if (!item || item.status !== 1 || item.sendAtMillis < (source.latestActivityAtMillis ?? 0)) return source
-  return { ...source, latestPreview: arkmeTimelineConversationPreview(item), latestPreviewUnavailable: false }
+  return { ...source, latestPreview: arkmeTimelineConversationPreview(item), latestPreviewUnavailable: false, latestPreviewState: 'has_preview' }
 }
 
 function directoryFailureDetails(error: unknown) {
@@ -59,11 +60,35 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
       if (previous[field] !== undefined) Object.assign(merged, { [field]: previous[field] })
     }
   }
-  if (!stale && incoming.latestPreview === undefined) {
-    if (incoming.latestPreviewUnavailable && incoming.latestSequence === previous.latestSequence && previous.latestPreview) {
-      merged.latestPreview = previous.latestPreview
-      merged.latestPreviewUnavailable = false
-    } else delete merged.latestPreview
+  if (!stale && incoming.latestPreviewState === 'confirmed_empty') {
+    delete merged.latestPreview
+    delete merged.latestActivityAtMillis
+    delete merged.latestActivityKind
+    delete merged.worldSubscriptionAlertAtMillis
+    delete merged.worldSubscriptionAlertUnreadCount
+    merged.latestPreviewUnavailable = false
+    merged.latestPreviewState = 'confirmed_empty'
+  } else if (!stale) {
+    if (incoming.worldSubscriptionAlertAtMillis === undefined
+      && (incoming.latestPreviewState !== undefined || incoming.latestPreviewUpdatedAtMillis !== undefined)) {
+      delete merged.worldSubscriptionAlertAtMillis
+      delete merged.worldSubscriptionAlertUnreadCount
+    }
+    if (incoming.latestPreviewState === 'has_preview'
+      && incoming.latestActivityAtMillis === undefined
+      && (incoming.latestPreviewUpdatedAtMillis ?? 0) >= (previous.latestPreviewUpdatedAtMillis ?? 0)) {
+      delete merged.latestActivityAtMillis
+      delete merged.latestActivityKind
+    }
+    if (incoming.latestPreview === undefined) {
+      if ((incoming.latestPreviewUnavailable || incoming.latestPreviewState === 'scan_exhausted')
+        && incoming.latestSequence === previous.latestSequence && previous.latestPreview) {
+        merged.latestPreview = previous.latestPreview
+        merged.latestPreviewUnavailable = false
+      } else delete merged.latestPreview
+    } else if (merged.latestPreviewState === 'confirmed_empty') {
+      merged.latestPreviewState = 'has_preview'
+    }
   }
   // A page started before a live mutation cannot roll a current name back.
   if (keepLiveName) {
@@ -248,7 +273,10 @@ export class ConversationDirectoryService {
   private async recoverLocalPreviews(items: ArkmeSourceItem[], signal: AbortSignal): Promise<ArkmeSourceItem[]> {
     const read = this.readLocalTimeline
     if (!read) return items
-    const pending = items.filter(item => item.latestPreviewUnavailable && !item.latestPreview && item.accessKind !== 'team_delegation'
+    const pending = items.filter(item =>
+      item.latestPreviewState !== 'confirmed_empty'
+      && (item.latestPreviewUnavailable || item.latestPreviewState === 'scan_exhausted')
+      && !item.latestPreview && item.accessKind !== 'team_delegation'
       && (item.kind === 'private_chat' || item.kind === 'group_chat'))
       .sort((a, b) => b.activeAtMillis - a.activeAtMillis).slice(0, 8)
     if (!pending.length) return items

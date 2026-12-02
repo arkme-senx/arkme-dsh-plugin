@@ -22,7 +22,7 @@ import { recordOwnerId, stringifyOwnerJson } from '../record-owner-id.js'
 import type { TeamMemberAvatarPort } from './team-service.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { ArkmeTeam, ArkmeTeamRole, ArkmeDirectoryPage } from '../types.js'
-import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamIdentity, TeamMessage, TeamSide, TeamTimeline, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
+import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamSide, TeamTimeline, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
 import { TEAM_AVATAR_CACHE_BATCH_SIZE, type TeamAvatarCacheHit } from '../team-app-contract.js'
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
@@ -32,17 +32,90 @@ import { readTeamUnderlineSnapshot, underlineId, type MessageUnderlineChange } f
 import { arkmePeerMemberType } from '../peer-membership.js'
 import { readTeamMemberCodexSync } from '../team-member-codex-sync.js'
 import type { ChatService } from './chat-service.js'
-import {arkmeChatConversationPreview, arkmeForwardConversationPreview, type SourceService, type ArkmeGroupAvatarSnapshotProjection} from './source-service.js'
+import { arkmeChatActivityPreview, arkmeActivityPreviewWins } from '../chat-activity-preview.js'
+import {
+  ARKME_COUNTERPART_RECALLED_MESSAGE_PREVIEW,
+  ARKME_PROTECTED_MESSAGE_PREVIEW,
+  ARKME_SELF_RECALLED_MESSAGE_PREVIEW,
+  compactVisiblePreviewText,
+  formatRecallPolicyUpdatedPreview,
+  formatWorldAlertPreviewText,
+  isArkmeMutedPreviewText,
+  normalizeLatestPreviewState,
+  normalizePreviewDisplayText,
+  resolveArkmeMessagePreview,
+} from '../message-preview.js'
+import type { SourceService, ArkmeGroupAvatarSnapshotProjection } from './source-service.js'
 import type { TeamMemberCandidatePort, TeamMemberCandidatePage, TeamMemberCandidateSource, TeamMemberAddResult } from '../team-member-add-contract.js'
 import { remapLongArticleAssets } from '../long-article-content.js'
 import { sharedAttachments, sharedAttachmentAt, sharedContentBlock, sharedForwardPreview } from '../team-external-chat-presentation.js'
 
 const obj = objectValue
 const str = stringValue
-function teamRecordPreview(raw: unknown): string {
-  const record = obj(raw)
-  const title = str(record.forward_title)
-  return title ? arkmeForwardConversationPreview(title) : arkmeChatConversationPreview(record)
+function teamRecordPreview(raw: unknown, viewerUserId = 0): string {
+  return resolveArkmeMessagePreview(obj(raw), viewerUserId).text
+}
+
+function projectTeamConversationPreview(
+  raw: Record<string, unknown>,
+  side: TeamSide,
+  viewerUserId: number,
+): TeamConversationPreview {
+  const status = str(raw.status)
+  const lowerStatus = status.toLowerCase()
+  const rawText = str(raw.text)
+  const templateKind = num(raw.template_kind ?? raw.templateKind)
+  const eventKind = str(raw.event_kind ?? raw.eventKind)
+  const recallPolicyMode = str(raw.recall_policy_mode ?? raw.recallPolicyMode)
+  const recallOwn = raw.recall_own === true || raw.recallOwn === true || raw.own === true
+  // External visitors converse with the Team entity; never leak individual member nicknames.
+  const recallSenderName = side === 'team' && !recallOwn
+    ? compactVisiblePreviewText(str(raw.recall_sender_name ?? raw.recallSenderName ?? raw.sender_nickname ?? raw.senderNickname ?? raw.sender_name ?? raw.senderName))
+    : ''
+
+  let summary: string | undefined
+  if (lowerStatus === 'recalled') {
+    summary = recallOwn
+      ? ARKME_SELF_RECALLED_MESSAGE_PREVIEW
+      : side === 'team' && recallSenderName !== ''
+        ? arkmeEmojiTokenSafePrefix(`${recallSenderName}撤回了一条消息`, 300)
+        : ARKME_COUNTERPART_RECALLED_MESSAGE_PREVIEW
+  } else if (lowerStatus === 'protected' || lowerStatus === 'hidden') {
+    summary = ARKME_PROTECTED_MESSAGE_PREVIEW
+  } else if (lowerStatus === '' || lowerStatus === 'available') {
+    if (eventKind.toLowerCase() === 'recall_policy' || recallPolicyMode !== '') {
+      summary = formatRecallPolicyUpdatedPreview(recallPolicyMode)
+    } else if (raw.record != null && Object.keys(obj(raw.record)).length > 0) {
+      const record = { ...obj(raw.record) }
+      if (record.template_kind === undefined && record.templateKind === undefined && templateKind > 0) {
+        record.template_kind = templateKind
+      }
+      if (record.display_kind === undefined && record.displayKind === undefined && raw.display_kind !== undefined) {
+        record.display_kind = raw.display_kind
+      }
+      const resolved = teamRecordPreview(record, viewerUserId)
+      summary = resolved || (rawText ? normalizePreviewDisplayText(rawText, { maxLength: 300 }) : '')
+    } else if (rawText !== '') {
+      if (rawText.startsWith('[世界动态]')) {
+        summary = formatWorldAlertPreviewText(rawText)
+      } else {
+        const normalized = normalizePreviewDisplayText(rawText, { maxLength: 300 })
+        if (normalized !== rawText) summary = normalized
+      }
+    }
+  }
+
+  return {
+    text: rawText,
+    status,
+    hasMedia: raw.has_media === true,
+    templateKind,
+    ...(summary !== undefined ? { summary } : {}),
+    ...(eventKind !== '' ? { eventKind } : {}),
+    ...(recallPolicyMode !== '' ? { recallPolicyMode } : {}),
+    ...(recallOwn ? { recallOwn: true } : {}),
+    ...(recallSenderName !== '' ? { recallSenderName } : {}),
+  }
 }
 const num = (v: unknown): number => typeof v === 'number' && Number.isSafeInteger(v) ? v : 0
 const list = (v: unknown): Record<string, unknown>[] => Array.isArray(v) ? v.map(obj) : []
@@ -300,15 +373,33 @@ export class TeamAppService {
     // A former visitor can also be a current member. Each side owns a different
     // composer and accepted send identity, even when the conversation is shared.
     const preview = obj(v.preview)
+    const recalledPreview = obj(v.recalled_preview ?? v.recalledPreview)
+    const latestPreviewState = normalizeLatestPreviewState(v.latest_preview_state ?? v.latestPreviewState)
+    const rawWorldAlertPreview = str(v.world_alert_preview ?? v.worldAlertPreview)
+    const worldAlertAt = num(v.world_alert_at ?? v.worldAlertAt)
+    const worldAlertUnread = num(v.world_alert_unread ?? v.worldAlertUnread)
+    const worldAlertPreview = rawWorldAlertPreview || worldAlertAt > 0
+      ? formatWorldAlertPreviewText(rawWorldAlertPreview)
+      : ''
+    const rawUpdatedAt = num(v.updated_at)
+    const updatedAt = Math.max(rawUpdatedAt, worldAlertAt)
+    const projectedPreview = v.preview ? projectTeamConversationPreview(preview, side, actor) : undefined
+    const projectedRecalledPreview = Object.keys(recalledPreview).length > 0
+      ? projectTeamConversationPreview({ status: 'recalled', ...recalledPreview }, side, actor)
+      : undefined
     return { ...(v.source_only===true?{sourceOnly:true}:{}),entryKey: teamEntryCloudKey(actor,'conversation',uid,side), ref: await this.ref('conversation', { conversation_uid: uid, side }, actor), key: legacyKey,
       channel: await this.channel(v.channel, actor), ...(v.visitor ? { visitor: await this.identity({ ...visitor, member_type: availablePerson ? visitor.member_type : 'unknown' }, actor, availablePerson ? { id: v.external_user_id, context: { conversation_uid: uid, side } } : undefined) } : {}), side,
       lastSeq: num(v.last_seq), latestTeamReplySeq: num(v.latest_team_reply_seq), myReadSeq: num(v.my_read_seq), unread: num(v.unread),
       ...(side === 'team' && v.member_initiated === true ? { memberInitiated: true } : {}),
       notificationPolicy: this.policy(v.notification_policy,actor,uid), attentionUnread: this.policy(v.notification_policy,actor,uid).muted ? 0 : num(v.unread),
-      needsReply: v.needs_reply === true, blocked: v.blocked === true, revision: num(v.revision), updatedAt: num(v.updated_at), ...(v.preview ? { preview: {
-        text: str(preview.text), status: str(preview.status), hasMedia: preview.has_media === true, templateKind: num(preview.template_kind),
-        ...(preview.status === 'available' && preview.record != null ? { summary: teamRecordPreview(preview.record) } : {}),
-      } } : {}) }
+      needsReply: v.needs_reply === true, blocked: v.blocked === true, revision: num(v.revision), updatedAt,
+      ...(projectedPreview ? { preview: projectedPreview } : {}),
+      ...(projectedRecalledPreview ? { recalledPreview: projectedRecalledPreview } : {}),
+      ...(latestPreviewState ? { latestPreviewState } : {}),
+      ...(worldAlertPreview ? { worldAlertPreview } : {}),
+      ...(worldAlertAt > 0 ? { worldAlertAt } : {}),
+      ...(worldAlertUnread > 0 ? { worldAlertUnread } : {}),
+    }
   }
   private async mediaItems(raw:unknown,actor:number,locator:Record<string,unknown>,version:number) {
     return await Promise.all(list(raw).map(async f => {
@@ -398,8 +489,11 @@ export class TeamAppService {
     const current = await this.runtime.accountScopedSession()
     if (signal.aborted || current?.userId!==session.userId || current.refreshToken!==session.refreshToken) throw invalid()
     const sender = n.side === 'team' ? str(n.preview_sender) : ''
-    const preview = n.preview_record == null ? '' : teamRecordPreview(n.preview_record)
-    const body = preview ? arkmeEmojiTokenSafePrefix(arkmeEmojiPlainText(sender ? `${sender}：${preview}` : preview), 120) : str(n.body)
+    const preview = n.preview_record == null ? '' : teamRecordPreview(n.preview_record, session.userId)
+    const fallbackBody = normalizePreviewDisplayText(str(n.body), { maxLength: 120 }) || str(n.body)
+    const body = preview
+      ? arkmeEmojiTokenSafePrefix(arkmeEmojiPlainText(sender ? `${sender}：${preview}` : preview), 120)
+      : arkmeEmojiTokenSafePrefix(arkmeEmojiPlainText(fallbackBody), 120)
     return { eventUid:hint.eventUid, sourceRef:await this.ref('notification',{conversation_uid:n.conversation_uid},session.userId),
       sourceKey:await this.key(`${str(n.conversation_uid)}:${str(n.side)}`,session.userId), sourceKind:'team_conversation' as const,
       title:str(n.title), body, eventAtMillis:num(n.published_at), expiresAtMillis:num(n.published_at)+300000 }
@@ -616,12 +710,39 @@ export class TeamAppService {
     const presentation=obj(row.presentation),unread=obj(presentation.unread),latest=obj(presentation.latest),relation=obj(latest.relation)
     if(presentation.chat_session_uid!==row.chat_session_uid||presentation.membership_uid!==member.membership_uid||presentation.revision!==member.revision
       ||!Number.isSafeInteger(unread.unread_count)||Number(unread.unread_count)<0||!Number.isSafeInteger(unread.session_last_seq)||Number(unread.session_last_seq)<0)throw invalid()
-    const preview=arkmeChatConversationPreview(obj(latest.record),0)
-    const representation=readTeamRepresentationDisplay(relation.representation)
-    const senderName=str(relation.display_name_snapshot)
-    const sender=representation?`${senderName||'群成员'} [${representation.name}]`:senderName
-    return {...source,unreadCount:num(unread.unread_count),badgeUnreadCount:num(unread.unread_count),hasUnreadMention:unread.has_unread_attention===true,
-      latestPreview:preview?(sender?`${sender}：${preview}`:preview):'',latestSequence:num(unread.session_last_seq)}
+    const latestRecord = obj(latest.record)
+    const rawRecordStatus = latestRecord.status
+    let preview = ''
+    if (rawRecordStatus === 4 || rawRecordStatus === 'protected') {
+      preview = ARKME_PROTECTED_MESSAGE_PREVIEW
+    } else if (rawRecordStatus !== 2 && rawRecordStatus !== 'missing' && rawRecordStatus !== 3 && rawRecordStatus !== 'unavailable') {
+      preview = resolveArkmeMessagePreview(latestRecord, actor, {
+        unrecognizedFallback: rawRecordStatus === 1 || rawRecordStatus === 'hydrated',
+      }).text
+    }
+    const activity = arkmeChatActivityPreview(
+      { session: { session_kind: 2 }, latest_activity: presentation.latest_activity ?? presentation.latestActivity },
+      actor,
+    )
+    const attachAt = num(relation.display_order_at ?? relation.attach_at)
+    const activityWon = arkmeActivityPreviewWins(activity, preview, attachAt)
+    if (activityWon && activity.latestPreview) {
+      preview = activity.latestPreview
+    }
+    const representation = readTeamRepresentationDisplay(relation.representation)
+    const senderName = str(relation.display_name_snapshot)
+    const sender = representation ? `${senderName || '群成员'} [${representation.name}]` : senderName
+    const omitSenderPrefix = activityWon || isArkmeMutedPreviewText(preview)
+    const latestPreviewState = normalizeLatestPreviewState(presentation.latest_preview_state ?? presentation.latestPreviewState)
+    return {
+      ...source,
+      unreadCount: num(unread.unread_count),
+      badgeUnreadCount: num(unread.unread_count),
+      hasUnreadMention: unread.has_unread_attention === true,
+      latestPreview: preview ? (!omitSenderPrefix && sender ? `${sender}：${preview}` : preview) : '',
+      ...(latestPreviewState === undefined ? {} : { latestPreviewState }),
+      latestSequence: num(unread.session_last_seq),
+    }
   }
 
   private async groupSourcesAvatars(sources:import('../types.js').ArkmeSourceItem[],rawRows:Record<string,unknown>[],actor:number,signal?:AbortSignal) {

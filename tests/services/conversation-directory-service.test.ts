@@ -72,7 +72,7 @@ describe('local-first directory', () => {
       itemUid:'video',sequence:8,title:'',textContent:'视频说明',senderName:'同事',isMe:false,status:1,sendAtMillis:10,
       contentBlocks:[{kind:'video',mediaRef:'video',fileName:'clip.mp4',mimeType:'video/mp4',size:1,sortOrder:0}],
     }],hasMore:false})
-    expect((await test.owner.read()).items[0]).toMatchObject({latestPreview:'[视频]视频说明',latestPreviewUnavailable:false})
+    expect((await test.owner.read()).items[0]).toMatchObject({latestPreview:'[视频] 视频说明',latestPreviewUnavailable:false})
   })
   it.each([false, true])('refreshes only the affected unread row and respects a concurrent read (read=%s)', async read => {
     const current = row(1, { latestSequence: 4, readSequence: 4, latestPreview: 'previous' })

@@ -117,6 +117,7 @@ export interface ArkmeChatRealtimeNotice {
   teamPublication?: ArkmeTeamPublicationHint
   teamReceiptOnly?: boolean
   teamChange?: ArkmeTeamChangeHint
+  teamEventAtMillis?: number
   cause: 'team-message-published' | 'team-invalidation' | 'reconcile' | 'chat-hint' | 'projection-invalidation' | 'conversation-list-preference-invalidation' | 'chat-policy-invalidation' | 'local'
   hint?: ArkmeChatReceiveHint
   policyUpdated?: ArkmeChatPolicyUpdatedHint
@@ -203,10 +204,24 @@ function decodeDataLine(line: string): Record<string, unknown> | undefined {
 export const ARKME_TEAM_NOTIFICATION_BIZ_TYPE = 28
 export interface ArkmeTeamChangeHint { kind:string; groupUid?:string;messageUid?:string; conversationUid?:string; messageRevision?:number; sequence?:number; conversationRevision?:number }
 export interface ArkmeTeamPublicationHint { eventUid:string;conversationUid:string;messageUid:string;seq:number;publishedAt:number;expiresAt:number }
+const TEAM_NOTIFICATION_ALLOWED_KEYS = new Set([
+  't', 'event_uid', 'kind', 'team_id', 'conversation_uid', 'message_uid', 'revision',
+  'event_at', 'seq', 'published_at', 'expires_at', 'message_revision', 'reconcile',
+  'chat_session_uid', 'principal_id', 'source_client_id', 'schema_version', 'version',
+])
+const TEAM_NOTIFICATION_FORBIDDEN_KEYS = new Set([
+  'text_content', 'record', 'record_body', 'record_uid', 'payload', 'receiver_user_ids',
+  'content', 'body', 'summary', 'title', 'preview', 'message_preview',
+  'display_name', 'nickname', 'sender_name',
+])
+
 export function decodeArkmeTeamNotificationDataLine(line: string): { eventUid: string; eventAtMillis: number; receiptOnly: boolean; publication?:ArkmeTeamPublicationHint; change?:ArkmeTeamChangeHint } | undefined {
   const v = decodeDataLine(line)
   if (!v || positiveInteger(v.t) !== ARKME_TEAM_NOTIFICATION_BIZ_TYPE) return undefined
-  if (Object.keys(v).some(key => !['t','event_uid','kind','team_id','conversation_uid','message_uid','revision','event_at','seq','published_at','expires_at','message_revision','reconcile','chat_session_uid','principal_id'].includes(key))) return undefined
+  if (Object.keys(v).some(key => TEAM_NOTIFICATION_FORBIDDEN_KEYS.has(key) || !TEAM_NOTIFICATION_ALLOWED_KEYS.has(key))) return undefined
+  if (v.source_client_id !== undefined && nonNegativeInteger(v.source_client_id) === undefined) return undefined
+  if (v.schema_version !== undefined && positiveInteger(v.schema_version) === undefined) return undefined
+  if (v.version !== undefined && positiveInteger(v.version) === undefined) return undefined
   if (!['team.group.timeline.changed','team.group.changed','team.group.source.changed','team.reaction.changed','team.annotation.changed','team.message.changed','team.receipt.changed','team.access.changed','team.channel.changed','team.profile.changed','team.notification-policy.changed','team.recall-policy.changed','chat.recall-policy.changed','team.entry-preference.changed','team.message.published'].includes(String(v.kind))) return undefined
   const eventUid=nonEmptyString(v.event_uid),eventAtMillis=positiveInteger(v.event_at)
   if(!eventUid||!eventAtMillis||!positiveInteger(v.revision))return undefined
@@ -239,13 +254,20 @@ export function decodeArkmeTeamNotificationDataLine(line: string): { eventUid: s
 export function decodeArkmeMemberJoinedDataLine(line: string): ArkmeMemberInvalidationHint | undefined {
   const source = decodeDataLine(line)
   if (source === undefined || positiveInteger(source.t) !== ARKME_MEMBER_JOINED_BIZ_TYPE) return undefined
-  if (Object.keys(source).some(key => !['t', 'event_uid', 'chat_session_uid', 'actor_user_id', 'member_user_id', 'join_at', 'event_at', 'source_client_id'].includes(key))) return undefined
+  if (Object.keys(source).some(key => !['t', 'event_uid', 'chat_session_uid', 'actor_user_id', 'member_user_id', 'join_at', 'event_at', 'source_client_id', 'join_source'].includes(key))) return undefined
+  if (source.join_source !== undefined && (typeof source.join_source !== 'string' || !/^[a-z0-9_]{1,64}$/iu.test(source.join_source.trim()))) return undefined
   const eventUid = nonEmptyString(source.event_uid)
   const chatSessionUid = nonEmptyString(source.chat_session_uid)
   const eventAtMillis = positiveInteger(source.event_at)
+  const joinSource = typeof source.join_source === 'string' ? source.join_source.trim().toLowerCase() : ''
+  const isPublicDirectory = joinSource === 'public_directory' || joinSource === 'public_directory_qualified'
+  const actorUserId = isPublicDirectory ? nonNegativeInteger(source.actor_user_id) : positiveInteger(source.actor_user_id)
+  const sourceClientValid = isPublicDirectory
+    ? (source.source_client_id === undefined || nonNegativeInteger(source.source_client_id) !== undefined)
+    : nonNegativeInteger(source.source_client_id) !== undefined
   if (eventUid === undefined || chatSessionUid === undefined || eventAtMillis === undefined
-    || positiveInteger(source.actor_user_id) === undefined || positiveInteger(source.member_user_id) === undefined
-    || positiveInteger(source.join_at) === undefined || nonNegativeInteger(source.source_client_id) === undefined) return undefined
+    || actorUserId === undefined || positiveInteger(source.member_user_id) === undefined
+    || positiveInteger(source.join_at) === undefined || !sourceClientValid) return undefined
   return { eventUid, chatSessionUid, eventAtMillis, joinAtMillis: positiveInteger(source.join_at)! }
 }
 
@@ -720,7 +742,8 @@ export class ArkmeChatRealtimeRuntime {
       acceptedAtMillis = this.now()
       const responseDateMillis = Date.parse(response.headers.get('date') ?? '')
       const scopedTeamHints = ['2','3'].includes(response.headers.get(ARKME_TEAM_HINT_VERSION_HEADER)??'')
-      const recallPolicyHints = response.headers.get(ARKME_RECALL_POLICY_VERSION_HEADER) === '1'
+      const recallPolicyHeader = Number((response.headers.get(ARKME_RECALL_POLICY_VERSION_HEADER) ?? '').trim())
+      const recallPolicyHints = Number.isSafeInteger(recallPolicyHeader) && recallPolicyHeader >= 1
       const connectionStartedAtMillis = Number.isFinite(responseDateMillis) && responseDateMillis > 0
         ? responseDateMillis : undefined
       this.connected = true
@@ -842,7 +865,7 @@ export class ArkmeChatRealtimeRuntime {
     if (thoughtChanged) {
       this.advanceRevision('chat-hint', { thoughtChanged, connectionUserId, connectionSignal })
     } else if (teamNotification) {
-      this.advanceRevision(teamNotification.publication ? 'team-message-published' : 'team-invalidation', { connectionUserId, connectionSignal, ...(connectionStartedAtMillis===undefined?{}:{connectionStartedAtMillis}), ...(teamNotification.publication?{teamPublication:teamNotification.publication}:{}), teamReceiptOnly: teamNotification.receiptOnly, ...(teamNotification.change?{teamChange:teamNotification.change}:{}) })
+      this.advanceRevision(teamNotification.publication ? 'team-message-published' : 'team-invalidation', { connectionUserId, connectionSignal, ...(connectionStartedAtMillis===undefined?{}:{connectionStartedAtMillis}), ...(teamNotification.publication?{teamPublication:teamNotification.publication}:{}), teamReceiptOnly: teamNotification.receiptOnly, teamEventAtMillis: teamNotification.eventAtMillis, ...(teamNotification.change?{teamChange:teamNotification.change}:{}) })
     } else if (policyUpdated !== undefined) {
       this.advanceRevision('chat-policy-invalidation', { policyUpdated, connectionUserId, connectionSignal })
     } else if (memberJoined !== undefined) {
@@ -889,6 +912,7 @@ export class ArkmeChatRealtimeRuntime {
       teamPublication?: ArkmeTeamPublicationHint
       teamReceiptOnly?: boolean
       teamChange?: ArkmeTeamChangeHint
+      teamEventAtMillis?: number
       connectionUserId?: number
       connectionSignal?: AbortSignal
       connectionStartedAtMillis?: number
@@ -908,6 +932,7 @@ export class ArkmeChatRealtimeRuntime {
       teamReceiptOnly,
       teamChange,
       teamPublication,
+      teamEventAtMillis,
       connectionUserId,
       connectionSignal,
       connectionStartedAtMillis,
@@ -923,6 +948,7 @@ export class ArkmeChatRealtimeRuntime {
       ...(teamPublication === undefined ? {} : {teamPublication}),
       ...(teamReceiptOnly === undefined ? {} : {teamReceiptOnly}),
       ...(teamChange === undefined ? {} : {teamChange}),
+      ...(teamEventAtMillis === undefined ? {} : { teamEventAtMillis }),
       ...(memberJoined === undefined ? {} : { memberJoined }),
       ...(memberEvent === undefined ? {} : { memberEvent }),
       ...(timelineChanged === undefined ? {} : { timelineChanged }),

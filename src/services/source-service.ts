@@ -1,12 +1,16 @@
 import {recordOwnerId, type RecordOwnerId} from '../record-owner-id.js'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
-import { arkmeChatActivityPreview, retainNewerArkmeChatActivity } from '../chat-activity-preview.js'
+import {
+  arkmeActivityPreviewWins,
+  arkmeChatActivityPreview,
+  arkmeWorldSubscriptionAlertPreview,
+  retainNewerArkmeChatActivity,
+} from '../chat-activity-preview.js'
 import { SharedReadGroup } from '../shared-read-group.js'
 import { arkmePeerMemberType } from '../peer-membership.js'
 import { patchChatPolicy, type ChatPolicySnapshot } from './chat-policy.js'
 import { readTopicRecordPage } from './topic-record-page.js'
 import { readTopicMetadata, type TopicMetadata } from './topic-metadata.js'
-import { arkmeRecordTextFormat, arkmeMarkdownPlainText } from '../markdown.js'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { logArkmeAvatarDiagnostic } from '../avatar-diagnostics.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
@@ -37,12 +41,20 @@ import {
 } from './conversation-list-preference-service.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
 import { arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
-import { arkmeMediaKind } from '../file-transfer-contract.js'
 import { projectArkmeChatAttention, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { retainNewerArkmeChatPolicy } from '../chat-policy-projection.js'
-import { arkmeEmojiTokenSafePrefix, arkmeHasKnownEmojiToken } from '../arkme-emoji-text.js'
-import { callRecordConversationPreview } from '../call-record-presentation.js'
+import {
+  ARKME_PROTECTED_MESSAGE_PREVIEW,
+  arkmeChatConversationPreview,
+  arkmeForwardConversationPreview,
+  arkmeTimelineConversationPreview,
+  isPrivacyLockedChatBundle,
+  normalizeLatestPreviewState,
+  resolveArkmeMessagePreview,
+} from '../message-preview.js'
 import { ARKME_DSH_INPUT_TOPIC_KIND, arkmeSourceAllowsUserWrite, arkmeTopicDisplayName } from '../topic-policy.js'
+
+export { arkmeChatConversationPreview, arkmeForwardConversationPreview, arkmeTimelineConversationPreview }
 
 export interface ArkmeSourceRefPayload {
   version: 1
@@ -244,139 +256,110 @@ function isSourceKind(value: unknown): value is ArkmeSourceKind {
     || value === 'private_chat' || value === 'group_chat'
 }
 
-function attachmentPreviewKind(item: Record<string, unknown>): 'image' | 'video' | 'audio' | 'file' {
-  const fileType = integerLikeValue(item.file_type ?? item.fileType)
-  if (fileType === 6) return 'file'
-  if (fileType === 3) return 'video'
-  if (fileType === 1 || fileType === 4) return 'image'
-  if (fileType === 2) return 'audio'
-  const fileName = stringValue(item.file_name ?? item.fileName).trim()
-  const mimeType = stringValue(item.mime_type ?? item.mimeType).trim()
-  const detectedKind = arkmeMediaKind(mimeType, fileName)
-  if (detectedKind !== undefined) return detectedKind
-  const fileKind = integerLikeValue(item.file_kind ?? item.fileKind)
-  if (fileKind === 4) return 'file'
-  if (fileKind === 3) return 'video'
-  if (fileKind === 1) return 'image'
-  if (fileKind === 2) return 'audio'
-  return 'file'
+interface ChatBundlePreviewProjection {
+  privacyLocked: boolean
+  latestPreview: string
+  latestPreviewUnavailable: boolean
+  latestPreviewState?: ArkmeSourceItem['latestPreviewState']
+  activity: Pick<ArkmeSourceItem, 'latestPreview' | 'latestActivityAtMillis' | 'latestActivityKind'>
+  worldAlertAtMillis?: number
+  worldAlertUnreadCount?: number
+  activeAtMillis: number
 }
 
-function conversationPreviewObjects(raw: Record<string, unknown>): Record<string, unknown>[] {
-  const values: Record<string, unknown>[] = []
-  const seen = new Set<Record<string, unknown>>()
-  const queue: Array<{ value: Record<string, unknown>; depth: number }> = [{ value: raw, depth: 0 }]
-  while (queue.length > 0) {
-    const next = queue.shift()!
-    if (seen.has(next.value)) continue
-    seen.add(next.value)
-    values.push(next.value)
-    if (next.depth >= 4) continue
-    for (const key of ['record', 'payload', 'record_payload', 'recordPayload', 'content_payload', 'contentPayload']) {
-      const child = objectValue(next.value[key])
-      if (Object.keys(child).length > 0) queue.push({ value: child, depth: next.depth + 1 })
+function projectChatBundlePreview(
+  bundle: Record<string, unknown>,
+  kind: ArkmeSourceKind,
+  viewerUserId: number,
+  latestSequence: number,
+  cached: ArkmeSourceItem | undefined,
+): ChatBundlePreviewProjection {
+  const chatSession = objectValue(bundle.session)
+  const baseActiveAt = arkmeChatSortActiveAt(bundle, chatSession)
+  if (isPrivacyLockedChatBundle(bundle)) {
+    return {
+      privacyLocked: true,
+      latestPreview: '',
+      latestPreviewUnavailable: false,
+      activity: {},
+      activeAtMillis: baseActiveAt,
     }
   }
-  return values
-}
 
-function normalizedConversationText(values: readonly Record<string, unknown>[]): string {
-  for (const keys of [
-    ['text_content', 'textContent', 'text', 'content'],
-    ['previewText', 'summary', 'title', 'preview'],
-  ]) {
-    for (const value of values) {
-      for (const key of keys) {
-        const source = stringValue(value[key])
-        const text = (arkmeRecordTextFormat(value) === 'markdown' ? arkmeMarkdownPlainText(source) : source).replace(/\s+/gu, ' ').trim()
-        if (text !== '') return text
-      }
+  const latestPreviewBlock = objectValue(bundle.latest_preview)
+  const latestRecord = objectValue(latestPreviewBlock.record)
+  const latestPayload = objectValue(latestRecord.payload)
+  const latestRelation = objectValue(latestPreviewBlock.relation)
+  const latestPreviewState = normalizeLatestPreviewState(bundle.latest_preview_state ?? bundle.latestPreviewState)
+  const activity = arkmeChatActivityPreview(bundle, viewerUserId)
+  const worldAlert = kind === 'private_chat' ? arkmeWorldSubscriptionAlertPreview(bundle) : undefined
+
+  const rawStatus = latestRecord.status
+  const previewProtected = rawStatus === 4 || rawStatus === 'protected'
+  const previewUnavailable = rawStatus === 3 || rawStatus === 'unavailable'
+  const previewMissing = rawStatus === 2 || rawStatus === 'missing'
+  const hasHydratedRecord = Object.keys(latestRecord).length > 0 && !previewMissing && !previewUnavailable && !previewProtected
+
+  let regularPreview = ''
+  if (previewProtected) {
+    regularPreview = ARKME_PROTECTED_MESSAGE_PREVIEW
+  } else if (previewUnavailable) {
+    regularPreview = latestPreviewState !== 'confirmed_empty' && cached?.latestSequence === latestSequence
+      ? cached.latestPreview ?? ''
+      : ''
+  } else if (hasHydratedRecord) {
+    regularPreview = resolveArkmeMessagePreview(latestRecord, viewerUserId, {
+      unrecognizedFallback: rawStatus === 1 || rawStatus === 'hydrated',
+    }).text
+  }
+
+  if (latestPreviewState === 'scan_exhausted' && regularPreview === '' && cached?.latestSequence === latestSequence && cached.latestPreview) {
+    regularPreview = cached.latestPreview
+  }
+
+  const displayOrderAt = numberValue(latestRelation.display_order_at ?? latestRelation.displayOrderAt)
+  const attachAt = displayOrderAt > 0
+    ? displayOrderAt
+    : numberValue(latestRelation.attach_at ?? latestRelation.attachAt)
+  const messageAt = attachAt > 0 ? attachAt : numberValue(latestPayload.send_at ?? latestRecord.send_at)
+
+  let bestText = regularPreview
+  let bestAt = bestText === '' ? 0 : messageAt
+  let effectiveUnavailable = (previewUnavailable || latestPreviewState === 'scan_exhausted') && bestText === ''
+
+  if (arkmeActivityPreviewWins(activity, bestText, bestAt)) {
+    bestText = activity.latestPreview!
+    bestAt = activity.latestActivityAtMillis ?? bestAt
+    effectiveUnavailable = false
+  }
+
+  let activeAtMillis = baseActiveAt
+  if (worldAlert !== undefined) {
+    const compareAt = bestAt > 0 ? bestAt : (bestText === '' ? 0 : baseActiveAt)
+    if (bestText === '' || worldAlert.publishedAtMillis >= compareAt) {
+      bestText = worldAlert.previewText
+      effectiveUnavailable = false
+    }
+    if (worldAlert.publishedAtMillis > activeAtMillis) {
+      activeAtMillis = worldAlert.publishedAtMillis
     }
   }
-  return ''
-}
 
-function conversationMediaMarker(values: readonly Record<string, unknown>[]): string {
-  const displayItems = values.flatMap(value => [
-    ...listValue(value.media_display_items), ...listValue(value.mediaDisplayItems),
-  ]).map(objectValue)
-  const displayByAsset = new Map<string, Record<string, unknown>>()
-  for (const item of displayItems) {
-    const fileAssetUid = stringValue(item.file_asset_uid ?? item.fileAssetUid).trim()
-    if (fileAssetUid !== '') displayByAsset.set(fileAssetUid, item)
+  if (latestPreviewState === 'confirmed_empty' && bestText === '') {
+    effectiveUnavailable = false
   }
-  const mediaRefs = values.flatMap(value => [
-    ...listValue(value.media_refs), ...listValue(value.mediaRefs),
-  ]).map(objectValue)
-  const attachments = (mediaRefs.length > 0
-    ? mediaRefs.map(ref => ({
-        ...(displayByAsset.get(stringValue(ref.file_asset_uid ?? ref.fileAssetUid).trim()) ?? {}),
-        ...ref,
-      }))
-    : displayItems).filter(item => integerLikeValue(item.content_file_role ?? item.contentFileRole) !== 4)
-  const kinds = new Set<'image' | 'video' | 'audio' | 'file'>()
-  let sticker = values.some(value => stringValue(value.render_kind ?? value.renderKind).trim() === 'sticker'
-    || Object.keys(objectValue(value.sticker)).length > 0)
-  for (const attachment of attachments) {
-    if (integerLikeValue(attachment.render_role ?? attachment.renderRole) === 3
-      || stringValue(attachment.render_kind ?? attachment.renderKind).trim() === 'sticker') {
-      sticker = true
-      continue
-    }
-    kinds.add(attachmentPreviewKind(attachment))
+
+  return {
+    privacyLocked: false,
+    latestPreview: bestText,
+    latestPreviewUnavailable: effectiveUnavailable,
+    ...(latestPreviewState === undefined ? {} : { latestPreviewState }),
+    activity,
+    ...(worldAlert !== undefined && worldAlert.publishedAtMillis > 0
+      ? { worldAlertAtMillis: worldAlert.publishedAtMillis, worldAlertUnreadCount: worldAlert.unreadCount }
+      : {}),
+    activeAtMillis,
   }
-  const hasVoice = values.some(value => {
-    const voice = value.voice
-    return voice !== null && typeof voice === 'object'
-  })
-  if (kinds.has('file')) return '[文件]'
-  if (kinds.has('video')) return '[视频]'
-  if (kinds.has('image')) return '[图片]'
-  if (kinds.has('audio') || hasVoice) return '[语音]'
-  return sticker ? '[表情]' : ''
-}
-
-export function arkmeChatConversationPreview(raw: Record<string, unknown>, viewerUserId = 0): string {
-  const callPreview = callRecordConversationPreview(raw, viewerUserId)
-  if (callPreview !== undefined) return callPreview
-  const values = conversationPreviewObjects(raw)
-  for (const value of values) {
-    const forward = objectValue(value.forward_records ?? value.forwardRecords ?? value)
-    if (stringValue(forward.render_kind ?? forward.renderKind) === 'forward_records'
-      || ['team_message', 'quick_records'].includes(stringValue(forward.source_type))) {
-      return arkmeForwardConversationPreview(stringValue(forward.title).trim() || '转发消息')
-    }
-  }
-  const text = normalizedConversationText(values)
-  let marker = conversationMediaMarker(values)
-  if (marker === '[表情]' && arkmeHasKnownEmojiToken(text)) marker = ''
-  const preview = `${marker}${text}`
-  if (preview !== '') return arkmeEmojiTokenSafePrefix(preview, 300)
-  return values.some(value => Object.keys(objectValue(value.structured_anchor ?? value.structuredAnchor)).length > 0)
-    ? '[卡片]' : ''
-}
-
-export function arkmeForwardConversationPreview(title: string): string {
-  return arkmeEmojiTokenSafePrefix(`[转发] ${title.replace(/\s+/gu, ' ').trim()}`, 300)
-}
-
-export function arkmeTimelineConversationPreview(
-  item: Pick<ArkmeTimelineItem, 'conversationPreview' | 'contentBlocks' | 'forwardRecords' | 'textFormat' | 'textContent' | 'title' | 'templateKind'>,
-  fallback = '非文本内容',
-): string {
-  if (item.forwardRecords !== undefined) return arkmeForwardConversationPreview(item.forwardRecords.title)
-  const projected = item.conversationPreview?.trim()
-  if (projected !== undefined && projected !== '') return projected
-  const text = ((item.textFormat === 'markdown' ? arkmeMarkdownPlainText(item.textContent) : item.textContent.trim()) || item.title.trim()).replace(/\s+/gu, ' ')
-  const blocks = item.contentBlocks ?? []
-  const kinds = new Set(blocks.filter(block => block.renderRole !== 3).map(block => block.kind))
-  let marker = kinds.has('file') ? '[文件]'
-    : kinds.has('video') ? '[视频]'
-      : kinds.has('image') ? '[图片]'
-        : kinds.has('audio') || item.templateKind === 3 || item.templateKind === 4 ? '[语音]'
-          : blocks.some(block => block.renderRole === 3) ? '[表情]' : ''
-  if (marker === '[表情]' && arkmeHasKnownEmojiToken(text)) marker = ''
-  return arkmeEmojiTokenSafePrefix(`${marker}${text}`, 300) || fallback
 }
 
 function chunksOf<T>(values: readonly T[], size: number): T[][] {
@@ -474,13 +457,27 @@ export class SourceService {
   applyConfirmedChatPolicy(policy: ChatPolicySnapshot): void {
     const cacheKey = `${String(policy.user_id)}:${policy.chat_session_uid}`
     const cached = this.chatSourceCache.get(cacheKey)
-    if (cached !== undefined) this.storeChatSourceByKey(cacheKey, {
-      ...cached,
-      isPinned: policy.pin_state === 2,
-      isMuted: policy.mute_state === 2 || policy.notify_state === 2,
-      chatPolicyUpdatedAtMillis: policy.update_at,
-      chatNotificationPolicyUpdatedAtMillis: policy.update_at,
-    })
+    if (cached !== undefined) {
+      const next: ArkmeSourceItem = {
+        ...cached,
+        isPinned: policy.pin_state === 2,
+        isMuted: policy.mute_state === 2 || policy.notify_state === 2,
+        chatPolicyUpdatedAtMillis: policy.update_at,
+        chatNotificationPolicyUpdatedAtMillis: policy.update_at,
+      }
+      if (policy.privacy_state === 2) {
+        delete next.latestPreview
+        delete next.latestPreviewState
+        delete next.latestActivityAtMillis
+        delete next.latestActivityKind
+        delete next.latestPreviewUpdatedAtMillis
+        delete next.worldSubscriptionAlertAtMillis
+        delete next.worldSubscriptionAlertUnreadCount
+        delete next.hasUnreadMention
+        delete next.latestPreviewUnavailable
+      }
+      this.storeChatSourceByKey(cacheKey, next)
+    }
     this.invalidateSourceListCache(policy.user_id, 'root')
   }
 
@@ -1806,17 +1803,13 @@ export class SourceService {
           || (sessionKind === 3 ? stringValue(supplement.pending_name).trim() : '')
           || cached?.displayName || stringValue(counterpart.visible_phone).trim()
         : stringValue(chatSession.title)).trim() || '未命名会话'
-      const activity = kind === 'group_chat' ? arkmeChatActivityPreview(bundle, session.userId) : {}
-      const previewUnavailable = latestRecord.status === 3 || latestRecord.status === 'unavailable'
-      const previewMissing = latestRecord.status === 2 || latestRecord.status === 4 || latestRecord.status === 'missing'
       const latestSequence = numberValue(unread.session_last_seq ?? chatSession.last_seq)
-      const preview = activity.latestPreview ?? (previewUnavailable
-        ? cached?.latestSequence === latestSequence ? cached.latestPreview ?? '' : ''
-        : previewMissing ? '' : arkmeChatConversationPreview(latestRecord, session.userId))
+      const previewProjection = projectChatBundlePreview(bundle, kind, session.userId, latestSequence, cached)
       const unreadCount = attention.unreadCount
       const latestRelation = objectValue(latestPreview.relation)
       const latestSenderUserId = integerLikeValue(latestRelation.sender_user_id ?? latestRelation.senderUserId)
-      const latestPreviewMentionsViewer = latestSenderUserId !== session.userId
+      const latestPreviewMentionsViewer = !previewProjection.privacyLocked
+        && latestSenderUserId !== session.userId
         && arkmeMentionMetadataMentionsViewer(latestRecord, latestPayload, session.userId)
       const backendMentionState = chatUnreadMentionState(unread)
       const hasUnreadMention = kind !== 'group_chat'
@@ -1828,7 +1821,7 @@ export class SourceService {
             : backendMentionState === true || latestPreviewMentionsViewer
       const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
       const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
-      const item = retainNewerArkmeChatActivity(cached, retainNewerArkmeChatPolicy(cached, {
+      const baseItem: ArkmeSourceItem = {
         sourceRef: await this.sealSourceRef(
           session.userId,
           kind,
@@ -1857,20 +1850,29 @@ export class SourceService {
         ...(kind === 'group_chat' && cached?.groupAvatar !== undefined
           ? { groupAvatar: cloneSourceItem(cached).groupAvatar }
           : {}),
-        ...activity,
-        ...(preview === '' ? {} : { latestPreview: preview }),
-        latestPreviewUnavailable: previewUnavailable && preview === '',
-        activeAtMillis: arkmeChatSortActiveAt(bundle, chatSession),
+        ...(previewProjection.privacyLocked ? {} : {
+          ...previewProjection.activity,
+          ...(previewProjection.latestPreview === '' ? {} : { latestPreview: previewProjection.latestPreview }),
+          ...(previewProjection.latestPreviewState === undefined ? {} : { latestPreviewState: previewProjection.latestPreviewState }),
+          ...(previewProjection.worldAlertAtMillis === undefined ? {} : {
+            worldSubscriptionAlertAtMillis: previewProjection.worldAlertAtMillis,
+            worldSubscriptionAlertUnreadCount: previewProjection.worldAlertUnreadCount ?? 0,
+          }),
+        }),
+        latestPreviewUnavailable: previewProjection.latestPreviewUnavailable,
+        activeAtMillis: previewProjection.activeAtMillis,
         ...attention,
         ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
         readSequence: numberValue(unread.read_seq),
         isPinned,
         chatPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
         chatNotificationPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
-        ...((numberValue(unread.session_last_seq ?? chatSession.last_seq)) > 0
-          ? { latestSequence: numberValue(unread.session_last_seq ?? chatSession.last_seq) }
-          : {}),
-      }))
+        ...(latestSequence > 0 ? { latestSequence } : {}),
+      }
+      const policyProjected = retainNewerArkmeChatPolicy(cached, baseItem)
+      const item = previewProjection.privacyLocked
+        ? policyProjected
+        : retainNewerArkmeChatActivity(cached, policyProjected)
       const itemIndex = items.push(item) - 1
       chatSessionUidByIndex.set(itemIndex, uid)
       if (kind === 'private_chat') {
@@ -2362,33 +2364,72 @@ export class SourceService {
         || cached?.displayName || stringValue(counterpart.visible_phone).trim()
       : stringValue(chatSession.title)).trim() || cached?.displayName || '未命名会话'
     const latestItem = [...timelineItems].sort((left, right) => (right.sequence ?? 0) - (left.sequence ?? 0))[0]
+    const privacyLocked = isPrivacyLockedChatBundle(bundle)
     // Lifecycle changes keep last_seq stable. Only a full detail snapshot may
     // replace/clear the preview without a new tail item; display-snapshots omit it.
     const snapshotSequence = numberValue(unread.session_last_seq ?? chatSession.last_seq)
     const previewSnapshot = options.previewSnapshot === true && snapshotSequence >= Math.max(cached?.latestSequence ?? 0, latestItem?.sequence ?? 0)
-    let latestPreview = latestItem === undefined
-      ? cached?.latestPreview
-      : arkmeTimelineConversationPreview(latestItem)
-    if (previewSnapshot) {
-      const record = objectValue(objectValue(bundle.latest_preview).record)
-      if (record.status !== 'unavailable' && record.status !== 3) latestPreview = record.status === 'missing' || record.status === 2 || record.status === 4
-        ? '' : arkmeChatConversationPreview(record, session.userId)
+
+    let latestPreview: string | undefined
+    let latestPreviewUnavailable: boolean | undefined
+    let latestPreviewState: ArkmeSourceItem['latestPreviewState'] | undefined
+    let activity: Pick<ArkmeSourceItem, 'latestPreview' | 'latestActivityAtMillis' | 'latestActivityKind'> = {}
+    let worldAlertAtMillis: number | undefined
+    let worldAlertUnreadCount: number | undefined
+    let activeAtMillis = arkmeChatSortActiveAt(bundle, chatSession)
+
+    if (!privacyLocked) {
+      if (previewSnapshot) {
+        const projection = projectChatBundlePreview(bundle, kind, session.userId, snapshotSequence, cached)
+        latestPreview = projection.latestPreview
+        latestPreviewUnavailable = projection.latestPreviewUnavailable
+        latestPreviewState = projection.latestPreviewState
+        activity = projection.activity
+        worldAlertAtMillis = projection.worldAlertAtMillis
+        worldAlertUnreadCount = projection.worldAlertUnreadCount
+        activeAtMillis = Math.max(activeAtMillis, projection.activeAtMillis)
+      } else {
+        latestPreview = latestItem === undefined
+          ? cached?.latestPreview
+          : arkmeTimelineConversationPreview(latestItem)
+        latestPreviewState = normalizeLatestPreviewState(bundle.latest_preview_state ?? bundle.latestPreviewState)
+        activity = arkmeChatActivityPreview(bundle, session.userId)
+        const worldAlert = kind === 'private_chat' ? arkmeWorldSubscriptionAlertPreview(bundle) : undefined
+        const latestItemAt = latestItem?.sendAtMillis ?? 0
+        if (latestItem !== undefined && latestItemAt > 0) {
+          if (arkmeActivityPreviewWins(activity, latestPreview ?? '', latestItemAt)) {
+            latestPreview = activity.latestPreview
+          } else if (latestItemAt >= (activity.latestActivityAtMillis ?? 0)) {
+            activity = { latestActivityAtMillis: latestItemAt, latestActivityKind: 'record' }
+            latestPreview = arkmeTimelineConversationPreview(latestItem)
+          }
+        } else if (arkmeActivityPreviewWins(activity, latestPreview ?? '', cached?.latestActivityAtMillis ?? 0)) {
+          latestPreview = activity.latestPreview
+        }
+        if (worldAlert !== undefined) {
+          const compareAt = Math.max(latestItemAt, activity.latestActivityAtMillis ?? 0)
+          if (!latestPreview || worldAlert.publishedAtMillis >= compareAt) {
+            latestPreview = worldAlert.previewText
+          }
+          if (worldAlert.publishedAtMillis > 0) {
+            worldAlertAtMillis = worldAlert.publishedAtMillis
+            worldAlertUnreadCount = worldAlert.unreadCount
+            activeAtMillis = Math.max(activeAtMillis, worldAlert.publishedAtMillis)
+          }
+        }
+        activeAtMillis = Math.max(activeAtMillis, latestItemAt)
+      }
+    } else {
+      latestPreviewUnavailable = false
     }
-    const activity = kind === 'group_chat' ? arkmeChatActivityPreview(bundle, session.userId) : {}
-    if (activity.latestPreview !== undefined) latestPreview = activity.latestPreview
-    const latestItemAt = latestItem?.sendAtMillis ?? 0
-    if (!previewSnapshot && latestItem !== undefined && latestItemAt > 0 && latestItemAt >= (activity.latestActivityAtMillis ?? 0)) {
-      activity.latestActivityAtMillis = latestItemAt
-      activity.latestActivityKind = 'record'
-      latestPreview = arkmeTimelineConversationPreview(latestItem)
-    }
+
     const latestSequence = Math.max(
       numberValue(unread.session_last_seq ?? chatSession.last_seq),
       latestItem?.sequence ?? 0,
       cached?.latestSequence ?? 0,
     )
     const unreadCount = attention.unreadCount
-    const latestMentionsViewer = latestItem?.isMe === false && latestItem.mentionsViewer === true
+    const latestMentionsViewer = !privacyLocked && latestItem?.isMe === false && latestItem.mentionsViewer === true
     const backendMentionState = chatUnreadMentionState(unread)
     const hasUnreadMention = kind !== 'group_chat'
       ? undefined
@@ -2399,7 +2440,7 @@ export class SourceService {
           : backendMentionState === true || latestMentionsViewer
     const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
     const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
-    return retainNewerArkmeChatActivity(cached, retainNewerArkmeChatPolicy(cached, {
+    const baseItem: ArkmeSourceItem = {
       sourceRef: await this.sealSourceRef(
         session.userId,
         kind,
@@ -2425,13 +2466,18 @@ export class SourceService {
       ...(cached?.avatarRef === undefined ? {} : { avatarRef: cached.avatarRef }),
       ...(cached?.avatarRefs === undefined ? {} : { avatarRefs: cached.avatarRefs }),
       ...(cached?.groupAvatar === undefined ? {} : { groupAvatar: cached.groupAvatar }),
-      ...activity,
-      ...(options.previewUpdatedAtMillis ? { latestPreviewUpdatedAtMillis: options.previewUpdatedAtMillis } : {}),
-      ...(latestPreview === undefined || latestPreview === '' ? {} : { latestPreview }),
-      activeAtMillis: Math.max(
-        arkmeChatSortActiveAt(bundle, chatSession),
-        latestItem?.sendAtMillis ?? 0,
-      ),
+      ...(privacyLocked ? (cached?.latestPreviewUnavailable ? { latestPreviewUnavailable: false } : {}) : {
+        ...activity,
+        ...(options.previewUpdatedAtMillis ? { latestPreviewUpdatedAtMillis: options.previewUpdatedAtMillis } : {}),
+        ...(latestPreview === undefined || latestPreview === '' ? {} : { latestPreview }),
+        ...(latestPreviewUnavailable === undefined ? {} : { latestPreviewUnavailable }),
+        ...(latestPreviewState === undefined ? {} : { latestPreviewState }),
+        ...(worldAlertAtMillis === undefined ? {} : {
+          worldSubscriptionAlertAtMillis: worldAlertAtMillis,
+          worldSubscriptionAlertUnreadCount: worldAlertUnreadCount ?? 0,
+        }),
+      }),
+      activeAtMillis,
       ...attention,
       ...(Number.isSafeInteger(unread.read_seq) && Number(unread.read_seq) >= 0 ? { readSequence: Number(unread.read_seq) } : {}),
       ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
@@ -2439,7 +2485,9 @@ export class SourceService {
       chatPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
       chatNotificationPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
       ...(latestSequence > 0 ? { latestSequence } : {}),
-    }))
+    }
+    const policyProjected = retainNewerArkmeChatPolicy(cached, baseItem)
+    return privacyLocked ? policyProjected : retainNewerArkmeChatActivity(cached, policyProjected)
   }
 
   private encodeCursor(value: Record<string, unknown>): string {
