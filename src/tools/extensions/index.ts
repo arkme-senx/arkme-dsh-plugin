@@ -355,7 +355,7 @@ export function registerArkmeExtensionTools(
     parameters: {
       query: { type: 'string', description: 'Name or description query. Empty lists recent public extensions.' },
       category_id: { type: 'string', description: 'Optional category_id returned by the marketplace classification tree.' },
-      sort: { type: 'string', enum: ['rating', 'comments', 'opens', 'created_at'], description: 'Server-side ordering.' },
+      sort: { type: 'string', enum: ['published_at', 'rating', 'comments', 'opens', 'created_at'], description: 'Server-side ordering.' },
       limit: { type: 'integer', description: 'Result count, 1-100. Defaults to 20.' },
       owner_user_id: { type: 'integer', description: 'Optional exact Arkme author user id.' },
       exclude_extension_id: { type: 'string', description: 'Optional current extension_id to exclude from author results.' },

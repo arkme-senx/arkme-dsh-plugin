@@ -10,6 +10,11 @@ import { arkmeSourceIdentityKey } from './source-identity.js'
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
 import type { CodexConversationTarget } from './redesign/contacts/codex-conversation-target.js'
+import type {
+  UnifiedMarketCategory,
+  UnifiedMarketHighlightTarget,
+  UnifiedMarketSection,
+} from './unified-market-model.js'
 
 /** Keep legacy navigation arguments when an old record has no occurrence sequence. */
 export function conversationTargetIdentity(item: { recordOwnerUserId?: RecordOwnerId | undefined; sequence?: number | undefined }) {
@@ -125,6 +130,15 @@ export interface ArkmeExtensionAuthorFilter {
 
 export interface ArkmeMarketplaceNavigationIntent {
   revision: number
+  /** Unified Market v2 routing (preferred) */
+  section?: UnifiedMarketSection
+  category?: UnifiedMarketCategory
+  highlight?: UnifiedMarketHighlightTarget
+  forceLatestSort?: boolean
+  /** Isolated legacy DSH plugin panel routing */
+  legacyDsh?: boolean
+  legacyTab?: 'discover' | 'installed' | 'mine' | 'updates'
+  /** Legacy fields kept for backward compatibility with existing deep links */
   tab?: 'discover' | 'installed' | 'mine' | 'updates'
   scope?: 'all' | 'desktop' | 'miniapp'
   upgradeOnly?: boolean
@@ -522,6 +536,12 @@ export class ArkmeUiController {
       mode: 'extensions',
       extensionMarketplaceIntent: {
         revision: ++this.extensionMarketplaceIntentRevision,
+        ...(options.section === undefined ? {} : { section: options.section }),
+        ...(options.category === undefined ? {} : { category: options.category }),
+        ...(options.highlight === undefined ? {} : { highlight: options.highlight }),
+        ...(options.forceLatestSort === undefined ? {} : { forceLatestSort: options.forceLatestSort }),
+        ...(options.legacyDsh === undefined ? {} : { legacyDsh: options.legacyDsh }),
+        ...(options.legacyTab === undefined ? {} : { legacyTab: options.legacyTab }),
         ...(options.tab === undefined ? {} : { tab: options.tab }),
         ...(options.scope === undefined ? {} : { scope: options.scope }),
         ...(options.upgradeOnly === undefined ? {} : { upgradeOnly: options.upgradeOnly }),
