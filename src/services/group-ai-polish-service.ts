@@ -789,7 +789,9 @@ export class GroupAiPolishService {
         fresh ? { lane: 'interactive-read' } : {
           lane: 'background-read',
           key: `ai-polish:settings:${chatSessionUid}`,
-          cacheMs: 15_000,
+          // Align below the 3s sidebar poll interval so cross-device rule changes
+          // reflect in the group header within one poll cycle instead of up to 15s.
+          cacheMs: 2_500,
           failureCooldownMs: 5_000,
         },
       )
