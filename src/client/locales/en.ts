@@ -2627,4 +2627,121 @@ WorkBuddy 已连接|WorkBuddy connected
 该密钥不属于当前即我客户端管理的专属连接，请在开发者控制台手动管理|This key is not managed by this Arkme client. Manage it in the Developer Console.
 云端网页版不支持自动写入本机客户端配置，请改用手动配置方式|Cloud web mode cannot write local client configs automatically. Use the manual setup instructions instead.
 在终端运行以下命令添加，再在 Claude Code 中输入 /mcp 选择 jotmo 走浏览器授权：|Run the command below in your terminal, then enter /mcp in Claude Code and select jotmo to authorize in your browser:
+已归档|Archived
+已归档分类|Archive category
+已归档快记|Archived notes
+已归档快记列表|Archived notes list
+已归档快记操作|Archived note actions
+暂无已归档快记|No archived notes
+暂无已归档主题|No archived topics
+归档|Archive
+取消归档|Unarchive
+取消归档中…|Unarchiving…
+已取消归档，快记已回到主题|Unarchived. The note is back in its topic
+归档于 {v0}|Archived on {v0}
+记录于 {v0}|Recorded on {v0}
+「{v0}」中已归档的快记|Archived notes in "{v0}"
+{v0} 条快记|{v0} notes
+隐私主题，暂不支持在此查看已归档快记|Private topic; archived notes cannot be viewed here
+查看「{v0}」的已归档快记|View archived notes in "{v0}"
+返回已归档快记主题列表|Back to archived note topics
+刷新已归档快记|Refresh archived notes
+关闭已归档快记|Close archived notes
+调整已归档快记面板宽度|Resize archived notes panel
+这条快记暂不能归档|This note cannot be archived right now
+这条快记暂不能取消归档|This note cannot be unarchived right now
+操作未确认，请刷新当前状态后重试|Action not confirmed. Refresh and try again
+网络不可用，请稍后重试|Network unavailable. Please try again later
+归档失败，请重试|Failed to archive. Please try again
+取消归档失败，请重试|Failed to unarchive. Please try again
+在主题内右键快记选择「归档」后，快记会保存在这里，可随时恢复到原主题。|Right-click a note in a topic and select Archive to store it here. You can restore it anytime.
+在主题内右键单条快记选择「归档」后，会按所属主题整理在这里。|Right-click a note in a topic and select Archive to organize it here by topic.
+已归档长文详情|Archived long article
+原文已修改 · 查看未定位标记|Original text changed · View unlocated highlights
+原文已修改 · {v0} 处未定位标记|Original text changed · {v0} unlocated highlights
+查看未定位标记|View unlocated highlights
+{v0} 处未定位标记|{v0} unlocated highlights
+展开未定位标记|Expand unlocated highlights
+收起未定位标记|Collapse unlocated highlights
+未定位标记|Unlocated highlights
+当前展示未包含完整原文，标记暂未定位|Full text is not shown here; highlight position unavailable
+原文已修改，标记未定位|Original text changed; highlight position unavailable
+原文已修改，定位已失效|Original text changed; position outdated
+当前主题已不可查看|This topic is no longer viewable
+当前内容已不可查看|This content is no longer viewable
+隐私锁主题不能在 Arkme 插件中查看|Private-locked topics cannot be viewed in the Arkme plugin
+隐私锁保护的内容暂不支持此操作|This action is not supported on privacy-locked content
+已归档主题内的快记暂不能单独归档|Notes inside an archived topic cannot be archived individually
+仅支持个人主题已归档快记|Only archived notes inside personal topics are supported
+仅支持个人主题内的快记归档|Only notes inside personal topics can be archived
+开启 DeepSeek Harness 本机引擎|Enable DeepSeek Harness local engine
+首次使用本机能力需按需下载 DeepSeek Harness 运行时，启动后即可在 Arko 中直接操作这台电脑。|Download the DeepSeek Harness runtime on demand for first-time local access, then work directly on this computer in Arko.
+下载并启动 Harness 引擎以使用扩展市集|Download & start Harness engine for Marketplace
+扩展市集、桌面小程序与 Cordis 创造模式运行在 DeepSeek Harness 本机引擎中；首次点击即可按需下载并启动。|Extensions Marketplace, desktop MiniApps, and Cordis Create mode run on the DeepSeek Harness local engine. Click below to download and start on demand.
+下载并启动 Harness 引擎以打开小程序|Download & start Harness engine for MiniApps
+桌面小程序依赖 DeepSeek Harness 本机引擎运行；下载并启动后即可立即使用。|Desktop MiniApps run on the DeepSeek Harness local engine. Download and start it to continue.
+开启 DeepSeek Harness 本机工作台|Enable DeepSeek Harness local workspace
+首次安装仅加载即我核心组件以实现秒开体验；点击下方按钮即可按需下载并启动本机引擎。|First install loads only Arkme core for instant launch. Click below to download and start the local engine on demand.
+正在下载 DeepSeek Harness 运行时… {v0}%|Downloading DeepSeek Harness runtime… {v0}%
+正在校验运行时文件完整性…|Verifying runtime package integrity…
+正在安装 DeepSeek Harness 运行环境…|Installing DeepSeek Harness runtime…
+先用云端 Arko|Use Cloud Arko for now
+正在下载 DeepSeek Harness 引擎…|Downloading DeepSeek Harness engine…
+正在安装并准备本机引擎…|Installing and preparing local engine…
+本机电脑引擎（DSH）下载或安装失败|Failed to download or install local engine (DSH)
+约 {v0}|~{v0}
+首次按需安装完成后将自动启动本机引擎，并在就绪后自动切入工作台。|Once on-demand installation completes, the local engine will start automatically and enter the workspace.
+DeepSeek Harness 运行时下载或完整性校验未完成，已保留即我主程序正常运行，请检查网络后重试。|The DeepSeek Harness runtime download or verification did not finish. The main Arkme app stays unaffected—check your network and retry.
+本机文件与终端|Local files & terminal
+读写本地项目目录，执行命令行与自动化脚本|Read/write local project folders and run shell commands or scripts
+扩展市集与小程序|Marketplace & MiniApps
+安装运行桌面小程序与 Cordis 创造模式扩展|Install and run desktop MiniApps and Cordis Create extensions
+安装后自动预热|Auto-warm once installed
+仅首次按需下载，装好后每次启动自动后台预热|Downloaded only once on demand; warms up automatically on future launches
+即将完成|Almost done
+1. 下载运行时|1. Download runtime
+2. 完整性校验|2. Verify integrity
+3. 安装并启动|3. Install & start
+可随时切回云端 Arko 或聊天，下载与安装会在后台继续，完成后自动就绪。|You can switch back to Cloud Arko or chats anytime—download and setup continue in the background.
+下载并启动 Harness 引擎|Download & start Harness engine
+取消下载|Cancel download
+重新下载并启动|Retry download & start
+未安装 · 点击开启|Not installed · Click to enable
+下载中 {v0}%|Downloading {v0}%
+安装中|Installing
+下载失败|Download failed
+首次使用需按需下载并启动 DeepSeek Harness 引擎|First-time use downloads and starts the DeepSeek Harness engine on demand
+本机 dsh 未安装 · 点击开启|Local DSH not installed · Click to enable
+本机 dsh 下载中 {v0}%|Downloading local DSH {v0}%
+本机 dsh 安装中…|Installing local DSH…
+本机 dsh 下载失败 · 点击重试|Local DSH download failed · Click to retry
+（约 {v0}）| (~{v0})
+尚未安装 · 首次使用本机能力或扩展市集时按需下载{v0}，安装后自动后台预热|Not installed · Downloads on demand when using local tools or Marketplace{v0}; auto-warms once installed
+正在下载 DeepSeek Harness 运行时… {v0}%（不影响云端 Arko 与聊天）|Downloading DeepSeek Harness runtime… {v0}% (Cloud Arko and chats remain available)
+正在校验运行时完整性…|Verifying runtime integrity…
+下载或安装失败 · 不影响云端 Arko 与聊天，可随时重试|Download or install failed · Cloud Arko and chats remain available; retry anytime
+安装 DeepSeek Harness 后生效：开启后在桌面端首屏渲染完成约 2 秒后自动后台预热；关闭后仅按需启动|Takes effect once DeepSeek Harness is installed: auto-warms ~2s after first paint when enabled, or starts only on demand when off
+重新下载并启动本机电脑引擎|Retry downloading & starting local engine
+下载并启动本机电脑引擎|Download & start local computer engine
+按需下载 DeepSeek Harness 运行时并启动，开启本机文件、终端与扩展市集能力|Download and start DeepSeek Harness on demand for local files, terminal, and Marketplace
+正在准备下载本机电脑引擎…|Preparing local engine download…
+中止当前 DeepSeek Harness 下载，后续随时可重新开启|Stop the current DeepSeek Harness download; you can enable it again anytime
+打开桌面小程序需要使用即我桌面端|Opening desktop MiniApps requires the Arkme desktop app
+打开本机小程序需要先下载并启动本机电脑引擎（DeepSeek Harness）|Opening local MiniApps requires downloading and starting the local engine (DeepSeek Harness)
+下载并启动引擎|Download & start engine
+查看详情|View details
+正在下载本机电脑引擎（{v0}%），完成后即可打开小程序|Downloading local engine ({v0}%). You can open the MiniApp once ready.
+正在安装本机电脑引擎，完成后即可打开小程序…|Installing local engine. You can open the MiniApp once ready…
+本机电脑引擎尚未启动，启动后即可打开该小程序|Local engine is not running yet. Start it to open this MiniApp.
+立即启动|Start now
+本机电脑引擎正在启动，完成后即可打开小程序…|Local engine is starting. You can open the MiniApp once ready…
+本机电脑引擎未就绪，请查看并修复后再打开小程序|Local engine is not ready. Inspect and repair it before opening MiniApps.
+查看并修复|Inspect & repair
+不影响日常使用：Arko 云端主对话、分支对话、所有群私聊、发给自己、录音与日程均可正常使用。|Daily workflows are unaffected: Cloud Arko, threads, group & direct chats, Note to Self, recordings, and calendar stay available.
+桌面截图问 DSH 需要使用即我桌面端|Sending screenshots to DSH requires the Arkme desktop app
+本机电脑引擎（DeepSeek Harness）启动超时，请切换到工作台查看状态后重试|Local engine (DeepSeek Harness) timed out while starting. Open the workspace to check status and retry
+本机电脑引擎（DSH）界面尚未挂载完成，请稍后重试|Local engine (DSH) surface is still loading. Please try again shortly
+已保留你的截图（{v0}），完成本机引擎准备后将自动填入 DSH 输入框。|Your screenshot ({v0}) is saved and will be attached to the DSH composer automatically once the local engine is ready.
+取消保留|Discard
+下载并启动本机引擎后，将自动打开项目目录选择器。|The project directory picker will open automatically once the local engine is downloaded and started.
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

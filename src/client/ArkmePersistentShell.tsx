@@ -38,7 +38,8 @@ import { ArkmeWebRemoteSessionSurface } from './ArkmeWebRemoteSessionSurface.js'
 import { HARNESS_NATIVE_OPEN, type NativeSessionRequest } from './harness-native-navigation.js'
 import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance-theme-store.js'
 import { ArkmeHarnessHeaderBar } from './ArkmeHarnessHeaderBar.js'
-import { useDesktopDshEngine } from './desktop-engine-store.js'
+import { subscribeDesktopDshEngineNavigate, useDesktopDshEngine } from './desktop-engine-store.js'
+import { pendingScreenshotAskDshStore } from './screenshot-ask-dsh.js'
 import { openAccountHarnessSessionFromArko, openLocalHarnessSessionFromArko, startNewLocalHarnessSessionFromArko } from './harness-home-handoff.js'
 import { startupAuthGateEnabled } from './ArkmeStartupAuthGate.js'
 import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
@@ -613,9 +614,24 @@ export function ArkmePersistentWorkspace({
     arkmeAppearanceThemeStore.setActiveChatUid(activeChatUid)
   }, [activeChatUid])
   const [activeRemoteSession, setActiveRemoteSession] = useState<{ runtimeRef: string; sessionRef: string } | undefined>(undefined)
+  const [pendingMenuAction, setPendingMenuAction] = useState<'choose-workspace' | undefined>(undefined)
+  const pendingScreenshot = useSyncExternalStore(
+    pendingScreenshotAskDshStore.subscribe,
+    pendingScreenshotAskDshStore.getSnapshot,
+    pendingScreenshotAskDshStore.getSnapshot,
+  )
   useEffect(() => {
     setActiveRemoteSession(undefined)
+    setPendingMenuAction(undefined)
   }, [contactsAccountKey])
+  useEffect(() => {
+    if (desktopEngine.status === 'ready') setPendingMenuAction(undefined)
+  }, [desktopEngine.status])
+  useEffect(() => subscribeDesktopDshEngineNavigate(intent => {
+    setActiveRemoteSession(undefined)
+    setPendingMenuAction(intent.pendingAction)
+    arkmeUi.showHarness()
+  }), [])
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onNativeOpen = (event: Event) => {
@@ -736,11 +752,29 @@ export function ArkmePersistentWorkspace({
           visible={harnessVisible}
           onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
         /> : harnessVisible ? <ArkmeDshEnginePanel
+          context="harness"
           engine={desktopEngine}
           onStart={desktopEngine.start}
+          onInstallAndStart={desktopEngine.installAndStart}
+          onCancelInstall={async () => {
+            setPendingMenuAction(undefined)
+            await desktopEngine.cancelInstall()
+          }}
           onRestart={desktopEngine.restart}
           onRepairSafeMode={desktopEngine.repairSafeMode}
-          onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
+          onReturnHome={() => { setPendingMenuAction(undefined); arkmeUi.showArkoHome({ resetVisit: true }) }}
+          {...(pendingScreenshot !== undefined && pendingScreenshot.userId === authenticatedUserId ? {
+            pendingHint: {
+              message: tr('已保留你的截图（{v0}），完成本机引擎准备后将自动填入 DSH 输入框。', { v0: pendingScreenshot.fileName }),
+              dismissLabel: tr('取消保留'),
+              onDismiss: () => { pendingScreenshotAskDshStore.clear() },
+            },
+          } : pendingMenuAction === 'choose-workspace' ? {
+            pendingHint: {
+              message: tr('下载并启动本机引擎后，将自动打开项目目录选择器。'),
+              onDismiss: () => { setPendingMenuAction(undefined) },
+            },
+          } : {})}
         /> : null}
       </div>
     </div>

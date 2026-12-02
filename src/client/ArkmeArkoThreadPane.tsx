@@ -617,7 +617,11 @@ export function ArkmeArkoThreadPane({
 
   const switchToLocalDsh = useCallback(() => {
     const engine = getDesktopDshEngineState()
-    if (engine.upright && engine.status === 'idle') void startDesktopDshEngine()
+    if (engine.upright && engine.status !== 'ready') {
+      if (engine.status === 'idle') void startDesktopDshEngine()
+      arkmeUi.showHarness()
+      return
+    }
     openLocalHarnessSessionFromArko(
       undefined,
       () => { arkmeUi.showHarness() },

@@ -12,9 +12,10 @@ import {
   writeMiniAppTemplateProject,
 } from './template.js'
 import { verifyMiniAppDirectory } from './validator.js'
+import { auditMiniAppDirectory, type MiniAppAuditViewportSpec } from './audit.js'
 
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
-const BOOLEAN_FLAGS = new Set(['fix', 'json', 'no-open', 'force', 'help', 'h'])
+const BOOLEAN_FLAGS = new Set(['fix', 'json', 'no-open', 'force', 'help', 'h', 'static-only'])
 
 interface ParsedArgs {
   command: string
@@ -290,6 +291,7 @@ const HELP_TEXT = `@senguoyun/jotmo-miniapp — 即我小程序外部 Agent 开�
 用法:
   jotmo-miniapp init <dir> [--template zero-build|react-vite] [--blueprint habit-tracker|ledger-list|insight-dashboard|ai-utility|arcade-game|party-room] [--ui-kit arkme-v1|none] [--name <名称>] [--desc <说明>] [--version 0.1.0] [--force] [--json]
   jotmo-miniapp verify <distDir> [--fix] [--json]
+  jotmo-miniapp audit <distDir> [--static-only] [--fix] [--ignore code1,code2] [--viewport 375x667,390x844] [--settle-ms 500] [--chrome <path>] [--json]
   jotmo-miniapp pack <distDir> [--out <file.zip>] [--fix] [--json]
   jotmo-miniapp login [--base-url https://openapi.jotmo.cc] [--no-open] [--json]
   jotmo-miniapp logout [--base-url https://openapi.jotmo.cc] [--json]
@@ -400,6 +402,76 @@ export async function runCli(argv: string[], io: CliIO = {
       ]
       emit(payload, lines.join('\n'))
       return report.ok ? 0 : 1
+    }
+
+    if (command === 'audit') {
+      const dirArg = positionals[0]
+      if (!dirArg) {
+        io.stderr('错误：请指定产物目录，例如：jotmo-miniapp audit ./dist')
+        return 2
+      }
+      const absDir = path.resolve(io.cwd(), dirArg)
+      let appliedFixes: string[] = []
+      if (boolFlag(flags, 'fix')) {
+        const pre = verifyMiniAppDirectory(absDir)
+        const manifestPath = path.join(absDir, 'manifest.json')
+        appliedFixes = [
+          ...(existsSync(manifestPath) ? applyDeterministicManifestFixes(manifestPath, pre) : []),
+          ...applyMobileViewportFixes(absDir, pre),
+        ]
+      }
+      const ignoreRaw = stringFlag(flags, 'ignore')
+      const ignoreCodes = ignoreRaw
+        ? ignoreRaw.split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined
+      const viewportRaw = stringFlag(flags, 'viewport')
+      let viewports: MiniAppAuditViewportSpec[] | undefined
+      if (viewportRaw) {
+        const parsed: MiniAppAuditViewportSpec[] = []
+        for (const token of viewportRaw.split(',').map((s) => s.trim()).filter(Boolean)) {
+          const m = /^(\d{3,4})x(\d{3,4})(?:@(light|dark))?$/i.exec(token)
+          if (!m) throw new Error(`--viewport 格式无效：${token}（示例：375x667,390x844@dark）`)
+          const w = Number(m[1])
+          const h = Number(m[2])
+          const theme = (m[3]?.toLowerCase() as 'light' | 'dark' | undefined)
+          if (theme) {
+            parsed.push({ name: `${w}x${h}`, width: w, height: h, theme })
+          } else {
+            parsed.push({ name: `${w}x${h}`, width: w, height: h, theme: 'light' })
+            parsed.push({ name: `${w}x${h}`, width: w, height: h, theme: 'dark' })
+          }
+        }
+        viewports = parsed
+      }
+      const chromePath = stringFlag(flags, 'chrome')
+      const settleRaw = stringFlag(flags, 'settle-ms')
+      const settleMs = settleRaw ? Number.parseInt(settleRaw, 10) : undefined
+      if (settleRaw && (!Number.isFinite(settleMs) || (settleMs as number) < 150 || (settleMs as number) > 5_000)) {
+        throw new Error(`--settle-ms 必须为 150..5000 之间的毫秒整数：${settleRaw}`)
+      }
+      const auditReport = await auditMiniAppDirectory(absDir, {
+        staticOnly: boolFlag(flags, 'static-only'),
+        ...(ignoreCodes ? { ignoreCodes } : {}),
+        ...(viewports ? { viewports } : {}),
+        ...(settleMs !== undefined ? { settleMs } : {}),
+        ...(chromePath ? { chromePath } : {}),
+      })
+      const payload = {
+        ...auditReport,
+        applied_fixes: appliedFixes,
+      }
+      const lines = [
+        auditReport.ok
+          ? `✅ 全维度体检通过（健康分 ${auditReport.score}/100 · ${auditReport.summary.errors} 错 / ${auditReport.summary.warnings} 告警 / ${auditReport.summary.infos} 建议 · 运行时=${auditReport.runtime.status}）`
+          : `❌ 全维度体检发现阻断项（健康分 ${auditReport.score}/100 · ${auditReport.summary.errors} 错 / ${auditReport.summary.warnings} 告警 / ${auditReport.summary.infos} 建议）`,
+        ...(appliedFixes.length > 0 ? [`  [AUTO-FIX] ${appliedFixes.join(', ')}`] : []),
+        ...(auditReport.runtime.skippedReason ? [`  [RUNTIME-SKIP] ${auditReport.runtime.skippedReason}`] : []),
+        ...auditReport.errors.map((e) => `  [ERROR ${e.domain}/${e.code}] ${e.path || e.selector ? `${e.path || e.selector}: ` : ''}${e.message}`),
+        ...auditReport.warnings.map((w) => `  [WARN  ${w.domain}/${w.code}] ${w.path || w.selector ? `${w.path || w.selector}: ` : ''}${w.message}`),
+        ...auditReport.infos.map((i) => `  [INFO  ${i.domain}/${i.code}] ${i.message}`),
+      ]
+      emit(payload, lines.join('\n'))
+      return auditReport.ok ? 0 : 1
     }
 
     if (command === 'pack') {

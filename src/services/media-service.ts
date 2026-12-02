@@ -1,4 +1,5 @@
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
+import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { avatarReferenceDiagnostic, logArkmeAvatarDiagnostic } from '../avatar-diagnostics.js'
@@ -1384,11 +1385,27 @@ export class MediaService {
   private async validAvatar(image: ArkmeImageBytes, byteLimit: number): Promise<boolean> {
     if (image.bytes <= 0 || image.bytes !== image.data.byteLength || image.bytes > byteLimit
       || imageMediaType(image.data) !== image.mediaType) return false
+    const maxPixels = 64 * 1024 * 1024
     try {
-      const { default: sharp } = await import('sharp')
-      // Decode one full frame, not just metadata or the magic bytes. Bound pixel memory.
-      await sharp(image.data, { failOn: 'warning', limitInputPixels: 64 * 1024 * 1024 })
-        .resize(1, 1).raw().toBuffer()
+      const sharp = await loadOptionalSharp()
+      if (sharp !== undefined) {
+        // Decode one full frame, not just metadata or the magic bytes. Bound pixel memory.
+        await sharp(image.data, { failOn: 'warning', limitInputPixels: maxPixels })
+          .resize(1, 1).raw().toBuffer()
+        return true
+      }
+      const bytes = Buffer.isBuffer(image.data)
+        ? image.data
+        : Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength)
+      const inspected = inspectImageBytes(bytes)
+      if (inspected === undefined || inspected.width * inspected.height > maxPixels) return false
+      if (inspected.format === 'png' || inspected.format === 'jpeg') {
+        const bridged = await requestDesktopImageBridge('image.validate', {
+          contentBase64: bytes.toString('base64'),
+          maxPixels,
+        }).catch(() => undefined)
+        if (bridged !== undefined && typeof bridged.valid === 'boolean') return bridged.valid
+      }
       return true
     } catch { return false }
   }

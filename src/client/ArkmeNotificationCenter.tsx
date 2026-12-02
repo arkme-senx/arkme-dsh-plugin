@@ -35,6 +35,7 @@ import type {
 } from '../types.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { getDesktopDshEngineState, useDesktopDshEngine } from './desktop-engine-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { tr, arkmeIntlLocale } from './locale.js'
 
@@ -547,6 +548,10 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
   }, [scope, snapshot.loading, snapshot.worldError, snapshot.worldUnreadCount, snapshot.worldItems, snapshot.worldSeenThroughSequence])
   useNotificationVisibleRead(listRef, filteredItems, !!scope && !filterOpen && !preview, acknowledge, viewKey)
 
+  const desktopEngine = useDesktopDshEngine()
+  const [dshMiniAppPrompt, setDshMiniAppPrompt] = useState(false)
+  const [pendingMiniAppItem, setPendingMiniAppItem] = useState<ArkmeNotificationItem | undefined>(undefined)
+
   const openItem = useCallback(async (item: ArkmeNotificationItem) => {
     if (preview || accountScope() !== scope) return
     setBusyId(item.id); setActionError('')
@@ -558,6 +563,15 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
         else arkmeUi.showUserWorld({ userId: row.actor.userId, displayName: row.actor.name })
       }
       else if (item.miniApp) {
+        const engine = getDesktopDshEngineState()
+        if (engine.runtimeMode === 'web') {
+          throw new Error(tr('打开桌面小程序需要使用即我桌面端'))
+        }
+        if (engine.upright && engine.status !== 'ready') {
+          setPendingMiniAppItem(item)
+          setDshMiniAppPrompt(true)
+          return
+        }
         const notice = item.miniApp
         if (notice.unread && scope) {
           void miniAppNotifications.read(scope, [notice.notificationUid]).catch(() => undefined)
@@ -581,7 +595,13 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
             },
           })
           if (accountScope() === scope) setMiniAppSession(session)
-        } catch {
+        } catch (caught) {
+          const msg = caught instanceof Error ? caught.message : String(caught)
+          if (msg.includes('dsh-engine-not-ready') || msg.includes('本机电脑引擎')) {
+            setPendingMiniAppItem(item)
+            setDshMiniAppPrompt(true)
+            return
+          }
           throw new Error(tr('该小程序已下架或暂不可用，历史通知已为你保留'))
         }
       }
@@ -590,6 +610,21 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
       if (accountScope() === scope) setActionError(error instanceof Error ? error.message : tr('通知操作失败，请重试'))
     } finally { if (accountScope() === scope) setBusyId(undefined) }
   }, [scope, preview])
+
+  useEffect(() => {
+    setDshMiniAppPrompt(false)
+    setPendingMiniAppItem(undefined)
+  }, [scope])
+
+  useEffect(() => {
+    if (desktopEngine.status !== 'ready') return
+    setDshMiniAppPrompt(false)
+    if (pendingMiniAppItem !== undefined) {
+      const target = pendingMiniAppItem
+      setPendingMiniAppItem(undefined)
+      void openItem(target)
+    }
+  }, [desktopEngine.status, pendingMiniAppItem, openItem])
 
   return <section className="arkme-notification-conversation" aria-label={tr('通知')}>
     <style>{CONVERSATION_SELECTOR_CSS}{conversationCss}</style>
@@ -614,6 +649,35 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
       </div>
       {headerAction}
     </header>
+    {dshMiniAppPrompt && desktopEngine.upright && desktopEngine.status !== 'ready' && <div role="status" className="arkme-notification-status" data-arkme-notification-dsh-prompt="true">
+      {desktopEngine.status === 'not-installed'
+        ? <>
+            {tr('打开本机小程序需要先下载并启动本机电脑引擎（DeepSeek Harness）')}
+            {' '}
+            <button type="button" onClick={() => { void desktopEngine.installAndStart() }}>{tr('下载并启动引擎')}</button>
+            {' '}
+            <button type="button" onClick={() => { arkmeUi.showExtensions() }}>{tr('查看详情')}</button>
+          </>
+        : desktopEngine.status === 'downloading'
+        ? tr('正在下载本机电脑引擎（{v0}%），完成后即可打开小程序', { v0: String(Math.max(0, Math.min(100, Math.round(desktopEngine.installPercent ?? 0)))) })
+        : desktopEngine.status === 'installing'
+        ? tr('正在安装本机电脑引擎，完成后即可打开小程序…')
+        : desktopEngine.status === 'idle'
+        ? <>
+            {tr('本机电脑引擎尚未启动，启动后即可打开该小程序')}
+            {' '}
+            <button type="button" onClick={() => { void desktopEngine.start() }}>{tr('立即启动')}</button>
+          </>
+        : desktopEngine.status === 'starting'
+        ? tr('本机电脑引擎正在启动，完成后即可打开小程序…')
+        : <>
+            {tr('本机电脑引擎未就绪，请查看并修复后再打开小程序')}
+            {' '}
+            <button type="button" onClick={() => { arkmeUi.showExtensions() }}>{tr('查看并修复')}</button>
+          </>}
+      {' '}
+      <button type="button" onClick={() => { setDshMiniAppPrompt(false); setPendingMiniAppItem(undefined) }}>{tr('取消')}</button>
+    </div>}
     {actionError && <div role="alert" className="arkme-notification-status">{actionError}</div>}
     {favorites.error && (activeKind === 'all' || activeKind === 'recording-favorite') && <div role="status" className="arkme-notification-status">{favorites.error} <button onClick={() => { void recordingFavoriteNotifications.refresh() }}>{tr('重试')}</button></div>}
     {recording.error && (activeKind === 'all' || activeKind === 'recording') && <div role="status" className="arkme-notification-status">{tr('录音通知暂时不可用')} <button onClick={() => { void recordingNotifications.refresh() }}>{tr('重试录音通知')}</button></div>}

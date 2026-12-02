@@ -1383,12 +1383,13 @@ export function arkmeRelatedRecordingItemFromSharedRecording(item: ArkmeTimeline
     : arkmeRelatedRecordingItemFromSharedRecordingPreview(item.sharedRecording, item)
 }
 
-export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, selectionTarget }: {
+export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, selectionTarget }: {
   sessionAttachmentPreview?: boolean
   attachmentNavigationKey?:string|undefined
   item: ArkmeTimelineItem
   selectionTarget?: MessageSelectionTarget | undefined
   presentation?: 'bubble' | 'detail'
+  readOnly?: boolean
   sourceRef?: string
   sourceIdentityKey?: string
   sourceDisplayName?: string
@@ -1409,10 +1410,10 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
   onLaunchStickerWorkshop?: (context: StickerWorkshopStarterContext) => void
 }) {
   useArkmeLocale()
-  const selectionRef = useMessageTextSelectionTarget(arkmeMessageCopyText(item), selectionTarget ?? (
+  const selectionRef = useMessageTextSelectionTarget(arkmeMessageCopyText(item), readOnly ? undefined : (selectionTarget ?? (
     sourceRef && item.status === 1 && item.messageActionRef && !item.callRecord && !item.forwardRecords && !item.sharedRecording
       && item.templateKind !== 8 && item.displayKind !== 1
-      ? { item, sourceRef } : undefined))
+      ? { item, sourceRef } : undefined)))
   const mediaRoot=useRef<HTMLElement|null>(null)
   const contentRef=useCallback((element:HTMLElement|null)=>{mediaRoot.current=element;selectionRef(element)},[selectionRef])
   const mediaUrl = useArkmeMediaUrl()
@@ -1612,6 +1613,10 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
         }}
         onClick={event => {
           event.stopPropagation()
+          if (readOnly) {
+            openPreview(row, false)
+            return
+          }
           if (onStickerClick !== undefined) {
             onStickerClick(row, stickerImageUrl)
             return
@@ -1631,7 +1636,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       {inlineVoice !== undefined ? <>{renderVoice(inlineVoice, true)}{renderRows}</> : <>
         {isArticle && presentation === 'bubble' ? <ArticleCard title={item.title} text={item.textFormat === 'markdown' ? arkmeMarkdownPlainText(item.textContent) : item.textContent} onOpen={() => {
           if (onArticleOpen !== undefined) { onArticleOpen(); return }
-          if (!sourceRef) { setArticleOpen(true); return }
+          if (readOnly || !sourceRef) { setArticleOpen(true); return }
           setArticleWindowError('')
           void openLongArticleWindow({ sourceRef, sourceKey: sourceIdentityKey ?? sourceRef, displayName: sourceDisplayName || item.title || '长文' }, { mode: 'existing', item })
             .then(opened => { if (!opened) setArticleOpen(true) }).catch(error => setArticleWindowError(error instanceof Error ? error.message : '无法打开长文窗口'))
@@ -1678,7 +1683,15 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       })}
     />}
     {articleWindowError && <p role="alert">{articleWindowError}</p>}
-    {articleOpen && sourceRef !== undefined && typeof document !== 'undefined' && createPortal(
+    {articleOpen && typeof document !== 'undefined' && (readOnly ? createPortal(
+      <ArkmeLongArticleSnapshotDialog
+        item={item}
+        hideDirectory
+        articleLabel={tr('已归档长文详情')}
+        onClose={() => { setArticleOpen(false) }}
+      />,
+      document.body,
+    ) : sourceRef !== undefined ? createPortal(
       <ArkmeLongArticleDialog
         sourceRef={sourceRef}
         item={item}
@@ -1686,7 +1699,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
         {...(onLongArticleUpdated === undefined ? {} : { onUpdated: onLongArticleUpdated })}
       />,
       document.body,
-    )}
+    ) : null)}
   </>
 }
 

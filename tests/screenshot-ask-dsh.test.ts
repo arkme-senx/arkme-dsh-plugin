@@ -2,11 +2,12 @@ import { afterEach, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({ auth: { status: 'authenticated', environment: 'test', userId: 42 }, listeners: new Set<() => void>(), show: vi.fn() }))
 vi.mock('../src/client/auth-store.js', () => ({ arkmeAuthStore: { getSnapshot: () => ({ auth: mocks.auth }), subscribe: (fn: () => void) => { mocks.listeners.add(fn); return () => mocks.listeners.delete(fn) } } }))
 vi.mock('../src/client/ui-controller.js', () => ({ arkmeUi: { showHarness: mocks.show } }))
-import { bindScreenshotAskDsh } from '../src/client/screenshot-ask-dsh.js'
+import { bindScreenshotAskDsh, pendingScreenshotAskDshStore } from '../src/client/screenshot-ask-dsh.js'
+import type { DesktopDshEngineState } from '../src/client/desktop-engine-store.js'
 import { HARNESS_ATTACHMENT_DRAFT_KEY, type DraftRequest } from '../src/client/harness-attachment-draft.js'
 import type { ScreenshotAskRequest } from '../src/client/native-screenshot.js'
 let dispose = () => {}
-afterEach(() => { dispose(); mocks.auth.userId = 42; mocks.listeners.clear(); vi.unstubAllGlobals(); vi.clearAllMocks() })
+afterEach(() => { dispose(); pendingScreenshotAskDshStore.clear(); mocks.auth.userId = 42; mocks.listeners.clear(); vi.unstubAllGlobals(); vi.clearAllMocks() })
 function setup(prepare = vi.fn().mockResolvedValue({ sessionId: 'new' })) {
   let request!: (r: ScreenshotAskRequest) => void, cancel!: (r: {requestId:string}) => void, activate!: (r: {requestId:string}) => void
   const result = vi.fn().mockResolvedValue(true), focus = vi.fn()
@@ -49,4 +50,93 @@ it('rejects missing DSH readiness without creating attachments', async () => {
   const env = setup(); vi.stubGlobal('document', { querySelectorAll: () => [] }); env.request(payload)
   await vi.waitFor(() => expect(env.result).toHaveBeenCalledWith(expect.objectContaining({ ok: false, error: expect.stringContaining('尚未就绪') })))
   expect(env.prepare).not.toHaveBeenCalled()
+})
+
+it('preserves screenshot and auto-delivers after on-demand Harness install completes', async () => {
+  let state: DesktopDshEngineState = { upright: true, status: 'not-installed', installed: false, lazy: false }
+  const stateListeners = new Set<(next: DesktopDshEngineState) => void>()
+  const start = vi.fn().mockResolvedValue(undefined)
+  const installAndStart = vi.fn().mockResolvedValue(undefined)
+  const surfaces: unknown[] = []
+  const prepare = vi.fn().mockResolvedValue({ sessionId: 'new' })
+  const focus = vi.fn()
+  const surface = { isConnected: true, getAttribute: (key: string) => key === 'data-arkme-account-id' ? '42' : 'test:42', querySelector: () => ({ contentWindow: { [HARNESS_ATTACHMENT_DRAFT_KEY]: { prepare }, focus }, contentDocument: { querySelector: () => ({ focus }) } }) }
+  vi.stubGlobal('window', {
+    arkmeDesktopEngine: {
+      getState: () => state,
+      onState: (listener: (next: DesktopDshEngineState) => void) => { stateListeners.add(listener); return () => stateListeners.delete(listener) },
+      start,
+      installAndStart,
+      restart: vi.fn(),
+      repairSafeMode: vi.fn(),
+    },
+  })
+  const env = setup(prepare)
+  vi.stubGlobal('document', { querySelectorAll: () => surfaces, dispatchEvent: vi.fn() })
+  env.request(payload)
+  await vi.waitFor(() => expect(env.result).toHaveBeenCalledWith({ requestId: 'request', ok: true }))
+  expect(start).not.toHaveBeenCalled()
+  expect(installAndStart).not.toHaveBeenCalled()
+  expect(pendingScreenshotAskDshStore.getSnapshot()?.fileName).toBe('截图.png')
+  env.activate(payload)
+  expect(mocks.show).toHaveBeenCalledTimes(1)
+
+  // Simulate user clicking download+start and engine becoming ready with mounted draft bridge
+  surfaces.push(surface)
+  state = { upright: true, status: 'ready', installed: true, lazy: false, url: 'http://127.0.0.1:4100' }
+  for (const listener of stateListeners) listener(state)
+  await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1))
+  expect(pendingScreenshotAskDshStore.getSnapshot()).toBeUndefined()
+  expect(mocks.show).toHaveBeenCalledTimes(2)
+})
+
+it('starts idle installed Harness on demand and delivers screenshot once bridge mounts', async () => {
+  let state: DesktopDshEngineState = { upright: true, status: 'idle', installed: true, lazy: true }
+  const stateListeners = new Set<(next: DesktopDshEngineState) => void>()
+  const surfaces: unknown[] = []
+  const prepare = vi.fn().mockResolvedValue({ sessionId: 'new' })
+  const focus = vi.fn()
+  const surface = { isConnected: true, getAttribute: (key: string) => key === 'data-arkme-account-id' ? '42' : 'test:42', querySelector: () => ({ contentWindow: { [HARNESS_ATTACHMENT_DRAFT_KEY]: { prepare }, focus }, contentDocument: { querySelector: () => ({ focus }) } }) }
+  const start = vi.fn().mockImplementation(async () => {
+    surfaces.push(surface)
+    state = { upright: true, status: 'ready', installed: true, lazy: true, url: 'http://127.0.0.1:4100' }
+    for (const listener of stateListeners) listener(state)
+  })
+  vi.stubGlobal('window', {
+    arkmeDesktopEngine: {
+      getState: () => state,
+      onState: (listener: (next: DesktopDshEngineState) => void) => { stateListeners.add(listener); return () => stateListeners.delete(listener) },
+      start,
+      restart: vi.fn(),
+      repairSafeMode: vi.fn(),
+    },
+  })
+  const env = setup(prepare)
+  vi.stubGlobal('document', { querySelectorAll: () => surfaces, dispatchEvent: vi.fn() })
+  env.request(payload)
+  await vi.waitFor(() => expect(env.result).toHaveBeenCalledWith({ requestId: 'request', ok: true }))
+  expect(start).toHaveBeenCalledTimes(1)
+  expect(prepare).toHaveBeenCalledTimes(1)
+  env.activate(payload)
+  expect(mocks.show).toHaveBeenCalledTimes(1)
+})
+
+it('clears preserved screenshot when account switches before Harness becomes ready', async () => {
+  const state: DesktopDshEngineState = { upright: true, status: 'not-installed', installed: false, lazy: false }
+  vi.stubGlobal('window', {
+    arkmeDesktopEngine: {
+      getState: () => state,
+      onState: () => () => {},
+      start: vi.fn(),
+      restart: vi.fn(),
+      repairSafeMode: vi.fn(),
+    },
+  })
+  const env = setup()
+  vi.stubGlobal('document', { querySelectorAll: () => [], dispatchEvent: vi.fn() })
+  env.request(payload)
+  await vi.waitFor(() => expect(pendingScreenshotAskDshStore.getSnapshot()?.userId).toBe(42))
+  mocks.auth.userId = 99
+  for (const fn of mocks.listeners) fn()
+  expect(pendingScreenshotAskDshStore.getSnapshot()).toBeUndefined()
 })

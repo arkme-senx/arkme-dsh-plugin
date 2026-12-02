@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端小程序发布智能提取创作上下文)
+// PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：arkme_miniapp_pull 拉取云端小程序源码与桌面委托闭环)
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -17,6 +18,8 @@ import {
   ARKME_MINIAPP_FORMAT,
   MiniAppPublishClient,
   applyDeterministicManifestFixes,
+  applyMobileViewportFixes,
+  auditMiniAppDirectory,
   verifyMiniAppDirectory,
   writeMiniAppTemplateProject,
   type ArkmeDesktopMiniAppRuntime,
@@ -30,7 +33,9 @@ const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 export const ARKME_MINIAPP_AUTHORING_PROMPT = [
   'When the user asks to create, edit, customize ("改一改"), validate, or publish a Jiwo/Arkme mobile MiniApp (即我小程序), use the dedicated `arkme_miniapp_*` tools rather than the desktop Cordis extension tools:',
   '- `arkme_miniapp_scaffold`: create a buildable MiniApp template project inside the current workspace (relative `project_dir`). You may also author a zero-build static bundle directory directly containing `manifest.json`, `index.html`, `icon.png`, and local `./assets/*` files.',
+  '- `arkme_miniapp_pull`: download, verify (Ed25519 signature + SHA-256), and safely unzip an already-published or draft cloud MiniApp (`extension_id`, optional `version`) into an isolated subdirectory of the current workspace (defaults to `.arkme-miniapps/<extension_id>` so user business repositories are not polluted). ALWAYS call `arkme_miniapp_pull` first when asked to modify, debug, or customize ("改一改") an existing cloud MiniApp — especially for large/multi-file MiniApp tasks delegated from mobile Arko.',
   '- `arkme_miniapp_verify`: statically validate a built bundle directory (`manifest.json`, zero external URLs, no inline scripts, icon, size limits). Set `auto_fix_manifest=true` to apply safe deterministic manifest fixes.',
+  '- `arkme_miniapp_audit`: run the full 8-domain MiniApp Health Audit (static checks across native UX, UI Kit/old-host compat, activity ledger, conversation mount, realtime room, notification guardrails, non-persistent storage, AI budget + real headless dual-viewport 375/390 × light/dark browser runtime probes for white-screen, exact horizontal overflow selectors, dark-mode contrast, touch targets, pull-to-refresh stop, and localStorage/auto-prompt traps). Always run `arkme_miniapp_audit` before publishing and iterate on reported errors/warnings until clean!',
   '- `arkme_miniapp_preview`: launch a live built-in Desktop experience session for either a local built bundle directory (`dist_dir`) or a published/draft cloud MiniApp (`extension_id`, plus optional `version` to preview a specific draft version). NEVER start an ad-hoc HTTP server or mock data.json snapshot when the user asks to preview on Desktop — ALWAYS call `arkme_miniapp_preview` (or `arkme_miniapp_publish`) and guide the user to **桌面端「市集 → 我的」→ 顶部「立即体验」或卡片上的「体验」按钮**.',
   '- `arkme_miniapp_list_mine`: list the signed-in user\'s existing MiniApps (`artifact_kind="arkme-miniapp"`) to obtain the exact `extension_id` (`mp-...`) when publishing an update.',
   '- `arkme_miniapp_detail`: fetch Stage 3 metadata for a MiniApp (visibility, creator, upstream `derived_from`, derivatives/installers counts, and owner-only `origin_context` / `latest_draft_version`).',
@@ -182,6 +187,63 @@ export function registerArkmeMiniAppTools(
   }))
 
   ctx.tools.register(defineTool({
+    name: 'arkme_miniapp_pull',
+    description: 'Download, Ed25519-verify, and safely unzip a published or draft cloud Jiwo/Arkme MiniApp bundle into an isolated subdirectory inside the current Agent workspace (defaults to ".arkme-miniapps/<extension_id>") so you can inspect, edit, verify, and republish large/multi-file MiniApps locally without polluting user business repos.',
+    parameters: {
+      extension_id: { type: 'string', required: true, description: 'Published MiniApp ID (mp-<32hex>).' },
+      version: { type: 'string', description: 'Optional exact version (e.g. latest draft version) to pull. Omit to pull the latest version resolved by the server.' },
+      dest_dir: { type: 'string', description: 'Optional relative directory inside the current workspace. Defaults to ".arkme-miniapps/<extension_id>".' },
+      overwrite: { type: 'boolean', description: 'When true, replaces an existing non-empty destination directory safely. Defaults to false.' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      if (!desktopRuntime) {
+        throw new Error('桌面端小程序运行时暂不可用，无法拉取云端源码')
+      }
+      const extId = args.extension_id.trim()
+      if (!MINIAPP_ID_RE.test(extId)) {
+        throw new Error(`extension_id 格式无效（应为 mp-<32位小写十六进制>）：${extId}`)
+      }
+      const workspace = requireAgentWorkspace(exec as { agent?: Agent })
+      const rawDestDir = args.dest_dir?.trim() || path.join('.arkme-miniapps', extId)
+      const targetDir = resolveWorkspaceMiniAppDir(workspace, rawDestDir)
+      const version = args.version?.trim()
+      const pulled = await desktopRuntime.pullCloudBundle({
+        extensionId: extId,
+        ...(version ? { version } : {}),
+        destDir: targetDir,
+        overwrite: args.overwrite === true,
+        ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+      })
+      let detailSummary: Record<string, unknown> | undefined
+      try {
+        const detail = await publisher.getDetail(extId, exec.signal)
+        detailSummary = {
+          visibility: detail.visibility,
+          is_owner: detail.is_owner,
+          ...(detail.latest_version ? { latest_version: detail.latest_version } : {}),
+          ...(detail.latest_draft_version ? { latest_draft_version: detail.latest_draft_version } : {}),
+        }
+      } catch {
+        // Non-fatal: pull already succeeded; caller can call arkme_miniapp_detail separately if needed.
+      }
+      const relDestDir = path.relative(workspace, pulled.destDir)
+      return JSON.stringify({
+        ok: true,
+        extension_id: pulled.extensionId,
+        version: pulled.version,
+        dest_dir: relDestDir,
+        artifact_sha256: pulled.artifactSha256,
+        file_count: pulled.files.length,
+        files: pulled.files,
+        manifest: pulled.manifest,
+        ...(detailSummary ? { detail: detailSummary } : {}),
+        next_step: `源码已安全解压到 ${relDestDir}。完成修改后请先调用 arkme_miniapp_verify(dist_dir="${relDestDir}", auto_fix_manifest=true) 校验，再按发布 3 分支规则调用 arkme_miniapp_publish（本人私有传 extension_id+channel="stable"；本人已公开传 extension_id+channel="draft" 生成预览草稿；改版他人公开小程序省略 extension_id 并传 derived_from_extension_id/derived_from_version）。`,
+      }, null, 2)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
     name: 'arkme_miniapp_verify',
     description: 'Statically verify a built Jiwo/Arkme MiniApp bundle directory (manifest schema, zero external URLs, no inline scripts, icon, archive size limits). Optionally applies safe deterministic manifest fixes before verifying.',
     parameters: {
@@ -212,6 +274,65 @@ export function registerArkmeMiniAppTools(
         detected_scopes: report.stats.detectedScopes,
         errors: report.errors,
         warnings: report.warnings,
+      }, null, 2)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'arkme_miniapp_audit',
+    description: 'Run the full 8-domain Jiwo/Arkme MiniApp Health Audit (static protocol/UX/platform-capability checks + headless dual-viewport 375x667 & 390x844 light/dark runtime checks for white-screen, exact horizontal overflow DOM selectors, contrast, touch targets, pull-to-refresh, localStorage writes, and notification auto-prompts). Returns health score (0-100), categorized issues, capability upgrade hints, and a structured repair prompt.',
+    parameters: {
+      dist_dir: { type: 'string', required: true, description: 'Relative path inside the current workspace to the built MiniApp bundle directory.' },
+      auto_fix: { type: 'boolean', description: 'When true, applies safe deterministic manifest and viewport meta fixes before auditing.' },
+      static_only: { type: 'boolean', description: 'When true, skips headless browser rendering and runs only the 8-domain static audit.' },
+      settle_ms: { type: 'number', description: 'Optional initial settle delay in ms (150..5000, default 500; blank screens are always confirmed up to 2500ms).' },
+      ignore_codes: { type: 'array', items: { type: 'string' }, description: 'Optional list of non-error warning/info rule codes to suppress for this audit run.' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const workspace = requireAgentWorkspace(exec as { agent?: Agent })
+      const targetDir = resolveWorkspaceMiniAppDir(workspace, args.dist_dir, { mustExist: true })
+      let appliedFixes: string[] = []
+      if (args.auto_fix === true) {
+        const pre = verifyMiniAppDirectory(targetDir)
+        const manifestPath = path.join(targetDir, 'manifest.json')
+        appliedFixes = [
+          ...(existsSync(manifestPath) ? applyDeterministicManifestFixes(manifestPath, pre) : []),
+          ...applyMobileViewportFixes(targetDir, pre),
+        ]
+      }
+      const ignoreCodes = Array.isArray(args.ignore_codes)
+        ? args.ignore_codes.filter((c): c is string => typeof c === 'string' && c.trim() !== '').map((c) => c.trim())
+        : undefined
+      const settleMs = typeof args.settle_ms === 'number' && Number.isFinite(args.settle_ms) ? args.settle_ms : undefined
+      const report = await auditMiniAppDirectory(targetDir, {
+        staticOnly: args.static_only === true,
+        ...(settleMs !== undefined ? { settleMs } : {}),
+        ...(ignoreCodes ? { ignoreCodes } : {}),
+      })
+      return JSON.stringify({
+        ok: report.ok,
+        score: report.score,
+        dist_dir: path.relative(workspace, targetDir),
+        applied_fixes: appliedFixes,
+        summary: report.summary,
+        errors: report.errors,
+        warnings: report.warnings,
+        infos: report.infos,
+        suppressed_codes: report.suppressedCodes,
+        capability_hints: report.capabilityHints,
+        runtime_status: report.runtime.status,
+        ...(report.runtime.skippedReason ? { runtime_skipped_reason: report.runtime.skippedReason } : {}),
+        runtime_passes: report.runtime.passes.map((p) => ({
+          viewport: p.viewport,
+          theme: p.theme,
+          white_screen: p.snapshot.whiteScreen,
+          horizontal_overflow_px: p.snapshot.horizontalOverflowPx,
+          overflow_nodes: p.snapshot.overflowNodes,
+          low_contrast_count: p.snapshot.lowContrastNodes.length,
+          small_touch_targets: p.snapshot.smallTouchTargets.length,
+        })),
+        repair_prompt: report.repairPrompt,
       }, null, 2)
     },
   }))

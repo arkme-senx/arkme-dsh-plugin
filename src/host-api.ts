@@ -2820,6 +2820,38 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       return service.setArchiveState({ sourceRef: stringParam(params, 'sourceRef'), selfArchived: params.selfArchived, expectedRevision: Number(params.expectedRevision) }, requestSignal)
     }
+    case 'archives.records.archive': {
+      const sourceRef = stringParam(params, 'sourceRef')
+      const messageActionRef = stringParam(params, 'messageActionRef')
+      if (!sourceRef || !messageActionRef || messageActionRef.length > MAX_MESSAGE_ACTION_REF_CHARS) {
+        throw new ArkmePluginError('archive-input-invalid', '归档参数不完整，请刷新重试', false, 400)
+      }
+      return service.archiveRecord(sourceRef, messageActionRef, requestSignal)
+    }
+    case 'archives.records.unarchive': {
+      const sourceRef = stringParam(params, 'sourceRef')
+      const messageActionRef = stringParam(params, 'messageActionRef')
+      if (!sourceRef || !messageActionRef || messageActionRef.length > MAX_MESSAGE_ACTION_REF_CHARS
+        || !Number.isSafeInteger(params.expectedRevision) || Number(params.expectedRevision) < 0) {
+        throw new ArkmePluginError('archive-input-invalid', '取消归档参数不完整，请刷新重试', false, 400)
+      }
+      return service.unarchiveRecord(sourceRef, messageActionRef, Number(params.expectedRevision), requestSignal)
+    }
+    case 'archives.records.topics': return service.listArchivedRecordTopics(requestSignal)
+    case 'archives.records.page': {
+      const sourceRef = stringParam(params, 'sourceRef')
+      if (!sourceRef) {
+        throw new ArkmePluginError('archive-input-invalid', '缺少主题引用，请刷新重试', false, 400)
+      }
+      const cursor = timelineCursorParam(params)
+      const limit = numberParam(params, 'limit', 50)
+      return service.listArchivedTopicRecords(sourceRef, {
+        limit,
+        ...(cursor === undefined ? {} : { cursor }),
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+      })
+    }
+    case 'archives.records.uids': return service.listArchivedRecordUids(requestSignal)
     case 'topic.hidden-source': return await service.hiddenTopicSource(stringParam(params, 'sourceRef'), requestSignal)
     case 'topic.home-visibility': {
       if (params.showInHome !== undefined && typeof params.showInHome !== 'boolean') {

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：桌面端 Arko 汇报卡标识与直达跳转)
 import { ArrowSquareOut } from '@phosphor-icons/react/dist/icons/ArrowSquareOut'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
 import { Check } from '@phosphor-icons/react/dist/icons/Check'
@@ -943,14 +944,19 @@ export function ArkoUnifiedSwitcherDrawer({
 export function ArkoWorkroomReportCardView({
   card,
   onOpenTarget,
+  onOpenDesktopTarget,
 }: {
   card: ArkmeArkoWorkroomReportCard
   onOpenTarget?(sessionId: number, title: string): void
+  onOpenDesktopTarget?(runtimeRef: string, sessionRef: string, title: string, desktopName?: string): void
 }) {
   useArkmeLocale()
   const isSchedule = card.sourceKind === 'schedule'
+  const isDesktop = card.executorKind === 'desktop_dsh' || Boolean(card.runtimeRef && card.sessionRef)
   const isDeleted = card.targetDeleted
-  const canOpen = !isDeleted && card.targetSessionId !== undefined && onOpenTarget !== undefined
+  const canOpenDesktop = !isDeleted && isDesktop && Boolean(card.runtimeRef && card.sessionRef) && onOpenDesktopTarget !== undefined
+  const canOpenCloud = !isDeleted && !isDesktop && card.targetSessionId !== undefined && onOpenTarget !== undefined
+  const canOpen = canOpenDesktop || canOpenCloud
 
   let badgeLabel = tr('已完成')
   let badgeBg = 'color-mix(in srgb, #20c66a 12%, transparent)'
@@ -977,30 +983,42 @@ export function ArkoWorkroomReportCardView({
     badgeColor = '#2563eb'
   }
 
-  const title = card.title || (isSchedule ? tr('定时任务汇报') : tr('子任务汇报'))
+  const title = card.title || (isSchedule ? tr('定时任务汇报') : isDesktop ? tr('电脑端任务汇报') : tr('子任务汇报'))
   const timeText = card.completedAtMillis > 0 ? formatArkoHomeRelativeTime(card.completedAtMillis) : ''
+  const desktopTag = card.desktopName ? `${tr('电脑端')} · ${card.desktopName}` : tr('电脑端')
 
-  return <article style={styles.reportCard} data-arkme-workroom-report-card={card.targetSessionId ?? 'none'}>
+  return <article style={styles.reportCard} data-arkme-workroom-report-card={isDesktop ? (card.workroomId ?? card.sessionRef ?? 'desktop') : (card.targetSessionId ?? 'none')}>
     <div style={styles.reportHeader}>
-      <span style={{ ...styles.reportBadge, background: badgeBg, color: badgeColor }}>
-        <GitBranch size={12} aria-hidden />
-        <span>{badgeLabel}</span>
-      </span>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        <span style={{ ...styles.reportBadge, background: badgeBg, color: badgeColor }}>
+          {isDesktop ? <Laptop size={12} aria-hidden /> : <GitBranch size={12} aria-hidden />}
+          <span>{badgeLabel}</span>
+        </span>
+        {isDesktop && <span style={{ ...styles.reportBadge, background: 'color-mix(in srgb, #5686fe 12%, transparent)', color: '#2563eb' }}>
+          <span>{desktopTag}</span>
+        </span>}
+      </div>
       {timeText !== '' && <span style={{ fontSize: 11, color: arkmeTheme.tertiary }}>{timeText}</span>}
     </div>
     <h4 style={styles.reportTitle}>{title}</h4>
     {card.summary !== '' && <p style={styles.reportSummary}>{card.summary}</p>}
     <div style={styles.reportFooter}>
       <span style={{ fontSize: 11, color: arkmeTheme.tertiary }}>
-        {isSchedule ? tr('定时任务摘要') : tr('后台子会话结果')}
+        {isSchedule ? tr('定时任务摘要') : isDesktop ? tr('桌面端 Arko 结果') : tr('后台子会话结果')}
       </span>
       {canOpen ? <button
         type="button"
-        data-arkme-workroom-report-open={card.targetSessionId}
+        data-arkme-workroom-report-open={isDesktop ? (card.workroomId ?? card.sessionRef) : card.targetSessionId}
         style={styles.reportOpenBtn}
-        onClick={() => { onOpenTarget!(card.targetSessionId!, title) }}
+        onClick={() => {
+          if (canOpenDesktop) {
+            onOpenDesktopTarget!(card.runtimeRef!, card.sessionRef!, title, card.desktopName)
+          } else {
+            onOpenTarget!(card.targetSessionId!, title)
+          }
+        }}
       >
-        <span>{tr('查看任务')}</span>
+        <span>{isDesktop ? tr('查看电脑端任务') : tr('查看任务')}</span>
         <CaretRight size={12} weight="bold" aria-hidden />
       </button> : <span style={{ fontSize: 11.5, color: arkmeTheme.tertiary }}>
         {isDeleted ? tr('已不可查看') : tr('仅摘要')}

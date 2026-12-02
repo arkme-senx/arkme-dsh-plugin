@@ -15,9 +15,15 @@ import { ArkmeStartupAuthGateView } from '../src/client/ArkmeStartupAuthGate.js'
 import {
   getDesktopDshEngineState,
   setDesktopDshEngineLazy,
+  subscribeDesktopDshEngineNavigate,
   type ArkmeDesktopEngineBridge,
+  type DesktopDshEngineNavigateIntent,
   type DesktopDshEngineState,
 } from '../src/client/desktop-engine-store.js'
+import { arkmeAuthStore } from '../src/client/auth-store.js'
+import { HARNESS_ATTACHMENT_DRAFT_KEY } from '../src/client/harness-attachment-draft.js'
+import { bindScreenshotAskDsh, pendingScreenshotAskDshStore } from '../src/client/screenshot-ask-dsh.js'
+import { arkmeUi } from '../src/client/ui-controller.js'
 import { connectArkmeLocale } from '../src/client/locale.js'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean; __ARKME_SKIP_STANDALONE_AUTO_MOUNT__?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -330,10 +336,279 @@ describe('Phase 3 Upright Architecture — DSH Engine Recovery Panel & Home Tele
       />)
       expect(panelContainer.textContent).toContain('Local computer engine (DSH) warm-up scheduled')
       expect(panelContainer.textContent).toContain('Safely quarantined faulty extensions: bad-ext')
+
+      // On-demand not-installed intro card in English must have zero untranslated Chinese characters.
+      const introContainer = mountNode(<ArkmeDshEnginePanel
+        variant="inline"
+        context="arko-local"
+        engine={{
+          upright: true,
+          status: 'not-installed',
+          installed: false,
+          lazy: false,
+          downloadSizeBytes: 128 * 1024 * 1024,
+        }}
+        onStart={async () => undefined}
+        onInstallAndStart={async () => undefined}
+        onCancelInstall={async () => undefined}
+        onRestart={async () => undefined}
+        onRepairSafeMode={async () => undefined}
+        onReturnHome={() => undefined}
+      />)
+      expect(introContainer.textContent).toContain('Enable DeepSeek Harness local engine')
+      expect(introContainer.textContent).toContain('Download & start Harness engine')
+      expect(introContainer.textContent).not.toMatch(/[\u4e00-\u9fff]/)
     } finally {
       activeLocale = 'zh-CN'
       for (const listener of listeners) listener()
       disconnect()
+    }
+  })
+
+  it('renders interactive on-demand Harness intro card, download progress/cancel, install-stage failure, and settings actions', async () => {
+    const onStart = vi.fn(async () => undefined)
+    const onInstallAndStart = vi.fn(async () => undefined)
+    const onCancelInstall = vi.fn(async () => undefined)
+    const onRestart = vi.fn(async () => undefined)
+    const onRepairSafeMode = vi.fn(async () => undefined)
+    const onReturnHome = vi.fn()
+
+    // 1. Not-installed intro card in Arko local inline mode
+    const intro = mountNode(<ArkmeDshEnginePanel
+      variant="inline"
+      context="arko-local"
+      engine={{
+        upright: true,
+        status: 'not-installed',
+        installed: false,
+        lazy: false,
+        downloadSizeBytes: 140 * 1024 * 1024,
+      }}
+      onStart={onStart}
+      onInstallAndStart={onInstallAndStart}
+      onCancelInstall={onCancelInstall}
+      onRestart={onRestart}
+      onRepairSafeMode={onRepairSafeMode}
+      onReturnHome={onReturnHome}
+    />)
+    expect(intro.querySelector('[data-arkme-dsh-engine-intro="true"]')).not.toBeNull()
+    expect(intro.textContent).toContain('开启 DeepSeek Harness 本机引擎')
+    expect(intro.textContent).toContain('约 140 MB')
+    expect(intro.textContent).toContain('安装后自动预热')
+    expect(intro.querySelector('[data-arkme-dsh-engine-start="true"]')).toBeNull()
+
+    const installBtn = intro.querySelector<HTMLButtonElement>('[data-arkme-dsh-engine-install="true"]')
+    expect(installBtn?.textContent).toContain('下载并启动 Harness 引擎')
+    await act(async () => { installBtn?.click() })
+    expect(onInstallAndStart).toHaveBeenCalledTimes(1)
+    expect(onStart).not.toHaveBeenCalled()
+
+    // 2. Downloading progress with live percentage and cancel button
+    const downloading = mountNode(<ArkmeDshEnginePanel
+      variant="inline"
+      context="extensions"
+      engine={{
+        upright: true,
+        status: 'downloading',
+        installed: false,
+        installPhase: 'download',
+        installPercent: 57,
+        downloadSizeBytes: 140 * 1024 * 1024,
+        lazy: false,
+      }}
+      onStart={onStart}
+      onInstallAndStart={onInstallAndStart}
+      onCancelInstall={onCancelInstall}
+      onRestart={onRestart}
+      onRepairSafeMode={onRepairSafeMode}
+      onReturnHome={onReturnHome}
+    />)
+    expect(downloading.querySelector('[data-arkme-dsh-engine-progress="true"]')).not.toBeNull()
+    expect(downloading.textContent).toContain('57%')
+    const cancelBtn = downloading.querySelector<HTMLButtonElement>('[data-arkme-dsh-engine-cancel-install="true"]')
+    await act(async () => { cancelBtn?.click() })
+    expect(onCancelInstall).toHaveBeenCalledTimes(1)
+
+    // 3. Install-stage failure hides safe-mode quarantine button and offers retry download
+    const failedInstall = mountNode(<ArkmeDshEnginePanel
+      engine={{
+        upright: true,
+        status: 'failed',
+        installed: false,
+        failureStage: 'install',
+        lazy: false,
+        error: 'Download interrupted: ECONNRESET',
+      }}
+      onStart={onStart}
+      onInstallAndStart={onInstallAndStart}
+      onCancelInstall={onCancelInstall}
+      onRestart={onRestart}
+      onRepairSafeMode={onRepairSafeMode}
+      onReturnHome={onReturnHome}
+    />)
+    expect(failedInstall.textContent).toContain('下载或安装失败')
+    expect(failedInstall.querySelector('[data-arkme-dsh-engine-repair="true"]')).toBeNull()
+    const retryInstallBtn = failedInstall.querySelector<HTMLButtonElement>('[data-arkme-dsh-engine-install="true"]')
+    expect(retryInstallBtn?.textContent).toContain('重新下载并启动')
+    await act(async () => { retryInstallBtn?.click() })
+    expect(onInstallAndStart).toHaveBeenCalledTimes(2)
+
+    // 4. Settings surface shows Download & Start action when not-installed
+    const bridgeInstallSpy = vi.fn(async () => undefined)
+    win.arkmeDesktopEngine = {
+      getState: () => ({
+        upright: true,
+        status: 'not-installed',
+        installed: false,
+        lazy: false,
+        downloadSizeBytes: 140 * 1024 * 1024,
+      }),
+      onState: () => () => undefined,
+      start: async () => undefined,
+      installAndStart: bridgeInstallSpy,
+      cancelInstall: async () => undefined,
+      restart: async () => undefined,
+      repairSafeMode: async () => undefined,
+      setLazy: async () => undefined,
+    }
+    const settingsContainer = mountNode(<ArkmeSettingsSurface view="general" />)
+    const engineGroup = settingsContainer.querySelector('#arkme-settings-dsh-engine')
+    expect(engineGroup?.textContent).toContain('尚未安装')
+    expect(engineGroup?.textContent).toContain('下载并启动本机电脑引擎')
+    expect(engineGroup?.textContent).not.toContain('重启本机电脑引擎')
+    const settingsInstallRow = [...(engineGroup?.querySelectorAll('button') ?? [])]
+      .find(btn => btn.textContent?.includes('下载并启动本机电脑引擎'))
+    await act(async () => { settingsInstallRow?.click() })
+    expect(bridgeInstallSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('handles native menu navigate intent, pendingHint banner, and screenshot-ask-dsh state machine across idle/not-installed/failed (Codex Findings #8/#9)', async () => {
+    // 1. Native menu navigate intent subscription
+    let navListener: ((intent: DesktopDshEngineNavigateIntent) => void) | undefined
+    let stateListener: ((state: DesktopDshEngineState) => void) | undefined
+    let currentState: DesktopDshEngineState = {
+      upright: true,
+      status: 'not-installed',
+      installed: false,
+      lazy: false,
+    }
+    const startSpy = vi.fn(async () => undefined)
+    const installSpy = vi.fn(async () => undefined)
+    win.arkmeDesktopEngine = {
+      getState: () => currentState,
+      onState: listener => {
+        stateListener = listener
+        return () => { if (stateListener === listener) stateListener = undefined }
+      },
+      onNavigate: listener => {
+        navListener = listener
+        return () => { if (navListener === listener) navListener = undefined }
+      },
+      start: startSpy,
+      installAndStart: installSpy,
+      cancelInstall: async () => undefined,
+      restart: async () => undefined,
+      repairSafeMode: async () => undefined,
+      setLazy: async () => undefined,
+    }
+
+    const receivedIntents: DesktopDshEngineNavigateIntent[] = []
+    const unsubNav = subscribeDesktopDshEngineNavigate(intent => { receivedIntents.push(intent) })
+    navListener?.({ target: 'harness', pendingAction: 'choose-workspace' })
+    expect(receivedIntents).toEqual([{ target: 'harness', pendingAction: 'choose-workspace' }])
+    unsubNav()
+
+    // 2. pendingHint banner renders & dismisses cleanly on ArkmeDshEnginePanel
+    const onDismiss = vi.fn()
+    const hinted = mountNode(<ArkmeDshEnginePanel
+      engine={currentState}
+      onStart={startSpy}
+      onInstallAndStart={installSpy}
+      onRestart={async () => undefined}
+      onRepairSafeMode={async () => undefined}
+      onReturnHome={() => undefined}
+      pendingHint={{ message: '下载并启动本机引擎后，将自动打开项目目录选择器。', onDismiss }}
+    />)
+    expect(hinted.querySelector('[data-arkme-dsh-engine-pending-hint="true"]')?.textContent).toContain('项目目录选择器')
+    const dismissBtn = hinted.querySelector<HTMLButtonElement>('[data-arkme-dsh-engine-pending-hint="true"] button')
+    await act(async () => { dismissBtn?.click() })
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+
+    // 3. Screenshot Ask DSH in not-installed preserves screenshot, never auto-installs, opens Harness panel,
+    // and auto-attaches once engine becomes ready and the draft bridge mounts!
+    const prevAuth = arkmeAuthStore.getSnapshot()
+    const prevScreenshotBridge = (window as unknown as { arkmeScreenshot?: unknown }).arkmeScreenshot
+    let onAskDshHandler: ((req: { requestId: string; operationId: string; contentBase64: string; fileName: string }) => void) | undefined
+    let onAskDshActivateHandler: ((req: { requestId: string }) => void) | undefined
+    const askDshResultSpy = vi.fn(async () => true)
+    const showHarnessSpy = vi.spyOn(arkmeUi, 'showHarness').mockImplementation(() => undefined)
+    const getAuthSpy = vi.spyOn(arkmeAuthStore, 'getSnapshot').mockReturnValue({
+      ...prevAuth,
+      auth: { status: 'authenticated', userId: 77, environment: 'prod', displayName: 'Test' } as never,
+    })
+    ;(window as unknown as { arkmeScreenshot?: unknown }).arkmeScreenshot = {
+      version: 1,
+      onAskDsh: (fn: typeof onAskDshHandler) => { onAskDshHandler = fn; return () => {} },
+      onAskDshCancel: () => () => {},
+      onAskDshActivate: (fn: typeof onAskDshActivateHandler) => { onAskDshActivateHandler = fn; return () => {} },
+      askDshResult: askDshResultSpy,
+    }
+
+    const unbind = bindScreenshotAskDsh()
+    const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+    let surfaceEl: HTMLDivElement | undefined
+    try {
+      // Case A: not-installed -> preserves screenshot, closes overlay cleanly, zero auto-install!
+      onAskDshHandler?.({ requestId: 'req-1', operationId: 'op-1', contentBase64: tinyPngBase64, fileName: 'shot-1.png' })
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(installSpy).not.toHaveBeenCalled()
+      expect(askDshResultSpy).toHaveBeenCalledWith({ requestId: 'req-1', ok: true })
+      expect(pendingScreenshotAskDshStore.getSnapshot()?.fileName).toBe('shot-1.png')
+      onAskDshActivateHandler?.({ requestId: 'req-1' })
+      expect(showHarnessSpy).toHaveBeenCalled()
+
+      // Mount mock Harness surface iframe draft bridge and transition engine to ready -> auto-delivers saved screenshot!
+      const prepareSpy = vi.fn(async () => undefined)
+      surfaceEl = document.createElement('div')
+      surfaceEl.setAttribute('data-arkme-owned', 'deepseek-harness-surface')
+      surfaceEl.setAttribute('data-arkme-account-id', '77')
+      surfaceEl.setAttribute('data-arkme-account-scope', 'prod:77')
+      const iframe = document.createElement('iframe')
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: { [HARNESS_ATTACHMENT_DRAFT_KEY]: { prepare: prepareSpy }, focus: () => {} },
+        configurable: true,
+      })
+      surfaceEl.appendChild(iframe)
+      document.body.appendChild(surfaceEl)
+
+      currentState = { upright: true, status: 'ready', installed: true, lazy: false }
+      stateListener?.(currentState)
+      await new Promise(resolve => setTimeout(resolve, 60))
+      expect(prepareSpy).toHaveBeenCalledTimes(1)
+      expect(pendingScreenshotAskDshStore.getSnapshot()).toBeUndefined()
+
+      // Case B: lazy idle state -> starts engine instead of dead-ending!
+      surfaceEl.remove()
+      surfaceEl = undefined
+      currentState = { upright: true, status: 'idle', installed: true, lazy: true }
+      startSpy.mockImplementationOnce(async () => {
+        currentState = { upright: true, status: 'failed', installed: true, failureStage: 'start', lazy: true, error: 'boot failed' }
+        stateListener?.(currentState)
+      })
+      askDshResultSpy.mockClear()
+      onAskDshHandler?.({ requestId: 'req-2', operationId: 'op-2', contentBase64: tinyPngBase64, fileName: 'shot-2.png' })
+      await new Promise(resolve => setTimeout(resolve, 60))
+      expect(startSpy).toHaveBeenCalledTimes(1)
+      // When lazy start fails, screenshot is preserved and user is routed to repair UI instead of "please upgrade client"!
+      expect(askDshResultSpy).toHaveBeenCalledWith({ requestId: 'req-2', ok: true })
+      expect(pendingScreenshotAskDshStore.getSnapshot()?.fileName).toBe('shot-2.png')
+    } finally {
+      unbind()
+      pendingScreenshotAskDshStore.clear()
+      surfaceEl?.remove()
+      showHarnessSpy.mockRestore()
+      getAuthSpy.mockRestore()
+      ;(window as unknown as { arkmeScreenshot?: unknown }).arkmeScreenshot = prevScreenshotBridge
     }
   })
 })

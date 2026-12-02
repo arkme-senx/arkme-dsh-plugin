@@ -1,4 +1,5 @@
-import type { ArkmeSourceItem } from './types.js'
+// PARITY_SPEC: docs/feature-parity/quicknote-single-record-archive.md
+import type { ArkmeSourceItem, ArkmeTimelineCursor, ArkmeTimelineItem } from './types.js'
 
 /** Independent intent and inherited effect are deliberately separate. */
 export interface ArkmeArchiveState {
@@ -34,6 +35,53 @@ export interface ArkmeArchiveSetInput {
 export interface ArkmeArchiveSetResult extends ArkmeArchiveState {
   stateChanged: boolean
   effectiveChangedCount: number
+}
+
+/** Single-record archive state inside personal topics (archive entity_type 2). */
+export interface ArkmeRecordArchiveState {
+  entityType: 'record'
+  recordUid: string
+  ownerAvailable: boolean
+  archived: boolean
+  revision: number
+  displayArchiveAt: number
+}
+
+/** One personal topic grouping archived records, newest archive first. */
+export interface ArkmeArchivedRecordTopic {
+  sourceRef: string
+  topicHierarchyKey: string
+  title: string
+  privacyLocked: boolean
+  count: number
+  latestArchivedAt: number
+}
+
+/** Archived record rendered in the same timeline shape, plus CAS revision. */
+export interface ArkmeArchivedRecordEntry {
+  item: ArkmeTimelineItem
+  state: ArkmeRecordArchiveState
+}
+
+export interface ArkmeArchivedRecordPage {
+  sourceRef: string
+  topicTitle: string
+  entries: ArkmeArchivedRecordEntry[]
+  hasMore: boolean
+  nextCursor?: ArkmeTimelineCursor
+}
+
+export interface ArkmeRecordArchiveResult {
+  state: ArkmeRecordArchiveState
+  alreadyArchived?: boolean
+}
+
+export interface ArkmeRecordArchivePort {
+  archiveRecord(sourceRef: string, messageActionRef: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveResult>
+  unarchiveRecord(sourceRef: string, messageActionRef: string, expectedRevision: number, signal?: AbortSignal): Promise<ArkmeRecordArchiveState>
+  listArchivedRecordTopics(signal?: AbortSignal): Promise<ArkmeArchivedRecordTopic[]>
+  listArchivedTopicRecords(sourceRef: string, options?: { cursor?: ArkmeTimelineCursor; limit?: number; signal?: AbortSignal }): Promise<ArkmeArchivedRecordPage>
+  listArchivedRecordUids(signal?: AbortSignal): Promise<string[]>
 }
 
 export interface ArkmeArchivePort {

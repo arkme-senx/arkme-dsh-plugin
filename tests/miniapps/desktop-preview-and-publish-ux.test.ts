@@ -73,7 +73,8 @@ describe('Desktop standalone-core miniapps forwarding & CSP frame-ancestors', ()
     const body = await res.json() as { ok: boolean; error: { code: string; message: string } }
     expect(body.ok).toBe(false)
     expect(body.error.code).toBe('dsh-engine-not-ready')
-    expect(body.error.message).toContain('DSH 引擎正在启动中')
+    expect(body.error.message).toContain('尚未启动')
+    expect(body.error.message).toContain('下载并启动')
 
     // Large legitimate Host API payload (>16 MiB base64 image upload) must pass standalone-core buffer to host-api (not 500)
     const largeImageBody = JSON.stringify({
