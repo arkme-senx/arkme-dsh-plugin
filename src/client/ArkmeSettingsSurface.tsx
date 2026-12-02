@@ -40,7 +40,7 @@ import { ArkmeAboutProduct, ArkmeAboutDetails } from './ArkmeAboutDetails.js'
 import type { ArkmeAppUpdateSnapshot } from './app-update-store.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { arkmeAuthStore } from './auth-store.js'
-import { isArkmeWebRuntimeMode, useDesktopDshEngine } from './desktop-engine-store.js'
+import { formatDshDownloadSize, isArkmeWebRuntimeMode, isDesktopDshEngineInstalled, useDesktopDshEngine } from './desktop-engine-store.js'
 import { useArkoNavMode } from './arko-nav-preferences.js'
 import {
   arkmeDesktopNotifications,
@@ -1042,7 +1042,10 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
   const dshEngine = useDesktopDshEngine()
   const [dshEngineBusy, setDshEngineBusy] = useState(false)
   const [dshEngineFeedback, setDshEngineFeedback] = useState('')
-  const dshEngineStateKey = `${dshEngine.status}:${String(dshEngine.lazy)}:${String(dshEngine.warmupScheduled ?? false)}`
+  const dshEngineInstalled = isDesktopDshEngineInstalled(dshEngine)
+  const dshInstallFailure = dshEngine.status === 'failed' && (dshEngine.failureStage === 'install' || !dshEngineInstalled)
+  const dshDownloadSize = formatDshDownloadSize(dshEngine.downloadSizeBytes)
+  const dshEngineStateKey = `${dshEngine.status}:${String(dshEngine.lazy)}:${String(dshEngine.warmupScheduled ?? false)}:${String(dshEngine.failureStage ?? '')}`
   useEffect(() => {
     setDshEngineFeedback('')
   }, [dshEngineStateKey])
@@ -1063,8 +1066,22 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
     const quarantinedSuffix = dshEngine.quarantinedPackages && dshEngine.quarantinedPackages.length > 0
       ? tr(' · 已隔离扩展：{v0}', { v0: dshEngine.quarantinedPackages.join('、') })
       : ''
+    if (dshEngine.status === 'not-installed') {
+      const sizeSuffix = dshDownloadSize ? tr('（约 {v0}）', { v0: dshDownloadSize }) : ''
+      return tr('尚未安装 · 首次使用本机能力或扩展市集时按需下载{v0}，安装后自动后台预热', { v0: sizeSuffix })
+    }
+    if (dshEngine.status === 'downloading') {
+      const percent = Math.max(0, Math.min(100, Math.round(dshEngine.installPercent ?? 0)))
+      return tr('正在下载 DeepSeek Harness 运行时… {v0}%（不影响云端 Arko 与聊天）', { v0: String(percent) })
+    }
+    if (dshEngine.status === 'installing') {
+      return dshEngine.installPhase === 'verify'
+        ? tr('正在校验运行时完整性…')
+        : tr('正在安装 DeepSeek Harness 运行环境…')
+    }
     if (dshEngine.status === 'ready') return `${tr('运行中 · 本机文件、终端与创造模式已就绪')}${quarantinedSuffix}`
     if (dshEngine.status === 'starting') return `${tr('正在后台启动…（不影响云端 Arko 与聊天）')}${quarantinedSuffix}`
+    if (dshInstallFailure) return tr('下载或安装失败 · 不影响云端 Arko 与聊天，可随时重试')
     if (dshEngine.status === 'failed') return `${tr('启动异常 · 已与主程序隔离，日常使用不受影响')}${quarantinedSuffix}`
     if (dshEngine.warmupScheduled) return `${tr('即将自动后台预热（启动优先保障主界面秒开）')}${quarantinedSuffix}`
     return `${tr('按需待机 · 当前零内存占用，进入「本机电脑」时自动启动')}${quarantinedSuffix}`
@@ -1163,7 +1180,9 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
         <ArkmeSettingsToggleRow
           title={tr("启动时自动后台预热本机引擎")}
           description={dshEngine.canConfigureLazy === true
-            ? tr("开启后在桌面端首屏渲染完成约 2 秒后静默预热；关闭后仅在进入「本机电脑」或创造模式时按需启动，进一步降低内存占用")
+            ? (dshEngineInstalled
+              ? tr("开启后在桌面端首屏渲染完成约 2 秒后静默预热；关闭后仅在进入「本机电脑」或创造模式时按需启动，进一步降低内存占用")
+              : tr("安装 DeepSeek Harness 后生效：开启后在桌面端首屏渲染完成约 2 秒后自动后台预热；关闭后仅按需启动"))
             : tr("当前桌面端版本暂不支持修改本机引擎预热设置，请更新客户端后重试")}
           checked={!dshEngine.lazy}
           busy={dshEngineBusy}
@@ -1176,19 +1195,30 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
             )
           }}
         />
+        {(dshEngine.status === 'not-installed' || dshInstallFailure) && <SettingsRow
+          title={dshInstallFailure ? tr("重新下载并启动本机电脑引擎") : tr("下载并启动本机电脑引擎")}
+          description={tr("按需下载 DeepSeek Harness 运行时并启动，开启本机文件、终端与扩展市集能力")}
+          disabled={dshEngineBusy}
+          onClick={() => { void runDshEngineAction(dshEngine.installAndStart, tr('正在准备下载本机电脑引擎…')) }}
+        />}
+        {dshEngine.status === 'downloading' && <SettingsRow
+          title={tr("取消下载")}
+          description={tr("中止当前 DeepSeek Harness 下载，后续随时可重新开启")}
+          onClick={() => { void dshEngine.cancelInstall() }}
+        />}
         {dshEngine.status === 'idle' && <SettingsRow
           title={tr("立即启动本机电脑引擎")}
           description={tr("手动启动 DSH 以使用本机文件、终端与 Cordis 创造模式")}
           disabled={dshEngineBusy}
           onClick={() => { void runDshEngineAction(dshEngine.start, tr('正在启动本机电脑引擎…')) }}
         />}
-        {dshEngine.status !== 'idle' && <SettingsRow
+        {dshEngineInstalled && dshEngine.status !== 'idle' && <SettingsRow
           title={tr("重启本机电脑引擎")}
           description={tr("仅重启后台 DSH 进程，不影响当前 Arko 对话与聊天窗口")}
           disabled={dshEngineBusy}
           onClick={() => { void runDshEngineAction(dshEngine.restart, tr('正在重启本机电脑引擎…')) }}
         />}
-        {dshEngine.status === 'failed' && <SettingsRow
+        {dshEngine.status === 'failed' && !dshInstallFailure && <SettingsRow
           title={tr("安全模式启动（隔离故障插件）")}
           description={tr("自动隔离引发崩溃的第三方 Cordis 插件并重新启动 DSH")}
           disabled={dshEngineBusy}

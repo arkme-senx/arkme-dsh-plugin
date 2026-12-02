@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { arkmeNormalizedFileMimeType, arkmePickedFileKind, type ArkmeFileOpenResult, type ArkmeFilePolicy, type ArkmeFileProgress, type ArkmeFileReception, type ArkmeFileSendInput, type ArkmeFileSendTask, type ArkmeLocalFile } from '../file-transfer-contract.js'
 import type { ArkmeUploadedAsset, ArkmeSourceSendResult } from '../types.js'
 import { ArkmePluginError } from './service.js'
+import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { ARKME_TOOL_FILE_MAX_BYTES } from '../file-transfer-contract.js'
 import { arkmeFileBackgroundSound, assertArkmeBackgroundSoundLocalFiles } from '../record-background-sound.js'
 import { isLongArticleImageMimeType, LONG_ARTICLE_IMAGE_MAX_BYTES } from '../long-article-content.js'
@@ -65,14 +66,35 @@ const validLocation = (location: ArkmeFileSendInput['location']): boolean => loc
 )
 async function readPhotoPresentation(path: string): Promise<Pick<ArkmeLocalFile, 'imageDimensions' | 'inlinePhotoPreview'>> {
   try {
-    const { default: sharp } = await import('sharp')
-    const image = sharp(path)
-    const { autoOrient } = await image.metadata()
-    const { width, height } = autoOrient
-    if (width <= 0 || height <= 0) return {}
-    const thumbnail = await image.rotate().resize(32, 32, { fit: 'inside', withoutEnlargement: true })
-      .flatten({ background: '#eee' }).jpeg({ quality: 35 }).toBuffer().catch(() => undefined)
-    return { imageDimensions: autoOrient, ...(thumbnail && thumbnail.length <= 1536 ? { inlinePhotoPreview: thumbnail.toString('base64') } : {}) }
+    const sharp = await loadOptionalSharp()
+    if (sharp !== undefined) {
+      const image = sharp(path)
+      const { autoOrient } = await image.metadata()
+      const { width, height } = autoOrient
+      if (width <= 0 || height <= 0) return {}
+      const thumbnail = await image.rotate().resize(32, 32, { fit: 'inside', withoutEnlargement: true })
+        .flatten({ background: '#eee' }).jpeg({ quality: 35 }).toBuffer().catch(() => undefined)
+      return { imageDimensions: autoOrient, ...(thumbnail && thumbnail.length <= 1536 ? { inlinePhotoPreview: thumbnail.toString('base64') } : {}) }
+    }
+    const info = await stat(path)
+    if (info.size <= 0 || info.size > 10 * 1024 * 1024) return {}
+    const bytes = await readFile(path)
+    const inspected = inspectImageBytes(bytes)
+    if (inspected === undefined) return {}
+    const imageDimensions = { width: inspected.orientedWidth, height: inspected.orientedHeight }
+    let inlinePhotoPreview: string | undefined
+    if (inspected.format === 'png' || inspected.format === 'jpeg') {
+      const bridged = await requestDesktopImageBridge('image.thumbnail', {
+        contentBase64: bytes.toString('base64'),
+        maxSide: 32,
+        quality: 35,
+        maxBytes: 1536,
+      }).catch(() => undefined)
+      if (typeof bridged?.thumbnailBase64 === 'string' && bridged.thumbnailBase64 !== '') {
+        inlinePhotoPreview = bridged.thumbnailBase64
+      }
+    }
+    return { imageDimensions, ...(inlinePhotoPreview ? { inlinePhotoPreview } : {}) }
   } catch {
     // Some image formats can still be sent even when local metadata is unavailable.
   }

@@ -318,6 +318,7 @@
   },
   "bundledDependencies": [
     "@tencentcloud/lite-chat",
+    "ali-oss",
     "serialport"
   ]
 }

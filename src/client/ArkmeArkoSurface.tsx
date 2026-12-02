@@ -108,6 +108,7 @@ import {
 } from './ArkmeThemePreviewCard.js'
 import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance-theme-store.js'
 import type { AppearanceTheme, MessageCardLayout } from '../appearance-theme.js'
+import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
 import { getDesktopDshEngineState, startDesktopDshEngine, useDesktopDshEngine } from './desktop-engine-store.js'
 import {
   ArkoDelegatedHandoffCardView,
@@ -1754,7 +1755,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [clearing, pendingTurn, scrollToBottom, sending])
 
   const displayName = arkoPresentationName(profile)
-  const effectiveLocalReady = desktopEngine.upright ? desktopEngine.status === 'ready' : localReady
+  const effectiveLocalReady = desktopEngine.runtimeMode !== 'web' && (desktopEngine.upright ? desktopEngine.status === 'ready' : localReady)
+  const showInlineDshEngineCard = homeExecutionMode === 'local'
+    && (desktopEngine.runtimeMode === 'web' || (desktopEngine.upright && desktopEngine.status !== 'ready'))
   const localDesktopName = unifiedWorkrooms.snapshot.localDesktopName
   const onlineRemoteCount = unifiedWorkrooms.snapshot.desktopTargets.filter(target => !target.local && target.online).length
   const composerPlaceholder = isRemoteDestination
@@ -1900,7 +1903,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       return
     }
     const engine = getDesktopDshEngineState()
-    if (engine.upright && engine.status === 'idle') void startDesktopDshEngine()
+    if (engine.upright && engine.status !== 'ready') {
+      if (engine.status === 'idle') void startDesktopDshEngine()
+      arkmeUi.showHarness()
+      return
+    }
     openLocalHarnessSessionFromArko(
       undefined,
       () => { arkmeUi.showHarness() },
@@ -2137,9 +2144,28 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
               onSelectCloud={() => { arkmeUi.setArkoHomeExecutionMode('cloud'); setDestination('cloud') }}
               onSelectLocal={switchToLocalDsh} />
           </div>
-          <div data-arkme-home-composer-region style={{ position: 'relative', height: 'var(--arkme-native-home-height, 194px)', flex: 'none' }}>
+          <div
+            data-arkme-home-composer-region
+            style={{
+              position: 'relative',
+              height: showInlineDshEngineCard ? 'auto' : 'var(--arkme-native-home-height, 194px)',
+              flex: 'none',
+            }}
+          >
             {homeExecutionMode === 'local'
-              ? <div data-arkme-native-home-composer style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+              ? (showInlineDshEngineCard
+                ? <ArkmeDshEnginePanel
+                    variant="inline"
+                    context="arko-local"
+                    engine={desktopEngine}
+                    onStart={desktopEngine.start}
+                    onInstallAndStart={desktopEngine.installAndStart}
+                    onCancelInstall={desktopEngine.cancelInstall}
+                    onRestart={desktopEngine.restart}
+                    onRepairSafeMode={desktopEngine.repairSafeMode}
+                    onReturnHome={() => { arkmeUi.setArkoHomeExecutionMode('cloud'); setDestination('cloud') }}
+                  />
+                : <div data-arkme-native-home-composer style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />)
               : composerElement}
           </div>
           <ArkoHomeDeck
