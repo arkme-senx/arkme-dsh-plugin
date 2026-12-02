@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ArkmePluginError } from '../arkme-service.js'
 import type { ArkmePluginResponse } from '../types.js'
+import { isOriginTrusted } from '../web-cookie-session-store.js'
 import type { ArkmeExtensionManager } from './manager.js'
 import {
   ARKME_EXTENSION_PREVIEW_MAX_BYTES, type ArkmeExtensionPreviewGallery, type ArkmeExtensionPreviewMediaType,
@@ -9,7 +10,15 @@ import {
 export interface ArkmeExtensionPreviewRouteOptions {
   expectedPort: number
   allowNonLoopback: boolean
+  allowedOrigins?: readonly string[]
   manager(): ArkmeExtensionManager | undefined
+}
+
+export interface ArkmeExtensionPreviewReadRouteOptions {
+  expectedPort: number
+  allowNonLoopback: boolean
+  allowedOrigins?: readonly string[]
+  manager(): Pick<ArkmeExtensionManager, 'readPreview'> | undefined
 }
 
 function isLoopback(address: string | undefined): boolean {
@@ -21,7 +30,11 @@ function headerText(req: IncomingMessage, name: string): string {
   return Array.isArray(value) ? value[0] ?? '' : value ?? ''
 }
 
-function assertLocalRequest(req: IncomingMessage, options: ArkmeExtensionPreviewRouteOptions, requireOrigin: boolean): void {
+function assertLocalRequest(
+  req: IncomingMessage,
+  options: Pick<ArkmeExtensionPreviewReadRouteOptions, 'expectedPort' | 'allowNonLoopback' | 'allowedOrigins'>,
+  requireOrigin: boolean,
+): void {
   if (!options.allowNonLoopback && !isLoopback(req.socket.remoteAddress)) {
     throw new ArkmePluginError('loopback-required', 'Arkme 插件仅允许本机访问', false, 403)
   }
@@ -29,17 +42,22 @@ function assertLocalRequest(req: IncomingMessage, options: ArkmeExtensionPreview
     if (requireOrigin) throw new ArkmePluginError('origin-required', '扩展预览图修改必须从当前 DSH 页面发起', false, 403)
     return
   }
-  let origin: URL
-  try { origin = new URL(req.headers.origin) } catch (error) {
-    throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403, { cause: error })
-  }
-  const port = origin.port === '' ? (origin.protocol === 'https:' ? 443 : 80) : Number(origin.port)
-  if (!['127.0.0.1', 'localhost'].includes(origin.hostname) || port !== options.expectedPort) {
-    throw new ArkmePluginError('origin-rejected', '请求来源不受信任', false, 403)
-  }
+  const trust = isOriginTrusted(req.headers.origin, req.headers.host, {
+    expectedPort: options.expectedPort,
+    allowNonLoopback: options.allowNonLoopback,
+    ...(options.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
+  })
+  if (trust === 'invalid') throw new ArkmePluginError('origin-invalid', '请求来源无效', false, 403)
+  if (trust !== 'ok') throw new ArkmePluginError('origin-rejected', '请求来源不受信任', false, 403)
 }
 
 function requiredManager(options: ArkmeExtensionPreviewRouteOptions): ArkmeExtensionManager {
+  const manager = options.manager()
+  if (manager === undefined) throw new ArkmePluginError('extension-runtime-unavailable', '扩展运行时暂不可用', true, 503)
+  return manager
+}
+
+function requiredPreviewReader(options: ArkmeExtensionPreviewReadRouteOptions): Pick<ArkmeExtensionManager, 'readPreview'> {
   const manager = options.manager()
   if (manager === undefined) throw new ArkmePluginError('extension-runtime-unavailable', '扩展运行时暂不可用', true, 503)
   return manager
@@ -98,7 +116,7 @@ export function createArkmeExtensionPreviewUploadHandler(options: ArkmeExtension
   }
 }
 
-export function createArkmeExtensionPreviewReadHandler(options: ArkmeExtensionPreviewRouteOptions) {
+export function createArkmeExtensionPreviewReadHandler(options: ArkmeExtensionPreviewReadRouteOptions) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -108,7 +126,7 @@ export function createArkmeExtensionPreviewReadHandler(options: ArkmeExtensionPr
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${String(options.expectedPort)}`)
       const extensionId = url.searchParams.get('extension_id') ?? ''
       const previewRef = url.searchParams.get('preview_ref') ?? ''
-      const value = await requiredManager(options).readPreview(extensionId, previewRef)
+      const value = await requiredPreviewReader(options).readPreview(extensionId, previewRef)
       const etag = `"${value.previewRef}"`
       if (headerText(req, 'if-none-match') === etag) {
         res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=86400, immutable' })

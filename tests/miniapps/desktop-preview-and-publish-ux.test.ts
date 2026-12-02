@@ -51,30 +51,126 @@ function createMinimalMiniAppDir(rootDir: string): void {
 }
 
 describe('Desktop standalone-core miniapps forwarding & CSP frame-ancestors', () => {
-  it('returns clear dsh-engine-not-ready when DSH target is not yet connected', async () => {
+  it('handles cloud market catalog and miniapps.desktop.open locally without DSH while keeping DSH-only ops gated', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'arkme-core-miniapp-'))
     cleanupFns.push(() => rmSync(tmpDir, { recursive: true, force: true }))
+    const sessionStore = createMemorySessionStore()
+    await sessionStore.write({
+      userId: 101,
+      accessToken: 'test-token-standalone',
+      refreshToken: 'test-refresh-standalone',
+      expiresAt: Date.now() + 3600_000,
+    })
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.includes('/api/public/v1/extensions/list')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{
+              extension_id: 'mp-standalone-1',
+              name: '无 DSH 云端小程序',
+              description: '无需下载 Harness 引擎也可浏览',
+              visibility: 'public',
+              artifact_kind: 'arkme-miniapp',
+              latest_stable_version: '1.0.0',
+              version: '1.0.0',
+              updated_at: 1_760_000_000_000,
+              published_at: 1_760_000_000_000,
+            }],
+            has_more: false,
+            total: 1,
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/v1/extensions/my-list')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{
+              extension_id: 'mp-my-cloud-1',
+              name: '我的云端小程序',
+              description: '云端已发布作品',
+              visibility: 'public',
+              artifact_kind: 'arkme-miniapp',
+              latest_stable_version: '1.0.0',
+              version: '1.0.0',
+              updated_at: 1_760_000_000_000,
+            }],
+            has_more: false,
+            total: 1,
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/v1/extensions/resolve-install')) {
+        return new Response(JSON.stringify({
+          code: 404,
+          msg: 'miniapp artifact not found in mock',
+        }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (init?.method === 'POST' && url.includes('/api/v1/users/public-profiles')) {
+        return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+
     const core = await startArkmeStandaloneCore({
       port: 0,
-      sessionStore: createMemorySessionStore(),
+      environment: 'prod',
+      sessionStore,
       pendingSessionStore: createMemorySessionStore(),
       stateDirectory: path.join(tmpDir, 'state'),
       dshHome: path.join(tmpDir, 'dsh'),
+      fetchImpl: mockFetch,
     })
     cleanupFns.push(() => core.close())
 
     const baseUrl = core.url.replace(/\/+$/, '')
-    const res = await fetch(`${baseUrl}/arkme-self/api`, {
+
+    // 1. Public catalog browsing works locally WITHOUT DSH
+    const catalogRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'extensions.catalog.list', params: { sort: 'published_at', limit: 20 } }),
+    })
+    expect(catalogRes.status).toBe(200)
+    const catalogJson = await catalogRes.json() as { ok: boolean; value: { items: Array<{ extension_id: string }> } }
+    expect(catalogJson.ok).toBe(true)
+    expect(catalogJson.value.items[0]?.extension_id).toBe('mp-standalone-1')
+
+    // 2. Cloud owned list works locally WITHOUT DSH
+    const mineRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'extensions.mine.list', params: {} }),
+    })
+    expect(mineRes.status).toBe(200)
+    const mineJson = await mineRes.json() as { ok: boolean; value: { items: Array<{ published?: { extensionId: string } }> } }
+    expect(mineJson.ok).toBe(true)
+    expect(mineJson.value.items[0]?.published?.extensionId).toBe('mp-my-cloud-1')
+
+    // 3. miniapps.desktop.open executes through built-in standalone runtime (NOT blocked by dsh-engine-not-ready)
+    const openRes = await fetch(`${baseUrl}/arkme-self/api`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: baseUrl },
       body: JSON.stringify({ operation: 'miniapps.desktop.open', params: { extensionId: 'mp-0123456789abcdef0123456789abcdef' } }),
     })
-    expect(res.status).toBe(503)
-    const body = await res.json() as { ok: boolean; error: { code: string; message: string } }
-    expect(body.ok).toBe(false)
-    expect(body.error.code).toBe('dsh-engine-not-ready')
-    expect(body.error.message).toContain('尚未启动')
-    expect(body.error.message).toContain('下载并启动')
+    const openBody = await openRes.json() as { ok: boolean; error: { code: string } }
+    expect(openBody.ok).toBe(false)
+    expect(openBody.error.code).not.toBe('dsh-engine-not-ready')
+    expect(openBody.error.code).not.toBe('miniapp-runtime-unavailable')
+
+    // 4. DSH-only legacy plugin operations still cleanly report extension-runtime-unavailable without DSH
+    const installedRes = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ operation: 'extensions.installed-list', params: {} }),
+    })
+    expect(installedRes.status).toBe(503)
+    const installedJson = await installedRes.json() as { ok: boolean; error: { code: string } }
+    expect(installedJson.ok).toBe(false)
+    expect(installedJson.error.code).toBe('extension-runtime-unavailable')
 
     // Large legitimate Host API payload (>16 MiB base64 image upload) must pass standalone-core buffer to host-api (not 500)
     const largeImageBody = JSON.stringify({
@@ -88,6 +184,85 @@ describe('Desktop standalone-core miniapps forwarding & CSP frame-ancestors', ()
     })
     expect(largeRes.status).not.toBe(500)
     expect(largeRes.status).not.toBe(413)
+  })
+
+  it('routes Web-mode extension-icon and extension-preview to stateful runtime instead of 404, and preserves standalone latest session across DSH hot-start', async () => {
+    // 1. Web mode extension-icon & extension-preview enter stateful runtime (return 400 validation error instead of 404)
+    const webTmp = mkdtempSync(path.join(os.tmpdir(), 'arkme-web-market-img-'))
+    cleanupFns.push(() => rmSync(webTmp, { recursive: true, force: true }))
+    const webCore = await startArkmeStandaloneCore({
+      port: 0,
+      webMode: true,
+      environment: 'prod',
+      stateDirectory: path.join(webTmp, 'state'),
+      dshHome: path.join(webTmp, 'dsh'),
+    })
+    cleanupFns.push(() => webCore.close())
+    const webBase = webCore.url.replace(/\/+$/, '')
+    const iconRes = await fetch(`${webBase}/arkme-self/api/extension-icon?extension_id=mp-1&icon_ref=bad`)
+    expect(iconRes.status).toBe(400)
+    const previewRes = await fetch(`${webBase}/arkme-self/api/extension-preview?extension_id=mp-1&preview_ref=bad`)
+    expect(previewRes.status).toBe(400)
+
+    // 2. Standalone MiniApp session opened before DSH attaches stays pinned on latest/close even after setDshEngineTarget
+    const deskTmp = mkdtempSync(path.join(os.tmpdir(), 'arkme-hotstart-miniapp-'))
+    cleanupFns.push(() => rmSync(deskTmp, { recursive: true, force: true }))
+    const distDir = path.join(deskTmp, 'dist')
+    createMinimalMiniAppDir(distDir)
+
+    const localOwner = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: async () => ({}) as never,
+      runtimeInvoke: async () => ({ ok: true, data: {} }),
+      currentUserId: async () => 101,
+      webPort: 0,
+      cacheDirectory: path.join(deskTmp, 'cache'),
+    })
+    cleanupFns.push(() => localOwner.close())
+    const opened = await localOwner.openLocal({ distDir, extensionId: 'mp-hot-1', version: '1.0.0' })
+
+    const dshCalls: string[] = []
+    const dshServer: Server = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { operation: string }
+      dshCalls.push(payload.operation)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, value: null }))
+    })
+    await new Promise<void>(resolve => dshServer.listen(0, '127.0.0.1', resolve))
+    cleanupFns.push(() => new Promise<void>(resolve => dshServer.close(() => resolve())))
+    const dshPort = (dshServer.address() as { port: number }).port
+
+    const deskCore = await startArkmeStandaloneCore({
+      port: 0,
+      environment: 'prod',
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      stateDirectory: path.join(deskTmp, 'state'),
+      dshHome: path.join(deskTmp, 'dsh'),
+      miniAppDesktopRuntime: localOwner,
+    })
+    cleanupFns.push(() => deskCore.close())
+    deskCore.setDshEngineTarget({ origin: `http://127.0.0.1:${dshPort}` })
+
+    const deskBase = deskCore.url.replace(/\/+$/, '')
+    const latestRes = await fetch(`${deskBase}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: deskBase },
+      body: JSON.stringify({ operation: 'miniapps.desktop.latest', params: {} }),
+    })
+    expect(latestRes.status).toBe(200)
+    const latestJson = await latestRes.json() as { ok: boolean; value: { sessionId: string } | null }
+    expect(latestJson.value?.sessionId).toBe(opened.sessionId)
+    expect(dshCalls).not.toContain('miniapps.desktop.latest')
+
+    const closeRes = await fetch(`${deskBase}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: deskBase },
+      body: JSON.stringify({ operation: 'miniapps.desktop.close', params: { sessionId: opened.sessionId } }),
+    })
+    expect(closeRes.status).toBe(200)
+    expect(dshCalls).not.toContain('miniapps.desktop.close')
   })
 
   it('forwards miniapps.desktop.open to DSH and allows standalone-core origin in preview CSP frame-ancestors', async () => {

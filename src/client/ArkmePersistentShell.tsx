@@ -658,8 +658,7 @@ export function ArkmePersistentWorkspace({
     return () => { document.removeEventListener(HARNESS_NATIVE_OPEN, onNativeOpen) }
   }, [authenticatedUserId, contactsAccountKey])
   const harnessRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
-  const needsLocalDshEngine = ((harnessVisible || nativeHome) && !activeRemoteSession)
-    || (ui.mode === 'extensions' && !webLockedHarness && ui.calendarOpen !== true)
+  const needsLocalDshEngine = (harnessVisible || nativeHome) && !activeRemoteSession
   useEffect(() => {
     if (needsLocalDshEngine && desktopEngine.upright && desktopEngine.status === 'idle' && desktopEngine.runtimeMode !== 'web') {
       void desktopEngine.start()
