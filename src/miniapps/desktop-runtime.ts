@@ -1574,6 +1574,11 @@ export class ArkmeDesktopMiniAppRuntime {
     this.trustedKeys = parseTrustedKeys(options.trustedSigningKeys)
   }
 
+  hasSession(sessionId: string): boolean {
+    const trimmed = sessionId.trim()
+    return trimmed !== '' && this.sessions.has(trimmed)
+  }
+
   private grantsStorePath(): string {
     return path.join(this.cacheDir, 'grants-v1.json')
   }

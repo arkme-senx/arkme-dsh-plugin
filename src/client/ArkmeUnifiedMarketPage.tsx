@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/unified-market-desktop.md (跨端对齐必读：桌面端统一市集、4类作品回流与老DSH插件强隔离)
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import { ArrowsClockwise } from '@phosphor-icons/react/dist/icons/ArrowsClockwise'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
 import { CheckCircle } from '@phosphor-icons/react/dist/icons/CheckCircle'
@@ -56,6 +57,8 @@ import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
+import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
+import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
 import {
   ArkmeMarketplace,
@@ -608,6 +611,9 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
 
   const themeStoreSnap = useArkmeAppearanceTheme(accountKey)
   const stickerStoreSnap = useArkmeStickerPackStore()
+  const desktopEngine = useDesktopDshEngine()
+  const dshRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
+  const prevDshRuntimeReadyRef = useRef(dshRuntimeReady)
   const previewMode: 'light' | 'dark' = typeof document !== 'undefined'
     && document.body?.getAttribute('data-ds-dark-theme') === 'dark'
     ? 'dark'
@@ -764,8 +770,12 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     setLocalThemeRecords(env.items)
   }, [accountKey])
 
-  // Load legacy DSH update count silently (only for badge on the isolated button)
+  // Load legacy DSH update count silently (only when DSH engine is ready, never block/noise without DSH)
   const refreshLegacyUpdateCount = useCallback(async () => {
+    if (!dshRuntimeReady) {
+      if (mountedRef.current) setLegacyDshUpdateCount(0)
+      return
+    }
     try {
       const updates = await callArkme<ArkmeExtensionUpdateResolution[]>('extensions.updates')
       if (!mountedRef.current) return
@@ -773,11 +783,20 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     } catch {
       if (mountedRef.current) setLegacyDshUpdateCount(0)
     }
-  }, [])
+  }, [dshRuntimeReady])
 
   useEffect(() => {
     void refreshLegacyUpdateCount()
   }, [refreshLegacyUpdateCount, accountKey])
+
+  // Auto-start an already-installed idle DSH engine ONLY when the user explicitly enters the isolated Legacy DSH view.
+  // Strictly respects the not-installed hard rule: never triggers silent download.
+  useEffect(() => {
+    if (!legacyDshMode) return
+    if (desktopEngine.upright && desktopEngine.status === 'idle' && desktopEngine.runtimeMode !== 'web') {
+      void desktopEngine.start()
+    }
+  }, [legacyDshMode, desktopEngine.upright, desktopEngine.status, desktopEngine.runtimeMode, desktopEngine])
 
   // Load subscribed sticker pack IDs/count
   const refreshSubscribedStickers = useCallback(async () => {
@@ -1285,6 +1304,10 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   // Action handlers
   const openMiniAppExperience = async (extensionId: string, shareUrl?: string) => {
     setActionError('')
+    if (desktopEngine.runtimeMode === 'web') {
+      setNotice(tr('桌面小程序需在即我桌面端中打开体验'))
+      return
+    }
     setMiniAppOpeningId(extensionId)
     try {
       const session = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', { extensionId })
@@ -1640,8 +1663,70 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     .slice(0, 2)
     .join(' · ') || ''
 
+  // When DSH engine finishes starting in background, seamlessly refresh My Works so local unpublished drafts appear
+  useEffect(() => {
+    const prev = prevDshRuntimeReadyRef.current
+    prevDshRuntimeReadyRef.current = dshRuntimeReady
+    if (!prev && dshRuntimeReady && mineLoaded) {
+      void loadMine({ silent: true })
+    }
+  }, [dshRuntimeReady, mineLoaded, loadMine])
+
   // Isolated Legacy DSH Plugin Mode
   if (legacyDshMode) {
+    if (!dshRuntimeReady) {
+      return <section
+        role="region"
+        aria-label={tr('桌面插件')}
+        data-unified-market-legacy-dsh-gate="true"
+        style={styles.root}
+      >
+        <header
+          data-arkme-window-drag-region="marketplace"
+          style={styles.header}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <button
+              type="button"
+              data-legacy-dsh-back="true"
+              style={styles.subtleBtn}
+              onClick={() => {
+                setLegacyDshMode(false)
+                onShareExit?.()
+              }}
+            >
+              <ArrowLeft size={14} aria-hidden />
+              <span>{tr('返回市集')}</span>
+            </button>
+            <h2 style={styles.title}>{tr('桌面插件')}</h2>
+            <span style={{
+              fontSize: 11,
+              fontWeight: 600,
+              color: arkmeTheme.secondary,
+              padding: '2px 8px',
+              borderRadius: 999,
+              border: `1px solid ${arkmeTheme.border}`,
+              background: arkmeTheme.input,
+            }}>{tr('旧版 DSH')}</span>
+          </div>
+        </header>
+        <div style={{ flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+          <ArkmeDshEnginePanel
+            context="extensions"
+            engine={desktopEngine}
+            onStart={desktopEngine.start}
+            onInstallAndStart={desktopEngine.installAndStart}
+            onCancelInstall={desktopEngine.cancelInstall}
+            onRestart={desktopEngine.restart}
+            onRepairSafeMode={desktopEngine.repairSafeMode}
+            onReturnHome={() => {
+              setLegacyDshMode(false)
+              onShareExit?.()
+            }}
+          />
+        </div>
+      </section>
+    }
     return <ArkmeMarketplace
       displayMode="page"
       legacyDshIsolated
@@ -2420,6 +2505,44 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
 
       {!isCurrentViewLoading && section === 'mine' && category === 'miniapp' && (
         <>
+          {!dshRuntimeReady && desktopEngine.runtimeMode !== 'web' && (
+            <div
+              data-unified-market-mine-dsh-hint="true"
+              style={{ ...styles.banner, ...styles.statusBanner }}
+            >
+              <span style={{ fontSize: 12.5, color: arkmeTheme.secondary, flex: 1, minWidth: 0 }}>
+                {desktopEngine.status === 'downloading'
+                  ? tr('正在下载本机 Harness 引擎（{v0}%），完成后将自动同步本地未发布草稿。', {
+                    v0: String(Math.max(0, Math.min(100, Math.round(desktopEngine.installPercent ?? 0)))),
+                  })
+                  : desktopEngine.status === 'installing' || desktopEngine.status === 'starting'
+                    ? tr('本机 Harness 引擎准备中，完成后将自动同步本地未发布草稿。')
+                    : tr('当前展示云端小程序；如需扫描本地未发布草稿或使用本机 Agent 改写升级，可按需启动 Harness 引擎。')}
+              </span>
+              {(desktopEngine.status === 'not-installed' || desktopEngine.status === 'idle' || desktopEngine.status === 'failed') && (
+                <button
+                  type="button"
+                  data-unified-market-mine-dsh-action="true"
+                  style={styles.subtleBtn}
+                  onClick={() => {
+                    if (desktopEngine.status === 'not-installed'
+                      || (desktopEngine.status === 'failed' && desktopEngine.failureStage === 'install')) {
+                      void desktopEngine.installAndStart()
+                    } else {
+                      void desktopEngine.start()
+                    }
+                  }}
+                >
+                  {desktopEngine.status === 'not-installed'
+                    ? tr('下载并启动引擎')
+                    : desktopEngine.status === 'failed'
+                      ? tr('重试启动引擎')
+                      : tr('立即启动引擎')}
+                </button>
+              )}
+            </div>
+          )}
+
           {pendingUpgradeCount > 0 && (
             <div
               data-miniapp-upgrade-summary="true"

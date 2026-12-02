@@ -1,12 +1,12 @@
-# 跨端功能契约与避坑索引 v33
+# 跨端功能契约与避坑索引 v34
 
-> 最新编辑时间：2026-12-01 20:04 (UTC-08:00)
+> 最新编辑时间：2026-12-01 21:23 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
-| 桌面端 Arko 统一市集（已上架/我的作品 5 分类、AI 音乐轻播放、4 类上架回流与老 DSH 插件强隔离） | 🧪 本地实现、实屏验收与交叉评审修复就绪，待合入 dev | v2 | [unified-market-desktop.md](./unified-market-desktop.md) | `src/music-work-contract.ts`, `src/services/music-work-service.ts`, `src/client/unified-market-model.ts`, `src/client/ArkmeUnifiedMarketPage.tsx`, `src/client/ArkmeUnifiedMarketCards.tsx`, `src/client/ArkmeUnifiedMarketMusicBar.tsx`, `src/client/ArkmeMarketplace.tsx` | 2026-12-01 20:04 |
+| 桌面端 Arko 统一市集（已上架/我的作品 5 分类、AI 音乐轻播放、4 类上架回流、免 DSH 入口与老 DSH 插件强隔离） | 🧪 v3.0.95 已发版；阶段 2.1 免 DSH 入口优化开发中 | v3 | [unified-market-desktop.md](./unified-market-desktop.md) | `src/music-work-contract.ts`, `src/services/music-work-service.ts`, `src/extensions/cloud-market-client.ts`, `src/standalone-core.ts`, `src/client/unified-market-model.ts`, `src/client/ArkmeUnifiedMarketPage.tsx`, `src/client/ArkmeUnifiedMarketCards.tsx`, `src/client/ArkmeUnifiedMarketMusicBar.tsx`, `src/client/ArkmeMarketplace.tsx` | 2026-12-01 21:23 |
 | 快记主题内单条快记归档（主题右键归档、已归档双栏分组与单主题只读抽屉恢复） | 本地实现，待合入 dev | v1 | [quicknote-single-record-archive.md](./quicknote-single-record-archive.md) | `src/archive-contract.ts`, `src/services/archive-service.ts`, `src/client/record-archive-store.ts`, `src/client/ArkmeArchivedRecords.tsx`, `src/client/ArkmeArchive.tsx`, `src/client/ArkmeSidebar.tsx` | 2026-12-01 18:30 |
 | 外部高能力 Agent 制作即我小程序 CLI/SDK、原生体感基线与标准 Skill（`@senguoyun/jotmo-miniapp`） | 🟢 已合入 `dev` · 配套后端发版中 | v3 | [external-agent-miniapp-open-platform.md](./external-agent-miniapp-open-platform.md) | `src/miniapps/cli.ts`, `src/miniapps/openapi-client.ts`, `src/miniapps/external-skill.ts`, `src/miniapps/arko-skill.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/validator.ts`, `src/miniapps/publisher.ts`, `.github/workflows/publish-miniapp-cli.yml` | 2026-11-27 22:15 |
 | 桌面端表情包 P1 体验闭环（简化发现市场 + 异步制作实时进度卡） | 已完成 | v4 | [sticker-p1-ux-closure.md](./sticker-p1-ux-closure.md) | `src/sticker-pack-contract.ts`, `src/services/sticker-pack-service.ts`, `src/client/ArkmeStickerMarketModal.tsx`, `src/client/ArkmeStickerWorkshopJobCard.tsx`, `src/client/sticker-pack-store.ts` | 2026-11-26 22:47 |
@@ -18,7 +18,7 @@
 | 群聊 AI 润色 V2（发送优先移除阻塞、群主模型/计费、权限边界与试润色沙盒） | 🚧 开发验收中（`feat/group-ai-polish-v2`） | v1 | [group-ai-polish-v2.md](./group-ai-polish-v2.md) | `src/types.ts`, `src/services/group-ai-polish-service.ts`, `src/client/ArkmeGroupChatControls.tsx`, `src/client/ArkmeSidebar.tsx` | 2026-12-01 12:00 |
 | 手机端主对话智能调度桌面端 Arko（`arkme_miniapp_pull` 拉取、桌面汇报卡与子会话来源超链接回跳） | 🟢 配套后端与 iOS 已合入 `master` 发版 | v4 | [arko-desktop-delegation.md](./arko-desktop-delegation.md) | `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeArkoWorkroomUI.tsx`, `src/client/workroom-origin-link.ts`, `src/client/DeepSeekHarnessSurface.tsx`, `src/client/ArkmeArkoSurface.tsx` | 2026-12-01 18:48 |
 | 小程序全维度自动体检引擎、CLI `audit` 与桌面播放器实时体检面板（Phase 3） | ✅ 已合入 `dev` | v2 | [miniapp-auto-audit.md](./miniapp-auto-audit.md) | `src/miniapps/audit.ts`, `src/miniapps/audit-probe.ts`, `src/miniapps/cdp-browser.ts`, `src/miniapps/validator.ts`, `src/miniapps/cli.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-01 16:56 |
-| 桌面端按需下载启动 DeepSeek Harness 与入口门控 | 待实机验收 | v1 | [on-demand-harness-install.md](./on-demand-harness-install.md) | `src/client/ArkmeDshEnginePanel.tsx`, `src/client/desktop-engine-store.ts`, `src/client/screenshot-ask-dsh.ts`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeNotificationCenter.tsx`, `src/standalone-core.ts`, `src/services/sharp-loader.ts` | 2026-12-01 18:20 |
+| 桌面端按需下载启动 DeepSeek Harness 与入口门控（市集免 DSH 直入） | 🧪 阶段 2.1 更新门控边界 | v2 | [on-demand-harness-install.md](./on-demand-harness-install.md) | `src/client/ArkmeDshEnginePanel.tsx`, `src/client/desktop-engine-store.ts`, `src/client/screenshot-ask-dsh.ts`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeNotificationCenter.tsx`, `src/client/ArkmeUnifiedMarketPage.tsx`, `src/extensions/cloud-market-client.ts`, `src/standalone-core.ts`, `src/services/sharp-loader.ts` | 2026-12-01 21:23 |
 
 - 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
 
