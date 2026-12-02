@@ -266,6 +266,12 @@ export class ArkmeConversationMemoryCache {
     this.appliedTimelineDeltas.delete(conversationKey)
   }
 
+  forgetTimelinesMatching(predicate: (conversationKey: string) => boolean): void {
+    for (const key of [...this.timelines.keys()]) {
+      if (predicate(key)) this.forgetTimeline(key)
+    }
+  }
+
   clear(): void {
     this.timelines.clear()
     this.timelineBytes.clear()

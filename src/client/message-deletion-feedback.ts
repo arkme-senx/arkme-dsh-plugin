@@ -66,7 +66,7 @@ function visualCopy(source: HTMLElement, win: Window): HTMLElement {
 export interface MessageDeletionMotion { afterRemoval(): void; cancel(): void }
 
 /** Capture before React removes facts; animate the visual copies and surviving rows after commit. */
-export function captureMessageDeletion(viewport: HTMLElement, shouldDelete: (item: { itemUid: string; recordVersion?: number }) => boolean, style: 'shatter' | 'lift' = 'shatter'): MessageDeletionMotion {
+export function captureMessageDeletion(viewport: HTMLElement, shouldDelete: (item: { itemUid: string; recordVersion?: number }) => boolean, style: 'shatter' | 'lift' | 'archive' = 'shatter'): MessageDeletionMotion {
   const doc = viewport.ownerDocument, win = doc.defaultView!
   const bounds = viewport.getBoundingClientRect()
   const rows = [...viewport.querySelectorAll<HTMLElement>(ROW)]
@@ -105,7 +105,7 @@ export function captureMessageDeletion(viewport: HTMLElement, shouldDelete: (ite
       if (remainingFragments < 1 || remainingNodes < nodes) return
       // Bound work even for 100 selections, long Markdown, or many media cards.
       const budget = Math.min(24, Math.floor(remainingFragments / (targets.length - rowIndex)), Math.floor(remainingNodes / nodes))
-      const columns = style === 'lift' || reduced || budget < 4 ? 1 : Math.min(6, Math.max(2, Math.round(box.width / 70)), Math.floor(budget / 2))
+      const columns = style !== 'shatter' || reduced || budget < 4 ? 1 : Math.min(6, Math.max(2, Math.round(box.width / 70)), Math.floor(budget / 2))
       const lines = columns === 1 ? 1 : Math.max(2, Math.min(4, Math.round(box.height / 32), Math.floor(budget / columns)))
       const template = visualCopy(bubble, win)
       Object.assign(template.style, { position: 'absolute', left: '0', top: '0', margin: '0', width: `${box.width}px`, height: `${box.height}px`, maxWidth: 'none', boxSizing: 'border-box', opacity: '1', transform: 'none' })
@@ -136,12 +136,17 @@ export function captureMessageDeletion(viewport: HTMLElement, shouldDelete: (ite
       started = true; scrollTop = viewport.scrollTop
       if (!viewport.isConnected || typeof layer.animate !== 'function') { cancel(); return }
       for (const part of parts) {
+        const endTransform = style === 'lift'
+          ? 'translateY(-20px)'
+          : style === 'archive'
+            ? 'translate(24px, -14px) scale(.96)'
+            : `translate(${part.x}px, ${part.y}px) rotate(${part.angle}deg) scale(.88)`
         animations.push(part.element.animate(reduced ? [{ opacity: 1 }, { opacity: 0 }] : [
           { opacity: 1, transform: 'translate(0, 0) rotate(0deg) scale(1)' },
           { opacity: .95, offset: .4 },
           { opacity: .6, offset: .7 },
-          { opacity: 0, transform: style === 'lift' ? 'translateY(-20px)' : `translate(${part.x}px, ${part.y}px) rotate(${part.angle}deg) scale(.88)` },
-        ], { duration: reduced ? 110 : 360, delay: reduced ? 0 : part.delay, easing: 'cubic-bezier(.2,.65,.35,1)', fill: 'both' }))
+          { opacity: 0, transform: endTransform },
+        ], { duration: reduced ? 110 : style === 'archive' ? 280 : 360, delay: reduced ? 0 : style === 'archive' ? 0 : part.delay, easing: 'cubic-bezier(.2,.65,.35,1)', fill: 'both' }))
       }
       if (!reduced) for (const row of viewport.querySelectorAll<HTMLElement>(ROW)) {
         const old = before.get(row.dataset.arkmeConversationRow!), now = row.getBoundingClientRect()

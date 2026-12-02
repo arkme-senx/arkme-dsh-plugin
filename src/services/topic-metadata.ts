@@ -13,12 +13,14 @@ export async function readTopicMetadata(
   session: ArkmeSessionCredentials,
   topicUid: string,
   signal?: AbortSignal,
+  options?: { bypassCache?: boolean },
 ): Promise<TopicMetadata> {
   const data = await runtime.authenticatedPost<Record<string, unknown>>(
     '/api/v1/topics/display/metadata',
     { topic_uid: topicUid },
     session,
     signal,
+    ...(options?.bypassCache ? [{ bypassCache: true, cacheMs: 0, lane: 'interactive-read' as const }] : []),
   )
   const core = objectValue(data.topic_core)
   const topicKind = typeof core.kind === 'number' ? core.kind : 0
