@@ -336,6 +336,27 @@ export interface RecordMiniAppActivitySummaryInput {
   flushImmediately?: boolean
 }
 
+export interface RecordMiniAppStandaloneEventInput {
+  extensionId: string
+  targetName?: string
+  sessionId?: string
+  launchSource?: string
+  actionKey?: string
+  kind: string
+  summary?: string
+  durationMs?: number
+  occurredAt?: number
+  metrics?: Readonly<Record<string, unknown>>
+  metricAgg?: Readonly<Record<string, ActivityLedgerMetricAggMode>>
+  tags?: readonly string[]
+  manifestVersion?: string
+  eventSpecVersion?: number
+  origin?: ActivityLedgerOrigin
+  dedupeKey?: string
+  userId?: number
+  flushImmediately?: boolean
+}
+
 export interface RecordMusicEventInput {
   workId: string
   targetName?: string
@@ -1471,6 +1492,63 @@ export class ActivityLedgerClient {
       void this.flushActivityActions(activityId)
     }
     return enqueued
+  }
+
+  /**
+   * Records a standalone MiniApp semantic event (`mp.activity.emit` with `activity_id` omitted)
+   * directly into `user_activity_events` so discrete tool actions flow through one real-time path
+   * for both timeline and daily rollups (aligned with iOS `recordMiniAppStandaloneEvent`).
+   */
+  recordMiniAppStandaloneEvent(input: RecordMiniAppStandaloneEventInput): boolean {
+    const extensionId = cleanInlineText(input.extensionId, MAX_TARGET_ID_CHARS)
+    const kind = cleanInlineText(input.kind, MAX_KIND_CHARS).toLowerCase()
+    if (extensionId === '' || !KIND_RE.test(kind)) return false
+    const occurredAt = typeof input.occurredAt === 'number' && Number.isFinite(input.occurredAt) && input.occurredAt > 0
+      ? Math.trunc(input.occurredAt)
+      : this.now()
+    const targetName = cleanInlineText(input.targetName, MAX_TARGET_NAME_CHARS)
+    const sessionId = cleanInlineText(input.sessionId, MAX_SESSION_ID_CHARS)
+    const launchSource = cleanInlineText(input.launchSource, MAX_LAUNCH_SOURCE_CHARS)
+    const actionKey = cleanBoundedUtf8Id(input.actionKey, MAX_OPERATION_ID_CHARS)
+    const explicitDedupeKey = cleanInlineText(input.dedupeKey, MAX_DEDUPE_KEY_CHARS)
+    const dedupeKey = explicitDedupeKey || (actionKey !== '' ? cleanInlineText(`miniapp:emit:${extensionId}:${actionKey}`, MAX_DEDUPE_KEY_CHARS) : '')
+    const eventId = this.idGenerator()
+    // When no explicit dedupe/action key is provided, keep each discrete click distinct so
+    // consecutive tool actions within 30s (e.g. switching ranges) are never dropped locally.
+    const localDedupeKey = dedupeKey !== ''
+      ? dedupeKey
+      : cleanInlineText(`miniapp:emit:${extensionId}:${eventId}`, MAX_DEDUPE_KEY_CHARS)
+    return this.enqueue(
+      {
+        event_id: eventId,
+        schema_version: 2,
+        module: 'miniapp',
+        occurred_at: occurredAt,
+        domain: 'miniapp',
+        target_id: extensionId,
+        ...(targetName === '' ? {} : { target_name: targetName }),
+        ...(sessionId === '' ? {} : { session_id: sessionId }),
+        ...(launchSource === '' ? {} : { launch_source: launchSource }),
+        ...(actionKey === '' ? {} : { operation_id: actionKey }),
+        kind,
+        summary: input.summary || `${targetName || extensionId} · ${kind}`,
+        ...(input.durationMs === undefined ? {} : { duration_ms: input.durationMs }),
+        ...(input.metrics === undefined ? {} : { metrics: input.metrics }),
+        ...(input.metricAgg === undefined ? {} : { metric_agg: input.metricAgg }),
+        ...(input.tags === undefined ? {} : { tags: input.tags }),
+        origin: input.origin ?? 'user',
+        authority: 'miniapp_reported',
+        ...(input.manifestVersion === undefined ? {} : { manifest_version: input.manifestVersion }),
+        ...(input.eventSpecVersion === undefined ? {} : { event_spec_version: input.eventSpecVersion }),
+        policy_epoch: this.policy.policy_epoch,
+        ...(dedupeKey === '' ? {} : { dedupe_key: dedupeKey }),
+      },
+      {
+        ...(input.userId === undefined ? {} : { userId: input.userId }),
+        flushImmediately: input.flushImmediately !== false,
+        localDedupeKey,
+      },
+    )
   }
 
   recordMusicPlay(input: RecordMusicEventInput): boolean {
