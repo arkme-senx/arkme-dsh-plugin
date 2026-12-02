@@ -202,4 +202,122 @@ describe('ArkmeBeansDialog end-to-end checkout & exchange flows', () => {
     expect(document.body.textContent).toContain('充值成功，已增加 1,000 积分（消耗 100 即我豆）')
     expect(onChanged).toHaveBeenCalled()
   })
+
+  it('prevents double-click duplicate top-up orders and reloads product catalog on header refresh', async () => {
+    let resolveCreate: ((v: unknown) => void) | undefined
+    let createCalls = 0
+    let topupProductsCalls = 0
+    mocks.call.mockImplementation(async (op: string) => {
+      if (op === 'beans.wallet.query') {
+        return { accountScope: 'prod:11', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 0, accountVersion: 1, updatedAt: 1 }
+      }
+      if (op === 'beans.topup.products') {
+        topupProductsCalls += 1
+        return {
+          accountScope: 'prod:11',
+          unit: 'jiwo_beans',
+          beansPerCny: 10,
+          products: [{
+            productCode: 'beans_60',
+            title: '60 即我豆',
+            priceMinor: 600,
+            beanAmount: 60,
+            currency: 'CNY',
+            sortOrder: 10,
+            enabled: true,
+            paymentMethods: [{ id: 'wechat_native', provider: 'wechat', actionType: 'display_qr' }],
+          }],
+        }
+      }
+      if (op === 'beans.topup.create') {
+        createCalls += 1
+        return new Promise(resolve => { resolveCreate = resolve })
+      }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeBeansDialog accountScope="prod:11" initialMode="topup" onClose={() => {}} />)
+    })
+
+    // Header refresh while idle on topup mode must reload product catalog as well as wallet
+    const initialCatalogCalls = topupProductsCalls
+    const refreshBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === '刷新')!
+    await act(async () => { refreshBtn.click() })
+    expect(topupProductsCalls).toBe(initialCatalogCalls + 1)
+
+    // Synchronous double-click before React re-renders disabled attribute must only fire ONE beans.topup.create
+    const wxBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('微信扫码支付'))!
+    await act(async () => {
+      wxBtn.click()
+      wxBtn.click()
+    })
+    expect(createCalls).toBe(1)
+
+    await act(async () => {
+      resolveCreate?.({
+        accountScope: 'prod:11',
+        orderId: '44444444-5555-4666-8777-888888888888',
+        status: 'pending',
+        paymentProvider: 'wechat',
+        paymentMethod: 'wechat_native',
+        currency: 'CNY',
+        priceMinor: 600,
+        beanAmount: 60,
+        pollIntervalMillis: 60_000,
+        paymentAction: { type: 'display_qr', qrContent: 'weixin://wxpay/bizpayurl?pr=test' },
+      })
+    })
+    expect(document.body.textContent).toContain('我已完成支付，刷新状态')
+  })
+
+  it('prevents double-click duplicate AI points purchase and immediately broadcasts delivering debit', async () => {
+    let resolvePurchase: ((v: unknown) => void) | undefined
+    let purchaseCalls = 0
+    const onChanged = vi.fn()
+    mocks.call.mockImplementation(async (op: string) => {
+      if (op === 'beans.wallet.query') {
+        return { accountScope: 'prod:11', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 100, accountVersion: 1, updatedAt: 1 }
+      }
+      if (op === 'account.points.query') {
+        return { accountScope: 'prod:11', unit: 'ai_points', availablePoints: '0', reservedPoints: '0', grantedPoints: '0', purchasedPoints: '0', observedAt: 1, grants: [] }
+      }
+      if (op === 'beans.aiPoints.products') {
+        return {
+          accountScope: 'prod:11',
+          unit: 'jiwo_beans',
+          pointsPerBean: 10,
+          products: [{ productCode: 'ai_100', title: '100 积分', beanCost: 10, points: 100, creditNanoCny: '1000000000', sortOrder: 10, enabled: true }],
+        }
+      }
+      if (op === 'beans.aiPoints.purchase') {
+        purchaseCalls += 1
+        return new Promise(resolve => { resolvePurchase = resolve })
+      }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeBeansDialog accountScope="prod:11" initialMode="buy-ai-points" onChanged={onChanged} onClose={() => {}} />)
+    })
+
+    const exchangeBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('使用 10 即我豆充值'))!
+    await act(async () => { exchangeBtn.click() })
+    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === '确认充值')!
+    await act(async () => {
+      confirmBtn.click()
+      confirmBtn.click()
+    })
+    expect(purchaseCalls).toBe(1)
+
+    await act(async () => {
+      resolvePurchase?.({
+        accountScope: 'prod:11',
+        order: { orderId: '55555555-6666-4777-8888-999999999999', bizType: 'ai_points', productCode: 'ai_100', title: '100 积分', beanCost: 10, points: 100, creditNanoCny: '1000000000', status: 'delivering', createdAt: 2 },
+        wallet: { accountScope: 'prod:11', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 90, accountVersion: 2, updatedAt: 2 },
+      })
+    })
+    expect(document.body.textContent).toContain('AI 额度到账中')
+    expect(onChanged).toHaveBeenCalled()
+  })
 })
