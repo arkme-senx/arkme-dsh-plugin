@@ -1,6 +1,6 @@
-# 桌面端 Arko 统一市集与老 DSH 插件强隔离契约 v2
+# 桌面端 Arko 统一市集与老 DSH 插件强隔离契约 v3
 
-> 最新编辑时间：2026-12-01 20:04 (UTC-08:00)
+> 最新编辑时间：2026-12-01 21:23 (UTC-08:00)
 
 本契约记录桌面端（`arkme-dsh-plugin`）与 iOS 端对齐的「统一市集（已上架 | 我的作品）」产品口径、负向红线、老版 DSH 插件隔离边界与实测踩坑清单，供 Web / Android / HarmonyOS / 后续桌面端迭代先读后改。
 
@@ -18,6 +18,9 @@
    - `resolveMusicWorkDisplayAuthor` 必须拦截匹配 `author.user_id` 或纯数字/遗留 `用户\d{5,}` 占位名，降级为 `即我创作者`。
 5. **禁止外观设置继续内嵌老 `theme-market-panel` 标签页**：
    - `ArkmeAppearanceSettings` 已移除内嵌老主题市场标签页，改为顶部 **`前往统一市集 · 主题 →`** 按钮直达 `市集 → 已上架 → 主题`。
+6. **禁止在市集入口用 Harness 引擎下载页整页堵死**：
+   - `ArkmeSidebar` 进入 `ui.mode === 'extensions'` 时必须直达 `<ArkmeUnifiedMarketPage>`，`ArkmePersistentShell` 不因进入市集唤起本地 DSH 引擎。
+   - `standalone-core` 通过 `ArkmeCloudMarketClient` + 懒加载 `ArkmeDesktopMiniAppRuntime` 独立承载 4 类作品浏览/试听/云端管理/桌面云端小程序直开；仅在点击右上角隔离后的 **`桌面插件`**（旧版 DSH）时才于子视图内按需展示 `<ArkmeDshEnginePanel>`（顶部带 `← 返回市集`），在 `我的作品 → 小程序` 仅给非阻塞提示条引导本地未发布草稿扫描。
 
 ## 2. 关键交互口径与四类上架自动回流
 
@@ -47,6 +50,7 @@
 5. **不碰既有老 DSH 测试不变量**：`DEFAULT_MARKETPLACE_SORT` 保持 `'rating'` 供老 DSH 视图使用，统一市集小程序页独立默认 `'published_at'`；`ArkmeMarketplace` 默认行为保持兼容，仅在 `legacyDshIsolated` 下过滤 MiniApp 并隐藏多余范围切换。
 6. **「刚刚上架」高亮目标必须随普通导航与切 Tab 清除**：外部 `initialMarketplaceIntent` 新 revision 生效时须无条件 `setHighlightTarget(resolved.highlight)`（不能只在 `resolved.highlight` 存在时赋值），切去 `我的作品` 或不匹配分类时也应清空，避免残留置顶绿框。
 7. **音乐试听条 `detail` 补链失败须支持同曲重播重试**：`loadedWorkIdRef` 仅在成功设置 `audio.src` 后置位，与进行中的 `loadingWorkIdRef` 区分；失败后用户再次点播放需递增重试序号触发重新拉取 `music-works.detail`，防止同一曲目播放键卡死。
+8. **外层 `<section>` 保留 `aria-label="Arkme 市集"` 与 `standalone-core` 签名公钥对齐**：`ArkmeUnifiedMarketPage` 外层 `<section>` 需保持 `aria-label={tr('Arkme 市集')}` 兼容导航测试；`standalone-core` 内置 `ArkmeDesktopMiniAppRuntime` 必须复用共享的 `ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS` 并在 DSH 后续启动时按 `hasLocalMiniAppSession(sessionId)` 锁定已开会话防裂脑。
 
 ## 5. 跨端验收检查项
 

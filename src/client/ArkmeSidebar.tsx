@@ -1,8 +1,6 @@
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,
   recallPolicyMenuItem, recallPolicyUpdatedText } from './ArkmeConversationRecall.js'
-import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
-import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { RECALL_UNAVAILABLE_MESSAGE, type RecallPolicyEvent, type RecallSnapshotTarget } from '../conversation-recall.js'
 import type { RecalledTimelineMessage } from '../unified-chat-timeline.js'
 import { RecordingFavorites } from './RecordingFavorites.js'
@@ -1893,8 +1891,6 @@ export function ArkmeSurface({
 }: ArkmeSurfaceProps = {}) {
   const locale = useArkmeLocale()
   const displayTimeZone = useArkmeEffectiveTimeZone()
-  const desktopEngine = useDesktopDshEngine()
-  const extensionsRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
   const ui = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
   const notificationActivation = useSyncExternalStore(
     arkmeNotificationActivation.subscribe,
@@ -10286,7 +10282,7 @@ export function ArkmeSurface({
               initialQueryRevision: ui.searchTarget.revision,
             })}
           /></div>
-          : ui.mode === 'extensions' ? (extensionsRuntimeReady ? <ArkmeUnifiedMarketPage
+          : ui.mode === 'extensions' ? <ArkmeUnifiedMarketPage
             {...(currentSessionId === undefined ? {} : { currentSessionId })}
             {...(auth?.status !== 'authenticated' ? {} : { currentUserId: auth.userId })}
             {...(selfProfile?.avatarRef.trim() ? { currentUserAvatarRef: selfProfile.avatarRef.trim() } : {})}
@@ -10298,16 +10294,7 @@ export function ArkmeSurface({
             onShareResolved={extensionId => { arkmeUi.showExtensionDetail(extensionId) }}
             onShareExit={() => { arkmeUi.dismissExtensionShare() }}
             onPrivateChatOpened={activateSource}
-          /> : <ArkmeDshEnginePanel
-            context="extensions"
-            engine={desktopEngine}
-            onStart={desktopEngine.start}
-            onInstallAndStart={desktopEngine.installAndStart}
-            onCancelInstall={desktopEngine.cancelInstall}
-            onRestart={desktopEngine.restart}
-            onRepairSafeMode={desktopEngine.repairSafeMode}
-            onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
-          />)
+          />
           : ui.mode === 'voiceprint' ? <ArkmeVoiceprintSurface onBack={() => { arkmeUi.showRecordings() }} />
           : ui.mode === 'arko' && ui.arkoThreadSessionId !== undefined ? <ArkmeArkoThreadPane
             key={`${arkmeArkoSurfaceKey(auth)}:thread:${ui.arkoThreadSessionId}`}

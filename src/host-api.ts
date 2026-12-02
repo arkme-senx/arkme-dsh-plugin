@@ -51,6 +51,7 @@ import type {
 import type { ArkmeCaptchaResult } from './types.js'
 import { ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES, ARKME_WORLD_PUBLISH_MAX_IMAGES } from './types.js'
 import type { ArkmeExtensionManager } from './extensions/manager.js'
+import type { ArkmeCloudMarketClient } from './extensions/cloud-market-client.js'
 import type { ArkmeExtensionInstallTasks } from './extensions/install-tasks.js'
 import type { ArkmeOwnedExtensionInventory } from './extensions/owned-inventory.js'
 import type { ArkmeDesktopExtensionQuarantine } from './extensions/desktop-quarantine.js'
@@ -206,7 +207,7 @@ function browserUserBanSnapshot(snapshot: ArkmeUserBanOwnerSnapshot): ArkmeUserB
 async function resolveExtensionShareLinkMetadata(
   rawUrl: string,
   pageMetadata: ArkmeLinkMetadata | null,
-  extensionManager: ArkmeExtensionManager | undefined,
+  extensionManager: Pick<ArkmeExtensionManager, 'readSharedDetail'> | undefined,
   signal?: AbortSignal,
 ): Promise<ArkmeLinkMetadata | null> {
   const shareRef = arkmeExtensionShareRefFromLink(rawUrl)
@@ -234,7 +235,7 @@ async function resolveArkmeLinkMetadata(
   service: ArkmeService,
   url: string,
   options: { signal?: AbortSignal },
-  extensionManager?: ArkmeExtensionManager,
+  extensionManager?: Pick<ArkmeExtensionManager, 'readSharedDetail'>,
 ): Promise<ArkmeLinkMetadata | null> {
   const pageMetadata = await service.resolveLinkMetadata(url, options)
   return await resolveExtensionShareLinkMetadata(url, pageMetadata, extensionManager, options.signal)
@@ -964,6 +965,7 @@ export interface ArkmeHostApiOptions {
     'status' | 'check' | 'acknowledge' | 'install' | 'installStatus'
   >
   extensionManager?: () => ArkmeExtensionManager | undefined
+  cloudMarketClient?: () => ArkmeCloudMarketClient | undefined
   extensionInstallTasks?: () => ArkmeExtensionInstallTasks | undefined
   ownedExtensionInventory?: () => ArkmeOwnedExtensionInventory | undefined
   extensionRuntime?: ArkmeExtensionRuntimeInvoker
@@ -974,7 +976,7 @@ export interface ArkmeHostApiOptions {
   openApiMcpController?: Pick<ManagedOpenApiMcpController, 'status' | 'retry'>
   teamService?: TeamServicePort
   teamCodex?: TeamCodexService
-  miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime
+  miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime | (() => ArkmeDesktopMiniAppRuntime | undefined)
 }
 
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {
@@ -1170,11 +1172,16 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         return
       }
 
-      if (request.operation.startsWith('miniapps.desktop.') && isLoopback(req.socket.remoteAddress) && options.miniAppDesktopRuntime) {
+      const activeMiniAppDesktopRuntime = request.operation.startsWith('miniapps.desktop.')
+        ? (typeof options.miniAppDesktopRuntime === 'function'
+          ? options.miniAppDesktopRuntime()
+          : options.miniAppDesktopRuntime)
+        : undefined
+      if (activeMiniAppDesktopRuntime && isLoopback(req.socket.remoteAddress)) {
         const rawAncestor = req.headers['x-arkme-frame-ancestor-origin']
         const ancestorHeader = Array.isArray(rawAncestor) ? rawAncestor[0] : rawAncestor
         if (typeof ancestorHeader === 'string' && ancestorHeader.trim() !== '') {
-          options.miniAppDesktopRuntime.registerAllowedFrameAncestor(ancestorHeader)
+          activeMiniAppDesktopRuntime.registerAllowedFrameAncestor(ancestorHeader)
         }
       }
 
@@ -1195,8 +1202,9 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         options.accountSessions?.(),
         options.teamCodex,
         options.migrationManager,
-        options.miniAppDesktopRuntime,
+        activeMiniAppDesktopRuntime,
         options.extensionRuntime,
+        options.cloudMarketClient?.(),
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1256,7 +1264,10 @@ export async function dispatchArkmeHostOperation(
   migrationManager?: AppMigrationManager,
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime,
   extensionRuntime?: ArkmeExtensionRuntimeInvoker,
+  cloudMarketClient?: ArkmeCloudMarketClient,
 ): Promise<unknown> {
+  const marketReader = (): ArkmeExtensionManager | ArkmeCloudMarketClient =>
+    extensionManager ?? cloudMarketClient ?? requireExtensionManager(undefined)
   if (operation.startsWith('device.lock.') && Object.keys(params).length !== 0) throw new ArkmePluginError('invalid-params', '锁定操作不接受验证结果或额外参数', false, 400)
   if (operation === 'explore.settings') return service.exploreSettings(params.module, requestSignal, {part:params.part,expectedAccountScope:params.expectedAccountScope})
   if (operation === 'explore.settings.save') return service.saveExploreSettings(params, requestSignal)
@@ -1316,13 +1327,13 @@ export async function dispatchArkmeHostOperation(
     case 'chat.sync.retry': return await service.retryMessageSync(requestSignal)
     case 'chat.realtime.state': return service.chatRealtimeState()
     case 'link.metadata': return await resolveArkmeLinkMetadata(
-      service, stringParam(params, 'url'), requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager,
+      service, stringParam(params, 'url'), requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager ?? cloudMarketClient,
     )
     case 'share.preview': return await service.resolveSharePreview(stringParam(params, 'url'), requestSignal)
     case 'source.link-metadata.resolve': {
       const url = stringParam(params, 'url')
       return await resolveArkmeLinkMetadata(
-        service, url, requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager,
+        service, url, requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager ?? cloudMarketClient,
       ) ?? arkmeRequiredLinkMetadataFallback(url)
     }
     case 'plugin.update.status': return await requireUpdateManager(updateManager).status()
@@ -3886,7 +3897,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       if (ownerUserId !== 0 && (!Number.isSafeInteger(ownerUserId) || ownerUserId < 0)) {
         throw new ArkmePluginError('extension-catalog-owner-invalid', '市集作者筛选参数无效', false, 400)
       }
-      return await enrichExtensionPageAuthors(service, await requireExtensionManager(extensionManager).searchCatalog({
+      const catalogQuery = {
         query: stringParam(params, 'query'),
         cursor: stringParam(params, 'cursor'),
         limit: numberParam(params, 'limit', 20),
@@ -3895,26 +3906,40 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(stringParam(params, 'excludeExtensionId').trim() === '' ? {} : {
           excludeExtensionId: stringParam(params, 'excludeExtensionId').trim(),
         }),
-      }))
+      }
+      const reader = marketReader()
+      return await enrichExtensionPageAuthors(
+        service,
+        await (requestSignal === undefined ? reader.searchCatalog(catalogQuery) : reader.searchCatalog(catalogQuery, requestSignal)),
+      )
     }
-    case 'extensions.classification.tree': return await requireExtensionManager(extensionManager).classificationTree(
-      numberParam(params, 'limit', 30),
-    )
+    case 'extensions.classification.tree': {
+      const limit = numberParam(params, 'limit', 30)
+      const reader = marketReader()
+      return await (requestSignal === undefined ? reader.classificationTree(limit) : reader.classificationTree(limit, requestSignal))
+    }
     case 'extensions.classification.items': {
       const sort = extensionCatalogSortParam(params)
-      return await enrichExtensionPageAuthors(service, await requireExtensionManager(extensionManager).classificationItems({
+      const classQuery = {
         categoryId: stringParam(params, 'categoryId'),
         query: stringParam(params, 'query'),
         cursor: stringParam(params, 'cursor'),
         limit: numberParam(params, 'limit', 20),
         ...(sort === undefined ? {} : { sort }),
-      }))
+      }
+      const reader = marketReader()
+      return await enrichExtensionPageAuthors(
+        service,
+        await (requestSignal === undefined ? reader.classificationItems(classQuery) : reader.classificationItems(classQuery, requestSignal)),
+      )
     }
     case 'extensions.catalog.detail': {
-      const item = await requireExtensionManager(extensionManager).inspect(stringParam(params, 'extensionId'))
+      const extensionId = stringParam(params, 'extensionId')
+      const reader = marketReader()
+      const item = await (requestSignal === undefined ? reader.inspect(extensionId) : reader.inspect(extensionId, requestSignal))
       return (await enrichExtensionAuthors(service, [item]))[0]
     }
-    case 'extensions.audit.check': return await requireExtensionManager(extensionManager).auditExtension({
+    case 'extensions.audit.check': return await marketReader().auditExtension({
       extensionId: stringParam(params, 'extensionId'),
       trigger: 'market_detail',
     })
@@ -3932,10 +3957,13 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'parentReviewRef') === '' ? {} : { parentReviewRef: stringParam(params, 'parentReviewRef') }),
       clientMutationId: stringParam(params, 'clientMutationId'),
     })
-    case 'extensions.my-list': return await enrichExtensionPageAuthors(
-      service,
-      await requireExtensionManager(extensionManager).myList(),
-    )
+    case 'extensions.my-list': {
+      const reader = marketReader()
+      return await enrichExtensionPageAuthors(
+        service,
+        await (requestSignal === undefined ? reader.myList() : reader.myList(requestSignal)),
+      )
+    }
     case 'miniapps.desktop.latest': {
       return miniAppDesktopRuntime?.getLatestSession() ?? null
     }
@@ -4092,22 +4120,28 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(rawDuration === undefined ? {} : { durationMs: rawDuration }),
       })
     }
-    case 'extensions.metadata.update': return await requireExtensionManager(extensionManager).updateMetadata({
+    case 'extensions.metadata.update': return await marketReader().updateMetadata({
       extensionId: stringParam(params, 'extensionId'),
       name: stringParam(params, 'name'),
       description: stringParam(params, 'description'),
       visibility: extensionEditableVisibilityParam(params),
       clientMutationId: stringParam(params, 'clientMutationId'),
     })
-	case 'extensions.share.rotate': return await requireExtensionManager(extensionManager).rotateShareLink({
+	case 'extensions.share.rotate': return await marketReader().rotateShareLink({
 		extensionId: stringParam(params, 'extensionId'),
 		clientMutationId: stringParam(params, 'clientMutationId'),
 	})
-	case 'extensions.share.detail': return await requireExtensionManager(extensionManager).readSharedDetail(
-		stringParam(params, 'shareRef'),
-	)
+	case 'extensions.share.detail': {
+		const shareRef = stringParam(params, 'shareRef')
+		const reader = marketReader()
+		return await (requestSignal === undefined ? reader.readSharedDetail(shareRef) : reader.readSharedDetail(shareRef, requestSignal))
+	}
 	case 'extensions.share.resolve': {
-		const item = await requireExtensionManager(extensionManager).resolveSharedCatalogDetail(stringParam(params, 'shareRef'))
+		const shareRef = stringParam(params, 'shareRef')
+		const reader = marketReader()
+		const item = await (requestSignal === undefined
+			? reader.resolveSharedCatalogDetail(shareRef)
+			: reader.resolveSharedCatalogDetail(shareRef, requestSignal))
 		return (await enrichExtensionAuthors(service, [item]))[0]
 	}
     case 'extensions.delete': return await requireOwnedExtensionInventory(ownedExtensionInventory).delete({
@@ -4127,9 +4161,20 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'extensions.publish.list': return await requireExtensionManager(extensionManager).publishSessions(numberParam(params, 'limit', 20), numberParam(params, 'offset', 0), requestSignal)
     case 'extensions.publish.status': return await requireExtensionManager(extensionManager).publishStatus(stringParam(params, 'publishSessionId'), requestSignal)
     case 'extensions.publish.resume': return await requireExtensionManager(extensionManager).resumePublish(stringParam(params, 'publishSessionId'), requestSignal)
-    case 'extensions.mine.list': return await requireOwnedExtensionInventory(ownedExtensionInventory).list({
-      ...(stringParam(params, 'currentSessionId').trim() === '' ? {} : { currentSessionId: stringParam(params, 'currentSessionId').trim() }),
-    })
+    case 'extensions.mine.list': {
+      if (ownedExtensionInventory !== undefined) {
+        return await ownedExtensionInventory.list({
+          ...(stringParam(params, 'currentSessionId').trim() === '' ? {} : { currentSessionId: stringParam(params, 'currentSessionId').trim() }),
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+      }
+      if (cloudMarketClient !== undefined) {
+        return await cloudMarketClient.listOwnedCloud(requestSignal)
+      }
+      return await requireOwnedExtensionInventory(ownedExtensionInventory).list({
+        ...(stringParam(params, 'currentSessionId').trim() === '' ? {} : { currentSessionId: stringParam(params, 'currentSessionId').trim() }),
+      })
+    }
     case 'extensions.mine.publish': return await requireOwnedExtensionInventory(ownedExtensionInventory).publish({
       ownedRef: stringParam(params, 'ownedRef'),
       name: stringParam(params, 'name'),
