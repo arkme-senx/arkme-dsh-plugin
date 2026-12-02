@@ -194,7 +194,10 @@ export function ArkmeAccountUsageDetails(props: UsageDetailsProps) {
       key={`${props.accountScope}:${beansDialogMode}`}
       accountScope={props.accountScope}
       initialMode={beansDialogMode}
-      onClose={() => setBeansDialogMode(undefined)}
+      onClose={() => {
+        setBeansDialogMode(undefined)
+        onCreditsChanged()
+      }}
       onChanged={onCreditsChanged}
     />}
   </>

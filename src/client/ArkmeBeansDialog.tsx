@@ -42,11 +42,86 @@ interface ArkmeBeansDialogProps {
   onChanged?(): void
 }
 
+const POST_EXPIRY_GRACE_MILLIS = 30_000
+const MAX_POST_EXPIRY_POLLS = 3
+
+interface UnsettledTopupEntry {
+  order: ArkmeBeansTopupOrder
+  productCode?: string | undefined
+  walletVersionBeforeTopup?: number | undefined
+}
+
+interface UnsettledSessionOrders {
+  topup?: UnsettledTopupEntry | undefined
+  spend?: ArkmeBeansSpendOrder | undefined
+}
+
+interface ObservedBalancesSnapshot {
+  availableBeans?: number | undefined
+  accountVersion?: number | undefined
+  availablePoints?: string | undefined
+}
+
+const sessionUnsettledOrders = new Map<string, UnsettledSessionOrders>()
+const lastObservedBalancesByScope = new Map<string, ObservedBalancesSnapshot>()
+
+/** Test helper to isolate module-level unsettled-order & balance memory across cases. */
+export function resetArkmeBeansSessionStateForTest(): void {
+  sessionUnsettledOrders.clear()
+  lastObservedBalancesByScope.clear()
+}
+
+function getUnsettledTopup(scope: string): UnsettledTopupEntry | undefined {
+  const entry = sessionUnsettledOrders.get(scope)?.topup
+  if (!entry) return undefined
+  if (entry.order.status !== 'pending') return undefined
+  if (entry.order.expiresAtMillis !== undefined && Date.now() > entry.order.expiresAtMillis + POST_EXPIRY_GRACE_MILLIS) {
+    return undefined
+  }
+  return entry
+}
+
+function getUnsettledSpend(scope: string): ArkmeBeansSpendOrder | undefined {
+  const spend = sessionUnsettledOrders.get(scope)?.spend
+  if (!spend || spend.status !== 'delivering') return undefined
+  return spend
+}
+
+function errorUpstreamStatusOf(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null || !('body' in error)) return undefined
+  const body = (error as { body?: unknown }).body
+  if (typeof body === 'object' && body !== null && 'upstreamStatus' in body && typeof (body as { upstreamStatus?: unknown }).upstreamStatus === 'number') {
+    return (body as { upstreamStatus: number }).upstreamStatus
+  }
+  return undefined
+}
+
 function errorMessage(error: unknown): string {
   const code = errorCodeOf(error)
   switch (code) {
+    case 'beans-rate-limited':
+      return tr('请求过于频繁，请稍候再试')
+    case 'arkme-http-error':
+      return errorUpstreamStatusOf(error) === 429
+        ? tr('请求过于频繁，请稍候再试')
+        : tr('服务暂时异常，请稍后重试')
+    case 'login-expired':
+    case 'auth-http-401':
+      return tr('登录已失效，请重新登录即我后再试。')
+    case 'login-required':
+      return tr('请先登录即我后再试')
+    case 'auth-http-403':
+    case 'account-unavailable':
+      return tr('当前账号暂不可用，请检查账号状态后重试')
+    case 'login-context-changed':
+    case 'beans-account-changed':
+      return tr('账号已切换，请重新读取即我豆余额')
     case 'beans-contract-invalid':
     case 'arkme-response-invalid':
+    case 'local-response-invalid':
+    case 'internal-error':
+    case 'origin-required':
+    case 'arkme-request-aborted':
     case 'beans_unavailable':
     case 'purchase_unavailable':
       return tr('服务暂时异常，请稍后重试')
@@ -74,14 +149,15 @@ function errorMessage(error: unknown): string {
       return tr('支付结果确认中，请稍候')
     case 'order_processing':
       return tr('订单正在处理中，请稍候重试')
-    case 'beans-account-changed':
-      return tr('账号已切换，请重新读取即我豆余额')
     default:
       break
   }
   if (error instanceof Error) {
     const msg = error.message.trim()
-    if (msg !== '' && !/^(TypeError|SyntaxError|NetworkError|AbortError|Failed to fetch|Load failed|HTTP \d+|即我豆接口字段)/i.test(msg)) {
+    const isTechnical = /^(TypeError|SyntaxError|NetworkError|AbortError|Failed to fetch|Load failed|HTTP \d+|Arkme\s+服务|即我豆接口字段)/i.test(msg)
+      || /\bHTTP\s+\d{3}\b/i.test(msg)
+    const hasChineseOnNonZhLocale = !arkmeIntlLocale().startsWith('zh') && /[\u4e00-\u9fff]/.test(msg)
+    if (msg !== '' && !isTechnical && !hasChineseOnNonZhLocale) {
       return msg
     }
   }
@@ -158,9 +234,12 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
 
   const [returnToBuyAfterTopup, setReturnToBuyAfterTopup] = useState(false)
   const [wallet, setWallet] = useState<ArkmeBeansWallet>()
+  const walletRef = useRef<ArkmeBeansWallet | undefined>(undefined)
+  walletRef.current = wallet
   const [walletLoading, setWalletLoading] = useState(false)
   const [walletError, setWalletError] = useState('')
   const [points, setPoints] = useState<ArkmeAiPointsAccount>()
+  const [pointsError, setPointsError] = useState('')
 
   // Top-up state
   const [topupProducts, setTopupProducts] = useState<ArkmeBeansTopupProduct[]>([])
@@ -170,17 +249,26 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   const [selectedTopupCode, setSelectedTopupCode] = useState<string>()
   const [creatingMethod, setCreatingMethod] = useState<ArkmeBillingPaymentMethod>()
   const creatingTopupRef = useRef(false)
-  const [activeTopupOrder, setActiveTopupOrder] = useState<ArkmeBeansTopupOrder>()
+  const [activeTopupOrder, setActiveTopupOrder] = useState<ArkmeBeansTopupOrder | undefined>(() =>
+    getUnsettledTopup(props.accountScope)?.order,
+  )
   const activeTopupOrderIdRef = useRef<string | undefined>(undefined)
   activeTopupOrderIdRef.current = activeTopupOrder?.orderId
   const [topupStatusError, setTopupStatusError] = useState('')
   const [checkingTopupStatus, setCheckingTopupStatus] = useState(false)
   const checkingTopupStatusRef = useRef(false)
   const [topupFallbackExpired, setTopupFallbackExpired] = useState(false)
+  const [topupPollRestartSeq, setTopupPollRestartSeq] = useState(0)
   const [nowMillis, setNowMillis] = useState(() => Date.now())
   const topupClientIdRef = useRef<{ key: string; id: string } | null>(null)
   const regeneratedFromOrderIdRef = useRef<string | undefined>(undefined)
-  const activeTopupProductCodeRef = useRef<string | undefined>(undefined)
+  const activeTopupProductCodeRef = useRef<string | undefined>(
+    getUnsettledTopup(props.accountScope)?.productCode,
+  )
+  const walletVersionBeforeTopupRef = useRef<number | undefined>(
+    getUnsettledTopup(props.accountScope)?.walletVersionBeforeTopup,
+  )
+  const hadOrderActivityRef = useRef(Boolean(getUnsettledTopup(props.accountScope) || getUnsettledSpend(props.accountScope)))
   const settledTopupOrdersRef = useRef<Set<string>>(new Set())
   const settledSpendOrdersRef = useRef<Set<string>>(new Set())
   const pendingDeficitRef = useRef(0)
@@ -195,10 +283,16 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   const [aiProductsError, setAiProductsError] = useState('')
   const [selectedAiCode, setSelectedAiCode] = useState<string>()
   const [confirmingAiCode, setConfirmingAiCode] = useState<string>()
+  const confirmingAiCodeRef = useRef<string | undefined>(undefined)
+  confirmingAiCodeRef.current = confirmingAiCode
+  const confirmPrimaryBtnRef = useRef<HTMLButtonElement | null>(null)
+  const checkoutCardRef = useRef<HTMLDivElement | null>(null)
   const [buyingAi, setBuyingAi] = useState(false)
   const buyingAiRef = useRef(false)
   const [buyAiError, setBuyAiError] = useState('')
-  const [spendOrder, setSpendOrder] = useState<ArkmeBeansSpendOrder>()
+  const [spendOrder, setSpendOrder] = useState<ArkmeBeansSpendOrder | undefined>(() =>
+    getUnsettledSpend(props.accountScope),
+  )
   const spendOrderIdRef = useRef<string | undefined>(undefined)
   spendOrderIdRef.current = spendOrder?.orderId
   const [spendPollTimedOut, setSpendPollTimedOut] = useState(false)
@@ -227,7 +321,13 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   onChangedRef.current = props.onChanged
   const onCloseRef = useRef(props.onClose)
   onCloseRef.current = props.onClose
-  const stableClose = useCallback(() => onCloseRef.current(), [])
+  const stableClose = useCallback(() => {
+    if (confirmingAiCodeRef.current !== undefined) {
+      setConfirmingAiCode(undefined)
+      return
+    }
+    onCloseRef.current()
+  }, [])
   useModalLayer(dialogRef, true, stableClose)
 
   const notifyBalancesMutated = useCallback(() => {
@@ -239,6 +339,53 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       window.dispatchEvent(new CustomEvent(ARKME_BEANS_CHANGED_EVENT, { detail: { accountScope: props.accountScope } }))
     }
   }, [props.accountScope])
+  const notifyBalancesMutatedRef = useRef(notifyBalancesMutated)
+  notifyBalancesMutatedRef.current = notifyBalancesMutated
+
+  // Persist unsettled topup / spend orders in session memory so closing & reopening resumes tracking
+  useEffect(() => {
+    const prev = sessionUnsettledOrders.get(props.accountScope) ?? {}
+    if (activeTopupOrder?.status === 'pending') {
+      sessionUnsettledOrders.set(props.accountScope, {
+        ...prev,
+        topup: {
+          order: activeTopupOrder,
+          productCode: activeTopupProductCodeRef.current,
+          walletVersionBeforeTopup: walletVersionBeforeTopupRef.current,
+        },
+      })
+    } else if (prev.topup) {
+      const next: UnsettledSessionOrders = { ...prev }
+      delete next.topup
+      if (next.spend) sessionUnsettledOrders.set(props.accountScope, next)
+      else sessionUnsettledOrders.delete(props.accountScope)
+    }
+  }, [props.accountScope, activeTopupOrder])
+
+  useEffect(() => {
+    const prev = sessionUnsettledOrders.get(props.accountScope) ?? {}
+    if (spendOrder?.status === 'delivering') {
+      sessionUnsettledOrders.set(props.accountScope, { ...prev, spend: spendOrder })
+    } else if (prev.spend) {
+      const next: UnsettledSessionOrders = { ...prev }
+      delete next.spend
+      if (next.topup) sessionUnsettledOrders.set(props.accountScope, next)
+      else sessionUnsettledOrders.delete(props.accountScope)
+    }
+  }, [props.accountScope, spendOrder])
+
+  // Move focus cleanly into confirmation & checkout views when they appear
+  useEffect(() => {
+    if (confirmingAiCode !== undefined) {
+      confirmPrimaryBtnRef.current?.focus()
+    }
+  }, [confirmingAiCode])
+
+  useEffect(() => {
+    if (activeTopupOrder?.orderId) {
+      checkoutCardRef.current?.focus()
+    }
+  }, [activeTopupOrder?.orderId])
 
   // Open modal and restore previous focus on unmount
   useEffect(() => {
@@ -256,6 +403,9 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       ledgerRequestAbortRef.current?.abort()
       topupCatalogAbortRef.current?.abort()
       aiCatalogAbortRef.current?.abort()
+      if (hadOrderActivityRef.current) {
+        notifyBalancesMutatedRef.current()
+      }
       if (dialog?.open) dialog.close()
       if (previousFocus && previousFocus.isConnected) {
         previousFocus.focus()
@@ -264,55 +414,75 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   }, [])
 
   // Reset transient checkout state and abort in-flight mutations if accountScope changes
+  const prevAccountScopeRef = useRef(props.accountScope)
   useEffect(() => {
     opScopeAbortRef.current?.abort()
     opScopeAbortRef.current = new AbortController()
-    balancesAbortRef.current?.abort()
-    ledgerRequestAbortRef.current?.abort()
-    topupCatalogAbortRef.current?.abort()
-    aiCatalogAbortRef.current?.abort()
-    regeneratedFromOrderIdRef.current = undefined
-    setWallet(undefined)
-    setWalletLoading(false)
-    setPoints(undefined)
-    setWalletError('')
-    setReturnToBuyAfterTopup(false)
-    pendingDeficitRef.current = 0
-    setActiveTopupOrder(undefined)
-    activeTopupProductCodeRef.current = undefined
-    settledTopupOrdersRef.current.clear()
-    settledSpendOrdersRef.current.clear()
-    setCreatingMethod(undefined)
-    creatingTopupRef.current = false
-    setCheckingTopupStatus(false)
-    checkingTopupStatusRef.current = false
-    setTopupFallbackExpired(false)
-    setCheckingSpendStatus(false)
-    checkingSpendStatusRef.current = false
-    setConfirmingAiCode(undefined)
-    setSpendOrder(undefined)
-    setBuyingAi(false)
-    buyingAiRef.current = false
-    setSpendPollTimedOut(false)
-    setSpendPollError('')
-    topupClientIdRef.current = null
-    buyClientIdRef.current = null
-    setTopupCatalogError('')
-    setTopupCreateError('')
-    setBuyAiError('')
-    setTopupStatusError('')
-    setLedgerItems([])
-    setLedgerNextBefore(0)
-    setLedgerHasMore(false)
-    setLedgerLoading(false)
-    setLedgerError('')
-    setLedgerMoreError('')
+    const scopeChanged = prevAccountScopeRef.current !== props.accountScope
+    prevAccountScopeRef.current = props.accountScope
+    if (scopeChanged) {
+      balancesAbortRef.current?.abort()
+      ledgerRequestAbortRef.current?.abort()
+      topupCatalogAbortRef.current?.abort()
+      aiCatalogAbortRef.current?.abort()
+      regeneratedFromOrderIdRef.current = undefined
+      walletVersionBeforeTopupRef.current = undefined
+      hadOrderActivityRef.current = false
+      setWallet(undefined)
+      setWalletLoading(false)
+      setPoints(undefined)
+      setWalletError('')
+      setPointsError('')
+      setTopupProducts([])
+      setTopupLoading(false)
+      setSelectedTopupCode(undefined)
+      setAiProducts([])
+      setAiProductsLoading(false)
+      setAiProductsError('')
+      setSelectedAiCode(undefined)
+      setReturnToBuyAfterTopup(false)
+      pendingDeficitRef.current = 0
+      const restoredTopup = getUnsettledTopup(props.accountScope)
+      const restoredSpend = getUnsettledSpend(props.accountScope)
+      hadOrderActivityRef.current = Boolean(restoredTopup || restoredSpend)
+      setActiveTopupOrder(restoredTopup?.order)
+      activeTopupProductCodeRef.current = restoredTopup?.productCode
+      walletVersionBeforeTopupRef.current = restoredTopup?.walletVersionBeforeTopup
+      settledTopupOrdersRef.current.clear()
+      settledSpendOrdersRef.current.clear()
+      setCreatingMethod(undefined)
+      creatingTopupRef.current = false
+      setCheckingTopupStatus(false)
+      checkingTopupStatusRef.current = false
+      setTopupFallbackExpired(false)
+      setTopupPollRestartSeq(0)
+      setCheckingSpendStatus(false)
+      checkingSpendStatusRef.current = false
+      setConfirmingAiCode(undefined)
+      setSpendOrder(restoredSpend)
+      setBuyingAi(false)
+      buyingAiRef.current = false
+      setSpendPollTimedOut(false)
+      setSpendPollError('')
+      topupClientIdRef.current = null
+      buyClientIdRef.current = null
+      setTopupCatalogError('')
+      setTopupCreateError('')
+      setBuyAiError('')
+      setTopupStatusError('')
+      setLedgerItems([])
+      setLedgerNextBefore(0)
+      setLedgerHasMore(false)
+      setLedgerLoading(false)
+      setLedgerError('')
+      setLedgerMoreError('')
+    }
     return () => {
       opScopeAbortRef.current?.abort()
     }
   }, [props.accountScope])
 
-  const loadBalances = useCallback(async (externalSignal?: AbortSignal) => {
+  const loadBalances = useCallback(async (externalSignal?: AbortSignal, options?: { broadcastOnSuccess?: boolean }) => {
     if (externalSignal?.aborted) return
     balancesAbortRef.current?.abort()
     const controller = new AbortController()
@@ -322,18 +492,47 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     const gen = ++loadBalancesGenRef.current
     setWalletLoading(true)
     setWalletError('')
+    setPointsError('')
     try {
-      const [w, p] = await Promise.all([
+      const [walletOutcome, pointsOutcome] = await Promise.allSettled([
         callArkme<ArkmeBeansWallet>('beans.wallet.query', { expectedAccountScope: props.accountScope }, controller.signal),
         isAiQuotaScene
-          ? callArkme<ArkmeAiPointsAccount>('account.points.query', { expectedAccountScope: props.accountScope }, controller.signal).catch(() => undefined)
+          ? callArkme<ArkmeAiPointsAccount>('account.points.query', { expectedAccountScope: props.accountScope }, controller.signal)
           : Promise.resolve(undefined),
       ])
       if (controller.signal.aborted || gen !== loadBalancesGenRef.current) return
-      setWallet(w)
-      if (p) setPoints(p)
-    } catch (error) {
-      if (!controller.signal.aborted && gen === loadBalancesGenRef.current) setWalletError(errorMessage(error))
+      let nextWallet: ArkmeBeansWallet | undefined
+      let nextPoints: ArkmeAiPointsAccount | undefined
+      if (walletOutcome.status === 'fulfilled') {
+        nextWallet = walletOutcome.value
+        setWallet(nextWallet)
+      } else {
+        setWalletError(errorMessage(walletOutcome.reason))
+      }
+      if (pointsOutcome.status === 'fulfilled') {
+        if (pointsOutcome.value) {
+          nextPoints = pointsOutcome.value
+          setPoints(nextPoints)
+        }
+      } else if (isAiQuotaScene) {
+        setPointsError(errorMessage(pointsOutcome.reason))
+      }
+      if (nextWallet || nextPoints) {
+        const prev = lastObservedBalancesByScope.get(props.accountScope)
+        const nextSnapshot: ObservedBalancesSnapshot = {
+          availableBeans: nextWallet?.availableBeans ?? prev?.availableBeans,
+          accountVersion: nextWallet?.accountVersion ?? prev?.accountVersion,
+          availablePoints: nextPoints?.availablePoints ?? prev?.availablePoints,
+        }
+        const changed = prev !== undefined && (
+          (nextWallet !== undefined && prev.availableBeans !== undefined && (prev.availableBeans !== nextWallet.availableBeans || prev.accountVersion !== nextWallet.accountVersion))
+          || (nextPoints !== undefined && prev.availablePoints !== undefined && prev.availablePoints !== nextPoints.availablePoints)
+        )
+        lastObservedBalancesByScope.set(props.accountScope, nextSnapshot)
+        if (options?.broadcastOnSuccess || changed) {
+          notifyBalancesMutatedRef.current()
+        }
+      }
     } finally {
       externalSignal?.removeEventListener('abort', onExternalAbort)
       if (!controller.signal.aborted && gen === loadBalancesGenRef.current) setWalletLoading(false)
@@ -456,7 +655,13 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   const applyPaidTopupOptimistic = useCallback((orderId: string, beanAmount: number) => {
     if (settledTopupOrdersRef.current.has(orderId)) return
     settledTopupOrdersRef.current.add(orderId)
-    setWallet(prev => prev ? { ...prev, availableBeans: prev.availableBeans + beanAmount } : prev)
+    const preTopupVersion = walletVersionBeforeTopupRef.current
+    setWallet(prev => {
+      if (!prev || preTopupVersion === undefined || prev.accountVersion !== preTopupVersion) {
+        return prev
+      }
+      return { ...prev, availableBeans: prev.availableBeans + beanAmount }
+    })
     void loadBalances(opScopeAbortRef.current?.signal)
     refreshLedgerIfVisible()
     notifyBalancesMutated()
@@ -515,63 +720,87 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     const orderId = activeTopupOrder.orderId
     const hasExplicitExpiry = activeTopupOrder.expiresAtMillis !== undefined
     const expiresAt = activeTopupOrder.expiresAtMillis ?? (Date.now() + 5 * 60_000)
+    const graceDeadline = expiresAt + POST_EXPIRY_GRACE_MILLIS
     const baseInterval = Math.max(1_000, Math.min(10_000, activeTopupOrder.pollIntervalMillis ?? 2_000))
     let disposed = false
     let stopped = false
     let inFlight = false
     let queued = false
     let queuedExpiredCheck = false
-    let finalExpiryPollDone = false
+    let queuedFromResume = false
+    let postExpirySuccessChecks = 0
     let retryAttempt = 0
     let timeoutId: number | undefined
     let activeAbort: AbortController | undefined
 
-    const clock = window.setInterval(() => {
-      const now = Date.now()
-      setNowMillis(now)
-      if (now >= expiresAt) {
-        topupClientIdRef.current = null
-        if (!hasExplicitExpiry) setTopupFallbackExpired(true)
-        window.clearInterval(clock)
-        if (!finalExpiryPollDone && !stopped) {
-          void poll(true)
-        }
+    const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+    const clearNextTimeout = () => {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId)
+        timeoutId = undefined
       }
-    }, 1_000)
+    }
+    const setNextTimeout = (fn: () => void, delay: number) => {
+      clearNextTimeout()
+      timeoutId = window.setTimeout(() => {
+        timeoutId = undefined
+        fn()
+      }, delay)
+    }
+
+    let clock: number | undefined
+    if (Date.now() < expiresAt) {
+      clock = window.setInterval(() => {
+        const now = Date.now()
+        setNowMillis(now)
+        if (now >= expiresAt) {
+          topupClientIdRef.current = null
+          if (!hasExplicitExpiry) setTopupFallbackExpired(true)
+          if (clock !== undefined) {
+            window.clearInterval(clock)
+            clock = undefined
+          }
+          if (!isHidden() && postExpirySuccessChecks === 0 && !stopped) {
+            clearNextTimeout()
+            void poll(true, false)
+          }
+        }
+      }, 1_000)
+    }
 
     const schedule = (delay = baseInterval) => {
       if (disposed || stopped) return
-      const remaining = expiresAt - Date.now()
+      const now = Date.now()
+      const remaining = expiresAt - now
       if (remaining <= 0) {
         topupClientIdRef.current = null
         if (!hasExplicitExpiry) setTopupFallbackExpired(true)
-        if (!finalExpiryPollDone) {
-          void poll(true)
+        if (now < graceDeadline && postExpirySuccessChecks < MAX_POST_EXPIRY_POLLS && !isHidden()) {
+          setNextTimeout(() => { void poll(true, false) }, Math.max(5_000, delay))
         }
         return
       }
-      timeoutId = window.setTimeout(() => { void poll(false) }, Math.min(delay, remaining))
+      setNextTimeout(() => { void poll(false, false) }, Math.min(delay, remaining))
     }
 
-    const poll = async (allowExpiredFinalCheck = false) => {
+    const poll = async (allowExpiredFinalCheck = false, fromResume = false) => {
       if (disposed || stopped) return
       const isExpiredNow = Date.now() >= expiresAt
       if (isExpiredNow) {
         topupClientIdRef.current = null
         if (!hasExplicitExpiry) setTopupFallbackExpired(true)
-        if (!allowExpiredFinalCheck || finalExpiryPollDone) return
+        if (!allowExpiredFinalCheck) return
+        if (!fromResume && postExpirySuccessChecks >= MAX_POST_EXPIRY_POLLS) return
       }
-      if (!allowExpiredFinalCheck && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        schedule(baseInterval)
+      if (isHidden()) {
+        if (!isExpiredNow) schedule(baseInterval)
         return
       }
       if (inFlight) {
         queued = true
         if (allowExpiredFinalCheck) queuedExpiredCheck = true
+        if (fromResume) queuedFromResume = true
         return
-      }
-      if (isExpiredNow && allowExpiredFinalCheck) {
-        finalExpiryPollDone = true
       }
       inFlight = true
       activeAbort = new AbortController()
@@ -593,6 +822,9 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
           }
           return
         }
+        if (Date.now() >= expiresAt) {
+          postExpirySuccessChecks += 1
+        }
       } catch (error) {
         if (disposed || activeAbort.signal.aborted) return
         setTopupStatusError(errorMessage(error))
@@ -608,23 +840,29 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       if (disposed || stopped) return
       if (queued) {
         const allowExpired = queuedExpiredCheck
+        const resume = queuedFromResume
         queued = false
         queuedExpiredCheck = false
-        if (Date.now() < expiresAt || (allowExpired && !finalExpiryPollDone)) {
-          void poll(allowExpired)
+        queuedFromResume = false
+        if (Date.now() < expiresAt || (allowExpired && (resume || postExpirySuccessChecks < MAX_POST_EXPIRY_POLLS))) {
+          void poll(allowExpired, resume)
           return
         }
       }
-      if (Date.now() >= expiresAt) return
+      if (Date.now() >= expiresAt) {
+        if (Date.now() < graceDeadline && postExpirySuccessChecks < MAX_POST_EXPIRY_POLLS && !isHidden()) {
+          setNextTimeout(() => { void poll(true, false) }, Math.max(5_000, nextDelay))
+        }
+        return
+      }
       schedule(nextDelay)
     }
 
     const onResume = () => {
       if (disposed || stopped) return
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
-      timeoutId = undefined
-      void poll(Date.now() >= expiresAt)
+      if (isHidden()) return
+      clearNextTimeout()
+      void poll(Date.now() >= expiresAt, true)
     }
 
     schedule(baseInterval)
@@ -633,12 +871,12 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     return () => {
       disposed = true
       activeAbort?.abort()
-      window.clearInterval(clock)
-      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
+      if (clock !== undefined) window.clearInterval(clock)
+      clearNextTimeout()
       window.removeEventListener('focus', onResume)
       document.removeEventListener('visibilitychange', onResume)
     }
-  }, [activeTopupOrder?.orderId, activeTopupOrder?.status, activeTopupOrder?.expiresAtMillis, activeTopupOrder?.pollIntervalMillis, props.accountScope, applyPaidTopupOptimistic])
+  }, [activeTopupOrder?.orderId, activeTopupOrder?.status, activeTopupOrder?.expiresAtMillis, activeTopupOrder?.pollIntervalMillis, props.accountScope, applyPaidTopupOptimistic, topupPollRestartSeq])
 
   // Single-flight bounded poller for deferred AI-points delivery (max 2 minutes)
   useEffect(() => {
@@ -734,10 +972,11 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   const availableBeans = wallet?.availableBeans ?? 0
   const deficitBeans = selectedAi && wallet ? Math.max(0, selectedAi.beanCost - availableBeans) : 0
 
+  const qrContent = activeTopupOrder?.paymentAction?.type === 'display_qr' ? activeTopupOrder.paymentAction.qrContent : ''
   const qrDataUrl = useMemo(() => {
-    if (activeTopupOrder?.paymentAction?.type !== 'display_qr') return ''
-    try { return billingQrDataUrl(activeTopupOrder.paymentAction.qrContent) } catch { return '' }
-  }, [activeTopupOrder?.paymentAction])
+    if (!qrContent) return ''
+    try { return billingQrDataUrl(qrContent) } catch { return '' }
+  }, [qrContent])
 
   const openExternalPayUrl = useCallback((url: string) => {
     window.open(url, '_blank', 'noopener,noreferrer')
@@ -769,6 +1008,8 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
         if (updated.status === 'paid') {
           applyPaidTopupOptimistic(updated.orderId, updated.beanAmount)
         }
+      } else if (stillViewing) {
+        setTopupPollRestartSeq(v => v + 1)
       }
     } catch (error) {
       if (!opSignal?.aborted && activeTopupOrderIdRef.current === targetOrderId) {
@@ -851,15 +1092,19 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
         }, opSignal),
       )
       if (opSignal?.aborted) return
+      hadOrderActivityRef.current = true
+      walletVersionBeforeTopupRef.current = walletRef.current?.accountVersion
       regeneratedFromOrderIdRef.current = undefined
       activeTopupProductCodeRef.current = targetProductCode
       setTopupFallbackExpired(false)
       setActiveTopupOrder(order)
-      setNowMillis(Date.now())
+      const now = Date.now()
+      setNowMillis(now)
       if (order.status !== 'pending') {
         topupClientIdRef.current = null
       }
-      if (order.status === 'pending' && order.paymentAction?.type === 'open_url' && modeRef.current === 'topup') {
+      const alreadyExpired = order.expiresAtMillis !== undefined && order.expiresAtMillis <= now
+      if (order.status === 'pending' && !alreadyExpired && order.paymentAction?.type === 'open_url' && modeRef.current === 'topup') {
         activateBillingPaymentAction(order.paymentAction, openExternalPayUrl)
       }
       if (order.status === 'paid') {
@@ -907,6 +1152,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
         clientRequestId,
       }, opSignal)
       if (opSignal?.aborted) return
+      hadOrderActivityRef.current = true
       // Invalidate any in-flight pre-debit balance fetch so stale pre-debit beans cannot overwrite result.wallet.
       balancesAbortRef.current?.abort()
       loadBalancesGenRef.current += 1
@@ -967,9 +1213,12 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
 
   const handleHeaderRefresh = () => {
     const opSignal = opScopeAbortRef.current?.signal
-    void loadBalances(opSignal)
     if (activeTopupOrder?.status === 'pending') {
-      void checkActiveTopupStatus()
+      void checkActiveTopupStatus().finally(() => {
+        if (!opSignal?.aborted) void loadBalances(opSignal, { broadcastOnSuccess: true })
+      })
+    } else {
+      void loadBalances(opSignal, { broadcastOnSuccess: true })
     }
     if (spendOrder?.status === 'delivering') {
       void checkDeliveringSpendStatus()
@@ -990,7 +1239,15 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     aria-label={dialogTitle}
     className="arkme-billing-modal-host"
     data-arkme-notification-blocking-overlay="true"
-    onCancel={event => { event.preventDefault(); event.stopPropagation(); onCloseRef.current() }}
+    onCancel={event => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (confirmingAiCodeRef.current !== undefined) {
+        setConfirmingAiCode(undefined)
+        return
+      }
+      onCloseRef.current()
+    }}
     onKeyDown={event => { event.stopPropagation() }}
   >
     <style>{billingCss}</style>
@@ -1010,7 +1267,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
           <div>
             <h2>{dialogTitle}</h2>
           </div>
-          <ArkmeCloseButton type="button" data-modal-autofocus="" aria-label={tr('关闭充值弹窗')} onClick={() => onCloseRef.current()} />
+          <ArkmeCloseButton type="button" data-modal-autofocus="" aria-label={tr('关闭弹窗')} onClick={() => onCloseRef.current()} />
         </header>
 
         <div className="arkme-billing-dialog-body">
@@ -1087,7 +1344,11 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
           )}
           {walletError && <div className="arkme-billing-error" role="alert">
             <span>{walletError}</span>
-            <button type="button" onClick={() => { void loadBalances(opScopeAbortRef.current?.signal) }}>{tr('重试')}</button>
+            <button type="button" onClick={() => { void loadBalances(opScopeAbortRef.current?.signal, { broadcastOnSuccess: true }) }}>{tr('重试')}</button>
+          </div>}
+          {isAiQuotaScene && mode === 'buy-ai-points' && pointsError && <div className="arkme-billing-error" role="alert">
+            <span>{points ? tr('AI 额度读取失败，请点击刷新重试') : pointsError}</span>
+            <button type="button" onClick={() => { void loadBalances(opScopeAbortRef.current?.signal, { broadcastOnSuccess: true }) }}>{tr('重试')}</button>
           </div>}
 
           {mode === 'buy-ai-points' && <>
@@ -1172,6 +1433,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                   </p>
                   <div className="arkme-beans-confirm-actions">
                     <button
+                      ref={confirmPrimaryBtnRef}
                       type="button"
                       className="arkme-billing-primary-action"
                       disabled={buyingAi}
@@ -1277,7 +1539,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
             </div>}
           </>}
 
-          {mode === 'topup' && activeTopupOrder && <div className="arkme-billing-products-section arkme-beans-checkout-card">
+          {mode === 'topup' && activeTopupOrder && <div ref={checkoutCardRef} tabIndex={-1} className="arkme-billing-products-section arkme-beans-checkout-card">
             <p className="arkme-beans-checkout-method">{activeTopupOrder.paymentMethod === 'wechat_native' ? tr('微信扫码支付') : tr('支付宝网页支付')}</p>
             <p className="arkme-beans-checkout-summary">
               {formatJiwoBeans(activeTopupOrder.beanAmount)} {tr('即我豆')} · {formatArkmeBillingPrice(activeTopupOrder.priceMinor, activeTopupOrder.currency)}
@@ -1383,7 +1645,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
               {(orderExpired || activeTopupOrder.status === 'closed') && <>
                 <button
                   type="button"
-                  className="arkme-beans-secondary-btn"
+                  className={activeTopupOrder.status === 'pending' ? 'arkme-billing-primary-action' : 'arkme-beans-secondary-btn'}
                   disabled={checkingTopupStatus}
                   onClick={() => { void checkActiveTopupStatus() }}
                 >
@@ -1391,7 +1653,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                 </button>
                 <button
                   type="button"
-                  className="arkme-billing-primary-action"
+                  className={activeTopupOrder.status === 'closed' ? 'arkme-billing-primary-action' : 'arkme-beans-secondary-btn'}
                   disabled={creatingMethod !== undefined}
                   onClick={() => { void startTopup(activeTopupOrder.paymentMethod, activeTopupOrder.orderId, activeTopupProductCodeRef.current) }}
                 >
@@ -1403,7 +1665,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
 
           {mode === 'ledger' && <div className="arkme-billing-products-section">
             <div role="tablist" aria-label={tr('账单类型筛选')} className="arkme-beans-tabs">
-              {([['', '全部'], ['topup', '充值'], ['spend', '消费']] as const).map(([value, label]) => (
+              {([['', '全部'], ['topup', '充值入账'], ['spend', '消费']] as const).map(([value, label]) => (
                 <button
                   key={value || 'all'}
                   type="button"

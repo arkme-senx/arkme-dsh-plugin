@@ -1670,15 +1670,20 @@ export async function dispatchArkmeHostOperation(
       stringParam(params, 'expectedAccountScope'),
       requestSignal,
     )
-    case 'beans.ledger.query': return await service.beansLedger(
-      {
-        ...(typeof params.entryType === 'string' && params.entryType !== '' ? { entryType: params.entryType as import('./jiwo-beans.js').ArkmeBeansLedgerEntryType } : {}),
-        ...(params.beforeId === undefined ? {} : { beforeId: numberParam(params, 'beforeId', Number.NaN) }),
-        ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', Number.NaN) }),
-      },
-      stringParam(params, 'expectedAccountScope'),
-      requestSignal,
-    )
+    case 'beans.ledger.query': {
+      if (params.entryType !== undefined && typeof params.entryType !== 'string') {
+        throw new ArkmePluginError('beans-query-invalid', '账单查询参数无效', false, 400)
+      }
+      return await service.beansLedger(
+        {
+          ...(typeof params.entryType === 'string' && params.entryType !== '' ? { entryType: params.entryType as import('./jiwo-beans.js').ArkmeBeansLedgerEntryType } : {}),
+          ...(params.beforeId === undefined ? {} : { beforeId: numberParam(params, 'beforeId', Number.NaN) }),
+          ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', Number.NaN) }),
+        },
+        stringParam(params, 'expectedAccountScope'),
+        requestSignal,
+      )
+    }
     case 'beans.topup.products': return await service.beansTopupProducts(
       stringParam(params, 'expectedAccountScope'),
       requestSignal,

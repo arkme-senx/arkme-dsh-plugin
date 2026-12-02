@@ -2806,4 +2806,10 @@ Apple 支付|Apple Pay
 订单正在处理中，请稍候重试|Order is being processed. Please wait and try again.
 账号已切换，请重新读取即我豆余额|Account changed. Please reload your Jiwo Beans balance.
 操作暂时失败，请稍后重试|Something went wrong. Please try again later.
+关闭弹窗|Close dialog
+请求过于频繁，请稍候再试|Too many requests. Please wait a moment and try again.
+请先登录即我后再试|Please sign in to Arkme and try again.
+当前账号暂不可用，请检查账号状态后重试|This account is currently unavailable. Please check your account status and try again.
+AI 额度读取失败，请点击刷新重试|Failed to load AI quota. Click Refresh to retry.
+充值入账|Top-up
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

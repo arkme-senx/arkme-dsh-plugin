@@ -9,7 +9,7 @@ import { modelSceneBilling, modelAvailable, sceneReference, type ModelChoice, ty
 import { ArkmeBeansDialog } from './ArkmeBeansDialog.js'
 import { ArkmePointsConsumption } from './ArkmePointsConsumption.js'
 import { ThinkingEffortSlider } from './ThinkingEffortSlider.js'
-import { useUnifiedModels } from './use-unified-models.js'
+import { unifiedModelStore, useUnifiedModels } from './use-unified-models.js'
 import { tr, useArkmeLocale } from './locale.js'
 import css from './unified-model-picker.css?inline'
 import usageCss from './account-usage.css?inline'
@@ -236,7 +236,10 @@ export function UnifiedModelPicker({ scene, scopeLabel, models: localModels, cur
       key={data.scope}
       accountScope={data.scope}
       initialMode="buy-ai-points"
-      onClose={() => setBeansDialogOpen(false)}
+      onClose={() => {
+        setBeansDialogOpen(false)
+        if (data.scope) void unifiedModelStore.refresh(data.scope, true).catch(() => {})
+      }}
     />}
   </>
   return <><style>{css}{usageCss}</style>{typeof document === 'undefined' ? body : createPortal(body, document.body)}</>

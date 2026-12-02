@@ -250,6 +250,13 @@ export class JiwoBeansService {
         upstreamStatus: 404,
       })
     }
+    if (error.code === 'arkme-http-error' && error.upstreamStatus === 429) {
+      return new ArkmePluginError('beans-rate-limited', '请求过于频繁，请稍候再试', true, 429, {
+        cause: error,
+        upstreamStatus: 429,
+        ...(error.retryAfterMillis !== undefined ? { retryAfterMillis: error.retryAfterMillis } : {}),
+      })
+    }
     const mapped = BEANS_BACKEND_ERROR_MAP[error.code]
     const retryable = mapped ? mapped.retryable : (error.retryable || RETRYABLE_BEANS_ERROR_CODES.has(error.code))
     const message = mapped ? mapped.message : error.message
