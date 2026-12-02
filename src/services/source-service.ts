@@ -268,7 +268,7 @@ interface ChatBundlePreviewProjection {
   activeAtMillis: number
 }
 
-function projectChatBundlePreview(
+export function projectChatBundlePreview(
   bundle: Record<string, unknown>,
   kind: ArkmeSourceKind,
   viewerUserId: number,
@@ -640,6 +640,33 @@ export class SourceService {
 
   deleteChatSource(userId: number, chatSessionUid: string): void {
     this.chatSourceCache.delete(`${String(userId)}:${chatSessionUid}`)
+  }
+
+  /**
+   * Evict unverified chatSourceCache entries for `userId`.
+   * When `authorizedUids` is supplied, retain only those authoritatively confirmed UIDs;
+   * otherwise clear every cached direct/group chat entry owned by `userId`.
+   */
+  pruneChatSourceCache(userId: number, authorizedUids?: ReadonlySet<string>): void {
+    const prefix = `${String(userId)}:`
+    for (const key of this.chatSourceCache.keys()) {
+      if (!key.startsWith(prefix)) continue
+      const uid = key.slice(prefix.length)
+      if (authorizedUids === undefined || !authorizedUids.has(uid)) {
+        this.chatSourceCache.delete(key)
+      }
+    }
+  }
+
+  listCachedChatSourceUids(userId: number): string[] {
+    const prefix = `${String(userId)}:`
+    const uids: string[] = []
+    for (const key of this.chatSourceCache.keys()) {
+      if (!key.startsWith(prefix)) continue
+      const uid = key.slice(prefix.length)
+      if (uid !== '') uids.push(uid)
+    }
+    return uids
   }
 
   /**
@@ -1343,12 +1370,21 @@ export class SourceService {
       this.selfDirectoryContexts.delete(session.userId)
       this.selfDirectoryContextReads.invalidate(key => key === String(session.userId))
     }
-    const cacheKey = `${String(session.userId)}:${directory}:${String(limit)}:${cursor}:${options.firstPaint === true ? "first" : "full"}`
+    const pageCachePrefix = `${String(session.userId)}:${directory}:${String(limit)}:${cursor}:`
+    const cacheKey = `${pageCachePrefix}${options.firstPaint === true ? 'first' : 'full'}`
     this.pruneSourceListCache()
     const cached = this.sourceListCache.get(cacheKey)
     if (options.refresh !== true && cached !== undefined && cached.expiresAtMillis > Date.now()) return cloneSourceList(cached.value)
-    if (options.refresh === true) this.sourceListCache.delete(cacheKey)
-    const flightKey = options.refresh === true ? `${cacheKey}:refresh` : cacheKey
+    if (options.refresh === true) {
+      this.sourceListCache.delete(`${pageCachePrefix}first`)
+      this.sourceListCache.delete(`${pageCachePrefix}full`)
+      if (directory === 'root') {
+        this.sourceListInFlight.invalidate(key => key.startsWith(pageCachePrefix))
+      } else {
+        this.sourceListInFlight.invalidate(key => key === `${pageCachePrefix}first` || key === `${pageCachePrefix}full`)
+      }
+    }
+    const flightKey = options.refresh === true && directory !== 'root' ? `${cacheKey}:refresh` : cacheKey
     return cloneSourceList(await this.sourceListInFlight.run(flightKey, async (signal, isCurrent) => {
       const result = await this.listSourcesUncached(session, directory, {
         ...options, signal, ...(cursor === '' ? {} : { cursor }), isCurrent,
@@ -1927,7 +1963,13 @@ export class SourceService {
       this.selfDirectoryContextReads.invalidate(key => key === String(userId))
     }
     if (directory === undefined || directory === 'root') {
-      this.runtime.invalidateKey(this.runtime.requestScope(userId), 'directory:root:')
+      const scope = this.runtime.requestScope(userId)
+      this.runtime.invalidateKey(scope, 'directory:root:')
+      const chatBaseUrl = this.runtime.config?.chatBaseUrl?.replace(/\/+$/, '')
+      if (chatBaseUrl) {
+        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/list`)
+        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/display-snapshots`)
+      }
     }
     const prefix = `${String(userId)}:`
     const matches = (key: string): boolean => (

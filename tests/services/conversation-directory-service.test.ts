@@ -30,11 +30,16 @@ function setup(load: (cursor?: string) => Promise<ArkmeSourceList>, cached?: Ark
     hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items),
     invalidateSourceListCache: vi.fn(),
     deleteChatSource: vi.fn(),
+    pruneChatSourceCache: vi.fn(),
     setChatSource: vi.fn() }
   const preferences = { queryAffected: vi.fn(async (refs: string[], _bots: string[], expected: ReadonlyMap<string, number>) => ({
     items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: true })), matched: [...expected.keys()],
   })), query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })) }
-  const runtime = { config: { environment: 'test' }, authenticatedChatPost: vi.fn(async (_path: string, body: { chat_session_uids: string[] }) => ({ items: body.chat_session_uids.map(uid => ({ session: { chat_session_uid: uid }, current_policy: { user_id: userId, pin_state: 2, privacy_state: 1, update_at: 20 } })) })), requireSession: async () => ({ userId }), accountScopedSession: async () => ({ userId }), stateStore: { readDirectoryCache: async (_userId: number) => cached, writeDirectoryCache: write } }
+  const runtime = { config: { environment: 'test' }, authenticatedChatPost: vi.fn(async (path: string, body: { chat_session_uids?: string[]; chat_session_uid?: string }) => (
+    path === '/api/v1/chats/detail'
+      ? { session: { chat_session_uid: body.chat_session_uid ?? '' }, current_member: { status: 1 }, current_policy: { user_id: userId, pin_state: 2, privacy_state: 1, update_at: 20 } }
+      : { items: (body.chat_session_uids ?? []).map(uid => ({ session: { chat_session_uid: uid }, current_policy: { user_id: userId, pin_state: 2, privacy_state: 1, update_at: 20 } })) }
+  )), requireSession: async () => ({ userId }), accountScopedSession: async () => ({ userId }), stateStore: { readDirectoryCache: async (_userId: number) => cached, writeDirectoryCache: write } }
   const readBots = vi.fn(async () => ({ items: [] as import('../../src/types.js').ArkmeBotSummary[] }))
   const warmAvatar = vi.fn(async () => undefined)
   const owner = new ConversationDirectoryService(runtime as unknown as ServiceRuntime, source as unknown as SourceService, preferences as unknown as ConversationDirectoryVisibilityService, readBots, warmAvatar, value => { emitted.push(value) }, restoreBots, readLocalTimeline, readRestrictedSources)
@@ -1048,10 +1053,21 @@ describe('authoritative full-scan pruning', () => {
       },
     }
     const test = setup(() => firstPage.promise, cached)
-    test.runtime.authenticatedChatPost.mockImplementation(async (path: string, body: { chat_session_uids: string[] }) => {
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string, body: { chat_session_uids?: string[]; chat_session_uid?: string }) => {
+      if (path === '/api/v1/chats/detail') {
+        expect(body.chat_session_uid).toBe('3')
+        return {
+          session: { chat_session_uid: '3', session_kind: 1, status: 1, last_seq: 3, last_active_at: 300 },
+          current_member: { status: 1 },
+          current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 30 },
+          unread_snapshot: { session_last_seq: 3, read_seq: 2, unread_count: 1 },
+          latest_preview_state: 'has_preview',
+          latest_preview: { relation: { seq: 3, attach_at: 300 }, record: { status: 1, payload: { text_content: '新到达会话' } } },
+        }
+      }
       expect(path).toBe('/api/v1/chats/display-snapshots')
       const items: Record<string, unknown>[] = []
-      for (const uid of body.chat_session_uids) {
+      for (const uid of body.chat_session_uids ?? []) {
         if (uid === '1') {
           items.push({ session: { chat_session_uid: '1' }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 99 } })
         } else if (uid === '3') {
@@ -1089,7 +1105,15 @@ describe('authoritative full-scan pruning', () => {
       expect.any(AbortSignal),
       expect.objectContaining({ lane: 'interactive-read', bypassCache: true }),
     )
+    expect(test.runtime.authenticatedChatPost).toHaveBeenCalledWith(
+      '/api/v1/chats/detail',
+      { chat_session_uid: '3' },
+      expect.anything(),
+      expect.any(AbortSignal),
+      expect.objectContaining({ lane: 'interactive-read', bypassCache: true }),
+    )
     expect(test.source.invalidateSourceListCache).toHaveBeenCalledWith(1, 'root')
+    expect(test.source.pruneChatSourceCache).toHaveBeenCalledWith(1, new Set(['2', '3']))
     expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '1')
     expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '4')
     expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '5')
@@ -1103,8 +1127,8 @@ describe('authoritative full-scan pruning', () => {
     expect(test.write.mock.calls.at(-1)?.[1].items.some(item => item.sourceKey === 'key-1')).toBe(false)
   })
 
-  it('retains and refreshes a normal chat absent from paginated /chats/list due to pin/activity pagination drift', async () => {
-    const drifted = row(2, { latestPreview: '原消息预览', isPinned: false, latestSequence: 5, unreadCount: 0, privacyLocked: false })
+  it('retains and refreshes a normal chat absent from paginated /chats/list due to pin/activity pagination drift using authoritative /api/v1/chats/detail preview', async () => {
+    const drifted = row(2, { latestPreview: '旧缓存预览', isPinned: false, latestSequence: 5, unreadCount: 0, privacyLocked: false })
     const cached = {
       ...page([row(1, { latestPreview: '首页会话' }), drifted]),
       projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
@@ -1112,13 +1136,26 @@ describe('authoritative full-scan pruning', () => {
     const test = setup(async cursor => (
       cursor === undefined ? page([row(1, { latestPreview: '首页会话' })], 'page-2') : page([])
     ), cached)
-    test.runtime.authenticatedChatPost.mockResolvedValueOnce({
-      items: [{
-        session: { chat_session_uid: '2', last_seq: 9, last_active_at: 9000 },
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', last_seq: 9, last_active_at: 9000 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 9000 },
+            unread_snapshot: { session_last_seq: 9, read_seq: 6, unread_count: 3 },
+          }],
+        }
+      }
+      expect(path).toBe('/api/v1/chats/detail')
+      return {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 9, last_active_at: 9000 },
         current_member: { status: 1 },
         current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 9000 },
         unread_snapshot: { session_last_seq: 9, read_seq: 6, unread_count: 3 },
-      }],
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 9, attach_at: 9000 }, record: { status: 1, payload: { text_content: '服务端最新消息' } } },
+      }
     })
 
     await test.owner.read()
@@ -1134,7 +1171,7 @@ describe('authoritative full-scan pruning', () => {
       latestSequence: 9,
       readSequence: 6,
       unreadCount: 3,
-      latestPreview: '原消息预览',
+      latestPreview: '服务端最新消息',
       activeAtMillis: 9000,
     })
   })
@@ -1209,5 +1246,197 @@ describe('authoritative full-scan pruning', () => {
     const restored = await test.owner.read()
     expect(restored.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
     expect(restored.projection?.removedSourceKeys).toEqual([])
+  })
+
+  it.each([
+    {
+      name: 'recalled message replaces cached plaintext preview',
+      detail: {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 6000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+        unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+        latest_preview_state: 'confirmed_empty',
+        latest_activity: { kind: 3, activity_at: 6000, activity_uid: 'recall-1', message_recalled: { actor_user_id: 99 } },
+      },
+      expectedPreview: '对方撤回了一条消息',
+    },
+    {
+      name: 'protected message replaces cached plaintext preview with 已隐藏',
+      detail: {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+        unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 5, attach_at: 5000 }, record: { status: 4 } },
+      },
+      expectedPreview: '已隐藏',
+    },
+    {
+      name: 'confirmed_empty clears cached plaintext preview',
+      detail: {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+        unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+        latest_preview_state: 'confirmed_empty',
+      },
+      expectedPreview: undefined,
+    },
+    {
+      name: 'newer message supersedes cached plaintext preview',
+      detail: {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 7, last_active_at: 7000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 7000 },
+        unread_snapshot: { session_last_seq: 7, read_seq: 5, unread_count: 2 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 7, attach_at: 7000 }, record: { status: 1, payload: { text_content: '覆盖后的新消息' } } },
+      },
+      expectedPreview: '覆盖后的新消息',
+    },
+  ])('[Clients R3-004] hydrates pagination-drifted chat via /api/v1/chats/detail: $name', async ({ detail, expectedPreview }) => {
+    const drifted = row(2, {
+      latestPreview: '必须淘汰的旧明文',
+      latestActivityAtMillis: 5000,
+      latestActivityKind: 'record',
+      latestSequence: 5,
+      privacyLocked: false,
+    })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话' }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话' })]), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: detail.session.last_seq, last_active_at: detail.session.last_active_at },
+            current_member: { status: 1 },
+            current_policy: detail.current_policy,
+            unread_snapshot: detail.unread_snapshot,
+          }],
+        }
+      }
+      expect(path).toBe('/api/v1/chats/detail')
+      return detail
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    const item = after.items.find(candidate => candidate.sourceKey === 'key-2')
+    expect(item).toBeDefined()
+    expect(item?.latestPreview).toBe(expectedPreview)
+    expect(JSON.stringify(after)).not.toContain('必须淘汰的旧明文')
+  })
+
+  it.each([
+    { label: '403 access denied', error: new ArkmePluginError('arkme-code-1004', '无权访问', false, 502) },
+    { label: '404 not found', error: new ArkmePluginError('arkme-code-2001', '会话不存在', false, 502) },
+    { label: 'privacy_state=2 in detail', response: { session: { chat_session_uid: '2', session_kind: 1, status: 1 }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 9999 } } },
+  ])('[Clients R3-004] evicts drifted chat immediately when /api/v1/chats/detail denies access ($label)', async ({ error, response }) => {
+    const drifted = row(2, { latestPreview: '不可见旧明文', latestSequence: 5, privacyLocked: false })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话' }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话' })]), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+          }],
+        }
+      }
+      if (error !== undefined) throw error
+      return response
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    expect(after.items.map(item => item.sourceKey)).toEqual(['key-1'])
+    expect(after.projection?.removedSourceKeys).toEqual(['key-2'])
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '2')
+  })
+
+  it('[Clients R3-003 + R3-004] clears unverified old preview, blocks complete() baseline when /api/v1/chats/detail fails transiently, and recovers on retry', async () => {
+    const drifted = row(2, {
+      displayName: '漂移联系人',
+      latestPreview: '未验证敏感明文',
+      latestActivityAtMillis: 5000,
+      latestActivityKind: 'record',
+      latestSequence: 5,
+      privacyLocked: false,
+    })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话', latestSequence: 10 }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话', latestSequence: 10 })]), cached)
+    let failDetail = true
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+            unread_snapshot: { session_last_seq: 5, read_seq: 4, unread_count: 1 },
+          }],
+        }
+      }
+      if (failDetail) {
+        throw new ArkmePluginError('arkme-network-error', '详情暂时不可用', true, 503)
+      }
+      return {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+        unread_snapshot: { session_last_seq: 5, read_seq: 4, unread_count: 1 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 5, attach_at: 5000 }, record: { status: 4 } },
+      }
+    })
+
+    const baselinePromise = test.owner.complete()
+    await expect(baselinePromise).rejects.toMatchObject({ code: 'directory-absent-verification-failed' })
+    await test.owner.settled()
+
+    // Navigation identity stays intact, but stale plaintext preview is immediately stripped & disk/cache cleared.
+    const failedSnapshot = await test.owner.read()
+    expect(failedSnapshot.projection?.phase).toBe('failed')
+    expect(failedSnapshot.projection?.removedSourceKeys).toEqual([])
+    const strippedRow = failedSnapshot.items.find(item => item.sourceKey === 'key-2')
+    expect(strippedRow).toMatchObject({
+      sourceRef: 'ref-2',
+      displayName: '漂移联系人',
+      isPinned: true,
+      unreadCount: 1,
+    })
+    expect(strippedRow?.latestPreview).toBeUndefined()
+    expect(strippedRow?.latestActivityAtMillis).toBeUndefined()
+    expect(JSON.stringify(failedSnapshot)).not.toContain('未验证敏感明文')
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '2')
+    expect(test.source.pruneChatSourceCache).toHaveBeenCalledWith(1, new Set(['1']))
+
+    // On retry recovery, /api/v1/chats/detail succeeds, phase becomes 'complete', and complete() resolves with full baseline.
+    failDetail = false
+    const recoveredBaseline = await test.owner.complete()
+    expect(recoveredBaseline.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(recoveredBaseline.items.find(item => item.sourceKey === 'key-2')?.latestPreview).toBe('已隐藏')
+    await test.owner.settled()
+    expect((await test.owner.read()).projection?.phase).toBe('complete')
+    expect(test.source.pruneChatSourceCache).toHaveBeenLastCalledWith(1, new Set(['1', '2']))
   })
 })

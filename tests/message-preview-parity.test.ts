@@ -1977,6 +1977,18 @@ describe('R1 client closure regressions (privacy lock, confirmed_empty, scan_exh
         })
         return new Response(JSON.stringify({ code: 200, data: { items } }), { status: 200 })
       }
+      if (url.pathname === '/api/v1/chats/detail') {
+        const uid = String(body.chat_session_uid ?? '').trim()
+        const byUid = new Map([
+          ...makeServerChatItems().map(item => [item.session.chat_session_uid, item] as const),
+          ...extraServerChats.entries(),
+        ])
+        const matched = byUid.get(uid)
+        if (!matched) {
+          return new Response(JSON.stringify({ code: 2001, message: 'session not found' }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ code: 200, data: matched }), { status: 200 })
+      }
       return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
     }) as typeof fetch
 
@@ -2173,6 +2185,466 @@ describe('R1 client closure regressions (privacy lock, confirmed_empty, scan_exh
       const unlocked = await directory.read()
       expect(unlocked.projection?.removedSourceKeys).not.toContain(chatAKey)
       expect(browserStore.getSnapshot().sources.some(item => item.sourceKey === chatAKey)).toBe(true)
+    } finally {
+      directory.dispose()
+      runtime.dispose()
+      localDb.close()
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Backend R4-003] full directory scan and privacy policy change prune orphaned SourceService.chatSourceCache entries not held in ConversationDirectoryService.sources', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'arkme-r4-003-orphan-cache-'))
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }
+    let orphanPrivacyState: 1 | 2 = 1
+    let omitOrphanFromDisplaySnapshots = false
+    let displaySnapshotsCalls = 0
+
+    const makeChats = () => ({
+      'chat-visible': {
+        session: { chat_session_uid: 'chat-visible', session_kind: 1, status: 1, last_seq: 5, last_active_at: 2000 },
+        current_member: { status: 1 },
+        private_counterpart: { user_id: 201, display_name_snapshot: '公开联系人' },
+        current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 2000 },
+        unread_snapshot: { unread_count: 0, session_last_seq: 5, read_seq: 5 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 5, attach_at: 2000 }, record: { status: 1, payload: { text_content: '公开消息' } } },
+      },
+      'chat-orphan': {
+        session: { chat_session_uid: 'chat-orphan', session_kind: 1, status: 1, last_seq: 8, last_active_at: 3000 },
+        current_member: { status: 1 },
+        private_counterpart: { user_id: 202, display_name_snapshot: '孤立私聊联系人' },
+        current_policy: { user_id: 42, pin_state: 1, privacy_state: orphanPrivacyState, mute_state: 1, notify_state: 1, status: 1, update_at: orphanPrivacyState === 2 ? 9000 : 3000 },
+        unread_snapshot: { unread_count: 1, session_last_seq: 8, read_seq: 7 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 8, attach_at: 3000 }, record: { status: 1, payload: { text_content: '孤立缓存绝密消息' } } },
+      },
+    })
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      const chats = makeChats()
+      if (url.pathname === '/api/v1/chats/list') {
+        const items = Object.values(chats).filter(item => item.current_policy.privacy_state === 1)
+        return new Response(JSON.stringify({ code: 200, data: { items, has_more: false } }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/chats/display-snapshots') {
+        displaySnapshotsCalls += 1
+        const uids = Array.isArray(body.chat_session_uids) ? body.chat_session_uids.map(String) : []
+        const items = uids.flatMap(uid => {
+          if (uid === 'chat-orphan' && omitOrphanFromDisplaySnapshots) return []
+          const matched = chats[uid as keyof typeof chats]
+          if (!matched) return []
+          const { latest_preview: _lp, latest_preview_state: _lps, ...snapshotBundle } = matched
+          return [snapshotBundle]
+        })
+        return new Response(JSON.stringify({ code: 200, data: { items } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const operational = new ArkmeStateStore(tempDir)
+    const localDb = new ArkmeLocalDatabase(tempDir, operational)
+    const stateStore = {
+      uniqueCode: () => operational.uniqueCode(),
+      readDirectoryCache: (userId: number) => localDb.readDirectoryCache(userId),
+      writeDirectoryCache: (userId: number, page: ArkmeSourceList) => localDb.writeDirectoryCache(userId, page),
+    } as unknown as StateStore
+    const runtime = new ServiceRuntime(testConfig, sessions, stateStore, fetchImpl)
+    const sourceService = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+    const prefs = {
+      queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+      query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })),
+    }
+    const directory = new ConversationDirectoryService(
+      runtime,
+      sourceService,
+      prefs as never,
+      vi.fn(async () => ({ items: [] })),
+      vi.fn(async () => undefined),
+      () => undefined,
+    )
+
+    try {
+      // 1) Populate SourceService.chatSourceCache via ordinary listSources BEFORE ConversationDirectoryService ever scans,
+      //    so chat-orphan lives in chatSourceCache (with plaintext preview) without being in directory.sources.
+      const preLockList = await sourceService.listSources('root', { limit: 30, firstPaint: true })
+      expect(preLockList.items.map(item => item.displayName).sort()).toEqual(['公开联系人', '孤立私聊联系人'])
+      expect(sourceService.cachedChatSource(42, 'chat-orphan')?.latestPreview).toBe('孤立缓存绝密消息')
+
+      // Confirm chatSourcesBySessionUids hits cache before lock (0 network calls to display-snapshots).
+      const cachedHit = await sourceService.chatSourcesBySessionUids(['chat-orphan'])
+      expect(cachedHit.get('chat-orphan')?.latestPreview).toBe('孤立缓存绝密消息')
+      expect(displaySnapshotsCalls).toBe(0)
+
+      // 2) Lock chat-orphan on server, then run ConversationDirectoryService full scan (chat-orphan is NOT in directory.sources).
+      orphanPrivacyState = 2
+      await directory.read()
+      await directory.settled()
+
+      // Full scan MUST prune orphaned chat-orphan from SourceService.chatSourceCache while keeping confirmed chat-visible!
+      expect(sourceService.cachedChatSource(42, 'chat-orphan')).toBeUndefined()
+      expect(sourceService.cachedChatSource(42, 'chat-visible')?.latestPreview).toBe('公开消息')
+
+      // 3) Calling chatSourcesBySessionUids(['chat-orphan']) now MUST miss cache, query server, and NEVER expose old preview!
+      const recheckedLocked = await sourceService.chatSourcesBySessionUids(['chat-orphan'])
+      expect(displaySnapshotsCalls).toBe(1)
+      expect(recheckedLocked.get('chat-orphan')?.privacyLocked).toBe(true)
+      expect(recheckedLocked.get('chat-orphan')?.latestPreview).toBeUndefined()
+
+      // 4) If chat-orphan is also pruned on privacy policy invalidation and server omits it, chatSourcesBySessionUids returns empty.
+      omitOrphanFromDisplaySnapshots = true
+      await directory.accept({ type: 'chat-policy-invalidated', revision: 5 })
+      await directory.settled()
+      expect(sourceService.cachedChatSource(42, 'chat-orphan')).toBeUndefined()
+      const recheckedDeleted = await sourceService.chatSourcesBySessionUids(['chat-orphan'])
+      expect(displaySnapshotsCalls).toBe(2)
+      expect(recheckedDeleted.get('chat-orphan')).toBeUndefined()
+    } finally {
+      directory.dispose()
+      runtime.dispose()
+      localDb.close()
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Clients R3-003] prevents ChatRealtimeService from establishing a partial notification baseline when absent-chat verification fails, then suppresses historical events after recovery', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'arkme-r3-003-notification-baseline-'))
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }
+    let failAbsentVerification = true
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (url.pathname === '/api/v1/chats/list') {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            has_more: false,
+            items: [{
+              session: { chat_session_uid: 'chat-a', session_kind: 1, status: 1, last_seq: 10, last_active_at: 2000 },
+              current_member: { status: 1 },
+              private_counterpart: { user_id: 101, display_name_snapshot: '联系人A' },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 2000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 10, read_seq: 10 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 10, attach_at: 2000 }, record: { status: 1, payload: { text_content: 'A消息' } } },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/chats/display-snapshots') {
+        const uids = Array.isArray(body.chat_session_uids) ? body.chat_session_uids.map(String) : []
+        if (failAbsentVerification && uids.includes('chat-b')) {
+          return new Response(JSON.stringify({ code: 500, message: 'temporary outage' }), { status: 503 })
+        }
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: uids.filter(uid => uid === 'chat-b').map(() => ({
+              session: { chat_session_uid: 'chat-b', session_kind: 1, status: 1, last_seq: 20, last_active_at: 4000 },
+              current_member: { status: 1 },
+              private_counterpart: { user_id: 102, display_name_snapshot: '漂移联系人B' },
+              current_policy: { user_id: 42, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 4000 },
+              unread_snapshot: { unread_count: 1, session_last_seq: 20, read_seq: 19 },
+            })),
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/chats/detail') {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            session: { chat_session_uid: 'chat-b', session_kind: 1, status: 1, last_seq: 20, last_active_at: 4000 },
+            current_member: { status: 1 },
+            private_counterpart: { user_id: 102, display_name_snapshot: '漂移联系人B' },
+            current_policy: { user_id: 42, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 4000 },
+            unread_snapshot: { unread_count: 1, session_last_seq: 20, read_seq: 19 },
+            latest_preview_state: 'has_preview',
+            latest_preview: { relation: { seq: 20, attach_at: 4000 }, record: { status: 1, payload: { text_content: '历史消息20' } } },
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/chat/timeline/tail') {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [
+              { relation: { rel_uid: 'rel-20', record_uid: 'rec-20', seq: 20, sender_user_id: 102, attach_at: 4000 }, record: { status: 1, payload: { record_uid: 'rec-20', text_content: '历史消息20' } } },
+              { relation: { rel_uid: 'rel-21', record_uid: 'rec-21', seq: 21, sender_user_id: 102, attach_at: 5000 }, record: { status: 1, payload: { record_uid: 'rec-21', text_content: '全新消息21' } } },
+            ],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const operational = new ArkmeStateStore(tempDir)
+    const localDb = new ArkmeLocalDatabase(tempDir, operational)
+    const stateStore = {
+      uniqueCode: () => operational.uniqueCode(),
+      readDirectoryCache: (userId: number) => localDb.readDirectoryCache(userId),
+      writeDirectoryCache: (userId: number, page: ArkmeSourceList) => localDb.writeDirectoryCache(userId, page),
+    } as unknown as StateStore
+    const runtime = new ServiceRuntime(testConfig, sessions, stateStore, fetchImpl)
+    const sourceService = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+    const seededB = await sourceService.chatSourceFromBundle({
+      session: { chat_session_uid: 'chat-b', session_kind: 1, status: 1, last_seq: 20, last_active_at: 4000 },
+      current_member: { status: 1 },
+      private_counterpart: { user_id: 102, display_name_snapshot: '漂移联系人B' },
+      current_policy: { user_id: 42, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 4000 },
+      unread_snapshot: { unread_count: 1, session_last_seq: 20, read_seq: 19 },
+      latest_preview_state: 'has_preview',
+      latest_preview: { relation: { seq: 20, attach_at: 4000 }, record: { status: 1, payload: { text_content: '历史消息20' } } },
+    }, { userId: 42, accessToken: 'access', refreshToken: 'refresh' }, undefined, [], { previewSnapshot: true })
+    await localDb.writeDirectoryCache(42, {
+      directory: 'root',
+      items: [seededB],
+      hasMore: false,
+      projection: { revision: 2, phase: 'complete', cachedAtMillis: 1, bots: [], visibility: [] },
+    })
+
+    const prefs = {
+      queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+      query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })),
+    }
+    const directory = new ConversationDirectoryService(
+      runtime,
+      sourceService,
+      prefs as never,
+      vi.fn(async () => ({ items: [] })),
+      vi.fn(async () => undefined),
+      () => undefined,
+    )
+    const dispatchedNotifications: Array<{ idempotencyKey: string; body: string }> = []
+    const realtime = new ChatRealtimeService(runtime, sourceService, {
+      async chatTimelineItems() {
+        return [
+          { itemUid: 'rec-20', sequence: 20, senderName: '漂移联系人B', isMe: false, status: 1, sendAtMillis: 4000, title: '', textContent: '历史消息20' },
+          { itemUid: 'rec-21', sequence: 21, senderName: '漂移联系人B', isMe: false, status: 1, sendAtMillis: 5000, title: '', textContent: '全新消息21' },
+        ]
+      },
+    }, {
+      async showNotification(input) {
+        dispatchedNotifications.push({ idempotencyKey: input.idempotencyKey, body: input.presentation.body })
+        return { outcome: 'delivered', fallbackToBrowser: false }
+      },
+      async applyBadgeSummary() { return true },
+      async resetBadgeCount() { return true },
+    })
+    // Same wiring as ArkmeService (src/arkme-service.ts:1153)
+    realtime.directoryBaseline = async () => await directory.complete()
+    const internals = realtime as unknown as {
+      chatRealtime: { state(): { revision: number; connected: boolean; connectionGeneration: number } }
+      reconcileChatConnectionBaseline(generation: number, userId: number): Promise<void>
+      notificationBaselineGeneration: number
+      notificationBaselineSequences: Map<string, number>
+    }
+    vi.spyOn(internals.chatRealtime, 'state').mockReturnValue({ revision: 1, connected: true, connectionGeneration: 1 })
+
+    try {
+      // 1) Initial reconnect reconcile fails absent verification for chat-b.
+      //    Must NOT mark notificationBaselineGeneration or leak historical seq=20 as a new notification!
+      await internals.reconcileChatConnectionBaseline(1, 42)
+      await directory.settled()
+      expect(internals.notificationBaselineGeneration).toBe(0)
+      expect((await directory.read()).projection?.phase).toBe('failed')
+
+      const now = Date.now()
+      realtime.scheduleChatSessionProjection('chat-b', 20, {
+        connectionGeneration: 1,
+        attempts: 0,
+        receivedAtMillis: now,
+        hint: { eventUid: 'ev-hist-20', chatSessionUid: 'chat-b', relationUid: 'rel-20', latestSequence: 20, senderUserId: 102, eventAtMillis: now },
+      })
+      realtime.scheduleChatSessionProjection('chat-b', 21, {
+        connectionGeneration: 1,
+        attempts: 0,
+        receivedAtMillis: now,
+        hint: { eventUid: 'ev-new-21', chatSessionUid: 'chat-b', relationUid: 'rel-21', latestSequence: 21, senderUserId: 102, eventAtMillis: now },
+      })
+      await new Promise(resolve => setTimeout(resolve, 120))
+      expect(dispatchedNotifications).toEqual([])
+
+      // 2) Once absent verification recovers on retry, baseline records chat-b -> seq 20:
+      //    historical seq 20 is suppressed while genuinely new seq 21 is delivered!
+      failAbsentVerification = false
+      await vi.waitFor(() => {
+        expect(internals.notificationBaselineGeneration).toBe(1)
+        expect(internals.notificationBaselineSequences.get('chat-b')).toBe(20)
+        expect(dispatchedNotifications).toEqual([{ idempotencyKey: 'ev-new-21', body: '全新消息21' }])
+      }, { timeout: 3000 })
+      expect((await directory.read()).projection?.phase).toBe('complete')
+    } finally {
+      realtime.dispose()
+      directory.dispose()
+      runtime.dispose()
+      localDb.close()
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Clients R3-004] real SourceService + ConversationDirectoryService replaces recalled/protected previews via /chats/detail and strips unverified plaintext when /chats/detail fails', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'arkme-r3-004-real-detail-'))
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }
+    let detailMode: 'recalled' | 'protected' | 'fail' = 'recalled'
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (url.pathname === '/api/v1/chats/list') {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            has_more: false,
+            items: [{
+              session: { chat_session_uid: 'chat-a', session_kind: 1, status: 1, last_seq: 3, last_active_at: 2000 },
+              current_member: { status: 1 },
+              private_counterpart: { user_id: 101, display_name_snapshot: '首页联系人' },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 2000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 3, read_seq: 3 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 3, attach_at: 2000 }, record: { status: 1, payload: { text_content: '首页消息' } } },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/chats/display-snapshots') {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [{
+              session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+              current_member: { status: 1 },
+              private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+              current_policy: { user_id: 42, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 6000 },
+              unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/chats/detail') {
+        expect(body.chat_session_uid).toBe('chat-drift')
+        if (detailMode === 'fail') {
+          return new Response(JSON.stringify({ code: 500, message: 'detail unavailable' }), { status: 503 })
+        }
+        const base = {
+          session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+          current_member: { status: 1 },
+          private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+          current_policy: { user_id: 42, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 6000 },
+          unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+        }
+        if (detailMode === 'recalled') {
+          return new Response(JSON.stringify({
+            code: 200,
+            data: {
+              ...base,
+              latest_preview_state: 'confirmed_empty',
+              latest_activity: { kind: 3, activity_at: 6500, activity_uid: 'act-recall', message_recalled: { actor_user_id: 105 } },
+            },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            ...base,
+            latest_preview_state: 'has_preview',
+            latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 4 } },
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const operational = new ArkmeStateStore(tempDir)
+    const localDb = new ArkmeLocalDatabase(tempDir, operational)
+    const stateStore = {
+      uniqueCode: () => operational.uniqueCode(),
+      readDirectoryCache: (userId: number) => localDb.readDirectoryCache(userId),
+      writeDirectoryCache: (userId: number, page: ArkmeSourceList) => localDb.writeDirectoryCache(userId, page),
+    } as unknown as StateStore
+    const runtime = new ServiceRuntime(testConfig, sessions, stateStore, fetchImpl)
+    const sourceService = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+    const seededDrift = await sourceService.chatSourceFromBundle({
+      session: { chat_session_uid: 'chat-drift', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+      current_member: { status: 1 },
+      private_counterpart: { user_id: 105, display_name_snapshot: '漂移联系人' },
+      current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, status: 1, update_at: 5000 },
+      unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+      latest_preview_state: 'has_preview',
+      latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 1, payload: { text_content: '已撤回的旧明文' } } },
+    }, { userId: 42, accessToken: 'access', refreshToken: 'refresh' }, undefined, [], { previewSnapshot: true })
+    await localDb.writeDirectoryCache(42, {
+      directory: 'root',
+      items: [seededDrift],
+      hasMore: false,
+      projection: { revision: 2, phase: 'complete', cachedAtMillis: 1, bots: [], visibility: [] },
+    })
+
+    const prefs = {
+      queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+      query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })),
+    }
+    const directory = new ConversationDirectoryService(
+      runtime,
+      sourceService,
+      prefs as never,
+      vi.fn(async () => ({ items: [] })),
+      vi.fn(async () => undefined),
+      () => undefined,
+    )
+
+    try {
+      // 1) Recalled via real SourceService.chatSourceFromBundle
+      detailMode = 'recalled'
+      await directory.read()
+      await directory.settled()
+      const afterRecall = await directory.read()
+      expect(afterRecall.projection?.phase).toBe('complete')
+      expect(afterRecall.items.find(item => item.displayName === '漂移联系人')?.latestPreview).toBe('对方撤回了一条消息')
+      expect(sourceService.cachedChatSource(42, 'chat-drift')?.latestPreview).toBe('对方撤回了一条消息')
+      expect(JSON.stringify(afterRecall)).not.toContain('已撤回的旧明文')
+
+      // 2) Protected ("已隐藏") via real SourceService.chatSourceFromBundle
+      detailMode = 'protected'
+      await directory.read(true)
+      await directory.settled()
+      const afterProtect = await directory.read()
+      expect(afterProtect.projection?.phase).toBe('complete')
+      expect(afterProtect.items.find(item => item.displayName === '漂移联系人')?.latestPreview).toBe(ARKME_PROTECTED_MESSAGE_PREVIEW)
+      expect(sourceService.cachedChatSource(42, 'chat-drift')?.latestPreview).toBe(ARKME_PROTECTED_MESSAGE_PREVIEW)
+
+      // 3) Transient /chats/detail failure clears unverified preview & blocks complete()
+      detailMode = 'fail'
+      await expect(directory.complete()).rejects.toMatchObject({ code: 'directory-absent-verification-failed' })
+      await directory.settled()
+      const afterFail = await directory.read()
+      expect(afterFail.projection?.phase).toBe('failed')
+      const clearedRow = afterFail.items.find(item => item.displayName === '漂移联系人')
+      expect(clearedRow).toBeDefined()
+      expect(clearedRow?.latestPreview).toBeUndefined()
+      expect(sourceService.cachedChatSource(42, 'chat-drift')).toBeUndefined()
     } finally {
       directory.dispose()
       runtime.dispose()

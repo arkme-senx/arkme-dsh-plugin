@@ -279,6 +279,7 @@ export class ArkmeRequestCoordinator {
     const fullKey = `${scope}\u0000${key}`
     const now = this.now()
     const clone = request.clone ?? ((value: T) => value)
+    if (request.bypassCache === true) this.cache.delete(fullKey)
     const cached = this.cache.get(fullKey)
     if (request.bypassCache !== true && cached !== undefined && cached.epoch === epoch && cached.expiresAt > now) {
       this.bump(request, 'cacheHits')
@@ -290,7 +291,7 @@ export class ArkmeRequestCoordinator {
       throw failure.error
     }
     const existing = this.inFlight.get(fullKey)
-    if (existing !== undefined && existing.epoch === epoch && !existing.controller.signal.aborted) {
+    if (request.bypassCache !== true && existing !== undefined && existing.epoch === epoch && !existing.controller.signal.aborted) {
       this.bump(request, 'joined')
       request.onQueue?.('join', { lane: request.lane, service: request.service })
       return await this.joinFlight<T>(existing, request.signal, request.lane).then(clone)
