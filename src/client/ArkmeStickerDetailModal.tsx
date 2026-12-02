@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端表情包详情与上架勾选创作上下文)
+// PARITY_SPEC: docs/feature-parity/unified-market-desktop.md (跨端对齐必读：桌面端统一市集、4类作品回流与老DSH插件强隔离)
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import type { CreationContext, CreationContextMessage } from '../creation-context.js'
@@ -563,6 +564,7 @@ export interface ArkmeStickerDetailModalProps {
   onOpenInPicker?: (packId: string) => void
   onSubscriptionChanged?: () => void
   onVisibilityUpdated?: (result: StickerPackVisibilityUpdateResponse) => void
+  onPublishedToMarket?: (target: { packId: string; title: string }) => void
 }
 
 export function ArkmeStickerDetailModal({
@@ -579,6 +581,7 @@ export function ArkmeStickerDetailModal({
   onOpenInPicker,
   onSubscriptionChanged,
   onVisibilityUpdated,
+  onPublishedToMarket,
 }: ArkmeStickerDetailModalProps) {
   useArkmeLocale()
   const initialPackId = (propPackId ?? block?.stickerMeta?.packId ?? '').trim()
@@ -1173,6 +1176,7 @@ export function ArkmeStickerDetailModal({
     }
     const seq = requestSeqRef.current
     const targetPackId = activeDetail.pack_id
+    const wasPublic = activeDetail.visibility === 'public'
     const trimmedExplicit = explicitTargetVersion?.trim() ?? ''
     const isDraftSubmission = targetVisibility === 'public' && trimmedExplicit !== ''
     const targetVersion = trimmedExplicit !== ''
@@ -1393,7 +1397,26 @@ export function ArkmeStickerDetailModal({
             : tr('草稿 v{v0} 已审核通过并自动切换为线上公开版', { v0: promotedVersion || targetVersion }),
         )
       } else {
-        setStatusMessage(tr('已上架到表情包市场'))
+        setStatusMessage(tr('已上架到市集'))
+        if (
+          !wasPublic
+          && targetVisibility === 'public'
+          && res.visibility === 'public'
+          && (res.review_status === undefined || res.review_status === 'approved')
+        ) {
+          const title = activeDetail.manifest?.name?.trim() || targetPackId
+          if (onPublishedToMarket !== undefined) {
+            onPublishedToMarket({ packId: targetPackId, title })
+          } else {
+            onClose()
+            arkmeUi.showMarketplace({
+              section: 'published',
+              category: 'all',
+              forceLatestSort: true,
+              highlight: { category: 'sticker', id: targetPackId, title },
+            })
+          }
+        }
       }
     } catch (caught) {
       if (!mountedRef.current || seq !== requestSeqRef.current) return

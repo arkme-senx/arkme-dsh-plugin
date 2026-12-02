@@ -1,4 +1,4 @@
-export type MarketplaceSort = 'rating' | 'comments' | 'opens' | 'created_at'
+export type MarketplaceSort = 'published_at' | 'rating' | 'comments' | 'opens' | 'created_at'
 
 export const DEFAULT_MARKETPLACE_SORT: MarketplaceSort = 'rating'
 
@@ -17,7 +17,7 @@ function preferenceKey(userId: number | undefined): string {
 }
 
 function isMarketplaceSort(value: string | null): value is MarketplaceSort {
-  return value === 'rating' || value === 'comments' || value === 'opens' || value === 'created_at'
+  return value === 'published_at' || value === 'rating' || value === 'comments' || value === 'opens' || value === 'created_at'
 }
 
 export function readMarketplaceSortPreference(userId?: number, storage?: Storage): MarketplaceSort {

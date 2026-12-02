@@ -269,7 +269,7 @@ describe('Phase 5 — Reactive Desktop CSS Engine, Persistence & UI Components',
     const el = renderNode(<ArkmeAppearanceSettings onRequestCloseDialog={onClose} />)
 
     expect(el.textContent).toContain('主题与样式定制')
-    expect(el.textContent).toContain('主题市场')
+    expect(el.textContent).toContain('前往统一市集 · 主题')
     expect(el.textContent).toContain('让 Arko 帮我设计')
     expect(el.textContent).toContain('本机电脑显示名称')
 
@@ -397,31 +397,14 @@ describe('Phase 5 — Reactive Desktop CSS Engine, Persistence & UI Components',
     }
   })
 
-  it('does not infinitely refetch Theme Market on empty result or error, and retries only on click (F3)', async () => {
-    let calls = 0
-    vi.spyOn(clientApi, 'callArkme').mockImplementation(async operation => {
-      if (operation === 'appearance.theme.market.query') {
-        calls += 1
-        if (calls === 1) return { items: [], hasMore: false }
-        throw new Error('市场服务暂不可用')
-      }
-      return {}
-    })
-
-    const el = renderNode(<ArkmeAppearanceSettings />)
-    const marketTab = el.querySelector<HTMLButtonElement>('[data-arkme-appearance-tab="market"]')!
-    await act(async () => { marketTab.click() })
-    await act(async () => { await Promise.resolve(); await Promise.resolve() })
-    expect(calls).toBe(1)
-
-    // Trigger manual refresh which rejects — should NOT loop
-    const refreshBtn = [...el.querySelectorAll('button')].find(btn => btn.textContent?.includes('刷新'))!
-    await act(async () => { refreshBtn.click() })
-    await act(async () => { await Promise.resolve(); await Promise.resolve() })
-    expect(calls).toBe(2)
-    expect(el.textContent).toContain('市场服务暂不可用')
-    const retryBtn = el.querySelector<HTMLButtonElement>('[data-arkme-theme-market-retry="true"]')
-    expect(retryBtn).not.toBeNull()
+  it('routes Theme Market entry from Appearance Settings to Unified Market · 主题 instead of embedded panel', async () => {
+    const onClose = vi.fn()
+    const el = renderNode(<ArkmeAppearanceSettings onRequestCloseDialog={onClose} />)
+    expect(el.querySelector('[data-arkme-owned="theme-market-panel"]')).toBeNull()
+    const openBtn = el.querySelector<HTMLButtonElement>('[data-arkme-open-unified-theme-market="true"]')!
+    expect(openBtn).not.toBeNull()
+    await act(async () => { openBtn.click() })
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 
   it('auto-repairs omitted composer.text contrast on dark/light fills and emits distinct layout CSS for classic/wrap/stacked (R2-F2, R2-F4)', () => {

@@ -432,7 +432,7 @@ function conversationDirectoryEntryKindParam(params: Record<string, unknown>): '
 function extensionCatalogSortParam(params: Record<string, unknown>): ArkmeExtensionCatalogSort | undefined {
   const value = stringParam(params, 'sort')
   if (value === '') return undefined
-  if (value === 'rating' || value === 'comments' || value === 'opens' || value === 'created_at') return value
+  if (value === 'published_at' || value === 'rating' || value === 'comments' || value === 'opens' || value === 'created_at') return value
   throw new ArkmePluginError('extension-catalog-sort-invalid', '市集排序参数无效', false, 400)
 }
 
@@ -1105,7 +1105,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if (['recordings.import.strategies.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
         throw new ArkmePluginError('origin-required', '录音导入策略登记必须从本机页面发起', false, 403)
       }
-      if (['arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
+      if (['arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
         .includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       }
@@ -2424,6 +2424,35 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     }, requestSignal)
     case 'appearance.theme.market.unpublish': return await service.unpublishAppearanceThemeMarket(
       stringParam(params, 'recordUid'),
+      requestSignal,
+    )
+    case 'music-works.public.list': return await service.listPublicMusicWorks({
+      ...(params.sort === 'latest' || params.sort === 'recommend' || params.sort === 'hot' ? { sort: params.sort } : {}),
+      ...(typeof params.query === 'string' ? { query: params.query } : {}),
+      ...(typeof params.cursor === 'string' ? { cursor: params.cursor } : {}),
+      ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+    }, requestSignal)
+    case 'music-works.mine.list': return await service.listMyMusicWorks({
+      ...(params.visibility === 'all' || params.visibility === 'public' || params.visibility === 'private' ? { visibility: params.visibility } : {}),
+      ...(typeof params.cursor === 'string' ? { cursor: params.cursor } : {}),
+      ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+    }, requestSignal)
+    case 'music-works.detail': return await service.getMusicWorkDetail(
+      stringParam(params, 'work_id') || stringParam(params, 'workId'),
+      requestSignal,
+    )
+    case 'music-works.publish': return await service.publishMusicWork({
+      work_id: stringParam(params, 'work_id') || stringParam(params, 'workId'),
+      ...(typeof params.title === 'string' ? { title: params.title } : {}),
+      ...(typeof params.description === 'string' ? { description: params.description } : {}),
+      ...(typeof params.cover_url === 'string' ? { cover_url: params.cover_url } : {}),
+      ...(typeof params.cover_style === 'string' ? { cover_style: params.cover_style } : {}),
+      ...(Array.isArray(params.style_tags) ? { style_tags: params.style_tags.filter((v): v is string => typeof v === 'string') } : {}),
+      ...(params.publisher_type === 'person' || params.publisher_type === 'team' ? { publisher_type: params.publisher_type } : {}),
+      ...(typeof params.team_id === 'number' ? { team_id: params.team_id } : {}),
+    }, requestSignal)
+    case 'music-works.unpublish': return await service.unpublishMusicWork(
+      stringParam(params, 'work_id') || stringParam(params, 'workId'),
       requestSignal,
     )
     case 'arko.models': return await service.arkoModelCatalog()
