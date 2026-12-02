@@ -1700,18 +1700,35 @@ describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coa
     }
   })
 
-  it('[Backend R5-001] blocks stale in-flight listGroupSources from repopulating chatSourceCache after pruneChatSourceCache so chatSourcesBySessionUids never hits pre-lock snapshots', async () => {
+  it('[Backend R5-001 / R6-001] discards stale in-flight listGroupSources across privacy epoch advance, retries once to fetch filtered groups without returning locked chats, and keeps chatSourceCache clean', async () => {
     const sessions: ArkmeSessionStore = {
       async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
       async write() {}, async delete() {},
     }
-    let releaseGroupList!: (response: Response) => void
+    let releaseFirstGroupList!: (response: Response) => void
+    let groupListCalls = 0
     let displaySnapshotsCalls = 0
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input)).pathname
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
       if (path === '/api/v1/chats/list' && body.session_kind === 2) {
-        return await new Promise<Response>(resolve => { releaseGroupList = resolve })
+        groupListCalls += 1
+        if (groupListCalls === 1) {
+          return await new Promise<Response>(resolve => { releaseFirstGroupList = resolve })
+        }
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            has_more: false,
+            items: [{
+              session: { chat_session_uid: 'group-public', session_kind: 2, status: 1, title: '公开群', last_seq: 6, last_active_at: 4500 },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 4500 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 6, read_seq: 6 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 6, attach_at: 4500 }, record: { status: 1, payload: { text_content: '公开群消息' } } },
+            }],
+          },
+        }), { status: 200 })
       }
       if (path === '/api/v1/chats/display-snapshots') {
         displaySnapshotsCalls += 1
@@ -1749,9 +1766,9 @@ describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coa
       }
       service.setChatSource(42, 'chat-public', publicItem)
 
-      // 1) Start listGroupSources (which calls listSourcesUncached directly without SharedReadGroup isCurrent) while group-secret is unlocked.
+      // 1) Start listGroupSources while group-secret is still unlocked.
       const staleGroupList = service.listGroupSources({ limit: 30, firstPaint: true })
-      await vi.waitFor(() => { expect(releaseGroupList).toBeTypeOf('function') })
+      await vi.waitFor(() => { expect(releaseFirstGroupList).toBeTypeOf('function') })
 
       // 2) While listGroupSources is in flight, group-secret is privacy-locked and directory scan prunes chatSourceCache.
       service.pruneChatSourceCache(42, new Set(['chat-public']))
@@ -1759,7 +1776,7 @@ describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coa
       expect(service.cachedChatSource(99, 'other-group')?.latestPreview).toBe('其他账号内容')
 
       // 3) Release the pre-lock listGroupSources response containing group-secret plaintext.
-      releaseGroupList(new Response(JSON.stringify({
+      releaseFirstGroupList(new Response(JSON.stringify({
         code: 200,
         data: {
           has_more: false,
@@ -1772,10 +1789,16 @@ describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coa
           }],
         },
       }), { status: 200 }))
-      await staleGroupList
+      const result = await staleGroupList
 
-      // Stale in-flight listGroupSources MUST NOT re-populate chatSourceCache!
+      // Stale in-flight listGroupSources MUST be discarded and refetched under the new epoch:
+      // neither returning group-secret nor repopulating chatSourceCache!
+      expect(groupListCalls).toBe(2)
+      expect(result.items.map(item => item.displayName)).toEqual(['公开群'])
+      expect(JSON.stringify(result)).not.toContain('绝密群')
+      expect(JSON.stringify(result)).not.toContain('绝密群明文')
       expect(service.cachedChatSource(42, 'group-secret')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'group-public')?.latestPreview).toBe('公开群消息')
 
       // 4) Subsequent chatSourcesBySessionUids MUST miss cache, query server, and never return pre-lock plaintext!
       const resolved = await service.chatSourcesBySessionUids(['group-secret'])
@@ -1783,6 +1806,88 @@ describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coa
       expect(resolved.get('group-secret')?.privacyLocked).toBe(true)
       expect(resolved.get('group-secret')?.latestPreview).toBeUndefined()
       expect(JSON.stringify(resolved.get('group-secret'))).not.toContain('绝密群明文')
+    } finally {
+      runtime.dispose()
+    }
+  })
+
+  it('[Backend R6-001] retries listSources once on privacy epoch advance, throws retryable privacy-epoch-stale if epoch keeps advancing, and honors AbortSignal without retrying', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    const pendingReleases: Array<(response: Response) => void> = []
+    let listCalls = 0
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === '/api/v1/chats/list') {
+        listCalls += 1
+        return await new Promise<Response>(resolve => { pendingReleases.push(resolve) })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [], users: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore, fetchImpl)
+    const service = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+
+    const makeListResponse = (uid: string, name: string, preview: string) => new Response(JSON.stringify({
+      code: 200,
+      data: {
+        has_more: false,
+        items: [{
+          session: { chat_session_uid: uid, session_kind: 1, status: 1, last_seq: 5, last_active_at: 3000 },
+          private_counterpart: { user_id: 101, display_name_snapshot: name },
+          current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 3000 },
+          unread_snapshot: { unread_count: 1, session_last_seq: 5, read_seq: 4 },
+          latest_preview_state: 'has_preview',
+          latest_preview: { relation: { seq: 5, attach_at: 3000 }, record: { status: 1, payload: { text_content: preview } } },
+        }],
+      },
+    }), { status: 200 })
+
+    try {
+      // 1) Single privacy epoch advance during listSources('root'): discards stale response and retries once.
+      const read1 = service.listSources('root', { limit: 30, firstPaint: true })
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      service.pruneChatSourceCache(42, new Set())
+      pendingReleases.shift()!(makeListResponse('chat-locked', '已加锁会话', '绝密旧预览'))
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      pendingReleases.shift()!(makeListResponse('chat-safe', '安全会话', '最新公开预览'))
+      const listed = await read1
+      expect(listCalls).toBe(2)
+      expect(listed.items.map(item => item.displayName)).toEqual(['安全会话'])
+      expect(JSON.stringify(listed)).not.toContain('绝密旧预览')
+      expect(service.cachedChatSource(42, 'chat-locked')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'chat-safe')?.latestPreview).toBe('最新公开预览')
+
+      // 2) Continuous privacy epoch advances exhaust bounded retry budget (1) and throw retryable privacy-epoch-stale.
+      const read2 = service.listSources('root', { limit: 30, refresh: true, firstPaint: true })
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      service.pruneChatSourceCache(42, new Set())
+      pendingReleases.shift()!(makeListResponse('chat-stale-1', '过期1', '过期明文1'))
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      service.pruneChatSourceCache(42, new Set())
+      pendingReleases.shift()!(makeListResponse('chat-stale-2', '过期2', '过期明文2'))
+      await expect(read2).rejects.toMatchObject({ code: 'privacy-epoch-stale', retryable: true })
+      expect(listCalls).toBe(4)
+      expect(service.cachedChatSource(42, 'chat-stale-1')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'chat-stale-2')).toBeUndefined()
+
+      // 3) Aborted signal does NOT retry after privacy epoch advance.
+      const controller = new AbortController()
+      const read3 = service.listGroupSources({ limit: 30, firstPaint: true, signal: controller.signal })
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      service.pruneChatSourceCache(42, new Set())
+      controller.abort()
+      pendingReleases.shift()!(makeListResponse('group-aborted', '取消群', '取消明文'))
+      await expect(read3).rejects.toMatchObject({ name: 'AbortError' })
+      expect(listCalls).toBe(5)
+      expect(service.cachedChatSource(42, 'group-aborted')).toBeUndefined()
     } finally {
       runtime.dispose()
     }

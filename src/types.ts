@@ -2014,6 +2014,8 @@ export interface ArkmeSourceItem {
   latestPreviewState?: 'has_preview' | 'confirmed_empty' | 'scan_exhausted'
   /** Authoritative Host clear when a drifted chat's preview could not be re-verified; distinct from confirmed_empty. */
   previewClearedUnverified?: true
+  /** Monotonic Host-owned revision for an authoritative /chats/detail snapshot without concurrent live mutation (non-forged, never Date.now()). */
+  authoritativePreviewRevision?: number
   /** Server-selected activity freshness, independent of the message/read sequence. No participant IDs. */
   latestActivityAtMillis?: number
   latestActivityKind?: 'member_joined' | 'record' | 'message_recalled' | 'recall_policy'

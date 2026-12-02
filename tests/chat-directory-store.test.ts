@@ -1429,6 +1429,27 @@ it('[Clients R4-002] honors previewClearedUnverified in receiveHostPage/applyHos
   expect(afterClear?.worldSubscriptionAlertUnreadCount).toBeUndefined()
   expect(JSON.stringify(store.getSnapshot())).not.toContain('旧明文绝密内容')
 
+  // Unverified same-sequence sparse realtime/cached projection MUST NOT clear previewClearedUnverified or resurrect plaintext.
+  store.upsert({
+    sourceRef: 'ref-drift',
+    sourceKey: 'key-drift',
+    kind: 'private_chat',
+    displayName: '漂移联系人',
+    activeAtMillis: 6000,
+    unreadCount: 1,
+    latestSequence: 9,
+    latestPreview: '旧明文绝密内容',
+    latestActivityAtMillis: 5000,
+    latestActivityKind: 'record',
+    privacyLocked: false,
+  }, 'key-drift')
+  const afterUnverifiedUpsert = store.getSnapshot().sources[0]
+  expect(afterUnverifiedUpsert?.previewClearedUnverified).toBe(true)
+  expect(afterUnverifiedUpsert?.latestPreview).toBeUndefined()
+  expect(afterUnverifiedUpsert?.latestActivityAtMillis).toBeUndefined()
+  expect(afterUnverifiedUpsert?.activeAtMillis).toBe(5000)
+  expect(JSON.stringify(store.getSnapshot())).not.toContain('旧明文绝密内容')
+
   // Subsequent authoritative Host retry restores verified preview and clears previewClearedUnverified.
   const verifiedRow: ArkmeSourceItem = {
     sourceRef: 'ref-drift',

@@ -5,7 +5,7 @@ import { projectArkmeConversationAttention } from '../conversation-attention.js'
 import type { ArkmeChatPinProjection, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { reconcileArkmeProviderInstance } from './provider-instance-runtime.js'
-import { retainNewerArkmeChatPolicy } from '../chat-policy-projection.js'
+import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import { arkmeBadgeUnreadCount, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { ArkmeClientError, callArkme } from './api.js'
 import { arkmeChatSourceIdentityKey, arkmeSourceIdentityKey } from './source-identity.js'
@@ -204,6 +204,15 @@ function mergeSourceProjection(
   // removed only by a complete directory baseline, which bypasses this merge.
   const sourceWithMetadata = retainRealtimeSourceMetadata(existing, source)
   const stale = existing !== undefined && sourceSequence < existingSequence
+  const authoritativePreviewReplacement = !stale
+    && source.privacyLocked !== true
+    && source.previewClearedUnverified !== true
+    && source.authoritativePreviewRevision !== undefined
+    && source.authoritativePreviewRevision > (existing?.authoritativePreviewRevision ?? 0)
+  const maxAuthoritativePreviewRevision = Math.max(
+    existing?.authoritativePreviewRevision ?? 0,
+    source.authoritativePreviewRevision ?? 0,
+  )
   let merged: ArkmeSourceItem = stale
     ? (() => {
         if (existing.previewClearedUnverified === true) {
@@ -247,7 +256,7 @@ function mergeSourceProjection(
             && source.worldSubscriptionAlertAtMillis === undefined
             && (source.latestPreviewState !== undefined || source.latestPreviewUpdatedAtMillis !== undefined || source.previewClearedUnverified === true)
           const confirmedEmpty = source.latestPreviewState === 'confirmed_empty'
-          const activeAtMillis = confirmedEmpty || worldAlertRevoked
+          const activeAtMillis = confirmedEmpty || worldAlertRevoked || authoritativePreviewReplacement
             ? source.activeAtMillis
             : Math.max(existing?.activeAtMillis ?? 0, source.activeAtMillis)
           return {
@@ -260,11 +269,18 @@ function mergeSourceProjection(
   if (!stale) {
     const incomingCarriesVerifiedPreview = source.previewClearedUnverified !== true && (
       source.privacyLocked === true
-      || source.latestPreview !== undefined
       || source.latestPreviewState !== undefined
-      || source.latestPreviewUnavailable !== undefined
-      || source.latestActivityAtMillis !== undefined
-      || source.worldSubscriptionAlertAtMillis !== undefined
+      || authoritativePreviewReplacement
+      || source.latestPreviewUpdatedAtMillis !== undefined
+      || (
+        existing !== undefined
+        && sourceSequence > existingSequence
+        && (
+          (source.latestPreview !== undefined && source.latestPreview !== '')
+          || source.latestActivityAtMillis !== undefined
+          || source.worldSubscriptionAlertAtMillis !== undefined
+        )
+      )
     )
     const confirmedEmptyCarriedOverByNewMessage = existing !== undefined
       && source.previewClearedUnverified !== true
@@ -276,6 +292,15 @@ function mergeSourceProjection(
       && source.worldSubscriptionAlertAtMillis === undefined
     if (source.previewClearedUnverified === true) {
       merged = stripUnverifiedClearedChatPreview(merged)
+    } else if (existing?.previewClearedUnverified === true && !incomingCarriesVerifiedPreview) {
+      merged = stripUnverifiedClearedChatPreview({ ...merged, activeAtMillis: existing.activeAtMillis })
+    } else if (authoritativePreviewReplacement) {
+      delete merged.previewClearedUnverified
+      if (source.latestPreview === undefined || source.latestPreview === '') delete merged.latestPreview
+      else merged.latestPreview = source.latestPreview
+      if (source.latestPreviewState === 'confirmed_empty') {
+        merged.latestPreviewUnavailable = false
+      }
     } else if (source.latestPreviewState === 'confirmed_empty' && !confirmedEmptyCarriedOverByNewMessage) {
       delete merged.previewClearedUnverified
       if (source.latestPreview === undefined || source.latestPreview === '') delete merged.latestPreview
@@ -312,19 +337,22 @@ function mergeSourceProjection(
         merged.latestPreviewState = 'has_preview'
         merged.latestPreviewUnavailable = false
       }
-    } else if (existing?.previewClearedUnverified === true && !incomingCarriesVerifiedPreview) {
-      merged = stripUnverifiedClearedChatPreview(merged)
     } else if (incomingCarriesVerifiedPreview) {
       delete merged.previewClearedUnverified
     }
   }
+  if (maxAuthoritativePreviewRevision > 0) merged.authoritativePreviewRevision = maxAuthoritativePreviewRevision
   if (existing && sourceSequence <= existingSequence && (source.readSequence ?? -1) < (existing.readSequence ?? -1)) {
     if (existing.readSequence !== undefined) merged.readSequence = existing.readSequence
     merged.unreadCount = existing.unreadCount
     if (existing.hasUnreadMention === undefined) delete merged.hasUnreadMention
     else merged.hasUnreadMention = existing.hasUnreadMention
   }
-  return applyReadWatermark(projectSourceAttention(retainNewerArkmeChatActivity(existing, retainNewerArkmeChatPolicy(existing, merged))), watermarks, indexes, sourceKey)
+  const policyProjected = retainNewerArkmeChatPolicy(existing, merged)
+  const activityProjected = authoritativePreviewReplacement
+    ? (policyProjected.privacyLocked === true ? stripPrivacyLockedChatPreview(policyProjected) : policyProjected)
+    : retainNewerArkmeChatActivity(existing, policyProjected)
+  return applyReadWatermark(projectSourceAttention(activityProjected), watermarks, indexes, sourceKey)
 }
 
 function sourceUpdate(update: ArkmeSourceItem | ArkmeChatDirectorySourceUpdate): ArkmeChatDirectorySourceUpdate {
@@ -363,6 +391,7 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   latestPreviewUnavailable: true,
   latestPreviewState: true,
   previewClearedUnverified: true,
+  authoritativePreviewRevision: true,
   latestActivityAtMillis: true,
   latestActivityKind: true,
   latestPreviewUpdatedAtMillis: true,

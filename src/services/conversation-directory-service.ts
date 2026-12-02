@@ -204,9 +204,21 @@ function projectAuthoritativeDetailSnapshot(
       worldSubscriptionAlertAtMillis: projection.worldAlertAtMillis,
       worldSubscriptionAlertUnreadCount: projection.worldAlertUnreadCount ?? 0,
     }),
-    activeAtMillis: Math.max(base.activeAtMillis, projection.activeAtMillis),
+    activeAtMillis: projection.activeAtMillis > 0 ? projection.activeAtMillis : base.activeAtMillis,
   }
 }
+
+const AUTHORITATIVE_PREVIEW_FIELDS = [
+  'latestPreview',
+  'latestPreviewState',
+  'latestPreviewUnavailable',
+  'previewClearedUnverified',
+  'latestActivityAtMillis',
+  'latestActivityKind',
+  'latestPreviewUpdatedAtMillis',
+  'worldSubscriptionAlertAtMillis',
+  'worldSubscriptionAlertUnreadCount',
+] as const
 
 function directoryFailureDetails(error: unknown) {
   if (!(error instanceof ArkmePluginError)) return { code: 'unexpected' }
@@ -234,7 +246,18 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   const newerLifecyclePreview = (incoming.latestPreviewUpdatedAtMillis ?? 0) > Math.max(previous.latestPreviewUpdatedAtMillis ?? 0, previous.latestActivityAtMillis ?? 0)
   const stale = (incoming.latestSequence ?? 0) < (previous.latestSequence ?? 0)
     || keepLive && !newerLifecyclePreview && (incoming.latestSequence ?? 0) <= (previous.latestSequence ?? 0)
+  const authoritativePreviewReplacement = !stale
+    && !keepLive
+    && incoming.privacyLocked !== true
+    && incoming.previewClearedUnverified !== true
+    && incoming.authoritativePreviewRevision !== undefined
+    && incoming.authoritativePreviewRevision > (previous.authoritativePreviewRevision ?? 0)
+  const maxAuthoritativePreviewRevision = Math.max(
+    previous.authoritativePreviewRevision ?? 0,
+    incoming.authoritativePreviewRevision ?? 0,
+  )
   let merged: ArkmeSourceItem = { ...previous, ...incoming }
+  if (maxAuthoritativePreviewRevision > 0) merged.authoritativePreviewRevision = maxAuthoritativePreviewRevision
   if (stale) {
     merged.sourceRef = previous.sourceRef
     for (const field of [
@@ -259,11 +282,17 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   }
   const incomingCarriesVerifiedPreview = incoming.previewClearedUnverified !== true && (
     incoming.privacyLocked === true
-    || incoming.latestPreview !== undefined
     || incoming.latestPreviewState !== undefined
-    || incoming.latestPreviewUnavailable !== undefined
-    || incoming.latestActivityAtMillis !== undefined
-    || incoming.worldSubscriptionAlertAtMillis !== undefined
+    || authoritativePreviewReplacement
+    || incoming.latestPreviewUpdatedAtMillis !== undefined
+    || (
+      (incoming.latestSequence ?? 0) > (previous.latestSequence ?? 0)
+      && (
+        (incoming.latestPreview !== undefined && incoming.latestPreview !== '')
+        || incoming.latestActivityAtMillis !== undefined
+        || incoming.worldSubscriptionAlertAtMillis !== undefined
+      )
+    )
   )
   const confirmedEmptyCarriedOverByNewMessage = !stale
     && incoming.previewClearedUnverified !== true
@@ -275,6 +304,15 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
     && incoming.worldSubscriptionAlertAtMillis === undefined
   if (!stale && incoming.previewClearedUnverified === true) {
     merged = stripUnverifiedClearedChatPreview(merged)
+  } else if (!stale && previous.previewClearedUnverified === true && !incomingCarriesVerifiedPreview) {
+    merged = stripUnverifiedClearedChatPreview({ ...merged, activeAtMillis: previous.activeAtMillis })
+  } else if (authoritativePreviewReplacement) {
+    for (const field of AUTHORITATIVE_PREVIEW_FIELDS) {
+      if (incoming[field] !== undefined) Object.assign(merged, { [field]: incoming[field] })
+      else delete merged[field]
+    }
+    delete merged.previewClearedUnverified
+    merged.activeAtMillis = incoming.activeAtMillis
   } else if (!stale && incoming.latestPreviewState === 'confirmed_empty' && !confirmedEmptyCarriedOverByNewMessage) {
     delete merged.previewClearedUnverified
     if (incoming.latestPreview === undefined || incoming.latestPreview === '') delete merged.latestPreview
@@ -358,7 +396,13 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   if (!incoming.avatarRef && previous.avatarRef !== undefined) merged.avatarRef = previous.avatarRef
   if (!incoming.avatarRefs?.length && previous.avatarRefs !== undefined) merged.avatarRefs = previous.avatarRefs
   if (!incoming.groupAvatar?.slots.length && previous.groupAvatar !== undefined) merged.groupAvatar = previous.groupAvatar
-  return retainNewerArkmeChatActivity(previous, retainNewerArkmeChatPolicy(previous, merged))
+  const policyProjected = retainNewerArkmeChatPolicy(previous, merged)
+  if (authoritativePreviewReplacement) {
+    return policyProjected.privacyLocked === true
+      ? stripPrivacyLockedChatPreview(policyProjected)
+      : policyProjected
+  }
+  return retainNewerArkmeChatActivity(previous, policyProjected)
 }
 
 function projectReadAck(source: ArkmeSourceItem, ack: { effectiveReadSequence: number; unreadCount: number; latestSequence?: number }): ArkmeSourceItem {
@@ -378,6 +422,7 @@ export class ConversationDirectoryService {
   private disposed = false
   private generation = 0
   private revision = 0
+  private authoritativePreviewRevision = 0
   private cachedAtMillis = 0
   private sourceRemovals = new Map<string, number>()
   private restrictedSources = new Set<string>()
@@ -441,6 +486,7 @@ export class ConversationDirectoryService {
     this.controller.abort()
     this.controller = new AbortController()
     this.generation++
+    this.authoritativePreviewRevision = 0
     this.userId = undefined
     this.cachedDirectoryRestored = false
     this.restrictedSources.clear(); this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
@@ -487,7 +533,17 @@ export class ConversationDirectoryService {
         const removedKeys = new Set(cached.projection?.removedSourceKeys ?? [])
         for (const item of items) {
           const key = keyOf(item)
-          if (!removedKeys.has(key)) this.sources.set(key, item)
+          if (!removedKeys.has(key)) {
+            this.sources.set(key, item)
+            if (typeof item.authoritativePreviewRevision === 'number'
+              && Number.isSafeInteger(item.authoritativePreviewRevision)
+              && item.authoritativePreviewRevision > 0) {
+              this.authoritativePreviewRevision = Math.max(
+                this.authoritativePreviewRevision,
+                item.authoritativePreviewRevision,
+              )
+            }
+          }
         }
         this.cachedAtMillis = cached.projection?.cachedAtMillis ?? 0
         for (const item of cached.projection?.visibility ?? []) this.visibility.set(`${item.entryKind}:${item.entryRef}`, item)
@@ -1254,9 +1310,15 @@ export class ConversationDirectoryService {
           }
           const liveMutatedWhileInFlight = (this.mutations.get(entry.key) ?? 0) > startMutationRevision
           const liveNameMutatedWhileInFlight = (this.nameMutations.get(entry.key) ?? 0) > startNameMutationRevision
+          const nextDetailProjected = !liveMutatedWhileInFlight
+            ? {
+                ...detailProjected,
+                authoritativePreviewRevision: this.nextAuthoritativePreviewRevision(liveRow.authoritativePreviewRevision),
+              }
+            : detailProjected
           const adjudicatedRow = mergeDirectorySource(
             liveRow,
-            detailProjected,
+            nextDetailProjected,
             liveMutatedWhileInFlight,
             liveNameMutatedWhileInFlight,
           )
@@ -1269,7 +1331,7 @@ export class ConversationDirectoryService {
           this.source.setChatSource?.(userId, uid, adjudicatedRow)
           if (liveRow.privacyLocked === true && adjudicatedRow.privacyLocked === false) this.recoveryScan = true
           retained.push(adjudicatedRow)
-          retainedRevisions.set(entry.key, startRevision)
+          retainedRevisions.set(entry.key, Math.max(startRevision, startMutationRevision))
         } catch (error) {
           if (signal.aborted) {
             fatalError = error
@@ -1312,6 +1374,14 @@ export class ConversationDirectoryService {
       if (fatalError !== undefined) throw fatalError
     }
     return { retained, retainedRevisions, cleared, evicted, failed }
+  }
+
+  private nextAuthoritativePreviewRevision(current?: number): number {
+    this.authoritativePreviewRevision = Math.max(
+      this.authoritativePreviewRevision,
+      typeof current === 'number' && Number.isSafeInteger(current) && current > 0 ? current : 0,
+    ) + 1
+    return this.authoritativePreviewRevision
   }
 
   private removeSource(key: string, sourceRef?: string): void {

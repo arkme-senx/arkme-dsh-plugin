@@ -116,6 +116,7 @@ export interface ArkmeSourceRecordReader {
 
 const SOURCE_LIST_CACHE_TTL_MS = 30_000
 const SOURCE_LIST_CACHE_MAX_ENTRIES = 200
+const MAX_PRIVACY_EPOCH_RETRIES = 1
 const GROUP_AVATAR_CACHE_TTL_MS = 5 * 60_000
 const GROUP_AVATAR_NEGATIVE_CACHE_TTL_MS = 60_000
 const TOPIC_DISSOLVE_RECORD_CONCURRENCY = 6
@@ -681,8 +682,26 @@ export class SourceService {
     return true
   }
 
+  private invalidateRootListCaches(userId: number): void {
+    const scope = this.runtime.requestScope?.(userId)
+    if (scope !== undefined) {
+      this.runtime.invalidateKey?.(scope, 'directory:root:')
+      const chatBaseUrl = this.runtime.config?.chatBaseUrl?.replace(/\/+$/, '')
+      if (chatBaseUrl) {
+        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/list`)
+        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/display-snapshots`)
+      }
+    }
+    const rootPrefix = `${String(userId)}:root:`
+    for (const key of this.sourceListCache.keys()) {
+      if (key.startsWith(rootPrefix)) this.sourceListCache.delete(key)
+    }
+    this.sourceListInFlight.invalidate(key => key.startsWith(rootPrefix))
+  }
+
   deleteChatSource(userId: number, chatSessionUid: string): void {
     this.bumpPrivacyEpoch(userId)
+    this.invalidateRootListCaches(userId)
     this.chatSourceCache.delete(`${String(userId)}:${chatSessionUid}`)
   }
 
@@ -693,6 +712,7 @@ export class SourceService {
    */
   pruneChatSourceCache(userId: number, authorizedUids?: ReadonlySet<string>): void {
     this.bumpPrivacyEpoch(userId)
+    this.invalidateRootListCaches(userId)
     const prefix = `${String(userId)}:`
     for (const key of this.chatSourceCache.keys()) {
       if (!key.startsWith(prefix)) continue
@@ -1418,44 +1438,64 @@ export class SourceService {
     }
     const pageCachePrefix = `${String(session.userId)}:${directory}:${String(limit)}:${cursor}:`
     const cacheKey = `${pageCachePrefix}${options.firstPaint === true ? 'first' : 'full'}`
-    this.pruneSourceListCache()
-    const cached = this.sourceListCache.get(cacheKey)
-    const currentEpoch = directory === 'root' ? this.currentPrivacyEpoch(session.userId) : undefined
-    if (options.refresh !== true && cached !== undefined && cached.expiresAtMillis > Date.now()
-      && (currentEpoch === undefined || cached.privacyEpoch === currentEpoch)) {
-      return cloneSourceList(cached.value)
-    }
-    if (cached !== undefined && currentEpoch !== undefined && cached.privacyEpoch !== currentEpoch) {
-      this.sourceListCache.delete(cacheKey)
-    }
-    if (options.refresh === true) {
-      this.sourceListCache.delete(`${pageCachePrefix}first`)
-      this.sourceListCache.delete(`${pageCachePrefix}full`)
-      if (directory === 'root') {
-        this.sourceListInFlight.invalidate(key => key.startsWith(pageCachePrefix))
-      } else {
-        this.sourceListInFlight.invalidate(key => key === `${pageCachePrefix}first` || key === `${pageCachePrefix}full`)
+    const isRootDirectory = directory === 'root'
+    const maxAttempts = isRootDirectory ? MAX_PRIVACY_EPOCH_RETRIES + 1 : 1
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      options.signal?.throwIfAborted()
+      const isPrivacyRetry = attempt > 0
+      this.pruneSourceListCache()
+      const cached = this.sourceListCache.get(cacheKey)
+      const currentEpoch = isRootDirectory ? this.currentPrivacyEpoch(session.userId) : undefined
+      if ((options.refresh !== true || isPrivacyRetry) && cached !== undefined && cached.expiresAtMillis > Date.now()
+        && (currentEpoch === undefined || cached.privacyEpoch === currentEpoch)) {
+        return cloneSourceList(cached.value)
       }
-    }
-    const flightKey = options.refresh === true && directory !== 'root' ? `${cacheKey}:refresh` : cacheKey
-    return cloneSourceList(await this.sourceListInFlight.run(flightKey, async (signal, isCurrent) => {
-      const capturedEpoch = directory === 'root' ? this.currentPrivacyEpoch(session.userId) : undefined
-      const result = await this.listSourcesUncached(session, directory, {
-        ...options, signal, ...(cursor === '' ? {} : { cursor }), isCurrent,
-        ...(capturedEpoch === undefined ? {} : { expectedEpoch: capturedEpoch }),
-      }, limit)
-      signal.throwIfAborted()
-      if (isCurrent() && (capturedEpoch === undefined || capturedEpoch === this.currentPrivacyEpoch(session.userId))) {
+      if (cached !== undefined && currentEpoch !== undefined && cached.privacyEpoch !== currentEpoch) {
         this.sourceListCache.delete(cacheKey)
-        this.sourceListCache.set(cacheKey, {
-          value: cloneSourceList(result),
-          expiresAtMillis: Date.now() + SOURCE_LIST_CACHE_TTL_MS,
-          ...(capturedEpoch === undefined ? {} : { privacyEpoch: capturedEpoch }),
-        })
-        this.pruneSourceListCache()
       }
-      return result
-    }, options.signal))
+      if (options.refresh === true && !isPrivacyRetry) {
+        this.sourceListCache.delete(`${pageCachePrefix}first`)
+        this.sourceListCache.delete(`${pageCachePrefix}full`)
+        if (isRootDirectory) {
+          this.sourceListInFlight.invalidate(key => key.startsWith(pageCachePrefix))
+        } else {
+          this.sourceListInFlight.invalidate(key => key === `${pageCachePrefix}first` || key === `${pageCachePrefix}full`)
+        }
+      }
+      const flightKey = options.refresh === true && !isRootDirectory ? `${cacheKey}:refresh` : cacheKey
+      const effectiveOptions = isPrivacyRetry ? { ...options, refresh: true } : options
+      try {
+        const result = await this.sourceListInFlight.run(flightKey, async (signal, isCurrent) => {
+          const capturedEpoch = isRootDirectory ? this.currentPrivacyEpoch(session.userId) : undefined
+          const page = await this.listSourcesUncached(session, directory, {
+            ...effectiveOptions, signal, ...(cursor === '' ? {} : { cursor }), isCurrent,
+            ...(capturedEpoch === undefined ? {} : { expectedEpoch: capturedEpoch }),
+          }, limit)
+          signal.throwIfAborted()
+          if (capturedEpoch !== undefined && capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
+            throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+          }
+          if (isCurrent()) {
+            this.sourceListCache.delete(cacheKey)
+            this.sourceListCache.set(cacheKey, {
+              value: cloneSourceList(page),
+              expiresAtMillis: Date.now() + SOURCE_LIST_CACHE_TTL_MS,
+              ...(capturedEpoch === undefined ? {} : { privacyEpoch: capturedEpoch }),
+            })
+            this.pruneSourceListCache()
+          }
+          return page
+        }, options.signal)
+        return cloneSourceList(result)
+      } catch (error) {
+        if (isRootDirectory && error instanceof ArkmePluginError && error.code === 'privacy-epoch-stale') {
+          options.signal?.throwIfAborted()
+          if (attempt + 1 < maxAttempts) continue
+        }
+        throw error
+      }
+    }
+    throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
   }
 
   async selfTarget(signal?: AbortSignal): Promise<ArkmeSourceItem> {
@@ -1601,10 +1641,25 @@ export class SourceService {
   async listGroupSources(
     options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; firstPaint?: boolean } = {},
   ): Promise<ArkmeSourceList> {
+    options.signal?.throwIfAborted()
     const session = await this.runtime.requireSession()
+    options.signal?.throwIfAborted()
     const limit = Math.min(50, Math.max(1, Math.trunc(options.limit ?? 30)))
-    const page = await this.listSourcesUncached(session, 'root', options, limit, 2)
-    return { ...page, items: page.items.filter(item => item.kind === 'group_chat') }
+    for (let attempt = 0; attempt <= MAX_PRIVACY_EPOCH_RETRIES; attempt += 1) {
+      options.signal?.throwIfAborted()
+      const effectiveOptions = attempt > 0 ? { ...options, refresh: true } : options
+      try {
+        const page = await this.listSourcesUncached(session, 'root', effectiveOptions, limit, 2)
+        return { ...page, items: page.items.filter(item => item.kind === 'group_chat') }
+      } catch (error) {
+        if (error instanceof ArkmePluginError && error.code === 'privacy-epoch-stale') {
+          options.signal?.throwIfAborted()
+          if (attempt < MAX_PRIVACY_EPOCH_RETRIES) continue
+        }
+        throw error
+      }
+    }
+    throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
   }
 
   async countGroupSources(signal?: AbortSignal): Promise<number> {
@@ -1873,6 +1928,10 @@ export class SourceService {
         bypassCache: options.refresh === true,
       },
     )
+    options.signal?.throwIfAborted()
+    if (capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
+      throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+    }
     const items: ArkmeSourceItem[] = []
     const chatSessionUidByIndex = new Map<number, string>()
     const privateUserIdByIndex = new Map<number, number>()
@@ -1958,6 +2017,9 @@ export class SourceService {
             worldSubscriptionAlertUnreadCount: previewProjection.worldAlertUnreadCount ?? 0,
           }),
         }),
+        ...(cached?.authoritativePreviewRevision !== undefined && cached.authoritativePreviewRevision > 0
+          ? { authoritativePreviewRevision: cached.authoritativePreviewRevision }
+          : {}),
         latestPreviewUnavailable: previewProjection.latestPreviewUnavailable,
         activeAtMillis: previewProjection.activeAtMillis,
         ...attention,
@@ -1996,7 +2058,11 @@ export class SourceService {
     }
     // Cache the final hydrated projection as an owned snapshot. Realtime updates
     // must not depend on later mutation of the directory row object.
-    if (options.isCurrent?.() !== false && capturedEpoch === this.currentPrivacyEpoch(session.userId)) {
+    options.signal?.throwIfAborted()
+    if (capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
+      throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+    }
+    if (options.isCurrent?.() !== false) {
       for (const [index, uid] of chatSessionUidByIndex) {
         const item = items[index]
         if (item !== undefined) this.setChatSource(session.userId, uid, item, capturedEpoch)
@@ -2017,19 +2083,25 @@ export class SourceService {
     }
   }
 
-  invalidateSourceListCache(userId: number, directory?: ArkmeSourceDirectory): void {
+  invalidateSourceListCache(
+    userId: number,
+    directory?: ArkmeSourceDirectory,
+    options?: { preservePrivacyEpoch?: boolean },
+  ): void {
     if (directory === undefined || directory === 'send_to_self') {
       this.selfDirectoryContexts.delete(userId)
       this.selfDirectoryContextReads.invalidate(key => key === String(userId))
     }
     if (directory === undefined || directory === 'root') {
-      this.bumpPrivacyEpoch(userId)
-      const scope = this.runtime.requestScope(userId)
-      this.runtime.invalidateKey(scope, 'directory:root:')
-      const chatBaseUrl = this.runtime.config?.chatBaseUrl?.replace(/\/+$/, '')
-      if (chatBaseUrl) {
-        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/list`)
-        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/display-snapshots`)
+      if (options?.preservePrivacyEpoch !== true) this.bumpPrivacyEpoch(userId)
+      const scope = this.runtime.requestScope?.(userId)
+      if (scope !== undefined) {
+        this.runtime.invalidateKey?.(scope, 'directory:root:')
+        const chatBaseUrl = this.runtime.config?.chatBaseUrl?.replace(/\/+$/, '')
+        if (chatBaseUrl) {
+          this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/list`)
+          this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/display-snapshots`)
+        }
       }
     }
     const prefix = `${String(userId)}:`
@@ -2581,6 +2653,9 @@ export class SourceService {
       ...(cached?.avatarRef === undefined ? {} : { avatarRef: cached.avatarRef }),
       ...(cached?.avatarRefs === undefined ? {} : { avatarRefs: cached.avatarRefs }),
       ...(cached?.groupAvatar === undefined ? {} : { groupAvatar: cached.groupAvatar }),
+      ...(cached?.authoritativePreviewRevision !== undefined && cached.authoritativePreviewRevision > 0
+        ? { authoritativePreviewRevision: cached.authoritativePreviewRevision }
+        : {}),
       ...(privacyLocked ? (cached?.latestPreviewUnavailable ? { latestPreviewUnavailable: false } : {}) : {
         ...activity,
         ...(options.previewUpdatedAtMillis ? { latestPreviewUpdatedAtMillis: options.previewUpdatedAtMillis } : {}),

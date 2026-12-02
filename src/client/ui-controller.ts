@@ -42,6 +42,7 @@ function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourc
     && left.latestPreviewUpdatedAtMillis === right.latestPreviewUpdatedAtMillis
     && left.latestPreviewState === right.latestPreviewState
     && left.previewClearedUnverified === right.previewClearedUnverified
+    && left.authoritativePreviewRevision === right.authoritativePreviewRevision
     && left.worldSubscriptionAlertAtMillis === right.worldSubscriptionAlertAtMillis
     && left.worldSubscriptionAlertUnreadCount === right.worldSubscriptionAlertUnreadCount
     && left.latestSequence === right.latestSequence

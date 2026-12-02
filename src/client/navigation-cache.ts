@@ -116,6 +116,8 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
     ...(item.latestPreviewState === 'has_preview' || item.latestPreviewState === 'confirmed_empty' || item.latestPreviewState === 'scan_exhausted'
       ? { latestPreviewState: item.latestPreviewState } : {}),
     ...(item.previewClearedUnverified === true ? { previewClearedUnverified: true as const } : {}),
+    ...(typeof item.authoritativePreviewRevision === 'number' && Number.isSafeInteger(item.authoritativePreviewRevision) && item.authoritativePreviewRevision > 0
+      ? { authoritativePreviewRevision: item.authoritativePreviewRevision } : {}),
     ...(typeof item.latestActivityAtMillis === 'number' && Number.isSafeInteger(item.latestActivityAtMillis) && item.latestActivityAtMillis > 0
       && (item.latestActivityKind === 'member_joined' || item.latestActivityKind === 'record'
         || item.latestActivityKind === 'message_recalled' || item.latestActivityKind === 'recall_policy')

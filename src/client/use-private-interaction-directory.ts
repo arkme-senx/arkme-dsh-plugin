@@ -51,6 +51,7 @@ export function watchPrivateInteractionDirectory({ read, publish, subscribe, sub
       latestPreview: _preview,
       latestPreviewState: _previewState,
       previewClearedUnverified: _previewClearedUnverified,
+      authoritativePreviewRevision: _authoritativePreviewRevision,
       latestActivityAtMillis: _activityAt,
       latestActivityKind: _activityKind,
       worldSubscriptionAlertAtMillis: _worldAlertAt,

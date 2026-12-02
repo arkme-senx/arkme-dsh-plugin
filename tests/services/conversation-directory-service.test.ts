@@ -1566,4 +1566,92 @@ describe('authoritative full-scan pruning', () => {
     expect(cachedWritten?.latestPreview).toBe(expectedPreview)
     expect(JSON.stringify(cachedWritten)).not.toContain('旧可读明文')
   })
+
+  it('[Clients R5-003] allows authoritative /api/v1/chats/detail without concurrent live mutation to roll back recalled activity to an earlier surviving normal message while blocking stale replay after later live recall', async () => {
+    const recalledCached = row(2, {
+      displayName: '漂移联系人',
+      latestPreview: '对方撤回了一条消息',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityAtMillis: 6000,
+      latestActivityKind: 'message_recalled',
+      latestPreviewUpdatedAtMillis: 6100,
+      latestSequence: 9,
+      activeAtMillis: 6000,
+      privacyLocked: false,
+    })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话', latestSequence: 10 }), recalledCached]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话', latestSequence: 10 })]), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 9, last_active_at: 4000 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+            unread_snapshot: { session_last_seq: 9, read_seq: 9, unread_count: 0 },
+          }],
+        }
+      }
+      expect(path).toBe('/api/v1/chats/detail')
+      return {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 9, last_active_at: 4000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+        unread_snapshot: { session_last_seq: 9, read_seq: 9, unread_count: 0 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 8, attach_at: 4000 }, record: { status: 1, payload: { text_content: '更早的普通消息' } } },
+        latest_activity: { kind: 2, activity_uid: 'rec-8', activity_at: 4000 },
+      }
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    const rowAfter = after.items.find(item => item.sourceKey === 'key-2')
+    expect(rowAfter).toMatchObject({
+      latestPreview: '更早的普通消息',
+      latestPreviewState: 'has_preview',
+      latestActivityAtMillis: 4000,
+      latestActivityKind: 'record',
+      activeAtMillis: 4000,
+      authoritativePreviewRevision: 1,
+    })
+    expect(rowAfter?.latestPreviewUpdatedAtMillis).toBeUndefined()
+    expect(JSON.stringify(after)).not.toContain('对方撤回了一条消息')
+    expect(test.source.setChatSource).toHaveBeenCalledWith(1, '2', expect.objectContaining({
+      latestPreview: '更早的普通消息',
+      latestActivityAtMillis: 4000,
+      latestActivityKind: 'record',
+      activeAtMillis: 4000,
+      authoritativePreviewRevision: 1,
+    }))
+
+    // After a newer live recall commits, replaying the same authoritativePreviewRevision MUST NOT roll it back.
+    const afterLiveRecall = mergeDirectorySource(rowAfter, {
+      ...rowAfter!,
+      latestPreview: '你撤回了一条消息',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityAtMillis: 7000,
+      latestActivityKind: 'message_recalled',
+      activeAtMillis: 7000,
+    })
+    expect(afterLiveRecall).toMatchObject({
+      latestPreview: '你撤回了一条消息',
+      latestActivityAtMillis: 7000,
+      latestActivityKind: 'message_recalled',
+      authoritativePreviewRevision: 1,
+    })
+    const replayedOldAuthoritative = mergeDirectorySource(afterLiveRecall, rowAfter!)
+    expect(replayedOldAuthoritative).toMatchObject({
+      latestPreview: '你撤回了一条消息',
+      latestActivityAtMillis: 7000,
+      latestActivityKind: 'message_recalled',
+      authoritativePreviewRevision: 1,
+    })
+  })
 })
