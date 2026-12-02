@@ -7,7 +7,8 @@ import type { ArkmeInterwovenBootstrap, ArkmeInterwovenDetail, ArkmeInterwovenMe
 import { ProfileService } from './profile-service.js'
 import type { ArkmeRelatedQuickNoteSourceLocator } from './related-quick-note-service.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, ServiceRuntime, objectValue, stringValue } from './service.js'
-import { SourceService, arkmeChatConversationPreview, type ArkmeSourceRefPayload } from './source-service.js'
+import { isPrivacyLockedChatBundle } from '../message-preview.js'
+import { SourceService, type ArkmeSourceRefPayload } from './source-service.js'
 
 interface ArkmeInterwovenMomentReference {
   userId: number
@@ -101,15 +102,14 @@ export class InterwovenService {
     for (const raw of data.items) {
       options.signal?.throwIfAborted()
       const bundle = objectValue(raw)
-      const row = await this.source.chatSourceFromBundle(bundle, session, undefined, [])
+      const row = await this.source.chatSourceFromBundle(bundle, session, undefined, [], { previewSnapshot: true })
       if (row.kind === 'private_chat' && row.peerUserId !== undefined) {
         row.avatarRef = await this.profile.sealProfileImageRef(userId, row.peerUserId)
       }
       // Keep the direct message facts separate. The Browser compares them with
       // live direct-message deltas, so an older directory cannot replace a new DM.
-      row.latestPreview = arkmeChatConversationPreview(objectValue(objectValue(bundle.latest_preview).record), userId)
       const summary = objectValue(bundle.interaction)
-      if (row.kind === 'private_chat' && summary.latest !== undefined && summary.latest !== null) {
+      if (!isPrivacyLockedChatBundle(bundle) && row.kind === 'private_chat' && summary.latest !== undefined && summary.latest !== null) {
         const latest = await this.projectInteraction(summary.latest, userId)
         if (latest.privateSourceKey !== row.sourceKey) throw new ArkmePluginError('interaction-contract-invalid', '互动联系人与会话不匹配', true)
         row.privateInteraction = {

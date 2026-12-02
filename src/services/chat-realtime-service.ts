@@ -367,6 +367,15 @@ export class ChatRealtimeService {
           const sourceKey = await this.source.chatDirectorySourceKey(session.userId, notice.teamChange.groupUid)
           const current = await this.runtime.accountScopedSession()
           if (current?.userId === session.userId && current.refreshToken === session.refreshToken && !notice.connectionSignal?.aborted) {
+            this.scheduleChatSessionProjection(
+              notice.teamChange.groupUid,
+              0,
+              undefined,
+              false,
+              true,
+              0,
+              notice.teamEventAtMillis ?? Date.now(),
+            )
             this.emitChatClientEvent({ type: 'recall-policy-changed', revision: this.nextChatClientRevision(), sourceKey })
           }
           return
@@ -669,6 +678,8 @@ export class ChatRealtimeService {
         this.memberJoinEvents.add(key)
         if (this.memberJoinEvents.size > 1024) this.memberJoinEvents.delete(this.memberJoinEvents.values().next().value!)
         this.scheduleChatSessionProjection(hint.chatSessionUid, 0, undefined, false, true, hint.joinAtMillis ?? hint.eventAtMillis)
+      } else if (notice.memberEvent !== undefined) {
+        this.scheduleChatSessionProjection(hint.chatSessionUid, 0, undefined, false, true, 0, hint.eventAtMillis)
       }
       if (notice.memberJoined !== undefined) this.emitChatClientEvent({ type: 'members-invalidated', revision: this.nextChatClientRevision(), sourceKey })
       else this.emitChatClientEvent({ type:'member-events-invalidated', revision:this.nextChatClientRevision(),
@@ -1044,7 +1055,12 @@ export class ChatRealtimeService {
           sequences.set(source.ownerRef, item.latestSequence ?? 0)
           if (item.sourceKey !== undefined && item.isPinned !== undefined
             && item.chatPolicyUpdatedAtMillis !== undefined) {
-            pins.push({ sourceKey: item.sourceKey, pinned: item.isPinned, policyUpdatedAtMillis: item.chatPolicyUpdatedAtMillis })
+            pins.push({
+              sourceKey: item.sourceKey,
+              pinned: item.isPinned,
+              ...(item.privacyLocked === undefined ? {} : { privacyLocked: item.privacyLocked }),
+              policyUpdatedAtMillis: item.chatPolicyUpdatedAtMillis,
+            })
           }
         }
         if (shared !== undefined || !page.hasMore) break
@@ -1371,6 +1387,12 @@ export class ChatRealtimeService {
       }
     }
     const sourcePending = pending.filter(([, projection]) => projection.refreshSource !== false && !projection.refreshPreview)
+    const currentPrivacyEpoch = (): number | undefined => this.source.currentPrivacyEpoch?.(session.userId)
+    const isPrivacyEpochCurrent = (expectedEpoch: number | undefined): boolean =>
+      expectedEpoch === undefined || currentPrivacyEpoch() === expectedEpoch
+    // Capture account privacy epoch BEFORE launching display-snapshots so any concurrent
+    // privacy eviction, policy change, or unverified-preview clear invalidates this flight.
+    const batchPrivacyEpoch = currentPrivacyEpoch()
     const preferredUid = this.preferredProjectionUid()
     const interactive = (uid: string, projection: PendingChatProjection) => projection.notificationHints.length > 0
       && (preferredUid === undefined || uid === preferredUid)
@@ -1407,6 +1429,9 @@ export class ChatRealtimeService {
     const notificationLanes = Array.from({ length: 3 }, () => Promise.resolve())
     let nextNotificationLane = 0
     const project = async ([uid, projection]: [string, PendingChatProjection]) => {
+      const usesBatchDisplay = projection.refreshSource !== false && !projection.refreshPreview
+      const capturedPrivacyEpoch = usesBatchDisplay ? batchPrivacyEpoch : currentPrivacyEpoch()
+      if (!isPrivacyEpochCurrent(capturedPrivacyEpoch)) return []
       let timelineProjection: {
         items: ArkmeTimelineItem[]
         notificationIdentities: ArkmeTimelineNotificationIdentity[]
@@ -1421,6 +1446,7 @@ export class ChatRealtimeService {
         throw new Error('Chat preview snapshot identity is invalid')
       }
       if (ownerGeneration !== this.attentionOwnerGeneration || this.disposed
+        || !isPrivacyEpochCurrent(capturedPrivacyEpoch)
         || (await this.runtime.sessionStore.read())?.userId !== session.userId) return []
       if ((projection.minimumActivityAtMillis ?? 0) > (arkmeChatActivityPreview(previewBundle ?? {}, session.userId).latestActivityAtMillis ?? 0)) {
         throw new Error('Chat activity snapshot does not cover the member join')
@@ -1468,7 +1494,7 @@ export class ChatRealtimeService {
           const sourceKey = earlySource.sourceKey ?? await this.source.chatDirectorySourceKey(session.userId, uid)
           const publishBody = async (raw: Record<string, unknown>) => {
             const items = await this.projectionReader.chatTimelineItems(raw, session, uid, 'private_chat')
-            if (ownerGeneration !== this.attentionOwnerGeneration) return
+            if (ownerGeneration !== this.attentionOwnerGeneration || !isPrivacyEpochCurrent(capturedPrivacyEpoch)) return
             const byId = new Map(earlyItems!.map(item => [item.itemUid, item]))
             for (const item of items) byId.set(item.itemUid, item)
             earlyItems = [...byId.values()].slice(-MAX_NOTIFICATION_HINTS_PER_TIMELINE_READ)
@@ -1486,6 +1512,7 @@ export class ChatRealtimeService {
           // The same body worker continues on new hints while the independent
           // display request retries. No polling, extra flight, or unbounded buffer.
           while (!displaySettled && ownerGeneration === this.attentionOwnerGeneration
+            && isPrivacyEpochCurrent(capturedPrivacyEpoch)
             && earlyItems.length < MAX_NOTIFICATION_HINTS_PER_TIMELINE_READ
             && projection.notificationHints.length < MAX_NOTIFICATION_HINTS_PER_TIMELINE_READ) {
             const queued = this.pendingChatProjections.get(uid)
@@ -1516,9 +1543,10 @@ export class ChatRealtimeService {
             try { await Promise.race([displayReady, arrived]) }
             finally { if (this.pendingBodyWaiters.get(uid) === wake) this.pendingBodyWaiters.delete(uid) }
           }
-          if (ownerGeneration !== this.attentionOwnerGeneration) return []
+          if (ownerGeneration !== this.attentionOwnerGeneration || !isPrivacyEpochCurrent(capturedPrivacyEpoch)) return []
         }
         const bundles = await displayReady
+        if (!isPrivacyEpochCurrent(capturedPrivacyEpoch)) return []
         const projectStartedAt = Date.now()
         if (bundles === undefined && previewBundle === undefined && projection.refreshSource !== false) throw new Error('Chat display projection failed')
         const bundle = previewBundle ?? bundles?.get(uid)
@@ -1554,8 +1582,9 @@ export class ChatRealtimeService {
         if (CHAT_NOTIFICATION_DIAGNOSTICS) notificationDiagnostic('timeline_projection_timing', { tailMillis, displayMillis, projectMillis: Date.now() - projectStartedAt,
           itemCount: timelineProjection.items.length, stats: JSON.stringify(this.runtime.requestStats()) })
       }
-      if (ownerGeneration !== this.attentionOwnerGeneration) return []
+      if (ownerGeneration !== this.attentionOwnerGeneration || !isPrivacyEpochCurrent(capturedPrivacyEpoch)) return []
       const bundles = await displayReady
+      if (!isPrivacyEpochCurrent(capturedPrivacyEpoch)) return []
       const updates: Extract<ArkmeChatClientEvent, { type: 'sessions-delta' }>['updates'] = []
       const sidebarNotificationHints: Array<{ uid: string; candidate: PendingChatNotificationHint }> = []
       const notifications: Array<{
@@ -1574,14 +1603,17 @@ export class ChatRealtimeService {
             ? cachedSource
             : await this.source.chatSourceFromBundle(bundle!, session, cachedSource, timelineItems, { previewSnapshot: previewBundle !== undefined, ...(projection.previewUpdatedAtMillis ? { previewUpdatedAtMillis: projection.previewUpdatedAtMillis } : {}) })
           if (source === undefined) {
+            if (!isPrivacyEpochCurrent(capturedPrivacyEpoch)) return []
             this.mergePendingChatProjection(uid, { ...projection, refreshSource: true })
             return [[uid, projection] as [string, PendingChatProjection]]
           }
-          if (this.disposed || ownerGeneration !== this.attentionOwnerGeneration
-            || (await this.runtime.sessionStore.read())?.userId !== session.userId) return []
-          if (projection.refreshSource !== false) this.source.setChatSourceByKey(cacheKey, source)
           const sourceKey = source.sourceKey ?? await this.source.chatDirectorySourceKey(session.userId, uid)
-          if (ownerGeneration !== this.attentionOwnerGeneration) return []
+          if (this.disposed || ownerGeneration !== this.attentionOwnerGeneration
+            || !isPrivacyEpochCurrent(capturedPrivacyEpoch)
+            || (await this.runtime.sessionStore.read())?.userId !== session.userId) return []
+          if (projection.refreshSource !== false) {
+            if (this.source.setChatSourceByKey(cacheKey, source, capturedPrivacyEpoch) === false) return []
+          }
           if (projection.refreshSource !== false) {
             let interactionSourceKeys = timelineProjection?.interactionSourceKeys
             const reconcileGroupRead = source.kind === 'group_chat' && projection.interactionReadCursorChanged === true
@@ -1691,9 +1723,14 @@ export class ChatRealtimeService {
         } catch {
           return [[uid, projection] as [string, PendingChatProjection]]
         }
-      if (ownerGeneration !== this.attentionOwnerGeneration) return []
+      if (ownerGeneration !== this.attentionOwnerGeneration || !isPrivacyEpochCurrent(capturedPrivacyEpoch)) return []
       if (updates.length > 0) {
-        this.source.invalidateSourceListCache(session.userId, 'root')
+        const hasPrivacyLocked = updates.some(update => update.source.privacyLocked === true)
+        this.source.invalidateSourceListCache(
+          session.userId,
+          'root',
+          hasPrivacyLocked ? undefined : { preservePrivacyEpoch: true },
+        )
         this.runtime.invalidateCalendarDates(this.runtime.requestScope(session.userId), updates.flatMap(update => [
           update.source.activeAtMillis, ...update.timelineItems.map(item => item.sendAtMillis),
         ]))
@@ -1727,7 +1764,7 @@ export class ChatRealtimeService {
             const chunk = notifications.slice(offset, offset + 1)
             deliveries.push(...await Promise.all(chunk.map(async entry => {
               const { notification, candidate } = entry
-              if (ownerGeneration !== this.attentionOwnerGeneration) {
+              if (ownerGeneration !== this.attentionOwnerGeneration || !isPrivacyEpochCurrent(capturedPrivacyEpoch)) {
                 return { entry, fallbackToBrowser: false, outcome: 'exception' as const }
               }
               const dispatchStartedAtMillis = Date.now()
@@ -1776,7 +1813,7 @@ export class ChatRealtimeService {
               }
             })))
           }
-          if (ownerGeneration !== this.attentionOwnerGeneration) return []
+          if (ownerGeneration !== this.attentionOwnerGeneration || !isPrivacyEpochCurrent(capturedPrivacyEpoch)) return []
           for (const { entry, fallbackToBrowser, outcome } of deliveries) {
             const { notification, candidate, uid, latestSequence } = entry
             if (outcome === 'native-failed' || outcome === 'rate-limited' || outcome === 'exception') {

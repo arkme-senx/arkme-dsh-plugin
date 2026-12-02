@@ -201,7 +201,7 @@ describe('ChatRealtimeService', () => {
     expect(JSON.stringify(events[0])).not.toContain('raw-group')
     expect(timeline).not.toHaveBeenCalled()
     if (kind === 'memberJoined') expect(schedule).toHaveBeenCalledExactlyOnceWith('raw-group', 0, undefined, false, true, 1234)
-    else expect(schedule).not.toHaveBeenCalled()
+    else expect(schedule).toHaveBeenCalledExactlyOnceWith('raw-group', 0, undefined, false, true, 0, 1234)
     expect(attention).not.toHaveBeenCalled()
     service.dispose()
   })
@@ -1491,5 +1491,85 @@ it('forwards a real annotation SSE frame through the receiving account fence', a
     expect(events[0]).not.toHaveProperty('connectionSignal')
   } finally {
     stop(); disconnect(); unsubscribe(); stream.close(); service.dispose(); runtime.dispose()
+  }
+})
+
+it.each([
+  { path: 'display-snapshots' as const, trigger: 'pruneChatSourceCache' as const },
+  { path: 'detail' as const, trigger: 'deleteChatSource' as const },
+])('[Backend R6-001 / Clients R5-002] discards in-flight realtime projection ($path) when $trigger advances privacy epoch, emitting 0 cache writes and 0 sessions-delta', async ({ path, trigger }) => {
+  const session = { userId: 42, accessToken: 'access', refreshToken: 'refresh' }
+  let releaseNetwork!: (value: Record<string, unknown>) => void
+  const runtime = new ServiceRuntime(
+    config,
+    { async read() { return session }, async write() {}, async delete() {} } as ArkmeSessionStore,
+    { async uniqueCode() { return 'privacy-epoch-realtime-fixture' } } as unknown as StateStore,
+  )
+  const source = new SourceService(runtime, new ProfileService(runtime), {
+    async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+    recordItem() { return undefined },
+  })
+  const seeded = await source.chatSourceFromBundle({
+    session: { chat_session_uid: 'chat-secret', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+    private_counterpart: { user_id: 105, display_name_snapshot: '敏感联系人' },
+    current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 5000 },
+    unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+    latest_preview_state: 'has_preview',
+    latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 1, payload: { text_content: '旧绝密明文' } } },
+  }, session, undefined, [], { previewSnapshot: true })
+  source.setChatSource(42, 'chat-secret', seeded)
+
+  vi.spyOn(runtime, 'authenticatedChatPost').mockImplementation(async (endpoint: string) => {
+    if (endpoint === '/api/v1/chats/display-snapshots' || endpoint === '/api/v1/chats/detail') {
+      return await new Promise<Record<string, unknown>>(resolve => { releaseNetwork = resolve })
+    }
+    return { items: [] }
+  })
+  const setChatSourceByKeySpy = vi.spyOn(source, 'setChatSourceByKey')
+  const service = new ChatRealtimeService(runtime, source, { chatTimelineItems: vi.fn(async () => []) })
+  vi.spyOn(service, 'refreshAttentionSummary').mockResolvedValue()
+  const deltas: ArkmeChatClientEvent[] = []
+  service.subscribeChatRealtime(event => {
+    if (event.type === 'sessions-delta' || event.type === 'timeline-items') deltas.push(event)
+  })
+
+  try {
+    const batchWork = service.refreshChatSessionProjectionBatch([[
+      'chat-secret',
+      {
+        latestSequence: 9,
+        notificationHints: [],
+        refreshTimeline: false,
+        ...(path === 'detail' ? { refreshPreview: true } : {}),
+      },
+    ]])
+    await vi.waitFor(() => { expect(releaseNetwork).toBeTypeOf('function') })
+
+    // While realtime projection is in flight, privacy eviction or previewClearedUnverified advances privacy epoch.
+    if (trigger === 'pruneChatSourceCache') {
+      source.pruneChatSourceCache(42, new Set())
+    } else {
+      source.deleteChatSource(42, 'chat-secret')
+    }
+    expect(source.cachedChatSource(42, 'chat-secret')).toBeUndefined()
+
+    const preLockBundle = {
+      session: { chat_session_uid: 'chat-secret', session_kind: 1, status: 1, last_seq: 9, last_active_at: 5000 },
+      private_counterpart: { user_id: 105, display_name_snapshot: '敏感联系人' },
+      current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 5000 },
+      unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+      latest_preview_state: 'has_preview',
+      latest_preview: { relation: { seq: 9, attach_at: 5000 }, record: { status: 1, payload: { text_content: '旧绝密明文' } } },
+    }
+    releaseNetwork(path === 'detail' ? preLockBundle : { items: [preLockBundle] })
+    const failed = await batchWork
+
+    expect(failed).toEqual([])
+    expect(setChatSourceByKeySpy).not.toHaveBeenCalled()
+    expect(source.cachedChatSource(42, 'chat-secret')).toBeUndefined()
+    expect(deltas).toEqual([])
+  } finally {
+    service.dispose()
+    runtime.dispose()
   }
 })

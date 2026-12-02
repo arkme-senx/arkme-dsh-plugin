@@ -3376,7 +3376,7 @@ recordingAnalysisV1: true,
       const page = await this.unifiedTimeline.read(sourceRef, {
         ...options.cursor?.unified, ...(options.limit === undefined ? {} : { limit: options.limit }),
       }, options.signal, options.background === true, options.firstPaint === true, options.deferBotProfiles === true)
-      if (!options.cursor?.unified?.cacheOnly && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
+      if (!options.cursor?.unified?.cacheOnly && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
       return await this.withSelfRoleSnapshots(page, session.userId)
     }
     const selfFeed = source.kind === 'send_to_self' ? this.runtime.stateStore.selfFeed : undefined

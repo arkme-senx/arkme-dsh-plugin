@@ -29,13 +29,14 @@ export const unreadConversationsToolModule = defineArkmeCoreToolModule({
           ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
           signal: exec.signal,
         })
-        const items = page.items.filter(item => (
+        const visibleSources = page.items.filter(item => item.privacyLocked !== true)
+        const items = visibleSources.filter(item => (
           (item.kind === 'private_chat' || item.kind === 'group_chat') && item.unreadCount > 0
         ))
         return taggedJSON('Arkme 未读会话', {
           directory: 'root',
           items,
-          scannedConversationCount: page.items.length,
+          scannedConversationCount: visibleSources.length,
           unreadConversationCount: items.length,
           unreadMessageCount: items.reduce((total, item) => total + item.unreadCount, 0),
           hasMore: page.hasMore,

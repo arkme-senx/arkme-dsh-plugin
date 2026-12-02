@@ -1,3 +1,4 @@
+import { normalizePreviewDisplayText } from '../message-preview.js'
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,
   recallPolicyMenuItem, recallPolicyUpdatedText } from './ArkmeConversationRecall.js'
@@ -4609,7 +4610,7 @@ export function ArkmeSurface({
       conversationTargetAbortRef.current = controller
       const finishScheduledRead = timelineRefreshScheduler.begin(false)
       let readStartDeltas = new Map<string, ArkmeTimelineItem>()
-      void withArkmeReadDeadline(signal => retryArkmeRead(() => {
+      void withArkmeReadDeadline(signal => retryArkmeRead<ArkmeTimelineAroundPage>(() => {
         readStartDeltas = new Map(arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).items.map(item => [item.itemUid, item]))
         if (target.systemRef || target.contextRef) return callArkme<ArkmeTimelinePage>('source.timeline', {
           sourceRef: source.sourceRef, deferBotProfiles: true, cursor: { unified: { mode: 'around', ...(target.systemRef ? { systemRef: target.systemRef } : { contextRef: target.contextRef }), limit: 40 } },
@@ -6017,8 +6018,13 @@ export function ArkmeSurface({
           })
         }
         if (result.sequence !== undefined && isArkmeChatDirectorySource(targetSource)) {
-          arkmeChatDirectory.upsert({ ...targetSource,
-            latestPreview: (textFormat === 'markdown' ? arkmeMarkdownPlainText(textContent) : textContent) || '非文本内容',
+          arkmeChatDirectory.upsert({
+            ...targetSource,
+            ...(targetSource.privacyLocked === true ? {} : {
+              latestPreview: normalizePreviewDisplayText(textContent, { isMarkdown: textFormat === 'markdown', maxLength: 300 }) || '非文本内容',
+              latestPreviewState: 'has_preview',
+              latestPreviewUnavailable: false,
+            }),
             activeAtMillis: now,
             latestSequence: result.sequence,
           }, targetSource.sourceKey)
@@ -6582,8 +6588,13 @@ export function ArkmeSurface({
     })
     const latestPreview = extensionConversationPreview(result.extension)
     if (result.sequence !== undefined && isArkmeChatDirectorySource(targetSource)) {
-      arkmeChatDirectory.upsert({ ...targetSource,
-        latestPreview,
+      arkmeChatDirectory.upsert({
+        ...targetSource,
+        ...(targetSource.privacyLocked === true ? {} : {
+          latestPreview,
+          latestPreviewState: 'has_preview',
+          latestPreviewUnavailable: false,
+        }),
         activeAtMillis: result.extension.sendAtMillis,
         latestSequence: result.sequence,
       }, targetSource.sourceKey)

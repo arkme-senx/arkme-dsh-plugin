@@ -26,11 +26,20 @@ function setup(load: (cursor?: string) => Promise<ArkmeSourceList>, cached?: Ark
   const emitted: ArkmeSourceList[] = []
   const source = { listSources: vi.fn(async (_directory, options) => { expect(options.limit).toBe(20); return await load(options.cursor) }),
     chatDirectorySourceKey: vi.fn(async (_userId: number, uid: string) => `key-${uid}`),
-    openSourceRef: vi.fn(async () => ({ userId })), hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items) }
+    openSourceRef: vi.fn(async (ref: string) => ({ userId, ownerRef: ref.startsWith('ref-') ? ref.slice(4) : ref })),
+    hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items),
+    invalidateSourceListCache: vi.fn(),
+    deleteChatSource: vi.fn(),
+    pruneChatSourceCache: vi.fn(),
+    setChatSource: vi.fn() }
   const preferences = { queryAffected: vi.fn(async (refs: string[], _bots: string[], expected: ReadonlyMap<string, number>) => ({
     items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: true })), matched: [...expected.keys()],
   })), query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })) }
-  const runtime = { config: { environment: 'test' }, authenticatedChatPost: vi.fn(async (_path: string, body: { chat_session_uids: string[] }) => ({ items: body.chat_session_uids.map(uid => ({ session: { chat_session_uid: uid }, current_policy: { user_id: userId, pin_state: 2, update_at: 20 } })) })), requireSession: async () => ({ userId }), accountScopedSession: async () => ({ userId }), stateStore: { readDirectoryCache: async (_userId: number) => cached, writeDirectoryCache: write } }
+  const runtime = { config: { environment: 'test' }, authenticatedChatPost: vi.fn(async (path: string, body: { chat_session_uids?: string[]; chat_session_uid?: string }) => (
+    path === '/api/v1/chats/detail'
+      ? { session: { chat_session_uid: body.chat_session_uid ?? '' }, current_member: { status: 1 }, current_policy: { user_id: userId, pin_state: 2, privacy_state: 1, update_at: 20 } }
+      : { items: (body.chat_session_uids ?? []).map(uid => ({ session: { chat_session_uid: uid }, current_policy: { user_id: userId, pin_state: 2, privacy_state: 1, update_at: 20 } })) }
+  )), requireSession: async () => ({ userId }), accountScopedSession: async () => ({ userId }), stateStore: { readDirectoryCache: async (_userId: number) => cached, writeDirectoryCache: write } }
   const readBots = vi.fn(async () => ({ items: [] as import('../../src/types.js').ArkmeBotSummary[] }))
   const warmAvatar = vi.fn(async () => undefined)
   const owner = new ConversationDirectoryService(runtime as unknown as ServiceRuntime, source as unknown as SourceService, preferences as unknown as ConversationDirectoryVisibilityService, readBots, warmAvatar, value => { emitted.push(value) }, restoreBots, readLocalTimeline, readRestrictedSources)
@@ -72,7 +81,7 @@ describe('local-first directory', () => {
       itemUid:'video',sequence:8,title:'',textContent:'视频说明',senderName:'同事',isMe:false,status:1,sendAtMillis:10,
       contentBlocks:[{kind:'video',mediaRef:'video',fileName:'clip.mp4',mimeType:'video/mp4',size:1,sortOrder:0}],
     }],hasMore:false})
-    expect((await test.owner.read()).items[0]).toMatchObject({latestPreview:'[视频]视频说明',latestPreviewUnavailable:false})
+    expect((await test.owner.read()).items[0]).toMatchObject({latestPreview:'[视频] 视频说明',latestPreviewUnavailable:false})
   })
   it.each([false, true])('refreshes only the affected unread row and respects a concurrent read (read=%s)', async read => {
     const current = row(1, { latestSequence: 4, readSequence: 4, latestPreview: 'previous' })
@@ -169,11 +178,16 @@ describe('local-first directory', () => {
   })
 
   it('restores the entire local list with pins and hidden state before remote resolves', async () => {
-    const remote = gate<ArkmeSourceList>()
+    const firstPage = gate<ArkmeSourceList>()
+    const secondPage = gate<ArkmeSourceList>()
     const cached = { ...page([row(1, { isPinned: true, avatarRef: 'local-avatar' }), row(2)]), projection: { revision: 8, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [{ entryKind: 'source' as const, entryRef: 'ref-2', hidden: true }] } }
-    const test = setup(() => remote.promise, cached)
+    const test = setup(cursor => cursor === undefined ? firstPage.promise : secondPage.promise, cached)
     expect(await test.owner.read()).toMatchObject({ items: cached.items, projection: { visibility: cached.projection.visibility, bots: [] } })
-    remote.resolve(page([row(3)])); await test.owner.settled()
+    firstPage.resolve(page([row(3)], 'next'))
+    await vi.waitFor(() => expect(test.source.listSources).toHaveBeenCalledTimes(2))
+    expect((await test.owner.read()).items.map(item => item.sourceRef)).toEqual(['ref-1', 'ref-2', 'ref-3'])
+    secondPage.resolve(page([row(1, { isPinned: true, avatarRef: 'local-avatar' }), row(2)]))
+    await test.owner.settled()
     expect((await test.owner.read()).items.map(item => item.sourceRef)).toEqual(['ref-1', 'ref-2', 'ref-3'])
   })
 
@@ -539,7 +553,11 @@ it('checks persisted membership in one batch after a directory deletion rolls ba
   const readRestricted = vi.fn(async (userId: number, sourceKeys: readonly string[]) =>
     timeline.sync({ action: 'restricted-sources', account: `test:${userId}`, sourceKeys }) as string[])
   const openDirectory = () => {
-    const current = setup(() => remote.promise, undefined, undefined, undefined, readRestricted)
+    const current = setup(cursor => {
+      if (cursor === undefined) return remote.promise
+      const offset = Number(cursor)
+      return Promise.resolve(page(rows.slice(offset, offset + 20), offset + 20 < rows.length ? String(offset + 20) : undefined))
+    }, undefined, undefined, undefined, readRestricted)
     current.runtime.stateStore.readDirectoryCache = userId => records.readDirectoryCache(userId)
     current.write.mockImplementation(async (userId, delta) => { await records.writeDirectoryCache(userId, delta) })
     return current
@@ -575,8 +593,8 @@ it('checks persisted membership in one batch after a directory deletion rolls ba
     expect(readRestricted.mock.calls[0]![0]).toBe(1)
     expect([...readRestricted.mock.calls[0]![1]].sort()).toEqual([...rows.map(item => item.sourceKey!), 'former-key'].sort())
     const notifications = current.owner.complete()
-    remote.resolve(page(rows.slice(0, 20)))
-    expect((await notifications).items.map(item => item.sourceKey)).toEqual(rows.slice(2, 20).map(item => item.sourceKey))
+    remote.resolve(page(rows.slice(0, 20), '20'))
+    expect((await notifications).items.map(item => item.sourceKey)).toEqual(rows.slice(2).map(item => item.sourceKey))
     await current.owner.settled()
     expect((await current.owner.read()).items).toHaveLength(62)
     expect(readRestricted).toHaveBeenCalledTimes(1)
@@ -1009,4 +1027,631 @@ it('finishes a scan whose visible preference agrees with a newer activity ref in
   await test.owner.settled()
   expect((await test.owner.read()).projection?.phase).toBe('complete')
   expect(test.source.listSources).toHaveBeenCalledTimes(2)
+})
+
+describe('authoritative full-scan pruning', () => {
+  it('verifies absent direct chats via /api/v1/chats/display-snapshots: evicts locked/exited/missing, retains active privacy_state=1, and invalidates root source list cache', async () => {
+    const firstPage = gate<ArkmeSourceList>()
+    const cachedLockedOffline = row(1, { latestPreview: '绝密内容', privacyLocked: false })
+    const cachedStillVisible = row(2, { latestPreview: '保留内容', privacyLocked: false })
+    const cachedLeftGroup = row(4, { kind: 'group_chat', latestPreview: '已退群', privacyLocked: false })
+    const cachedRemovedMember = row(5, { kind: 'group_chat', latestPreview: '被移出群', privacyLocked: false })
+    const cachedDelegation = row(99, { kind: 'group_chat', accessKind: 'team_delegation', latestPreview: '团队群' })
+    const cached = {
+      ...page([cachedLockedOffline, cachedStillVisible, cachedLeftGroup, cachedRemovedMember, cachedDelegation]),
+      projection: {
+        revision: 4,
+        phase: 'cached' as const,
+        cachedAtMillis: 1,
+        bots: [],
+        visibility: [
+          { entryKind: 'source' as const, entryRef: 'ref-1', hidden: false },
+          { entryKind: 'source' as const, entryRef: 'ref-2', hidden: false },
+          { entryKind: 'source' as const, entryRef: 'ref-4', hidden: false },
+          { entryKind: 'source' as const, entryRef: 'ref-5', hidden: false },
+        ],
+      },
+    }
+    const test = setup(() => firstPage.promise, cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string, body: { chat_session_uids?: string[]; chat_session_uid?: string }) => {
+      if (path === '/api/v1/chats/detail') {
+        expect(body.chat_session_uid).toBe('3')
+        return {
+          session: { chat_session_uid: '3', session_kind: 1, status: 1, last_seq: 3, last_active_at: 300 },
+          current_member: { status: 1 },
+          current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 30 },
+          unread_snapshot: { session_last_seq: 3, read_seq: 2, unread_count: 1 },
+          latest_preview_state: 'has_preview',
+          latest_preview: { relation: { seq: 3, attach_at: 300 }, record: { status: 1, payload: { text_content: '新到达会话' } } },
+        }
+      }
+      expect(path).toBe('/api/v1/chats/display-snapshots')
+      const items: Record<string, unknown>[] = []
+      for (const uid of body.chat_session_uids ?? []) {
+        if (uid === '1') {
+          items.push({ session: { chat_session_uid: '1' }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 99 } })
+        } else if (uid === '3') {
+          items.push({ session: { chat_session_uid: '3', last_seq: 3, last_active_at: 300 }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 30 }, unread_snapshot: { session_last_seq: 3, read_seq: 2, unread_count: 1 } })
+        } else if (uid === '5') {
+          items.push({ session: { chat_session_uid: '5' }, current_member: { status: 2 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 50 } })
+        }
+        // uid === '4' intentionally omitted (server confirms missing/exited)
+      }
+      return { items }
+    })
+    await test.owner.read()
+
+    // Concurrent live arrival during the in-flight scan is verified as privacy_state=1 and survives.
+    const liveArrival = row(3, { latestPreview: '新到达会话', privacyLocked: false })
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 10,
+      updates: [{ sourceKey: liveArrival.sourceKey!, source: liveArrival, timelineItems: [] }],
+    })
+    // Even a delayed non-locked delta for chat 1 cannot shield it once display-snapshots confirms privacy_state=2.
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 11,
+      updates: [{ sourceKey: cachedLockedOffline.sourceKey!, source: { ...cachedLockedOffline, privacyLocked: false, chatPolicyUpdatedAtMillis: 50 }, timelineItems: [] }],
+    })
+
+    firstPage.resolve(page([cachedStillVisible]))
+    await test.owner.settled()
+
+    expect(test.runtime.authenticatedChatPost).toHaveBeenCalledWith(
+      '/api/v1/chats/display-snapshots',
+      { chat_session_uids: expect.arrayContaining(['1', '3', '4', '5']) },
+      expect.anything(),
+      expect.any(AbortSignal),
+      expect.objectContaining({ lane: 'interactive-read', bypassCache: true }),
+    )
+    expect(test.runtime.authenticatedChatPost).toHaveBeenCalledWith(
+      '/api/v1/chats/detail',
+      { chat_session_uid: '3' },
+      expect.anything(),
+      expect.any(AbortSignal),
+      expect.objectContaining({ lane: 'interactive-read', bypassCache: true }),
+    )
+    expect(test.source.invalidateSourceListCache).toHaveBeenCalledWith(1, 'root')
+    expect(test.source.pruneChatSourceCache).toHaveBeenCalledWith(1, new Set(['2', '3']))
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '1')
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '4')
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '5')
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    expect(after.items.map(item => item.sourceKey).sort()).toEqual(['key-2', 'key-3', 'key-99'])
+    expect(after.projection?.removedSourceKeys?.sort()).toEqual(['key-1', 'key-4', 'key-5'])
+    expect(after.projection?.visibility.some(item => item.entryRef === 'ref-1')).toBe(false)
+    expect(test.write.mock.calls.at(-1)?.[1].projection?.removedSourceKeys).toEqual(expect.arrayContaining(['key-1', 'key-4', 'key-5']))
+    expect(test.write.mock.calls.at(-1)?.[1].items.some(item => item.sourceKey === 'key-1')).toBe(false)
+  })
+
+  it('retains and refreshes a normal chat absent from paginated /chats/list due to pin/activity pagination drift using authoritative /api/v1/chats/detail preview', async () => {
+    const drifted = row(2, { latestPreview: '旧缓存预览', isPinned: false, latestSequence: 5, unreadCount: 0, privacyLocked: false })
+    const cached = {
+      ...page([row(1, { latestPreview: '首页会话' }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async cursor => (
+      cursor === undefined ? page([row(1, { latestPreview: '首页会话' })], 'page-2') : page([])
+    ), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', last_seq: 9, last_active_at: 9000 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 9000 },
+            unread_snapshot: { session_last_seq: 9, read_seq: 6, unread_count: 3 },
+          }],
+        }
+      }
+      expect(path).toBe('/api/v1/chats/detail')
+      return {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 9, last_active_at: 9000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 9000 },
+        unread_snapshot: { session_last_seq: 9, read_seq: 6, unread_count: 3 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 9, attach_at: 9000 }, record: { status: 1, payload: { text_content: '服务端最新消息' } } },
+      }
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    expect(after.projection?.removedSourceKeys).toEqual([])
+    expect(after.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(after.items.find(item => item.sourceKey === 'key-2')).toMatchObject({
+      isPinned: true,
+      privacyLocked: false,
+      latestSequence: 9,
+      readSequence: 6,
+      unreadCount: 3,
+      latestPreview: '服务端最新消息',
+      activeAtMillis: 9000,
+    })
+  })
+
+  it('neither deletes absent chats nor marks directory complete when /api/v1/chats/display-snapshots verification fails', async () => {
+    const cached = {
+      ...page([row(1, { latestPreview: '待核验会话' }), row(2, { latestPreview: '页内会话' })]),
+      projection: { revision: 2, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(2, { latestPreview: '页内会话' })]), cached)
+    test.runtime.authenticatedChatPost.mockRejectedValueOnce(new ArkmePluginError('arkme-network-error', '快照校验超时', true, 503))
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const failedSnapshot = await test.owner.read()
+    expect(failedSnapshot.projection?.phase).toBe('failed')
+    expect(failedSnapshot.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(failedSnapshot.projection?.removedSourceKeys).toEqual([])
+
+    // Once display-snapshots recovers on scheduled retry, it authoritatively evicts locked chat 1 and completes.
+    test.runtime.authenticatedChatPost.mockResolvedValueOnce({
+      items: [{ session: { chat_session_uid: '1' }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 8000 } }],
+    })
+    await vi.waitFor(async () => {
+      const recovered = await test.owner.read()
+      expect(recovered.projection?.phase).toBe('complete')
+      expect(recovered.items.map(item => item.sourceKey)).toEqual(['key-2'])
+      expect(recovered.projection?.removedSourceKeys).toEqual(['key-1'])
+    }, { timeout: 2500 })
+  })
+
+  it('does not prune cached chats when a multi-page scan fails before hasMore=false', async () => {
+    const cached = {
+      ...page([row(1, { latestPreview: '第一页外缓存' }), row(2, { latestPreview: '第一页缓存' })]),
+      projection: { revision: 2, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async cursor => {
+      if (cursor === undefined) return page([row(2)], 'page-2')
+      throw new ArkmePluginError('arkme-network-error', '网络中断', true, 502)
+    }, cached)
+    await test.owner.read()
+    await expect(test.owner.settled()).rejects.toThrow('网络中断')
+    const snapshot = await test.owner.read()
+    expect(snapshot.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(snapshot.projection?.removedSourceKeys).toEqual([])
+  })
+
+  it('evicts a prior sessions-delta entry once display-snapshots confirms privacy_state=2 and re-admits when unlocked', async () => {
+    let serverRows: ArkmeSourceItem[] = [row(1)]
+    const test = setup(async () => page(serverRows))
+    await test.owner.read(); await test.owner.settled()
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 5,
+      updates: [{ sourceKey: 'key-2', source: row(2, { latestPreview: '随后离线加锁' }), timelineItems: [] }],
+    })
+    expect((await test.owner.read()).items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+
+    // Subsequent authoritative scan omits key-2 and display-snapshots confirms privacy_state=2 -> pruned.
+    test.runtime.authenticatedChatPost.mockResolvedValueOnce({
+      items: [{ session: { chat_session_uid: '2' }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 500 } }],
+    })
+    await test.owner.read(true); await test.owner.settled()
+    const pruned = await test.owner.read()
+    expect(pruned.items.map(item => item.sourceKey)).toEqual(['key-1'])
+    expect(pruned.projection?.removedSourceKeys).toEqual(['key-2'])
+
+    // Later scan returns key-2 again (e.g. unlocked on another device) -> re-admitted.
+    serverRows = [row(1), row(2, { latestPreview: '重新解锁' })]
+    await test.owner.read(true); await test.owner.settled()
+    const restored = await test.owner.read()
+    expect(restored.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(restored.projection?.removedSourceKeys).toEqual([])
+  })
+
+  it.each([
+    {
+      name: 'recalled message replaces cached plaintext preview',
+      detail: {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 6000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+        unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+        latest_preview_state: 'confirmed_empty',
+        latest_activity: { kind: 3, activity_at: 6000, activity_uid: 'recall-1', message_recalled: { actor_user_id: 99 } },
+      },
+      expectedPreview: '对方撤回了一条消息',
+    },
+    {
+      name: 'protected message replaces cached plaintext preview with 已隐藏',
+      detail: {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+        unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 5, attach_at: 5000 }, record: { status: 4 } },
+      },
+      expectedPreview: '已隐藏',
+    },
+    {
+      name: 'confirmed_empty clears cached plaintext preview',
+      detail: {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+        unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+        latest_preview_state: 'confirmed_empty',
+      },
+      expectedPreview: undefined,
+    },
+    {
+      name: 'newer message supersedes cached plaintext preview',
+      detail: {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 7, last_active_at: 7000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 7000 },
+        unread_snapshot: { session_last_seq: 7, read_seq: 5, unread_count: 2 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 7, attach_at: 7000 }, record: { status: 1, payload: { text_content: '覆盖后的新消息' } } },
+      },
+      expectedPreview: '覆盖后的新消息',
+    },
+  ])('[Clients R3-004] hydrates pagination-drifted chat via /api/v1/chats/detail: $name', async ({ detail, expectedPreview }) => {
+    const drifted = row(2, {
+      latestPreview: '必须淘汰的旧明文',
+      latestActivityAtMillis: 5000,
+      latestActivityKind: 'record',
+      latestSequence: 5,
+      privacyLocked: false,
+    })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话' }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话' })]), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: detail.session.last_seq, last_active_at: detail.session.last_active_at },
+            current_member: { status: 1 },
+            current_policy: detail.current_policy,
+            unread_snapshot: detail.unread_snapshot,
+          }],
+        }
+      }
+      expect(path).toBe('/api/v1/chats/detail')
+      return detail
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    const item = after.items.find(candidate => candidate.sourceKey === 'key-2')
+    expect(item).toBeDefined()
+    expect(item?.latestPreview).toBe(expectedPreview)
+    expect(JSON.stringify(after)).not.toContain('必须淘汰的旧明文')
+  })
+
+  it.each([
+    { label: '403 access denied', error: new ArkmePluginError('arkme-code-1004', '无权访问', false, 502) },
+    { label: '404 not found', error: new ArkmePluginError('arkme-code-2001', '会话不存在', false, 502) },
+    { label: 'privacy_state=2 in detail', response: { session: { chat_session_uid: '2', session_kind: 1, status: 1 }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 9999 } } },
+  ])('[Clients R3-004] evicts drifted chat immediately when /api/v1/chats/detail denies access ($label)', async ({ error, response }) => {
+    const drifted = row(2, { latestPreview: '不可见旧明文', latestSequence: 5, privacyLocked: false })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话' }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话' })]), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+          }],
+        }
+      }
+      if (error !== undefined) throw error
+      return response
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    expect(after.items.map(item => item.sourceKey)).toEqual(['key-1'])
+    expect(after.projection?.removedSourceKeys).toEqual(['key-2'])
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '2')
+  })
+
+  it('[Clients R3-003 + R3-004] clears unverified old preview, blocks complete() baseline when /api/v1/chats/detail fails transiently, and recovers on retry', async () => {
+    const drifted = row(2, {
+      displayName: '漂移联系人',
+      latestPreview: '未验证敏感明文',
+      latestActivityAtMillis: 5000,
+      latestActivityKind: 'record',
+      latestSequence: 5,
+      privacyLocked: false,
+    })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话', latestSequence: 10 }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话', latestSequence: 10 })]), cached)
+    let failDetail = true
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+            unread_snapshot: { session_last_seq: 5, read_seq: 4, unread_count: 1 },
+          }],
+        }
+      }
+      if (failDetail) {
+        throw new ArkmePluginError('arkme-network-error', '详情暂时不可用', true, 503)
+      }
+      return {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, update_at: 6000 },
+        unread_snapshot: { session_last_seq: 5, read_seq: 4, unread_count: 1 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 5, attach_at: 5000 }, record: { status: 4 } },
+      }
+    })
+
+    const baselinePromise = test.owner.complete()
+    await expect(baselinePromise).rejects.toMatchObject({ code: 'directory-absent-verification-failed' })
+    await test.owner.settled()
+
+    // Navigation identity stays intact, but stale plaintext preview is immediately stripped & disk/cache cleared.
+    const failedSnapshot = await test.owner.read()
+    expect(failedSnapshot.projection?.phase).toBe('failed')
+    expect(failedSnapshot.projection?.removedSourceKeys).toEqual([])
+    const strippedRow = failedSnapshot.items.find(item => item.sourceKey === 'key-2')
+    expect(strippedRow).toMatchObject({
+      sourceRef: 'ref-2',
+      displayName: '漂移联系人',
+      isPinned: true,
+      unreadCount: 1,
+    })
+    expect(strippedRow?.latestPreview).toBeUndefined()
+    expect(strippedRow?.latestPreviewState).toBeUndefined()
+    expect(strippedRow?.previewClearedUnverified).toBe(true)
+    expect(strippedRow?.latestActivityAtMillis).toBeUndefined()
+    expect(JSON.stringify(failedSnapshot)).not.toContain('未验证敏感明文')
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '2')
+    expect(test.source.pruneChatSourceCache).toHaveBeenCalledWith(1, new Set(['1']))
+
+    // On retry recovery, /api/v1/chats/detail succeeds, phase becomes 'complete', and complete() resolves with full baseline.
+    failDetail = false
+    const recoveredBaseline = await test.owner.complete()
+    expect(recoveredBaseline.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(recoveredBaseline.items.find(item => item.sourceKey === 'key-2')?.latestPreview).toBe('已隐藏')
+    expect(recoveredBaseline.items.find(item => item.sourceKey === 'key-2')?.previewClearedUnverified).toBeUndefined()
+    await test.owner.settled()
+    expect((await test.owner.read()).projection?.phase).toBe('complete')
+    expect((await test.owner.read()).items.find(item => item.sourceKey === 'key-2')?.previewClearedUnverified).toBeUndefined()
+    expect(test.source.pruneChatSourceCache).toHaveBeenLastCalledWith(1, new Set(['1', '2']))
+  })
+
+  it.each([
+    {
+      name: 'live same-sequence recall',
+      liveUpdate: {
+        latestPreview: '对方撤回了一条消息',
+        latestPreviewState: 'confirmed_empty' as const,
+        latestActivityAtMillis: 6000,
+        latestActivityKind: 'message_recalled' as const,
+        activeAtMillis: 6000,
+      },
+      expectedPreview: '对方撤回了一条消息',
+      expectedState: 'confirmed_empty' as const,
+    },
+    {
+      name: 'live same-sequence protected message (已隐藏)',
+      liveUpdate: {
+        latestPreview: '已隐藏',
+        latestPreviewState: 'has_preview' as const,
+        latestPreviewUnavailable: false,
+        activeAtMillis: 5000,
+      },
+      expectedPreview: '已隐藏',
+      expectedState: 'has_preview' as const,
+    },
+    {
+      name: 'live same-sequence confirmed_empty deletion rolling activeAtMillis backward',
+      liveUpdate: {
+        latestPreview: undefined,
+        latestPreviewState: 'confirmed_empty' as const,
+        latestPreviewUnavailable: false,
+        activeAtMillis: 4000,
+      },
+      expectedPreview: undefined,
+      expectedState: 'confirmed_empty' as const,
+    },
+  ])('[Clients R4-003] adjudicates slow in-flight /api/v1/chats/detail against concurrent $name before updating directory owner and SourceService cache', async ({ liveUpdate, expectedPreview, expectedState }) => {
+    const drifted = row(2, {
+      displayName: '漂移联系人',
+      latestPreview: '旧可读明文',
+      latestActivityAtMillis: 5000,
+      latestActivityKind: 'record',
+      latestSequence: 5,
+      activeAtMillis: 5000,
+      privacyLocked: false,
+    })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话', latestSequence: 10 }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const detailGate = gate<Record<string, unknown>>()
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话', latestSequence: 10 })]), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+            unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+          }],
+        }
+      }
+      expect(path).toBe('/api/v1/chats/detail')
+      return await detailGate.promise
+    })
+
+    // t0: start directory scan; drifted chat 2 enters /api/v1/chats/detail in-flight.
+    await test.owner.read()
+    await vi.waitFor(() => {
+      expect(test.runtime.authenticatedChatPost).toHaveBeenCalledWith(
+        '/api/v1/chats/detail',
+        { chat_session_uid: '2' },
+        expect.anything(),
+        expect.any(AbortSignal),
+        expect.objectContaining({ bypassCache: true }),
+      )
+    })
+
+    // t1: while /chats/detail is in flight, realtime lifecycle event commits same-sequence recall/protected/empty state.
+    const liveRow: ArkmeSourceItem = {
+      sourceRef: 'ref-2',
+      sourceKey: 'key-2',
+      kind: 'private_chat',
+      displayName: '漂移联系人',
+      unreadCount: 0,
+      latestSequence: 5,
+      privacyLocked: false,
+      ...liveUpdate,
+    }
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 10,
+      updates: [{ sourceKey: 'key-2', source: liveRow, timelineItems: [] }],
+    })
+
+    // t2: slow /chats/detail returns pre-t1 readable plaintext at the same sequence 5.
+    detailGate.resolve({
+      session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 5, last_active_at: 5000 },
+      current_member: { status: 1 },
+      current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+      unread_snapshot: { session_last_seq: 5, read_seq: 5, unread_count: 0 },
+      latest_preview_state: 'has_preview',
+      latest_preview: { relation: { seq: 5, attach_at: 5000 }, record: { status: 1, payload: { text_content: '旧可读明文' } } },
+    })
+    await test.owner.settled()
+
+    // Both directory owner and SourceService.setChatSource must keep t1's adjudicated state!
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    const rowAfter = after.items.find(item => item.sourceKey === 'key-2')
+    expect(rowAfter?.latestPreview).toBe(expectedPreview)
+    expect(rowAfter?.latestPreviewState).toBe(expectedState)
+    expect(JSON.stringify(after)).not.toContain('旧可读明文')
+    expect(test.source.setChatSource).toHaveBeenCalledWith(1, '2', expect.objectContaining({
+      sourceKey: 'key-2',
+      latestPreviewState: expectedState,
+      ...(expectedPreview === undefined ? {} : { latestPreview: expectedPreview }),
+    }))
+    const cachedWritten = test.source.setChatSource.mock.calls.at(-1)?.[2] as ArkmeSourceItem | undefined
+    expect(cachedWritten?.latestPreview).toBe(expectedPreview)
+    expect(JSON.stringify(cachedWritten)).not.toContain('旧可读明文')
+  })
+
+  it('[Clients R5-003] allows authoritative /api/v1/chats/detail without concurrent live mutation to roll back recalled activity to an earlier surviving normal message while blocking stale replay after later live recall', async () => {
+    const recalledCached = row(2, {
+      displayName: '漂移联系人',
+      latestPreview: '对方撤回了一条消息',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityAtMillis: 6000,
+      latestActivityKind: 'message_recalled',
+      latestPreviewUpdatedAtMillis: 6100,
+      latestSequence: 9,
+      activeAtMillis: 6000,
+      privacyLocked: false,
+    })
+    const cached = {
+      ...page([row(1, { latestPreview: '页内会话', latestSequence: 10 }), recalledCached]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(1, { latestPreview: '页内会话', latestSequence: 10 })]), cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/chats/display-snapshots') {
+        return {
+          items: [{
+            session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 9, last_active_at: 4000 },
+            current_member: { status: 1 },
+            current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+            unread_snapshot: { session_last_seq: 9, read_seq: 9, unread_count: 0 },
+          }],
+        }
+      }
+      expect(path).toBe('/api/v1/chats/detail')
+      return {
+        session: { chat_session_uid: '2', session_kind: 1, status: 1, last_seq: 9, last_active_at: 4000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 5000 },
+        unread_snapshot: { session_last_seq: 9, read_seq: 9, unread_count: 0 },
+        latest_preview_state: 'has_preview',
+        latest_preview: { relation: { seq: 8, attach_at: 4000 }, record: { status: 1, payload: { text_content: '更早的普通消息' } } },
+        latest_activity: { kind: 2, activity_uid: 'rec-8', activity_at: 4000 },
+      }
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    const rowAfter = after.items.find(item => item.sourceKey === 'key-2')
+    expect(rowAfter).toMatchObject({
+      latestPreview: '更早的普通消息',
+      latestPreviewState: 'has_preview',
+      latestActivityAtMillis: 4000,
+      latestActivityKind: 'record',
+      activeAtMillis: 4000,
+      authoritativePreviewRevision: 1,
+    })
+    expect(rowAfter?.latestPreviewUpdatedAtMillis).toBeUndefined()
+    expect(JSON.stringify(after)).not.toContain('对方撤回了一条消息')
+    expect(test.source.setChatSource).toHaveBeenCalledWith(1, '2', expect.objectContaining({
+      latestPreview: '更早的普通消息',
+      latestActivityAtMillis: 4000,
+      latestActivityKind: 'record',
+      activeAtMillis: 4000,
+      authoritativePreviewRevision: 1,
+    }))
+
+    // After a newer live recall commits, replaying the same authoritativePreviewRevision MUST NOT roll it back.
+    const afterLiveRecall = mergeDirectorySource(rowAfter, {
+      ...rowAfter!,
+      latestPreview: '你撤回了一条消息',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityAtMillis: 7000,
+      latestActivityKind: 'message_recalled',
+      activeAtMillis: 7000,
+    })
+    expect(afterLiveRecall).toMatchObject({
+      latestPreview: '你撤回了一条消息',
+      latestActivityAtMillis: 7000,
+      latestActivityKind: 'message_recalled',
+      authoritativePreviewRevision: 1,
+    })
+    const replayedOldAuthoritative = mergeDirectorySource(afterLiveRecall, rowAfter!)
+    expect(replayedOldAuthoritative).toMatchObject({
+      latestPreview: '你撤回了一条消息',
+      latestActivityAtMillis: 7000,
+      latestActivityKind: 'message_recalled',
+      authoritativePreviewRevision: 1,
+    })
+  })
 })

@@ -5803,7 +5803,7 @@ describe('ArkmeService', () => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
       requests.push({ url, body })
       if (url === 'https://chat.test/api/v1/chats/list') {
-        expect(body).toEqual({ limit: 50 })
+        expect(body).toEqual({ limit: 50, privacy_state: 1 })
         return json({ code: 200, data: { items: [], has_more: false } })
       }
       if (url === 'https://subject.test/api/v1/private/create-chat-ref-asen') {
@@ -5871,7 +5871,7 @@ describe('ArkmeService', () => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
       requests.push({ url, body })
       if (url === 'https://chat.test/api/v1/chats/list') {
-        expect(body).toEqual({ limit: 50 })
+        expect(body).toEqual({ limit: 50, privacy_state: 1 })
         return json({ code: 200, data: {
           items: [{
             session: { chat_session_uid: 'author-existing', session_kind: 1, last_active_at: 1700000001000, last_seq: 2 },

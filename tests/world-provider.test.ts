@@ -626,7 +626,7 @@ describe('world Provider projection', () => {
         }], total: 1 } })
       }
       if (url === 'https://chat.test/api/v1/chats/list') {
-        expect(body).toEqual({ limit: 50 })
+        expect(body).toEqual({ limit: 50, privacy_state: 1 })
         return json({ code: 200, data: { items: [{
           session: { chat_session_uid: 'private-20002', session_kind: 1 },
           private_counterpart: { user_id: 20002, display_name_snapshot: '公开昵称A' },

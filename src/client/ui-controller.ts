@@ -35,10 +35,16 @@ function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourc
     && left.notificationAllowed === right.notificationAllowed
     && left.directMessageAdmissionApplicable === right.directMessageAdmissionApplicable
     && left.isMuted === right.isMuted && left.isPinned === right.isPinned
+    && left.privacyLocked === right.privacyLocked
     && left.chatPolicyUpdatedAtMillis === right.chatPolicyUpdatedAtMillis
     && left.chatNotificationPolicyUpdatedAtMillis === right.chatNotificationPolicyUpdatedAtMillis
     && left.latestActivityAtMillis === right.latestActivityAtMillis && left.latestActivityKind === right.latestActivityKind
     && left.latestPreviewUpdatedAtMillis === right.latestPreviewUpdatedAtMillis
+    && left.latestPreviewState === right.latestPreviewState
+    && left.previewClearedUnverified === right.previewClearedUnverified
+    && left.authoritativePreviewRevision === right.authoritativePreviewRevision
+    && left.worldSubscriptionAlertAtMillis === right.worldSubscriptionAlertAtMillis
+    && left.worldSubscriptionAlertUnreadCount === right.worldSubscriptionAlertUnreadCount
     && left.latestSequence === right.latestSequence
     && left.avatarRef === right.avatarRef && (left.avatarRefs ?? []).join('|') === (right.avatarRefs ?? []).join('|')
     && JSON.stringify(left.groupAvatar) === JSON.stringify(right.groupAvatar)

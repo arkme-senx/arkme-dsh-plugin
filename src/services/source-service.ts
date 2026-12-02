@@ -1,12 +1,16 @@
 import {recordOwnerId, type RecordOwnerId} from '../record-owner-id.js'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
-import { arkmeChatActivityPreview, retainNewerArkmeChatActivity } from '../chat-activity-preview.js'
+import {
+  arkmeActivityPreviewWins,
+  arkmeChatActivityPreview,
+  arkmeWorldSubscriptionAlertPreview,
+  retainNewerArkmeChatActivity,
+} from '../chat-activity-preview.js'
 import { SharedReadGroup } from '../shared-read-group.js'
 import { arkmePeerMemberType } from '../peer-membership.js'
 import { patchChatPolicy, type ChatPolicySnapshot } from './chat-policy.js'
 import { readTopicRecordPage } from './topic-record-page.js'
 import { readTopicMetadata, type TopicMetadata } from './topic-metadata.js'
-import { arkmeRecordTextFormat, arkmeMarkdownPlainText } from '../markdown.js'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { logArkmeAvatarDiagnostic } from '../avatar-diagnostics.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
@@ -37,12 +41,21 @@ import {
 } from './conversation-list-preference-service.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
 import { arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
-import { arkmeMediaKind } from '../file-transfer-contract.js'
 import { projectArkmeChatAttention, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
-import { retainNewerArkmeChatPolicy } from '../chat-policy-projection.js'
-import { arkmeEmojiTokenSafePrefix, arkmeHasKnownEmojiToken } from '../arkme-emoji-text.js'
-import { callRecordConversationPreview } from '../call-record-presentation.js'
+import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
+import {
+  ARKME_PROTECTED_MESSAGE_PREVIEW,
+  arkmeChatConversationPreview,
+  arkmeForwardConversationPreview,
+  arkmeTimelineConversationPreview,
+  isPrivacyLockedChatBundle,
+  normalizeLatestPreviewState,
+  resolveArkmeMessagePreview,
+  resolveChatBundlePrivacyLocked,
+} from '../message-preview.js'
 import { ARKME_DSH_INPUT_TOPIC_KIND, arkmeSourceAllowsUserWrite, arkmeTopicDisplayName } from '../topic-policy.js'
+
+export { arkmeChatConversationPreview, arkmeForwardConversationPreview, arkmeTimelineConversationPreview }
 
 export interface ArkmeSourceRefPayload {
   version: 1
@@ -87,7 +100,7 @@ export interface ArkmePrivateChatViewerLabel {
   remark: string
 }
 
-interface CacheEntry<T> { value: T; expiresAtMillis: number }
+interface CacheEntry<T> { value: T; expiresAtMillis: number; privacyEpoch?: number }
 interface SelfDirectoryContext {
   hierarchyData: Record<string, unknown> | undefined
   summaryResult: PromiseSettledResult<ArkmeSelfSummary>
@@ -103,6 +116,7 @@ export interface ArkmeSourceRecordReader {
 
 const SOURCE_LIST_CACHE_TTL_MS = 30_000
 const SOURCE_LIST_CACHE_MAX_ENTRIES = 200
+const MAX_PRIVACY_EPOCH_RETRIES = 1
 const GROUP_AVATAR_CACHE_TTL_MS = 5 * 60_000
 const GROUP_AVATAR_NEGATIVE_CACHE_TTL_MS = 60_000
 const TOPIC_DISSOLVE_RECORD_CONCURRENCY = 6
@@ -244,139 +258,110 @@ function isSourceKind(value: unknown): value is ArkmeSourceKind {
     || value === 'private_chat' || value === 'group_chat'
 }
 
-function attachmentPreviewKind(item: Record<string, unknown>): 'image' | 'video' | 'audio' | 'file' {
-  const fileType = integerLikeValue(item.file_type ?? item.fileType)
-  if (fileType === 6) return 'file'
-  if (fileType === 3) return 'video'
-  if (fileType === 1 || fileType === 4) return 'image'
-  if (fileType === 2) return 'audio'
-  const fileName = stringValue(item.file_name ?? item.fileName).trim()
-  const mimeType = stringValue(item.mime_type ?? item.mimeType).trim()
-  const detectedKind = arkmeMediaKind(mimeType, fileName)
-  if (detectedKind !== undefined) return detectedKind
-  const fileKind = integerLikeValue(item.file_kind ?? item.fileKind)
-  if (fileKind === 4) return 'file'
-  if (fileKind === 3) return 'video'
-  if (fileKind === 1) return 'image'
-  if (fileKind === 2) return 'audio'
-  return 'file'
+interface ChatBundlePreviewProjection {
+  privacyLocked: boolean
+  latestPreview: string
+  latestPreviewUnavailable: boolean
+  latestPreviewState?: ArkmeSourceItem['latestPreviewState']
+  activity: Pick<ArkmeSourceItem, 'latestPreview' | 'latestActivityAtMillis' | 'latestActivityKind'>
+  worldAlertAtMillis?: number
+  worldAlertUnreadCount?: number
+  activeAtMillis: number
 }
 
-function conversationPreviewObjects(raw: Record<string, unknown>): Record<string, unknown>[] {
-  const values: Record<string, unknown>[] = []
-  const seen = new Set<Record<string, unknown>>()
-  const queue: Array<{ value: Record<string, unknown>; depth: number }> = [{ value: raw, depth: 0 }]
-  while (queue.length > 0) {
-    const next = queue.shift()!
-    if (seen.has(next.value)) continue
-    seen.add(next.value)
-    values.push(next.value)
-    if (next.depth >= 4) continue
-    for (const key of ['record', 'payload', 'record_payload', 'recordPayload', 'content_payload', 'contentPayload']) {
-      const child = objectValue(next.value[key])
-      if (Object.keys(child).length > 0) queue.push({ value: child, depth: next.depth + 1 })
+export function projectChatBundlePreview(
+  bundle: Record<string, unknown>,
+  kind: ArkmeSourceKind,
+  viewerUserId: number,
+  latestSequence: number,
+  cached: ArkmeSourceItem | undefined,
+): ChatBundlePreviewProjection {
+  const chatSession = objectValue(bundle.session)
+  const baseActiveAt = arkmeChatSortActiveAt(bundle, chatSession)
+  if (isPrivacyLockedChatBundle(bundle)) {
+    return {
+      privacyLocked: true,
+      latestPreview: '',
+      latestPreviewUnavailable: false,
+      activity: {},
+      activeAtMillis: baseActiveAt,
     }
   }
-  return values
-}
 
-function normalizedConversationText(values: readonly Record<string, unknown>[]): string {
-  for (const keys of [
-    ['text_content', 'textContent', 'text', 'content'],
-    ['previewText', 'summary', 'title', 'preview'],
-  ]) {
-    for (const value of values) {
-      for (const key of keys) {
-        const source = stringValue(value[key])
-        const text = (arkmeRecordTextFormat(value) === 'markdown' ? arkmeMarkdownPlainText(source) : source).replace(/\s+/gu, ' ').trim()
-        if (text !== '') return text
-      }
+  const latestPreviewBlock = objectValue(bundle.latest_preview)
+  const latestRecord = objectValue(latestPreviewBlock.record)
+  const latestPayload = objectValue(latestRecord.payload)
+  const latestRelation = objectValue(latestPreviewBlock.relation)
+  const latestPreviewState = normalizeLatestPreviewState(bundle.latest_preview_state ?? bundle.latestPreviewState)
+  const activity = arkmeChatActivityPreview(bundle, viewerUserId)
+  const worldAlert = kind === 'private_chat' ? arkmeWorldSubscriptionAlertPreview(bundle) : undefined
+
+  const rawStatus = latestRecord.status
+  const previewProtected = rawStatus === 4 || rawStatus === 'protected'
+  const previewUnavailable = rawStatus === 3 || rawStatus === 'unavailable'
+  const previewMissing = rawStatus === 2 || rawStatus === 'missing'
+  const hasHydratedRecord = Object.keys(latestRecord).length > 0 && !previewMissing && !previewUnavailable && !previewProtected
+
+  let regularPreview = ''
+  if (previewProtected) {
+    regularPreview = ARKME_PROTECTED_MESSAGE_PREVIEW
+  } else if (previewUnavailable) {
+    regularPreview = latestPreviewState !== 'confirmed_empty' && cached?.latestSequence === latestSequence
+      ? cached.latestPreview ?? ''
+      : ''
+  } else if (hasHydratedRecord) {
+    regularPreview = resolveArkmeMessagePreview(latestRecord, viewerUserId, {
+      unrecognizedFallback: rawStatus === 1 || rawStatus === 'hydrated',
+    }).text
+  }
+
+  if (latestPreviewState === 'scan_exhausted' && regularPreview === '' && cached?.latestSequence === latestSequence && cached.latestPreview) {
+    regularPreview = cached.latestPreview
+  }
+
+  const displayOrderAt = numberValue(latestRelation.display_order_at ?? latestRelation.displayOrderAt)
+  const attachAt = displayOrderAt > 0
+    ? displayOrderAt
+    : numberValue(latestRelation.attach_at ?? latestRelation.attachAt)
+  const messageAt = attachAt > 0 ? attachAt : numberValue(latestPayload.send_at ?? latestRecord.send_at)
+
+  let bestText = regularPreview
+  let bestAt = bestText === '' ? 0 : messageAt
+  let effectiveUnavailable = (previewUnavailable || latestPreviewState === 'scan_exhausted') && bestText === ''
+
+  if (arkmeActivityPreviewWins(activity, bestText, bestAt)) {
+    bestText = activity.latestPreview!
+    bestAt = activity.latestActivityAtMillis ?? bestAt
+    effectiveUnavailable = false
+  }
+
+  let activeAtMillis = baseActiveAt
+  if (worldAlert !== undefined) {
+    const compareAt = bestAt > 0 ? bestAt : (bestText === '' ? 0 : baseActiveAt)
+    if (bestText === '' || worldAlert.publishedAtMillis >= compareAt) {
+      bestText = worldAlert.previewText
+      effectiveUnavailable = false
+    }
+    if (worldAlert.publishedAtMillis > activeAtMillis) {
+      activeAtMillis = worldAlert.publishedAtMillis
     }
   }
-  return ''
-}
 
-function conversationMediaMarker(values: readonly Record<string, unknown>[]): string {
-  const displayItems = values.flatMap(value => [
-    ...listValue(value.media_display_items), ...listValue(value.mediaDisplayItems),
-  ]).map(objectValue)
-  const displayByAsset = new Map<string, Record<string, unknown>>()
-  for (const item of displayItems) {
-    const fileAssetUid = stringValue(item.file_asset_uid ?? item.fileAssetUid).trim()
-    if (fileAssetUid !== '') displayByAsset.set(fileAssetUid, item)
+  if (latestPreviewState === 'confirmed_empty' && bestText === '') {
+    effectiveUnavailable = false
   }
-  const mediaRefs = values.flatMap(value => [
-    ...listValue(value.media_refs), ...listValue(value.mediaRefs),
-  ]).map(objectValue)
-  const attachments = (mediaRefs.length > 0
-    ? mediaRefs.map(ref => ({
-        ...(displayByAsset.get(stringValue(ref.file_asset_uid ?? ref.fileAssetUid).trim()) ?? {}),
-        ...ref,
-      }))
-    : displayItems).filter(item => integerLikeValue(item.content_file_role ?? item.contentFileRole) !== 4)
-  const kinds = new Set<'image' | 'video' | 'audio' | 'file'>()
-  let sticker = values.some(value => stringValue(value.render_kind ?? value.renderKind).trim() === 'sticker'
-    || Object.keys(objectValue(value.sticker)).length > 0)
-  for (const attachment of attachments) {
-    if (integerLikeValue(attachment.render_role ?? attachment.renderRole) === 3
-      || stringValue(attachment.render_kind ?? attachment.renderKind).trim() === 'sticker') {
-      sticker = true
-      continue
-    }
-    kinds.add(attachmentPreviewKind(attachment))
+
+  return {
+    privacyLocked: false,
+    latestPreview: bestText,
+    latestPreviewUnavailable: effectiveUnavailable,
+    ...(latestPreviewState === undefined ? {} : { latestPreviewState }),
+    activity,
+    ...(worldAlert !== undefined && worldAlert.publishedAtMillis > 0
+      ? { worldAlertAtMillis: worldAlert.publishedAtMillis, worldAlertUnreadCount: worldAlert.unreadCount }
+      : {}),
+    activeAtMillis,
   }
-  const hasVoice = values.some(value => {
-    const voice = value.voice
-    return voice !== null && typeof voice === 'object'
-  })
-  if (kinds.has('file')) return '[文件]'
-  if (kinds.has('video')) return '[视频]'
-  if (kinds.has('image')) return '[图片]'
-  if (kinds.has('audio') || hasVoice) return '[语音]'
-  return sticker ? '[表情]' : ''
-}
-
-export function arkmeChatConversationPreview(raw: Record<string, unknown>, viewerUserId = 0): string {
-  const callPreview = callRecordConversationPreview(raw, viewerUserId)
-  if (callPreview !== undefined) return callPreview
-  const values = conversationPreviewObjects(raw)
-  for (const value of values) {
-    const forward = objectValue(value.forward_records ?? value.forwardRecords ?? value)
-    if (stringValue(forward.render_kind ?? forward.renderKind) === 'forward_records'
-      || ['team_message', 'quick_records'].includes(stringValue(forward.source_type))) {
-      return arkmeForwardConversationPreview(stringValue(forward.title).trim() || '转发消息')
-    }
-  }
-  const text = normalizedConversationText(values)
-  let marker = conversationMediaMarker(values)
-  if (marker === '[表情]' && arkmeHasKnownEmojiToken(text)) marker = ''
-  const preview = `${marker}${text}`
-  if (preview !== '') return arkmeEmojiTokenSafePrefix(preview, 300)
-  return values.some(value => Object.keys(objectValue(value.structured_anchor ?? value.structuredAnchor)).length > 0)
-    ? '[卡片]' : ''
-}
-
-export function arkmeForwardConversationPreview(title: string): string {
-  return arkmeEmojiTokenSafePrefix(`[转发] ${title.replace(/\s+/gu, ' ').trim()}`, 300)
-}
-
-export function arkmeTimelineConversationPreview(
-  item: Pick<ArkmeTimelineItem, 'conversationPreview' | 'contentBlocks' | 'forwardRecords' | 'textFormat' | 'textContent' | 'title' | 'templateKind'>,
-  fallback = '非文本内容',
-): string {
-  if (item.forwardRecords !== undefined) return arkmeForwardConversationPreview(item.forwardRecords.title)
-  const projected = item.conversationPreview?.trim()
-  if (projected !== undefined && projected !== '') return projected
-  const text = ((item.textFormat === 'markdown' ? arkmeMarkdownPlainText(item.textContent) : item.textContent.trim()) || item.title.trim()).replace(/\s+/gu, ' ')
-  const blocks = item.contentBlocks ?? []
-  const kinds = new Set(blocks.filter(block => block.renderRole !== 3).map(block => block.kind))
-  let marker = kinds.has('file') ? '[文件]'
-    : kinds.has('video') ? '[视频]'
-      : kinds.has('image') ? '[图片]'
-        : kinds.has('audio') || item.templateKind === 3 || item.templateKind === 4 ? '[语音]'
-          : blocks.some(block => block.renderRole === 3) ? '[表情]' : ''
-  if (marker === '[表情]' && arkmeHasKnownEmojiToken(text)) marker = ''
-  return arkmeEmojiTokenSafePrefix(`${marker}${text}`, 300) || fallback
 }
 
 function chunksOf<T>(values: readonly T[], size: number): T[][] {
@@ -411,8 +396,16 @@ function cloneSourceList(value: ArkmeSourceList): ArkmeSourceList {
   return { ...value, items: value.items.map(cloneSourceItem) }
 }
 
+function parseCacheKeyUserId(cacheKey: string): number | undefined {
+  const separator = cacheKey.indexOf(':')
+  if (separator <= 0) return undefined
+  const parsed = Number(cacheKey.slice(0, separator))
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+}
+
 export class SourceService {
   private readonly chatSourceCache = new Map<string, ArkmeSourceItem>()
+  private readonly chatPrivacyEpochs = new Map<number, number>()
   private readonly sourceListCache = new Map<string, CacheEntry<ArkmeSourceList>>()
   private readonly sourceListInFlight = new SharedReadGroup<ArkmeSourceList>()
   private readonly selfDirectoryContexts = new Map<number, CacheEntry<SelfDirectoryContext>>()
@@ -474,13 +467,21 @@ export class SourceService {
   applyConfirmedChatPolicy(policy: ChatPolicySnapshot): void {
     const cacheKey = `${String(policy.user_id)}:${policy.chat_session_uid}`
     const cached = this.chatSourceCache.get(cacheKey)
-    if (cached !== undefined) this.storeChatSourceByKey(cacheKey, {
-      ...cached,
-      isPinned: policy.pin_state === 2,
-      isMuted: policy.mute_state === 2 || policy.notify_state === 2,
-      chatPolicyUpdatedAtMillis: policy.update_at,
-      chatNotificationPolicyUpdatedAtMillis: policy.update_at,
-    })
+    if (cached !== undefined) {
+      const privacyLocked = policy.privacy_state !== 1
+      const next: ArkmeSourceItem = {
+        ...cached,
+        isPinned: policy.pin_state === 2,
+        isMuted: policy.mute_state === 2 || policy.notify_state === 2,
+        privacyLocked,
+        chatPolicyUpdatedAtMillis: policy.update_at,
+        chatNotificationPolicyUpdatedAtMillis: policy.update_at,
+      }
+      if (privacyLocked) {
+        delete next.latestPreviewUnavailable
+      }
+      this.storeChatSourceByKey(cacheKey, privacyLocked ? stripPrivacyLockedChatPreview(next) : next)
+    }
     this.invalidateSourceListCache(policy.user_id, 'root')
   }
 
@@ -606,12 +607,15 @@ export class SourceService {
     }
     const pending = new Set(uids.filter(uid => uid.trim() !== ''))
     const result = new Map<string, ArkmeSourceItem>()
+    const cachedUids = new Set<string>()
+    const initialEpoch = this.currentPrivacyEpoch(session.userId)
     for (const uid of pending) {
       const cached = this.cachedChatSource(session.userId, uid)
-      if (cached !== undefined) { result.set(uid, cached); pending.delete(uid) }
+      if (cached !== undefined) { result.set(uid, cached); cachedUids.add(uid); pending.delete(uid) }
     }
     for (const batch of chunksOf([...pending].sort(), 50)) {
       await assertCurrent()
+      const capturedEpoch = this.currentPrivacyEpoch(session.userId)
       const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
         '/api/v1/chats/display-snapshots', { chat_session_uids: batch }, session, signal, { lane: 'interactive-read' },
       )
@@ -630,20 +634,104 @@ export class SourceService {
         await this.chatSourceFromBundle(bundle, session, this.cachedChatSource(session.userId, uid), []))
       await assertCurrent()
       for (const [uid, source] of resolved) {
-        this.setChatSource(session.userId, uid, source)
-        result.set(uid, this.cachedChatSource(session.userId, uid)!)
+        if (this.setChatSource(session.userId, uid, source, capturedEpoch)) {
+          result.set(uid, this.cachedChatSource(session.userId, uid)!)
+        } else {
+          const currentCached = this.cachedChatSource(session.userId, uid)
+          if (currentCached !== undefined) result.set(uid, currentCached)
+        }
       }
     }
     await assertCurrent()
+    if (cachedUids.size > 0 && initialEpoch !== this.currentPrivacyEpoch(session.userId)) {
+      for (const uid of cachedUids) {
+        const current = this.cachedChatSource(session.userId, uid)
+        if (current === undefined) result.delete(uid)
+        else result.set(uid, current)
+      }
+    }
     return result
   }
 
-  setChatSource(userId: number, chatSessionUid: string, source: ArkmeSourceItem): void {
-    this.storeChatSourceByKey(`${String(userId)}:${chatSessionUid}`, source)
+  currentPrivacyEpoch(userId: number): number {
+    return this.chatPrivacyEpochs.get(userId) ?? 0
   }
 
-  setChatSourceByKey(cacheKey: string, source: ArkmeSourceItem): void {
+  private bumpPrivacyEpoch(userId: number): number {
+    const next = this.currentPrivacyEpoch(userId) + 1
+    this.chatPrivacyEpochs.set(userId, next)
+    return next
+  }
+
+  setChatSource(userId: number, chatSessionUid: string, source: ArkmeSourceItem, expectedEpoch?: number): boolean {
+    if (expectedEpoch !== undefined && expectedEpoch !== this.currentPrivacyEpoch(userId)) {
+      return false
+    }
+    this.storeChatSourceByKey(`${String(userId)}:${chatSessionUid}`, source)
+    return true
+  }
+
+  setChatSourceByKey(cacheKey: string, source: ArkmeSourceItem, expectedEpoch?: number): boolean {
+    if (expectedEpoch !== undefined) {
+      const userId = parseCacheKeyUserId(cacheKey)
+      if (userId !== undefined && expectedEpoch !== this.currentPrivacyEpoch(userId)) {
+        return false
+      }
+    }
     this.storeChatSourceByKey(cacheKey, source)
+    return true
+  }
+
+  private invalidateRootListCaches(userId: number): void {
+    const scope = this.runtime.requestScope?.(userId)
+    if (scope !== undefined) {
+      this.runtime.invalidateKey?.(scope, 'directory:root:')
+      const chatBaseUrl = this.runtime.config?.chatBaseUrl?.replace(/\/+$/, '')
+      if (chatBaseUrl) {
+        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/list`)
+        this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/display-snapshots`)
+      }
+    }
+    const rootPrefix = `${String(userId)}:root:`
+    for (const key of this.sourceListCache.keys()) {
+      if (key.startsWith(rootPrefix)) this.sourceListCache.delete(key)
+    }
+    this.sourceListInFlight.invalidate(key => key.startsWith(rootPrefix))
+  }
+
+  deleteChatSource(userId: number, chatSessionUid: string): void {
+    this.bumpPrivacyEpoch(userId)
+    this.invalidateRootListCaches(userId)
+    this.chatSourceCache.delete(`${String(userId)}:${chatSessionUid}`)
+  }
+
+  /**
+   * Evict unverified chatSourceCache entries for `userId`.
+   * When `authorizedUids` is supplied, retain only those authoritatively confirmed UIDs;
+   * otherwise clear every cached direct/group chat entry owned by `userId`.
+   */
+  pruneChatSourceCache(userId: number, authorizedUids?: ReadonlySet<string>): void {
+    this.bumpPrivacyEpoch(userId)
+    this.invalidateRootListCaches(userId)
+    const prefix = `${String(userId)}:`
+    for (const key of this.chatSourceCache.keys()) {
+      if (!key.startsWith(prefix)) continue
+      const uid = key.slice(prefix.length)
+      if (authorizedUids === undefined || !authorizedUids.has(uid)) {
+        this.chatSourceCache.delete(key)
+      }
+    }
+  }
+
+  listCachedChatSourceUids(userId: number): string[] {
+    const prefix = `${String(userId)}:`
+    const uids: string[] = []
+    for (const key of this.chatSourceCache.keys()) {
+      if (!key.startsWith(prefix)) continue
+      const uid = key.slice(prefix.length)
+      if (uid !== '') uids.push(uid)
+    }
+    return uids
   }
 
   /**
@@ -677,7 +765,7 @@ export class SourceService {
     for (let page = 0; page < 20 && remaining.size > 0; page += 1) {
       const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
         '/api/v1/chats/list',
-        { limit: 50, ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }) },
+        { limit: 50, privacy_state: 1, ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }) },
         session,
         options.signal,
         { lane: 'background-read', key: `private-chat-viewer-labels:${pageCursor === undefined ? 'first' : String(page)}` },
@@ -760,6 +848,7 @@ export class SourceService {
         '/api/v1/chats/list',
         {
           limit: PRIVATE_REMARK_PAGE_LIMIT,
+          privacy_state: 1,
           ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }),
         },
         session,
@@ -794,6 +883,7 @@ export class SourceService {
   }
 
   dispose(): void {
+    for (const userId of this.chatPrivacyEpochs.keys()) this.bumpPrivacyEpoch(userId)
     this.chatSourceCache.clear()
     this.sourceListCache.clear()
     this.sourceListInFlight.clear()
@@ -1346,22 +1436,66 @@ export class SourceService {
       this.selfDirectoryContexts.delete(session.userId)
       this.selfDirectoryContextReads.invalidate(key => key === String(session.userId))
     }
-    const cacheKey = `${String(session.userId)}:${directory}:${String(limit)}:${cursor}:${options.firstPaint === true ? "first" : "full"}`
-    this.pruneSourceListCache()
-    const cached = this.sourceListCache.get(cacheKey)
-    if (options.refresh !== true && cached !== undefined && cached.expiresAtMillis > Date.now()) return cloneSourceList(cached.value)
-    return cloneSourceList(await this.sourceListInFlight.run(cacheKey, async (signal, isCurrent) => {
-      const result = await this.listSourcesUncached(session, directory, {
-        ...options, signal, ...(cursor === '' ? {} : { cursor }), isCurrent,
-      }, limit)
-      signal.throwIfAborted()
-      if (isCurrent()) {
-        this.sourceListCache.delete(cacheKey)
-        this.sourceListCache.set(cacheKey, { value: cloneSourceList(result), expiresAtMillis: Date.now() + SOURCE_LIST_CACHE_TTL_MS })
-        this.pruneSourceListCache()
+    const pageCachePrefix = `${String(session.userId)}:${directory}:${String(limit)}:${cursor}:`
+    const cacheKey = `${pageCachePrefix}${options.firstPaint === true ? 'first' : 'full'}`
+    const isRootDirectory = directory === 'root'
+    const maxAttempts = isRootDirectory ? MAX_PRIVACY_EPOCH_RETRIES + 1 : 1
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      options.signal?.throwIfAborted()
+      const isPrivacyRetry = attempt > 0
+      this.pruneSourceListCache()
+      const cached = this.sourceListCache.get(cacheKey)
+      const currentEpoch = isRootDirectory ? this.currentPrivacyEpoch(session.userId) : undefined
+      if ((options.refresh !== true || isPrivacyRetry) && cached !== undefined && cached.expiresAtMillis > Date.now()
+        && (currentEpoch === undefined || cached.privacyEpoch === currentEpoch)) {
+        return cloneSourceList(cached.value)
       }
-      return result
-    }, options.signal))
+      if (cached !== undefined && currentEpoch !== undefined && cached.privacyEpoch !== currentEpoch) {
+        this.sourceListCache.delete(cacheKey)
+      }
+      if (options.refresh === true && !isPrivacyRetry) {
+        this.sourceListCache.delete(`${pageCachePrefix}first`)
+        this.sourceListCache.delete(`${pageCachePrefix}full`)
+        if (isRootDirectory) {
+          this.sourceListInFlight.invalidate(key => key.startsWith(pageCachePrefix))
+        } else {
+          this.sourceListInFlight.invalidate(key => key === `${pageCachePrefix}first` || key === `${pageCachePrefix}full`)
+        }
+      }
+      const flightKey = options.refresh === true && !isRootDirectory ? `${cacheKey}:refresh` : cacheKey
+      const effectiveOptions = isPrivacyRetry ? { ...options, refresh: true } : options
+      try {
+        const result = await this.sourceListInFlight.run(flightKey, async (signal, isCurrent) => {
+          const capturedEpoch = isRootDirectory ? this.currentPrivacyEpoch(session.userId) : undefined
+          const page = await this.listSourcesUncached(session, directory, {
+            ...effectiveOptions, signal, ...(cursor === '' ? {} : { cursor }), isCurrent,
+            ...(capturedEpoch === undefined ? {} : { expectedEpoch: capturedEpoch }),
+          }, limit)
+          signal.throwIfAborted()
+          if (capturedEpoch !== undefined && capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
+            throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+          }
+          if (isCurrent()) {
+            this.sourceListCache.delete(cacheKey)
+            this.sourceListCache.set(cacheKey, {
+              value: cloneSourceList(page),
+              expiresAtMillis: Date.now() + SOURCE_LIST_CACHE_TTL_MS,
+              ...(capturedEpoch === undefined ? {} : { privacyEpoch: capturedEpoch }),
+            })
+            this.pruneSourceListCache()
+          }
+          return page
+        }, options.signal)
+        return cloneSourceList(result)
+      } catch (error) {
+        if (isRootDirectory && error instanceof ArkmePluginError && error.code === 'privacy-epoch-stale') {
+          options.signal?.throwIfAborted()
+          if (attempt + 1 < maxAttempts) continue
+        }
+        throw error
+      }
+    }
+    throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
   }
 
   async selfTarget(signal?: AbortSignal): Promise<ArkmeSourceItem> {
@@ -1507,10 +1641,25 @@ export class SourceService {
   async listGroupSources(
     options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; firstPaint?: boolean } = {},
   ): Promise<ArkmeSourceList> {
+    options.signal?.throwIfAborted()
     const session = await this.runtime.requireSession()
+    options.signal?.throwIfAborted()
     const limit = Math.min(50, Math.max(1, Math.trunc(options.limit ?? 30)))
-    const page = await this.listSourcesUncached(session, 'root', options, limit, 2)
-    return { ...page, items: page.items.filter(item => item.kind === 'group_chat') }
+    for (let attempt = 0; attempt <= MAX_PRIVACY_EPOCH_RETRIES; attempt += 1) {
+      options.signal?.throwIfAborted()
+      const effectiveOptions = attempt > 0 ? { ...options, refresh: true } : options
+      try {
+        const page = await this.listSourcesUncached(session, 'root', effectiveOptions, limit, 2)
+        return { ...page, items: page.items.filter(item => item.kind === 'group_chat') }
+      } catch (error) {
+        if (error instanceof ArkmePluginError && error.code === 'privacy-epoch-stale') {
+          options.signal?.throwIfAborted()
+          if (attempt < MAX_PRIVACY_EPOCH_RETRIES) continue
+        }
+        throw error
+      }
+    }
+    throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
   }
 
   async countGroupSources(signal?: AbortSignal): Promise<number> {
@@ -1520,7 +1669,7 @@ export class SourceService {
     const seen = new Set<string>()
     for (let page = 0; page < 100; page += 1) {
       const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
-        '/api/v1/chats/list', { limit: 100, session_kind: 2, ...(cursor === undefined ? {} : { page_cursor: cursor }) }, session, signal,
+        '/api/v1/chats/list', { limit: 100, session_kind: 2, privacy_state: 1, ...(cursor === undefined ? {} : { page_cursor: cursor }) }, session, signal,
         { lane: 'background-read' },
       )
       if (!Array.isArray(data.items)) throw new ArkmePluginError('directory-groups-contract-invalid', '群聊列表响应不完整', false, 502)
@@ -1556,7 +1705,7 @@ export class SourceService {
   private async listSourcesUncached(
     session: ArkmeSessionCredentials,
     directory: ArkmeSourceDirectory,
-    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; firstPaint?: boolean; background?: boolean; isCurrent?: () => boolean },
+    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; firstPaint?: boolean; background?: boolean; isCurrent?: () => boolean; expectedEpoch?: number },
     limit: number,
     sessionKind?: number,
   ): Promise<ArkmeSourceList> {
@@ -1758,6 +1907,7 @@ export class SourceService {
       }
     }
     if (directory !== 'root') throw new ArkmePluginError('source-directory-invalid', 'Arkme 数据源目录无效', false)
+    const capturedEpoch = options.expectedEpoch ?? this.currentPrivacyEpoch(session.userId)
     const pageCursor = options.cursor === undefined || options.cursor.trim() === ''
       ? undefined
       : this.decodeCursor(options.cursor)
@@ -1765,6 +1915,7 @@ export class SourceService {
       '/api/v1/chats/list',
       {
         limit,
+        privacy_state: 1,
         ...(sessionKind === undefined ? {} : { session_kind: sessionKind }),
         ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }),
       },
@@ -1775,8 +1926,13 @@ export class SourceService {
         key: `directory:root:${sessionKind === undefined ? 'all' : String(sessionKind)}:${String(limit)}:${options.cursor?.trim() ?? ''}`,
         failureCooldownMs: 2_000,
         bypassCache: options.refresh === true,
+        bypassInFlight: options.refresh === true,
       },
     )
+    options.signal?.throwIfAborted()
+    if (capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
+      throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+    }
     const items: ArkmeSourceItem[] = []
     const chatSessionUidByIndex = new Map<number, string>()
     const privateUserIdByIndex = new Map<number, number>()
@@ -1806,20 +1962,16 @@ export class SourceService {
           || (sessionKind === 3 ? stringValue(supplement.pending_name).trim() : '')
           || cached?.displayName || stringValue(counterpart.visible_phone).trim()
         : stringValue(chatSession.title)).trim() || '未命名会话'
-      const activity = kind === 'group_chat' ? arkmeChatActivityPreview(bundle, session.userId) : {}
-      const previewUnavailable = latestRecord.status === 3 || latestRecord.status === 'unavailable'
-      const previewMissing = latestRecord.status === 2 || latestRecord.status === 4 || latestRecord.status === 'missing'
       const latestSequence = numberValue(unread.session_last_seq ?? chatSession.last_seq)
-      const preview = activity.latestPreview ?? (previewUnavailable
-        ? cached?.latestSequence === latestSequence ? cached.latestPreview ?? '' : ''
-        : previewMissing ? '' : arkmeChatConversationPreview(latestRecord, session.userId))
+      const previewProjection = projectChatBundlePreview(bundle, kind, session.userId, latestSequence, cached)
       const unreadCount = attention.unreadCount
       const latestRelation = objectValue(latestPreview.relation)
       const latestSenderUserId = integerLikeValue(latestRelation.sender_user_id ?? latestRelation.senderUserId)
-      const latestPreviewMentionsViewer = latestSenderUserId !== session.userId
+      const latestPreviewMentionsViewer = !previewProjection.privacyLocked
+        && latestSenderUserId !== session.userId
         && arkmeMentionMetadataMentionsViewer(latestRecord, latestPayload, session.userId)
       const backendMentionState = chatUnreadMentionState(unread)
-      const hasUnreadMention = kind !== 'group_chat'
+      const hasUnreadMention = previewProjection.privacyLocked || kind !== 'group_chat'
         ? undefined
         : unreadCount <= 0
           ? false
@@ -1828,7 +1980,7 @@ export class SourceService {
             : backendMentionState === true || latestPreviewMentionsViewer
       const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
       const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
-      const item = retainNewerArkmeChatActivity(cached, retainNewerArkmeChatPolicy(cached, {
+      const baseItem: ArkmeSourceItem = {
         sourceRef: await this.sealSourceRef(
           session.userId,
           kind,
@@ -1857,20 +2009,33 @@ export class SourceService {
         ...(kind === 'group_chat' && cached?.groupAvatar !== undefined
           ? { groupAvatar: cloneSourceItem(cached).groupAvatar }
           : {}),
-        ...activity,
-        ...(preview === '' ? {} : { latestPreview: preview }),
-        latestPreviewUnavailable: previewUnavailable && preview === '',
-        activeAtMillis: arkmeChatSortActiveAt(bundle, chatSession),
+        ...(previewProjection.privacyLocked ? {} : {
+          ...previewProjection.activity,
+          ...(previewProjection.latestPreview === '' ? {} : { latestPreview: previewProjection.latestPreview }),
+          ...(previewProjection.latestPreviewState === undefined ? {} : { latestPreviewState: previewProjection.latestPreviewState }),
+          ...(previewProjection.worldAlertAtMillis === undefined ? {} : {
+            worldSubscriptionAlertAtMillis: previewProjection.worldAlertAtMillis,
+            worldSubscriptionAlertUnreadCount: previewProjection.worldAlertUnreadCount ?? 0,
+          }),
+        }),
+        ...(cached?.authoritativePreviewRevision !== undefined && cached.authoritativePreviewRevision > 0
+          ? { authoritativePreviewRevision: cached.authoritativePreviewRevision }
+          : {}),
+        latestPreviewUnavailable: previewProjection.latestPreviewUnavailable,
+        activeAtMillis: previewProjection.activeAtMillis,
         ...attention,
         ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
         readSequence: numberValue(unread.read_seq),
         isPinned,
+        privacyLocked: previewProjection.privacyLocked,
         chatPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
         chatNotificationPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
-        ...((numberValue(unread.session_last_seq ?? chatSession.last_seq)) > 0
-          ? { latestSequence: numberValue(unread.session_last_seq ?? chatSession.last_seq) }
-          : {}),
-      }))
+        ...(latestSequence > 0 ? { latestSequence } : {}),
+      }
+      const policyProjected = retainNewerArkmeChatPolicy(cached, baseItem)
+      const item = policyProjected.privacyLocked === true
+        ? stripPrivacyLockedChatPreview(policyProjected)
+        : retainNewerArkmeChatActivity(cached, policyProjected)
       const itemIndex = items.push(item) - 1
       chatSessionUidByIndex.set(itemIndex, uid)
       if (kind === 'private_chat') {
@@ -1894,10 +2059,14 @@ export class SourceService {
     }
     // Cache the final hydrated projection as an owned snapshot. Realtime updates
     // must not depend on later mutation of the directory row object.
+    options.signal?.throwIfAborted()
+    if (capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
+      throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+    }
     if (options.isCurrent?.() !== false) {
       for (const [index, uid] of chatSessionUidByIndex) {
         const item = items[index]
-        if (item !== undefined) this.storeChatSourceByKey(`${String(session.userId)}:${uid}`, item)
+        if (item !== undefined) this.setChatSource(session.userId, uid, item, capturedEpoch)
       }
     }
     const hasMore = data.has_more === true
@@ -1915,13 +2084,26 @@ export class SourceService {
     }
   }
 
-  invalidateSourceListCache(userId: number, directory?: ArkmeSourceDirectory): void {
+  invalidateSourceListCache(
+    userId: number,
+    directory?: ArkmeSourceDirectory,
+    options?: { preservePrivacyEpoch?: boolean },
+  ): void {
     if (directory === undefined || directory === 'send_to_self') {
       this.selfDirectoryContexts.delete(userId)
       this.selfDirectoryContextReads.invalidate(key => key === String(userId))
     }
     if (directory === undefined || directory === 'root') {
-      this.runtime.invalidateKey(this.runtime.requestScope(userId), 'directory:root:')
+      if (options?.preservePrivacyEpoch !== true) this.bumpPrivacyEpoch(userId)
+      const scope = this.runtime.requestScope?.(userId)
+      if (scope !== undefined) {
+        this.runtime.invalidateKey?.(scope, 'directory:root:')
+        const chatBaseUrl = this.runtime.config?.chatBaseUrl?.replace(/\/+$/, '')
+        if (chatBaseUrl) {
+          this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/list`)
+          this.runtime.invalidateOwnerRead?.(scope, `${chatBaseUrl}/api/v1/chats/display-snapshots`)
+        }
+      }
     }
     const prefix = `${String(userId)}:`
     const matches = (key: string): boolean => (
@@ -2366,31 +2548,78 @@ export class SourceService {
     // replace/clear the preview without a new tail item; display-snapshots omit it.
     const snapshotSequence = numberValue(unread.session_last_seq ?? chatSession.last_seq)
     const previewSnapshot = options.previewSnapshot === true && snapshotSequence >= Math.max(cached?.latestSequence ?? 0, latestItem?.sequence ?? 0)
-    let latestPreview = latestItem === undefined
-      ? cached?.latestPreview
-      : arkmeTimelineConversationPreview(latestItem)
-    if (previewSnapshot) {
-      const record = objectValue(objectValue(bundle.latest_preview).record)
-      if (record.status !== 'unavailable' && record.status !== 3) latestPreview = record.status === 'missing' || record.status === 2 || record.status === 4
-        ? '' : arkmeChatConversationPreview(record, session.userId)
+    const explicitPrivacyLocked = previewSnapshot ? isPrivacyLockedChatBundle(bundle) : resolveChatBundlePrivacyLocked(bundle)
+    const privacyLocked = explicitPrivacyLocked === true
+
+    let latestPreview: string | undefined
+    let latestPreviewUnavailable: boolean | undefined
+    let latestPreviewState: ArkmeSourceItem['latestPreviewState'] | undefined
+    let activity: Pick<ArkmeSourceItem, 'latestPreview' | 'latestActivityAtMillis' | 'latestActivityKind'> = {}
+    let worldAlertAtMillis: number | undefined
+    let worldAlertUnreadCount: number | undefined
+    let activeAtMillis = arkmeChatSortActiveAt(bundle, chatSession)
+
+    if (!privacyLocked) {
+      if (previewSnapshot) {
+        const projection = projectChatBundlePreview(bundle, kind, session.userId, snapshotSequence, cached)
+        latestPreview = projection.latestPreview
+        latestPreviewUnavailable = projection.latestPreviewUnavailable
+        latestPreviewState = projection.latestPreviewState
+        activity = projection.activity
+        worldAlertAtMillis = projection.worldAlertAtMillis
+        worldAlertUnreadCount = projection.worldAlertUnreadCount
+        activeAtMillis = Math.max(activeAtMillis, projection.activeAtMillis)
+      } else {
+        latestPreviewState = normalizeLatestPreviewState(bundle.latest_preview_state ?? bundle.latestPreviewState)
+        latestPreview = latestItem === undefined
+          ? (latestPreviewState === 'confirmed_empty' ? undefined : cached?.latestPreview)
+          : arkmeTimelineConversationPreview(latestItem)
+        activity = arkmeChatActivityPreview(bundle, session.userId)
+        const worldAlert = kind === 'private_chat' ? arkmeWorldSubscriptionAlertPreview(bundle) : undefined
+        const latestItemAt = latestItem?.sendAtMillis ?? 0
+        if (latestItem !== undefined && latestItemAt > 0) {
+          if (arkmeActivityPreviewWins(activity, latestPreview ?? '', latestItemAt)) {
+            latestPreview = activity.latestPreview
+          } else if (latestItemAt >= (activity.latestActivityAtMillis ?? 0)) {
+            activity = { latestActivityAtMillis: latestItemAt, latestActivityKind: 'record' }
+            latestPreview = arkmeTimelineConversationPreview(latestItem)
+          }
+          if (latestPreview !== undefined && latestPreview !== '') {
+            latestPreviewState = 'has_preview'
+            latestPreviewUnavailable = false
+          }
+        } else if (arkmeActivityPreviewWins(activity, latestPreview ?? '', cached?.latestActivityAtMillis ?? 0)) {
+          latestPreview = activity.latestPreview
+        }
+        if (worldAlert !== undefined) {
+          const compareAt = Math.max(latestItemAt, activity.latestActivityAtMillis ?? 0)
+          if (!latestPreview || worldAlert.publishedAtMillis >= compareAt) {
+            latestPreview = worldAlert.previewText
+          }
+          if (worldAlert.publishedAtMillis > 0) {
+            worldAlertAtMillis = worldAlert.publishedAtMillis
+            worldAlertUnreadCount = worldAlert.unreadCount
+            activeAtMillis = Math.max(activeAtMillis, worldAlert.publishedAtMillis)
+          }
+        }
+        if (latestPreviewState === 'confirmed_empty') {
+          latestPreviewUnavailable = false
+        }
+        activeAtMillis = Math.max(activeAtMillis, latestItemAt)
+      }
+    } else {
+      latestPreviewUnavailable = false
     }
-    const activity = kind === 'group_chat' ? arkmeChatActivityPreview(bundle, session.userId) : {}
-    if (activity.latestPreview !== undefined) latestPreview = activity.latestPreview
-    const latestItemAt = latestItem?.sendAtMillis ?? 0
-    if (!previewSnapshot && latestItem !== undefined && latestItemAt > 0 && latestItemAt >= (activity.latestActivityAtMillis ?? 0)) {
-      activity.latestActivityAtMillis = latestItemAt
-      activity.latestActivityKind = 'record'
-      latestPreview = arkmeTimelineConversationPreview(latestItem)
-    }
+
     const latestSequence = Math.max(
       numberValue(unread.session_last_seq ?? chatSession.last_seq),
       latestItem?.sequence ?? 0,
       cached?.latestSequence ?? 0,
     )
     const unreadCount = attention.unreadCount
-    const latestMentionsViewer = latestItem?.isMe === false && latestItem.mentionsViewer === true
+    const latestMentionsViewer = !privacyLocked && latestItem?.isMe === false && latestItem.mentionsViewer === true
     const backendMentionState = chatUnreadMentionState(unread)
-    const hasUnreadMention = kind !== 'group_chat'
+    const hasUnreadMention = privacyLocked || kind !== 'group_chat'
       ? undefined
       : unreadCount <= 0
         ? false
@@ -2399,7 +2628,7 @@ export class SourceService {
           : backendMentionState === true || latestMentionsViewer
     const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
     const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
-    return retainNewerArkmeChatActivity(cached, retainNewerArkmeChatPolicy(cached, {
+    const baseItem: ArkmeSourceItem = {
       sourceRef: await this.sealSourceRef(
         session.userId,
         kind,
@@ -2425,21 +2654,34 @@ export class SourceService {
       ...(cached?.avatarRef === undefined ? {} : { avatarRef: cached.avatarRef }),
       ...(cached?.avatarRefs === undefined ? {} : { avatarRefs: cached.avatarRefs }),
       ...(cached?.groupAvatar === undefined ? {} : { groupAvatar: cached.groupAvatar }),
-      ...activity,
-      ...(options.previewUpdatedAtMillis ? { latestPreviewUpdatedAtMillis: options.previewUpdatedAtMillis } : {}),
-      ...(latestPreview === undefined || latestPreview === '' ? {} : { latestPreview }),
-      activeAtMillis: Math.max(
-        arkmeChatSortActiveAt(bundle, chatSession),
-        latestItem?.sendAtMillis ?? 0,
-      ),
+      ...(cached?.authoritativePreviewRevision !== undefined && cached.authoritativePreviewRevision > 0
+        ? { authoritativePreviewRevision: cached.authoritativePreviewRevision }
+        : {}),
+      ...(privacyLocked ? (cached?.latestPreviewUnavailable ? { latestPreviewUnavailable: false } : {}) : {
+        ...activity,
+        ...(options.previewUpdatedAtMillis ? { latestPreviewUpdatedAtMillis: options.previewUpdatedAtMillis } : {}),
+        ...(latestPreview === undefined || latestPreview === '' ? {} : { latestPreview }),
+        ...(latestPreviewUnavailable === undefined ? {} : { latestPreviewUnavailable }),
+        ...(latestPreviewState === undefined ? {} : { latestPreviewState }),
+        ...(worldAlertAtMillis === undefined ? {} : {
+          worldSubscriptionAlertAtMillis: worldAlertAtMillis,
+          worldSubscriptionAlertUnreadCount: worldAlertUnreadCount ?? 0,
+        }),
+      }),
+      activeAtMillis,
       ...attention,
       ...(Number.isSafeInteger(unread.read_seq) && Number(unread.read_seq) >= 0 ? { readSequence: Number(unread.read_seq) } : {}),
       ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
       isPinned,
+      ...(explicitPrivacyLocked === undefined ? {} : { privacyLocked: explicitPrivacyLocked }),
       chatPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
       chatNotificationPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
       ...(latestSequence > 0 ? { latestSequence } : {}),
-    }))
+    }
+    const policyProjected = retainNewerArkmeChatPolicy(cached, baseItem)
+    return policyProjected.privacyLocked === true
+      ? stripPrivacyLockedChatPreview(policyProjected)
+      : retainNewerArkmeChatActivity(cached, policyProjected)
   }
 
   private encodeCursor(value: Record<string, unknown>): string {

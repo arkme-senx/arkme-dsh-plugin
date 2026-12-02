@@ -583,3 +583,96 @@ it('promotes a shared read out of its service background quota without a duplica
     expect(transport).toHaveBeenCalledOnce()
   } finally { held.resolve(); await blocker; coordinator.dispose() }
 })
+
+it('keeps single-flight coalescing when bypassCache=true without bypassInFlight=true', async () => {
+  const coordinator = new ArkmeRequestCoordinator()
+  const gate = deferred<string>()
+  const operation = vi.fn(() => gate.promise)
+  const base = {
+    scope: 'user:1',
+    lane: 'interactive-read' as const,
+    service: 'intelligent' as const,
+    key: 'owner-read:/api/v1/agent/product-guide/query:{"mode":"toc"}',
+    cacheMs: 0,
+    bypassCache: true,
+    operation,
+  }
+  const first = coordinator.run(base)
+  const second = coordinator.run(base)
+  await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1))
+  gate.resolve('shared')
+  await expect(Promise.all([first, second])).resolves.toEqual(['shared', 'shared'])
+  expect(operation).toHaveBeenCalledTimes(1)
+  expect(coordinator.snapshotStats()['interactive-read:intelligent']).toMatchObject({ started: 1, joined: 1 })
+  coordinator.dispose()
+})
+
+it('bypasses an in-flight keyed read when bypassInFlight=true without letting the stale flight pollute cache', async () => {
+  const coordinator = new ArkmeRequestCoordinator()
+  const firstGate = deferred<{ revision: number }>()
+  const secondGate = deferred<{ revision: number }>()
+  const operation = vi.fn()
+    .mockImplementationOnce(() => firstGate.promise)
+    .mockImplementationOnce(() => secondGate.promise)
+  const base = {
+    scope: 'user:1',
+    lane: 'interactive-read' as const,
+    service: 'chat' as const,
+    key: 'owner-read:/api/v1/chats/list:{}',
+    cacheMs: 30_000,
+    operation,
+    clone: (value: { revision: number }) => ({ ...value }),
+  }
+  const first = coordinator.run(base)
+  await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1))
+
+  const bypassed = coordinator.run({ ...base, bypassCache: true, bypassInFlight: true })
+  await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(2))
+
+  // A subsequent ordinary reader joins the fresh bypassInFlight flight, not the detached stale flight.
+  const joiner = coordinator.run(base)
+
+  // Even when the bypassed fresh flight completes BEFORE the slow stale flight:
+  secondGate.resolve({ revision: 2 })
+  await expect(Promise.all([bypassed, joiner])).resolves.toEqual([{ revision: 2 }, { revision: 2 }])
+
+  // Slow stale flight resolves afterwards: must NOT overwrite the cached fresh result.
+  firstGate.resolve({ revision: 1 })
+  await expect(first).resolves.toEqual({ revision: 1 })
+
+  await expect(coordinator.run(base)).resolves.toEqual({ revision: 2 })
+  expect(operation).toHaveBeenCalledTimes(2)
+  coordinator.dispose()
+})
+
+it('keeps route concurrency bounded while bypassInFlight=true starts a fresh flight after the in-flight transport finishes', async () => {
+  const coordinator = new ArkmeRequestCoordinator()
+  const firstGate = deferred<string>()
+  const secondGate = deferred<string>()
+  const operation = vi.fn()
+    .mockImplementationOnce(() => firstGate.promise)
+    .mockImplementationOnce(() => secondGate.promise)
+  const base = {
+    scope: 'user:1',
+    lane: 'interactive-read' as const,
+    service: 'chat' as const,
+    route: 'https://chat.test/api/v1/chats/list',
+    key: 'owner-read:https://chat.test/api/v1/chats/list:{"limit":30,"privacy_state":1}',
+    operation,
+  }
+  const first = coordinator.run(base)
+  await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1))
+
+  const refresh = coordinator.run({ ...base, bypassCache: true, bypassInFlight: true })
+  // Route maxConcurrent=1 keeps the second transport queued until the first releases the route.
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(operation).toHaveBeenCalledTimes(1)
+
+  firstGate.resolve('pre-lock')
+  await expect(first).resolves.toBe('pre-lock')
+  await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(2))
+
+  secondGate.resolve('post-lock')
+  await expect(refresh).resolves.toBe('post-lock')
+  coordinator.dispose()
+})

@@ -7,6 +7,7 @@ import { ArkmeOverlayScrollArea } from './ArkmeOverlayScrollArea.js'
 import { ArkmeTeamChannelAvatar } from './ArkmeTeamAvatar.js'
 import { ArkmeTopicTagBadge } from './ArkmeTopicTagBadge.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
+import { formatTeamConversationPreview, isArkmeMutedPreviewText } from '../message-preview.js'
 import { TeamConversationRow } from './TeamMessagingPanel.js'
 import { conversationDirectoryStyles as styles, conversationTimeLabel } from './conversation-directory-presentation.js'
 import { groupTeamConversations, readTeamDirectory, refreshTeamDirectory, subscribeTeamDirectory, type TeamConversationGroup } from './team-conversation-directory.js'
@@ -28,10 +29,19 @@ export function TeamConversationGroupRow({ group, accountKey, selected = false, 
   const actions = useTeamConversationEntryActions(accountKey, { kind: 'folder', group })
   const { latest, channel } = group
   const unread = group.attentionUnread
-  const emptyPreview = latest !== undefined && latest.lastSeq === 0 && (!latest.preview || latest.preview.status === 'unavailable' && !latest.preview.text && !latest.preview.templateKind && !latest.preview.hasMedia)
-  const preview = emptyPreview ? tr('尚未发送消息') : latest?.preview?.status === 'available'
-    ? latest.preview.summary ?? (latest.preview.text || (latest.preview.templateKind === 3 ? tr('[语音]') : latest.preview.hasMedia ? tr('[附件]') : ''))
-    : latest?.preview?.status === 'revalidating' ? tr('正在确认…') : latest?.preview ? tr('内容暂不可用') : ''
+  const previewResult = latest !== undefined ? formatTeamConversationPreview(latest) : undefined
+  const latestPreviewText = previewResult?.text ? tr(previewResult.text) : ''
+  const latestPreviewMuted = previewResult?.isMuted === true || isArkmeMutedPreviewText(previewResult?.text)
+  const previewText = group.preview !== undefined
+    ? group.preview || tr('团队群聊')
+    : latestPreviewText === ''
+      ? ''
+      : latestPreviewMuted
+        ? latestPreviewText
+        : `${latest?.visitor?.nickname ?? tr('用户')}：${latestPreviewText}`
+  const previewMuted = group.preview !== undefined
+    ? group.preview === '' || isArkmeMutedPreviewText(group.preview)
+    : latestPreviewMuted
   return <><button type="button" role="treeitem" aria-selected={selected} data-team-folder={channel.jotmoId}
     className="team-conversation-row" data-arkme-removal-phase={actions.phase} aria-disabled={!!actions.phase} tabIndex={actions.phase ? -1 : undefined} data-arkme-feedback="neutral" onContextMenu={actions.onContextMenu} onClick={() => actions.open(onClick)}
     style={{ ...styles.chatRow, ...(selected ? { background: arkmeTheme.active } : {}), ...actions.rowStyle }}>
@@ -45,8 +55,8 @@ export function TeamConversationGroupRow({ group, accountKey, selected = false, 
         <span style={styles.entryName}>{channel.name}</span><ArkmeTopicTagBadge label={tr('团队')} selected={selected} truncate />
         <span style={{ ...styles.chatTime, marginLeft: 'auto' }}>{conversationTimeLabel(group.activeAt??latest?.updatedAt??0)}</span>
       </span>
-      <span style={styles.chatBottom}><span style={styles.preview}><ArkmeRichText
-        text={group.preview!==undefined?group.preview||tr('团队群聊'):`${latest?.visitor?.nickname ?? tr('用户')}：${preview}`} presentation="preview" emojiSize={20} /></span></span>
+      <span style={styles.chatBottom}><span style={styles.preview} data-arkme-preview-muted={previewMuted ? 'true' : undefined}><ArkmeRichText
+        text={previewText} presentation="preview" emojiSize={20} /></span></span>
     </span>
     {actions.feedback}
   </button>{actions.overlays}</>

@@ -51,7 +51,7 @@ export interface ArkmeConversationToolPort {
   topicHomeVisibility(sourceRef: string, showInHome?: boolean): Promise<{ showInHome: boolean }>
   listSources(
     directory: ArkmeSourceDirectory,
-    options?: { limit?: number; cursor?: string; signal?: AbortSignal; localFirst?: boolean },
+    options?: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; localFirst?: boolean },
   ): Promise<ArkmeSourceList>
   readSource(
     sourceRef: string,
