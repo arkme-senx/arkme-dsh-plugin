@@ -42,7 +42,7 @@ import {
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
 import { arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
 import { projectArkmeChatAttention, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
-import { retainNewerArkmeChatPolicy } from '../chat-policy-projection.js'
+import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import {
   ARKME_PROTECTED_MESSAGE_PREVIEW,
   arkmeChatConversationPreview,
@@ -51,6 +51,7 @@ import {
   isPrivacyLockedChatBundle,
   normalizeLatestPreviewState,
   resolveArkmeMessagePreview,
+  resolveChatBundlePrivacyLocked,
 } from '../message-preview.js'
 import { ARKME_DSH_INPUT_TOPIC_KIND, arkmeSourceAllowsUserWrite, arkmeTopicDisplayName } from '../topic-policy.js'
 
@@ -458,25 +459,19 @@ export class SourceService {
     const cacheKey = `${String(policy.user_id)}:${policy.chat_session_uid}`
     const cached = this.chatSourceCache.get(cacheKey)
     if (cached !== undefined) {
+      const privacyLocked = policy.privacy_state !== 1
       const next: ArkmeSourceItem = {
         ...cached,
         isPinned: policy.pin_state === 2,
         isMuted: policy.mute_state === 2 || policy.notify_state === 2,
+        privacyLocked,
         chatPolicyUpdatedAtMillis: policy.update_at,
         chatNotificationPolicyUpdatedAtMillis: policy.update_at,
       }
-      if (policy.privacy_state === 2) {
-        delete next.latestPreview
-        delete next.latestPreviewState
-        delete next.latestActivityAtMillis
-        delete next.latestActivityKind
-        delete next.latestPreviewUpdatedAtMillis
-        delete next.worldSubscriptionAlertAtMillis
-        delete next.worldSubscriptionAlertUnreadCount
-        delete next.hasUnreadMention
+      if (privacyLocked) {
         delete next.latestPreviewUnavailable
       }
-      this.storeChatSourceByKey(cacheKey, next)
+      this.storeChatSourceByKey(cacheKey, privacyLocked ? stripPrivacyLockedChatPreview(next) : next)
     }
     this.invalidateSourceListCache(policy.user_id, 'root')
   }
@@ -674,7 +669,7 @@ export class SourceService {
     for (let page = 0; page < 20 && remaining.size > 0; page += 1) {
       const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
         '/api/v1/chats/list',
-        { limit: 50, ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }) },
+        { limit: 50, privacy_state: 1, ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }) },
         session,
         options.signal,
         { lane: 'background-read', key: `private-chat-viewer-labels:${pageCursor === undefined ? 'first' : String(page)}` },
@@ -757,6 +752,7 @@ export class SourceService {
         '/api/v1/chats/list',
         {
           limit: PRIVATE_REMARK_PAGE_LIMIT,
+          privacy_state: 1,
           ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }),
         },
         session,
@@ -1517,7 +1513,7 @@ export class SourceService {
     const seen = new Set<string>()
     for (let page = 0; page < 100; page += 1) {
       const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
-        '/api/v1/chats/list', { limit: 100, session_kind: 2, ...(cursor === undefined ? {} : { page_cursor: cursor }) }, session, signal,
+        '/api/v1/chats/list', { limit: 100, session_kind: 2, privacy_state: 1, ...(cursor === undefined ? {} : { page_cursor: cursor }) }, session, signal,
         { lane: 'background-read' },
       )
       if (!Array.isArray(data.items)) throw new ArkmePluginError('directory-groups-contract-invalid', '群聊列表响应不完整', false, 502)
@@ -1762,6 +1758,7 @@ export class SourceService {
       '/api/v1/chats/list',
       {
         limit,
+        privacy_state: 1,
         ...(sessionKind === undefined ? {} : { session_kind: sessionKind }),
         ...(pageCursor === undefined ? {} : { page_cursor: pageCursor }),
       },
@@ -1812,7 +1809,7 @@ export class SourceService {
         && latestSenderUserId !== session.userId
         && arkmeMentionMetadataMentionsViewer(latestRecord, latestPayload, session.userId)
       const backendMentionState = chatUnreadMentionState(unread)
-      const hasUnreadMention = kind !== 'group_chat'
+      const hasUnreadMention = previewProjection.privacyLocked || kind !== 'group_chat'
         ? undefined
         : unreadCount <= 0
           ? false
@@ -1865,13 +1862,14 @@ export class SourceService {
         ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
         readSequence: numberValue(unread.read_seq),
         isPinned,
+        privacyLocked: previewProjection.privacyLocked,
         chatPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
         chatNotificationPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
         ...(latestSequence > 0 ? { latestSequence } : {}),
       }
       const policyProjected = retainNewerArkmeChatPolicy(cached, baseItem)
-      const item = previewProjection.privacyLocked
-        ? policyProjected
+      const item = policyProjected.privacyLocked === true
+        ? stripPrivacyLockedChatPreview(policyProjected)
         : retainNewerArkmeChatActivity(cached, policyProjected)
       const itemIndex = items.push(item) - 1
       chatSessionUidByIndex.set(itemIndex, uid)
@@ -2364,11 +2362,12 @@ export class SourceService {
         || cached?.displayName || stringValue(counterpart.visible_phone).trim()
       : stringValue(chatSession.title)).trim() || cached?.displayName || '未命名会话'
     const latestItem = [...timelineItems].sort((left, right) => (right.sequence ?? 0) - (left.sequence ?? 0))[0]
-    const privacyLocked = isPrivacyLockedChatBundle(bundle)
     // Lifecycle changes keep last_seq stable. Only a full detail snapshot may
     // replace/clear the preview without a new tail item; display-snapshots omit it.
     const snapshotSequence = numberValue(unread.session_last_seq ?? chatSession.last_seq)
     const previewSnapshot = options.previewSnapshot === true && snapshotSequence >= Math.max(cached?.latestSequence ?? 0, latestItem?.sequence ?? 0)
+    const explicitPrivacyLocked = previewSnapshot ? isPrivacyLockedChatBundle(bundle) : resolveChatBundlePrivacyLocked(bundle)
+    const privacyLocked = explicitPrivacyLocked === true
 
     let latestPreview: string | undefined
     let latestPreviewUnavailable: boolean | undefined
@@ -2389,10 +2388,10 @@ export class SourceService {
         worldAlertUnreadCount = projection.worldAlertUnreadCount
         activeAtMillis = Math.max(activeAtMillis, projection.activeAtMillis)
       } else {
-        latestPreview = latestItem === undefined
-          ? cached?.latestPreview
-          : arkmeTimelineConversationPreview(latestItem)
         latestPreviewState = normalizeLatestPreviewState(bundle.latest_preview_state ?? bundle.latestPreviewState)
+        latestPreview = latestItem === undefined
+          ? (latestPreviewState === 'confirmed_empty' ? undefined : cached?.latestPreview)
+          : arkmeTimelineConversationPreview(latestItem)
         activity = arkmeChatActivityPreview(bundle, session.userId)
         const worldAlert = kind === 'private_chat' ? arkmeWorldSubscriptionAlertPreview(bundle) : undefined
         const latestItemAt = latestItem?.sendAtMillis ?? 0
@@ -2402,6 +2401,10 @@ export class SourceService {
           } else if (latestItemAt >= (activity.latestActivityAtMillis ?? 0)) {
             activity = { latestActivityAtMillis: latestItemAt, latestActivityKind: 'record' }
             latestPreview = arkmeTimelineConversationPreview(latestItem)
+          }
+          if (latestPreview !== undefined && latestPreview !== '') {
+            latestPreviewState = 'has_preview'
+            latestPreviewUnavailable = false
           }
         } else if (arkmeActivityPreviewWins(activity, latestPreview ?? '', cached?.latestActivityAtMillis ?? 0)) {
           latestPreview = activity.latestPreview
@@ -2417,6 +2420,9 @@ export class SourceService {
             activeAtMillis = Math.max(activeAtMillis, worldAlert.publishedAtMillis)
           }
         }
+        if (latestPreviewState === 'confirmed_empty') {
+          latestPreviewUnavailable = false
+        }
         activeAtMillis = Math.max(activeAtMillis, latestItemAt)
       }
     } else {
@@ -2431,7 +2437,7 @@ export class SourceService {
     const unreadCount = attention.unreadCount
     const latestMentionsViewer = !privacyLocked && latestItem?.isMe === false && latestItem.mentionsViewer === true
     const backendMentionState = chatUnreadMentionState(unread)
-    const hasUnreadMention = kind !== 'group_chat'
+    const hasUnreadMention = privacyLocked || kind !== 'group_chat'
       ? undefined
       : unreadCount <= 0
         ? false
@@ -2482,12 +2488,15 @@ export class SourceService {
       ...(Number.isSafeInteger(unread.read_seq) && Number(unread.read_seq) >= 0 ? { readSequence: Number(unread.read_seq) } : {}),
       ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
       isPinned,
+      ...(explicitPrivacyLocked === undefined ? {} : { privacyLocked: explicitPrivacyLocked }),
       chatPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
       chatNotificationPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),
       ...(latestSequence > 0 ? { latestSequence } : {}),
     }
     const policyProjected = retainNewerArkmeChatPolicy(cached, baseItem)
-    return privacyLocked ? policyProjected : retainNewerArkmeChatActivity(cached, policyProjected)
+    return policyProjected.privacyLocked === true
+      ? stripPrivacyLockedChatPreview(policyProjected)
+      : retainNewerArkmeChatActivity(cached, policyProjected)
   }
 
   private encodeCursor(value: Record<string, unknown>): string {

@@ -25,17 +25,23 @@ import {
   normalizePreviewDisplayText,
   resolveArkmeMessagePreview,
 } from '../src/message-preview.js'
+import { retainNewerArkmeChatPolicy } from '../src/chat-policy-projection.js'
 import { ArkmeArkoConversationPreviewStore } from '../src/client/arko-conversation-preview-store.js'
+import { ArkmeChatDirectoryStore } from '../src/client/chat-directory-store.js'
+import { readNavigationCache, writeNavigationCache } from '../src/client/navigation-cache.js'
+import { arkmeRootChatPreviewParts } from '../src/client/ArkmeVirtualWorkspace.js'
 import { ChatRealtimeService } from '../src/services/chat-realtime-service.js'
-import { ConversationDirectoryService } from '../src/services/conversation-directory-service.js'
+import { ConversationDirectoryService, mergeDirectorySource } from '../src/services/conversation-directory-service.js'
 import { ProfileService } from '../src/services/profile-service.js'
 import { ServiceRuntime } from '../src/services/service.js'
 import { SourceService } from '../src/services/source-service.js'
 import { TeamAppService } from '../src/services/team-app-service.js'
+import { listSourcesToolModule } from '../src/tools/business/conversation/list-sources.js'
+import { unreadConversationsToolModule } from '../src/tools/business/conversation/unread.js'
 import type { ArkmeSessionStore } from '../src/keychain-store.js'
 import type { StateStore } from '../src/state-store.js'
 import type { TeamConversation } from '../src/team-app-contract.js'
-import type { ArkmePluginConfig, ArkmeSourceItem } from '../src/types.js'
+import type { ArkmePluginConfig, ArkmeSourceItem, ArkmeSourceList } from '../src/types.js'
 
 const testConfig: ArkmePluginConfig = {
   recordBaseUrl: 'https://record.example.test',
@@ -1131,5 +1137,705 @@ describe('Realtime event refresh loop & frame decoder robustness', () => {
     })
 
     service.dispose()
+  })
+})
+
+describe('R1 client closure regressions (privacy lock, confirmed_empty, scan_exhausted, /chats/list privacy_state)', () => {
+  function memoryStorage(): Storage {
+    const entries = new Map<string, string>()
+    return {
+      get length() { return entries.size },
+      clear() { entries.clear() },
+      getItem(key: string) { return entries.get(key) ?? null },
+      key(index: number) { return [...entries.keys()][index] ?? null },
+      removeItem(key: string) { entries.delete(key) },
+      setItem(key: string, value: string) { entries.set(key, value) },
+    }
+  }
+
+  it('[R1-002 / R1-004] propagates privacyLocked across Host policy refresh, Browser store, navigation cache, sidebar, and blocks /chats/list & arkme_sources_list leakage', async () => {
+    const requests: Array<{ path: string; body: Record<string, unknown> }> = []
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      requests.push({ path: url.pathname, body })
+      if (url.pathname === '/api/v1/chats/list') {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            has_more: false,
+            items: [
+              {
+                session: { chat_session_uid: 'normal-chat', session_kind: 1, last_seq: 5, last_active_at: 2000 },
+                private_counterpart: { user_id: 99, display_name_snapshot: '普通联系人' },
+                current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 1000 },
+                unread_snapshot: { unread_count: 2, session_last_seq: 5, read_seq: 3 },
+                latest_preview_state: 'has_preview',
+                latest_preview: { relation: { seq: 5, attach_at: 2000 }, record: { status: 1, payload: { text_content: '普通消息' } } },
+              },
+              {
+                session: { chat_session_uid: 'locked-chat', session_kind: 1, last_seq: 9, last_active_at: 3000 },
+                private_counterpart: { user_id: 100, display_name_snapshot: '隐私联系人' },
+                current_policy: { user_id: 42, pin_state: 1, privacy_state: 2, mute_state: 1, notify_state: 1, update_at: 3000 },
+                unread_snapshot: { unread_count: 4, session_last_seq: 9, read_seq: 5 },
+                latest_preview_state: 'has_preview',
+                latest_preview: { relation: { seq: 9, attach_at: 3000 }, record: { status: 1, payload: { text_content: '隐私明文' } } },
+                world_subscription_alert: { preview_text: '隐私世界动态', published_at: 3100, unread_count: 1 },
+              },
+            ],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
+    }) as typeof fetch
+    const runtime = new ServiceRuntime(testConfig, sessions, { async uniqueCode() { return 'secret' } } as StateStore, fetchImpl)
+    const sourceService = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+
+    // 1) /api/v1/chats/list must explicitly request privacy_state: 1
+    const listed = await sourceService.listSources('root', { firstPaint: true })
+    expect(requests.find(r => r.path === '/api/v1/chats/list')?.body).toMatchObject({ privacy_state: 1 })
+    const normalRow = listed.items.find(item => item.displayName === '普通联系人')!
+    const lockedRow = listed.items.find(item => item.displayName === '隐私联系人')!
+    expect(normalRow.privacyLocked).toBe(false)
+    expect(normalRow.latestPreview).toBe('普通消息')
+    expect(lockedRow.privacyLocked).toBe(true)
+    expect(lockedRow.latestPreview).toBeUndefined()
+    expect(lockedRow.latestPreviewState).toBeUndefined()
+    expect(lockedRow.worldSubscriptionAlertAtMillis).toBeUndefined()
+
+    // 2) arkme_sources_list and arkme_unread_conversations never expose privacyLocked rows (remote & local_first)
+    const ports = {
+      listSources: vi.fn(async (_dir: 'root' | 'send_to_self', opts?: { localFirst?: boolean }) => ({
+        directory: 'root' as const,
+        items: listed.items,
+        hasMore: false,
+        ...(opts?.localFirst ? {
+          projection: {
+            revision: 1,
+            phase: 'complete' as const,
+            cachedAtMillis: 1000,
+            bots: [],
+            visibility: listed.items.map(item => ({ entryKind: 'source' as const, entryRef: item.sourceRef, hidden: false })),
+          },
+        } : {}),
+      })),
+    }
+    const listTool = listSourcesToolModule.create(ports as never)
+    const remoteOut = await listTool.execute({ directory: 'root', limit: 30 }, { signal: new AbortController().signal } as never)
+    expect(String(remoteOut)).toContain('普通联系人')
+    expect(String(remoteOut)).not.toContain('隐私联系人')
+    expect(String(remoteOut)).not.toContain('隐私明文')
+
+    const localOut = await listTool.execute({ directory: 'root', limit: 30, local_first: true }, { signal: new AbortController().signal } as never)
+    expect(String(localOut)).toContain('普通联系人')
+    expect(String(localOut)).not.toContain('隐私联系人')
+    expect(String(localOut)).not.toContain(lockedRow.sourceRef)
+
+    const unreadTool = unreadConversationsToolModule.create(ports as never)
+    const unreadOut = await unreadTool.execute({ limit: 30 }, { signal: new AbortController().signal } as never)
+    expect(String(unreadOut)).toContain('普通联系人')
+    expect(String(unreadOut)).not.toContain('隐私联系人')
+
+    // 3) Policy / activity retention never leaks plaintext when privacyLocked wins
+    const withSecret: ArkmeSourceItem = {
+      sourceRef: 'ref-priv',
+      sourceKey: 'key-priv',
+      kind: 'group_chat',
+      displayName: '秘密群',
+      activeAtMillis: 4000,
+      unreadCount: 3,
+      hasUnreadMention: true,
+      latestSequence: 12,
+      latestPreview: '绝密内容',
+      latestPreviewState: 'has_preview',
+      latestActivityAtMillis: 4000,
+      latestActivityKind: 'record',
+      worldSubscriptionAlertAtMillis: 4100,
+      worldSubscriptionAlertUnreadCount: 1,
+      privacyLocked: false,
+      chatPolicyUpdatedAtMillis: 1000,
+    }
+    const tightened = retainNewerArkmeChatPolicy(withSecret, {
+      ...withSecret,
+      privacyLocked: true,
+      chatPolicyUpdatedAtMillis: 2000,
+    })
+    expect(tightened.privacyLocked).toBe(true)
+    expect(tightened.latestPreview).toBeUndefined()
+    expect(tightened.latestPreviewState).toBeUndefined()
+    expect(tightened.latestActivityAtMillis).toBeUndefined()
+    expect(tightened.latestActivityKind).toBeUndefined()
+    expect(tightened.worldSubscriptionAlertAtMillis).toBeUndefined()
+    expect(tightened.hasUnreadMention).toBeUndefined()
+
+    // Delayed unlocked payload with older policy timestamp cannot leak plaintext back
+    const delayedUnlocked = retainNewerArkmeChatActivity(
+      tightened,
+      retainNewerArkmeChatPolicy(tightened, {
+        ...withSecret,
+        latestSequence: 13,
+        latestPreview: '滞后明文',
+        privacyLocked: false,
+        chatPolicyUpdatedAtMillis: 1500,
+      }),
+    )
+    expect(delayedUnlocked.privacyLocked).toBe(true)
+    expect(delayedUnlocked.latestPreview).toBeUndefined()
+    expect(delayedUnlocked.latestActivityAtMillis).toBeUndefined()
+
+    // 4) Cross-device policy tightening & unlocking E2E: ConversationDirectoryService -> ArkmeChatDirectoryStore -> navigation-cache -> sidebar
+    let currentPrivacyState: 1 | 2 = 1
+    let currentPolicyVersion = 1000
+    let remotePreviewText = '跨设备前明文'
+    const emittedPages: ArkmeSourceList[] = []
+    const dirRuntime = {
+      config: { environment: 'test' },
+      requireSession: async () => ({ userId: 42 }),
+      accountScopedSession: async () => ({ userId: 42 }),
+      authenticatedChatPost: vi.fn(async (_path: string, body: { chat_session_uids: string[] }) => ({
+        items: body.chat_session_uids.map(uid => ({
+          session: { chat_session_uid: uid },
+          current_policy: {
+            user_id: 42,
+            pin_state: 1,
+            privacy_state: currentPrivacyState,
+            mute_state: 1,
+            notify_state: 1,
+            update_at: currentPolicyVersion,
+          },
+        })),
+      })),
+      stateStore: {
+        readDirectoryCache: async () => undefined,
+        writeDirectoryCache: async () => undefined,
+      },
+    }
+    const dirSource = {
+      listSources: vi.fn(async () => ({
+        directory: 'root' as const,
+        hasMore: false,
+        items: [
+          currentPrivacyState === 2
+            ? {
+                sourceRef: 'ref-e2e',
+                sourceKey: 'key-e2e',
+                kind: 'private_chat' as const,
+                displayName: '好友',
+                activeAtMillis: 2000,
+                unreadCount: 1,
+                latestSequence: 10,
+                isPinned: false,
+                privacyLocked: true,
+                chatPolicyUpdatedAtMillis: currentPolicyVersion,
+              }
+            : {
+                sourceRef: 'ref-e2e',
+                sourceKey: 'key-e2e',
+                kind: 'private_chat' as const,
+                displayName: '好友',
+                activeAtMillis: 2000,
+                unreadCount: 1,
+                latestSequence: 10,
+                latestPreview: remotePreviewText,
+                latestPreviewState: 'has_preview' as const,
+                latestActivityAtMillis: 2000,
+                latestActivityKind: 'record' as const,
+                worldSubscriptionAlertAtMillis: 2050,
+                worldSubscriptionAlertUnreadCount: 1,
+                isPinned: false,
+                privacyLocked: false,
+                chatPolicyUpdatedAtMillis: currentPolicyVersion,
+              },
+        ],
+      })),
+      chatDirectorySourceKey: vi.fn(async (_uid: number, sessionUid: string) => `key-${sessionUid}`),
+      openSourceRef: vi.fn(async () => ({ userId: 42 })),
+      hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items),
+    }
+    const dirPrefs = {
+      queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+      query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })),
+    }
+    const browserStore = new ArkmeChatDirectoryStore()
+    const directory = new ConversationDirectoryService(
+      dirRuntime as unknown as ServiceRuntime,
+      dirSource as unknown as SourceService,
+      dirPrefs as never,
+      vi.fn(async () => ({ items: [] })),
+      vi.fn(async () => undefined),
+      page => {
+        emittedPages.push(page)
+        browserStore.applyHostPage(page)
+      },
+    )
+
+    await directory.read()
+    await directory.settled()
+    expect(browserStore.getSnapshot().sources[0]).toMatchObject({
+      privacyLocked: false,
+      latestPreview: '跨设备前明文',
+      worldSubscriptionAlertAtMillis: 2050,
+    })
+
+    // Cross-device privacy lock tightening (privacy_state: 2, update_at: 5000)
+    currentPrivacyState = 2
+    currentPolicyVersion = 5000
+    await directory.invalidate({
+      eventUid: 'ev-lock',
+      userId: 42,
+      chatSessionUid: 'e2e',
+      policyUpdateAtMillis: 5000,
+    })
+    await vi.waitFor(() => {
+      expect(browserStore.getSnapshot().sources[0]?.privacyLocked).toBe(true)
+    })
+    const lockedBrowserRow = browserStore.getSnapshot().sources[0]!
+    expect(lockedBrowserRow.latestPreview).toBeUndefined()
+    expect(lockedBrowserRow.latestPreviewState).toBeUndefined()
+    expect(lockedBrowserRow.latestActivityAtMillis).toBeUndefined()
+    expect(lockedBrowserRow.worldSubscriptionAlertAtMillis).toBeUndefined()
+    expect(arkmeRootChatPreviewParts({ ...lockedBrowserRow, latestPreview: '意外残留', hasUnreadMention: true })).toEqual({
+      mentionPrefix: '',
+      preview: '',
+    })
+
+    // Browser stale/sparse upsert while locked must not resurrect plaintext
+    browserStore.upsert({
+      ...lockedBrowserRow,
+      latestPreview: '滞后明文',
+      latestSequence: 11,
+      chatPolicyUpdatedAtMillis: 4000,
+      privacyLocked: false,
+    }, lockedBrowserRow.sourceKey)
+    expect(browserStore.getSnapshot().sources[0]?.privacyLocked).toBe(true)
+    expect(browserStore.getSnapshot().sources[0]?.latestPreview).toBeUndefined()
+
+    // Navigation cache strips plaintext on both write and read when privacyLocked === true
+    const storage = memoryStorage()
+    writeNavigationCache({
+      version: 1,
+      userId: 42,
+      directory: 'root',
+      updatedAtMillis: 5001,
+      sources: { root: [{ ...lockedBrowserRow, latestPreview: '不应落盘的明文', worldSubscriptionAlertAtMillis: 9999 }] },
+    }, storage)
+    const rawCached = storage.getItem('dsh-arkme:navigation:v1:user:42') ?? ''
+    expect(rawCached).not.toContain('不应落盘的明文')
+    const restoredNav = readNavigationCache(42, storage)?.sources.root?.[0]
+    expect(restoredNav?.privacyLocked).toBe(true)
+    expect(restoredNav?.chatPolicyUpdatedAtMillis).toBe(5000)
+    expect(restoredNav?.latestPreview).toBeUndefined()
+    expect(restoredNav?.worldSubscriptionAlertAtMillis).toBeUndefined()
+
+    // Cross-device unlock (privacy_state: 1, update_at: 6000) restores preview via authoritative rescan
+    currentPrivacyState = 1
+    currentPolicyVersion = 6000
+    remotePreviewText = '解锁后恢复的预览'
+    await directory.invalidate({
+      eventUid: 'ev-unlock',
+      userId: 42,
+      chatSessionUid: 'e2e',
+      policyUpdateAtMillis: 6000,
+    })
+    await vi.waitFor(() => {
+      expect(browserStore.getSnapshot().sources[0]?.privacyLocked).toBe(false)
+      expect(browserStore.getSnapshot().sources[0]?.latestPreview).toBe('解锁后恢复的预览')
+    }, { timeout: 3_000 })
+    directory.reset()
+    runtime.dispose()
+  })
+
+  it('[R1-003] preserves independent activity & world alert alongside confirmed_empty and switches back to has_preview on new messages', async () => {
+    const previousMsg: ArkmeSourceItem = {
+      sourceRef: 'ref-ce',
+      sourceKey: 'key-ce',
+      kind: 'group_chat',
+      displayName: '协作群',
+      activeAtMillis: 1000,
+      unreadCount: 0,
+      latestSequence: 10,
+      latestPreview: '已被删除的旧消息',
+      latestPreviewState: 'has_preview',
+    }
+
+    // 1) confirmed_empty + member_joined in Host mergeDirectorySource & Browser ArkmeChatDirectoryStore
+    const emptyWithJoin: ArkmeSourceItem = {
+      sourceRef: 'ref-ce',
+      sourceKey: 'key-ce',
+      kind: 'group_chat',
+      displayName: '协作群',
+      activeAtMillis: 2000,
+      unreadCount: 0,
+      latestSequence: 10,
+      latestPreview: '张三 邀请 李四 加入群聊',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityAtMillis: 2000,
+      latestActivityKind: 'member_joined',
+      latestPreviewUnavailable: false,
+    }
+    const mergedHostJoin = mergeDirectorySource(previousMsg, emptyWithJoin)
+    expect(mergedHostJoin).toMatchObject({
+      latestPreview: '张三 邀请 李四 加入群聊',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityAtMillis: 2000,
+      latestActivityKind: 'member_joined',
+      latestPreviewUnavailable: false,
+    })
+
+    const store = new ArkmeChatDirectoryStore()
+    store.publish([previousMsg])
+    store.upsert(emptyWithJoin, emptyWithJoin.sourceKey)
+    expect(store.getSnapshot().sources[0]).toMatchObject({
+      latestPreview: '张三 邀请 李四 加入群聊',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityAtMillis: 2000,
+      latestActivityKind: 'member_joined',
+    })
+
+    // 2) confirmed_empty + recall_policy
+    const emptyWithRecallPolicy: ArkmeSourceItem = {
+      ...previousMsg,
+      activeAtMillis: 2500,
+      latestPreview: '撤回规则已更新为“限时2分钟”',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityAtMillis: 2500,
+      latestActivityKind: 'recall_policy',
+      latestPreviewUnavailable: false,
+    }
+    expect(mergeDirectorySource(previousMsg, emptyWithRecallPolicy)).toMatchObject({
+      latestPreview: '撤回规则已更新为“限时2分钟”',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityKind: 'recall_policy',
+    })
+    store.upsert(emptyWithRecallPolicy, emptyWithRecallPolicy.sourceKey)
+    expect(store.getSnapshot().sources[0]).toMatchObject({
+      latestPreview: '撤回规则已更新为“限时2分钟”',
+      latestPreviewState: 'confirmed_empty',
+      latestActivityKind: 'recall_policy',
+    })
+
+    // 3) confirmed_empty + world_subscription_alert on direct chat
+    const privatePrev: ArkmeSourceItem = {
+      sourceRef: 'ref-ce-dm',
+      sourceKey: 'key-ce-dm',
+      kind: 'private_chat',
+      displayName: '作者',
+      activeAtMillis: 1000,
+      unreadCount: 0,
+      latestSequence: 5,
+      latestPreview: '已清空旧私聊消息',
+      latestPreviewState: 'has_preview',
+    }
+    const emptyWithWorldAlert: ArkmeSourceItem = {
+      sourceRef: 'ref-ce-dm',
+      sourceKey: 'key-ce-dm',
+      kind: 'private_chat',
+      displayName: '作者',
+      activeAtMillis: 3000,
+      unreadCount: 0,
+      latestSequence: 5,
+      latestPreview: '[世界动态] 发布了新文章',
+      latestPreviewState: 'confirmed_empty',
+      worldSubscriptionAlertAtMillis: 3000,
+      worldSubscriptionAlertUnreadCount: 2,
+      latestPreviewUnavailable: false,
+    }
+    expect(mergeDirectorySource(privatePrev, emptyWithWorldAlert)).toMatchObject({
+      latestPreview: '[世界动态] 发布了新文章',
+      latestPreviewState: 'confirmed_empty',
+      worldSubscriptionAlertAtMillis: 3000,
+      worldSubscriptionAlertUnreadCount: 2,
+    })
+    store.publish([privatePrev])
+    store.upsert(emptyWithWorldAlert, emptyWithWorldAlert.sourceKey)
+    expect(store.getSnapshot().sources[0]).toMatchObject({
+      latestPreview: '[世界动态] 发布了新文章',
+      latestPreviewState: 'confirmed_empty',
+      worldSubscriptionAlertAtMillis: 3000,
+      worldSubscriptionAlertUnreadCount: 2,
+    })
+
+    // 4) Pure confirmed_empty still clears stale message cache without resurrecting previous preview
+    const pureEmpty: ArkmeSourceItem = {
+      sourceRef: 'ref-ce-dm',
+      sourceKey: 'key-ce-dm',
+      kind: 'private_chat',
+      displayName: '作者',
+      activeAtMillis: 3000,
+      unreadCount: 0,
+      latestSequence: 5,
+      latestPreviewState: 'confirmed_empty',
+      latestPreviewUnavailable: false,
+    }
+    const hostPureEmpty = mergeDirectorySource(privatePrev, pureEmpty)
+    expect(hostPureEmpty.latestPreview).toBeUndefined()
+    expect(hostPureEmpty.worldSubscriptionAlertAtMillis).toBeUndefined()
+    expect(hostPureEmpty.latestPreviewState).toBe('confirmed_empty')
+    store.upsert(pureEmpty, pureEmpty.sourceKey)
+    expect(store.getSnapshot().sources[0]?.latestPreview).toBeUndefined()
+    expect(store.getSnapshot().sources[0]?.latestPreviewState).toBe('confirmed_empty')
+
+    // 5) New realtime message transitions latestPreviewState from confirmed_empty -> has_preview
+    //    (both via sparse delta and via optimistic upsert carrying previous confirmed_empty)
+    const realtimeNewMsg: ArkmeSourceItem = {
+      sourceRef: 'ref-ce-dm',
+      sourceKey: 'key-ce-dm',
+      kind: 'private_chat',
+      displayName: '作者',
+      activeAtMillis: 4000,
+      unreadCount: 1,
+      latestSequence: 6,
+      latestPreview: '新来的消息',
+    }
+    expect(mergeDirectorySource(hostPureEmpty, realtimeNewMsg)).toMatchObject({
+      latestPreview: '新来的消息',
+      latestPreviewState: 'has_preview',
+      latestPreviewUnavailable: false,
+    })
+    store.upsert({ ...store.getSnapshot().sources[0]!, latestSequence: 6, activeAtMillis: 4000, latestPreview: '刚发出的新消息' }, 'key-ce-dm')
+    expect(store.getSnapshot().sources[0]).toMatchObject({
+      latestPreview: '刚发出的新消息',
+      latestPreviewState: 'has_preview',
+      latestPreviewUnavailable: false,
+    })
+
+    // Delayed older confirmed_empty cannot overwrite newer message's has_preview state
+    const delayedStaleEmpty: ArkmeSourceItem = {
+      ...pureEmpty,
+      latestSequence: 5,
+      latestPreviewState: 'confirmed_empty',
+    }
+    expect(mergeDirectorySource(store.getSnapshot().sources[0]!, delayedStaleEmpty)).toMatchObject({
+      latestSequence: 6,
+      latestPreview: '刚发出的新消息',
+      latestPreviewState: 'has_preview',
+    })
+    store.upsert(delayedStaleEmpty, delayedStaleEmpty.sourceKey)
+    expect(store.getSnapshot().sources[0]).toMatchObject({
+      latestSequence: 6,
+      latestPreview: '刚发出的新消息',
+      latestPreviewState: 'has_preview',
+    })
+
+    // SourceService.chatSourceFromBundle switches confirmed_empty to has_preview when a new timeline item arrives
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }
+    const runtime = new ServiceRuntime(testConfig, sessions, { async uniqueCode() { return 'secret' } } as StateStore)
+    const sourceService = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+    const fromRealtime = await sourceService.chatSourceFromBundle(
+      {
+        session: { chat_session_uid: 'dm-1', session_kind: 1, last_seq: 6, last_active_at: 4000 },
+        unread_snapshot: { session_last_seq: 6, unread_count: 1 },
+      },
+      { userId: 42, accessToken: 'access', refreshToken: 'refresh' },
+      hostPureEmpty,
+      [{
+        itemUid: 'msg-6',
+        sequence: 6,
+        title: '',
+        textContent: '实时推送的新消息',
+        senderName: '作者',
+        isMe: false,
+        status: 1,
+        sendAtMillis: 4000,
+        contentBlocks: [],
+      }],
+    )
+    expect(fromRealtime).toMatchObject({
+      latestPreview: '实时推送的新消息',
+      latestPreviewState: 'has_preview',
+      latestPreviewUnavailable: false,
+    })
+    runtime.dispose()
+  })
+
+  it('[R1-006] recovers scan_exhausted group preview from the latest displayable item in the authoritative latest window while rejecting older pages, confirmed_empty, and privacyLocked', async () => {
+    let serverRow: ArkmeSourceItem = {
+      sourceRef: 'ref-big-group',
+      sourceKey: 'key-big-group',
+      kind: 'group_chat',
+      displayName: '千人大群',
+      activeAtMillis: 5000,
+      unreadCount: 0,
+      latestSequence: 100,
+      latestPreviewState: 'scan_exhausted',
+      latestPreviewUnavailable: true,
+    }
+    const runtime = {
+      config: { environment: 'test' },
+      requireSession: async () => ({ userId: 42 }),
+      accountScopedSession: async () => ({ userId: 42 }),
+      authenticatedChatPost: vi.fn(async () => ({ items: [] })),
+      stateStore: {
+        readDirectoryCache: async () => undefined,
+        writeDirectoryCache: async () => undefined,
+      },
+    }
+    const sourceMock = {
+      listSources: vi.fn(async () => ({ directory: 'root' as const, items: [serverRow], hasMore: false })),
+      chatDirectorySourceKey: vi.fn(async () => 'key-big-group'),
+      openSourceRef: vi.fn(async () => ({ userId: 42 })),
+      hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items),
+    }
+    const prefsMock = {
+      queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+      query: vi.fn(async () => ({ items: [] })),
+    }
+    const directory = new ConversationDirectoryService(
+      runtime as unknown as ServiceRuntime,
+      sourceMock as unknown as SourceService,
+      prefsMock as never,
+      vi.fn(async () => ({ items: [] })),
+      vi.fn(async () => undefined),
+      () => {},
+    )
+
+    await directory.read()
+    await directory.settled()
+    const current = (await directory.read()).items[0]!
+    expect(current.latestPreview).toBeUndefined()
+
+    const latestWindowMeta = (newerHasMore: boolean, complete = true) => ({
+      protocolVersion: 2 as const,
+      events: [],
+      sources: [{ source: 'messages' as const, status: 'ready' as const, itemCount: 3 }],
+      complete,
+      windowTokens: ['tok-1'],
+      olderHasMore: true,
+      newerHasMore,
+      hasMore: true,
+    })
+
+    // 1) Older page (newerHasMore: true) must NOT recover preview
+    directory.rememberTimelinePreview(42, {
+      source: current,
+      unified: latestWindowMeta(true, true),
+      items: [{
+        itemUid: 'old-50',
+        sequence: 50,
+        title: '',
+        textContent: '历史页旧消息',
+        senderName: '甲',
+        isMe: false,
+        status: 1,
+        sendAtMillis: 4500,
+      }],
+      hasMore: true,
+    })
+    expect((await directory.read()).items[0]?.latestPreview).toBeUndefined()
+
+    // 2) Stale local incomplete cache must NOT recover an earlier sequence for scan_exhausted
+    directory.rememberTimelinePreview(42, {
+      source: current,
+      cache: { origin: 'local', persistence: 'committed', stale: true },
+      unified: latestWindowMeta(false, false),
+      items: [{
+        itemUid: 'stale-90',
+        sequence: 90,
+        title: '',
+        textContent: '过期本地缓存消息',
+        senderName: '甲',
+        isMe: false,
+        status: 1,
+        sendAtMillis: 4800,
+      }],
+      hasMore: false,
+    })
+    expect((await directory.read()).items[0]?.latestPreview).toBeUndefined()
+
+    // 3) Authoritative latest window where tail seq 98..100 are unavailable/missing/protected
+    //    recovers from seq 97 (the latest displayable status === 1 item)
+    directory.rememberTimelinePreview(42, {
+      source: current,
+      cache: { origin: 'network', persistence: 'committed', stale: false },
+      unified: latestWindowMeta(false, true),
+      items: [
+        { itemUid: 'm-95', sequence: 95, title: '', textContent: '更早的可展示消息', senderName: '甲', isMe: false, status: 1, sendAtMillis: 4900 },
+        { itemUid: 'm-97', sequence: 97, title: '', textContent: '最后一条可展示消息', senderName: '乙', isMe: false, status: 1, sendAtMillis: 4950 },
+        { itemUid: 'm-98', sequence: 98, title: '', textContent: '已删消息', senderName: '丙', isMe: false, status: 2, sendAtMillis: 4960 },
+        { itemUid: 'm-99', sequence: 99, title: '', textContent: '暂不可用', senderName: '丁', isMe: false, status: 3, sendAtMillis: 4970 },
+        { itemUid: 'm-100', sequence: 100, title: '', textContent: '受保护', senderName: '戊', isMe: false, status: 4, sendAtMillis: 4980 },
+      ],
+      hasMore: true,
+    })
+    expect((await directory.read()).items[0]).toMatchObject({
+      latestPreview: '最后一条可展示消息',
+      latestPreviewUnavailable: false,
+      latestPreviewState: 'has_preview',
+    })
+
+    // 4) confirmed_empty strictly refuses recovery even from latest window
+    serverRow = {
+      ...serverRow,
+      latestSequence: 101,
+      latestPreviewState: 'confirmed_empty',
+      latestPreviewUnavailable: false,
+    }
+    await directory.read(true)
+    await directory.settled()
+    const emptyCurrent = (await directory.read()).items[0]!
+    directory.rememberTimelinePreview(42, {
+      source: emptyCurrent,
+      unified: latestWindowMeta(false, true),
+      items: [{
+        itemUid: 'm-101',
+        sequence: 101,
+        title: '',
+        textContent: '不应恢复的空会话消息',
+        senderName: '甲',
+        isMe: false,
+        status: 1,
+        sendAtMillis: 5100,
+      }],
+      hasMore: false,
+    })
+    expect((await directory.read()).items[0]?.latestPreview).toBeUndefined()
+    expect((await directory.read()).items[0]?.latestPreviewState).toBe('confirmed_empty')
+
+    // 5) privacyLocked strictly refuses recovery even when scan_exhausted
+    serverRow = {
+      ...serverRow,
+      latestSequence: 102,
+      latestPreviewState: 'scan_exhausted',
+      latestPreviewUnavailable: true,
+      privacyLocked: true,
+      chatPolicyUpdatedAtMillis: 9000,
+    }
+    await directory.read(true)
+    await directory.settled()
+    const lockedCurrent = (await directory.read()).items[0]!
+    directory.rememberTimelinePreview(42, {
+      source: lockedCurrent,
+      unified: latestWindowMeta(false, true),
+      items: [{
+        itemUid: 'm-102',
+        sequence: 102,
+        title: '',
+        textContent: '隐私会话严禁恢复',
+        senderName: '甲',
+        isMe: false,
+        status: 1,
+        sendAtMillis: 5200,
+      }],
+      hasMore: false,
+    })
+    expect((await directory.read()).items[0]?.latestPreview).toBeUndefined()
+    expect((await directory.read()).items[0]?.privacyLocked).toBe(true)
+
+    directory.reset()
   })
 })

@@ -718,6 +718,7 @@ export function arkmeRootChatPreview(source: ArkmeSourceItem): string {
 }
 
 export function arkmeRootChatPreviewParts(source: ArkmeSourceItem): { mentionPrefix: string; preview: string } {
+  if (source.privacyLocked === true) return { mentionPrefix: '', preview: '' }
   const preview = compactVisiblePreviewText(source.latestPreview ?? '')
     || (isArkmeOfficialAuthor(source) ? OFFICIAL_AUTHOR_PREVIEW : '')
   const mentionPrefix = source.kind === 'group_chat' && source.hasUnreadMention === true && preview !== '' && preview !== '已隐藏'

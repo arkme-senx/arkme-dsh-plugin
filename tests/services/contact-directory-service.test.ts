@@ -236,7 +236,7 @@ describe('ContactDirectoryService', () => {
       { section: 'contacts', items: [], total: 1, hasMore: false, coverage: 'complete' },
     ])
     expect(runtime.authenticatedChatPost).toHaveBeenCalledWith(
-      '/api/v1/chats/list', { limit: 100, session_kind: 2 }, session, undefined,
+      '/api/v1/chats/list', { limit: 100, session_kind: 2, privacy_state: 1 }, session, undefined,
       expect.objectContaining({ lane: 'background-read' }),
     )
     expect(runtime.authenticatedBotPost).toHaveBeenCalledWith(
@@ -275,7 +275,7 @@ describe('ContactDirectoryService', () => {
     expect(JSON.stringify(page)).not.toContain('group-secret-1')
     expect(JSON.stringify(page)).not.toContain('private-secret-1')
     expect(runtime.authenticatedChatPost).toHaveBeenCalledWith(
-      '/api/v1/chats/list', { limit: 50, session_kind: 2 }, session, undefined,
+      '/api/v1/chats/list', { limit: 50, privacy_state: 1, session_kind: 2 }, session, undefined,
       expect.objectContaining({ lane: 'interactive-read' }),
     )
     await expect(source.openSourceRef(page.items[0]!.kind === 'group' ? page.items[0]!.sourceRef : '', 7))

@@ -35,6 +35,7 @@ function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourc
     && left.notificationAllowed === right.notificationAllowed
     && left.directMessageAdmissionApplicable === right.directMessageAdmissionApplicable
     && left.isMuted === right.isMuted && left.isPinned === right.isPinned
+    && left.privacyLocked === right.privacyLocked
     && left.chatPolicyUpdatedAtMillis === right.chatPolicyUpdatedAtMillis
     && left.chatNotificationPolicyUpdatedAtMillis === right.chatNotificationPolicyUpdatedAtMillis
     && left.latestActivityAtMillis === right.latestActivityAtMillis && left.latestActivityKind === right.latestActivityKind

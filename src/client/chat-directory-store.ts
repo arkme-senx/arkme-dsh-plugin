@@ -203,10 +203,11 @@ function mergeSourceProjection(
   // sessions-delta is additive: omitted peer identity and avatar metadata are
   // removed only by a complete directory baseline, which bypasses this merge.
   const sourceWithMetadata = retainRealtimeSourceMetadata(existing, source)
-  const merged = existing !== undefined && sourceSequence < existingSequence
+  const stale = existing !== undefined && sourceSequence < existingSequence
+  const merged: ArkmeSourceItem = stale
     ? (() => {
         const latestPreview = existing.latestPreview ?? sourceWithMetadata.latestPreview
-        return {
+        const next: ArkmeSourceItem = {
           ...sourceWithMetadata,
           ...(latestPreview === undefined ? {} : { latestPreview }),
           activeAtMillis: existing.activeAtMillis,
@@ -214,6 +215,11 @@ function mergeSourceProjection(
           ...(existing.hasUnreadMention === undefined ? {} : { hasUnreadMention: existing.hasUnreadMention }),
           ...(existing.latestSequence === undefined ? {} : { latestSequence: existing.latestSequence }),
         }
+        if (existing.latestPreviewState === undefined) delete next.latestPreviewState
+        else next.latestPreviewState = existing.latestPreviewState
+        if (existing.latestPreviewUnavailable === undefined) delete next.latestPreviewUnavailable
+        else next.latestPreviewUnavailable = existing.latestPreviewUnavailable
+        return next
       })()
     : {
         ...(() => {
@@ -232,14 +238,49 @@ function mergeSourceProjection(
           }
         })(),
       }
-  if (existing && sourceSequence >= existingSequence && source.latestPreviewState === 'confirmed_empty') {
-    delete merged.latestPreview
-    delete merged.latestActivityAtMillis
-    delete merged.latestActivityKind
-    delete merged.worldSubscriptionAlertAtMillis
-    delete merged.worldSubscriptionAlertUnreadCount
-    merged.latestPreviewUnavailable = false
-    merged.latestPreviewState = 'confirmed_empty'
+  if (!stale) {
+    const confirmedEmptyCarriedOverByNewMessage = existing !== undefined
+      && source.latestPreviewState === 'confirmed_empty'
+      && sourceSequence > existingSequence
+      && source.latestPreview !== undefined
+      && source.latestPreview !== ''
+      && source.latestActivityKind === undefined
+      && source.worldSubscriptionAlertAtMillis === undefined
+    if (source.latestPreviewState === 'confirmed_empty' && !confirmedEmptyCarriedOverByNewMessage) {
+      if (source.latestPreview === undefined || source.latestPreview === '') delete merged.latestPreview
+      else merged.latestPreview = source.latestPreview
+      if (source.latestActivityAtMillis === undefined) {
+        delete merged.latestActivityAtMillis
+        delete merged.latestActivityKind
+      } else {
+        merged.latestActivityAtMillis = source.latestActivityAtMillis
+        if (source.latestActivityKind === undefined) delete merged.latestActivityKind
+        else merged.latestActivityKind = source.latestActivityKind
+      }
+      if (source.worldSubscriptionAlertAtMillis === undefined) {
+        delete merged.worldSubscriptionAlertAtMillis
+        delete merged.worldSubscriptionAlertUnreadCount
+      } else {
+        merged.worldSubscriptionAlertAtMillis = source.worldSubscriptionAlertAtMillis
+        if (source.worldSubscriptionAlertUnreadCount === undefined) delete merged.worldSubscriptionAlertUnreadCount
+        else merged.worldSubscriptionAlertUnreadCount = source.worldSubscriptionAlertUnreadCount
+      }
+      merged.latestPreviewUnavailable = false
+      merged.latestPreviewState = 'confirmed_empty'
+    } else if (source.privacyLocked !== true && source.latestPreview !== undefined && source.latestPreview !== '') {
+      const hasMessagePreview = source.latestActivityKind === 'record'
+        || (existing !== undefined && sourceSequence > existingSequence)
+        || (source.latestActivityKind === undefined && source.worldSubscriptionAlertAtMillis === undefined)
+      if (confirmedEmptyCarriedOverByNewMessage
+        || source.latestPreviewState === 'has_preview'
+        || (hasMessagePreview && (
+          source.latestPreviewState === 'scan_exhausted'
+          || (source.latestPreviewState === undefined && (existing?.latestPreviewState === 'confirmed_empty' || existing?.latestPreviewState === 'scan_exhausted'))
+        ))) {
+        merged.latestPreviewState = 'has_preview'
+        merged.latestPreviewUnavailable = false
+      }
+    }
   }
   if (existing && sourceSequence <= existingSequence && (source.readSequence ?? -1) < (existing.readSequence ?? -1)) {
     if (existing.readSequence !== undefined) merged.readSequence = existing.readSequence
@@ -297,6 +338,7 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   hasUnreadMention: true,
   isMuted: true,
   isPinned: true,
+  privacyLocked: true,
   chatPolicyUpdatedAtMillis: true,
   chatNotificationPolicyUpdatedAtMillis: true,
   latestSequence: true,
@@ -718,9 +760,15 @@ export class ArkmeChatDirectoryStore {
       const pin = byKey.get(source.sourceKey)
       if (pin === undefined) return source
       const projected = retainNewerArkmeChatPolicy(source, {
-        ...source, isPinned: pin.pinned, chatPolicyUpdatedAtMillis: pin.policyUpdatedAtMillis,
+        ...source,
+        isPinned: pin.pinned,
+        ...(pin.privacyLocked === undefined ? {} : { privacyLocked: pin.privacyLocked }),
+        chatPolicyUpdatedAtMillis: pin.policyUpdatedAtMillis,
       })
-      if (source.isPinned === projected.isPinned && source.chatPolicyUpdatedAtMillis === projected.chatPolicyUpdatedAtMillis) return source
+      if (source.isPinned === projected.isPinned
+        && source.privacyLocked === projected.privacyLocked
+        && source.latestPreview === projected.latestPreview
+        && source.chatPolicyUpdatedAtMillis === projected.chatPolicyUpdatedAtMillis) return source
       changed = true
       return projected
     })

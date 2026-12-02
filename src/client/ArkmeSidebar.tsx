@@ -6018,8 +6018,13 @@ export function ArkmeSurface({
           })
         }
         if (result.sequence !== undefined && isArkmeChatDirectorySource(targetSource)) {
-          arkmeChatDirectory.upsert({ ...targetSource,
-            latestPreview: normalizePreviewDisplayText(textContent, { isMarkdown: textFormat === 'markdown', maxLength: 300 }) || '非文本内容',
+          arkmeChatDirectory.upsert({
+            ...targetSource,
+            ...(targetSource.privacyLocked === true ? {} : {
+              latestPreview: normalizePreviewDisplayText(textContent, { isMarkdown: textFormat === 'markdown', maxLength: 300 }) || '非文本内容',
+              latestPreviewState: 'has_preview',
+              latestPreviewUnavailable: false,
+            }),
             activeAtMillis: now,
             latestSequence: result.sequence,
           }, targetSource.sourceKey)
@@ -6583,8 +6588,13 @@ export function ArkmeSurface({
     })
     const latestPreview = extensionConversationPreview(result.extension)
     if (result.sequence !== undefined && isArkmeChatDirectorySource(targetSource)) {
-      arkmeChatDirectory.upsert({ ...targetSource,
-        latestPreview,
+      arkmeChatDirectory.upsert({
+        ...targetSource,
+        ...(targetSource.privacyLocked === true ? {} : {
+          latestPreview,
+          latestPreviewState: 'has_preview',
+          latestPreviewUnavailable: false,
+        }),
         activeAtMillis: result.extension.sendAtMillis,
         latestSequence: result.sequence,
       }, targetSource.sourceKey)

@@ -805,7 +805,7 @@ describe('SourceService', () => {
     ]))
     expect(requests).toEqual([
       { path: '/api/v1/chats/contacts/list', body: { limit: 50, offset: 0 } },
-      { path: '/api/v1/chats/list', body: { limit: 50 } },
+      { path: '/api/v1/chats/list', body: { limit: 50, privacy_state: 1 } },
     ])
   })
 
@@ -1035,8 +1035,8 @@ describe('SourceService', () => {
     })
     expect(listBodies).toHaveLength(2)
     expect(listBodies).toEqual(expect.arrayContaining([
-      { limit: 30 },
-      { limit: 30, session_kind: 2 },
+      { limit: 30, privacy_state: 1 },
+      { limit: 30, privacy_state: 1, session_kind: 2 },
     ]))
   })
 
@@ -1304,7 +1304,7 @@ describe('Chat directory pin owner boundary', () => {
         await expect(service.setChatDirectoryPin(source.sourceRef, pinned)).resolves.toEqual({ sourceRef: source.sourceRef, pinned, policyUpdatedAtMillis: expect.any(Number) })
         expect(requests.map(request => request.path)).toEqual(['/api/v1/chats/policy/update'])
         expect(requests[0]?.body).toEqual({ chat_session_uid: 'chat-1', patch: { pin_state: pinned ? 2 : 1 } })
-        expect(service.cachedChatSource(42, 'chat-1')).toEqual({ ...before, isPinned: pinned, chatPolicyUpdatedAtMillis: expect.any(Number), chatNotificationPolicyUpdatedAtMillis: expect.any(Number) })
+        expect(service.cachedChatSource(42, 'chat-1')).toEqual({ ...before, isPinned: pinned, privacyLocked: true, chatPolicyUpdatedAtMillis: expect.any(Number), chatNotificationPolicyUpdatedAtMillis: expect.any(Number) })
         expect(service.cachedChatSource(43, 'chat-1')).toEqual(otherAccountBefore)
       })
     }

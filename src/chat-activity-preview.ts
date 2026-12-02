@@ -1,4 +1,5 @@
 import { arkmeEmojiTokenSafePrefix } from './arkme-emoji-text.js'
+import { stripPrivacyLockedChatPreview } from './chat-policy-projection.js'
 import {
   ARKME_COUNTERPART_RECALLED_MESSAGE_PREVIEW,
   ARKME_RECALLED_MESSAGE_PREVIEW,
@@ -257,6 +258,8 @@ export function retainNewerArkmeChatActivity(
   previous: ArkmeSourceItem | undefined,
   incoming: ArkmeSourceItem,
 ): ArkmeSourceItem {
+  // Authoritative privacy lock strips all preview/activity/alert material and never resurrects cache.
+  if (incoming.privacyLocked === true) return stripPrivacyLockedChatPreview(incoming)
   // Authoritative confirmed_empty clears stale preview and activity without resurrecting cache.
   if (incoming.latestPreviewState === 'confirmed_empty') return incoming
   if (!previous?.latestActivityAtMillis) return incoming

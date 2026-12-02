@@ -2031,6 +2031,8 @@ export interface ArkmeSourceItem {
   isMuted?: boolean
   /** Server-persisted conversation pin state for private and group chats. */
   isPinned?: boolean
+  /** Authoritative Chat privacy-lock state (`privacy_state !== 1`); strips preview/activity/world-alert across caches. */
+  privacyLocked?: boolean
   /** Chat policy.update_at for ordering pin projections; independent of message sequence. */
   chatPolicyUpdatedAtMillis?: number
   /** Policy version proving mute/notify projection; pin-only events cannot advance it. */
@@ -2056,6 +2058,7 @@ export interface ArkmeSourceItem {
 export interface ArkmeChatPinProjection {
   sourceKey: string
   pinned: boolean
+  privacyLocked?: boolean
   policyUpdatedAtMillis: number
 }
 

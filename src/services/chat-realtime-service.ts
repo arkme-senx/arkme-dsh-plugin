@@ -1055,7 +1055,12 @@ export class ChatRealtimeService {
           sequences.set(source.ownerRef, item.latestSequence ?? 0)
           if (item.sourceKey !== undefined && item.isPinned !== undefined
             && item.chatPolicyUpdatedAtMillis !== undefined) {
-            pins.push({ sourceKey: item.sourceKey, pinned: item.isPinned, policyUpdatedAtMillis: item.chatPolicyUpdatedAtMillis })
+            pins.push({
+              sourceKey: item.sourceKey,
+              pinned: item.isPinned,
+              ...(item.privacyLocked === undefined ? {} : { privacyLocked: item.privacyLocked }),
+              policyUpdatedAtMillis: item.chatPolicyUpdatedAtMillis,
+            })
           }
         }
         if (shared !== undefined || !page.hasMore) break

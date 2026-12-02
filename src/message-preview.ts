@@ -228,6 +228,24 @@ export function isPrivacyLockedChatBundle(bundle: Record<string, unknown>): bool
   return false
 }
 
+/**
+ * Resolves explicit privacy lock state from a Chat bundle without guessing on sparse payloads:
+ * - `true`: explicitly privacy-locked (`privacy_locked === true` or `privacy_state !== 1`)
+ * - `false`: explicitly unlocked (`privacy_locked === false` or `privacy_state === 1`)
+ * - `undefined`: bundle carries no explicit privacy signal
+ */
+export function resolveChatBundlePrivacyLocked(bundle: Record<string, unknown>): boolean | undefined {
+  if (isPrivacyLockedChatBundle(bundle)) return true
+  if (bundle.privacy_locked === false || bundle.is_privacy_locked === false) return false
+  const policy = object(bundle.current_policy)
+  const policyPrivacy = integer(policy.privacy_state ?? policy.privacyState)
+  if (policyPrivacy === 1) return false
+  const session = object(bundle.session)
+  const sessionPrivacy = integer(session.privacy_state ?? session.privacyState)
+  if (sessionPrivacy === 1) return false
+  return undefined
+}
+
 export function collectPreviewLayers(raw: unknown): Record<string, unknown>[] {
   const root = object(raw)
   if (Object.keys(root).length === 0) return []
