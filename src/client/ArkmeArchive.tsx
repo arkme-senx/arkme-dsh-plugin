@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Archive } from '@phosphor-icons/react/dist/icons/Archive'
 import { CircleNotch } from '@phosphor-icons/react/dist/icons/CircleNotch'
 import { LockSimple } from '@phosphor-icons/react/dist/icons/LockSimple'
@@ -9,6 +9,8 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { selfTopicDirectory } from './self-topic-directory-cache.js'
+import { ArkmeArchivedRecordTopicsList } from './ArkmeArchivedRecords.js'
+import { tr, useArkmeLocale } from './locale.js'
 
 function useArchiveRefresh(): { userId: number | undefined; scope: string; revision: string; refresh(): void } {
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
@@ -128,17 +130,30 @@ export function useArchiveMutation() {
   }
 }
 
-export function ArkmeArchiveStatus({ source }: { source: ArkmeSourceItem }) {
-  const { state } = useArchiveState(source.sourceRef)
+export function ArkmeArchiveStatus({ source, state: controlledState, useControlledState = false }: {
+  source: ArkmeSourceItem
+  state?: ArkmeArchiveState | undefined
+  useControlledState?: boolean
+}) {
+  const { state: fetchedState } = useArchiveState(useControlledState ? undefined : source.sourceRef)
+  const state = useControlledState ? controlledState : fetchedState
   if (state?.effectiveArchived !== true) return null
   return <span role="status" style={{ color: arkmeTheme.secondary, fontSize: 12 }}>
-    已归档
+    {tr('已归档')}
   </span>
 }
 
-export function ArkmeArchiveManagementPanel({ close: closeSettings }: { close?: (() => void) | undefined } = {}) {
+export function ArkmeArchiveManagementPanel({
+  close: closeSettings,
+  initialTab = 'topics',
+}: {
+  close?: (() => void) | undefined
+  initialTab?: 'topics' | 'records'
+} = {}) {
+  useArkmeLocale()
   const { userId, scope, revision, refresh } = useArchiveRefresh()
   const mutation = useArchiveMutation()
+  const [tab, setTab] = useState<'topics' | 'records'>(initialTab)
   const [items, setItems] = useState<ArkmeArchiveEntry[]>([])
   const [cursor, setCursor] = useState<string>()
   const [busy, setBusy] = useState(false)
@@ -160,17 +175,84 @@ export function ArkmeArchiveManagementPanel({ close: closeSettings }: { close?: 
   }, [])
   useEffect(() => { setItems([]); setCursor(undefined); setError('') }, [scope])
   useEffect(() => {
+    if (tab !== 'topics') return
     if (userId !== undefined) void load()
     else setBusy(false)
     return () => { request.current?.abort() }
-  }, [userId, scope, revision, load])
+  }, [tab, userId, scope, revision, load])
+  const tabsId = useId()
+  const topicsTabId = `${tabsId}-tab-topics`
+  const recordsTabId = `${tabsId}-tab-records`
+  const topicsPanelId = `${tabsId}-panel-topics`
+  const recordsPanelId = `${tabsId}-panel-records`
+  const topicsTabRef = useRef<HTMLButtonElement>(null)
+  const recordsTabRef = useRef<HTMLButtonElement>(null)
+  const selectTab = useCallback((next: 'topics' | 'records', moveFocus = false) => {
+    setTab(next)
+    if (moveFocus) {
+      ;(next === 'topics' ? topicsTabRef : recordsTabRef).current?.focus()
+    }
+  }, [])
+  const onTabKeyDown = useCallback((event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault()
+      selectTab(tab === 'topics' ? 'records' : 'topics', true)
+      return
+    }
+    if (event.key === 'Home') {
+      event.preventDefault()
+      selectTab('topics', true)
+      return
+    }
+    if (event.key === 'End') {
+      event.preventDefault()
+      selectTab('records', true)
+    }
+  }, [selectTab, tab])
   const open = (item: ArkmeArchiveEntry) => { arkmeUi.selectSource(item.source); closeSettings?.() }
-  return <section className="arkme-archive-group" aria-label="已归档主题" data-arkme-archive-management>
-        <div>
-          {userId === undefined && <p className="arkme-archive-feedback">请先登录</p>}
-          {error !== '' && <div className="arkme-archive-feedback" role="alert">{error} <button type="button" className="arkme-archive-action" onClick={refresh}>重试</button></div>}
-          {mutation.error !== '' && <div className="arkme-archive-feedback" role="alert">{mutation.error}</div>}
-          {!busy && error === '' && userId !== undefined && items.length === 0 && <div className="arkme-archive-empty" role="img" aria-label="暂无已归档主题"><Archive size={64} weight="thin" aria-hidden /></div>}
+  return <section className="arkme-archive-group" aria-label={tr('已归档')} data-arkme-archive-management>
+        <div className="arkme-archive-segmented" role="tablist" aria-label={tr('已归档分类')} data-arkme-archive-tabs>
+          <button
+            ref={topicsTabRef}
+            id={topicsTabId}
+            type="button"
+            role="tab"
+            className="arkme-archive-segment"
+            aria-selected={tab === 'topics'}
+            aria-controls={topicsPanelId}
+            tabIndex={tab === 'topics' ? 0 : -1}
+            data-arkme-archive-tab="topics"
+            onClick={() => { selectTab('topics') }}
+            onKeyDown={onTabKeyDown}
+          >
+            {tr('主题')}
+          </button>
+          <button
+            ref={recordsTabRef}
+            id={recordsTabId}
+            type="button"
+            role="tab"
+            className="arkme-archive-segment"
+            aria-selected={tab === 'records'}
+            aria-controls={recordsPanelId}
+            tabIndex={tab === 'records' ? 0 : -1}
+            data-arkme-archive-tab="records"
+            onClick={() => { selectTab('records') }}
+            onKeyDown={onTabKeyDown}
+          >
+            {tr('快记')}
+          </button>
+        </div>
+        {tab === 'records' ? (
+          <div id={recordsPanelId} role="tabpanel" aria-labelledby={recordsTabId}>
+            <ArkmeArchivedRecordTopicsList />
+          </div>
+        ) : (
+        <div id={topicsPanelId} role="tabpanel" aria-labelledby={topicsTabId}>
+          {userId === undefined && <p className="arkme-archive-feedback">{tr('请先登录')}</p>}
+          {error !== '' && <div className="arkme-archive-feedback" role="alert">{tr(error)} <button type="button" className="arkme-archive-action" onClick={refresh}>{tr('重试')}</button></div>}
+          {mutation.error !== '' && <div className="arkme-archive-feedback" role="alert">{tr(mutation.error)}</div>}
+          {!busy && error === '' && userId !== undefined && items.length === 0 && <div className="arkme-archive-empty" role="img" aria-label={tr('暂无已归档主题')}><Archive size={64} weight="thin" aria-hidden /></div>}
           <ul className="arkme-archive-list">
             {items.map(item => <li key={item.source.topicHierarchyKey} className="arkme-archive-row">
               <button type="button" className="arkme-archive-topic" disabled={item.privacyLocked} aria-label={`打开主题：${item.privacyLocked ? '隐私主题' : item.source.displayName}`} onClick={() => { open(item) }}>
@@ -180,11 +262,12 @@ export function ArkmeArchiveManagementPanel({ close: closeSettings }: { close?: 
                   {item.inheritedFromSummary !== undefined && <span className="arkme-archive-inherited">{item.selfArchived ? '也随' : '随'}「{item.inheritedFromSummary.privacyLocked ? '隐私主题' : item.inheritedFromSummary.title}」一起归档</span>}
                 </span>
               </button>
-              {item.selfArchived && <button type="button" className="arkme-archive-action" disabled={mutation.isBusy(item.sourceRef)} onClick={() => { void mutation.set(item) }}>取消归档</button>}
+              {item.selfArchived && <button type="button" className="arkme-archive-action" disabled={mutation.isBusy(item.sourceRef)} onClick={() => { void mutation.set(item) }}>{tr('取消归档')}</button>}
             </li>)}
           </ul>
-          {busy && <div className="arkme-archive-loading" role="status" aria-label="加载中"><CircleNotch size={18} aria-hidden /></div>}
-          {cursor !== undefined && <button type="button" className="arkme-archive-action arkme-archive-more" disabled={busy} onClick={() => { void load(cursor) }}>加载更多</button>}
+          {busy && <div className="arkme-archive-loading" role="status" aria-label={tr('加载中')}><CircleNotch size={18} aria-hidden /></div>}
+          {cursor !== undefined && <button type="button" className="arkme-archive-action arkme-archive-more" disabled={busy} onClick={() => { void load(cursor) }}>{tr('加载更多')}</button>}
         </div>
+        )}
   </section>
 }

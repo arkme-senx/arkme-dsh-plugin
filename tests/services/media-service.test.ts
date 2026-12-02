@@ -228,7 +228,7 @@ describe('MediaService', () => {
     const result = await media.fetchMedia(blocks[0]!.mediaRef, 'bytes=0-4')
     expect(result.response.status).toBe(206)
     await expect(result.response.text()).resolves.toBe('audio')
-    expect(fetchImpl).toHaveBeenCalledWith(new URL(url), expect.objectContaining({ headers: { Range: 'bytes=0-4' }, redirect: 'error' }))
+    expect(fetchImpl).toHaveBeenCalledWith(new URL(url), expect.objectContaining({ headers: { Range: 'bytes=0-4' }, redirect: 'manual' }))
     for (const rejected of [url.replace('https:', 'http:'), url.replace('https://', 'https://user:pass@'),
       url.replace('.com/', '.com:8443/'), `${url}#fragment`, url.replace('.com/', '.com.evil.test/'),
       url.replace('1403070603', '9999999999')]) {
@@ -447,7 +447,7 @@ describe('MediaService', () => {
     expect(blocks).toHaveLength(1)
     expect(JSON.stringify(blocks)).not.toMatch(/secret|internal-asset|https:/)
     await expect(media.fetchMedia(blocks[0]!.mediaRef, 'bytes=0-3')).resolves.toMatchObject({ response: { status: 206 } })
-    expect(fetchImpl).toHaveBeenCalledWith(new URL(url), expect.objectContaining({ headers: { Range: 'bytes=0-3' }, redirect: 'error' }))
+    expect(fetchImpl).toHaveBeenCalledWith(new URL(url), expect.objectContaining({ headers: { Range: 'bytes=0-3' }, redirect: 'manual' }))
     userId = 99
     await expect(media.fetchMedia(blocks[0]!.mediaRef)).rejects.toMatchObject({ code: 'media-ref-invalid' })
     expect(fetchImpl).toHaveBeenCalledTimes(1)

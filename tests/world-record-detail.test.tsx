@@ -80,6 +80,8 @@ describe('World public detail interactions', () => {
   })
 
   it('refreshes open comments on focus without losing drafts, coalesces reads and clears revoked content', async () => {
+    vi.useFakeTimers()
+    worldReactionContexts.setScope(undefined)
     await render(); await click(card(first.recordRef))
     await act(async () => pending.get(first.recordRef)!.resolve(first))
     const input = detail()!.querySelector<HTMLTextAreaElement>('textarea')!
@@ -106,8 +108,12 @@ describe('World public detail interactions', () => {
     expect(detail()!.querySelector('textarea')).toBeNull()
     await click(detail()!.querySelector('[aria-label="关闭动态详情"]')!)
     const count = read.mock.calls.length
-    await act(async () => window.dispatchEvent(new Event('focus')))
-    expect(read.mock.calls).toHaveLength(count)
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+      await vi.advanceTimersByTimeAsync(40)
+    })
+    // Mounted feed cards still flush their batched authority read after the detail closes.
+    expect(read.mock.calls.slice(count).map(([operation]) => operation)).toEqual(['world.reactions.prepare'])
   })
 
   it('keeps selections, nested actions and portaled clicks separate from card activation', async () => {

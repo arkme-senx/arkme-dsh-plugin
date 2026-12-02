@@ -72,7 +72,7 @@ it('immediately removes each clicked subtree and accepts the next archive while 
 
 it('shows inherited state without a misleading restore, masks private topics and opens by UID reference', async () => {
   await act(async () => { root.render(<ArkmeArchiveManagementPanel />) })
-  expect(host.querySelector('[data-arkme-archive-management]')?.getAttribute('aria-label')).toBe('已归档主题')
+  expect(host.querySelector('[data-arkme-archive-management]')?.getAttribute('aria-label')).toBe('已归档')
   expect(host.textContent).toContain('随「父主题」一起归档')
   expect(host.textContent).not.toContain('取消归档')
   expect([...document.body.querySelectorAll('button')].filter(button => button.getAttribute('aria-label')?.startsWith('打开主题：'))[1]!.disabled).toBe(true)
@@ -328,11 +328,11 @@ it('aborts writes and clears previous items when the same user switches environm
 it('adds archives to the existing data management without replacing its other entries', async () => {
   const close = vi.fn()
   await act(async () => { root.render(<ArkmeDataManagementSettings close={close} />) })
-  for (const title of ['已归档主题', '最近删除', '导入数据', '导出数据']) expect(host.textContent).toContain(title)
+  for (const title of ['已归档', '最近删除', '导入数据', '导出数据']) expect(host.textContent).toContain(title)
   expect(mock.call).toHaveBeenCalledExactlyOnceWith('recordings.ai-deletion.settings', { accountScope: 'test:42' }, expect.any(AbortSignal))
-  await click('已归档主题')
+  await click('已归档')
   expect(host.querySelectorAll('h2')).toHaveLength(1)
-  expect(host.querySelector('h2')?.textContent).toBe('已归档主题')
+  expect(host.querySelector('h2')?.textContent).toBe('已归档')
   expect(mock.call.mock.calls.map(call => call[0])).toEqual(['recordings.ai-deletion.settings', 'archives.list'])
   await click(`打开主题：${inherited.source.displayName}`)
   expect(close).toHaveBeenCalledOnce()

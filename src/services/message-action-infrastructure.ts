@@ -69,11 +69,14 @@ export class ArkmeMessageActionGateway implements MessageActionGateway {
     if (forwardedRecordUid === '') {
       throw new ArkmePluginError('message-actions-forward-outcome-unknown', '转发结果尚未确认，请使用原请求重试', false, 409)
     }
+    const auditStatus = data.audit_status === undefined || data.audit_status === null
+      ? undefined : Math.trunc(numberValue(data.audit_status))
     try { await this.onForwarded?.(input.target as ArkmeSourceRefPayload, sequence > 0 ? sequence : undefined) } catch { /* delivery already succeeded */ }
     return {
       sourceRef: input.targetSourceRef,
       itemUid: forwardedRecordUid,
-      status: Math.trunc(numberValue(data.audit_status ?? data.status)) || 1,
+      status: 1,
+      ...(auditStatus === undefined ? {} : { auditStatus }),
       ...(sequence > 0 ? { sequence } : {}),
       localState: 'synced',
     }

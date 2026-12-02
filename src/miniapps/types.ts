@@ -74,7 +74,10 @@ export type MiniAppPermissionScope =
   | 'chat:read'
   | 'room:session'
   | 'room:state'
+  | 'conversation:mount'
+  | 'conversation:state'
   | 'notification:send'
+  | 'activity:write'
 
 export type MiniAppPermissionRange =
   | 'created_by_app'
@@ -84,12 +87,35 @@ export type MiniAppPermissionRange =
   | 'direct_only'
   | 'group_only'
   | 'room'
+  | 'conversation'
+
+export type MiniAppConversationKind = 'direct' | 'group' | 'quick_note'
+export type MiniAppConversationMountMode = 'all' | 'selected' | 'none'
+export type MiniAppConversationWritePolicy = 'any_member' | 'creator_or_group_owner'
+export type MiniAppConversationDeletePolicy = 'any_member' | 'creator_only' | 'creator_or_group_owner'
+
+export interface MiniAppConversationCollectionDecl {
+  write_policy?: MiniAppConversationWritePolicy
+  delete_policy?: MiniAppConversationDeletePolicy
+  creator_owned_fields?: string[]
+  searchable?: boolean
+  search_kind?: string
+}
+
+export interface MiniAppConversationDecl {
+  supported_kinds: MiniAppConversationKind[]
+  default_mount_mode?: MiniAppConversationMountMode
+  badge_collection?: string
+  badge_filter_tag?: string
+  collections?: Record<string, MiniAppConversationCollectionDecl>
+}
 
 export interface MiniAppRoomDecl {
   min_seats?: number
   max_seats?: number
   allow_spectators?: boolean
   allow_open_invite?: boolean
+  realtime?: boolean
   default_seat_labels?: string[]
   milestone_templates?: Record<string, string>
 }
@@ -103,6 +129,7 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'ai:media_gen',
   'pipeline:run',
   'notification:send',
+  'activity:write',
 ])
 
 const CHAT_READ_RANGES = new Set<MiniAppPermissionRange>([
@@ -122,6 +149,9 @@ export function isValidMiniAppGrantRangeForScope(scope: MiniAppPermissionScope, 
   if (scope === 'room:session' || scope === 'room:state') {
     return range === 'room'
   }
+  if (scope === 'conversation:mount' || scope === 'conversation:state') {
+    return range === 'conversation'
+  }
   if (scope === 'chat:read') {
     return CHAT_READ_RANGES.has(range as MiniAppPermissionRange)
   }
@@ -136,6 +166,7 @@ export function isValidMiniAppGrantRangeForScope(scope: MiniAppPermissionScope, 
 
 export function defaultMiniAppGrantRangeForScope(scope: MiniAppPermissionScope): MiniAppPermissionRange {
   if (scope === 'room:session' || scope === 'room:state') return 'room'
+  if (scope === 'conversation:mount' || scope === 'conversation:state') return 'conversation'
   if (scope === 'chat:read') return 'selected_chats'
   if (scope === 'ai:complete' || ALL_ONLY_SCOPES.has(scope)) return 'all'
   return 'created_by_app'
@@ -256,6 +287,32 @@ export interface MiniAppPipelineDeclaration {
   [key: string]: unknown
 }
 
+export type MiniAppActivitySpecMode = 'semantic' | 'lifecycle_only'
+export type MiniAppActivityMetricAggMode = 'delta_sum' | 'count' | 'max' | 'last' | 'none'
+
+export interface MiniAppActivitySpecEntry {
+  kind: string
+  label: string
+  metrics?: string[]
+  metric_keys?: string[]
+}
+
+export interface MiniAppActivityActionSpecEntry {
+  kind: string
+  label: string
+  activity_kind?: string
+  metrics?: string[]
+  metric_keys?: string[]
+}
+
+export interface MiniAppActivitySpecDeclaration {
+  spec_version: 1
+  mode: MiniAppActivitySpecMode
+  activities?: MiniAppActivitySpecEntry[]
+  actions?: MiniAppActivityActionSpecEntry[]
+  metric_agg?: Record<string, MiniAppActivityMetricAggMode>
+}
+
 /**
  * Manifest for `arkme-miniapp` (format_version 1 or 2).
  * Deliberately omits `id`: authoritative `extension_id` is allocated by
@@ -277,7 +334,9 @@ export interface MiniAppManifestV0 {
     schema_version: number
   }
   room?: MiniAppRoomDecl
+  conversation?: MiniAppConversationDecl
   permissions: MiniAppPermissionDeclaration[]
+  activity_spec?: MiniAppActivitySpecDeclaration
   ai?: MiniAppAIDeclaration
   pipelines?: MiniAppPipelineDeclaration[]
   allowed_external_urls: []
@@ -319,6 +378,11 @@ export type MiniAppBridgeErrorCode =
   | 'not_found'
   | 'notification_daily_limit_exceeded'
   | 'notification_rule_limit_exceeded'
+  | 'conversation_write_forbidden'
+  | 'conversation_delete_forbidden'
+  | 'conversation_not_found'
+  | 'not_authority'
+  | 'not_seated'
 
 export interface MiniAppBridgeRequestEnvelope {
   v: 1
@@ -432,7 +496,7 @@ export interface MiniAppNotificationRecord {
   extension_id: string
   installation_id?: string
   app_name?: string
-  source_kind: 'direct' | 'schedule' | 'pipeline' | (string & {})
+  source_kind: 'direct' | 'schedule' | 'pipeline' | 'platform' | (string & {})
   rule_key?: string
   pipeline_id?: string
   title: string

@@ -142,8 +142,30 @@ export type { DshDirectoryDelta, DshDirectorySession } from '../dsh-remote/accou
 import type { DshAccountSessionCommandOptions, DshAccountSessionPage, DshAccountSessionHistory, DshAccountSessionCursor, DshSessionHistoryCursor } from '../dsh-remote/account-session-types.js'
 export type { DshAccountSessionCommandOptions, DshAccountSessionOperation, DshAccountSession, DshAccountSessionPage, DshAccountSessionHistory, DshAccountSessionCursor, DshSessionHistoryCursor } from '../dsh-remote/account-session-types.js'
 export type { HistorySyncStatus, HistorySyncState } from '../local-history-cloud-repair.js'
-import type { ArkmeArchivePage, ArkmeArchiveState, ArkmeArchiveSetInput, ArkmeArchiveSetResult } from '../archive-contract.js'
-export type { ArkmeArchivePage, ArkmeArchiveState, ArkmeArchiveEntry, ArkmeArchiveSetInput, ArkmeArchiveSetResult, ArkmeArchivePort } from '../archive-contract.js'
+import type {
+  ArkmeArchivePage,
+  ArkmeArchiveState,
+  ArkmeArchiveSetInput,
+  ArkmeArchiveSetResult,
+  ArkmeArchivedRecordPage,
+  ArkmeArchivedRecordTopic,
+  ArkmeRecordArchiveResult,
+  ArkmeRecordArchiveState,
+} from '../archive-contract.js'
+export type {
+  ArkmeArchivePage,
+  ArkmeArchiveState,
+  ArkmeArchiveEntry,
+  ArkmeArchiveSetInput,
+  ArkmeArchiveSetResult,
+  ArkmeArchivePort,
+  ArkmeRecordArchiveState,
+  ArkmeArchivedRecordTopic,
+  ArkmeArchivedRecordEntry,
+  ArkmeArchivedRecordPage,
+  ArkmeRecordArchiveResult,
+  ArkmeRecordArchivePort,
+} from '../archive-contract.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import { ARKME_MESSAGE_READ_RECEIPT_MAX_ITEMS, ARKME_PROVIDER_CONTRACT_VERSION } from '../types.js'
 import type { ArkmeDirectMessageAdmission } from '../direct-message-admission.js'
@@ -2305,6 +2327,38 @@ export class ArkmeSdk {
     await this.requireArchiveCapability(signal)
     if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 || typeof input.selfArchived !== 'boolean') throw new TypeError('Invalid archive precondition')
     return this.call('archives.set', { ...input }, signal)
+  }
+  async archiveRecord(sourceRef: string, messageActionRef: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveResult> {
+    await this.requireArchiveCapability(signal)
+    if (sourceRef.trim() === '' || messageActionRef.trim() === '') throw new TypeError('Invalid record archive target')
+    return this.call('archives.records.archive', { sourceRef, messageActionRef }, signal)
+  }
+  async unarchiveRecord(sourceRef: string, messageActionRef: string, expectedRevision: number, signal?: AbortSignal): Promise<ArkmeRecordArchiveState> {
+    await this.requireArchiveCapability(signal)
+    if (sourceRef.trim() === '' || messageActionRef.trim() === '' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      throw new TypeError('Invalid record unarchive precondition')
+    }
+    return this.call('archives.records.unarchive', { sourceRef, messageActionRef, expectedRevision }, signal)
+  }
+  async listArchivedRecordTopics(signal?: AbortSignal): Promise<ArkmeArchivedRecordTopic[]> {
+    await this.requireArchiveCapability(signal)
+    return this.call('archives.records.topics', {}, signal)
+  }
+  async listArchivedTopicRecords(
+    sourceRef: string,
+    options: { cursor?: ArkmeTimelineCursor; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<ArkmeArchivedRecordPage> {
+    await this.requireArchiveCapability(options.signal)
+    if (sourceRef.trim() === '') throw new TypeError('Arkme topic source reference must not be empty')
+    return this.call('archives.records.page', {
+      sourceRef,
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+      ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+    }, options.signal)
+  }
+  async listArchivedRecordUids(signal?: AbortSignal): Promise<string[]> {
+    await this.requireArchiveCapability(signal)
+    return this.call('archives.records.uids', {}, signal)
   }
   private async requireArchiveCapability(signal?: AbortSignal): Promise<void> {
     if ((await this.capabilities(signal)).features.entityArchive !== true) throw new Error('当前 Provider 不支持归档管理')

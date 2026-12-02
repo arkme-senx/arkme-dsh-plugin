@@ -46,6 +46,7 @@ import {
   type DynamicCordisRunnerLike, type ArkmeNativeCapability,
   ARKME_EXTENSION_RUNTIME_UNAVAILABLE_MESSAGE, type ArkmeExtensionUnavailableView,
   type ArkmeExtensionAuditResult, type ArkmeExtensionAuditTrigger,
+  mergeFreshCapabilityCompat,
 } from './types.js'
 
 interface AgentLike { id?: unknown }
@@ -771,6 +772,7 @@ export class ArkmeExtensionManager {
       manifest: resolution.manifest,
       revoked: resolution.revoked,
       ...(resolution.revocation_reason === undefined ? {} : { revocation_reason: resolution.revocation_reason }),
+      ...mergeFreshCapabilityCompat(resolution),
     }
   }
 

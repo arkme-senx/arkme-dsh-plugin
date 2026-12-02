@@ -4,15 +4,25 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ACTIVITY_LEDGER_ACTION_CHUNKS_PATH,
+  ACTIVITY_LEDGER_ACTION_FLUSH_THRESHOLD,
   ACTIVITY_LEDGER_BATCH_PATH,
   ACTIVITY_LEDGER_DEDUPE_WINDOW_MS,
   ACTIVITY_LEDGER_FLUSH_INTERVAL_MS,
   ACTIVITY_LEDGER_FLUSH_THRESHOLD,
+  ACTIVITY_LEDGER_MAX_ACTION_CHUNK_BYTES,
+  ACTIVITY_LEDGER_MAX_ACTION_REQUEST_BYTES,
   ACTIVITY_LEDGER_MAX_BATCH_SIZE,
   ACTIVITY_LEDGER_MAX_QUEUE_SIZE,
   ACTIVITY_LEDGER_MAX_QUEUE_BYTES,
+  ACTIVITY_LEDGER_POLICY_PATH,
   ActivityLedgerClient,
+  computeActionChunkContentHash,
+  goCompatibleJsonByteLength,
+  sanitizePlainText,
+  type ActivityActionChunk,
   type ActivityLedgerEvent,
+  type ActivityLedgerPolicy,
   type ActivityLedgerRuntime,
 } from '../../src/services/activity-ledger-client.js'
 import { ArkmePluginError } from '../../src/services/service-error.js'
@@ -40,12 +50,37 @@ function makeSession(userId: number, accessToken = `tok-${userId}`): ArkmeSessio
 function createFakeRuntime(options: {
   initialSession?: ArkmeSessionCredentials | undefined
   postImpl?: (path: string, body: Record<string, unknown>, session: ArkmeSessionCredentials) => Promise<Record<string, unknown>>
+  getImpl?: (path: string, session: ArkmeSessionCredentials) => Promise<Record<string, unknown>>
 } = {}) {
   let currentSession: ArkmeSessionCredentials | undefined = 'initialSession' in options
     ? options.initialSession
     : makeSession(1001)
   const sent: SentBatch[] = []
+  const sentChunks: Array<{ path: string; chunks: ActivityActionChunk[]; userId: number; write: boolean }> = []
+  const policyGets: Array<{ path: string; userId: number }> = []
   const scopeListeners = new Set<() => void>()
+
+  const getFn = vi.fn(async <T>(
+    reqPath: string,
+    session?: ArkmeSessionCredentials,
+  ): Promise<T> => {
+    const active = session ?? currentSession
+    if (!active) {
+      throw new ArkmePluginError('login-required', '请先登录', false, 401)
+    }
+    policyGets.push({ path: reqPath, userId: active.userId })
+    if (options.getImpl) {
+      return await options.getImpl(reqPath, active) as T
+    }
+    return {
+      policy_epoch: 0,
+      paused: false,
+      disabled_domains: [],
+      disabled_targets: [],
+      delete_fences_count: 0,
+      updated_at: 1_700_000_000_000,
+    } as T
+  })
 
   const postFn = vi.fn(async <T>(
     reqPath: string,
@@ -57,6 +92,25 @@ function createFakeRuntime(options: {
     const active = session ?? currentSession
     if (!active) {
       throw new ArkmePluginError('login-required', '请先登录', false, 401)
+    }
+    if (reqPath === ACTIVITY_LEDGER_ACTION_CHUNKS_PATH) {
+      const chunks = (body.chunks as ActivityActionChunk[]) ?? []
+      if (options.postImpl) {
+        const res = await options.postImpl(reqPath, body, active)
+        sentChunks.push({ path: reqPath, chunks, userId: active.userId, write })
+        return res as T
+      }
+      sentChunks.push({ path: reqPath, chunks, userId: active.userId, write })
+      const acceptedActions = chunks.reduce((sum, c) => sum + c.actions.length, 0)
+      return {
+        accepted_chunks: chunks.length,
+        deduplicated_chunks: 0,
+        rejected_chunks: 0,
+        accepted_actions: acceptedActions,
+        daily_actions_used: acceptedActions,
+        daily_actions_limit: 20_000,
+        policy_epoch: 0,
+      } as T
     }
     const events = (body.events as ActivityLedgerEvent[]) ?? []
     if (options.postImpl) {
@@ -82,6 +136,7 @@ function createFakeRuntime(options: {
       }
       return currentSession
     }),
+    authenticatedMemoryCoreGet: getFn,
     authenticatedMemoryCorePost: postFn,
     subscribeAccountScope: (listener: () => void) => {
       scopeListeners.add(listener)
@@ -94,7 +149,10 @@ function createFakeRuntime(options: {
   return {
     runtime,
     sent,
+    sentChunks,
+    policyGets,
     postFn,
+    getFn,
     setSession(next: ArkmeSessionCredentials | undefined, notify = true) {
       currentSession = next
       if (notify) {
@@ -1196,5 +1254,624 @@ describe('ActivityLedgerClient', () => {
     expect(events[0]!.dedupe_key).toBe('miniapp.open:mp-boundary:0')
     expect(events[1]!.occurred_at).toBe(59_999)
     expect(events[1]!.dedupe_key).toBe('miniapp.open:mp-boundary:1')
+  })
+
+  it('Wave A: carries v2 envelope fields and downgrades forbidden platform_confirmed authority', async () => {
+    const fake = createFakeRuntime()
+    const client = trackClient(new ActivityLedgerClient(fake.runtime, { now: () => 1_796_100_000_000 }))
+
+    expect(client.enqueue({
+      schema_version: 2,
+      module: 'miniapp',
+      domain: 'miniapp',
+      target_id: 'mp-jump',
+      target_name: '跳一跳',
+      kind: 'game.round',
+      activity_id: 'act_001',
+      parent_activity_id: 'act_parent_001',
+      operation_id: 'op_round_1',
+      sequence: 1,
+      origin: 'user',
+      authority: 'platform_confirmed',
+      app_version: '3.0.90',
+      manifest_version: '1.2.0',
+      event_spec_version: 1,
+      policy_epoch: 4,
+      action_stream_ref: { total_actions: 12, max_seq: 12, chunk_count: 1, status: 'complete' },
+      metrics: { score: 24, user_token: 'secret-must-drop' },
+      metric_agg: { score: 'max', user_token: 'last' },
+    })).toBe(true)
+
+    await client.flush()
+    expect(fake.sent).toHaveLength(1)
+    const evt = fake.sent[0]!.events[0]!
+    expect(evt).toMatchObject({
+      schema_version: 2,
+      module: 'miniapp',
+      activity_id: 'act_001',
+      parent_activity_id: 'act_parent_001',
+      operation_id: 'op_round_1',
+      sequence: 1,
+      origin: 'user',
+      authority: 'client_confirmed',
+      app_version: '3.0.90',
+      manifest_version: '1.2.0',
+      event_spec_version: 1,
+      policy_epoch: 4,
+      action_stream_ref: { total_actions: 12, max_seq: 12, chunk_count: 1, status: 'complete' },
+      metrics: { score: 24 },
+      metric_agg: { score: 'max' },
+    })
+  })
+
+  it('Wave A: computes canonical SHA-256 content_hash, persists action chunks offline, and restores on cold start with strict user isolation', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ledger-chunks-'))
+    tempDirs.push(dir)
+    const stateFilePath = path.join(dir, 'private', 'state.json')
+    const chunksFilePath = path.join(dir, 'private', 'state.action-chunks.json')
+
+    const hashA = computeActionChunkContentHash([{ seq: 1, kind: 'game.jump', occurred_at: 1000, metrics: { b: 2, a: 1 } }])
+    const hashB = computeActionChunkContentHash([{ seq: 1, kind: 'game.jump', occurred_at: 1000, metrics: { a: 1, b: 2 } }])
+    expect(hashA).toMatch(/^[a-f0-9]{64}$/)
+    expect(hashA).toBe(hashB)
+
+    const offline = createFakeRuntime({
+      initialSession: makeSession(2001),
+      postImpl: async () => { throw new Error('network down') },
+    })
+    const first = trackClient(new ActivityLedgerClient(offline.runtime, { stateFilePath, now: () => 1_796_100_001_000 }))
+    expect(first.recordMiniAppActivityAction({
+      extensionId: 'mp-jump',
+      targetName: '跳一跳',
+      activityId: 'act_jump_1',
+      activityKind: 'game.round',
+      seq: 1,
+      actionKey: 'r1:jump:1',
+      kind: 'game.jump.resolved',
+      summary: '第1跳得分+2',
+      metrics: { hold_ms: 820, score_delta: 2, secret_token: 'drop-me' },
+      manifestVersion: '1.0.0',
+      eventSpecVersion: 1,
+      userId: 2001,
+    })).toBe(true)
+    await first.flushActivityActions('act_jump_1')
+    expect(first.pendingActionCount()).toBe(1)
+    await first.persistPending()
+    const persistedRaw = readFileSync(chunksFilePath, 'utf8')
+    expect(persistedRaw).not.toContain('tok-')
+    expect(persistedRaw).not.toContain('secret_token')
+    const originalChunk = first.peekPendingActionChunks()[0]!
+    first.dispose()
+
+    // Different user MUST NOT restore or transmit user 2001's action chunks
+    const otherUser = createFakeRuntime({ initialSession: makeSession(2002) })
+    const wrongClient = trackClient(new ActivityLedgerClient(otherUser.runtime, { stateFilePath }))
+    await wrongClient.flushActivityActions()
+    expect(otherUser.sentChunks).toHaveLength(0)
+    wrongClient.dispose()
+
+    // Same user restores and automatically flushes with identical chunk_id & content_hash
+    const online = createFakeRuntime({ initialSession: makeSession(2001) })
+    const restored = trackClient(new ActivityLedgerClient(online.runtime, { stateFilePath }))
+    await vi.waitFor(() => expect(online.sentChunks).toHaveLength(1))
+    const delivered = online.sentChunks[0]!.chunks[0]!
+    expect(delivered.chunk_id).toBe(originalChunk.chunk_id)
+    expect(delivered.content_hash).toBe(originalChunk.content_hash)
+    expect(delivered.actions[0]!.metrics).toEqual({ hold_ms: 820, score_delta: 2 })
+    expect(restored.pendingActionCount()).toBe(0)
+  })
+
+  it('Wave A: keeps immutable chunk_id/content_hash across 5xx retries (ACK-only dequeue), flushes on 40-action threshold and 15s timer', async () => {
+    vi.useFakeTimers()
+    let failOnce = true
+    const seenChunkIds: string[] = []
+    const seenHashes: string[] = []
+    const fake = createFakeRuntime({
+      postImpl: async (reqPath, body) => {
+        if (reqPath === ACTIVITY_LEDGER_ACTION_CHUNKS_PATH) {
+          const chunks = body.chunks as ActivityActionChunk[]
+          seenChunkIds.push(chunks[0]!.chunk_id)
+          seenHashes.push(chunks[0]!.content_hash)
+          if (failOnce) {
+            failOnce = false
+            throw new ArkmePluginError('upstream-503', 'temporary', true, 503, undefined, 503)
+          }
+          return { accepted_chunks: chunks.length, accepted_actions: chunks.reduce((s, c) => s + c.actions.length, 0) }
+        }
+        return { accepted: 0 }
+      },
+    })
+    const client = trackClient(new ActivityLedgerClient(fake.runtime, {
+      actionFlushThreshold: ACTIVITY_LEDGER_ACTION_FLUSH_THRESHOLD,
+      actionFlushIntervalMs: 15_000,
+      baseBackoffMs: 1_000,
+    }))
+
+    // 1. Trigger 40-action threshold flush -> fails once with 503, then retries with IDENTICAL chunk_id & content_hash
+    for (let i = 1; i <= 40; i += 1) {
+      expect(client.recordMiniAppActivityAction({
+        extensionId: 'mp-arcade',
+        activityId: 'act_threshold',
+        activityKind: 'game.round',
+        seq: i,
+        kind: 'game.step',
+        metrics: { step: i },
+      })).toBe(true)
+    }
+    await vi.advanceTimersByTimeAsync(1_200)
+    expect(seenChunkIds).toHaveLength(2)
+    expect(seenChunkIds[0]).toBe(seenChunkIds[1])
+    expect(seenHashes[0]).toBe(seenHashes[1])
+    expect(client.pendingActionCount()).toBe(0)
+
+    // 2. Single action flushes automatically on 15s interval
+    expect(client.recordMiniAppActivityAction({
+      extensionId: 'mp-arcade',
+      activityId: 'act_timer',
+      activityKind: 'game.round',
+      seq: 1,
+      kind: 'game.step',
+    })).toBe(true)
+    expect(client.pendingActionCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(15_100)
+    expect(client.pendingActionCount()).toBe(0)
+    expect(fake.sentChunks.some(b => b.chunks.some(c => c.activity_id === 'act_timer'))).toBe(true)
+  })
+
+  it('Wave A: drops stale_deleted_fence action chunks cleanly without retry and refreshes policy', async () => {
+    const policyState: ActivityLedgerPolicy = {
+      policy_epoch: 5,
+      paused: false,
+      disabled_domains: [],
+      disabled_targets: [],
+      delete_fences_count: 1,
+      updated_at: 1_796_200_000_000,
+    }
+    const fake = createFakeRuntime({
+      getImpl: async () => ({ ...policyState }),
+      postImpl: async (reqPath, body) => {
+        if (reqPath === ACTIVITY_LEDGER_ACTION_CHUNKS_PATH) {
+          const chunks = body.chunks as ActivityActionChunk[]
+          return {
+            accepted_chunks: 0,
+            deduplicated_chunks: 0,
+            rejected_chunks: chunks.length,
+            accepted_actions: 0,
+            policy_epoch: 5,
+            rejected_details: chunks.map((c, idx) => ({
+              index: idx,
+              chunk_id: c.chunk_id,
+              activity_id: c.activity_id,
+              reason: 'stale_deleted_fence',
+            })),
+          }
+        }
+        return { accepted: 0 }
+      },
+    })
+    const client = trackClient(new ActivityLedgerClient(fake.runtime))
+    expect(client.recordMiniAppActivityAction({
+      extensionId: 'mp-deleted',
+      activityId: 'act_deleted_1',
+      activityKind: 'game.round',
+      seq: 1,
+      kind: 'game.step',
+    })).toBe(true)
+
+    const res = await client.flushActivityActions('act_deleted_1')
+    expect(res).toEqual({ ok: true, sent: 0, dropped: 1, remaining: 0, retryScheduled: false })
+    expect(client.pendingActionCount()).toBe(0)
+    await vi.waitFor(() => expect(fake.policyGets.length).toBeGreaterThanOrEqual(1))
+    expect(fake.policyGets[0]!.path).toBe(ACTIVITY_LEDGER_POLICY_PATH)
+    expect(client.getPolicy().policy_epoch).toBe(5)
+  })
+
+  it('Wave A: syncs policy (paused / disabled_domains / disabled_targets), enforces isRecordingAllowed, and resets on account switch', async () => {
+    let remotePolicy: ActivityLedgerPolicy = {
+      policy_epoch: 2,
+      paused: false,
+      disabled_domains: ['music'],
+      disabled_targets: ['mp-blocked'],
+      delete_fences_count: 0,
+      updated_at: 1_796_200_000_000,
+    }
+    const fake = createFakeRuntime({
+      initialSession: makeSession(3001),
+      getImpl: async () => ({ ...remotePolicy }),
+    })
+    const client = trackClient(new ActivityLedgerClient(fake.runtime))
+
+    // Default enabled before sync
+    expect(client.getPolicy().paused).toBe(false)
+    expect(client.isRecordingAllowed('miniapp', 'mp-blocked')).toBe(true)
+
+    await client.syncPolicy({ force: true })
+    expect(client.getPolicy().policy_epoch).toBe(2)
+    expect(client.isRecordingAllowed('music', 'song-1')).toBe(false)
+    expect(client.isRecordingAllowed('miniapp', 'mp-blocked')).toBe(false)
+    expect(client.isRecordingAllowed('miniapp', 'mp-allowed')).toBe(true)
+    expect(client.recordMiniAppActivityAction({
+      extensionId: 'mp-blocked',
+      activityId: 'act_1',
+      activityKind: 'game.round',
+      seq: 1,
+      kind: 'game.step',
+    })).toBe(false)
+
+    // Global pause blocks everything
+    remotePolicy = { ...remotePolicy, policy_epoch: 3, paused: true }
+    await client.syncPolicy({ force: true })
+    expect(client.isRecordingAllowed('miniapp', 'mp-allowed')).toBe(false)
+    expect(client.recordMiniAppActivitySummary({
+      extensionId: 'mp-allowed',
+      activityId: 'act_2',
+      kind: 'game.round',
+    })).toBe(false)
+
+    // Account switch resets cached paused policy so User 3002 is NOT blocked by User 3001's pause
+    fake.setSession(makeSession(3002))
+    expect(client.getPolicy().paused).toBe(false)
+    expect(client.getPolicy().policy_epoch).toBe(0)
+    expect(client.isRecordingAllowed('miniapp', 'mp-allowed')).toBe(true)
+  })
+
+  it('Codex R1-F1: aligns sanitizePlainText and computeActionChunkContentHash 1:1 with Go golden vector', async () => {
+    expect(sanitizePlainText('<b>jump</b> <script>x</script>  ok', 240)).toBe('jump ok')
+    expect(sanitizePlainText('<i>hi</i> <style>body{}</style> <!--c--> a&b>c', 128)).toBe('hi a&b>c')
+    expect(sanitizePlainText('a\u0000b\uFFFDc\t\n  d', 128)).toBe('abc d')
+    // Rune-based truncation (surrogate-pair emojis count as 1 rune each, matching Go utf8.RuneCountInString)
+    expect(sanitizePlainText('🚀'.repeat(5), 3)).toBe('🚀'.repeat(3))
+
+    // Exact cross-language golden hash verified against Go `activityledger.ComputeActionChunkContentHash`
+    // over canonical JSON:
+    // [{"kind":"game.jump","metrics":{"a_num":42,"m_bool":true,"z_str":"hi a&b>c"},"occurred_at":1796100001000,"seq":1,"summary":"jump ok","tags":["tag1","a&b"]},{"action_key":"r1:2","duration_ms":250,"kind":"game.score","occurred_at":1796100002000,"seq":2}]
+    const GO_GOLDEN_SHA256 = '4873932f3df231dcc4c2f22acdffd7ee3672d2d99a010408f76eb01caff922c9'
+    const directHash = computeActionChunkContentHash([
+      {
+        seq: 1,
+        action_key: '',
+        kind: 'game.jump',
+        occurred_at: 1_796_100_001_000,
+        duration_ms: 0,
+        summary: '<b>jump</b> <script>x</script>  ok',
+        metrics: {
+          z_str: '<i>hi</i> <style>body{}</style> <!--c--> a&b>c',
+          a_num: 42,
+          m_bool: true,
+        },
+        tags: ['<b>tag1</b>', '  ', 'tag1', 'a&b'],
+      },
+      {
+        seq: 2,
+        action_key: 'r1:2',
+        kind: 'game.score',
+        occurred_at: 1_796_100_002_000,
+        duration_ms: 250,
+        summary: '',
+        metrics: {},
+        tags: [],
+      },
+    ])
+    expect(directHash).toBe(GO_GOLDEN_SHA256)
+
+    // Lexicographical key sorting for numeric-like keys ("10" < "2", matching Go encoding/json map sort)
+    expect(computeActionChunkContentHash([
+      { seq: 1, kind: 'k', occurred_at: 1, metrics: { '2': 2, '10': 10 } },
+    ])).toBe(computeActionChunkContentHash([
+      { seq: 1, kind: 'k', occurred_at: 1, metrics: { '10': 10, '2': 2 } },
+    ]))
+
+    // End-to-end recordMiniAppActivityAction omits duration_ms: 0, sanitizes HTML, and emits the exact Go golden hash
+    const fake = createFakeRuntime()
+    const client = trackClient(new ActivityLedgerClient(fake.runtime))
+    expect(client.recordMiniAppActivityAction({
+      extensionId: 'mp-golden',
+      activityId: 'act_golden',
+      activityKind: 'game.round',
+      seq: 1,
+      actionKey: '',
+      kind: 'game.jump',
+      occurredAt: 1_796_100_001_000,
+      durationMs: 0,
+      summary: '<b>jump</b> <script>x</script>  ok',
+      metrics: {
+        z_str: '<i>hi</i> <style>body{}</style> <!--c--> a&b>c',
+        a_num: 42,
+        m_bool: true,
+      },
+      tags: ['<b>tag1</b>', '  ', 'tag1', 'a&b'],
+    })).toBe(true)
+    expect(client.recordMiniAppActivityAction({
+      extensionId: 'mp-golden',
+      activityId: 'act_golden',
+      activityKind: 'game.round',
+      seq: 2,
+      actionKey: 'r1:2',
+      kind: 'game.score',
+      occurredAt: 1_796_100_002_000,
+      durationMs: 250,
+      summary: '',
+      metrics: {},
+      tags: [],
+    })).toBe(true)
+
+    await client.flushActivityActions('act_golden')
+    expect(fake.sentChunks).toHaveLength(1)
+    const deliveredChunk = fake.sentChunks[0]!.chunks[0]!
+    expect(deliveredChunk.content_hash).toBe(GO_GOLDEN_SHA256)
+    expect(Object.prototype.hasOwnProperty.call(deliveredChunk.actions[0]!, 'duration_ms')).toBe(false)
+    expect(deliveredChunk.actions[0]!.summary).toBe('jump ok')
+    expect(deliveredChunk.actions[0]!.metrics).toEqual({
+      z_str: 'hi a&b>c',
+      a_num: 42,
+      m_bool: true,
+    })
+    expect(deliveredChunk.actions[0]!.tags).toEqual(['tag1', 'a&b'])
+    expect(deliveredChunk.actions[1]!.duration_ms).toBe(250)
+  })
+
+  it('Codex R1-F2: caps POST /action-chunks request body <= 256 KiB and split-retries multi-chunk batches on 413 preserving chunk_id/content_hash', async () => {
+    // Part 1: 6 large chunks (240 actions totaling ~345 KiB) MUST split into multiple HTTP requests each <= 256 KiB with 0 drops
+    const requestByteSizes: number[] = []
+    const fake = createFakeRuntime({
+      postImpl: async (reqPath, body) => {
+        if (reqPath === ACTIVITY_LEDGER_ACTION_CHUNKS_PATH) {
+          const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8')
+          requestByteSizes.push(bytes)
+          if (bytes > 256 * 1024) {
+            throw new ArkmePluginError('arkme-http-error', 'HTTP 413 Payload Too Large', false, 502, { upstreamStatus: 413 })
+          }
+          const chunks = body.chunks as ActivityActionChunk[]
+          return {
+            accepted_chunks: chunks.length,
+            accepted_actions: chunks.reduce((sum, c) => sum + c.actions.length, 0),
+          }
+        }
+        return { accepted: 0 }
+      },
+    })
+    const client = trackClient(new ActivityLedgerClient(fake.runtime, {
+      actionFlushThreshold: 10_000, // buffer locally until explicit flush
+    }))
+    const heavyMetrics: Record<string, string> = {}
+    for (let k = 0; k < 11; k += 1) {
+      heavyMetrics[`metric_field_${k}`] = 'v'.repeat(100)
+    }
+    // 6 activities * 40 actions each = 240 actions (~57 KiB per chunk, ~345 KiB total)
+    for (let c = 0; c < 6; c += 1) {
+      for (let seq = 1; seq <= 40; seq += 1) {
+        expect(client.recordMiniAppActivityAction({
+          extensionId: 'mp-heavy',
+          activityId: `act_heavy_${c}`,
+          activityKind: 'game.round',
+          seq,
+          actionKey: `c${c}:s${seq}`,
+          kind: 'game.move',
+          summary: `chunk ${c} step ${seq}`,
+          metrics: heavyMetrics,
+        })).toBe(true)
+      }
+    }
+
+    const res = await client.flushActivityActions()
+    expect(res).toEqual({ ok: true, sent: 240, dropped: 0, remaining: 0, retryScheduled: false })
+    expect(requestByteSizes.length).toBeGreaterThanOrEqual(2)
+    const totalPayloadBytes = requestByteSizes.reduce((s, n) => s + n, 0)
+    expect(totalPayloadBytes).toBeGreaterThan(256 * 1024)
+    for (const bytes of requestByteSizes) {
+      expect(bytes).toBeLessThanOrEqual(ACTIVITY_LEDGER_MAX_ACTION_REQUEST_BYTES)
+      expect(bytes).toBeLessThanOrEqual(256 * 1024)
+    }
+    const deliveredActions = fake.sentChunks.flatMap(b => b.chunks).reduce((s, c) => s + c.actions.length, 0)
+    expect(deliveredActions).toBe(240)
+
+    // Part 2: Upstream 413 on a multi-chunk batch MUST split-retry while preserving original immutable chunk_id & content_hash
+    const initialByActivity = new Map<string, { chunk_id: string; content_hash: string }>()
+    let rejectedMultiCount = 0
+    const splitFake = createFakeRuntime({
+      postImpl: async (reqPath, body) => {
+        if (reqPath === ACTIVITY_LEDGER_ACTION_CHUNKS_PATH) {
+          const chunks = body.chunks as ActivityActionChunk[]
+          for (const chunk of chunks) {
+            const prev = initialByActivity.get(chunk.activity_id)
+            if (prev) {
+              expect(chunk.chunk_id).toBe(prev.chunk_id)
+              expect(chunk.content_hash).toBe(prev.content_hash)
+            } else {
+              initialByActivity.set(chunk.activity_id, {
+                chunk_id: chunk.chunk_id,
+                content_hash: chunk.content_hash,
+              })
+            }
+          }
+          if (chunks.length > 1) {
+            rejectedMultiCount += 1
+            throw new ArkmePluginError('arkme-http-error', 'HTTP 413 Payload Too Large', false, 502, { upstreamStatus: 413 })
+          }
+          return { accepted_chunks: 1, accepted_actions: chunks[0]!.actions.length }
+        }
+        return { accepted: 0 }
+      },
+    })
+    const splitClient = trackClient(new ActivityLedgerClient(splitFake.runtime, { actionFlushThreshold: 100 }))
+    for (let i = 0; i < 4; i += 1) {
+      expect(splitClient.recordMiniAppActivityAction({
+        extensionId: 'mp-split',
+        activityId: `act_split_${i}`,
+        activityKind: 'game.round',
+        seq: 1,
+        kind: 'game.step',
+      })).toBe(true)
+    }
+    const splitRes = await splitClient.flushActivityActions()
+    expect(splitRes).toEqual({ ok: true, sent: 4, dropped: 0, remaining: 0, retryScheduled: false })
+    expect(rejectedMultiCount).toBeGreaterThanOrEqual(2)
+    expect(splitFake.sentChunks).toHaveLength(4)
+  })
+
+  it('Codex R1-F3: refreshes policy after TTL expiry even while paused or target-disabled and resumes recording', async () => {
+    let remotePolicy: ActivityLedgerPolicy = {
+      policy_epoch: 1,
+      paused: true,
+      disabled_domains: [],
+      disabled_targets: [],
+      delete_fences_count: 0,
+      updated_at: 1_796_200_000_000,
+    }
+    const fake = createFakeRuntime({
+      initialSession: makeSession(3101),
+      getImpl: async () => ({ ...remotePolicy }),
+    })
+    const client = trackClient(new ActivityLedgerClient(fake.runtime, { policyTtlMs: 0 }))
+
+    // Cache paused=true
+    await client.syncPolicy({ force: true })
+    expect(client.getPolicy().paused).toBe(true)
+    expect(client.isRecordingAllowed('miniapp', 'mp-resume')).toBe(false)
+    const callsBeforeFlip = fake.policyGets.length
+    expect(callsBeforeFlip).toBeGreaterThanOrEqual(1)
+
+    // Unpause remotely while client is currently paused -> checking/recording triggers refresh and resumes!
+    remotePolicy = { ...remotePolicy, policy_epoch: 2, paused: false }
+    expect(client.recordMiniAppActivityAction({
+      extensionId: 'mp-resume',
+      activityId: 'act_blocked_while_stale',
+      activityKind: 'game.round',
+      seq: 1,
+      kind: 'game.step',
+    })).toBe(false)
+
+    await vi.waitFor(() => expect(client.getPolicy().paused).toBe(false))
+    expect(fake.policyGets.length).toBeGreaterThanOrEqual(callsBeforeFlip + 1)
+    expect(client.getPolicy().policy_epoch).toBe(2)
+    expect(client.isRecordingAllowed('miniapp', 'mp-resume')).toBe(true)
+    expect(client.recordMiniAppActivityAction({
+      extensionId: 'mp-resume',
+      activityId: 'act_resumed',
+      activityKind: 'game.round',
+      seq: 1,
+      kind: 'game.step',
+    })).toBe(true)
+    expect(client.recordMiniAppActivitySummary({
+      extensionId: 'mp-resume',
+      activityId: 'act_resumed',
+      kind: 'game.round',
+    })).toBe(true)
+
+    // Same recovery from disabled_targets -> enabled
+    remotePolicy = { ...remotePolicy, policy_epoch: 3, disabled_targets: ['mp-resume'] }
+    await client.syncPolicy({ force: true })
+    expect(client.isRecordingAllowed('miniapp', 'mp-resume')).toBe(false)
+    remotePolicy = { ...remotePolicy, policy_epoch: 4, disabled_targets: [] }
+    expect(client.isRecordingAllowed('miniapp', 'mp-resume')).toBe(false)
+    await vi.waitFor(() => expect(client.getPolicy().disabled_targets).toEqual([]))
+    expect(client.isRecordingAllowed('miniapp', 'mp-resume')).toBe(true)
+  })
+
+  it('Codex R2-F2: splits &-heavy action chunks early to stay <= 64 KiB under Go json.Marshal HTML escaping while keeping unescaped content_hash', async () => {
+    const fake = createFakeRuntime()
+    const client = trackClient(new ActivityLedgerClient(fake.runtime, {
+      actionFlushThreshold: 10_000, // isolate chunk-byte splitting from count threshold
+    }))
+
+    // Each action has ~660 bytes in plain JS JSON, but ~2,150 bytes in Go `json.Marshal`
+    // because `&` escapes to 6-byte `\u0026` (+5 bytes each). 45 actions are ~30 KiB in JS
+    // (< 64 KiB), yet ~97 KiB in Go (> 64 KiB) — MUST split into >= 2 chunks automatically!
+    const ampSummary = 's&'.repeat(120) // 240 runes, 120 `&`
+    const ampMetrics = {
+      m1: 'a&'.repeat(40),
+      m2: 'b&'.repeat(40),
+      m3: 'c&'.repeat(40),
+      m4: 'd&'.repeat(40),
+    }
+    for (let seq = 1; seq <= 45; seq += 1) {
+      expect(client.recordMiniAppActivityAction({
+        extensionId: 'mp-amp-escape',
+        activityId: 'act_amp_1',
+        activityKind: 'game.round',
+        seq,
+        kind: 'game.move',
+        summary: ampSummary,
+        metrics: ampMetrics,
+      })).toBe(true)
+    }
+
+    const res = await client.flushActivityActions('act_amp_1')
+    expect(res).toEqual({ ok: true, sent: 45, dropped: 0, remaining: 0, retryScheduled: false })
+    const allChunks = fake.sentChunks.flatMap(b => b.chunks)
+    expect(allChunks.length).toBeGreaterThanOrEqual(2)
+
+    let totalActions = 0
+    for (const chunk of allChunks) {
+      totalActions += chunk.actions.length
+      // Every chunk fits within Go's 64 KiB json.Marshal limit (HTML-escaped `&`, `<`, `>`, `\u2028`, `\u2029`)
+      expect(goCompatibleJsonByteLength(chunk)).toBeLessThanOrEqual(ACTIVITY_LEDGER_MAX_ACTION_CHUNK_BYTES)
+      // Content hash remains unescaped per Go SetEscapeHTML(false)
+      expect(chunk.content_hash).toBe(computeActionChunkContentHash(chunk.actions))
+    }
+    expect(totalActions).toBe(45)
+    // Verify the combined 45 actions WOULD have exceeded Go's 64 KiB budget if unsplit
+    const unsplitCombined = { ...allChunks[0]!, actions: allChunks.flatMap(c => c.actions) }
+    expect(Buffer.byteLength(JSON.stringify(unsplitCombined), 'utf8')).toBeLessThan(ACTIVITY_LEDGER_MAX_ACTION_CHUNK_BYTES)
+    expect(goCompatibleJsonByteLength(unsplitCombined)).toBeGreaterThan(ACTIVITY_LEDGER_MAX_ACTION_CHUNK_BYTES)
+  })
+
+  it('Codex R2-F3: respects policy sync TTL after initial GET /policy failure and refreshes on TTL expiry or account switch', async () => {
+    let nowMs = 1_796_300_000_000
+    let shouldFail = true
+    const fake = createFakeRuntime({
+      initialSession: makeSession(4101),
+      getImpl: async (_path, session) => {
+        if (shouldFail) {
+          throw new ArkmePluginError('arkme-http-error', 'HTTP 503', true, 502, { upstreamStatus: 503 })
+        }
+        return {
+          policy_epoch: session.userId === 4102 ? 7 : 2,
+          paused: false,
+          disabled_domains: [],
+          disabled_targets: [],
+          delete_fences_count: 0,
+          updated_at: nowMs,
+        }
+      },
+    })
+    const client = trackClient(new ActivityLedgerClient(fake.runtime, {
+      policyTtlMs: 60_000,
+      now: () => nowMs,
+    }))
+
+    // Cold initialization & account scope setup with an empty queue MUST NOT fire unsolicited GET /policy requests.
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(fake.policyGets).toHaveLength(0)
+
+    // First isRecordingAllowed() lazily initiates GET /policy (which fails cleanly with 503).
+    expect(client.isRecordingAllowed('miniapp', 'mp-init')).toBe(true)
+    await vi.waitFor(() => expect(fake.policyGets).toHaveLength(1))
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(fake.policyGets).toHaveLength(1)
+
+    // 6 rapid isRecordingAllowed() calls within the 60s TTL MUST NOT trigger extra GET /policy calls!
+    for (let i = 0; i < 6; i += 1) {
+      nowMs += 1_000
+      expect(client.isRecordingAllowed('miniapp', `mp-rapid-${i}`)).toBe(true)
+      await Promise.resolve()
+    }
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(fake.policyGets).toHaveLength(1)
+
+    // Once TTL elapses, next isRecordingAllowed() retries GET /policy and succeeds!
+    shouldFail = false
+    nowMs += 60_000
+    expect(client.isRecordingAllowed('miniapp', 'mp-after-ttl')).toBe(true)
+    await vi.waitFor(() => expect(fake.policyGets).toHaveLength(2))
+    await vi.waitFor(() => expect(client.getPolicy().policy_epoch).toBe(2))
+
+    // Switching account resets policy without unsolicited network traffic; next recording check immediately bypasses TTL.
+    fake.setSession(makeSession(4102))
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(fake.policyGets).toHaveLength(2)
+    expect(client.isRecordingAllowed('miniapp', 'mp-new-user')).toBe(true)
+    await vi.waitFor(() => expect(fake.policyGets).toHaveLength(3))
+    await vi.waitFor(() => expect(client.getPolicy().policy_epoch).toBe(7))
   })
 })

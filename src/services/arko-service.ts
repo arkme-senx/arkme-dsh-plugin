@@ -236,12 +236,23 @@ function parseArkoWorkroomReportCard(
   const sourceKind = rawKind === 'schedule' ? 'schedule' : 'workroom'
   const rawTargetSessionId = numberValue(report.target_session_id)
   const targetSessionId = Number.isSafeInteger(rawTargetSessionId) && rawTargetSessionId > 0 ? rawTargetSessionId : undefined
+  const rawExecutorKind = stringValue(report.executor_kind).trim()
+  const executorKind = rawExecutorKind === 'desktop_dsh' || rawExecutorKind === 'cloud_camellia' ? rawExecutorKind : undefined
+  const workroomId = optionalString(report.workroom_id)
+  const runtimeRef = optionalString(report.runtime_ref)
+  const sessionRef = optionalString(report.session_ref)
+  const desktopName = optionalString(report.desktop_name)
   const summaryRaw = stringValue(report.summary).trim()
   const summary = summaryRaw !== '' ? summaryRaw : fallbackContent.trim()
   const completedAtMillis = normalizeEpochMillis(report.completed_at ?? data.created_at_ms ?? data.created_at)
   return {
     sourceKind,
+    ...(executorKind === undefined ? {} : { executorKind }),
     ...(targetSessionId === undefined ? {} : { targetSessionId }),
+    ...(workroomId === undefined ? {} : { workroomId }),
+    ...(runtimeRef === undefined ? {} : { runtimeRef }),
+    ...(sessionRef === undefined ? {} : { sessionRef }),
+    ...(desktopName === undefined ? {} : { desktopName }),
     taskUid: stringValue(report.task_uid).trim(),
     occurrenceUid: stringValue(report.occurrence_uid).trim(),
     sourceRunUid: stringValue(report.source_run_uid).trim(),

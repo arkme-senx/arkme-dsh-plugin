@@ -78,10 +78,10 @@ export interface ArkmeLongArticleDialogProps {
 }
 
 /** Forwarded content is a read-only snapshot, not an editable source record. */
-export function ArkmeLongArticleSnapshotDialog({ item, onClose, standalone = false, windowMode, articleLabel }: {
-  item: ArkmeTimelineItem; onClose: () => void; standalone?: boolean; windowMode?: ArkmeLongArticleDialogProps['windowMode']; articleLabel?: string
+export function ArkmeLongArticleSnapshotDialog({ item, onClose, standalone = false, windowMode, articleLabel, hideDirectory = false }: {
+  item: ArkmeTimelineItem; onClose: () => void; standalone?: boolean; windowMode?: ArkmeLongArticleDialogProps['windowMode']; articleLabel?: string; hideDirectory?: boolean
 }) {
-  const props: ArkmeLongArticleDialogProps = { sourceRef: 'snapshot', item, onClose, windowMode }
+  const props: ArkmeLongArticleDialogProps = { sourceRef: 'snapshot', item, onClose, windowMode, ...(hideDirectory ? { returnToLibrary: true } : {}) }
   return <ArkmeLongArticleWorkspace initial={{ sourceRef: 'snapshot', item }} props={props} standalone={standalone}
     renderArticle={(selection, workspace, close, updated, mode) => selection.sourceRef === 'snapshot'
       ? <ArkmeLongArticleSnapshotContent item={item} onClose={close} workspace={workspace} windowMode={mode} articleLabel={articleLabel} />
@@ -506,9 +506,11 @@ function ArkmeLongArticleContent({ sourceRef, item, draftScope, representation, 
           recordDurationMillis: duration, editDurationMillis: 0, thinkingDurationMillis: duration }
         // Detail hydration is best effort after a confirmed create. Never create it a second time.
         updated = await callArkme<ArkmeLongArticleDetail>('source.long-article.detail', { sourceRef, itemUid: result.itemUid, ...(result.messageActionRef ? { messageActionRef: result.messageActionRef } : {}) }).catch(() => undefined) ?? updated
+        const detailHasChatAuditTruth = Boolean(result.messageActionRef) && updated.actionItem !== undefined
         const created: ArkmeTimelineItem = { itemUid: result.itemUid, senderName: '我', isMe: true, sendAtMillis: updated.sendAtMillis,
           title: updated.title, textContent: updated.textContent, textFormat: format, ...(updated.contentBlocks ? { contentBlocks: updated.contentBlocks } : {}),
-          status: result.status, templateKind: 8, displayKind: 1, version: 1, recordVersion: updated.version,
+          status: result.status, ...(!detailHasChatAuditTruth && result.auditStatus !== undefined ? { auditStatus: result.auditStatus } : {}),
+          templateKind: 8, displayKind: 1, version: 1, recordVersion: updated.version,
           recordDurationMillis: duration, editDurationMillis: 0, ...(result.messageActionRef ? { messageActionRef: result.messageActionRef } : {}), ...(result.sequence === undefined ? {} : { sequence: result.sequence }), ...updated.actionItem }
         updated.actionItem = created
         baseVersionRef.current = updated.version

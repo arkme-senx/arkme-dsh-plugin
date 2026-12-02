@@ -668,6 +668,70 @@ export interface PipelineSummary {
   latest_run?: PipelineRun
 }
 
+export type MiniAppActivityMetricScalar = string | number | boolean
+export type MiniAppActivityMetricAggMode = 'delta_sum' | 'count' | 'max' | 'last' | 'none'
+
+export interface MiniAppActivityCapabilities {
+  supported: boolean
+  version: number
+  granted: boolean
+  paused: boolean
+}
+
+export interface MiniAppActivityBeginInput {
+  kind: string
+  operation_key?: string
+  summary?: string
+  metrics?: Record<string, MiniAppActivityMetricScalar>
+  metric_agg?: Record<string, MiniAppActivityMetricAggMode>
+  tags?: string[]
+}
+
+export interface MiniAppActivityBeginResult {
+  ok: boolean
+  activity_id?: string
+  queued: boolean
+  granted: boolean
+  reason?: string
+}
+
+export interface MiniAppActivityEmitInput {
+  activity_id?: string
+  action_key?: string
+  kind: string
+  summary?: string
+  duration_ms?: number
+  metrics?: Record<string, MiniAppActivityMetricScalar>
+  tags?: string[]
+}
+
+export interface MiniAppActivityEmitResult {
+  ok: boolean
+  queued: boolean
+  seq?: number
+  granted: boolean
+  reason?: string
+}
+
+export interface MiniAppActivityEndInput {
+  activity_id: string
+  status?: 'completed' | 'abandoned' | 'failed' | (string & {})
+  summary?: string
+  duration_ms?: number
+  metrics?: Record<string, MiniAppActivityMetricScalar>
+  metric_agg?: Record<string, MiniAppActivityMetricAggMode>
+  tags?: string[]
+}
+
+export interface MiniAppActivityEndResult {
+  ok: boolean
+  activity_id: string
+  queued: boolean
+  total_actions?: number
+  granted: boolean
+  reason?: string
+}
+
 export interface ArkmeMiniAppSDK {
   /** Read-only launch parameters injected by host (e.g. notification_uid, notification_route). */
   launchParams?: Readonly<Record<string, string>>
@@ -843,6 +907,14 @@ export interface ArkmeMiniAppSDK {
       auto_claim_seat?: boolean
       seat_labels?: string[]
     }): Promise<{ room_id: string; access_mode: 'chat_bound'; share_url: string; room?: MiniAppRoomSnapshot }>
+    shareCurrentRoom(params?: { room_id?: string }): Promise<{
+      shared: boolean
+      room_id: string
+      access_mode: 'chat_bound' | 'open_invite'
+      room_code?: string
+      share_url: string
+      room?: MiniAppRoomSnapshot
+    }>
     createOpenRoom(params?: {
       max_seats?: number
       allow_spectators?: boolean
@@ -859,7 +931,7 @@ export interface ArkmeMiniAppSDK {
     claimSeat(params: { room_id?: string; seat_index?: number; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
     leaveSeat(params: { room_id?: string; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
     setReady(params: { room_id?: string; ready: boolean; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
-    updateStatus(params: { room_id?: string; target_status: 'playing' | 'finished'; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
+    updateStatus(params: { room_id?: string; target_status: 'waiting' | 'playing' | 'finished'; expected_room_version: number }): Promise<MiniAppRoomSnapshot>
     emitMilestone(params: {
       room_id?: string
       kind: 'match_result' | 'coop_achievement' | 'group_highlight'
@@ -921,6 +993,12 @@ export interface ArkmeMiniAppSDK {
         limit?: number
       }): Promise<{ items: MiniAppRoomStateDocument[]; latest_seq: number; has_more: boolean; full_resync_required?: boolean }>
     }
+    realtime?: {
+      connect(params?: { room_id?: string; transport?: 'ws' | 'sse' }): Promise<Record<string, unknown>>
+      send(params: { kind: 'input' | 'state' | 'event'; target?: 'all' | 'others' | 'authority'; seq?: number; payload: Record<string, unknown> }): Promise<{ ok: boolean; transport?: 'ws' | 'sse'; relay_seq?: number; authority_seat?: number; authority_epoch?: number }>
+      disconnect(): Promise<{ ok: boolean; state: string }>
+      getStatus(): Promise<{ state: string; transport: string; room_id?: string; conn_id?: string; authority_seat: number; authority_epoch: number; connected_seats: number[]; seat_index: number; is_host: boolean }>
+    }
   }
   device?: {
     haptic(params?: { style?: 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning' | 'error' } | string): Promise<{ ok?: boolean; supported?: boolean }>
@@ -936,7 +1014,17 @@ export interface ArkmeMiniAppSDK {
     getMeta(): Promise<{ key_count: number; bytes_used: number; max_bytes: number; max_keys: number }>
     clear(): Promise<{ cleared: boolean; key_count: number; bytes_used: number }>
   }
-  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
+  activity?: {
+    /** Query host activity telemetry capabilities, grant state, and global pause state (no permission required). */
+    capabilities(): Promise<MiniAppActivityCapabilities>
+    /** Begin a semantic activity session (optional activity:write; gracefully returns ok=false when denied/paused). */
+    begin(params: MiniAppActivityBeginInput): Promise<MiniAppActivityBeginResult>
+    /** Emit a step-by-step action within an activity (optional activity:write; gracefully returns ok=false when denied/paused). */
+    emit(params: MiniAppActivityEmitInput): Promise<MiniAppActivityEmitResult>
+    /** End an activity and flush its summary and action chunks (optional activity:write; gracefully returns ok=false when denied/paused). */
+    end(params: MiniAppActivityEndInput): Promise<MiniAppActivityEndResult>
+  }
+  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'room.realtime' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
 }
 
 export type ArkmeMiniAppUI = Pick<ArkmeMiniAppSDK['ui'], 'confirm' | 'actionSheet' | 'pickTime' | 'pickDate' | 'pickOption' | 'setBackButton' | 'stopPullRefresh'> & {

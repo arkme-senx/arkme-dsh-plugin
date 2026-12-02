@@ -124,7 +124,7 @@ export function createArkmeFileTransfers(options: {
         const page=await options.chat.readSource(input.sourceRef,{limit:100,signal})
         const item=page.items.find(value=>value.itemUid===input.recordUid&&value.isMe)
         if(!item)return undefined
-        result={sourceRef:input.sourceRef,itemUid:item.itemUid,status:item.status,...(item.sequence===undefined?{}:{sequence:item.sequence}),localState:'synced'}
+        result={sourceRef:input.sourceRef,itemUid:item.itemUid,status:item.status,...(item.auditStatus===undefined?{}:{auditStatus:item.auditStatus}),...(item.sequence===undefined?{}:{sequence:item.sequence}),localState:'synced'}
       }
       if (input.location === undefined) return result
       try {
