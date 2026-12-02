@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
 import { ArkmePluginError } from '../arkme-service.js'
-import type { ArkmeExtensionCatalogItem, ArkmeExtensionCatalogPage, ArkmeExtensionCompleteDeleteResult,
-  ArkmeExtensionDeleteResult, ArkmeExtensionPublishResult,
-  ArkmeExtensionVisibility, DynamicCordisInventoryPackageLike, DynamicCordisInventoryRowLike,
-  DynamicCordisRunnerLike,
+import {
+  mergeFreshCapabilityCompat,
+  type ArkmeExtensionCatalogItem, type ArkmeExtensionCatalogPage, type ArkmeExtensionCompleteDeleteResult,
+  type ArkmeExtensionDeleteResult, type ArkmeExtensionPublishResult,
+  type ArkmeExtensionVisibility, type DynamicCordisInventoryPackageLike, type DynamicCordisInventoryRowLike,
+  type DynamicCordisRunnerLike, type MiniAppPendingCapabilityUpgradeSummary,
 } from './types.js'
 import type { ArkmeExtensionPublishArtifactKind, ArkmeExtensionPublishRoute,
   ArkmeMyExtensionItem, ArkmeMyExtensionPage, ArkmeMyExtensionPublishInput,
@@ -109,10 +111,11 @@ export class ArkmeOwnedExtensionInventory {
   async list(input: { currentSessionId?: string; signal?: AbortSignal } = {}): Promise<ArkmeMyExtensionPage> {
     const userId = await this.currentUserId()
     const warnings = new Set<ArkmeMyExtensionWarning>()
-    const cloudItems = await this.cloudItems(input.signal).catch(() => {
+    const cloudCatalog = await this.cloudCatalog(input.signal).catch(() => {
       warnings.add('cloud-unavailable')
-      return []
+      return { items: [] as ArkmeExtensionCatalogItem[], pendingCapabilityUpgradeSummary: undefined }
     })
+    const cloudItems = cloudCatalog.items
     const cloudIds = new Set(cloudItems.map(item => item.extension_id))
     const profile = scanOwnedProfileExtensions({
       profileDirectory: this.options.profileDirectory,
@@ -180,6 +183,9 @@ export class ArkmeOwnedExtensionInventory {
     return {
       items: [...rows.values()].map(row => this.project(userId, row)),
       warnings: [...warnings],
+      ...(cloudCatalog.pendingCapabilityUpgradeSummary === undefined
+        ? {}
+        : { pendingCapabilityUpgradeSummary: cloudCatalog.pendingCapabilityUpgradeSummary }),
     }
   }
 
@@ -438,19 +444,35 @@ export class ArkmeOwnedExtensionInventory {
     return result
   }
 
-  private async cloudItems(signal?: AbortSignal): Promise<ArkmeExtensionCatalogItem[]> {
+  private async cloudCatalog(signal?: AbortSignal): Promise<{
+    items: ArkmeExtensionCatalogItem[]
+    pendingCapabilityUpgradeSummary?: MiniAppPendingCapabilityUpgradeSummary
+  }> {
     const items: ArkmeExtensionCatalogItem[] = []
+    let pendingCapabilityUpgradeSummary: MiniAppPendingCapabilityUpgradeSummary | undefined
     const cursors = new Set<string>()
     let cursor: string | undefined
     for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
       const page = await this.options.cloudList({ limit: 50, ...(cursor === undefined ? {} : { cursor }) }, signal)
       items.push(...page.items)
-      if (page.next_cursor === undefined) return items
+      if (pendingCapabilityUpgradeSummary === undefined && page.pending_capability_upgrade_summary !== undefined) {
+        pendingCapabilityUpgradeSummary = page.pending_capability_upgrade_summary
+      }
+      if (page.next_cursor === undefined) {
+        return {
+          items,
+          ...(pendingCapabilityUpgradeSummary === undefined ? {} : { pendingCapabilityUpgradeSummary }),
+        }
+      }
       if (cursors.has(page.next_cursor)) throw new Error('cloud extension cursor loop')
       cursors.add(page.next_cursor)
       cursor = page.next_cursor
     }
     throw new Error('cloud extension page limit exceeded')
+  }
+
+  private async cloudItems(signal?: AbortSignal): Promise<ArkmeExtensionCatalogItem[]> {
+    return (await this.cloudCatalog(signal)).items
   }
 
   private publishExtensionId(
@@ -586,6 +608,13 @@ export class ArkmeOwnedExtensionInventory {
           ...(row.published.icon_ref === undefined ? {} : { iconRef: row.published.icon_ref }),
           ...(row.published.preview_images === undefined ? {} : { previewImages: row.published.preview_images }),
           ...(row.published.preview_revision === undefined ? {} : { previewRevision: row.published.preview_revision }),
+          ...(() => {
+            const caps = mergeFreshCapabilityCompat(row.published)
+            return {
+              ...(caps.platform_capabilities === undefined ? {} : { platformCapabilities: caps.platform_capabilities }),
+              ...(caps.pending_capability_upgrades === undefined ? {} : { pendingCapabilityUpgrades: caps.pending_capability_upgrades }),
+            }
+          })(),
 			...(row.published.source === undefined ? {} : { source: row.published.source }),
 			...(row.published.share === undefined ? {} : { share: row.published.share }),
         },

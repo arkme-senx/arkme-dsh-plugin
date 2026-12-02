@@ -5,6 +5,8 @@ import type {
   ArkmeExtensionShare,
   ArkmeExtensionSource,
   ArkmeExtensionVisibility,
+  MiniAppPendingCapabilityUpgradeSummary,
+  MiniAppPlatformCapability,
 } from './types.js'
 
 export type ArkmeMyExtensionState = 'cordis' | 'persisted' | 'published'
@@ -43,6 +45,8 @@ export interface ArkmeMyExtensionItem {
     iconRef?: string
     previewImages?: ArkmeExtensionPreviewItem[]
     previewRevision?: number
+    platformCapabilities?: MiniAppPlatformCapability[]
+    pendingCapabilityUpgrades?: string[]
 		source?: ArkmeExtensionSource
 		share?: ArkmeExtensionShare
   }
@@ -52,6 +56,7 @@ export interface ArkmeMyExtensionItem {
 export interface ArkmeMyExtensionPage {
   items: ArkmeMyExtensionItem[]
   warnings: ArkmeMyExtensionWarning[]
+  pendingCapabilityUpgradeSummary?: MiniAppPendingCapabilityUpgradeSummary
 }
 
 export interface ArkmeMyExtensionPublishInput {

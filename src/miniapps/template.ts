@@ -42,7 +42,10 @@ description: 在 DSH 中为用户开发符合即我（Arkme）零外网安全规
    - 即我小程序原生支持可选通知与云端定时提醒（聚合到「通知」对话并支持系统推送），**禁止**声称没有通知权限或用「安排」替代小程序提醒。
    - 在 \`manifest.json#permissions\` 中声明 \`{ "scope": "notification:send", "required": false, "default_range": "all", "reason": "..." }\`（**必须 \`required: false\`**，安装默认关闭、拒绝不阻断核心功能）。
    - 启动时先调 \`mp.notification.getPermissionStatus()\`；仅在用户主动点击开启提醒时调 \`mp.notification.requestPermission({ reason })\`；获权后可使用 \`mp.notification.send\`（≤ 3 次/小时、12 条/天）与 \`mp.notification.schedule.{upsert,list,delete}\`（\`once\` / \`daily\` / \`interval >= 30min\`，最多 10 条规则）。
-7. **自愈交付与预览边界**：
+7. **应用内活动足迹（\`activity:write\` + \`activity_spec\`，默认推荐接入）**：
+   - 在 \`manifest.json#permissions\` 声明可选权限 \`{ "scope": "activity:write", "required": false, "default_range": "all", "reason": "..." }\`（**必须 \`required: false\`**，首次授权默认勾选、用户随时可关，仅本人与私密 Arko 可见）。
+   - 在 \`manifest.json#activity_spec\` 声明 \`{ "spec_version": 1, "mode": "semantic", "activities": [...], "actions": [...] }\`，并在真实业务结果处使用 \`mp?.activity?.begin / emit / end\` 上报结构化动作与结果摘要（严禁上报密码/token/secret 等敏感指标键，兼容旧宿主）。
+8. **自愈交付与预览边界**：
    - 每次改动后依次执行 \`tsc --noEmit\` → \`vite build\` → \`npm run verify\`（校验 \`dist/\`），0 报错通过后再进入 WebKit 预览。
    - 注意：\`preview:webkit\` 跑在 \`http://127.0.0.1\`，仅用于验证**布局、主题变量、CSP 响应头与 Mock 桥数据流**；真正的零外网防线（\`arkme-mp://\` scheme、\`WKContentRuleList\`、WebRTC 移除、导航与顶层 SVG 拦截）由 iOS \`MiniAppContainer\` 负责并在 iOS 真机红队回归中验证。
 `
@@ -503,6 +506,22 @@ export function notificationScheduleDelete(params: { rule_key: string }): Promis
 export function notificationHistory(params?: { limit?: number; cursor?: string }): Promise<{ items: Array<Record<string, unknown>>; next_cursor: string; unread_count: number }> {
   return defaultClient.call('mp.notification.history', params ?? {})
 }
+
+export function activityCapabilities(): Promise<{ supported: boolean; version: number; granted: boolean; paused: boolean }> {
+  return defaultClient.call('mp.activity.capabilities', {})
+}
+
+export function activityBegin(params: { kind: string; operation_key?: string; summary?: string; metrics?: Record<string, string | number | boolean>; tags?: string[] }): Promise<{ ok: boolean; activity_id?: string; queued: boolean; granted: boolean; reason?: string }> {
+  return defaultClient.call('mp.activity.begin', params)
+}
+
+export function activityEmit(params: { activity_id?: string; action_key?: string; kind: string; summary?: string; duration_ms?: number; metrics?: Record<string, string | number | boolean>; tags?: string[] }): Promise<{ ok: boolean; queued: boolean; seq?: number; granted: boolean; reason?: string }> {
+  return defaultClient.call('mp.activity.emit', params)
+}
+
+export function activityEnd(params: { activity_id: string; status?: string; summary?: string; duration_ms?: number; metrics?: Record<string, string | number | boolean>; tags?: string[] }): Promise<{ ok: boolean; activity_id: string; queued: boolean; total_actions?: number; granted: boolean; reason?: string }> {
+  return defaultClient.call('mp.activity.end', params)
+}
 `
 
 const TEMPLATE_VERIFY_BUNDLE_MJS = `#!/usr/bin/env node
@@ -524,12 +543,101 @@ const MAX_EXTRACTED_BYTES = 12 * 1024 * 1024
 const ALL_ONLY_SCOPES = new Set([
   'recording:read', 'call:read', 'person:read',
   'ai:embed', 'ai:multimodal', 'ai:media_gen',
-  'pipeline:run', 'notification:send',
+  'pipeline:run', 'notification:send', 'activity:write',
 ])
 const CHAT_RANGES = new Set(['selected_chats', 'direct_only', 'group_only', 'all'])
 const STD_RANGES = new Set(['created_by_app', 'topics', 'all'])
+const ROOM_COEXIST_SCOPES = new Set(['room:session', 'room:state', 'storage:private', 'ai:complete', 'activity:write'])
+const ACTIVITY_KIND_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const ACTIVITY_METRIC_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/
+const ACTIVITY_METRIC_AGG_MODES = new Set(['delta_sum', 'count', 'max', 'last', 'none'])
+const ACTIVITY_FORBIDDEN_TERMS = ['password', 'passwd', 'pwd', 'token', 'secret', 'authorization', 'cookie', 'apikey', 'privatekey']
+
+function isForbiddenMetricKey(key) {
+  const lower = String(key || '').toLowerCase()
+  const compact = lower.replace(/[_-]/g, '')
+  return ACTIVITY_FORBIDDEN_TERMS.some((term) => lower.includes(term) || compact.includes(term))
+}
+
+function stripJSComments(source) {
+  let out = '', chunkStart = 0, q = '', esc = false
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i]
+    if (q) {
+      if (esc) esc = false
+      else if (c === '\\\\') esc = true
+      else if (c === q) q = ''
+      continue
+    }
+    if (c === '"' || c === "'" || c === '\`') { q = c; continue }
+    if (c === '/' && source[i + 1] === '/' && source[i - 1] !== '\\\\') {
+      out += source.slice(chunkStart, i)
+      const nl = source.indexOf('\\n', i + 2)
+      if (nl === -1) { chunkStart = source.length; break }
+      out += '\\n'; i = nl; chunkStart = nl + 1; continue
+    }
+    if (c === '/' && source[i + 1] === '*' && source[i - 1] !== '\\\\') {
+      out += source.slice(chunkStart, i)
+      const end = source.indexOf('*/', i + 2)
+      if (end === -1) { chunkStart = source.length; break }
+      out += ' '; i = end + 1; chunkStart = end + 2
+    }
+  }
+  if (chunkStart < source.length) out += source.slice(chunkStart)
+  return out
+}
+
+function extractStringLiterals(src) {
+  const literals = new Set()
+  for (let i = 0; i < src.length; i++) {
+    const q = src[i]
+    if (q !== '"' && q !== "'" && q !== '\`') continue
+    let val = '', esc = false, dyn = false, j = i + 1
+    for (; j < src.length; j++) {
+      const c = src[j]
+      if (esc) { val += c; esc = false; continue }
+      if (c === '\\\\') { esc = true; continue }
+      if (q === '\`' && c === '$' && src[j + 1] === '{') dyn = true
+      if (c === q) { if (!dyn && val) literals.add(val); break }
+      val += c
+    }
+    i = j
+  }
+  return literals
+}
+
+function extractForbiddenActivityMetricKeys(callArgs) {
+  const found = []
+  const re = /\\bmetrics\\s*:\\s*\\{/g
+  let m
+  while ((m = re.exec(callArgs)) !== null) {
+    let depth = 1, q = '', esc = false, keyBuf = '', expectKey = true
+    const flush = (raw) => {
+      const k = raw.trim().replace(/^['"\`]|['"\`]$/g, '')
+      if (k && isForbiddenMetricKey(k) && !found.includes(k)) found.push(k)
+    }
+    for (let i = m.index + m[0].length; i < callArgs.length && depth > 0; i++) {
+      const c = callArgs[i]
+      if (q) {
+        if (expectKey && depth === 1) keyBuf += c
+        if (esc) esc = false; else if (c === '\\\\') esc = true; else if (c === q) q = ''
+        continue
+      }
+      if (c === '"' || c === "'" || c === '\`') { q = c; if (expectKey && depth === 1) keyBuf += c; continue }
+      if (c === '{') { depth++; expectKey = false }
+      else if (c === '}') { if (depth === 1 && expectKey && keyBuf.trim()) { flush(keyBuf); keyBuf = '' } depth-- }
+      else if (depth === 1) {
+        if (c === ':' && expectKey) { flush(keyBuf); keyBuf = ''; expectKey = false }
+        else if (c === ',') { if (expectKey && keyBuf.trim()) flush(keyBuf); keyBuf = ''; expectKey = true }
+        else if (expectKey) keyBuf += c
+      }
+    }
+  }
+  return found
+}
 
 function validGrantRangeForScope(scope, range) {
+  if (scope === 'room:session' || scope === 'room:state') return range === 'room'
   if (scope === 'chat:read') return CHAT_RANGES.has(range)
   if (scope === 'ai:complete') return range === 'all' || range === 'created_by_app'
   if (ALL_ONLY_SCOPES.has(scope)) return range === 'all'
@@ -683,6 +791,7 @@ function isMultimodalArgs(args) {
 }
 
 const detected = new Set()
+const nonCommentJsChunks = []
 for (const rel of files) {
   const ext = path.extname(rel).slice(1).toLowerCase()
   const content = fs.readFileSync(path.join(distDir, rel), 'utf8')
@@ -702,6 +811,19 @@ for (const rel of files) {
     if (/\\.type\\s*=\\s*["']file["']|setAttribute\\s*\\(\\s*["']type["']\\s*,\\s*["']file["']\\s*\\)|\\.showPicker\\s*\\(/i.test(content)) errors.push(\`JS 禁止动态创建 file input 或调用 showPicker(): \${rel}\`)
     for (const [re, scope] of scopeRules) {
       if (re.test(content)) detected.add(scope)
+    }
+    const stripped = stripJSComments(content)
+    nonCommentJsChunks.push(stripped)
+    if (new RegExp(\`\\\\bmp(?:\${dot})activity(?:\${dot})(?:begin|emit|end)\\\\b|['"]mp\\\\.activity\\\\.(?:begin|emit|end)['"]\`).test(stripped)) {
+      detected.add('activity:write')
+    }
+    const actCallRe = new RegExp(\`\\\\bmp(?:\${dot})activity(?:\${dot})(?:begin|emit|end)(?:\\\\?\\\\.)?\\\\s*\\\\(\`, 'g')
+    let actM
+    while ((actM = actCallRe.exec(stripped)) !== null) {
+      const actArgs = extractCallArgSlice(stripped, actM.index + actM[0].length)
+      for (const badKey of extractForbiddenActivityMetricKeys(actArgs)) {
+        errors.push(\`mp.activity.* 指标禁止敏感键名 \${badKey}: \${rel}\`)
+      }
     }
     const aiRe = new RegExp(\`\\\\bmp(?:\${dot})ai(?:\${dot})complete(?:\\\\?\\\\.)?\\\\s*\\\\(\`, 'g')
     let m
@@ -743,6 +865,83 @@ if (manifest && Array.isArray(manifest.permissions)) {
     }
     if (p.scope === 'notification:send' && p.required !== false) {
       errors.push('manifest.json 中 notification:send 权限必须声明为可选 (required: false)')
+    }
+    if (p.scope === 'activity:write' && p.required !== false) {
+      errors.push('manifest.json 中 activity:write 权限必须声明为可选 (required: false)')
+    }
+  }
+  if (declared.has('room:session') || declared.has('room:state')) {
+    const forbidden = [...declared].filter((s) => !ROOM_COEXIST_SCOPES.has(s))
+    if (forbidden.length > 0) {
+      errors.push(\`manifest.json 中 room:* 不允许与以下权限共存: \${forbidden.join(', ')}\`)
+    }
+  }
+  if (manifest.activity_spec !== undefined) {
+    const spec = manifest.activity_spec
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+      errors.push('manifest.json activity_spec 必须为对象')
+    } else {
+      if (spec.spec_version !== 1) errors.push('manifest.json activity_spec.spec_version 必须为 1')
+      if (spec.mode !== 'semantic' && spec.mode !== 'lifecycle_only') errors.push('manifest.json activity_spec.mode 仅支持 semantic 或 lifecycle_only')
+      if (spec.mode === 'semantic' && !declared.has('activity:write')) {
+        errors.push('manifest.json activity_spec.mode="semantic" 必须声明可选权限 activity:write')
+      }
+      const actKinds = new Set()
+      const actionKinds = new Set()
+      const checkKeys = (keys, label) => {
+        if (!Array.isArray(keys)) return
+        for (const k of keys) {
+          if (typeof k !== 'string' || !ACTIVITY_METRIC_KEY_RE.test(k.trim())) errors.push(\`manifest.json \${label} 含非法指标键: \${String(k)}\`)
+          else if (isForbiddenMetricKey(k.trim())) errors.push(\`manifest.json \${label} 禁止敏感指标键: \${k.trim()}\`)
+        }
+      }
+      if (spec.activities !== undefined) {
+        if (!Array.isArray(spec.activities) || spec.activities.length > 32) errors.push('manifest.json activity_spec.activities 必须为 ≤ 32 项数组')
+        else for (const a of spec.activities) {
+          const k = typeof a?.kind === 'string' ? a.kind.trim() : ''
+          if (!ACTIVITY_KIND_RE.test(k) || actKinds.has(k)) errors.push(\`manifest.json activity_spec.activities kind 非法或重复: \${k}\`)
+          else actKinds.add(k)
+          const l = typeof a?.label === 'string' ? a.label.trim() : ''
+          if (!l || [...l].length > 40) errors.push(\`manifest.json activity_spec.activities label 长度非法: \${k}\`)
+          checkKeys(a?.metrics, 'activity_spec.activities.metrics')
+          checkKeys(a?.metric_keys, 'activity_spec.activities.metric_keys')
+        }
+      }
+      if (spec.actions !== undefined) {
+        if (!Array.isArray(spec.actions) || spec.actions.length > 64) errors.push('manifest.json activity_spec.actions 必须为 ≤ 64 项数组')
+        else for (const a of spec.actions) {
+          const k = typeof a?.kind === 'string' ? a.kind.trim() : ''
+          if (!ACTIVITY_KIND_RE.test(k) || actionKinds.has(k)) errors.push(\`manifest.json activity_spec.actions kind 非法或重复: \${k}\`)
+          else actionKinds.add(k)
+          const l = typeof a?.label === 'string' ? a.label.trim() : ''
+          if (!l || [...l].length > 40) errors.push(\`manifest.json activity_spec.actions label 长度非法: \${k}\`)
+          if (a?.activity_kind !== undefined) {
+            const pk = typeof a.activity_kind === 'string' ? a.activity_kind.trim() : ''
+            if (!ACTIVITY_KIND_RE.test(pk) || (actKinds.size > 0 && !actKinds.has(pk))) errors.push(\`manifest.json activity_spec.actions activity_kind 无效: \${String(a.activity_kind)}\`)
+          }
+          checkKeys(a?.metrics, 'activity_spec.actions.metrics')
+          checkKeys(a?.metric_keys, 'activity_spec.actions.metric_keys')
+        }
+      }
+      if (spec.metric_agg !== undefined && spec.metric_agg && typeof spec.metric_agg === 'object' && !Array.isArray(spec.metric_agg)) {
+        for (const [k, mode] of Object.entries(spec.metric_agg)) {
+          if (!ACTIVITY_METRIC_KEY_RE.test(k.trim()) || isForbiddenMetricKey(k.trim())) errors.push(\`manifest.json activity_spec.metric_agg 禁止或非法键: \${k}\`)
+          if (!ACTIVITY_METRIC_AGG_MODES.has(mode)) errors.push(\`manifest.json activity_spec.metric_agg 聚合模式非法: \${k}=\${String(mode)}\`)
+        }
+      }
+      if (spec.mode === 'semantic') {
+        const allKinds = [...actKinds, ...actionKinds]
+        if (allKinds.length === 0) errors.push('manifest.json activity_spec.mode="semantic" 至少需声明 1 个 activities 或 actions')
+        const combinedJs = nonCommentJsChunks.join('\\n')
+        if (!new RegExp(\`\\\\bmp(?:\${dot})activity(?:\${dot})(?:begin|emit|end)\\\\b|['"]mp\\\\.activity\\\\.(?:begin|emit|end)['"]\`).test(combinedJs)) {
+          errors.push('manifest.json 声明了 activity_spec.mode="semantic"，但未检测到非注释 mp.activity.* 调用')
+        } else if (allKinds.length > 0) {
+          const literals = extractStringLiterals(combinedJs)
+          if (!allKinds.some((k) => literals.has(k))) {
+            errors.push(\`非注释 JS 中未引用任何 activity_spec 声明的语义类型: \${allKinds.join(', ')}\`)
+          }
+        }
+      }
     }
   }
   for (const used of detected) {

@@ -110,6 +110,9 @@ export class MockMiniAppBridge {
   private notificationRules = new Map<string, MiniAppNotificationRule>()
   private notifications: MiniAppNotificationRecord[] = []
   private notificationPromptDismissedInSession = false
+  private activityPaused = false
+  private activitySeqCounter = 0
+  private activities = new Map<string, { activityId: string; kind: string; lastSeq: number; totalActions: number; ended: boolean }>()
   private storedSchemaVersion: number
   private readonly targetSchemaVersion: number
 
@@ -199,6 +202,70 @@ export class MockMiniAppBridge {
     this.storedSchemaVersion = version
   }
 
+  public setActivityPaused(paused: boolean): void {
+    this.activityPaused = paused
+  }
+
+  private handleActivity(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    const granted = this.granted.has('activity:write')
+    if (method === 'mp.activity.capabilities') {
+      return this.ok(id, method, { supported: true, version: 2, granted, paused: this.activityPaused })
+    }
+    if (!granted) {
+      return this.ok(id, method, {
+        ok: false,
+        ...(method === 'mp.activity.end' ? { activity_id: String(params.activity_id ?? '') } : {}),
+        queued: false,
+        granted: false,
+        reason: 'permission_denied',
+      })
+    }
+    if (this.activityPaused) {
+      return this.ok(id, method, {
+        ok: false,
+        ...(method === 'mp.activity.end' ? { activity_id: String(params.activity_id ?? '') } : {}),
+        queued: false,
+        granted: true,
+        reason: 'policy_paused',
+      })
+    }
+    if (method === 'mp.activity.begin') {
+      const kind = typeof params.kind === 'string' ? params.kind.trim().toLowerCase() : ''
+      if (!kind) return this.ok(id, method, { ok: false, queued: false, granted: true, reason: 'invalid_kind' })
+      this.activitySeqCounter += 1
+      const activityId = `act_mock_${this.activitySeqCounter}`
+      this.activities.set(activityId, { activityId, kind, lastSeq: 0, totalActions: 0, ended: false })
+      return this.ok(id, method, { ok: true, activity_id: activityId, queued: true, granted: true })
+    }
+    if (method === 'mp.activity.emit') {
+      const kind = typeof params.kind === 'string' ? params.kind.trim().toLowerCase() : ''
+      if (!kind) return this.ok(id, method, { ok: false, queued: false, granted: true, reason: 'invalid_kind' })
+      const requestedId = typeof params.activity_id === 'string' ? params.activity_id.trim() : ''
+      let rec = requestedId ? this.activities.get(requestedId) : [...this.activities.values()].reverse().find((a) => !a.ended)
+      if (requestedId && (!rec || rec.ended)) {
+        return this.ok(id, method, { ok: false, queued: false, granted: true, reason: 'unknown_activity' })
+      }
+      if (!rec) {
+        this.activitySeqCounter += 1
+        const activityId = `act_mock_${this.activitySeqCounter}`
+        rec = { activityId, kind, lastSeq: 0, totalActions: 0, ended: false }
+        this.activities.set(activityId, rec)
+      }
+      rec.lastSeq += 1
+      rec.totalActions += 1
+      return this.ok(id, method, { ok: true, queued: true, seq: rec.lastSeq, granted: true })
+    }
+    if (method === 'mp.activity.end') {
+      const activityId = typeof params.activity_id === 'string' ? params.activity_id.trim() : ''
+      const rec = this.activities.get(activityId)
+      if (!rec) return this.ok(id, method, { ok: false, activity_id: activityId, queued: false, granted: true, reason: 'unknown_activity' })
+      if (rec.ended) return this.ok(id, method, { ok: true, activity_id: activityId, queued: false, total_actions: rec.totalActions, granted: true, reason: 'already_ended' })
+      rec.ended = true
+      return this.ok(id, method, { ok: true, activity_id: activityId, queued: true, total_actions: rec.totalActions, granted: true })
+    }
+    return this.err(id, method, 'method_not_found', `Unsupported activity method: ${method}`)
+  }
+
   public receive(req: MiniAppBridgeRequestEnvelope): MiniAppBridgeResponseEnvelope {
     if (req.v !== 1 || req.source !== 'web') {
       return this.err(req.id ?? '', req.method ?? '', 'invalid_request', 'Invalid bridge envelope')
@@ -246,6 +313,9 @@ export class MockMiniAppBridge {
     }
     if (method.startsWith('mp.notification.')) {
       return this.handleNotification(id, method, params)
+    }
+    if (method.startsWith('mp.activity.')) {
+      return this.handleActivity(id, method, params)
     }
     if (method === 'mp.ai.complete') {
       return this.err(id, method, 'bridge_unsupported', 'mp.ai.complete opens in P2')

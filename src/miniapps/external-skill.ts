@@ -48,7 +48,7 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
      - 图纸/地图整页捏合缩放：\`"allow_zoom": true\`。
    - **推荐消费级体验习惯（非硬阻断，按产品形态选用）**：顶栏由宿主托管（\`mp.ui.setTitle\`，避免双顶栏）；竖屏 \`375–430px\` 无横向溢出；触控热区 ≥ \`44px\`；输入框 \`font-size >= 16px\`；底部弹层打开时锁背景滚动；打卡/开关/操作成功可用 \`window.mp?.device?.haptic?.({ style: 'light' | 'success' })\`（免权限，桌面端安全降级）提升原生手感；避免在首页堆砌“测试/手动同步”等工程调试按钮。
 
-## 2. \`window.mp\` 核心能力速查（22 项合法权限 Scope）
+## 2. \`window.mp\` 核心能力速查（25 项合法权限 Scope）
 
 | 能力域 | 权限 Scope | 常用方法 | 关键边界 |
 | :--- | :--- | :--- | :--- |
@@ -63,6 +63,15 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 | **受控托管 AI** | \`ai:complete\` / \`ai:embed\` / \`ai:multimodal\` / \`ai:media_gen\` | \`mp.ai.complete({ slot, prompt, attachments })\` / \`mp.ai.embed\` / \`mp.ai.media.*\` | \`slot: "multimodal.understand"\` 或带非空 \`attachments\` 需声明 \`ai:multimodal\`；\`ai:embed\`/\`multimodal\`/\`media_gen\` 须 \`default_range: "all"\` |
 | **后台分析管线** | \`pipeline:run\` | \`mp.pipeline.list / trigger / cancel / getStatus\` | 须 \`format_version: 2\`，且与 \`storage:private\` 一同声明（\`default_range: "all"\`） |
 | **可选通知与定时提醒** | \`notification:send\` | \`mp.notification.getPermissionStatus / requestPermission / send / schedule.*\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；启动先查状态，拒绝不得阻塞核心功能 |
+| **多人房间与实时信道（一期 + 二期）** | \`room:session\` / \`room:state\` | \`mp.room.getContext / createOpenRoom / shareCurrentRoom / claimSeat / state.* / realtime.*\` | \`default_range: "room"\`；\`room.realtime: true\` 启用 WS+SSE 双模实时帧中继；仅允许与 \`storage:private\` / \`ai:complete\` / \`activity:write\` 共存 |
+| **应用内活动足迹（默认推荐）** | \`activity:write\` | \`mp.activity.capabilities / begin / emit / end\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；配合 \`manifest.json#activity_spec\` 使用；仅写本人命名空间、零读取权、未授权静默降级不阻断主流程 |
+
+### 默认接入应用内活动足迹（\`activity:write\` + \`activity_spec\`）
+
+为了让你开发的小程序能自动把真实业务结果与关键操作步骤沉淀到用户私密「个人行为账本」（仅本人与私密 Arko 可见），建议所有互动类小程序默认完成 3 步接入：
+1. **声明可选权限**：在 \`manifest.json#permissions\` 添加 \`{ "scope": "activity:write", "required": false, "default_range": "all", "reason": "..." }\`（首次授权页默认勾选、用户随时可关；多人房间仅记录本人动作，严禁采集对手昵称或私有数据）。
+2. **声明 \`activity_spec\`**：在 \`manifest.json\` 中增加 \`activity_spec: { "spec_version": 1, "mode": "semantic", "activities": [{ "kind": "...", "label": "..." }], "actions": [{ "kind": "...", "label": "...", "activity_kind": "..." }] }\`（严禁出现 \`password\` / \`token\` / \`secret\` / \`api_key\` 等敏感指标键）。
+3. **在真实业务节点调用 \`mp?.activity\`**：先 \`begin({ kind, summary })\` → 关键步骤 \`emit({ activity_id, action_key?, kind, summary, metrics })\` → 结束 \`end({ activity_id, status, duration_ms?, metrics })\`；始终做好 \`if (mp && mp.activity)\` 特性检测与 \`try/catch\`，兼容旧宿主及用户关闭权限场景。\`verify\` 会静态核验非注释代码确实调用了 \`mp.activity.*\` 并引用了已声明的语义类型。
 
 ## 3. 标准开发与发布工作流
 
@@ -74,10 +83,13 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
    # 或零构建纯静态工程：--template zero-build
    \`\`\`
 2. **编写与构建**：完善源码后执行构建产出静态目录（含 \`manifest.json\`、\`index.html\`、\`icon.png\`、\`assets/*\`）。
-3. **本地静态体检与自愈（必跑直至 \`ok: true\`）**：
+3. **本地全维度自动体检与自愈（必跑直至 \`ok: true\` 且零竖屏横溢）**：
    \`\`\`bash
+   npx @senguoyun/jotmo-miniapp audit ./my-miniapp/dist --fix --json
+   # 纯离线/无浏览器环境可加 --static-only，或先跑快速静态核验：
    npx @senguoyun/jotmo-miniapp verify ./my-miniapp/dist --fix --json
    \`\`\`
+   - 覆盖 8 大体检域（原生手感/横溢/深浅色对比度、Phase 2 原生 UI 老宿主兼容、行为账本、对话挂载协同权限与搜索索引、多人实时房间权威席/旁观护栏、可选通知手势触发、禁 \`localStorage\` 持久化、AI 预算降级与 2.5s 白屏探针）；体验建议可通过 \`display\` 逃生舱或 \`/* arkme-audit-ignore: code */\` 显式豁免，绝不卡死高级自定义作品。
 4. **打包与私有发布（二选一）**：
    - **方式 1（已接即我 MCP \`https://openapi.jotmo.cc/mcp\`）**：
      1. 跑 \`npx @senguoyun/jotmo-miniapp pack ./my-miniapp/dist --json\` 取得 \`zip_path\`、\`artifact_size\`、\`artifact_sha256\`、\`manifest_sha256\`；

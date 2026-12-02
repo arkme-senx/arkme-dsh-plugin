@@ -2646,6 +2646,7 @@ export interface ArkmeContentBlock {
   imageDimensions?: { width: number; height: number }
   inlinePhotoPreview?: string
   thumbnailRef?: string
+  videoVariants?: { h264Url?: string; hevcUrl?: string; posterUrl?: string }
   attachmentUid?: string
   attachmentState?: 'pending' | 'failed'
   uploadProgress?: import('./file-transfer-contract.js').ArkmeFileProgress
@@ -2659,6 +2660,7 @@ export interface ArkmeUploadedAsset {
   mimeType: string
   size: number
   fileKind: 1 | 2 | 3 | 4
+  durationSec?: number
 }
 
 /** Explicit background-audio role. Ordinary `audio/*` assets never acquire this role implicitly. */

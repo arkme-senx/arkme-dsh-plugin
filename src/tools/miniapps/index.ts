@@ -17,6 +17,8 @@ import {
   ARKME_MINIAPP_FORMAT,
   MiniAppPublishClient,
   applyDeterministicManifestFixes,
+  applyMobileViewportFixes,
+  auditMiniAppDirectory,
   verifyMiniAppDirectory,
   writeMiniAppTemplateProject,
   type ArkmeDesktopMiniAppRuntime,
@@ -31,6 +33,7 @@ export const ARKME_MINIAPP_AUTHORING_PROMPT = [
   'When the user asks to create, edit, customize ("改一改"), validate, or publish a Jiwo/Arkme mobile MiniApp (即我小程序), use the dedicated `arkme_miniapp_*` tools rather than the desktop Cordis extension tools:',
   '- `arkme_miniapp_scaffold`: create a buildable MiniApp template project inside the current workspace (relative `project_dir`). You may also author a zero-build static bundle directory directly containing `manifest.json`, `index.html`, `icon.png`, and local `./assets/*` files.',
   '- `arkme_miniapp_verify`: statically validate a built bundle directory (`manifest.json`, zero external URLs, no inline scripts, icon, size limits). Set `auto_fix_manifest=true` to apply safe deterministic manifest fixes.',
+  '- `arkme_miniapp_audit`: run the full 8-domain MiniApp Health Audit (static checks across native UX, UI Kit/old-host compat, activity ledger, conversation mount, realtime room, notification guardrails, non-persistent storage, AI budget + real headless dual-viewport 375/390 × light/dark browser runtime probes for white-screen, exact horizontal overflow selectors, dark-mode contrast, touch targets, pull-to-refresh stop, and localStorage/auto-prompt traps). Always run `arkme_miniapp_audit` before publishing and iterate on reported errors/warnings until clean!',
   '- `arkme_miniapp_preview`: launch a live built-in Desktop experience session for either a local built bundle directory (`dist_dir`) or a published/draft cloud MiniApp (`extension_id`, plus optional `version` to preview a specific draft version). NEVER start an ad-hoc HTTP server or mock data.json snapshot when the user asks to preview on Desktop — ALWAYS call `arkme_miniapp_preview` (or `arkme_miniapp_publish`) and guide the user to **桌面端「市集 → 我的」→ 顶部「立即体验」或卡片上的「体验」按钮**.',
   '- `arkme_miniapp_list_mine`: list the signed-in user\'s existing MiniApps (`artifact_kind="arkme-miniapp"`) to obtain the exact `extension_id` (`mp-...`) when publishing an update.',
   '- `arkme_miniapp_detail`: fetch Stage 3 metadata for a MiniApp (visibility, creator, upstream `derived_from`, derivatives/installers counts, and owner-only `origin_context` / `latest_draft_version`).',
@@ -212,6 +215,65 @@ export function registerArkmeMiniAppTools(
         detected_scopes: report.stats.detectedScopes,
         errors: report.errors,
         warnings: report.warnings,
+      }, null, 2)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'arkme_miniapp_audit',
+    description: 'Run the full 8-domain Jiwo/Arkme MiniApp Health Audit (static protocol/UX/platform-capability checks + headless dual-viewport 375x667 & 390x844 light/dark runtime checks for white-screen, exact horizontal overflow DOM selectors, contrast, touch targets, pull-to-refresh, localStorage writes, and notification auto-prompts). Returns health score (0-100), categorized issues, capability upgrade hints, and a structured repair prompt.',
+    parameters: {
+      dist_dir: { type: 'string', required: true, description: 'Relative path inside the current workspace to the built MiniApp bundle directory.' },
+      auto_fix: { type: 'boolean', description: 'When true, applies safe deterministic manifest and viewport meta fixes before auditing.' },
+      static_only: { type: 'boolean', description: 'When true, skips headless browser rendering and runs only the 8-domain static audit.' },
+      settle_ms: { type: 'number', description: 'Optional initial settle delay in ms (150..5000, default 500; blank screens are always confirmed up to 2500ms).' },
+      ignore_codes: { type: 'array', items: { type: 'string' }, description: 'Optional list of non-error warning/info rule codes to suppress for this audit run.' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const workspace = requireAgentWorkspace(exec as { agent?: Agent })
+      const targetDir = resolveWorkspaceMiniAppDir(workspace, args.dist_dir, { mustExist: true })
+      let appliedFixes: string[] = []
+      if (args.auto_fix === true) {
+        const pre = verifyMiniAppDirectory(targetDir)
+        const manifestPath = path.join(targetDir, 'manifest.json')
+        appliedFixes = [
+          ...(existsSync(manifestPath) ? applyDeterministicManifestFixes(manifestPath, pre) : []),
+          ...applyMobileViewportFixes(targetDir, pre),
+        ]
+      }
+      const ignoreCodes = Array.isArray(args.ignore_codes)
+        ? args.ignore_codes.filter((c): c is string => typeof c === 'string' && c.trim() !== '').map((c) => c.trim())
+        : undefined
+      const settleMs = typeof args.settle_ms === 'number' && Number.isFinite(args.settle_ms) ? args.settle_ms : undefined
+      const report = await auditMiniAppDirectory(targetDir, {
+        staticOnly: args.static_only === true,
+        ...(settleMs !== undefined ? { settleMs } : {}),
+        ...(ignoreCodes ? { ignoreCodes } : {}),
+      })
+      return JSON.stringify({
+        ok: report.ok,
+        score: report.score,
+        dist_dir: path.relative(workspace, targetDir),
+        applied_fixes: appliedFixes,
+        summary: report.summary,
+        errors: report.errors,
+        warnings: report.warnings,
+        infos: report.infos,
+        suppressed_codes: report.suppressedCodes,
+        capability_hints: report.capabilityHints,
+        runtime_status: report.runtime.status,
+        ...(report.runtime.skippedReason ? { runtime_skipped_reason: report.runtime.skippedReason } : {}),
+        runtime_passes: report.runtime.passes.map((p) => ({
+          viewport: p.viewport,
+          theme: p.theme,
+          white_screen: p.snapshot.whiteScreen,
+          horizontal_overflow_px: p.snapshot.horizontalOverflowPx,
+          overflow_nodes: p.snapshot.overflowNodes,
+          low_contrast_count: p.snapshot.lowContrastNodes.length,
+          small_touch_targets: p.snapshot.smallTouchTargets.length,
+        })),
+        repair_prompt: report.repairPrompt,
       }, null, 2)
     },
   }))

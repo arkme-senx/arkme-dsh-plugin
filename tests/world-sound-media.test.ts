@@ -13,7 +13,7 @@ it('opens only the exact World sound proxy and preserves range, MIME and account
   const result = await media.fetchMedia(ref, 'bytes=0-9', controller.signal)
   expect(result.response.status).toBe(206)
   expect(result.response.headers.get('content-type')).toBe('audio/mp4')
-  expect(fetchImpl).toHaveBeenCalledWith(new URL(url), { headers: { Range: 'bytes=0-9' }, redirect: 'error', signal: controller.signal })
+  expect(fetchImpl).toHaveBeenCalledWith(new URL(url), { headers: { Range: 'bytes=0-9' }, redirect: 'manual', signal: controller.signal })
   for (const bad of [url.replace('world.jotmo.cc', 'evil.test'), url.replace('kind=sound', 'kind=voice'), `${url}&index=1`, url.replace('index=0', 'index=150'), url.replace('https:', 'http:')]) {
     expect(() => media.issueWorldSoundMediaRef(7, bad, { recordUID: uid, index: 0 })).toThrow()
   }

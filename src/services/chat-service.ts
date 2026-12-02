@@ -170,6 +170,7 @@ export function arkmeRichContentPayload(
       render_role: 1,
       sort_order: index,
       file_name: asset.fileName,
+      ...(asset.durationSec && Number.isFinite(asset.durationSec) && asset.durationSec > 0 ? { duration_sec: Math.round(asset.durationSec) } : {}),
     })),
     ...arkmeBackgroundSoundContent(backgroundSound, assets.length).refs,
   ]
@@ -5864,6 +5865,7 @@ nextPublic = next
           ...listValue(contentPayload?.media_refs).map(objectValue).map(ref => ({ ...ref, sort_order: order.get(stringValue(ref.file_asset_uid)) ?? numberValue(ref.sort_order) })),
           ...pending.map(file => ({ file_asset_uid: '', file_name: file.fileName, content_file_role: file.backgroundSound ? 4 : 1,
             ...(file.backgroundSound ? { binding_type: 4 } : {}), render_role: 1, sort_order: file.sortOrder,
+            ...(file.durationSec && Number.isFinite(file.durationSec) && file.durationSec > 0 ? { duration_sec: Math.round(file.durationSec) } : {}),
             upload: { attachment_uid: file.attachmentUid, generation: file.generation, state: 'pending', kind: file.fileKind, size: file.size,
               ...(file.fileKind === 1 && file.imageDimensions && file.imageDimensions.width <= 65535 && file.imageDimensions.height <= 65535
                 ? { width: file.imageDimensions.width, height: file.imageDimensions.height, ...(file.inlinePhotoPreview ? { inline_preview: file.inlinePhotoPreview } : {}) }

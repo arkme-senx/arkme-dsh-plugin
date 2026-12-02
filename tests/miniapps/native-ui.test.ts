@@ -91,7 +91,7 @@ it('fixes actual viewport tags while preserving comments and replacing conflicti
   writeFileSync(p,original.replace('viewport-fit=cover','viewport-fit=contain'))
   applyMobileViewportFixes(root,verifyMiniAppDirectory(root));expect(readFileSync(p,'utf8')).not.toContain('viewport-fit=contain')
   const manifest=JSON.parse(readFileSync(path.join(root,'manifest.json'),'utf8'));manifest.display={pull_to_refresh:true,immersive:true};writeFileSync(path.join(root,'manifest.json'),JSON.stringify(manifest))
-  writeFileSync(path.join(root,'assets/app.js'),'window.confirm("继续？");')
+  writeFileSync(path.join(root,'assets/app.js'),readFileSync(path.join(root,'assets/app.js'),'utf8')+'\nwindow.confirm("继续？");')
   const report=verifyMiniAppDirectory(root);expect(report.ok).toBe(true)
   expect(report.warnings.map(v=>v.code)).toEqual(expect.arrayContaining(['mobile_pull_refresh_ignored','mobile_native_dialog_recommended']))
  }finally{rmSync(root,{recursive:true,force:true})}

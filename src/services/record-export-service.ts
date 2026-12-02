@@ -31,8 +31,8 @@ function mediaUrl(environment: string, raw: unknown): URL {
   let url: URL
   try { url = new URL(text(raw)) } catch { throw invalid() }
   const hosts = environment === 'prod'
-    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'jotmo-useraudio.oss-cn-hangzhou.aliyuncs.com']
-    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-useraudio-test.oss-cn-hangzhou.aliyuncs.com']
+    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'jotmo-useraudio.oss-cn-hangzhou.aliyuncs.com', 'media.jotmo.cc']
+    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-useraudio-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-media.senguo.me']
   if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash || !hosts.includes(url.hostname)) throw invalid()
   return url
 }

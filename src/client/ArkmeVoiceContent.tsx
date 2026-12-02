@@ -201,11 +201,18 @@ function VoiceContent({ src = '', playlist, durationSeconds, resolveSrc, visuali
     } }
     leaseRef.current = lease
     activeVoice = lease
+    const retryingAfterError = status === 'error'
     let url = sources[sourceIndex.current] ?? resolvedSrc
-    if (url === '') {
+    if (url === '' || (retryingAfterError && resolveSrc !== undefined)) {
       pendingPlay.current = true
       setStatus('loading')
-      try { url = await resolveSrc?.(controller.signal) ?? '' } catch {
+      try {
+        const refreshed = await resolveSrc?.(controller.signal) ?? ''
+        if (refreshed !== '') {
+          url = refreshed
+          if (mounted.current) setResolvedSrc(refreshed)
+        }
+      } catch {
         if (leaseRef.current === lease && !controller.signal.aborted) fail()
         return
       }
@@ -247,7 +254,7 @@ function VoiceContent({ src = '', playlist, durationSeconds, resolveSrc, visuali
     {/* The keyed instance owns its initial src. Lazy resolution sets audio.src
         once in toggle; mirroring it here reloads media and aborts the first play. */}
     <audio
-      ref={audioRef} src={initialSrc || undefined} preload="metadata" style={{ display: 'none' }}
+      ref={audioRef} src={initialSrc || undefined} preload="none" style={{ display: 'none' }}
       onLoadedMetadata={event => { setMetadataDuration(event.currentTarget.duration) }}
       onDurationChange={event => { setMetadataDuration(event.currentTarget.duration) }}
       onTimeUpdate={event => { setPosition(completedSeconds.current + event.currentTarget.currentTime) }}
