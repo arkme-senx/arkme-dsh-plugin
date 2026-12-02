@@ -29,9 +29,9 @@ export function decodeThoughtNotification(line: string, stream: 'notify' | 'glob
       && [1, 2, 3, 4, 5].includes(payload.scene as number) && [1, 2, 3, 4].includes(payload.status as number)
       && Number.isSafeInteger(payload.generation) && (payload.generation as number) > 0)
       return { chat: { session: uid(payload.chat_session_uid), relation: uid(payload.rel_uid), clear: payload.status === 4 } }
-    if (row.biz_type === 10 && uid(payload.root_uid) && (payload.status === 'ready' || payload.status === 'failed')) {
+    if (row.biz_type === 10 && uid(payload.root_record_uid) && (payload.status === 'ready' || payload.status === 'failed')) {
       const chatSessionUid = uid(payload.chat_session_uid)
-      return { reply: { rootUid: uid(payload.root_uid), ...(chatSessionUid ? { chatSessionUid } : {}) } }
+      return { reply: { rootUid: uid(payload.root_record_uid), ...(chatSessionUid ? { chatSessionUid } : {}) } }
     }
     return undefined
   }

@@ -19,7 +19,7 @@
 
 - **气泡底部统一入口**：用户发出的私聊（`scene=5`）与群聊（`scene=4`）消息，在 `status === 'ready'` 时于自己气泡底部静默展示 `✨ Arko有想法 · 仅你可见 ›`（`ArkoThoughtEntryButton`）。
 - **无退化详情续聊**：点击 `scene=4` / `scene=5` 入口统一进入标准消息详情抽屉（`RecordThoughtContent`），点击 Arko 气泡即可通过 `replyTargetRef` + `privateThoughtReply: true` 发起私密多轮追问（仅自己可见）。
-- **详情续聊实时唤醒（B3）**：`ThoughtRealtimeService` 解码 `/api/v1/ainotify/sse/ai` 的 `biz_type === 10`（`root_uid` + 可选 `chat_session_uid` + 终态 `ready/failed`），发出 `thoughtReplyRootUid` 失效事件；`useThoughtContinuations` 订阅后立即刷新（仍保留 3s 兜底轮询），同时 `RecordThoughtStore` 忽略纯续聊事件避免无效列表重查。
+- **详情续聊实时唤醒（B3）**：`ThoughtRealtimeService` 解码 `/api/v1/ainotify/sse/ai` 的 `biz_type === 10`（`root_record_uid` + 可选 `chat_session_uid` + 终态 `ready/failed`），发出 `thoughtReplyRootUid` 失效事件；`useThoughtContinuations` 订阅后立即刷新（仍保留 3s 兜底轮询），同时 `RecordThoughtStore` 忽略纯续聊事件避免无效列表重查。
 - **Phase 3 朗读元数据透传**：`ArkmeRecordThought` 与 `record-thought-service` / `chat-thought-service` 透传可选 `speechMood`（`speech_mood`）与 `speechLead`（`speech_lead`），为耳机自动朗读模式预留。
 - **文案统一**：自动设置与积分消费统一由 `阿森有想法` / `聊天中的建议` 更新为 `Arko 有想法` / `聊天里的想法`。
 
