@@ -859,6 +859,7 @@ export class ArkmeService {
   async exploreDetail(ref: string, cursor?: string, signal?: AbortSignal, part?: import('./explore-contract.js').ExploreDetailPart) { return this.explore.detail(ref, cursor, signal, part) }
   async exploreEnrich(refs: unknown, signal?: AbortSignal) { return this.explore.enrich(refs, signal) }
   async exploreMutate(input: ExploreMutation, signal?: AbortSignal) { return this.explore.mutate(input, signal) }
+  async exploreRecordEntities(recordUid: string, signal?: AbortSignal) { return this.explore.recordEntities(recordUid, signal) }
   async relationPage(query: Omit<ExploreQuery,'module'>, signal?: AbortSignal) { return this.explore.relationPage(query,signal) }
   async relationRecords(query: {ref:string;cursor?:string}, signal?: AbortSignal) { return this.explore.relationRecordsPage(query.ref,query.cursor,signal) }
   async peopleIdentities(action: unknown, params: Record<string, unknown>, signal?: AbortSignal) { return this.people.identityAction(action, params, signal) }

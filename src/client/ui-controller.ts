@@ -1,7 +1,7 @@
 import type { TeamChannel, TeamConversation } from '../team-app-contract.js'
 import { ARKME_DSH_INPUT_TOPIC_KIND, isArkmeDSHInputTopic } from '../topic-policy.js'
 import type { TeamWorldTarget } from '../team-world-contract.js'
-import type { ExploreModule } from '../explore-contract.js'
+import type { ExploreItem, ExploreModule } from '../explore-contract.js'
 import type { TeamMessageIntent } from './team-messaging-events.js'
 import type { ArkmeRecordingSearchIdentity, ArkmeRecordingTarget, ArkmeArkoDelegationOrigin } from '../types.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
@@ -83,6 +83,7 @@ export interface ArkmeUiState {
   statisticsMonth?: string
   calendarInitialDate?: string
   exploreModule?: ExploreModule
+  exploreTarget?: { revision: number; module: ExploreModule; item: ExploreItem }
   codexTarget?: CodexConversationTarget
   productMode?: 'conversations' | 'contacts'
   selectedSource?: ArkmeSourceItem
@@ -204,6 +205,7 @@ export class ArkmeUiController {
   private conversationTargetRevision = 0
   private notificationActivationRevision = 0
   private searchTargetRevision = 0
+  private exploreTargetRevision = 0
   private recordingTargetRevision = 0
   private extensionMarketplaceIntentRevision = 0
   private arkoPrefillRevision = 0
@@ -450,8 +452,25 @@ export class ArkmeUiController {
 
   showExplore(module: ExploreModule): void {
     this.leaveContacts()
-    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, exploreTarget: _exploreTarget, ...rest } = this.state
     this.publish({ ...rest, mode: 'explore', exploreModule: module })
+  }
+
+  showExploreEntity(item: ExploreItem): void {
+    this.leaveContacts()
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'explore',
+      exploreModule: 'relations',
+      exploreTarget: { revision: ++this.exploreTargetRevision, module: 'relations', item },
+    })
+  }
+
+  consumeExploreTarget(revision: number): void {
+    if (this.state.exploreTarget?.revision !== revision) return
+    const { exploreTarget: _exploreTarget, ...rest } = this.state
+    this.publish(rest)
   }
 
   showRecordingTarget(dateStamp: number, startAtMillis: number, segment?: ArkmeRecordingSearchIdentity, window?: import('../types.js').ArkmeRecordingWindow, transcriptSearchQuery?: string): void {

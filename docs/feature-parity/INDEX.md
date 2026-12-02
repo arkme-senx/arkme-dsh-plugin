@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v33
+# 跨端功能契约与避坑索引 v34
 
-> 最新编辑时间：2026-12-01 20:04 (UTC-08:00)
+> 最新编辑时间：2026-12-01 21:17 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| 全局唯一实体中枢与消息详情页行内虚线（Canonical Entity Hub Phase 3.1） | 🔵 本地实现与自测中（`feat/c20261201-entity-p3-inline-highlights`） | v1 | [canonical-entity-hub.md](./canonical-entity-hub.md) | `src/explore-contract.ts`, `src/services/explore-service.ts`, `src/client/entity-highlight-matcher.ts`, `src/client/ArkmeRichText.tsx`, `src/client/RecordEntityPopover.tsx`, `src/client/ArkmeNoteDetails.tsx`, `src/client/explore/ExploreSurface.tsx` | 2026-12-01 21:17 |
 | 桌面端 Arko 统一市集（已上架/我的作品 5 分类、AI 音乐轻播放、4 类上架回流与老 DSH 插件强隔离） | 🧪 本地实现、实屏验收与交叉评审修复就绪，待合入 dev | v2 | [unified-market-desktop.md](./unified-market-desktop.md) | `src/music-work-contract.ts`, `src/services/music-work-service.ts`, `src/client/unified-market-model.ts`, `src/client/ArkmeUnifiedMarketPage.tsx`, `src/client/ArkmeUnifiedMarketCards.tsx`, `src/client/ArkmeUnifiedMarketMusicBar.tsx`, `src/client/ArkmeMarketplace.tsx` | 2026-12-01 20:04 |
 | 快记主题内单条快记归档（主题右键归档、已归档双栏分组与单主题只读抽屉恢复） | 本地实现，待合入 dev | v1 | [quicknote-single-record-archive.md](./quicknote-single-record-archive.md) | `src/archive-contract.ts`, `src/services/archive-service.ts`, `src/client/record-archive-store.ts`, `src/client/ArkmeArchivedRecords.tsx`, `src/client/ArkmeArchive.tsx`, `src/client/ArkmeSidebar.tsx` | 2026-12-01 18:30 |
 | 外部高能力 Agent 制作即我小程序 CLI/SDK、原生体感基线与标准 Skill（`@senguoyun/jotmo-miniapp`） | 🟢 已合入 `dev` · 配套后端发版中 | v3 | [external-agent-miniapp-open-platform.md](./external-agent-miniapp-open-platform.md) | `src/miniapps/cli.ts`, `src/miniapps/openapi-client.ts`, `src/miniapps/external-skill.ts`, `src/miniapps/arko-skill.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/validator.ts`, `src/miniapps/publisher.ts`, `.github/workflows/publish-miniapp-cli.yml` | 2026-11-27 22:15 |

@@ -4785,7 +4785,7 @@ export type ArkmePluginOperation =
   | 'explore.settings' | 'explore.settings.save'
   | 'relations.list' | 'relations.records'
   | 'people.list' | 'people.open-chat' | 'people.identities'
-  | 'explore.list' | 'explore.detail' | 'explore.enrich' | 'explore.mutate' | 'explore.source'
+  | 'explore.list' | 'explore.detail' | 'explore.enrich' | 'explore.mutate' | 'explore.source' | 'explore.record-entities'
   | 'recordings.entities.start'
   | 'recordings.entities'
   | 'recordings.entities.occurrences'

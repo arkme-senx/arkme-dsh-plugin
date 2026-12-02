@@ -1,4 +1,7 @@
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { formatArkmeDateTime } from '../display-time-zone.js'
+import { EntityGovernanceEditorForm } from '../RecordEntityPopover.js'
+import { readShowCandidateEntityUnderlines, setShowCandidateEntityUnderlines, subscribeShowCandidateEntityUnderlines } from '../entity-highlight-matcher.js'
 import { PeopleSurface } from './PeopleSurface.js'
 import { ArkmeAutomaticAiSettings } from '../ArkmeAutomaticAiSettings.js'
 import { ExploreSettingsDialog } from './ExploreSettingsDialog.js'
@@ -52,6 +55,9 @@ export function ExploreSurface({module,accountScope}:{module:ExploreModule;accou
   const [settings,setSettings]=useState(false),[capabilities,setCapabilities]=useState(false)
   const managedAnalysis=module==='profile'||module==='goals'
   const [actionMenu,setActionMenu]=useState(false),[mutation,setMutation]=useState<{action:ExploreAction;ref:string}>(),[notice,setNotice]=useState('')
+  const [pinBusy,setPinBusy]=useState(false)
+  const uiState=useSyncExternalStore(arkmeUi.subscribe,arkmeUi.getSnapshot,arkmeUi.getSnapshot)
+  const showCandidateUnderlines=useSyncExternalStore(subscribeShowCandidateEntityUnderlines,readShowCandidateEntityUnderlines,()=>false)
   const [source,setSource]=useState<ExploreSource>(),[sourcePending,setSourcePending]=useState(''),[sourceError,setSourceError]=useState(''),[original,setOriginal]=useState(false)
   const pageRequest=useRef<AbortController>(),sourceRequest=useRef<AbortController>()
   const enrichmentRequests=useRef(new Set<AbortController>())
@@ -139,6 +145,15 @@ export function ExploreSurface({module,accountScope}:{module:ExploreModule;accou
     },15000)
     return()=>{clearInterval(timer);controller.abort()}
   },[page?.progress?.active,module,filter,query,loading])
+  useEffect(()=>{
+    const target=uiState.exploreTarget
+    if(!target||target.module!==module)return
+    if(module==='relations')setPeopleOpen(false)
+    position.current.detailTop=0
+    setSelected(target.item)
+    setActionMenu(false)
+    arkmeUi.consumeExploreTarget(target.revision)
+  },[uiState.exploreTarget,module])
   useEffect(()=>{sourceRequest.current?.abort();setSourcePending('');setSource(undefined);setSourceError('')},[selected?.key])
   useEffect(()=>{
     if(!selected||!detail?.nextCursor||detailLoading||detailError||!detailSentinel.current)return
@@ -158,7 +173,7 @@ export function ExploreSurface({module,accountScope}:{module:ExploreModule;accou
   return <section className="arkme-explore" aria-label={tr(EXPLORE_LABELS[module])}>
     <header className="explore-header"><Icon size={25}/><span className="explore-muted">{tr('探索')} /</span><h2><select aria-label={tr('切换探索板块')} value={module} onChange={e=>e.target.value==='location'?arkmeUi.openLocation():e.target.value==='world'?arkmeUi.showWorld():arkmeUi.showExplore(e.target.value as ExploreModule)}>{[...EXPLORE_MODULES,'location' as const,'world' as const].map(m=><option value={m} key={m}>{tr(m==='location'?'位置':EXPLORE_LABELS[m])}</option>)}</select></h2>
       <div className="explore-header-actions">{EXPLORE_MODEL_MODULES.includes(module as ExploreModelModule)&&<ExploreModelControl key={`${accountScope}:${module}`} module={module as ExploreModelModule} accountScope={accountScope} onChanged={message=>{setNotice(message);void load();if(selected)void readDetail(selected)}}/>}<span className="explore-muted">{page?`${page.total}`:''}</span><button className="explore-icon" aria-label={tr('刷新内容')} title={tr('刷新内容')} disabled={loading} onClick={()=>{void load();if(selected)void readDetail(selected)}}><ArrowClockwise size={18}/></button>
-      {(!!page?.actions.length||module!=='relations')&&<div ref={menuRoot} style={{position:'relative'}}><button className="explore-icon" aria-label={tr('更多操作')} aria-expanded={actionMenu} onClick={()=>setActionMenu(v=>!v)}><DotsThree size={23}/></button>{actionMenu&&<div style={{position:'absolute',right:0,top:'100%',zIndex:3,padding:6,minWidth:150,borderRadius:8,background:'var(--dsw-alias-bg-layer-3, #ffffff)',boxShadow:'0 4px 20px #0002'}}>{managedAnalysis&&<button className="explore-icon" style={{display:'block',width:'100%',textAlign:'left',padding:10}} onClick={()=>{setActionMenu(false);setCapabilities(true)}}>{tr('自动使用额度')}</button>}{module==='profile'&&<button className="explore-icon" style={{display:'block',width:'100%',textAlign:'left',padding:10}} onClick={()=>{setActionMenu(false);setSettings(true)}}>{tr('数据范围')}</button>}{page?.actions.map(a=><button className="explore-icon" style={{display:'block',width:'100%',textAlign:'left',padding:10}} key={a.id} onClick={()=>startAction(a,page!.contextRef)}>{tr(a.label)}</button>)}</div>}</div>}</div>
+      <div ref={menuRoot} style={{position:'relative'}}><button className="explore-icon" aria-label={tr('更多操作')} aria-expanded={actionMenu} onClick={()=>setActionMenu(v=>!v)}><DotsThree size={23}/></button>{actionMenu&&<div style={{position:'absolute',right:0,top:'100%',zIndex:3,padding:6,minWidth:210,borderRadius:8,background:'var(--dsw-alias-bg-layer-3, #ffffff)',boxShadow:'0 4px 20px #0002'}}>{managedAnalysis&&<button className="explore-icon" style={{display:'block',width:'100%',textAlign:'left',padding:10}} onClick={()=>{setActionMenu(false);setCapabilities(true)}}>{tr('自动使用额度')}</button>}{module==='profile'&&<button className="explore-icon" style={{display:'block',width:'100%',textAlign:'left',padding:10}} onClick={()=>{setActionMenu(false);setSettings(true)}}>{tr('数据范围')}</button>}{module==='relations'&&<label style={{display:'flex',alignItems:'center',gap:8,padding:'8px 10px',fontSize:13,cursor:'pointer'}} data-arkme-dev-toggle-candidate-entities="true"><input type="checkbox" style={{width:'auto',margin:0}} checked={showCandidateUnderlines} onChange={e=>{setShowCandidateEntityUnderlines(e.target.checked)}}/><span>{tr('显示候选实体（浅灰点线）')}</span></label>}{page?.actions.map(a=><button className="explore-icon" style={{display:'block',width:'100%',textAlign:'left',padding:10}} key={a.id} onClick={()=>startAction(a,page!.contextRef)}>{tr(a.label)}</button>)}</div>}</div></div>
     </header>
     {managedAnalysis&&page&&page.analysisEnabled!==true&&<div className="explore-notice" role="status"><span>{tr(page.analysisEnabled===false?(module==='goals'?'尚未开启自动分析，仍可手动重新分析':'尚未开启分析'):'暂时无法确认分析设置')}</span><button className="explore-source-link" onClick={()=>setCapabilities(true)}>{tr('自动使用额度')}</button></div>}
     {page?.progress&&<div className="explore-notice" role="status"><span>{tr(page.progress.label)}</span>{page.progress.total!==undefined&&page.progress.total>0&&<span>{page.progress.completed} / {page.progress.total}</span>}{page.progress.updatedAt>0&&<span>{tr('更新于')} {date(page.progress.updatedAt)}</span>}</div>}
@@ -183,7 +198,7 @@ export function ExploreSurface({module,accountScope}:{module:ExploreModule;accou
           {(detail?.item.summary??selected.summary)&&<p className="explore-detail-summary">{detail?.item.summary??selected.summary}</p>}
           {overviewLoading&&<div className="explore-inline-loading" role="status">{tr('正在更新人物信息…')}</div>}
           {overviewError&&<div role="alert" className="explore-error">{overviewError}<button className="explore-source-link" onClick={()=>void readOverview(selected)}>{tr('重试人物信息')}</button></div>}
-          {detail&&<><div className="explore-detail-actions">{detail.actions.map(a=><button className="explore-button" key={a.id} onClick={()=>startAction(a,selected.ref)}>{tr(a.label)}</button>)}</div>
+          {detail&&<><div className="explore-detail-actions">{module==='relations'&&detail.entityGovernance&&<button type="button" className="explore-button" disabled={pinBusy} onClick={()=>{if(!selected||pinBusy)return;const targetItem=selected,targetRef=detail.item.ref||selected.ref,next=!detail.entityGovernance!.speechBoostPinned;setPinBusy(true);void callArkme('explore.mutate',{ref:targetRef,action:'update_entity',speechBoostPinned:next}).then(()=>{if(selectedRef.current?.key===targetItem.key){setNotice(tr(next?'已加入语音转写优先热词':'已取消语音热词置顶'));invalidateDetail();void readDetail(targetItem)}else{relationViewCache.remove(accountScope,`relations:${targetItem.key}`)}}).catch(err=>{if(selectedRef.current?.key===targetItem.key)setNotice(message(err))}).finally(()=>{setPinBusy(false)})}}>{tr(detail.entityGovernance.speechBoostPinned?'已置顶语音热词':'置顶语音热词')}</button>}{detail.actions.map(a=><button className="explore-button" key={a.id} onClick={()=>startAction(a,detail.item.ref||selected.ref)}>{tr(a.label)}</button>)}</div>
           {selected.linkedContactName&&<section className="explore-field"><h3>{tr('关联联系人')}</h3><p>{selected.linkedContactName}</p></section>}
           {detail.fields.filter(f=>f.value!==detail.item.summary&&(f.label!=='关联联系人'||!selected.linkedContactName)).map((f,i)=><section key={`${f.label}:${i}`} className="explore-field"><h3>{tr(f.label)}</h3><p>{f.value}</p></section>)}
           <section className="explore-sources"><h3>{tr('识别依据与相关记录')}</h3>{detail.evidence.map(e=><article className="explore-evidence" data-anchor={e.anchor} key={e.key}><div className="explore-muted">{e.speaker&&<strong>{e.speaker} · </strong>}{e.label}{e.date>0&&` · ${date(e.date)}`}{e.anchor&&` · ${tr('关键依据')}`}</div><p>{e.text||tr('查看来源内容')}</p>{e.mentions&&e.mentions.length>1&&<div className="explore-muted">{tr('此原文提及')} {e.mentions.length} {tr('处')}</div>}{e.ref?<button className="explore-source-link" disabled={!!sourcePending} onClick={()=>void openSource(e.ref!)}>{sourcePending===e.ref?tr('正在打开…'):tr('定位原文')} ↗</button>:<span className="explore-muted">{tr(e.unavailableReason??'来源暂不可定位')}</span>}</article>)}{!detail.evidence.length&&!detailLoading&&!detailError&&<p className="explore-muted">{tr('暂未提供可查看的来源依据')}</p>}</section>
@@ -199,7 +214,7 @@ export function ExploreSurface({module,accountScope}:{module:ExploreModule;accou
     </div>
     {capabilities&&<ArkmeDetailShell title={tr('自动使用额度')} label={tr('自动使用额度')} onClose={()=>{setCapabilities(false);void load()}}><ArkmeAutomaticAiSettings accountScope={accountScope}/></ArkmeDetailShell>}
     {settings&&<ExploreSettingsDialog module={module} onClose={()=>setSettings(false)} onChanged={()=>void load()}/>}
-    {mutation&&<ExploreMutationDialog module={module} request={mutation} detail={detail} onClose={()=>setMutation(undefined)} onSaved={()=>{const id=mutation.action.id;setMutation(undefined);setNotice(tr('已保存'));invalidateDetail();if(['delete','dismiss'].includes(id)){setPage(p=>p?{...p,items:p.items.filter(x=>x.key!==selected?.key),total:Math.max(0,p.total-1)}:p);setSelected(undefined)}else if(selected)void readDetail(selected);void load()}}/>}
+    {mutation&&<ExploreMutationDialog module={module} request={mutation} detail={detail} onClose={()=>setMutation(undefined)} onSaved={()=>{const id=mutation.action.id;setMutation(undefined);setNotice(tr(id==='block'?'已拉黑并移除该实体':'已保存'));invalidateDetail();if(['delete','block','dismiss'].includes(id)){setPage(p=>p?{...p,items:p.items.filter(x=>x.key!==selected?.key),total:Math.max(0,p.total-1)}:p);setSelected(undefined)}else if(selected)void readDetail(selected);void load()}}/>}
     {source?.kind==='record'&&<ArkmeTimelineDetailDrawer item={source.item} canExtend={false} showOriginal={original} onToggleOriginal={()=>setOriginal(v=>!v)} onClose={()=>setSource(undefined)}/>}
     {source?.kind==='recording'&&<ExploreRecordingSource source={source} onClose={()=>setSource(undefined)}/>}
   </section>
@@ -210,13 +225,33 @@ function ExploreMutationDialog({module,request,detail,onClose,onSaved}:{module:E
   const [calendarType,setCalendarType]=useState<'solar'|'lunar'>(detail?.dateInput?.calendarType??'solar'),[year,setYear]=useState(detail?.dateInput?.year?String(detail.dateInput.year):''),[month,setMonth]=useState(detail?.dateInput?.month?String(detail.dateInput.month):''),[day,setDay]=useState(detail?.dateInput?.day?String(detail.dateInput.day):''),[leapMonth,setLeapMonth]=useState(detail?.dateInput?.leapMonth??false),[targetRef,setTargetRef]=useState('')
   const controller=useRef<AbortController>();useEffect(()=>()=>controller.current?.abort(),[])
   const id=request.action.id,needsText=['correct','supplement','create'].includes(id)
+  if(id==='update_entity'){
+    const gov=detail?.entityGovernance
+    return <ArkmeDetailShell title={tr(request.action.label)} label={tr(request.action.label)} onClose={onClose}>
+      <div className="arkme-explore-dialog">
+        <EntityGovernanceEditorForm
+          refToken={request.ref}
+          initial={{
+            name: detail?.item.title ?? '',
+            entityType: gov?.entityType ?? 6,
+            gloss: gov?.gloss ?? '',
+            aliases: gov?.aliases ?? [],
+            asrWrongAliases: gov?.asrWrongAliases ?? [],
+            speechBoostPinned: gov?.speechBoostPinned ?? false,
+          }}
+          onCancel={onClose}
+          onSaved={()=>{ onSaved() }}
+        />
+      </div>
+    </ArkmeDetailShell>
+  }
   const submit=async()=>{if(saving)return;const c=new AbortController();controller.current=c;setSaving(true);setError('')
     try{const input:ExploreMutation={ref:request.ref,action:id,...(needsText?{value}:{}),...(id==='reclassify'?{targetRef}:{}),...(id==='confirm'?{title,calendarType,year:year?Number(year):0,month:Number(month),day:Number(day),leapMonth}:{})}
       await callArkme('explore.mutate',{...input},c.signal);if(!c.signal.aborted)onSaved()
     }catch(e){if(!c.signal.aborted)setError(message(e))}finally{if(!c.signal.aborted)setSaving(false)}
   }
   return <ArkmeDetailShell title={tr(request.action.label)} label={tr(request.action.label)} onClose={()=>{if(!saving)onClose()}}><form className="arkme-explore-dialog" onSubmit={e=>{e.preventDefault();void submit()}}>
-    {needsText?<label>{tr(id==='create'?'事件名称':'内容')}<textarea autoFocus value={value} onChange={e=>setValue(e.target.value)} maxLength={10000} required/></label>:id==='confirm'?<><label>{tr('名称')}<input value={title} onChange={e=>setTitle(e.target.value)} maxLength={200} required/></label><label>{tr('历法')}<select value={calendarType} onChange={e=>setCalendarType(e.target.value as 'solar'|'lunar')}><option value="solar">{tr('公历')}</option><option value="lunar">{tr('农历')}</option></select></label><div className="explore-date-fields"><label>{tr('年份（可不填）')}<input type="number" min={1} max={9999} value={year} onChange={e=>setYear(e.target.value)}/></label><label>{tr('月')}<input type="number" min={1} max={12} value={month} required onChange={e=>setMonth(e.target.value)}/></label><label>{tr('日')}<input type="number" min={1} max={calendarType==='lunar'?30:31} value={day} required onChange={e=>setDay(e.target.value)}/></label></div>{calendarType==='lunar'&&<label><input style={{width:'auto',marginRight:8}} type="checkbox" checked={leapMonth} onChange={e=>setLeapMonth(e.target.checked)}/>{tr('闰月')}</label>}</>:id==='reclassify'?<label>{tr('目标事件分类')}<select required value={targetRef} onChange={e=>setTargetRef(e.target.value)}><option value="">{tr('选择分类')}</option>{detail?.reclassifyTargets?.map(x=><option key={x.ref} value={x.ref}>{x.label}</option>)}</select></label>:<p className="explore-muted">{tr(id==='delete'?module==='relations'?'删除该识别实体及其关联展示？原始记录保留。':'删除这条档案内容？原始记录保留。':id==='dismiss'?'忽略这条识别结果？':id==='stop'?'停止当前分析，保留已有结果。':id==='refresh'||id==='activate'||id==='resume'?'将按当前数据范围进行分析，可能产生 AI 用量。已有结果会继续保留。':request.action.label)}</p>}
+    {needsText?<label>{tr(id==='create'?'事件名称':'内容')}<textarea autoFocus value={value} onChange={e=>setValue(e.target.value)} maxLength={10000} required/></label>:id==='confirm'?<><label>{tr('名称')}<input value={title} onChange={e=>setTitle(e.target.value)} maxLength={200} required/></label><label>{tr('历法')}<select value={calendarType} onChange={e=>setCalendarType(e.target.value as 'solar'|'lunar')}><option value="solar">{tr('公历')}</option><option value="lunar">{tr('农历')}</option></select></label><div className="explore-date-fields"><label>{tr('年份（可不填）')}<input type="number" min={1} max={9999} value={year} onChange={e=>setYear(e.target.value)}/></label><label>{tr('月')}<input type="number" min={1} max={12} value={month} required onChange={e=>setMonth(e.target.value)}/></label><label>{tr('日')}<input type="number" min={1} max={calendarType==='lunar'?30:31} value={day} required onChange={e=>setDay(e.target.value)}/></label></div>{calendarType==='lunar'&&<label><input style={{width:'auto',marginRight:8}} type="checkbox" checked={leapMonth} onChange={e=>setLeapMonth(e.target.checked)}/>{tr('闰月')}</label>}</>:id==='reclassify'?<label>{tr('目标事件分类')}<select required value={targetRef} onChange={e=>setTargetRef(e.target.value)}><option value="">{tr('选择分类')}</option>{detail?.reclassifyTargets?.map(x=><option key={x.ref} value={x.ref}>{x.label}</option>)}</select></label>:<p className="explore-muted">{tr(id==='block'?'确认该词不是实体？拉黑后将从关系列表中移除，且后续转写/快记不再识别为实体；原始记录保留。':id==='delete'?module==='relations'?'删除该识别实体及其关联展示？原始记录保留。':'删除这条档案内容？原始记录保留。':id==='dismiss'?'忽略这条识别结果？':id==='stop'?'停止当前分析，保留已有结果。':id==='refresh'||id==='activate'||id==='resume'?'将按当前数据范围进行分析，可能产生 AI 用量。已有结果会继续保留。':request.action.label)}</p>}
     {error&&<div role="alert" className="explore-error">{error}</div>}
     <div style={{display:'flex',justifyContent:'flex-end',gap:10}}><button type="button" className="explore-button" disabled={saving} onClick={onClose}>{tr('取消')}</button><button type="submit" className="explore-button explore-primary" disabled={saving}>{saving?tr('正在保存…'):tr('确认')}</button></div>
   </form></ArkmeDetailShell>
