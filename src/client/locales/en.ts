@@ -2627,4 +2627,51 @@ WorkBuddy 已连接|WorkBuddy connected
 该密钥不属于当前即我客户端管理的专属连接，请在开发者控制台手动管理|This key is not managed by this Arkme client. Manage it in the Developer Console.
 云端网页版不支持自动写入本机客户端配置，请改用手动配置方式|Cloud web mode cannot write local client configs automatically. Use the manual setup instructions instead.
 在终端运行以下命令添加，再在 Claude Code 中输入 /mcp 选择 jotmo 走浏览器授权：|Run the command below in your terminal, then enter /mcp in Claude Code and select jotmo to authorize in your browser:
+已归档|Archived
+已归档分类|Archive category
+已归档快记|Archived notes
+已归档快记列表|Archived notes list
+已归档快记操作|Archived note actions
+暂无已归档快记|No archived notes
+暂无已归档主题|No archived topics
+归档|Archive
+取消归档|Unarchive
+取消归档中…|Unarchiving…
+已取消归档，快记已回到主题|Unarchived. The note is back in its topic
+归档于 {v0}|Archived on {v0}
+记录于 {v0}|Recorded on {v0}
+「{v0}」中已归档的快记|Archived notes in "{v0}"
+{v0} 条快记|{v0} notes
+隐私主题，暂不支持在此查看已归档快记|Private topic; archived notes cannot be viewed here
+查看「{v0}」的已归档快记|View archived notes in "{v0}"
+返回已归档快记主题列表|Back to archived note topics
+刷新已归档快记|Refresh archived notes
+关闭已归档快记|Close archived notes
+调整已归档快记面板宽度|Resize archived notes panel
+这条快记暂不能归档|This note cannot be archived right now
+这条快记暂不能取消归档|This note cannot be unarchived right now
+操作未确认，请刷新当前状态后重试|Action not confirmed. Refresh and try again
+网络不可用，请稍后重试|Network unavailable. Please try again later
+归档失败，请重试|Failed to archive. Please try again
+取消归档失败，请重试|Failed to unarchive. Please try again
+在主题内右键快记选择「归档」后，快记会保存在这里，可随时恢复到原主题。|Right-click a note in a topic and select Archive to store it here. You can restore it anytime.
+在主题内右键单条快记选择「归档」后，会按所属主题整理在这里。|Right-click a note in a topic and select Archive to organize it here by topic.
+已归档长文详情|Archived long article
+原文已修改 · 查看未定位标记|Original text changed · View unlocated highlights
+原文已修改 · {v0} 处未定位标记|Original text changed · {v0} unlocated highlights
+查看未定位标记|View unlocated highlights
+{v0} 处未定位标记|{v0} unlocated highlights
+展开未定位标记|Expand unlocated highlights
+收起未定位标记|Collapse unlocated highlights
+未定位标记|Unlocated highlights
+当前展示未包含完整原文，标记暂未定位|Full text is not shown here; highlight position unavailable
+原文已修改，标记未定位|Original text changed; highlight position unavailable
+原文已修改，定位已失效|Original text changed; position outdated
+当前主题已不可查看|This topic is no longer viewable
+当前内容已不可查看|This content is no longer viewable
+隐私锁主题不能在 Arkme 插件中查看|Private-locked topics cannot be viewed in the Arkme plugin
+隐私锁保护的内容暂不支持此操作|This action is not supported on privacy-locked content
+已归档主题内的快记暂不能单独归档|Notes inside an archived topic cannot be archived individually
+仅支持个人主题已归档快记|Only archived notes inside personal topics are supported
+仅支持个人主题内的快记归档|Only notes inside personal topics can be archived
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

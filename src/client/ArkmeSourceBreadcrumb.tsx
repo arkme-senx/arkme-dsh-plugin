@@ -1,5 +1,6 @@
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { tr, useArkmeLocale, arkmeIntlLocale } from './locale.js'
+import type { ArkmeArchiveState } from '../archive-contract.js'
 import { ArkmeArchiveStatus, useArchiveMutation } from './ArkmeArchive.js'
 import { Archive } from '@phosphor-icons/react/dist/icons/Archive'
 import { arkmeSourceAllowsUserWrite } from '../topic-policy.js'
@@ -340,6 +341,7 @@ export function ArkmeSourceBreadcrumb({
   userId, environment = 'prod', selectedSource, sources, loading = false, countsReady, error, onSelect, onSelectAggregate,
   onCreateTopic, onCreateChildTopic, onRenameTopic, onDissolveTopic, onRetry, onMoveTopic, activeDissolve,
   tourOpen, trigger = 'visible', onOpen, assignment, showRootTitle = true,
+  topicArchiveState, useControlledTopicArchiveState = false,
 }: {
   userId?: number | undefined
   environment?: ArkmeEnvironment
@@ -352,6 +354,8 @@ export function ArkmeSourceBreadcrumb({
   trigger?: 'visible' | 'none'
   /** The conversation header can own the fixed name separately from this selector. */
   showRootTitle?: boolean
+  topicArchiveState?: ArkmeArchiveState | undefined
+  useControlledTopicArchiveState?: boolean
   onSelect(source: ArkmeSourceItem): void
   onSelectAggregate(): void
   onOpen?(): void
@@ -853,7 +857,7 @@ export function ArkmeSourceBreadcrumb({
   return <nav aria-label={tr("发给自己主题")} style={trigger === 'visible' ? styles.breadcrumb : {
     ...styles.breadcrumb, position: 'absolute', width: 0, height: 0, minWidth: 0, overflow: 'visible',
   }}>
-    {trigger === 'visible' && selectedSource?.kind === 'topic' && <ArkmeArchiveStatus source={selectedSource} />}
+    {trigger === 'visible' && selectedSource?.kind === 'topic' && <ArkmeArchiveStatus source={selectedSource} state={topicArchiveState} useControlledState={useControlledTopicArchiveState} />}
     <style>{CONVERSATION_SELECTOR_CSS}</style>
     {trigger === 'visible' && <>{showRootTitle && <span data-arkme-self-topic-root="true" style={styles.fixedTitle}>{tr("发给自己")}</span>}
     <button

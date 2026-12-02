@@ -65,7 +65,7 @@ describe('profile/settings navigation', () => {
     await act(async () => root.render(<ArkmeDataManagementSettings />))
     expect(mocks.call).toHaveBeenCalledExactlyOnceWith('recordings.ai-deletion.settings', { accountScope: 'prod:11' }, expect.any(AbortSignal))
     expect(host.querySelector<HTMLInputElement>('input[role="switch"]')?.checked).toBe(false)
-    expect([...host.querySelectorAll('.arkme-data-entries button')].map(b => b.textContent)).toEqual(['已归档主题', '最近删除', '导入数据', '导出数据'])
+    expect([...host.querySelectorAll('.arkme-data-entries button')].map(b => b.textContent)).toEqual(['已归档', '最近删除', '导入数据', '导出数据'])
     expect(host.querySelector('.arkme-data-open-platform a')?.getAttribute('href')).toBe('https://openapi.jotmo.cc/docs')
     await act(async () => button('导入数据').click())
     expect(host.querySelector('a')?.href).toBe('https://jiwo.cc/import')

@@ -108,7 +108,16 @@ import { RecordEditHistoryService } from './services/record-edit-history-service
 import type { ArkmeRecordEditHistoryPage } from './record-edit-history.js'
 import { arkmeRecordTextFormat } from './markdown.js'
 import { ArchiveService } from './services/archive-service.js'
-import type { ArkmeArchivePage, ArkmeArchiveState, ArkmeArchiveSetInput, ArkmeArchiveSetResult } from './archive-contract.js'
+import type {
+  ArkmeArchivePage,
+  ArkmeArchiveState,
+  ArkmeArchiveSetInput,
+  ArkmeArchiveSetResult,
+  ArkmeArchivedRecordPage,
+  ArkmeArchivedRecordTopic,
+  ArkmeRecordArchiveResult,
+  ArkmeRecordArchiveState,
+} from './archive-contract.js'
 import type { RecordOwnerId } from './record-owner-id.js'
 import { RecordDeletionService } from './services/record-deletion-service.js'
 import { RecordTopicAssignmentService } from './services/record-topic-assignment-service.js'
@@ -1156,6 +1165,11 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       undefined,
       (input, signal) => this.teamForward.forwardRecords(input, signal),
     )
+    this.archives.recordDeps = {
+      resolveTopicRecordTarget: (sourceRef, messageActionRef) => this.chat.resolveTopicRecordArchiveTarget(sourceRef, messageActionRef),
+      verifyTopicRecordPolicy: input => this.chat.verifyTopicRecordArchivePolicy(input),
+      hydrateArchivedTopicRecords: input => this.chat.hydrateArchivedTopicRecords(input),
+    }
     this.stickerPacks = new StickerPackService(this.runtime)
     this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, undefined, this.offlineContexts)
     this.realtime.audienceSourceAliases=key=>this.unifiedTimeline.audienceAliases(key)
@@ -2554,6 +2568,41 @@ recordingAnalysisV1: true,
     const result = await this.archives.set(input, signal)
     if (result.stateChanged) await this.realtime.invalidateTopicDirectoryProjection()
     return result
+  }
+
+  async archiveRecord(sourceRef: string, messageActionRef: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveResult> {
+    const result = await this.archives.archiveRecord(sourceRef, messageActionRef, signal)
+    if (!result.alreadyArchived) {
+      await Promise.all([
+        this.realtime.invalidateRecordProjection(),
+        this.realtime.invalidateTopicDirectoryProjection(),
+      ])
+    }
+    return result
+  }
+
+  async unarchiveRecord(sourceRef: string, messageActionRef: string, expectedRevision: number, signal?: AbortSignal): Promise<ArkmeRecordArchiveState> {
+    const result = await this.archives.unarchiveRecord(sourceRef, messageActionRef, expectedRevision, signal)
+    await Promise.all([
+      this.realtime.invalidateRecordProjection(),
+      this.realtime.invalidateTopicDirectoryProjection(),
+    ])
+    return result
+  }
+
+  async listArchivedRecordTopics(signal?: AbortSignal): Promise<ArkmeArchivedRecordTopic[]> {
+    return this.archives.listArchivedRecordTopics(signal)
+  }
+
+  async listArchivedTopicRecords(
+    sourceRef: string,
+    options: { cursor?: ArkmeTimelineCursor; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<ArkmeArchivedRecordPage> {
+    return this.archives.listArchivedTopicRecords(sourceRef, options)
+  }
+
+  async listArchivedRecordUids(signal?: AbortSignal): Promise<string[]> {
+    return this.archives.listArchivedRecordUids(signal)
   }
 
   async hiddenTopicSource(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem | null> {
