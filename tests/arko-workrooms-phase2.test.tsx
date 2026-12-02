@@ -121,6 +121,10 @@ describe('Phase 2 backend Arko Workrooms protocol', () => {
     expect(page.items[1]?.delegatedFromMain).toEqual({
       handoffBrief: '汇总本周产品反馈',
       instruction: '请帮我汇总本周产品反馈并按紧急程度排序',
+      origin: {
+        surface: 'arko_main',
+        label: 'Arko 主对话',
+      },
     })
   })
 
@@ -326,7 +330,8 @@ describe('Phase 2 Workroom UI components', () => {
 
     expect(container.textContent).toContain('生成季度复盘大纲')
     expect(container.textContent).toContain('已完成 5 个核心模块梳理。')
-    expect(container.textContent).toContain('↳ 由主对话委托')
+    expect(container.textContent).toContain('来自')
+    expect(container.textContent).toContain('Arko 主对话')
     expect(container.textContent).toContain('梳理季度复盘')
 
     const openBtn = container.querySelector<HTMLButtonElement>('[data-arkme-workroom-report-open="501"]')!
