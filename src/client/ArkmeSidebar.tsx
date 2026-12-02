@@ -1,8 +1,6 @@
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,
   recallPolicyMenuItem, recallPolicyUpdatedText } from './ArkmeConversationRecall.js'
-import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
-import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { RECALL_UNAVAILABLE_MESSAGE, type RecallPolicyEvent, type RecallSnapshotTarget } from '../conversation-recall.js'
 import type { RecalledTimelineMessage } from '../unified-chat-timeline.js'
 import { RecordingFavorites } from './RecordingFavorites.js'
@@ -1893,8 +1891,6 @@ export function ArkmeSurface({
 }: ArkmeSurfaceProps = {}) {
   const locale = useArkmeLocale()
   const displayTimeZone = useArkmeEffectiveTimeZone()
-  const desktopEngine = useDesktopDshEngine()
-  const extensionsRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
   const ui = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
   const notificationActivation = useSyncExternalStore(
     arkmeNotificationActivation.subscribe,
@@ -2475,6 +2471,8 @@ export function ArkmeSurface({
   const [detailTarget, setDetailTarget] = useState<ConversationRecordTarget>({ itemUid: '' })
   const [detailBackStack, setDetailBackStack] = useState<ArkmeDetailBackTarget[]>([])
   const pendingExtensionParentDetailRef = useRef<ArkmePendingExtensionParentDetail>()
+  const sourceIsChatRef = useRef(sourceIsChat)
+  sourceIsChatRef.current = sourceIsChat
   const openLocatedDetail = useCallback((target: ConversationRecordTarget, revision: number) => {
     const pending = pendingExtensionParentDetailRef.current
     if (pending?.revision === revision) {
@@ -2482,7 +2480,7 @@ export function ArkmeSurface({
       pendingExtensionParentDetailRef.current = undefined
     }
     setDetailTarget({ itemUid: target.itemUid, recordOwnerUserId: target.recordOwnerUserId, sequence: target.sequence })
-    setShowOriginal(false)
+    setShowOriginal(sourceIsChatRef.current)
     setDrawer('detail')
   }, [])
   const [detailCallVideoUrl, setDetailCallVideoUrl] = useState<string>()
@@ -3651,7 +3649,7 @@ export function ArkmeSurface({
     pendingExtensionParentDetailRef.current = undefined
     setDetailTarget({ itemUid: item.itemUid, recordOwnerUserId: item.recordOwnerUserId, sequence: item.sequence })
     setDetailCallVideoUrl(videoUrl)
-    setShowOriginal(false)
+    setShowOriginal(sourceIsChat)
     setDrawer('detail')
   }
 
@@ -6512,7 +6510,7 @@ export function ArkmeSurface({
     if (findConversationRecord(items, parent, item => item)) {
       setDetailBackStack(current => [...current, from])
       setDetailTarget({ itemUid: parent.itemUid, recordOwnerUserId: parent.recordOwnerUserId, sequence: parent.sequence })
-      setShowOriginal(false)
+      setShowOriginal(sourceIsChat)
       return
     }
     // A topic view can contain an extension whose parent belongs to another
@@ -10286,7 +10284,7 @@ export function ArkmeSurface({
               initialQueryRevision: ui.searchTarget.revision,
             })}
           /></div>
-          : ui.mode === 'extensions' ? (extensionsRuntimeReady ? <ArkmeUnifiedMarketPage
+          : ui.mode === 'extensions' ? <ArkmeUnifiedMarketPage
             {...(currentSessionId === undefined ? {} : { currentSessionId })}
             {...(auth?.status !== 'authenticated' ? {} : { currentUserId: auth.userId })}
             {...(selfProfile?.avatarRef.trim() ? { currentUserAvatarRef: selfProfile.avatarRef.trim() } : {})}
@@ -10298,16 +10296,7 @@ export function ArkmeSurface({
             onShareResolved={extensionId => { arkmeUi.showExtensionDetail(extensionId) }}
             onShareExit={() => { arkmeUi.dismissExtensionShare() }}
             onPrivateChatOpened={activateSource}
-          /> : <ArkmeDshEnginePanel
-            context="extensions"
-            engine={desktopEngine}
-            onStart={desktopEngine.start}
-            onInstallAndStart={desktopEngine.installAndStart}
-            onCancelInstall={desktopEngine.cancelInstall}
-            onRestart={desktopEngine.restart}
-            onRepairSafeMode={desktopEngine.repairSafeMode}
-            onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
-          />)
+          />
           : ui.mode === 'voiceprint' ? <ArkmeVoiceprintSurface onBack={() => { arkmeUi.showRecordings() }} />
           : ui.mode === 'arko' && ui.arkoThreadSessionId !== undefined ? <ArkmeArkoThreadPane
             key={`${arkmeArkoSurfaceKey(auth)}:thread:${ui.arkoThreadSessionId}`}
@@ -11136,7 +11125,7 @@ export function ArkmeSurface({
               && findConversationRecord(items, previous, item => item)) {
               setDetailBackStack(current => current.slice(0, -1))
               setDetailTarget({ itemUid: previous.itemUid, recordOwnerUserId: previous.recordOwnerUserId, sequence: previous.sequence })
-              setShowOriginal(false)
+              setShowOriginal(sourceIsChat)
             } else {
               arkmeUi.showConversationTarget(previous.source, previous.itemUid, previous.sendAtMillis,
                 conversationTargetIdentity(previous), undefined, false, true)

@@ -2583,20 +2583,44 @@ export function ArkmeMarketplace({
         return
       }
       if (tab === 'mine') {
-        const preview = await callArkme<ArkmeExtensionInstallPreview>('extensions.install.preview', { extensionId })
-        setDetail({
-          extension_id: extensionId,
-          name: listed?.name ?? preview.manifest.name,
-          description: listed?.description ?? preview.manifest.description,
-          ...(listed?.owner_user_id === undefined ? {} : { owner_user_id: listed.owner_user_id }),
-          ...(listed?.owner_name === undefined ? {} : { owner_name: listed.owner_name }),
-          ...(listed?.owner_arkme_id === undefined ? {} : { owner_arkme_id: listed.owner_arkme_id }),
-          ...(listed?.icon_ref === undefined ? {} : { icon_ref: listed.icon_ref }),
-          ...mergeFreshCapabilityCompat(preview, listed),
-          visibility: listed?.visibility ?? 'private',
-          version: preview.version,
-          manifest: preview.manifest,
-        })
+        try {
+          const preview = await callArkme<ArkmeExtensionInstallPreview>('extensions.install.preview', { extensionId })
+          setDetail({
+            extension_id: extensionId,
+            name: listed?.name ?? preview.manifest.name,
+            description: listed?.description ?? preview.manifest.description,
+            ...(listed?.owner_user_id === undefined ? {} : { owner_user_id: listed.owner_user_id }),
+            ...(listed?.owner_name === undefined ? {} : { owner_name: listed.owner_name }),
+            ...(listed?.owner_arkme_id === undefined ? {} : { owner_arkme_id: listed.owner_arkme_id }),
+            ...(listed?.icon_ref === undefined ? {} : { icon_ref: listed.icon_ref }),
+            ...mergeFreshCapabilityCompat(preview, listed),
+            visibility: listed?.visibility ?? 'private',
+            version: preview.version,
+            manifest: preview.manifest,
+          })
+        } catch (previewError) {
+          // Without DSH Harness running, extensions.install.preview is unavailable; fall back to cloud catalog detail / my-list
+          try {
+            const remote = await callArkme<ArkmeExtensionCatalogItem>('extensions.catalog.detail', { extensionId })
+            setDetail({
+              ...remote,
+              ...mergeFreshCapabilityCompat(remote, listed),
+            })
+          } catch {
+            const owned = await callArkme<ArkmeExtensionCatalogPage>('extensions.my-list').catch(() => undefined)
+            const matchedOwned = owned?.items.find(item => item.extension_id === extensionId)
+            if (matchedOwned !== undefined) {
+              setDetail({
+                ...matchedOwned,
+                ...mergeFreshCapabilityCompat(matchedOwned, listed),
+              })
+            } else if (listed !== undefined) {
+              setDetail(listed)
+            } else {
+              throw previewError
+            }
+          }
+        }
       } else {
         try {
           const remote = await callArkme<ArkmeExtensionCatalogItem>('extensions.catalog.detail', { extensionId })

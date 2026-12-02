@@ -8,6 +8,7 @@ vi.mock('react-dom', () => ({ createPortal: (node: React.ReactNode) => node }))
 vi.mock('../src/client/api.js', () => ({ callArkme: mocks.callArkme }))
 
 import { ArkmeGroupChatControls } from '../src/client/ArkmeGroupChatControls.js'
+import { ArkmeTimelineDetailDrawer } from '../src/client/ArkmeNoteDetails.js'
 
 const source: ArkmeSourceItem = {
   sourceRef: 'group-ref', sourceKey: 'chat:group-1', kind: 'group_chat', displayName: '产品群',
@@ -287,5 +288,89 @@ describe('group AI polish settings popover', () => {
     })
     expect(mocks.callArkme).toHaveBeenCalledWith('source.ai-polish.confirm-enable', { confirmationRef: 'confirm-new' })
     expect(changed).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, activeRuleName: '更简洁' }))
+  })
+})
+
+describe('chat detail AI polish original-first toggle bar', () => {
+  let renderer: ReactTestRenderer | undefined
+
+  beforeEach(() => {
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      localStorage: { getItem: () => null, setItem: vi.fn() },
+    })
+    vi.stubGlobal('document', {
+      activeElement: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })
+    vi.stubGlobal('HTMLElement', class HTMLElement {})
+  })
+
+  afterEach(async () => {
+    await act(async () => { renderer?.unmount() })
+    renderer = undefined
+    vi.unstubAllGlobals()
+  })
+
+  it('renders chat-specific original/polished toggle bar for group_chat and preserves personal quick-note toggle', async () => {
+    const item = {
+      itemUid: 'rec-1',
+      title: '',
+      senderName: '张三',
+      isMe: true,
+      sendAtMillis: 1_700_000_000_000,
+      textContent: '晚上七点老地方见！See you at 7pm!',
+      attachments: [],
+      aiPolish: {
+        state: 'polished' as const,
+        originalText: '晚上七点老地方',
+        polishedText: '晚上七点老地方见！See you at 7pm!',
+      },
+    }
+    const onToggle = vi.fn()
+    await act(async () => {
+      renderer = create(<ArkmeTimelineDetailDrawer
+        item={item as never}
+        sourceKind="group_chat"
+        canExtend={false}
+        showOriginal={true}
+        onToggleOriginal={onToggle}
+        onClose={() => {}}
+      />)
+    })
+    const chatToggle = renderer!.root.findByProps({ 'data-arkme-chat-polish-toggle': true })
+    expect(JSON.stringify(chatToggle.props.children)).toContain('查看润色')
+    expect(JSON.stringify(renderer!.toJSON())).toContain('晚上七点老地方')
+    await act(async () => { chatToggle.props.onClick() })
+    expect(onToggle).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      renderer!.update(<ArkmeTimelineDetailDrawer
+        item={item as never}
+        sourceKind="group_chat"
+        canExtend={false}
+        showOriginal={false}
+        onToggleOriginal={onToggle}
+        onClose={() => {}}
+      />)
+    })
+    const toggledBtn = renderer!.root.findByProps({ 'data-arkme-chat-polish-toggle': true })
+    expect(JSON.stringify(toggledBtn.props.children)).toContain('查看原文')
+    expect(JSON.stringify(renderer!.toJSON())).toContain('See you at 7pm!')
+
+    await act(async () => {
+      renderer!.update(<ArkmeTimelineDetailDrawer
+        item={item as never}
+        sourceKind="send_to_self"
+        canExtend={false}
+        showOriginal={false}
+        onToggleOriginal={onToggle}
+        onClose={() => {}}
+      />)
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-chat-polish-toggle': true })).toHaveLength(0)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('显示原文')
   })
 })

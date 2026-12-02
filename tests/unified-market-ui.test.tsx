@@ -54,6 +54,7 @@ afterEach(() => {
   }
   container?.remove()
   container = undefined
+  delete (window as { arkmeDesktopEngine?: unknown }).arkmeDesktopEngine
   vi.restoreAllMocks()
   arkmeAppearanceThemeStore.resetToDefault()
 })
@@ -675,5 +676,136 @@ describe('Desktop Unified Market UI', () => {
     await flushPromises(6)
     expect(el.querySelector('[data-unified-market-highlight-banner="true"]')).toBeNull()
     expect(el.querySelector('[data-unified-market-just-published="true"]')).toBeNull()
+  })
+
+  it('allows full Unified Market browsing and MiniApp opening when Harness is not-installed, gating only isolated Legacy DSH', async () => {
+    const startSpy = vi.fn(async () => undefined)
+    const installAndStartSpy = vi.fn(async () => undefined)
+    ;(window as { arkmeDesktopEngine?: unknown }).arkmeDesktopEngine = {
+      getState: () => ({
+        upright: true,
+        status: 'not-installed',
+        installed: false,
+        lazy: true,
+        runtimeMode: 'desktop-upright',
+        downloadSizeBytes: 146 * 1024 * 1024,
+      }),
+      onState: () => () => undefined,
+      start: startSpy,
+      installAndStart: installAndStartSpy,
+      restart: async () => undefined,
+      repairSafeMode: async () => undefined,
+    }
+
+    const calledOps: string[] = []
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async op => {
+      calledOps.push(op)
+      if (op === 'appearance.theme.market.list') return { items: [], hasMore: false }
+      if (op === 'sticker-packs.market.list') return { items: [], has_more: false }
+      if (op === 'sticker-packs.subscriptions.list') return { items: [] }
+      if (op === 'music-works.public.list') return { items: [], has_more: false }
+      if (op === 'extensions.catalog.list') {
+        return {
+          items: [{
+            extension_id: 'mp-free-1',
+            name: '免 DSH 倒计时',
+            description: '无需下载 Harness 引擎直接打开',
+            visibility: 'public',
+            artifact_kind: 'arkme-miniapp',
+            latest_stable_version: '1.0.0',
+            updated_at: 1_760_000_000_000,
+            published_at: 1_760_000_000_000,
+          }],
+          has_more: false,
+        }
+      }
+      if (op === 'extensions.mine.list') {
+        return {
+          items: [{
+            ownedRef: 'cloud:mp-free-1',
+            name: '免 DSH 倒计时',
+            description: '我的云端小程序',
+            states: ['published'],
+            halves: { host: false, client: false },
+            published: { extensionId: 'mp-free-1', visibility: 'public', artifactKind: 'arkme-miniapp' },
+            publish: { allowed: false, reason: '已发布' },
+          }],
+          warnings: ['cordis-unavailable'],
+        }
+      }
+      if (op === 'sticker-packs.author.list') return { items: [], has_more: false }
+      if (op === 'music-works.mine.list') return { items: [], has_more: false }
+      return {}
+    })
+
+    const el = renderNode(<ArkmeUnifiedMarketPage currentUserId={742} />)
+    await flushPromises(6)
+
+    // 1. Unified Market renders directly (NOT blocked by DSH install gate), and skips extensions.updates
+    expect(el.querySelector('[data-unified-market-page="true"]')).not.toBeNull()
+    expect(el.textContent).toContain('免 DSH 倒计时')
+    expect(el.querySelector('[data-unified-market-legacy-dsh-gate="true"]')).toBeNull()
+    expect(calledOps).not.toContain('extensions.updates')
+    expect(startSpy).not.toHaveBeenCalled()
+    expect(installAndStartSpy).not.toHaveBeenCalled()
+
+    // 2. Switching to 我的作品 → 小程序 shows cloud MiniApps + non-blocking inline Harness hint
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-unified-market-section="mine"]')!.click()
+    })
+    await flushPromises(4)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-unified-market-category="miniapp"]')!.click()
+    })
+    await flushPromises(4)
+    expect(el.textContent).toContain('免 DSH 倒计时')
+    const hint = el.querySelector('[data-unified-market-mine-dsh-hint="true"]')
+    expect(hint).not.toBeNull()
+    expect(hint?.textContent).toContain('下载并启动引擎')
+
+    // 3. Clicking 桌面插件 opens the isolated Legacy DSH view with Harness prompt + ← 返回市集 escape hatch (no silent download!)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-unified-market-legacy-dsh-entry="true"]')!.click()
+    })
+    await flushPromises(4)
+    expect(el.querySelector('[data-unified-market-legacy-dsh-gate="true"]')).not.toBeNull()
+    expect(el.textContent).toContain('下载并启动 Harness 引擎')
+    expect(installAndStartSpy).not.toHaveBeenCalled()
+
+    // 4. Clicking ← 返回市集 returns cleanly to Unified Market
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-legacy-dsh-back="true"]')!.click()
+    })
+    await flushPromises(4)
+    expect(el.querySelector('[data-unified-market-page="true"]')).not.toBeNull()
+  })
+
+  it('does not auto-start an idle Harness engine on Unified Market entry, only when explicitly entering 桌面插件', async () => {
+    const startSpy = vi.fn(async () => undefined)
+    ;(window as { arkmeDesktopEngine?: unknown }).arkmeDesktopEngine = {
+      getState: () => ({
+        upright: true,
+        status: 'idle',
+        installed: true,
+        lazy: true,
+        runtimeMode: 'desktop-upright',
+      }),
+      onState: () => () => undefined,
+      start: startSpy,
+      installAndStart: async () => undefined,
+      restart: async () => undefined,
+      repairSafeMode: async () => undefined,
+    }
+    vi.spyOn(clientApi, 'callArkme').mockResolvedValue({ items: [], hasMore: false, has_more: false })
+
+    const el = renderNode(<ArkmeUnifiedMarketPage currentUserId={742} />)
+    await flushPromises(4)
+    expect(startSpy).not.toHaveBeenCalled()
+
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-unified-market-legacy-dsh-entry="true"]')!.click()
+    })
+    await flushPromises(4)
+    expect(startSpy).toHaveBeenCalledTimes(1)
   })
 })
