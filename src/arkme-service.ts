@@ -341,8 +341,10 @@ import type {
   ArkmeDirectTextSendResult,
   ArkmeFileAssetDisplayItem, ArkmeFavoriteStickerList, ArkmeFavoriteStickerAddInput, ArkmeFavoriteStickerManageAction,
   ArkmeGroupCommandResult,
+  ArkmeGroupAiPolishModelsResult,
   ArkmeGroupAiPolishMutationResult,
   ArkmeGroupAiPolishNotice,
+  ArkmeGroupAiPolishPreviewResult,
   ArkmeGroupAiPolishRuleCandidate,
   ArkmeGroupAiPolishSnapshot,
   ArkmeGroupJoinRestrictionMutationResult,
@@ -2807,6 +2809,37 @@ recordingAnalysisV1: true,
     options: { signal?: AbortSignal } = {},
   ): Promise<ArkmeGroupAiPolishMutationResult> {
     return await this.aiPolish.confirmDisableGroupAiPolish(confirmationRef, options)
+  }
+
+  async listGroupAiPolishModels(
+    sourceRef: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishModelsResult> {
+    return await this.aiPolish.listGroupAiPolishModels(sourceRef, options)
+  }
+
+  async updateGroupAiPolishOwnerOptions(
+    sourceRef: string,
+    patch: { allowMemberManage?: boolean; modelRoute?: string },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishSnapshot> {
+    return await this.aiPolish.updateGroupAiPolishOwnerOptions(sourceRef, patch, options)
+  }
+
+  async deleteGroupAiPolishRule(
+    sourceRef: string,
+    ruleRef: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishSnapshot> {
+    return await this.aiPolish.deleteGroupAiPolishRule(sourceRef, ruleRef, options)
+  }
+
+  async previewGroupAiPolishText(
+    sourceRef: string,
+    input: { sampleText: string; ruleRef?: string; ruleText?: string; modelRoute?: string },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishPreviewResult> {
+    return await this.aiPolish.previewGroupAiPolishText(sourceRef, input, options)
   }
 
   async listCommonGroups(sourceRef: string, options: { cursor?: string; signal?: AbortSignal } = {}) { return await this.commonGroups.list(sourceRef, options) }

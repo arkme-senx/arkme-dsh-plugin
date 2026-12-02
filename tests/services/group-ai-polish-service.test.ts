@@ -258,4 +258,119 @@ describe('GroupAiPolishService', () => {
     await expect(service.inspectGroupAiPolish(sourceRef))
       .rejects.toMatchObject({ code: 'group-ai-polish-source-invalid' })
   })
+
+  it('V2 send-first never calls blocking /text/polish and supports owner models, owner options, delete, preview, disabled re-enable and disabled notice', async () => {
+    const rawSends: Array<{
+      sourceRef: string
+      chatSessionUid: string
+      text: string
+      recordUid: string
+      relationUid: string
+      userId: number
+    }> = []
+    const requests: Array<{ path: string; body: Record<string, unknown> }> = []
+    const mockState = { enabled: true, activeRuleUid: 'r-1', canManage: true, canManageModel: true }
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore, async (input, init) => {
+      const path = new URL(String(input)).pathname
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      requests.push({ path, body })
+      const json = (data: unknown) => new Response(JSON.stringify({ code: 200, data }))
+      if (path.endsWith('/settings/query')) {
+        return json({
+          can_manage: mockState.canManage,
+          can_manage_model: mockState.canManageModel,
+          viewer_role: mockState.canManageModel ? 1 : 3,
+          config: {
+            enabled: mockState.enabled,
+            active_rule_uid: mockState.activeRuleUid,
+            allow_member_manage: true,
+            model_route: 'managed-ai/deepseek-v4-flash',
+            model_display_name_snapshot: 'DeepSeek V4.1 Flash',
+            default_model_route: 'managed-ai/deepseek-v4-flash',
+            extra: { owner_billing_alert: { reason: 'insufficient_points', message: '积分不足', occurred_at: 1700000001000 } },
+          },
+          rules: [
+            { rule_uid: 'r-1', name: '古风', rule_text: '文言润色', rule_version: 1 },
+            { rule_uid: 'r-2', name: '旧风格', rule_text: '测试旧规则', rule_version: 1 },
+          ],
+        })
+      }
+      if (path.endsWith('/models/query')) {
+        return json({
+          default_route_key: 'managed-ai/deepseek-v4-flash',
+          items: [{ route_key: 'managed-ai/deepseek-v4-flash', display_name: 'DeepSeek V4.1 Flash', provider: 'official', is_official: true, is_default: true }],
+        })
+      }
+      if (path.endsWith('/settings/update')) {
+        mockState.enabled = body.enabled === true
+        if (typeof body.active_rule_uid === 'string') mockState.activeRuleUid = body.active_rule_uid
+        return json({ config: { enabled: mockState.enabled, active_rule_uid: mockState.activeRuleUid, allow_member_manage: body.allow_member_manage ?? false } })
+      }
+      if (path.endsWith('/rules/upsert')) {
+        return json({ rule: { rule_uid: body.rule_uid ?? 'r-2', name: body.name ?? '旧', rule_text: body.rule_text ?? '旧', status: body.status ?? 1 } })
+      }
+      if (path.endsWith('/text/preview')) {
+        return json({ action: 1, polished_text: '明日申时议事。', model_version: 'deepseek-v4-flash', prompt_version: 'v13' })
+      }
+      if (path.endsWith('/notices/query')) {
+        return json({ notices: [{ notice_uid: 'n-3', chat_session_uid: 'group-1', notice_kind: 3, status: 1, created_at: 1700000005000, actor_display_name_snapshot: '', extra: { actor_display_name: '群主A' } }] })
+      }
+      throw new Error(`unexpected request ${path}`)
+    })
+    const source = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } }, recordItem() { return undefined },
+    })
+    const ref = await source.sealSourceRef(42, 'group_chat', 'group-1', '测试群')
+    const service = new GroupAiPolishService(runtime, source, {
+      async sendChatSourceTextRaw(srcRef, chatUid, text, recordUid, relationUid, sess) {
+        rawSends.push({ sourceRef: srcRef, chatSessionUid: chatUid, text, recordUid, relationUid, userId: sess.userId })
+        return { message: { id: 'm-1', text, kind: 'text', createdAt: '1700000000000' } } as never
+      },
+    })
+    cleanups.push(() => { service.dispose(); runtime.dispose() })
+
+    const creds = { userId: 42, accessToken: 'access', refreshToken: 'refresh' }
+    await service.sendGroupSourceTextWithAiPolish(ref, 'group-1', '明天下午3点开会', 'rec-1', 'rel-1', creds)
+    expect(rawSends).toEqual([{ sourceRef: ref, chatSessionUid: 'group-1', text: '明天下午3点开会', recordUid: 'rec-1', relationUid: 'rel-1', userId: 42 }])
+    expect(requests.some(r => r.path.endsWith('/text/polish'))).toBe(false)
+
+    const models = await service.listGroupAiPolishModels(ref)
+    expect(models.defaultRouteKey).toBe('managed-ai/deepseek-v4-flash')
+    expect(models.items[0]?.routeKey).toBe('managed-ai/deepseek-v4-flash')
+
+    const preview = await service.previewGroupAiPolishText(ref, { sampleText: '明天下午3点开会', ruleText: '古风' })
+    expect(preview.polishedText).toBe('明日申时议事。')
+
+    await service.updateGroupAiPolishOwnerOptions(ref, { allowMemberManage: false, modelRoute: 'managed-ai/deepseek-v4-flash' })
+    expect(requests.some(r => r.path.endsWith('/settings/update') && r.body.allow_member_manage === false)).toBe(true)
+
+    await expect(service.deleteGroupAiPolishRule(ref, 'r-1')).rejects.toMatchObject({ code: 'group-ai-polish-rule-active' })
+    await service.deleteGroupAiPolishRule(ref, 'r-2')
+    expect(requests.some(r => r.path.endsWith('/rules/upsert') && r.body.status === 2)).toBe(true)
+
+    // Disable preserves active_rule_uid but snapshot marks rule isActive=false so UI can re-enable it.
+    const disablePrep = await service.prepareDisableGroupAiPolishForSource(ref)
+    await service.confirmDisableGroupAiPolish(disablePrep.confirmationRef)
+    expect(mockState.enabled).toBe(false)
+    expect(mockState.activeRuleUid).toBe('r-1')
+    const afterDisable = await service.inspectGroupAiPolish(ref)
+    expect(afterDisable.enabled).toBe(false)
+    expect(afterDisable.rules.find(r => r.ruleRef === 'r-1')?.isActive).toBe(false)
+
+    // Empty actor_display_name_snapshot falls back to extra.actor_display_name.
+    const notices = await service.queryGroupAiPolishNotices('group-1', creds)
+    expect(notices[0]?.message).toBe('群主A关闭了 AI 润色')
+
+    // Non-manager cannot preview or delete; non-owner cannot update owner options.
+    mockState.canManage = false
+    mockState.canManageModel = false
+    await expect(service.previewGroupAiPolishText(ref, { sampleText: '测试', ruleText: '古风' })).rejects.toMatchObject({ code: 'group-ai-polish-forbidden' })
+    await expect(service.updateGroupAiPolishOwnerOptions(ref, { allowMemberManage: true })).rejects.toMatchObject({ code: 'group-ai-polish-owner-only' })
+  })
 })
