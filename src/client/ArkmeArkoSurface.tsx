@@ -1976,8 +1976,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (!anchor || loading) return
     if (visibleMessages.length === 0 && historyError === '') return
     const { revision, origin } = anchor
-    arkmeUi.consumeArkoOriginAnchor(revision)
     if (origin.surface !== 'arko_main') return
+    arkmeUi.consumeArkoOriginAnchor(revision)
     arkmeUi.setArkoHomeExecutionMode('cloud')
     setDestination('cloud')
     setExpandedFullInHome(true)

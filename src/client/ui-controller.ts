@@ -751,6 +751,33 @@ export class ArkmeUiController {
 
   showArkoOrigin(origin: ArkmeArkoDelegationOrigin): void {
     this.leaveContacts()
+    if (origin.surface === 'arko_thread' && origin.sessionId !== undefined && Number.isSafeInteger(origin.sessionId) && origin.sessionId > 0) {
+      const normalizedTitle = origin.label?.trim() || undefined
+      this.lastConversationDestination = {
+        kind: 'arko',
+        threadSessionId: origin.sessionId,
+        ...(normalizedTitle === undefined ? {} : { threadTitle: normalizedTitle }),
+      }
+      this.lastCloudArko = this.lastConversationDestination
+      const {
+        selectedSource: _selectedSource,
+        calendarOpen: _calendarOpen,
+        productMode: _productMode,
+        arkoSplitWorkroom: _arkoSplitWorkroom,
+        arkoThreadSessionId: _arkoThreadSessionId,
+        arkoThreadTitle: _arkoThreadTitle,
+        ...rest
+      } = this.state
+      this.publish({
+        ...rest,
+        mode: 'arko',
+        arkoHomeExecutionMode: 'cloud',
+        arkoThreadSessionId: origin.sessionId,
+        ...(normalizedTitle === undefined ? {} : { arkoThreadTitle: normalizedTitle }),
+        arkoOriginAnchor: { revision: ++this.arkoOriginAnchorRevision, origin },
+      })
+      return
+    }
     this.lastConversationDestination = { kind: 'arko' }
     this.lastCloudArko = this.lastConversationDestination
     const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state

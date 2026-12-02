@@ -163,6 +163,8 @@ export interface MiniAppDetailResult {
   created_at?: number
   updated_at?: number
   is_owner?: boolean
+  publisher_type?: string
+  can_update_team?: boolean
   can_customize?: boolean
   can_publish_public?: boolean
   can_unpublish?: boolean

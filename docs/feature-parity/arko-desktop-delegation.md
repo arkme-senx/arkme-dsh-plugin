@@ -1,6 +1,6 @@
-# 手机端主对话智能调度桌面端 Arko（原 DSH）契约与避坑清单 v4
+# 手机端主对话智能调度桌面端 Arko（原 DSH）契约与避坑清单 v5
 
-> 最新编辑时间：2026-12-01 18:47 (UTC-08:00)
+> 最新编辑时间：2026-12-02 02:23 (UTC-08:00)
 
 ## 1. 产品拍板与负向红线（DO NOTs）
 
@@ -9,10 +9,11 @@
    - 同时检测到 **≥ 2 台**在线桌面端 Arko 时，除非用户本轮已明确点名具体哪台电脑，否则**必须**先列出所有在线电脑名称（附默认工作区与运行中任务数）让用户选择具体用哪台执行，收到用户选定后再传入对应 `runtime_ref` 派发；**严禁**私自默认挑第一台（包括 `miniapp_read_source` 的 `desktop_delegation` 提示：`requires_desktop_selection=true` 且不填 `primary_runtime_ref`）。
 2. **禁止污染用户业务仓库**：桌面端 `arkme_miniapp_pull` 默认将云端小程序安全解压到当前工作区隔离目录 `.arkme-miniapps/<extension_id>`；**禁止**直接解压覆盖工作区根目录，**禁止**跳过 Ed25519 签名、ZIP SHA-256 或 `manifest.json` SHA-256 校验，解压上限严格对齐 `ARKME_MINIAPP_LIMITS.maxExtractedBytes`（12 MiB）。
 3. **禁止向静态 Prompt 前缀注入在线桌面动态列表**：在线桌面列表与路由指引必须注入每轮动态上下文（`PersonaMessages`），不得破坏 `jotmo-camellia` v166 静态前缀缓存与小预算模型 Token 余量门槛。
-4. **仅主对话委托任务回传完成汇报卡**：只有经 `workrooms/spawn` 建立并写入 `arko:dsh:delegated:...` 追踪记录的桌面任务，才在完成/失败时向主对话写 `workroom_report` 卡片并触发 `ainotify` + APNs 推送；用户在桌面端手动发起的普通会话**禁止**刷屏回推主对话。
+4. **仅云端委托任务回传完成汇报卡（主对话 + 人工独立对话，原位落卡）**：只有经 `workrooms/spawn` 建立并写入 `arko:dsh:delegated:...` 追踪记录的桌面任务，才在完成/失败时回传 `workroom_report` 卡片并触发 `ainotify` + APNs 推送；发起自人工独立对话（`origin="user_manual"`，如小程序改一改/升级、`+ 新对话`）的桌面任务，通过回调字段 `origin_surface="arko_thread"` + `origin_session_id` 直接落卡到原发起对话（原对话已删则自动回退主对话，不重复写主对话）；后台工作间（`main_spawned` / `schedule`）严禁递归派生，桌面端手动发起的普通会话**禁止**刷屏回推。
 5. **禁止泄露内部 ID 与工具名**：所有对用户回复不得裸露 `runtime_ref`、`session_ref`、`workroom_id`、`dsh:...` 或 `thread_manage` / `arkme_miniapp_pull` 工具名。
 6. **禁止伪造桌面会话或打开已删除会话**：客户端点击桌面汇报卡时，必须以真实同步目录为准，显式拦截已删除 tombstone 会话，**严禁**伪造带猜测 `workspace_ref` 的兜底会话对象以免草稿错写到错误工作区。
-7. **子会话来源锚点必须服务端固化（防伪造 & 防非法深链）**：`delegation_origin` 必须由服务端从冻结的发起轮次注入（`jotmo-intelligent` 对 `surface="arko_main"` 强制钉死 `session_id = current_session_id`），严禁由模型 tool arguments 构造；客户端解析来源深链仅白名单放行 `arkme://workroom-origin?...`，拒绝 `http(s)/javascript` 等任意外链，并强制对显示 `label` 剔除 `[]()\r\n`。
+7. **子会话来源锚点必须服务端固化（防伪造 & 防非法深链）**：`delegation_origin` 必须由服务端从冻结的发起轮次注入（`jotmo-intelligent` 对 `arko_main` 钉死 `session_id = current_session_id`，对 `user_manual` 独立对话强制钉死 `surface = "arko_thread"`、`session_id = current_session_id` 及服务端清洗后的会话标题），严禁由模型 tool arguments 构造；客户端解析来源深链仅白名单放行 `arkme://workroom-origin?...`，拒绝 `http(s)/javascript` 等任意外链，并强制对显示 `label` 剔除 `[]()\r\n`。
+8. **团队公开小程序协作者草稿权限闭环（v5 新增）**：团队公开小程序只要 `can_update_team == true`（`jotmo-extension-publish` 校验活跃团队成员），无论当前操作人是否为原作者，均允许保持原 `extension_id` 以 `mode="draft"` / `channel="draft"` 发布团队预览草稿；**禁止**误判为“非本人作品不能发布草稿”或逼迫走二创 Remix 路线。
 
 ## 2. 关键交互口径与视觉边界
 

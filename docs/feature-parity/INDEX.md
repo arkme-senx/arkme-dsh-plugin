@@ -1,6 +1,6 @@
-# 跨端功能契约与避坑索引 v35
+# 跨端功能契约与避坑索引 v36
 
-> 最新编辑时间：2026-12-01 22:21 (UTC-08:00)
+> 最新编辑时间：2026-12-02 02:24 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
@@ -17,7 +17,7 @@
 | 平台能力演进与存量小程序兼容治理（Milestone C） | 🧪 已修复 string[] 契约与缓存覆盖待复审 | v2 | [miniapp-capability-compat.md](./miniapp-capability-compat.md) | `src/extensions/types.ts`, `src/extensions/owned-inventory.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapp-notification-contract.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/client/ArkmeMarketplace.tsx`, `src/client/ArkmeNotificationCenter.tsx` | 2026-12-01 04:52 |
 | 桌面端 DSH 工具链 PATH、小程序体验与发布审核状态直出 | 待整合验收与发布 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/standalone-core.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/client/my-extension-model.ts`, `src/client/ArkmeMarketplace.tsx` | 2026-11-28 00:39 |
 | 群聊 AI 润色 V2（发送优先移除阻塞、群主模型/计费、权限边界与试润色沙盒） | 🚧 开发验收中（`feat/group-ai-polish-v2`） | v1 | [group-ai-polish-v2.md](./group-ai-polish-v2.md) | `src/types.ts`, `src/services/group-ai-polish-service.ts`, `src/client/ArkmeGroupChatControls.tsx`, `src/client/ArkmeSidebar.tsx` | 2026-12-01 12:00 |
-| 手机端主对话智能调度桌面端 Arko（`arkme_miniapp_pull` 拉取、桌面汇报卡与子会话来源超链接回跳） | 🟢 配套后端与 iOS 已合入 `master` 发版 | v4 | [arko-desktop-delegation.md](./arko-desktop-delegation.md) | `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeArkoWorkroomUI.tsx`, `src/client/workroom-origin-link.ts`, `src/client/DeepSeekHarnessSurface.tsx`, `src/client/ArkmeArkoSurface.tsx` | 2026-12-01 18:48 |
+| 手机端主对话/独立对话智能调度桌面端 Arko（`arkme_miniapp_pull` 团队草稿权限、桌面汇报卡与 `arko_thread` 来源超链接回跳） | 🚧 开发验收中（`feat/c20261202-thread-desktop-team-draft`） | v5 | [arko-desktop-delegation.md](./arko-desktop-delegation.md) | `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/tools/miniapps/index.ts`, `src/client/ArkmeArkoWorkroomUI.tsx`, `src/client/workroom-origin-link.ts`, `src/client/DeepSeekHarnessSurface.tsx`, `src/client/ArkmeArkoSurface.tsx`, `src/client/ArkmeArkoThreadPane.tsx`, `src/client/ui-controller.ts` | 2026-12-02 02:24 |
 | 小程序全维度自动体检引擎、CLI `audit` 与桌面播放器实时体检面板（Phase 3） | ✅ 已合入 `dev` | v2 | [miniapp-auto-audit.md](./miniapp-auto-audit.md) | `src/miniapps/audit.ts`, `src/miniapps/audit-probe.ts`, `src/miniapps/cdp-browser.ts`, `src/miniapps/validator.ts`, `src/miniapps/cli.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-01 16:56 |
 | 桌面端按需下载启动 DeepSeek Harness 与入口门控（市集免 DSH 直入） | 🧪 阶段 2.1 更新门控边界 | v2 | [on-demand-harness-install.md](./on-demand-harness-install.md) | `src/client/ArkmeDshEnginePanel.tsx`, `src/client/desktop-engine-store.ts`, `src/client/screenshot-ask-dsh.ts`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeNotificationCenter.tsx`, `src/client/ArkmeUnifiedMarketPage.tsx`, `src/extensions/cloud-market-client.ts`, `src/standalone-core.ts`, `src/services/sharp-loader.ts` | 2026-12-01 21:23 |
 

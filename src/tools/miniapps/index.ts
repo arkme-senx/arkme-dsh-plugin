@@ -39,7 +39,7 @@ export const ARKME_MINIAPP_AUTHORING_PROMPT = [
   '- `arkme_miniapp_preview`: launch a live built-in Desktop experience session for either a local built bundle directory (`dist_dir`) or a published/draft cloud MiniApp (`extension_id`, plus optional `version` to preview a specific draft version). NEVER start an ad-hoc HTTP server or mock data.json snapshot when the user asks to preview on Desktop — ALWAYS call `arkme_miniapp_preview` (or `arkme_miniapp_publish`) and guide the user to **桌面端「市集 → 我的」→ 顶部「立即体验」或卡片上的「体验」按钮**.',
   '- `arkme_miniapp_list_mine`: list the signed-in user\'s existing MiniApps (`artifact_kind="arkme-miniapp"`) to obtain the exact `extension_id` (`mp-...`) when publishing an update.',
   '- `arkme_miniapp_detail`: fetch Stage 3 metadata for a MiniApp (visibility, creator, upstream `derived_from`, derivatives/installers counts, and owner-only `origin_context` / `latest_draft_version`).',
-  '- `arkme_miniapp_publish`: deterministically pack a verified bundle directory into a Contract v4 ZIP and publish it to Jiwo, automatically recording owner-private `desktop_dsh` `origin_context` from the current Agent session. Follow the frozen "改一改" 3-branch rules: (A1) updating owner\'s private MiniApp -> pass `extension_id` with `channel="stable"`; (A2) updating owner\'s already-public MiniApp -> pass `extension_id` with `channel="draft"` to create an isolated owner-only preview draft without impacting public users; (B) customizing ("改一改") another user\'s public MiniApp -> omit `extension_id` and pass `derived_from_extension_id` + `derived_from_version` to create a brand-new private MiniApp with immutable attribution.',
+  '- `arkme_miniapp_publish`: deterministically pack a verified bundle directory into a Contract v4 ZIP and publish it to Jiwo, automatically recording owner-private `desktop_dsh` `origin_context` from the current Agent session. Follow the frozen "改一改" 3-branch rules: (A1) updating owner\'s private MiniApp -> pass `extension_id` with `channel="stable"`; (A2) updating owner\'s OR team collaborator\'s (`can_update_team=true`) already-public MiniApp -> pass `extension_id` with `channel="draft"` to create an isolated preview draft (team preview draft for team-published MiniApps) without impacting public users — NEVER refuse draft publishing as "non-owner" when `can_update_team=true`; (B) customizing ("改一改") another user\'s public MiniApp where `is_owner=false` and `can_update_team!=true` -> omit `extension_id` and pass `derived_from_extension_id` + `derived_from_version` to create a brand-new private MiniApp with immutable attribution.',
   '- `arkme_miniapp_publish_public` / `arkme_miniapp_unpublish`: promote an owner\'s private MiniApp (or public draft `version`) to `public` after mandatory safety audit, or return a public MiniApp to `private` ("设为私有/下架"). Both enforce two-turn conversational confirmation (`status="confirmation_required"` on first call; execute only after a later direct human confirmation message).',
   '- `arkme_miniapp_notifications_list` / `arkme_miniapp_notifications_read` / `arkme_miniapp_notification_rules_list` / `arkme_miniapp_notification_rule_manage`: inspect the signed-in user\'s MiniApp notification inbox and cloud reminder rules, or after explicit user confirmation mark notifications read / toggle or delete a cloud reminder rule.',
   '',
@@ -221,6 +221,8 @@ export function registerArkmeMiniAppTools(
         detailSummary = {
           visibility: detail.visibility,
           is_owner: detail.is_owner,
+          ...(detail.publisher_type ? { publisher_type: detail.publisher_type } : {}),
+          ...(detail.can_update_team !== undefined ? { can_update_team: detail.can_update_team } : {}),
           ...(detail.latest_version ? { latest_version: detail.latest_version } : {}),
           ...(detail.latest_draft_version ? { latest_draft_version: detail.latest_draft_version } : {}),
         }
@@ -238,7 +240,7 @@ export function registerArkmeMiniAppTools(
         files: pulled.files,
         manifest: pulled.manifest,
         ...(detailSummary ? { detail: detailSummary } : {}),
-        next_step: `源码已安全解压到 ${relDestDir}。完成修改后请先调用 arkme_miniapp_verify(dist_dir="${relDestDir}", auto_fix_manifest=true) 校验，再按发布 3 分支规则调用 arkme_miniapp_publish（本人私有传 extension_id+channel="stable"；本人已公开传 extension_id+channel="draft" 生成预览草稿；改版他人公开小程序省略 extension_id 并传 derived_from_extension_id/derived_from_version）。`,
+        next_step: `源码已安全解压到 ${relDestDir}。完成修改后请先调用 arkme_miniapp_verify(dist_dir="${relDestDir}", auto_fix_manifest=true) 校验，再按发布 3 分支规则调用 arkme_miniapp_publish（本人私有传 extension_id+channel="stable"；本人或具备团队协作更新权限 can_update_team=true 的已公开小程序传 extension_id+channel="draft" 生成预览草稿；改版他人公开小程序且非团队协作者时省略 extension_id 并传 derived_from_extension_id/derived_from_version）。`,
       }, null, 2)
     },
   }))
