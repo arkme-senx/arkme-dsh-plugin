@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/unified-market-desktop.md (跨端对齐必读：桌面端统一市集、4类作品回流与老DSH插件强隔离)
 import { ArrowCounterClockwise } from '@phosphor-icons/react/dist/icons/ArrowCounterClockwise'
 import { Check } from '@phosphor-icons/react/dist/icons/Check'
 import { Globe } from '@phosphor-icons/react/dist/icons/Globe'
@@ -7,20 +8,17 @@ import { Palette } from '@phosphor-icons/react/dist/icons/Palette'
 import { ShareNetwork } from '@phosphor-icons/react/dist/icons/ShareNetwork'
 import { Sparkle } from '@phosphor-icons/react/dist/icons/Sparkle'
 import { Sun } from '@phosphor-icons/react/dist/icons/Sun'
-import { Trash } from '@phosphor-icons/react/dist/icons/Trash'
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import {
   APPEARANCE_FONTS,
   APPEARANCE_PRESETS,
   DEFAULT_APPEARANCE_THEME,
   DEFAULT_MESSAGE_CARD_LAYOUT,
   applyMessageCardShape,
-  appearanceThemeFeatureTags,
   detectMessageCardPreset,
   detectMessageCardShape,
   messageCardLayoutFromPreset,
   validateAppearanceTheme,
-  validateMessageCardLayout,
   type AppearanceBorderStyle,
   type AppearanceColorPair,
   type AppearanceGradient,
@@ -31,11 +29,6 @@ import {
   type MessageCardLayoutPreset,
   type MessageCardShapePreset,
 } from '../appearance-theme.js'
-import type {
-  ArkmeAppearanceThemeMarketItem,
-  ArkmeAppearanceThemeMarketPage,
-} from '../types.js'
-import { callArkme } from './api.js'
 import {
   arkmeAppearanceThemeStore,
   useArkmeAppearanceTheme,
@@ -322,7 +315,6 @@ export function ArkmeAppearanceSettings({
     ? selectedOverrideChatUid
     : (chatTargets[0]?.chatUid ?? '')
 
-  const [tab, setTab] = useState<'editor' | 'market'>('editor')
   const [previewMode, setPreviewMode] = useState<'light' | 'dark'>(() =>
     typeof document !== 'undefined' && document.body?.getAttribute('data-ds-dark-theme') === 'dark' ? 'dark' : 'light',
   )
@@ -335,20 +327,12 @@ export function ArkmeAppearanceSettings({
   const [desktopNameDraft, setDesktopNameDraft] = useState(() => workrooms.localDesktopName ?? '')
   const [renamingDesktop, setRenamingDesktop] = useState(false)
 
-  // Theme Market state
-  const [marketItems, setMarketItems] = useState<ArkmeAppearanceThemeMarketItem[]>([])
-  const [marketLoading, setMarketLoading] = useState(false)
-  const [marketInitialized, setMarketInitialized] = useState(false)
-  const [marketError, setMarketError] = useState('')
-  const [marketCursor, setMarketCursor] = useState<{ beforeAt?: number; afterUid?: string; hasMore: boolean }>({ hasMore: false })
-
   const lastAppliedRef = useRef({ theme: storeSnap.theme, cardLayout: storeSnap.cardLayout })
 
   useEffect(() => {
     const staged = arkmeAppearanceThemeStore.consumeCustomizeTheme()
     if (staged) {
       setDraftTheme(staged)
-      setTab('editor')
     }
   }, [storeSnap.pendingCustomizeTheme])
 
@@ -374,34 +358,10 @@ export function ArkmeAppearanceSettings({
     [validated.theme, storeSnap.theme, draftLayout, storeSnap.cardLayout],
   )
 
-  const loadMarket = useCallback(async (append = false) => {
-    setMarketLoading(true)
-    setMarketError('')
-    try {
-      const page = await callArkme<ArkmeAppearanceThemeMarketPage>('appearance.theme.market.query', {
-        limit: 20,
-        ...(append && marketCursor.beforeAt ? { beforeAt: marketCursor.beforeAt } : {}),
-        ...(append && marketCursor.afterUid ? { afterUid: marketCursor.afterUid } : {}),
-      })
-      setMarketItems(current => append ? [...current, ...page.items] : page.items)
-      setMarketCursor({
-        hasMore: page.hasMore,
-        ...(page.beforeAt ? { beforeAt: page.beforeAt } : {}),
-        ...(page.afterUid ? { afterUid: page.afterUid } : {}),
-      })
-    } catch (caught) {
-      setMarketError(caught instanceof Error ? caught.message : tr('无法加载主题市场'))
-    } finally {
-      setMarketLoading(false)
-      setMarketInitialized(true)
-    }
-  }, [marketCursor.afterUid, marketCursor.beforeAt])
-
-  useEffect(() => {
-    if (tab === 'market' && !marketInitialized && !marketLoading) {
-      void loadMarket(false)
-    }
-  }, [tab, marketInitialized, marketLoading, loadMarket])
+  const openUnifiedThemeMarket = () => {
+    onRequestCloseDialog?.()
+    arkmeUi.showMarketplace({ section: 'published', category: 'theme' })
+  }
 
   const askArkoToDesign = () => {
     onRequestCloseDialog?.()
@@ -457,27 +417,19 @@ export function ArkmeAppearanceSettings({
   return <div style={styles.root} data-arkme-owned="appearance-settings">
     <section style={styles.heroCard}>
       <div style={styles.heroTop}>
-        <div style={styles.tabRow} role="tablist" aria-label={tr('外观与主题')}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'editor'}
-            style={{ ...styles.tabBtn, ...(tab === 'editor' ? styles.tabBtnActive : {}) }}
-            onClick={() => setTab('editor')}
-          >
-            <Palette size={14} />
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 14, fontWeight: 650, color: arkmeTheme.text }}>
+            <Palette size={15} />
             <span>{tr('主题与样式定制')}</span>
-          </button>
+          </span>
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === 'market'}
-            data-arkme-appearance-tab="market"
-            style={{ ...styles.tabBtn, ...(tab === 'market' ? styles.tabBtnActive : {}) }}
-            onClick={() => setTab('market')}
+            data-arkme-open-unified-theme-market="true"
+            style={styles.secondaryBtn}
+            onClick={openUnifiedThemeMarket}
           >
             <Globe size={14} />
-            <span>{tr('主题市场')}</span>
+            <span>{tr('前往统一市集 · 主题 →')}</span>
           </button>
         </div>
 
@@ -488,14 +440,14 @@ export function ArkmeAppearanceSettings({
           </button>
           <button type="button" data-arkme-open-theme-share="true" style={styles.secondaryBtn} onClick={() => setShareOpen(true)}>
             <ShareNetwork size={14} />
-            <span>{tr('分享 / 导入')}</span>
+            <span>{tr('分享 / 上架')}</span>
           </button>
         </div>
       </div>
 
       {statusNote && <div role="status" style={{ fontSize: 12, color: '#189c52' }}>{statusNote}</div>}
 
-      {tab === 'editor' && <>
+      <>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <strong style={{ fontSize: 13 }}>{tr('实时三栏预览 · {v0}', { v0: validated.theme.name })}</strong>
@@ -569,10 +521,10 @@ export function ArkmeAppearanceSettings({
             })}
           </div>
         </div>
-      </>}
+      </>
     </section>
 
-    {tab === 'editor' ? <>
+    <>
       {/* 1. 配色与气泡 */}
       <section style={styles.section}>
         <h4 style={styles.sectionTitle}>
@@ -1179,116 +1131,26 @@ export function ArkmeAppearanceSettings({
           </button>
         </div>
       </section>
-    </> : (
-      /* Theme Market Tab */
-      <section style={styles.section} data-arkme-owned="theme-market-panel">
-        <div style={styles.heroTop}>
-          <div>
-            <h4 style={{ margin: 0, fontSize: 14 }}>{tr('即我主题市场（与 iOS & 世界互通）')}</h4>
-            <div style={{ fontSize: 12, color: arkmeTheme.secondary, marginTop: 2 }}>
-              {tr('发现其他用户或 Arko 设计的主题，一键预览并应用到你的桌面端')}
-            </div>
-          </div>
-          <div style={styles.actions}>
-            <button type="button" style={styles.secondaryBtn} onClick={() => { void loadMarket(false) }}>
-              {marketLoading ? tr('刷新中…') : tr('刷新')}
-            </button>
-            <button type="button" style={styles.primaryBtn} onClick={() => setShareOpen(true)}>
-              <Globe size={13} />
-              <span>{tr('上架我的主题')}</span>
-            </button>
-          </div>
-        </div>
-
-        {marketError && <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 10px', borderRadius: 8, background: 'color-mix(in srgb, #d93a40 8%, transparent)', fontSize: 12, color: '#d93a40' }}>
-          <span>{marketError}</span>
-          <button type="button" data-arkme-theme-market-retry="true" style={styles.secondaryBtn} onClick={() => { void loadMarket(false) }}>
-            {tr('重试')}
-          </button>
-        </div>}
-
-        {!marketLoading && marketItems.length === 0 && !marketError && (
-          <div style={{ textAlign: 'center', padding: '28px 0', fontSize: 12.5, color: arkmeTheme.tertiary }}>
-            {tr('主题市场暂无公开主题，点击右上角「上架我的主题」成为首位分享者')}
-          </div>
-        )}
-
-        <div style={styles.marketGrid}>
-          {marketItems.map(item => {
-            const parsedTheme = validateAppearanceTheme(item.theme).theme
-            const parsedLayout = item.cardLayout ? validateMessageCardLayout(item.cardLayout) : undefined
-            const applied = arkmeAppearanceThemeStore.isThemeApplied(parsedTheme)
-            const tags = appearanceThemeFeatureTags(parsedTheme, parsedLayout)
-            const isOwner = auth?.userId !== undefined && item.author.userId === auth.userId
-            return <article key={item.recordUid || item.shareSid} style={styles.marketCard}>
-              <DesktopThemeMiniPreview
-                theme={parsedTheme}
-                {...(parsedLayout ? { cardLayout: parsedLayout } : {})}
-                mode={previewMode}
-                compact
-              />
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                <strong style={{ fontSize: 13 }}>{item.name}</strong>
-                <span style={{ fontSize: 11, color: arkmeTheme.tertiary }}>{item.author.name}</span>
-              </div>
-              {item.caption && <div style={{ fontSize: 11.5, color: arkmeTheme.secondary, lineHeight: '16px' }}>{item.caption}</div>}
-              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                {tags.slice(0, 4).map(tag => (
-                  <span key={tag} style={{ fontSize: 10.5, padding: '1px 6px', borderRadius: 5, background: arkmeTheme.input, color: arkmeTheme.secondary }}>{tr(tag)}</span>
-                ))}
-              </div>
-              <div style={styles.actions}>
-                <button
-                  type="button"
-                  style={applied ? styles.secondaryBtn : styles.primaryBtn}
-                  onClick={() => {
-                    arkmeAppearanceThemeStore.applyTheme(parsedTheme, parsedLayout ? { cardLayout: parsedLayout } : undefined)
-                    setStatusNote(tr('已应用市场主题「{v0}」', { v0: parsedTheme.name }))
-                  }}
-                >
-                  {applied ? tr('使用中') : tr('一键应用')}
-                </button>
-                <button
-                  type="button"
-                  style={styles.secondaryBtn}
-                  onClick={() => {
-                    setDraftTheme(parsedTheme)
-                    if (parsedLayout) setDraftLayout(parsedLayout)
-                    setTab('editor')
-                  }}
-                >
-                  {tr('微调')}
-                </button>
-                {isOwner && item.recordUid && <button
-                  type="button"
-                  aria-label={tr('下架主题')}
-                  style={{ ...styles.secondaryBtn, color: '#d93a40' }}
-                  onClick={() => {
-                    void callArkme('appearance.theme.market.unpublish', { recordUid: item.recordUid }).then(() => {
-                      setMarketItems(curr => curr.filter(row => row.recordUid !== item.recordUid))
-                      setStatusNote(tr('已下架主题「{v0}」', { v0: item.name }))
-                    })
-                  }}
-                >
-                  <Trash size={12} />
-                </button>}
-              </div>
-            </article>
-          })}
-        </div>
-
-        {marketCursor.hasMore && <div style={{ display: 'flex', justifyContent: 'center' }}>
-          <button type="button" disabled={marketLoading} style={styles.secondaryBtn} onClick={() => { void loadMarket(true) }}>
-            {marketLoading ? tr('加载中…') : tr('加载更多主题')}
-          </button>
-        </div>}
-      </section>
-    )}
+    </>
 
     {shareOpen && <ArkmeThemeShareDialog
       theme={validated.theme}
       cardLayout={draftLayout}
       onClose={() => setShareOpen(false)}
+      onPublishedToMarket={target => {
+        setShareOpen(false)
+        onRequestCloseDialog?.()
+        arkmeUi.showMarketplace({
+          section: 'published',
+          category: 'all',
+          forceLatestSort: true,
+          highlight: {
+            category: 'theme',
+            id: target.recordUid || target.shareSid,
+            title: target.name,
+          },
+        })
+      }}
     />}
   </div>
 }

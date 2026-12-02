@@ -1,6 +1,6 @@
-# Arko 个人行为账本自动采集与小程序语义足迹（桌面端 DSH 跨端契约） v13
+# Arko 个人行为账本自动采集与小程序语义足迹（桌面端 DSH 跨端契约） v14
 
-> 最新编辑时间：2026-12-01 09:30 (UTC-08:00)
+> 最新编辑时间：2026-12-01 18:58 (UTC-08:00)
 
 本契约记录 `arkme-dsh-plugin` 在 Phase 1 与 **Wave A（v2 信封 + 分块动作明细 + 策略同步 + 小程序 `mp.activity.*` 与 6 套蓝图默认接入）** 对「个人行为账本（Personal Activity Ledger）」的实现口径、接口结构与避坑红线，与 `jotmo-memory-core` (`internal/activityledger`)、`jotmo-extension-publish` 及 iOS 端保持一致。
 
@@ -78,6 +78,8 @@
 2. **桌面运行时、`activity:write` 授权红线与 `mp.activity.*` SDK**：
    - `activity:write` 强制 `required: false`、`default_range: "all"`，允许与 `room:session` / `room:state` 共存（仅记录本人动作，严禁采对手昵称/token/头像等私有数据）。
    - `ArkmeMiniAppPlayerModal` 新增 `SCOPE_LABELS['activity:write']`（标题「记录应用内活动足迹」，说明「允许此小程序记录你在其中的操作过程与结果（仅本人与私密 Arko 可见，可随时关闭或删除）」）；`grants-v1.json` 同步持久化上次确认版本声明的 `declaredScopes`，当首次安装或从旧版升级首次引入 `activity:write`（`!session.grantsConfirmed` 且 `previouslyDeclaredScopes` 不含 `activity:write`）时默认勾选开启（`enabled: true, range: 'all'`）；当 `session.grantsConfirmed === true` 或 `previouslyDeclaredScopes` 已包含 `activity:write` 且未在 `grantedPermissions` 中（用户曾明确拒绝）时，即使后续升级重授也严格保持关闭（绝不覆盖用户拒授）。
+   - **未结束活动自动收尾防陈旧初始数值污染（`finalizeOpenActivities`）**：与 iOS 对齐，当关闭小程序自动收尾未显式 `mp.activity.end()` 的活动且 `activity.totalActions > 0` 时，必须剥离 `beginMetrics` 中的全部数值型初始快照键（无论 0 或非 0 均在 N 次动作后过时）并同步裁剪 `metric_agg`，保留非数值上下文并写入 `recorded_actions: activity.totalActions`（`metric_agg.recorded_actions = 'none'`）与 `status: 'abandoned'`；`totalActions === 0` 或显式 `mp.activity.end()` 保持原指标不变。
+   - **独立语义事件直写单路径（`mp.activity.emit` 省略 `activity_id`）**：与 iOS 1:1 对齐，当 `mp.activity.emit` 省略 `activity_id` 时直接走 `ActivityLedgerClient.recordMiniAppStandaloneEvent` 写入 v2 `user_activity_events`（支持 `metric_agg` 与 `manifestMetricAgg` 合并、立即刷盘、无 `action_key` 时按 `event_id` 隔离本地防抖不吞连续点击），不再创建隐式活动也不依赖退出收尾。
    - `desktop-runtime.ts` / `sdk-runtime.ts` / `openapi-sync.ts` / `sdk-types.generated.d.ts` 同构暴露 `mp.activity.{capabilities,begin,emit,end}`：宿主强制覆盖 `user_id`/`extension_id`/`target_name`/`manifest_version`/`occurred_at`/`policy_epoch`、递增 `seq` 与时长上限；未确认/未授权/暂停/未登录一律静默返回 `{ ok: false, queued: false, reason }` 绝不阻断小程序主流程；会话中途通过 `confirmGrants` 撤销 `activity:write` 时立即清空活跃活动并丢弃未封口动作缓存，`finalizeOpenActivities` 亦二次校验当前授权，严禁撤销后补发含撤销后时长的 `abandoned` 摘要；`activeActivities` 严格绑定挂载 `visitId`（经 `ArkmeMiniAppPlayerModal` -> `host-api` -> `desktop-runtime` 透传），延迟到达的 `closeSession(V1)` 仅收尾 `V1` 活动绝不误杀 `V2`；`begin` 传入的 `summary`/`metrics`/`metric_agg`/`tags` 完整保留并合并至显式 `end` 与自动收尾 `abandoned` 摘要事件。
 3. **工坊 6 套蓝图默认接入、静态校验与隔离运行时验收**：
    - `validator.ts` 与 `template.ts`（`verify-bundle.mjs`）校验可选 `manifest.activity_spec`（`spec_version: 1`、`mode: "semantic"|"lifecycle_only"`、`activities[]`、`actions[]`、`metric_agg`），禁止敏感指标键，且 `semantic` 模式强制要求声明可选 `activity:write` 并在**去注释** JS 代码中存在真实 `mp.activity.*` 调用及已声明语义类型引用；`publisher.ts` 打包透传 `activity_spec`。

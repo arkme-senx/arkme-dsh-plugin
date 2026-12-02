@@ -469,10 +469,14 @@ export interface StickerPackSummary {
   cover_preview_url?: string
   preview_thumbs: StickerPackPreviewThumb[]
   author?: StickerPackAuthorView
+  publisher_type?: 'person' | 'team' | string
+  publisher_team_id?: number
+  publisher_team_name?: string
   subscriber_count: number
   is_subscribed: boolean
   created_at?: number
   updated_at?: number
+  public_published_at?: number
 }
 
 export interface StickerPackMarketListRequest {

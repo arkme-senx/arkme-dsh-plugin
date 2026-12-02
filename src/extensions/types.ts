@@ -19,7 +19,7 @@ export type ArkmeNativeCapability =
   | 'native_addon'
   | 'profile_patch_override'
   | 'external_package_reference'
-export type ArkmeExtensionCatalogSort = 'rating' | 'comments' | 'opens' | 'created_at'
+export type ArkmeExtensionCatalogSort = 'published_at' | 'rating' | 'comments' | 'opens' | 'created_at'
 export type ArkmeExtensionClassificationStatus = 'unavailable' | 'building' | 'ready' | 'failed' | 'empty'
 export type ArkmeExtensionPublisherRole = 'author' | 'importer'
 
@@ -221,6 +221,11 @@ export interface ArkmeExtensionCatalogItem {
   owner_arkme_id?: string
   owner_avatar_ref?: string
   owner_avatar_fallback?: ArkmeExtensionReviewAvatarFallback
+  author_nick_name?: string
+  author_head_img?: string
+  publisher_type?: 'person' | 'team' | string
+  publisher_team_id?: number
+  public_published_at?: number
   source_author?: ArkmeExtensionSourceAuthor
   publisher_role?: ArkmeExtensionPublisherRole
   visibility: ArkmeExtensionVisibility

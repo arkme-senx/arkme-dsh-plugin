@@ -738,7 +738,10 @@ export function ArkmeArkoThreadPane({
           }
           if (item.delegatedFromMain !== undefined) {
             return <div key={item.id} style={styles.row}>
-              <ArkoDelegatedHandoffCardView meta={item.delegatedFromMain} />
+              <ArkoDelegatedHandoffCardView
+                meta={item.delegatedFromMain}
+                onOpenOrigin={origin => { arkmeUi.showArkoOrigin(origin) }}
+              />
             </div>
           }
           const isUser = item.role === 'user'

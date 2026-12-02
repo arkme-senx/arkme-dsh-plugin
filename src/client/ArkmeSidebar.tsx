@@ -315,7 +315,7 @@ import { arkmeGroupBotsChanged } from './use-group-bots.js'
 import { arkmeLoadedBotRecords } from './bot-records.js'
 import type { ArkmeGroupBotItem } from '../tools/ports/bots.js'
 import { ARKME_DEFAULT_SHARE_WEBSITE } from '../types.js'
-import { ArkmeMarketplace } from './ArkmeMarketplace.js'
+import { ArkmeUnifiedMarketPage } from './ArkmeUnifiedMarketPage.js'
 import {
   ArkmeSourceBreadcrumb,
 } from './ArkmeSourceBreadcrumb.js'
@@ -10286,8 +10286,7 @@ export function ArkmeSurface({
               initialQueryRevision: ui.searchTarget.revision,
             })}
           /></div>
-          : ui.mode === 'extensions' ? (extensionsRuntimeReady ? <ArkmeMarketplace
-            displayMode="page"
+          : ui.mode === 'extensions' ? (extensionsRuntimeReady ? <ArkmeUnifiedMarketPage
             {...(currentSessionId === undefined ? {} : { currentSessionId })}
             {...(auth?.status !== 'authenticated' ? {} : { currentUserId: auth.userId })}
             {...(selfProfile?.avatarRef.trim() ? { currentUserAvatarRef: selfProfile.avatarRef.trim() } : {})}
@@ -10769,6 +10768,7 @@ export function ArkmeSurface({
               scopeKey={composerDraftKey}
               stickerPacksEnabled
               {...(source?.kind === 'private_chat' || source?.kind === 'group_chat' ? { sourceRef: source.sourceRef } : {})}
+              onOpenStickerMarket={() => { arkmeUi.showMarketplace({ section: 'published', category: 'sticker' }) }}
               onLaunchWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
               getCaretGeometry={() => textareaRef.current?.getCaretGeometry()}
               getEditorGeometry={() => textareaRef.current?.getEditorGeometry()}
@@ -11307,6 +11307,15 @@ export function ArkmeSurface({
       onLaunchWorkshop={context => {
         arkmeStickerPackStore.closeDetail()
         arkmeStickerPackStore.openWorkshop(context)
+      }}
+      onPublishedToMarket={target => {
+        arkmeStickerPackStore.closeDetail()
+        arkmeUi.showMarketplace({
+          section: 'published',
+          category: 'all',
+          forceLatestSort: true,
+          highlight: { category: 'sticker', id: target.packId, title: target.title },
+        })
       }}
     />}
     {stickerPackUiState.workshopContext !== undefined && <ArkmeStickerWorkshopSheet
