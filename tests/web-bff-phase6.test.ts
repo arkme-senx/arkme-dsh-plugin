@@ -1079,6 +1079,8 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
       port: 0,
       dshHome: join(fixtureRoot, 'dsh'),
       stateDirectory: join(fixtureRoot, 'state'),
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
       assetDirectory: createFixtureShellAssets(fixtureRoot),
       webMode: false,
       fetchImpl: async () => new Response(JSON.stringify({ code: 0 }), {

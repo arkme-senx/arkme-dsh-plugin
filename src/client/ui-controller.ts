@@ -3,7 +3,7 @@ import { ARKME_DSH_INPUT_TOPIC_KIND, isArkmeDSHInputTopic } from '../topic-polic
 import type { TeamWorldTarget } from '../team-world-contract.js'
 import type { ExploreModule } from '../explore-contract.js'
 import type { TeamMessageIntent } from './team-messaging-events.js'
-import type { ArkmeRecordingSearchIdentity, ArkmeRecordingTarget } from '../types.js'
+import type { ArkmeRecordingSearchIdentity, ArkmeRecordingTarget, ArkmeArkoDelegationOrigin } from '../types.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import type { ArkmeBotSummary, ArkmeSourceItem } from '../types.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
@@ -104,6 +104,7 @@ export interface ArkmeUiState {
   extensionAuthorFilter?: ArkmeExtensionAuthorFilter
   extensionMarketplaceIntent?: ArkmeMarketplaceNavigationIntent
   arkoPrefillDraft?: ArkmeArkoPrefillDraft
+  arkoOriginAnchor?: { revision: number; origin: ArkmeArkoDelegationOrigin }
   locationOpen?: boolean
   calendarOpen?: boolean
   worldTarget?: ArkmeWorldViewTarget
@@ -206,6 +207,7 @@ export class ArkmeUiController {
   private recordingTargetRevision = 0
   private extensionMarketplaceIntentRevision = 0
   private arkoPrefillRevision = 0
+  private arkoOriginAnchorRevision = 0
 
   readonly getSnapshot = (): ArkmeUiState => this.state
   /** Navigation and presentation state, stable across projection-only invalidations. */
@@ -720,6 +722,25 @@ export class ArkmeUiController {
     this.lastCloudArko = this.lastConversationDestination
     const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
     this.publish({ ...rest, mode: 'arko' })
+  }
+
+  showArkoOrigin(origin: ArkmeArkoDelegationOrigin): void {
+    this.leaveContacts()
+    this.lastConversationDestination = { kind: 'arko' }
+    this.lastCloudArko = this.lastConversationDestination
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'arko',
+      arkoHomeExecutionMode: 'cloud',
+      arkoOriginAnchor: { revision: ++this.arkoOriginAnchorRevision, origin },
+    })
+  }
+
+  consumeArkoOriginAnchor(revision: number): void {
+    if (this.state.arkoOriginAnchor?.revision !== revision) return
+    const { arkoOriginAnchor: _anchor, ...rest } = this.state
+    this.publish(rest)
   }
 
   showArkoWithPrefill(prompt: string): void {

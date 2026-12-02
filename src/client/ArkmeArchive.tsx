@@ -12,13 +12,37 @@ import { selfTopicDirectory } from './self-topic-directory-cache.js'
 import { ArkmeArchivedRecordTopicsList } from './ArkmeArchivedRecords.js'
 import { tr, useArkmeLocale } from './locale.js'
 
-function useArchiveRefresh(): { userId: number | undefined; scope: string; revision: string; refresh(): void } {
-  const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
-  const ui = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getSnapshot, arkmeUi.getSnapshot)
+const NOOP_SUBSCRIBE = () => () => {}
+
+function readArchiveUiRevision(): string {
+  const ui = arkmeUi.getSnapshot()
+  return `${ui.authRevision}:${ui.recordRevision}:${ui.topicDirectoryRevision}`
+}
+
+function readEmptyRevision(): string {
+  return ''
+}
+
+function useArchiveRefresh(enabled = true): { userId: number | undefined; scope: string; revision: string; refresh(): void } {
+  const auth = useSyncExternalStore(
+    enabled ? arkmeAuthStore.subscribe : NOOP_SUBSCRIBE,
+    arkmeAuthStore.getSnapshot,
+    arkmeAuthStore.getSnapshot,
+  )
+  const uiView = useSyncExternalStore(
+    enabled ? arkmeUi.subscribe : NOOP_SUBSCRIBE,
+    arkmeUi.getViewSnapshot,
+    arkmeUi.getViewSnapshot,
+  )
+  const uiRevision = useSyncExternalStore(
+    enabled ? arkmeUi.subscribe : NOOP_SUBSCRIBE,
+    enabled ? readArchiveUiRevision : readEmptyRevision,
+    enabled ? readArchiveUiRevision : readEmptyRevision,
+  )
   const [foreground, setForeground] = useState(0)
   const refresh = useCallback(() => { setForeground(value => value + 1) }, [])
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    if (!enabled || typeof window === 'undefined' || typeof document === 'undefined') return
     const visible = () => { if (document.visibilityState === 'visible') refresh() }
     window.addEventListener('focus', refresh)
     window.addEventListener('online', refresh)
@@ -28,15 +52,15 @@ function useArchiveRefresh(): { userId: number | undefined; scope: string; revis
       window.removeEventListener('online', refresh)
       document.removeEventListener('visibilitychange', visible)
     }
-  }, [refresh])
+  }, [enabled, refresh])
   return { userId: auth.auth?.status === 'authenticated' ? auth.auth.userId : undefined,
-    scope: `${auth.auth?.status}:${auth.auth?.environment}:${auth.auth?.userId}:${ui.authRevision}`,
-    revision: `${ui.authRevision}:${ui.recordRevision}:${ui.topicDirectoryRevision}:${foreground}`, refresh }
+    scope: `${auth.auth?.status}:${auth.auth?.environment}:${auth.auth?.userId}:${uiView.authRevision}`,
+    revision: `${uiRevision}:${foreground}`, refresh }
 }
 
 /** Reads effective state from the Host; no client-side hierarchy inference. */
 export function useArchiveState(sourceRef: string | undefined): { state: ArkmeArchiveState | undefined; error: string; refresh(): void } {
-  const { userId, scope, revision, refresh } = useArchiveRefresh()
+  const { userId, scope, revision, refresh } = useArchiveRefresh(sourceRef !== undefined)
   const [value, setValue] = useState<{ sourceRef: string; scope: string; state: ArkmeArchiveState }>()
   const [error, setError] = useState('')
   useEffect(() => {

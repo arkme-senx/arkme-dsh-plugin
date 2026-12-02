@@ -3608,7 +3608,7 @@ describe('ArkmeService', () => {
     })
   })
 
-  it('polishes only enabled group text and preserves the original in the initial revision payload', async () => {
+  it('sends group text immediately without blocking pre-send AI polish (V2 send-first)', async () => {
     const sessions = new MemorySessionStore()
     sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
     const requests: Array<{ url: string; body: Record<string, unknown> }> = []
@@ -3616,16 +3616,6 @@ describe('ArkmeService', () => {
       const url = String(input)
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
       requests.push({ url, body })
-      if (url.endsWith('/api/v1/chats/ai-polish/settings/query')) return json({ code: 200, data: {
-        config: { enabled: true, active_rule_uid: 'rule-1', update_at: 10 },
-        rules: [{ rule_uid: 'rule-1', name: '友好表达', rule_text: '保持事实，语气友好。', rule_version: 2 }],
-        viewer_role: 3, can_manage: false,
-      } })
-      if (url.endsWith('/api/v1/chats/ai-polish/text/polish')) return json({ code: 200, data: {
-        task_uid: body.task_uid, attempt: 1, state: 1, action: 1,
-        polished_text: '你好，方便帮我看一下吗？', rule_uid: 'rule-1', rule_version: 2,
-        model_version: 'qwen-flash', prompt_version: 'group_text_polish_apply_v1',
-      } })
       if (url.endsWith('/api/v1/chats/records/send')) return json({ code: 200, data: {
         record_uid: body.record_uid, rel_uid: body.rel_uid, seq: 9, audit_status: 1,
       } })
@@ -3633,26 +3623,17 @@ describe('ArkmeService', () => {
     })
     const sourceRef = sourceRefFor('group_chat', 'group-1', '产品群')
 
-    await expect(service.sendSourceText(sourceRef, '帮我看一下', {
+    const result = await service.sendSourceText(sourceRef, '帮我看一下', {
       recordUid: 'record-polish-1', relationUid: 'relation-polish-1',
-    })).resolves.toMatchObject({
-      itemUid: 'record-polish-1', sequence: 9,
-      aiPolish: {
-        state: 'polished', originalText: '帮我看一下', polishedText: '你好，方便帮我看一下吗？',
-      },
     })
+    expect(result).toMatchObject({ itemUid: 'record-polish-1', sequence: 9 })
+    expect(result).not.toHaveProperty('aiPolish')
     expect(requests.map(request => request.url)).toEqual([
-      'https://chat.test/api/v1/chats/ai-polish/settings/query',
-      'https://chat.test/api/v1/chats/ai-polish/text/polish',
       'https://chat.test/api/v1/chats/records/send',
     ])
-    expect(requests[2]?.body).toMatchObject({
+    expect(requests[0]?.body).toEqual({
       chat_session_uid: 'group-1', record_uid: 'record-polish-1', rel_uid: 'relation-polish-1',
-      text_content: '帮我看一下',
-      initial_ai_polish: {
-        original_text: '帮我看一下', polished_text: '你好，方便帮我看一下吗？',
-        rule_uid: 'rule-1', rule_name: '友好表达', model: 'qwen-flash',
-      },
+      template_kind: 1, text_content: '帮我看一下', send_at: expect.any(Number),
     })
   })
 
@@ -4056,7 +4037,7 @@ describe('ArkmeService', () => {
     expect(memberRequestBody).toMatchObject({ active_only: true })
   })
 
-  it('fails open to the unchanged group send when polish settings cannot be read', async () => {
+  it('fails open to the unchanged group send without reading polish settings (V2 send-first)', async () => {
     const sessions = new MemorySessionStore()
     sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
     const requests: Array<{ url: string; body: Record<string, unknown> }> = []
@@ -4077,13 +4058,15 @@ describe('ArkmeService', () => {
       { recordUid: 'record-plain-1', relationUid: 'relation-plain-1' },
     )
     expect(result).not.toHaveProperty('aiPolish')
-    expect(requests[1]?.body).toEqual({
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.url).toBe('https://chat.test/api/v1/chats/records/send')
+    expect(requests[0]?.body).toEqual({
       chat_session_uid: 'group-2', record_uid: 'record-plain-1', rel_uid: 'relation-plain-1',
       template_kind: 1, text_content: '原样发送', send_at: expect.any(Number),
     })
   })
 
-  it('sends the original once after polish failure and retries against the same record relation', async () => {
+  it('sends the original once without pre-send polish and rejects unknown retry refs (V2 send-first)', async () => {
     const sessions = new MemorySessionStore()
     sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
     const requests: Array<{ url: string; body: Record<string, unknown> }> = []
@@ -4091,19 +4074,8 @@ describe('ArkmeService', () => {
       const url = String(input)
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
       requests.push({ url, body })
-      if (url.endsWith('/api/v1/chats/ai-polish/settings/query')) return json({ code: 200, data: {
-        config: { enabled: true, active_rule_uid: 'rule-1', update_at: 10 },
-        rules: [{ rule_uid: 'rule-1', name: '友好表达', rule_text: '友好', rule_version: 1 }],
-      } })
-      if (url.endsWith('/api/v1/chats/ai-polish/text/polish')) return json({ code: 200, data: {
-        task_uid: body.task_uid, attempt: 1, state: 2, action: 0, failure_message: 'provider timeout',
-      } })
       if (url.endsWith('/api/v1/chats/records/send')) return json({ code: 200, data: {
         record_uid: body.record_uid, rel_uid: body.rel_uid, seq: 5, audit_status: 1,
-      } })
-      if (url.endsWith('/api/v1/chats/ai-polish/text/retry-apply')) return json({ code: 200, data: {
-        task_uid: body.task_uid, attempt: 2, state: 1, action: 1,
-        record_uid: body.record_uid, rel_uid: body.rel_uid, polished_text: '重试后润色文', record_version: 2,
       } })
       throw new Error(`unexpected ${url}`)
     })
@@ -4113,15 +4085,13 @@ describe('ArkmeService', () => {
       '重试原文',
       { recordUid: 'record-retry-1', relationUid: 'relation-retry-1' },
     )
-    expect(sent.aiPolish).toMatchObject({ state: 'failed', retryRef: expect.any(String) })
-    const retried = await service.retryGroupAiPolish(sent.aiPolish!.retryRef!)
-    expect(retried.aiPolish).toEqual({
-      state: 'polished', originalText: '重试原文', polishedText: '重试后润色文',
-    })
-    expect(requests.filter(request => request.url.endsWith('/api/v1/chats/records/send'))).toHaveLength(1)
-    expect(requests.at(-1)?.body).toMatchObject({
-      chat_session_uid: 'group-3', record_uid: 'record-retry-1', rel_uid: 'relation-retry-1',
-      original_text: '重试原文', attempt: 2,
+    expect(sent).not.toHaveProperty('aiPolish')
+    expect(requests.map(request => request.url)).toEqual([
+      'https://chat.test/api/v1/chats/records/send',
+    ])
+    await expect(service.retryGroupAiPolish('missing-retry-ref')).rejects.toMatchObject({
+      code: 'group-ai-polish-retry-expired',
+      httpStatus: 410,
     })
   })
 
