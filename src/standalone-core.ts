@@ -2,12 +2,14 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { readdirSync, readFileSync, rmSync } from 'node:fs'
+import { readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
+import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
+import { setHarnessNodeModulesPath } from './services/sharp-loader.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
 import type { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
@@ -300,6 +302,19 @@ function defaultCoreConfig(environment: 'prod' | 'test', stateDirectory: string,
 function readOptionalAsset(relativePath: string): Buffer | undefined {
   try {
     return readFileSync(new URL(relativePath, import.meta.url))
+  } catch {
+    return undefined
+  }
+}
+
+function readInstalledStandalonePluginVersion(): string | undefined {
+  const raw = readOptionalAsset('../package.json')
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw.toString('utf8')) as { name?: unknown; version?: unknown }
+    return parsed.name === '@senguoyun/dsh-arkme' && typeof parsed.version === 'string' && parsed.version.trim() !== ''
+      ? parsed.version.trim()
+      : undefined
   } catch {
     return undefined
   }
@@ -854,6 +869,10 @@ function createArkmeCoreRuntime(params: {
     }),
     transport: cloudRemoteRealtime,
     connected: signal => ensureCloudRemoteConnected(AbortSignal.any([signal, AbortSignal.timeout(30_000)])),
+    cloudHistoryValidators: {
+      validateSurfaceMetadata: event => { validateSurfaceMetadata(event as never) },
+      validateSessionEventData: (event, subject) => { validateSessionEventData(event as never, subject) },
+    },
   })
   const stopRemoteAccountScope = service.accountScope.subscribe(() => {
     resetCloudRemote()
@@ -1212,6 +1231,10 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
           const body = JSON.parse((await readRequestBody(req, 64 * 1024)).toString('utf8')) as {
             origin?: string | null
             cookieHeader?: string
+            harnessNodeModules?: string
+          }
+          if (typeof body.harnessNodeModules === 'string' && body.harnessNodeModules.trim() !== '') {
+            setHarnessNodeModulesPath(body.harnessNodeModules)
           }
           if (typeof body.origin === 'string' && body.origin.trim() !== '') {
             dshTarget = {
@@ -1229,11 +1252,13 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       }
 
       if (pathname === '/arkme-standalone/health') {
+        const pluginVersion = readInstalledStandalonePluginVersion()
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify({
           ok: true,
           mode: webMode ? 'web-bff' : 'standalone-core',
           webMode,
+          ...(pluginVersion ? { pluginVersion } : {}),
           dshConnected: dshTarget !== undefined,
           hasShellJs: shellJsAsset !== undefined,
           hasShellCss: shellCssAsset !== undefined,
@@ -1409,7 +1434,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                     ok: false,
                     error: {
                       code: 'dsh-engine-not-ready',
-                      message: '本机 DSH 引擎正在启动中，请稍候片刻再点击「体验」',
+                      message: '本机电脑引擎（DSH）尚未启动，请先下载并启动本机引擎后再体验小程序',
                       retryable: true,
                     },
                   }))
@@ -1715,8 +1740,19 @@ function installBrokenStdioErrorGuard(): void {
   process.stderr?.on('error', handleStreamError)
 }
 
-const isEntrypoint = process.argv[1] !== undefined
-  && fileURLToPath(import.meta.url) === process.argv[1]
+function isStandaloneCoreEntrypoint(): boolean {
+  const arg = process.argv[1]
+  if (arg === undefined) return false
+  const current = fileURLToPath(import.meta.url)
+  if (current === arg) return true
+  try {
+    return realpathSync(current) === realpathSync(arg)
+  } catch {
+    return false
+  }
+}
+
+const isEntrypoint = isStandaloneCoreEntrypoint()
 
 if (isEntrypoint) {
   installBrokenStdioErrorGuard()

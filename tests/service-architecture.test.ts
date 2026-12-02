@@ -200,7 +200,7 @@ const expectedServiceFiles = [
   'capability-service.ts',
   'explore-projection.ts', 'explore-service.ts',
   'chat-message-sync-service.ts', 'local-timeline-window.ts',
-  'profile-image.ts',
+  'profile-image.ts', 'sharp-loader.ts',
   'team-codex-transport.ts', 'team-message-forward-service.ts', 'selected-text-self-note.ts', 'excerpt-original.ts',
   'team-message-notification-service.ts',
   'reaction-service.ts',

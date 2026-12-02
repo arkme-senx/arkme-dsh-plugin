@@ -16,6 +16,7 @@
 | 桌面端 DSH 工具链 PATH、小程序体验与发布审核状态直出 | 待整合验收与发布 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/standalone-core.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/client/my-extension-model.ts`, `src/client/ArkmeMarketplace.tsx` | 2026-11-28 00:39 |
 | 手机端主对话智能调度桌面端 Arko（`arkme_miniapp_pull` 拉取与桌面汇报卡） | 🟢 配套后端与 iOS 已合入 `master` 发版 | v3 | [arko-desktop-delegation.md](./arko-desktop-delegation.md) | `src/miniapps/desktop-runtime.ts`, `src/tools/miniapps/index.ts`, `src/client/ArkmeArkoWorkroomUI.tsx` | 2026-12-01 17:35 |
 | 小程序全维度自动体检引擎、CLI `audit` 与桌面播放器实时体检面板（Phase 3） | ✅ 已合入 `dev` | v2 | [miniapp-auto-audit.md](./miniapp-auto-audit.md) | `src/miniapps/audit.ts`, `src/miniapps/audit-probe.ts`, `src/miniapps/cdp-browser.ts`, `src/miniapps/validator.ts`, `src/miniapps/cli.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-01 16:56 |
+| 桌面端按需下载启动 DeepSeek Harness 与入口门控 | 待实机验收 | v1 | [on-demand-harness-install.md](./on-demand-harness-install.md) | `src/client/ArkmeDshEnginePanel.tsx`, `src/client/desktop-engine-store.ts`, `src/client/screenshot-ask-dsh.ts`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeNotificationCenter.tsx`, `src/standalone-core.ts`, `src/services/sharp-loader.ts` | 2026-12-01 18:20 |
 
 - 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
 

@@ -10303,8 +10303,11 @@ export function ArkmeSurface({
             onShareExit={() => { arkmeUi.dismissExtensionShare() }}
             onPrivateChatOpened={activateSource}
           /> : <ArkmeDshEnginePanel
+            context="extensions"
             engine={desktopEngine}
             onStart={desktopEngine.start}
+            onInstallAndStart={desktopEngine.installAndStart}
+            onCancelInstall={desktopEngine.cancelInstall}
             onRestart={desktopEngine.restart}
             onRepairSafeMode={desktopEngine.repairSafeMode}
             onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
