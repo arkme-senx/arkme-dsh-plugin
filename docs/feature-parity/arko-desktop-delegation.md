@@ -1,6 +1,6 @@
-# 手机端主对话智能调度桌面端 Arko（原 DSH）契约与避坑清单 v3
+# 手机端主对话智能调度桌面端 Arko（原 DSH）契约与避坑清单 v4
 
-> 最新编辑时间：2026-12-01 10:42 (UTC-08:00)
+> 最新编辑时间：2026-12-01 18:47 (UTC-08:00)
 
 ## 1. 产品拍板与负向红线（DO NOTs）
 
@@ -12,22 +12,28 @@
 4. **仅主对话委托任务回传完成汇报卡**：只有经 `workrooms/spawn` 建立并写入 `arko:dsh:delegated:...` 追踪记录的桌面任务，才在完成/失败时向主对话写 `workroom_report` 卡片并触发 `ainotify` + APNs 推送；用户在桌面端手动发起的普通会话**禁止**刷屏回推主对话。
 5. **禁止泄露内部 ID 与工具名**：所有对用户回复不得裸露 `runtime_ref`、`session_ref`、`workroom_id`、`dsh:...` 或 `thread_manage` / `arkme_miniapp_pull` 工具名。
 6. **禁止伪造桌面会话或打开已删除会话**：客户端点击桌面汇报卡时，必须以真实同步目录为准，显式拦截已删除 tombstone 会话，**严禁**伪造带猜测 `workspace_ref` 的兜底会话对象以免草稿错写到错误工作区。
+7. **子会话来源锚点必须服务端固化（防伪造 & 防非法深链）**：`delegation_origin` 必须由服务端从冻结的发起轮次注入（`jotmo-intelligent` 对 `surface="arko_main"` 强制钉死 `session_id = current_session_id`），严禁由模型 tool arguments 构造；客户端解析来源深链仅白名单放行 `arkme://workroom-origin?...`，拒绝 `http(s)/javascript` 等任意外链，并强制对显示 `label` 剔除 `[]()\r\n`。
 
 ## 2. 关键交互口径与视觉边界
 
 - **四层智能路由**：轻量对话/查询/小改 → 主对话直答；云端长任务/多源调研/单文件 ≤32 KiB 小程序 → 云端工作间（`executor="cloud"`）；大代码量/多文件小程序（`>32 KiB`、`>800` 行、含 `extra_files`、命中 >2 MiB 上游响应上限、或触发 `evidence_budget_exhausted`）/全栈工程 → 在线桌面端 Arko（`executor="desktop"`）；全部桌面离线时给出打开桌面端的明确提示，绝不硬读爆预算。
 - **汇报卡跨端一致样式**：`workroom_report` 载荷新增可选字段 `executor_kind: "desktop_dsh"`、`workroom_id`、`runtime_ref`、`session_ref`、`desktop_name`（向后完全兼容旧云端卡片）。客户端识别 `isDesktop` 后展示电脑图标 + `电脑端 · <desktopName>` 胶囊标签与「查看电脑端任务」入口，点击直接跳转对应桌面端会话（iOS 走 `NativeDSHPage`，桌面端走 `openAccountHarnessSessionFromArko` / 本机直达）。
+- **子会话双向来源超链接（v4 新增，通用可扩展）**：
+  - 统一结构化来源 `delegation_origin`：`{ surface, label, session_id, message_id, run_uid, target_uid }`（当前 `surface="arko_main"` / `label="Arko 主对话"`，未来群聊/私聊/话题/笔记复用同一结构）。
+  - **电脑端 DSH 子会话**：`jotmo-backend` 初始委托与补充指令首行分别输出 `来自 [<label>](arkme://workroom-origin?...) 的委托任务：<title>` / `的补充指令：`；iOS（`NativeDSHConversationPage`）与桌面端（`DeepSeekHarnessSurface` 同源 iframe 增强器）均将其渲染为蓝色可点击超链接，且**向后兼容解析**历史旧纯文本 `[来自手机主对话 Arko 的委托任务：<title>]`。
+  - **云端 Arko 工作间子会话**：`extra.delegation_origin`（兼容旧版 `delegated_from_main: true`）在 iOS `NativeAgentDelegatedHandoffCardView` 与桌面端 `ArkoDelegatedHandoffCardView` 顶部渲染为可点击来源行（`来自 <label> ↗ · 查看原消息 >`），正文点击仍查看详情。
+  - **回跳落点与降级**：点击来源链接关闭子会话并跳回来源会话，精准滚动并短暂高亮发起消息 `message_id`（超出首屏自动拉 `historyWindowAroundMessage` / `run_uid` 兜底）；原消息已删时降级打开来源会话末尾并轻提示「原消息已不存在，已为你打开来源对话」。
 
 ## 3. 跨仓接口契约与源码锚点
 
 | 仓库 | 核心接口 / 能力 | 源码锚点 |
 | :--- | :--- | :--- |
 | `jotmo-realtime` | `POST /api/internal/v1/realtime/modules/dsh_remote/operations/host.rpc`（双通道 `sessions_v1` / legacy + 严格白名单 + `sender_role=="host"` + `dsh.remote-fragment` 重组） | `internal/dshremote/host_rpc.go`, `internal/dshremote/controls.go` |
-| `jotmo-backend` | `/api/internal/v1/dsh-remote/workrooms/{digest,spawn,inspect,follow-up,cancel}` + 追踪状态机与 `desktop-report` 回调 | `gin/api/dsh_remote_workrooms_control.go`, `gin/api/dsh_remote_workroom_digest.go`, `internal/dshremote/realtime_client.go` |
-| `jotmo-intelligent` | `workrooms/{digest,spawn,inspect,follow-up,cancel}` 桌面代理路由 + `POST /api/internal/v1/arko/workrooms/desktop-report` 幂等落库与分段推送恢复 | `gin/api/arko_workrooms_desktop_proxy.go`, `gin/api/arko_workrooms.go`, `gin/compound/arko_workroom_report.go` |
-| `jotmo-camellia` | `thread_manage` 扩展 `executor/runtime_ref/workspace_ref/workroom_id` + `miniapp_read_source` 确定性硬信号（`desktop_delegation`）+ `v166` | `gin/compound/agent_capability_workroom.go`, `gin/compound/agent_tools_workroom.go`, `gin/compound/agent_workroom_summary.go`, `gin/compound/agent_tools_miniapp.go` |
-| `arkme-dsh-plugin` | `arkme_miniapp_pull` MCP 工具（Ed25519 + 双 SHA-256 + 12 MiB 上限 + 原子替换）+ 桌面端 `ArkoWorkroomReportCardView` 冷启动身份解析 | `src/miniapps/desktop-runtime.ts`, `src/tools/miniapps/index.ts`, `src/client/ArkmeArkoWorkroomUI.tsx`, `src/client/arko-workrooms-store.ts` |
-| `jotmo-frontend-ios` | `AgentWorkroomReportCard` 桌面字段与 `DesktopWorkroomSessionResolution` + `NativeAgentWorkroomReportCardView` + 首页/弹窗/全页 3 入口直达 `NativeDSHPage` | `Sources/JotmoCore/AgentDirectService.swift`, `App/NativeAgentConversationSwitcher.swift`, `App/NativeHomeFeedView.swift` |
+| `jotmo-backend` | `/api/internal/v1/dsh-remote/workrooms/{digest,spawn,inspect,follow-up,cancel}` + `delegation_origin` 持久化 + `arkme://workroom-origin` 提示词首行 + `desktop-report` 回调 | `gin/api/dsh_remote_workrooms_control.go`, `gin/api/dsh_remote_workroom_digest.go`, `internal/dshremote/realtime_client.go` |
+| `jotmo-intelligent` | `workrooms/{digest,spawn,inspect,follow-up,cancel}` 桌面代理透传 `origin` + 云端 `delegation_origin` 落库 + `desktop-report` 幂等落库与推送 | `gin/api/arko_workrooms_control.go`, `gin/api/arko_workrooms_desktop_proxy.go`, `gin/api/arko_workrooms.go`, `gin/compound/arko_workroom_report.go` |
+| `jotmo-camellia` | `thread_manage` 扩展 + 冻结透传 `origin`（`surface/label/session_id/message_id/run_uid`）+ `miniapp_read_source` 硬信号 + `v166` | `gin/compound/agent_tools_workroom.go`, `gin/compound/agent_workroom_summary.go`, `gin/compound/agent_tools_miniapp.go` |
+| `arkme-dsh-plugin` | `arkme_miniapp_pull` + 汇报卡 + `workroom-origin-link.ts` 同源 iframe 链接增强 + `ArkoDelegatedHandoffCardView` 回跳 + `showArkoOrigin` 定位高亮 | `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeArkoWorkroomUI.tsx`, `src/client/workroom-origin-link.ts`, `src/client/DeepSeekHarnessSurface.tsx`, `src/client/ArkmeArkoSurface.tsx` |
+| `jotmo-frontend-ios` | `WorkroomDelegationOrigin` / `WorkroomDelegatedPromptHeader` + `NativeDSHPage`/`NativeDSHConversationPage` + `NativeAgentDelegatedHandoffCardView` + 首页/侧边栏/全页回跳与锚点高亮 | `Sources/JotmoCore/AgentDirectService.swift`, `App/NativeDSHPage.swift`, `App/NativeDSHConversationPage.swift`, `App/NativeAgentDirectPage.swift`, `App/NativeAgentConversationSwitcher.swift`, `App/NativeHomeFeedView.swift` |
 
 ## 4. 实测与踩坑清单（Gotchas）
 
@@ -37,6 +43,7 @@
 4. **静态前缀 Token 预算红线**：`jotmo-camellia` 静态工具定义受 `TestStaticPrefixV154PreservesProgressiveSkillsHeadroom` 与小模型预算单测约束，`thread_manage` schema 保持极致精简，详细路由口径放动态上下文，动态摘要不得截断真实长度 `runtime_ref`/`workroom_id`。
 5. **客户端桌面汇报卡冷启动跳转**：iOS 在 `dsh.conversations` 尚未命中时须等待/执行一次 `dsh.reload()` 再读取真实会话，显式拦截 `deletedAt > 0` tombstone，**禁止**伪造 `workspaceRef` 兜底会话；桌面端冷启动须 `ensureDesktopIdentity` 等待 `localRuntimeRef` 解析后再路由本机（`local: true, runtimeRef: ""`）或远端会话。
 6. **回传报告优雅等待与通知可恢复**：`sync-sessions` 需按最新 turn 状态推导 `completed`/`failed`/`canceled`（不可硬编码 `completed`）；`jotmo-backend` 先回调 `jotmo-intelligent` 成功后再写终态；`jotmo-intelligent` 分别对落库、`ainotify`、`push` 做独立幂等键以便 MQ 短暂故障后无重卡补发。
+7. **重复回跳同一原消息与 SwiftUI 按钮嵌套坑**：iOS 重复点击回跳同一 `messageID` 必须搭配刷新 `nonce`（不能只用 `targetID` 作 `.task(id:)`）；卡片顶部来源链接与正文详情点击须拆为平级非嵌套 `Button`；首页从 `homeDesktopVisible` 切往 `agentVisible` 须等 pop 收敛后再 push 防导航动画冲突。
 
 ## 5. 跨端验收检查项
 
@@ -44,4 +51,5 @@
 - [ ] 多台桌面端在线且用户未点名时，主对话必须列出全部在线电脑名称让用户选择，严禁私自默认选第一台；选定后真实派发至所选桌面端；全部离线时返回友好打开提示且不强读爆预算。
 - [ ] 桌面端 `arkme_miniapp_pull` 验证签名与双 SHA-256（≤12 MiB），解压至 `.arkme-miniapps/<id>`，拒绝目录穿越与未授权覆写非空目录。
 - [ ] 桌面端任务完成后主对话收到带 `电脑端 · <名称>` 标识的 `workroom_report` 卡片，iOS（首页/底部弹窗/全页）与桌面端冷/热启动点击均可直达该桌面会话，已删会话给出「已删除」提示不误打开。
+- [ ] 电脑端 DSH 子会话（含新格式 `arkme://workroom-origin` 与历史旧纯文本 `[来自手机主对话 Arko 的委托任务：...]`）及云端 Arko 工作间内，点击来源超链接均可直接跳回原发起对话并滚动高亮对应消息（原消息已删时优雅降级提示）。
 - [ ] 桌面端手动新建的普通会话完成后**不**向手机主对话推送汇报卡。

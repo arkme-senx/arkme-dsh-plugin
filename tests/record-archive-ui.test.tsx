@@ -583,10 +583,10 @@ describe('Single-record archive UI & store', () => {
           <ArkmeArchivedTopicRecordsView key="intact-only" sourceRef="topic-reading" topicTitle="读书笔记" mode="embedded" />,
         )
       })
-      await act(async () => { await Promise.resolve() })
-
-      const contentBox = host.querySelector<HTMLElement>('[data-arkme-archived-record-id="rec-1"] .arkme-archived-record-content')
-      expect(contentBox?.getAttribute('data-arkme-archived-inline-marks-count')).toBe('1')
+      await vi.waitFor(() => {
+        const contentBox = host.querySelector<HTMLElement>('[data-arkme-archived-record-id="rec-1"] .arkme-archived-record-content')
+        expect(contentBox?.getAttribute('data-arkme-archived-inline-marks-count')).toBe('1')
+      })
       expect(host.querySelector('[data-arkme-archived-record-annotations="rec-1"]')).toBeNull()
       const registeredRanges = [...highlightsMap.values()].flatMap(item => item.ranges)
       expect(registeredRanges).toHaveLength(1)
@@ -609,10 +609,10 @@ describe('Single-record archive UI & store', () => {
           <ArkmeArchivedTopicRecordsView key="mixed" sourceRef="topic-reading" topicTitle="读书笔记" mode="embedded" />,
         )
       })
-      await act(async () => { await Promise.resolve() })
-
-      const mixedContentBox = host.querySelector<HTMLElement>('[data-arkme-archived-record-id="rec-1"] .arkme-archived-record-content')
-      expect(mixedContentBox?.getAttribute('data-arkme-archived-inline-marks-count')).toBe('1')
+      await vi.waitFor(() => {
+        const mixedContentBox = host.querySelector<HTMLElement>('[data-arkme-archived-record-id="rec-1"] .arkme-archived-record-content')
+        expect(mixedContentBox?.getAttribute('data-arkme-archived-inline-marks-count')).toBe('1')
+      })
       const toggle = host.querySelector<HTMLButtonElement>('[data-arkme-archived-record-annotations="rec-1"] button')
       expect(toggle).not.toBeNull()
       expect(toggle?.textContent).toContain('原文已修改 · 查看未定位标记')

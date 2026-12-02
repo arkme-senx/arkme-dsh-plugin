@@ -97,8 +97,8 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
      - Add \`activity_spec\` in \`manifest.json\`: \`{ "spec_version": 1, "mode": "semantic", "activities": [{ "kind": "game.round", "label": "一局游戏" }], "actions": [{ "kind": "game.move.resolved", "label": "单步操作", "activity_kind": "game.round" }], "metric_agg"?: { ... } }\` (or \`mode: "lifecycle_only"\` when no in-app semantic actions exist).
    - **SDK Surface (\`window.mp?.activity\`)**:
      - \`await mp.activity.capabilities()\` (permission-free) → \`{ supported: true, version: 2, granted: boolean, paused: boolean }\`.
-     - \`await mp.activity.begin({ kind, operation_key?, summary?, metrics?, metric_agg?, tags? })\` → \`{ ok, activity_id?, queued, granted, reason? }\`.
-     - \`await mp.activity.emit({ activity_id?, action_key?, kind, summary?, duration_ms?, metrics?, tags? })\` → \`{ ok, queued, seq?, granted, reason? }\`.
+     - \`await mp.activity.begin({ kind, operation_key?, summary?, metrics?, metric_agg?, tags? })\` → \`{ ok, activity_id?, queued, granted, reason? }\` (NEVER put \`0\` placeholder counters in \`begin.metrics\`).
+     - \`await mp.activity.emit({ activity_id?, action_key?, kind, summary?, duration_ms?, metrics?, metric_agg?, tags? })\` → \`{ ok, queued, seq?, granted, reason? }\` (omit \`activity_id\` for discrete tool actions without a natural end button so timeline & rollups share one real-time path).
      - \`await mp.activity.end({ activity_id, status?, summary?, duration_ms?, metrics?, metric_agg?, tags? })\` → \`{ ok, activity_id, queued, total_actions?, granted, reason? }\`.
    - **Mandatory Safety & Compatibility Rules**:
      - Always guard with \`if (mp && mp.activity)\` and wrap in \`try/catch\` so older hosts, denied permissions, or paused policies silently degrade without ever blocking the MiniApp UI.

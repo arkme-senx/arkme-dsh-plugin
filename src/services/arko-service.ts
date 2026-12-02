@@ -16,6 +16,7 @@ import type {
   ArkmeArkoConversation,
   ArkmeArkoConversationPage,
   ArkmeArkoConversationSummary,
+  ArkmeArkoDelegationOrigin,
   ArkmeArkoDelegatedHandoffMeta,
   ArkmeArkoHistoryItem,
   ArkmeArkoHistoryPage,
@@ -264,14 +265,45 @@ function parseArkoWorkroomReportCard(
   }
 }
 
+function parseArkoDelegationOrigin(extra: Record<string, unknown>): ArkmeArkoDelegationOrigin | undefined {
+  const rawObj = objectValue(extra.delegation_origin)
+  if (Object.keys(rawObj).length > 0) {
+    const surface = stringValue(rawObj.surface).trim().toLowerCase() || 'arko_main'
+    const label = stringValue(rawObj.label).trim() || 'Arko 主对话'
+    const rawSid = numberValue(rawObj.session_id)
+    const rawMid = numberValue(rawObj.message_id)
+    const runUid = optionalString(rawObj.run_uid)
+    const targetUid = optionalString(rawObj.target_uid)
+    return {
+      surface,
+      label,
+      ...(Number.isSafeInteger(rawSid) && rawSid > 0 ? { sessionId: rawSid } : {}),
+      ...(Number.isSafeInteger(rawMid) && rawMid > 0 ? { messageId: rawMid } : {}),
+      ...(runUid !== undefined ? { runUid } : {}),
+      ...(targetUid !== undefined ? { targetUid } : {}),
+    }
+  }
+  if (extra.delegated_from_main === true) {
+    const parentSid = numberValue(extra.parent_main_session_id)
+    return {
+      surface: 'arko_main',
+      label: 'Arko 主对话',
+      ...(Number.isSafeInteger(parentSid) && parentSid > 0 ? { sessionId: parentSid } : {}),
+    }
+  }
+  return undefined
+}
+
 function parseArkoDelegatedFromMain(
   extra: Record<string, unknown>,
   fallbackContent: string,
 ): ArkmeArkoDelegatedHandoffMeta | undefined {
-  if (extra.delegated_from_main !== true) return undefined
+  const origin = parseArkoDelegationOrigin(extra)
+  if (extra.delegated_from_main !== true && origin === undefined) return undefined
   return {
     handoffBrief: stringValue(extra.handoff_brief).trim(),
     instruction: fallbackContent.trim(),
+    ...(origin === undefined ? {} : { origin }),
   }
 }
 
