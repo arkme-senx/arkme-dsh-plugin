@@ -169,11 +169,16 @@ describe('local-first directory', () => {
   })
 
   it('restores the entire local list with pins and hidden state before remote resolves', async () => {
-    const remote = gate<ArkmeSourceList>()
+    const firstPage = gate<ArkmeSourceList>()
+    const secondPage = gate<ArkmeSourceList>()
     const cached = { ...page([row(1, { isPinned: true, avatarRef: 'local-avatar' }), row(2)]), projection: { revision: 8, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [{ entryKind: 'source' as const, entryRef: 'ref-2', hidden: true }] } }
-    const test = setup(() => remote.promise, cached)
+    const test = setup(cursor => cursor === undefined ? firstPage.promise : secondPage.promise, cached)
     expect(await test.owner.read()).toMatchObject({ items: cached.items, projection: { visibility: cached.projection.visibility, bots: [] } })
-    remote.resolve(page([row(3)])); await test.owner.settled()
+    firstPage.resolve(page([row(3)], 'next'))
+    await vi.waitFor(() => expect(test.source.listSources).toHaveBeenCalledTimes(2))
+    expect((await test.owner.read()).items.map(item => item.sourceRef)).toEqual(['ref-1', 'ref-2', 'ref-3'])
+    secondPage.resolve(page([row(1, { isPinned: true, avatarRef: 'local-avatar' }), row(2)]))
+    await test.owner.settled()
     expect((await test.owner.read()).items.map(item => item.sourceRef)).toEqual(['ref-1', 'ref-2', 'ref-3'])
   })
 
@@ -539,7 +544,11 @@ it('checks persisted membership in one batch after a directory deletion rolls ba
   const readRestricted = vi.fn(async (userId: number, sourceKeys: readonly string[]) =>
     timeline.sync({ action: 'restricted-sources', account: `test:${userId}`, sourceKeys }) as string[])
   const openDirectory = () => {
-    const current = setup(() => remote.promise, undefined, undefined, undefined, readRestricted)
+    const current = setup(cursor => {
+      if (cursor === undefined) return remote.promise
+      const offset = Number(cursor)
+      return Promise.resolve(page(rows.slice(offset, offset + 20), offset + 20 < rows.length ? String(offset + 20) : undefined))
+    }, undefined, undefined, undefined, readRestricted)
     current.runtime.stateStore.readDirectoryCache = userId => records.readDirectoryCache(userId)
     current.write.mockImplementation(async (userId, delta) => { await records.writeDirectoryCache(userId, delta) })
     return current
@@ -575,8 +584,8 @@ it('checks persisted membership in one batch after a directory deletion rolls ba
     expect(readRestricted.mock.calls[0]![0]).toBe(1)
     expect([...readRestricted.mock.calls[0]![1]].sort()).toEqual([...rows.map(item => item.sourceKey!), 'former-key'].sort())
     const notifications = current.owner.complete()
-    remote.resolve(page(rows.slice(0, 20)))
-    expect((await notifications).items.map(item => item.sourceKey)).toEqual(rows.slice(2, 20).map(item => item.sourceKey))
+    remote.resolve(page(rows.slice(0, 20), '20'))
+    expect((await notifications).items.map(item => item.sourceKey)).toEqual(rows.slice(2).map(item => item.sourceKey))
     await current.owner.settled()
     expect((await current.owner.read()).items).toHaveLength(62)
     expect(readRestricted).toHaveBeenCalledTimes(1)
@@ -1009,4 +1018,93 @@ it('finishes a scan whose visible preference agrees with a newer activity ref in
   await test.owner.settled()
   expect((await test.owner.read()).projection?.phase).toBe('complete')
   expect(test.source.listSources).toHaveBeenCalledTimes(2)
+})
+
+describe('authoritative full-scan pruning', () => {
+  it('prunes absent direct chats on completed full scan while keeping team_delegation, non-chat entries, and concurrent live arrivals', async () => {
+    const firstPage = gate<ArkmeSourceList>()
+    const cachedLockedOffline = row(1, { latestPreview: '绝密内容', privacyLocked: false })
+    const cachedStillVisible = row(2, { latestPreview: '保留内容', privacyLocked: false })
+    const cachedDelegation = row(99, { kind: 'group_chat', accessKind: 'team_delegation', latestPreview: '团队群' })
+    const cached = {
+      ...page([cachedLockedOffline, cachedStillVisible, cachedDelegation]),
+      projection: {
+        revision: 4,
+        phase: 'cached' as const,
+        cachedAtMillis: 1,
+        bots: [],
+        visibility: [
+          { entryKind: 'source' as const, entryRef: 'ref-1', hidden: false },
+          { entryKind: 'source' as const, entryRef: 'ref-2', hidden: false },
+        ],
+      },
+    }
+    const test = setup(() => firstPage.promise, cached)
+    await test.owner.read()
+
+    // Concurrent live arrival during the in-flight scan must survive pruning.
+    const liveArrival = row(3, { latestPreview: '新到达会话', privacyLocked: false })
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 10,
+      updates: [{ sourceKey: liveArrival.sourceKey!, source: liveArrival, timelineItems: [] }],
+    })
+    // A privacy-locked delta must not shield an absent chat from pruning.
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 11,
+      updates: [{ sourceKey: cachedLockedOffline.sourceKey!, source: { ...cachedLockedOffline, privacyLocked: true, chatPolicyUpdatedAtMillis: 99 }, timelineItems: [] }],
+    })
+
+    firstPage.resolve(page([cachedStillVisible]))
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.items.map(item => item.sourceKey).sort()).toEqual(['key-2', 'key-3', 'key-99'])
+    expect(after.projection?.removedSourceKeys).toEqual(['key-1'])
+    expect(after.projection?.visibility.some(item => item.entryRef === 'ref-1')).toBe(false)
+    expect(test.write.mock.calls.at(-1)?.[1].projection?.removedSourceKeys).toContain('key-1')
+    expect(test.write.mock.calls.at(-1)?.[1].items.some(item => item.sourceKey === 'key-1')).toBe(false)
+  })
+
+  it('does not prune cached chats when a multi-page scan fails before hasMore=false', async () => {
+    const cached = {
+      ...page([row(1, { latestPreview: '第一页外缓存' }), row(2, { latestPreview: '第一页缓存' })]),
+      projection: { revision: 2, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async cursor => {
+      if (cursor === undefined) return page([row(2)], 'page-2')
+      throw new ArkmePluginError('arkme-network-error', '网络中断', true, 502)
+    }, cached)
+    await test.owner.read()
+    await expect(test.owner.settled()).rejects.toThrow('网络中断')
+    const snapshot = await test.owner.read()
+    expect(snapshot.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(snapshot.projection?.removedSourceKeys).toEqual([])
+  })
+
+  it('prunes a prior sessions-delta entry if a subsequent full scan omits it and re-admits once returned again', async () => {
+    let serverRows: ArkmeSourceItem[] = [row(1)]
+    const test = setup(async () => page(serverRows))
+    await test.owner.read(); await test.owner.settled()
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 5,
+      updates: [{ sourceKey: 'key-2', source: row(2, { latestPreview: '随后离线加锁' }), timelineItems: [] }],
+    })
+    expect((await test.owner.read()).items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+
+    // Subsequent authoritative scan omits key-2 -> pruned.
+    await test.owner.read(true); await test.owner.settled()
+    const pruned = await test.owner.read()
+    expect(pruned.items.map(item => item.sourceKey)).toEqual(['key-1'])
+    expect(pruned.projection?.removedSourceKeys).toEqual(['key-2'])
+
+    // Later scan returns key-2 again (e.g. unlocked on another device) -> re-admitted.
+    serverRows = [row(1), row(2, { latestPreview: '重新解锁' })]
+    await test.owner.read(true); await test.owner.settled()
+    const restored = await test.owner.read()
+    expect(restored.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(restored.projection?.removedSourceKeys).toEqual([])
+  })
 })

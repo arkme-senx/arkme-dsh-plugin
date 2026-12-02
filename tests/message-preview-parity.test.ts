@@ -1,4 +1,9 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { ArkmeLocalDatabase } from '../src/local-database.js'
+import { ArkmeStateStore } from '../src/state-store.js'
 import {
   arkmeActivityPreviewWins,
   arkmeChatActivityPreview,
@@ -1837,5 +1842,211 @@ describe('R1 client closure regressions (privacy lock, confirmed_empty, scan_exh
     expect((await directory.read()).items[0]?.privacyLocked).toBe(true)
 
     directory.reset()
+  })
+
+  it('[R2-003] evicts offline privacy-locked cached chats after authoritative /chats/list(privacy_state:1) scan, shields cold-start local_first tool reads, and preserves concurrent live arrivals', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'arkme-r2-003-privacy-prune-'))
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }
+    let chatAPrivacyState: 1 | 2 = 1
+    let chatAPreview = '绝密内容'
+    let holdScanVisibilityGate: { promise: Promise<void>; resolve: () => void } | undefined
+    const listRequests: Array<Record<string, unknown>> = []
+
+    const buildFetch = (): typeof fetch => vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (url.pathname === '/api/v1/chats/list') {
+        listRequests.push(body)
+        const allItems = [
+          {
+            session: { chat_session_uid: 'chat-a', session_kind: 1, last_seq: 10, last_active_at: 2000 },
+            private_counterpart: { user_id: 101, display_name_snapshot: '绝密联系人A' },
+            current_policy: { user_id: 42, pin_state: 1, privacy_state: chatAPrivacyState, mute_state: 1, notify_state: 1, update_at: chatAPrivacyState === 2 ? 5000 : 1000 },
+            unread_snapshot: { unread_count: 2, session_last_seq: 10, read_seq: 8 },
+            latest_preview_state: 'has_preview',
+            latest_preview: { relation: { seq: 10, attach_at: 2000 }, record: { status: 1, payload: { text_content: chatAPreview } } },
+          },
+          {
+            session: { chat_session_uid: 'chat-b', session_kind: 1, last_seq: 6, last_active_at: 1500 },
+            private_counterpart: { user_id: 102, display_name_snapshot: '普通联系人B' },
+            current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 1000 },
+            unread_snapshot: { unread_count: 1, session_last_seq: 6, read_seq: 5 },
+            latest_preview_state: 'has_preview',
+            latest_preview: { relation: { seq: 6, attach_at: 1500 }, record: { status: 1, payload: { text_content: '公开消息' } } },
+          },
+        ]
+        // Mirror real /api/v1/chats/list server contract: privacy_state: 1 filters out privacy_state === 2 rows.
+        const filtered = body.privacy_state === 1
+          ? allItems.filter(item => item.current_policy.privacy_state === 1)
+          : allItems
+        return new Response(JSON.stringify({ code: 200, data: { items: filtered, has_more: false } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    let operational = new ArkmeStateStore(tempDir)
+    let localDb = new ArkmeLocalDatabase(tempDir, operational)
+    const createStack = () => {
+      const stateStore = {
+        uniqueCode: () => operational.uniqueCode(),
+        readDirectoryCache: (userId: number) => localDb.readDirectoryCache(userId),
+        writeDirectoryCache: (userId: number, page: ArkmeSourceList) => localDb.writeDirectoryCache(userId, page),
+      } as unknown as StateStore
+      const runtime = new ServiceRuntime(testConfig, sessions, stateStore, buildFetch())
+      const sourceService = new SourceService(runtime, new ProfileService(runtime), {
+        async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+        recordItem() { return undefined },
+      })
+      const prefs = {
+        queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+        query: vi.fn(async (refs: string[]) => {
+          if (holdScanVisibilityGate !== undefined && !refs.includes('ref-chat-c')) {
+            const gate = holdScanVisibilityGate
+            holdScanVisibilityGate = undefined
+            await gate.promise
+          }
+          return { items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) }
+        }),
+      }
+      const browserStore = new ArkmeChatDirectoryStore()
+      const directory = new ConversationDirectoryService(
+        runtime,
+        sourceService,
+        prefs as never,
+        vi.fn(async () => ({ items: [] })),
+        vi.fn(async () => undefined),
+        page => { browserStore.applyHostPage(page) },
+      )
+      const ports = {
+        listSources: vi.fn(async (dir: 'root' | 'send_to_self', opts?: { limit?: number; cursor?: string; signal?: AbortSignal; localFirst?: boolean }) => (
+          opts?.localFirst === true
+            ? await directory.read(false, opts.signal)
+            : await sourceService.listSources(dir, opts)
+        )),
+      }
+      return { runtime, sourceService, directory, browserStore, ports }
+    }
+
+    let stack = createStack()
+    try {
+      // 1) Before offline privacy lock: both A ("绝密内容") and B ("公开消息") are synced and persisted to SQLite.
+      await stack.directory.read()
+      await stack.directory.settled()
+      const cachedBeforeRestart = await localDb.readDirectoryCache(42)
+      expect(cachedBeforeRestart?.items.map(item => item.displayName).sort()).toEqual(['普通联系人B', '绝密联系人A'])
+      const chatAKey = cachedBeforeRestart!.items.find(item => item.displayName === '绝密联系人A')!.sourceKey!
+      expect(cachedBeforeRestart?.items.find(item => item.sourceKey === chatAKey)).toMatchObject({
+        privacyLocked: false,
+        latestPreview: '绝密内容',
+      })
+
+      // 2) Shutdown plugin; another device enables privacy lock on chat A while desktop is offline.
+      stack.directory.dispose()
+      stack.runtime.dispose()
+      localDb.close()
+
+      chatAPrivacyState = 2
+      operational = new ArkmeStateStore(tempDir)
+      localDb = new ArkmeLocalDatabase(tempDir, operational)
+      let releaseScan!: () => void
+      holdScanVisibilityGate = { promise: new Promise<void>(resolve => { releaseScan = resolve }), resolve: () => releaseScan() }
+      listRequests.length = 0
+      stack = createStack()
+
+      // 3) Cold start BEFORE first authoritative scan finishes:
+      //    Browser store initially hydrates from local directory snapshot (containing cached A and B),
+      //    while arkme_sources_list(local_first: true) must NOT expose unverified disk-cached A / "绝密内容",
+      //    and must fall back to live privacy_state: 1 listing; arkme_unread_conversations also omits A.
+      stack.browserStore.applyHostPage(await stack.directory.read())
+      expect(stack.browserStore.getSnapshot().sources.map(item => item.displayName).sort()).toEqual(['普通联系人B', '绝密联系人A'])
+      const listTool = listSourcesToolModule.create(stack.ports as never)
+      const unreadTool = unreadConversationsToolModule.create(stack.ports as never)
+      const coldLocalOut = String(await listTool.execute({ directory: 'root', limit: 30, local_first: true }, { signal: new AbortController().signal } as never))
+      expect(coldLocalOut).toContain('普通联系人B')
+      expect(coldLocalOut).not.toContain('绝密联系人A')
+      expect(coldLocalOut).not.toContain('绝密内容')
+      expect(stack.ports.listSources).toHaveBeenCalledWith('root', expect.objectContaining({ localFirst: true }))
+      expect(stack.ports.listSources).toHaveBeenCalledWith('root', expect.objectContaining({ localFirst: false }))
+
+      const coldUnreadOut = String(await unreadTool.execute({ limit: 30 }, { signal: new AbortController().signal } as never))
+      expect(coldUnreadOut).toContain('普通联系人B')
+      expect(coldUnreadOut).not.toContain('绝密联系人A')
+      expect(coldUnreadOut).not.toContain('绝密内容')
+
+      // 4) While the authoritative scan is still in flight, a new chat C arrives via realtime sessions-delta.
+      const chatCKey = await stack.sourceService.chatDirectorySourceKey(42, 'chat-c')
+      const chatC: ArkmeSourceItem = {
+        sourceRef: 'ref-chat-c',
+        sourceKey: chatCKey,
+        kind: 'private_chat',
+        displayName: '实时新会话C',
+        activeAtMillis: 9000,
+        unreadCount: 1,
+        latestSequence: 1,
+        latestPreview: '并发新到达消息',
+        latestPreviewState: 'has_preview',
+        privacyLocked: false,
+      }
+      await stack.directory.accept({
+        type: 'sessions-delta',
+        revision: 20,
+        updates: [{ sourceKey: chatCKey, source: chatC, timelineItems: [] }],
+      })
+
+      // 5) Complete the authoritative full scan (privacy_state: 1 -> server omits A, returns only B).
+      releaseScan()
+      await stack.directory.settled()
+      expect(listRequests.length).toBeGreaterThanOrEqual(2)
+      expect(listRequests.every(req => req.privacy_state === 1)).toBe(true)
+
+      // Directory state: A evicted, B and concurrent arrival C preserved.
+      const postScan = await stack.directory.read()
+      expect(postScan.projection?.phase).toBe('complete')
+      expect(postScan.items.map(item => item.displayName).sort()).toEqual(['实时新会话C', '普通联系人B'])
+      expect(postScan.items.some(item => item.sourceKey === chatAKey)).toBe(false)
+      expect(postScan.projection?.removedSourceKeys).toContain(chatAKey)
+
+      // Disk cache (SQLite): A and its plaintext preview are completely deleted.
+      const diskAfterScan = await localDb.readDirectoryCache(42)
+      expect(diskAfterScan?.items.map(item => item.displayName).sort()).toEqual(['实时新会话C', '普通联系人B'])
+      expect(JSON.stringify(diskAfterScan)).not.toContain('绝密内容')
+      expect(JSON.stringify(diskAfterScan)).not.toContain('绝密联系人A')
+
+      // Browser store: A evicted via removedSourceKeys, B and C preserved.
+      expect(stack.browserStore.getSnapshot().sources.map(item => item.displayName).sort()).toEqual(['实时新会话C', '普通联系人B'])
+
+      // arkme_sources_list(local_first: true) after completion serves directly from verified complete cache.
+      stack.ports.listSources.mockClear()
+      const warmLocalOut = String(await listTool.execute({ directory: 'root', limit: 30, local_first: true }, { signal: new AbortController().signal } as never))
+      expect(warmLocalOut).toContain('普通联系人B')
+      expect(warmLocalOut).toContain('实时新会话C')
+      expect(warmLocalOut).toContain('"cachedCount": 2')
+      expect(warmLocalOut).not.toContain('绝密联系人A')
+      expect(warmLocalOut).not.toContain('绝密内容')
+      expect(stack.ports.listSources).toHaveBeenCalledTimes(1)
+
+      // 6) Later cross-device unlock restores A cleanly on the next authoritative scan.
+      chatAPrivacyState = 1
+      chatAPreview = '解锁后新消息'
+      await stack.directory.read(true)
+      await stack.directory.settled()
+      const unlocked = await stack.directory.read()
+      expect(unlocked.items.find(item => item.sourceKey === chatAKey)).toMatchObject({
+        displayName: '绝密联系人A',
+        privacyLocked: false,
+        latestPreview: '解锁后新消息',
+      })
+      expect(unlocked.projection?.removedSourceKeys).not.toContain(chatAKey)
+      expect(stack.browserStore.getSnapshot().sources.some(item => item.sourceKey === chatAKey)).toBe(true)
+    } finally {
+      stack.directory.dispose()
+      stack.runtime.dispose()
+      localDb.close()
+      await rm(tempDir, { recursive: true, force: true })
+    }
   })
 })

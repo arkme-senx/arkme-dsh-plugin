@@ -26,8 +26,9 @@ export const listSourcesToolModule = defineArkmeCoreToolModule({
       output: TEXT_OUTPUT,
       isConcurrencySafe: () => true,
       async execute(args, exec) {
+        const limit = boundedSourceLimit(args.limit)
         const result = await ports.listSources(args.directory as ArkmeSourceDirectory, {
-          limit: boundedSourceLimit(args.limit),
+          limit,
           ...(args.local_first === undefined ? {} : { localFirst: args.local_first }),
           ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
           signal: exec.signal,
@@ -36,8 +37,20 @@ export const listSourcesToolModule = defineArkmeCoreToolModule({
         if (args.local_first !== true || result.projection === undefined) {
           return taggedJSON('Arkme 数据源目录', { ...result, items: visibleSources })
         }
-        const items = visibleSources.slice(0, boundedSourceLimit(args.limit))
-        const bots = result.projection.bots.slice(0, boundedSourceLimit(args.limit))
+        // Unverified local snapshots (cold-start disk cache, in-flight scans, or failed sync)
+        // may still hold chats locked offline; fall back to the live privacy-filtered listing.
+        if (result.projection.phase !== 'complete') {
+          const live = await ports.listSources(args.directory as ArkmeSourceDirectory, {
+            limit,
+            localFirst: false,
+            ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
+            signal: exec.signal,
+          })
+          const liveSources = live.items.filter(item => item.privacyLocked !== true)
+          return taggedJSON('Arkme 数据源目录', { ...live, items: liveSources })
+        }
+        const items = visibleSources.slice(0, limit)
+        const bots = result.projection.bots.slice(0, limit)
         const refs = new Set([...items.map(item => item.sourceRef), ...bots.map(item => item.botRef)])
         return taggedJSON('Arkme 数据源目录', { ...result, items, cachedCount: visibleSources.length, truncated: items.length < visibleSources.length || bots.length < result.projection.bots.length,
           ...(items.length < visibleSources.length ? { continuation: 'Use local_first=false with cursor pagination to enumerate all conversations.' } : {}), projection: {

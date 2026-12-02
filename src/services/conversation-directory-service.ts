@@ -23,6 +23,9 @@ const MAX_PAGE_RATE_LIMIT_DELAY_MS = 30_000
 const PAGE_SIZE = 20
 const MAX_ROWS = 20_000
 const keyOf = (source: ArkmeSourceItem) => source.sourceKey ?? source.sourceRef
+const isDirectChat = (item: ArkmeSourceItem): boolean =>
+  item.accessKind !== 'team_delegation'
+  && (item.kind === 'private_chat' || item.kind === 'group_chat')
 
 function isDisplayableTimelineRecoveryItem(
   item: ArkmeTimelinePage['items'][number],
@@ -214,6 +217,8 @@ export class ConversationDirectoryService {
   private sources = new Map<string, ArkmeSourceItem>()
   private mutations = new Map<string, number>()
   private nameMutations = new Map<string, number>()
+  private presenceEpoch = 0
+  private livePresenceEpoch = new Map<string, number>()
   private visibility = new Map<string, ArkmeConversationDirectoryVisibilityItem>()
   private bots: ArkmeBotSummary[] = []
   private cachedBotKeys = new Map<string, string>()
@@ -268,7 +273,7 @@ export class ConversationDirectoryService {
     this.generation++
     this.userId = undefined
     this.cachedDirectoryRestored = false
-    this.restrictedSources.clear(); this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
+    this.restrictedSources.clear(); this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.presenceEpoch = 0; this.livePresenceEpoch.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
     this.bots = []; this.cachedBotKeys.clear(); this.botPinnedKeys.clear(); this.deletedBotRefs.clear(); this.special = {}; this.restore = undefined; this.scan = undefined; this.firstPage = undefined; this.rawBaseline = undefined; this.avatarWork = undefined
     this.phase = 'cached'; this.error = undefined; this.lastPublished = ''; this.cachedAtMillis = 0; this.rescanRequested = false; this.rawBaselineComplete = false
   }
@@ -288,8 +293,6 @@ export class ConversationDirectoryService {
         // The timeline database commits membership changes before the asynchronous directory cache can flush.
         // Check all cached chats in one worker read, including after an interrupted or failed directory write.
         let visible = cached.items
-        const isDirectChat = (item: ArkmeSourceItem) => item.accessKind !== 'team_delegation'
-          && (item.kind === 'private_chat' || item.kind === 'group_chat')
         if (this.readRestrictedSources) {
           const keys = [...new Set([...visible.filter(isDirectChat).map(keyOf), ...(cached.projection?.removedSourceKeys ?? [])])]
           try {
@@ -307,7 +310,11 @@ export class ConversationDirectoryService {
           this.controller.signal,
         )
         if (generation !== this.generation) return
-        for (const item of items) this.sources.set(keyOf(item), item)
+        const removedKeys = new Set(cached.projection?.removedSourceKeys ?? [])
+        for (const item of items) {
+          const key = keyOf(item)
+          if (!removedKeys.has(key)) this.sources.set(key, item)
+        }
         this.cachedAtMillis = cached.projection?.cachedAtMillis ?? 0
         for (const item of cached.projection?.visibility ?? []) this.visibility.set(`${item.entryKind}:${item.entryRef}`, item)
         const cachedBots = cached.projection?.bots ?? []
@@ -353,8 +360,7 @@ export class ConversationDirectoryService {
       item.privacyLocked !== true
       && item.latestPreviewState !== 'confirmed_empty'
       && (item.latestPreviewUnavailable || item.latestPreviewState === 'scan_exhausted')
-      && !item.latestPreview && item.accessKind !== 'team_delegation'
-      && (item.kind === 'private_chat' || item.kind === 'group_chat'))
+      && !item.latestPreview && isDirectChat(item))
       .sort((a, b) => b.activeAtMillis - a.activeAtMillis).slice(0, 8)
     if (!pending.length) return items
     const timeoutMillis = 120
@@ -449,6 +455,7 @@ export class ConversationDirectoryService {
     const generation = this.generation
     const userId = this.userId!
     const signal = this.controller.signal
+    const scanStartEpoch = this.presenceEpoch
     this.phase = 'loading'; this.error = undefined; this.rawBaselineComplete = false
     this.recoveryScan = false
     this.pageRateLimitExhausted = false
@@ -497,7 +504,9 @@ export class ConversationDirectoryService {
           return { items: visibleCandidates.map(item => ({ entryKind: 'source' as const, entryRef: item.sourceRef, hidden: this.visibility.get(`source:${item.sourceRef}`)?.hidden ?? false })) }
         })
         signal.throwIfAborted()
+        if (generation !== this.generation) return
         this.phase = 'syncing'
+        if (!page.hasMore) this.pruneAbsentDirectChats(rawSources, scanStartEpoch)
         this.apply(page.items, visibility.items, atRevision)
         if (first) { first = false; ready() }
         for (const item of page.items) if (this.sources.has(keyOf(item))) this.avatars.set(keyOf(item), item)
@@ -653,6 +662,7 @@ export class ConversationDirectoryService {
     const queued = this.diskPending.get(userId)
     const rows = new Map((queued?.items ?? []).map(item => [keyOf(item), item]))
     for (const item of page.items) rows.set(keyOf(item), item)
+    for (const key of this.sourceRemovals.keys()) rows.delete(key)
     const hidden = new Map((queued?.projection?.visibility ?? []).map(item => [`${item.entryKind}:${item.entryRef}`, item]))
     for (const item of page.projection!.visibility) hidden.set(`${item.entryKind}:${item.entryRef}`, item)
     this.diskPending.set(userId, { ...page, items: [...rows.values()], projection: { ...page.projection!, visibility: [...hidden.values()] } })
@@ -753,8 +763,17 @@ export class ConversationDirectoryService {
     this.publish([])
   }
 
+  private pruneAbsentDirectChats(seenSources: ReadonlyMap<string, unknown>, scanStartEpoch: number): void {
+    for (const [key, source] of [...this.sources.entries()]) {
+      if (!isDirectChat(source)) continue
+      if (seenSources.has(key)) continue
+      if (source.privacyLocked !== true && (this.livePresenceEpoch.get(key) ?? 0) > scanStartEpoch) continue
+      this.removeSource(key, source.sourceRef)
+    }
+  }
+
   private removeSource(key: string, sourceRef?: string): void {
-    this.sources.delete(key); this.mutations.delete(key); this.nameMutations.delete(key); this.avatars.delete(key)
+    this.sources.delete(key); this.mutations.delete(key); this.nameMutations.delete(key); this.livePresenceEpoch.delete(key); this.avatars.delete(key)
     this.pendingReadAcks.delete(key)
     if (sourceRef) {
       this.pendingReadAcks.delete(sourceRef)
@@ -1133,6 +1152,7 @@ export class ConversationDirectoryService {
     if (event.type === 'message-sync-progress') return this.acceptAccess(event)
     const generation = this.generation
     const atRevision = this.revision
+    const arrivalEpoch = event.type === 'sessions-delta' ? ++this.presenceEpoch : 0
     if (this.userId === undefined || (await this.runtime.accountScopedSession())?.userId !== this.userId || generation !== this.generation) return
     if (event.type === 'sessions-delta') {
       if (event.updates.some(item => this.sourceRemovals.has(keyOf(item.source)))) {
@@ -1140,6 +1160,13 @@ export class ConversationDirectoryService {
         else this.rescanRequested = true
       }
       const sources = event.updates.filter(item => !this.sourceRemovals.has(keyOf(item.source))).map(item => mergeDirectorySource(this.sources.get(keyOf(item.source)), item.source))
+      for (const item of sources) {
+        const key = keyOf(item)
+        if (!this.restrictedSources.has(key) && item.privacyLocked !== true) {
+          this.livePresenceEpoch.set(key, arrivalEpoch)
+          if (this.livePresenceEpoch.size > MAX_ROWS) this.livePresenceEpoch.delete(this.livePresenceEpoch.keys().next().value!)
+        }
+      }
       try {
         // New activity cannot hide an already visible row. Preference hints and
         // reconnect scans own that change; hidden/unknown or unsettled rows must
