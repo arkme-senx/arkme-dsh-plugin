@@ -1698,6 +1698,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
 
   return <section
     role="region"
+    aria-label={tr('Arkme 市集')}
     aria-labelledby="arkme-marketplace-title"
     data-unified-market-page="true"
     style={styles.root}
