@@ -1,6 +1,6 @@
-# 桌面端 Arko 统一市集与老 DSH 插件强隔离契约 v1
+# 桌面端 Arko 统一市集与老 DSH 插件强隔离契约 v2
 
-> 最新编辑时间：2026-12-01 19:45 (UTC-08:00)
+> 最新编辑时间：2026-12-01 20:04 (UTC-08:00)
 
 本契约记录桌面端（`arkme-dsh-plugin`）与 iOS 端对齐的「统一市集（已上架 | 我的作品）」产品口径、负向红线、老版 DSH 插件隔离边界与实测踩坑清单，供 Web / Android / HarmonyOS / 后续桌面端迭代先读后改。
 
@@ -45,6 +45,8 @@
 3. **写接口 Origin 门禁**：`music-works.publish` / `music-works.unpublish` 必须纳入 `src/host-api.ts` 的 `origin-required` 白名单，防止跨站触发上架/下架。
 4. **下架主题先留本地副本**：调用 `appearance.theme.market.unpublish` 前须先 `upsertLocalThemeSnapshot(..., source: 'unlisted')`，避免用户下架后在 `我的作品 → 主题` 中丢失该主题。
 5. **不碰既有老 DSH 测试不变量**：`DEFAULT_MARKETPLACE_SORT` 保持 `'rating'` 供老 DSH 视图使用，统一市集小程序页独立默认 `'published_at'`；`ArkmeMarketplace` 默认行为保持兼容，仅在 `legacyDshIsolated` 下过滤 MiniApp 并隐藏多余范围切换。
+6. **「刚刚上架」高亮目标必须随普通导航与切 Tab 清除**：外部 `initialMarketplaceIntent` 新 revision 生效时须无条件 `setHighlightTarget(resolved.highlight)`（不能只在 `resolved.highlight` 存在时赋值），切去 `我的作品` 或不匹配分类时也应清空，避免残留置顶绿框。
+7. **音乐试听条 `detail` 补链失败须支持同曲重播重试**：`loadedWorkIdRef` 仅在成功设置 `audio.src` 后置位，与进行中的 `loadingWorkIdRef` 区分；失败后用户再次点播放需递增重试序号触发重新拉取 `music-works.detail`，防止同一曲目播放键卡死。
 
 ## 5. 跨端验收检查项
 
