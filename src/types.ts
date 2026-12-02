@@ -4311,9 +4311,19 @@ export interface ArkmeArkoWorkroomReportCard {
   targetDeleted: boolean
 }
 
+export interface ArkmeArkoDelegationOrigin {
+  surface: string
+  label: string
+  sessionId?: number
+  messageId?: number
+  runUid?: string
+  targetUid?: string
+}
+
 export interface ArkmeArkoDelegatedHandoffMeta {
   handoffBrief: string
   instruction: string
+  origin?: ArkmeArkoDelegationOrigin
 }
 
 export interface ArkmeArkoHistoryItem {

@@ -15,6 +15,7 @@ import { X } from '@phosphor-icons/react/dist/icons/X'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type {
   ArkmeArkoConversation,
+  ArkmeArkoDelegationOrigin,
   ArkmeArkoDelegatedHandoffMeta,
   ArkmeArkoWorkroomReportCard,
 } from '../types.js'
@@ -1027,13 +1028,57 @@ export function ArkoWorkroomReportCardView({
   </article>
 }
 
-export function ArkoDelegatedHandoffCardView({ meta }: { meta: ArkmeArkoDelegatedHandoffMeta }) {
+export function ArkoDelegatedHandoffCardView({
+  meta,
+  onOpenOrigin,
+}: {
+  meta: ArkmeArkoDelegatedHandoffMeta
+  onOpenOrigin?(origin: ArkmeArkoDelegationOrigin): void
+}) {
   useArkmeLocale()
-  return <article style={styles.delegatedCard} data-arkme-delegated-handoff-card="true">
-    <div style={styles.delegatedTag}>
+  const origin: ArkmeArkoDelegationOrigin = meta.origin ?? { surface: 'arko_main', label: tr('Arko 主对话') }
+  const hasAnchor = (origin.messageId !== undefined && origin.messageId > 0) || (origin.runUid !== undefined && origin.runUid !== '')
+  const headerContent = <>
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
       <GitBranch size={13} weight="bold" aria-hidden />
-      <span>{tr('↳ 由主对话委托')}</span>
-    </div>
+      <span style={{ color: arkmeTheme.secondary, fontWeight: 500 }}>{tr('来自')}</span>
+      <span style={{
+        color: '#2563eb',
+        fontWeight: 600,
+        textDecoration: onOpenOrigin ? 'underline' : 'none',
+        textUnderlineOffset: '2px',
+      }}>
+        {origin.label}
+        {onOpenOrigin ? ' ↗' : ''}
+      </span>
+    </span>
+    {onOpenOrigin && <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 11, fontWeight: 500, color: '#2563eb', flex: 'none' }}>
+      <span>{hasAnchor ? tr('查看原消息') : tr('返回来源')}</span>
+      <CaretRight size={11} weight="bold" aria-hidden />
+    </span>}
+  </>
+  return <article style={styles.delegatedCard} data-arkme-delegated-handoff-card="true">
+    {onOpenOrigin ? <button
+      type="button"
+      data-arkme-delegated-origin-link="true"
+      onClick={() => { onOpenOrigin(origin) }}
+      style={{
+        ...styles.delegatedTag,
+        width: '100%',
+        justifyContent: 'space-between',
+        border: 0,
+        padding: 0,
+        background: 'transparent',
+        font: 'inherit',
+        fontSize: 11.5,
+        cursor: 'pointer',
+        textAlign: 'left',
+      }}
+    >
+      {headerContent}
+    </button> : <div style={styles.delegatedTag}>
+      {headerContent}
+    </div>}
     {meta.handoffBrief !== '' && <div style={styles.delegatedBrief}>{meta.handoffBrief}</div>}
     {meta.instruction !== '' && <div style={styles.delegatedInstruction}>{meta.instruction}</div>}
   </article>

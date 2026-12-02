@@ -1952,6 +1952,45 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
 
   const splitWorkroom = surfaceStage !== 'home' ? uiView.arkoSplitWorkroom : undefined
 
+  const originLocateClearTimerRef = useRef<number | undefined>(undefined)
+  useEffect(() => () => {
+    if (originLocateClearTimerRef.current !== undefined) {
+      window.clearTimeout(originLocateClearTimerRef.current)
+      originLocateClearTimerRef.current = undefined
+    }
+  }, [])
+
+  useEffect(() => {
+    const anchor = uiView.arkoOriginAnchor
+    if (!anchor || loading) return
+    if (visibleMessages.length === 0 && historyError === '') return
+    const { revision, origin } = anchor
+    arkmeUi.consumeArkoOriginAnchor(revision)
+    if (origin.surface !== 'arko_main') return
+    arkmeUi.setArkoHomeExecutionMode('cloud')
+    setDestination('cloud')
+    setExpandedFullInHome(true)
+    const targetMsgId = origin.messageId
+    const targetRunUid = origin.runUid
+    const matched = visibleMessages.find(m =>
+      (targetMsgId !== undefined && m.messageId === targetMsgId)
+      || (targetRunUid !== undefined && targetRunUid !== '' && m.runUid === targetRunUid),
+    )
+    if (matched?.messageId !== undefined) {
+      setHistoryWindow(undefined)
+      followTailRef.current = false
+      setLocationTarget(matched.messageId)
+      const matchedId = matched.messageId
+      if (originLocateClearTimerRef.current !== undefined) {
+        window.clearTimeout(originLocateClearTimerRef.current)
+      }
+      originLocateClearTimerRef.current = window.setTimeout(() => {
+        originLocateClearTimerRef.current = undefined
+        setLocationTarget(current => (current === matchedId ? undefined : current))
+      }, 2200)
+    }
+  }, [loading, uiView.arkoOriginAnchor?.revision, visibleMessages])
+
   useEffect(() => {
     const prefill = uiView.arkoPrefillDraft
     if (!prefill || !composerDraftKey) return
@@ -2384,6 +2423,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                       }}
                     /> : item.delegatedFromMain !== undefined ? <ArkoDelegatedHandoffCardView
                       meta={item.delegatedFromMain}
+                      onOpenOrigin={origin => { arkmeUi.showArkoOrigin(origin) }}
                     /> : (displayBubbleText.trim() !== '' || (item.contentBlocks?.length ?? 0) > 0 || item.status === 'error') && <div
                       className="arkme-timed-bubble"
                       data-arkme-bubble-role={item.role}
