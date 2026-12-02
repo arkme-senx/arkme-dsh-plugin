@@ -131,6 +131,7 @@ describe('DSH MiniApp tool and prompt wiring', () => {
     expect(prompts[0]!.name).toBe('tool:arkme-miniapp-authoring')
     expect(prompts[0]!.text()).toBe(ARKME_MINIAPP_AUTHORING_PROMPT)
     expect([...tools.keys()].sort()).toEqual([
+      'arkme_miniapp_audit',
       'arkme_miniapp_detail',
       'arkme_miniapp_list_mine',
       'arkme_miniapp_preview',

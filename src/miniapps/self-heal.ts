@@ -100,6 +100,8 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'chat:read': '只读查询已授权范围内的聊天记录与统计',
   'room:session': '加入多人房间、管理座位与房主控制',
   'room:state': '在多人房间内同步对局与协作状态',
+  'conversation:mount': '在所选对话中挂载小程序入口与协作空间',
+  'conversation:state': '在当前对话协作空间内读写同步共享记录',
   'notification:send': '向即我「通知」对话发送提醒与系统推送',
   'activity:write': '记录你在小程序内的操作过程与结果（仅本人与私密 Arko 可见）',
 }
@@ -269,7 +271,7 @@ export function applyDeterministicManifestFixes(
     }
     const defaultRange = defaultMiniAppGrantRangeForScope(scope)
     if (
-      (scope === 'person:read' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state') &&
+      (scope === 'person:read' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
       perm.default_range !== defaultRange
     ) {
       perm.default_range = defaultRange

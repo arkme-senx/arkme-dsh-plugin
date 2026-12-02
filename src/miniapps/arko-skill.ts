@@ -112,5 +112,5 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
 
 ## Verification & Self-Heal Loop
 When modifying or customizing an existing cloud MiniApp (especially multi-file or large MiniApps delegated from mobile Arko), ALWAYS call \`arkme_miniapp_pull\` first to download and verify the signed bundle into \`.arkme-miniapps/<extension_id>\` without polluting unrelated workspace repos.
-After every build, run \`npm run verify\` (\`verify-bundle\`) or \`arkme_miniapp_verify\`. Fix every reported error code until \`ok: true\` before publishing via \`arkme_miniapp_publish\`.
+After every build, run \`arkme_miniapp_audit\` (with \`auto_fix: true\`) — or \`npm run verify\` / \`arkme_miniapp_verify\` when offline — to check all 8 domains (mobile viewport/overflow/dark-mode contrast, Phase 2 native UI & old-host fallback, \`activity:write\` ledger, \`conversation:mount/state\` collaborative permissions & search payload, \`room:realtime\` authority/spectator guards, \`notification:send\` gesture-only rules, non-persistent storage, and AI budget error handling). Fix all \`error\` items and actionable mobile UX \`warning\` items until \`ok: true\` and zero horizontal overflow before publishing via \`arkme_miniapp_publish\` / \`private\` push.
 `

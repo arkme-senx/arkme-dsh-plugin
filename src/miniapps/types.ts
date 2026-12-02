@@ -74,6 +74,8 @@ export type MiniAppPermissionScope =
   | 'chat:read'
   | 'room:session'
   | 'room:state'
+  | 'conversation:mount'
+  | 'conversation:state'
   | 'notification:send'
   | 'activity:write'
 
@@ -85,6 +87,28 @@ export type MiniAppPermissionRange =
   | 'direct_only'
   | 'group_only'
   | 'room'
+  | 'conversation'
+
+export type MiniAppConversationKind = 'direct' | 'group' | 'quick_note'
+export type MiniAppConversationMountMode = 'all' | 'selected' | 'none'
+export type MiniAppConversationWritePolicy = 'any_member' | 'creator_or_group_owner'
+export type MiniAppConversationDeletePolicy = 'any_member' | 'creator_only' | 'creator_or_group_owner'
+
+export interface MiniAppConversationCollectionDecl {
+  write_policy?: MiniAppConversationWritePolicy
+  delete_policy?: MiniAppConversationDeletePolicy
+  creator_owned_fields?: string[]
+  searchable?: boolean
+  search_kind?: string
+}
+
+export interface MiniAppConversationDecl {
+  supported_kinds: MiniAppConversationKind[]
+  default_mount_mode?: MiniAppConversationMountMode
+  badge_collection?: string
+  badge_filter_tag?: string
+  collections?: Record<string, MiniAppConversationCollectionDecl>
+}
 
 export interface MiniAppRoomDecl {
   min_seats?: number
@@ -125,6 +149,9 @@ export function isValidMiniAppGrantRangeForScope(scope: MiniAppPermissionScope, 
   if (scope === 'room:session' || scope === 'room:state') {
     return range === 'room'
   }
+  if (scope === 'conversation:mount' || scope === 'conversation:state') {
+    return range === 'conversation'
+  }
   if (scope === 'chat:read') {
     return CHAT_READ_RANGES.has(range as MiniAppPermissionRange)
   }
@@ -139,6 +166,7 @@ export function isValidMiniAppGrantRangeForScope(scope: MiniAppPermissionScope, 
 
 export function defaultMiniAppGrantRangeForScope(scope: MiniAppPermissionScope): MiniAppPermissionRange {
   if (scope === 'room:session' || scope === 'room:state') return 'room'
+  if (scope === 'conversation:mount' || scope === 'conversation:state') return 'conversation'
   if (scope === 'chat:read') return 'selected_chats'
   if (scope === 'ai:complete' || ALL_ONLY_SCOPES.has(scope)) return 'all'
   return 'created_by_app'
@@ -306,6 +334,7 @@ export interface MiniAppManifestV0 {
     schema_version: number
   }
   room?: MiniAppRoomDecl
+  conversation?: MiniAppConversationDecl
   permissions: MiniAppPermissionDeclaration[]
   activity_spec?: MiniAppActivitySpecDeclaration
   ai?: MiniAppAIDeclaration
@@ -349,6 +378,11 @@ export type MiniAppBridgeErrorCode =
   | 'not_found'
   | 'notification_daily_limit_exceeded'
   | 'notification_rule_limit_exceeded'
+  | 'conversation_write_forbidden'
+  | 'conversation_delete_forbidden'
+  | 'conversation_not_found'
+  | 'not_authority'
+  | 'not_seated'
 
 export interface MiniAppBridgeRequestEnvelope {
   v: 1

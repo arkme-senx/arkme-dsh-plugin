@@ -56,12 +56,21 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'chat:read',
   'room:session',
   'room:state',
+  'conversation:mount',
+  'conversation:state',
   'notification:send',
   'activity:write',
 ])
 
 const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
 const ROOM_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['room:session', 'room:state', 'storage:private', 'ai:complete', 'activity:write'])
+const CONVERSATION_SCOPES = new Set<string>(['conversation:mount', 'conversation:state'])
+const CONVERSATION_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['conversation:mount', 'conversation:state', 'storage:private', 'ai:complete', 'activity:write'])
+const CONVERSATION_KINDS = new Set<string>(['direct', 'group', 'quick_note'])
+const CONVERSATION_MOUNT_MODES = new Set<string>(['all', 'selected', 'none'])
+const CONVERSATION_WRITE_POLICIES = new Set<string>(['', 'any_member', 'creator_or_group_owner'])
+const CONVERSATION_DELETE_POLICIES = new Set<string>(['', 'any_member', 'creator_only', 'creator_or_group_owner'])
+const CONVERSATION_SEARCH_KIND_RE = /^[a-z][a-z0-9_-]{0,31}$/
 const ACTIVITY_KIND_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const ACTIVITY_METRIC_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/
 const ACTIVITY_METRIC_AGG_MODES = new Set(['delta_sum', 'count', 'max', 'last', 'none'])
@@ -373,6 +382,135 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
           path: 'manifest.json#permissions',
           message: `一期安全策略：多人房间小程序（room:*）禁止与个人业务数据或媒体权限共存（冲突权限: ${forbidden.join(', ')}）`,
         })
+      }
+    }
+
+    const hasConversationScope = [...seen].some((s) => CONVERSATION_SCOPES.has(s))
+    if (hasConversationScope) {
+      if (seen.has('conversation:state') && !seen.has('conversation:mount')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_conversation_permission_missing',
+          path: 'manifest.json#permissions',
+          message: '声明 conversation:state 权限时必须同时声明 conversation:mount',
+        })
+      }
+      const forbidden = [...seen].filter((s) => !CONVERSATION_ALLOWED_COEXISTENCE_SCOPES.has(s))
+      if (forbidden.length > 0) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_conversation_personal_data_conflict',
+          path: 'manifest.json#permissions',
+          message: `对话协同小程序（conversation:*）禁止与个人敏感数据、房间、媒体、管线或通知权限共存（冲突权限: ${forbidden.join(', ')}）`,
+        })
+      }
+    }
+  }
+
+  if (obj.conversation === undefined) {
+    if (declaredScopeSet.has('conversation:mount')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_conversation_decl_missing',
+        path: 'manifest.json#conversation',
+        message: '声明 conversation:mount 权限时必须在 manifest.json 配置 conversation 块',
+      })
+    }
+  } else {
+    if (!declaredScopeSet.has('conversation:mount')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_conversation_permission_missing',
+        path: 'manifest.json#conversation',
+        message: 'manifest.json 配置了 conversation 块时必须在 permissions 中声明 conversation:mount',
+      })
+    }
+    const conv = obj.conversation as Record<string, unknown>
+    if (!conv || typeof conv !== 'object' || Array.isArray(conv)) {
+      errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation', message: 'conversation 必须为对象' })
+    } else {
+      if (!Array.isArray(conv.supported_kinds) || conv.supported_kinds.length < 1 || conv.supported_kinds.length > 3) {
+        errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.supported_kinds', message: 'conversation.supported_kinds 必须声明 1..3 种支持的对话类型（direct/group/quick_note）' })
+      } else {
+        const seenKinds = new Set<string>()
+        for (let i = 0; i < conv.supported_kinds.length; i++) {
+          const rawKind = conv.supported_kinds[i]
+          const kind = typeof rawKind === 'string' ? rawKind.trim() : ''
+          if (!CONVERSATION_KINDS.has(kind)) {
+            errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 仅支持 direct / group / quick_note: ${String(rawKind)}` })
+          } else if (seenKinds.has(kind)) {
+            errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 包含重复项: ${kind}` })
+          } else {
+            seenKinds.add(kind)
+          }
+        }
+      }
+      if (conv.default_mount_mode !== undefined) {
+        const mode = typeof conv.default_mount_mode === 'string' ? conv.default_mount_mode.trim() : ''
+        if (!CONVERSATION_MOUNT_MODES.has(mode)) {
+          errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.default_mount_mode', message: 'conversation.default_mount_mode 仅支持 all / selected / none' })
+        }
+      }
+      if (conv.badge_collection !== undefined) {
+        const bc = typeof conv.badge_collection === 'string' ? conv.badge_collection.trim() : ''
+        if (bc !== '' && !COLLECTION_NAME_RE.test(bc)) {
+          errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.badge_collection', message: 'conversation.badge_collection 集合名不合法' })
+        }
+      }
+      if (conv.badge_filter_tag !== undefined) {
+        const bft = typeof conv.badge_filter_tag === 'string' ? conv.badge_filter_tag.trim() : ''
+        if (typeof conv.badge_filter_tag !== 'string' || [...bft].length > 32) {
+          errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.badge_filter_tag', message: 'conversation.badge_filter_tag 必须为 ≤ 32 字字符串' })
+        }
+      }
+      if (conv.collections !== undefined) {
+        if (!conv.collections || typeof conv.collections !== 'object' || Array.isArray(conv.collections)) {
+          errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.collections', message: 'conversation.collections 必须为键值对象' })
+        } else {
+          const entries = Object.entries(conv.collections as Record<string, unknown>)
+          if (entries.length > 16) {
+            errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.collections', message: 'conversation.collections 最多声明 16 个集合' })
+          }
+          for (const [colName, rawCol] of entries) {
+            const colPath = `manifest.json#conversation.collections.${colName}`
+            if (!COLLECTION_NAME_RE.test(colName)) {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: colPath, message: `conversation.collections 集合名不合法: ${colName}` })
+            }
+            if (!rawCol || typeof rawCol !== 'object' || Array.isArray(rawCol)) {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: colPath, message: 'conversation 集合配置必须为对象' })
+              continue
+            }
+            const col = rawCol as Record<string, unknown>
+            if (col.write_policy !== undefined && (typeof col.write_policy !== 'string' || !CONVERSATION_WRITE_POLICIES.has(col.write_policy.trim()))) {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.write_policy`, message: `write_policy 不合法: ${String(col.write_policy)}` })
+            }
+            if (col.delete_policy !== undefined && (typeof col.delete_policy !== 'string' || !CONVERSATION_DELETE_POLICIES.has(col.delete_policy.trim()))) {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.delete_policy`, message: `delete_policy 不合法: ${String(col.delete_policy)}` })
+            }
+            if (col.creator_owned_fields !== undefined) {
+              if (!Array.isArray(col.creator_owned_fields) || col.creator_owned_fields.length > 16) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.creator_owned_fields`, message: 'creator_owned_fields 必须为长度 ≤ 16 的字符串数组' })
+              } else {
+                for (let fIdx = 0; fIdx < col.creator_owned_fields.length; fIdx++) {
+                  const rawField = col.creator_owned_fields[fIdx]
+                  const field = typeof rawField === 'string' ? rawField.trim() : ''
+                  if (!field || field.length > 64) {
+                    errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.creator_owned_fields[${fIdx}]`, message: 'creator_owned_fields 字段名必须为 1..64 字符' })
+                  }
+                }
+              }
+            }
+            if (col.searchable !== undefined && typeof col.searchable !== 'boolean') {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.searchable`, message: 'searchable 必须为布尔值' })
+            }
+            if (col.search_kind !== undefined) {
+              const sk = typeof col.search_kind === 'string' ? col.search_kind.trim() : ''
+              if (sk !== '' && !CONVERSATION_SEARCH_KIND_RE.test(sk)) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.search_kind`, message: `search_kind 不合法: ${String(col.search_kind)}` })
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -1021,8 +1159,10 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],
-    [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock)|realtime(?:${dot})(?:connect|send|disconnect|getStatus))\b|['"]mp\.room\.(?:getContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|updateStatus|emitMilestone|host\.(?:kick|lock)|realtime\.(?:connect|send|disconnect|getStatus))['"]`, 'g'), 'room:session'],
+    [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock)|hostKick|hostLock|realtime(?:${dot})(?:connect|send|disconnect|getStatus))\b|['"]mp\.room\.(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host\.(?:kick|lock)|hostKick|hostLock|realtime\.(?:connect|send|disconnect|getStatus))['"]`, 'g'), 'room:session'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})state(?:${dot})(?:upsert|delete|query|sync)\b|['"]mp\.room\.state\.(?:upsert|delete|query|sync)['"]`, 'g'), 'room:state'],
+    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:getContext|getMountSettings|openMountPicker|listSpaces)\b|['"]mp\.conversation\.(?:getContext|getMountSettings|openMountPicker|listSpaces)['"]`, 'g'), 'conversation:mount'],
+    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync)\b|['"]mp\.conversation\.collection\.(?:upsert|delete|query|sync|resync)['"]`, 'g'), 'conversation:state'],
     [new RegExp(String.raw`\bmp(?:${dot})notification(?:${dot})(?:send|requestPermission|history|schedule)\b|['"]mp\.notification\.(?:send|requestPermission|history|schedule(?:\.(?:upsert|list|delete))?)['"]`, 'g'), 'notification:send'],
   ]
   for (const [re, scope] of rules) {
@@ -1092,7 +1232,7 @@ function findViewportMetaTag(html: string): string | null {
   return null
 }
 
-function stripHTMLComments(html: string): string {
+export function stripHTMLComments(html: string): string {
   let out = ''
   let pos = 0
   while (pos < html.length) {
@@ -1109,7 +1249,7 @@ function stripHTMLComments(html: string): string {
   return out
 }
 
-function stripCSSComments(css: string): string {
+export function stripCSSComments(css: string): string {
   let out = ''
   let chunkStart = 0
   let quote = ''
@@ -1198,16 +1338,21 @@ function extractSubjectCompoundSelector(selector: string): string {
   return trimmed.slice(lastSplit + 1).trim()
 }
 
+const HARDCODED_BW_COLOR_RE = /^(?:#(?:fff|ffffff|000|000000)|white|black|rgb\(\s*(?:255\s*,\s*255\s*,\s*255|0\s*,\s*0\s*,\s*0)\s*\))(?:\s*!important)?$/i
+
 function scanCSSMobileUXWarnings(
   css: string,
-  options: { allowZoom: boolean; horizontalScroll: boolean },
-): { smallInputFont: boolean; fixedWideBody: boolean } {
-  if (options.allowZoom && options.horizontalScroll) {
-    return { smallInputFont: false, fixedWideBody: false }
-  }
+  options: { allowZoom: boolean; horizontalScroll: boolean; checkThemeColors?: boolean },
+): { smallInputFont: boolean; fixedWideBody: boolean; hardcodedThemeColors: boolean; usesArkmeThemeToken: boolean } {
   const clean = stripCSSComments(css)
+  const usesArkmeThemeToken = /--arkme-[a-z0-9-]+/i.test(clean)
+  const checkThemeColors = options.checkThemeColors !== false && !usesArkmeThemeToken
+  if (options.allowZoom && options.horizontalScroll && !checkThemeColors) {
+    return { smallInputFont: false, fixedWideBody: false, hardcodedThemeColors: false, usesArkmeThemeToken }
+  }
   let smallInputFont = false
   let fixedWideBody = false
+  let hardcodedThemeColors = false
 
   type Frame =
     | { kind: 'at'; skip: boolean }
@@ -1227,8 +1372,10 @@ function scanCSSMobileUXWarnings(
       if (!options.allowZoom && !smallInputFont && /^(?:input|textarea|select)(?:$|[.#:\[])/i.test(subject)) {
         targetsInput = true
       }
-      if (!options.horizontalScroll && !fixedWideBody && /^(?:html|body)(?:$|[.#:\[])/i.test(subject)) {
-        targetsRoot = true
+      if ((!options.horizontalScroll && !fixedWideBody) || (checkThemeColors && !hardcodedThemeColors)) {
+        if (/^(?:html|body)(?:$|[.#:\[])/i.test(subject)) {
+          targetsRoot = true
+        }
       }
     }
     if (!targetsInput && !targetsRoot) return
@@ -1244,18 +1391,22 @@ function scanCSSMobileUXWarnings(
           const px = Number(m[1])
           if (px > 0 && px < 16) smallInputFont = true
         }
-      } else if (targetsRoot && !fixedWideBody && (prop === 'width' || prop === 'min-width')) {
+      } else if (targetsRoot && !options.horizontalScroll && !fixedWideBody && (prop === 'width' || prop === 'min-width')) {
         const m = /^(\d+(?:\.\d+)?)px(?:\s*!important)?$/i.exec(val)
         if (m) {
           const px = Number(m[1])
           if (px > 430) fixedWideBody = true
+        }
+      } else if (targetsRoot && checkThemeColors && !hardcodedThemeColors && (prop === 'background' || prop === 'background-color' || prop === 'color')) {
+        if (!val.includes('var(') && HARDCODED_BW_COLOR_RE.test(val)) {
+          hardcodedThemeColors = true
         }
       }
     }
   }
 
   for (let i = 0; i < clean.length; i++) {
-    if ((options.allowZoom || smallInputFont) && (options.horizontalScroll || fixedWideBody)) break
+    if ((options.allowZoom || smallInputFont) && (options.horizontalScroll || fixedWideBody) && (!checkThemeColors || hardcodedThemeColors)) break
     const ch = clean[i]!
     if (quote) {
       if (escaped) { escaped = false } else if (ch === '\\') { escaped = true } else if (ch === quote) { quote = '' }
@@ -1292,7 +1443,7 @@ function scanCSSMobileUXWarnings(
     }
   }
 
-  return { smallInputFont, fixedWideBody }
+  return { smallInputFont, fixedWideBody, hardcodedThemeColors, usesArkmeThemeToken }
 }
 
 export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes?: number }): MiniAppVerificationReport {
@@ -1304,6 +1455,9 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
   const relativeFiles: string[] = []
   const seenLowerPaths = new Set<string>()
   const nonCommentJsSources: Array<{ path: string; code: string }> = []
+  let hasHtmlCanvas = false
+  let anyCssUsesArkmeToken = false
+  const hardcodedThemeCssFiles: string[] = []
 
   if (options?.archiveBytes !== undefined && options.archiveBytes > ARKME_MINIAPP_LIMITS.maxArchiveBytes) {
     errors.push({
@@ -1404,6 +1558,9 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
         errors.push({ severity: 'error', code: 'miniapp_iframe_forbidden', path: rel, message: 'HTML 禁止 <iframe>（CSP 拦截会导致白屏）' })
       }
       const htmlVisible = stripHTMLComments(html)
+      if (/<\s*canvas\b/i.test(htmlVisible)) {
+        hasHtmlCanvas = true
+      }
       const viewportTag = findViewportMetaTag(htmlVisible)
       if (!viewportTag) {
         warnings.push({ severity: 'warning', code: 'mobile_viewport_missing', path: rel, message: '建议在 <head> 中声明 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"> 以保证手机端满屏与安全区适配' })
@@ -1438,6 +1595,14 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       }
       const strippedCode = stripJSComments(code)
       nonCommentJsSources.push({ path: rel, code: strippedCode })
+      if (/\b(?:localStorage|sessionStorage)\s*(?:\?\.|\.)\s*setItem\s*\(|\bdocument\s*\.\s*cookie\s*=/.test(strippedCode)) {
+        warnings.push({
+          severity: 'warning',
+          code: 'storage_non_persistent_web_storage',
+          path: rel,
+          message: '检测到 localStorage / sessionStorage / document.cookie 写入；iOS 小程序容器使用非持久化沙箱，关闭后会清空数据，请改用 mp.storage 或 mp.collection',
+        })
+      }
       const activityCallRe = /\bmp(?:\?\.|\.)activity(?:\?\.|\.)(?:begin|emit|end)(?:\?\.)?\s*\(/g
       let actMatch: RegExpExecArray | null
       while ((actMatch = activityCallRe.exec(strippedCode)) !== null) {
@@ -1462,7 +1627,14 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       const uxHints = scanCSSMobileUXWarnings(css, {
         allowZoom: manifest?.display?.allow_zoom === true,
         horizontalScroll: manifest?.display?.horizontal_scroll === true,
+        checkThemeColors: manifest?.display?.theme !== 'light' && manifest?.display?.theme !== 'dark' && manifest?.display?.ui_kit !== 'arkme-v1',
       })
+      if (uxHints.usesArkmeThemeToken) {
+        anyCssUsesArkmeToken = true
+      }
+      if (uxHints.hardcodedThemeColors) {
+        hardcodedThemeCssFiles.push(rel)
+      }
       if (uxHints.smallInputFont) {
         warnings.push({ severity: 'warning', code: 'mobile_input_font_too_small', path: rel, message: '检测到 input/textarea/select 字号小于 16px，建议 ≥ 16px 以避免 iOS 输入聚焦视觉跳动' })
       }
@@ -1475,8 +1647,45 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
     }
   }
 
-  if (manifest?.display?.pull_to_refresh === true && (manifest.display.immersive || manifest.display.orientation === 'landscape' || manifest.display.horizontal_scroll || manifest.display.disable_bounce)) {
+  if (!anyCssUsesArkmeToken && hardcodedThemeCssFiles.length > 0 && manifest?.display?.theme !== 'light' && manifest?.display?.theme !== 'dark' && manifest?.display?.ui_kit !== 'arkme-v1') {
+    const listedFiles = hardcodedThemeCssFiles.slice(0, 3).join('、')
+    const extraSuffix = hardcodedThemeCssFiles.length > 3 ? ` 等 ${hardcodedThemeCssFiles.length} 个文件` : ''
+    warnings.push({
+      severity: 'warning',
+      code: 'mobile_hardcoded_theme_colors',
+      path: hardcodedThemeCssFiles[0]!,
+      message: `检测到 ${listedFiles}${extraSuffix} 对 html/body 硬编码纯白或纯黑颜色且未使用任何 --arkme-* 主题变量，深色模式下易发生反差错乱（建议使用 var(--arkme-page) / var(--arkme-primary-text)，或显式声明 display.theme）`,
+    })
+  }
+
+  const combinedNonCommentJs = nonCommentJsSources.map((s) => s.code).join('\n')
+  if (hasHtmlCanvas && /\b(?:getContext\s*\(|requestAnimationFrame\s*\()/.test(combinedNonCommentJs) && manifest?.display?.immersive !== true && manifest?.display?.disable_bounce !== true) {
+    warnings.push({
+      severity: 'warning',
+      code: 'mobile_canvas_display_recommended',
+      path: 'manifest.json#display',
+      message: '检测到 Canvas 渲染或游戏循环但未声明 display.immersive / display.disable_bounce，建议显式开启以避免移动端橡皮筋回弹干扰手势操控',
+    })
+  }
+
+  const pullRefreshIgnored = Boolean(manifest?.display?.immersive || manifest?.display?.orientation === 'landscape' || manifest?.display?.horizontal_scroll || manifest?.display?.disable_bounce)
+  if (manifest?.display?.pull_to_refresh === true && pullRefreshIgnored) {
     warnings.push({ severity: 'warning', code: 'mobile_pull_refresh_ignored', path: 'manifest.json#display.pull_to_refresh', message: '沉浸、横屏、横滚或禁回弹页面不会接管下拉刷新手势；请确认该显式配置符合交互预期' })
+  } else if (manifest?.display?.pull_to_refresh === true && nonCommentJsSources.length > 0 && !/\bstopPullRefresh\b/.test(combinedNonCommentJs)) {
+    warnings.push({
+      severity: 'warning',
+      code: 'mobile_pull_refresh_missing_stop',
+      path: 'manifest.json#display.pull_to_refresh',
+      message: '已开启 display.pull_to_refresh，但代码中未检测到 mp.ui.stopPullRefresh() 调用，可能导致下拉刷新指示器长时间转圈直至 30 秒超时',
+    })
+  }
+
+  if (/\bmp(?:\?\.|\.)ui(?:\?\.|\.)setBackButton\b|['"]mp\.ui\.setBackButton['"]/.test(combinedNonCommentJs) && !/['"`]nav\.back['"`]/.test(combinedNonCommentJs)) {
+    warnings.push({
+      severity: 'warning',
+      code: 'mobile_back_button_missing_listener',
+      message: '代码调用了 mp.ui.setBackButton，但未检测到对 nav.back 事件的监听，点击宿主返回键或右滑返回可能无响应',
+    })
   }
 
   // Bidirectional mp.* permission alignment

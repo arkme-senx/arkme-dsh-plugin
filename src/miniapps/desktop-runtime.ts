@@ -1,6 +1,16 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：手机端主对话智能调度桌面端 Arko 与 arkme_miniapp_pull 契约)
+// PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面预览实时体验体检探针与深浅色主题切换)
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
+import {
+  MINIAPP_AUDIT_DARK_THEME,
+  MINIAPP_AUDIT_LIGHT_THEME,
+  buildDesktopAppShellBaselineCSS,
+  buildLiveDomAuditEvaluatorSource,
+  buildThemeVariablesCss,
+} from './audit-probe.js'
+import { auditMiniAppDirectory, type MiniAppAuditIssue } from './audit.js'
+export { buildDesktopAppShellBaselineCSS }
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序通知桥接、原生按需授权与 launchParams 注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：resolve-install 透传平台能力支持与待升级列表)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
@@ -119,9 +129,12 @@ export interface DesktopMiniAppSessionSummary {
   grantsConfirmed: boolean
   grantRevision?: number
   grantedPermissions: DesktopMiniAppGrantInput[]
+  previouslyDeclaredScopes?: string[]
+  priorDeclaredScopesUnknown?: boolean
   permissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
   platformCapabilities?: MiniAppPlatformCapability[]
   pendingCapabilityUpgrades?: string[]
+  staticAuditIssues?: MiniAppAuditIssue[]
   launchParams?: Record<string, string>
   createdAt: number
 }
@@ -890,8 +903,110 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
   window.addEventListener('message', function (event) {
     if (event.source !== window.parent) return;
     var data = event.data;
-    if (!data || typeof data !== 'object' || data.__arkme_miniapp_bridge_res__ !== true || data.sessionId !== SESSION_ID) return;
-    if (data.reply) dispatch(data.reply);
+    if (!data || typeof data !== 'object' || data.sessionId !== SESSION_ID) return;
+    if (data.__arkme_miniapp_bridge_res__ === true) {
+      if (data.reply) dispatch(data.reply);
+      return;
+    }
+    if (data.__arkme_miniapp_audit_cmd__ === 'set_theme') {
+      var mode = data.themeMode === 'dark' ? 'dark' : 'light';
+      var tokens = mode === 'dark' ? ${JSON.stringify(MINIAPP_AUDIT_DARK_THEME)} : ${JSON.stringify(MINIAPP_AUDIT_LIGHT_THEME)};
+      try {
+        var rootStyle = document.documentElement && document.documentElement.style;
+        if (rootStyle) {
+          rootStyle.colorScheme = mode;
+          rootStyle.setProperty('--arkme-page', tokens.page);
+          rootStyle.setProperty('--arkme-surface', tokens.surface);
+          rootStyle.setProperty('--arkme-primary-text', tokens.primary_text);
+          rootStyle.setProperty('--arkme-secondary-text', tokens.secondary_text);
+          rootStyle.setProperty('--arkme-tertiary-text', tokens.tertiary_text);
+          rootStyle.setProperty('--arkme-chip', tokens.chip);
+          rootStyle.setProperty('--arkme-border', tokens.border);
+          rootStyle.setProperty('--arkme-accent', tokens.accent);
+        }
+      } catch (_) {}
+      dispatch({ v: 1, type: 'event', source: 'host', target: 'web', event: 'theme.changed', payload: tokens });
+      return;
+    }
+    if (data.__arkme_miniapp_audit_cmd__ === 'run') {
+      try {
+        var evaluator = ${buildLiveDomAuditEvaluatorSource()};
+        var snapshot = evaluator({
+          appName: typeof data.appName === 'string' ? data.appName : '',
+          themeMode: data.themeMode === 'dark' ? 'dark' : 'light',
+          highlightOverflow: data.highlightOverflow === true
+        });
+        notifyParent({
+          __arkme_miniapp_audit_result__: true,
+          sessionId: SESSION_ID,
+          requestId: data.requestId || 0,
+          snapshot: snapshot
+        });
+      } catch (err) {
+        notifyParent({
+          __arkme_miniapp_audit_event__: true,
+          sessionId: SESSION_ID,
+          kind: 'page_error',
+          detail: 'Live audit failed: ' + String(err && err.message ? err.message : err)
+        });
+      }
+      return;
+    }
+  });
+
+  window.addEventListener('error', function (ev) {
+    var msg = String((ev && ev.message) || 'Script error').slice(0, 240);
+    if (/localStorage|sessionStorage/i.test(msg) && /security|denied|access/i.test(msg)) {
+      notifyParent({
+        __arkme_miniapp_audit_event__: true,
+        sessionId: SESSION_ID,
+        kind: 'local_storage_write',
+        detail: msg
+      });
+    }
+    notifyParent({
+      __arkme_miniapp_audit_event__: true,
+      sessionId: SESSION_ID,
+      kind: 'page_error',
+      detail: msg
+    });
+  });
+  window.addEventListener('unhandledrejection', function (ev) {
+    var reason = ev && ev.reason;
+    var msg = reason && reason.message ? String(reason.message) : String(reason || 'Unhandled rejection');
+    notifyParent({
+      __arkme_miniapp_audit_event__: true,
+      sessionId: SESSION_ID,
+      kind: 'unhandled_rejection',
+      detail: msg.slice(0, 240)
+    });
+  });
+  window.addEventListener('securitypolicyviolation', function (ev) {
+    notifyParent({
+      __arkme_miniapp_audit_event__: true,
+      sessionId: SESSION_ID,
+      kind: 'csp_violation',
+      detail: String((ev.violatedDirective || 'csp') + ' -> ' + (ev.blockedURI || 'inline')).slice(0, 240)
+    });
+  });
+  ['localStorage', 'sessionStorage'].forEach(function (name) {
+    try {
+      var store = window[name];
+      if (!store || typeof store.setItem !== 'function') return;
+      var origSet = store.setItem.bind(store);
+      store.setItem = function (k, v) {
+        notifyParent({
+          __arkme_miniapp_audit_event__: true,
+          sessionId: SESSION_ID,
+          kind: 'local_storage_write',
+          detail: name + ':' + String(k).slice(0, 64)
+        });
+        return origSet(k, v);
+      };
+    } catch (_) {
+      // Under opaque sandbox iframe, accessing window.localStorage throws SecurityError;
+      // the window 'error' handler above maps Storage SecurityErrors into local_storage_write.
+    }
   });
 
   try {
@@ -1332,28 +1447,9 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
 })();`
 }
 
-export function buildDesktopAppShellBaselineCSS(display?: MiniAppDisplayDeclaration): string {
-  const layeredRules: string[] = [
-    ':where(html, body){-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;}',
-  ]
-  if (!display?.horizontal_scroll) {
-    layeredRules.push(':where(html, body){max-width:100%;overflow-x:hidden;overflow-x:clip;overscroll-behavior-x:none;}')
-  }
-  if (!display?.disable_selection && !display?.allow_selection) {
-    layeredRules.push(':where(html, body){-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;}:where(input, textarea, [contenteditable]:not([contenteditable="false"]), [data-selectable], .arkme-selectable){-webkit-user-select:text;user-select:text;-webkit-touch-callout:default;}')
-  }
-  if (!display?.allow_zoom) {
-    layeredRules.push(':where(input, textarea, select){font-size:16px;}')
-  }
-  let css = `@layer arkme-baseline{${layeredRules.join('')}}`
-  if (display?.disable_selection) {
-    css += 'html, body, *{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important;}input, textarea, [contenteditable]:not([contenteditable="false"]){-webkit-user-select:text !important;user-select:text !important;}'
-  }
-  return css
-}
-
-function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration): string {
-  const themeStyle = `<style data-arkme-theme="v1">:root{--arkme-page:${DEFAULT_THEME_TOKENS.page};--arkme-surface:${DEFAULT_THEME_TOKENS.surface};--arkme-primary-text:${DEFAULT_THEME_TOKENS.primary_text};--arkme-secondary-text:${DEFAULT_THEME_TOKENS.secondary_text};--arkme-tertiary-text:${DEFAULT_THEME_TOKENS.tertiary_text};--arkme-chip:${DEFAULT_THEME_TOKENS.chip};--arkme-border:${DEFAULT_THEME_TOKENS.border};--arkme-accent:${DEFAULT_THEME_TOKENS.accent};--arkme-corner-radius:${DEFAULT_THEME_TOKENS.corner_radius}px;--arkme-safe-top:0px;--arkme-safe-bottom:0px;--arkme-safe-left:0px;--arkme-safe-right:0px;--arkme-keyboard-height:0px;}${buildDesktopAppShellBaselineCSS(display)}</style>`
+function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration, themeMode: 'light' | 'dark' = 'light'): string {
+  const themeTokens = themeMode === 'dark' ? MINIAPP_AUDIT_DARK_THEME : MINIAPP_AUDIT_LIGHT_THEME
+  const themeStyle = `<style data-arkme-theme="v1">${buildThemeVariablesCss(themeTokens)}${buildDesktopAppShellBaselineCSS(display)}</style>`
   const bridgeTag = `<script src="./__arkme_desktop_mp_bridge__.js"></script>`
   const injection = `${themeStyle}${display?.ui_kit === 'arkme-v1' ? `<style data-arkme-ui="v1">${ARKME_UI_CSS}</style>` : ''}${bridgeTag}<script src="./__arkme_native_ui__.js"></script>`
   if (/<head\b[^>]*>/i.test(html)) {
@@ -1399,6 +1495,8 @@ interface PersistedDesktopGrantRecord {
   version: string
   webSha256: string
   grants: DesktopMiniAppGrantInput[]
+  declaredScopes?: string[]
+  declaredScopesIncomplete?: boolean
   updatedAt: number
 }
 
@@ -1468,12 +1566,23 @@ export class ArkmeDesktopMiniAppRuntime {
             ...(range === 'topics' && allowedTopics && allowedTopics.length > 0 ? { allowed_topic_uids: allowedTopics } : {}),
           })
         }
+        const declaredScopes = Array.isArray(rec.declaredScopes)
+          ? Array.from(
+              new Set(
+                rec.declaredScopes
+                  .filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+                  .map((s) => s.trim()),
+              ),
+            )
+          : undefined
         this.persistedGrants.set(installationId, {
           installationId,
           extensionId,
           version,
           webSha256,
           grants,
+          ...(declaredScopes !== undefined ? { declaredScopes } : {}),
+          ...(rec.declaredScopesIncomplete === true ? { declaredScopesIncomplete: true } : {}),
           updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
         })
       }
@@ -1501,13 +1610,44 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
+  private recoverLegacyDeclaredScopes(saved: PersistedDesktopGrantRecord): string[] | undefined {
+    if (!this.persistGrantsToDisk) return undefined
+    const shaPrefix = saved.webSha256.slice(0, 12)
+    if (!shaPrefix || !MINIAPP_ID_RE.test(saved.extensionId) || !/^[0-9A-Za-z._-]+$/.test(saved.version)) {
+      return undefined
+    }
+    const baseDir = path.resolve(this.cacheDir)
+    const cachedManifestPath = path.resolve(baseDir, `${saved.extensionId}-${saved.version}-${shaPrefix}`, 'manifest.json')
+    if (!cachedManifestPath.startsWith(`${baseDir}${path.sep}`) || !existsSync(cachedManifestPath)) {
+      return undefined
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(cachedManifestPath, 'utf8')) as { permissions?: unknown }
+      if (!Array.isArray(parsed.permissions)) return []
+      return Array.from(
+        new Set(
+          parsed.permissions
+            .map((p) => (p && typeof p === 'object' && !Array.isArray(p) ? String((p as { scope?: unknown }).scope ?? '').trim() : ''))
+            .filter((s) => s !== ''),
+        ),
+      )
+    } catch {
+      return undefined
+    }
+  }
+
   private restorePersistedGrants(
     installationId: string,
     extensionId: string,
     version: string,
     webSha256: string,
     normalizedPermissions: DesktopMiniAppSessionSummary['permissions'],
-  ): { grantedPermissions: DesktopMiniAppGrantInput[]; grantsConfirmed: boolean } {
+  ): {
+    grantedPermissions: DesktopMiniAppGrantInput[]
+    grantsConfirmed: boolean
+    previouslyDeclaredScopes?: string[]
+    priorDeclaredScopesUnknown?: boolean
+  } {
     if (normalizedPermissions.length === 0) {
       return { grantedPermissions: [], grantsConfirmed: true }
     }
@@ -1552,9 +1692,24 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     const allRequiredSatisfied = normalizedPermissions.every((p) => !p.required || seen.has(p.scope))
     const exactPackageMatch = saved.version === version && saved.webSha256 === webSha256.toLowerCase()
+    let resolvedPrevDeclared = saved.declaredScopes
+    if (resolvedPrevDeclared === undefined) {
+      if (exactPackageMatch) {
+        resolvedPrevDeclared = Array.from(declaredScopes)
+        this.savePersistedGrant({
+          ...saved,
+          declaredScopes: resolvedPrevDeclared,
+        })
+      } else {
+        resolvedPrevDeclared = this.recoverLegacyDeclaredScopes(saved)
+      }
+    }
+    const historyIncomplete = resolvedPrevDeclared === undefined || saved.declaredScopesIncomplete === true
     return {
       grantedPermissions: restored,
       grantsConfirmed: exactPackageMatch && allRequiredSatisfied,
+      ...(resolvedPrevDeclared !== undefined ? { previouslyDeclaredScopes: [...resolvedPrevDeclared] } : {}),
+      ...(historyIncomplete ? { priorDeclaredScopesUnknown: true } : {}),
     }
   }
 
@@ -1877,6 +2032,16 @@ export class ArkmeDesktopMiniAppRuntime {
       normalizedPermissions,
     )
 
+    let staticAuditIssues: MiniAppAuditIssue[] | undefined
+    try {
+      const staticAudit = await auditMiniAppDirectory(resolvedDir, { staticOnly: true })
+      if (staticAudit.issues.length > 0) {
+        staticAuditIssues = staticAudit.issues.slice(0, 24)
+      }
+    } catch {
+      // Non-fatal: local preview should never fail because static audit threw
+    }
+
     // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
     return this.registerSession(port, {
       sourceKind: 'local',
@@ -1892,10 +2057,13 @@ export class ArkmeDesktopMiniAppRuntime {
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
       grantedPermissions: restored.grantedPermissions,
+      ...(restored.previouslyDeclaredScopes !== undefined ? { previouslyDeclaredScopes: restored.previouslyDeclaredScopes } : {}),
+      ...(restored.priorDeclaredScopesUnknown ? { priorDeclaredScopesUnknown: true } : {}),
       launchSource: input.launchSource?.trim() || 'local_preview',
       ...(eventSpecVersion === undefined ? {} : { eventSpecVersion }),
       ...(manifestMetricAgg === undefined ? {} : { manifestMetricAgg }),
       ...(userId > 0 ? { userId } : {}),
+      ...(staticAuditIssues ? { staticAuditIssues } : {}),
       ...(launchParams ? { launchParams } : {}),
       permissions: normalizedPermissions,
     })
@@ -2188,6 +2356,8 @@ export class ArkmeDesktopMiniAppRuntime {
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
       grantedPermissions: restored.grantedPermissions,
+      ...(restored.previouslyDeclaredScopes !== undefined ? { previouslyDeclaredScopes: restored.previouslyDeclaredScopes } : {}),
+      ...(restored.priorDeclaredScopesUnknown ? { priorDeclaredScopesUnknown: true } : {}),
       launchSource,
       ...(eventSpecVersion === undefined ? {} : { eventSpecVersion }),
       ...(manifestMetricAgg === undefined ? {} : { manifestMetricAgg }),
@@ -2262,21 +2432,34 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   private syncSiblingSessionGrants(
+    confirmingSessionId: string,
     installationId: string,
     extensionId: string,
     version: string,
     webSha256: string,
     authoritative: readonly DesktopMiniAppGrantInput[],
+    cumulativeDeclaredScopes: readonly string[],
+    declaredScopesIncomplete: boolean,
+    confirmedPermissions: DesktopMiniAppSessionSummary['permissions'],
   ): void {
     const targetHash = webSha256.toLowerCase()
+    const confirmedContractKey = confirmedPermissions
+      .map((p) => `${p.scope}:${p.required ? '1' : '0'}:${p.default_range}`)
+      .sort()
+      .join('|')
     for (const sibling of this.sessions.values()) {
       if (
+        sibling.sessionId === confirmingSessionId ||
         sibling.installationId !== installationId ||
-        sibling.extensionId !== extensionId ||
-        sibling.version !== version ||
-        sibling.webSha256.toLowerCase() !== targetHash
+        sibling.extensionId !== extensionId
       ) {
         continue
+      }
+      sibling.previouslyDeclaredScopes = [...cumulativeDeclaredScopes]
+      if (declaredScopesIncomplete) {
+        sibling.priorDeclaredScopesUnknown = true
+      } else {
+        delete sibling.priorDeclaredScopesUnknown
       }
       const declared = new Set(sibling.permissions.map((p) => p.scope))
       const filtered = authoritative
@@ -2286,9 +2469,25 @@ export class ArkmeDesktopMiniAppRuntime {
           range: g.range,
           ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
         }))
+      // Always propagate authoritative grants & revocations immediately across all sibling sessions
+      // (regardless of version or manifest divergence) so revoking `activity:write` stops recording everywhere.
       sibling.grantedPermissions = filtered
       if (filtered.some((g) => g.scope === 'notification:send')) {
         sibling.notificationPromptDismissedInSession = false
+      }
+      const exactPackageMatch =
+        sibling.version === version && sibling.webSha256.toLowerCase() === targetHash
+      const siblingContractKey = sibling.permissions
+        .map((p) => `${p.scope}:${p.required ? '1' : '0'}:${p.default_range}`)
+        .sort()
+        .join('|')
+      const filteredScopes = new Set(filtered.map((g) => g.scope))
+      const allRequiredSatisfied = sibling.permissions.every((p) => !p.required || filteredScopes.has(p.scope))
+      // Auto-confirm only matching contract siblings; if required scopes are no longer satisfied, require re-consent.
+      if (exactPackageMatch && siblingContractKey === confirmedContractKey && allRequiredSatisfied) {
+        sibling.grantsConfirmed = true
+      } else if (!allRequiredSatisfied) {
+        sibling.grantsConfirmed = false
       }
       if (!this.hasActivityWriteGrant(sibling)) {
         this.discardTrackedActivities(sibling)
@@ -2350,9 +2549,6 @@ export class ArkmeDesktopMiniAppRuntime {
       const sanitized: DesktopMiniAppGrantInput[] = []
 
       if (input.toggle) {
-        if (!session.grantsConfirmed) {
-          throw new Error('请先完成小程序权限确认后再调整单个权限')
-        }
         if (MINIAPP_ID_RE.test(session.extensionId)) {
           this.ensurePersistedGrantsLoaded()
           const saved = this.persistedGrants.get(session.installationId)
@@ -2363,6 +2559,9 @@ export class ArkmeDesktopMiniAppRuntime {
           ) {
             throw new Error('小程序已在其他窗口更新到新版本，请重新打开后再修改权限')
           }
+        }
+        if (!session.grantsConfirmed) {
+          throw new Error('请先完成小程序权限确认后再调整单个权限')
         }
         const targetScope = String(input.toggle.scope ?? '').trim()
         const targetPerm = declaredByScope.get(targetScope)
@@ -2456,6 +2655,38 @@ export class ArkmeDesktopMiniAppRuntime {
       }
 
       session.grantsConfirmed = true
+      session.grantedPermissions = sanitized.map((g) => ({
+        scope: g.scope,
+        range: g.range,
+        ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
+      }))
+      if (sanitized.some((g) => g.scope === 'notification:send')) {
+        session.notificationPromptDismissedInSession = false
+      }
+      if (!this.hasActivityWriteGrant(session)) {
+        this.discardTrackedActivities(session)
+      }
+      this.ensurePersistedGrantsLoaded()
+      const existingSaved = MINIAPP_ID_RE.test(session.extensionId)
+        ? this.persistedGrants.get(session.installationId)
+        : undefined
+      const recoveredPriorDeclared = existingSaved && existingSaved.extensionId === session.extensionId
+        ? (existingSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(existingSaved))
+        : undefined
+      const priorUnknown = existingSaved && existingSaved.extensionId === session.extensionId
+        ? (existingSaved.declaredScopesIncomplete === true || recoveredPriorDeclared === undefined)
+        : Boolean(session.priorDeclaredScopesUnknown)
+      const priorDeclared = recoveredPriorDeclared ?? session.previouslyDeclaredScopes ?? []
+      const cumulativeDeclaredScopes = Array.from(
+        new Set([...priorDeclared, ...session.permissions.map((p) => p.scope)]),
+      )
+      const stillIncomplete = priorUnknown && !cumulativeDeclaredScopes.includes('activity:write')
+      session.previouslyDeclaredScopes = cumulativeDeclaredScopes
+      if (stillIncomplete) {
+        session.priorDeclaredScopesUnknown = true
+      } else {
+        delete session.priorDeclaredScopesUnknown
+      }
       this.grantRevisions.set(session.installationId, currentRevision + 1)
       if (MINIAPP_ID_RE.test(session.extensionId)) {
         this.savePersistedGrant({
@@ -2468,10 +2699,22 @@ export class ArkmeDesktopMiniAppRuntime {
             range: g.range,
             ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
           })),
+          declaredScopes: cumulativeDeclaredScopes,
+          ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
           updatedAt: Date.now(),
         })
       }
-      this.syncSiblingSessionGrants(session.installationId, session.extensionId, session.version, session.webSha256, sanitized)
+      this.syncSiblingSessionGrants(
+        session.sessionId,
+        session.installationId,
+        session.extensionId,
+        session.version,
+        session.webSha256,
+        sanitized,
+        cumulativeDeclaredScopes,
+        stillIncomplete,
+        session.permissions,
+      )
       return this.toSummary(session)
     })
   }
@@ -3332,9 +3575,12 @@ export class ArkmeDesktopMiniAppRuntime {
       grantsConfirmed: s.grantsConfirmed,
       grantRevision: this.currentGrantRevision(s.installationId),
       grantedPermissions: s.grantedPermissions,
+      ...(s.previouslyDeclaredScopes !== undefined ? { previouslyDeclaredScopes: [...s.previouslyDeclaredScopes] } : {}),
+      ...(s.priorDeclaredScopesUnknown ? { priorDeclaredScopesUnknown: true } : {}),
       permissions: s.permissions,
       ...(s.platformCapabilities && s.platformCapabilities.length > 0 ? { platformCapabilities: s.platformCapabilities } : {}),
       ...(s.pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades: s.pendingCapabilityUpgrades } : {}),
+      ...(s.staticAuditIssues && s.staticAuditIssues.length > 0 ? { staticAuditIssues: s.staticAuditIssues } : {}),
       ...(s.launchParams ? { launchParams: s.launchParams } : {}),
       createdAt: s.createdAt,
     }
@@ -3455,7 +3701,8 @@ export class ArkmeDesktopMiniAppRuntime {
     ].join('; ')
 
     if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
-      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display)
+      const themeMode = parsedUrl.searchParams.get('theme') === 'dark' ? 'dark' : 'light'
+      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display, themeMode)
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Security-Policy': csp,
