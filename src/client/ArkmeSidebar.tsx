@@ -2471,6 +2471,8 @@ export function ArkmeSurface({
   const [detailTarget, setDetailTarget] = useState<ConversationRecordTarget>({ itemUid: '' })
   const [detailBackStack, setDetailBackStack] = useState<ArkmeDetailBackTarget[]>([])
   const pendingExtensionParentDetailRef = useRef<ArkmePendingExtensionParentDetail>()
+  const sourceIsChatRef = useRef(sourceIsChat)
+  sourceIsChatRef.current = sourceIsChat
   const openLocatedDetail = useCallback((target: ConversationRecordTarget, revision: number) => {
     const pending = pendingExtensionParentDetailRef.current
     if (pending?.revision === revision) {
@@ -2478,7 +2480,7 @@ export function ArkmeSurface({
       pendingExtensionParentDetailRef.current = undefined
     }
     setDetailTarget({ itemUid: target.itemUid, recordOwnerUserId: target.recordOwnerUserId, sequence: target.sequence })
-    setShowOriginal(false)
+    setShowOriginal(sourceIsChatRef.current)
     setDrawer('detail')
   }, [])
   const [detailCallVideoUrl, setDetailCallVideoUrl] = useState<string>()
@@ -3647,7 +3649,7 @@ export function ArkmeSurface({
     pendingExtensionParentDetailRef.current = undefined
     setDetailTarget({ itemUid: item.itemUid, recordOwnerUserId: item.recordOwnerUserId, sequence: item.sequence })
     setDetailCallVideoUrl(videoUrl)
-    setShowOriginal(false)
+    setShowOriginal(sourceIsChat)
     setDrawer('detail')
   }
 
@@ -6508,7 +6510,7 @@ export function ArkmeSurface({
     if (findConversationRecord(items, parent, item => item)) {
       setDetailBackStack(current => [...current, from])
       setDetailTarget({ itemUid: parent.itemUid, recordOwnerUserId: parent.recordOwnerUserId, sequence: parent.sequence })
-      setShowOriginal(false)
+      setShowOriginal(sourceIsChat)
       return
     }
     // A topic view can contain an extension whose parent belongs to another
@@ -11123,7 +11125,7 @@ export function ArkmeSurface({
               && findConversationRecord(items, previous, item => item)) {
               setDetailBackStack(current => current.slice(0, -1))
               setDetailTarget({ itemUid: previous.itemUid, recordOwnerUserId: previous.recordOwnerUserId, sequence: previous.sequence })
-              setShowOriginal(false)
+              setShowOriginal(sourceIsChat)
             } else {
               arkmeUi.showConversationTarget(previous.source, previous.itemUid, previous.sendAtMillis,
                 conversationTargetIdentity(previous), undefined, false, true)

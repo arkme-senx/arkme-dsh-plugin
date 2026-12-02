@@ -1118,6 +1118,7 @@ export function ArkmeTimelineDetailDrawer({
     if (relatedView === 'related-detail') detailAbortRef.current?.abort()
     navigateRelated(relatedDrawerBackTarget(relatedView))
   }
+  const isChatDetail = sourceKind === 'group_chat' || sourceKind === 'private_chat'
   const textContent = showOriginal && item.aiPolish?.originalText !== undefined ? item.aiPolish.originalText
     : item.aiPolish?.state === 'polished' && item.aiPolish.polishedText !== undefined ? item.aiPolish.polishedText : item.textContent
   const canToggle = item.aiPolish?.state === 'polished' && item.aiPolish.originalText !== undefined && item.aiPolish.polishedText !== undefined
@@ -1207,7 +1208,33 @@ export function ArkmeTimelineDetailDrawer({
       {tr(detailError)}{onRetryDetail && <button type="button" style={styles.toggle} onClick={onRetryDetail}>{tr('重试')}</button>}
     </div>}
     {conversationDetail ? conversationDetail.parent : quickNoteDetailsSupported && extensionParent !== undefined && <DetailExtensionParent parent={extensionParent} onOpen={onOpenExtensionParent} />}
-    {canToggle && <button data-arkme-feedback="neutral" type="button" style={styles.toggle} onClick={onToggleOriginal}>{showOriginal ? '显示润色' : '显示原文'}</button>}
+    {canToggle && (isChatDetail ? (
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, margin: '12px 0' }}>
+        <span style={{ fontSize: 12, color: arkmeTheme.secondary }}>
+          {showOriginal ? tr('原文') : `✨ ${tr('AI 润色后')}`}
+        </span>
+        <button
+          data-arkme-feedback="neutral"
+          data-arkme-chat-polish-toggle
+          type="button"
+          style={{
+            border: 0,
+            borderRadius: 999,
+            padding: '4px 10px',
+            background: showOriginal ? arkmeTheme.accentSoft : arkmeTheme.hover,
+            color: showOriginal ? arkmeTheme.accent : arkmeTheme.secondary,
+            cursor: 'pointer',
+            fontSize: 12,
+            fontWeight: 500,
+          }}
+          onClick={onToggleOriginal}
+        >
+          {showOriginal ? `✨ ${tr('查看润色')}` : tr('查看原文')}
+        </button>
+      </div>
+    ) : (
+      <button data-arkme-feedback="neutral" type="button" style={styles.toggle} onClick={onToggleOriginal}>{showOriginal ? '显示润色' : '显示原文'}</button>
+    ))}
     <div data-arkme-timeline-detail-rich-content data-arkme-detail-scroll-anchor="original-message">
       {conversationDetail ? conversationDetail.content : <ArkmeMessageContent
         presentation="detail"
