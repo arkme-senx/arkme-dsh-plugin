@@ -63,6 +63,8 @@ export interface ArkmeCoordinatedRequest<T> {
   cacheMs?: number
   failureCooldownMs?: number
   bypassCache?: boolean
+  /** Skip joining an existing in-flight keyed read so a forced refresh starts a fresh transport. */
+  bypassInFlight?: boolean
   signal?: AbortSignal
   clone?: (value: T) => T
   shouldCooldown?: (error: unknown) => boolean
@@ -291,7 +293,7 @@ export class ArkmeRequestCoordinator {
       throw failure.error
     }
     const existing = this.inFlight.get(fullKey)
-    if (request.bypassCache !== true && existing !== undefined && existing.epoch === epoch && !existing.controller.signal.aborted) {
+    if (request.bypassInFlight !== true && existing !== undefined && existing.epoch === epoch && !existing.controller.signal.aborted) {
       this.bump(request, 'joined')
       request.onQueue?.('join', { lane: request.lane, service: request.service })
       return await this.joinFlight<T>(existing, request.signal, request.lane).then(clone)

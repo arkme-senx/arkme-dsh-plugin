@@ -584,7 +584,30 @@ it('promotes a shared read out of its service background quota without a duplica
   } finally { held.resolve(); await blocker; coordinator.dispose() }
 })
 
-it('bypasses an in-flight keyed read when bypassCache=true without letting the stale flight pollute cache', async () => {
+it('keeps single-flight coalescing when bypassCache=true without bypassInFlight=true', async () => {
+  const coordinator = new ArkmeRequestCoordinator()
+  const gate = deferred<string>()
+  const operation = vi.fn(() => gate.promise)
+  const base = {
+    scope: 'user:1',
+    lane: 'interactive-read' as const,
+    service: 'intelligent' as const,
+    key: 'owner-read:/api/v1/agent/product-guide/query:{"mode":"toc"}',
+    cacheMs: 0,
+    bypassCache: true,
+    operation,
+  }
+  const first = coordinator.run(base)
+  const second = coordinator.run(base)
+  await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1))
+  gate.resolve('shared')
+  await expect(Promise.all([first, second])).resolves.toEqual(['shared', 'shared'])
+  expect(operation).toHaveBeenCalledTimes(1)
+  expect(coordinator.snapshotStats()['interactive-read:intelligent']).toMatchObject({ started: 1, joined: 1 })
+  coordinator.dispose()
+})
+
+it('bypasses an in-flight keyed read when bypassInFlight=true without letting the stale flight pollute cache', async () => {
   const coordinator = new ArkmeRequestCoordinator()
   const firstGate = deferred<{ revision: number }>()
   const secondGate = deferred<{ revision: number }>()
@@ -603,10 +626,10 @@ it('bypasses an in-flight keyed read when bypassCache=true without letting the s
   const first = coordinator.run(base)
   await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1))
 
-  const bypassed = coordinator.run({ ...base, bypassCache: true })
+  const bypassed = coordinator.run({ ...base, bypassCache: true, bypassInFlight: true })
   await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(2))
 
-  // A subsequent ordinary reader joins the fresh bypassCache flight, not the detached stale flight.
+  // A subsequent ordinary reader joins the fresh bypassInFlight flight, not the detached stale flight.
   const joiner = coordinator.run(base)
 
   // Even when the bypassed fresh flight completes BEFORE the slow stale flight:
@@ -622,7 +645,7 @@ it('bypasses an in-flight keyed read when bypassCache=true without letting the s
   coordinator.dispose()
 })
 
-it('keeps route concurrency bounded while bypassCache=true starts a fresh flight after the in-flight transport finishes', async () => {
+it('keeps route concurrency bounded while bypassInFlight=true starts a fresh flight after the in-flight transport finishes', async () => {
   const coordinator = new ArkmeRequestCoordinator()
   const firstGate = deferred<string>()
   const secondGate = deferred<string>()
@@ -640,7 +663,7 @@ it('keeps route concurrency bounded while bypassCache=true starts a fresh flight
   const first = coordinator.run(base)
   await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1))
 
-  const refresh = coordinator.run({ ...base, bypassCache: true })
+  const refresh = coordinator.run({ ...base, bypassCache: true, bypassInFlight: true })
   // Route maxConcurrent=1 keeps the second transport queued until the first releases the route.
   await new Promise(resolve => setTimeout(resolve, 25))
   expect(operation).toHaveBeenCalledTimes(1)

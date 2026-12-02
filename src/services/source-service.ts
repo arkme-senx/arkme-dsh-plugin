@@ -1926,6 +1926,7 @@ export class SourceService {
         key: `directory:root:${sessionKind === undefined ? 'all' : String(sessionKind)}:${String(limit)}:${options.cursor?.trim() ?? ''}`,
         failureCooldownMs: 2_000,
         bypassCache: options.refresh === true,
+        bypassInFlight: options.refresh === true,
       },
     )
     options.signal?.throwIfAborted()

@@ -1110,7 +1110,7 @@ export class ConversationDirectoryService {
           { chat_session_uids: batch },
           session,
           signal,
-          { lane: 'interactive-read', bypassCache: true },
+          { lane: 'interactive-read', bypassCache: true, bypassInFlight: true },
         )
         signal.throwIfAborted()
         if (generation !== this.generation) return { retained: [], retainedRevisions: new Map(), cleared: [], evicted: 0, failed: false }
@@ -1561,7 +1561,7 @@ export class ConversationDirectoryService {
           stage = 'pin-snapshot'
           const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>('/api/v1/chats/display-snapshots',
             { chat_session_uids: policyChanges.map(([, change]) => change.entityUid) }, session, signal,
-            { lane: 'interactive-read', bypassCache: true })
+            { lane: 'interactive-read', bypassCache: true, bypassInFlight: true })
           const bundles = new Map((Array.isArray(data.items) ? data.items : []).map(raw => {
             const bundle = objectValue(raw)
             return [objectValue(bundle.session).chat_session_uid, bundle] as const
