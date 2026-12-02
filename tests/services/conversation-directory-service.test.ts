@@ -26,11 +26,15 @@ function setup(load: (cursor?: string) => Promise<ArkmeSourceList>, cached?: Ark
   const emitted: ArkmeSourceList[] = []
   const source = { listSources: vi.fn(async (_directory, options) => { expect(options.limit).toBe(20); return await load(options.cursor) }),
     chatDirectorySourceKey: vi.fn(async (_userId: number, uid: string) => `key-${uid}`),
-    openSourceRef: vi.fn(async () => ({ userId })), hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items) }
+    openSourceRef: vi.fn(async (ref: string) => ({ userId, ownerRef: ref.startsWith('ref-') ? ref.slice(4) : ref })),
+    hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items),
+    invalidateSourceListCache: vi.fn(),
+    deleteChatSource: vi.fn(),
+    setChatSource: vi.fn() }
   const preferences = { queryAffected: vi.fn(async (refs: string[], _bots: string[], expected: ReadonlyMap<string, number>) => ({
     items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: true })), matched: [...expected.keys()],
   })), query: vi.fn(async (refs: string[]) => ({ items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) })) }
-  const runtime = { config: { environment: 'test' }, authenticatedChatPost: vi.fn(async (_path: string, body: { chat_session_uids: string[] }) => ({ items: body.chat_session_uids.map(uid => ({ session: { chat_session_uid: uid }, current_policy: { user_id: userId, pin_state: 2, update_at: 20 } })) })), requireSession: async () => ({ userId }), accountScopedSession: async () => ({ userId }), stateStore: { readDirectoryCache: async (_userId: number) => cached, writeDirectoryCache: write } }
+  const runtime = { config: { environment: 'test' }, authenticatedChatPost: vi.fn(async (_path: string, body: { chat_session_uids: string[] }) => ({ items: body.chat_session_uids.map(uid => ({ session: { chat_session_uid: uid }, current_policy: { user_id: userId, pin_state: 2, privacy_state: 1, update_at: 20 } })) })), requireSession: async () => ({ userId }), accountScopedSession: async () => ({ userId }), stateStore: { readDirectoryCache: async (_userId: number) => cached, writeDirectoryCache: write } }
   const readBots = vi.fn(async () => ({ items: [] as import('../../src/types.js').ArkmeBotSummary[] }))
   const warmAvatar = vi.fn(async () => undefined)
   const owner = new ConversationDirectoryService(runtime as unknown as ServiceRuntime, source as unknown as SourceService, preferences as unknown as ConversationDirectoryVisibilityService, readBots, warmAvatar, value => { emitted.push(value) }, restoreBots, readLocalTimeline, readRestrictedSources)
@@ -1021,13 +1025,15 @@ it('finishes a scan whose visible preference agrees with a newer activity ref in
 })
 
 describe('authoritative full-scan pruning', () => {
-  it('prunes absent direct chats on completed full scan while keeping team_delegation, non-chat entries, and concurrent live arrivals', async () => {
+  it('verifies absent direct chats via /api/v1/chats/display-snapshots: evicts locked/exited/missing, retains active privacy_state=1, and invalidates root source list cache', async () => {
     const firstPage = gate<ArkmeSourceList>()
     const cachedLockedOffline = row(1, { latestPreview: '绝密内容', privacyLocked: false })
     const cachedStillVisible = row(2, { latestPreview: '保留内容', privacyLocked: false })
+    const cachedLeftGroup = row(4, { kind: 'group_chat', latestPreview: '已退群', privacyLocked: false })
+    const cachedRemovedMember = row(5, { kind: 'group_chat', latestPreview: '被移出群', privacyLocked: false })
     const cachedDelegation = row(99, { kind: 'group_chat', accessKind: 'team_delegation', latestPreview: '团队群' })
     const cached = {
-      ...page([cachedLockedOffline, cachedStillVisible, cachedDelegation]),
+      ...page([cachedLockedOffline, cachedStillVisible, cachedLeftGroup, cachedRemovedMember, cachedDelegation]),
       projection: {
         revision: 4,
         phase: 'cached' as const,
@@ -1036,35 +1042,129 @@ describe('authoritative full-scan pruning', () => {
         visibility: [
           { entryKind: 'source' as const, entryRef: 'ref-1', hidden: false },
           { entryKind: 'source' as const, entryRef: 'ref-2', hidden: false },
+          { entryKind: 'source' as const, entryRef: 'ref-4', hidden: false },
+          { entryKind: 'source' as const, entryRef: 'ref-5', hidden: false },
         ],
       },
     }
     const test = setup(() => firstPage.promise, cached)
+    test.runtime.authenticatedChatPost.mockImplementation(async (path: string, body: { chat_session_uids: string[] }) => {
+      expect(path).toBe('/api/v1/chats/display-snapshots')
+      const items: Record<string, unknown>[] = []
+      for (const uid of body.chat_session_uids) {
+        if (uid === '1') {
+          items.push({ session: { chat_session_uid: '1' }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 99 } })
+        } else if (uid === '3') {
+          items.push({ session: { chat_session_uid: '3', last_seq: 3, last_active_at: 300 }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 30 }, unread_snapshot: { session_last_seq: 3, read_seq: 2, unread_count: 1 } })
+        } else if (uid === '5') {
+          items.push({ session: { chat_session_uid: '5' }, current_member: { status: 2 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 1, update_at: 50 } })
+        }
+        // uid === '4' intentionally omitted (server confirms missing/exited)
+      }
+      return { items }
+    })
     await test.owner.read()
 
-    // Concurrent live arrival during the in-flight scan must survive pruning.
+    // Concurrent live arrival during the in-flight scan is verified as privacy_state=1 and survives.
     const liveArrival = row(3, { latestPreview: '新到达会话', privacyLocked: false })
     await test.owner.accept({
       type: 'sessions-delta',
       revision: 10,
       updates: [{ sourceKey: liveArrival.sourceKey!, source: liveArrival, timelineItems: [] }],
     })
-    // A privacy-locked delta must not shield an absent chat from pruning.
+    // Even a delayed non-locked delta for chat 1 cannot shield it once display-snapshots confirms privacy_state=2.
     await test.owner.accept({
       type: 'sessions-delta',
       revision: 11,
-      updates: [{ sourceKey: cachedLockedOffline.sourceKey!, source: { ...cachedLockedOffline, privacyLocked: true, chatPolicyUpdatedAtMillis: 99 }, timelineItems: [] }],
+      updates: [{ sourceKey: cachedLockedOffline.sourceKey!, source: { ...cachedLockedOffline, privacyLocked: false, chatPolicyUpdatedAtMillis: 50 }, timelineItems: [] }],
     })
 
     firstPage.resolve(page([cachedStillVisible]))
     await test.owner.settled()
 
+    expect(test.runtime.authenticatedChatPost).toHaveBeenCalledWith(
+      '/api/v1/chats/display-snapshots',
+      { chat_session_uids: expect.arrayContaining(['1', '3', '4', '5']) },
+      expect.anything(),
+      expect.any(AbortSignal),
+      expect.objectContaining({ lane: 'interactive-read', bypassCache: true }),
+    )
+    expect(test.source.invalidateSourceListCache).toHaveBeenCalledWith(1, 'root')
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '1')
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '4')
+    expect(test.source.deleteChatSource).toHaveBeenCalledWith(1, '5')
+
     const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
     expect(after.items.map(item => item.sourceKey).sort()).toEqual(['key-2', 'key-3', 'key-99'])
-    expect(after.projection?.removedSourceKeys).toEqual(['key-1'])
+    expect(after.projection?.removedSourceKeys?.sort()).toEqual(['key-1', 'key-4', 'key-5'])
     expect(after.projection?.visibility.some(item => item.entryRef === 'ref-1')).toBe(false)
-    expect(test.write.mock.calls.at(-1)?.[1].projection?.removedSourceKeys).toContain('key-1')
+    expect(test.write.mock.calls.at(-1)?.[1].projection?.removedSourceKeys).toEqual(expect.arrayContaining(['key-1', 'key-4', 'key-5']))
     expect(test.write.mock.calls.at(-1)?.[1].items.some(item => item.sourceKey === 'key-1')).toBe(false)
+  })
+
+  it('retains and refreshes a normal chat absent from paginated /chats/list due to pin/activity pagination drift', async () => {
+    const drifted = row(2, { latestPreview: '原消息预览', isPinned: false, latestSequence: 5, unreadCount: 0, privacyLocked: false })
+    const cached = {
+      ...page([row(1, { latestPreview: '首页会话' }), drifted]),
+      projection: { revision: 3, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async cursor => (
+      cursor === undefined ? page([row(1, { latestPreview: '首页会话' })], 'page-2') : page([])
+    ), cached)
+    test.runtime.authenticatedChatPost.mockResolvedValueOnce({
+      items: [{
+        session: { chat_session_uid: '2', last_seq: 9, last_active_at: 9000 },
+        current_member: { status: 1 },
+        current_policy: { user_id: 1, pin_state: 2, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 9000 },
+        unread_snapshot: { session_last_seq: 9, read_seq: 6, unread_count: 3 },
+      }],
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    expect(after.projection?.removedSourceKeys).toEqual([])
+    expect(after.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(after.items.find(item => item.sourceKey === 'key-2')).toMatchObject({
+      isPinned: true,
+      privacyLocked: false,
+      latestSequence: 9,
+      readSequence: 6,
+      unreadCount: 3,
+      latestPreview: '原消息预览',
+      activeAtMillis: 9000,
+    })
+  })
+
+  it('neither deletes absent chats nor marks directory complete when /api/v1/chats/display-snapshots verification fails', async () => {
+    const cached = {
+      ...page([row(1, { latestPreview: '待核验会话' }), row(2, { latestPreview: '页内会话' })]),
+      projection: { revision: 2, phase: 'cached' as const, cachedAtMillis: 1, bots: [], visibility: [] },
+    }
+    const test = setup(async () => page([row(2, { latestPreview: '页内会话' })]), cached)
+    test.runtime.authenticatedChatPost.mockRejectedValueOnce(new ArkmePluginError('arkme-network-error', '快照校验超时', true, 503))
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const failedSnapshot = await test.owner.read()
+    expect(failedSnapshot.projection?.phase).toBe('failed')
+    expect(failedSnapshot.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
+    expect(failedSnapshot.projection?.removedSourceKeys).toEqual([])
+
+    // Once display-snapshots recovers on scheduled retry, it authoritatively evicts locked chat 1 and completes.
+    test.runtime.authenticatedChatPost.mockResolvedValueOnce({
+      items: [{ session: { chat_session_uid: '1' }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 8000 } }],
+    })
+    await vi.waitFor(async () => {
+      const recovered = await test.owner.read()
+      expect(recovered.projection?.phase).toBe('complete')
+      expect(recovered.items.map(item => item.sourceKey)).toEqual(['key-2'])
+      expect(recovered.projection?.removedSourceKeys).toEqual(['key-1'])
+    }, { timeout: 2500 })
   })
 
   it('does not prune cached chats when a multi-page scan fails before hasMore=false', async () => {
@@ -1083,7 +1183,7 @@ describe('authoritative full-scan pruning', () => {
     expect(snapshot.projection?.removedSourceKeys).toEqual([])
   })
 
-  it('prunes a prior sessions-delta entry if a subsequent full scan omits it and re-admits once returned again', async () => {
+  it('evicts a prior sessions-delta entry once display-snapshots confirms privacy_state=2 and re-admits when unlocked', async () => {
     let serverRows: ArkmeSourceItem[] = [row(1)]
     const test = setup(async () => page(serverRows))
     await test.owner.read(); await test.owner.settled()
@@ -1094,7 +1194,10 @@ describe('authoritative full-scan pruning', () => {
     })
     expect((await test.owner.read()).items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
 
-    // Subsequent authoritative scan omits key-2 -> pruned.
+    // Subsequent authoritative scan omits key-2 and display-snapshots confirms privacy_state=2 -> pruned.
+    test.runtime.authenticatedChatPost.mockResolvedValueOnce({
+      items: [{ session: { chat_session_uid: '2' }, current_member: { status: 1 }, current_policy: { user_id: 1, pin_state: 1, privacy_state: 2, update_at: 500 } }],
+    })
     await test.owner.read(true); await test.owner.settled()
     const pruned = await test.owner.read()
     expect(pruned.items.map(item => item.sourceKey)).toEqual(['key-1'])

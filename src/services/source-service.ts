@@ -638,6 +638,10 @@ export class SourceService {
     this.storeChatSourceByKey(cacheKey, source)
   }
 
+  deleteChatSource(userId: number, chatSessionUid: string): void {
+    this.chatSourceCache.delete(`${String(userId)}:${chatSessionUid}`)
+  }
+
   /**
    * Resolve the current viewer's private-chat labels for the supplied people.
    * The result is deliberately keyed only inside the Provider; callers project
@@ -1343,7 +1347,9 @@ export class SourceService {
     this.pruneSourceListCache()
     const cached = this.sourceListCache.get(cacheKey)
     if (options.refresh !== true && cached !== undefined && cached.expiresAtMillis > Date.now()) return cloneSourceList(cached.value)
-    return cloneSourceList(await this.sourceListInFlight.run(cacheKey, async (signal, isCurrent) => {
+    if (options.refresh === true) this.sourceListCache.delete(cacheKey)
+    const flightKey = options.refresh === true ? `${cacheKey}:refresh` : cacheKey
+    return cloneSourceList(await this.sourceListInFlight.run(flightKey, async (signal, isCurrent) => {
       const result = await this.listSourcesUncached(session, directory, {
         ...options, signal, ...(cursor === '' ? {} : { cursor }), isCurrent,
       }, limit)

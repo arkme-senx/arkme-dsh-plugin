@@ -38,11 +38,12 @@ export const listSourcesToolModule = defineArkmeCoreToolModule({
           return taggedJSON('Arkme 数据源目录', { ...result, items: visibleSources })
         }
         // Unverified local snapshots (cold-start disk cache, in-flight scans, or failed sync)
-        // may still hold chats locked offline; fall back to the live privacy-filtered listing.
+        // may still hold chats locked offline; fall back to a cache-bypassing live listing.
         if (result.projection.phase !== 'complete') {
           const live = await ports.listSources(args.directory as ArkmeSourceDirectory, {
             limit,
             localFirst: false,
+            refresh: true,
             ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
             signal: exec.signal,
           })

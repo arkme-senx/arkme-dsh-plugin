@@ -31,14 +31,17 @@ export function TeamConversationGroupRow({ group, accountKey, selected = false, 
   const unread = group.attentionUnread
   const previewResult = latest !== undefined ? formatTeamConversationPreview(latest) : undefined
   const latestPreviewText = previewResult?.text ? tr(previewResult.text) : ''
+  const latestPreviewMuted = previewResult?.isMuted === true || isArkmeMutedPreviewText(previewResult?.text)
   const previewText = group.preview !== undefined
     ? group.preview || tr('团队群聊')
-    : latestPreviewText !== ''
-      ? `${latest?.visitor?.nickname ?? tr('用户')}：${latestPreviewText}`
-      : ''
+    : latestPreviewText === ''
+      ? ''
+      : latestPreviewMuted
+        ? latestPreviewText
+        : `${latest?.visitor?.nickname ?? tr('用户')}：${latestPreviewText}`
   const previewMuted = group.preview !== undefined
     ? group.preview === '' || isArkmeMutedPreviewText(group.preview)
-    : previewResult?.isMuted === true
+    : latestPreviewMuted
   return <><button type="button" role="treeitem" aria-selected={selected} data-team-folder={channel.jotmoId}
     className="team-conversation-row" data-arkme-removal-phase={actions.phase} aria-disabled={!!actions.phase} tabIndex={actions.phase ? -1 : undefined} data-arkme-feedback="neutral" onContextMenu={actions.onContextMenu} onClick={() => actions.open(onClick)}
     style={{ ...styles.chatRow, ...(selected ? { background: arkmeTheme.active } : {}), ...actions.rowStyle }}>

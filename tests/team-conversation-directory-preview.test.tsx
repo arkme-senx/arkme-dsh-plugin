@@ -69,7 +69,7 @@ describe('[R1-008] TeamConversationGroupRow unified preview parity', () => {
     }
   }
 
-  it('renders recalledPreview with member name and muted style', async () => {
+  it('renders recalledPreview with member name and muted style without visitor nickname prefix', async () => {
     const { text, muted } = await renderConversation(makeConversation({
       recalledPreview: {
         messageUid: 'm-10',
@@ -80,28 +80,57 @@ describe('[R1-008] TeamConversationGroupRow unified preview parity', () => {
       },
       preview: { status: 'available', text: '旧正文', hasMedia: false },
     }))
-    expect(text).toBe('访客小李：客服小王撤回了一条消息')
+    expect(text).toBe('客服小王撤回了一条消息')
+    expect(text).not.toContain('访客小李：')
     expect(muted).toBe('true')
   })
 
-  it('renders protected preview as hidden without leaking plaintext and applies muted style', async () => {
+  it('renders recalled status preview without visitor nickname prefix', async () => {
+    const { text, muted } = await renderConversation(makeConversation({
+      preview: { status: 'recalled', text: '', hasMedia: false, recallOwn: false },
+    }))
+    expect(text).toBe('对方撤回了一条消息')
+    expect(text).not.toContain('访客小李：')
+    expect(muted).toBe('true')
+  })
+
+  it('renders protected preview as hidden without visitor nickname prefix or plaintext leak', async () => {
     const { text, muted } = await renderConversation(makeConversation({
       preview: { status: 'protected', text: '绝密信息', hasMedia: false },
     }))
-    expect(text).toBe('访客小李：已隐藏')
+    expect(text).toBe('已隐藏')
+    expect(text).not.toContain('访客小李：')
     expect(text).not.toContain('绝密信息')
     expect(muted).toBe('true')
   })
 
-  it('renders recall_policy activity with formatted mode text and muted style', async () => {
+  it('renders unavailable preview without visitor nickname prefix and applies muted style', async () => {
     const { text, muted } = await renderConversation(makeConversation({
-      preview: { status: 'available', text: '', hasMedia: false, eventKind: 'recall_policy', recallPolicyMode: '2m' },
+      preview: { status: 'unavailable', text: '', hasMedia: false },
     }))
-    expect(text).toBe('访客小李：撤回规则已更新为“限时2分钟”')
+    expect(text).toBe('内容暂不可用')
+    expect(text).not.toContain('访客小李：')
     expect(muted).toBe('true')
   })
 
-  it('renders world subscription alert over older message without muted style', async () => {
+  it('renders recall_policy activity with formatted mode text without visitor nickname prefix', async () => {
+    const { text, muted } = await renderConversation(makeConversation({
+      preview: { status: 'available', text: '', hasMedia: false, eventKind: 'recall_policy', recallPolicyMode: '2m' },
+    }))
+    expect(text).toBe('撤回规则已更新为“限时2分钟”')
+    expect(text).not.toContain('访客小李：')
+    expect(muted).toBe('true')
+  })
+
+  it('renders regular available message with visitor nickname prefix and non-muted style', async () => {
+    const { text, muted } = await renderConversation(makeConversation({
+      preview: { status: 'available', text: '请问订单发货了吗', hasMedia: false },
+    }))
+    expect(text).toBe('访客小李：请问订单发货了吗')
+    expect(muted).toBeNull()
+  })
+
+  it('renders world subscription alert over older message with visitor nickname prefix and non-muted style', async () => {
     const { text, muted } = await renderConversation(makeConversation({
       updatedAt: 2000,
       worldAlertPreview: '新品发布公告',

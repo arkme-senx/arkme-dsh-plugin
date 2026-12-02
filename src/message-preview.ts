@@ -1380,9 +1380,10 @@ export function arkmeTimelineConversationPreview(
   item: Pick<
     ArkmeTimelineItem,
     'conversationPreview' | 'contentBlocks' | 'forwardRecords' | 'textFormat' | 'textContent' | 'title' | 'templateKind'
-  > & { displayKind?: number },
+  > & { displayKind?: number; status?: number },
   fallback = '非文本内容',
 ): string {
+  if (item.status === 4) return ARKME_PROTECTED_MESSAGE_PREVIEW
   if (item.forwardRecords !== undefined) return arkmeForwardConversationPreview(item.forwardRecords.title)
   const projected = item.conversationPreview?.trim()
   if (projected !== undefined && projected !== '') return projected
