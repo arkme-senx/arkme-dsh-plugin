@@ -4,7 +4,12 @@ import type { ArkmeChatClientEvent } from '../types.js'
 import { objectValue, type ServiceRuntime } from './service.js'
 import type { SourceService } from './source-service.js'
 
-type Notification = { records?: string[]; chat?: { session: string; relation: string; clear: boolean }; stream?: ArkmeThoughtStreamUpdate }
+type Notification = {
+  records?: string[]
+  chat?: { session: string; relation: string; clear: boolean }
+  reply?: { rootUid: string; chatSessionUid?: string }
+  stream?: ArkmeThoughtStreamUpdate
+}
 function parse(value: unknown): Record<string, unknown> {
   if (typeof value !== 'string') return objectValue(value)
   try { return objectValue(JSON.parse(value)) } catch { return {} }
@@ -24,6 +29,10 @@ export function decodeThoughtNotification(line: string, stream: 'notify' | 'glob
       && [1, 2, 3, 4, 5].includes(payload.scene as number) && [1, 2, 3, 4].includes(payload.status as number)
       && Number.isSafeInteger(payload.generation) && (payload.generation as number) > 0)
       return { chat: { session: uid(payload.chat_session_uid), relation: uid(payload.rel_uid), clear: payload.status === 4 } }
+    if (row.biz_type === 10 && uid(payload.root_uid) && (payload.status === 'ready' || payload.status === 'failed')) {
+      const chatSessionUid = uid(payload.chat_session_uid)
+      return { reply: { rootUid: uid(payload.root_uid), ...(chatSessionUid ? { chatSessionUid } : {}) } }
+    }
     return undefined
   }
   // New chat projections have separate owner validation and never consume legacy group/private deltas.
@@ -73,6 +82,9 @@ export class ThoughtRealtimeService {
       const [sourceKey, timelineItemKey] = await Promise.all([
         this.source.chatDirectorySourceKey(userId, event.chat.session), this.source.chatTimelineItemKey(userId, event.chat.session, event.chat.relation) ])
       if (await this.current(userId, signal)) this.emit({ ...base, sourceKey, timelineItemKey, clear: event.chat.clear })
+    } else if (event.reply) {
+      const sourceKey = event.reply.chatSessionUid ? await this.source.chatDirectorySourceKey(userId, event.reply.chatSessionUid) : undefined
+      if (await this.current(userId, signal)) this.emit({ ...base, ...(sourceKey ? { sourceKey } : {}), thoughtReplyRootUid: event.reply.rootUid })
     } else if (event.stream) this.emit({ ...base, stream: event.stream })
     else this.emit(base)
   }

@@ -26,15 +26,21 @@ it('resolves signed references and returns separate public and user-only documen
 })
 it('retains current lifecycle status and only the newest generation for each scene', async () => {
   const f = fixture(); f.rows.splice(0, f.rows.length,
-    ...[2, 1].map(generation => ({ chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: generation === 2 ? 4 : 2, generation, content: '旧建议' })))
+    ...[2, 1].map(generation => ({ chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: generation === 2 ? 4 : 2, generation, content: '旧想法' })))
   expect((await readChatThoughts(f.runtime, scope, 'source', ['signed'], f.resolve)).items).toMatchObject([{ status: 'invalidated', generation: 2 }])
 })
-it('projects the full structured analysis and bounded suggestion groups without private owner fields', async () => {
-  const f = fixture(); f.rows.splice(0, f.rows.length, { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 1,
-    display: { headline: '等待确认', internal_secret: 'secret', unified_meaning: { context_understanding: { summary: '讨论计划' }, their_intent: { underlying: '可能希望得到确认', emotion: { primary: '期待' } }, risk_factors: { warnings: ['先核实时间'] } }, suggestions: [{ style_title: '自然', items: ['收到，我确认一下。', '好的，稍后回复你。'] }] } })
+it('keeps companion thought speech metadata while dropping automatic non-ready rows and legacy suggestion display rows', async () => {
+  const f = fixture(); f.rows.splice(0, f.rows.length,
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 1, content: '旧建议卡片',
+      display: { headline: '等待确认', suggestions: [{ style_title: '自然', items: ['收到'] }] } },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 4, visibility: 1, status: 1, generation: 1, content: '' },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 4, visibility: 1, status: 3, generation: 2, content: '' },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 2, content: '你刚刚克制得很好。', speech_mood: 'caring', speech_lead: '心疼你一下' },
+  )
   const result = await readChatThoughts(f.runtime, scope, 'source', ['signed'], f.resolve)
-  expect(result.items[0]?.display).toMatchObject({ context: '讨论计划', underlying: '可能希望得到确认', emotion: '期待', warnings: ['先核实时间'], suggestions: [{ style: '自然', items: ['收到，我确认一下。', '好的，稍后回复你。'] }] })
-  expect(JSON.stringify(result)).not.toContain('secret')
+  expect(result.items).toHaveLength(1)
+  expect(result.items[0]).toMatchObject({ scene: 5, status: 'ready', generation: 2, content: '你刚刚克制得很好。', speechMood: 'caring', speechLead: '心疼你一下' })
+  expect(JSON.stringify(result)).not.toContain('旧建议卡片')
 })
 it('rejects account switches, invalid input and references from another viewer before reading', async () => {
   const f = fixture()

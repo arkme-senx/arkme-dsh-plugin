@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v29
+# 跨端功能契约与避坑索引 v30
 
-> 最新编辑时间：2026-12-01 17:38 (UTC-08:00)
+> 最新编辑时间：2026-12-01 19:43 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| Arko 伴随思考统一与旧私聊回复建议下线（Phase 1） | 🧪 本地实现并单测通过 | v1 | [arko-companion-thought.md](./arko-companion-thought.md) | `src/record-thought-contract.ts`, `src/services/chat-thought-service.ts`, `src/services/thought-realtime-service.ts`, `src/client/RecordThoughts.tsx`, `src/client/thought-continuations.ts` | 2026-12-01 19:43 |
 | 快记主题内单条快记归档（主题右键归档、已归档双栏分组与单主题只读抽屉恢复） | 本地实现，待合入 dev | v1 | [quicknote-single-record-archive.md](./quicknote-single-record-archive.md) | `src/archive-contract.ts`, `src/services/archive-service.ts`, `src/client/record-archive-store.ts`, `src/client/ArkmeArchivedRecords.tsx`, `src/client/ArkmeArchive.tsx`, `src/client/ArkmeSidebar.tsx` | 2026-12-01 18:30 |
 | 外部高能力 Agent 制作即我小程序 CLI/SDK、原生体感基线与标准 Skill（`@senguoyun/jotmo-miniapp`） | 🟢 已合入 `dev` · 配套后端发版中 | v3 | [external-agent-miniapp-open-platform.md](./external-agent-miniapp-open-platform.md) | `src/miniapps/cli.ts`, `src/miniapps/openapi-client.ts`, `src/miniapps/external-skill.ts`, `src/miniapps/arko-skill.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/validator.ts`, `src/miniapps/publisher.ts`, `.github/workflows/publish-miniapp-cli.yml` | 2026-11-27 22:15 |
 | 桌面端表情包 P1 体验闭环（简化发现市场 + 异步制作实时进度卡） | 已完成 | v4 | [sticker-p1-ux-closure.md](./sticker-p1-ux-closure.md) | `src/sticker-pack-contract.ts`, `src/services/sticker-pack-service.ts`, `src/client/ArkmeStickerMarketModal.tsx`, `src/client/ArkmeStickerWorkshopJobCard.tsx`, `src/client/sticker-pack-store.ts` | 2026-11-26 22:47 |

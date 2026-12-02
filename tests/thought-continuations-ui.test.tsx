@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({ read: vi.fn(), retry: vi.fn(), listeners: new 
 vi.mock('../src/sdk/index.js', () => ({ createArkmeSdk: () => ({ sourceMessageThoughtContinuations: mocks.read, retrySourceMessageThoughtContinuation: mocks.retry }) }))
 vi.mock('../src/client/auth-store.js', () => ({ arkmeAuthStore: { subscribe: (fn: () => void) => { mocks.listeners.add(fn); return () => mocks.listeners.delete(fn) }, getSnapshot: () => mocks.snapshot } }))
 import { useThoughtContinuations } from '../src/client/thought-continuations.js'
+import { publishThoughtInvalidation } from '../src/client/thought-invalidations.js'
 const item = { id: 'a'.repeat(64), recordUid: 'root', replyRecordUid: 'human', status: 'generating', content: '', canRetry: false }
 function page(status = 'generating', scope = 'test:11') { return { accountScope: scope, supported: true, items: [{ ...item, status, content: status === 'ready' ? 'answer' : '' }] } }
 let host: HTMLDivElement, root: Root
@@ -17,8 +18,8 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
 })
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
-function App({ source = 'source', tasks = [] }: { source?: string; tasks?: unknown[] }) {
-  const state = useThoughtContinuations(source, 'signed-action', tasks as never)
+function App({ source = 'source', tasks = [], rootUid = 'root' }: { source?: string; tasks?: unknown[]; rootUid?: string }) {
+  const state = useThoughtContinuations(source, 'signed-action', tasks as never, rootUid)
   return <div data-pending={state.pendingReplyRecordUids.join(',')}>{state.items.map(row => <p key={row.id}>{row.status}:{row.content}</p>)}{state.error}<button onClick={() => state.retry(item.id)}>retry</button><button onClick={state.loadMore}>more</button><button onClick={state.refresh}>refresh</button></div>
 }
 it('polls one mounted detail, stops on ready and cancels everything on unmount', async () => {
@@ -159,4 +160,25 @@ it('keeps the whole expanded window on transient later-page failure and clears i
   await act(async () => vi.advanceTimersByTimeAsync(3000))
   expect(host.querySelectorAll('p')).toHaveLength(0)
   expect(host.textContent).toContain('Access denied')
+})
+
+it('refreshes immediately on matching biz_type=10 thought-reply realtime wakeups without waiting 3s', async () => {
+  await act(async () => root.render(<App rootUid="root"/>))
+  expect(mocks.read).toHaveBeenCalledTimes(1)
+  mocks.read.mockResolvedValue(page('ready'))
+  // Unrelated root does not trigger a read
+  await act(async () => publishThoughtInvalidation({ accountScope: 'test:11', thoughtReplyRootUid: 'other-root' }))
+  expect(mocks.read).toHaveBeenCalledTimes(1)
+  // Matching root triggers immediate refresh without advancing 3000ms poll timer
+  await act(async () => publishThoughtInvalidation({ accountScope: 'test:11', thoughtReplyRootUid: 'root' }))
+  expect(mocks.read).toHaveBeenCalledTimes(2)
+  expect(host.textContent).toContain('answer')
+})
+
+it('ignores biz_type=10 realtime wakeups once continuations are marked unsupported', async () => {
+  mocks.read.mockRejectedValueOnce(Object.assign(new Error('unsupported'), { body: { code: 'CAPABILITY_UNSUPPORTED' } }))
+  await act(async () => root.render(<App rootUid="root"/>))
+  expect(mocks.read).toHaveBeenCalledTimes(1)
+  await act(async () => publishThoughtInvalidation({ accountScope: 'test:11', thoughtReplyRootUid: 'root' }))
+  expect(mocks.read).toHaveBeenCalledTimes(1)
 })

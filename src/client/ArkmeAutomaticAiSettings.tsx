@@ -20,7 +20,7 @@ const capabilityGuidance: Record<ArkmeCapabilitySetting['key'], string> = {
   call_summary: '通话结束后自动生成 AI 总结',
   personal_profile: '「探索 → 个人档案」',
   record_thought: '阅读新快记，有想法时在快记下方回应你。',
-  chat_thought: '在私聊和群聊消息下方提供建议，仅你可见。',
+  chat_thought: '在你发出的私聊和群聊消息下方给出想法，仅你可见。',
   arrangement_recognition: '左侧「安排」',
   offline_context: '在聊天中回看相关的线下交流，仅你可见。',
   goal_insight: '「探索 → 目标」',
@@ -86,7 +86,7 @@ export function ArkmeAutomaticAiSettings({ accountScope, only, title = '自动�
   }
   const visibleSettings = loadedScope === accountScope ? settings?.filter(item => !only || only.includes(item.key)) : undefined
   const profile = visibleSettings?.find(item => item.key === 'personal_profile' && item.enabled)
-  const settingLabel = (setting: ArkmeCapabilitySetting) => tr(capabilityTitles[setting.key] ?? (only && setting.key === 'record_thought' ? compact ? '快记里的想法' : '快记想法' : only && setting.key === 'chat_thought' ? '聊天中的建议' : setting.title.replaceAll('阿森', 'Arko')))
+  const settingLabel = (setting: ArkmeCapabilitySetting) => tr(capabilityTitles[setting.key] ?? (only && setting.key === 'record_thought' ? compact ? '快记里的想法' : '快记想法' : only && setting.key === 'chat_thought' ? '聊天里的想法' : setting.title.replaceAll('阿森', 'Arko')))
   return <section className="arkme-automatic-ai" aria-label={tr(title)}>
     <h3>{tr(title)}</h3>
     <p>{tr('开启后自动处理，按模型使用偏好调用。官方模型消耗积分，自提供模型使用提供方账号额度。')}</p>

@@ -6,6 +6,7 @@ import { arkmeAuthStore } from './auth-store.js'
 import type { DetailExtensionSend } from './detail-extension-send.js'
 import { isArkmeTransientReadFailure } from './read-retry.js'
 import { appendThoughtContinuationPage, readThoughtContinuationWindow, type ThoughtContinuationWindow } from './thought-continuation-window.js'
+import { subscribeThoughtInvalidation } from './thought-invalidations.js'
 
 /** One mounted detail owns one cancellable poll, suspended while hidden.
  * The backend job continues independently of the browser lifetime. */
@@ -36,7 +37,7 @@ export function useThoughtContinuations(sourceRef: string | undefined, actionRef
     setState(current => current.scope === scope && current.key === key ? current : { scope, key, items: [], supported: false })
     const sdk = createArkmeSdk(), controller = new AbortController(), signal = controller.signal
     if (typeof sdk.sourceMessageThoughtContinuations !== 'function') return
-    let timer: ReturnType<typeof setTimeout> | undefined, inFlight = false, active = true, polls = 0
+    let timer: ReturnType<typeof setTimeout> | undefined, inFlight = false, recheck = false, active = true, polls = 0
     let supported = previous?.supported ?? true
     let items: ArkmeThoughtContinuation[] = previous?.items ?? [], cursor: string | undefined = previous?.cursor
     let loadedWindow = previous?.window
@@ -79,7 +80,11 @@ export function useThoughtContinuations(sourceRef: string | undefined, actionRef
           : await readThoughtContinuationWindow({ scope, previous: loadedWindow, read: load, signal }))
       } catch (error) {
         if (visible()) fail(error, 'Arko 回复暂时无法读取')
-      } finally { inFlight = false; schedule() }
+      } finally {
+        inFlight = false
+        if (recheck && active && visible()) { recheck = false; void read(); return }
+        schedule()
+      }
     }
     retry.current = async id => {
       if (inFlight || !active || !visible()) return
@@ -94,14 +99,24 @@ export function useThoughtContinuations(sourceRef: string | undefined, actionRef
     }
     more.current = () => { if (cursor) void read(cursor) }
     const focus = () => { if (visible()) { polls = 0; void read() } else if (timer) clearTimeout(timer) }
+    const unsubscribeRealtime = subscribeThoughtInvalidation(change => {
+      if (!active || !supported || signal.aborted || change.accountScope !== scope || !change.thoughtReplyRootUid) return
+      if (rootUid && change.thoughtReplyRootUid !== rootUid) return
+      if (sourceKey && change.sourceKey && change.sourceKey !== sourceKey) return
+      if (!visible()) return
+      if (timer) clearTimeout(timer)
+      if (inFlight) { recheck = true; return }
+      void read()
+    })
     document.addEventListener('visibilitychange', focus); window.addEventListener('focus', focus)
     void read()
     return () => {
       active = false; controller.abort(); if (timer) clearTimeout(timer)
+      unsubscribeRealtime()
       document.removeEventListener('visibilitychange', focus); window.removeEventListener('focus', focus)
       retry.current = async () => {}; more.current = () => {}
     }
-  }, [scope, key, sendKey, revision])
+  }, [scope, key, sendKey, revision, rootUid, sourceKey])
   const current: typeof state = state.scope === scope && state.key === key ? state : { scope, key, items: [], supported: false }
   const target = useSyncExternalStore(arkoInteractionJump.subscribe, arkoInteractionJump.snapshot, arkoInteractionJump.snapshot)
   const locationPages = useRef({ revision: 0, count: 0, cursor: '' })
