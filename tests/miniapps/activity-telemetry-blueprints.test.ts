@@ -1506,6 +1506,277 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
     expect(harness.sentEvents.some((e) => e.kind === 'game.round')).toBe(false)
     expect(harness.sentChunks.some((c) => c.activity_id === revokedActId)).toBe(false)
   })
+
+  it('auto-finalizing unended activities strips stale numeric beginMetrics when totalActions > 0 while preserving explicit end() and zero-action metrics', async () => {
+    const appDir = makeTempDir('autofinalize-metrics-app-')
+    const cacheDir = makeTempDir('autofinalize-metrics-cache-')
+    const extId = 'mp-22222222222222222222222222222222'
+    writeFileSync(path.join(appDir, 'manifest.json'), JSON.stringify({
+      manifest_version: 2,
+      name: '统计复盘测试',
+      description: '验证自动收尾清理陈旧初始数值指标',
+      version: '1.0.1',
+      entry: 'index.html',
+      permissions: [{ scope: 'activity:write', required: false, default_range: 'all', reason: '记录复盘足迹' }],
+      activity_spec: {
+        spec_version: 1,
+        mode: 'semantic',
+        activities: [
+          {
+            kind: 'stats.review',
+            label: '统计复盘会话',
+            metrics: [
+              { key: 'range_switches', label: '切换周期次数', agg: 'delta_sum' },
+              { key: 'records_opened', label: '打开原文次数', agg: 'delta_sum' },
+            ],
+          },
+        ],
+        actions: [{ kind: 'stats.range.changed', label: '切换周期', activity_kind: 'stats.review' }],
+      },
+    }), 'utf8')
+    writeFileSync(path.join(appDir, 'index.html'), '<!doctype html><script>window.mp.activity.begin({kind:"stats.review"});</script>', 'utf8')
+
+    const harness = createLedgerHarness()
+    await harness.ledger.syncPolicy({ force: true })
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 5001,
+      webPort: 34568,
+      cacheDirectory: cacheDir,
+      activityLedger: harness.ledger,
+    })
+    activeRuntimes.push(runtime)
+
+    const session = await runtime.openLocal({ distDir: appDir, extensionId: extId })
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [{ scope: 'activity:write', range: 'all' }],
+    })
+
+    // 1. Unended activity WITH actions: stale numeric begin placeholders must be stripped & replaced with recorded_actions.
+    runtime.openUsageSession({ sessionId: session.sessionId, visitId: 'V-stale-strip' })
+    const b1 = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-stale-strip',
+      envelope: {
+        v: 1, type: 'request', id: 'b-s1', source: 'web', target: 'host', method: 'mp.activity.begin',
+        params: {
+          kind: 'stats.review',
+          summary: '统计复盘',
+          metrics: { mode: 'overview', range_switches: 0, records_opened: 0, pinned: true },
+          metric_agg: { range_switches: 'delta_sum', records_opened: 'delta_sum', mode: 'none' },
+        },
+      },
+    })
+    const act1 = (b1.reply?.result as { data: { activity_id: string } }).data.activity_id
+    await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-stale-strip',
+      envelope: { v: 1, type: 'request', id: 'e-s1', source: 'web', target: 'host', method: 'mp.activity.emit', params: { activity_id: act1, kind: 'stats.range.changed', summary: '切换近30天' } },
+    })
+    await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-stale-strip',
+      envelope: { v: 1, type: 'request', id: 'e-s2', source: 'web', target: 'host', method: 'mp.activity.emit', params: { activity_id: act1, kind: 'stats.range.changed', summary: '切换本月' } },
+    })
+
+    // 2. Unended activity WITH 0 actions: initial numeric metrics are consistent and preserved.
+    const b2 = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-stale-strip',
+      envelope: {
+        v: 1, type: 'request', id: 'b-s2', source: 'web', target: 'host', method: 'mp.activity.begin',
+        params: { kind: 'stats.review', summary: '零动作关闭', metrics: { range_switches: 0, mode: 'empty' } },
+      },
+    })
+    const act2 = (b2.reply?.result as { data: { activity_id: string } }).data.activity_id
+
+    // 3. Explicit mp.activity.end(): real numeric final counters must be preserved untouched.
+    const b3 = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-stale-strip',
+      envelope: {
+        v: 1, type: 'request', id: 'b-s3', source: 'web', target: 'host', method: 'mp.activity.begin',
+        params: { kind: 'stats.review', summary: '正常结束' },
+      },
+    })
+    const act3 = (b3.reply?.result as { data: { activity_id: string } }).data.activity_id
+    await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-stale-strip',
+      envelope: { v: 1, type: 'request', id: 'e-s3', source: 'web', target: 'host', method: 'mp.activity.emit', params: { activity_id: act3, kind: 'stats.range.changed' } },
+    })
+    await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-stale-strip',
+      envelope: {
+        v: 1, type: 'request', id: 'end-s3', source: 'web', target: 'host', method: 'mp.activity.end',
+        params: { activity_id: act3, status: 'completed', metrics: { range_switches: 1, records_opened: 2 } },
+      },
+    })
+
+    runtime.closeSession({ sessionId: session.sessionId, visitId: 'V-stale-strip', durationMs: 3_000 })
+    await vi.waitFor(() => {
+      expect(harness.sentEvents.some((e) => e.activity_id === act1)).toBe(true)
+      expect(harness.sentEvents.some((e) => e.activity_id === act2)).toBe(true)
+      expect(harness.sentEvents.some((e) => e.activity_id === act3)).toBe(true)
+    })
+
+    const ev1 = harness.sentEvents.find((e) => e.activity_id === act1)!
+    expect(ev1.metrics).toEqual({ mode: 'overview', pinned: true, recorded_actions: 2, status: 'abandoned' })
+    expect(ev1.metric_agg).toEqual({ mode: 'none', recorded_actions: 'none' })
+
+    const ev2 = harness.sentEvents.find((e) => e.activity_id === act2)!
+    expect(ev2.metrics).toEqual({ range_switches: 0, mode: 'empty', status: 'abandoned' })
+
+    const ev3 = harness.sentEvents.find((e) => e.activity_id === act3)!
+    expect(ev3.metrics).toEqual({ range_switches: 1, records_opened: 2 })
+    expect(ev3.metrics).not.toHaveProperty('recorded_actions')
+  })
+
+  it('mp.activity.emit without activity_id records standalone v2 events with metric_agg immediately without implicit activities', async () => {
+    const appDir = makeTempDir('standalone-emit-app-')
+    const cacheDir = makeTempDir('standalone-emit-cache-')
+    const extId = 'mp-33333333333333333333333333333333'
+    writeFileSync(path.join(appDir, 'manifest.json'), JSON.stringify({
+      manifest_version: 2,
+      name: '即我统计独立事件',
+      description: '验证桌面端独立 emit 实时入账',
+      version: '1.0.2',
+      entry: 'index.html',
+      permissions: [{ scope: 'activity:write', required: false, default_range: 'all', reason: '记录统计操作' }],
+      activity_spec: {
+        spec_version: 1,
+        mode: 'semantic',
+        actions: [
+          {
+            kind: 'stats.range.changed',
+            label: '查看统计区间',
+            metrics: [{ key: 'range_switches', agg: 'delta_sum' }],
+          },
+        ],
+      },
+    }), 'utf8')
+    writeFileSync(path.join(appDir, 'index.html'), '<!doctype html><script>window.mp.activity.emit({kind:"stats.range.changed"});</script>', 'utf8')
+
+    const harness = createLedgerHarness()
+    await harness.ledger.syncPolicy({ force: true })
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({ ok: true }) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 5001,
+      webPort: 34569,
+      cacheDirectory: cacheDir,
+      activityLedger: harness.ledger,
+    })
+    activeRuntimes.push(runtime)
+
+    const session = await runtime.openLocal({ distDir: appDir, extensionId: extId })
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [{ scope: 'activity:write', range: 'all' }],
+    })
+    runtime.openUsageSession({ sessionId: session.sessionId, visitId: 'V-standalone' })
+
+    // Two consecutive clicks WITHOUT action_key within 30s must BOTH deliver immediately without closeSession().
+    // First call omits metric_agg explicitly to verify automatic inheritance from activity_spec.actions[].metrics[].agg!
+    const r1 = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-standalone',
+      envelope: {
+        v: 1, type: 'request', id: 'st-1', source: 'web', target: 'host', method: 'mp.activity.emit',
+        params: {
+          kind: 'stats.range.changed',
+          summary: '查看近30天',
+          metrics: { range_switches: 1, record_count: 10 },
+          tags: ['30d'],
+        },
+      },
+    })
+    expect((r1.reply?.result as { data: unknown }).data).toEqual({ ok: true, queued: true, granted: true })
+
+    const r2 = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-standalone',
+      envelope: {
+        v: 1, type: 'request', id: 'st-2', source: 'web', target: 'host', method: 'mp.activity.emit',
+        params: {
+          kind: 'stats.range.changed',
+          summary: '查看本月',
+          metrics: { range_switches: 1, record_count: 4 },
+          metric_agg: { range_switches: 'delta_sum', record_count: 'last' },
+          tags: ['month'],
+        },
+      },
+    })
+    expect((r2.reply?.result as { data: unknown }).data).toEqual({ ok: true, queued: true, granted: true })
+
+    // Duplicate action_key must be deduplicated cleanly.
+    const r3 = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-standalone',
+      envelope: {
+        v: 1, type: 'request', id: 'st-3', source: 'web', target: 'host', method: 'mp.activity.emit',
+        params: { action_key: 'k-once', kind: 'stats.record.opened', summary: '打开快记', metrics: { records_opened: 1 } },
+      },
+    })
+    const r3Dup = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-standalone',
+      envelope: {
+        v: 1, type: 'request', id: 'st-4', source: 'web', target: 'host', method: 'mp.activity.emit',
+        params: { action_key: 'k-once', kind: 'stats.record.opened', summary: '打开快记', metrics: { records_opened: 1 } },
+      },
+    })
+    expect((r3.reply?.result as { data: unknown }).data).toEqual({ ok: true, queued: true, granted: true })
+    expect((r3Dup.reply?.result as { data: { ok: boolean; reason?: string } }).data.ok).toBe(false)
+
+    // Must flush to sentEvents IMMEDIATELY while MiniApp is still open (no closeSession(), zero chunks!).
+    await vi.waitFor(() => {
+      const standalone = harness.sentEvents.filter((e) => e.target_id === extId && e.authority === 'miniapp_reported')
+      expect(standalone.length).toBe(3)
+    })
+    const standalone = harness.sentEvents.filter((e) => e.target_id === extId && e.authority === 'miniapp_reported')
+    expect(standalone.every((e) => e.activity_id === undefined)).toBe(true)
+    expect(standalone[0]).toMatchObject({
+      schema_version: 2,
+      module: 'miniapp',
+      kind: 'stats.range.changed',
+      summary: '查看近30天',
+      metrics: { range_switches: 1, record_count: 10 },
+      metric_agg: { range_switches: 'delta_sum' },
+    })
+    expect(standalone[1]).toMatchObject({
+      metric_agg: { range_switches: 'delta_sum', record_count: 'last' },
+    })
+    expect(standalone[2]).toMatchObject({
+      kind: 'stats.record.opened',
+      operation_id: 'k-once',
+    })
+    expect(harness.sentChunks.filter((c) => c.target_id === extId)).toHaveLength(0)
+
+    // Paused policy & revoked permission must reject standalone emit gracefully without enqueuing.
+    harness.setPolicy({ policy_epoch: 9, paused: true })
+    await harness.ledger.syncPolicy({ force: true })
+    const rPaused = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-standalone',
+      envelope: { v: 1, type: 'request', id: 'st-paused', source: 'web', target: 'host', method: 'mp.activity.emit', params: { kind: 'stats.range.changed' } },
+    })
+    expect((rPaused.reply?.result as { data: unknown }).data).toEqual({ ok: false, queued: false, granted: true, reason: 'policy_paused' })
+
+    harness.setPolicy({ policy_epoch: 10, paused: false })
+    await harness.ledger.syncPolicy({ force: true })
+    await runtime.confirmGrants({ sessionId: session.sessionId, toggle: { scope: 'activity:write', enabled: false } })
+    const rDenied = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      visitId: 'V-standalone',
+      envelope: { v: 1, type: 'request', id: 'st-denied', source: 'web', target: 'host', method: 'mp.activity.emit', params: { kind: 'stats.range.changed' } },
+    })
+    expect((rDenied.reply?.result as { data: unknown }).data).toEqual({ ok: false, queued: false, granted: false, reason: 'permission_denied' })
+    expect(harness.sentEvents.filter((e) => e.target_id === extId && e.authority === 'miniapp_reported')).toHaveLength(3)
+  })
 })
 
 describe('Wave A: activity_spec Validator, Self-Heal, verify-bundle.mjs, SDK Runtime & Skills', () => {

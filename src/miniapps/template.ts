@@ -511,15 +511,15 @@ export function activityCapabilities(): Promise<{ supported: boolean; version: n
   return defaultClient.call('mp.activity.capabilities', {})
 }
 
-export function activityBegin(params: { kind: string; operation_key?: string; summary?: string; metrics?: Record<string, string | number | boolean>; tags?: string[] }): Promise<{ ok: boolean; activity_id?: string; queued: boolean; granted: boolean; reason?: string }> {
+export function activityBegin(params: { kind: string; operation_key?: string; summary?: string; metrics?: Record<string, string | number | boolean>; metric_agg?: Record<string, 'delta_sum' | 'count' | 'max' | 'last' | 'none'>; tags?: string[] }): Promise<{ ok: boolean; activity_id?: string; queued: boolean; granted: boolean; reason?: string }> {
   return defaultClient.call('mp.activity.begin', params)
 }
 
-export function activityEmit(params: { activity_id?: string; action_key?: string; kind: string; summary?: string; duration_ms?: number; metrics?: Record<string, string | number | boolean>; tags?: string[] }): Promise<{ ok: boolean; queued: boolean; seq?: number; granted: boolean; reason?: string }> {
+export function activityEmit(params: { activity_id?: string; action_key?: string; kind: string; summary?: string; duration_ms?: number; metrics?: Record<string, string | number | boolean>; metric_agg?: Record<string, 'delta_sum' | 'count' | 'max' | 'last' | 'none'>; tags?: string[] }): Promise<{ ok: boolean; queued: boolean; seq?: number; granted: boolean; reason?: string }> {
   return defaultClient.call('mp.activity.emit', params)
 }
 
-export function activityEnd(params: { activity_id: string; status?: string; summary?: string; duration_ms?: number; metrics?: Record<string, string | number | boolean>; tags?: string[] }): Promise<{ ok: boolean; activity_id: string; queued: boolean; total_actions?: number; granted: boolean; reason?: string }> {
+export function activityEnd(params: { activity_id: string; status?: string; summary?: string; duration_ms?: number; metrics?: Record<string, string | number | boolean>; metric_agg?: Record<string, 'delta_sum' | 'count' | 'max' | 'last' | 'none'>; tags?: string[] }): Promise<{ ok: boolean; activity_id: string; queued: boolean; total_actions?: number; granted: boolean; reason?: string }> {
   return defaultClient.call('mp.activity.end', params)
 }
 `
