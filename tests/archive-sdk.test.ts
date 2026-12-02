@@ -17,6 +17,18 @@ it('discovers archive support and uses the same three Host operations without ex
   expect(calls).toContainEqual({ operation: 'archives.state', params: { sourceRefs: ['opaque'] } })
   expect(calls).toContainEqual({ operation: 'archives.set', params: { sourceRef: 'opaque', selfArchived: false, expectedRevision: 4 } })
   await expect(sdk.setArchiveState({ sourceRef: 'opaque', selfArchived: true, expectedRevision: -1 })).rejects.toThrow()
+
+  await sdk.archiveRecord('topic-ref', 'msg-ref')
+  await sdk.unarchiveRecord('topic-ref', 'msg-ref', 4)
+  await sdk.listArchivedRecordTopics()
+  await sdk.listArchivedTopicRecords('topic-ref', { limit: 30, cursor: { sendAtMillis: 1700000000000, itemUid: 'rec-1' } })
+  await sdk.listArchivedRecordUids()
+  expect(calls).toContainEqual({ operation: 'archives.records.archive', params: { sourceRef: 'topic-ref', messageActionRef: 'msg-ref' } })
+  expect(calls).toContainEqual({ operation: 'archives.records.unarchive', params: { sourceRef: 'topic-ref', messageActionRef: 'msg-ref', expectedRevision: 4 } })
+  expect(calls).toContainEqual({ operation: 'archives.records.topics', params: {} })
+  expect(calls).toContainEqual({ operation: 'archives.records.page', params: { sourceRef: 'topic-ref', limit: 30, cursor: { sendAtMillis: 1700000000000, itemUid: 'rec-1' } } })
+  expect(calls).toContainEqual({ operation: 'archives.records.uids', params: {} })
+  await expect(sdk.unarchiveRecord('topic-ref', 'msg-ref', -1)).rejects.toThrow()
 })
 
 it('fails explicitly on unsupported Hosts and propagates cancellation', async () => {

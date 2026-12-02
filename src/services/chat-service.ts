@@ -4094,6 +4094,125 @@ nextPublic = next
       : { ...identity, kind: 'chat', chatSessionUid: reference.chatSessionUid, relationUid: reference.relationUid, recordOwnerUserId: reference.recordOwnerUserId, ...(source.groupDelegation ? {chatAccessRef: source.groupDelegation.accessRef,audienceKey:await this.source.sourceScopeKey(source)} : {}) }
   }
 
+  async resolveTopicRecordArchiveTarget(sourceRef: string, messageActionRef: string): Promise<{ viewerUserId: number; topicUid: string; recordUid: string }> {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef.trim(), session.userId)
+    if (source.kind !== 'topic') {
+      throw new ArkmePluginError('archive-target-invalid', '仅支持个人主题内的快记归档', false, 400)
+    }
+    const reference = await this.openMessageActionRef(messageActionRef, session.userId, source)
+    if (reference.sourceKind !== 'record' || reference.recordOwnerUserId !== session.userId || !reference.recordUid) {
+      throw new ArkmePluginError('record-archive-unavailable', '这条快记暂不能归档', false, 403)
+    }
+    return { viewerUserId: session.userId, topicUid: source.ownerRef, recordUid: reference.recordUid }
+  }
+
+  /** Re-checks live topic/record privacy, ownership, and personal-topic eligibility before archive writes. */
+  async verifyTopicRecordArchivePolicy(input: {
+    session: ArkmeSessionCredentials
+    topicUid: string
+    recordUid: string
+    action: 'archive' | 'unarchive'
+    signal?: AbortSignal
+  }): Promise<{ policyTopicUids: string[] }> {
+    const topicUid = input.topicUid.trim()
+    const recordUid = input.recordUid.trim()
+    if (!topicUid || !recordUid) {
+      throw new ArkmePluginError('archive-contract-invalid', '归档数据无效，请刷新后重试', false, 502)
+    }
+    const [topicMeta, recordRaw] = await Promise.all([
+      readTopicMetadata(this.runtime, input.session, topicUid, input.signal, { bypassCache: true }),
+      this.runtime.authenticatedPost<Record<string, unknown>>(
+        '/api/v1/records/detail',
+        { record_uid: recordUid },
+        input.session,
+        input.signal,
+        { bypassCache: true, cacheMs: 0, lane: 'interactive-read' },
+      ),
+    ])
+    if (topicMeta.privacyState === 2) {
+      throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不能在 Arkme 插件中操作', false, 403)
+    }
+    if (topicMeta.topicKind !== 1) {
+      throw new ArkmePluginError('archive-target-invalid', '仅支持个人主题内的快记归档', false, 400)
+    }
+    const core = objectValue(recordRaw.record_core)
+    if (stringValue(core.record_uid).trim() !== recordUid || recordOwnerId(core.owner_user_id) !== input.session.userId) {
+      throw new ArkmePluginError('record-archive-unavailable', input.action === 'archive' ? '这条快记暂不能归档' : '这条快记暂不能取消归档', false, 409)
+    }
+    const accessState = numberValue(core.content_access_state ?? recordRaw.content_access_state)
+    if (arkmePrivacyLockedRecord(recordRaw) || accessState === 2) {
+      throw new ArkmePluginError('record-privacy-locked', '隐私锁快记不能在 Arkme 插件中操作', false, 403)
+    }
+    if (numberValue(core.status) !== 1 || accessState !== 1 || isDshAgentInputRawRecord(recordRaw)) {
+      throw new ArkmePluginError('record-archive-unavailable', input.action === 'archive' ? '这条快记暂不能归档' : '这条快记暂不能取消归档', false, 409)
+    }
+    const primaryTopicUid = stringValue(objectValue(recordRaw.topic_core).topic_uid).trim()
+    const policyTopicUids = [topicUid]
+    if (primaryTopicUid !== '' && primaryTopicUid !== topicUid) {
+      const primaryMeta = await readTopicMetadata(this.runtime, input.session, primaryTopicUid, input.signal, { bypassCache: true })
+      if (primaryMeta.privacyState === 2) {
+        throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不能在 Arkme 插件中操作', false, 403)
+      }
+      if (primaryMeta.topicKind !== 1) {
+        throw new ArkmePluginError('archive-target-invalid', '仅支持个人主题内的快记归档', false, 400)
+      }
+      policyTopicUids.push(primaryTopicUid)
+    }
+    return { policyTopicUids }
+  }
+
+  async hydrateArchivedTopicRecords(input: {
+    session: ArkmeSessionCredentials
+    sourceRef: string
+    topicUid: string
+    topicTitle: string
+    rawRecords: readonly Record<string, unknown>[]
+    signal?: AbortSignal
+  }): Promise<ArkmeTimelineItem[]> {
+    if (input.rawRecords.length === 0) return []
+    const [lockedRecordUids, topicHierarchyKey, signingKey] = await Promise.all([
+      this.privacy.lockedRecordUids(input.session, input.signal),
+      this.source.topicHierarchyKey(input.session.userId, input.topicUid),
+      this.runtime.stateStore.uniqueCode(),
+    ])
+    const visibleRaw: Record<string, unknown>[] = []
+    for (const raw of input.rawRecords) {
+      const uid = this.record.recordUid(raw)
+      if (!uid || isDshAgentInputRawRecord(raw) || arkmePrivacyLockedRecord(raw) || lockedRecordUids.has(uid)) continue
+      visibleRaw.push(raw)
+    }
+    if (visibleRaw.length === 0) return []
+    const media = await this.media.hydrateRecordMediaPage(visibleRaw, input.session, input.signal)
+    const topicSourcePayload: ArkmeSourceRefPayload = {
+      version: 1,
+      userId: input.session.userId,
+      kind: 'topic',
+      ownerRef: input.topicUid,
+      displayName: input.topicTitle,
+    }
+    const items: ArkmeTimelineItem[] = []
+    for (const raw of visibleRaw) {
+      const recordUid = this.record.recordUid(raw)
+      const displayItems = media.displayItemsByRecordUid.get(recordUid)
+      const base = this.record.recordTimelineItemFromRaw(raw, input.session.userId, {
+        ...(displayItems === undefined ? {} : { displayItems }),
+        isMe: true,
+        selfTopic: {
+          topicHierarchyKey,
+          sourceRef: input.sourceRef,
+          title: input.topicTitle,
+        },
+        mediaUnavailable: media.unavailableRecordUids.has(recordUid),
+      })
+      if (base.itemUid === '') continue
+      if (base.forwardRecords !== undefined) await this.record.hydrateForwardAvatars(raw, input.session.userId, base)
+      items.push(this.withRecordMessageActionRef(topicSourcePayload, base, input.session.userId, signingKey))
+    }
+    this.hydrateTimelineExtensionParents(items)
+    return items
+  }
+
   async reactionTarget(sourceRef: string, messageActionRef: string): Promise<import('./reaction-service.js').ReactionWireTarget> {
     const session = await this.runtime.requireSession()
     const source = await this.source.openSourceRef(sourceRef.trim(), session.userId)

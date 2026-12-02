@@ -123,13 +123,13 @@ function DataManagement({ scope, close }: { scope: string; close?: (() => void) 
   }
   return <section className="arkme-data-settings" data-arkme-settings-page="data" data-export={page === 'export' ? 'true' : undefined} aria-label={tr("数据管理")}>
     <header>{page !== 'home' && <button type="button" className="arkme-data-back" disabled={recovering} onClick={() => setPage('home')}>{tr("‹ 数据管理")}</button>}
-      <h2>{({ home: '数据管理', archived: '已归档主题', deleted: '最近删除', import: '导入数据', export: '导出数据' })[page]}</h2></header>
+      <h2>{tr(({ home: '数据管理', archived: '已归档', deleted: '最近删除', import: '导入数据', export: '导出数据' })[page])}</h2></header>
     {page === 'home' ? <>
       <p className="arkme-data-hint">{tr("管理、迁入和保留属于你的记录。")}</p>
       <ArkmeRecordingDeletionSettings scope={scope} />
       <OpenPlatformEntry />
       <div className="arkme-data-entries">
-        <button type="button" onClick={() => setPage('archived')}><Archive size={20} aria-hidden /><span>{tr("已归档主题")}</span><CaretRight size={15} aria-hidden /></button>
+        <button type="button" onClick={() => setPage('archived')}><Archive size={20} aria-hidden /><span>{tr("已归档")}</span><CaretRight size={15} aria-hidden /></button>
         <button type="button" onClick={() => setPage('deleted')}><Trash size={20} aria-hidden /><span>{tr("最近删除")}</span><CaretRight size={15} aria-hidden /></button>
         <button type="button" onClick={() => setPage('import')}><ArrowSquareOut size={20} aria-hidden /><span>{tr("导入数据")}</span><CaretRight size={15} aria-hidden /></button>
         <button type="button" onClick={() => setPage('export')}><DownloadSimple size={20} aria-hidden /><span>{tr("导出数据")}</span><CaretRight size={15} aria-hidden /></button>

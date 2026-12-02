@@ -78,10 +78,10 @@ export interface ArkmeLongArticleDialogProps {
 }
 
 /** Forwarded content is a read-only snapshot, not an editable source record. */
-export function ArkmeLongArticleSnapshotDialog({ item, onClose, standalone = false, windowMode, articleLabel }: {
-  item: ArkmeTimelineItem; onClose: () => void; standalone?: boolean; windowMode?: ArkmeLongArticleDialogProps['windowMode']; articleLabel?: string
+export function ArkmeLongArticleSnapshotDialog({ item, onClose, standalone = false, windowMode, articleLabel, hideDirectory = false }: {
+  item: ArkmeTimelineItem; onClose: () => void; standalone?: boolean; windowMode?: ArkmeLongArticleDialogProps['windowMode']; articleLabel?: string; hideDirectory?: boolean
 }) {
-  const props: ArkmeLongArticleDialogProps = { sourceRef: 'snapshot', item, onClose, windowMode }
+  const props: ArkmeLongArticleDialogProps = { sourceRef: 'snapshot', item, onClose, windowMode, ...(hideDirectory ? { returnToLibrary: true } : {}) }
   return <ArkmeLongArticleWorkspace initial={{ sourceRef: 'snapshot', item }} props={props} standalone={standalone}
     renderArticle={(selection, workspace, close, updated, mode) => selection.sourceRef === 'snapshot'
       ? <ArkmeLongArticleSnapshotContent item={item} onClose={close} workspace={workspace} windowMode={mode} articleLabel={articleLabel} />
