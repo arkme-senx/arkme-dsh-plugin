@@ -263,7 +263,29 @@ const styles: Record<string, CSSProperties> = {
     background: 'transparent', color: colors.text, boxShadow: 'none', appearance: 'none', WebkitAppearance: 'none',
   },
   tools: arkmeConversationComposerLayout.tools,
-  hint: { color: colors.secondary, fontSize: 12, lineHeight: '18px', flex: '1 1 0', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  hintRow: {
+    flex: '1 1 0', minWidth: 0, display: 'flex', alignItems: 'center', gap: 8,
+    marginLeft: 4, overflow: 'hidden',
+  },
+  hint: {
+    color: colors.secondary, fontSize: 12, lineHeight: '18px',
+    flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+  },
+  pendingActions: { display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' },
+  pendingRetryButton: {
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
+    height: 24, padding: '0 10px', borderRadius: 999,
+    border: `1px solid color-mix(in srgb, ${arkmeTheme.accent} 24%, transparent)`,
+    background: colors.active, color: colors.accent,
+    cursor: 'pointer', font: 'inherit', fontSize: 12, lineHeight: '16px', fontWeight: 500, whiteSpace: 'nowrap',
+  },
+  pendingDiscardButton: {
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
+    height: 24, padding: '0 9px', borderRadius: 999,
+    border: `1px solid ${colors.border}`,
+    background: 'transparent', color: colors.secondary,
+    cursor: 'pointer', font: 'inherit', fontSize: 12, lineHeight: '16px', fontWeight: 400, whiteSpace: 'nowrap',
+  },
   modelTrigger: {
     display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '60%',
     padding: '4px 0', border: 0, borderRadius: 6,
@@ -457,10 +479,8 @@ export function latestActiveRun(
   return { sessionId: item.sessionId, assistantMsgId: item.messageId, runUid: item.runUid }
 }
 
-export function mergeHistory(current: ArkoMessage[], items: ArkmeArkoHistoryItem[]): ArkoMessage[] {
-  const byId = new Map(current.map(item => [item.id, item]))
-  for (const item of items) byId.set(`history:${String(item.messageId)}`, historyMessage(item))
-  return [...byId.values()].sort((left, right) => {
+function sortArkoMessages(messages: ArkoMessage[]): ArkoMessage[] {
+  return messages.sort((left, right) => {
     const leftAt = left.orderAtMillis ?? left.createdAtMillis ?? Number.MAX_SAFE_INTEGER
     const rightAt = right.orderAtMillis ?? right.createdAtMillis ?? Number.MAX_SAFE_INTEGER
     if (leftAt !== rightAt) return leftAt - rightAt
@@ -468,6 +488,18 @@ export function mergeHistory(current: ArkoMessage[], items: ArkmeArkoHistoryItem
     const rightId = right.messageId ?? Number.MAX_SAFE_INTEGER
     return leftId - rightId
   })
+}
+
+export function mergeHistory(current: ArkoMessage[], items: ArkmeArkoHistoryItem[]): ArkoMessage[] {
+  const byId = new Map(current.map(item => [item.id, item]))
+  for (const item of items) byId.set(`history:${String(item.messageId)}`, historyMessage(item))
+  return sortArkoMessages([...byId.values()])
+}
+
+export function mergeCachedMessages(current: ArkoMessage[], cached: ArkoMessage[]): ArkoMessage[] {
+  const byId = new Map(cached.map(item => [item.id, item]))
+  for (const item of current) byId.set(item.id, item)
+  return sortArkoMessages([...byId.values()])
 }
 
 function resultText(result: ArkmeArkoAskResult): string {
@@ -864,6 +896,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [notice, setNotice] = useState('')
   const [activeRun, setActiveRun] = useState<ActiveArkoRun>()
   const [pendingTurn, setPendingTurn] = useState<ArkmeArkoPendingTurn>()
+  const [discardingPending, setDiscardingPending] = useState(false)
   // The pending message owns the visible send. Keep the editor document mounted
   // and unchanged so failure recovery preserves its undo/redo history.
   const imageDraftSending = sending && pendingTurn?.userId === profileUserId
@@ -1017,8 +1050,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         cached = parseArkoTimelineCache(await callArkme<unknown>('arko.timeline.cache', { accountScope: accountKey }, controller.signal).catch(() => undefined))
         if (controller.signal.aborted) return
         if (cached) {
+          const cachedMessages = cached.messages
           arkoTimelineMemory.set(accountKey, cached)
-          setMessages(cached.messages); setInteractions(cached.interactions); setSession(cached.session)
+          setMessages(current => mergeCachedMessages(current, cachedMessages)); setInteractions(cached.interactions); setSession(cached.session)
           setHistoryCursor(cached.historyCursor); setInteractionCursor(cached.interactionCursor)
           setHistoryBeforeMillis(cached.historyBeforeMillis); setInteractionBeforeMillis(cached.interactionBeforeMillis)
           setViewportAnchor(cached.viewport?.anchorId); restoreTimelineViewport.current = cached.viewport; followTailRef.current = cached.viewport?.followTail ?? true
@@ -1422,7 +1456,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [historyLoading, scrollToBottom, session])
 
   const submitTurn = useCallback(async (turn: ArkmeArkoPendingTurn) => {
-    if (sending || activeRun !== undefined) return
+    if (sending || activeRun !== undefined || discardingPending) return
     let handedOffToPolling = false
     setSending(true)
     setError('')
@@ -1532,7 +1566,39 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     } finally {
       if (stillCurrent() && !handedOffToPolling) setSending(false)
     }
-  }, [accountKey, activeRun, detailScope, profileUserId, sending])
+  }, [accountKey, activeRun, detailScope, discardingPending, profileUserId, sending])
+
+  const discardPendingTurn = useCallback(async (turn: ArkmeArkoPendingTurn) => {
+    if (sending || activeRun !== undefined || discardingPending) return
+    setDiscardingPending(true)
+    const stillCurrent = () => {
+      const auth = arkmeAuthStore.getSnapshot().auth
+      return auth?.status === 'authenticated' && auth.userId === turn.userId
+        && `${auth.environment}:${auth.userId}` === accountKey
+    }
+    try {
+      await removeArkoPendingTurn(turn.userId, turn.clientTurnUid)
+      if (!stillCurrent()) return
+      setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
+      setMessages(current => current.filter(item => item.id !== turn.localUserMessageId && item.id !== turn.localAssistantMessageId))
+      setDetailSelection(current => current?.scope === detailScope
+        && (current.id === turn.localUserMessageId || current.id === turn.localAssistantMessageId)
+        ? undefined
+        : current)
+      setError('')
+      setNotice('')
+      if (!turn.images?.length && composerDraftKey !== undefined && turn.text.trim() !== '') {
+        const currentDraft = arkmeComposerDraftStore.get(composerDraftKey)
+        if (serializeArkmeComposerDraft(currentDraft).text.trim() === '' && currentDraft.attachments.length === 0) {
+          arkmeComposerDraftStore.setRichText(composerDraftKey, turn.text, [])
+        }
+      }
+    } catch (caught) {
+      if (stillCurrent()) setError(errorMessage(caught))
+    } finally {
+      setDiscardingPending(false)
+    }
+  }, [accountKey, activeRun, composerDraftKey, detailScope, discardingPending, sending])
 
   const interactionLocked = sending || pendingTurn !== undefined || activeRun !== undefined || localHandoffBusy
   const isRemoteDestination = isRemoteArkoDestination(destination)
@@ -2119,7 +2185,13 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           onSelect={insertEmoji}
         />
         <ArkmeDictationButton scopeKey={composerDraftKey} active={!messageActions.selecting} disabled={inputDisabled} getTarget={() => textareaRef.current?.createDictationTarget?.()} onBusyChange={setDictationBusy} />
-        <span style={styles.hint} title={hint}>{hint}</span>
+        <div style={styles.hintRow}>
+          {hint !== '' && <span style={styles.hint} title={hint}>{hint}</span>}
+          {pendingTurn !== undefined && !sending && activeRun === undefined && <span style={styles.pendingActions}>
+            <button data-arkme-feedback="neutral" type="button" style={styles.pendingRetryButton} disabled={discardingPending} onClick={() => { void submitTurn(pendingTurn) }}>{tr("重试确认")}</button>
+            <button data-arkme-feedback="neutral" type="button" style={styles.pendingDiscardButton} disabled={discardingPending} onClick={() => { void discardPendingTurn(pendingTurn) }}>{tr("放弃本次发送")}</button>
+          </span>}
+        </div>
         {!isDesktopDestination && <button data-arkme-feedback="neutral"
           type="button"
           aria-label={tr("选择模型")}
@@ -2335,10 +2407,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         <button type="button" style={styles.retryButton} onClick={() => {
           void callArkme<ArkmeArkoInteractionPage>('arko.interactions', { limit: 20 }).then(page => { if (page.accountScope === accountKey) { setInteractions(current => mergeInteractions(current, page)); setInteractionCursor(page.nextCursor); setInteractionBeforeMillis(undefined); setInteractionError('') } }).catch(() => undefined)
         }}>{tr('重试')}</button>
-      </div>}
-      {pendingTurn !== undefined && !sending && activeRun === undefined && <div style={{ ...styles.notice, ...styles.feedbackRow }}>
-        <span>{tr("上一次发送结果尚未确认，请先用原请求标识完成对账。")}</span>
-        <button data-arkme-feedback="neutral" type="button" style={styles.retryButton} onClick={() => { void submitTurn(pendingTurn) }}>{tr("重试确认")}</button>
       </div>}
       {surfaceStage === 'visit' && hasEarlierHistory && <div style={styles.visitEarlierWrap}>
         <button

@@ -3,7 +3,7 @@ import { JSDOM } from 'jsdom'
 import { describe, expect, it } from 'vitest'
 import {
   ArkmeArkoSurface, arkoHistoryHasTerminalRun,
-  arkoRunActivityLabel, latestActiveRun, mergeHistory, shouldShowArkoThinking,
+  arkoRunActivityLabel, latestActiveRun, mergeCachedMessages, mergeHistory, shouldShowArkoThinking,
 } from '../src/client/ArkmeArkoSurface.js'
 import type { ArkmeArkoHistoryItem } from '../src/types.js'
 
@@ -114,5 +114,25 @@ describe('Arko surface', () => {
     ])
 
     expect(messages.map(message => message.messageId)).toEqual([101, 102])
+  })
+
+  it('preserves restored pending local bubbles when disk timeline cache hydrates afterwards', () => {
+    const merged = mergeCachedMessages(
+      [
+        { id: 'local-user-1', sessionId: 88, role: 'user', text: '带图消息', status: 'done', createdAtMillis: 2_000 },
+        { id: 'local-assistant-1', sessionId: 88, role: 'assistant', text: '', status: 'error', createdAtMillis: 2_001 },
+      ],
+      [
+        { id: 'history:10', messageId: 10, sessionId: 88, role: 'user', text: '旧消息', status: 'done', createdAtMillis: 1_000 },
+        { id: 'history:11', messageId: 11, sessionId: 88, role: 'assistant', text: '旧回复', status: 'done', createdAtMillis: 1_001 },
+      ],
+    )
+
+    expect(merged.map(item => item.id)).toEqual([
+      'history:10',
+      'history:11',
+      'local-user-1',
+      'local-assistant-1',
+    ])
   })
 })

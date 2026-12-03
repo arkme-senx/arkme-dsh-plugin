@@ -254,6 +254,24 @@ function readRecoveryDelay(error: unknown, attempt: number): number | undefined 
   return (error.retryAfterMillis ?? Math.min(2_000, 250 * 2 ** Math.max(0, attempt - 1))) + Math.floor(Math.random() * 75)
 }
 
+const INTELLIGENT_RETRYABLE_ENVELOPE_CODES = new Set([1002, 1105, 1203, 1205, 42901, 50301])
+
+function isRetryableUpstreamEnvelopeCode(
+  baseUrl: string,
+  chatBaseUrl: string,
+  intelligentBaseUrl: string,
+  code: number,
+  service?: ArkmeRequestService,
+): boolean {
+  if (service === 'chat' || (service === undefined && baseUrl === chatBaseUrl)) {
+    return code === 1002
+  }
+  if (service === 'intelligent' || (service === undefined && baseUrl === intelligentBaseUrl)) {
+    return (code >= 500 && code < 600) || INTELLIGENT_RETRYABLE_ENVELOPE_CODES.has(code)
+  }
+  return code !== 1004 && code >= 500
+}
+
 function readFailureCoolsRoute(error: unknown): boolean {
   return error instanceof ArkmePluginError && (error.retryScope === 'route' || error.upstreamStatus === 429)
 }
@@ -816,6 +834,7 @@ export class ServiceRuntime {
         const send = () => measureReaction('upstream-http', { route: path }, () => this.postDirect<T>(
           baseUrl, path, body, bearer, successCodes, coordinatedSignal, preferDataError,
           preserveHttpError, preserveForbiddenError, requestTimeoutMs, options.chatAccessRef,options.stringIdFields, options.chatMessageActionsV2,
+          undefined, options.service,
         ))
         try {
           if (!historyTransport) return await send()
@@ -856,6 +875,7 @@ export class ServiceRuntime {
     stringIdFields:readonly string[]=[],
     chatMessageActionsV2 = false,
     responseOverride?: Response,
+    service?: ArkmeRequestService,
   ): Promise<T> {
     const controller = new AbortController()
     const abort = (): void => controller.abort(signal.reason)
@@ -950,7 +970,9 @@ export class ServiceRuntime {
         throw new ArkmeUpstreamResponseError(
           serviceErrorCode || `arkme-code-${envelope.code}`,
           failureKind === 'rate_limited' ? '请求较频繁，请稍后重试' : failureKind === 'concurrency_limited' ? '请求处理中，请稍后重试' : serviceMessage || envelope.message?.trim() || 'Arkme 服务请求失败',
-          serviceErrorCode === '' ? (baseUrl === this.config.chatBaseUrl ? envelope.code === 1002 : envelope.code !== 1004 && envelope.code >= 500) : serviceErrorCode === 'ai_comic_video_rate_limited',
+          serviceErrorCode === ''
+            ? isRetryableUpstreamEnvelopeCode(baseUrl, this.config.chatBaseUrl, this.config.intelligentBaseUrl, envelope.code, service)
+            : serviceErrorCode === 'ai_comic_video_rate_limited',
           502,
           envelope.data,
           { ...(failureKind === undefined ? {} : { failureKind }), ...(delay === undefined ? {} : { retryAfterMillis: delay }),
