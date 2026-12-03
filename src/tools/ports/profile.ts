@@ -13,6 +13,12 @@ export interface ArkmeProfileToolPort {
   disableAccountModel(scope:string,revision:number,uid:string,disabled:boolean,signal?:AbortSignal):Promise<import('../../account-models.js').AccountModelSettings>
   aiPointsStatistics(query:import('../../ai-points-statistics.js').ArkmeAiPointsStatisticsQuery,scope?:string,signal?:AbortSignal):Promise<import('../../ai-points-statistics.js').ArkmeAiPointsStatistics>
   aiPointsConsumptionRange(query:import('../../ai-points-statistics.js').ArkmeAiPointsRangeQuery,scope?:string,signal?:AbortSignal):Promise<import('../../ai-points-statistics.js').ArkmeAiPointsRangePage>
+  beansWallet(expectedScope?: string, signal?: AbortSignal): Promise<import('../../jiwo-beans.js').ArkmeBeansWallet>
+  beansLedger(query?: import('../../jiwo-beans.js').ArkmeBeansLedgerQuery, expectedScope?: string, signal?: AbortSignal): Promise<import('../../jiwo-beans.js').ArkmeBeansLedgerPage>
+  beansTopupProducts(expectedScope?: string, signal?: AbortSignal): Promise<import('../../jiwo-beans.js').ArkmeBeansTopupProductList>
+  beansAiPointsProducts(expectedScope?: string, signal?: AbortSignal): Promise<import('../../jiwo-beans.js').ArkmeBeansAiPointsProductList>
+  purchaseAiPointsWithBeans(input: import('../../jiwo-beans.js').ArkmeBeansPurchaseAiPointsInput, expectedScope?: string, signal?: AbortSignal): Promise<import('../../jiwo-beans.js').ArkmeBeansPurchaseAiPointsResult>
+  beansSpendOrderStatus(orderId: string, expectedScope?: string, signal?: AbortSignal): Promise<import('../../jiwo-beans.js').ArkmeBeansSpendOrder>
   providerCapabilities(): ArkmeProviderCapabilities
   cachedProfile(): Promise<ArkmeUserProfileSnapshot>
   refreshProfile(): Promise<ArkmeUserProfileSnapshot>

@@ -391,6 +391,7 @@ describe('registerArkmeTools', () => {
       'arkme_ai_points',
       'arkme_ai_points_consumption',
       'arkme_ai_points_statistics','arkme_ai_points_consumption_range',
+      'arkme_beans_wallet', 'arkme_beans_ledger', 'arkme_beans_catalog', 'arkme_beans_buy_ai_points',
       'arkme_account_models','arkme_account_model_binding','arkme_account_model_usage','arkme_account_model_preference','arkme_account_model_disable',
       'arkme_automatic_ai_settings', 'arkme_disable_automatic_ai',
       'arkme_background_sound_status',
@@ -1430,5 +1431,44 @@ it('discovers account/points tools and fences preference changes behind a curren
  events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认修改默认模型'}]}})
  await invoke('arkme_account_model_preference','commit',args)
  expect(save).toHaveBeenCalledWith('test:42',8,expect.objectContaining({default_route:'system-default',points_fallback:false}),expect.any(AbortSignal))
+ await mounted.dispose()
+})
+it('fences arkme_beans_buy_ai_points behind prepared balance/product confirmation and binds accountScope across prepare/commit',async()=>{
+ const ctx=await setup()
+ let activeScope='test:42'
+ const beansWallet=vi.fn(async()=>({accountScope:activeScope,unit:'jiwo_beans' as const,beansPerCny:10,pointsPerBean:10,availableBeans:300,accountVersion:1,updatedAt:1000}))
+ const beansAiPointsProducts=vi.fn(async()=>({accountScope:activeScope,products:[
+  {productCode:'ai_points_600',title:'600 AI 积分',beanCost:60,points:600,creditNanoCny:'6000000000',sortOrder:10,enabled:true},
+  {productCode:'ai_points_1800',title:'1800 AI 积分',beanCost:180,points:1800,creditNanoCny:'18000000000',sortOrder:20,enabled:true},
+ ]}))
+ const purchaseAiPointsWithBeans=vi.fn(async(input:{productCode:string;clientRequestId:string},scope?:string)=>({
+  order:{accountScope:scope??'test:42',orderId:'spend_1',bizType:'ai_points',productCode:input.productCode,title:'600 AI 积分',beanCost:60,points:600,creditNanoCny:'6000000000',status:'completed' as const,createdAt:1000},
+  wallet:{accountScope:scope??'test:42',unit:'jiwo_beans' as const,availableBeans:240,beansPerCny:10,pointsPerBean:10,accountVersion:2,updatedAt:1001},
+ }))
+ const mounted=await mountArkmeTools(ctx,'business',{...ports,beansWallet,beansAiPointsProducts,purchaseAiPointsWithBeans}as unknown as ArkmeToolPorts)
+ const events=sessionEvents(),agent={id:SessionId('beans-buy-ai-points'),session:{events}}as unknown as Agent
+ const names=ctx.tools.schemas(agent).map(tool=>tool.name)
+ expect(names).toEqual(expect.arrayContaining(['arkme_beans_wallet','arkme_beans_ledger','arkme_beans_catalog','arkme_beans_buy_ai_points']))
+ const args={productCode:'ai_points_600',clientRequestId:'11111111-1111-4111-8111-111111111111'}
+ const invoke=(id:string,input:Record<string,unknown>=args)=>ctx.tools.execute({callId:CallId(id),name:'arkme_beans_buy_ai_points',arguments:input,agent,signal:new AbortController().signal})
+ const prepared=JSON.stringify(await invoke('prepare'))
+ expect(prepared).toContain('confirmation_required')
+ expect(prepared).toContain('60 即我豆')
+ expect(prepared).toContain('600 AI 积分')
+ expect(prepared).not.toContain('发表')
+ expect(purchaseAiPointsWithBeans).not.toHaveBeenCalled()
+ events.push({type:'user/message',data:{source:{kind:'plugin'},content:[{type:'text',text:'确认'}]}})
+ expect(JSON.stringify(await invoke('untrusted'))).toContain('confirmation_required')
+ expect(purchaseAiPointsWithBeans).not.toHaveBeenCalled()
+ events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认兑换 600 AI 积分'}]}})
+ expect(JSON.stringify(await invoke('changed',{...args,productCode:'ai_points_1800'}))).toContain('confirmation_required')
+ expect(purchaseAiPointsWithBeans).not.toHaveBeenCalled()
+ events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'还是兑换 600 AI 积分'}]}})
+ expect(JSON.stringify(await invoke('reprepare',args))).toContain('confirmation_required')
+ events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认'}]}})
+ activeScope='test:99'
+ const committed=await invoke('commit',args)
+ expect(committed.isError).toBe(false)
+ expect(purchaseAiPointsWithBeans).toHaveBeenCalledExactlyOnceWith({productCode:'ai_points_600',clientRequestId:'11111111-1111-4111-8111-111111111111'},'test:42',expect.any(AbortSignal))
  await mounted.dispose()
 })

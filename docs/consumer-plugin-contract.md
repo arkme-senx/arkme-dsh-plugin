@@ -298,3 +298,15 @@ New points/events include optional `details` (`scene`, `roles`, `events`, `mood`
 Pass returned `accountScope` unchanged to writes. Keep directory references, approval `requestRef` values and cursors opaque; management operations take an existing group `sourceRef`. Do not reconstruct internal user/group/request IDs or request upstream credentials. Writes must originate from explicit human intent in the Consumer's UI. Preserve `requestId` after an uncertain join; a pending/approved server request takes precedence. An omitted introduction retains the saved draft, while an explicit empty string clears it. Unlisting preserves the saved introduction and remains possible during a profile-service outage. Opening a private chat sends no message and creates no friend relation.
 
 Pass the Consumer lifecycle `AbortSignal` to calls; abort on account/Profile retirement and disposal, and dispose the SDK through its existing lifecycle. Read results do not require a separate retained resource. The independent packed Consumer is `tests/consumers/public-social-consumer.mts`; run `scripts/verify-public-social-consumer.mjs` against an officially installed package in a disposable Profile, including the unsupported-provider case and a workspace containing spaces.
+
+## Jiwo Beans (即我豆) v1
+
+`capabilities().features.jiwoBeansV1 === true` advertises the universal currency (`jiwo_beans`) wallet, cash top-up (WeChat Native QR / Alipay PC Web), and AI-points-by-beans exchange contract. All surfaces share the single Host owner `JiwoBeansService` with `expectedAccountScope` before/after remote I/O and `AbortSignal` propagation.
+
+| Capability | Built-in UI | Browser SDK | DSH model Tool | Shared Host owner |
+| --- | --- | --- | --- | --- |
+| Read Jiwo Beans wallet | Profile popover, Settings → 用量与额度, Recharge modal | `beansWallet()` | `arkme_beans_wallet` | `JiwoBeansService.wallet()` |
+| Read Jiwo Beans ledger | Settings → 用量与额度 → 账单明细 | `beansLedger()` | `arkme_beans_ledger` | `JiwoBeansService.ledger()` |
+| List top-up & AI points catalogs | 即我豆充值 / 充值 AI 额度弹窗 | `beansTopupProducts()`, `beansAiPointsProducts()` | `arkme_beans_catalog` | `JiwoBeansService.topupProducts()` / `aiPointsProducts()` |
+| Buy AI points with Jiwo Beans | 充值 AI 额度弹窗（余额不足一键引导充值回流） | `purchaseAiPointsWithBeans()`, `beansSpendOrderStatus()` | `arkme_beans_buy_ai_points` (`CORE_CONFIRMATION_TOOLS` human confirmation) | `JiwoBeansService.purchaseAiPoints()` |
+| Create real-money top-up order (WeChat QR / Alipay PC Web) | 即我豆充值收银台（微信扫码 + 支付宝网页 + 状态轮询） | `createBeansTopupOrder()`, `beansTopupOrderStatus()` (explicit human click only) | **Blocked**: real-money checkout URLs / QR codes must not be model-initiated to prevent prompt-injection payment phishing; direct users to the built-in UI | `JiwoBeansService.createTopupOrder()` / `topupOrderStatus()` |

@@ -45,4 +45,24 @@ describe('shared model and points owner', () => {
     expect(store.getSnapshot().catalog?.observedAt).toBe(2)
     expect(read).toHaveBeenCalledTimes(4)
   })
+  it('supersedes an in-flight refresh when force=true so post-purchase AI points update immediately', async () => {
+    let finishSlowCatalog!: (value: unknown) => void
+    let pointsBalance = '0'
+    const read = vi.fn(async (operation: string, scope: string) => {
+      if (operation === 'models.directory') {
+        if (pointsBalance === '0') return await new Promise(resolve => { finishSlowCatalog = resolve })
+        return catalog(scope)
+      }
+      return { ...account(scope), availablePoints: pointsBalance }
+    })
+    const store = new UnifiedModelStore(read)
+    store.activate('production:42')
+    const initial = store.refresh('production:42')
+    await Promise.resolve()
+    pointsBalance = '600'
+    const forced = store.refresh('production:42', true)
+    finishSlowCatalog(catalog('production:42'))
+    await Promise.all([initial, forced])
+    expect(store.getSnapshot().account?.availablePoints).toBe('600')
+  })
 })
