@@ -292,6 +292,16 @@ it('keeps a failed deletion reviewable without claiming success or refreshing pa
   expect(changed).not.toHaveBeenCalled()
 })
 
+it('saves a future recording time from the audio files panel', async () => {
+  const future = new Date(2099, 0, 2, 23, 59, 59).getTime()
+  completed = [file({ startAtMillis: future, endAtMillis: future + 60_000 })]
+  await render({ dateStamp: new Date(2099, 0, 2).getTime() })
+  await openMenu(); await click('修改录音时间'); await click('保存')
+  expect(mock.call).toHaveBeenCalledWith('recordings.import.session.update-start',
+    { sessionRef: 'ref1', startAtMillis: future }, expect.any(AbortSignal))
+  expect(changed).toHaveBeenCalledOnce()
+})
+
 it('updates time and ownership using existing owner operations', async () => {
   await render(); await openMenu(); await click('修改录音时间')
   await click('保存')

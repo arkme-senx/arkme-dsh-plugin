@@ -53,6 +53,20 @@ describe('authorized local file to recording import', () => {
     expect(await readFile(original.path)).toEqual(f.bytes)
   })
 
+  it('admits future recording times through single and batch file tools', async () => {
+    const f = await fixture()
+    const input = { ...f.input, startAtMillis: Date.now() + 16 * 60 * 60 * 1000 }
+    await f.invoke(input)
+    expect(f.accept.mock.calls[0]![1]).toMatchObject({ startAtMillis: input.startAtMillis })
+    const owner = { ...f.recording,
+      recordingDirectorySnapshot: vi.fn(async () => ({ local: [], owner: [], existingFileNames: [] })),
+      waitRecordingImport: vi.fn(async () => ({ phase: 'accepted' })),
+    }
+    await importStagedRecordingBatch(f.files, owner as never, f.directory, [input], async () => ({ supported: false, members: {} }))
+    expect(f.accept).toHaveBeenCalledTimes(2)
+    expect(f.accept.mock.calls[1]![1]).toMatchObject({ startAtMillis: input.startAtMillis })
+  })
+
   it('retains the accepted copy for asynchronous processing and later recovery', async () => {
     const f = await fixture(); await f.invoke()
     expect(await readdir(f.directory)).toHaveLength(1)

@@ -32,6 +32,19 @@ describe('public recording import SDK', () => {
     expect(JSON.stringify(calls)).not.toMatch(/bucket|upload_id|sourceHandle|sha256/)
   })
 
+  it('forwards a future recording time unchanged', async () => {
+    const calls: Array<Record<string, unknown>> = []
+    const sdk = createArkmeSdk({ fetchImpl: async (_url, options) => {
+      const request = JSON.parse(String(options?.body)); calls.push(request)
+      return success(request.operation === 'provider.capabilities'
+        ? { contractVersion: 1, features: { recordingFileImport: true } }
+        : { importRef: 'sealed-import' })
+    } })
+    const future = { ...input, startAtMillis: Date.now() + 16 * 60 * 60 * 1000 }
+    await sdk.importRecordingFile(future)
+    expect(calls.at(-1)).toEqual({ operation: 'recordings.import.file', params: future })
+  })
+
   it('refuses unsupported providers and disposed consumers before a write', async () => {
     const fetcher = vi.fn(async () => success({ contractVersion: 1, features: {} }))
     const sdk = createArkmeSdk({ fetchImpl: fetcher })

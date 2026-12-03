@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { ImportTaskOutbox, type ImportTask } from '../recording-import-task-outbox.js'
 import { recordingImportBatchID, recordingImportDeadline } from '../recording-workflow-contract.js'
 import { recordingDeliveryQuery, type RecordingDeliveryQuery, type RecordingDeliveryPage } from '../recording-delivery.js'
@@ -1881,9 +1882,6 @@ export class RecordingService {
     const signingKey = await this.runtime.stateStore.uniqueCode()
     session = await this.requireRecordingImportSession(expectedUserId)
     signal?.throwIfAborted()
-    if (startAtMillis + probe.durationMillis > Date.now()) {
-      throw new ArkmePluginError('recording-import-end-invalid', '录音结束时间不能晚于当前时间', false)
-    }
     const now = Date.now()
     const job: RecordingImportJob = {
       jobId: randomUUID(),
@@ -2091,21 +2089,17 @@ export class RecordingService {
   ): Promise<void> {
     this.assertWorkbenchEnabled()
     const start = Math.trunc(startAtMillis)
-    if (!isRecordingInstantOnOrAfterUnixEpoch(start) || start > Date.now()) {
+    if (!isRecordingInstantOnOrAfterUnixEpoch(start)) {
       throw new ArkmePluginError('recording-import-start-invalid', '录音开始时间无效', false)
     }
     const session = await this.runtime.requireSession()
     const target = await this.openRecordingImportSessionRef(sessionRef)
     await this.assertRecordingImportOwnerMutationSafe(session.userId, target.sessionId)
-    const owner = await this.recordingImportOwnerGateway.loadOwnerSession({
+    await this.recordingImportOwnerGateway.loadOwnerSession({
       viewerUserId: session.userId,
       sessionId: target.sessionId,
       ...(signal === undefined ? {} : { signal }),
     })
-    const span = owner.delivery?.displayEndAt == null ? owner.endAtMillis - owner.startAtMillis : owner.delivery.displayEndAt - owner.startAtMillis
-    if (start + Math.max(0, span) > Date.now()) {
-      throw new ArkmePluginError('recording-import-end-invalid', '录音结束时间不能晚于当前时间', false)
-    }
     await this.recordingImportOwnerGateway.updateOwnerSessionStart({
       viewerUserId: session.userId,
       sessionId: target.sessionId,

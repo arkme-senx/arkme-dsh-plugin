@@ -90,6 +90,27 @@ describe('directory batch workflow', () => {
 describe('directory recording import', () => {
   beforeEach(() => vi.clearAllMocks())
 
+  it('accepts a future filename and explicit start time, and recognizes its completed upload', async () => {
+    const candidate = file('R20990102-100000.WAV')
+    const f = fixture([candidate])
+    vi.spyOn(source, 'scan').mockResolvedValueOnce({ ...scan, files: [candidate] }).mockResolvedValueOnce({ ...scan, files: [candidate] })
+    const future = recordingDirectoryStartTime(candidate.fileName)!
+    const options = { ...input, startTimes: [{ relativePath: candidate.relativePath, startAtMillis: future }] }
+    const prepared = await prepareRecordingDirectory(f.ports as never, source, options)
+    expect(prepared.preview[0]?.outcome).toBe('pending_upload')
+    const result = await importRecordingDirectory(f.ports as never, source, options, prepared)
+    expect(result.counts.uploaded).toBe(1)
+    expect(f.ports.acceptRecordingImport).toHaveBeenCalledWith('opaque-staged-recording', expect.objectContaining({ startAtMillis: future }), 42, undefined)
+    f.snapshot.existingFileNames = [candidate.fileName]
+    f.snapshot.owner = [{ sessionId: 'future-cloud', fileName: candidate.fileName, fileSize: 100,
+      startAtMillis: future, durationMillis: 1000, hasFinishedUpload: true, belongUserId: 42 }]
+    const uploaded = await prepareRecordingDirectory(f.ports as never, source, options)
+    expect(uploaded.preview[0]?.outcome).toBe('matched_uploaded')
+    const repeated = await importRecordingDirectory(f.ports as never, source, options, uploaded)
+    expect(repeated.counts.matched_uploaded).toBe(1)
+    expect(f.ports.acceptRecordingImport).toHaveBeenCalledOnce()
+  })
+
   it.each([
     ['self', 42, 'matched_uploaded'], ['self', 0, 'conflict'], ['self', 77, 'conflict'],
     ['other', 0, 'matched_uploaded'], ['other', 42, 'conflict'], ['other', 77, 'conflict'],

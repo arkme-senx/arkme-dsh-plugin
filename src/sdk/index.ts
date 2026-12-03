@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { RecordingFavoriteRequest, RecordingFavoriteResult } from '../recording-favorite-contract.js'
 export type * from '../recording-favorite-contract.js'
 import type { ArkmeRecordReeditPrepareInput, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditSubmissionView } from '../record-reedit-contract.js'
@@ -3220,7 +3221,7 @@ export class ArkmeSdk {
     signal?.throwIfAborted()
     if (!/^arkme-file-v1\.[0-9a-f-]{36}$/.test(input.fileRef)
       || !Number.isSafeInteger(input.startAtMillis)
-      || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis) || input.startAtMillis > Date.now()
+      || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis)
       || !['self', 'other'].includes(input.ownership)) throw new TypeError('Invalid recording import input')
     await this.requireRecordingFileImport(signal)
     if (input.strategy !== undefined && (await this.capabilities(signal)).features.recordingStrategiesV1 !== true) throw new Error('当前 Provider 不支持选择录音策略')

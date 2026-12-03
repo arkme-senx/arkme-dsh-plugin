@@ -5,7 +5,7 @@ import {
   validateArkmeRecordingSelection,
 } from '../src/client/recordings/recording-import-selection.js'
 import {
-  recordingImportEndTimeError,
+  recordingImportStartTimeError,
   recordingImportLocalInputValue,
   recordingImportStartFromFileName,
 } from '../src/client/recordings/ArkmeRecordingImportDialog.js'
@@ -45,7 +45,7 @@ describe('recording import client gateway', () => {
       .toBe('2026-08-28T09:12:34')
   })
 
-  it('uses the selected day as fallback, parses desktop filename timestamps and rejects future end times', () => {
+  it('uses the selected day as fallback, parses desktop filename timestamps without imposing a current-time limit', () => {
     const selectedDay = new Date(2026, 7, 28).getTime()
     expect(recordingImportStartFromFileName('会议_20260828_091234.m4a', selectedDay))
       .toBe(new Date(2026, 7, 28, 9, 12, 34).getTime())
@@ -53,10 +53,12 @@ describe('recording import client gateway', () => {
       .toBe(selectedDay)
     expect(recordingImportStartFromFileName('会议_20261339_256199.m4a', selectedDay))
       .toBe(selectedDay)
-    expect(recordingImportEndTimeError(2_000, 1_000, 2_999)).toBe('录音结束时间不能晚于当前时间')
-    expect(recordingImportEndTimeError(2_000, 1_000, 3_000)).toBe('')
-    expect(recordingImportEndTimeError(0, 1_000, 3_000)).toBe('')
-    expect(recordingImportEndTimeError(-1, 1_000, 3_000)).toBe('仅支持1970年至今的日期')
+    expect(recordingImportStartTimeError(Date.now() + 16 * 60 * 60 * 1000)).toBe('')
+    expect(recordingImportStartTimeError(0)).toBe('')
+    expect(recordingImportStartTimeError(-1)).toBe('仅支持1970年及以后的日期')
+    for (const invalid of [NaN, Infinity, 1.5]) {
+      expect(recordingImportStartTimeError(invalid)).toBe('录音开始时间无效')
+    }
   })
 
   it('rejects unsupported, empty, oversized and over-ten-hour selections before upload', async () => {
