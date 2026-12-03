@@ -434,7 +434,7 @@ describe('ArkmeBeansDialog end-to-end checkout & exchange flows', () => {
     const text = document.body.textContent ?? ''
     expect(text).toContain('Too many requests. Please wait a moment and try again.')
     expect(text).toContain('Your session expired. Sign in to Arkme again and retry.')
-    expect(text).toContain('80 Jiwo Beans')
+    expect(text).toContain('Jiwo Beans Balance: 80')
     expect(text).not.toMatch(/Arkme 服务返回|HTTP 429|登录已失效/)
     const closeBtn = document.querySelector<HTMLButtonElement>('[aria-label="Close dialog"]')
     expect(closeBtn).not.toBeNull()

@@ -1328,7 +1328,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                 <span>{tr('AI 额度')}</span>
                 <strong>{points ? `${formatAiPoints(points.availablePoints)} ${tr('积分')}` : walletLoading ? tr('正在加载…') : '—'}</strong>
                 <span style={{ opacity: 0.78 }}>
-                  {tr('即我豆余额：{v0}', { v0: wallet ? `${formatJiwoBeans(wallet.availableBeans)} ${tr('即我豆')}` : walletError ? tr('读取失败') : tr('正在加载…') })}
+                  {tr('即我豆余额：{v0}', { v0: wallet ? formatJiwoBeans(wallet.availableBeans) : walletError ? tr('读取失败') : tr('正在加载…') })}
                 </span>
               </div>
               <button type="button" disabled={walletLoading} onClick={handleHeaderRefresh}>{tr('刷新')}</button>
@@ -1336,7 +1336,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
           ) : (
             <div className="arkme-billing-dialog-balance">
               <div className="arkme-billing-balance-text">
-                <span>{tr('即我豆余额')}</span>
+                <span>{tr('余额')}</span>
                 <strong>{wallet ? `${formatJiwoBeans(wallet.availableBeans)} ${tr('即我豆')}` : walletError ? tr('读取失败') : tr('正在加载…')}</strong>
               </div>
               <button type="button" disabled={walletLoading} onClick={handleHeaderRefresh}>{tr('刷新')}</button>
