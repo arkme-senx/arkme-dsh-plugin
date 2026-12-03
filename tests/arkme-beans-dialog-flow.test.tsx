@@ -505,4 +505,213 @@ describe('ArkmeBeansDialog end-to-end checkout & exchange flows', () => {
     expect(document.body.textContent).toContain('充值成功，已增加 100 积分')
     expect(onChanged).toHaveBeenCalled()
   })
+
+  it('uses stable wallet title, underline tabs with keyboard nav, segmented ledger filter, platform icons, and neutral theme styling', async () => {
+    mocks.call.mockImplementation(async (op: string, params?: { entryType?: string }) => {
+      if (op === 'beans.wallet.query') {
+        return { accountScope: 'prod:33', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 3030, accountVersion: 1, updatedAt: 1 }
+      }
+      if (op === 'beans.topup.products') {
+        return {
+          accountScope: 'prod:33',
+          unit: 'jiwo_beans',
+          beansPerCny: 10,
+          products: [{
+            productCode: 'beans_60',
+            title: '60 即我豆',
+            priceMinor: 600,
+            beanAmount: 60,
+            currency: 'CNY',
+            sortOrder: 10,
+            enabled: true,
+            paymentMethods: [
+              { id: 'wechat_native', provider: 'wechat', actionType: 'display_qr' },
+              { id: 'alipay_pc_web', provider: 'alipay', actionType: 'open_url' },
+            ],
+          }],
+        }
+      }
+      if (op === 'beans.topup.create') {
+        return {
+          accountScope: 'prod:33',
+          orderId: '88888888-9999-4aaa-8bbb-cccccccccccc',
+          status: 'pending',
+          paymentProvider: 'wechat',
+          paymentMethod: 'wechat_native',
+          currency: 'CNY',
+          priceMinor: 600,
+          beanAmount: 60,
+          pollIntervalMillis: 60_000,
+          paymentAction: { type: 'display_qr', qrContent: 'weixin://wxpay/bizpayurl?pr=ui-check' },
+        }
+      }
+      if (op === 'beans.ledger.query') {
+        const allItems = [
+          { ledgerUid: 'l1', entryType: 'topup', title: '2980 即我豆', paymentProvider: 'apple', deltaBeans: 2980, balanceAfter: 3030, createdAt: 1796264340000 },
+          { ledgerUid: 'l2', entryType: 'spend', title: '100 AI 积分', deltaBeans: -10, balanceAfter: 50, createdAt: 1796263740000 },
+        ]
+        const items = params?.entryType ? allItems.filter(i => i.entryType === params.entryType) : allItems
+        return { accountScope: 'prod:33', items, nextBeforeId: 0, hasMore: false }
+      }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeBeansDialog accountScope="prod:33" initialMode="topup" onClose={() => {}} />)
+    })
+
+    const dialog = document.querySelector<HTMLDialogElement>('dialog.arkme-billing-modal-host')!
+    // Stable wallet title & underline tablist (matching ArkmePointsHistoryDialog)
+    expect(dialog.querySelector('h2')?.textContent).toBe('即我豆')
+    const tablist = dialog.querySelector<HTMLDivElement>('.arkme-beans-nav-tabs[role="tablist"]')!
+    expect(tablist).not.toBeNull()
+    const [topupTab, ledgerTab] = [...tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+    expect(topupTab?.getAttribute('aria-selected')).toBe('true')
+    expect(topupTab?.tabIndex).toBe(0)
+    expect(ledgerTab?.tabIndex).toBe(-1)
+
+    // Platform brand icons are rendered inside payment method buttons, opted out of global icon-hover override
+    const paymentButtons = [...dialog.querySelectorAll<HTMLButtonElement>('.arkme-billing-payment-actions button')]
+    expect(paymentButtons.length).toBe(2)
+    expect(paymentButtons.every(b => b.getAttribute('data-arkme-hover') === 'none')).toBe(true)
+    expect(dialog.querySelector('.arkme-billing-payment-actions svg.arkme-billing-platform-icon.is-wechat')).not.toBeNull()
+    expect(dialog.querySelector('.arkme-billing-payment-actions svg.arkme-billing-platform-icon.is-alipay')).not.toBeNull()
+
+    // Keyboard ArrowRight switches to ledger tab while keeping title stable as "即我豆"
+    await act(async () => {
+      topupTab!.focus()
+      tablist.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    expect(dialog.querySelector('h2')?.textContent).toBe('即我豆')
+    expect(ledgerTab?.getAttribute('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(ledgerTab)
+
+    // Secondary filter uses neutral segmented control (role="group" + aria-pressed), NOT a nested tablist
+    expect(dialog.querySelectorAll('[role="tablist"]').length).toBe(1)
+    const filterGroup = dialog.querySelector<HTMLDivElement>('.arkme-beans-segmented[role="group"]')!
+    expect(filterGroup).not.toBeNull()
+    const filterButtons = [...filterGroup.querySelectorAll<HTMLButtonElement>('button')]
+    expect(filterButtons.map(b => b.textContent?.trim())).toEqual(['全部', '充值入账', '消费'])
+    expect(filterButtons[0]?.getAttribute('aria-pressed')).toBe('true')
+
+    await act(async () => { filterButtons[2]!.click() })
+    expect(filterButtons[2]?.getAttribute('aria-pressed')).toBe('true')
+    expect(dialog.querySelectorAll('.arkme-beans-ledger-item').length).toBe(1)
+
+    // Keyboard Home returns to topup tab; entering checkout hides wallet tabs and changes title to "充值即我豆"
+    await act(async () => {
+      tablist.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }))
+    })
+    expect(topupTab?.getAttribute('aria-selected')).toBe('true')
+
+    const wxBtn = [...dialog.querySelectorAll<HTMLButtonElement>('.arkme-billing-payment-actions button')].find(b => b.textContent?.includes('微信扫码支付'))!
+    await act(async () => { wxBtn.click() })
+    expect(dialog.querySelector('.arkme-beans-nav-tabs')).toBeNull()
+    expect(dialog.querySelector('h2')?.textContent).toBe('充值即我豆')
+    expect(dialog.querySelector('.arkme-beans-checkout-method svg.arkme-billing-platform-icon.is-wechat')).not.toBeNull()
+
+    // Returning from checkout restores wallet tabs and keeps focus inside dialog
+    const backBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === '返回选择档位')!
+    await act(async () => { backBtn.click() })
+    expect(dialog.querySelector('.arkme-beans-nav-tabs')).not.toBeNull()
+    expect(dialog.contains(document.activeElement)).toBe(true)
+
+    // Re-enter checkout so a pending order is stored in session memory
+    const wxBtnAgain = [...dialog.querySelectorAll<HTMLButtonElement>('.arkme-billing-payment-actions button')].find(b => b.textContent?.includes('微信扫码支付'))!
+    await act(async () => { wxBtnAgain.click() })
+    expect(dialog.querySelector('.arkme-beans-nav-tabs')).toBeNull()
+
+    // Reopening in ledger mode while pending top-up exists in session memory MUST still display wallet tabs
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+    await act(async () => {
+      root.render(<ArkmeBeansDialog accountScope="prod:33" initialMode="ledger" onClose={() => {}} />)
+    })
+    const reopenedDialog = document.querySelector<HTMLDialogElement>('dialog.arkme-billing-modal-host')!
+    expect(reopenedDialog.querySelector('h2')?.textContent).toBe('即我豆')
+    expect(reopenedDialog.querySelector('.arkme-beans-nav-tabs')).not.toBeNull()
+    expect(reopenedDialog.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('账单明细')
+
+    // CSS contract: tabs, segmented filter, selected tier cards, and primary CTAs must NOT bind to chat-theme accent,
+    // and ArkmePaymentDialog content must remain scrollable inside the flex container
+    const styleText = reopenedDialog.querySelector('style')?.textContent ?? ''
+    const nonFocusRules = styleText.replace(/[^}]*:focus-visible[^{]*\{[^}]*\}/g, '')
+    expect(nonFocusRules).not.toContain('--dsw-alias-state-business-primary')
+    expect(styleText).not.toContain('#75839e')
+    expect(styleText).not.toContain('#4b74ff')
+    expect(styleText).toMatch(/\.arkme-billing-payment-content\s*\{[^}]*overflow-y:\s*auto/)
+  })
+
+  it('restores focus to primary CTA when canceling AI recharge confirmation and supports close button after paid top-up', async () => {
+    const onClose = vi.fn()
+    mocks.call.mockImplementation(async (op: string) => {
+      if (op === 'beans.wallet.query') {
+        return { accountScope: 'prod:44', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 100, accountVersion: 1, updatedAt: 1 }
+      }
+      if (op === 'account.points.query') {
+        return { accountScope: 'prod:44', unit: 'ai_points', availablePoints: '500', reservedPoints: '0', grantedPoints: '0', purchasedPoints: '500', observedAt: 1, grants: [] }
+      }
+      if (op === 'beans.aiPoints.products') {
+        return {
+          accountScope: 'prod:44',
+          unit: 'jiwo_beans',
+          pointsPerBean: 10,
+          products: [{ productCode: 'ai_100', title: '100 积分', beanCost: 10, points: 100, creditNanoCny: '1000000000', sortOrder: 10, enabled: true }],
+        }
+      }
+      if (op === 'beans.topup.products') {
+        return {
+          accountScope: 'prod:44',
+          unit: 'jiwo_beans',
+          beansPerCny: 10,
+          products: [{
+            productCode: 'beans_60',
+            title: '60 即我豆',
+            priceMinor: 600,
+            beanAmount: 60,
+            currency: 'CNY',
+            sortOrder: 10,
+            enabled: true,
+            paymentMethods: [{ id: 'wechat_native', provider: 'wechat', actionType: 'display_qr' }],
+          }],
+        }
+      }
+      if (op === 'beans.topup.create') {
+        return {
+          accountScope: 'prod:44',
+          orderId: '99999999-aaaa-4bbb-8ccc-dddddddddddd',
+          status: 'paid',
+          paymentProvider: 'wechat',
+          paymentMethod: 'wechat_native',
+          currency: 'CNY',
+          priceMinor: 600,
+          beanAmount: 60,
+          pollIntervalMillis: 60_000,
+        }
+      }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeBeansDialog accountScope="prod:44" initialMode="buy-ai-points" onClose={onClose} />)
+    })
+
+    const cta = document.querySelector<HTMLButtonElement>('button.arkme-beans-primary-cta')!
+    await act(async () => { cta.click() })
+    const cancelBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === '取消')!
+    await act(async () => { cancelBtn.click() })
+    expect(document.activeElement).toBe(document.querySelector('button.arkme-beans-primary-cta'))
+
+    await act(async () => { root.unmount() })
+    root = createRoot(host)
+    await act(async () => {
+      root.render(<ArkmeBeansDialog accountScope="prod:44" initialMode="topup" onClose={onClose} />)
+    })
+    const wxBtn = [...document.querySelectorAll<HTMLButtonElement>('.arkme-billing-payment-actions button')].find(b => b.textContent?.includes('微信扫码支付'))!
+    await act(async () => { wxBtn.click() })
+    const doneCloseBtn = [...document.querySelectorAll<HTMLButtonElement>('.arkme-beans-checkout-actions button')].find(b => b.textContent?.trim() === '关闭')!
+    expect(doneCloseBtn.className).toContain('arkme-billing-primary-action')
+    await act(async () => { doneCloseBtn.click() })
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
 })
