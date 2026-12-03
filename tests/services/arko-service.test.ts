@@ -75,6 +75,35 @@ describe('ArkoService', () => {
     expect(await runtime.stateStore.arkoPendingTurns(10001)).toHaveLength(0)
   })
 
+  it.each([
+    ['arkme-code-1001', '参数错误'],
+    ['arkme-code-1102', '模型暂不可用，请重新选择'],
+    ['arkme-code-1106', '引用消息已不可用，请重新选择后发送'],
+    ['arkme-code-1208', '积分不足'],
+  ])('releases the pending request when new-msg-v3 returns definitive intake rejection %s', async (code, message) => {
+    const { service, runtime, calls } = imageFixture()
+    const original = calls.getMockImplementation()!
+    calls.mockImplementation(async (path, body) => {
+      if (path.endsWith('/new-msg-v3')) throw new ArkmePluginError(code, message, true)
+      return original(path, body)
+    })
+    await expect(service.arkoAsk('带图消息', { sessionId: 88, imageFileRefs: [imageRef] }))
+      .rejects.toMatchObject({ code, message, retryable: false })
+    expect(await runtime.stateStore.arkoPendingTurns(10001)).toHaveLength(0)
+  })
+
+  it('retains the pending request when new-msg-v3 returns transient busy code 1002', async () => {
+    const { service, runtime, calls } = imageFixture()
+    const original = calls.getMockImplementation()!
+    calls.mockImplementation(async (path, body) => {
+      if (path.endsWith('/new-msg-v3')) throw new ArkmePluginError('arkme-code-1002', '服务器繁忙', true)
+      return original(path, body)
+    })
+    await expect(service.arkoAsk('带图消息', { sessionId: 88, imageFileRefs: [imageRef] }))
+      .rejects.toMatchObject({ code: 'arkme-code-1002', retryable: true })
+    expect(await runtime.stateStore.arkoPendingTurns(10001)).toHaveLength(1)
+  })
+
   it('returns the accepted receipt even if clearing local recovery fails', async () => {
     const { service, runtime } = imageFixture()
     vi.spyOn(runtime.stateStore, 'acknowledgeArkoTurn').mockRejectedValue(new Error('disk unavailable'))
