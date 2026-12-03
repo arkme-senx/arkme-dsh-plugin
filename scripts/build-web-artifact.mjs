@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import {
@@ -17,7 +18,10 @@ import { tmpdir } from 'node:os'
 import { join, posix, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
 import { createGzip } from 'node:zlib'
+
+const execFileAsync = promisify(execFile)
 
 export const webArtifactRequiredEntries = [
   'package.json',
@@ -276,6 +280,51 @@ export function parseWebArtifactArgs(args, cwd = process.cwd()) {
   return { outputDirectory }
 }
 
+export function resolvePnpmInvocation(args, env = process.env) {
+  const npmExecPath = env.npm_execpath
+  if (typeof npmExecPath === 'string' && /(?:^|[\\/])pnpm(?:\.[cm]?js)?$/i.test(npmExecPath)) {
+    return { command: process.execPath, args: [npmExecPath, ...args] }
+  }
+  return { command: process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', args }
+}
+
+export async function pruneStagingToProdOnly(stagingDirectory, { env = process.env } = {}) {
+  const manifestPath = join(stagingDirectory, 'package.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  const devDeps = manifest?.devDependencies
+  if (!devDeps || typeof devDeps !== 'object' || Object.keys(devDeps).length === 0) {
+    return { pruned: false, removedDevDependencyCount: 0 }
+  }
+
+  const removedDevDependencyCount = Object.keys(devDeps).length
+  const prodManifest = { ...manifest }
+  delete prodManifest.devDependencies
+  await writeFile(manifestPath, `${JSON.stringify(prodManifest, null, 2)}\n`)
+
+  const invocation = resolvePnpmInvocation(
+    [
+      'install',
+      '--lockfile-only',
+      '--offline',
+      '--ignore-scripts',
+      '--config.trustLockfile=true',
+      '--config.minimumReleaseAge=0',
+    ],
+    env,
+  )
+  await execFileAsync(invocation.command, invocation.args, {
+    cwd: stagingDirectory,
+    env: {
+      ...env,
+      ARKME_SKIP_PREPARE_BUILD: 'true',
+    },
+    maxBuffer: 10 * 1024 * 1024,
+  })
+  // Ensure pnpm --lockfile-only never leaves an empty node_modules directory in staging.
+  await rm(join(stagingDirectory, 'node_modules'), { recursive: true, force: true })
+  return { pruned: true, removedDevDependencyCount }
+}
+
 export async function buildWebArtifact({ cwd = process.cwd(), outputDirectory = resolve(cwd, 'dist/web-artifacts') } = {}) {
   const canonicalCwd = resolve(cwd)
   validatePackageManifest(JSON.parse(await readFile(join(canonicalCwd, 'package.json'), 'utf8')))
@@ -290,6 +339,8 @@ export async function buildWebArtifact({ cwd = process.cwd(), outputDirectory = 
         throw new Error(`required web artifact source file is missing: ${item.path}`)
       }
     }
+
+    await pruneStagingToProdOnly(stagingDirectory)
 
     const sourceLib = join(canonicalCwd, 'lib')
     await stat(sourceLib)
