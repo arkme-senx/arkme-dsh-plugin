@@ -1,3 +1,4 @@
+import { useDesktopPresentationSaveError } from './desktop-presentation-preferences.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -42,6 +43,7 @@ type Preferences = Pick<Context, 'locale' | 'theme' | 'on'>
 function CommonPreferences({ preferences }: { preferences: Preferences }) {
   const language = useSyncExternalStore(fn => preferences.locale.subscribe(fn), () => preferences.locale.getSnapshot())
   const timeZone = useArkmeDisplayTimeZone()
+  const saveError = useDesktopPresentationSaveError()
   const timeZones = Intl.supportedValuesOf('timeZone').filter(value => value !== 'Asia/Shanghai')
   const [appearance, setAppearance] = useState(() => preferences.theme.getTheme())
   useEffect(() => {
@@ -50,6 +52,7 @@ function CommonPreferences({ preferences }: { preferences: Preferences }) {
     return () => { stop() }
   }, [preferences])
   return <div className="arkme-settings-common">
+    {saveError && <p role="alert">{tr(saveError)}</p>}
     <label className="arkme-settings-preference"><span>{tr('语言')}</span>
       <select aria-label={tr('语言')} value={language.active} onChange={event => preferences.locale.setLocale(event.target.value)}>
         {language.locales.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}

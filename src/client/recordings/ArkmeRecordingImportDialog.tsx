@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-preferences-and-upload-directory.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { registerImportManifest } from './recording-import-registration.js'
 import { RecordingImportQueue } from '../../recording-import-queue.js'
@@ -1217,7 +1218,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
           return file
         })
       } else if (picker) {
-        const handles = await picker.call(window, { multiple: true, types: [{ description: '录音', accept: { 'audio/*': ['.wav', '.mp3', '.m4a'] } }] })
+        const handles = await picker.call(window, { id: 'arkme-recording-import', startIn: 'music', multiple: true, types: [{ description: '录音', accept: { 'audio/*': ['.wav', '.mp3', '.m4a'] } }] })
         files = handles.map(handle => {
           const file = importFilePlaceholder({ fileName: handle.name, fileSize: 0, lastModified: 0, mimeType: '' })
           sources.set(file, { kind: 'handle', handle })

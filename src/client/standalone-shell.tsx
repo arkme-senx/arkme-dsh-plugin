@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/desktop-preferences-and-upload-directory.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { readDesktopPresentationPreference, saveDesktopPresentationPreference } from './desktop-presentation-preferences.js'
 // PARITY_SPEC: docs/feature-parity/shared-overlay-theme.md
 import arkmeBaseThemeCss from './arkme-base-theme.css?inline'
 import { lazy, Suspense, useEffect, useMemo, useSyncExternalStore, type CSSProperties } from 'react'
@@ -233,7 +235,7 @@ export function createStandalonePreferences(): {
 
   const readStoredLocale = (): string => {
     try {
-      const saved = window.localStorage.getItem(STANDALONE_LOCALE_STORAGE_KEY)
+      const saved = readDesktopPresentationPreference().locale ?? window.localStorage.getItem(STANDALONE_LOCALE_STORAGE_KEY)
       if (saved === 'en' || saved === 'zh-CN') return saved
     } catch { /* ignore */ }
     return navigator.language.toLowerCase().startsWith('en') ? 'en' : 'zh-CN'
@@ -290,12 +292,22 @@ export function createStandalonePreferences(): {
     getLocale: () => localeSnapshot,
     getSnapshot: () => localeSnapshot,
     setLocale: (next: string) => {
-      activeLocale = next === 'en' ? 'en' : 'zh-CN'
+      const selected = next === 'en' ? 'en' : 'zh-CN'
+      if (!saveDesktopPresentationPreference({ locale: selected })) return
+      activeLocale = selected
       localeSnapshot = { active: activeLocale, locales }
       try { window.localStorage.setItem(STANDALONE_LOCALE_STORAGE_KEY, activeLocale) } catch { /* ignore */ }
       for (const listener of localeListeners) listener()
     },
   }
+
+  const onLocaleStorage = (event: StorageEvent) => {
+    if (event.key !== STANDALONE_LOCALE_STORAGE_KEY && event.key !== null) return
+    activeLocale = readStoredLocale()
+    localeSnapshot = { active: activeLocale, locales }
+    for (const listener of localeListeners) listener()
+  }
+  window.addEventListener?.('storage', onLocaleStorage)
 
   const themePort = {
     getTheme: () => themeSnapshot,
@@ -319,7 +331,10 @@ export function createStandalonePreferences(): {
   return {
     preferences,
     localePort,
-    dispose: () => { media?.removeEventListener?.('change', onMediaChange) },
+    dispose: () => {
+      media?.removeEventListener?.('change', onMediaChange)
+      window.removeEventListener?.('storage', onLocaleStorage)
+    },
   }
 }
 

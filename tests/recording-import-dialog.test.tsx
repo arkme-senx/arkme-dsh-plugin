@@ -2166,6 +2166,7 @@ describe('recording import dialog behavior', () => {
     expect(preventDefault).toHaveBeenCalledOnce()
     await act(async () => { trigger.props.onClick({ type: 'click', isTrusted: true, detail: 1 }); await tick() })
     expect(choose).toHaveBeenCalledOnce()
+    expect(choose).toHaveBeenCalledWith(expect.objectContaining({ id: 'arkme-recording-import', startIn: 'music', multiple: true }))
     expect(renderer.root.findAllByProps({ 'data-arkme-recording-picker-toast': true })).toHaveLength(0)
     expect(mocks.uploadArkmeRecording).not.toHaveBeenCalled()
   })
