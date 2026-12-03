@@ -237,3 +237,23 @@ describe('Pure Web mode client hardening', () => {
     }
   })
 })
+
+it('uses durable desktop preferences after a fresh renderer origin and refuses failed language saves', () => {
+  localStorage.clear()
+  let saved = { locale: 'en' as 'en' | 'zh-CN', displayTimeZone: 'Asia/Shanghai' }
+  const set = vi.fn((patch: Partial<typeof saved>) => { saved = { ...saved, ...patch }; return { ok: true, value: saved } })
+  Object.assign(window, { arkmeDesktop: { presentationPreferences: { version: 1, current: saved, set } } })
+  const first = createStandalonePreferences()
+  expect(first.localePort.getSnapshot().active).toBe('en')
+  first.localePort.setLocale('zh-CN')
+  expect(saved.locale).toBe('zh-CN')
+  first.dispose(); localStorage.clear()
+  Object.assign(window, { arkmeDesktop: { presentationPreferences: { version: 1, current: saved, set } } })
+  const restarted = createStandalonePreferences()
+  expect(restarted.localePort.getSnapshot().active).toBe('zh-CN')
+  set.mockReturnValueOnce({ ok: false } as ReturnType<typeof set>)
+  restarted.localePort.setLocale('en')
+  expect(restarted.localePort.getSnapshot().active).toBe('zh-CN')
+  expect(localStorage.getItem('dsh:locale')).toBeNull()
+  restarted.dispose(); delete (window as unknown as { arkmeDesktop?: unknown }).arkmeDesktop
+})

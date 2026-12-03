@@ -1,5 +1,6 @@
 /** Application copy only. User-authored text is never looked up in this table. */
 export const arkmeEnglish: Record<string, string> = Object.fromEntries(`
+本机设置保存失败，请重新选择后重试|Could not save your settings on this computer. Select the option again to retry.
 最近授权于 {time}|Last authorized {time}
 {name}（本机）|{name} (Local)
 {name} 中已存在自定义或非当前账号/环境的 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。|A custom jotmo MCP entry (or one from another account/environment) already exists in {name} and was kept untouched. Review or update it manually.
