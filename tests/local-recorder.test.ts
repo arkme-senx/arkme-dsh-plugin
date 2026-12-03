@@ -152,6 +152,18 @@ describe('account-owned local device workflow', () => {
     const finish = async () => { await vi.waitFor(async () => expect((await owner.snapshot()).devices[0]?.job?.state).toBe('completed')) }
     return { owner, firmware, accept, finish, setUser: (value: number) => { userId = value }, disconnect: () => { connected = false } }
   }
+  it('imports synchronized recorder audio with a future device timestamp', async () => {
+    const test = await setup()
+    try {
+      const device = (await test.owner.discover(signal())).devices[0]!
+      await test.owner.sync(device.id); await test.finish()
+      const recording = (await test.owner.snapshot()).devices[0]!.recordings[0]!
+      const startAtMillis = Date.now() + 16 * 60 * 60 * 1000
+      await test.owner.importAudio(device.id, recording.id, startAtMillis, 'self')
+      expect(test.accept.mock.calls[0]![1]).toMatchObject({ startAtMillis })
+    } finally { test.owner.dispose() }
+  })
+
   it('discovers, synchronizes, plays offline, exports exact WAV and admits an idempotent import', async () => {
     const test = await setup()
     try {

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { randomUUID, createHash } from 'node:crypto'
 import { copyFile, mkdir, open, readFile, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -323,7 +324,7 @@ export class LocalRecorderOwner {
   private async admitAudio(id: string, recordingId: string, startAtMillis: number, ownership: string) {
     const account = await this.account(), row = await this.load(account, id)
     if (!row.device.recordings.find(item => item.id === recordingId)?.complete) throw fail('录音尚未结束，请完成同步后再导入')
-    if (!Number.isSafeInteger(startAtMillis) || startAtMillis <= 0 || startAtMillis > Date.now()
+    if (!Number.isSafeInteger(startAtMillis) || startAtMillis <= 0
       || !['self', 'other'].includes(ownership)) throw fail('请核对真实录音时间及归属', 400)
     const prepared = await this.prepare(id, recordingId)
     const audio = await this.resolveAudio(prepared.ref)

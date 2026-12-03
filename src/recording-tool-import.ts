@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { recordingStrategy } from './recording-strategy-contract.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
@@ -24,7 +25,7 @@ export async function importStagedRecording(
 ): Promise<PublicRecordingImportJob> {
   signal?.throwIfAborted()
   if (!Number.isSafeInteger(input.startAtMillis)
-    || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis) || input.startAtMillis > Date.now()) {
+    || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis)) {
     throw new ArkmePluginError('recording-import-start-invalid', '录音开始时间无效', false)
   }
   if (input.ownership !== 'self' && input.ownership !== 'other') {
@@ -107,7 +108,7 @@ export async function importStagedRecordingBatch(
   for (const input of inputs) {
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(input.startAtMillis) || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis)
-      || input.startAtMillis > Date.now() || !['self', 'other'].includes(input.ownership)) {
+      || !['self', 'other'].includes(input.ownership)) {
       throw new ArkmePluginError('recording-import-input-invalid', '请提供真实录音开始时间和有效归属', false)
     }
     const strategy = recordingStrategy(input.strategy)

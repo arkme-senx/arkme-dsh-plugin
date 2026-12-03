@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { recordingStrategy } from './recording-strategy-contract.js'
 import { MAX_RECORDING_IMPORT_BYTES, RecordingImportContractError, sameRecordingImportIdentity,
   type RecordingImportIdentity, type RecordingDirectoryCandidate, type RecordingDirectorySnapshot,
@@ -69,7 +70,7 @@ export function recordingDirectoryStartTime(fileName: string): number | undefine
   return date.getTime()
 }
 function validStart(value: number | undefined): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= Date.now()
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 function validateInput(input: RecordingDirectoryInput): Map<string, number> {
   if (typeof input.directoryPath !== 'string' || input.directoryPath.trim() === ''
@@ -138,7 +139,6 @@ function matchesUploadedRecording(
     && matches.length === 1 && matches[0]!.hasFinishedUpload
     && matches[0]!.startAtMillis === file.startAtMillis && matches[0]!.fileSize === file.fileSize
     && matches[0]!.durationMillis === file.durationMillis && matches[0]!.belongUserId === file.belongUserId
-    && file.startAtMillis + file.durationMillis <= Date.now()
 }
 
 async function previewFile(
@@ -268,9 +268,6 @@ export async function importRecordingDirectory(
           } else if (existingNames.has(key)) {
             const probe = await source.inspect(sourceHandle, metadata)
             await assertAccount(owner, prepared.expectedUserId, signal)
-            if (file.startAtMillis + probe.durationMillis > Date.now()) {
-              throw new RecordingImportContractError('recording-import-end-invalid', '录音结束时间不能晚于当前时间')
-            }
             const uploaded = matchesUploadedRecording(snapshot, {
               ...metadata, durationMillis: probe.durationMillis,
             })
