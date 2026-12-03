@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v37
+# 跨端功能契约与避坑索引 v38
 
-> 最新编辑时间：2026-12-03 06:22 (UTC-08:00)
+> 最新编辑时间：2026-12-03 10:26 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| 桌面语言、时区与录音上传目录持久保存 | 本地设置实测通过，原生目录定位待实测 | v1 | [desktop-preferences-and-upload-directory.md](./desktop-preferences-and-upload-directory.md) | 通用设置 owner、preload、原生录音 picker | 2026-12-03 10:26 |
 | 录音导入时间（取消当前时间上限） | 自测通过，待合入 dev | v1 | [recording-import-time.md](./recording-import-time.md) | `ArkmeRecordingImportDialog.tsx`, `recording-service.ts`, `recording-directory-import.ts`, `recording-tool-import.ts`, `sdk/index.ts`, `local-recorder/owner.ts` | 2026-12-03 06:22 |
 | 全局唯一实体中枢与消息详情页行内虚线（Canonical Entity Hub Phase 3.1） | 🟠 自测与三轮交叉评审通过，待合入 `dev`（`feat/c20261201-entity-p3-inline-highlights`） | v1 | [canonical-entity-hub.md](./canonical-entity-hub.md) | `src/explore-contract.ts`, `src/services/explore-service.ts`, `src/client/entity-highlight-matcher.ts`, `src/client/ArkmeRichText.tsx`, `src/client/RecordEntityPopover.tsx`, `src/client/ArkmeNoteDetails.tsx`, `src/client/explore/ExploreSurface.tsx` | 2026-12-01 22:21 |
 | 桌面端 Arko 统一市集（已上架/我的作品 5 分类、AI 音乐轻播放、4 类上架回流、免 DSH 入口与老 DSH 插件强隔离） | 🧪 v3.0.95 已发版；阶段 2.1 免 DSH 入口优化开发中 | v3 | [unified-market-desktop.md](./unified-market-desktop.md) | `src/music-work-contract.ts`, `src/services/music-work-service.ts`, `src/extensions/cloud-market-client.ts`, `src/standalone-core.ts`, `src/client/unified-market-model.ts`, `src/client/ArkmeUnifiedMarketPage.tsx`, `src/client/ArkmeUnifiedMarketCards.tsx`, `src/client/ArkmeUnifiedMarketMusicBar.tsx`, `src/client/ArkmeMarketplace.tsx` | 2026-12-01 21:23 |
