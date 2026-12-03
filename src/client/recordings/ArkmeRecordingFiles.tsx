@@ -15,7 +15,7 @@ import { arkmeTheme as theme } from '../arkme-theme.js'
 import { withArkmeReadDeadline } from '../read-deadline.js'
 import type { PublicRecordingImportCurrentSnapshot, PublicRecordingImportHistoryPage } from '../../recording-import-shared.js'
 import { recordingAudioDurationLabel } from './recording-audio-duration.js'
-import { recordingImportEndTimeError, recordingImportLocalInputValue } from './ArkmeRecordingImportDialog.js'
+import { recordingImportStartTimeError, recordingImportLocalInputValue } from './ArkmeRecordingImportDialog.js'
 import { recordingFileDisplayEnd, recordingFileExpectedBytes, mergeRecordingFiles, recordingFileDayBounds, recordingFileKey, recordingFileMatchesDay, recordingFileStatusLabel, recordingTaskStatusLabel, type RecordingFile } from './recording-day-files.js'
 
 export interface RecordingFilesCount {
@@ -256,7 +256,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     const { file, kind } = action
     const startAtMillis = parseArkmeLocalDateTime(start)
     if (kind === 'start') {
-      const error = recordingImportEndTimeError(startAtMillis, Math.max(0, file.endAtMillis - file.startAtMillis))
+      const error = recordingImportStartTimeError(startAtMillis)
       if (error) { setMutationError(tr(error)); return }
     }
     const controller = new AbortController(); mutation.current = controller

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { registerImportManifest } from './recording-import-registration.js'
 import { RecordingImportQueue } from '../../recording-import-queue.js'
 import { recordingCalendarDate, recordingCivilKey, useArkmeDisplayTimeZone } from '../display-time-zone.js'
@@ -246,10 +247,10 @@ export function recordingImportStartFromFileName(fileName: string, fallbackStart
   return parsedDate.getTime()
 }
 
-export function recordingImportEndTimeError(startAtMillis: number, durationMillis: number, nowMillis = Date.now()): string {
+export function recordingImportStartTimeError(startAtMillis: number): string {
   if (!Number.isSafeInteger(startAtMillis)) return '录音开始时间无效'
-  if (!isRecordingInstantOnOrAfterUnixEpoch(startAtMillis)) return '仅支持1970年至今的日期'
-  return startAtMillis + durationMillis > nowMillis ? '录音结束时间不能晚于当前时间' : ''
+  if (!isRecordingInstantOnOrAfterUnixEpoch(startAtMillis)) return '仅支持1970年及以后的日期'
+  return ''
 }
 
 export function hasRecordingImportCalendarChange(previous: readonly RecordingImportSnapshot[], next: readonly RecordingImportSnapshot[]): boolean {
@@ -1341,7 +1342,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     const inspected = await Promise.all(remaining.map(async row => {
       const selection = await prepareFile(row)
       const start = parseArkmeLocalDateTime(row.startAt)
-      const validationError = selection.ok ? recordingImportEndTimeError(start, selection.durationMillis ?? 0) : selection.message
+      const validationError = selection.ok ? recordingImportStartTimeError(start) : selection.message
       if (!controller.signal.aborted && validationError !== '') updateRow(row.id, { error: validationError })
       return { row: { ...row, selection }, start, error: validationError }
     }))
@@ -1712,7 +1713,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     if (sessionRef === undefined) return
     const key = sessionRef
     const startAtMillis = parseArkmeLocalDateTime(value)
-    const validationError = recordingImportEndTimeError(startAtMillis, Math.max(0, task.endAtMillis - task.startAtMillis))
+    const validationError = recordingImportStartTimeError(startAtMillis)
     if (validationError !== '') { setError(validationError); return }
     void mutateOwner({
       kind: 'start',
@@ -1922,7 +1923,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
             <span style={styles.cellCenter}>{tr("录音时长")}</span><span style={styles.cellCenter}>{tr("文件大小")}</span><span style={styles.cellCenter} title={tr("我的数据写入时间轴，他人仅保存")}>{tr("数据归属")}</span><span style={styles.cellCenter}>{tr("上传状态")}</span><span style={styles.cellCenter} title={tr("包含排队等待，不代表网络传输耗时")}>{tr("处理耗时")}</span><span />
           </div><div role="rowgroup" aria-label={tr("录音文件列表")}>{rows.map(row => {
             const start = parseArkmeLocalDateTime(row.startAt); const duration = row.selection?.ok === true ? row.selection.durationMillis ?? 0 : 0
-            const timeError = row.selection?.ok === true ? recordingImportEndTimeError(start, duration) : ''
+            const timeError = row.selection?.ok === true ? recordingImportStartTimeError(start) : ''
             const rowLocked = pending || row.submitting || row.batch !== undefined
             const rowError = row.error || (row.selection?.ok === false ? row.selection.message : '')
             const uploadActive = row.submitting && (row.uploadStartedAtMillis ?? 0) > 0

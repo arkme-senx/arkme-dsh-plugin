@@ -114,6 +114,29 @@ describe('recording import dialog behavior', () => {
     })
   }
 
+  it.each(['2026-12-03T09:50:21', '2026-12-03T23:59:59'])(
+    'imports and retries %s even when its start or end is ahead of the system clock', async value => {
+      vi.spyOn(Date, 'now').mockReturnValue(new Date('2026-12-03T06:00:00').getTime())
+      const journal = memoryJournal(); await remount(journal)
+      const name = '20261203095021.WAV'
+      await choose([new File(['audio'], name)])
+      await act(async () => {
+        renderer.root.findByProps({ label: `${name}录音开始时间` }).props.onValueChange(value)
+        await tick()
+      })
+      expect(renderedText(renderer.root)).not.toContain('录音结束时间不能晚于当前时间')
+      mocks.uploadArkmeRecording.mockRejectedValueOnce(new Error('录音结束时间不能晚于当前时间'))
+      await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
+      expect(mocks.uploadArkmeRecording).toHaveBeenCalledOnce()
+      await act(async () => {
+        renderer.root.findByProps({ 'aria-label': `重试 ${name}` }).props.onClick(); await tick()
+      })
+      expect(mocks.uploadArkmeRecording).toHaveBeenCalledTimes(2)
+      expect(mocks.uploadArkmeRecording.mock.calls[1]![2]).toBe(new Date(value).getTime())
+      expect(renderedText(renderer.root)).not.toContain('录音结束时间不能晚于当前时间')
+    },
+  )
+
   it('shows total duration or a dash without exposing internal confirmation states', async () => {
     const partial = { ...parseRecordingDelivery(deliveryFixture.awaiting_end)!, audioDurationMs: 65000 }
     const deliveries = [partial, { ...partial, durationFinal: true },
