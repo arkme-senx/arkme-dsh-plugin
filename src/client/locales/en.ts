@@ -707,6 +707,7 @@ Agent · 内容由 AI 生成，仅供参考|Agent · AI-generated content; verif
 模型选择|Models
 上一次发送结果尚未确认，请先用原请求标识完成对账。|The previous request is unconfirmed. Check its status before retrying.
 重试确认|Check again
+放弃本次发送|Discard pending send
 正在加载更早内容…|Loading earlier content…
 暂无对话记录|No conversations yet
 思考内容|Reasoning

@@ -446,6 +446,19 @@ function safeFailureMessage(error: unknown): string {
   return 'Arkme请求失败'
 }
 
+const ARKO_TURN_DEFINITIVE_REJECTION_CODES = new Set([
+  'arkme-code-1001',
+  'arkme-code-1101',
+  'arkme-code-1102',
+  'arkme-code-1106',
+  'arkme-code-1107',
+  'arkme-code-1108',
+  'arkme-code-1202',
+  'arkme-code-1206',
+  'arkme-code-1207',
+  'arkme-code-1208',
+])
+
 export class ArkoService {
   private readonly historyCodec: EncryptedReferenceCodec
   private readonly generated: GeneratedArtifacts
@@ -1122,7 +1135,7 @@ export class ArkoService {
       signal,
     ).catch(async error => {
       if (!(error instanceof ArkmePluginError)
-        || !['arkme-code-1108', 'arkme-code-1202', 'arkme-code-1206', 'arkme-code-1207'].includes(error.code)) throw error
+        || !ARKO_TURN_DEFINITIVE_REJECTION_CODES.has(error.code)) throw error
       // These intake errors prove the turn was never accepted. Release its
       // frozen request so that the user can change the model or attachments.
       await this.runtime.stateStore.acknowledgeArkoTurn(stored.turn.userId, stored.turn.clientTurnUid).catch(() => undefined)

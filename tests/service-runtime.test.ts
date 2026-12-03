@@ -351,6 +351,26 @@ describe('registered owner read recovery', () => {
     expect(fetcher).toHaveBeenCalledOnce()
     runtime.dispose()
   })
+  it.each([1000, 1001, 1101, 1102, 1106, 1107, 1108, 1202, 1206, 1207, 1208, 1301])(
+    'marks deterministic intelligent rejection code %s as non-retryable',
+    async code => {
+      const fetcher = vi.fn(() => new Response(JSON.stringify({ code, message: '参数错误' })))
+      const runtime = runtimeFixture(fetcher)
+      await expect(runtime.authenticatedIntelligentPost('/api/v1/qa/new-msg-v3', {}, session))
+        .rejects.toMatchObject({ code: `arkme-code-${code}`, retryable: false })
+      runtime.dispose()
+    },
+  )
+  it.each([500, 1002, 1105, 1203, 1205])(
+    'keeps transient intelligent failure code %s retryable',
+    async code => {
+      const fetcher = vi.fn(() => new Response(JSON.stringify({ code, message: '请稍后重试' })))
+      const runtime = runtimeFixture(fetcher)
+      await expect(runtime.authenticatedIntelligentPost('/api/v1/qa/new-msg-v3', {}, session))
+        .rejects.toMatchObject({ code: `arkme-code-${code}`, retryable: true })
+      runtime.dispose()
+    },
+  )
 })
 
 describe('ServiceRuntime', () => {
