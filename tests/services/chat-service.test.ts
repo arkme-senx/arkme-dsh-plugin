@@ -1699,7 +1699,7 @@ describe('ChatService', () => {
 
     expect(item).toMatchObject({
       contentBlocks: [],
-      conversationPreview: '[文件]说明[jm_emoji:heart_eyes]',
+      conversationPreview: '[文件] 说明[jm_emoji:heart_eyes]',
     })
   })
 

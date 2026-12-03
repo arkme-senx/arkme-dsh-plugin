@@ -1,4 +1,9 @@
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { formatArkmeDate, formatArkmeTime } from './display-time-zone.js'
+import type { RecordEntitiesPayload, RecordEntityMentionItem } from '../explore-contract.js'
+import { arkmeUi } from './ui-controller.js'
+import { matchRecordEntitySpans, readShowCandidateEntityUnderlines, removeEntityFromRecordPayload, subscribeShowCandidateEntityUnderlines, updateEntityInRecordPayload } from './entity-highlight-matcher.js'
+import { RecordEntityPopover, RecordEntityStrip } from './RecordEntityPopover.js'
 import {useGroupTeamMentions} from './use-group-team-mentions.js'
 import { WorldPublicationBadge, WorldPublicationActions } from './WorldPublicationControls.js'
 import { arkoInteractionJump } from './arko-interaction-jump.js'
@@ -1123,6 +1128,30 @@ export function ArkmeTimelineDetailDrawer({
     : item.aiPolish?.state === 'polished' && item.aiPolish.polishedText !== undefined ? item.aiPolish.polishedText : item.textContent
   const canToggle = item.aiPolish?.state === 'polished' && item.aiPolish.originalText !== undefined && item.aiPolish.polishedText !== undefined
   const personalSource = sourceKind === 'send_to_self' || sourceKind === 'topic' || sourceKind === 'default_category'
+  const showCandidateEntities = useSyncExternalStore(subscribeShowCandidateEntityUnderlines, readShowCandidateEntityUnderlines, () => false)
+  const [recordEntities, setRecordEntities] = useState<RecordEntitiesPayload | undefined>(undefined)
+  const [selectedEntityMention, setSelectedEntityMention] = useState<RecordEntityMentionItem | undefined>(undefined)
+  const entityHighlightsEligible = !conversationDetail && personalSource && item.isMe && quickNoteDetailsSupported && item.status === 1 && item.itemUid.trim() !== ''
+  useEffect(() => {
+    setRecordEntities(undefined)
+    setSelectedEntityMention(undefined)
+    if (!entityHighlightsEligible) return
+    const controller = new AbortController()
+    void callArkme<RecordEntitiesPayload>('explore.record-entities', { recordUid: item.itemUid }, controller.signal)
+      .then(result => {
+        if (!controller.signal.aborted && result !== null && typeof result === 'object'
+          && Array.isArray(result.mentions) && Array.isArray(result.entities)) {
+          setRecordEntities(result)
+        }
+      })
+      .catch(() => { /* entity highlights are non-blocking */ })
+    return () => { controller.abort() }
+  }, [entityHighlightsEligible, item.itemUid, item.recordVersion, item.version])
+  const verifiedEntitySpans = useMemo(() => (
+    entityHighlightsEligible && recordEntities !== undefined
+      ? matchRecordEntitySpans(textContent, recordEntities.textSha256, recordEntities.mentions, showCandidateEntities)
+      : []
+  ), [entityHighlightsEligible, recordEntities, showCandidateEntities, textContent])
   const publicationTarget = item.isMe && quickNoteDetailsSupported && (personalSource || sourceKind === 'private_chat' || sourceKind === 'group_chat') && normalizedSourceRef && messageActionRef ? { source: { sourceRef: normalizedSourceRef, messageActionRef, itemUid: item.itemUid } } : undefined
   const privateOwnCurrentName = sourceKind === 'private_chat' && item.isMe && item.senderKind !== 'bot'
     && currentSelfProfile !== undefined
@@ -1246,8 +1275,14 @@ export function ArkmeTimelineDetailDrawer({
         {...(onMessageCopyLinkOpen === undefined ? {} : { onMessageCopyLinkOpen })}
         onMentionClick={openMentionMemberProfile}
         isMentionClickable={mentionOpensMemberProfile}
+        {...(verifiedEntitySpans.length > 0 ? { entitySpans: verifiedEntitySpans, onEntityMentionClick: setSelectedEntityMention } : {})}
       />}
     </div>
+    {entityHighlightsEligible && recordEntities !== undefined && <RecordEntityStrip
+      payload={recordEntities}
+      includeCandidates={showCandidateEntities}
+      onSelect={setSelectedEntityMention}
+    />}
     {showTopicBadge && <button data-arkme-feedback="neutral" data-arkme-detail-self-topic type="button"
       style={{ ...arkmeDetailSourceBadgeStyle, cursor: canOpenTopic ? 'pointer' : 'default' }}
       aria-label={tr("来源：{v0}", { v0: topicTitle })} disabled={!canOpenTopic}
@@ -1300,6 +1335,23 @@ export function ArkmeTimelineDetailDrawer({
       busy={false}
       onClose={() => { setMemberProfile(undefined) }}
       onSend={openPrivateFromProfile}
+    />}
+    {selectedEntityMention !== undefined && <RecordEntityPopover
+      mention={selectedEntityMention}
+      onClose={() => { setSelectedEntityMention(undefined) }}
+      onOpenDetail={exploreItem => {
+        setSelectedEntityMention(undefined)
+        closeDrawer()
+        arkmeUi.showExploreEntity(exploreItem)
+      }}
+      onUpdated={(entityKey, patch) => {
+        setRecordEntities(prev => prev === undefined ? prev : updateEntityInRecordPayload(prev, entityKey, patch))
+        onToast?.(tr('已保存实体修改'))
+      }}
+      onBlocked={entityKey => {
+        setRecordEntities(prev => prev === undefined ? prev : removeEntityFromRecordPayload(prev, entityKey))
+        onToast?.(tr('已移除并拉黑该词，后续不再识别为实体'))
+      }}
     />}
     </>}
   </ArkmeDetailShell>

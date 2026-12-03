@@ -61,6 +61,12 @@ import {
   type ArkmeArkoPendingTurn,
 } from './arko-pending-turn-store.js'
 import { arkoPresentationName, arkmeArkoProfileStore } from './arko-profile-store.js'
+import {
+  combineMediaPreviewPrefix,
+  formatArkoWorkroomReportPreview,
+  formatContentBlocksMediaMarker,
+  normalizePreviewDisplayText,
+} from '../message-preview.js'
 import { arkmeArkoConversationPreviewStore } from './arko-conversation-preview-store.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme } from './arkme-theme.js'
@@ -954,12 +960,17 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (profileUserId === undefined) return
     arkmeArkoConversationPreviewStore.setLatestFromSurface(profileUserId, messages
       .filter(message => message.role !== 'divider' && (!lifecycle.has(`${message.sessionId}:${message.messageId}`) || lifecycle.get(`${message.sessionId}:${message.messageId}`)?.state === 'active'))
-      .map(message => ({
-        key: message.id,
-        text: message.text.trim() || (message.contentBlocks?.length ? '[图片]' : ''),
-        ...(message.messageId === undefined ? {} : { messageId: message.messageId }),
-        ...(message.createdAtMillis === undefined ? {} : { createdAtMillis: message.createdAtMillis }),
-      })))
+      .map(message => {
+        const reportPreview = formatArkoWorkroomReportPreview(message.workroomReport)
+        const bodyText = normalizePreviewDisplayText(message.text, { isMarkdown: true, maxLength: 300 })
+        const mediaMarker = formatContentBlocksMediaMarker(message.contentBlocks)
+        return {
+          key: message.id,
+          text: reportPreview ?? combineMediaPreviewPrefix(mediaMarker, bodyText),
+          ...(message.messageId === undefined ? {} : { messageId: message.messageId }),
+          ...(message.createdAtMillis === undefined ? {} : { createdAtMillis: message.createdAtMillis }),
+        }
+      }))
   }, [messages, profileUserId, lifecycle])
 
   useEffect(() => {
@@ -1965,8 +1976,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (!anchor || loading) return
     if (visibleMessages.length === 0 && historyError === '') return
     const { revision, origin } = anchor
-    arkmeUi.consumeArkoOriginAnchor(revision)
     if (origin.surface !== 'arko_main') return
+    arkmeUi.consumeArkoOriginAnchor(revision)
     arkmeUi.setArkoHomeExecutionMode('cloud')
     setDestination('cloud')
     setExpandedFullInHome(true)

@@ -57,6 +57,7 @@ import type {
   ArkmeSourceDirectory, ArkmeSourceItem, ArkmeSourceList,
   ArkmeSourceDirectoryPinResult,
 } from '../types.js'
+import { compactVisiblePreviewText, isArkmeMutedPreviewText } from '../message-preview.js'
 import { arkmeBadgeUnreadCount } from '../chat-attention.js'
 import type { ArkmeDirectoryEntryOwnerProps, ArkmeDirectoryRowProps } from './slots-contract.js'
 import { callArkme } from './api.js'
@@ -717,10 +718,10 @@ export function arkmeRootChatPreview(source: ArkmeSourceItem): string {
 }
 
 export function arkmeRootChatPreviewParts(source: ArkmeSourceItem): { mentionPrefix: string; preview: string } {
-  const preview = (source.latestPreview ?? '')
-    .replace(/\s+/g, ' ').trim()
+  if (source.privacyLocked === true) return { mentionPrefix: '', preview: '' }
+  const preview = compactVisiblePreviewText(source.latestPreview ?? '')
     || (isArkmeOfficialAuthor(source) ? OFFICIAL_AUTHOR_PREVIEW : '')
-  const mentionPrefix = source.kind === 'group_chat' && source.hasUnreadMention === true && preview !== ''
+  const mentionPrefix = source.kind === 'group_chat' && source.hasUnreadMention === true && preview !== '' && preview !== '已隐藏'
     ? '[有人@我] '
     : ''
   return { mentionPrefix, preview }
@@ -758,7 +759,7 @@ export function ArkmeRootChatPreview({ source, disabled = false }: { source: Ark
   }, [showingInteraction, contactKey, interaction?.interactionRef])
   // Reactions are an independent reminder, never a replacement for the latest message.
   return <>
-    {draftPreview !== undefined ? <ArkmeDraftPreviewText preview={draftPreview} /> : <span style={styles.preview}>
+    {draftPreview !== undefined ? <ArkmeDraftPreviewText preview={draftPreview} /> : <span style={styles.preview} data-arkme-preview-muted={isArkmeMutedPreviewText(preview) ? 'true' : undefined}>
     {mentionPrefix !== '' && <span style={styles.mentionPreviewPrefix}>{mentionPrefix}</span>}
     <ArkmeRichText text={preview} presentation="preview" emojiSize={20} />
     </span>}

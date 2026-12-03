@@ -102,4 +102,62 @@ describe('web artifact build', () => {
     await expect(createWebArchive({ stagingDirectory: withSymlink, outputDirectory: out }))
       .rejects.toThrow('web artifact must not contain a symbolic link: link.json')
   })
+
+  it('prunes devDependencies from staged package.json and pnpm-lock.yaml without modifying source files', async () => {
+    const project = await makeTempDir('arkme-web-prune-src-')
+    const out = await makeTempDir('arkme-web-prune-out-')
+    const extract = await makeTempDir('arkme-web-prune-extract-')
+
+    await mkdir(join(project, 'lib'), { recursive: true })
+    const originalManifest = {
+      name: '@senguoyun/dsh-arkme',
+      version: '3.0.99',
+      type: 'module',
+      dependencies: {},
+      devDependencies: {
+        '@rolldown/binding-fake': '1.0.0',
+      },
+    }
+    const originalLockfile = [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    devDependencies:',
+      '      \'@rolldown/binding-fake\':',
+      '        specifier: 1.0.0',
+      '        version: 1.0.0',
+      'packages:',
+      '  \'@rolldown/binding-fake@1.0.0\':',
+      '    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}',
+      'snapshots:',
+      '  \'@rolldown/binding-fake@1.0.0\': {}',
+      '',
+    ].join('\n')
+
+    await writeFile(join(project, 'package.json'), `${JSON.stringify(originalManifest, null, 2)}\n`)
+    await writeFile(join(project, 'pnpm-lock.yaml'), originalLockfile)
+    await writeFile(join(project, 'pnpm-workspace.yaml'), 'packages:\n  - .\n')
+    await writeFile(join(project, 'cordis.patch.yml'), 'plugins: {}\n')
+    await writeFile(join(project, 'lib/standalone-core.js'), 'export function startArkmeStandaloneCore() {}\n')
+    await writeFile(join(project, 'lib/standalone-shell.js'), 'console.log("shell")\n')
+
+    const result = await buildWebArtifact({ cwd: project, outputDirectory: out })
+
+    // Source files in repository root must remain untouched.
+    const sourceManifestAfter = JSON.parse(await readFile(join(project, 'package.json'), 'utf8'))
+    expect(sourceManifestAfter.devDependencies).toEqual(originalManifest.devDependencies)
+    expect(await readFile(join(project, 'pnpm-lock.yaml'), 'utf8')).toBe(originalLockfile)
+
+    // Archived package.json and pnpm-lock.yaml must contain no devDependencies or rolldown entries.
+    await execFileAsync('tar', ['-xzf', result.artifactPath, '-C', extract])
+    const archivedManifest = JSON.parse(await readFile(join(extract, 'package.json'), 'utf8'))
+    expect(archivedManifest.name).toBe('@senguoyun/dsh-arkme')
+    expect(archivedManifest.version).toBe('3.0.99')
+    expect(archivedManifest.dependencies).toEqual({})
+    expect(archivedManifest.devDependencies).toBeUndefined()
+
+    const archivedLockfile = await readFile(join(extract, 'pnpm-lock.yaml'), 'utf8')
+    expect(archivedLockfile).not.toContain('@rolldown/binding-fake')
+    expect(archivedLockfile).not.toContain('devDependencies')
+  })
 })

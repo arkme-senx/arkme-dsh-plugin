@@ -46,7 +46,8 @@ import {
 } from './ArkmeFileViewer.js'
 import { arkmeCanInlineLocalFile, arkmeVisibleUploadFraction } from '../file-transfer-contract.js'
 import { createArkmeSdk } from '../sdk/index.js'
-import { ArkmeRichText, type ArkmeMentionClickHandler, type ArkmeMentionClickPredicate } from './ArkmeRichText.js'
+import { ArkmeRichText, type ArkmeEntityMentionClickHandler, type ArkmeMentionClickHandler, type ArkmeMentionClickPredicate } from './ArkmeRichText.js'
+import type { VerifiedRecordEntitySpan } from './entity-highlight-matcher.js'
 import { useReadMentionMembers } from './mention-read-status.js'
 import { arkmeEmojiPlainText } from './arkme-emoji.js'
 import type { ArkmeLinkLabelMode, ArkmeLinkRenderer } from './ArkmeLinkText.js'
@@ -215,6 +216,8 @@ function ArkmeMessageRichText({
   onMessageCopyLinkOpen,
   onMentionClick,
   isMentionClickable,
+  entitySpans,
+  onEntityMentionClick,
 }: {
   text: string
   textFormat?: 'plain' | 'markdown'
@@ -227,6 +230,8 @@ function ArkmeMessageRichText({
   onMessageCopyLinkOpen?: (sid: string) => void
   onMentionClick?: ArkmeMentionClickHandler
   isMentionClickable?: ArkmeMentionClickPredicate
+  entitySpans?: readonly VerifiedRecordEntitySpan[]
+  onEntityMentionClick?: ArkmeEntityMentionClickHandler
 }) {
   const renderLink: ArkmeLinkRenderer = link => {
     const target = linkLabelMode === 'resolved' ? parseShareLink(link.href) : undefined
@@ -260,6 +265,8 @@ function ArkmeMessageRichText({
     renderLink={renderLink}
     {...(onMentionClick === undefined ? {} : { onMentionClick })}
     {...(isMentionClickable === undefined ? {} : { isMentionClickable })}
+    {...(entitySpans === undefined ? {} : { entitySpans })}
+    {...(onEntityMentionClick === undefined ? {} : { onEntityMentionClick })}
   />
 }
 
@@ -417,6 +424,8 @@ function LongText({
   onMessageCopyLinkOpen,
   onMentionClick,
   isMentionClickable,
+  entitySpans,
+  onEntityMentionClick,
 }: {
   text: string
   textFormat?: 'plain' | 'markdown'
@@ -430,6 +439,8 @@ function LongText({
   onMessageCopyLinkOpen?: (sid: string) => void
   onMentionClick?: ArkmeMentionClickHandler
   isMentionClickable?: ArkmeMentionClickPredicate
+  entitySpans?: readonly VerifiedRecordEntitySpan[]
+  onEntityMentionClick?: ArkmeEntityMentionClickHandler
 }) {
   useArkmeLocale()
   const markdown = textFormat === 'markdown'
@@ -460,6 +471,8 @@ function LongText({
     {...(onMessageCopyLinkOpen === undefined ? {} : { onMessageCopyLinkOpen })}
     {...(onMentionClick === undefined ? {} : { onMentionClick })}
     {...(isMentionClickable === undefined ? {} : { isMentionClickable })}
+    {...(entitySpans === undefined ? {} : { entitySpans })}
+    {...(onEntityMentionClick === undefined ? {} : { onEntityMentionClick })}
   />
   if (!markdown && !collapsible) return <p data-arkme-quote-prose data-arkme-plain-text style={{ ...styles.text, ...(expanded ? { width: '100%', lineHeight: 1.7 } : {}) }}>{content}</p>
   return <div data-arkme-quote-prose style={styles.textFrame} data-arkme-message-text-flow={markdown ? 'true' : undefined} {...(collapsible ? { 'data-arkme-text-collapsible': 'true' } : {})}>
@@ -1383,7 +1396,7 @@ export function arkmeRelatedRecordingItemFromSharedRecording(item: ArkmeTimeline
     : arkmeRelatedRecordingItemFromSharedRecordingPreview(item.sharedRecording, item)
 }
 
-export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, selectionTarget }: {
+export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, entitySpans, onEntityMentionClick, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, selectionTarget }: {
   sessionAttachmentPreview?: boolean
   attachmentNavigationKey?:string|undefined
   item: ArkmeTimelineItem
@@ -1400,6 +1413,8 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
   onMessageCopyLinkOpen?: (sid: string) => void
   onMentionClick?: ArkmeMentionClickHandler
   isMentionClickable?: ArkmeMentionClickPredicate
+  entitySpans?: readonly VerifiedRecordEntitySpan[]
+  onEntityMentionClick?: ArkmeEntityMentionClickHandler
   mediaSelectionIsExplicit?: boolean
   onCallDetailOpen?: (videoUrl?: string) => void
   onForwardDetailOpen?: () => void
@@ -1573,6 +1588,8 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       {...(onMessageCopyLinkOpen === undefined ? {} : { onMessageCopyLinkOpen })}
       {...(onMentionClick === undefined ? {} : { onMentionClick })}
       {...(isMentionClickable === undefined ? {} : { isMentionClickable })}
+      {...(entitySpans === undefined ? {} : { entitySpans })}
+      {...(onEntityMentionClick === undefined ? {} : { onEntityMentionClick })}
     /></div> : undefined}</ArkmeVoiceContent>
   const renderRows = splitVisualRuns(blocks.filter(block => block !== inlineVoice)).map((row, rowIndex) => {
     if (Array.isArray(row)) {
@@ -1655,6 +1672,8 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
             {...(onMessageCopyLinkOpen === undefined ? {} : { onMessageCopyLinkOpen })}
             {...(onMentionClick === undefined ? {} : { onMentionClick })}
             {...(isMentionClickable === undefined ? {} : { isMentionClickable })}
+            {...(entitySpans === undefined ? {} : { entitySpans })}
+            {...(onEntityMentionClick === undefined ? {} : { onEntityMentionClick })}
           />}
         </>}
         {!(isArticle && bodyTextFormat === 'markdown') && renderRows}

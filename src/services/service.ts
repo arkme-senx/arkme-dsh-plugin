@@ -225,6 +225,7 @@ export interface ArkmeRemoteRequestOptions {
   /** Per-request owner budget, shared by transport and read recovery. */
   requestTimeoutMs?: number
   bypassCache?: boolean
+  bypassInFlight?: boolean
   /** Cancel a shared read transport once its last subscriber leaves. */
   cancelWhenUnobserved?: boolean
   /** Optional writes may avoid publishing service-wide cooldowns; existing admission limits still apply. */
@@ -787,6 +788,7 @@ export class ServiceRuntime {
       ...(options.cacheMs === undefined ? {} : { cacheMs: options.cacheMs }),
       ...(options.failureCooldownMs === undefined ? {} : { failureCooldownMs: options.failureCooldownMs }),
       ...(options.bypassCache === undefined ? {} : { bypassCache: options.bypassCache }),
+      ...(options.bypassInFlight === undefined ? {} : { bypassInFlight: options.bypassInFlight }),
       ...(options.cancelWhenUnobserved === undefined ? {} : { cancelWhenUnobserved: options.cancelWhenUnobserved }),
       ...(signal === undefined ? {} : { signal }),
       ...(directoryRead ? {
@@ -988,6 +990,7 @@ export class ServiceRuntime {
       ...(options.cacheMs === undefined ? {} : { cacheMs: options.cacheMs }),
       ...(options.failureCooldownMs === undefined ? {} : { failureCooldownMs: options.failureCooldownMs }),
       ...(options.bypassCache === undefined ? {} : { bypassCache: options.bypassCache }),
+      ...(options.bypassInFlight === undefined ? {} : { bypassInFlight: options.bypassInFlight }),
       ...(signal === undefined ? {} : { signal }),
       shouldCooldown: error => !(error instanceof ArkmePluginError)
         || !['auth-http-401', 'auth-http-403', 'login-expired'].includes(error.code),

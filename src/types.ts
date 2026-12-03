@@ -1637,6 +1637,7 @@ export interface ArkmeProviderCapabilities {
  modelHubV1?:boolean
  externalAiGrantsV1?: true
  aiPointsStatisticsV1?:boolean
+ jiwoBeansV1?: true
 
     authStatus: true
     realtimeDictationV1?: true
@@ -2010,11 +2011,20 @@ export interface ArkmeSourceItem {
   groupAvatar?: ArkmeGroupAvatarPresentation
   latestPreview?: string
   latestPreviewUnavailable?: boolean
+  /** Authoritative 3-state preview completeness contract from Chat/Team list/detail. */
+  latestPreviewState?: 'has_preview' | 'confirmed_empty' | 'scan_exhausted'
+  /** Authoritative Host clear when a drifted chat's preview could not be re-verified; distinct from confirmed_empty. */
+  previewClearedUnverified?: true
+  /** Monotonic Host-owned revision for an authoritative /chats/detail snapshot without concurrent live mutation (non-forged, never Date.now()). */
+  authoritativePreviewRevision?: number
   /** Server-selected activity freshness, independent of the message/read sequence. No participant IDs. */
   latestActivityAtMillis?: number
-  latestActivityKind?: 'member_joined' | 'record'
+  latestActivityKind?: 'member_joined' | 'record' | 'message_recalled' | 'recall_policy'
   /** Server mutation time when a lifecycle change reselects an earlier activity. */
   latestPreviewUpdatedAtMillis?: number
+  /** Private-chat world subscription alert publish timestamp and unread count (cleared when revoked). */
+  worldSubscriptionAlertAtMillis?: number
+  worldSubscriptionAlertUnreadCount?: number
   activeAtMillis: number
   unreadCount: number
   /** Attention count after applying mute/notification policy; raw unreadCount remains authoritative. */
@@ -2026,6 +2036,8 @@ export interface ArkmeSourceItem {
   isMuted?: boolean
   /** Server-persisted conversation pin state for private and group chats. */
   isPinned?: boolean
+  /** Authoritative Chat privacy-lock state (`privacy_state !== 1`); strips preview/activity/world-alert across caches. */
+  privacyLocked?: boolean
   /** Chat policy.update_at for ordering pin projections; independent of message sequence. */
   chatPolicyUpdatedAtMillis?: number
   /** Policy version proving mute/notify projection; pin-only events cannot advance it. */
@@ -2051,6 +2063,7 @@ export interface ArkmeSourceItem {
 export interface ArkmeChatPinProjection {
   sourceKey: string
   pinned: boolean
+  privacyLocked?: boolean
   policyUpdatedAtMillis: number
 }
 
@@ -4785,7 +4798,7 @@ export type ArkmePluginOperation =
   | 'explore.settings' | 'explore.settings.save'
   | 'relations.list' | 'relations.records'
   | 'people.list' | 'people.open-chat' | 'people.identities'
-  | 'explore.list' | 'explore.detail' | 'explore.enrich' | 'explore.mutate' | 'explore.source'
+  | 'explore.list' | 'explore.detail' | 'explore.enrich' | 'explore.mutate' | 'explore.source' | 'explore.record-entities'
   | 'recordings.entities.start'
   | 'recordings.entities'
   | 'recordings.entities.occurrences'
@@ -4962,6 +4975,14 @@ export type ArkmePluginOperation =
   | 'data.recover'
   | 'billing.order.create'
   | 'billing.order.status'
+  | 'beans.wallet.query'
+  | 'beans.ledger.query'
+  | 'beans.topup.products'
+  | 'beans.topup.create'
+  | 'beans.topup.status'
+  | 'beans.aiPoints.products'
+  | 'beans.aiPoints.purchase'
+  | 'beans.aiPoints.status'
   | 'contacts.search'
   | 'directory.list'
   | 'private-interaction.summary'

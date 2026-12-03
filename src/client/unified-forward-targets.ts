@@ -1,6 +1,7 @@
 import type { ArkmeSourceItem } from '../types.js'
 import type { TeamChannel, TeamConversation } from '../team-app-contract.js'
 import type { TeamWorkspaceFolder } from '../team-group-contract.js'
+import { compactVisiblePreviewText, formatTeamConversationPreview } from '../message-preview.js'
 import { arkmeSourceAllowsUserWrite } from '../topic-policy.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { mergeTeamDirectoryRows, type TeamConversationGroup } from './team-conversation-directory.js'
@@ -20,8 +21,9 @@ export function forwardTargetName(target: ForwardTarget): string {
     ? `${target.conversation.channel.name} · ${target.conversation.visitor?.nickname || '外部用户'}` : target.conversation.channel.name
 }
 export function forwardTargetSubtitle(target: ForwardTarget): string {
-  return target.kind === 'team' ? (target.conversation.preview?.summary ?? target.conversation.preview?.text) || (target.conversation.side === 'team' ? '团队接待' : '我联系的团队')
-    : target.source.latestPreview || (target.source.kind === 'group_chat' ? '群聊' : target.source.kind === 'private_chat' ? '私聊' : target.source.kind === 'topic' ? '主题' : '默认分类')
+  return target.kind === 'team'
+    ? formatTeamConversationPreview(target.conversation).text || (target.conversation.side === 'team' ? '团队接待' : '我联系的团队')
+    : compactVisiblePreviewText(target.source.latestPreview ?? '') || (target.source.kind === 'group_chat' ? '群聊' : target.source.kind === 'private_chat' ? '私聊' : target.source.kind === 'topic' ? '主题' : '默认分类')
 }
 export function forwardTeamChildren(group: TeamConversationGroup, preferences: TeamDirectoryPreferences): ForwardTargetRow[] {
   return group.conversations.filter(conversation => !teamEntryHidden(preferences, { kind: 'conversation', conversation }))

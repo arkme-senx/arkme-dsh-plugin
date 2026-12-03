@@ -79,12 +79,15 @@ export function callRecordSource(raw: unknown): Record<string, unknown> | undefi
   const candidates = callRecordCandidates(raw)
   const details = (value: Record<string, unknown>, depth = 0): Record<string, unknown> | undefined => {
     if (depth > 3) return undefined
-    for (const key of ['crd', 'call_record', 'callRecord', 'call', 'call_detail', 'callDetail']) {
+    for (const key of ['crd', 'call_record', 'callRecord', 'call', 'call_detail', 'callDetail', 'call_record_extra', 'local_mirror_call_record_extra']) {
       const nested = object(value[key])
       if (Object.keys(nested).length > 0) return nested
     }
-    const extra = value.extra == null ? undefined : details(object(value.extra), depth + 1)
-    if (extra) return extra
+    for (const extraKey of ['extra', 'plain_text_extra', 'record_object_extra', 'structured_content', 'structuredContent']) {
+      if (value[extraKey] == null) continue
+      const extra = details(object(value[extraKey]), depth + 1)
+      if (extra) return extra
+    }
     if (first(value, ['mt', 'media_type', 'mediaType', 'call_media_type', 'callMediaType']) !== undefined
       && first(value, ['rs', 'call_result', 'callResult', 'caller_id', 'callerId', 'cr']) !== undefined) return value
     return undefined
@@ -138,10 +141,10 @@ export function callRecordConversationPreview(raw: unknown, viewerUserId = 0): s
   })
   if (!isCall) return undefined
   if (!source) return '[通话]'
-  const media = String(first(source, ['mt', 'media_type', 'mediaType', 'call_media_type', 'callMediaType']) ?? '').trim().toLowerCase()
-  if (!['audio', 'video', '1', '2'].includes(media)) return '[通话]'
+  const media = String(first(source, ['mt', 'media_type', 'mediaType', 'call_media_type', 'callMediaType', 'call_type', 'callType']) ?? '').trim().toLowerCase()
+  if (!['audio', 'voice', 'video', '1', '2'].includes(media)) return '[通话]'
   const typeText = media === 'video' || media === '2' ? '视频通话' : '语音通话'
-  const result = String(first(source, ['rs', 'call_result', 'callResult', 'result']) ?? '').toLowerCase().replace(/[\s_-]+/g, '')
+  const result = String(first(source, ['rs', 'call_result', 'callResult', 'result', 'status', 'call_status', 'callStatus']) ?? '').toLowerCase().replace(/[\s_-]+/g, '')
   const duration = callPreviewDuration(source)
   if (!result && duration <= 0) return '[通话]'
   const isCaller = viewerUserId > 0 && Number(first(source, ['cr', 'caller_id', 'callerId', 'caller_user_id', 'callerUserId'])) === viewerUserId
@@ -162,10 +165,10 @@ export function projectCallRecord(raw: unknown, viewerUserId: number): ArkmeTime
   const source = callRecordSource(raw)
   // Do not manufacture a cancelled state for a structured anchor with no result.
   if (!source) return undefined
-  const media = String(first(source, ['mt', 'media_type', 'mediaType', 'call_media_type', 'callMediaType']) ?? '').trim().toLowerCase()
-  if (!['audio', 'video', '1', '2'].includes(media)) return undefined
+  const media = String(first(source, ['mt', 'media_type', 'mediaType', 'call_media_type', 'callMediaType', 'call_type', 'callType']) ?? '').trim().toLowerCase()
+  if (!['audio', 'voice', 'video', '1', '2'].includes(media)) return undefined
   const mediaType = media === 'video' || media === '2' ? 'video' : 'audio'
-  const result = String(first(source, ['rs', 'call_result', 'callResult', 'result']) ?? '').toLowerCase().replace(/[\s_-]+/g, '')
+  const result = String(first(source, ['rs', 'call_result', 'callResult', 'result', 'status', 'call_status', 'callStatus']) ?? '').toLowerCase().replace(/[\s_-]+/g, '')
   const isCaller = viewerUserId > 0 && Number(first(source, ['cr', 'caller_id', 'callerId', 'caller_user_id', 'callerUserId'])) === viewerUserId
   const seconds = Number(first(source, ['du', 'duration', 'duration_sec', 'durationSec']) ?? 0)
   const duration = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0

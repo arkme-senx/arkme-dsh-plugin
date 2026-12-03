@@ -1,8 +1,11 @@
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { tr, useArkmeLocale } from './locale.js'
-import { Fragment, useState, type ClipboardEvent, type CSSProperties } from 'react'
+import { Fragment, useState, type ClipboardEvent, type CSSProperties, type ReactNode } from 'react'
 import { arkmeEmojiById, type ArkmeEmoji } from './arkme-emoji.js'
 import { arkmeEmojiTextRuns } from '../arkme-emoji-text.js'
 import type { ArkmeTimelineMentionTarget } from '../types.js'
+import type { RecordEntityMentionItem } from '../explore-contract.js'
+import type { VerifiedRecordEntitySpan } from './entity-highlight-matcher.js'
 import { ArkmeLinkText, type ArkmeLinkLabelMode, type ArkmeLinkRenderer } from './ArkmeLinkText.js'
 import { arkmeHashTagRanges } from '../hashtag.js'
 import { arkmeUi } from './ui-controller.js'
@@ -130,6 +133,75 @@ const mentionReadBadgeStyle: CSSProperties = {
 
 export type ArkmeMentionClickHandler = (mentionText: string, mentionTarget?: ArkmeTimelineMentionTarget) => void
 export type ArkmeMentionClickPredicate = (mentionText: string, mentionTarget?: ArkmeTimelineMentionTarget) => boolean
+export type ArkmeEntityMentionClickHandler = (mention: RecordEntityMentionItem) => void
+
+const entityActiveUnderlineStyle: CSSProperties = {
+  color: 'inherit',
+  textDecorationLine: 'underline',
+  textDecorationStyle: 'dotted',
+  textDecorationThickness: '1px',
+  textUnderlineOffset: '3px',
+  textDecorationColor: 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #5b74a8) 62%, transparent)',
+  cursor: 'pointer',
+}
+const entityCandidateUnderlineStyle: CSSProperties = {
+  color: 'inherit',
+  textDecorationLine: 'underline',
+  textDecorationStyle: 'dotted',
+  textDecorationThickness: '1px',
+  textUnderlineOffset: '3px',
+  textDecorationColor: 'color-mix(in srgb, var(--dsw-alias-label-tertiary, #9097a1) 52%, transparent)',
+  cursor: 'pointer',
+}
+
+function renderEntityHighlightedPlainText(
+  text: string,
+  globalStart: number,
+  entitySpans: readonly VerifiedRecordEntitySpan[] | undefined,
+  onEntityMentionClick: ArkmeEntityMentionClickHandler | undefined,
+  interactive: boolean,
+): ReactNode {
+  if (!interactive || !entitySpans || entitySpans.length === 0 || !onEntityMentionClick || text === '') return text
+  const globalEnd = globalStart + text.length
+  const localSpans = entitySpans.filter(span => span.start >= globalStart && span.end <= globalEnd)
+  if (localSpans.length === 0) return text
+  const parts: ReactNode[] = []
+  let cursor = 0
+  for (let i = 0; i < localSpans.length; i += 1) {
+    const span = localSpans[i]!
+    const localStart = span.start - globalStart
+    const localEnd = span.end - globalStart
+    if (localStart < cursor || localEnd <= localStart) continue
+    if (localStart > cursor) parts.push(text.slice(cursor, localStart))
+    const slice = text.slice(localStart, localEnd)
+    const isCandidate = span.mention.lifecycleState === 'candidate'
+    parts.push(<span
+      key={`entity:${span.mention.mentionId}:${String(localStart)}`}
+      role="button"
+      tabIndex={0}
+      data-arkme-entity-mention={span.mention.key}
+      data-arkme-entity-state={span.mention.lifecycleState}
+      aria-label={`${span.mention.category}：${span.mention.canonicalName}`}
+      style={isCandidate ? entityCandidateUnderlineStyle : entityActiveUnderlineStyle}
+      onClick={event => {
+        const selection = event.currentTarget.ownerDocument.getSelection()
+        if (selection !== null && !selection.isCollapsed) return
+        event.preventDefault()
+        event.stopPropagation()
+        onEntityMentionClick(span.mention)
+      }}
+      onKeyDown={event => {
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        event.stopPropagation()
+        onEntityMentionClick(span.mention)
+      }}
+    >{slice}</span>)
+    cursor = localEnd
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor))
+  return parts
+}
 
 export function ArkmeMentionText({
   text,
@@ -140,6 +212,9 @@ export function ArkmeMentionText({
   onTagClick = tagText => { arkmeUi.showTagSearch(tagText) },
   onMentionClick,
   isMentionClickable,
+  globalStart = 0,
+  entitySpans,
+  onEntityMentionClick,
 }: {
   text: string
   mentionTargets?: readonly ArkmeTimelineMentionTarget[]
@@ -149,8 +224,14 @@ export function ArkmeMentionText({
   onTagClick?: (tagText: string) => void
   onMentionClick?: ArkmeMentionClickHandler
   isMentionClickable?: ArkmeMentionClickPredicate
+  globalStart?: number
+  entitySpans?: readonly VerifiedRecordEntitySpan[]
+  onEntityMentionClick?: ArkmeEntityMentionClickHandler
 }) {
+  let runCursor = 0
   return <>{arkmeVisibleMentionRuns(text, highlightTags, mentionTargets).map((run, index) => {
+    const runGlobalStart = globalStart + runCursor
+    runCursor += run.text.length
     const canClickMention = run.kind === 'mention' && interactive && onMentionClick !== undefined
       && (isMentionClickable?.(run.text, run.mentionTarget) ?? true)
     const mentionClick = canClickMention ? onMentionClick : undefined
@@ -190,7 +271,7 @@ export function ArkmeMentionText({
         : <span
           key={`${String(index)}:${run.kind}:${run.text}`}
           style={run.kind === 'mention' ? (readIndicator === null ? mentionStyle : { ...mentionStyle, ...readMentionStyle }) : run.kind === 'tag' ? tagStyle : undefined}
-        >{run.text}{readIndicator}</span>
+        >{run.kind === 'text' ? renderEntityHighlightedPlainText(run.text, runGlobalStart, entitySpans, onEntityMentionClick, interactive) : run.text}{readIndicator}</span>
   })}</>
 }
 
@@ -249,6 +330,8 @@ export function ArkmeRichText({
   onTagClick,
   onMentionClick,
   isMentionClickable,
+  entitySpans,
+  onEntityMentionClick,
 }: {
   text: string
   presentation?: 'body' | 'preview'
@@ -262,13 +345,16 @@ export function ArkmeRichText({
   onTagClick?: (tagText: string) => void
   onMentionClick?: ArkmeMentionClickHandler
   isMentionClickable?: ArkmeMentionClickPredicate
+  entitySpans?: readonly VerifiedRecordEntitySpan[]
+  onEntityMentionClick?: ArkmeEntityMentionClickHandler
 }) {
   const renderText = (value: string, startIndex = 0) => {
     let cursor = 0
     return arkmeEmojiTextRuns(value).map((run, index) => {
       const runStart = cursor
       cursor += run.text.length
-      const runMentionTargets = shiftedVisibleMentionTargets(mentionTargets, startIndex + runStart, run.text.length)
+      const globalRunStart = startIndex + runStart
+      const runMentionTargets = shiftedVisibleMentionTargets(mentionTargets, globalRunStart, run.text.length)
       return run.kind === 'emoji'
         ? <ArkmeInlineEmoji
           key={`${String(index)}:emoji:${run.emoji.id}`}
@@ -278,6 +364,7 @@ export function ArkmeRichText({
         : <Fragment key={`${String(index)}:text`}>{highlightMentions
           ? <ArkmeMentionText
             text={run.text}
+            globalStart={globalRunStart}
             {...(runMentionTargets === undefined ? {} : { mentionTargets: runMentionTargets })}
             {...(readMentionMembers === undefined ? {} : { readMentionMembers })}
             highlightTags={highlightTags}
@@ -285,8 +372,10 @@ export function ArkmeRichText({
             {...(onTagClick === undefined ? {} : { onTagClick })}
             {...(onMentionClick === undefined ? {} : { onMentionClick })}
             {...(isMentionClickable === undefined ? {} : { isMentionClickable })}
+            {...(entitySpans === undefined ? {} : { entitySpans })}
+            {...(onEntityMentionClick === undefined ? {} : { onEntityMentionClick })}
           />
-          : run.text}</Fragment>
+          : renderEntityHighlightedPlainText(run.text, globalRunStart, entitySpans, onEntityMentionClick, presentation === 'body')}</Fragment>
     })
   }
   const themeShare = presentation === 'body' ? parseAppearanceThemeShareLink(text) : undefined

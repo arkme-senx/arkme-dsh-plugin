@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
 import { ArkoDelegatedHandoffCardView } from '../../src/client/ArkmeArkoWorkroomUI.js'
+import { arkmeUi } from '../../src/client/ui-controller.js'
 import {
   buildWorkroomOriginDeepLink,
   enhanceHarnessOriginLinks,
@@ -105,5 +106,38 @@ describe('workroom delegation origin hyperlinks', () => {
       act(() => { root.unmount() })
       host.remove()
     }
+  })
+
+  it('parses arko_thread origin links and routes showArkoOrigin to the target thread', () => {
+    const parsed = parseWorkroomDelegatedPromptHeader(
+      '来自 [即我统计升级](arkme://workroom-origin?surface=arko_thread&session_id=24237&message_id=88801&run_uid=run-t1) 的委托任务：升级即我统计',
+    )
+    expect(parsed).toEqual({
+      origin: {
+        surface: 'arko_thread',
+        label: '即我统计升级',
+        sessionId: 24237,
+        messageId: 88801,
+        runUid: 'run-t1',
+      },
+      kind: 'task',
+      title: '升级即我统计',
+      remainingBody: '',
+    })
+
+    arkmeUi.showArkoOrigin(parsed!.origin)
+    const snap = arkmeUi.getViewSnapshot()
+    expect(snap.mode).toBe('arko')
+    expect(snap.arkoThreadSessionId).toBe(24237)
+    expect(snap.arkoThreadTitle).toBe('即我统计升级')
+    expect(snap.arkoOriginAnchor?.origin).toEqual(parsed!.origin)
+    arkmeUi.consumeArkoOriginAnchor(snap.arkoOriginAnchor!.revision)
+
+    // Jumping to a title-less arko_thread must clear previous arkoThreadTitle instead of leaking it.
+    arkmeUi.showArkoOrigin({ surface: 'arko_thread', label: '', sessionId: 24238, messageId: 90001 })
+    const snap2 = arkmeUi.getViewSnapshot()
+    expect(snap2.arkoThreadSessionId).toBe(24238)
+    expect(snap2.arkoThreadTitle).toBeUndefined()
+    arkmeUi.consumeArkoOriginAnchor(snap2.arkoOriginAnchor!.revision)
   })
 })

@@ -56,6 +56,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_recording_import',
   'arkme_recording_import_folder',
   'arkme_id_set',
+  'arkme_beans_buy_ai_points',
   'arkme_record_reedit',
   'arkme_bot_openclaw_connect',
   'arkme_extension_review_create',
@@ -297,12 +298,37 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
       ? 'Arkme ID 通常只能修改一次。是否确认执行本次设置？'
       : `Arkme ID 通常只能修改一次。是否确认将当前账号的 Arkme ID 设置为“${display}”？`
   }
-  const extensionId = cleanArgument(args.extension_id, 128)
-  const parentRef = cleanArgument(args.parent_review_ref, 128)
-  const rating = typeof args.rating === 'number' && Number.isSafeInteger(args.rating) ? args.rating : undefined
-  return parentRef === ''
-    ? `是否确认向扩展 ${extensionId} 发表 ${String(rating ?? '?')} 星评价？评论正文也会作为普通快记显示在首页。`
-    : `是否确认回复扩展 ${extensionId} 的这条评论？回复正文也会作为普通快记显示在首页。`
+  if (name === 'arkme_bot_conversation_pin') {
+    return args.pinned === true
+      ? '是否确认将这个 Bot 会话置顶到当前账号的左侧栏？'
+      : '是否确认取消这个 Bot 会话的左侧栏置顶？'
+  }
+  if (name === 'arkme_account_model_preference') {
+    const scene = cleanArgument(args.scene, 64)
+    const route = cleanArgument(args.route, 96)
+    return scene === ''
+      ? `是否确认将当前账号的默认模型切换为“${route}”？仅对新任务生效。`
+      : `是否确认将场景“${scene}”的模型偏好切换为“${route}”？仅对新任务生效。`
+  }
+  if (name === 'arkme_account_model_disable') {
+    const uid = cleanArgument(args.uid, 64)
+    return args.disabled === true
+      ? `是否确认停用当前账号的自提供模型“${uid}”？历史记录会保留。`
+      : `是否确认重新启用当前账号的自提供模型“${uid}”？`
+  }
+  if (name === 'arkme_beans_buy_ai_points') {
+    const code = cleanArgument(args.productCode, 64)
+    return `是否确认使用当前账号的即我豆购买 AI 积分套餐“${code || '所选套餐'}”？兑换后不可退回即我豆。`
+  }
+  if (name === 'arkme_extension_review_create') {
+    const extensionId = cleanArgument(args.extension_id, 128)
+    const parentRef = cleanArgument(args.parent_review_ref, 128)
+    const rating = typeof args.rating === 'number' && Number.isSafeInteger(args.rating) ? args.rating : undefined
+    return parentRef === ''
+      ? `是否确认向扩展 ${extensionId} 发表 ${String(rating ?? '?')} 星评价？评论正文也会作为普通快记显示在首页。`
+      : `是否确认回复扩展 ${extensionId} 的这条评论？回复正文也会作为普通快记显示在首页。`
+  }
+  throw new Error(`Unhandled confirmation question for tool "${name}"`)
 }
 
 function withCoreConversationalConfirmation(

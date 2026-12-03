@@ -8,12 +8,13 @@ import { createPortal } from 'react-dom'
 import type { ArkmeAccountRecordingUsage, ArkmeAccountStorageUsage, ArkmeAccountVoiceUsage } from '../account-usage.js'
 import { callArkme } from './api.js'
 import { suspendArkmeVisibleReadIntent } from './read-intent-visibility.js'
-import { ArkmeBillingSettings } from './ArkmeBillingSettings.js'
+import { ARKME_BEANS_CHANGED_EVENT, ArkmeBeansDialog, type ArkmeBeansDialogMode } from './ArkmeBeansDialog.js'
+import { formatJiwoBeans, type ArkmeBeansWallet } from '../jiwo-beans.js'
 import { ArkmeStorageUsageBreakdown } from './ArkmeUsageBreakdown.js'
 import { ArkmeCalendarDateTooltip } from './ArkmeCalendarDateTooltip.js'
 
 type ReadState<T> = { status: 'loading' | 'error'; unavailable?: boolean } | { status: 'ready'; value: T }
-type UsageValue = ArkmeAccountRecordingUsage | ArkmeAccountStorageUsage | ArkmeAiPointsAccount | ArkmeAccountVoiceUsage
+type UsageValue = ArkmeAccountRecordingUsage | ArkmeAccountStorageUsage | ArkmeAiPointsAccount | ArkmeAccountVoiceUsage | ArkmeBeansWallet
 // Floor only the overview labels; keep the exact account values for billing and details.
 function formatWholePoints(value: string): string {
   return (pointsUnits(value) / 10_000_000n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',')
@@ -38,7 +39,7 @@ function grantDescriptions(grants: ArkmeAiPointsAccount['grants']): string[] {
     return tr('{v0} {v1}（{v2} 到期）', { v0: label, v1: amount, v2: date })
   })
 }
-function useUsage<T extends UsageValue>(operation: 'account.usage.recording' | 'account.points.query' | 'account.usage.storage' | 'account.usage.voice', scope: string, revision: number): ReadState<T> {
+function useUsage<T extends UsageValue>(operation: 'account.usage.recording' | 'account.points.query' | 'account.usage.storage' | 'account.usage.voice' | 'beans.wallet.query', scope: string, revision: number): ReadState<T> {
   const [result, setResult] = useState<{ scope: string; revision: number; state: ReadState<T> }>()
   useEffect(() => {
     let active = true
@@ -113,17 +114,34 @@ function UsageSummaryRow({ label, kind, measurement, pending, description }: {
   </span>
 }
 
-/** Four compact rows; only authoritative measured quantities get progress values. */
+/** Five compact rows; only authoritative measured quantities get progress values. */
 export function ArkmeAccountUsage({ accountScope, onOpenDetails }: { accountScope: string; onOpenDetails: () => void }) {
   useArkmeLocale()
-  const points = useUsage<ArkmeAiPointsAccount>('account.points.query', accountScope, 0)
+  const [beansRev, setBeansRev] = useState(0)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMutated = (event: Event) => {
+      const detail = (event as CustomEvent<{ accountScope?: string }>).detail
+      if (!detail?.accountScope || detail.accountScope === accountScope) {
+        setBeansRev(v => v + 1)
+      }
+    }
+    window.addEventListener(ARKME_BEANS_CHANGED_EVENT, onMutated)
+    return () => window.removeEventListener(ARKME_BEANS_CHANGED_EVENT, onMutated)
+  }, [accountScope])
+  const beans = useUsage<ArkmeBeansWallet>('beans.wallet.query', accountScope, beansRev)
+  const points = useUsage<ArkmeAiPointsAccount>('account.points.query', accountScope, beansRev)
   const storage = useUsage<ArkmeAccountStorageUsage>('account.usage.storage', accountScope, 0)
   const voice = useUsage<ArkmeAccountVoiceUsage>('account.usage.voice', accountScope, 0)
   const recording = useUsage<ArkmeAccountRecordingUsage>('account.usage.recording', accountScope, 0)
-  const status = (state: ReadState<unknown>) => state.status === 'loading' ? '读取中…' : '暂不可用'
+  const status = (state: ReadState<unknown>) => tr(state.status === 'loading' ? '读取中…' : '暂不可用')
   return <button type="button" className="arkme-usage-summary" aria-label={tr("查看用量与额度详情")} onClick={onOpenDetails}>
     <span className="arkme-usage-summary-heading"><strong>{tr("用量与额度")}</strong><span>{tr("详情 ›")}</span></span>
     <span className="arkme-usage-summary-rows" aria-live="polite">
+      <span className="arkme-usage-summary-row" data-usage-kind="jiwo-beans">
+        <span className="arkme-usage-summary-label">{tr('即我豆')}</span>
+        <strong className="arkme-usage-summary-total">{beans.status === 'ready' ? `${formatJiwoBeans(beans.value.availableBeans)} ${tr('豆')}` : status(beans)}</strong>
+      </span>
       <span className="arkme-usage-summary-row" data-usage-kind="ai-points">
         <span className="arkme-usage-summary-label">{tr('AI 额度')}</span>
         <strong className="arkme-usage-summary-total">{points.status === 'ready' ? `${formatWholePoints(points.value.availablePoints)} ${tr('积分')}` : status(points)}</strong>
@@ -152,19 +170,47 @@ interface UsageDetailsProps {
 }
 export function ArkmeAccountUsageDetails(props: UsageDetailsProps) {
   const [creditsRevision, setCreditsRevision] = useState(0)
+  const [beansDialogMode, setBeansDialogMode] = useState<ArkmeBeansDialogMode>()
+  useEffect(() => { setBeansDialogMode(undefined) }, [props.accountScope])
   const onCreditsChanged = useCallback(() => setCreditsRevision(value => value + 1), [])
-  return <ArkmeBillingSettings key={props.accountScope} active={false} modal onCreditsChanged={onCreditsChanged} renderTrigger={({ onOpen }) =>
-    <UsageDetailsContent {...props} creditsRevision={creditsRevision} onRecharge={onOpen} />
-  } />
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ accountScope?: string }>).detail
+      if (!detail?.accountScope || detail.accountScope === props.accountScope) {
+        onCreditsChanged()
+      }
+    }
+    window.addEventListener(ARKME_BEANS_CHANGED_EVENT, handler)
+    return () => window.removeEventListener(ARKME_BEANS_CHANGED_EVENT, handler)
+  }, [props.accountScope, onCreditsChanged])
+  return <>
+    <UsageDetailsContent
+      {...props}
+      creditsRevision={creditsRevision}
+      onOpenBeans={setBeansDialogMode}
+    />
+    {beansDialogMode !== undefined && <ArkmeBeansDialog
+      key={`${props.accountScope}:${beansDialogMode}`}
+      accountScope={props.accountScope}
+      initialMode={beansDialogMode}
+      onClose={() => {
+        setBeansDialogMode(undefined)
+        onCreditsChanged()
+      }}
+      onChanged={onCreditsChanged}
+    />}
+  </>
 }
-function UsageDetailsContent({ accountScope, onViewMembership, onRecharge, creditsRevision }: UsageDetailsProps & {
-  onRecharge: () => void
+function UsageDetailsContent({ accountScope, onViewMembership, onOpenBeans, creditsRevision }: UsageDetailsProps & {
+  onOpenBeans: (mode: ArkmeBeansDialogMode) => void
   creditsRevision: number
 }) {
   useArkmeLocale()
   const [revision, setRevision] = useState(0)
   const [pointsOpen, setPointsOpen] = useState(false), [storageOpen, setStorageOpen] = useState(false)
   const pointsTrigger = useRef<HTMLButtonElement>(null), storageId = useId()
+  const beans = useUsage<ArkmeBeansWallet>('beans.wallet.query', accountScope, revision + creditsRevision)
   const points = useUsage<ArkmeAiPointsAccount>('account.points.query', accountScope, revision + creditsRevision)
   const storage = useUsage<ArkmeAccountStorageUsage>('account.usage.storage', accountScope, revision)
   const voice = useUsage<ArkmeAccountVoiceUsage>('account.usage.voice', accountScope, revision)
@@ -178,8 +224,17 @@ function UsageDetailsContent({ accountScope, onViewMembership, onRecharge, credi
   const grantSummary = points.status === 'ready' ? grantDescriptions(points.value.grants).join(' · ') : ''
   return <section className="arkme-account-usage" aria-label={tr("用量与额度")}>
     <header><h3>{tr("用量与额度")}</h3></header>
+    <div className="arkme-usage-metric" data-usage-kind="jiwo-beans" aria-live="polite">
+      <div className="arkme-usage-label"><strong>{tr('即我豆')}</strong><button type="button" className="arkme-usage-action" aria-haspopup="dialog" aria-label={tr('充值即我豆')} onClick={() => onOpenBeans('topup')}>{tr('充值 ›')}</button></div>
+      {beans.status !== 'ready' ? <Pending status={beans.status} onRetry={retry} /> : (
+        <p className="arkme-usage-beans-balance"><span>{tr('可用')} <strong>{formatJiwoBeans(beans.value.availableBeans)}</strong> {tr('即我豆')}</span></p>
+      )}
+      <div className="arkme-points-links">
+        <button type="button" className="arkme-beans-disclosure" aria-haspopup="dialog" onClick={() => onOpenBeans('ledger')}>{tr('账单明细')} <span aria-hidden>›</span></button>
+      </div>
+    </div>
     <div className="arkme-usage-metric" data-usage-kind="ai-points" aria-live="polite">
-      <div className="arkme-usage-label"><strong>{tr('AI 额度')}</strong><button type="button" className="arkme-usage-action" onClick={onRecharge}>{tr('充值 ›')}</button></div>
+      <div className="arkme-usage-label"><strong>{tr('AI 额度')}</strong><button type="button" className="arkme-usage-action" aria-haspopup="dialog" aria-label={tr('充值 AI 额度')} onClick={() => onOpenBeans('buy-ai-points')}>{tr('充值 ›')}</button></div>
       {points.status !== 'ready' ? <Pending status={points.status} onRetry={retry} /> : <>
         <p className="arkme-usage-points-balance"><span>{tr('可用')} <strong>{formatWholePoints(points.value.availablePoints)}</strong> {tr('积分')}</span><span className="arkme-usage-points-sources">
           {grantSummary ? <GrantDetails key={grantSummary} label={tr('赠送 {v0}', { v0: formatWholePoints(points.value.grantedPoints) })} summary={grantSummary} /> : tr('赠送 {v0}', { v0: formatWholePoints(points.value.grantedPoints) })}

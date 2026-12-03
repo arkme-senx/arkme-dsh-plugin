@@ -163,6 +163,7 @@ export class IdentityShareService {
   }
   private async openGroup(scope: string, uid: string, signal?: AbortSignal): Promise<IdentityShareActionResult> {
     const session = await this.session(scope, signal)
+    const capturedEpoch = this.source.currentPrivacyEpoch?.(session.userId)
     const detail = await this.runtime.authenticatedChatPost<Record<string, unknown>>('/api/v1/chats/detail', { chat_session_uid: uid }, session, signal, { lane: 'interactive-read', bypassCache: true })
     await this.session(scope, signal)
     const own = objectValue(detail.current_member), identity = objectValue(detail.session)
@@ -170,7 +171,7 @@ export class IdentityShareService {
     const source = await this.source.chatSourceFromBundle(detail, session, this.source.cachedChatSource(session.userId, uid), [])
     await this.session(scope, signal)
     if (source.kind !== 'group_chat') throw invalid()
-    this.source.setChatSource(session.userId, uid, source); this.source.invalidateSourceListCache(session.userId, 'root')
+    this.source.setChatSource(session.userId, uid, source, capturedEpoch); this.source.invalidateSourceListCache(session.userId, 'root')
     return { status: 'opened', source }
   }
   async open(scope: string, url: string, expectedUserId?: number, signal?: AbortSignal): Promise<IdentityShareActionResult> {

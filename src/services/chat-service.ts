@@ -300,7 +300,15 @@ export interface ArkmeChatRealtimePort {
   beginLocalReadCursor(userId: number, sessionUid: string, sequence: number): (confirmedSequence?: number) => void
   emitChatClientEvent(event: Parameters<import('./chat-realtime-service.js').ChatRealtimeService['emitChatClientEvent']>[0]): void
   nextChatClientRevision(): number
-  scheduleChatSessionProjection(chatSessionUid: string, latestSequence: number): void
+  scheduleChatSessionProjection(
+    chatSessionUid: string,
+    latestSequence: number,
+    notificationHint?: unknown,
+    refreshTimeline?: boolean,
+    refreshPreview?: boolean,
+    minimumActivityAtMillis?: number,
+    previewUpdatedAtMillis?: number,
+  ): void
   invalidateRecordProjection(options?: { contentOnly?: boolean }): Promise<void>
   refreshAttentionSummary(): Promise<void>
 }
@@ -3071,6 +3079,7 @@ export class ChatService {
     return this.withChatRecall(sourceRef, signal, async (owner, chatUid, userId) => {
       const sourceKey = await this.source.chatDirectorySourceKey(userId, chatUid)
       const event = await owner.change(command)
+      this.realtime?.scheduleChatSessionProjection?.(chatUid, 0, undefined, false, true, 0, event.createdAtMillis || Date.now())
       return { event, sourceKey }
     })
   }
@@ -3098,6 +3107,9 @@ export class ChatService {
       throw new ArkmePluginError('chat-message-action-unconfirmed', '无法确认消息操作结果', true, 502)
     }
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换', false, 409)
+    if (!source.groupDelegation) {
+      this.realtime?.scheduleChatSessionProjection?.(reference.chatSessionUid, reference.sourceSequence, undefined, false, true, 0, changedAtMillis)
+    }
     return {
       timelineItemKey: await this.source.chatTimelineItemKey(session.userId, reference.chatSessionUid, reference.relationUid),
       sourceKey: await this.source.chatDirectorySourceKey(session.userId, reference.chatSessionUid),

@@ -265,10 +265,13 @@ function billingUuidParam(
   return value
 }
 
-function billingPaymentMethodParam(params: Record<string, unknown>): ArkmeBillingPaymentMethod {
+function billingPaymentMethodParam(
+  params: Record<string, unknown>,
+  code = 'billing-payment-method-invalid',
+): ArkmeBillingPaymentMethod {
   const value = stringParam(params, 'paymentMethod')
   if (value !== 'alipay_pc_web' && value !== 'wechat_native') {
-    throw new ArkmePluginError('billing-payment-method-invalid', '支付方式无效', false, 400)
+    throw new ArkmePluginError(code, '支付方式无效', false, 400)
   }
   return value
 }
@@ -1107,7 +1110,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if (['recordings.import.strategies.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
         throw new ArkmePluginError('origin-required', '录音导入策略登记必须从本机页面发起', false, 403)
       }
-      if (['arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
+      if (['beans.topup.create', 'beans.aiPoints.purchase', 'arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
         .includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       }
@@ -1285,6 +1288,7 @@ export async function dispatchArkmeHostOperation(
   if (operation === 'explore.detail') return service.exploreDetail(stringParam(params, 'ref'), typeof params.cursor === 'string' ? params.cursor : undefined, requestSignal, params.part === 'overview' || params.part === 'records' ? params.part : undefined)
   if (operation === 'explore.enrich') return service.exploreEnrich(params.refs, requestSignal)
   if (operation === 'explore.mutate') return service.exploreMutate(params as unknown as ExploreMutation, requestSignal)
+  if (operation === 'explore.record-entities') return service.exploreRecordEntities(stringParam(params, 'recordUid'), requestSignal)
   if (operation === 'explore.source') return service.exploreSource(stringParam(params, 'ref'), requestSignal)
   if (operation === 'team.app.group.request' || operation === 'team.app.workspace.request') return await service.executeTeamApp(operation, params, requestSignal)
   if (operation === 'team.app.group.context') return await service.executeTeamApp(operation, params, requestSignal)
@@ -1674,6 +1678,59 @@ export async function dispatchArkmeHostOperation(
     case 'billing.order.status': return await service.billingOrderStatus(billingUuidParam(
       params, 'orderId', 'billing-order-id-invalid', '支付订单标识无效',
     ))
+    case 'beans.wallet.query': return await service.beansWallet(
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.ledger.query': {
+      if (params.entryType !== undefined && typeof params.entryType !== 'string') {
+        throw new ArkmePluginError('beans-query-invalid', '账单查询参数无效', false, 400)
+      }
+      return await service.beansLedger(
+        {
+          ...(typeof params.entryType === 'string' && params.entryType !== '' ? { entryType: params.entryType as import('./jiwo-beans.js').ArkmeBeansLedgerEntryType } : {}),
+          ...(params.beforeId === undefined ? {} : { beforeId: numberParam(params, 'beforeId', Number.NaN) }),
+          ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', Number.NaN) }),
+        },
+        stringParam(params, 'expectedAccountScope'),
+        requestSignal,
+      )
+    }
+    case 'beans.topup.products': return await service.beansTopupProducts(
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.topup.create': return await service.createBeansTopupOrder(
+      {
+        productCode: billingIdentifierParam(params, 'productCode', 'beans-product-invalid', '充值档位无效'),
+        paymentMethod: billingPaymentMethodParam(params, 'beans-payment-method-invalid'),
+        clientRequestId: billingUuidParam(params, 'clientRequestId', 'beans-client-request-id-invalid', '支付请求标识无效'),
+      },
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.topup.status': return await service.beansTopupOrderStatus(
+      billingUuidParam(params, 'orderId', 'beans-order-id-invalid', '支付订单标识无效'),
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.aiPoints.products': return await service.beansAiPointsProducts(
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.aiPoints.purchase': return await service.purchaseAiPointsWithBeans(
+      {
+        productCode: billingIdentifierParam(params, 'productCode', 'beans-product-invalid', '积分套餐无效'),
+        clientRequestId: billingUuidParam(params, 'clientRequestId', 'beans-client-request-id-invalid', '兑换请求标识无效'),
+      },
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.aiPoints.status': return await service.beansSpendOrderStatus(
+      billingUuidParam(params, 'orderId', 'beans-order-id-invalid', '兑换订单标识无效'),
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
     case 'voiceprint.status': return await service.myVoiceprint()
     case 'voiceprint.grants': return await service.outboundVoiceprintGrants({
       cursor: stringParam(params, 'cursor').trim(),

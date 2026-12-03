@@ -9,6 +9,8 @@ import type {
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { arkmeTopicDisplayName, isArkmeDSHInputTopic } from '../topic-policy.js'
+import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
+import { stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 
 const POINTER_KEY = 'dsh-arkme:navigation:v1:last-user'
 const CACHE_KEY_PREFIX = 'dsh-arkme:navigation:v1:user:'
@@ -85,7 +87,7 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
   const groupAvatar = groupAvatarPresentation(item.groupAvatar)
   const topicKind = item.kind === 'topic' && typeof item.topicKind === 'number'
     && Number.isSafeInteger(item.topicKind) ? item.topicKind : undefined
-  return {
+  const projected: ArkmeSourceItem = {
     sourceRef: item.sourceRef,
     ...(typeof item.sourceKey === 'string' && item.sourceKey.trim() !== ''
       ? { sourceKey: item.sourceKey.trim() }
@@ -111,11 +113,25 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
       : {}),
     ...(groupAvatar === undefined ? {} : { groupAvatar }),
     ...(typeof item.latestPreview === 'string' ? { latestPreview: item.latestPreview } : {}),
+    ...(item.latestPreviewState === 'has_preview' || item.latestPreviewState === 'confirmed_empty' || item.latestPreviewState === 'scan_exhausted'
+      ? { latestPreviewState: item.latestPreviewState } : {}),
+    ...(item.previewClearedUnverified === true ? { previewClearedUnverified: true as const } : {}),
+    ...(typeof item.authoritativePreviewRevision === 'number' && Number.isSafeInteger(item.authoritativePreviewRevision) && item.authoritativePreviewRevision > 0
+      ? { authoritativePreviewRevision: item.authoritativePreviewRevision } : {}),
     ...(typeof item.latestActivityAtMillis === 'number' && Number.isSafeInteger(item.latestActivityAtMillis) && item.latestActivityAtMillis > 0
-      && (item.latestActivityKind === 'member_joined' || item.latestActivityKind === 'record')
+      && (item.latestActivityKind === 'member_joined' || item.latestActivityKind === 'record'
+        || item.latestActivityKind === 'message_recalled' || item.latestActivityKind === 'recall_policy')
       ? { latestActivityAtMillis: item.latestActivityAtMillis, latestActivityKind: item.latestActivityKind } : {}),
     ...(typeof item.latestPreviewUpdatedAtMillis === 'number' && Number.isSafeInteger(item.latestPreviewUpdatedAtMillis) && item.latestPreviewUpdatedAtMillis > 0
       ? { latestPreviewUpdatedAtMillis: item.latestPreviewUpdatedAtMillis } : {}),
+    ...(typeof item.worldSubscriptionAlertAtMillis === 'number' && Number.isSafeInteger(item.worldSubscriptionAlertAtMillis) && item.worldSubscriptionAlertAtMillis > 0
+      ? {
+          worldSubscriptionAlertAtMillis: item.worldSubscriptionAlertAtMillis,
+          ...(typeof item.worldSubscriptionAlertUnreadCount === 'number' && Number.isFinite(item.worldSubscriptionAlertUnreadCount)
+            ? { worldSubscriptionAlertUnreadCount: Math.max(0, Math.trunc(item.worldSubscriptionAlertUnreadCount)) }
+            : {}),
+        }
+      : {}),
     activeAtMillis: item.activeAtMillis,
     unreadCount: Math.max(0, Math.trunc(item.unreadCount)),
     ...(typeof item.badgeUnreadCount === 'number' && Number.isFinite(item.badgeUnreadCount)
@@ -124,6 +140,14 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
     ...(typeof item.notificationAllowed === 'boolean' ? { notificationAllowed: item.notificationAllowed } : {}),
     ...(typeof item.hasUnreadMention === 'boolean' ? { hasUnreadMention: item.hasUnreadMention } : {}),
     ...(typeof item.isMuted === 'boolean' ? { isMuted: item.isMuted } : {}),
+    ...(typeof item.isPinned === 'boolean' ? { isPinned: item.isPinned } : {}),
+    ...(typeof item.privacyLocked === 'boolean' ? { privacyLocked: item.privacyLocked } : {}),
+    ...(typeof item.chatPolicyUpdatedAtMillis === 'number' && Number.isSafeInteger(item.chatPolicyUpdatedAtMillis) && item.chatPolicyUpdatedAtMillis > 0
+      ? { chatPolicyUpdatedAtMillis: item.chatPolicyUpdatedAtMillis }
+      : {}),
+    ...(typeof item.chatNotificationPolicyUpdatedAtMillis === 'number' && Number.isSafeInteger(item.chatNotificationPolicyUpdatedAtMillis) && item.chatNotificationPolicyUpdatedAtMillis > 0
+      ? { chatNotificationPolicyUpdatedAtMillis: item.chatNotificationPolicyUpdatedAtMillis }
+      : {}),
     ...(typeof item.latestSequence === 'number' && Number.isSafeInteger(item.latestSequence) && item.latestSequence > 0
       ? { latestSequence: item.latestSequence }
       : {}),
@@ -132,6 +156,8 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
       : {}),
     ...(item.hasPendingChildren === true ? { hasPendingChildren: true } : {}),
   }
+  if (projected.privacyLocked === true) return stripPrivacyLockedChatPreview(projected)
+  return projected.previewClearedUnverified === true ? stripUnverifiedClearedChatPreview(projected) : projected
 }
 
 function parseCache(raw: string | null, expectedUserId?: number): ArkmeNavigationCache | undefined {
@@ -196,9 +222,18 @@ export function readLastNavigationCache(storage?: Storage): ArkmeNavigationCache
 export function writeNavigationCache(cache: ArkmeNavigationCache, storage?: Storage): void {
   const target = storageOrUndefined(storage)
   if (target === undefined) return
+  const sanitized = cache.sources.root?.some(item => item.privacyLocked === true)
+    ? {
+        ...cache,
+        sources: {
+          ...cache.sources,
+          root: cache.sources.root.map(item => item.privacyLocked === true ? stripPrivacyLockedChatPreview(item) : item),
+        },
+      }
+    : cache
   try {
-    target.setItem(`${CACHE_KEY_PREFIX}${String(cache.userId)}`, JSON.stringify(cache))
-    target.setItem(POINTER_KEY, String(cache.userId))
+    target.setItem(`${CACHE_KEY_PREFIX}${String(sanitized.userId)}`, JSON.stringify(sanitized))
+    target.setItem(POINTER_KEY, String(sanitized.userId))
   } catch { /* Browser storage is an optional acceleration layer. */ }
 }
 

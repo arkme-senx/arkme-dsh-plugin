@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { ModelExecutionMetadata } from './model-execution.js'
 import type { ArkmeRecordingSearchIdentity, ArkmeRecordingWorkbenchItem, ArkmeSourceItem, ArkmeTimelineItem } from './types.js'
 
@@ -22,9 +23,52 @@ export interface ExploreItem {
 }
 export interface ExploreFilter { key: string; label: string; count?: number }
 export interface ExploreAction {
-  id: 'activate' | 'refresh' | 'pause' | 'resume' | 'correct' | 'delete' | 'confirm' | 'dismiss' | 'subscribe' | 'unsubscribe' | 'supplement' | 'create' | 'reclassify' | 'stop'
+  id: 'activate' | 'refresh' | 'pause' | 'resume' | 'correct' | 'delete' | 'block' | 'update_entity' | 'confirm' | 'dismiss' | 'subscribe' | 'unsubscribe' | 'supplement' | 'create' | 'reclassify' | 'stop'
   label: string
   destructive?: boolean
+}
+export const EDITABLE_ENTITY_TYPES = [1, 2, 3, 4, 6, 7, 8] as const
+export type EditableEntityType = typeof EDITABLE_ENTITY_TYPES[number]
+
+export interface ExploreEntityGovernance {
+  entityType: number
+  subType?: string
+  pronoun?: string
+  gloss?: string
+  aliases: string[]
+  asrWrongAliases: string[]
+  speechBoostPinned: boolean
+  lifecycleState: 'active' | 'candidate' | 'inactive'
+  mentionCount: number
+}
+export interface RecordEntitySummary {
+  key: string
+  ref: string
+  title: string
+  type: number
+  category: string
+}
+export interface RecordEntityMentionItem {
+  mentionId: string
+  key: string
+  ref: string
+  canonicalName: string
+  entityType: number
+  category: string
+  subType?: string
+  lifecycleState: 'active' | 'candidate' | 'inactive'
+  runeStart: number
+  runeEnd: number
+  surfaceText: string
+  confidence?: number
+}
+export interface RecordEntitiesPayload {
+  recordUid: string
+  recordVersion: number
+  textSha256: string
+  isAnalyzed: boolean
+  entities: RecordEntitySummary[]
+  mentions: RecordEntityMentionItem[]
 }
 export interface ExploreProgress { label: string; active: boolean; updatedAt: number; completed?: number; total?: number }
 export interface ExplorePage {
@@ -74,6 +118,7 @@ export interface ExploreDetail {
   nextCursor?: string
   dateInput?: { calendarType: 'solar' | 'lunar'; year?: number; month?: number; day?: number; leapMonth?: boolean }
   reclassifyTargets?: Array<{ref:string;label:string}>
+  entityGovernance?: ExploreEntityGovernance
   notice?: string
 }
 export interface ExploreQuery {
@@ -83,7 +128,26 @@ export interface ExploreQuery {
   includeCounts?: boolean
   module: ExploreModule; filter?: string; query?: string; cursor?: string
 }
-export interface ExploreMutation { ref: string; action: ExploreAction['id']; value?: string; title?: string; calendarType?: 'solar' | 'lunar'; year?: number; month?: number; day?: number; leapMonth?: boolean; targetRef?: string }
+export interface ExploreMutation {
+  ref: string
+  action: ExploreAction['id']
+  value?: string
+  title?: string
+  calendarType?: 'solar' | 'lunar'
+  year?: number
+  month?: number
+  day?: number
+  leapMonth?: boolean
+  targetRef?: string
+  name?: string
+  entityType?: number
+  subType?: string
+  pronoun?: string
+  gloss?: string
+  aliases?: string[]
+  asrWrongAliases?: string[]
+  speechBoostPinned?: boolean
+}
 export type ExploreSource =
   | { kind: 'call-ref'; callRef: string; participantUserId: number }
   | { kind: 'record'; item: ArkmeTimelineItem }

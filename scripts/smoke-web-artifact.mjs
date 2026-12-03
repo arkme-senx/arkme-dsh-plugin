@@ -59,10 +59,16 @@ export async function smokeWebArtifact({
       throw new Error(`standalone-core.js must not statically import @deepseek-ai/* packages: ${forbiddenDeepseekImports.join(', ')}`)
     }
     if (prodInstall) {
-      const pnpmCommand = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
-      await execFileAsync(pnpmCommand, ['install', '--prod', '--frozen-lockfile'], {
+      const npmExecPath = process.env.npm_execpath
+      const useNpmExecPath = typeof npmExecPath === 'string' && /(?:^|[\\/])pnpm(?:\.[cm]?js)?$/i.test(npmExecPath)
+      const pnpmCommand = useNpmExecPath ? process.execPath : (process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm')
+      const pnpmArgs = useNpmExecPath
+        ? [npmExecPath, 'install', '--prod', '--frozen-lockfile']
+        : ['install', '--prod', '--frozen-lockfile']
+      await execFileAsync(pnpmCommand, pnpmArgs, {
         cwd: extractDir,
         env: { ...process.env, ARKME_SKIP_PREPARE_BUILD: 'true' },
+        maxBuffer: 10 * 1024 * 1024,
       })
     } else {
       await symlink(nodeModulesDirectory, join(extractDir, 'node_modules'), 'dir')

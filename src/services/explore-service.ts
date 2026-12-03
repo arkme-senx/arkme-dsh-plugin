@@ -1,13 +1,14 @@
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { bindingWire, executionMetadata } from '../model-execution.js'
 import { projectPersonReferences } from './person-reference-projection.js'
 import { CapabilityService } from './capability-service.js'
 import { mergeExploreEvidence } from '../explore-evidence.js'
 import { exploreModelChoices } from '../explore-models.js'
 import { mergeModelChoices } from '../model-directory.js'
-import type { ExploreDetailPart, ExploreEnrichment } from '../explore-contract.js'
+import type { ExploreDetailPart, ExploreEnrichment, ExploreEntityGovernance, RecordEntitiesPayload, RecordEntityMentionItem, RecordEntitySummary } from '../explore-contract.js'
 import { createHmac } from 'node:crypto'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
-import { EXPLORE_MODULES, EXPLORE_MODEL_MODULES, EXPLORE_LABELS, type ExploreModule, type ExploreItem, type ExplorePage, type ExploreDetail, type ExploreEvidence, type ExploreQuery, type ExploreMutation, type ExploreSource, type ExploreAction, type ExploreSettings } from '../explore-contract.js'
+import { EXPLORE_MODULES, EXPLORE_MODEL_MODULES, EXPLORE_LABELS, EDITABLE_ENTITY_TYPES, type ExploreModule, type ExploreItem, type ExplorePage, type ExploreDetail, type ExploreEvidence, type ExploreQuery, type ExploreMutation, type ExploreSource, type ExploreAction, type ExploreSettings } from '../explore-contract.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { RecordService } from './record-service.js'
 import type { RecordingService } from './recording-service.js'
@@ -353,6 +354,82 @@ export class ExploreService {
     if((await this.open(ref,session,'item')).module!=='relations')throw missing()
     return this.detail(ref,cursor,signal,'records')
   }
+  async recordEntities(recordUid: string, signal?: AbortSignal): Promise<RecordEntitiesPayload> {
+    const uid = bounded(recordUid, 200, true)
+    const session = await this.runtime.requireSession(), epoch = this.epoch
+    // Fail-closed privacy boundary: never expose recognized surface text for locked records.
+    const locked = await this.privacy.lockedRecordUids(session, signal)
+    await this.guard(session, epoch, signal)
+    if (locked.has(uid)) {
+      return { recordUid: uid, recordVersion: 0, textSha256: '', isAnalyzed: false, entities: [], mentions: [] }
+    }
+    const raw = await this.request('relations', '/api/v1/entity/record-entities', { record_uid: uid, force: false }, session, signal)
+    await this.guard(session, epoch, signal)
+    const sealed = new Map<string, Promise<{ key: string; ref: string }>>()
+    const identityFor = (entityId: string) => {
+      let entry = sealed.get(entityId)
+      if (!entry) {
+        entry = Promise.all([
+          this.key(session, 'relations', entityId),
+          this.seal(session, { kind: 'item', module: 'relations', id: entityId }),
+        ]).then(([key, ref]) => ({ key, ref }))
+        sealed.set(entityId, entry)
+      }
+      return entry
+    }
+    const entities: RecordEntitySummary[] = []
+    for (const row of list(raw.entities)) {
+      const entityId = text(row.entity_id).trim()
+      if (!entityId) continue
+      const { key, ref } = await identityFor(entityId)
+      const type = number(row.type) || 6
+      entities.push({
+        key,
+        ref,
+        title: first(row.name, '未命名'),
+        type,
+        category: type === 8 ? '产品/品牌' : ENTITY_TYPES[type] ?? '实体',
+      })
+    }
+    const mentions: RecordEntityMentionItem[] = []
+    for (const row of list(raw.mentions)) {
+      const entityId = text(row.entity_id).trim()
+      const surfaceText = text(row.surface_text)
+      const runeStart = Math.trunc(number(row.rune_start))
+      const runeEnd = Math.trunc(number(row.rune_end))
+      if (!entityId || !surfaceText || runeStart < 0 || runeEnd <= runeStart) continue
+      const { key, ref } = await identityFor(entityId)
+      const entityType = number(row.entity_type) || 6
+      const lc = text(row.lifecycle_state).trim().toLowerCase()
+      const lifecycleState: RecordEntityMentionItem['lifecycleState'] = lc === 'candidate' ? 'candidate' : lc === 'inactive' ? 'inactive' : 'active'
+      const mentionId = text(row.mention_id).trim() || `${key}:${runeStart}:${runeEnd}`
+      const subType = text(row.sub_type).trim()
+      const confidence = typeof row.confidence === 'number' && Number.isFinite(row.confidence) ? row.confidence : undefined
+      mentions.push({
+        mentionId,
+        key,
+        ref,
+        canonicalName: first(row.canonical_name, surfaceText),
+        entityType,
+        category: entityType === 8 ? '产品/品牌' : ENTITY_TYPES[entityType] ?? '实体',
+        ...(subType ? { subType } : {}),
+        lifecycleState,
+        runeStart,
+        runeEnd,
+        surfaceText,
+        ...(confidence !== undefined ? { confidence } : {}),
+      })
+    }
+    await this.guard(session, epoch, signal)
+    return {
+      recordUid: text(raw.record_uid).trim() || uid,
+      recordVersion: Math.trunc(number(raw.record_version)),
+      textSha256: text(raw.text_sha256).trim().toLowerCase(),
+      isAnalyzed: raw.is_analyzed === true,
+      entities,
+      mentions,
+    }
+  }
   async detail(itemRef: string, cursorValue?: string, signal?: AbortSignal, part?: ExploreDetailPart): Promise<ExploreDetail> {
     const session=await this.runtime.requireSession(),epoch=this.epoch,ref=await this.open(itemRef,session,'item'),module=this.module(ref.module)
     const cursor=cursorValue?await this.open(cursorValue,session,'detail-cursor'):{}
@@ -362,6 +439,7 @@ export class ExploreService {
     let raw:Doc={},evidence:Doc[]=[],next:Doc|undefined,fields:ExploreDetail['fields']=[],actions:ExploreAction[]=[],notice:string|undefined
     let snapshot:string|undefined
     let reclassifyTargets:ExploreDetail['reclassifyTargets']
+    let entityGovernance:ExploreEntityGovernance|undefined
     if(module==='profile') {
       const page=await this.request(module,'/api/v1/personal-profile/v3/section/get',{snapshot_id:ref.version,section_id:ref.section,page:ref.page,page_size:PAGE},session,signal)
       if(page.snapshot_id!==ref.version)throw missing()
@@ -374,14 +452,37 @@ export class ExploreService {
         part==='overview'?Promise.resolve({} as Doc):this.relationRecords(ref,cursor,session,signal),
       ])
       raw=Object.keys(doc(entity.entity)).length?doc(entity.entity):entity
-      if(raw.entity_id!==ref.id)throw missing()
-      const cached=this.cachedRelation(session,ref.id)
+      if(!text(raw.entity_id))throw missing()
+      const cached=this.cachedRelation(session,raw.entity_id)
       raw={...cached,...raw,linked_contact_name:this.remarksCache.get(number(ref.linkedUserId??cached.linked_user_id))?.value??''}
       const locked=part==='overview'?new Set<string>():await this.privacy.lockedRecordUids(session,signal)
-      evidence=list(records.records).map(row=>locked.has(text(row.record_uid))?{...row,content:'',text:'',summary:'',mention_text:'',mentions:[],person_references:[],person_reference_status:'unavailable',content_status:'unavailable'}:row);fields=[{label:'关联联系人',value:text(raw.linked_contact_name)},{label:'内容概述',value:text(raw.ai_summary)},{label:'别名',value:strings(raw.aliases).join('、')}]
+      evidence=list(records.records).map(row=>locked.has(text(row.record_uid))?{...row,content:'',text:'',summary:'',mention_text:'',mentions:[],person_references:[],person_reference_status:'unavailable',content_status:'unavailable'}:row)
+      const aliases = strings(raw.aliases).map(v => v.trim()).filter(Boolean)
+      const asrWrongAliases = strings(raw.asr_wrong_aliases).map(v => v.trim()).filter(Boolean)
+      const gloss = text(raw.gloss).trim()
+      const lifecycleRaw = text(raw.lifecycle_state).trim().toLowerCase()
+      const lifecycleState: ExploreEntityGovernance['lifecycleState'] = lifecycleRaw === 'candidate' ? 'candidate' : lifecycleRaw === 'inactive' ? 'inactive' : 'active'
+      entityGovernance = part === 'records' ? undefined : {
+        entityType: number(raw.type) || 6,
+        ...(text(raw.sub_type).trim() ? { subType: text(raw.sub_type).trim() } : {}),
+        ...(text(raw.pronoun).trim() ? { pronoun: text(raw.pronoun).trim() } : {}),
+        ...(gloss ? { gloss } : {}),
+        aliases,
+        asrWrongAliases,
+        speechBoostPinned: raw.speech_boost_pinned === true,
+        lifecycleState,
+        mentionCount: number(raw.mention_count),
+      }
+      fields=[
+        {label:'关联联系人',value:text(raw.linked_contact_name)},
+        {label:'一句话说明',value:gloss},
+        {label:'内容概述',value:text(raw.ai_summary)},
+        {label:'别名',value:aliases.join('、')},
+        {label:'语音易错词（仅用于 ASR 纠偏）',value:asrWrongAliases.join('、')},
+      ]
       if(records.protocol_version===2){snapshot=String(records.snapshot);if(records.has_more===true)next={protocol:2,backendCursor:records.next_cursor,snapshot:records.snapshot}}
       else if(records.has_more===true && number(records.next_offset)>number(cursor.offset))next={offset:number(records.next_offset)}
-      actions=[action('delete','删除识别实体',true)]
+      actions=[action('update_entity','编辑 / 改类'),action('block','不是实体（拉黑）',true),action('delete','仅删除实体',true)]
       notice='同一实体的来源在这里汇总。涉及的人物身份以已确认的信息为准。'
     } else if(module==='events') {
       const data=await this.request(module,'/api/v1/event/detail',{event_id:ref.eventId,anchor_event_record_id:ref.id,range_key:'all',limit:30,include_aggregate:!cursorValue,...(cursor.cursor?{cursor:cursor.cursor}:{})},session,signal)
@@ -416,10 +517,17 @@ export class ExploreService {
     }
     if(!Object.keys(raw).length)throw missing()
     const result:ExploreDetail={item:await this.item(module,raw,session,Object.fromEntries(Object.entries(ref).filter(([k])=>!['kind','id','module','viewer','environment','expires'].includes(k)))),fields:fields.filter(x=>x.value),evidence:await this.evidence(module,evidence,session,{...ref,offset:number(cursor.offset)}),actions,...(notice?{notice}:{})}
-    // Keep the originally selected identity even when a detail page contains a different chronological anchor.
-    result.item.ref=itemRef
+    // Keep the originally selected identity key so detail hooks remain aligned even after
+    // a merged_into redirect, while sealing item.ref to the canonical entity for mutations.
+    if (module === 'relations' && text(raw.entity_id) && text(raw.entity_id) !== ref.id) {
+      result.item.key = await this.key(session, module, ref.id)
+      result.item.ref = await this.seal(session, { kind: 'item', module, id: text(raw.entity_id), ...Object.fromEntries(Object.entries(ref).filter(([k]) => !['kind', 'id', 'module', 'viewer', 'environment', 'expires'].includes(k))) })
+    } else {
+      result.item.ref = itemRef
+    }
     if(snapshot)result.snapshot=snapshot
     if(reclassifyTargets)result.reclassifyTargets=reclassifyTargets
+    if(entityGovernance)result.entityGovernance=entityGovernance
     if(next)result.nextCursor=await this.seal(session,{kind:'detail-cursor',module,id:ref.id,...next})
     if(module==='anniversaries')result.dateInput={calendarType:raw.calendar_type==='lunar'?'lunar':'solar',year:number(raw.origin_year),month:number(raw.origin_month),day:number(raw.origin_day),leapMonth:raw.is_lunar_leap_month===true}
     await this.guard(session,epoch,signal);return result
@@ -444,6 +552,29 @@ export class ExploreService {
       }else throw missing()
     } else if(module==='relations'&&kind==='item'&&input.action==='delete') {
       await request('/api/v1/entity/delete',{entity_id:ref.id});this.relationCache=undefined
+    } else if(module==='relations'&&kind==='item'&&input.action==='block') {
+      await request('/api/v1/entity/delete',{entity_id:ref.id,block_future:true});this.relationCache=undefined
+    } else if(module==='relations'&&kind==='item'&&input.action==='update_entity') {
+      const body:Doc={entity_id:ref.id}
+      if(input.name!==undefined)body.name=bounded(input.name,200,true)
+      if(input.entityType!==undefined){
+        if(!Number.isInteger(input.entityType)||!(EDITABLE_ENTITY_TYPES as readonly number[]).includes(input.entityType))throw new ArkmePluginError('explore-invalid','实体分类无效',false,400)
+        body.type=input.entityType
+      }
+      if(input.subType!==undefined)body.sub_type=bounded(input.subType,100)
+      if(input.pronoun!==undefined)body.pronoun=bounded(input.pronoun,40)
+      if(input.gloss!==undefined)body.gloss=bounded(input.gloss,500)
+      if(input.aliases!==undefined){
+        if(!Array.isArray(input.aliases)||input.aliases.length>50)throw new ArkmePluginError('explore-invalid','别名列表无效',false,400)
+        body.aliases=[...new Set(input.aliases.map(v=>bounded(v,100)).filter(Boolean))]
+      }
+      if(input.asrWrongAliases!==undefined){
+        if(!Array.isArray(input.asrWrongAliases)||input.asrWrongAliases.length>50)throw new ArkmePluginError('explore-invalid','语音易错词列表无效',false,400)
+        body.asr_wrong_aliases=[...new Set(input.asrWrongAliases.map(v=>bounded(v,100)).filter(Boolean))]
+      }
+      if(input.speechBoostPinned!==undefined)body.speech_boost_pinned=input.speechBoostPinned===true
+      if(Object.keys(body).length<=1)throw new ArkmePluginError('explore-invalid','未提供需要修改的实体字段',false,400)
+      await request('/api/v1/entity/update',body);this.relationCache=undefined
     } else if(module==='events') {
       if(kind==='item'&&['subscribe','unsubscribe'].includes(input.action))await request(`/api/v1/event/${input.action}`,{event_id:ref.eventId})
       else if(kind==='item'&&input.action==='supplement')await request('/api/v1/event/detail/supplement',{event_id:ref.eventId,content:value(),text:value(),supplement:value()})

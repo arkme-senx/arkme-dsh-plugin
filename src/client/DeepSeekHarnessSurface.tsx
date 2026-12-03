@@ -101,7 +101,9 @@ function NativeSurface({ visible = true, presentation = 'conversation', nativeSe
       if (native.URL === 'about:blank') return
       setDocumentStarted(true)
       stopOriginLinks = enhanceHarnessOriginLinks(native, origin => {
-        if (origin.surface === 'arko_main') arkmeUi.showArkoOrigin(origin)
+        if (origin.surface === 'arko_main' || origin.surface === 'arko_thread') {
+          arkmeUi.showArkoOrigin(origin)
+        }
       })
       const check = () => {
         if (finished) return

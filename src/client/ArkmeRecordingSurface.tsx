@@ -24,7 +24,7 @@ import { ChartBar } from '@phosphor-icons/react/dist/icons/ChartBar'
 import { RecordingEntityPanel } from './recordings/RecordingEntityPanel.js'
 import { useRecordingEntities } from './recordings/use-recording-entities.js'
 import type { RecordingEntityOccurrence } from '../recording-entity-contract.js'
-import { createRecordingEntityUnderliner } from './recordings/recording-entity-underlines.js'
+import { createRecordingEntityUnderliner, type VerifiedRecordingOccurrenceSpan } from './recordings/recording-entity-underlines.js'
 import { CircleNotch } from '@phosphor-icons/react/dist/icons/CircleNotch'
 import { FileAudio } from '@phosphor-icons/react/dist/icons/FileAudio'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -1310,19 +1310,35 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     onPlay: ids => { const items = transcriptItems.filter(row => ids.includes(row.itemId)); if (items[0]) void playback.playAt(items, items[0].startAtMillis) },
   })
   const presentedTranscriptItems = transcriptItems.map((item, index) => ({ ...item, text: transcriptInteraction.text(interactionRows[index]!) }))
-  const entityUnderlinesByItem = useMemo(() => {
+  const entityOccurrence = entityFocus?.scope === entities.scope && entityFocus.version === entities.data?.version ? entityFocus.occurrence : undefined
+  const entityTarget = entityOccurrence?.target
+  const focusedEntity = entityOccurrence ? entities.data?.entities?.find(entity => entity.key === entityFocus?.key) : undefined
+  const entityItem = entityTarget ? transcriptItems.find(item => item.searchIdentityHash === entityTarget.identityHash && item.searchVersion === entityTarget.transcriptVersion && item.transcriptSource === entityTarget.transcriptSource && Array.from(item.text).slice(entityTarget.start, entityTarget.start + entityTarget.length).join('') === entityOccurrence?.observedText) : undefined
+  const baseEntityUnderlinesByItem = useMemo(() => {
     const underline = createRecordingEntityUnderliner(entities.data?.entities ?? [])
     return new Map(transcriptItems.map(item => [item.itemId, underline(item.text)]))
   }, [transcriptItems, entities.data?.entities])
+  const entityUnderlinesByItem = useMemo(() => {
+    if (!entityItem || !entityTarget || !entityOccurrence || !focusedEntity) return baseEntityUnderlinesByItem
+    const verified = new Map<string, readonly VerifiedRecordingOccurrenceSpan[]>([
+      [entityItem.itemId, [{
+        start: entityTarget.start,
+        length: entityTarget.length,
+        entityKey: focusedEntity.key,
+        name: focusedEntity.name,
+        observedText: entityOccurrence.observedText,
+      }]],
+    ])
+    const focusedUnderliner = createRecordingEntityUnderliner(entities.data?.entities ?? [], verified)
+    const next = new Map(baseEntityUnderlinesByItem)
+    next.set(entityItem.itemId, focusedUnderliner(entityItem.text, entityItem.itemId))
+    return next
+  }, [baseEntityUnderlinesByItem, entities.data?.entities, entityItem, entityTarget, entityOccurrence, focusedEntity])
   const openTranscriptEntity = (key: string) => {
     if (!entities.data?.entities?.some(entity => entity.key === key)) return
     setEntityReveal(previous => ({ scope: entities.scope, version: entities.data!.version, key, sequence: (previous?.sequence ?? 0) + 1 }))
     entities.setOpen(true)
   }
-  const entityOccurrence = entityFocus?.scope === entities.scope && entityFocus.version === entities.data?.version ? entityFocus.occurrence : undefined
-  const entityTarget = entityOccurrence?.target
-  const focusedEntity = entityOccurrence ? entities.data?.entities?.find(entity => entity.key === entityFocus?.key) : undefined
-  const entityItem = entityTarget ? transcriptItems.find(item => item.searchIdentityHash === entityTarget.identityHash && item.searchVersion === entityTarget.transcriptVersion && item.transcriptSource === entityTarget.transcriptSource && Array.from(item.text).slice(entityTarget.start, entityTarget.start + entityTarget.length).join('') === entityOccurrence?.observedText) : undefined
   const entityLocationScope = useRef({ scope: entities.scope, version: entities.data?.version })
   entityLocationScope.current = { scope: entities.scope, version: entities.data?.version }
   const locateEntity = async (occurrence: RecordingEntityOccurrence, key: string): Promise<boolean> => {

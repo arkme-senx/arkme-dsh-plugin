@@ -31,8 +31,12 @@ function fixture(){
     if(path.endsWith('/experience/home'))return home()
     if(path.endsWith('/section/get'))return {snapshot_id:state.version,items:state.factDeleted?[]:[fact()],has_more:false}
     if(path.startsWith('/api/v1/relation/list'))return {entities:state.entities,private_chats:[]}
-    if(path.endsWith('/detail-full')||path==='/api/v1/entity/detail')return state.entities.find(x=>x.entity_id===body.entity_id)!
+    if(path.endsWith('/detail-full')||path==='/api/v1/entity/detail'){
+      const found=state.entities.find(x=>x.entity_id===body.entity_id)!
+      return state.detailRedirect&&body.entity_id===state.detailRedirect.from?{...found,entity_id:state.detailRedirect.to,name:state.detailRedirect.name}:found
+    }
     if(path.endsWith('/entity/records/list'))return {records:state.relationRecords??[{record_uid:'private-record',content:'来源文字',created_at:1000,sender_is_self:true}],has_more:false,total:1}
+    if(path==='/api/v1/entity/record-entities')return state.recordEntitiesResponse??{record_uid:body.record_uid,record_version:1,text_sha256:'',is_analyzed:true,entities:[],mentions:[]}
     if(path.endsWith('/event/stream'))return {items:[{event_record_id:'private-event-record',event_id:'study',event_name:'学习',summary:'学习了新内容',occurred_at:1000}],total:1,user_progress:{active:false,can_trigger:true}}
     if(path.endsWith('/event/plaza'))return {all:[{event_id:'study',event_name:'学习'},{event_id:'exercise',event_name:'运动'}]}
     if(path.endsWith('/event/detail'))return {event_id:'study',event_name:'学习',records:[{event_record_id:'private-event-record',source_record_uid:'private-record',summary:'事件整理',occurred_at:1000,fields:{reflection:'新的思考'}}]}
@@ -311,4 +315,57 @@ it('deduplicates canonical relation sources across different person parents, nor
  expect(foreign.evidence[0]!.key).not.toBe(first.evidence[0]!.key)
  expect(foreign.evidence[0]!.ref).toBeUndefined()
  expect(mergeExploreEvidence(merged,foreign.evidence)).toHaveLength(2)
+})
+
+it('enforces canonical entity types on update_entity and passes block_future on block',async()=>{
+ const f=fixture(),page=await f.service.page({module:'relations'}),ref=page.items[0]!.ref
+ await expect(f.service.mutate({ref,action:'update_entity',entityType:5})).rejects.toThrow('实体分类无效')
+ await expect(f.service.mutate({ref,action:'update_entity',entityType:9})).rejects.toThrow('实体分类无效')
+ await f.service.mutate({ref,action:'update_entity',name:'Supabase',entityType:8,gloss:'数据库',aliases:['SB','SB'],asrWrongAliases:['苏帕贝斯'],speechBoostPinned:true})
+ expect(f.calls.at(-1)).toMatchObject({
+  path:'/api/v1/entity/update',
+  body:{entity_id:'private-person-0',name:'Supabase',type:8,gloss:'数据库',aliases:['SB'],asr_wrong_aliases:['苏帕贝斯'],speech_boost_pinned:true},
+ })
+ await f.service.mutate({ref,action:'block'})
+ expect(f.calls.at(-1)).toMatchObject({path:'/api/v1/entity/delete',body:{entity_id:'private-person-0',block_future:true}})
+})
+
+it('blocks recordEntities for privacy-locked records without calling upstream relation service',async()=>{
+ const f=fixture()
+ f.privacy.lockedRecordUids.mockResolvedValueOnce(new Set(['locked-rec-1']))
+ f.calls.length=0
+ const res=await f.service.recordEntities('locked-rec-1')
+ expect(res).toEqual({recordUid:'locked-rec-1',recordVersion:0,textSha256:'',isAnalyzed:false,entities:[],mentions:[]})
+ expect(f.calls).toHaveLength(0)
+})
+
+it('preserves selected item key while updating canonical ref on merged_into redirect',async()=>{
+ const f=fixture(),page=await f.service.page({module:'relations'}),item=page.items[0]!
+ f.state.detailRedirect={from:'private-person-0',to:'canonical-target-99',name:'合并后目标'}
+ const detail=await f.service.detail(item.ref,undefined,undefined,'overview')
+ expect(detail.item.key).toBe(item.key)
+ expect(detail.item.ref).not.toBe(item.ref)
+ await f.service.mutate({ref:detail.item.ref,action:'update_entity',speechBoostPinned:true})
+ expect(f.calls.at(-1)).toMatchObject({path:'/api/v1/entity/update',body:{entity_id:'canonical-target-99',speech_boost_pinned:true}})
+})
+
+it('normalizes and seals recordEntities payload without leaking raw entity IDs',async()=>{
+ const f=fixture()
+ f.state.recordEntitiesResponse={
+  record_uid:'rec-42',record_version:3,text_sha256:'ABCDEF',is_analyzed:true,
+  entities:[{entity_id:'raw-ent-1',name:'Supabase',type:8}],
+  mentions:[
+   {mention_id:'m1',entity_id:'raw-ent-1',canonical_name:'Supabase',entity_type:8,lifecycle_state:'active',rune_start:0,rune_end:8,surface_text:'Supabase',confidence:0.95},
+   {entity_id:'raw-ent-1',canonical_name:'Supabase',entity_type:8,lifecycle_state:'candidate',rune_start:10,rune_end:18,surface_text:'Supabase'},
+   {entity_id:'raw-ent-bad',canonical_name:'Bad',entity_type:6,lifecycle_state:'active',rune_start:5,rune_end:2,surface_text:'Bad'},
+  ],
+ }
+ const res=await f.service.recordEntities('rec-42')
+ expect(res.textSha256).toBe('abcdef')
+ expect(res.entities).toHaveLength(1)
+ expect(res.mentions).toHaveLength(2)
+ expect(res.mentions[0]!.key).toBe(res.entities[0]!.key)
+ expect(res.mentions[1]!.ref).toBe(res.mentions[0]!.ref)
+ expect(res.mentions[1]!.lifecycleState).toBe('candidate')
+ expect(JSON.stringify(res)).not.toContain('raw-ent-1')
 })
