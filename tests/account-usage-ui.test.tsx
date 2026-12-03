@@ -292,8 +292,9 @@ describe('account points and independent usage', () => {
     await act(async () => root.render(<ArkmeAccountUsageDialog accountScope="prod:11" onViewMembership={onViewMembership} onClose={() => {}} />))
     const recharge = document.querySelector<HTMLButtonElement>('[data-usage-kind="ai-points"] button')!
     recharge.focus(); await act(async () => recharge.click())
-    expect(document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')?.open).toBe(true)
-    expect(document.querySelector('[aria-label="充值 AI 额度"]')).not.toBeNull()
+    const aiDialog = document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')
+    expect(aiDialog?.open).toBe(true)
+    expect(aiDialog?.querySelector('h2')?.textContent).toBe('充值 AI 额度')
     expect(mocks.call.mock.calls.some(call => call[0].startsWith('billing.order.') || call[0] === 'beans.topup.create' || call[0] === 'beans.aiPoints.purchase')).toBe(false)
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭弹窗"]')!.click())
     expect(document.querySelector('.arkme-billing-modal-host')).toBeNull()
@@ -301,12 +302,16 @@ describe('account points and independent usage', () => {
 
     const beansTopup = document.querySelector<HTMLButtonElement>('[data-usage-kind="jiwo-beans"] button.arkme-usage-action')!
     await act(async () => beansTopup.click())
-    expect(document.querySelector('[aria-label="充值即我豆"]')).not.toBeNull()
+    const topupDialog = document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')
+    expect(topupDialog?.querySelector('h2')?.textContent).toBe('即我豆')
+    expect(topupDialog?.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('充值')
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭弹窗"]')!.click())
 
     const beansLedger = document.querySelector<HTMLButtonElement>('[data-usage-kind="jiwo-beans"] button.arkme-beans-disclosure')!
     await act(async () => beansLedger.click())
-    expect(document.querySelector('[aria-label="即我豆账单明细"]')).not.toBeNull()
+    const ledgerDialog = document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')
+    expect(ledgerDialog?.querySelector('h2')?.textContent).toBe('即我豆')
+    expect(ledgerDialog?.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('账单明细')
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭弹窗"]')!.click())
   })
   it('retains exact unrelated duration/storage formatting and depletion thresholds', () => {

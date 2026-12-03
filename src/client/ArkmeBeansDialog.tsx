@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
@@ -26,7 +26,7 @@ import {
   createBillingClientRequestId,
   createBillingOrderWithProcessingRetry,
 } from './arkme-billing.js'
-import { formatArkmeBillingPrice } from './ArkmeBillingSettings.js'
+import { AlipayIcon, WechatIcon, formatArkmeBillingPrice } from './ArkmeBillingSettings.js'
 import { useArkmeEffectiveTimeZone } from './display-time-zone.js'
 import { arkmeIntlLocale, tr, useArkmeLocale } from './locale.js'
 import { unifiedModelStore } from './use-unified-models.js'
@@ -226,11 +226,18 @@ const POLL_BACKOFF_MILLIS = [1_500, 3_000, 6_000, 10_000] as const
 
 export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   useArkmeLocale()
+  const dialogId = useId()
   const timeZone = useArkmeEffectiveTimeZone()
   const isAiQuotaScene = props.initialMode === 'buy-ai-points'
   const [mode, setMode] = useState<ArkmeBeansDialogMode>(props.initialMode)
   const modeRef = useRef(mode)
   modeRef.current = mode
+  const topupTabRef = useRef<HTMLButtonElement>(null)
+  const ledgerTabRef = useRef<HTMLButtonElement>(null)
+  const dialogSurfaceRef = useRef<HTMLElement>(null)
+  const aiPrimaryCtaRef = useRef<HTMLButtonElement>(null)
+  const restoreAiCtaFocusRef = useRef(false)
+  const restoreAfterCheckoutRef = useRef(false)
 
   const [returnToBuyAfterTopup, setReturnToBuyAfterTopup] = useState(false)
   const [wallet, setWallet] = useState<ArkmeBeansWallet>()
@@ -323,6 +330,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
   onCloseRef.current = props.onClose
   const stableClose = useCallback(() => {
     if (confirmingAiCodeRef.current !== undefined) {
+      restoreAiCtaFocusRef.current = true
       setConfirmingAiCode(undefined)
       return
     }
@@ -374,16 +382,22 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     }
   }, [props.accountScope, spendOrder])
 
-  // Move focus cleanly into confirmation & checkout views when they appear
+  // Move focus cleanly into confirmation & checkout views, and restore when dismissed
   useEffect(() => {
     if (confirmingAiCode !== undefined) {
       confirmPrimaryBtnRef.current?.focus()
+    } else if (restoreAiCtaFocusRef.current && mode === 'buy-ai-points') {
+      restoreAiCtaFocusRef.current = false
+      ;(aiPrimaryCtaRef.current ?? dialogSurfaceRef.current)?.focus({ preventScroll: true })
     }
-  }, [confirmingAiCode])
+  }, [confirmingAiCode, mode])
 
   useEffect(() => {
     if (activeTopupOrder?.orderId) {
       checkoutCardRef.current?.focus()
+    } else if (restoreAfterCheckoutRef.current) {
+      restoreAfterCheckoutRef.current = false
+      ;(topupTabRef.current ?? dialogSurfaceRef.current)?.focus({ preventScroll: true })
     }
   }, [activeTopupOrder?.orderId])
 
@@ -459,6 +473,8 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
       setCheckingSpendStatus(false)
       checkingSpendStatusRef.current = false
       setConfirmingAiCode(undefined)
+      restoreAiCtaFocusRef.current = false
+      restoreAfterCheckoutRef.current = false
       setSpendOrder(restoredSpend)
       setBuyingAi(false)
       buyingAiRef.current = false
@@ -1205,11 +1221,42 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
 
   const hasActivePendingTopup = activeTopupOrder?.status === 'pending' && !orderExpired
 
+  const isShowingTopupCheckout = mode === 'topup' && activeTopupOrder !== undefined
+  const showWalletTabs = !isAiQuotaScene && !isShowingTopupCheckout
+
   const dialogTitle = mode === 'buy-ai-points'
     ? tr('充值 AI 额度')
-    : mode === 'topup'
+    : (isAiQuotaScene || isShowingTopupCheckout)
       ? tr('充值即我豆')
-      : tr('即我豆账单明细')
+      : tr('即我豆')
+
+  const switchWalletTab = (next: 'topup' | 'ledger', focus = false) => {
+    if (creatingTopupRef.current) return
+    if (next === 'topup') {
+      if (mode !== 'topup') {
+        setReturnToBuyAfterTopup(false)
+        pendingDeficitRef.current = 0
+        setMode('topup')
+      }
+    } else if (mode !== 'ledger') {
+      setMode('ledger')
+    }
+    if (focus) {
+      ;(next === 'topup' ? topupTabRef.current : ledgerTabRef.current)?.focus()
+    }
+  }
+
+  const onWalletTabKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    if (creatingTopupRef.current) return
+    const next: 'topup' | 'ledger' = event.key === 'Home'
+      ? 'topup'
+      : event.key === 'End'
+        ? 'ledger'
+        : mode === 'topup' ? 'ledger' : 'topup'
+    switchWalletTab(next, true)
+  }
 
   const handleHeaderRefresh = () => {
     const opSignal = opScopeAbortRef.current?.signal
@@ -1236,13 +1283,14 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
     ref={dialogRef}
     role="dialog"
     aria-modal="true"
-    aria-label={dialogTitle}
+    aria-labelledby={`${dialogId}-title`}
     className="arkme-billing-modal-host"
     data-arkme-notification-blocking-overlay="true"
     onCancel={event => {
       event.preventDefault()
       event.stopPropagation()
       if (confirmingAiCodeRef.current !== undefined) {
+        restoreAiCtaFocusRef.current = true
         setConfirmingAiCode(undefined)
         return
       }
@@ -1262,50 +1310,54 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
         }
       }}
     >
-      <section tabIndex={-1} className="arkme-billing-recharge-dialog">
-        <header className="arkme-billing-dialog-header">
+      <section ref={dialogSurfaceRef} tabIndex={-1} className="arkme-billing-recharge-dialog">
+        <header className={`arkme-billing-dialog-header${showWalletTabs ? ' has-tabs' : ''}`}>
           <div>
-            <h2>{dialogTitle}</h2>
+            <h2 id={`${dialogId}-title`}>{dialogTitle}</h2>
           </div>
           <ArkmeCloseButton type="button" data-modal-autofocus="" aria-label={tr('关闭弹窗')} onClick={() => onCloseRef.current()} />
         </header>
 
-        <div className="arkme-billing-dialog-body">
-          {!isAiQuotaScene && <div role="tablist" aria-label={tr('即我豆')} className="arkme-beans-tabs">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'topup'}
-              className={mode === 'topup' ? 'is-selected' : ''}
-              disabled={creatingMethod !== undefined}
-              onClick={() => {
-                if (creatingTopupRef.current) return
-                if (mode !== 'topup') {
-                  setReturnToBuyAfterTopup(false)
-                  pendingDeficitRef.current = 0
-                  setMode('topup')
-                }
-              }}
-            >
-              {tr('充值')}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'ledger'}
-              className={mode === 'ledger' ? 'is-selected' : ''}
-              disabled={creatingMethod !== undefined}
-              onClick={() => { if (!creatingTopupRef.current && mode !== 'ledger') setMode('ledger') }}
-            >
-              {tr('账单明细')}
-            </button>
-          </div>}
+        {showWalletTabs && <div
+          role="tablist"
+          aria-label={tr('即我豆')}
+          className="arkme-beans-nav-tabs"
+          onKeyDown={onWalletTabKeyDown}
+        >
+          <button
+            ref={topupTabRef}
+            id={`${dialogId}-topup-tab`}
+            type="button"
+            role="tab"
+            aria-selected={mode === 'topup'}
+            aria-controls={`${dialogId}-topup-panel`}
+            tabIndex={mode === 'topup' ? 0 : -1}
+            disabled={creatingMethod !== undefined}
+            onClick={() => switchWalletTab('topup')}
+          >
+            {tr('充值')}
+          </button>
+          <button
+            ref={ledgerTabRef}
+            id={`${dialogId}-ledger-tab`}
+            type="button"
+            role="tab"
+            aria-selected={mode === 'ledger'}
+            aria-controls={`${dialogId}-ledger-panel`}
+            tabIndex={mode === 'ledger' ? 0 : -1}
+            disabled={creatingMethod !== undefined}
+            onClick={() => switchWalletTab('ledger')}
+          >
+            {tr('账单明细')}
+          </button>
+        </div>}
 
+        <div className="arkme-billing-dialog-body">
           {isAiQuotaScene && mode === 'topup' && !activeTopupOrder && (
-            <div style={{ marginBottom: 4 }}>
+            <div className="arkme-beans-back-row">
               <button
                 type="button"
-                className="arkme-beans-secondary-btn"
+                className="arkme-beans-back-btn"
                 disabled={creatingMethod !== undefined}
                 onClick={() => {
                   if (creatingTopupRef.current) return
@@ -1314,6 +1366,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                   setTopupCreateError('')
                   setBuyAiError('')
                   setSpendOrder(prev => prev?.status === 'delivering' ? prev : undefined)
+                  restoreAiCtaFocusRef.current = true
                   setMode('buy-ai-points')
                 }}
               >
@@ -1327,7 +1380,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
               <div className="arkme-billing-balance-text">
                 <span>{tr('AI 额度')}</span>
                 <strong>{points ? `${formatAiPoints(points.availablePoints)} ${tr('积分')}` : walletLoading ? tr('正在加载…') : '—'}</strong>
-                <span style={{ opacity: 0.78 }}>
+                <span className="arkme-billing-balance-sub">
                   {tr('即我豆余额：{v0}', { v0: wallet ? formatJiwoBeans(wallet.availableBeans) : walletError ? tr('读取失败') : tr('正在加载…') })}
                 </span>
               </div>
@@ -1352,15 +1405,15 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
           </div>}
 
           {mode === 'buy-ai-points' && <>
-            {spendOrder?.status === 'completed' && <div className="arkme-billing-state" role="status">
+            {spendOrder?.status === 'completed' && <div className="arkme-beans-notice is-success" role="status">
               <strong>{tr('充值成功，已增加 {v0}（消耗 {v1} 即我豆）', { v0: `${formatJiwoBeans(spendOrder.points)} ${tr('积分')}`, v1: formatJiwoBeans(spendOrder.beanCost) })}</strong>
             </div>}
-            {spendOrder?.status === 'delivering' && <div className="arkme-billing-state" role="status">
+            {spendOrder?.status === 'delivering' && <div className="arkme-beans-notice" role="status">
               <div>{spendPollTimedOut
                 ? tr('AI 额度仍在到账中，可点击下方按钮刷新状态。')
                 : tr('AI 额度到账中，请稍候…')}</div>
               {spendPollError && <div className="arkme-billing-error" role="alert"><span>{spendPollError}</span></div>}
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+              <div className="arkme-beans-confirm-actions" style={{ marginTop: 10 }}>
                 <button
                   type="button"
                   className="arkme-beans-secondary-btn"
@@ -1427,8 +1480,8 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
             </div>
             {selectedAi && <div className="arkme-billing-payment-section">
               {confirmingAiCode === selectedAi.productCode && deficitBeans === 0 && !buyingAi && spendOrder?.status !== 'delivering' ? (
-                <div className="arkme-billing-state" role="alertdialog" aria-label={tr('确认充值 AI 额度')} style={{ marginTop: 0, padding: 12, borderRadius: 10, border: '1px solid var(--dsw-alias-border-l2, #dfe1e5)' }}>
-                  <p style={{ margin: '0 0 10px' }}>
+                <div className="arkme-beans-confirm-card" role="alertdialog" aria-label={tr('确认充值 AI 额度')}>
+                  <p>
                     {tr('将使用 {v0} 即我豆为 AI 额度充值 {v1}，到账后永久有效且不可退回即我豆。', { v0: formatJiwoBeans(selectedAi.beanCost), v1: `${formatJiwoBeans(selectedAi.points)} ${tr('积分')}` })}
                   </p>
                   <div className="arkme-beans-confirm-actions">
@@ -1448,7 +1501,10 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                     <button
                       type="button"
                       className="arkme-beans-secondary-btn"
-                      onClick={() => setConfirmingAiCode(undefined)}
+                      onClick={() => {
+                        restoreAiCtaFocusRef.current = true
+                        setConfirmingAiCode(undefined)
+                      }}
                     >
                       {tr('取消')}
                     </button>
@@ -1457,6 +1513,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
               ) : (
                 <div className="arkme-billing-payment-actions">
                   <button
+                    ref={aiPrimaryCtaRef}
                     type="button"
                     className="arkme-beans-primary-cta"
                     disabled={buyingAi || spendOrder?.status === 'delivering' || !wallet}
@@ -1481,7 +1538,11 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
             {buyAiError && <div className="arkme-billing-error is-purchase" role="alert">{buyAiError}</div>}
           </>}
 
-          {mode === 'topup' && !activeTopupOrder && <>
+          {mode === 'topup' && !activeTopupOrder && <div
+            id={showWalletTabs ? `${dialogId}-topup-panel` : undefined}
+            role={showWalletTabs ? 'tabpanel' : undefined}
+            aria-labelledby={showWalletTabs ? `${dialogId}-topup-tab` : undefined}
+          >
             <div className="arkme-billing-products-section">
               <h3>{tr('选择充值档位')}</h3>
               {topupLoading && <p className="arkme-billing-state" aria-busy="true">{tr('正在加载充值档位…')}</p>}
@@ -1522,29 +1583,36 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
               <div className="arkme-billing-payment-actions">
                 <button
                   type="button"
+                  data-arkme-hover="none"
                   disabled={creatingMethod !== undefined || !selectedTopup.paymentMethods.some(m => m.id === 'wechat_native')}
                   onClick={() => { void startTopup('wechat_native') }}
                 >
+                  <WechatIcon />
                   {creatingMethod === 'wechat_native' ? tr('正在创建订单…') : tr('微信扫码支付')}
                 </button>
                 <button
                   type="button"
+                  data-arkme-hover="none"
                   disabled={creatingMethod !== undefined || !selectedTopup.paymentMethods.some(m => m.id === 'alipay_pc_web')}
                   onClick={() => { void startTopup('alipay_pc_web') }}
                 >
+                  <AlipayIcon />
                   {creatingMethod === 'alipay_pc_web' ? tr('正在创建订单…') : tr('支付宝网页支付')}
                 </button>
               </div>
               {topupCreateError && <div className="arkme-billing-error is-purchase" role="alert">{topupCreateError}</div>}
             </div>}
-          </>}
+          </div>}
 
           {mode === 'topup' && activeTopupOrder && <div ref={checkoutCardRef} tabIndex={-1} className="arkme-billing-products-section arkme-beans-checkout-card">
-            <p className="arkme-beans-checkout-method">{activeTopupOrder.paymentMethod === 'wechat_native' ? tr('微信扫码支付') : tr('支付宝网页支付')}</p>
+            <p className="arkme-beans-checkout-method">
+              {activeTopupOrder.paymentMethod === 'wechat_native' ? <WechatIcon /> : <AlipayIcon />}
+              {activeTopupOrder.paymentMethod === 'wechat_native' ? tr('微信扫码支付') : tr('支付宝网页支付')}
+            </p>
             <p className="arkme-beans-checkout-summary">
               {formatJiwoBeans(activeTopupOrder.beanAmount)} {tr('即我豆')} · {formatArkmeBillingPrice(activeTopupOrder.priceMinor, activeTopupOrder.currency)}
             </p>
-            {activeTopupOrder.status === 'paid' && <div className="arkme-billing-state" role="status" style={{ margin: '6px 0' }}>
+            {activeTopupOrder.status === 'paid' && <div className="arkme-beans-notice is-success" role="status" style={{ margin: '6px 0' }}>
               <strong>{tr('充值成功，{v0} 即我豆已到账', { v0: formatJiwoBeans(activeTopupOrder.beanAmount) })}</strong>
             </div>}
             {activeTopupOrder.status === 'revoked' && <div className="arkme-billing-error" role="alert" style={{ justifyContent: 'center' }}>
@@ -1598,6 +1666,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                   setTopupFallbackExpired(false)
                   setTopupCreateError('')
                   setTopupStatusError('')
+                  restoreAfterCheckoutRef.current = true
                   activeTopupOrderIdRef.current = undefined
                   setActiveTopupOrder(undefined)
                 }}
@@ -1617,10 +1686,20 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
                     setReturnToBuyAfterTopup(false)
                     setBuyAiError('')
                     setSpendOrder(prev => prev?.status === 'delivering' ? prev : undefined)
+                    restoreAiCtaFocusRef.current = true
                     setMode('buy-ai-points')
                   }}
                 >
                   {tr('返回继续充值 AI 额度')}
+                </button>
+              )}
+              {activeTopupOrder.status === 'paid' && !returnToBuyAfterTopup && (
+                <button
+                  type="button"
+                  className="arkme-billing-primary-action"
+                  onClick={() => onCloseRef.current()}
+                >
+                  {tr('关闭')}
                 </button>
               )}
               {activeTopupOrder.status === 'pending' && !orderExpired && activeTopupOrder.paymentAction?.type === 'open_url' && (
@@ -1663,15 +1742,18 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
             </div>
           </div>}
 
-          {mode === 'ledger' && <div className="arkme-billing-products-section">
-            <div role="tablist" aria-label={tr('账单类型筛选')} className="arkme-beans-tabs">
+          {mode === 'ledger' && <div
+            id={`${dialogId}-ledger-panel`}
+            role="tabpanel"
+            aria-labelledby={`${dialogId}-ledger-tab`}
+            className="arkme-billing-products-section"
+          >
+            <div role="group" aria-label={tr('账单类型筛选')} className="arkme-beans-segmented">
               {([['', '全部'], ['topup', '充值入账'], ['spend', '消费']] as const).map(([value, label]) => (
                 <button
                   key={value || 'all'}
                   type="button"
-                  role="tab"
-                  aria-selected={ledgerFilter === value}
-                  className={ledgerFilter === value ? 'is-selected' : ''}
+                  aria-pressed={ledgerFilter === value}
                   onClick={() => { if (ledgerFilter !== value) setLedgerFilter(value) }}
                 >
                   {tr(label)}
@@ -1683,14 +1765,17 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
               <button type="button" onClick={retryLedger}>{tr('重试')}</button>
             </div>}
             {ledgerLoading && ledgerItems.length === 0 && !ledgerError && (
-              <p className="arkme-billing-state" aria-busy="true">{tr('正在加载…')}</p>
+              <p className="arkme-beans-empty" aria-busy="true">{tr('正在加载…')}</p>
             )}
-            {!ledgerLoading && ledgerItems.length === 0 && !ledgerError && <p className="arkme-billing-state">{tr('暂无即我豆记录')}</p>}
+            {!ledgerLoading && ledgerItems.length === 0 && !ledgerError && <p className="arkme-beans-empty">{tr('暂无即我豆记录')}</p>}
             {ledgerItems.length > 0 && <ul className="arkme-beans-ledger-list">
               {ledgerItems.map(item => <li key={item.ledgerUid} className="arkme-beans-ledger-item">
                 <div>
-                  <div><strong>{arkmeIntlLocale().startsWith('zh') ? (item.title || entryTypeLabel(item.entryType)) : entryTypeLabel(item.entryType)}</strong> {providerLabel(item.paymentProvider) ? `· ${providerLabel(item.paymentProvider)}` : ''}</div>
-                  <small style={{ opacity: 0.72 }}>
+                  <div className="arkme-beans-ledger-title">
+                    <strong>{arkmeIntlLocale().startsWith('zh') ? (item.title || entryTypeLabel(item.entryType)) : entryTypeLabel(item.entryType)}</strong>
+                    {providerLabel(item.paymentProvider) && <span className="arkme-beans-ledger-provider"> · {providerLabel(item.paymentProvider)}</span>}
+                  </div>
+                  <small className="arkme-beans-ledger-meta">
                     {item.createdAt > 0
                       ? `${new Intl.DateTimeFormat(arkmeIntlLocale(), { dateStyle: 'short', timeStyle: 'short', timeZone }).format(item.createdAt)} · `
                       : ''}{tr('余额')} {formatJiwoBeans(item.balanceAfter)}
@@ -1705,7 +1790,7 @@ export function ArkmeBeansDialog(props: ArkmeBeansDialogProps) {
               <span>{ledgerMoreError}</span>
               <button type="button" onClick={loadMoreLedger}>{tr('重试')}</button>
             </div>}
-            {ledgerHasMore && <div style={{ marginTop: 10 }}>
+            {ledgerHasMore && <div className="arkme-beans-load-more">
               <button type="button" className="arkme-beans-secondary-btn" disabled={ledgerLoading} onClick={loadMoreLedger}>
                 {ledgerLoading ? tr('加载中…') : tr('加载更多')}
               </button>
