@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.100",
+  "version": "3.0.101",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.100 更新",
-      "summary": "fix(recordings): 修复时差导致录音无法导入",
-      "publishedAt": "2026-12-03T14:34:19.498Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.100"
+      "title": "Arkme 插件 3.0.101 更新",
+      "summary": "release(desktop): 保存通用设置与录音上传位置",
+      "publishedAt": "2026-12-03T18:35:07.029Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.101"
     },
     "localHistory": {
       "version": 1
