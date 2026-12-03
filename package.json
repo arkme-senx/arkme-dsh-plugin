@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.96",
+  "version": "3.0.97",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.96 更新",
-      "summary": "release: merge dev (remove DSH entry gate on unified market + standalone MiniApp runtime) into master",
-      "publishedAt": "2026-12-02T05:50:51.818Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.96"
+      "title": "Arkme 插件 3.0.97 更新",
+      "summary": "test(architecture): 补齐 ArkmeService 公开门面清单中的 exploreRecordEntities（触发生产发布）",
+      "publishedAt": "2026-12-03T04:40:21.108Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.97"
     },
     "localHistory": {
       "version": 1
