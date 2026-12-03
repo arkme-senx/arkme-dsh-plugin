@@ -109,9 +109,25 @@ describe('JiwoBeansService host owner & SDK', () => {
 
     await expect(service.wallet('test:42')).rejects.toMatchObject({ code: 'order_processing', retryable: true, httpStatus: 409 })
 
-    const httpRuntime = createAuthRuntimeMock(() => {
+    const rateLimitRuntime = createAuthRuntimeMock(() => {
       throw new ArkmePluginError('arkme-http-error', 'HTTP 429', true, 502, {
         upstreamStatus: 429,
+        retryAfterMillis: 3000,
+      })
+    })
+    const rateLimitService = new JiwoBeansService(rateLimitRuntime as never)
+    await expect(rateLimitService.wallet('test:42')).rejects.toMatchObject({
+      code: 'beans-rate-limited',
+      message: '请求过于频繁，请稍候再试',
+      retryable: true,
+      httpStatus: 429,
+      upstreamStatus: 429,
+      retryAfterMillis: 3000,
+    })
+
+    const httpRuntime = createAuthRuntimeMock(() => {
+      throw new ArkmePluginError('arkme-http-error', 'HTTP 503', true, 502, {
+        upstreamStatus: 503,
         retryAfterMillis: 3000,
         writeOutcomeUnknown: true,
       })
@@ -120,7 +136,7 @@ describe('JiwoBeansService host owner & SDK', () => {
     await expect(httpService.wallet('test:42')).rejects.toMatchObject({
       code: 'arkme-http-error',
       retryable: true,
-      upstreamStatus: 429,
+      upstreamStatus: 503,
       retryAfterMillis: 3000,
       writeOutcomeUnknown: true,
     })
