@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time-zone.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { recordingTimeZone } from './recording-import-time.js'
 import { readRecordExcerpt } from './record-excerpt.js'
 import { RECORDING_STRATEGIES, type RecordingStrategy } from './recording-strategy-contract.js'
 import { sameArkoTurnIntent, isValidArkoPendingTurn, validArkoStoredTurn, type ArkmeArkoPendingTurn, type ArkmeArkoStoredTurn } from './arko-turn-contract.js'
@@ -124,6 +126,7 @@ function normalizedRecordingImportJob(value: unknown): RecordingImportJob | unde
   }
   return {
     jobId: source.jobId as string,
+    ...(source.timeZone === undefined ? {} : { timeZone: recordingTimeZone(String(source.timeZone)) }),
     ...(typeof source.clientTaskId === 'string' ? { clientTaskId: source.clientTaskId } : {}),
     ...(validRecordingImportBatch(source.batch) ? { batch: { ...source.batch } } : {}),
     ...(validRecordingCreateRequestUID(source.createRequestUID) ? { createRequestUID: source.createRequestUID } : {}),
@@ -976,8 +979,8 @@ export class ArkmeStateStore {
       const unresolved = Object.values(jobs)
         .filter(isUnresolvedRecordingImportJob)
       const receipt = job.clientTaskId ? Object.values(jobs).find(candidate => candidate.clientTaskId === job.clientTaskId) : undefined
-      if (receipt && (!sameRecordingImportIdentity(receipt, job) || receipt.recordingKind !== job.recordingKind || !sameRecordingImportBatch(receipt.batch, job.batch))) throw new Error('Recording import task identity conflict')
-      const existing = receipt ?? unresolved.find(candidate => sameRecordingImportIdentity(candidate, job) && candidate.recordingKind === job.recordingKind && sameRecordingImportBatch(candidate.batch, job.batch))
+      if (receipt && (!sameRecordingImportIdentity(receipt, job) || receipt.recordingKind !== job.recordingKind || !sameRecordingImportBatch(receipt.batch, job.batch) || receipt.timeZone !== job.timeZone)) throw new Error('Recording import task identity conflict')
+      const existing = receipt ?? unresolved.find(candidate => sameRecordingImportIdentity(candidate, job) && candidate.recordingKind === job.recordingKind && sameRecordingImportBatch(candidate.batch, job.batch) && candidate.timeZone === job.timeZone)
       if (existing !== undefined) {
         admission = { kind: 'existing', job: cloneRecordingImportJob(existing) }
         return

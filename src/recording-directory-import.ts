@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time-zone.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { recordingFileNameInstant, recordingFileNameWallClock, parseRecordingWallClock, recordingTimeZone } from './recording-import-time.js'
 // PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { recordingStrategy } from './recording-strategy-contract.js'
 import { MAX_RECORDING_IMPORT_BYTES, RecordingImportContractError, sameRecordingImportIdentity,
@@ -9,6 +11,8 @@ import { recordingToolMemberKey, type RecordingToolBatchPlanner, type RecordingT
 
 export interface RecordingDirectoryInput {
   directoryPath: string
+  sourceTimeZone?: string
+  archiveTimeZone?: string
   recursive: boolean
   ownership: 'self' | 'other'
   startTimes?: Array<{ relativePath: string; startAtMillis: number }>
@@ -18,6 +22,8 @@ interface PreparedRecordingDirectoryEntry extends RecordingDirectoryEntry {
 }
 export interface PreparedRecordingDirectory {
   expectedUserId: number
+  sourceTimeZone?: string
+  archiveTimeZone?: string
   scan: Omit<RecordingDirectorySelection, 'files'> & { files: PreparedRecordingDirectoryEntry[] }
   preview: RecordingDirectoryPreviewItem[]
 }
@@ -47,27 +53,19 @@ interface DirectoryRecordingOwner {
   recordingStrategies(input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
   recordingImportUserId(): Promise<number>
   recordingDirectorySnapshot(candidates: readonly RecordingDirectoryCandidate[], expectedUserId: number, signal?: AbortSignal): Promise<RecordingDirectorySnapshot>
-  acceptRecordingImport(sourceHandle: string, metadata: Omit<RecordingImportIdentity, 'userId'> & { mimeType: string; recordingKind: 3 } & Partial<RecordingToolBatchMember>, expectedUserId: number, signal?: AbortSignal): Promise<PublicRecordingImportJob>
+  acceptRecordingImport(sourceHandle: string, metadata: Omit<RecordingImportIdentity, 'userId'> & { mimeType: string; recordingKind: 3; timeZone?: string } & Partial<RecordingToolBatchMember>, expectedUserId: number, signal?: AbortSignal): Promise<PublicRecordingImportJob>
   retryRecordingImport(importRef: string, expectedRevision: number, signal?: AbortSignal): Promise<PublicRecordingImportJob>
   waitRecordingImport(importRef: string, signal?: AbortSignal): Promise<PublicRecordingImportJob>
 }
 
 /** A filename instant is a recording fact; filesystem timestamps are only freshness guards. */
-export function recordingDirectoryStartTime(fileName: string): number | undefined {
-  const match = /(?:^|\D)(20\d{2})(\d{2})(\d{2})[_\-. ]?(\d{2})(\d{2})(\d{2})(?:\D|$)/.exec(fileName)
-  if (match === null) return undefined
-  const [year, month, day, hour, minute, second] = match.slice(1).map(Number) as [number, number, number, number, number, number]
-  const date = new Date(year, month - 1, day, hour, minute, second)
-  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day
-    || date.getHours() !== hour || date.getMinutes() !== minute || date.getSeconds() !== second) return undefined
-  for (const delta of [-86_400_000, 86_400_000]) {
-    const offset = new Date(date.getTime() + delta).getTimezoneOffset()
-    if (offset === date.getTimezoneOffset()) continue
-    const alternative = new Date(date.getTime() + (offset - date.getTimezoneOffset()) * 60_000)
-    if (alternative.getFullYear() === year && alternative.getMonth() === month - 1 && alternative.getDate() === day
-      && alternative.getHours() === hour && alternative.getMinutes() === minute && alternative.getSeconds() === second) return undefined
-  }
-  return date.getTime()
+export function recordingDirectoryStartTime(fileName: string, sourceTimeZone?: string): number | undefined {
+  const explicit = recordingFileNameInstant(fileName)
+  if (explicit !== undefined) return explicit
+  const clock = recordingFileNameWallClock(fileName)
+  if (!clock || !sourceTimeZone) return undefined
+  const at = parseRecordingWallClock(clock, sourceTimeZone)
+  return Number.isFinite(at) ? at : undefined
 }
 function validStart(value: number | undefined): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -77,6 +75,8 @@ function validateInput(input: RecordingDirectoryInput): Map<string, number> {
     || typeof input.recursive !== 'boolean' || !['self', 'other'].includes(input.ownership)) {
     throw new RecordingImportContractError('recording-directory-input-invalid', '请提供录音目录、递归范围和录音归属')
   }
+  if (input.sourceTimeZone !== undefined) recordingTimeZone(input.sourceTimeZone)
+  if (input.archiveTimeZone !== undefined) recordingTimeZone(input.archiveTimeZone)
   const times = new Map<string, number>()
   for (const row of input.startTimes ?? []) {
     if (typeof row.relativePath !== 'string' || row.relativePath === '' || times.has(row.relativePath) || !validStart(row.startAtMillis)) {
@@ -103,7 +103,7 @@ export async function prepareRecordingDirectory(
     throw new RecordingImportContractError('recording-directory-time-target-invalid', '指定录音时间的文件不在本次目录扫描中')
   }
   await assertAccount(owner, expectedUserId, signal)
-  const candidates = scan.files.map(file => ({ ...file, startAtMillis: times.get(file.relativePath) ?? recordingDirectoryStartTime(file.fileName) }))
+  const candidates = scan.files.map(file => ({ ...file, startAtMillis: times.get(file.relativePath) ?? recordingDirectoryStartTime(file.fileName, input.sourceTimeZone) }))
   const snapshot = await owner.recordingDirectorySnapshot(candidates.filter(file => validStart(file.startAtMillis))
     .map(file => ({ fileName: file.fileName, startAtMillis: file.startAtMillis! })), expectedUserId, signal)
   const names = nameCounts(scan)
@@ -118,7 +118,7 @@ export async function prepareRecordingDirectory(
     }
   }
   await assertAccount(owner, expectedUserId, signal)
-  return { expectedUserId, scan: { ...scan, files: candidates }, preview }
+  return { expectedUserId, ...(input.sourceTimeZone ? { sourceTimeZone: recordingTimeZone(input.sourceTimeZone) } : {}), archiveTimeZone: recordingTimeZone(input.archiveTimeZone ?? input.sourceTimeZone ?? 'UTC'), scan: { ...scan, files: candidates }, preview }
 }
 function nameCounts(scan: RecordingDirectorySelection): Map<string, number> {
   const counts = new Map<string, number>()
@@ -180,6 +180,11 @@ export async function importRecordingDirectory(
   planner?: RecordingToolBatchPlanner,
 ): Promise<RecordingDirectoryResult> {
   validateInput(input)
+  if (!prepared.archiveTimeZone) throw new RecordingImportContractError('recording-directory-zone-required', '旧目录预检缺少时区，请重新预检')
+  if (prepared.sourceTimeZone !== (input.sourceTimeZone ? recordingTimeZone(input.sourceTimeZone) : undefined)
+    || prepared.archiveTimeZone !== recordingTimeZone(input.archiveTimeZone ?? input.sourceTimeZone ?? 'UTC')) {
+    throw new RecordingImportContractError('recording-directory-zone-changed', '录音时区已变化，请重新预检')
+  }
   await assertAccount(owner, prepared.expectedUserId, signal)
   const { scan } = prepared
   const belongUserId = input.ownership === 'self' ? prepared.expectedUserId : 0
@@ -204,7 +209,7 @@ export async function importRecordingDirectory(
       approved.set(file.relativePath, await previewFile(source, file, file.startAtMillis, belongUserId, snapshot, namedCount, signal))
     }
     const plan = await planner(prepared.expectedUserId, scan.files.map(file => ({ key: memberKeys.get(file.relativePath)!,
-      isNew: approved.get(file.relativePath)?.outcome === 'pending_upload', ...(strategy ? { strategy } : {}) })), signal)
+      isNew: approved.get(file.relativePath)?.outcome === 'pending_upload', ...(strategy ? { strategy } : {}) })), signal, prepared.archiveTimeZone)
     members = plan.members
     result.workflow = { supported: plan.supported, batchIds: [...new Set(Object.values(members).map(row => row.batch.batchId))], untrackedUploads: 0 }
     await assertAccount(owner, prepared.expectedUserId, signal)
@@ -274,7 +279,7 @@ export async function importRecordingDirectory(
             item = { ...item, outcome: uploaded ? 'matched_uploaded' : 'conflict',
               message: uploaded ? '已有元数据匹配且上传已收尾的录音' : '已有同名录音，但无法确认与该文件匹配且上传完成' }
           } else {
-            admitted = await owner.acceptRecordingImport(sourceHandle, { ...metadata, recordingKind: 3, strategy: members[memberKeys.get(file.relativePath)!] ? recordingStrategy(members[memberKeys.get(file.relativePath)!]!.strategy) : recordingStrategy(strategy),
+            admitted = await owner.acceptRecordingImport(sourceHandle, { ...metadata, recordingKind: 3, timeZone: members[memberKeys.get(file.relativePath)!]?.batch.timeZone ?? prepared.archiveTimeZone!, strategy: members[memberKeys.get(file.relativePath)!] ? recordingStrategy(members[memberKeys.get(file.relativePath)!]!.strategy) : recordingStrategy(strategy),
               ...members[memberKeys.get(file.relativePath)!] }, prepared.expectedUserId, signal)
             sourceHandle = undefined // The existing coordinator owns the admitted copy.
           }

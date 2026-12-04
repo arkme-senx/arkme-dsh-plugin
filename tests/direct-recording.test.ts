@@ -1,3 +1,4 @@
+import { setArkmeDisplayTimeZone } from '../src/client/display-time-zone.js'
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import { DirectRecordingStore, directRecordingLimit, type DirectRecordingDependencies } from '../src/client/recordings/direct-recording-store.js'
@@ -48,6 +49,18 @@ describe('direct microphone recording lifecycle', () => {
     await h.store.stop()
     expect(h.upload.mock.calls[0]![4]).not.toHaveProperty('strategy')
     expect(h.upload.mock.calls[0]![4]?.recordingDevice).toEqual(capturedDevice)
+  })
+  it('freezes the archive timezone at capture even when the display preference changes before upload',async()=>{
+    setArkmeDisplayTimeZone('Asia/Shanghai')
+    try {
+      const h=await setup();await h.store.start();h.chunk();await flush()
+      const id=h.store.getSnapshot().recordingId!
+      expect(h.journal.records.get(id)?.timeZone).toBe('Asia/Shanghai')
+      setArkmeDisplayTimeZone('America/Los_Angeles')
+      await h.store.stop()
+      expect(h.upload.mock.calls[0]![2]).toBe(h.deps.now())
+      expect(h.upload.mock.calls[0]![4]).toMatchObject({timeZone:'Asia/Shanghai'})
+    }finally{setArkmeDisplayTimeZone('system')}
   })
   it('freezes the local device name when recording starts, not when uploading', async () => {
     const h = await setup()

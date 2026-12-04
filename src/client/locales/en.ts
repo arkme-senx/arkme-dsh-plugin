@@ -1,5 +1,25 @@
 /** Application copy only. User-authored text is never looked up in this table. */
 export const arkmeEnglish: Record<string, string> = Object.fromEntries(`
+录音时间所属时区|Recording source timezone
+来源时区|Source timezone
+来源时区 {v0}|Source timezone: {v0}
+确认所选时间与时区|Confirm selected times and timezone
+确认时间与时区|Confirm time and timezone
+中国（北京时间 UTC+08:00）|China (Beijing UTC+08:00)
+日历与归档时区：{v0}|Calendar and archive timezone: {v0}
+请选择 UTC 偏移|Choose UTC offset
+UTC 偏移 {v0}|UTC offset: {v0}
+请确认旧队列的录音来源时区后再导入|Confirm the recording source timezone before continuing this older queue.
+未从文件识别到录音时间，请确认或修改后再导入|No recording time was found in the file. Confirm or edit the time before importing.
+录音时间无效，或该时间在所选时区不存在|The recording time is invalid or does not exist in the selected timezone.
+该时间因夏令时出现两次，请选择 UTC 偏移|This time occurs twice because of daylight saving. Choose a UTC offset.
+所选 UTC 偏移与录音时间不匹配|The UTC offset does not match this recording time.
+录音来源时区无效|Invalid recording source timezone.
+所选文件的归档时区不同，请分批导入|The selected files have different archive timezones. Import them separately.
+录音时区确认失败|Could not confirm the recording timezone.
+请选择明确的录音时区|Choose an explicit recording timezone.
+请选择有效的录音来源时区|Choose a valid recording source timezone.
+
 本机设置保存失败，请重新选择后重试|Could not save your settings on this computer. Select the option again to retry.
 最近授权于 {time}|Last authorized {time}
 {name}（本机）|{name} (Local)

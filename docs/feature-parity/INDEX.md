@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v38
+# 跨端功能契约与避坑索引 v39
 
-> 最新编辑时间：2026-12-03 10:26 (UTC-08:00)
+> 最新编辑时间：2026-12-03 20:10 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| 录音导入来源时区与历史校正预览 | 本地回归与真账号 Web 候选验收通过，未发版 | v1 | [recording-import-time-zone.md](./recording-import-time-zone.md) | `recording-import-time.ts`, 上传窗口、目录预检、Host gateway/state-store | 2026-12-03 20:10 |
 | 桌面语言、时区与录音上传目录持久保存 | 本地设置实测通过，原生目录定位待实测 | v1 | [desktop-preferences-and-upload-directory.md](./desktop-preferences-and-upload-directory.md) | 通用设置 owner、preload、原生录音 picker | 2026-12-03 10:26 |
 | 录音导入时间（取消当前时间上限） | 自测通过，待合入 dev | v1 | [recording-import-time.md](./recording-import-time.md) | `ArkmeRecordingImportDialog.tsx`, `recording-service.ts`, `recording-directory-import.ts`, `recording-tool-import.ts`, `sdk/index.ts`, `local-recorder/owner.ts` | 2026-12-03 06:22 |
 | 全局唯一实体中枢与消息详情页行内虚线（Canonical Entity Hub Phase 3.1） | 🟠 自测与三轮交叉评审通过，待合入 `dev`（`feat/c20261201-entity-p3-inline-highlights`） | v1 | [canonical-entity-hub.md](./canonical-entity-hub.md) | `src/explore-contract.ts`, `src/services/explore-service.ts`, `src/client/entity-highlight-matcher.ts`, `src/client/ArkmeRichText.tsx`, `src/client/RecordEntityPopover.tsx`, `src/client/ArkmeNoteDetails.tsx`, `src/client/explore/ExploreSurface.tsx` | 2026-12-01 22:21 |

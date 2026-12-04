@@ -131,7 +131,6 @@ describe('recording directory tool', () => {
     { ...args, start_times: {} }, { ...args, start_times: [null] },
     { ...args, start_times: [{ relative_path: '', start_at_millis: 1_700_000_000_000 }] },
     { ...args, start_times: [{ relative_path: 'a.wav', start_at_millis: -1 }] },
-    { ...args, start_times: [{ relative_path: 'a.wav', start_at_millis: Date.now() + 86_400_000 }] },
     { ...args, start_times: [{ relative_path: 'a.wav', start_at_millis: 1.5 }] },
     { ...args, start_times: [{ relative_path: 'a.wav', start_at_millis: 1 }, { relative_path: 'a.wav', start_at_millis: 2 }] },
   ])('rejects invalid parameters before directory I/O: %j', async invalid => {

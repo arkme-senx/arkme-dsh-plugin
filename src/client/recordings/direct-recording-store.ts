@@ -1,3 +1,4 @@
+import { getArkmeEffectiveTimeZone } from '../display-time-zone.js'
 import type { RecordingDevice } from '../../recording-snapshot.js'
 import { recordingDeviceSnapshot } from './recording-snapshot-outbox.js'
 import { lockMicrophone as lockDirectRecording } from '../microphone-lock.js'
@@ -135,7 +136,7 @@ export class DirectRecordingStore {
           if (!this.valid(generation)) throw new Error('账号已切换，未开始录音')
           const startedAt = this.deps.now(); const id = this.deps.id()
           const stamp = new Date(startedAt).toLocaleString('sv-SE').replace(/[^0-9]/g, '')
-          const record: LocalMicrophoneRecording = { recordingDevice: { ...device }, id, accountKey: account.key, userId: account.userId, startedAt, sampleRate, bytes: 0, chunks: 0, finished: false, fileName: `即我录音-${stamp}-${id.slice(0, 8)}.wav` }
+          const record: LocalMicrophoneRecording = { timeZone: getArkmeEffectiveTimeZone(), recordingDevice: { ...device }, id, accountKey: account.key, userId: account.userId, startedAt, sampleRate, bytes: 0, chunks: 0, finished: false, fileName: `即我录音-${stamp}-${id.slice(0, 8)}.wav` }
           await this.deps.journal.create(record); current.record = record
           if (!this.valid(generation)) throw new Error('账号已切换，未开始录音')
           this.publish({ startedAt, recordingId: id })
@@ -246,6 +247,7 @@ export class DirectRecordingStore {
       if (!this.valid(generation)) return
       // Sending the captured user id (never 0) lets the host reject account changes.
       await this.deps.upload(account.importPath, file, record.startedAt, account.userId, {
+        timeZone: record.timeZone ?? 'UTC',
         signal, recordingKind: 1, ...(record.recordingDevice ? { recordingDevice: record.recordingDevice } : {}), ...(record.strategy === undefined ? {} : { strategy: record.strategy }),
         onProgress: progress => { if (this.valid(generation)) this.publish({ progress: progress.totalBytes ? progress.uploadedBytes / progress.totalBytes : 0 }) },
       })

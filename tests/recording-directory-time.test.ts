@@ -14,14 +14,14 @@ describe('directory recording wall-clock ambiguity', () => {
   ])('requires an explicit instant for the repeated time in %s', (timezone, fileName, first, second) => {
     vi.stubEnv('TZ', timezone)
     expect(new Date(first!).toLocaleString()).toBe(new Date(second!).toLocaleString())
-    expect(recordingDirectoryStartTime(fileName!)).toBeUndefined()
+    expect(recordingDirectoryStartTime(fileName!, timezone!)).toBeUndefined()
   })
 
   it('keeps unambiguous times on both sides of a clock change and rejects the missing hour', () => {
     vi.stubEnv('TZ', 'America/New_York')
-    expect(recordingDirectoryStartTime('R20251102-003000.wav')).toBe(Date.parse('2025-11-02T04:30:00Z'))
-    expect(recordingDirectoryStartTime('R20251102-023000.wav')).toBe(Date.parse('2025-11-02T07:30:00Z'))
-    expect(recordingDirectoryStartTime('R20250309-023000.wav')).toBeUndefined()
+    expect(recordingDirectoryStartTime('R20251102-003000.wav', 'America/New_York')).toBe(Date.parse('2025-11-02T04:30:00Z'))
+    expect(recordingDirectoryStartTime('R20251102-023000.wav', 'America/New_York')).toBe(Date.parse('2025-11-02T07:30:00Z'))
+    expect(recordingDirectoryStartTime('R20250309-023000.wav', 'America/New_York')).toBeUndefined()
   })
 
   it('previews an ambiguous file as time-required until the human supplies its actual instant', async () => {
@@ -42,4 +42,11 @@ describe('directory recording wall-clock ambiguity', () => {
       expect(owner.recordingDirectorySnapshot).toHaveBeenLastCalledWith([{ fileName, startAtMillis }], 42, undefined)
     } finally { await rm(directoryPath, { recursive: true, force: true }) }
   })
+})
+
+it('never derives a naive filename time from the computer timezone without source confirmation',()=>{
+ vi.stubEnv('TZ','Asia/Shanghai')
+ expect(recordingDirectoryStartTime('20261203095021.WAV')).toBeUndefined()
+ expect(recordingDirectoryStartTime('20261203095021.WAV','Asia/Shanghai')).toBe(Date.parse('2026-12-03T01:50:21Z'))
+ expect(recordingDirectoryStartTime('2026-12-03T09_50_21+08_00.WAV')).toBe(Date.parse('2026-12-03T01:50:21Z'))
 })

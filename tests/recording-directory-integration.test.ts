@@ -83,7 +83,7 @@ async function fixture(count: number) {
     recordingImportGateway: gateway, recordingImportOwnerGateway: gateway, recordingImportSource: new LocalRecordingImportSource(),
   })
   const source = new LocalRecordingDirectorySource(uploads)
-  const input = { directoryPath, recursive: true, ownership: 'self' as const }
+  const input = { directoryPath, sourceTimeZone: 'UTC', recursive: true, ownership: 'self' as const }
   const run = async (signal?: AbortSignal) => importRecordingDirectory(service, source, input, await prepareRecordingDirectory(service, source, input, signal), signal)
   return { source, root, names, directoryPath, uploads, store, service, gateway, owners, run, maxActive: () => maxActiveUploads, input,
     reopen: () => new RecordingService(runtime(new ArkmeStateStore(join(root, 'state'))), {
@@ -96,6 +96,7 @@ describe('directory import through the existing recording coordinator', () => {
   it.each(['during preflight', 'after preflight'])('keeps the approved recording instant when the host timezone changes %s', async when => {
     vi.stubEnv('TZ', 'Asia/Shanghai')
     const f = await fixture(1)
+    f.input.sourceTimeZone = 'Asia/Shanghai'
     const startAtMillis = Date.parse('2026-01-02T02:00:00Z')
     if (when === 'during preflight') {
       vi.mocked(f.gateway.findExistingFileNames).mockImplementationOnce(async () => {
@@ -147,7 +148,7 @@ describe('directory import through the existing recording coordinator', () => {
     const inspect = LocalRecordingImportSource.prototype.inspect
     const probe = vi.spyOn(LocalRecordingImportSource.prototype, 'inspect').mockImplementationOnce(async function (this: LocalRecordingImportSource, path, metadata) {
       f.owners.push({ sessionId: 'other-entry', fileName: f.names[0]!, fileSize: wav().length,
-        startAtMillis: new Date(2026, 0, 2, 10).getTime(),
+        startAtMillis: Date.UTC(2026, 0, 2, 10),
         durationMillis: 1000, belongUserId: 42, hasFinishedUpload: true })
       return await inspect.call(this, path, metadata)
     })
@@ -197,7 +198,7 @@ describe('directory import through the existing recording coordinator', () => {
         vi.mocked(f.gateway.findExistingFileNames).mockRejectedValue(new Error('owner offline'))
       } else {
         f.owners.push({ sessionId: 'other-recording', fileName: f.names[0]!, fileSize: 1,
-          startAtMillis: new Date(2026, 0, 2, 10).getTime(),
+          startAtMillis: Date.UTC(2026, 0, 2, 10),
           durationMillis: 1000, belongUserId: 42, hasFinishedUpload: true })
       }
       throw new RecordingImportContractError('recording-import-duplicate', 'duplicate')

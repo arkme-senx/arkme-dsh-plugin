@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { recordingTimeZone } from '../recording-import-time.js'
 import { ImportTaskOutbox, type ImportTask } from '../recording-import-task-outbox.js'
 import { recordingImportBatchID, recordingImportDeadline } from '../recording-workflow-contract.js'
 import { recordingDeliveryQuery, type RecordingDeliveryQuery, type RecordingDeliveryPage } from '../recording-delivery.js'
@@ -1803,6 +1804,7 @@ export class RecordingService {
     sourceHandle: string,
     metadata: {
       clientTaskId?: string
+      timeZone?: string
       batch?: RecordingImportBatch
       fileName: string
       mimeType: string
@@ -1855,13 +1857,15 @@ export class RecordingService {
       belongUserId,
     }
     if (metadata.batch !== undefined && !validRecordingImportBatch(metadata.batch)) throw new ArkmePluginError('recording-import-batch-invalid', '录音导入批次无效', false, 400)
+    const archiveTimeZone = recordingTimeZone(metadata.timeZone ?? metadata.batch?.timeZone ?? 'UTC')
+    if (metadata.batch && recordingTimeZone(metadata.batch.timeZone) !== archiveTimeZone) throw new ArkmePluginError('recording-import-zone-conflict', '录音归档时区与批次不一致', false, 400)
     const recordingKind = metadata.recordingKind ?? 0
     const unresolvedJobs = currentJobs.filter(isUnresolvedRecordingImportJob)
-    if (receipt && (!sameRecordingImportIdentity(receipt, identity) || receipt.recordingKind !== recordingKind || !sameRecordingImportBatch(receipt.batch, metadata.batch))) {
+    if (receipt && (!sameRecordingImportIdentity(receipt, identity) || receipt.recordingKind !== recordingKind || !sameRecordingImportBatch(receipt.batch, metadata.batch) || (receipt.timeZone !== undefined && receipt.timeZone !== archiveTimeZone))) {
       throw new ArkmePluginError('recording-import-task-conflict', '此导入任务的文件或参数已改变，请核对后重新选择', false, 409)
     }
     const existing = receipt ?? unresolvedJobs.find(job => sameRecordingImportIdentity(job, identity)
-      && job.recordingKind === recordingKind && sameRecordingImportBatch(job.batch, metadata.batch))
+      && job.recordingKind === recordingKind && sameRecordingImportBatch(job.batch, metadata.batch) && job.timeZone === archiveTimeZone)
     if (existing !== undefined) {
       const importRef = await this.recordingImportRef(existing)
       signal?.throwIfAborted()
@@ -1885,6 +1889,7 @@ export class RecordingService {
     const now = Date.now()
     const job: RecordingImportJob = {
       jobId: randomUUID(),
+      timeZone: archiveTimeZone,
       ...(metadata.clientTaskId ? { clientTaskId: metadata.clientTaskId } : {}),
       ...(metadata.batch ? { batch: { ...metadata.batch }, createRequestUID: recordingCreateRequestUID(now) } : {}),
       userId: session.userId,
@@ -2086,6 +2091,7 @@ export class RecordingService {
     sessionRef: string,
     startAtMillis: number,
     signal?: AbortSignal,
+    timeZone = 'UTC',
   ): Promise<void> {
     this.assertWorkbenchEnabled()
     const start = Math.trunc(startAtMillis)
@@ -2104,6 +2110,7 @@ export class RecordingService {
       viewerUserId: session.userId,
       sessionId: target.sessionId,
       startAtMillis: start,
+      timeZone: recordingTimeZone(timeZone),
       ...(signal === undefined ? {} : { signal }),
     })
   }

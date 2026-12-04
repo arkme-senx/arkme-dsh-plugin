@@ -25,6 +25,20 @@ app.whenReady().then(async()=>{
   const toolbarAfter=await run(`(()=>{const r=document.querySelector('[role="toolbar"]').getBoundingClientRect();return {left:r.left,top:r.top,selection:document.querySelector('[data-arkme-screenshot-selection]').style.cssText}})()`);
   assert.equal(toolbarAfter.left,toolbarBefore.left-80);assert.equal(toolbarAfter.top,toolbarBefore.top+60);assert.equal(toolbarAfter.selection,toolbarBefore.selection);
   await fs.writeFile(path.join(directory,'toolbar-drag.png'),(await window.webContents.capturePage()).toPNG());
+  // Native resize & draw must survive lostpointercapture triggered by a buttons=0 move before mouseUp.
+  const seHandle=await run(`(()=>{const h=document.querySelector('[data-handle="se"]').getBoundingClientRect();return {x:Math.round(h.left+h.width/2),y:Math.round(h.top+h.height/2)}})()`);
+  window.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,x:seHandle.x,y:seHandle.y});await new Promise(r=>setTimeout(r,20));
+  window.webContents.sendInputEvent({type:'mouseMove',x:1120,y:440,modifiers:['leftButtonDown']});await new Promise(r=>setTimeout(r,20));
+  window.webContents.sendInputEvent({type:'mouseMove',x:1121,y:440});await new Promise(r=>setTimeout(r,20));
+  window.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,x:1121,y:440});await new Promise(r=>setTimeout(r,60));
+  const resized=await run(`(()=>{const el=document.querySelector('[data-arkme-screenshot-selection]'),r=document.querySelector('[data-arkme-screenshot-stage]').getBoundingClientRect();return {x:Math.round(parseFloat(el.style.left)*1200/r.width),y:Math.round(parseFloat(el.style.top)*800/r.height),width:Math.round(parseFloat(el.style.width)*1200/r.width),height:Math.round(parseFloat(el.style.height)*800/r.height)}})()`);
+  assert.deepEqual(resized,{x:700,y:260,width:420,height:180});
+  await run(`document.querySelector('button[aria-label="矩形"]').click()`);await new Promise(r=>setTimeout(r,30));
+  window.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,x:740,y:300});await new Promise(r=>setTimeout(r,20));
+  window.webContents.sendInputEvent({type:'mouseMove',x:900,y:400,modifiers:['leftButtonDown']});await new Promise(r=>setTimeout(r,20));
+  window.webContents.sendInputEvent({type:'mouseMove',x:901,y:400});await new Promise(r=>setTimeout(r,20));
+  window.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,x:901,y:400});await new Promise(r=>setTimeout(r,60));
+  assert.equal(await run(`document.querySelector('button[aria-label="撤销"]').disabled`),false);
 
   await run(`document.querySelector('button[aria-label="重选"]').click()`);await new Promise(r=>setTimeout(r,30));
   const arrows=await run('(()=>{try{return window.qa.arrowPixelTest()}catch(e){return {error:e.message}}})()');
