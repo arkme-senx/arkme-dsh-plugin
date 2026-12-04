@@ -33,10 +33,10 @@ function localImage(home: string) {
 }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
-function network() {
+function network(references?: (body: Record<string, unknown>) => unknown) {
   const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
     if (path.endsWith('/capabilities')) return { available: true }
-    if (path.endsWith('/references')) return { items: [{ attachment_id: ref.attachmentId, source_seq: 0,
+    if (path.endsWith('/references')) return references?.(body) ?? { items: [{ attachment_id: ref.attachmentId, source_seq: 0,
       media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1 }], complete: true }
     if (path.endsWith('/missing')) return { attachment_ids: body.attachment_ids }
     if (path.endsWith('/prepare')) return { upload_url: 'https://objects.test.invalid/new', upload_headers: { 'Content-Type': 'image/png' } }
@@ -146,10 +146,31 @@ describe('persistent DSH cloud images', () => {
     await new DshRemoteSessionOwnershipStore(state, 'retired').claimUnownedAndListOwned({
       accountId: '43', sessionRefs: ['session_foreign'], origin: 'existing-at-login',
     })
-    const request = network()
+    let now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    let pages = 0
+    const request = network(body => {
+      pages++
+      if (pages === 1) return { items: [], next_cursor: { view: 'initial', archive: true } }
+      if (pages === 2) {
+        expect(body.cursor).toEqual({ view: 'initial', archive: true })
+        throw Object.assign(new Error('history changed'), { code: 'REMOTE_PROJECTION_CONFLICT' })
+      }
+      if (pages === 3) {
+        expect(body.cursor).toBeUndefined()
+        return { items: [{ attachment_id: ref.attachmentId, source_seq: 200,
+          media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1 }], complete: true, revision: 'next' }
+      }
+      expect(body.known_revision).toBe('next')
+      return { items: [], complete: true, revision: 'next' }
+    })
     const queue = new DshCloudImageSync(join(parent, 'queue'), { request, home, environment: 'test', fetcher: request.fetcher,
       ownership: new DshRemoteSessionOwnershipStore(join(parent, 'queue'), 'current'), directory: {} })
     try {
+      await queue.tick(status, signal())
+      now += 12_000
+      await queue.tick(status, signal())
+      now += 12_000
       await queue.tick(status, signal())
       await queue.tick(status, signal())
       expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/references'), { runtime_ref: runtime.runtimeRef, session_ref: 'session_old' }, expect.any(AbortSignal))

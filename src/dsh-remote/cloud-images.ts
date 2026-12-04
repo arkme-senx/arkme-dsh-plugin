@@ -186,14 +186,14 @@ export class DshCloudImageSync {
     }
   }
 
-  private checkpoint(account: string, source: Source): { marker: string; cursor: string | null } | undefined {
+  private checkpoint(account: string, source: Source, cloud = false): { marker: string; cursor: string | null } | undefined {
     return this.db.prepare('SELECT marker, cursor FROM image_scans WHERE account=? AND home=? AND runtime_ref=? AND session_ref=?')
-      .get(account, source.home, source.runtime, source.session) as { marker: string; cursor: string | null } | undefined
+      .get(account, source.home, cloud ? `cloud/${source.runtime}` : source.runtime, source.session) as { marker: string; cursor: string | null } | undefined
   }
 
-  private advance(account: string, source: Source, marker: string, cursor: string | null): void {
+  private advance(account: string, source: Source, marker: string, cursor: string | null, cloud = false): void {
     this.db.prepare(`INSERT INTO image_scans VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET marker=excluded.marker,cursor=excluded.cursor`)
-      .run(account, source.home, source.runtime, source.session, marker, cursor)
+      .run(account, source.home, cloud ? `cloud/${source.runtime}` : source.runtime, source.session, marker, cursor)
   }
 
   private async scanActive(owner: Owner, signal: AbortSignal): Promise<boolean> {
@@ -238,28 +238,19 @@ export class DshCloudImageSync {
       signal.throwIfAborted()
       if (item.runtimeRef === owner.runtimeRef || !item.sameDesktop || item.deleted) continue
       const source = { home: this.options.home, runtime: item.runtimeRef, session: item.sessionRef }
-      const previous = this.checkpoint(owner.account, source)
-      if (previous?.marker === 'complete' || Number(previous?.marker) > Date.now()) continue
+      const previous = this.checkpoint(owner.account, source, true)
+      if (Number(previous?.marker) > Date.now()) continue
       try {
         // Reuse the same account-scoped, read-only journal discovery as opening
         // a historical conversation. Finding a source grants no writer claim.
         if (await discoverRetired(source.runtime, source.session, signal)) {
-          const persistence = this.options.persistence
-          if (persistence) {
-            const page = await persistence.readFrom(source.session, 0, signal)
-            signal.throwIfAborted()
-            if (page.meta.id !== source.session) throw new Error('DSH 本地会话标识不匹配')
-            this.enqueue(owner.account, source, imageReferences(page.events))
-            this.advance(owner.account, source, 'complete', null)
-          } else if (await this.scanCloudSource(owner, source, signal)) {
-            this.sharedPage.items.unshift(item)
-          }
+          if (await this.scanCloudSource(owner, source, signal)) this.sharedPage.items.unshift(item)
         } else {
-          this.advance(owner.account, source, String(Date.now() + 15 * 60_000), null)
+          this.advance(owner.account, source, String(Date.now() + 15 * 60_000), null, true)
         }
       } catch (error) {
         signal.throwIfAborted()
-        this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null)
+        this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null, true)
         this.options.onError?.(error)
       }
       return true
@@ -268,11 +259,12 @@ export class DshCloudImageSync {
   }
 
   private async scanCloudSource(owner: Owner, source: Source, signal: AbortSignal): Promise<boolean> {
-    const previous = this.checkpoint(owner.account, source)
+    const previous = this.checkpoint(owner.account, source, true)
     const cursor = previous?.cursor ? record(JSON.parse(previous.cursor)) : undefined
     try {
       const page = await this.options.request.post(`${prefix}/references`, {
         runtime_ref: source.runtime, session_ref: source.session, ...(cursor?.view ? { cursor } : {}),
+        ...(typeof cursor?.completed_revision === 'string' ? { known_revision: cursor.completed_revision } : {}),
       }, signal)
       signal.throwIfAborted()
       if (!Array.isArray(page.items) || page.items.length > 64) throw new Error('DSH 云图片引用分页无效')
@@ -286,20 +278,22 @@ export class DshCloudImageSync {
       if (page.next_cursor !== undefined) {
         const next = record(page.next_cursor)
         if (typeof next.view !== 'string' || JSON.stringify(next) === previous?.cursor) throw new Error('DSH 图片历史未推进')
-        this.advance(owner.account, source, 'scanning', JSON.stringify(next))
+        this.advance(owner.account, source, 'scanning', JSON.stringify(next), true)
         return true
       }
-      this.advance(owner.account, source, page.complete === true ? 'complete' : String(Date.now() + 60_000), null)
+      const completed = page.complete === true && typeof page.revision === 'string'
+        ? JSON.stringify({ completed_revision: page.revision }) : null
+      this.advance(owner.account, source, String(Date.now() + 60_000), completed, true)
       return false
     } catch (error) {
       signal.throwIfAborted()
       const code = error instanceof Error && 'code' in error ? error.code : undefined
       if (code === 'REMOTE_IMAGE_REFERENCE_PENDING') {
-        this.advance(owner.account, source, String(Date.now() + 10_000), previous?.cursor ?? null)
+        this.advance(owner.account, source, String(Date.now() + 10_000), previous?.cursor ?? null, true)
         return true
       }
       if (code === 'REMOTE_PROJECTION_CONFLICT') {
-        this.advance(owner.account, source, String(Date.now() + 10_000), null)
+        this.advance(owner.account, source, String(Date.now() + 10_000), null, true)
         return false
       }
       throw error
@@ -326,13 +320,13 @@ export class DshCloudImageSync {
         const sessions = await ownership.ownedRefs(owner.account).catch(() => [])
         for (const session of sessions) {
           const source = { home: retiredHome, runtime: runtime.runtimeRef, session }
-          const previous = this.checkpoint(owner.account, source)
-          if (previous?.marker === 'complete' || Number(previous?.marker) > Date.now()) continue
+          const previous = this.checkpoint(owner.account, source, true)
+          if (Number(previous?.marker) > Date.now()) continue
           try {
             await this.scanCloudSource(owner, source, signal)
           } catch (error) {
             signal.throwIfAborted()
-            this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null)
+            this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null, true)
             this.options.onError?.(error)
           }
           return true
