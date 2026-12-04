@@ -551,10 +551,6 @@ export class DshAccountSessions {
     return await this.rpc(runtime, operation, body, ref(params.requestRef), signal, undefined, ref(params.runtimeRef))
   }
 
-  async readImageHistory(runtime: string, session: string, before: number | undefined, signal: AbortSignal) {
-    return this.cloud.imageHistoryPage(ref(runtime), ref(session), await this.scope(signal), before)
-  }
-
   async read(params: Record<string, unknown>, requestSignal?: AbortSignal): Promise<DshAccountSessionHistory> {
     const signal = await this.scope(requestSignal), sessionRef = ref(params.sessionRef)
     const cursor = params.cursor === undefined ? undefined : object(params.cursor) as unknown as DshSessionHistoryCursor

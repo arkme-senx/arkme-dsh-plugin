@@ -138,7 +138,7 @@ export class DshCloudImageSync {
     persistence?: DshRemoteSessionPersistenceLike
     canonicalRuntime?: (session: string) => string | undefined
     ownership: DshRemoteSessionOwnership
-    directory: Pick<DshAccountSessions, 'readImageHistory'> & Partial<Pick<DshAccountSessions, 'list'>>
+    directory: Partial<Pick<DshAccountSessions, 'list'>>
     readCurrentImage?: (image: ImageAttachmentRef, signal: AbortSignal) => Promise<StoredImageAttachment> | undefined
     discoverRetired?: (runtime: string, session: string, signal: AbortSignal) => Promise<boolean>
     onError?: (error: unknown) => void
@@ -269,18 +269,41 @@ export class DshCloudImageSync {
 
   private async scanCloudSource(owner: Owner, source: Source, signal: AbortSignal): Promise<boolean> {
     const previous = this.checkpoint(owner.account, source)
-    const before = previous?.cursor ? Number(previous.cursor) : undefined
-    const page = await this.options.directory.readImageHistory(source.runtime, source.session, before, signal)
-    signal.throwIfAborted()
-    this.enqueue(owner.account, source, imageReferences(page.records))
-    if (page.hasMore) {
-      const next = page.records[0]?.event.seq
-      if (next === undefined || before !== undefined && next >= before) throw new Error('DSH 历史未推进')
-      this.advance(owner.account, source, 'scanning', String(next))
-      return true
+    const cursor = previous?.cursor ? record(JSON.parse(previous.cursor)) : undefined
+    try {
+      const page = await this.options.request.post(`${prefix}/references`, {
+        runtime_ref: source.runtime, session_ref: source.session, ...(cursor?.view ? { cursor } : {}),
+      }, signal)
+      signal.throwIfAborted()
+      if (!Array.isArray(page.items) || page.items.length > 64) throw new Error('DSH 云图片引用分页无效')
+      const events = page.items.map(row => {
+        const item = record(row)
+        return { type: 'user/message', seq: item.source_seq, data: { content: [{ type: 'image', attachment: {
+          attachmentId: item.attachment_id, mediaType: item.media_type, bytes: item.bytes, width: item.width, height: item.height,
+        } }] } }
+      })
+      this.enqueue(owner.account, source, imageReferences(events))
+      if (page.next_cursor !== undefined) {
+        const next = record(page.next_cursor)
+        if (typeof next.view !== 'string' || JSON.stringify(next) === previous?.cursor) throw new Error('DSH 图片历史未推进')
+        this.advance(owner.account, source, 'scanning', JSON.stringify(next))
+        return true
+      }
+      this.advance(owner.account, source, page.complete === true ? 'complete' : String(Date.now() + 60_000), null)
+      return false
+    } catch (error) {
+      signal.throwIfAborted()
+      const code = error instanceof Error && 'code' in error ? error.code : undefined
+      if (code === 'REMOTE_IMAGE_REFERENCE_PENDING') {
+        this.advance(owner.account, source, String(Date.now() + 10_000), previous?.cursor ?? null)
+        return true
+      }
+      if (code === 'REMOTE_PROJECTION_CONFLICT') {
+        this.advance(owner.account, source, String(Date.now() + 10_000), null)
+        return false
+      }
+      throw error
     }
-    this.advance(owner.account, source, page.complete ? 'complete' : String(Date.now() + 60_000), null)
-    return false
   }
 
   private async scanRetired(owner: Owner, signal: AbortSignal): Promise<boolean> {
