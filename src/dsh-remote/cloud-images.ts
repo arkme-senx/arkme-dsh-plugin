@@ -9,7 +9,6 @@ import { securePrivateDirectorySync, securePrivateFileSync } from '../private-fi
 import type { DshAccountSessions } from './account-sessions.js'
 import type { DshAccountSessionPage } from './account-session-types.js'
 import type { DshRemoteHttpRequester } from './control-plane.js'
-import type { DshRemoteSessionPersistenceLike } from './host.js'
 import { DshRemoteRuntimeStore } from './runtime-store.js'
 import { DshRemoteSessionOwnershipStore, type DshRemoteSessionOwnership } from './session-ownership-store.js'
 import type { DshRemoteStatus } from './types.js'
@@ -121,9 +120,8 @@ export async function readCloudImage(
   return { attachment: { attachmentId: attachmentID, mediaType: String(grant.media_type), bytes: size, width, height }, data: bytes.toString('base64') }
 }
 
-/** The DSH journal is the discovery source. Durable queue entries contain only
- * owned references and their source store; the image bytes stay at the source
- * until a verified cloud commit. */
+/** The backend publishes references from history. This queue transfers
+ * missing bytes from owned stores and keeps retries across restarts. */
 export class DshCloudImageSync {
   private readonly db: DatabaseSync
   private nextScan = 0
@@ -135,8 +133,6 @@ export class DshCloudImageSync {
     request: DshRemoteHttpRequester
     home: string
     environment: string
-    persistence?: DshRemoteSessionPersistenceLike
-    canonicalRuntime?: (session: string) => string | undefined
     ownership: DshRemoteSessionOwnership
     directory: Partial<Pick<DshAccountSessions, 'list'>>
     readCurrentImage?: (image: ImageAttachmentRef, signal: AbortSignal) => Promise<StoredImageAttachment> | undefined
@@ -198,38 +194,9 @@ export class DshCloudImageSync {
       .run(account, source.home, cloud ? `cloud/${source.runtime}` : source.runtime, source.session, marker, cursor)
   }
 
-  private async scanActive(owner: Owner, signal: AbortSignal): Promise<boolean> {
-    const persistence = this.options.persistence
-    if (!persistence) return false
-    const snapshots = await persistence.listSnapshots(signal)
-    const owned = await this.options.ownership.listOwned(owner.account, snapshots.map(row => row.header.id))
-    for (const row of snapshots) {
-      if (!owned.has(row.header.id)) continue
-      const source = { home: this.options.home, runtime: this.options.canonicalRuntime?.(row.header.id) ?? owner.runtimeRef, session: row.header.id }
-      const revision = String(row.revision ?? '')
-      const prior = this.checkpoint(owner.account, source)
-      if (!revision || prior?.marker === revision || Number(prior?.marker) > Date.now()) continue
-      try {
-        // A replacement journal may no longer contain the prior sequence.
-        // Re-read a revised local source and let the durable reference key dedupe.
-        const page = await persistence.readFrom(source.session, 0, signal)
-        signal.throwIfAborted()
-        if (page.meta.id !== source.session) throw new Error('DSH 本地会话标识不匹配')
-        this.enqueue(owner.account, source, imageReferences(page.events))
-        this.advance(owner.account, source, revision, null)
-      } catch (error) {
-        signal.throwIfAborted()
-        this.advance(owner.account, source, String(Date.now() + 60_000), null)
-        this.options.onError?.(error)
-      }
-      return true
-    }
-    return false
-  }
-
-  private async scanShared(owner: Owner, signal: AbortSignal): Promise<boolean> {
+  private async scanCatalog(owner: Owner, signal: AbortSignal): Promise<boolean> {
     const { directory, discoverRetired } = this.options
-    if (!directory.list || !discoverRetired) return false
+    if (!directory.list) return false
     if (this.sharedPage?.account !== owner.account) this.sharedPage = undefined
     if (!this.sharedPage?.items.length) {
       const cursor = this.sharedPage?.cursor
@@ -238,14 +205,15 @@ export class DshCloudImageSync {
     }
     for (let item = this.sharedPage.items.shift(); item; item = this.sharedPage.items.shift()) {
       signal.throwIfAborted()
-      if (item.runtimeRef === owner.runtimeRef || !item.sameDesktop || item.deleted) continue
+      if (!item.sameDesktop || item.deleted) continue
       const source = { home: this.options.home, runtime: item.runtimeRef, session: item.sessionRef }
       const previous = this.checkpoint(owner.account, source, true)
       if (Number(previous?.marker) > Date.now()) continue
       try {
-        // Reuse the same account-scoped, read-only journal discovery as opening
-        // a historical conversation. Finding a source grants no writer claim.
-        if (await discoverRetired(source.runtime, source.session, signal)) {
+        const accessible = source.runtime === owner.runtimeRef
+          ? (await this.options.ownership.listOwned(owner.account, [source.session])).has(source.session)
+          : await discoverRetired?.(source.runtime, source.session, signal)
+        if (accessible) {
           if (await this.scanCloudSource(owner, source, signal)) this.sharedPage.items.push(item)
         } else {
           this.advance(owner.account, source, String(Date.now() + 15 * 60_000), null, true)
@@ -361,7 +329,7 @@ export class DshCloudImageSync {
     await this.drain(owner, signal)
     if (Date.now() < this.nextScan) return
     this.nextScan = Date.now() + 12_000
-    const scans = [this.scanActive, this.scanShared, this.scanRetired]
+    const scans = [this.scanCatalog, this.scanRetired]
     const first = this.nextScanGroup
     this.nextScanGroup = (first + 1) % scans.length
     for (let offset = 0; offset < scans.length; offset++) {

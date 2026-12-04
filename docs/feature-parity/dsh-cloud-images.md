@@ -4,7 +4,7 @@
 
 ## 会话图片
 
-- 保留 DSH 会话历史里现有的 `attachmentId`、图片顺序和尺寸。上传使用 DSH 已落盘并由该 ID 引用的图片字节。服务端从原始事件验证图片引用，桌面从已校验归属的本地原始事件发现待补图片。只有本地附件的旧实例分页请求服务端的图片引用。服务端返回每张图所属的已发布历史视图，桌面按该视图检查缺项、上传和确认。
+- 保留 DSH 会话历史里现有的 `attachmentId`、图片顺序和尺寸。上传使用 DSH 已落盘并由该 ID 引用的图片字节。服务端从原始事件验证图片引用，历史图片从服务端已发布的引用索引发现。当前与旧的可信本地附件目录均参与补传，上传队列只负责文件传输。服务端返回每张图所属的已发布历史视图，桌面按该视图检查缺项、上传和确认。
 - 图片对象按账号和内容哈希去重。服务端分别核验和保存各历史来源的图片引用，按各自历史版本授权。
 - 桌面端使用可续跑的写盘队列。历史补传只从账号归属经过核对的来源取图，保留旧目录和会话归属。文件缺失时保留重试状态。
 - 手机先用会话图片缓存，再走云端授权下载。对象未就绪或接口未上线时，沿用桌面附件读取。已有对象可在桌面离线时直接打开。
@@ -18,7 +18,7 @@
 | `capabilities` | 空 JSON | `available` 表示后端已配置私有对象存储 |
 | `references` | `cursor` 或上次完成的 `known_revision`（可选） | 旧实例按同一历史修订分页。待索引时保留游标重试，修订变化时重扫，扫描完成后定期检查更新。优先处理最早待扫描的来源，让后入队会话也能获得首次扫描机会 |
 | `missing` | `attachment_ids`，每页最多 64 个 | 当前会话缺少的图片 ID |
-| `prepare` | `uploader_runtime_ref`、`uploader_host_generation`、`attachment_id`、`source_seq`、`bytes`、`media_type`、`width`、`height`、`content_md5` | 已验证对象直接建立会话关联；其余返回有期限的不可覆盖 PUT 授权。大归档索引处理中返回 `REMOTE_IMAGE_REFERENCE_PENDING`，桌面队列稍后重试 |
+| `prepare` | `uploader_runtime_ref`、`uploader_host_generation`、`attachment_id`、`source_seq`、`bytes`、`media_type`、`width`、`height`、`content_md5` | 已验证对象直接建立会话关联；其余返回有期限的不可覆盖 PUT 授权。尚未发布引用时，桌面保留任务重试 |
 | `commit` | 同 prepare | 校验实际对象字节的 SHA-256、长度、类型和尺寸后，持久化云端对象及会话关联 |
 | `read` | `attachment_id` | 尚未同步返回 `ready: false`；已就绪返回元数据及短时签名读地址 |
 

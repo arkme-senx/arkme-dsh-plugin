@@ -231,4 +231,42 @@ describe('persistent DSH cloud images', () => {
     } finally { queue.close(); clock.mockRestore() }
   })
 
+  it('rechecks published references for its current session after the upload queue restarts', async () => {
+    const parent = root(), home = join(parent, 'dsh'), state = join(parent, 'queue')
+    localImage(home)
+    const ownership = new DshRemoteSessionOwnershipStore(state, 'current')
+    await ownership.claimUnownedAndListOwned({
+      accountId: '42', sessionRefs: ['session_new'], origin: 'observed-while-active',
+    })
+    const request = network(body => {
+      expect(body.runtime_ref).toBe('runtime_current')
+      expect(body.session_ref).toBe('session_new')
+      return { items: [{ attachment_id: ref.attachmentId, source_seq: 200, history_view: 'legacy',
+        media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1 }], complete: true, revision: 'published-legacy' }
+    })
+    const options = { request, home, environment: 'test', ownership, fetcher: request.fetcher,
+      directory: { list: async () => ({ contractVersion: 1 as const, items: [
+        { runtimeRef: 'runtime_current', sessionRef: 'session_new', sameDesktop: true },
+      ] as never[] }) } }
+    const first = new DshCloudImageSync(state, options)
+    first.capture('42', 'runtime_current', 'session_new', [historyImage])
+    // Complete the first transfer while the catalog is temporarily unavailable.
+    const list = options.directory.list
+    options.directory.list = async () => ({ contractVersion: 1, items: [] })
+    await first.tick(status, signal())
+    first.close()
+    expect(request.fetcher).toHaveBeenCalledTimes(1)
+
+    options.directory.list = list
+    const restarted = new DshCloudImageSync(state, options)
+    try {
+      await restarted.tick(status, signal())
+      await restarted.tick(status, signal())
+      expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/references'), {
+        runtime_ref: 'runtime_current', session_ref: 'session_new',
+      }, expect.any(AbortSignal))
+      expect(request.fetcher).toHaveBeenCalledTimes(1)
+    } finally { restarted.close() }
+  })
+
 })

@@ -860,9 +860,7 @@ export function apply(ctx: Context, config: Config): void {
       try {
         imageSync = new DshCloudImageSync(join(stateDirectory, 'dsh-remote', 'cloud-images'), {
           home: dshHome, environment: config.environment, ownership: sessionOwnership, directory,
-          ...(sessionPersistence ? { persistence: sessionPersistence } : {}),
           ...(localSessions ? {
-            canonicalRuntime: (session: string) => localSessions.canonicalRuntime(session),
             discoverRetired: (runtime, session, signal) => localSessions.discover(runtime, session, signal, { syncHistory: false }),
           } : {}),
           readCurrentImage: (image, signal) => apiCtx.get('attachments')?.readImage(image, signal),
