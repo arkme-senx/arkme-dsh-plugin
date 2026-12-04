@@ -4,9 +4,10 @@ import { mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { readImageFile } from '@deepseek-ai/dsh-attachment-local'
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
 import { securePrivateDirectorySync, securePrivateFileSync } from '../private-filesystem.js'
 import type { DshAccountSessions } from './account-sessions.js'
+import type { DshAccountSessionPage } from './account-session-types.js'
 import type { DshRemoteHttpRequester } from './control-plane.js'
 import type { DshRemoteSessionPersistenceLike } from './host.js'
 import { DshRemoteRuntimeStore } from './runtime-store.js'
@@ -20,20 +21,21 @@ const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'
 
 type Source = { home: string; runtime: string; session: string }
 type Owner = { account: string; runtimeRef: string; generation: number; desktopRef: string | undefined }
+type ImageCandidate = ImageAttachmentRef & { sourceSeq: number }
 type Job = { id: number; attachment_id: string; runtime_ref: string; session_ref: string; home: string; image: string; attempts: number }
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-export function imageReferences(value: unknown): ImageAttachmentRef[] {
-  const found = new Map<string, ImageAttachmentRef>()
-  const collect = (value: unknown): void => {
-    if (Array.isArray(value)) { for (const item of value) collect(item); return }
-    const row = record(value)
-    if (row.type === 'image') {
-      const ref = record(row.attachment)
-      const id = ref.attachmentId
+export function imageReferences(value: unknown): ImageCandidate[] {
+  const found = new Map<string, ImageCandidate>()
+  const collect = (blocks: unknown, seq: unknown): void => {
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0 || !Array.isArray(blocks)) return
+    for (const block of blocks) {
+      const row = record(block)
+      if (row.type !== 'image') continue
+      const ref = record(row.attachment), id = ref.attachmentId
       const mediaType = String(ref.mediaType)
       const bytes = Number(ref.bytes), width = Number(ref.width), height = Number(ref.height)
       if (typeof id === 'string' && digestPattern.test(id) && imageTypes.has(mediaType) &&
@@ -42,23 +44,41 @@ export function imageReferences(value: unknown): ImageAttachmentRef[] {
           width * height <= 40_000_000) {
         found.set(id, {
           attachmentId: id as ImageAttachmentRef['attachmentId'], mediaType: mediaType as ImageAttachmentRef['mediaType'],
-          bytes, width, height,
+          bytes, width, height, sourceSeq: seq,
         })
       }
-      return
     }
-    for (const item of Object.values(row)) collect(item)
   }
   for (const item of Array.isArray(value) ? value : []) {
     const row = record(item)
     const event = row.event ? record(row.event) : row
     const data = record(event.data)
     const kind = String(event.type ?? event.kind ?? '')
-    if (['user/message', 'assistant/message', 'assistant/attempt', 'agent/inbox/spliced', 'tool/result'].includes(kind)) {
-      for (const input of [data.content, record(data.message).content, data.stream, data.inserted]) collect(input)
-    } else if (['user', 'assistant', 'steering', 'tool'].includes(kind)) {
-      // Cloud history returns presentation nodes, not raw tool arguments.
-      collect(data)
+    switch (kind) {
+      case 'user/message':
+      case 'assistant/message':
+      case 'assistant/attempt':
+      case 'tool/result':
+        collect(data.content, event.seq)
+        collect(record(data.message).content, event.seq)
+        break
+      case 'agent/inbox/spliced':
+        for (const message of Array.isArray(data.inserted) ? data.inserted : []) collect(record(message).content, event.seq)
+        break
+      case 'user':
+        collect(data.content, event.anchor_seq)
+        break
+      case 'assistant':
+        collect(record(data.message).content ?? data.blocks, event.anchor_seq)
+        break
+      case 'steering':
+        collect(data.content ?? record(data.message).content, event.anchor_seq)
+        break
+      case 'tool': {
+        const result = record(data.result)
+        collect(result.content ?? record(result.message).content, event.source_seq_end)
+        break
+      }
     }
   }
   return [...found.values()]
@@ -118,6 +138,7 @@ export class DshCloudImageSync {
   private nextScan = 0
   private capability = { account: '', available: false, nextProbe: 0 }
   private scanRetiredNext = false
+  private sharedPage: { account: string; items: DshAccountSessionPage['items']; cursor?: DshAccountSessionPage['nextCursor'] } | undefined
 
   constructor(directory: string, private readonly options: {
     request: DshRemoteHttpRequester
@@ -126,7 +147,9 @@ export class DshCloudImageSync {
     persistence?: DshRemoteSessionPersistenceLike
     canonicalRuntime?: (session: string) => string | undefined
     ownership: DshRemoteSessionOwnership
-    directory: Pick<DshAccountSessions, 'read'>
+    directory: Pick<DshAccountSessions, 'read'> & Partial<Pick<DshAccountSessions, 'list'>>
+    readCurrentImage?: (image: ImageAttachmentRef, signal: AbortSignal) => Promise<StoredImageAttachment> | undefined
+    discoverRetired?: (runtime: string, session: string, signal: AbortSignal) => Promise<boolean>
     onError?: (error: unknown) => void
     fetcher?: typeof fetch
   }) {
@@ -159,9 +182,9 @@ export class DshCloudImageSync {
     this.enqueue(account, { home: this.options.home, runtime, session }, imageReferences(events), 1)
   }
 
-  private enqueue(account: string, source: Source, images: ImageAttachmentRef[], priority = 0): void {
+  private enqueue(account: string, source: Source, images: ImageCandidate[], priority = 0): void {
     if (images.length === 0) return
-    const insert = this.db.prepare(`INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, priority) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET priority=max(priority, excluded.priority)`)
+    const insert = this.db.prepare(`INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, priority) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET priority=max(priority, excluded.priority),image=excluded.image`)
     this.db.exec('BEGIN IMMEDIATE')
     try {
       for (const image of images) insert.run(account, source.runtime, source.session, source.home, image.attachmentId, JSON.stringify(image), priority)
@@ -211,6 +234,56 @@ export class DshCloudImageSync {
     return false
   }
 
+  private async scanShared(owner: Owner, signal: AbortSignal): Promise<boolean> {
+    const { directory, discoverRetired } = this.options
+    if (!directory.list || !discoverRetired) return false
+    if (this.sharedPage?.account !== owner.account) this.sharedPage = undefined
+    if (!this.sharedPage?.items.length) {
+      const cursor = this.sharedPage?.cursor
+      const page = await directory.list({ limit: 50, ...(cursor ? { cursor } : {}) }, signal)
+      this.sharedPage = { account: owner.account, items: page.items, cursor: page.nextCursor }
+    }
+    for (let item = this.sharedPage.items.shift(); item; item = this.sharedPage.items.shift()) {
+      signal.throwIfAborted()
+      if (item.runtimeRef === owner.runtimeRef || !item.sameDesktop || item.deleted) continue
+      const source = { home: this.options.home, runtime: item.runtimeRef, session: item.sessionRef }
+      const previous = this.checkpoint(owner.account, source)
+      if (previous?.marker === 'complete' || Number(previous?.marker) > Date.now()) continue
+      try {
+        // Reuse the same account-scoped, read-only journal discovery as opening
+        // a historical conversation. Finding a source grants no writer claim.
+        if (await discoverRetired(source.runtime, source.session, signal)) {
+          const more = await this.scanCloudSource(owner, source, signal)
+          if (more) this.sharedPage.items.unshift(item)
+        } else {
+          this.advance(owner.account, source, String(Date.now() + 15 * 60_000), null)
+        }
+      } catch (error) {
+        signal.throwIfAborted()
+        this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null)
+        this.options.onError?.(error)
+      }
+      return true
+    }
+    return false
+  }
+
+  private async scanCloudSource(owner: Owner, source: Source, signal: AbortSignal): Promise<boolean> {
+    const previous = this.checkpoint(owner.account, source)
+    const page = await this.options.directory.read({
+      runtimeRef: source.runtime, sessionRef: source.session, source: 'cloud',
+      ...(previous?.cursor ? { cursor: JSON.parse(previous.cursor) } : {}),
+    }, signal)
+    signal.throwIfAborted()
+    this.enqueue(owner.account, source, imageReferences(page.nodes))
+    if (page.nextCursor !== undefined) {
+      this.advance(owner.account, source, 'scanning', JSON.stringify(page.nextCursor))
+      return true
+    }
+    this.advance(owner.account, source, page.complete ? 'complete' : String(Date.now() + 60_000), null)
+    return false
+  }
+
   private async scanRetired(owner: Owner, signal: AbortSignal): Promise<boolean> {
     const home = this.options.home
     const containers = dirname(dirname(home))
@@ -234,14 +307,7 @@ export class DshCloudImageSync {
           const previous = this.checkpoint(owner.account, source)
           if (previous?.marker === 'complete' || Number(previous?.marker) > Date.now()) continue
           try {
-            const page = await this.options.directory.read({
-              runtimeRef: source.runtime, sessionRef: session, source: 'cloud',
-              ...(previous?.cursor ? { cursor: JSON.parse(previous.cursor) } : {}),
-            }, signal)
-            signal.throwIfAborted()
-            this.enqueue(owner.account, source, imageReferences(page.nodes))
-            if (page.nextCursor !== undefined) this.advance(owner.account, source, 'scanning', JSON.stringify(page.nextCursor))
-            else this.advance(owner.account, source, page.complete ? 'complete' : String(Date.now() + 60_000), null)
+            await this.scanCloudSource(owner, source, signal)
           } catch (error) {
             signal.throwIfAborted()
             this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null)
@@ -273,26 +339,27 @@ export class DshCloudImageSync {
     this.nextScan = Date.now() + 12_000
     const retired = this.scanRetiredNext
     this.scanRetiredNext = !retired
-    if (retired ? await this.scanRetired(owner, signal) : await this.scanActive(owner, signal)) return
+    if (!retired && await this.scanActive(owner, signal)) return
+    if (await this.scanShared(owner, signal) || await this.scanRetired(owner, signal)) return
     if (retired) await this.scanActive(owner, signal)
-    else await this.scanRetired(owner, signal)
   }
 
   private async drain(owner: Owner, signal: AbortSignal): Promise<void> {
     const row = this.db.prepare(`SELECT id, attachment_id, runtime_ref, session_ref, home, image, attempts FROM image_jobs
       WHERE account=? AND complete=0 AND retry_at<=? ORDER BY priority DESC,id LIMIT 1`).get(owner.account, Date.now()) as Job | undefined
     if (!row) return
-    const image = JSON.parse(row.image) as ImageAttachmentRef
+    const image = JSON.parse(row.image) as ImageCandidate
     const location = { runtime_ref: row.runtime_ref, session_ref: row.session_ref }
     try {
       const missing = await this.options.request.post(`${prefix}/missing`, { ...location, attachment_ids: [image.attachmentId] }, signal)
       if (!Array.isArray(missing.attachment_ids)) throw new Error('DSH 云图片缺项回执无效')
       if (missing.attachment_ids.includes(image.attachmentId)) {
-        const stored = await readImageFile(join(row.home, 'attachments', 'v1'), image, signal)
+        const readActive = row.home === this.options.home ? this.options.readCurrentImage?.(image, signal) : undefined
+        const stored = await (readActive ?? readImageFile(join(row.home, 'attachments', 'v1'), image, signal))
         signal.throwIfAborted()
         const request = {
           ...location, uploader_runtime_ref: owner.runtimeRef, uploader_host_generation: owner.generation,
-          attachment_id: image.attachmentId, media_type: image.mediaType, bytes: image.bytes, width: image.width, height: image.height,
+          attachment_id: image.attachmentId, source_seq: image.sourceSeq, media_type: image.mediaType, bytes: image.bytes, width: image.width, height: image.height,
           content_md5: createHash('md5').update(stored.data).digest('base64'),
         }
         const grant = await this.options.request.post(`${prefix}/prepare`, request, signal)

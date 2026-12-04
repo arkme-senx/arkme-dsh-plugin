@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -6,12 +7,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DshCloudImageSync, imageReferences, readCloudImage } from '../src/dsh-remote/cloud-images.js'
 import { DshRemoteRuntimeStore } from '../src/dsh-remote/runtime-store.js'
 import { DshRemoteSessionOwnershipStore } from '../src/dsh-remote/session-ownership-store.js'
+import LocalSessionAttachments from '../src/local-session-attachments.js'
+import { LocalSessionOwnership } from '../src/local-session-ownership.js'
+import { projectDshHistoryNodes } from '../src/dsh-remote/turn-projector.js'
 import type { DshRemoteStatus } from '../src/dsh-remote/types.js'
 
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRz8AAAAASUVORK5CYII=', 'base64')
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAKHRFWHRmaXh0dXJlAGQyOGE4YjIxMDZmNjRmMTI5OTI0YWE2ZjNmMWFiOThi7z1rFgAAAAxJREFUeJxjUI6YAAABrQEMEFL3HAAAAABJRU5ErkJggg==', 'base64')
 const sha = createHash('sha256').update(png).digest('hex')
 const ref = { attachmentId: `sha256:${sha}`, mediaType: 'image/png', bytes: png.length, width: 1, height: 1 }
-const timeline = [{ kind: 'user', data: { content: [{ type: 'image', attachment: ref }] } }]
+const timeline = [{ kind: 'user', anchor_seq: 0, data: { content: [{ type: 'image', attachment: ref }] } }]
+const historyImage = { type: 'event' as const, event: { type: 'user/message', seq: 0, time: 1, surfaceOp: 'append',
+  data: { id: 'message', source: { kind: 'user' }, content: timeline[0]!.data.content } } }
 const status: DshRemoteStatus = { contractVersion: 1, enabled: true, available: true, connected: true,
   accountId: '42', runtimeRef: 'runtime_current', desktopRef: 'desktop_shared', hostGeneration: 5, capabilities: [], revision: 1 }
 const dirs: string[] = []
@@ -30,7 +36,7 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 function network() {
   const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
     if (path.endsWith('/capabilities')) return { available: true }
-    if (path.endsWith('/missing')) return { attachment_ids: [ref.attachmentId] }
+    if (path.endsWith('/missing')) return { attachment_ids: body.attachment_ids }
     if (path.endsWith('/prepare')) return { upload_url: 'https://objects.test.invalid/new', upload_headers: { 'Content-Type': 'image/png' } }
     if (path.endsWith('/commit')) return { ready: true, attachment_id: body.attachment_id }
     return { ready: true, attachment_id: ref.attachmentId, media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1,
@@ -44,20 +50,31 @@ const signal = () => new AbortController().signal
 
 describe('persistent DSH cloud images', () => {
   it('deduplicates message image blocks and ignores opaque tool arguments', () => {
-    const valid = { event: { type: 'assistant/message', data: { message: { content: [{ type: 'image', attachment: ref }] } } } }
+    const valid = { event: { type: 'assistant/message', seq: 7, data: { message: { content: [{ type: 'image', attachment: ref }] } } } }
     expect(imageReferences([valid, valid, { event: { type: 'tool/call', data: timeline } }])).toHaveLength(1)
     expect(imageReferences([{ event: { type: 'tool/call', data: timeline } }])).toEqual([])
+    const projected = projectDshHistoryNodes([{ type: 'event', event: {
+      type: 'tool/call', seq: 2, time: 1, data: { callId: 'private', arguments: timeline },
+    } }])
+    expect(projected).toHaveLength(1)
+    expect(imageReferences(projected)).toEqual([])
   })
 
   it('recovers a queued send after the desktop process restarts', async () => {
     const parent = root(), home = join(parent, 'dsh'), state = join(parent, 'queue')
-    localImage(home)
+    const ctx = new Context()
+    const shared = new LocalSessionAttachments(ctx, { dshHome: join(parent, 'account-shared') })
+    ctx.provide('arkmeLocalHistory', { attachmentHomes: () => [] } as never)
+    const stored = await shared.saveImage({ data: png, mediaType: 'image/png' })
     const request = network()
     const options = { request, home, environment: 'test', fetcher: request.fetcher,
+      readCurrentImage: shared.readImage.bind(shared),
       ownership: new DshRemoteSessionOwnershipStore(state, 'current'),
       directory: { read: async () => ({ nodes: [], complete: true, online: false }) } }
     const prior = new DshCloudImageSync(state, options)
-    prior.capture('42', 'runtime_current', 'session_new', timeline)
+    prior.capture('42', 'runtime_current', 'session_new', [{ ...historyImage,
+      event: { ...historyImage.event, data: { ...historyImage.event.data, content: [{ type: 'image', attachment: stored }] } },
+    }])
     prior.close()
     const resumed = new DshCloudImageSync(state, options)
     try {
@@ -65,9 +82,44 @@ describe('persistent DSH cloud images', () => {
       await resumed.tick(status, signal())
       expect(request.fetcher).toHaveBeenCalledTimes(1)
       expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/commit'), expect.objectContaining({
-        runtime_ref: 'runtime_current', session_ref: 'session_new', attachment_id: ref.attachmentId, width: 1, height: 1,
+        runtime_ref: 'runtime_current', session_ref: 'session_new', attachment_id: stored.attachmentId, width: 1, height: 1, source_seq: 0,
       }), expect.any(AbortSignal))
-    } finally { resumed.close() }
+    } finally { resumed.close(); await ctx.fiber.dispose() }
+  })
+
+  it('uses an account-scoped shared ownership database to discover the original session before reading its attachment', async () => {
+    const parent = root(), home = join(parent, 'new'), source = join(parent, 'old')
+    const ctx = new Context()
+    const ownership = new LocalSessionOwnership(join(parent, 'account'), { accountId: '42', environment: 'test' })
+    ownership.bindAddress('session_old', 'runtime_old')
+    localImage(source)
+    let discovered = false
+    ctx.provide('arkmeLocalHistory', { attachmentHomes: () => discovered ? [source] : [] } as never)
+    const shared = new LocalSessionAttachments(ctx, { dshHome: join(parent, 'account-shared') })
+    const request = network()
+    const read = vi.fn(async () => ({ nodes: projectDshHistoryNodes([historyImage]), complete: true, online: false }))
+    const discoverRetired = vi.fn(async (runtime: string, session: string) => {
+      discovered = ownership.address(session) === runtime
+      return discovered
+    })
+    const queue = new DshCloudImageSync(join(parent, 'queue'), {
+      home, request, environment: 'test', fetcher: request.fetcher, discoverRetired,
+      readCurrentImage: shared.readImage.bind(shared),
+      ownership: new DshRemoteSessionOwnershipStore(join(parent, 'queue'), 'current'),
+      directory: { read, list: async () => ({ contractVersion: 1, items: [
+        { runtimeRef: 'runtime_remote', sessionRef: 'session_remote', sameDesktop: false },
+        { runtimeRef: 'runtime_old', sessionRef: 'session_old', sameDesktop: true },
+      ] as never[] }) },
+    })
+    try {
+      await queue.tick(status, signal())
+      await queue.tick(status, signal())
+      expect(discoverRetired).toHaveBeenCalledTimes(1)
+      expect(discoverRetired).toHaveBeenCalledWith('runtime_old', 'session_old', expect.any(AbortSignal))
+      expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/commit'), expect.objectContaining({
+        runtime_ref: 'runtime_old', session_ref: 'session_old', uploader_runtime_ref: 'runtime_current', source_seq: 0,
+      }), expect.any(AbortSignal))
+    } finally { queue.close(); ownership.close(); await ctx.fiber.dispose() }
   })
 
   it('backfills an owned retired desktop directory without reassigning the session', async () => {

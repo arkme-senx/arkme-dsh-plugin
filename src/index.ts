@@ -861,7 +861,11 @@ export function apply(ctx: Context, config: Config): void {
         imageSync = new DshCloudImageSync(join(stateDirectory, 'dsh-remote', 'cloud-images'), {
           home: dshHome, environment: config.environment, ownership: sessionOwnership, directory,
           ...(sessionPersistence ? { persistence: sessionPersistence } : {}),
-          ...(localSessions ? { canonicalRuntime: (session: string) => localSessions.canonicalRuntime(session) } : {}),
+          ...(localSessions ? {
+            canonicalRuntime: (session: string) => localSessions.canonicalRuntime(session),
+            discoverRetired: (runtime, session, signal) => localSessions.discover(runtime, session, signal, { syncHistory: false }),
+          } : {}),
+          readCurrentImage: (image, signal) => apiCtx.get('attachments')?.readImage(image, signal),
           request: { post: (path, body, signal) => service.dshRemotePost(path, body, signal) },
           onError: () => ctx.logger.warn('dsh-arkme: cloud image upload deferred'),
         })
