@@ -128,7 +128,7 @@ export class DshCloudImageSync {
   private readonly db: DatabaseSync
   private nextScan = 0
   private capability = { account: '', available: false, nextProbe: 0 }
-  private scanRetiredNext = false
+  private nextScanGroup = 0
   private sharedPage: { account: string; items: DshAccountSessionPage['items']; cursor?: DshAccountSessionPage['nextCursor'] } | undefined
 
   constructor(directory: string, private readonly options: {
@@ -244,7 +244,7 @@ export class DshCloudImageSync {
         // Reuse the same account-scoped, read-only journal discovery as opening
         // a historical conversation. Finding a source grants no writer claim.
         if (await discoverRetired(source.runtime, source.session, signal)) {
-          if (await this.scanCloudSource(owner, source, signal)) this.sharedPage.items.unshift(item)
+          if (await this.scanCloudSource(owner, source, signal)) this.sharedPage.items.push(item)
         } else {
           this.advance(owner.account, source, String(Date.now() + 15 * 60_000), null, true)
         }
@@ -278,7 +278,7 @@ export class DshCloudImageSync {
       if (page.next_cursor !== undefined) {
         const next = record(page.next_cursor)
         if (typeof next.view !== 'string' || JSON.stringify(next) === previous?.cursor) throw new Error('DSH 图片历史未推进')
-        this.advance(owner.account, source, 'scanning', JSON.stringify(next), true)
+        this.advance(owner.account, source, String(Date.now()), JSON.stringify(next), true)
         return true
       }
       const completed = page.complete === true && typeof page.revision === 'string'
@@ -305,6 +305,7 @@ export class DshCloudImageSync {
     const containers = dirname(dirname(home))
     if (!owner.desktopRef || basename(home) !== 'dsh' || basename(containers) !== 'dsh-containers') return false
     const realContainers = realpathSync(containers)
+    let candidate: { source: Source; due: number; cursor: string | null } | undefined
     for (const scope of readdirSync(containers, { withFileTypes: true })) {
       signal.throwIfAborted()
       if (!scope.isDirectory() || !/^scope_[a-f0-9]{32}$/.test(scope.name)) continue
@@ -321,19 +322,21 @@ export class DshCloudImageSync {
         for (const session of sessions) {
           const source = { home: retiredHome, runtime: runtime.runtimeRef, session }
           const previous = this.checkpoint(owner.account, source, true)
-          if (Number(previous?.marker) > Date.now()) continue
-          try {
-            await this.scanCloudSource(owner, source, signal)
-          } catch (error) {
-            signal.throwIfAborted()
-            this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null, true)
-            this.options.onError?.(error)
-          }
-          return true
+          const due = Number(previous?.marker) || 0
+          if (due > Date.now() || candidate && candidate.due <= due) continue
+          candidate = { source, due, cursor: previous?.cursor ?? null }
         }
       }
     }
-    return false
+    if (!candidate) return false
+    try {
+      await this.scanCloudSource(owner, candidate.source, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      this.advance(owner.account, candidate.source, String(Date.now() + 60_000), candidate.cursor, true)
+      this.options.onError?.(error)
+    }
+    return true
   }
 
   async tick(status: DshRemoteStatus, signal: AbortSignal): Promise<void> {
@@ -353,11 +356,12 @@ export class DshCloudImageSync {
     await this.drain(owner, signal)
     if (Date.now() < this.nextScan) return
     this.nextScan = Date.now() + 12_000
-    const retired = this.scanRetiredNext
-    this.scanRetiredNext = !retired
-    if (!retired && await this.scanActive(owner, signal)) return
-    if (await this.scanShared(owner, signal) || await this.scanRetired(owner, signal)) return
-    if (retired) await this.scanActive(owner, signal)
+    const scans = [this.scanActive, this.scanShared, this.scanRetired]
+    const first = this.nextScanGroup
+    this.nextScanGroup = (first + 1) % scans.length
+    for (let offset = 0; offset < scans.length; offset++) {
+      if (await scans[(first + offset) % scans.length]!.call(this, owner, signal)) return
+    }
   }
 
   private async readQueuedImage(row: Job, image: ImageAttachmentRef, signal: AbortSignal): Promise<StoredImageAttachment> {

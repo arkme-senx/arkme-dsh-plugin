@@ -16,7 +16,7 @@
 | 接口 | 请求额外字段 | 结果 |
 | --- | --- | --- |
 | `capabilities` | 空 JSON | `available` 表示后端已配置私有对象存储 |
-| `references` | `cursor` 或上次完成的 `known_revision`（可选） | 旧实例按同一历史修订分页。待索引时保留游标重试，修订变化时重扫，扫描完成后定期检查更新 |
+| `references` | `cursor` 或上次完成的 `known_revision`（可选） | 旧实例按同一历史修订分页。待索引时保留游标重试，修订变化时重扫，扫描完成后定期检查更新。优先处理最早待扫描的来源，让后入队会话也能获得首次扫描机会 |
 | `missing` | `attachment_ids`，每页最多 64 个 | 当前会话缺少的图片 ID |
 | `prepare` | `uploader_runtime_ref`、`uploader_host_generation`、`attachment_id`、`source_seq`、`bytes`、`media_type`、`width`、`height`、`content_md5` | 已验证对象直接建立会话关联；其余返回有期限的不可覆盖 PUT 授权。大归档索引处理中返回 `REMOTE_IMAGE_REFERENCE_PENDING`，桌面队列稍后重试 |
 | `commit` | 同 prepare | 校验实际对象字节的 SHA-256、长度、类型和尺寸后，持久化云端对象及会话关联 |

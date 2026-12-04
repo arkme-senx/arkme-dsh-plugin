@@ -181,4 +181,54 @@ describe('persistent DSH cloud images', () => {
       expect(image?.data).toBe(png.toString('base64'))
     } finally { queue.close() }
   })
+  it('scans the whole retired queue before repeating completed sessions', async () => {
+    const parent = root()
+    const containers = join(parent, 'dsh-containers')
+    const home = join(containers, `scope_${'a'.repeat(32)}`, 'dsh')
+    const retired = join(containers, `scope_${'b'.repeat(32)}`, 'dsh')
+    const state = join(retired, 'arkme-self', 'test')
+    const sessions = Array.from({ length: 8 }, (_, index) => `retired_${index}`)
+    mkdirSync(home, { recursive: true })
+    localImage(retired)
+    const older = new DshRemoteRuntimeStore(state)
+    await older.bindDesktop('42', { desktopRef: status.desktopRef! })
+    await older.activateRuntime({ accountId: '42', profileRef: 'retired', capabilities: [] })
+    await new DshRemoteSessionOwnershipStore(state, 'retired').claimUnownedAndListOwned({
+      accountId: '42', sessionRefs: sessions, origin: 'existing-at-login',
+    })
+    let now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const scanned: string[] = []
+    const request = network(body => {
+      const session = String(body.session_ref)
+      if (session === 'shared') return { items: [], complete: true, revision: 'shared-cut' }
+      if (body.known_revision !== undefined) {
+        expect(body.known_revision).toBe(session)
+        scanned.push('recheck:' + session)
+        return { items: [], complete: true, revision: session }
+      }
+      scanned.push(session)
+      return { items: [{ attachment_id: ref.attachmentId, source_seq: 200, media_type: ref.mediaType,
+        bytes: ref.bytes, width: 1, height: 1 }], complete: true, revision: session }
+    })
+    const queue = new DshCloudImageSync(join(parent, 'queue'), { request, home, environment: 'test', fetcher: request.fetcher,
+      ownership: new DshRemoteSessionOwnershipStore(join(parent, 'queue'), 'current'),
+      discoverRetired: async () => true,
+      directory: { list: async () => ({ contractVersion: 1, items: [
+        { runtimeRef: 'runtime_shared', sessionRef: 'shared', sameDesktop: true },
+      ] as never[] }) },
+    })
+    try {
+      for (let i = 0; i < 26; i++) {
+        await queue.tick(status, signal())
+        now += 12_000
+      }
+      expect(scanned.slice(0, sessions.length)).toEqual(sessions)
+      expect(scanned).toContain('recheck:retired_7')
+      expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/commit'), expect.objectContaining({
+        session_ref: 'retired_7', source_seq: 200,
+      }), expect.any(AbortSignal))
+    } finally { queue.close(); clock.mockRestore() }
+  })
+
 })
