@@ -21,7 +21,7 @@ const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'
 
 type Source = { home: string; runtime: string; session: string }
 type Owner = { account: string; runtimeRef: string; generation: number; desktopRef: string | undefined }
-type ImageCandidate = ImageAttachmentRef & { sourceSeq: number }
+type ImageCandidate = ImageAttachmentRef & { sourceSeq: number; historyView?: 'active' | 'legacy' }
 type Job = { id: number; attachment_id: string; runtime_ref: string; session_ref: string; home: string; image: string; attempts: number }
 
 function record(value: unknown): Record<string, unknown> {
@@ -175,7 +175,9 @@ export class DshCloudImageSync {
 
   private enqueue(account: string, source: Source, images: ImageCandidate[], priority = 0): void {
     if (images.length === 0) return
-    const insert = this.db.prepare(`INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, priority) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET priority=max(priority, excluded.priority),image=excluded.image`)
+    const insert = this.db.prepare(`INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, priority) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET priority=max(priority, excluded.priority),
+      image=CASE WHEN json_extract(image,'$.historyView') IS NOT NULL AND json_extract(excluded.image,'$.historyView') IS NULL
+        THEN image ELSE excluded.image END`)
     this.db.exec('BEGIN IMMEDIATE')
     try {
       for (const image of images) insert.run(account, source.runtime, source.session, source.home, image.attachmentId, JSON.stringify(image), priority)
@@ -268,13 +270,16 @@ export class DshCloudImageSync {
       }, signal)
       signal.throwIfAborted()
       if (!Array.isArray(page.items) || page.items.length > 64) throw new Error('DSH 云图片引用分页无效')
-      const events = page.items.map(row => {
+      const images = page.items.flatMap(row => {
         const item = record(row)
-        return { type: 'user/message', seq: item.source_seq, data: { content: [{ type: 'image', attachment: {
+        const raw = { type: 'user/message', seq: item.source_seq, data: { content: [{ type: 'image', attachment: {
           attachmentId: item.attachment_id, mediaType: item.media_type, bytes: item.bytes, width: item.width, height: item.height,
         } }] } }
+        const historyView = item.history_view
+        return imageReferences([raw]).map<ImageCandidate>(image =>
+          historyView === 'active' || historyView === 'legacy' ? { ...image, historyView } : image)
       })
-      this.enqueue(owner.account, source, imageReferences(events))
+      this.enqueue(owner.account, source, images)
       if (page.next_cursor !== undefined) {
         const next = record(page.next_cursor)
         if (typeof next.view !== 'string' || JSON.stringify(next) === previous?.cursor) throw new Error('DSH 图片历史未推进')
@@ -382,7 +387,8 @@ export class DshCloudImageSync {
       WHERE account=? AND complete=0 AND retry_at<=? ORDER BY priority DESC,id LIMIT 1`).get(owner.account, Date.now()) as Job | undefined
     if (!row) return
     const image = JSON.parse(row.image) as ImageCandidate
-    const location = { runtime_ref: row.runtime_ref, session_ref: row.session_ref }
+    const location = { runtime_ref: row.runtime_ref, session_ref: row.session_ref,
+      ...(image.historyView ? { history_view: image.historyView } : {}) }
     try {
       const missing = await this.options.request.post(`${prefix}/missing`, { ...location, attachment_ids: [image.attachmentId] }, signal)
       if (!Array.isArray(missing.attachment_ids)) throw new Error('DSH 云图片缺项回执无效')

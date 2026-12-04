@@ -158,7 +158,7 @@ describe('persistent DSH cloud images', () => {
       }
       if (pages === 3) {
         expect(body.cursor).toBeUndefined()
-        return { items: [{ attachment_id: ref.attachmentId, source_seq: 200,
+        return { items: [{ attachment_id: ref.attachmentId, source_seq: 200, history_view: 'legacy',
           media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1 }], complete: true, revision: 'next' }
       }
       expect(body.known_revision).toBe('next')
@@ -175,7 +175,7 @@ describe('persistent DSH cloud images', () => {
       await queue.tick(status, signal())
       expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/references'), { runtime_ref: runtime.runtimeRef, session_ref: 'session_old' }, expect.any(AbortSignal))
       expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/commit'), expect.objectContaining({
-        runtime_ref: runtime.runtimeRef, session_ref: 'session_old', uploader_runtime_ref: 'runtime_current',
+        runtime_ref: runtime.runtimeRef, session_ref: 'session_old', uploader_runtime_ref: 'runtime_current', history_view: 'legacy',
       }), expect.any(AbortSignal))
       const image = await readCloudImage(request, { runtime: runtime.runtimeRef, session: 'session_old' }, ref.attachmentId, signal(), request.fetcher)
       expect(image?.data).toBe(png.toString('base64'))
