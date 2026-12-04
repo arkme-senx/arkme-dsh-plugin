@@ -5,7 +5,7 @@
 ## 会话图片
 
 - 保留 DSH 会话历史里现有的 `attachmentId`、图片顺序和尺寸。上传使用 DSH 已落盘并由该 ID 引用的图片字节。服务端从原会话已持久化的事件验证图片引用。
-- 图片对象按账号和内容哈希去重。服务端按账号、原始会话地址和附件 ID 管理下载授权。服务端验证过的历史别名也可读取，以便会话去重后继续打开原图。
+- 图片对象按账号和内容哈希去重。服务端按账号、原始会话地址和附件 ID 管理下载授权。服务端验证过的历史别名也可读取。会话去重回滚后，服务端根据当前来源历史重新核验合并期间确认的图片。
 - 桌面端使用可续跑的写盘队列。历史补传只从账号归属经过核对的来源取图，保留旧目录和会话归属。文件缺失时保留重试状态。
 - 手机先用会话图片缓存，再走云端授权下载。对象未就绪或接口未上线时，沿用桌面附件读取。已有对象可在桌面离线时直接打开。
 
@@ -17,8 +17,8 @@
 | --- | --- | --- |
 | `capabilities` | 空 JSON | `available` 表示后端已配置私有对象存储 |
 | `missing` | `attachment_ids`，每页最多 64 个 | 当前会话缺少的图片 ID |
-| `prepare` | `uploader_runtime_ref`、`uploader_host_generation`、`attachment_id`、`source_seq`、`bytes`、`media_type`、`width`、`height`、`content_md5` | 已验证对象直接建立会话关联；其余返回有期限的不可覆盖 PUT 授权 |
-| `commit` | 同 prepare | 校验实际对象字节的 SHA-256、长度、类型和尺寸后，持久化云端对象及会话关联 |
+| `prepare` | `uploader_runtime_ref`、`uploader_host_generation`、`attachment_id`、`source_seq`、`bytes`、`media_type`、`width`、`height`、`content_md5` | 已验证对象直接建立会话关联；其余返回有期限的不可覆盖 PUT 授权和与会话历史版本绑定的 `reference_proof` |
+| `commit` | 同 prepare，附上传准备返回的 `reference_proof` | 校验实际对象字节的 SHA-256、长度、类型和尺寸后，持久化云端对象及会话关联 |
 | `read` | `attachment_id` | 尚未同步返回 `ready: false`；已就绪返回元数据及短时签名读地址 |
 
 在 TEST 验证以下场景

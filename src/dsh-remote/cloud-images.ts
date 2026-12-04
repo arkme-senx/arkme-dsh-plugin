@@ -84,6 +84,10 @@ export function imageReferences(value: unknown): ImageCandidate[] {
   return [...found.values()]
 }
 
+function missingAttachment(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ATTACHMENT_NOT_FOUND'
+}
+
 function signedURL(value: unknown): URL {
   if (typeof value !== 'string') throw new Error('DSH 图片缺少签名地址')
   const url = new URL(value)
@@ -344,6 +348,19 @@ export class DshCloudImageSync {
     if (retired) await this.scanActive(owner, signal)
   }
 
+  private async readQueuedImage(row: Job, image: ImageAttachmentRef, signal: AbortSignal): Promise<StoredImageAttachment> {
+    const activeReader = row.home === this.options.home ? this.options.readCurrentImage : undefined
+    const read = () => activeReader?.(image, signal) ?? readImageFile(join(row.home, 'attachments', 'v1'), image, signal)
+    try {
+      return await read()
+    } catch (error) {
+      if (!activeReader || !missingAttachment(error) ||
+          !await this.options.discoverRetired?.(row.runtime_ref, row.session_ref, signal)) throw error
+      signal.throwIfAborted()
+      return await read()
+    }
+  }
+
   private async drain(owner: Owner, signal: AbortSignal): Promise<void> {
     const row = this.db.prepare(`SELECT id, attachment_id, runtime_ref, session_ref, home, image, attempts FROM image_jobs
       WHERE account=? AND complete=0 AND retry_at<=? ORDER BY priority DESC,id LIMIT 1`).get(owner.account, Date.now()) as Job | undefined
@@ -354,8 +371,7 @@ export class DshCloudImageSync {
       const missing = await this.options.request.post(`${prefix}/missing`, { ...location, attachment_ids: [image.attachmentId] }, signal)
       if (!Array.isArray(missing.attachment_ids)) throw new Error('DSH 云图片缺项回执无效')
       if (missing.attachment_ids.includes(image.attachmentId)) {
-        const readActive = row.home === this.options.home ? this.options.readCurrentImage?.(image, signal) : undefined
-        const stored = await (readActive ?? readImageFile(join(row.home, 'attachments', 'v1'), image, signal))
+        const stored = await this.readQueuedImage(row, image, signal)
         signal.throwIfAborted()
         const request = {
           ...location, uploader_runtime_ref: owner.runtimeRef, uploader_host_generation: owner.generation,
@@ -369,7 +385,9 @@ export class DshCloudImageSync {
             redirect: 'error', signal,
           })
           if (!upload.ok && upload.status !== 409 && upload.status !== 412) throw new Error(`DSH 图片上传返回 HTTP ${upload.status}`)
-          const confirmed = await this.options.request.post(`${prefix}/commit`, request, signal)
+          const confirmed = await this.options.request.post(`${prefix}/commit`, {
+            ...request, ...(typeof grant.reference_proof === 'string' ? { reference_proof: grant.reference_proof } : {}),
+          }, signal)
           if (confirmed.ready !== true) throw new Error('DSH 图片上传尚未确认')
         }
       }
@@ -379,7 +397,7 @@ export class DshCloudImageSync {
     } catch (error) {
       if (signal.aborted) throw error
       const delay = Math.min(30 * 60_000, 5_000 * 2 ** Math.min(row.attempts, 10))
-      const sourceMissing = error instanceof Error && 'code' in error && error.code === 'ATTACHMENT_NOT_FOUND'
+      const sourceMissing = missingAttachment(error)
       this.db.prepare('UPDATE image_jobs SET attempts=attempts+1,retry_at=?,last_error_code=? WHERE id=?')
         .run(Date.now() + delay, sourceMissing ? 'SOURCE_MISSING' : 'UPLOAD_DEFERRED', row.id)
       this.options.onError?.(error)

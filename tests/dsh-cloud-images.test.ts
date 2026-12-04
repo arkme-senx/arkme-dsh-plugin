@@ -37,7 +37,7 @@ function network() {
   const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
     if (path.endsWith('/capabilities')) return { available: true }
     if (path.endsWith('/missing')) return { attachment_ids: body.attachment_ids }
-    if (path.endsWith('/prepare')) return { upload_url: 'https://objects.test.invalid/new', upload_headers: { 'Content-Type': 'image/png' } }
+    if (path.endsWith('/prepare')) return { upload_url: 'https://objects.test.invalid/new', reference_proof: 'opaque-proof', upload_headers: { 'Content-Type': 'image/png' } }
     if (path.endsWith('/commit')) return { ready: true, attachment_id: body.attachment_id }
     return { ready: true, attachment_id: ref.attachmentId, media_type: ref.mediaType, bytes: ref.bytes, width: 1, height: 1,
       download_url: 'https://objects.test.invalid/existing' }
@@ -82,7 +82,7 @@ describe('persistent DSH cloud images', () => {
       await resumed.tick(status, signal())
       expect(request.fetcher).toHaveBeenCalledTimes(1)
       expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/commit'), expect.objectContaining({
-        runtime_ref: 'runtime_current', session_ref: 'session_new', attachment_id: stored.attachmentId, width: 1, height: 1, source_seq: 0,
+        runtime_ref: 'runtime_current', session_ref: 'session_new', attachment_id: stored.attachmentId, width: 1, height: 1, source_seq: 0, reference_proof: 'opaque-proof',
       }), expect.any(AbortSignal))
     } finally { resumed.close(); await ctx.fiber.dispose() }
   })
@@ -102,19 +102,25 @@ describe('persistent DSH cloud images', () => {
       discovered = ownership.address(session) === runtime
       return discovered
     })
-    const queue = new DshCloudImageSync(join(parent, 'queue'), {
+    const queuePath = join(parent, 'queue')
+    const options = {
       home, request, environment: 'test', fetcher: request.fetcher, discoverRetired,
       readCurrentImage: shared.readImage.bind(shared),
-      ownership: new DshRemoteSessionOwnershipStore(join(parent, 'queue'), 'current'),
-      directory: { read, list: async () => ({ contractVersion: 1, items: [
+      ownership: new DshRemoteSessionOwnershipStore(queuePath, 'current'),
+      directory: { read, list: async () => ({ contractVersion: 1 as const, items: [
         { runtimeRef: 'runtime_remote', sessionRef: 'session_remote', sameDesktop: false },
         { runtimeRef: 'runtime_old', sessionRef: 'session_old', sameDesktop: true },
       ] as never[] }) },
-    })
+    }
+    const scanner = new DshCloudImageSync(queuePath, options)
+    await scanner.tick(status, signal())
+    expect(request.fetcher).not.toHaveBeenCalled()
+    scanner.close()
+    discovered = false
+    const queue = new DshCloudImageSync(queuePath, options)
     try {
       await queue.tick(status, signal())
-      await queue.tick(status, signal())
-      expect(discoverRetired).toHaveBeenCalledTimes(1)
+      expect(discoverRetired).toHaveBeenCalledTimes(2)
       expect(discoverRetired).toHaveBeenCalledWith('runtime_old', 'session_old', expect.any(AbortSignal))
       expect(request.post).toHaveBeenCalledWith(expect.stringContaining('/commit'), expect.objectContaining({
         runtime_ref: 'runtime_old', session_ref: 'session_old', uploader_runtime_ref: 'runtime_current', source_seq: 0,
