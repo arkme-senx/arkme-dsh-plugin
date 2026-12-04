@@ -1116,6 +1116,44 @@ function buildAuditMockBridgeScript(params: {
       person: {
         resolve: function () { var d = requireScope('mp.data.person.resolve', 'person:read'); return d || okCall('mp.data.person.resolve', { items: [] }); }
       },
+      event: {
+        catalog: {
+          list: function () { var d = requireScope('mp.data.event.catalog.list', 'event:read'); return d || okCall('mp.data.event.catalog.list', { subscribed: [], recommended: [], all: [], total: 0 }); }
+        },
+        stream: {
+          query: function () { var d = requireScope('mp.data.event.stream.query', 'event:read'); return d || okCall('mp.data.event.stream.query', { items: [], total: 0, has_more: false }); }
+        },
+        detail: {
+          get: function () { var d = requireScope('mp.data.event.detail.get', 'event:read'); return d || okCall('mp.data.event.detail.get', { event_id: 'evt_1', event_name: '示例事件', records: [], has_more: false }); }
+        },
+        note: {
+          create: function () { var d = requireScope('mp.data.event.note.create', 'event:write'); return d || okCall('mp.data.event.note.create', { ok: true }); }
+        },
+        record: {
+          feedback: function () { var d = requireScope('mp.data.event.record.feedback', 'event:write'); return d || okCall('mp.data.event.record.feedback', { ok: true }); }
+        },
+        subscription: {
+          set: function () { var d = requireScope('mp.data.event.subscription.set', 'event:write'); return d || okCall('mp.data.event.subscription.set', { ok: true }); }
+        },
+        rule: {
+          draft: function () { var d = requireScope('mp.data.event.rule.draft', 'event:write'); return d || okCall('mp.data.event.rule.draft', { draft_id: 'draft_1', request_id: 'req_1' }); },
+          confirm: function () { var d = requireScope('mp.data.event.rule.confirm', 'event:write'); return d || okCall('mp.data.event.rule.confirm', { ok: true, event_id: 'evt_custom_1' }); },
+          update: function () { var d = requireScope('mp.data.event.rule.update', 'event:write'); return d || okCall('mp.data.event.rule.update', { ok: true }); },
+          delete: function () { var d = requireScope('mp.data.event.rule.delete', 'event:write'); return d || okCall('mp.data.event.rule.delete', { ok: true }); }
+        },
+        settings: {
+          getSourceScope: function () { var d = requireScope('mp.data.event.settings.getSourceScope', 'event:manage'); return d || okCall('mp.data.event.settings.getSourceScope', { source_channels: [], options: [] }); },
+          setSourceScope: function () { var d = requireScope('mp.data.event.settings.setSourceScope', 'event:manage'); return d || okCall('mp.data.event.settings.setSourceScope', { ok: true }); }
+        },
+        model: {
+          list: function () { var d = requireScope('mp.data.event.model.list', 'event:manage'); return d || okCall('mp.data.event.model.list', { items: [], automation_enabled: true }); },
+          mutate: function () { var d = requireScope('mp.data.event.model.mutate', 'event:manage'); return d || okCall('mp.data.event.model.mutate', { accepted: true }); }
+        },
+        process: {
+          trigger: function () { var d = requireScope('mp.data.event.process.trigger', 'event:manage'); return d || okCall('mp.data.event.process.trigger', { accepted: true }); },
+          recalibrate: function () { var d = requireScope('mp.data.event.process.recalibrate', 'event:manage'); return d || okCall('mp.data.event.process.recalibrate', { accepted: true }); }
+        }
+      },
       recording: {
         query: function () { var d = requireScope('mp.data.recording.query', 'recording:read'); return d || okCall('mp.data.recording.query', { items: [] }); },
         batchGet: function () { var d = requireScope('mp.data.recording.batchGet', 'recording:read'); return d || okCall('mp.data.recording.batchGet', { items: [] }); },

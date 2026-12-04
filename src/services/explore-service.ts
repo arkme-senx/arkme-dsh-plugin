@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md, docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { bindingWire, executionMetadata } from '../model-execution.js'
 import { projectPersonReferences } from './person-reference-projection.js'
 import { CapabilityService } from './capability-service.js'
@@ -61,7 +61,6 @@ export class ExploreService {
     if (module === 'profile') return this.runtime.authenticatedMemoryCorePost<Doc>(path,body,session,signal,write)
     const options = {lane:write ? 'write' as const : 'interactive-read' as const,bypassCache:true,cacheMs:0}
     if (module === 'relations') return this.runtime.authenticatedRelationPost<Doc>(path,body,session,signal,options)
-    if (module === 'events') return this.runtime.authenticatedDataPost<Doc>(path,body,session,signal,options)
     return this.runtime.authenticatedIntelligentPost<Doc>(path,body,session,signal,options)
   }
   private home(module: ExploreModule, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<Doc> {
@@ -70,7 +69,7 @@ export class ExploreService {
   }
   private async analysisEnabled(module: ExploreModule, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<boolean> {
     const result = await new CapabilityService(this.runtime).query(`${this.runtime.config.environment}:${session.userId}`, signal)
-    const setting = result.settings.find(x => x.key === (module === 'profile' ? 'personal_profile' : module === 'events' ? 'event_insight' : 'goal_insight'))
+    const setting = result.settings.find(x => x.key === (module === 'profile' ? 'personal_profile' : 'goal_insight'))
     if (!setting) throw new ArkmePluginError('capability-contract-invalid', '暂时无法确认额度设置，请重试', true, 502)
     return setting.enabled
   }
@@ -156,12 +155,12 @@ export class ExploreService {
     await this.guard(session,epoch,signal);return result
   }
   private async item(module: ExploreModule, raw: Doc, session: ArkmeSessionCredentials, extra: Doc = {}): Promise<ExploreItem> {
-    const id = first(raw.fact_key,raw.entity_id,raw.event_record_id,raw.goal_id,raw.id)
+    const id = first(raw.fact_key,raw.entity_id,raw.goal_id,raw.id)
     if (!id) throw missing()
-    const title = first(raw.predicate_label,raw.name,raw.title,doc(raw.summary_fields).title,doc(raw.fields).title,raw.event_name,'未命名')
+    const title = first(raw.predicate_label,raw.name,raw.title,'未命名')
     const summary = first(raw.value,raw.ai_summary,raw.latest_update_summary,raw.summary,raw.why)
     return {key:await this.key(session,module,id),ref:await this.seal(session,{kind:'item',module,id,...extra}),title,summary,
-      category: module === 'relations' ? ENTITY_TYPES[number(raw.type)] ?? '其他' : first(raw.event_name,raw.type_label,raw.predicate_label),
+      category: module === 'relations' ? ENTITY_TYPES[number(raw.type)] ?? '其他' : first(raw.type_label,raw.predicate_label),
       status: first(raw.status_label,module === 'anniversaries' ? raw.status === 'pending' ? '待确认' : '已确认' : undefined,raw.state === 'pending_confirm' ? '待确认' : undefined),
       date:number(raw.last_mention_at || raw.occurred_at || raw.latest_activity_at),
       ...(module === 'anniversaries' && raw.date_label ? {dateLabel:text(raw.date_label)} : {}),
@@ -279,14 +278,6 @@ export class ExploreService {
       page.total = rows.length
       if (offset+limit < rows.length) next={offset:offset+limit,version}
       }
-    } else if (module === 'events') {
-      const raw = await this.request(module,'/api/v1/event/stream',{filter:'all',scope:'all',limit:PAGE,offset},session,signal)
-      page.items = await Promise.all(list(raw.items).map(x=>this.item(module,x,session,{eventId:text(x.event_id)})))
-      page.total = number(raw.total)
-      if (raw.has_more === true && number(raw.next_offset)>offset) next={offset:number(raw.next_offset)}
-      const progress = doc(raw.user_progress)
-      if (progress.active === true) page.progress={label:'正在整理事件',active:true,updatedAt:0,completed:number(progress.processed_count),total:number(progress.total_count)}
-      page.actions=[action('create','创建事件'),...(progress.can_trigger === true ? [action('refresh','整理事件')] : [])]
     } else if (module === 'goals') {
       const raw = await this.request(module,'/api/v1/insight/goal/list',{view:'full',limit:PAGE,offset,...(cursor.version ? {result_version:cursor.version} : {})},session,signal)
       const version=text(doc(raw.snapshot).result_version)
@@ -340,7 +331,7 @@ export class ExploreService {
       const canOpen=(!!uid && row.content_status!=='unavailable' && (!sourceIdentity.provider || sourceIdentity.provider==='core_record')) || module==='anniversaries' && !!row.message_id
       // Merged person facets read the same canonical source scope. The card key
       // follows the source; its opaque open ref still retains the parent permission context.
-      const identity=module==='relations'&&uid ? [provider,uid] : [first(row.event_record_id,row.message_id,uid)||`${date}:${number(parent.offset)+index}`]
+      const identity=module==='relations'&&uid ? [provider,uid] : [first(row.message_id,uid)||`${date}:${number(parent.offset)+index}`]
       const start=number(row.start_position),end=number(row.end_position)
       return {key:module==='relations'&&uid?await this.key(session,module,...identity):await this.key(session,module,parent.id,...identity),label:first(row.source_label,owner.container_title,row.time_label,owner.provider==='audio'?'录音':'来源记录'),
         speaker:first(row.sender_label,row.speaker_name,row.sender_is_self===true||row.speaker_role==='self'?'你':''),text:content,date,...(number(row.uploaded_at)>0?{uploadedAt:number(row.uploaded_at)}:{}),...(number(row.recognized_at)>0?{recognizedAt:number(row.recognized_at)}:{}),anchor:row.is_anchor===true||row.is_primary_anchor===true,
@@ -438,7 +429,6 @@ export class ExploreService {
     if(!Number.isSafeInteger(number(cursor.offset))||number(cursor.offset)<0||number(cursor.offset)>100000)throw missing()
     let raw:Doc={},evidence:Doc[]=[],next:Doc|undefined,fields:ExploreDetail['fields']=[],actions:ExploreAction[]=[],notice:string|undefined
     let snapshot:string|undefined
-    let reclassifyTargets:ExploreDetail['reclassifyTargets']
     let entityGovernance:ExploreEntityGovernance|undefined
     if(module==='profile') {
       const page=await this.request(module,'/api/v1/personal-profile/v3/section/get',{snapshot_id:ref.version,section_id:ref.section,page:ref.page,page_size:PAGE},session,signal)
@@ -484,21 +474,6 @@ export class ExploreService {
       else if(records.has_more===true && number(records.next_offset)>number(cursor.offset))next={offset:number(records.next_offset)}
       actions=[action('update_entity','编辑 / 改类'),action('block','不是实体（拉黑）',true),action('delete','仅删除实体',true)]
       notice='同一实体的来源在这里汇总。涉及的人物身份以已确认的信息为准。'
-    } else if(module==='events') {
-      const data=await this.request(module,'/api/v1/event/detail',{event_id:ref.eventId,anchor_event_record_id:ref.id,range_key:'all',limit:30,include_aggregate:!cursorValue,...(cursor.cursor?{cursor:cursor.cursor}:{})},session,signal)
-      if(data.event_id!==ref.eventId)throw missing()
-      const rows=list(data.records),anchor=rows.find(x=>x.event_record_id===ref.id)??rows[0]??{}
-      raw={...anchor,event_record_id:ref.id,event_name:data.event_name,is_subscribed:data.is_subscribed}
-      fields=Object.entries(doc(anchor.fields)).filter(([key,value])=>typeof value==='string' && !['session_key','occurred_at','source_record_uid','title'].includes(key)).map(([label,value])=>({label:({emotion:'情绪',reflection:'思考',summary:'总结'} as Record<string,string>)[label]??label,value:text(value)}))
-      evidence=rows.map(x=>({...x,is_anchor:x.event_record_id===ref.id}))
-      if(data.has_more===true&&text(data.next_cursor))next={cursor:data.next_cursor}
-      actions=[data.is_subscribed===true?action('unsubscribe','取消关注'):action('subscribe','关注事件'),action('supplement','补充内容'),action('reclassify','调整分类')]
-      if(!cursorValue) {
-        try {
-          const catalog=await this.request(module,'/api/v1/event/plaza',{limit:200,offset:0},session,signal)
-          reclassifyTargets=await Promise.all(list(catalog.all).filter(x=>text(x.event_id)&&x.event_id!==ref.eventId).map(async x=>({label:text(x.event_name),ref:await this.seal(session,{kind:'category',module,eventId:x.event_id})})))
-        }catch(error){signal?.throwIfAborted();actions=actions.filter(x=>x.id!=='reclassify');notice='分类列表暂不可用，可刷新后再调整分类。'}
-      }
     } else if(module==='goals') {
       const data=await this.request(module,'/api/v1/insight/goal/detail',{goal_id:ref.id,result_version:ref.version},session,signal)
       if(ref.version && doc(data.snapshot).result_version!==ref.version)throw missing()
@@ -526,7 +501,6 @@ export class ExploreService {
       result.item.ref = itemRef
     }
     if(snapshot)result.snapshot=snapshot
-    if(reclassifyTargets)result.reclassifyTargets=reclassifyTargets
     if(entityGovernance)result.entityGovernance=entityGovernance
     if(next)result.nextCursor=await this.seal(session,{kind:'detail-cursor',module,id:ref.id,...next})
     if(module==='anniversaries')result.dateInput={calendarType:raw.calendar_type==='lunar'?'lunar':'solar',year:number(raw.origin_year),month:number(raw.origin_month),day:number(raw.origin_day),leapMonth:raw.is_lunar_leap_month===true}
@@ -575,23 +549,6 @@ export class ExploreService {
       if(input.speechBoostPinned!==undefined)body.speech_boost_pinned=input.speechBoostPinned===true
       if(Object.keys(body).length<=1)throw new ArkmePluginError('explore-invalid','未提供需要修改的实体字段',false,400)
       await request('/api/v1/entity/update',body);this.relationCache=undefined
-    } else if(module==='events') {
-      if(kind==='item'&&['subscribe','unsubscribe'].includes(input.action))await request(`/api/v1/event/${input.action}`,{event_id:ref.eventId})
-      else if(kind==='item'&&input.action==='supplement')await request('/api/v1/event/detail/supplement',{event_id:ref.eventId,content:value(),text:value(),supplement:value()})
-      else if(kind==='item'&&input.action==='reclassify') {
-        const target=await this.open(input.targetRef,session,'category');if(target.module!=='events'||!target.eventId)throw missing()
-        await request('/api/v1/event/record/reclassify',{event_record_id:ref.id,source_event_id:ref.eventId,target_event_id:target.eventId})
-      } else if(kind==='context'&&input.action==='create')await request('/api/v1/event/create',{event_name:value(),name:value(),is_subscribed:true,subscribed:true})
-      else if(kind==='context'&&input.action==='refresh') {
-        await this.requireAnalysis(module,session,signal)
-        const settings=await this.settings('events',signal,{part:'models',expectedAccountScope:`${this.runtime.config.environment}:${session.userId}`})
-        const selected=settings.models.find(model=>model.selected)
-        if(!selected?.routeKey || (selected.provider!=='user-api'&&!selected.binding) || selected.available!==true)throw missing()
-        await this.guard(session,epoch,signal)
-        const receipt=await this.runtime.authenticatedIntelligentPost<Doc>('/api/v1/event-model/retry',{route_key:selected.routeKey},session,signal,{lane:'write',bypassCache:true,cacheMs:0})
-        if(receipt.accepted===false)throw new ArkmePluginError('explore-event-not-accepted',text(receipt.message)||'整理任务尚未接受，请刷新状态',true,409)
-      }
-      else throw missing()
     } else if(kind==='context'&&(module==='goals'||module==='anniversaries')&&['refresh','stop'].includes(input.action)) {
       const receipt=await request(input.action==='stop'?'/api/v1/insight/terminate':`/api/v1/insight/${module==='goals'?'goal':'anniversary'}/refresh`,input.action==='stop'?{section_type:module==='goals'?3:4}:{source_type:0})
       if(input.action==='refresh' && receipt.accepted!==true)throw new ArkmePluginError('explore-analysis-not-accepted',text(receipt.message)||'本次分析尚未接受，请查看当前任务',true,409)
@@ -630,13 +587,13 @@ export class ExploreService {
       await this.guard(session,epoch,signal)
       return {ref:await this.seal(session,{kind:'settings',module}),accountScope,models:[],sources}
     }
-    const path=module==='profile'?'/api/v1/personal-profile/v3/model/list':module==='events'?'/api/v1/event-model/list':module==='goals'?'/api/v1/insight/goal/model/list':'/api/v1/insight/model-panel/get'
+    const path=module==='profile'?'/api/v1/personal-profile/v3/model/list':module==='goals'?'/api/v1/insight/goal/model/list':'/api/v1/insight/model-panel/get'
     const raw=await this.runtime.authenticatedIntelligentPost<Doc>(path,module==='anniversaries'?{section_type:4,source_type:0,history_limit:20}:{},session,signal,{lane:'interactive-read',bypassCache:true,cacheMs:0})
     const config=module==='anniversaries'?doc(raw.config):raw,current=first(config.effective_route_key,config.active_route_key,config.current_route_key)
     const routes=[...new Map(list(config.items??config.allowed_route_options).filter(x=>typeof x.route_key==='string'&&x.route_key.trim()&&x.route_key.length<=256).map(x=>[x.route_key,x])).values()]
     const result:ExploreSettings={ref:await this.seal(session,{kind:'settings',module}),accountScope,
       models:await Promise.all(routes.map(async x=>{
-        const metadata=executionMetadata(module==='events'?{...doc(x.execution),provider:x.provider}:x)
+        const metadata=executionMetadata(x)
         return {key:await this.key(session,'model',module,x.route_key),ref:await this.seal(session,{kind:'model',module,route:x.route_key,...(metadata.binding?{binding:metadata.binding}:{})}),routeKey:text(x.route_key),label:first(x.display_name,x.model_key),selected:x.route_key===current,...(text(x.provider)?{provider:text(x.provider)}:{}),...metadata}
       })),sources}
     await this.guard(session,epoch,signal);return result
@@ -653,8 +610,8 @@ export class ExploreService {
       const selectedModel=current.models.find((_,index)=>available[index]?.route===model.route)
       if(!selectedModel || selectedModel.available!==true || JSON.stringify(selectedModel.binding)!==JSON.stringify(model.binding))throw new ArkmePluginError('explore-model-unavailable','模型目录已更新或此场景尚不可用，请刷新后确认',true,409)
       if(current.models.some((x,index)=>x.selected&&available[index]?.route===model.route))return {saved:true,message:'当前已在使用该模型',settings:current}
-      if(module==='profile'||module==='events')await this.requireAnalysis(module,session,signal)
-      const path=module==='profile'?'/api/v1/personal-profile/v3/model/activate':module==='events'?'/api/v1/event-model/activate':module==='goals'?'/api/v1/insight/goal/model/activate':'/api/v1/insight/anniversary/model/activate'
+      if(module==='profile')await this.requireAnalysis(module,session,signal)
+      const path=module==='profile'?'/api/v1/personal-profile/v3/model/activate':module==='goals'?'/api/v1/insight/goal/model/activate':'/api/v1/insight/anniversary/model/activate'
       await this.guard(session,epoch,signal)
       const response=await this.runtime.authenticatedIntelligentPost<Doc>(path,{route_key:model.route,...(model.binding?{model_binding:bindingWire(model.binding as import('../model-execution.js').ModelBinding)}:{}),...(module==='goals'?{trigger_refresh:true}:{})},session,signal,{lane:'write',bypassCache:true,cacheMs:0})
       await this.guard(session,epoch,signal)

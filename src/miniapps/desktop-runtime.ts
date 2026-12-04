@@ -13,6 +13,7 @@ import { auditMiniAppDirectory, type MiniAppAuditIssue } from './audit.js'
 export { buildDesktopAppShellBaselineCSS }
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序通知桥接、原生按需授权与 launchParams 注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：resolve-install 透传平台能力支持与待升级列表)
+// PARITY_SPEC: docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：桌面端事件平台 16 项原语、event:* 权限隔离与原生确认门禁)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
@@ -445,6 +446,22 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.arrangement.update': 'updateArrangements',
   'mp.data.arrangement.transition': 'transitionArrangements',
   'mp.data.arrangement.delete': 'deleteArrangements',
+  'mp.data.event.catalog.list': 'listEventCatalog',
+  'mp.data.event.stream.query': 'queryEventStream',
+  'mp.data.event.detail.get': 'getEventDetail',
+  'mp.data.event.note.create': 'createEventNote',
+  'mp.data.event.record.feedback': 'submitEventRecordFeedback',
+  'mp.data.event.subscription.set': 'setEventSubscription',
+  'mp.data.event.rule.draft': 'draftCustomEventRule',
+  'mp.data.event.rule.confirm': 'confirmCustomEventRule',
+  'mp.data.event.rule.update': 'updateCustomEventRule',
+  'mp.data.event.rule.delete': 'deleteCustomEventRule',
+  'mp.data.event.settings.getSourceScope': 'getEventSourceScope',
+  'mp.data.event.settings.setSourceScope': 'setEventSourceScope',
+  'mp.data.event.model.list': 'listEventModels',
+  'mp.data.event.model.mutate': 'mutateEventModel',
+  'mp.data.event.process.trigger': 'triggerEventProcess',
+  'mp.data.event.process.recalibrate': 'recalibrateEvents',
   'mp.notification.send': 'sendMiniAppNotification',
   'mp.notification.schedule.upsert': 'upsertMiniAppNotificationRule',
   'mp.notification.schedule.list': 'listMiniAppNotificationRules',
@@ -485,6 +502,22 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.arrangement.update': 'arrangement:write',
   'mp.data.arrangement.transition': 'arrangement:write',
   'mp.data.arrangement.delete': 'arrangement:delete',
+  'mp.data.event.catalog.list': 'event:read',
+  'mp.data.event.stream.query': 'event:read',
+  'mp.data.event.detail.get': 'event:read',
+  'mp.data.event.note.create': 'event:write',
+  'mp.data.event.record.feedback': 'event:write',
+  'mp.data.event.subscription.set': 'event:write',
+  'mp.data.event.rule.draft': 'event:write',
+  'mp.data.event.rule.confirm': 'event:write',
+  'mp.data.event.rule.update': 'event:write',
+  'mp.data.event.rule.delete': 'event:write',
+  'mp.data.event.settings.getSourceScope': 'event:manage',
+  'mp.data.event.settings.setSourceScope': 'event:manage',
+  'mp.data.event.model.list': 'event:manage',
+  'mp.data.event.model.mutate': 'event:manage',
+  'mp.data.event.process.trigger': 'event:manage',
+  'mp.data.event.process.recalibrate': 'event:manage',
   'mp.notification.send': 'notification:send',
   'mp.notification.schedule.upsert': 'notification:send',
   'mp.notification.schedule.list': 'notification:send',
@@ -1175,7 +1208,10 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
       method === 'mp.data.arrangement.delete' ||
       method === 'mp.data.arrangement.update' ||
       method === 'mp.data.arrangement.transition' ||
-      method === 'mp.data.record.create'
+      method === 'mp.data.record.create' ||
+      method === 'mp.data.event.rule.confirm' ||
+      method === 'mp.data.event.rule.delete' ||
+      method === 'mp.data.event.process.recalibrate'
     ) return MODAL_TIMEOUT_MS;
     return DEFAULT_TIMEOUT_MS;
   }
@@ -1462,6 +1498,44 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
           update: function (p) { return call('mp.data.arrangement.update', p || {}); },
           transition: function (p) { return call('mp.data.arrangement.transition', p || {}); },
           delete: function (p) { return call('mp.data.arrangement.delete', p || {}); }
+        },
+        event: {
+          catalog: {
+            list: function (p) { return call('mp.data.event.catalog.list', p || {}); }
+          },
+          stream: {
+            query: function (p) { return call('mp.data.event.stream.query', p || {}); }
+          },
+          detail: {
+            get: function (p) { return call('mp.data.event.detail.get', p || {}); }
+          },
+          note: {
+            create: function (p) { return call('mp.data.event.note.create', p || {}); }
+          },
+          record: {
+            feedback: function (p) { return call('mp.data.event.record.feedback', p || {}); }
+          },
+          subscription: {
+            set: function (p) { return call('mp.data.event.subscription.set', p || {}); }
+          },
+          rule: {
+            draft: function (p) { return call('mp.data.event.rule.draft', p || {}); },
+            confirm: function (p) { return call('mp.data.event.rule.confirm', p || {}); },
+            update: function (p) { return call('mp.data.event.rule.update', p || {}); },
+            delete: function (p) { return call('mp.data.event.rule.delete', p || {}); }
+          },
+          settings: {
+            getSourceScope: function () { return call('mp.data.event.settings.getSourceScope', {}); },
+            setSourceScope: function (p) { return call('mp.data.event.settings.setSourceScope', p || {}); }
+          },
+          model: {
+            list: function () { return call('mp.data.event.model.list', {}); },
+            mutate: function (p) { return call('mp.data.event.model.mutate', p || {}); }
+          },
+          process: {
+            trigger: function (p) { return call('mp.data.event.process.trigger', p || {}); },
+            recalibrate: function (p) { return call('mp.data.event.process.recalibrate', p || {}); }
+          }
         }
       },
       room: {
@@ -1508,7 +1582,78 @@ function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclarat
   return `${injection}${html}`
 }
 
-function highRiskConfirmationInfo(method: string, params: Record<string, unknown>): {
+const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set(['event:read', 'event:write', 'event:manage'])
+
+function isDesktopAllOnlyGrantScope(scope: string): boolean {
+  return scope === 'person:read' || scope === 'notification:send' || scope === 'activity:write' || DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope)
+}
+
+function validateEventBridgeParams(method: string, params: Record<string, unknown>): string | undefined {
+  const nonEmptyString = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined
+    const trimmed = value.trim()
+    return trimmed === '' ? undefined : trimmed
+  }
+  switch (method) {
+    case 'mp.data.event.detail.get':
+      return nonEmptyString(params.event_id) ? undefined : 'event.detail.get 需要非空 event_id'
+    case 'mp.data.event.note.create':
+      return nonEmptyString(params.text) ? undefined : 'event.note.create 需要非空 text'
+    case 'mp.data.event.record.feedback': {
+      const recId = nonEmptyString(params.event_record_id)
+      const action = nonEmptyString(params.action)
+      if (!recId || !action || !['dismiss', 'reclassify', 'edit_fields'].includes(action)) {
+        return 'event.record.feedback 需要合法的 event_record_id 与 action'
+      }
+      return undefined
+    }
+    case 'mp.data.event.subscription.set':
+      return nonEmptyString(params.event_id) && typeof params.subscribed === 'boolean'
+        ? undefined
+        : 'event.subscription.set 需要非空 event_id 与布尔值 subscribed'
+    case 'mp.data.event.rule.draft':
+      return nonEmptyString(params.message) ? undefined : 'event.rule.draft 需要非空 message'
+    case 'mp.data.event.rule.confirm':
+      return nonEmptyString(params.draft_id) && nonEmptyString(params.request_id)
+        ? undefined
+        : 'event.rule.confirm 需要非空 draft_id 与 request_id'
+    case 'mp.data.event.rule.update':
+      return nonEmptyString(params.event_id) ? undefined : 'event.rule.update 需要非空 event_id'
+    case 'mp.data.event.rule.delete':
+      return nonEmptyString(params.event_id) ? undefined : 'event.rule.delete 需要非空 event_id'
+    case 'mp.data.event.settings.getSourceScope':
+    case 'mp.data.event.model.list':
+      return Object.keys(params).length === 0 ? undefined : `${METHOD_TO_OPERATION_ID[method] ?? method} 不接受额外参数`
+    case 'mp.data.event.settings.setSourceScope':
+      return Array.isArray(params.source_channels) &&
+        params.source_channels.length > 0 &&
+        params.source_channels.every((channel) => typeof channel === 'string' && channel.trim() !== '')
+        ? undefined
+        : '至少需保留 1 个有效的事件识别数据渠道'
+    case 'mp.data.event.model.mutate': {
+      const action = nonEmptyString(params.action)?.toLowerCase()
+      const routeKey = nonEmptyString(params.route_key)
+      if (!action || !['enable', 'select', 'activate', 'retry', 'disable'].includes(action) || !routeKey) {
+        return 'event.model.mutate 需要合法的 action 与非空 route_key'
+      }
+      return undefined
+    }
+    case 'mp.data.event.process.recalibrate': {
+      if (params.range_key !== undefined) {
+        if (typeof params.range_key !== 'string') return 'range_key 仅支持 7d、30d 或 all'
+        const rangeKey = params.range_key.trim()
+        if (!['', '7d', '30d', 'all'].includes(rangeKey)) {
+          return 'range_key 仅支持 7d、30d 或 all'
+        }
+      }
+      return undefined
+    }
+    default:
+      return undefined
+  }
+}
+
+function highRiskConfirmationInfo(method: string, params: Record<string, unknown>, appName: string): {
   title: string
   summary: string
   itemCount: number
@@ -1534,6 +1679,41 @@ function highRiskConfirmationInfo(method: string, params: Record<string, unknown
         itemCount: items.length,
         isDestructive: false,
       }
+    }
+  }
+  if (method === 'mp.data.event.rule.confirm') {
+    const overrides = params.overrides && typeof params.overrides === 'object' && !Array.isArray(params.overrides)
+      ? (params.overrides as Record<string, unknown>)
+      : undefined
+    const rawName = typeof overrides?.name === 'string' ? overrides.name.trim() : ''
+    const sampleName = rawName !== '' ? rawName : '自定义事件规则'
+    return {
+      title: '确认创建并订阅事件',
+      summary: `小程序「${appName}」请求创建自定义事件「${sampleName}」，创建后将自动订阅并回溯近期历史记录，是否继续？`,
+      itemCount: 1,
+      isDestructive: false,
+    }
+  }
+  if (method === 'mp.data.event.rule.delete') {
+    const eventId = typeof params.event_id === 'string' ? params.event_id.trim() : ''
+    const deleteRecords = params.delete_records === true
+    return {
+      title: '确认删除自定义事件',
+      summary: deleteRecords
+        ? `小程序「${appName}」请求删除自定义事件「${eventId}」并同步清除其历史记录，该操作不可撤销，是否继续？`
+        : `小程序「${appName}」请求归档删除自定义事件「${eventId}」（默认保留历史记录），是否继续？`,
+      itemCount: 1,
+      isDestructive: true,
+    }
+  }
+  if (method === 'mp.data.event.process.recalibrate') {
+    const rangeKey = typeof params.range_key === 'string' ? params.range_key.trim() : '30d'
+    const rangeLabel = rangeKey === '7d' ? '近 7 天' : rangeKey === 'all' ? '全部历史' : '近 30 天'
+    return {
+      title: '确认重新校准事件记录',
+      summary: `小程序「${appName}」请求使用当前活跃模型非破坏性重新校准${rangeLabel}的事件记录（不会覆盖你手动编辑或驳回的结果），是否继续？`,
+      itemCount: 1,
+      isDestructive: false,
     }
   }
   return undefined
@@ -1722,7 +1902,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const restored: DesktopMiniAppGrantInput[] = []
     for (const g of saved.grants) {
       if (!declaredScopes.has(g.scope) || seen.has(g.scope)) continue
-      if (g.scope === 'notification:send' || g.scope === 'person:read' || g.scope === 'activity:write') {
+      if (isDesktopAllOnlyGrantScope(g.scope)) {
         if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) continue
         seen.add(g.scope)
         restored.push({ scope: g.scope, range: 'all' })
@@ -2062,13 +2242,14 @@ export class ArkmeDesktopMiniAppRuntime {
       const scope = String(p.scope ?? '')
       const isNotification = scope === 'notification:send'
       const isActivityWrite = scope === 'activity:write'
+      const isAllOnly = isDesktopAllOnlyGrantScope(scope)
       const fallbackRange =
-        scope === 'person:read' || isNotification || isActivityWrite
+        isAllOnly
           ? 'all'
           : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
-        default_range: isNotification || isActivityWrite ? 'all' : String(p.default_range ?? fallbackRange),
+        default_range: isAllOnly ? 'all' : String(p.default_range ?? fallbackRange),
         reason: String(p.reason ?? ''),
         required: isNotification || isActivityWrite ? false : p.required !== false,
       }
@@ -2367,13 +2548,14 @@ export class ArkmeDesktopMiniAppRuntime {
       const scope = String(p.scope ?? '')
       const isNotification = scope === 'notification:send'
       const isActivityWrite = scope === 'activity:write'
+      const isAllOnly = isDesktopAllOnlyGrantScope(scope)
       const fallbackRange =
-        scope === 'person:read' || isNotification || isActivityWrite
+        isAllOnly
           ? 'all'
           : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
-        default_range: isNotification || isActivityWrite ? 'all' : String(p.default_range ?? fallbackRange),
+        default_range: isAllOnly ? 'all' : String(p.default_range ?? fallbackRange),
         reason: String(p.reason ?? ''),
         required: isNotification || isActivityWrite ? false : p.required !== false,
       }
@@ -2464,7 +2646,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const out: DesktopMiniAppGrantInput[] = []
     for (const g of source) {
       if (!declaredScopes.has(g.scope) || seen.has(g.scope)) continue
-      if (g.scope === 'notification:send' || g.scope === 'person:read' || g.scope === 'activity:write') {
+      if (isDesktopAllOnlyGrantScope(g.scope)) {
         if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) continue
         seen.add(g.scope)
         out.push({ scope: g.scope, range: 'all' })
@@ -2656,7 +2838,7 @@ export class ArkmeDesktopMiniAppRuntime {
             continue
           }
           const range: 'created_by_app' | 'all' | 'room' =
-            p.scope === 'notification:send' || p.scope === 'person:read' || p.scope === 'activity:write' || p.default_range === 'all'
+            isDesktopAllOnlyGrantScope(p.scope) || p.default_range === 'all'
               ? 'all'
               : (p.scope === 'room:session' || p.scope === 'room:state' ? 'room' : 'created_by_app')
           sanitized.push({ scope: p.scope, range })
@@ -2678,7 +2860,7 @@ export class ArkmeDesktopMiniAppRuntime {
           }
           if (seen.has(scope)) continue
           seen.add(scope)
-          if (scope === 'person:read' || scope === 'notification:send' || scope === 'activity:write') {
+          if (isDesktopAllOnlyGrantScope(scope)) {
             if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) {
               throw new Error(`${scope} 权限仅支持 range="all"`)
             }
@@ -2842,6 +3024,12 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
         'mp.data.person.resolve',
         'mp.data.arrangement.query', 'mp.data.arrangement.batchGet', 'mp.data.arrangement.create', 'mp.data.arrangement.update', 'mp.data.arrangement.transition', 'mp.data.arrangement.delete',
+        'mp.data.event.catalog.list', 'mp.data.event.stream.query', 'mp.data.event.detail.get',
+        'mp.data.event.note.create', 'mp.data.event.record.feedback', 'mp.data.event.subscription.set',
+        'mp.data.event.rule.draft', 'mp.data.event.rule.confirm', 'mp.data.event.rule.update', 'mp.data.event.rule.delete',
+        'mp.data.event.settings.getSourceScope', 'mp.data.event.settings.setSourceScope',
+        'mp.data.event.model.list', 'mp.data.event.model.mutate',
+        'mp.data.event.process.trigger', 'mp.data.event.process.recalibrate',
       ].map((method) => ({ method, version: '1.0.0' })),
       extension_id: session.extensionId,
       app_version: session.version,
@@ -2861,7 +3049,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
     const id = typeof envelope.id === 'string' ? envelope.id : ''
     const method = typeof envelope.method === 'string' ? envelope.method : ''
-    const params = (envelope.params && typeof envelope.params === 'object' ? envelope.params : {}) as Record<string, unknown>
+    const params = (envelope.params && typeof envelope.params === 'object' && !Array.isArray(envelope.params) ? envelope.params : {}) as Record<string, unknown>
 
     const okReply = (data: unknown): DesktopMiniAppBridgeCallResult => ({
       reply: {
@@ -2973,13 +3161,23 @@ export class ArkmeDesktopMiniAppRuntime {
       if (!session.grantsConfirmed || !matchedGrant) {
         return errReply('permission_denied', `用户未授予 ${requiredScope} 权限`)
       }
-      if ((requiredScope === 'person:read' || requiredScope === 'notification:send') && matchedGrant.range !== 'all') {
+      if (isDesktopAllOnlyGrantScope(requiredScope) && matchedGrant.range !== 'all') {
         return errReply('permission_denied', `${requiredScope} 仅支持 range="all" 授权范围`)
       }
     }
 
+    if (method.startsWith('mp.data.event.')) {
+      if (envelope.params !== undefined && envelope.params !== null && (typeof envelope.params !== 'object' || Array.isArray(envelope.params))) {
+        return errReply('invalid_request', 'mp.data.event.* 参数必须为 JSON 对象')
+      }
+      const validationError = validateEventBridgeParams(method, params)
+      if (validationError) {
+        return errReply('invalid_request', validationError)
+      }
+    }
+
     // Enforce unforgeable native confirmation for delete & >5 batch mutations
-    const highRisk = highRiskConfirmationInfo(method, params)
+    const highRisk = highRiskConfirmationInfo(method, params, session.name)
     if (highRisk) {
       const payloadHash = sha256Hex(Buffer.from(JSON.stringify(params), 'utf8'))
       const token = input.confirmationToken?.trim() ?? ''

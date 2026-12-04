@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { ChartBar } from '@phosphor-icons/react/dist/icons/ChartBar'
@@ -6,7 +7,6 @@ import { MapPin } from '@phosphor-icons/react/dist/icons/MapPin'
 import { Compass } from '@phosphor-icons/react/dist/icons/Compass'
 import { IdentificationCard } from '@phosphor-icons/react/dist/icons/IdentificationCard'
 import { UsersThree } from '@phosphor-icons/react/dist/icons/UsersThree'
-import { Flag } from '@phosphor-icons/react/dist/icons/Flag'
 import { Target } from '@phosphor-icons/react/dist/icons/Target'
 import { Gift } from '@phosphor-icons/react/dist/icons/Gift'
 import { GlobeHemisphereWest } from '@phosphor-icons/react/dist/icons/GlobeHemisphereWest'
@@ -15,7 +15,7 @@ import { arkmeUi } from '../ui-controller.js'
 import { tr } from '../locale.js'
 import { arkmeTheme as theme } from '../arkme-theme.js'
 import type { CSSProperties } from 'react'
-export const exploreIcons = {statistics:ChartBar,profile:IdentificationCard,relations:UsersThree,events:Flag,goals:Target,anniversaries:Gift,world:GlobeHemisphereWest,location:MapPin}
+export const exploreIcons = {statistics:ChartBar,profile:IdentificationCard,relations:UsersThree,goals:Target,anniversaries:Gift,world:GlobeHemisphereWest,location:MapPin}
 export function ExploreNavigation({style,active,current,locked,compact=false}:{style:CSSProperties;active:boolean;current?:ExploreModule|'world'|'statistics'|undefined;locked:boolean;compact?:boolean}) {
   const locationOpen=useSyncExternalStore(arkmeUi.subscribe,()=>arkmeUi.getViewSnapshot().locationOpen===true,()=>false)
   const [openMode,setOpenMode]=useState<'hover'|'click'|'keyboard'|null>(null),[position,setPosition]=useState({left:0,top:0})
