@@ -164,6 +164,7 @@ export interface ArkmeRemoteRealtimeHostOptions {
   ) => DshRemoteTurnUploadOutbox
   readRecoveryProof?: (session: string, through: number, signal: AbortSignal) => Promise<ContentProof>
   captureHistory?: (sessionRef: string, signal: AbortSignal) => Promise<boolean>
+  captureImages?: (accountId: string, runtimeRef: string, sessionRef: string, events: DshRemoteHistoryEntry[]) => void
   sessionPersistence?: DshRemoteSessionPersistenceLike
   now?: () => number
   yieldToEventLoop?: () => Promise<void>
@@ -1377,6 +1378,11 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     if (!owned.has(sessionRef) || this.liveEventBatcher?.key !== batch.scopeKey || !this.historyOwnerMatches(accountId, runtime)) return
 
     const entries = [...batch.entries].sort((left, right) => left.event.seq - right.event.seq)
+    try {
+      this.options.captureImages?.(accountId, this.options.sessionChannel?.canonicalRuntime?.(sessionRef) ?? runtime.runtimeRef, sessionRef, entries)
+    } catch {
+      this.diagnostic('cloud_image_queue_unavailable', { user_id: accountId })
+    }
     const firstSeq = entries[0]!.event.seq
     const lastSeq = entries.at(-1)!.event.seq
     const ownershipMs = performance.now() - prepareStarted

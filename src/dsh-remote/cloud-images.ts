@@ -1,0 +1,321 @@
+// PARITY_SPEC: docs/feature-parity/dsh-cloud-images.md
+import { createHash } from 'node:crypto'
+import { mkdirSync, readdirSync, realpathSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { readImageFile } from '@deepseek-ai/dsh-attachment-local'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { securePrivateDirectorySync, securePrivateFileSync } from '../private-filesystem.js'
+import type { DshAccountSessions } from './account-sessions.js'
+import type { DshRemoteHttpRequester } from './control-plane.js'
+import type { DshRemoteSessionPersistenceLike } from './host.js'
+import { DshRemoteRuntimeStore } from './runtime-store.js'
+import { DshRemoteSessionOwnershipStore, type DshRemoteSessionOwnership } from './session-ownership-store.js'
+import type { DshRemoteStatus } from './types.js'
+
+const prefix = '/api/v1/dsh-remote/images'
+const maxBytes = 40 * 1024 * 1024
+const digestPattern = /^sha256:[0-9a-f]{64}$/
+const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+type Source = { home: string; runtime: string; session: string }
+type Owner = { account: string; runtimeRef: string; generation: number; desktopRef: string | undefined }
+type Job = { id: number; attachment_id: string; runtime_ref: string; session_ref: string; home: string; image: string; attempts: number }
+
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+export function imageReferences(value: unknown): ImageAttachmentRef[] {
+  const found = new Map<string, ImageAttachmentRef>()
+  const collect = (value: unknown): void => {
+    if (Array.isArray(value)) { for (const item of value) collect(item); return }
+    const row = record(value)
+    if (row.type === 'image') {
+      const ref = record(row.attachment)
+      const id = ref.attachmentId
+      const mediaType = String(ref.mediaType)
+      const bytes = Number(ref.bytes), width = Number(ref.width), height = Number(ref.height)
+      if (typeof id === 'string' && digestPattern.test(id) && imageTypes.has(mediaType) &&
+          Number.isSafeInteger(bytes) && bytes > 0 && bytes <= maxBytes &&
+          Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0 &&
+          width * height <= 40_000_000) {
+        found.set(id, {
+          attachmentId: id as ImageAttachmentRef['attachmentId'], mediaType: mediaType as ImageAttachmentRef['mediaType'],
+          bytes, width, height,
+        })
+      }
+      return
+    }
+    for (const item of Object.values(row)) collect(item)
+  }
+  for (const item of Array.isArray(value) ? value : []) {
+    const row = record(item)
+    const event = row.event ? record(row.event) : row
+    const data = record(event.data)
+    const kind = String(event.type ?? event.kind ?? '')
+    if (['user/message', 'assistant/message', 'assistant/attempt', 'agent/inbox/spliced', 'tool/result'].includes(kind)) {
+      for (const input of [data.content, record(data.message).content, data.stream, data.inserted]) collect(input)
+    } else if (['user', 'assistant', 'steering', 'tool'].includes(kind)) {
+      // Cloud history returns presentation nodes, not raw tool arguments.
+      collect(data)
+    }
+  }
+  return [...found.values()]
+}
+
+function signedURL(value: unknown): URL {
+  if (typeof value !== 'string') throw new Error('DSH 图片缺少签名地址')
+  const url = new URL(value)
+  if (url.protocol !== 'https:' || url.username || url.password) throw new Error('DSH 图片签名地址无效')
+  return url
+}
+
+function putHeaders(value: unknown): Record<string, string> {
+  return Object.fromEntries(Object.entries(record(value)).filter(([key, val]) =>
+    typeof val === 'string' && /^(content-type|content-length|content-md5|x-oss-[a-z0-9-]+)$/i.test(key),
+  )) as Record<string, string>
+}
+
+export async function readCloudImage(
+  request: DshRemoteHttpRequester, source: Omit<Source, 'home'>, attachmentID: string, signal: AbortSignal, fetcher = fetch,
+): Promise<{ attachment: { attachmentId: string; mediaType: string; bytes: number; width: number; height: number }; data: string } | undefined> {
+  if (!digestPattern.test(attachmentID)) return
+  const grant = await request.post(`${prefix}/read`, {
+    runtime_ref: source.runtime, session_ref: source.session, attachment_id: attachmentID,
+  }, signal)
+  if (grant.ready === false) return
+  const size = Number(grant.bytes)
+  if (grant.attachment_id !== attachmentID || !imageTypes.has(String(grant.media_type)) ||
+      !Number.isSafeInteger(size) || size < 1 || size > maxBytes) throw new Error('DSH 图片下载回执无效')
+  const response = await fetcher(signedURL(grant.download_url), { signal, redirect: 'error' })
+  if (!response.ok || !response.body) throw new Error('DSH 图片下载失败')
+  const reader = response.body.getReader()
+  const bytes = Buffer.allocUnsafe(size)
+  let offset = 0
+  try {
+    while (true) {
+      const item = await reader.read()
+      if (item.done) break
+      if (item.value.byteLength + offset > size) throw new Error('DSH 图片大小超过回执')
+      bytes.set(item.value, offset)
+      offset += item.value.byteLength
+    }
+  } finally { await reader.cancel().catch(() => undefined) }
+  if (offset !== size || `sha256:${createHash('sha256').update(bytes).digest('hex')}` !== attachmentID) {
+    throw new Error('DSH 图片校验失败')
+  }
+  const width = Number(grant.width), height = Number(grant.height)
+  if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) return
+  return { attachment: { attachmentId: attachmentID, mediaType: String(grant.media_type), bytes: size, width, height }, data: bytes.toString('base64') }
+}
+
+/** The DSH journal is the discovery source. Durable queue entries contain only
+ * owned references and their source store; the image bytes stay at the source
+ * until a verified cloud commit. */
+export class DshCloudImageSync {
+  private readonly db: DatabaseSync
+  private nextScan = 0
+  private capability = { account: '', available: false, nextProbe: 0 }
+  private scanRetiredNext = false
+
+  constructor(directory: string, private readonly options: {
+    request: DshRemoteHttpRequester
+    home: string
+    environment: string
+    persistence?: DshRemoteSessionPersistenceLike
+    canonicalRuntime?: (session: string) => string | undefined
+    ownership: DshRemoteSessionOwnership
+    directory: Pick<DshAccountSessions, 'read'>
+    onError?: (error: unknown) => void
+    fetcher?: typeof fetch
+  }) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    securePrivateDirectorySync(directory)
+    const path = join(directory, 'images.sqlite3')
+    this.db = new DatabaseSync(path)
+    securePrivateFileSync(path)
+    this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS image_jobs (
+        id INTEGER PRIMARY KEY, account TEXT NOT NULL, runtime_ref TEXT NOT NULL,
+        session_ref TEXT NOT NULL, home TEXT NOT NULL, attachment_id TEXT NOT NULL,
+        image TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, last_error_code TEXT,
+        UNIQUE(account, runtime_ref, session_ref, attachment_id, home)
+      );
+      CREATE INDEX IF NOT EXISTS ix_image_jobs_pending ON image_jobs(account, complete, retry_at, id);
+      CREATE TABLE IF NOT EXISTS image_scans (
+        account TEXT NOT NULL, home TEXT NOT NULL, runtime_ref TEXT NOT NULL, session_ref TEXT NOT NULL,
+        marker TEXT NOT NULL, cursor TEXT, PRIMARY KEY(account, home, runtime_ref, session_ref)
+      );
+    `)
+  }
+
+  close(): void { this.db.close() }
+
+  capture(account: string, runtime: string, session: string, events: unknown): void {
+    this.enqueue(account, { home: this.options.home, runtime, session }, imageReferences(events), 1)
+  }
+
+  private enqueue(account: string, source: Source, images: ImageAttachmentRef[], priority = 0): void {
+    if (images.length === 0) return
+    const insert = this.db.prepare(`INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, priority) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET priority=max(priority, excluded.priority)`)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const image of images) insert.run(account, source.runtime, source.session, source.home, image.attachmentId, JSON.stringify(image), priority)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  private checkpoint(account: string, source: Source): { marker: string; cursor: string | null } | undefined {
+    return this.db.prepare('SELECT marker, cursor FROM image_scans WHERE account=? AND home=? AND runtime_ref=? AND session_ref=?')
+      .get(account, source.home, source.runtime, source.session) as { marker: string; cursor: string | null } | undefined
+  }
+
+  private advance(account: string, source: Source, marker: string, cursor: string | null): void {
+    this.db.prepare(`INSERT INTO image_scans VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET marker=excluded.marker,cursor=excluded.cursor`)
+      .run(account, source.home, source.runtime, source.session, marker, cursor)
+  }
+
+  private async scanActive(owner: Owner, signal: AbortSignal): Promise<boolean> {
+    const persistence = this.options.persistence
+    if (!persistence) return false
+    const snapshots = await persistence.listSnapshots(signal)
+    const owned = await this.options.ownership.listOwned(owner.account, snapshots.map(row => row.header.id))
+    for (const row of snapshots) {
+      if (!owned.has(row.header.id)) continue
+      const source = { home: this.options.home, runtime: this.options.canonicalRuntime?.(row.header.id) ?? owner.runtimeRef, session: row.header.id }
+      const revision = String(row.revision ?? '')
+      const prior = this.checkpoint(owner.account, source)
+      if (!revision || prior?.marker === revision || Number(prior?.marker) > Date.now()) continue
+      try {
+        // A replacement journal may no longer contain the prior sequence.
+        // Re-read a revised local source and let the durable reference key dedupe.
+        const page = await persistence.readFrom(source.session, 0, signal)
+        signal.throwIfAborted()
+        if (page.meta.id !== source.session) throw new Error('DSH 本地会话标识不匹配')
+        this.enqueue(owner.account, source, imageReferences(page.events))
+        this.advance(owner.account, source, revision, null)
+      } catch (error) {
+        signal.throwIfAborted()
+        this.advance(owner.account, source, String(Date.now() + 60_000), null)
+        this.options.onError?.(error)
+      }
+      return true
+    }
+    return false
+  }
+
+  private async scanRetired(owner: Owner, signal: AbortSignal): Promise<boolean> {
+    const home = this.options.home
+    const containers = dirname(dirname(home))
+    if (!owner.desktopRef || basename(home) !== 'dsh' || basename(containers) !== 'dsh-containers') return false
+    const realContainers = realpathSync(containers)
+    for (const scope of readdirSync(containers, { withFileTypes: true })) {
+      signal.throwIfAborted()
+      if (!scope.isDirectory() || !/^scope_[a-f0-9]{32}$/.test(scope.name)) continue
+      const retiredHome = join(containers, scope.name, 'dsh')
+      if (retiredHome === home) continue
+      try { if (realpathSync(retiredHome) !== join(realContainers, scope.name, 'dsh')) continue } catch { continue }
+      const state = join(retiredHome, 'arkme-self', this.options.environment)
+      const runtimeStore = new DshRemoteRuntimeStore(state, true)
+      const account = await runtimeStore.account(owner.account).catch(() => undefined)
+      if (account?.desktopRef !== owner.desktopRef) continue
+      for (const runtime of account.runtimes) {
+        const ownership = new DshRemoteSessionOwnershipStore(state, runtime.profileRef)
+        const sessions = await ownership.ownedRefs(owner.account).catch(() => [])
+        for (const session of sessions) {
+          const source = { home: retiredHome, runtime: runtime.runtimeRef, session }
+          const previous = this.checkpoint(owner.account, source)
+          if (previous?.marker === 'complete' || Number(previous?.marker) > Date.now()) continue
+          try {
+            const page = await this.options.directory.read({
+              runtimeRef: source.runtime, sessionRef: session, source: 'cloud',
+              ...(previous?.cursor ? { cursor: JSON.parse(previous.cursor) } : {}),
+            }, signal)
+            signal.throwIfAborted()
+            this.enqueue(owner.account, source, imageReferences(page.nodes))
+            if (page.nextCursor !== undefined) this.advance(owner.account, source, 'scanning', JSON.stringify(page.nextCursor))
+            else this.advance(owner.account, source, page.complete ? 'complete' : String(Date.now() + 60_000), null)
+          } catch (error) {
+            signal.throwIfAborted()
+            this.advance(owner.account, source, String(Date.now() + 60_000), previous?.cursor ?? null)
+            this.options.onError?.(error)
+          }
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  async tick(status: DshRemoteStatus, signal: AbortSignal): Promise<void> {
+    if (!status.connected || !status.accountId || !status.runtimeRef || status.hostGeneration <= 0) return
+    const owner = { account: status.accountId, runtimeRef: status.runtimeRef, desktopRef: status.desktopRef, generation: status.hostGeneration }
+    if (this.capability.account !== owner.account || Date.now() >= this.capability.nextProbe) {
+      this.capability = { account: owner.account, available: false, nextProbe: Date.now() + 60_000 }
+      try {
+        const capability = await this.options.request.post(`${prefix}/capabilities`, {}, signal)
+        signal.throwIfAborted()
+        this.capability.available = capability.available === true
+      } catch {
+        signal.throwIfAborted()
+      }
+    }
+    if (!this.capability.available) return
+    await this.drain(owner, signal)
+    if (Date.now() < this.nextScan) return
+    this.nextScan = Date.now() + 12_000
+    const retired = this.scanRetiredNext
+    this.scanRetiredNext = !retired
+    if (retired ? await this.scanRetired(owner, signal) : await this.scanActive(owner, signal)) return
+    if (retired) await this.scanActive(owner, signal)
+    else await this.scanRetired(owner, signal)
+  }
+
+  private async drain(owner: Owner, signal: AbortSignal): Promise<void> {
+    const row = this.db.prepare(`SELECT id, attachment_id, runtime_ref, session_ref, home, image, attempts FROM image_jobs
+      WHERE account=? AND complete=0 AND retry_at<=? ORDER BY priority DESC,id LIMIT 1`).get(owner.account, Date.now()) as Job | undefined
+    if (!row) return
+    const image = JSON.parse(row.image) as ImageAttachmentRef
+    const location = { runtime_ref: row.runtime_ref, session_ref: row.session_ref }
+    try {
+      const missing = await this.options.request.post(`${prefix}/missing`, { ...location, attachment_ids: [image.attachmentId] }, signal)
+      if (!Array.isArray(missing.attachment_ids)) throw new Error('DSH 云图片缺项回执无效')
+      if (missing.attachment_ids.includes(image.attachmentId)) {
+        const stored = await readImageFile(join(row.home, 'attachments', 'v1'), image, signal)
+        signal.throwIfAborted()
+        const request = {
+          ...location, uploader_runtime_ref: owner.runtimeRef, uploader_host_generation: owner.generation,
+          attachment_id: image.attachmentId, media_type: image.mediaType, bytes: image.bytes, width: image.width, height: image.height,
+          content_md5: createHash('md5').update(stored.data).digest('base64'),
+        }
+        const grant = await this.options.request.post(`${prefix}/prepare`, request, signal)
+        if (grant.ready !== true) {
+          const upload = await (this.options.fetcher ?? fetch)(signedURL(grant.upload_url), {
+            method: 'PUT', body: new Uint8Array(stored.data), headers: putHeaders(grant.upload_headers),
+            redirect: 'error', signal,
+          })
+          if (!upload.ok && upload.status !== 409 && upload.status !== 412) throw new Error(`DSH 图片上传返回 HTTP ${upload.status}`)
+          const confirmed = await this.options.request.post(`${prefix}/commit`, request, signal)
+          if (confirmed.ready !== true) throw new Error('DSH 图片上传尚未确认')
+        }
+      }
+      signal.throwIfAborted()
+      this.db.prepare('UPDATE image_jobs SET complete=1,last_error_code=NULL WHERE account=? AND runtime_ref=? AND session_ref=? AND attachment_id=?')
+        .run(owner.account, row.runtime_ref, row.session_ref, row.attachment_id)
+    } catch (error) {
+      if (signal.aborted) throw error
+      const delay = Math.min(30 * 60_000, 5_000 * 2 ** Math.min(row.attempts, 10))
+      const sourceMissing = error instanceof Error && 'code' in error && error.code === 'ATTACHMENT_NOT_FOUND'
+      this.db.prepare('UPDATE image_jobs SET attempts=attempts+1,retry_at=?,last_error_code=? WHERE id=?')
+        .run(Date.now() + delay, sourceMissing ? 'SOURCE_MISSING' : 'UPLOAD_DEFERRED', row.id)
+      this.options.onError?.(error)
+    }
+  }
+}
