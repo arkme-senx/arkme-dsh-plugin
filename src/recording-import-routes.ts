@@ -1,3 +1,4 @@
+import { recordingTimeZone } from './recording-import-time.js'
 import { recordingStrategy } from './recording-strategy-contract.js'
 import { validRecordingImportBatch, type RecordingImportBatch } from './recording-workflow-contract.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -49,7 +50,7 @@ interface ArkmeRecordingImportAcceptor {
   recordingImportReceipt?(taskId: string, expectedUserId: number): Promise<PublicRecordingImportJob | null>
   acceptRecordingImport(
     sourceHandle: string,
-    metadata: { clientTaskId?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind: 0 | 1 | 3; strategy?: string },
+    metadata: { clientTaskId?: string; timeZone?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind: 0 | 1 | 3; strategy?: string },
     expectedUserId: number,
   ): Promise<PublicRecordingImportJob>
 }
@@ -119,6 +120,7 @@ export function createArkmeRecordingImportHandler(
       const fileSize = nonNegativeIntegerHeader(req, 'content-length')
       const mimeType = headerText(req, 'content-type').split(';')[0]?.trim().toLowerCase() ?? ''
       const startAtMillis = nonNegativeIntegerHeader(req, 'x-arkme-start-at')
+      let timeZone: string | undefined
       const belongUserId = nonNegativeIntegerHeader(req, 'x-arkme-belong-user')
       const strategyHeader = headerText(req, 'x-arkme-recording-strategy')
       const strategy = strategyHeader ? recordingStrategy(strategyHeader) : undefined
@@ -130,8 +132,20 @@ export function createArkmeRecordingImportHandler(
       let batch: RecordingImportBatch | undefined
       const batchHeader = headerText(req, 'x-arkme-import-batch')
       if (batchHeader) {
-        try { if (batchHeader.length <= 2048) batch = JSON.parse(decodeURIComponent(batchHeader)) } catch { /* Validated below. */ }
-        if (!validRecordingImportBatch(batch)) throw new ArkmePluginError('recording-import-batch-invalid', '录音导入批次无效', false, 400)
+        let transport: unknown
+        try { if (batchHeader.length <= 2048) transport = JSON.parse(decodeURIComponent(batchHeader)) } catch { /* Validated below. */ }
+        try {
+        if (validRecordingImportBatch(transport)) { batch = transport; timeZone = recordingTimeZone(batch.timeZone) }
+        // Native v1 only forwards this frozen header whitelist. An explicit envelope carries
+        // the archive zone when workflow is unsupported; damaged batches never downgrade.
+        else if (transport && typeof transport === 'object' && Object.keys(transport).length === 2
+          && 'kind' in transport && transport.kind === 'archive-time-zone-v1'
+          && 'timeZone' in transport && typeof transport.timeZone === 'string') timeZone = recordingTimeZone(transport.timeZone)
+        else throw new ArkmePluginError('recording-import-batch-invalid', '录音导入批次无效', false, 400)
+        } catch (error) {
+          if (error instanceof RangeError) throw new ArkmePluginError('recording-import-zone-invalid', '录音归档时区无效', false, 400)
+          throw error
+        }
       }
       let fileName = ''
       try { fileName = decodeURIComponent(headerText(req, 'x-arkme-file-name')).trim() } catch { fileName = '' }
@@ -181,6 +195,7 @@ export function createArkmeRecordingImportHandler(
         fileSize: received,
         sha256: hash.digest('hex'),
         startAtMillis,
+        ...(timeZone ? { timeZone } : {}),
         belongUserId,
         recordingKind,
         ...(strategy === undefined ? {} : { strategy }),

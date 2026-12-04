@@ -12,10 +12,10 @@ const source = {
 const start = new Date(2026, 0, 2, 10, 0, 0).getTime()
 const file = (name = 'R20260102-100000.WAV') => ({ relativePath: name, fileName: name.split('/').at(-1)!, fileSize: 100, sourceSnapshot: 'opaque-original-recording' })
 const scan = { files: [file()], skipped: 0 }
-const input: RecordingDirectoryInput = { directoryPath: '/recordings', recursive: true, ownership: 'self' }
+const input: RecordingDirectoryInput = { directoryPath: '/recordings', sourceTimeZone: 'UTC', recursive: true, ownership: 'self' }
 function fixture(files = [file()]) {
   let userId = 42
-  const prepared = { expectedUserId: 42, scan: { ...scan, files: files.map(f => ({ ...f, startAtMillis: recordingDirectoryStartTime(f.fileName) })) },
+  const prepared = { expectedUserId: 42, sourceTimeZone: 'UTC', archiveTimeZone: 'UTC', scan: { ...scan, files: files.map(f => ({ ...f, startAtMillis: recordingDirectoryStartTime(f.fileName, 'UTC') })) },
     preview: files.map(f => ({ relativePath: f.relativePath, outcome: 'pending_upload' })) }
   const snapshot: RecordingDirectorySnapshot = { local: [], existingFileNames: [], owner: [] }
   const pub = { importRef: 'ref', revision: 1, phase: 'prepared', fileName: file().fileName }
@@ -56,6 +56,7 @@ describe('directory batch workflow', () => {
     const metadata = f.ports.acceptRecordingImport.mock.calls.map(call => call[1])
     expect(planner.mock.invocationCallOrder[0]).toBeLessThan(f.ports.acceptRecordingImport.mock.invocationCallOrder[0]!)
     expect(metadata.map(meta => meta.batch.itemIndex)).toEqual([0, 1])
+    expect(metadata.every(meta => meta.timeZone === meta.batch.timeZone)).toBe(true)
     expect(metadata[0].batch.batchId).toBe(metadata[1].batch.batchId)
     f.ports.acceptRecordingImport.mockClear()
     f.prepared.scan.files.reverse(); f.prepared.preview.reverse()
@@ -94,7 +95,7 @@ describe('directory recording import', () => {
     const candidate = file('R20990102-100000.WAV')
     const f = fixture([candidate])
     vi.spyOn(source, 'scan').mockResolvedValueOnce({ ...scan, files: [candidate] }).mockResolvedValueOnce({ ...scan, files: [candidate] })
-    const future = recordingDirectoryStartTime(candidate.fileName)!
+    const future = recordingDirectoryStartTime(candidate.fileName, 'UTC')!
     const options = { ...input, startTimes: [{ relativePath: candidate.relativePath, startAtMillis: future }] }
     const prepared = await prepareRecordingDirectory(f.ports as never, source, options)
     expect(prepared.preview[0]?.outcome).toBe('pending_upload')
@@ -204,9 +205,9 @@ describe('directory recording import', () => {
     expect(stageFile).not.toHaveBeenCalled()
   })
   it('parses only valid filename recording times, never falls back to file modification time', () => {
-    expect(recordingDirectoryStartTime(file().fileName)).toBe(start)
-    expect(recordingDirectoryStartTime('meeting.wav')).toBeUndefined()
-    expect(recordingDirectoryStartTime('R20260230-120000.wav')).toBeUndefined()
+    expect(recordingDirectoryStartTime(file().fileName, 'UTC')).toBe(start)
+    expect(recordingDirectoryStartTime('meeting.wav', 'UTC')).toBeUndefined()
+    expect(recordingDirectoryStartTime('R20260230-120000.wav', 'UTC')).toBeUndefined()
   })
   it('prepares an account-bound directory snapshot without starting uploads', async () => {
     const f = fixture()

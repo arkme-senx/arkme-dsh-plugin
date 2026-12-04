@@ -2109,6 +2109,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'recordings.import.file': return await service.importRecordingFile({
       ...(params.strategy === undefined ? {} : { strategy: recordingStrategy(params.strategy) }),
       fileRef: stringParam(params, 'fileRef').trim(),
+      ...(params.timeZone === undefined ? {} : { timeZone: stringParam(params, 'timeZone') }),
       startAtMillis: numberParam(params, 'startAtMillis', Number.NaN),
       ownership: recordingImportOwnershipParam(params),
     }, requestSignal)
@@ -2158,6 +2159,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     )
     case 'recordings.import.session.update-start': return await service.updateRecordingImportSessionStart(
       stringParam(params, 'sessionRef').trim(), Math.trunc(numberParam(params, 'startAtMillis', Number.NaN)), requestSignal,
+      params.timeZone === undefined ? undefined : stringParam(params, 'timeZone'),
     )
     case 'recordings.import.session.update-ownership': return await service.updateRecordingImportSessionOwnership(
       stringParam(params, 'sessionRef').trim(), recordingImportOwnershipParam(params), requestSignal,

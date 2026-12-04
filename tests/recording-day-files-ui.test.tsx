@@ -298,14 +298,14 @@ it('saves a future recording time from the audio files panel', async () => {
   await render({ dateStamp: new Date(2099, 0, 2).getTime() })
   await openMenu(); await click('修改录音时间'); await click('保存')
   expect(mock.call).toHaveBeenCalledWith('recordings.import.session.update-start',
-    { sessionRef: 'ref1', startAtMillis: future }, expect.any(AbortSignal))
+    { sessionRef: 'ref1', startAtMillis: future, timeZone: 'UTC' }, expect.any(AbortSignal))
   expect(changed).toHaveBeenCalledOnce()
 })
 
 it('updates time and ownership using existing owner operations', async () => {
   await render(); await openMenu(); await click('修改录音时间')
   await click('保存')
-  expect(mock.call).toHaveBeenCalledWith('recordings.import.session.update-start', { sessionRef: 'ref1', startAtMillis: day }, expect.any(AbortSignal))
+  expect(mock.call).toHaveBeenCalledWith('recordings.import.session.update-start', { sessionRef: 'ref1', startAtMillis: day, timeZone: 'UTC' }, expect.any(AbortSignal))
   await openMenu(); await click('修改数据归属')
   await act(async () => { const select = document.querySelector<HTMLSelectElement>('[aria-label="文件数据归属"]')!; select.value = 'other'; select.dispatchEvent(new Event('change', { bubbles: true })) })
   await click('保存')

@@ -40,7 +40,7 @@ describe('public recording import SDK', () => {
         ? { contractVersion: 1, features: { recordingFileImport: true } }
         : { importRef: 'sealed-import' })
     } })
-    const future = { ...input, startAtMillis: Date.now() + 16 * 60 * 60 * 1000 }
+    const future = { ...input, timeZone: 'Asia/Shanghai', startAtMillis: Date.now() + 16 * 60 * 60 * 1000 }
     await sdk.importRecordingFile(future)
     expect(calls.at(-1)).toEqual({ operation: 'recordings.import.file', params: future })
   })

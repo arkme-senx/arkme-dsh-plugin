@@ -153,6 +153,7 @@ describe('recording import button feedback', () => {
     })
     expect(label()).toBe('导入历史音频')
     await act(async () => {
+      renderer.root.findAll(node => node.type === 'button' && node.children.includes('确认所选时间与时区'))[0]!.props.onClick(); await tick()
       renderer.root.findAll(node => node.type === 'button' && node.children.includes('导入'))[0]!.props.onClick()
       await tick()
     })
@@ -201,6 +202,7 @@ describe('recording import button feedback', () => {
       await tick()
     })
     await act(async () => {
+      renderer.root.findAll(node => node.type === 'button' && node.children.includes('确认所选时间与时区'))[0]!.props.onClick(); await tick()
       renderer.root.findAll(node => node.type === 'button' && node.children.includes('导入'))[0]!.props.onClick()
       await tick()
     })
@@ -253,6 +255,7 @@ describe('recording import button feedback', () => {
       await tick()
     })
     await act(async () => {
+      renderer.root.findAll(node => node.type === 'button' && node.children.includes('确认所选时间与时区'))[0]!.props.onClick(); await tick()
       renderer.root.findAll(node => node.type === 'button' && node.children.includes('导入'))[0]!.props.onClick()
       await tick()
     })
@@ -393,8 +396,10 @@ describe('recording import button feedback', () => {
       await tick()
     })
     await act(async () => {
+      renderer.root.findAll(node => node.type === 'button' && node.children.includes('确认所选时间与时区'))[0]!.props.onClick(); await tick()
       const submit = renderer.root.findAll(node => node.type === 'button' && node.children.includes('导入'))[0]!
-      submit.props.onClick(); submit.props.onClick()
+      const submitOnce = submit.props.onClick
+      submitOnce(); submitOnce()
       await tick()
     })
     expect(mocks.uploadArkmeRecording).toHaveBeenCalledTimes(2)

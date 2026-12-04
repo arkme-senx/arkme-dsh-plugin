@@ -27,6 +27,7 @@ export interface RecordingImportUploadOptions {
   recordingDevice?: import('../recording-snapshot.js').RecordingDevice
   clientTaskId?: string
   batch?: RecordingImportBatch
+  timeZone?: string
   signal?: AbortSignal
   onProgress?: (progress: RecordingImportUploadProgress) => void
   /** Retained only for retrying queue entries created by older clients. */
@@ -76,7 +77,7 @@ export async function uploadArkmeRecording(
     request.setRequestHeader('X-Arkme-Recording-Kind', String(options.recordingKind ?? 3))
     if (options.strategy) request.setRequestHeader('X-Arkme-Recording-Strategy', options.strategy)
     if (options.clientTaskId) request.setRequestHeader('X-Arkme-Import-Task', options.clientTaskId)
-    if (options.batch) request.setRequestHeader('X-Arkme-Import-Batch', encodeURIComponent(JSON.stringify(options.batch)))
+    if (options.batch || options.timeZone) request.setRequestHeader('X-Arkme-Import-Batch', encodeURIComponent(JSON.stringify(options.batch ?? { kind: 'archive-time-zone-v1', timeZone: options.timeZone })))
     request.upload.onprogress = event => {
       options.onProgress?.({
         uploadedBytes: Math.max(0, Math.min(file.size, Math.trunc(event.loaded))),

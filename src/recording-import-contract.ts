@@ -34,6 +34,8 @@ export function validRecordingImportTaskId(value: unknown, now = Date.now()): va
 }
 
 export interface RecordingFileImportInput {
+  /** Archive timezone; timestamps are already absolute UTC. SDK default is UTC. */
+  timeZone?: string
   strategy?: RecordingStrategy
   fileRef: string
   startAtMillis: number
@@ -141,6 +143,7 @@ export interface RecordingImportOwnerGateway {
     viewerUserId: number
     sessionId: string
     startAtMillis: number
+    timeZone?: string
     signal?: AbortSignal
   }): Promise<void>
   updateOwnerSessionOwnership(input: {
@@ -161,6 +164,7 @@ export type RecordingImportFileKind = 'wav' | 'mp3' | 'm4a'
 export type RecordingImportRecordingKind = 0 | 1 | 3
 
 export interface RecordingImportJob {
+  timeZone?: string
   clientTaskId?: string
   createRequestUID?: string
   batch?: RecordingImportBatch

@@ -10,7 +10,7 @@ function job(overrides: Partial<RecordingImportJob> = {}): RecordingImportJob {
     jobId: 'job-1', userId: 42, revision: 4, phase: 'uploading',
     fileName: 'meeting.m4a', mimeType: 'audio/mp4', fileSize: 1024,
     durationMillis: 60_000, sha256: 'a'.repeat(64), startAtMillis: 1_725_000_000_000,
-    belongUserId: 42, recordingKind: 3, sourceHandle: '/private/job-1.upload', uploadedBytes: 0,
+    belongUserId: 42, recordingKind: 3, timeZone: 'UTC', sourceHandle: '/private/job-1.upload', uploadedBytes: 0,
     createdAtMillis: 1_725_000_000_100, updatedAtMillis: 1_725_000_000_100,
     ...overrides,
   }
@@ -1303,4 +1303,17 @@ it('includes phone long recordings only for the file surface and advances across
   const second = await gateway.listOwnerTasks({ viewerUserId: 42, scope: 'completed', toMillis: 10000, offset: first.nextOffset!, limit: 2, includeLongRecordings: true })
   expect(second.tasks.map(row => row.session.sessionId)).toEqual(['source-1'])
   expect(second).toMatchObject({ hasMore: false, nextOffset: 3 })
+})
+
+it('uses an explicit archive zone without workflow support and pauses an uncreated legacy file job with no zone',async()=>{
+ const posts:Array<{path:string;body:Record<string,unknown>}>=[]
+ const runtime={config:{environment:'test'},requireSession:async()=>({userId:42,accessToken:'access',refreshToken:'refresh'}),
+  authenticatedAudioPost:async(path:string,body:Record<string,unknown>)=>{posts.push({path,body});if(path.endsWith('get-session-ls'))return{session_ls:[]};if(path.endsWith('check-exist-same-orig'))return{exist_names:[]};if(path.endsWith('new-session'))return{session_id:'new'};return{}}} as unknown as ServiceRuntime
+ const gateway=new AudioRecordingImportGateway(runtime)
+ await gateway.ensureSession(job({timeZone:'Asia/Shanghai',startAtMillis:Date.parse('2026-12-03T01:50:21Z')}))
+ expect(posts.find(p=>p.path.endsWith('/new-session'))?.body).toMatchObject({tz_offset:8*3600_000,start_at:Date.parse('2026-12-03T01:50:21Z')})
+ posts.length=0
+ const legacy=job();delete legacy.timeZone
+ await expect(gateway.ensureSession(legacy)).rejects.toMatchObject({code:'recording-import-zone-required'})
+ expect(posts.some(p=>p.path.endsWith('/new-session'))).toBe(false)
 })

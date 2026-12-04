@@ -595,6 +595,12 @@ describe('ArkmeStateStore', () => {
     await expect(reloaded.listAllRecordingImportJobs()).resolves.toHaveLength(1)
   })
 
+  it('preserves an explicit archive timezone across a real host state-store restart', async () => {
+    const root=await mkdtemp(join(tmpdir(),'arkme-import-zone-'))
+    await new ArkmeStateStore(root).putRecordingImportJob(10001, recordingJob({timeZone:'Asia/Shanghai'}))
+    expect(await new ArkmeStateStore(root).getRecordingImportJob(10001,'job-1')).toMatchObject({timeZone:'Asia/Shanghai'})
+  })
+
   it('restores a historical recording job without classification as kind zero for server-side all-day compatibility', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-arkme-recording-kind-legacy-'))
     const store = new ArkmeStateStore(root)

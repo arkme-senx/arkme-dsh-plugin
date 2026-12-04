@@ -1,3 +1,4 @@
+import { recordingTimeZone } from '../../../recording-import-time.js'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { PublicRecordingImportJob } from '../../../recording-import-contract.js'
 import { isRecordingInstantOnOrAfterUnixEpoch } from '../../../recording-time.js'
@@ -36,6 +37,7 @@ export const recordingImportToolModule = defineArkmeCoreToolModule({
           file_ref: { type: 'string', required: true }, start_at_millis: { type: 'integer', required: true },
         } } },
       start_at_millis: { type: 'integer', description: 'Upload only: actual recording start instant in Unix milliseconds, not the upload time.' },
+      time_zone: { type: 'string', description: 'Explicit IANA archive/workflow timezone. Defaults to UTC; start_at_millis is always an absolute instant and is never reinterpreted.' },
       ownership: { type: 'string', enum: ['self', 'other'], description: 'Upload only: self (default) or other (unbound recording ownership).' },
       import_ref: { type: 'string', description: 'Status/retry only: unchanged import_ref returned by this tool.' },
       revision: { type: 'integer', description: 'Retry only: latest revision from status, at least 1.' },
@@ -45,15 +47,15 @@ export const recordingImportToolModule = defineArkmeCoreToolModule({
     execute: async (args, exec) => {
       exec.signal?.throwIfAborted()
       if (args.action === 'upload') {
+        const timeZone = recordingTimeZone(args.time_zone ?? 'UTC')
         if (args.files !== undefined) {
           if (!Array.isArray(args.files) || !args.files.length || args.files.length > 10_000
             || args.file_ref !== undefined || args.start_at_millis !== undefined || args.import_ref !== undefined || args.revision !== undefined
             || (args.ownership !== undefined && !['self', 'other'].includes(args.ownership))) throw new TypeError('批量上传参数无效，不能混用单文件或查询参数')
           const inputs = args.files.map(row => {
             if (typeof row.file_ref !== 'string' || !/^arkme-file-v1\.[0-9a-f-]{36}$/.test(row.file_ref)
-              || !Number.isSafeInteger(row.start_at_millis) || !isRecordingInstantOnOrAfterUnixEpoch(row.start_at_millis)
-              || row.start_at_millis > Date.now()) throw new TypeError('每个文件需要有效引用和真实录音开始时间')
-            return { fileRef: row.file_ref, startAtMillis: row.start_at_millis, ownership: args.ownership ?? 'self' as const }
+              || !Number.isSafeInteger(row.start_at_millis) || !isRecordingInstantOnOrAfterUnixEpoch(row.start_at_millis)) throw new TypeError('每个文件需要有效引用和真实录音开始时间')
+            return { timeZone, fileRef: row.file_ref, startAtMillis: row.start_at_millis, ownership: args.ownership ?? 'self' as const }
           })
           if (new Set(inputs.map(input => input.fileRef)).size !== inputs.length) throw new TypeError('同一批次不能重复包含文件引用')
           const result = await ports.importRecordingFiles(inputs, exec.signal)
@@ -63,18 +65,18 @@ export const recordingImportToolModule = defineArkmeCoreToolModule({
         }
         if (typeof args.file_ref !== 'string' || !/^arkme-file-v1\.[0-9a-f-]{36}$/.test(args.file_ref)
           || !Number.isSafeInteger(args.start_at_millis)
-          || !isRecordingInstantOnOrAfterUnixEpoch(args.start_at_millis!) || args.start_at_millis! > Date.now()
+          || !isRecordingInstantOnOrAfterUnixEpoch(args.start_at_millis!)
           || (args.ownership !== undefined && args.ownership !== 'self' && args.ownership !== 'other')
           || args.import_ref !== undefined || args.revision !== undefined) {
           throw new TypeError('上传需要有效文件引用、真实录音开始时间和 self/other 归属；不能混用任务查询参数')
         }
         return importResult(await ports.importRecordingFile({
-          fileRef: args.file_ref, startAtMillis: args.start_at_millis!, ownership: args.ownership ?? 'self',
+          timeZone, fileRef: args.file_ref, startAtMillis: args.start_at_millis!, ownership: args.ownership ?? 'self',
         }, exec.signal))
       }
       if ((args.action !== 'status' && args.action !== 'retry')
         || typeof args.import_ref !== 'string' || args.import_ref.trim() === '' || args.import_ref.length > 4096
-        || args.file_ref !== undefined || args.files !== undefined || args.start_at_millis !== undefined || args.ownership !== undefined
+        || args.file_ref !== undefined || args.files !== undefined || args.start_at_millis !== undefined || args.ownership !== undefined || args.time_zone !== undefined
         || (args.action === 'status' && args.revision !== undefined)
         || (args.action === 'retry' && (!Number.isSafeInteger(args.revision) || args.revision! < 1))) {
         throw new TypeError('查询需要原任务引用；重试还需要最新任务版本，不能混用上传参数')
