@@ -25,7 +25,7 @@ export function ArkmeScreenshotEditor({frame,completionDestination='attachment',
  const [history,dispatch]=useReducer(historyStep,{done:[],undone:[]})
  const [color,setColor]=useState('#ef4444'),[line,setLine]=useState(4),[font,setFont]=useState(28),[mosaic,setMosaic]=useState(14)
  const [text,setText]=useState<{point:Point;value:string}>(),[drawing,setDrawing]=useState(false)
- const gesture=useRef<{id:number;start:Point;clientStart:Point;candidate?:Rect|undefined;dragged?:boolean;rect?:Rect;handle?:string;mark?:Annotation}>()
+ const gesture=useRef<{id:number;start:Point;lastPoint:Point;clientStart:Point;candidate?:Rect|undefined;dragged?:boolean;moved?:boolean;seenButtons?:boolean;rect?:Rect;currentSelection?:Rect;handle?:string;mark?:Annotation}>()
  const latest=useRef({onClose,onReady,onSelect,onProfile});latest.current={onClose,onReady,onSelect,onProfile}
  useEffect(()=> {
   alive.current=true; const url=URL.createObjectURL(frame.blob),img=new Image(); image.current=img
@@ -47,13 +47,13 @@ export function ArkmeScreenshotEditor({frame,completionDestination='attachment',
  useEffect(()=>{const resize=()=>setViewport({width:window.innerWidth,height:window.innerHeight})
   window.addEventListener('resize',resize);return()=>window.removeEventListener('resize',resize)
  },[])
- useEffect(()=>{setBarPosition(undefined);barGesture.current=undefined;setBarDragging(false)},[frame])
+ useEffect(()=>{gesture.current=undefined;setDrawing(false);setBarPosition(undefined);barGesture.current=undefined;setBarDragging(false)},[frame])
  useEffect(()=>{if(!loaded||!image.current||!canvas.current)return
   try{paintScreenshot(canvas.current,image.current,[...history.done,...(draft?[draft]:[])],selection);if(!selection&&history.done.length===0&&!draft)latest.current.onProfile?.('canvas-painted')}catch(e){setError(String(e))}
  },[loaded,history,draft,selection])
  useEffect(()=>{if(!loaded)return;const id=requestAnimationFrame(()=>latest.current.onReady?.());return()=>cancelAnimationFrame(id)},[loaded])
  const commitText=()=> {if(text?.value.trim())dispatch({type:'add',mark:{tool:'text',points:[text.point],color,size:font,text:text.value}});setText(undefined)}
- const reset=()=> {setBarPosition(undefined);barGesture.current=undefined;setBarDragging(false);setHovered(undefined);setText(undefined);dispatch({type:'reset'});setDraft(undefined);setSelection(undefined);setTool(undefined);setStatus('')}
+ const reset=()=> {gesture.current=undefined;setDrawing(false);setBarPosition(undefined);barGesture.current=undefined;setBarDragging(false);setHovered(undefined);setText(undefined);dispatch({type:'reset'});setDraft(undefined);setSelection(undefined);setTool(undefined);setStatus('')}
  const finish=async(save:boolean|'ask-dsh')=> {
   if(!selection||!loaded||submitting.current||text||gesture.current||barGesture.current)return
   submitting.current=true;setBusy(true);setError('');setStatus('')
@@ -80,8 +80,40 @@ export function ArkmeScreenshotEditor({frame,completionDestination='attachment',
   }
   document.addEventListener('keydown',key,true);return()=>document.removeEventListener('keydown',key,true)
  },[])
- const point=(e:PointerEvent)=>imagePoint(e.clientX,e.clientY,stage.current!.getBoundingClientRect(),frame.width,frame.height)
+ const point=(e:{clientX:number;clientY:number})=>imagePoint(e.clientX,e.clientY,stage.current!.getBoundingClientRect(),frame.width,frame.height)
  const inSelection=(p:Point)=>!!selection&&p.x>=selection.x&&p.y>=selection.y&&p.x<=selection.x+selection.width&&p.y<=selection.y+selection.height
+ const releaseStageCapture=(pointerId:number)=> {
+  const el=stage.current;if(!el)return
+  try{if(el.hasPointerCapture?.(pointerId))el.releasePointerCapture?.(pointerId)}catch{}
+ }
+ const finishGesture=(finalPoint?:Point,allowClickCandidate=false)=> {
+  const g=gesture.current;if(!g)return
+  gesture.current=undefined;setDrawing(false);setHovered(undefined)
+  if(g.mark){
+   if(finalPoint){
+    const m=g.mark,previous=m.points.at(-1)!
+    if(!((m.tool==='pen'||m.tool==='mosaic')&&Math.hypot(previous.x-finalPoint.x,previous.y-finalPoint.y)<2)){
+     m.points=(m.tool==='pen'||m.tool==='mosaic')?[...m.points,finalPoint]:[g.start,finalPoint]
+    }
+    g.moved=true
+   }
+   setDraft(undefined)
+   if(finalPoint||g.moved)dispatch({type:'add',mark:{...g.mark,points:[...g.mark.points]}})
+  }else{
+   const p=finalPoint??g.lastPoint
+   const r=g.rect
+    ?(finalPoint
+      ?(g.handle?resizeSelection(g.rect,g.handle,p,frame.width,frame.height):moveSelection(g.rect,p.x-g.start.x,p.y-g.start.y,frame.width,frame.height))
+      :(g.currentSelection??g.rect))
+    :g.dragged?(finalPoint?rectBetween(g.start,p):g.currentSelection??rectBetween(g.start,p)):allowClickCandidate?g.candidate:undefined
+   if(!r||r.width<2||r.height<2)setSelection(undefined)
+   else {
+    setSelection(r)
+    if(!g.rect)void latest.current.onSelect?.().then(ok=>{if(!ok)latest.current.onClose()}).catch(()=>latest.current.onClose())
+   }
+  }
+  releaseStageCapture(g.id)
+ }
  const down=(e:PointerEvent<HTMLDivElement>)=> {
   if(e.button!==0||!loaded||busy||gesture.current||text)return
   const p=point(e);const handle=(e.target as HTMLElement).dataset.handle
@@ -90,32 +122,48 @@ export function ArkmeScreenshotEditor({frame,completionDestination='attachment',
   e.preventDefault();setStatus('')
   if(selection&&tool==='text'){setText({point:p,value:''});return}
   const mark=selection&&tool?{tool,points:[p],color,size:tool==='mosaic'?mosaic:line,text:''}:undefined
-  gesture.current={id:e.pointerId,start:p,clientStart:{x:e.clientX,y:e.clientY},candidate:!selection?windowAtPoint(windows,p):undefined,...(selection?{rect:selection}:{}),...(handle?{handle}:{}),...(mark?{mark}: {})}
+  gesture.current={id:e.pointerId,start:p,lastPoint:p,clientStart:{x:e.clientX,y:e.clientY},candidate:!selection?windowAtPoint(windows,p):undefined,...(selection?{rect:selection}:{}),...(handle?{handle}:{}),...(mark?{mark}:{})}
   if(!selection)setHovered(windowAtPoint(windows,p))
   if(mark)setDraft(mark)
-  setDrawing(true);e.currentTarget.setPointerCapture(e.pointerId)
+  setDrawing(true)
+  try{e.currentTarget.setPointerCapture?.(e.pointerId)}catch{}
  }
  const move=(e:PointerEvent<HTMLDivElement>)=> {
   const g=gesture.current;const p=point(e)
   if(!g){if(!selection&&loaded&&!busy)setHovered(windowAtPoint(windows,p));return}
   if(g.id!==e.pointerId)return
+  if(e.isTrusted){
+   if((e.buttons&1)!==0)g.seenButtons=true
+   else if(g.seenButtons&&e.buttons===0){finishGesture(undefined,false);return}
+  }
   if(!g.rect&&!g.mark){
    if(!g.dragged&&Math.hypot(e.clientX-g.clientStart.x,e.clientY-g.clientStart.y)<=4)return
    g.dragged=true;setHovered(undefined)
   }
+  g.lastPoint=p;g.moved=true
   if(g.mark){const m=g.mark;const previous=m.points.at(-1)!;if((m.tool==='pen'||m.tool==='mosaic')&&Math.hypot(previous.x-p.x,previous.y-p.y)<2)return; m.points=(m.tool==='pen'||m.tool==='mosaic')?[...m.points,p]:[g.start,p];setDraft({...m});return}
-  if(g.rect&&g.handle)setSelection(resizeSelection(g.rect,g.handle,p,frame.width,frame.height))
-  else if(g.rect)setSelection(moveSelection(g.rect,p.x-g.start.x,p.y-g.start.y,frame.width,frame.height))
-  else setSelection(rectBetween(g.start,p))
+  const next=g.rect&&g.handle?resizeSelection(g.rect,g.handle,p,frame.width,frame.height):g.rect?moveSelection(g.rect,p.x-g.start.x,p.y-g.start.y,frame.width,frame.height):rectBetween(g.start,p)
+  g.currentSelection=next
+  setSelection(next)
  }
- const up=(e:PointerEvent<HTMLDivElement>)=> {
-  const g=gesture.current;if(!g||g.id!==e.pointerId)return
-  move(e);gesture.current=undefined;setDrawing(false);e.currentTarget.releasePointerCapture(e.pointerId)
-  if(g.mark){dispatch({type:'add',mark:{...g.mark}});setDraft(undefined)}
-  else {const p=point(e);const r=g.rect?(g.handle?resizeSelection(g.rect,g.handle,p,frame.width,frame.height):moveSelection(g.rect,p.x-g.start.x,p.y-g.start.y,frame.width,frame.height)):g.dragged?rectBetween(g.start,p):g.candidate;setHovered(undefined);setSelection(r);if(!r||r.width<2||r.height<2)setSelection(undefined)
-   else if(!g.rect)void latest.current.onSelect?.().then(ok=>{if(!ok)latest.current.onClose()}).catch(()=>latest.current.onClose())}
+ const completePointer=(e:{pointerId:number;clientX:number;clientY:number})=> {
+  const g=gesture.current;if(!g||g.id!==e.pointerId||!stage.current)return
+  if(!g.rect&&!g.mark&&!g.dragged&&Math.hypot(e.clientX-g.clientStart.x,e.clientY-g.clientStart.y)>4)g.dragged=true
+  finishGesture(point(e),true)
  }
- const cancelGesture=()=> {const g=gesture.current;gesture.current=undefined;setDrawing(false);setDraft(undefined);setHovered(undefined);if(g&&!g.mark)setSelection(g.rect)}
+ const up=(e:PointerEvent<HTMLDivElement>)=> { completePointer(e) }
+ const interruptGesture=(e:PointerEvent<HTMLDivElement>)=> {
+  const g=gesture.current;if(!g||(typeof e.pointerId==='number'&&g.id!==e.pointerId))return
+  finishGesture(undefined,false)
+ }
+ const gestureHandlers=useRef({completePointer,finishGesture});gestureHandlers.current={completePointer,finishGesture}
+ useEffect(()=> {
+  const onWindowPointerUp=(e:globalThis.PointerEvent)=> { gestureHandlers.current.completePointer(e) }
+  const onWindowBlur=()=> { if(gesture.current)gestureHandlers.current.finishGesture(undefined,false) }
+  window.addEventListener('pointerup',onWindowPointerUp)
+  window.addEventListener('blur',onWindowBlur)
+  return()=>{window.removeEventListener('pointerup',onWindowPointerUp);window.removeEventListener('blur',onWindowBlur)}
+ },[])
  const sx=view.width/frame.width,sy=view.height/frame.height
  const selected=selection&&selection.width>=2&&selection.height>=2
  const boundBar=(p:Point)=>({x:clamp(p.x,8,Math.max(8,viewport.width-barSize.width-8)),y:clamp(p.y,8,Math.max(8,viewport.height-barSize.height-8))})
@@ -131,7 +179,7 @@ export function ArkmeScreenshotEditor({frame,completionDestination='attachment',
   if(barGesture.current?.id!==e.pointerId)return
   if(complete)dragBar(e)
   barGesture.current=undefined;setBarDragging(false)
-  if(e.currentTarget.hasPointerCapture?.(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId)
+  try{if(e.currentTarget.hasPointerCapture?.(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId)}catch{}
  }
  const button=(name:ScreenshotIcon,action:()=>void,disabled=false,shortcut='')=>{
   const clipboardCompletion=name==='complete'&&completionDestination==='clipboard'
@@ -144,7 +192,7 @@ export function ArkmeScreenshotEditor({frame,completionDestination='attachment',
   style={{position:'fixed',inset:0,zIndex:2147483100,background:'#181a20',color:'#fff',fontFamily:'system-ui,sans-serif',outline:'none',userSelect:'none'}}>
   <style>{`.arkme-shot-tool{position:relative;display:grid;place-items:center;width:34px;height:34px;border:0;border-radius:6px;color:#414550;background:transparent;cursor:pointer;flex-shrink:0}.arkme-shot-tool:hover,.arkme-shot-tool:focus-visible{background:#edf1f8;outline:2px solid #90b8ff;outline-offset:0}.arkme-shot-tool[data-selected=true]{background:#e8f0ff;color:#2764d8}.arkme-shot-tool[data-primary=true]{background:#3478f6;color:white}[data-tooltips-below=true] .arkme-shot-tool [role=tooltip]{bottom:auto;top:calc(100% + 8px)}.arkme-shot-tool:disabled{cursor:default}.arkme-shot-tool:disabled>svg{opacity:.3}.arkme-shot-tool [role=tooltip]{display:none;position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);white-space:nowrap;padding:5px 8px;border-radius:5px;background:#20232b;color:#fff;font-size:12px;pointer-events:none;z-index:5}.arkme-shot-tool:hover [role=tooltip],.arkme-shot-tool:focus-visible [role=tooltip]{display:block}`}</style>
   <div ref={area} style={{position:'absolute',inset:desktop?0:'48px 24px 110px'}}/>
-  <div ref={stage} data-arkme-screenshot-stage="true" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={cancelGesture} onPointerLeave={()=>{if(!gesture.current)setHovered(undefined)}} onLostPointerCapture={()=>{if(gesture.current)cancelGesture()}}
+  <div ref={stage} data-arkme-screenshot-stage="true" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={interruptGesture} onPointerLeave={()=>{if(!gesture.current)setHovered(undefined)}} onLostPointerCapture={interruptGesture}
    style={{position:'absolute',left:view.left,top:view.top,width:view.width,height:view.height,touchAction:'none',cursor:tool==='text'?'text':selection&&!tool?'move':'crosshair',overflow:'hidden'}}>
    <canvas ref={canvas} width={frame.width} height={frame.height} style={{display:'block',width:'100%',height:'100%',pointerEvents:'none'}}/>
    {!selection&&!hovered&&<div style={{position:'absolute',inset:0,background:'#0005',pointerEvents:'none'}}/>}
@@ -163,7 +211,7 @@ export function ArkmeScreenshotEditor({frame,completionDestination='attachment',
     <button type="button" className="arkme-shot-tool" aria-label="拖动截图工具栏" title="拖动工具栏" disabled={busy}
      style={{width:24,cursor:busy?'default':barDragging?'grabbing':'grab',touchAction:'none'}}
      onPointerDown={e=>{if(e.button!==0||busy||barGesture.current)return;e.preventDefault();e.stopPropagation()
-      barGesture.current={id:e.pointerId,start:{x:e.clientX,y:e.clientY},position:{x:barLeft,y:barTop}};setBarDragging(true);e.currentTarget.setPointerCapture(e.pointerId)}}
+      barGesture.current={id:e.pointerId,start:{x:e.clientX,y:e.clientY},position:{x:barLeft,y:barTop}};setBarDragging(true);try{e.currentTarget.setPointerCapture?.(e.pointerId)}catch{}}}
      onPointerMove={dragBar} onPointerUp={e=>releaseBar(e,true)} onPointerCancel={e=>releaseBar(e)} onLostPointerCapture={e=>releaseBar(e)}>
      <svg width="12" height="20" viewBox="0 0 12 20" fill="currentColor" aria-hidden="true">{[5,10,15].flatMap(y=>[3,9].map(x=><circle key={`${x}-${y}`} cx={x} cy={y} r="1.4"/>))}</svg>
      <span role="tooltip">拖动工具栏</span>
