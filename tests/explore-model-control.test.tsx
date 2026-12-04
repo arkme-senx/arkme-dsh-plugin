@@ -44,7 +44,7 @@ afterEach(async () => {
   await act(async () => root.unmount()); host.remove(); unifiedModelStore.activate(undefined)
   arkmeAuthStore.setAuth({ status: 'logged-out', environment: 'production' }); vi.unstubAllGlobals()
 })
-it.each(['profile', 'events', 'goals', 'anniversaries'] as const)('shows selectable %s models and submits only after confirmation', async module => {
+it.each(['profile', 'goals', 'anniversaries'] as const)('shows selectable %s models and submits only after confirmation', async module => {
   const changed = await render(module)
   expect(host.textContent).toContain('分析模型 A'); await open()
   expect(options()).toHaveLength(2); expect(document.body.textContent).toContain('123.45 积分')

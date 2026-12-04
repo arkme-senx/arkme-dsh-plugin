@@ -559,4 +559,61 @@ describe('ArkmeMiniAppPlayerModal collection sync & lifecycle guarantees', () =>
 
     expect(spy).not.toHaveBeenCalled()
   })
+
+  it('displays high-risk event:manage disclosure and submits event:* permissions strictly with range="all"', async () => {
+    const unconfirmedSession = makeSession({
+      name: '事件订阅',
+      extensionId: 'mp-47fcb615044c4a8daa6f2d7b78137d6a',
+      grantsConfirmed: false,
+      permissions: [
+        { scope: 'event:read', required: true, default_range: 'all', reason: '读取生活事件' },
+        { scope: 'event:write', required: true, default_range: 'all', reason: '订阅与自定义事件' },
+        { scope: 'event:manage', required: true, default_range: 'all', reason: '管理事件模型与渠道' },
+      ],
+      grantedPermissions: [],
+    })
+    mocks.callArkme.mockImplementation((op: string) => {
+      if (op === 'miniapps.desktop.grant') {
+        return Promise.resolve({
+          ...unconfirmedSession,
+          grantsConfirmed: true,
+          grantedPermissions: [
+            { scope: 'event:read', range: 'all' },
+            { scope: 'event:write', range: 'all' },
+            { scope: 'event:manage', range: 'all' },
+          ],
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root.render(<ArkmeMiniAppPlayerModal session={unconfirmedSession} onClose={() => {}} />)
+    })
+    await flushMicrotasks()
+
+    expect(document.body.textContent).toContain('管理事件识别渠道、模型与校准（高敏）')
+    expect(document.body.textContent).toContain('AI 额度')
+    expect(document.body.querySelector('[data-miniapp-range-scope="event:read"]')).toBeNull()
+    expect(document.body.querySelector('[data-miniapp-range-scope="event:write"]')).toBeNull()
+    expect(document.body.querySelector('[data-miniapp-range-scope="event:manage"]')).toBeNull()
+
+    const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-miniapp-consent-approve="true"]')
+    expect(confirmBtn).toBeTruthy()
+    await act(async () => {
+      confirmBtn!.click()
+    })
+    await flushMicrotasks()
+
+    const grantCall = mocks.callArkme.mock.calls.find(([op]) => op === 'miniapps.desktop.grant')
+    expect(grantCall).toBeTruthy()
+    expect(grantCall?.[1]).toMatchObject({
+      sessionId: unconfirmedSession.sessionId,
+      grants: [
+        { scope: 'event:read', range: 'all' },
+        { scope: 'event:write', range: 'all' },
+        { scope: 'event:manage', range: 'all' },
+      ],
+    })
+  })
 })

@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ExploreNavigation } from '../src/client/explore/ExploreNavigation.js'
+import { ArkmeAutomaticAiSettings } from '../src/client/ArkmeAutomaticAiSettings.js'
 import { relationViewCache } from '../src/client/explore/relation-view-cache.js'
 import { ExploreSurface } from '../src/client/explore/ExploreSurface.js'
 import { arkmeUi } from '../src/client/ui-controller.js'
@@ -37,7 +38,7 @@ describe('Explore interactions',()=>{
     const trigger=host.querySelector('button')!
     await act(async()=>trigger.click())
     const panel=document.querySelector('#arkme-explore-menu')!
-    expect([...panel.querySelectorAll('button')].map(x=>x.textContent)).toEqual(['统计与分析','个人档案','关系','事件','目标','纪念日','位置'])
+    expect([...panel.querySelectorAll('button')].map(x=>x.textContent)).toEqual(['统计与分析','个人档案','关系','目标','纪念日','位置'])
     await click('统计与分析');expect(arkmeUi.getViewSnapshot().mode).toBe('statistics')
     expect(document.querySelector('#arkme-explore-menu')).toBeNull()
     await act(async()=>trigger.click())
@@ -240,4 +241,20 @@ it.each([0,60_000])('preserves the saved overview and renews only its reference 
     await act(async()=>{for(const r of pending)r.reject(new Error('离线'))})
     expect(host.querySelector('.explore-detail-summary')?.textContent).toBe(saved.summary)
   }
+})
+
+it('keeps event_insight toggle in automatic AI settings and points guidance to the Event Subscription MiniApp', async () => {
+  mocks.call.mockImplementation(async (op, input) => {
+    if (op === 'account.capabilities.query') {
+      return {
+        accountScope: input.expectedAccountScope,
+        settings: [{ key: 'event_insight', title: '事件整理', enabled: true, version: 2, enabledAt: 1000 }],
+      }
+    }
+    return page
+  })
+  await act(async () => root.render(<ArkmeAutomaticAiSettings accountScope="prod:11" />))
+  expect(host.textContent).toContain('自动整理事件')
+  expect(host.textContent).toContain('「市集 → 事件订阅小程序」')
+  expect(host.textContent).not.toContain('「探索 → 事件」')
 })

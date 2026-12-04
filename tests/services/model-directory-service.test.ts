@@ -63,12 +63,12 @@ it('classifies native official catalogs independently of supplier and of confirm
 
 it('preserves billing per scene and never reconciles user-provided models into official routes', async () => {
   const f = fixture(), arko = arkoModelChoices(await f.arko())
-  const local = exploreModelChoices('events', { ref: 'settings', models: [{ ref: 'events/alias', label: 'DeepSeek', routeKey: 'managed-ai/alias', provider: 'managed-ai', selected: true }], sources: [] })
+  const local = exploreModelChoices('goals', { ref: 'settings', models: [{ ref: 'goals/alias', label: 'DeepSeek', routeKey: 'managed-ai/alias', provider: 'managed-ai', selected: true }], sources: [] })
   expect(mergeModelChoices(arko,local)).toHaveLength(2)
   const [model] = mergeModelChoices(arko, local)
   expect(model?.origin).toBe('official')
   expect(modelSceneBilling(model!, 'arko')).toBe('arkme-points')
-  expect(modelSceneBilling(model!, 'explore-event')).toBe('unknown')
+  expect(modelSceneBilling(model!, 'explore-goal')).toBe('unknown')
   expect(modelSceneBilling(model!, 'dsh')).toBe('unknown')
   const user = { ...arko[0]!, id: 'user-owned', origin: 'user-provided' as const }
   expect(mergeModelChoices([user], local)).toHaveLength(2)
@@ -134,7 +134,7 @@ it('reports mixed official publications instead of fabricating a shared revision
 it('explains account capability restrictions across picker scenes without granting business routes', async () => {
   const f = fixture()
   const model = { uid:'a', route:'user-api/a', version_route:'user-api/a/v1', name:'Own', disabled:false, execution:'cloud' as const, protocol:'openai-chat' as const, base_url:'https://example.com', model_key:'own', key_configured:true, capabilities:{ text:true, tools:false, json:false, images:false, stream:true, context_tokens:16000, output_tokens:128 } }
-  const keys = ['dsh','arko','arrangement','profile','goals','recording-summary','recording-timeline','intelligent.calendar.day-review','intelligent.event.subscription.final','insight.anniversary.verify.final']
+  const keys = ['dsh','arko','arrangement','profile','goals','recording-summary','recording-timeline','intelligent.calendar.day-review','insight.anniversary.verify.final']
   const scenes = keys.map(key => ({ key, name:key, group:key, biz_code:0, tools:['dsh','arko'].includes(key), stream:key==='dsh', json:['arrangement','profile','goals','intelligent.calendar.day-review'].includes(key), images:false, ...(key.startsWith('recording-') ? {min_output_tokens:512,min_input_tokens:513} : {}) }))
   const account = vi.fn(async () => ({ accountScope:'production:42', revision:1, enabled:true, models:[model], connectors:[], scenes, preferences:{ default_route:'system-default', scenes:{}, points_fallback:false as const } }))
   const service = new ModelDirectoryService(f.runtime as never, { dsh:f.dsh, arko:f.arko, recording:f.recording, account })
@@ -146,8 +146,8 @@ it('explains account capability restrictions across picker scenes without granti
   expect(unavailableLabel(own,'arko')).toBe('缺少工具调用')
   expect(unavailableLabel(own,'explore-profile')).toBe('缺少JSON 输出')
   expect(unavailableLabel(own,'recording-timeline')).toBe('输出上限需至少 512 Token')
-  expect(own.capabilityIssuesByScene?.['explore-event']).toEqual([])
-  expect(modelAvailable(own,'explore-event')).toBe(false) // Capability match never grants an owner route.
+  expect(own.capabilityIssuesByScene?.['explore-anniversary']).toEqual([])
+  expect(modelAvailable(own,'explore-anniversary')).toBe(false) // Capability match never grants an owner route.
   const [merged] = mergeModelChoices([own],[{ ...own, capabilityIssuesByScene:undefined, arko:model.route, availabilityByScene:{arko:{available:true}} }])
   expect(modelAvailable(merged!,'arko')).toBe(false) // A stale business list cannot erase the account restriction.
   const official = value.models.find(item=>item.origin==='official' && item.arko)!

@@ -217,6 +217,9 @@ export class MiniAppBridgeClient {
               method === 'mp.data.arrangement.update' ||
               method === 'mp.data.arrangement.transition' ||
               method === 'mp.data.record.create' ||
+              method === 'mp.data.event.rule.confirm' ||
+              method === 'mp.data.event.rule.delete' ||
+              method === 'mp.data.event.process.recalibrate' ||
               method === 'mp.room.inviteToChat' ||
               method === 'mp.room.shareCurrentRoom' ||
               method === 'mp.room.createOpenRoom'

@@ -280,6 +280,13 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosu
   'record:read': { title: '读取快记内容' },
   'record:write': { title: '创建快记内容' },
   'person:read': { title: '读取关联联系人展示名称' },
+  'event:read': { title: '读取生活事件与订阅列表' },
+  'event:write': { title: '管理事件订阅、记录反馈与自定义规则' },
+  'event:manage': {
+    title: '管理事件识别渠道、模型与校准（高敏）',
+    highRisk: true,
+    disclosure: '允许此小程序修改事件识别数据渠道、切换或启停事件分析模型以及触发历史校准（操作可能消耗 AI 额度）。',
+  },
   'notification:send': {
     title: '发送通知',
     disclosure: '允许此小程序向「通知」对话发送提醒和系统推送（默认每日上限 12 条）；你可随时在小程序设置中关闭。',
@@ -337,8 +344,9 @@ export function buildInitialSelectedGrants(
     const existing = grantedByScope.get(p.scope)
     const isNotification = p.scope === 'notification:send'
     const isActivityWrite = p.scope === 'activity:write'
+    const isAllOnlyEventScope = p.scope === 'event:read' || p.scope === 'event:write' || p.scope === 'event:manage'
     const range: 'created_by_app' | 'topics' | 'all' =
-      isNotification || isActivityWrite || p.scope === 'person:read'
+      isNotification || isActivityWrite || p.scope === 'person:read' || isAllOnlyEventScope
         ? 'all'
         : existing !== undefined
           ? (existing.range === 'all'
@@ -1323,7 +1331,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           }
           return {
             scope: p.scope,
-            range: p.scope === 'person:read' || p.scope === 'notification:send' || p.scope === 'activity:write' || selectedRange === 'all' ? 'all' : 'created_by_app',
+            range: p.scope === 'person:read' || p.scope === 'event:read' || p.scope === 'event:write' || p.scope === 'event:manage' || p.scope === 'notification:send' || p.scope === 'activity:write' || selectedRange === 'all' ? 'all' : 'created_by_app',
           }
         })
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
@@ -1547,7 +1555,10 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
-                const state = selectedGrants[perm.scope] ?? { enabled: true, range: 'created_by_app' as const }
+                const state = selectedGrants[perm.scope] ?? {
+                  enabled: true,
+                  range: perm.scope === 'person:read' || perm.scope === 'event:read' || perm.scope === 'event:write' || perm.scope === 'event:manage' || perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
+                }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
                 return (
                   <div key={perm.scope} style={styles.consentCard}>
@@ -1560,6 +1571,9 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                     </div>
                     {perm.reason && (
                       <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
+                    )}
+                    {info.disclosure && (
+                      <div style={{ fontSize: 11, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                     )}
                     {supportsRangeChoice && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
@@ -1604,7 +1618,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const state = selectedGrants[perm.scope] ?? {
                   enabled: existingGrant !== undefined || (perm.scope === 'activity:write' && isActivityWriteDefaultEnabled(activeSession)),
-                  range: perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
+                  range: perm.scope === 'person:read' || perm.scope === 'event:read' || perm.scope === 'event:write' || perm.scope === 'event:manage' || perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
                 }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
                 return (
@@ -1631,7 +1645,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                       <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
                     )}
                     {info.disclosure && (
-                      <div style={{ fontSize: 11, color: arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
+                      <div style={{ fontSize: 11, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                     )}
                     {supportsRangeChoice && state.enabled && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
@@ -1830,7 +1844,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                     return (
                       <div key={perm.scope} style={styles.consentCard}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: arkmeTheme.text }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.text }}>
                             <input
                               type="checkbox"
                               data-miniapp-settings-scope={perm.scope}
@@ -1848,7 +1862,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                           <div style={{ fontSize: 12, color: arkmeTheme.secondary, paddingLeft: 22 }}>{perm.reason}</div>
                         )}
                         {info.disclosure && (
-                          <div style={{ fontSize: 11, color: arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
+                          <div style={{ fontSize: 11, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                         )}
                       </div>
                     )

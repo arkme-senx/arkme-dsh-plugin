@@ -62,7 +62,7 @@ function fixture(){
   return {service,state,writes,calls,recording,records,privacy,sources,switchAccount:()=>{user=22;epochCallback()}}
 }
 describe('Explore domain migration',()=>{
-  it.each<ExploreModule>(['profile','relations','events','goals','anniversaries'])('loads actual-shaped %s contracts and opens its detail without leaking owner refs',async module=>{
+  it.each<ExploreModule>(['profile','relations','goals','anniversaries'])('loads actual-shaped %s contracts and opens its detail without leaking owner refs',async module=>{
     const f=fixture(),page=await f.service.page({module})
     expect(page.items.length).toBeGreaterThan(0)
     expect(JSON.stringify(page)).not.toMatch(/private-person|private-fact|private-goal|private-run|private-anniversary|private-record/)
@@ -125,12 +125,11 @@ describe('Explore domain migration',()=>{
     await expect(f.service.enrich([page.items[0]!.ref])).rejects.toThrow()
     expect(f.sources.privateRemarksByUserIds).not.toHaveBeenCalled()
   })
-  it('reclassifies using the owner catalog, including categories without loaded occurrences',async()=>{
-    const f=fixture(),page=await f.service.page({module:'events'}),detail=await f.service.detail(page.items[0]!.ref)
-    expect(detail.reclassifyTargets?.map(x=>x.label)).toEqual(['运动'])
-    await f.service.mutate({ref:page.items[0]!.ref,action:'reclassify',targetRef:detail.reclassifyTargets![0]!.ref})
-    expect(f.writes.at(-1)?.body).toEqual({event_record_id:'private-event-record',source_event_id:'study',target_event_id:'exercise'})
-    await expect(f.service.mutate({ref:page.items[0]!.ref,action:'reclassify',targetRef:page.items[0]!.ref})).rejects.toThrow()
+  it('rejects retired explore events module reads and settings requests',async()=>{
+    const f=fixture()
+    await expect(f.service.page({module:'events' as ExploreModule})).rejects.toMatchObject({code:'explore-unavailable'})
+    await expect(f.service.settings('events')).rejects.toMatchObject({code:'explore-unavailable'})
+    expect(f.calls).toHaveLength(0)
   })
   it('keeps paused processing distinct from active processing',()=>{
     expect(profileProgress({processing:{phase:'paused',processed_units:5,total_units:10,planning_complete:true}})).toMatchObject({active:false,label:'整理已暂停',completed:5,total:10})
@@ -188,8 +187,8 @@ describe('Explore domain migration',()=>{
     expect(a.models).toEqual([])
     expect(a.sources.map(x=>x.key)).toEqual(['personal_record','native_chat'])
     expect(f.calls.some(x=>x.path.includes('/model/'))).toBe(false)
-    const eventModels=await f.service.settings('events')
-    await expect(f.service.saveSettings({ref:a.ref,modelRef:eventModels.models[0]!.ref})).rejects.toThrow()
+    const goalModels=await f.service.settings('goals')
+    await expect(f.service.saveSettings({ref:a.ref,modelRef:goalModels.models[0]!.ref})).rejects.toThrow()
     await expect(f.service.saveSettings({ref:a.ref,sources:['wechat_import']})).rejects.toThrow()
     await expect(f.service.saveSettings({ref:a.ref,sources:['unknown']})).rejects.toThrow()
     await f.service.saveSettings({ref:a.ref,sources:['personal_record','native_chat']})
@@ -202,10 +201,10 @@ describe('Explore model selection',()=>{
     const f=fixture(),directory=await f.service.modelDirectory('prod:11')
     expect(directory.models).toHaveLength(2);expect(directory.failures).toEqual([])
     expect(directory.models.every(model=>!model.explore&&!!model.exploreRouteKey)).toBe(true)
-    expect(f.calls.filter(call=>call.path.endsWith('/model/list')||call.path.endsWith('/event-model/list')||call.path.endsWith('/model-panel/get'))).toHaveLength(4)
+    expect(f.calls.filter(call=>call.path.endsWith('/model/list')||call.path.endsWith('/model-panel/get'))).toHaveLength(3)
     expect(f.writes).toHaveLength(0)
   })
-  it.each(['profile','events','goals','anniversaries'] as const)('reads %s choices without starting analysis and retains stable identities across refreshes',async module=>{
+  it.each(['profile','goals','anniversaries'] as const)('reads %s choices without starting analysis and retains stable identities across refreshes',async module=>{
     const f=fixture(),a=await f.service.settings(module,undefined,{part:'models',expectedAccountScope:'prod:11'})
     const b=await f.service.settings(module,undefined,{part:'models'})
     expect(a.accountScope).toBe('prod:11');expect(a.models.map(x=>x.key)).toEqual(b.models.map(x=>x.key))
@@ -214,7 +213,7 @@ describe('Explore model selection',()=>{
     expect(f.calls.some(x=>x.path.endsWith('/experience/home'))).toBe(false)
   })
   it.each([
-    ['profile','/api/v1/personal-profile/v3/model/activate'],['events','/api/v1/event-model/activate'],
+    ['profile','/api/v1/personal-profile/v3/model/activate'],
     ['goals','/api/v1/insight/goal/model/activate'],['anniversaries','/api/v1/insight/anniversary/model/activate'],
   ] as const)('activates %s through its existing owner and confirms the effective selection',async(module,path)=>{
     const f=fixture(),settings=await f.service.settings(module,undefined,{part:'models'})
@@ -229,22 +228,22 @@ describe('Explore model selection',()=>{
     expect(f.writes).toEqual([])
   })
   it('rejects stale choices and cross-account settings before any model write',async()=>{
-    const f=fixture(),settings=await f.service.settings('events',undefined,{part:'models'})
+    const f=fixture(),settings=await f.service.settings('goals',undefined,{part:'models'})
     f.state.removeModelB=true
     await expect(f.service.saveSettings({ref:settings.ref,modelRef:settings.models[1]!.ref})).rejects.toThrow()
     f.switchAccount()
     await expect(f.service.saveSettings({ref:settings.ref,modelRef:settings.models[0]!.ref})).rejects.toThrow()
-    await expect(f.service.settings('events',undefined,{part:'models',expectedAccountScope:'prod:11'})).rejects.toThrow()
+    await expect(f.service.settings('goals',undefined,{part:'models',expectedAccountScope:'prod:11'})).rejects.toThrow()
     expect(f.writes).toEqual([])
   })
   it('does not report a model as applied when the owner still returns the previous selection',async()=>{
-    const f=fixture(),settings=await f.service.settings('events',undefined,{part:'models'});f.state.ignoreModelWrite=true
+    const f=fixture(),settings=await f.service.settings('goals',undefined,{part:'models'});f.state.ignoreModelWrite=true
     await expect(f.service.saveSettings({ref:settings.ref,modelRef:settings.models[1]!.ref})).rejects.toThrow('暂时无法确认生效状态')
     expect(f.writes).toHaveLength(1)
   })
-  it.each(['profile','events'] as const)('retains %s choices while disabled but does not bypass automatic AI authorization on activation',async module=>{
+  it('retains profile choices while disabled but does not bypass automatic AI authorization on activation',async()=>{
     const f=fixture();f.state.analysisEnabled=false
-    const settings=await f.service.settings(module,undefined,{part:'models'})
+    const settings=await f.service.settings('profile',undefined,{part:'models'})
     expect(settings.models).toHaveLength(2)
     await expect(f.service.saveSettings({ref:settings.ref,modelRef:settings.models[1]!.ref})).rejects.toThrow('自动使用额度')
     expect(f.writes).toEqual([])

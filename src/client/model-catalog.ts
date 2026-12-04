@@ -3,7 +3,7 @@ import { sceneReference, type ModelChoice, type ModelScene } from '../model-dire
 export type CatalogScene = 'all' | 'dsh' | 'arko' | 'recording' | 'analysis'
 export const catalogScenes = [['all', '全部'], ['dsh', 'DSH 对话'], ['arko', 'Arko 对话'], ['recording', '录音'], ['analysis', '识别与分析']] as const
 const sceneLabels: Record<ModelScene, string> = { dsh: 'DSH 对话', arko: 'Arko 对话', 'recording-summary': '录音总结', 'recording-timeline': '录音时间轴',
-  'explore-profile': '个人档案', 'explore-event': '事件整理', 'explore-goal': '目标分析', 'explore-anniversary': '纪念日分析', arrangement: '安排识别', dayReview: '日历日回顾' }
+  'explore-profile': '个人档案', 'explore-goal': '目标分析', 'explore-anniversary': '纪念日分析', arrangement: '安排识别', dayReview: '日历日回顾' }
 export const catalogSceneLabel = (scene: ModelScene): string => sceneLabels[scene]
 export function catalogModelScenes(model: ModelChoice): ModelScene[] {
   return (Object.keys(sceneLabels) as ModelScene[]).filter(scene => model.availabilityByScene?.[scene] !== undefined
