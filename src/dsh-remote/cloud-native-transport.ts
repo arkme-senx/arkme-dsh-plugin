@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/dsh-cloud-images.md
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
@@ -102,6 +103,17 @@ export class DshCloudNativeTransport {
       cursor = value.next_cursor
     }
     throw new DshRemoteError('REMOTE_INVALID_RESPONSE', '云端会话目录分页未完成')
+  }
+
+  async imageHistoryPage(runtime: string, session: string, signal: AbortSignal, before?: number): Promise<NativeHistoryPage & { complete: boolean }> {
+    const row = await this.metadata(runtime, session, signal)
+    const revision = cacheRevision(row)
+    const result = await this.history(runtime, session, signal, undefined, before,
+      row.history_storage_version === 'oss_turn_v1', row.native_history_format === 4 ? 4 : undefined)
+    if (revision && cacheRevision(await this.metadata(runtime, session, signal)) !== revision) {
+      throw new DshRemoteError('REMOTE_PROJECTION_CONFLICT', '历史版本发生变化，请重新打开会话', true)
+    }
+    return { ...result.page, complete: result.complete }
   }
 
   private async history(runtime: string, session: string, signal: AbortSignal, through?: number, before?: number, turnObjects = false, formatVersion?: number): Promise<{ page: NativeHistoryPage; complete: boolean; header?: Record<string, unknown> }> {

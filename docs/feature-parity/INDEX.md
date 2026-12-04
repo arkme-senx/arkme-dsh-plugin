@@ -6,7 +6,7 @@
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
-| **DSH 会话图片云端存储与补传** | 开发验证中 | v1 | [dsh-cloud-images.md](dsh-cloud-images.md) | `src/dsh-remote/cloud-images.ts`、`src/dsh-remote/account-sessions.ts` | 2026-12-04 |
+| **DSH 会话图片云端存储与补传** | 开发验证中 | v1 | [dsh-cloud-images.md](dsh-cloud-images.md) | `src/dsh-remote/cloud-images.ts`、`src/dsh-remote/account-sessions.ts`、`src/dsh-remote/cloud-native-transport.ts` | 2026-12-04 |
 | 桌面语言、时区与录音上传目录持久保存 | 本地设置实测通过，原生目录定位待实测 | v1 | [desktop-preferences-and-upload-directory.md](./desktop-preferences-and-upload-directory.md) | 通用设置 owner、preload、原生录音 picker | 2026-12-03 10:26 |
 | 录音导入时间（取消当前时间上限） | 自测通过，待合入 dev | v1 | [recording-import-time.md](./recording-import-time.md) | `ArkmeRecordingImportDialog.tsx`, `recording-service.ts`, `recording-directory-import.ts`, `recording-tool-import.ts`, `sdk/index.ts`, `local-recorder/owner.ts` | 2026-12-03 06:22 |
 | 全局唯一实体中枢与消息详情页行内虚线（Canonical Entity Hub Phase 3.1） | 🟠 自测与三轮交叉评审通过，待合入 `dev`（`feat/c20261201-entity-p3-inline-highlights`） | v1 | [canonical-entity-hub.md](./canonical-entity-hub.md) | `src/explore-contract.ts`, `src/services/explore-service.ts`, `src/client/entity-highlight-matcher.ts`, `src/client/ArkmeRichText.tsx`, `src/client/RecordEntityPopover.tsx`, `src/client/ArkmeNoteDetails.tsx`, `src/client/explore/ExploreSurface.tsx` | 2026-12-01 22:21 |

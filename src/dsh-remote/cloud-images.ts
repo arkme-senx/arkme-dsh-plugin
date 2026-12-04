@@ -53,7 +53,7 @@ export function imageReferences(value: unknown): ImageCandidate[] {
     const row = record(item)
     const event = row.event ? record(row.event) : row
     const data = record(event.data)
-    const kind = String(event.type ?? event.kind ?? '')
+    const kind = String(event.type ?? '')
     switch (kind) {
       case 'user/message':
       case 'assistant/message':
@@ -65,20 +65,7 @@ export function imageReferences(value: unknown): ImageCandidate[] {
       case 'agent/inbox/spliced':
         for (const message of Array.isArray(data.inserted) ? data.inserted : []) collect(record(message).content, event.seq)
         break
-      case 'user':
-        collect(data.content, event.anchor_seq)
-        break
-      case 'assistant':
-        collect(record(data.message).content ?? data.blocks, event.anchor_seq)
-        break
-      case 'steering':
-        collect(data.content ?? record(data.message).content, event.anchor_seq)
-        break
-      case 'tool': {
-        const result = record(data.result)
-        collect(result.content ?? record(result.message).content, event.source_seq_end)
-        break
-      }
+
     }
   }
   return [...found.values()]
@@ -151,7 +138,7 @@ export class DshCloudImageSync {
     persistence?: DshRemoteSessionPersistenceLike
     canonicalRuntime?: (session: string) => string | undefined
     ownership: DshRemoteSessionOwnership
-    directory: Pick<DshAccountSessions, 'read'> & Partial<Pick<DshAccountSessions, 'list'>>
+    directory: Pick<DshAccountSessions, 'readImageHistory'> & Partial<Pick<DshAccountSessions, 'list'>>
     readCurrentImage?: (image: ImageAttachmentRef, signal: AbortSignal) => Promise<StoredImageAttachment> | undefined
     discoverRetired?: (runtime: string, session: string, signal: AbortSignal) => Promise<boolean>
     onError?: (error: unknown) => void
@@ -257,8 +244,16 @@ export class DshCloudImageSync {
         // Reuse the same account-scoped, read-only journal discovery as opening
         // a historical conversation. Finding a source grants no writer claim.
         if (await discoverRetired(source.runtime, source.session, signal)) {
-          const more = await this.scanCloudSource(owner, source, signal)
-          if (more) this.sharedPage.items.unshift(item)
+          const persistence = this.options.persistence
+          if (persistence) {
+            const page = await persistence.readFrom(source.session, 0, signal)
+            signal.throwIfAborted()
+            if (page.meta.id !== source.session) throw new Error('DSH 本地会话标识不匹配')
+            this.enqueue(owner.account, source, imageReferences(page.events))
+            this.advance(owner.account, source, 'complete', null)
+          } else if (await this.scanCloudSource(owner, source, signal)) {
+            this.sharedPage.items.unshift(item)
+          }
         } else {
           this.advance(owner.account, source, String(Date.now() + 15 * 60_000), null)
         }
@@ -274,14 +269,14 @@ export class DshCloudImageSync {
 
   private async scanCloudSource(owner: Owner, source: Source, signal: AbortSignal): Promise<boolean> {
     const previous = this.checkpoint(owner.account, source)
-    const page = await this.options.directory.read({
-      runtimeRef: source.runtime, sessionRef: source.session, source: 'cloud',
-      ...(previous?.cursor ? { cursor: JSON.parse(previous.cursor) } : {}),
-    }, signal)
+    const before = previous?.cursor ? Number(previous.cursor) : undefined
+    const page = await this.options.directory.readImageHistory(source.runtime, source.session, before, signal)
     signal.throwIfAborted()
-    this.enqueue(owner.account, source, imageReferences(page.nodes))
-    if (page.nextCursor !== undefined) {
-      this.advance(owner.account, source, 'scanning', JSON.stringify(page.nextCursor))
+    this.enqueue(owner.account, source, imageReferences(page.records))
+    if (page.hasMore) {
+      const next = page.records[0]?.event.seq
+      if (next === undefined || before !== undefined && next >= before) throw new Error('DSH 历史未推进')
+      this.advance(owner.account, source, 'scanning', String(next))
       return true
     }
     this.advance(owner.account, source, page.complete ? 'complete' : String(Date.now() + 60_000), null)
@@ -385,9 +380,7 @@ export class DshCloudImageSync {
             redirect: 'error', signal,
           })
           if (!upload.ok && upload.status !== 409 && upload.status !== 412) throw new Error(`DSH 图片上传返回 HTTP ${upload.status}`)
-          const confirmed = await this.options.request.post(`${prefix}/commit`, {
-            ...request, ...(typeof grant.reference_proof === 'string' ? { reference_proof: grant.reference_proof } : {}),
-          }, signal)
+          const confirmed = await this.options.request.post(`${prefix}/commit`, request, signal)
           if (confirmed.ready !== true) throw new Error('DSH 图片上传尚未确认')
         }
       }
@@ -396,6 +389,12 @@ export class DshCloudImageSync {
         .run(owner.account, row.runtime_ref, row.session_ref, row.attachment_id)
     } catch (error) {
       if (signal.aborted) throw error
+      const pendingReference = error instanceof Error && 'code' in error && error.code === 'REMOTE_IMAGE_REFERENCE_PENDING'
+      if (pendingReference) {
+        this.db.prepare('UPDATE image_jobs SET retry_at=?,last_error_code=? WHERE id=?')
+          .run(Date.now() + 10_000, 'HISTORY_INDEX_PENDING', row.id)
+        return
+      }
       const delay = Math.min(30 * 60_000, 5_000 * 2 ** Math.min(row.attempts, 10))
       const sourceMissing = missingAttachment(error)
       this.db.prepare('UPDATE image_jobs SET attempts=attempts+1,retry_at=?,last_error_code=? WHERE id=?')
