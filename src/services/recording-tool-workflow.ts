@@ -1,9 +1,10 @@
+import { recordingTimeZone } from '../recording-import-time.js'
 import type { RecordingToolBatchPlanner } from '../recording-tool-batch.js'
 import { ArkmePluginError, type ServiceRuntime } from './service.js'
 import type { RecordingWorkflowService } from './recording-workflow-service.js'
 
 export function recordingToolBatchPlanner(runtime: ServiceRuntime, workflow: RecordingWorkflowService): RecordingToolBatchPlanner {
-  return async (userId, candidates, signal) => {
+  return async (userId, candidates, signal, timeZone = 'UTC') => {
     const current = async () => {
       signal?.throwIfAborted()
       const session = await runtime.requireSession()
@@ -17,7 +18,7 @@ export function recordingToolBatchPlanner(runtime: ServiceRuntime, workflow: Rec
     if (!runtime.stateStore.planRecordingToolBatch) throw new Error('录音批次本机保存不可用，请重试')
     const members = await runtime.stateStore.planRecordingToolBatch(
       `${runtime.config.environment}:${userId}`, capability.supported ? candidates : candidates.map(row => ({ ...row, isNew: false })),
-      Intl.DateTimeFormat().resolvedOptions().timeZone, signal,
+      recordingTimeZone(timeZone), signal,
     )
     await current()
     if (!capability.supported && candidates.some(row => row.isNew && members[row.key])) {

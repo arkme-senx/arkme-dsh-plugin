@@ -1999,7 +1999,7 @@ describe('RecordingService', () => {
       viewerUserId: 42, sessionId: 'session-owner',
     })
     expect(gateway.updateOwnerSessionStart).toHaveBeenCalledWith({
-      viewerUserId: 42, sessionId: 'session-owner', startAtMillis: startAtMillis + 2_000,
+      viewerUserId: 42, sessionId: 'session-owner', startAtMillis: startAtMillis + 2_000, timeZone: 'UTC',
     })
     expect((await store.getRecordingImportJob(42, 'accepted-owner'))?.startAtMillis).toBe(startAtMillis)
 
@@ -2051,7 +2051,7 @@ describe('RecordingService', () => {
       viewerUserId: 42, sessionId: 'session-current-duration',
     })
     expect(gateway.updateOwnerSessionStart).toHaveBeenCalledWith({
-      viewerUserId: 42, sessionId: 'session-current-duration', startAtMillis: now + 16 * 60 * 60 * 1000,
+      viewerUserId: 42, sessionId: 'session-current-duration', startAtMillis: now + 16 * 60 * 60 * 1000, timeZone: 'UTC',
     })
   })
 

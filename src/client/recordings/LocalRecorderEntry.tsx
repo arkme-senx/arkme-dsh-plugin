@@ -1,4 +1,6 @@
-import { formatArkmeDateTime, formatArkmeTime } from '../display-time-zone.js'
+import { RecordingUtcOffsetChoice } from './RecordingUtcOffsetChoice.js'
+import { recordingBatchOffset } from '../../recording-time.js'
+import { formatArkmeDateTime, formatArkmeTime, useArkmeEffectiveTimeZone } from '../display-time-zone.js'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { callArkme } from '../api.js'
 import { arkmeTheme } from '../arkme-theme.js'
@@ -12,7 +14,7 @@ const button: CSSProperties = { padding: '7px 12px', borderRadius: 8, border: `1
 const bytes = (value: number) => value < 1000000 ? `${(value / 1000).toFixed(1)} KB` : `${(value / 1000000).toFixed(1)} MB`
 const duration = (millis: number) => `${Math.floor(millis / 3600000).toString().padStart(2, '0')}:${Math.floor(millis / 60000 % 60).toString().padStart(2, '0')}:${Math.floor(millis / 1000 % 60).toString().padStart(2, '0')}`
 const elapsed = (millis: number) => millis < 1000 ? tr('不足 1 秒') : `${Math.floor(millis / 1000)} ${tr('秒')}`
-const localDate = (stamp: number | null) => stamp === null ? '' : new Date(stamp - new Date(stamp).getTimezoneOffset() * 60000).toISOString().slice(0, 23)
+const localDate = (stamp: number | null, zone: string) => stamp === null ? '' : new Date(stamp + recordingBatchOffset(stamp, zone)).toISOString().slice(0, 23)
 const date = (stamp: number | null, full = false) => stamp === null ? tr('时间待核对') : formatArkmeDateTime(stamp, undefined, { year: 'numeric', month: full ? 'long' : '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 const voltage = (value: number | null | undefined) => value == null ? tr('未知') : `${(value / 1000).toFixed(3)} V`
 const firmware = (value: number | null | undefined) => value == null ? tr('未知') : `V${(value >>> 16) & 255}.${value >>> 8 & 255}.${value & 255}`
@@ -32,6 +34,9 @@ export function LocalRecorderEntry({ style, accountKey, mediaPath, onShowImports
     {open && <LocalRecorderPanel key={accountKey} mediaPath={mediaPath} onClose={() => setOpen(false)} onShowImports={onShowImports} />}</>
 }
 export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { mediaPath: string; onClose(): void; onShowImports(): void }) {
+  const displayTimeZone = useArkmeEffectiveTimeZone()
+  const [editZone, setEditZone] = useState(displayTimeZone)
+  const [offsetMinutes, setOffsetMinutes] = useState<number>()
   const [snapshot, setSnapshot] = useState<LocalRecorderSnapshot>()
   const [deviceId, setDeviceId] = useState(''), [recordingId, setRecordingId] = useState('')
   const [pending, setPending] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
@@ -43,7 +48,7 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
   const device = snapshot?.devices.find(row => row.id === deviceId) ?? snapshot?.devices[0]
   const recording = device?.recordings.find(row => row.id === recordingId)
   selected.current = recording?.id ?? ''
-  const startAtMillis = parseArkmeLocalDateTime(startAt)
+  const startAtMillis = parseArkmeLocalDateTime(startAt, editZone, offsetMinutes)
   const syncing = device?.job?.state === 'syncing', transfer = device?.job?.transfer
   const progress = transfer?.totalBlocks ? Math.max(0, Math.min(1, transfer.scannedBlocks / transfer.totalBlocks)) : null
   const mediaUrl = (ref: string, download = false) => `${mediaPath.replace(/\/media$/, '')}/recording/local-audio?ref=${encodeURIComponent(ref)}${download ? '&download=1' : ''}`
@@ -79,8 +84,8 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
     return () => { controller.abort(); clearTimeout(timer); clearInterval(clock); window.removeEventListener('keydown', escape); window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', stopDrag); if (previousFocus?.isConnected) previousFocus.focus() }
   }, [])
   useEffect(() => { if (!recordingId && device?.recordings[0]) setRecordingId(device.recordings[0].id) }, [device?.id, device?.recordings, recordingId])
-  useEffect(() => { startDirty.current = false; setPrepared(undefined); setStartAt(localDate(recording?.startAtMillis ?? null)); setOwnership('self'); setNotice(''); setImportOpen(false); setPosition(0); setPlaying(false) }, [recording?.id])
-  useEffect(() => { if (!startDirty.current) setStartAt(localDate(recording?.startAtMillis ?? null)) }, [recording?.id, recording?.startAtMillis])
+  useEffect(() => { startDirty.current = false; setPrepared(undefined); setEditZone(displayTimeZone); setOffsetMinutes(recording?.startAtMillis == null ? undefined : recordingBatchOffset(recording.startAtMillis, displayTimeZone) / 60_000); setStartAt(localDate(recording?.startAtMillis ?? null, displayTimeZone)); setOwnership('self'); setNotice(''); setImportOpen(false); setPosition(0); setPlaying(false) }, [recording?.id])
+  useEffect(() => { if (!startDirty.current) { setEditZone(displayTimeZone); setOffsetMinutes(recording?.startAtMillis == null ? undefined : recordingBatchOffset(recording.startAtMillis, displayTimeZone) / 60_000); setStartAt(localDate(recording?.startAtMillis ?? null, displayTimeZone)) } }, [recording?.id, recording?.startAtMillis, displayTimeZone])
   const action = async (name: string, run: () => Promise<void>) => {
     if (pending) return
     setPending(name); setError(''); setNotice('')
@@ -185,11 +190,11 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
                 <button type="button" className="arkme-rec-button" disabled={Boolean(pending) || !recording.complete} onClick={() => setImportOpen(open => !open)}>{tr('导入即我')}</button></div>
               {!recording.complete && <p className="arkme-rec-hint">{tr('这条录音尚未结束或未同步完整，可先播放、另存为，完成同步后再导入。')}</p>}
               {importOpen && <div className="arkme-rec-import" role="group" aria-label={tr('确认导入即我')}><div className="arkme-rec-import-field"><span>{tr('录音开始时间')}</span><ArkmeLocalDateTimeInput label={tr('录音开始时间')} value={startAt} milliseconds
-                onValueChange={next => { startDirty.current = true; setStartAt(next) }} /></div>
+                onValueChange={next => { startDirty.current = true; setStartAt(next); setOffsetMinutes(undefined) }} /><span>{editZone}</span><RecordingUtcOffsetChoice value={startAt} timeZone={editZone} offsetMinutes={offsetMinutes} label={tr('请选择 UTC 偏移')} onChange={setOffsetMinutes} /></div>
                 <label>{tr('录音归属')}<select value={ownership} onChange={event => setOwnership(event.target.value as 'self' | 'other')}><option value="self">{tr('自己')}</option><option value="other">{tr('他人')}</option></select></label>
                 <p>{tr('确认时间与归属后，音频将进入当前即我账号的导入队列。')}</p>
                 <button type="button" className="arkme-rec-button arkme-rec-primary" disabled={Boolean(pending) || !Number.isFinite(startAtMillis) || !recording.complete} onClick={() => { void action('import', async () => {
-                  await callArkme<PublicRecordingImportJob>('recorders.local.import', { deviceId: device!.id, recordingId: recording.id, startAtMillis, ownership }, lifetime.current?.signal)
+                  await callArkme<PublicRecordingImportJob>('recorders.local.import', { deviceId: device!.id, recordingId: recording.id, startAtMillis, ownership, timeZone: editZone }, lifetime.current?.signal)
                   if (!lifetime.current?.signal.aborted) { setNotice('已加入即我录音导入队列'); setImportOpen(false) }
                 }) }}>{tr(pending === 'import' ? '正在导入…' : '确认导入')}</button></div>}
             </div></section>

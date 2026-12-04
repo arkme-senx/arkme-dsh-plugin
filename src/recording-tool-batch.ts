@@ -13,7 +13,7 @@ export interface RecordingToolBatchPlan {
   supported: boolean
   members: Record<string, RecordingToolBatchMember>
 }
-export type RecordingToolBatchPlanner = (userId: number, candidates: Array<{ key: string; isNew: boolean; strategy?: RecordingStrategy }>, signal?: AbortSignal) => Promise<RecordingToolBatchPlan>
+export type RecordingToolBatchPlanner = (userId: number, candidates: Array<{ key: string; isNew: boolean; strategy?: RecordingStrategy }>, signal?: AbortSignal, timeZone?: string) => Promise<RecordingToolBatchPlan>
 
 export function recordingToolMemberKey(identity: unknown): string {
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex')

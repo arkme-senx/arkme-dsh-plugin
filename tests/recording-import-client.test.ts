@@ -47,12 +47,12 @@ describe('recording import client gateway', () => {
 
   it('uses the selected day as fallback, parses desktop filename timestamps without imposing a current-time limit', () => {
     const selectedDay = new Date(2026, 7, 28).getTime()
-    expect(recordingImportStartFromFileName('会议_20260828_091234.m4a', selectedDay))
+    expect(recordingImportStartFromFileName('会议_20260828_091234.m4a', selectedDay, 'UTC'))
       .toBe(new Date(2026, 7, 28, 9, 12, 34).getTime())
     expect(recordingImportStartFromFileName('普通会议.m4a', selectedDay))
       .toBe(selectedDay)
     expect(recordingImportStartFromFileName('会议_20261339_256199.m4a', selectedDay))
-      .toBe(selectedDay)
+      .toBeNaN()
     expect(recordingImportStartTimeError(Date.now() + 16 * 60 * 60 * 1000)).toBe('')
     expect(recordingImportStartTimeError(0)).toBe('')
     expect(recordingImportStartTimeError(-1)).toBe('仅支持1970年及以后的日期')

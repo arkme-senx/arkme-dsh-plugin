@@ -1,3 +1,4 @@
+import { recordingTimeZone } from '../../../recording-import-time.js'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { PreparedRecordingDirectory, RecordingDirectoryInput, RecordingDirectoryResult } from '../../../recording-directory-import.js'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
@@ -20,7 +21,7 @@ function directoryInput(value: unknown): RecordingDirectoryInput {
     const row = value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
     if (typeof row.relative_path !== 'string' || row.relative_path.trim() === '' || paths.has(row.relative_path)
       || typeof row.start_at_millis !== 'number' || !Number.isSafeInteger(row.start_at_millis)
-      || row.start_at_millis < 0 || row.start_at_millis > Date.now()) {
+      || row.start_at_millis < 0) {
       throw new TypeError('逐文件录音时间需要唯一相对路径和有效的真实录音开始时间')
     }
     paths.add(row.relative_path)
@@ -28,6 +29,8 @@ function directoryInput(value: unknown): RecordingDirectoryInput {
   })
   startTimes?.sort((left, right) => left.relativePath < right.relativePath ? -1 : left.relativePath > right.relativePath ? 1 : 0)
   return {
+    ...(args.source_time_zone === undefined ? {} : { sourceTimeZone: recordingTimeZone(String(args.source_time_zone)) }),
+    ...(args.archive_time_zone === undefined ? {} : { archiveTimeZone: recordingTimeZone(String(args.archive_time_zone)) }),
     directoryPath: args.directory_path, recursive: args.recursive ?? true, ownership: args.ownership ?? 'self',
     ...(startTimes === undefined || startTimes.length === 0 ? {} : { startTimes }),
   }
@@ -40,7 +43,7 @@ function directoryConfirmationRequest(value: unknown): { arguments: RecordingDir
 
 function directoryPreviewResult(prepared: PreparedRecordingDirectory): string {
   return taggedJSON('Arkme 目录录音预检结果', {
-    total: prepared.scan.files.length, skipped: prepared.scan.skipped,
+    total: prepared.scan.files.length, skipped: prepared.scan.skipped, source_time_zone: prepared.sourceTimeZone, archive_time_zone: prepared.archiveTimeZone,
     items: prepared.preview.map(item => ({ relative_path: item.relativePath, outcome: item.outcome })),
   })
 }
@@ -99,6 +102,8 @@ export const recordingImportFolderToolModule = defineArkmeCoreToolModule({
     parameters: {
       action: { type: 'string', enum: ['prepare', 'upload'], required: true, description: 'Use prepare for read-only preflight or refresh; use upload after the human confirms the returned scope.' },
       directory_path: { type: 'string', required: true, description: 'Exact local absolute or ~/ recording directory selected by the human.' },
+      source_time_zone: { type: 'string', description: 'Explicit IANA timezone of filename clock times, e.g. Asia/Shanghai. Ask the human if unknown; never infer from this computer. Missing/ambiguous clock times require start_times as UTC milliseconds.' },
+      archive_time_zone: { type: 'string', description: 'IANA timezone for daily archive/workflow; defaults to source_time_zone, or UTC for explicit instants.' },
       recursive: { type: 'boolean', description: 'Include subdirectories; defaults to true.' },
       ownership: { type: 'string', enum: ['self', 'other'], description: 'Recording ownership; defaults to self.' },
       start_times: {

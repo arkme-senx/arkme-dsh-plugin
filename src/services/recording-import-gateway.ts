@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time-zone.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { recordingTimeZone } from '../recording-import-time.js'
 import { parseRecordingDelivery } from '../recording-delivery.js'
 import { abortRecordingFileUpload, uploadRecordingFile } from './recording-file-upload.js'
 import { assertRecordingImportBatchActive } from '../recording-import-contract.js'
@@ -451,6 +453,7 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
     viewerUserId: number
     sessionId: string
     startAtMillis: number
+    timeZone?: string
     signal?: AbortSignal
   }): Promise<void> {
     await this.authenticatedOwnerPost(
@@ -459,7 +462,7 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
       {
         session_id: input.sessionId.trim(),
         start_at: Math.trunc(input.startAtMillis),
-        tz_offset: -new Date(input.startAtMillis).getTimezoneOffset() * 60_000,
+        tz_offset: recordingBatchOffset(input.startAtMillis, recordingTimeZone(input.timeZone ?? 'UTC')),
       },
       input.signal,
       { lane: 'write', bypassCache: true },
@@ -512,7 +515,10 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
     if (existingNames.length > 0) {
       throw new RecordingImportContractError('recording-import-duplicate', '已存在同名录音，请更名后重试')
     }
-    const timezoneOffsetMillis = job.batch ? recordingBatchOffset(job.startAtMillis, job.batch.timeZone) : -new Date(job.startAtMillis).getTimezoneOffset() * 60_000
+    // Old uncreated file jobs have no trustworthy archival timezone: never guess from this machine.
+    const archiveZone = job.timeZone ?? job.batch?.timeZone
+    if (!archiveZone && job.recordingKind === 3) throw new RecordingImportContractError('recording-import-zone-required', '旧导入任务缺少归档时区，请确认时间与时区后重新提交')
+    const timezoneOffsetMillis = recordingBatchOffset(job.startAtMillis, recordingTimeZone(archiveZone ?? 'UTC'))
     const session = await this.requireJobSession(job)
     // An older Audio accepts unknown JSON fields. Check the alternative recipe
     // before creation so an out-of-order client rollout cannot silently publish

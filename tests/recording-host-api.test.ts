@@ -205,7 +205,7 @@ describe('recording UI-only host operations', () => {
     expect(retryRecordingImport).toHaveBeenCalledWith('opaque', 3, undefined)
     expect(cancelRecordingImport).toHaveBeenCalledWith('opaque', 4)
     expect(recordingImportHistory).toHaveBeenCalledWith({ toMillis: 20, limit: 50, offset: 2 }, undefined)
-    expect(updateRecordingImportSessionStart).toHaveBeenCalledWith('session-opaque', 10, undefined)
+    expect(updateRecordingImportSessionStart).toHaveBeenCalledWith('session-opaque', 10, undefined, undefined)
     expect(updateRecordingImportSessionOwnership).toHaveBeenCalledWith('session-opaque', 'other', undefined)
     expect(deleteRecordingImportSession).toHaveBeenCalledWith('session-opaque', undefined)
   })

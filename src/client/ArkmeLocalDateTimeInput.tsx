@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react'
+import { parseRecordingWallClock } from '../recording-import-time.js'
 import { tr } from './locale.js'
 
 export const arkmeClockPattern = '(?:[01][0-9]|2[0-3]):[0-5][0-9]'
@@ -6,8 +7,8 @@ const secondPattern = `${arkmeClockPattern}(?::[0-5][0-9])?`
 const millisecondPattern = `${arkmeClockPattern}(?::[0-5][0-9](?:[.][0-9]{1,3})?)?`
 const localDateTimePattern = new RegExp(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T${millisecondPattern}$`)
 
-export function parseArkmeLocalDateTime(value: string): number {
-  return localDateTimePattern.test(value) ? new Date(value).getTime() : NaN
+export function parseArkmeLocalDateTime(value: string, timeZone?: string, offsetMinutes?: number): number {
+  return localDateTimePattern.test(value) ? timeZone ? parseRecordingWallClock(value, timeZone, offsetMinutes) : new Date(value).getTime() : NaN
 }
 
 interface ArkmeLocalDateTimeInputProps {

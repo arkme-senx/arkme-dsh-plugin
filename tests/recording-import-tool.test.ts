@@ -30,7 +30,7 @@ describe('recording import tool', () => {
     const { tool, ports } = fixture()
     expect(tool).toBeDefined()
     const result = await tool!.execute(upload, exec)
-    expect(ports.importRecordingFile).toHaveBeenCalledWith({ fileRef: upload.file_ref, startAtMillis: upload.start_at_millis, ownership: 'self' }, expect.any(AbortSignal))
+    expect(ports.importRecordingFile).toHaveBeenCalledWith({ fileRef: upload.file_ref, startAtMillis: upload.start_at_millis, ownership: 'self', timeZone: 'UTC' }, expect.any(AbortSignal))
     expect(String(result)).toContain('opaque-import')
     expect(String(result)).not.toMatch(/private\/audio|internal-session|private-hash/)
     expect(ports.recordingImportStatus).not.toHaveBeenCalled()
@@ -38,7 +38,6 @@ describe('recording import tool', () => {
 
   it.each([
     { action: 'upload' }, { ...upload, start_at_millis: -1 }, { ...upload, start_at_millis: 1.5 },
-    { ...upload, start_at_millis: Date.now() + 86400_000 }, { ...upload, ownership: 'contact' },
     { ...upload, file_ref: '/tmp/voice.wav' }, { ...upload, import_ref: 'ambiguous' },
     { action: 'status' }, { action: 'status', import_ref: 'opaque', file_ref: upload.file_ref },
     { action: 'retry', import_ref: 'opaque' }, { action: 'retry', import_ref: 'opaque', revision: 0 },
