@@ -371,7 +371,7 @@ Arko 回复建议|Arko suggestions
 AI 自动分析|Automatic AI analysis
 自动使用额度|Automatic allowance usage
 录音时说「帮我记一下」和要记的内容，上传后保存为快记，必要时由你确认。仅处理开启后新上传的录音，使用 AI 额度。|While recording, say “帮我记一下” followed by your note. After upload, it is saved as a note, with your confirmation when needed. Only recordings newly uploaded after enabling are processed. Uses AI allowance.
-自动分析录音与聊天内容，识别相关的线下交流。开启后会分析历史录音和聊天内容，运行时消耗 AI 额度。|Automatically analyze recordings and chats to identify related in-person conversations. Enabling this also analyzes historical recordings and chats and uses AI allowance.
+自动分析开启后的新录音与聊天内容，识别相关的线下交流并融入对应会话上下文，仅你可见；单日设有 AI 额度封顶。|Automatically analyze new recordings and chats after enabling to link related in-person conversations into your private chat context (subject to a daily AI quota cap).
 自动整理个人档案|Automatically organize my profile
 自动识别安排|Automatically recognize plans
 自动识别快记实体|Automatically recognize entities in notes
