@@ -50,13 +50,13 @@ it('never uses an account route or a similar official route to join different pu
 it('shows only scene-owned applicability in the read-only catalog and keeps different offering prices apart', () => {
   const one = { id: 'offering-one', origin: 'official' as const, name: '同名模型', channel: '官方', identifier: 'shared',
     dsh: { provider: 'arkme-managed', model: 'shared' }, catalogRevision: '1', offeringRevision: '11',
-    availabilityByScene: { 'recording-summary': { available: true }, 'explore-event': { available: true } },
-    billingByScene: { 'explore-event': 'arkme-points' as const } }
+    availabilityByScene: { 'recording-summary': { available: true }, 'explore-goal': { available: true } },
+    billingByScene: { 'explore-goal': 'arkme-points' as const } }
   const two = { ...one, id: 'offering-two', offeringRevision: '12' }
   expect(officialCatalogModels([one, two])).toHaveLength(2)
-  expect(catalogModelScenes(one)).toEqual(['dsh', 'recording-summary', 'explore-event'])
+  expect(catalogModelScenes(one)).toEqual(['dsh', 'recording-summary', 'explore-goal'])
   expect(filterCatalogModels(officialCatalogModels([one]), 'recording', '')).toHaveLength(1)
   expect(filterCatalogModels(officialCatalogModels([one]), 'analysis', '')).toHaveLength(1)
-  expect(modelSceneBilling(one, 'explore-event')).toBe('arkme-points')
-  expect(modelAvailable(one, 'explore-event')).toBe(false)
+  expect(modelSceneBilling(one, 'explore-goal')).toBe('arkme-points')
+  expect(modelAvailable(one, 'explore-goal')).toBe(false)
 })

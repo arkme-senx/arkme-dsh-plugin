@@ -69,6 +69,9 @@ export type MiniAppPermissionScope =
   | 'quick_note:read'
   | 'quick_note:write'
   | 'person:read'
+  | 'event:read'
+  | 'event:write'
+  | 'event:manage'
   | 'recording:read'
   | 'call:read'
   | 'chat:read'
@@ -124,6 +127,9 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'recording:read',
   'call:read',
   'person:read',
+  'event:read',
+  'event:write',
+  'event:manage',
   'ai:embed',
   'ai:multimodal',
   'ai:media_gen',
