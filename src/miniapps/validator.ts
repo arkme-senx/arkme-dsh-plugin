@@ -432,19 +432,19 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
     if (!conv || typeof conv !== 'object' || Array.isArray(conv)) {
       errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation', message: 'conversation 必须为对象' })
     } else {
+      const supportedKindSet = new Set<string>()
       if (!Array.isArray(conv.supported_kinds) || conv.supported_kinds.length < 1 || conv.supported_kinds.length > 3) {
         errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.supported_kinds', message: 'conversation.supported_kinds 必须声明 1..3 种支持的对话类型（direct/group/quick_note）' })
       } else {
-        const seenKinds = new Set<string>()
         for (let i = 0; i < conv.supported_kinds.length; i++) {
           const rawKind = conv.supported_kinds[i]
           const kind = typeof rawKind === 'string' ? rawKind.trim() : ''
           if (!CONVERSATION_KINDS.has(kind)) {
             errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 仅支持 direct / group / quick_note: ${String(rawKind)}` })
-          } else if (seenKinds.has(kind)) {
+          } else if (supportedKindSet.has(kind)) {
             errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 包含重复项: ${kind}` })
           } else {
-            seenKinds.add(kind)
+            supportedKindSet.add(kind)
           }
         }
       }
@@ -510,6 +510,26 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
               const sk = typeof col.search_kind === 'string' ? col.search_kind.trim() : ''
               if (sk !== '' && !CONVERSATION_SEARCH_KIND_RE.test(sk)) {
                 errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.search_kind`, message: `search_kind 不合法: ${String(col.search_kind)}` })
+              }
+            }
+            if (col.emit_chat_cards !== undefined && typeof col.emit_chat_cards !== 'boolean') {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.emit_chat_cards`, message: 'emit_chat_cards 必须为布尔值' })
+            } else if (col.emit_chat_cards === true) {
+              if (!declaredScopeSet.has('conversation:state')) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_permission_missing', path: `${colPath}.emit_chat_cards`, message: 'conversation.collections 启用 emit_chat_cards 时必须声明 conversation:state 权限' })
+              }
+              if (!supportedKindSet.has('direct') && !supportedKindSet.has('group')) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.emit_chat_cards`, message: 'conversation.collections 启用 emit_chat_cards 时 supported_kinds 必须包含 direct 或 group' })
+              }
+            }
+            if (col.emit_member_notifications !== undefined && typeof col.emit_member_notifications !== 'boolean') {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.emit_member_notifications`, message: 'emit_member_notifications 必须为布尔值' })
+            } else if (col.emit_member_notifications === true) {
+              if (!declaredScopeSet.has('conversation:state')) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_permission_missing', path: `${colPath}.emit_member_notifications`, message: 'conversation.collections 启用 emit_member_notifications 时必须声明 conversation:state 权限' })
+              }
+              if (!supportedKindSet.has('direct') && !supportedKindSet.has('group')) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.emit_member_notifications`, message: 'conversation.collections 启用 emit_member_notifications 时 supported_kinds 必须包含 direct 或 group' })
               }
             }
           }

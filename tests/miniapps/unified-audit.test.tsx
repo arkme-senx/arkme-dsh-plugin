@@ -183,6 +183,80 @@ describe('Conversation mount protocol parity & 8-domain static audit', () => {
     const badReport = verifyMiniAppDirectory(distDir)
     expect(badReport.ok).toBe(false)
     expect(badReport.errors.map((e) => e.code)).toContain('manifest_conversation_personal_data_conflict')
+
+    // Valid emit_chat_cards + emit_member_notifications on group/direct with conversation:state passes
+    const notifManifest = {
+      ...manifest,
+      conversation: {
+        ...manifest.conversation,
+        collections: {
+          todos: {
+            ...(manifest.conversation as Record<string, Record<string, Record<string, unknown>>>).collections.todos,
+            emit_chat_cards: true,
+            emit_member_notifications: true,
+          },
+        },
+      },
+    }
+    writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(notifManifest))
+    const notifReport = verifyMiniAppDirectory(distDir)
+    expect(notifReport.errors).toEqual([])
+
+    // Independent negative coverage for both flags: quick_note-only, missing conversation:state, and non-boolean values
+    const baseTodos = (manifest.conversation as Record<string, Record<string, Record<string, unknown>>>).collections.todos
+    for (const flag of ['emit_chat_cards', 'emit_member_notifications'] as const) {
+      const expectedPath = `manifest.json#conversation.collections.todos.${flag}`
+
+      const quickNoteOnly = {
+        ...manifest,
+        conversation: {
+          ...manifest.conversation,
+          supported_kinds: ['quick_note'],
+          collections: { todos: { ...baseTodos, [flag]: true } },
+        },
+      }
+      writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(quickNoteOnly))
+      const qnReport = verifyMiniAppDirectory(distDir)
+      expect(qnReport.ok).toBe(false)
+      expect(qnReport.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'manifest_conversation_invalid', path: expectedPath }),
+        ]),
+      )
+
+      const missingStatePerm = {
+        ...manifest,
+        permissions: [{ scope: 'conversation:mount', reason: '挂载到当前对话', required: true }],
+        conversation: {
+          ...manifest.conversation,
+          collections: { todos: { ...baseTodos, [flag]: true } },
+        },
+      }
+      writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(missingStatePerm))
+      const permReport = verifyMiniAppDirectory(distDir)
+      expect(permReport.ok).toBe(false)
+      expect(permReport.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'manifest_conversation_permission_missing', path: expectedPath }),
+        ]),
+      )
+
+      const nonBoolFlag = {
+        ...manifest,
+        conversation: {
+          ...manifest.conversation,
+          collections: { todos: { ...baseTodos, [flag]: 'yes' } },
+        },
+      }
+      writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(nonBoolFlag))
+      const typeReport = verifyMiniAppDirectory(distDir)
+      expect(typeReport.ok).toBe(false)
+      expect(typeReport.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'manifest_conversation_invalid', path: expectedPath }),
+        ]),
+      )
+    }
   })
 
   it('catches all 8-domain static issues and respects inline suppression while never suppressing errors', async () => {
