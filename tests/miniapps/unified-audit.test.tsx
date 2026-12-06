@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import vm from 'node:vm'
 import {
   auditMiniAppDirectory,
   buildServerContractManifest,
@@ -14,6 +15,7 @@ import {
   type DesktopMiniAppSessionSummary,
   type MiniAppManifestV0,
 } from '../../src/miniapps/index.js'
+import { buildAuditMockBridgeScript } from '../../src/miniapps/audit.js'
 import { runCli } from '../../src/miniapps/cli.js'
 import { writeMiniAppBlueprint } from '../../src/miniapps/blueprints.js'
 import { MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
@@ -50,7 +52,7 @@ afterEach(() => {
 })
 
 describe('Conversation mount protocol parity & 8-domain static audit', () => {
-  it('validates conversation:mount / conversation:state coexistence, schema, scope extraction, and publisher passthrough', () => {
+  it('validates conversation:mount / conversation:state coexistence, schema, scope extraction, and publisher passthrough', async () => {
     const distDir = makeTempDir('arkme-conv-valid-')
     mkdirSync(path.join(distDir, 'assets'), { recursive: true })
     const manifest: MiniAppManifestV0 = {
@@ -109,10 +111,59 @@ describe('Conversation mount protocol parity & 8-domain static audit', () => {
       `,
     )
 
-    expect(extractMiniAppScopesFromCode('mp.conversation.getContext(); mp.conversation.collection.upsert({});')).toEqual([
+    expect(extractMiniAppScopesFromCode('mp.conversation.getContext(); mp.conversation.listMembers({}); mp.conversation.collection.upsert({});')).toEqual([
       'conversation:mount',
       'conversation:state',
     ])
+    expect(extractMiniAppScopesFromCode('mp.conversation.listMembers({});')).toEqual([
+      'conversation:state',
+    ])
+    expect(extractMiniAppScopesFromCode('mp.conversation.pickContext();')).toEqual([
+      'conversation:mount',
+    ])
+
+    // In-memory verification of the audit mock bridge conversation contract.
+    const collabScript = buildAuditMockBridgeScript({ manifest: manifest as any, themeMode: 'light' })
+    const collabCtx: any = {
+      window: {},
+      document: { documentElement: { style: { setProperty() {} }, setAttribute() {} }, addEventListener() {} },
+      console,
+      Promise,
+      Date,
+      setTimeout,
+      clearTimeout,
+    }
+    collabCtx.window = collabCtx
+    vm.runInNewContext(collabScript, collabCtx)
+    const convCtx = await collabCtx.window.mp.conversation.getContext()
+    expect(convCtx.mounted_in_conversation).toBe(true)
+    expect(convCtx.self?.member_token).toBe('m_000000000001')
+    expect(convCtx.my_member_token).toBeUndefined()
+    expect(convCtx.members).toBeUndefined()
+    const memberRes = await collabCtx.window.mp.conversation.listMembers({ space_id: convCtx.space_id })
+    expect(memberRes.items.length).toBeGreaterThanOrEqual(2)
+    expect(memberRes.items[0].is_self).toBe(true)
+    await expect(collabCtx.window.mp.conversation.pickContext()).rejects.toMatchObject({ code: 'not_supported' })
+
+    const mountOnlyManifest = {
+      ...manifest,
+      permissions: [{ scope: 'conversation:mount', required: true, default_range: 'conversation', reason: '挂载到对话入口' }],
+      conversation: { supported_kinds: ['group'] },
+    }
+    const personalScript = buildAuditMockBridgeScript({ manifest: mountOnlyManifest as any, themeMode: 'light' })
+    const personalCtx: any = {
+      window: {},
+      document: { documentElement: { style: { setProperty() {} }, setAttribute() {} }, addEventListener() {} },
+      console,
+      Promise,
+      Date,
+      setTimeout,
+      clearTimeout,
+    }
+    personalCtx.window = personalCtx
+    vm.runInNewContext(personalScript, personalCtx)
+    await expect(personalCtx.window.mp.conversation.listMembers({})).rejects.toMatchObject({ code: 'undeclared_permission' })
+    await expect(personalCtx.window.mp.conversation.pickContext()).resolves.toMatchObject({ selected: false, cancelled: true })
 
     const okReport = verifyMiniAppDirectory(distDir)
     expect(okReport.ok).toBe(true)

@@ -605,7 +605,7 @@ function runExtendedStaticAudit(params: {
   return { issues, capabilityHints, inlineIgnoredCodes }
 }
 
-function buildAuditMockBridgeScript(params: {
+export function buildAuditMockBridgeScript(params: {
   manifest?: MiniAppManifestV0
   themeMode: 'light' | 'dark'
 }): string {
@@ -943,28 +943,69 @@ function buildAuditMockBridgeScript(params: {
       getContext: function () {
         var denied = requireScope('mp.conversation.getContext', 'conversation:mount'); if (denied) return denied;
         return okCall('mp.conversation.getContext', {
-          mounted: true,
+          mounted_in_conversation: true,
           space_id: 'mpspace_00000000000000000000000000000001',
           conversation_kind: 'group',
-          my_member_token: 'm_000000000001',
-          is_group_owner: false,
-          members: [
-            { member_token: 'm_000000000001', display_name: '我' },
-            { member_token: 'm_000000000002', display_name: '队友' }
-          ]
+          title_hint: '协同群聊',
+          member_count: 2,
+          self: {
+            member_token: 'm_000000000001',
+            display_name: '我',
+            avatar_url: '',
+            role: 'participant',
+            is_group_owner: false
+          }
         });
       },
       getMountSettings: function () {
         var denied = requireScope('mp.conversation.getMountSettings', 'conversation:mount'); if (denied) return denied;
-        return okCall('mp.conversation.getMountSettings', { mount_mode: 'all', mounted_count: 1 });
+        return okCall('mp.conversation.getMountSettings', {
+          mode: 'all',
+          include_direct: true,
+          include_group: true,
+          include_quick_note: true,
+          selected_count: 0,
+          excluded_count: 0,
+          supported_kinds: ['direct', 'group', 'quick_note']
+        });
       },
       openMountPicker: function () {
         var denied = requireScope('mp.conversation.openMountPicker', 'conversation:mount'); if (denied) return denied;
-        return okCall('mp.conversation.openMountPicker', { updated: false });
+        return okCall('mp.conversation.openMountPicker', {
+          mode: 'all',
+          include_direct: true,
+          include_group: true,
+          include_quick_note: true,
+          selected_count: 0,
+          excluded_count: 0,
+          supported_kinds: ['direct', 'group', 'quick_note']
+        });
+      },
+      pickContext: function () {
+        var denied = requireScope('mp.conversation.pickContext', 'conversation:mount'); if (denied) return denied;
+        if (hasScope('conversation:state')) {
+          recordCall('mp.conversation.pickContext', false, 'not_supported');
+          return Promise.reject(makeErr('not_supported', '仅对话个人工具支持切换目标对话上下文'));
+        }
+        return okCall('mp.conversation.pickContext', { selected: false, cancelled: true });
       },
       listSpaces: function () {
         var denied = requireScope('mp.conversation.listSpaces', 'conversation:mount'); if (denied) return denied;
         return okCall('mp.conversation.listSpaces', { items: [] });
+      },
+      listMembers: function (p) {
+        var denied = requireScope('mp.conversation.listMembers', 'conversation:state'); if (denied) return denied;
+        return okCall('mp.conversation.listMembers', {
+          space_id: (p && p.space_id) || 'mpspace_00000000000000000000000000000001',
+          conversation_kind: 'group',
+          total_count: 2,
+          has_more: false,
+          next_cursor: '',
+          items: [
+            { member_token: 'm_000000000001', display_name: '我', avatar_url: '', role: 'participant', is_group_owner: false, is_self: true },
+            { member_token: 'm_000000000002', display_name: '队友', avatar_url: '', role: 'participant', is_group_owner: false, is_self: false }
+          ]
+        });
       },
       collection: {
         query: function (p) {
