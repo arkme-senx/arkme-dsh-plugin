@@ -1571,7 +1571,9 @@ export class MediaService {
 
   async withImageDownloadPermit<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted()
-    if (this.activeImageDownloads >= IMAGE_DOWNLOAD_CONCURRENCY) {
+    if (this.activeImageDownloads < IMAGE_DOWNLOAD_CONCURRENCY) {
+      this.activeImageDownloads += 1
+    } else {
       await new Promise<void>((resolve, reject) => {
         const wake = (): void => {
           signal?.removeEventListener('abort', onAbort)
@@ -1582,6 +1584,7 @@ export class MediaService {
             reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
             return
           }
+          this.activeImageDownloads += 1
           resolve()
         }
         const onAbort = (): void => {
@@ -1595,19 +1598,15 @@ export class MediaService {
         }
         this.imageDownloadWaiters.push(wake)
       })
-      if (signal?.aborted) {
-        if (this.activeImageDownloads < IMAGE_DOWNLOAD_CONCURRENCY) {
-          this.imageDownloadWaiters.shift()?.()
-        }
-        signal.throwIfAborted()
-      }
     }
-    this.activeImageDownloads += 1
     try {
+      signal?.throwIfAborted()
       return await operation()
     } finally {
       this.activeImageDownloads = Math.max(0, this.activeImageDownloads - 1)
-      this.imageDownloadWaiters.shift()?.()
+      if (this.activeImageDownloads < IMAGE_DOWNLOAD_CONCURRENCY) {
+        this.imageDownloadWaiters.shift()?.()
+      }
     }
   }
 

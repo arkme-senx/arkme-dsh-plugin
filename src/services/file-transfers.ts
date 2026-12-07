@@ -545,11 +545,13 @@ export class FileTransfers {
       } else {
         await copyFile(temporaryPath, targetPath)
       }
-      await chmod(targetPath, 0o600)
-      state.files[ref] = file
       const previousOriginal = options?.originalMediaRef === undefined ? undefined : state.originals[options.originalMediaRef]
-      if (options?.originalMediaRef !== undefined) state.originals[options.originalMediaRef] = ref
-      try { await this.save(userId, state) }
+      try {
+        await chmod(targetPath, 0o600)
+        state.files[ref] = file
+        if (options?.originalMediaRef !== undefined) state.originals[options.originalMediaRef] = ref
+        await this.save(userId, state)
+      }
       catch (error) {
         delete state.files[ref]
         if (options?.originalMediaRef !== undefined) {

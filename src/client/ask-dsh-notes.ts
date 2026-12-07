@@ -108,6 +108,7 @@ export async function prepareAskDshNotes(items: readonly ArkmeTimelineItem[], re
             downloadedCount += 1
           } catch (error) {
             downloadSignal.throwIfAborted()
+            downloadController.abort()
             throw new Error(`${name}：${error instanceof Error ? error.message : '下载失败'}`)
           }
         }
