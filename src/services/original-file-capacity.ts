@@ -47,17 +47,24 @@ export class OriginalFileCapacity {
   }
 
   private async inventory() {
+    const names = (await readdir(this.directory)).filter(name => /^[a-f0-9]{64}\.blob$/.test(name))
     const rows: Array<{ name: string; size: number; at: number }> = []
     let bytes = 0
-    for (const name of await readdir(this.directory)) {
-      if (!/^[a-f0-9]{64}\.blob$/.test(name)) continue
-      try {
-        const stat = await lstat(join(this.directory, name))
-        if (!stat.isFile()) continue
-        bytes += stat.size
-        rows.push({ name, size: stat.size, at: stat.mtimeMs })
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    for (let offset = 0; offset < names.length; offset += 32) {
+      const batch = names.slice(offset, offset + 32)
+      const stats = await Promise.all(batch.map(async name => {
+        try {
+          const stat = await lstat(join(this.directory, name))
+          return stat.isFile() ? { name, size: stat.size, at: stat.mtimeMs } : undefined
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+          throw error
+        }
+      }))
+      for (const row of stats) {
+        if (row === undefined) continue
+        bytes += row.size
+        rows.push(row)
       }
     }
     return { bytes, rows }
@@ -94,9 +101,12 @@ export class OriginalFileCapacity {
       state.reserved += bytes
     })
     let active = true
-    const release = async () => this.exclusive(state, async () => {
-      if (active) { active = false; state.reserved -= bytes }
-    })
+    const release = async () => {
+      if (!active) return
+      await this.exclusive(state, async () => {
+        if (active) { active = false; state.reserved -= bytes }
+      })
+    }
     return {
       release,
       publish: write => this.exclusive(state, async () => {

@@ -364,7 +364,21 @@ export class ServiceRuntime {
   }
   readonly requestCoordinator: ArkmeRequestCoordinator
   // Media holds permits until body completion, independently of short JSON reads.
-  private readonly mediaStreamCoordinator = new ArkmeRequestCoordinator()
+  private readonly mediaStreamCoordinator = new ArkmeRequestCoordinator({
+    maxConcurrent: 12, maxQueued: 256,
+    laneLimits: {
+      'interactive-read': { ...readConcurrencyOnly, maxConcurrent: 12 },
+      'background-read': { ...readConcurrencyOnly, maxConcurrent: 4 },
+      image: { ...readConcurrencyOnly, maxConcurrent: 12 },
+    },
+    defaultServiceLimit: { ...readConcurrencyOnly, maxConcurrent: 12 },
+    serviceLimits: {
+      audio: { ...readConcurrencyOnly, maxConcurrent: 4 },
+      chat: { ...readConcurrencyOnly, maxConcurrent: 4 },
+      record: { ...readConcurrencyOnly, maxConcurrent: 12 },
+    },
+    defaultRouteLimit: { ...readConcurrencyOnly, maxConcurrent: 12 },
+  })
   // One bounded pool for message bodies and their awaited projection reads.
   // Background member rosters and other UI reads never inherit this context.
   private readonly messageSyncCoordinator = new ArkmeRequestCoordinator({
@@ -395,8 +409,12 @@ export class ServiceRuntime {
       laneLimits: {
         'interactive-read': { ...readConcurrencyOnly, maxConcurrent: 6 },
         'background-read': { ...readConcurrencyOnly, maxConcurrent: 6 },
+        image: { ...readConcurrencyOnly, maxConcurrent: 8 },
       },
       defaultServiceLimit: { ...readConcurrencyOnly, maxConcurrent: 6, maxBackgroundConcurrent: 2 },
+      serviceLimits: {
+        oss: { ...readConcurrencyOnly, maxConcurrent: 8 },
+      },
       defaultRouteLimit: { ...readConcurrencyOnly, maxConcurrent: 4 },
       ...(chatBaseUrl ? { routeLimits: {
         [`${chatBaseUrl}/api/v1/chats/list`]: { maxConcurrent: 1, ratePerSecond: 4, burst: 1 },
