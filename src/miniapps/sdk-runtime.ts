@@ -220,6 +220,9 @@ export class MiniAppBridgeClient {
               method === 'mp.data.event.rule.confirm' ||
               method === 'mp.data.event.rule.delete' ||
               method === 'mp.data.event.process.recalibrate' ||
+              method === 'mp.data.anniversary.item.delete' ||
+              method === 'mp.data.anniversary.analysis.stop' ||
+              method === 'mp.data.anniversary.model.activate' ||
               method === 'mp.room.inviteToChat' ||
               method === 'mp.room.shareCurrentRoom' ||
               method === 'mp.room.createOpenRoom'

@@ -314,6 +314,9 @@ export class MockMiniAppBridge {
     if (method.startsWith('mp.data.event.')) {
       return this.handleEvent(id, method, params)
     }
+    if (method.startsWith('mp.data.anniversary.')) {
+      return this.handleAnniversary(id, method, params)
+    }
     if (method.startsWith('mp.notification.')) {
       return this.handleNotification(id, method, params)
     }
@@ -733,6 +736,93 @@ export class MockMiniAppBridge {
       }
       default:
         return this.err(id, method, 'method_not_found', `Unknown event method: ${method}`)
+    }
+  }
+
+  private handleAnniversary(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    const scopeMap: Record<string, MiniAppPermissionScope> = {
+      'mp.data.anniversary.home.get': 'anniversary:read',
+      'mp.data.anniversary.detail.get': 'anniversary:read',
+      'mp.data.anniversary.evidence.open': 'anniversary:read',
+      'mp.data.anniversary.models.get': 'anniversary:read',
+      'mp.data.anniversary.progress.get': 'anniversary:read',
+      'mp.data.anniversary.candidate.confirm': 'anniversary:write',
+      'mp.data.anniversary.candidate.dismiss': 'anniversary:write',
+      'mp.data.anniversary.item.create': 'anniversary:write',
+      'mp.data.anniversary.item.delete': 'anniversary:write',
+      'mp.data.anniversary.analysis.refresh': 'anniversary:manage',
+      'mp.data.anniversary.analysis.stop': 'anniversary:manage',
+      'mp.data.anniversary.model.activate': 'anniversary:manage',
+    }
+    const requiredScope = scopeMap[method]
+    if (!requiredScope) {
+      return this.err(id, method, 'method_not_found', `Unknown anniversary method: ${method}`)
+    }
+    const range = this.granted.get(requiredScope)
+    if (!this.granted.has(requiredScope) || range !== 'all') {
+      return this.err(id, method, 'permission_denied', `Missing ${requiredScope} (range=all)`)
+    }
+    const nonEmpty = (value: unknown) => typeof value === 'string' && value.trim() !== ''
+    const intInRange = (value: unknown, min: number, max: number) =>
+      typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+    switch (method) {
+      case 'mp.data.anniversary.home.get':
+        return this.ok(id, method, { hero: null, saved_anniversaries: [], pending_ai_discoveries: [] })
+      case 'mp.data.anniversary.detail.get':
+        if (!nonEmpty(params.candidate_id)) return this.err(id, method, 'invalid_request', 'anniversary.detail.get 需要非空 candidate_id')
+        return this.ok(id, method, { candidate_id: String(params.candidate_id).trim(), title: 'Mock Anniversary', evidences: [] })
+      case 'mp.data.anniversary.evidence.open':
+        if (!nonEmpty(params.candidate_id) || !nonEmpty(params.message_id)) {
+          return this.err(id, method, 'invalid_request', 'anniversary.evidence.open 需要非空 candidate_id 与 message_id')
+        }
+        return this.ok(id, method, { available: true, owner_ref: { source_type: 1, record_uid: 'rec_1' } })
+      case 'mp.data.anniversary.models.get':
+        if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'getAnniversaryModels 不接受额外参数')
+        return this.ok(id, method, { current_route_key: 'default', models: [], history: [] })
+      case 'mp.data.anniversary.progress.get':
+        if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'getAnniversaryProgress 不接受额外参数')
+        return this.ok(id, method, { sections: [] })
+      case 'mp.data.anniversary.candidate.confirm':
+        if (!nonEmpty(params.candidate_id)) {
+          return this.err(id, method, 'invalid_request', 'anniversary.candidate.confirm 需要非空 candidate_id')
+        }
+        if (params.calendar_type !== undefined) {
+          if (!['solar', 'lunar'].includes(String(params.calendar_type ?? '').trim().toLowerCase()) || !intInRange(params.origin_month, 1, 12) || !intInRange(params.origin_day, 1, 31)) {
+            return this.err(id, method, 'invalid_request', 'anniversary.candidate.confirm 日期参数不合法')
+          }
+        }
+        return this.ok(id, method, { candidate_id: String(params.candidate_id).trim(), decision_type: 1 })
+      case 'mp.data.anniversary.candidate.dismiss':
+        if (!nonEmpty(params.candidate_id)) return this.err(id, method, 'invalid_request', 'anniversary.candidate.dismiss 需要非空 candidate_id')
+        return this.ok(id, method, { candidate_id: String(params.candidate_id).trim(), decision_type: 2 })
+      case 'mp.data.anniversary.item.create':
+        if (!nonEmpty(params.title) || !['solar', 'lunar'].includes(String(params.calendar_type ?? '').trim().toLowerCase()) || !intInRange(params.origin_month, 1, 12) || !intInRange(params.origin_day, 1, 31)) {
+          return this.err(id, method, 'invalid_request', 'anniversary.item.create 参数不合法')
+        }
+        return this.ok(id, method, { candidate_id: 'manual:mock', candidate_fingerprint: 'annfp:manual:mock', decision_type: 1 })
+      case 'mp.data.anniversary.item.delete':
+        if (!nonEmpty(params.candidate_id)) return this.err(id, method, 'invalid_request', 'anniversary.item.delete 需要非空 candidate_id')
+        if (!this.confirmAction('delete', { count: 1, titles: [String(params.candidate_id).trim()] })) {
+          return this.err(id, method, 'confirmation_rejected', '用户取消了删除纪念日')
+        }
+        return this.ok(id, method, { candidate_id: String(params.candidate_id).trim(), deleted: true })
+      case 'mp.data.anniversary.analysis.refresh':
+        if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'refreshAnniversaryAnalysis 不接受额外参数')
+        return this.ok(id, method, { accepted: true })
+      case 'mp.data.anniversary.analysis.stop':
+        if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'stopAnniversaryAnalysis 不接受额外参数')
+        if (!this.confirmAction('batch_update', { count: 1, titles: ['stop'] })) {
+          return this.err(id, method, 'confirmation_rejected', '用户取消了停止分析')
+        }
+        return this.ok(id, method, { stopped: true })
+      case 'mp.data.anniversary.model.activate':
+        if (!nonEmpty(params.route_key)) return this.err(id, method, 'invalid_request', 'anniversary.model.activate 需要非空 route_key')
+        if (!this.confirmAction('batch_update', { count: 1, titles: [String(params.route_key).trim()] })) {
+          return this.err(id, method, 'confirmation_rejected', '用户取消了切换模型')
+        }
+        return this.ok(id, method, { accepted: true, route_key: String(params.route_key).trim() })
+      default:
+        return this.err(id, method, 'method_not_found', `Unknown anniversary method: ${method}`)
     }
   }
 

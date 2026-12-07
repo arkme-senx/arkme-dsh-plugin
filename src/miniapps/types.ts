@@ -72,6 +72,9 @@ export type MiniAppPermissionScope =
   | 'event:read'
   | 'event:write'
   | 'event:manage'
+  | 'anniversary:read'
+  | 'anniversary:write'
+  | 'anniversary:manage'
   | 'recording:read'
   | 'call:read'
   | 'chat:read'
@@ -130,6 +133,9 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'event:read',
   'event:write',
   'event:manage',
+  'anniversary:read',
+  'anniversary:write',
+  'anniversary:manage',
   'ai:embed',
   'ai:multimodal',
   'ai:media_gen',

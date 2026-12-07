@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/anniversary-miniapp-platform.md (跨端对齐必读：独立纪念日公开小程序 12 项原语、all-only 范围与原生确认门禁)
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：手机端主对话智能调度桌面端 Arko 与 arkme_miniapp_pull 契约)
 // PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面预览实时体验体检探针与深浅色主题切换)
@@ -462,6 +463,18 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.event.model.mutate': 'mutateEventModel',
   'mp.data.event.process.trigger': 'triggerEventProcess',
   'mp.data.event.process.recalibrate': 'recalibrateEvents',
+  'mp.data.anniversary.home.get': 'getAnniversaryHome',
+  'mp.data.anniversary.detail.get': 'getAnniversaryDetail',
+  'mp.data.anniversary.evidence.open': 'openAnniversaryEvidence',
+  'mp.data.anniversary.models.get': 'getAnniversaryModels',
+  'mp.data.anniversary.progress.get': 'getAnniversaryProgress',
+  'mp.data.anniversary.candidate.confirm': 'confirmAnniversaryCandidate',
+  'mp.data.anniversary.candidate.dismiss': 'dismissAnniversaryCandidate',
+  'mp.data.anniversary.item.create': 'createManualAnniversary',
+  'mp.data.anniversary.item.delete': 'deleteSavedAnniversary',
+  'mp.data.anniversary.analysis.refresh': 'refreshAnniversaryAnalysis',
+  'mp.data.anniversary.analysis.stop': 'stopAnniversaryAnalysis',
+  'mp.data.anniversary.model.activate': 'activateAnniversaryModel',
   'mp.notification.send': 'sendMiniAppNotification',
   'mp.notification.schedule.upsert': 'upsertMiniAppNotificationRule',
   'mp.notification.schedule.list': 'listMiniAppNotificationRules',
@@ -518,6 +531,18 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.event.model.mutate': 'event:manage',
   'mp.data.event.process.trigger': 'event:manage',
   'mp.data.event.process.recalibrate': 'event:manage',
+  'mp.data.anniversary.home.get': 'anniversary:read',
+  'mp.data.anniversary.detail.get': 'anniversary:read',
+  'mp.data.anniversary.evidence.open': 'anniversary:read',
+  'mp.data.anniversary.models.get': 'anniversary:read',
+  'mp.data.anniversary.progress.get': 'anniversary:read',
+  'mp.data.anniversary.candidate.confirm': 'anniversary:write',
+  'mp.data.anniversary.candidate.dismiss': 'anniversary:write',
+  'mp.data.anniversary.item.create': 'anniversary:write',
+  'mp.data.anniversary.item.delete': 'anniversary:write',
+  'mp.data.anniversary.analysis.refresh': 'anniversary:manage',
+  'mp.data.anniversary.analysis.stop': 'anniversary:manage',
+  'mp.data.anniversary.model.activate': 'anniversary:manage',
   'mp.notification.send': 'notification:send',
   'mp.notification.schedule.upsert': 'notification:send',
   'mp.notification.schedule.list': 'notification:send',
@@ -1211,7 +1236,10 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
       method === 'mp.data.record.create' ||
       method === 'mp.data.event.rule.confirm' ||
       method === 'mp.data.event.rule.delete' ||
-      method === 'mp.data.event.process.recalibrate'
+      method === 'mp.data.event.process.recalibrate' ||
+      method === 'mp.data.anniversary.item.delete' ||
+      method === 'mp.data.anniversary.analysis.stop' ||
+      method === 'mp.data.anniversary.model.activate'
     ) return MODAL_TIMEOUT_MS;
     return DEFAULT_TIMEOUT_MS;
   }
@@ -1536,6 +1564,38 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
             trigger: function (p) { return call('mp.data.event.process.trigger', p || {}); },
             recalibrate: function (p) { return call('mp.data.event.process.recalibrate', p || {}); }
           }
+        },
+        anniversary: {
+          home: {
+            get: function (p) { return call('mp.data.anniversary.home.get', p || {}); }
+          },
+          detail: {
+            get: function (p) { return call('mp.data.anniversary.detail.get', p || {}); }
+          },
+          evidence: {
+            open: function (p) { return call('mp.data.anniversary.evidence.open', p || {}); }
+          },
+          models: {
+            get: function () { return call('mp.data.anniversary.models.get', {}); }
+          },
+          progress: {
+            get: function () { return call('mp.data.anniversary.progress.get', {}); }
+          },
+          candidate: {
+            confirm: function (p) { return call('mp.data.anniversary.candidate.confirm', p || {}); },
+            dismiss: function (p) { return call('mp.data.anniversary.candidate.dismiss', p || {}); }
+          },
+          item: {
+            create: function (p) { return call('mp.data.anniversary.item.create', p || {}); },
+            delete: function (p) { return call('mp.data.anniversary.item.delete', p || {}); }
+          },
+          analysis: {
+            refresh: function (p) { return call('mp.data.anniversary.analysis.refresh', p || {}); },
+            stop: function () { return call('mp.data.anniversary.analysis.stop', {}); }
+          },
+          model: {
+            activate: function (p) { return call('mp.data.anniversary.model.activate', p || {}); }
+          }
         }
       },
       room: {
@@ -1582,7 +1642,14 @@ function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclarat
   return `${injection}${html}`
 }
 
-const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set(['event:read', 'event:write', 'event:manage'])
+const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set([
+  'event:read',
+  'event:write',
+  'event:manage',
+  'anniversary:read',
+  'anniversary:write',
+  'anniversary:manage',
+])
 
 function isDesktopAllOnlyGrantScope(scope: string): boolean {
   return scope === 'person:read' || scope === 'notification:send' || scope === 'activity:write' || DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope)
@@ -1653,6 +1720,92 @@ function validateEventBridgeParams(method: string, params: Record<string, unknow
   }
 }
 
+function validateAnniversaryBridgeParams(method: string, params: Record<string, unknown>): string | undefined {
+  const nonEmptyString = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined
+    const trimmed = value.trim()
+    return trimmed === '' ? undefined : trimmed
+  }
+  const intInRange = (value: unknown, min: number, max: number): boolean =>
+    typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+  const validateCalendarFields = (required: boolean): string | undefined => {
+    const hasCal = params.calendar_type !== undefined && params.calendar_type !== null
+    const hasYear = params.origin_year !== undefined && params.origin_year !== null
+    const hasMonth = params.origin_month !== undefined && params.origin_month !== null
+    const hasDay = params.origin_day !== undefined && params.origin_day !== null
+    const hasLeap = params.is_lunar_leap_month !== undefined && params.is_lunar_leap_month !== null
+    if (!hasCal && !hasYear && !hasMonth && !hasDay && !hasLeap) {
+      return required ? '缺少必填日期字段 calendar_type / origin_month / origin_day' : undefined
+    }
+    const calType = nonEmptyString(params.calendar_type)?.toLowerCase()
+    if (!calType || !['solar', 'lunar'].includes(calType)) return 'calendar_type 仅支持 solar 或 lunar'
+    if (!intInRange(params.origin_month, 1, 12)) return 'origin_month 必须为 1–12 的整数'
+    if (!intInRange(params.origin_day, 1, 31)) return 'origin_day 必须为 1–31 的整数'
+    if (hasYear && params.origin_year !== 0 && !intInRange(params.origin_year, 1900, 2100)) {
+      return 'origin_year 必须为 0 或 1900–2100 的整数'
+    }
+    if (hasLeap && typeof params.is_lunar_leap_month !== 'boolean') {
+      return 'is_lunar_leap_month 必须为布尔值'
+    }
+    if (calType === 'solar' && params.is_lunar_leap_month === true) {
+      return '公历日期不支持 is_lunar_leap_month=true'
+    }
+    return undefined
+  }
+
+  switch (method) {
+    case 'mp.data.anniversary.home.get':
+      if (params.result_version !== undefined && typeof params.result_version !== 'string') {
+        return 'anniversary.home.get 的 result_version 必须为字符串'
+      }
+      if (params.source_type !== undefined && !intInRange(params.source_type, 0, 8)) {
+        return 'anniversary.home.get 的 source_type 必须为 0–8 的整数'
+      }
+      return undefined
+    case 'mp.data.anniversary.detail.get':
+      if (!nonEmptyString(params.candidate_id)) {
+        return 'anniversary.detail.get 需要非空 candidate_id'
+      }
+      if (params.result_version !== undefined && typeof params.result_version !== 'string') {
+        return 'anniversary.detail.get 的 result_version 必须为字符串'
+      }
+      if (params.source_type !== undefined && !intInRange(params.source_type, 0, 8)) {
+        return 'anniversary.detail.get 的 source_type 必须为 0–8 的整数'
+      }
+      return undefined
+    case 'mp.data.anniversary.evidence.open':
+      if (!nonEmptyString(params.candidate_id) || !nonEmptyString(params.message_id)) {
+        return 'anniversary.evidence.open 需要非空 candidate_id 与 message_id'
+      }
+      if (params.result_version !== undefined && typeof params.result_version !== 'string') {
+        return 'anniversary.evidence.open 的 result_version 必须为字符串'
+      }
+      if (params.source_type !== undefined && !intInRange(params.source_type, 0, 8)) {
+        return 'anniversary.evidence.open 的 source_type 必须为 0–8 的整数'
+      }
+      return undefined
+    case 'mp.data.anniversary.models.get':
+    case 'mp.data.anniversary.progress.get':
+    case 'mp.data.anniversary.analysis.refresh':
+    case 'mp.data.anniversary.analysis.stop':
+      return Object.keys(params).length === 0 ? undefined : `${METHOD_TO_OPERATION_ID[method] ?? method} 不接受额外参数`
+    case 'mp.data.anniversary.candidate.confirm':
+      if (!nonEmptyString(params.candidate_id)) return 'anniversary.candidate.confirm 需要非空 candidate_id'
+      return validateCalendarFields(false)
+    case 'mp.data.anniversary.candidate.dismiss':
+      return nonEmptyString(params.candidate_id) ? undefined : 'anniversary.candidate.dismiss 需要非空 candidate_id'
+    case 'mp.data.anniversary.item.create':
+      if (!nonEmptyString(params.title)) return 'anniversary.item.create 需要非空 title'
+      return validateCalendarFields(true)
+    case 'mp.data.anniversary.item.delete':
+      return nonEmptyString(params.candidate_id) ? undefined : 'anniversary.item.delete 需要非空 candidate_id'
+    case 'mp.data.anniversary.model.activate':
+      return nonEmptyString(params.route_key) ? undefined : 'anniversary.model.activate 需要非空 route_key'
+    default:
+      return undefined
+  }
+}
+
 function highRiskConfirmationInfo(method: string, params: Record<string, unknown>, appName: string): {
   title: string
   summary: string
@@ -1712,6 +1865,31 @@ function highRiskConfirmationInfo(method: string, params: Record<string, unknown
     return {
       title: '确认重新校准事件记录',
       summary: `小程序「${appName}」请求使用当前活跃模型非破坏性重新校准${rangeLabel}的事件记录（不会覆盖你手动编辑或驳回的结果），是否继续？`,
+      itemCount: 1,
+      isDestructive: false,
+    }
+  }
+  if (method === 'mp.data.anniversary.item.delete') {
+    return {
+      title: '确认删除纪念日',
+      summary: `小程序「${appName}」请求移除一条已保存的纪念日，移除后将不再在列表中展示，是否继续？`,
+      itemCount: 1,
+      isDestructive: true,
+    }
+  }
+  if (method === 'mp.data.anniversary.analysis.stop') {
+    return {
+      title: '确认停止纪念日分析',
+      summary: `小程序「${appName}」请求停止当前正在进行的纪念日分析任务，是否继续？`,
+      itemCount: 1,
+      isDestructive: false,
+    }
+  }
+  if (method === 'mp.data.anniversary.model.activate') {
+    const routeKey = typeof params.route_key === 'string' ? params.route_key.trim() : ''
+    return {
+      title: '确认切换纪念日分析模型',
+      summary: `小程序「${appName}」请求将纪念日分析的默认模型切换为「${routeKey || '所选模型'}」，是否继续？`,
       itemCount: 1,
       isDestructive: false,
     }
@@ -3030,6 +3208,11 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.event.settings.getSourceScope', 'mp.data.event.settings.setSourceScope',
         'mp.data.event.model.list', 'mp.data.event.model.mutate',
         'mp.data.event.process.trigger', 'mp.data.event.process.recalibrate',
+        'mp.data.anniversary.home.get', 'mp.data.anniversary.detail.get', 'mp.data.anniversary.evidence.open',
+        'mp.data.anniversary.models.get', 'mp.data.anniversary.progress.get',
+        'mp.data.anniversary.candidate.confirm', 'mp.data.anniversary.candidate.dismiss',
+        'mp.data.anniversary.item.create', 'mp.data.anniversary.item.delete',
+        'mp.data.anniversary.analysis.refresh', 'mp.data.anniversary.analysis.stop', 'mp.data.anniversary.model.activate',
       ].map((method) => ({ method, version: '1.0.0' })),
       extension_id: session.extensionId,
       app_version: session.version,
@@ -3171,6 +3354,16 @@ export class ArkmeDesktopMiniAppRuntime {
         return errReply('invalid_request', 'mp.data.event.* 参数必须为 JSON 对象')
       }
       const validationError = validateEventBridgeParams(method, params)
+      if (validationError) {
+        return errReply('invalid_request', validationError)
+      }
+    }
+
+    if (method.startsWith('mp.data.anniversary.')) {
+      if (envelope.params !== undefined && envelope.params !== null && (typeof envelope.params !== 'object' || Array.isArray(envelope.params))) {
+        return errReply('invalid_request', 'mp.data.anniversary.* 参数必须为 JSON 对象')
+      }
+      const validationError = validateAnniversaryBridgeParams(method, params)
       if (validationError) {
         return errReply('invalid_request', validationError)
       }

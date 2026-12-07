@@ -1195,6 +1195,38 @@ export function buildAuditMockBridgeScript(params: {
           recalibrate: function () { var d = requireScope('mp.data.event.process.recalibrate', 'event:manage'); return d || okCall('mp.data.event.process.recalibrate', { accepted: true }); }
         }
       },
+      anniversary: {
+        home: {
+          get: function () { var d = requireScope('mp.data.anniversary.home.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.home.get', { state: 'ready', view: { saved: [], pending: [], summary: {} } }); }
+        },
+        detail: {
+          get: function () { var d = requireScope('mp.data.anniversary.detail.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.detail.get', { item: { fingerprint: 'fp_1', title: '示例纪念日', evidence_list: [] } }); }
+        },
+        evidence: {
+          open: function () { var d = requireScope('mp.data.anniversary.evidence.open', 'anniversary:read'); return d || okCall('mp.data.anniversary.evidence.open', { available: true, source_type: 'record', source_id: 'rec_1', text: '示例原文' }); }
+        },
+        models: {
+          get: function () { var d = requireScope('mp.data.anniversary.models.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.models.get', { active_route_key: 'default', models: [] }); }
+        },
+        progress: {
+          get: function () { var d = requireScope('mp.data.anniversary.progress.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.progress.get', { running: false, status: 'idle' }); }
+        },
+        candidate: {
+          confirm: function () { var d = requireScope('mp.data.anniversary.candidate.confirm', 'anniversary:write'); return d || okCall('mp.data.anniversary.candidate.confirm', { ok: true }); },
+          dismiss: function () { var d = requireScope('mp.data.anniversary.candidate.dismiss', 'anniversary:write'); return d || okCall('mp.data.anniversary.candidate.dismiss', { ok: true }); }
+        },
+        item: {
+          create: function () { var d = requireScope('mp.data.anniversary.item.create', 'anniversary:write'); return d || okCall('mp.data.anniversary.item.create', { ok: true, fingerprint: 'annfp:manual:1' }); },
+          delete: function () { var d = requireScope('mp.data.anniversary.item.delete', 'anniversary:write'); return d || okCall('mp.data.anniversary.item.delete', { ok: true }); }
+        },
+        analysis: {
+          refresh: function () { var d = requireScope('mp.data.anniversary.analysis.refresh', 'anniversary:manage'); return d || okCall('mp.data.anniversary.analysis.refresh', { accepted: true }); },
+          stop: function () { var d = requireScope('mp.data.anniversary.analysis.stop', 'anniversary:manage'); return d || okCall('mp.data.anniversary.analysis.stop', { stopped: true }); }
+        },
+        model: {
+          activate: function () { var d = requireScope('mp.data.anniversary.model.activate', 'anniversary:manage'); return d || okCall('mp.data.anniversary.model.activate', { ok: true }); }
+        }
+      },
       recording: {
         query: function () { var d = requireScope('mp.data.recording.query', 'recording:read'); return d || okCall('mp.data.recording.query', { items: [] }); },
         batchGet: function () { var d = requireScope('mp.data.recording.batchGet', 'recording:read'); return d || okCall('mp.data.recording.batchGet', { items: [] }); },

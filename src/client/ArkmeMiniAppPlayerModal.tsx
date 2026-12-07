@@ -287,6 +287,13 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosu
     highRisk: true,
     disclosure: '允许此小程序修改事件识别数据渠道、切换或启停事件分析模型以及触发历史校准（操作可能消耗 AI 额度）。',
   },
+  'anniversary:read': { title: '读取纪念日、待确认发现与原文证据' },
+  'anniversary:write': { title: '新增、编辑、确认、忽略或移除纪念日' },
+  'anniversary:manage': {
+    title: '管理纪念日分析任务与模型切换（高敏）',
+    highRisk: true,
+    disclosure: '允许此小程序触发/停止多源纪念日识别分析以及切换纪念日分析模型（分析任务可能消耗 AI 额度）。',
+  },
   'notification:send': {
     title: '发送通知',
     disclosure: '允许此小程序向「通知」对话发送提醒和系统推送（默认每日上限 12 条）；你可随时在小程序设置中关闭。',
@@ -344,7 +351,13 @@ export function buildInitialSelectedGrants(
     const existing = grantedByScope.get(p.scope)
     const isNotification = p.scope === 'notification:send'
     const isActivityWrite = p.scope === 'activity:write'
-    const isAllOnlyEventScope = p.scope === 'event:read' || p.scope === 'event:write' || p.scope === 'event:manage'
+    const isAllOnlyEventScope =
+      p.scope === 'event:read' ||
+      p.scope === 'event:write' ||
+      p.scope === 'event:manage' ||
+      p.scope === 'anniversary:read' ||
+      p.scope === 'anniversary:write' ||
+      p.scope === 'anniversary:manage'
     const range: 'created_by_app' | 'topics' | 'all' =
       isNotification || isActivityWrite || p.scope === 'person:read' || isAllOnlyEventScope
         ? 'all'
@@ -1331,7 +1344,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           }
           return {
             scope: p.scope,
-            range: p.scope === 'person:read' || p.scope === 'event:read' || p.scope === 'event:write' || p.scope === 'event:manage' || p.scope === 'notification:send' || p.scope === 'activity:write' || selectedRange === 'all' ? 'all' : 'created_by_app',
+            range: p.scope === 'person:read' || p.scope === 'event:read' || p.scope === 'event:write' || p.scope === 'event:manage' || p.scope === 'anniversary:read' || p.scope === 'anniversary:write' || p.scope === 'anniversary:manage' || p.scope === 'notification:send' || p.scope === 'activity:write' || selectedRange === 'all' ? 'all' : 'created_by_app',
           }
         })
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
@@ -1557,7 +1570,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const state = selectedGrants[perm.scope] ?? {
                   enabled: true,
-                  range: perm.scope === 'person:read' || perm.scope === 'event:read' || perm.scope === 'event:write' || perm.scope === 'event:manage' || perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
+                  range: perm.scope === 'person:read' || perm.scope === 'event:read' || perm.scope === 'event:write' || perm.scope === 'event:manage' || perm.scope === 'anniversary:read' || perm.scope === 'anniversary:write' || perm.scope === 'anniversary:manage' || perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
                 }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
                 return (
@@ -1618,7 +1631,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const state = selectedGrants[perm.scope] ?? {
                   enabled: existingGrant !== undefined || (perm.scope === 'activity:write' && isActivityWriteDefaultEnabled(activeSession)),
-                  range: perm.scope === 'person:read' || perm.scope === 'event:read' || perm.scope === 'event:write' || perm.scope === 'event:manage' || perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
+                  range: perm.scope === 'person:read' || perm.scope === 'event:read' || perm.scope === 'event:write' || perm.scope === 'event:manage' || perm.scope === 'anniversary:read' || perm.scope === 'anniversary:write' || perm.scope === 'anniversary:manage' || perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
                 }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
                 return (

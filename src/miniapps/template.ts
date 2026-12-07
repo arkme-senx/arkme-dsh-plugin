@@ -543,6 +543,7 @@ const MAX_EXTRACTED_BYTES = 12 * 1024 * 1024
 const ALL_ONLY_SCOPES = new Set([
   'recording:read', 'call:read', 'person:read',
   'event:read', 'event:write', 'event:manage',
+  'anniversary:read', 'anniversary:write', 'anniversary:manage',
   'ai:embed', 'ai:multimodal', 'ai:media_gen',
   'pipeline:run', 'notification:send', 'activity:write',
 ])
@@ -753,6 +754,9 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})event(?:\${dot})(?:catalog(?:\${dot})list|stream(?:\${dot})query|detail(?:\${dot})get)\\\\b|['"]mp\\\\.data\\\\.event\\\\.(?:catalog\\\\.list|stream\\\\.query|detail\\\\.get)['"]\`, 'g'), 'event:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})event(?:\${dot})(?:note(?:\${dot})create|record(?:\${dot})feedback|subscription(?:\${dot})set|rule(?:\${dot})(?:draft|confirm|update|delete))\\\\b|['"]mp\\\\.data\\\\.event\\\\.(?:note\\\\.create|record\\\\.feedback|subscription\\\\.set|rule\\\\.(?:draft|confirm|update|delete))['"]\`, 'g'), 'event:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})event(?:\${dot})(?:settings(?:\${dot})(?:getSourceScope|setSourceScope)|model(?:\${dot})(?:list|mutate)|process(?:\${dot})(?:trigger|recalibrate))\\\\b|['"]mp\\\\.data\\\\.event\\\\.(?:settings\\\\.(?:getSourceScope|setSourceScope)|model\\\\.(?:list|mutate)|process\\\\.(?:trigger|recalibrate))['"]\`, 'g'), 'event:manage'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})anniversary(?:\${dot})(?:home(?:\${dot})get|detail(?:\${dot})get|evidence(?:\${dot})open|models(?:\${dot})get|progress(?:\${dot})get)\\\\b|['"]mp\\\\.data\\\\.anniversary\\\\.(?:home\\\\.get|detail\\\\.get|evidence\\\\.open|models\\\\.get|progress\\\\.get)['"]\`, 'g'), 'anniversary:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})anniversary(?:\${dot})(?:candidate(?:\${dot})(?:confirm|dismiss)|item(?:\${dot})(?:create|delete))\\\\b|['"]mp\\\\.data\\\\.anniversary\\\\.(?:candidate\\\\.(?:confirm|dismiss)|item\\\\.(?:create|delete))['"]\`, 'g'), 'anniversary:write'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})anniversary(?:\${dot})(?:analysis(?:\${dot})(?:refresh|stop)|model(?:\${dot})activate)\\\\b|['"]mp\\\\.data\\\\.anniversary\\\\.(?:analysis\\\\.(?:refresh|stop)|model\\\\.activate)['"]\`, 'g'), 'anniversary:manage'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})recording(?:\${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\\\\b|['"]mp\\\\.data\\\\.recording\\\\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]\`, 'g'), 'recording:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})call(?:\${dot})(?:query|batchGet|transcript)\\\\b|['"]mp\\\\.data\\\\.call\\\\.(?:query|batchGet|transcript)['"]\`, 'g'), 'call:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})chat(?:\${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\\\\b|['"]mp\\\\.data\\\\.chat\\\\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]\`, 'g'), 'chat:read'],
