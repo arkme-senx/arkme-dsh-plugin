@@ -126,6 +126,8 @@ describe('Conversation mount protocol parity & 8-domain static audit', () => {
     const collabScript = buildAuditMockBridgeScript({ manifest: manifest as any, themeMode: 'light' })
     const collabCtx: any = {
       window: {},
+      addEventListener() {},
+      removeEventListener() {},
       document: { documentElement: { style: { setProperty() {} }, setAttribute() {} }, addEventListener() {} },
       console,
       Promise,
@@ -153,6 +155,8 @@ describe('Conversation mount protocol parity & 8-domain static audit', () => {
     const personalScript = buildAuditMockBridgeScript({ manifest: mountOnlyManifest as any, themeMode: 'light' })
     const personalCtx: any = {
       window: {},
+      addEventListener() {},
+      removeEventListener() {},
       document: { documentElement: { style: { setProperty() {} }, setAttribute() {} }, addEventListener() {} },
       console,
       Promise,

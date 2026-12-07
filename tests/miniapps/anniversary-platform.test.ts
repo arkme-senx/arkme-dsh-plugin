@@ -1,7 +1,9 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import vm from 'node:vm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildAuditMockBridgeScript } from '../../src/miniapps/audit.js'
 import { ArkmeDesktopMiniAppRuntime } from '../../src/miniapps/desktop-runtime.js'
 import { MockMiniAppBridge } from '../../src/miniapps/mock-bridge.js'
 import { applyDeterministicManifestFixes } from '../../src/miniapps/self-heal.js'
@@ -232,8 +234,14 @@ describe('MiniApp Anniversary Platform (12 primitives & anniversary:* scopes)', 
       ['mp.data.anniversary.models.get', { extra: 1 }],
       ['mp.data.anniversary.progress.get', { extra: 1 }],
       ['mp.data.anniversary.candidate.confirm', { candidate_id: 'cand_1', calendar_type: 'solar', origin_month: 13, origin_day: 1 }],
+      ['mp.data.anniversary.candidate.confirm', { candidate_id: 'cand_1', calendar_type: 'solar', origin_year: 2026, origin_month: 2, origin_day: 29 }],
+      ['mp.data.anniversary.candidate.confirm', { candidate_id: 'cand_1', calendar_type: 'lunar', origin_month: 8, origin_day: 31 }],
       ['mp.data.anniversary.candidate.dismiss', { candidate_id: '' }],
       ['mp.data.anniversary.item.create', { title: '', calendar_type: 'lunar', origin_month: 8, origin_day: 15 }],
+      ['mp.data.anniversary.item.create', { title: '非法公历', calendar_type: 'solar', origin_year: 2026, origin_month: 2, origin_day: 30 }],
+      ['mp.data.anniversary.item.create', { title: '非法小月', calendar_type: 'solar', origin_year: 2026, origin_month: 4, origin_day: 31 }],
+      ['mp.data.anniversary.item.create', { title: '公历闰月', calendar_type: 'solar', origin_year: 2024, origin_month: 2, origin_day: 29, is_lunar_leap_month: true }],
+      ['mp.data.anniversary.item.create', { title: '非法农历', calendar_type: 'lunar', origin_month: 8, origin_day: 31 }],
       ['mp.data.anniversary.item.delete', { candidate_id: '' }],
       ['mp.data.anniversary.analysis.refresh', { extra: true }],
       ['mp.data.anniversary.analysis.stop', { extra: 1 }],
@@ -260,6 +268,8 @@ describe('MiniApp Anniversary Platform (12 primitives & anniversary:* scopes)', 
       ['mp.data.anniversary.candidate.confirm', { candidate_id: 'cand_1', calendar_type: 'lunar', origin_month: 8, origin_day: 15, is_lunar_leap_month: false }, 'confirmAnniversaryCandidate'],
       ['mp.data.anniversary.candidate.dismiss', { candidate_id: 'cand_2' }, 'dismissAnniversaryCandidate'],
       ['mp.data.anniversary.item.create', { title: '妈妈生日', calendar_type: 'solar', origin_month: 5, origin_day: 20 }, 'createManualAnniversary'],
+      ['mp.data.anniversary.item.create', { title: '闰年周期纪念日', calendar_type: 'solar', origin_year: 0, origin_month: 2, origin_day: 29 }, 'createManualAnniversary'],
+      ['mp.data.anniversary.item.create', { title: '农历三十', calendar_type: 'lunar', origin_month: 12, origin_day: 30 }, 'createManualAnniversary'],
       ['mp.data.anniversary.analysis.refresh', {}, 'refreshAnniversaryAnalysis'],
     ]
     for (const [idx, [method, params, expectedOp]] of directCalls.entries()) {
@@ -310,5 +320,74 @@ describe('MiniApp Anniversary Platform (12 primitives & anniversary:* scopes)', 
     const mockDelRejected = mock.receive({ v: 1, type: 'request', id: 'm2', source: 'web', target: 'host', method: 'mp.data.anniversary.item.delete', params: { candidate_id: 'manual:1' } })
     expect(mockDelRejected.result?.ok).toBe(false)
     expect(mockDelRejected.result?.error?.code).toBe('confirmation_rejected')
+    const mockBadDate = mock.receive({ v: 1, type: 'request', id: 'm3', source: 'web', target: 'host', method: 'mp.data.anniversary.item.create', params: { title: '非法', calendar_type: 'solar', origin_year: 2026, origin_month: 2, origin_day: 30 } })
+    expect(mockBadDate.result?.ok).toBe(false)
+    expect(mockBadDate.result?.error?.code).toBe('invalid_request')
+    const mockBadLunar = mock.receive({ v: 1, type: 'request', id: 'm4', source: 'web', target: 'host', method: 'mp.data.anniversary.item.create', params: { title: '非法农历', calendar_type: 'lunar', origin_month: 8, origin_day: 31 } })
+    expect(mockBadLunar.result?.ok).toBe(false)
+    expect(mockBadLunar.result?.error?.code).toBe('invalid_request')
+
+    // Audit mock bridge script matches MockMiniAppBridge top-level response contract across all 12 anniversary primitives
+    const mockApprove = new MockMiniAppBridge({
+      extensionId: 'mp-47fcb615044c4a8daa6f2d7b78137d6b',
+      grantedPermissions: [
+        { scope: 'anniversary:read', range: 'all' },
+        { scope: 'anniversary:write', range: 'all' },
+        { scope: 'anniversary:manage', range: 'all' },
+      ],
+      confirmAction: () => true,
+    })
+    const auditScript = buildAuditMockBridgeScript({
+      manifest: {
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name: '纪念日',
+        version: '1.0.3',
+        min_bridge_version: '1.0.0',
+        description: '官方多源纪念日识别小程序',
+        entry: 'index.html',
+        icon: 'icon.png',
+        permissions: [
+          { scope: 'anniversary:read', required: true, default_range: 'all', reason: '读取纪念日' },
+          { scope: 'anniversary:write', required: true, default_range: 'all', reason: '保存纪念日' },
+          { scope: 'anniversary:manage', required: true, default_range: 'all', reason: '分析与模型管理' },
+        ],
+        allowed_external_urls: [],
+      } as any,
+      themeMode: 'light',
+    })
+    const auditCtx: any = {
+      window: {},
+      addEventListener() {},
+      removeEventListener() {},
+      document: { documentElement: { style: { setProperty() {} }, setAttribute() {} }, addEventListener() {} },
+      console,
+      Promise,
+      Date,
+      setTimeout,
+      clearTimeout,
+    }
+    auditCtx.window = auditCtx
+    vm.runInNewContext(auditScript, auditCtx)
+    const parityCases: Array<[string, () => Promise<any>, Record<string, unknown>]> = [
+      ['mp.data.anniversary.home.get', () => auditCtx.window.mp.data.anniversary.home.get({}), {}],
+      ['mp.data.anniversary.detail.get', () => auditCtx.window.mp.data.anniversary.detail.get({ candidate_id: 'cand_1' }), { candidate_id: 'cand_1' }],
+      ['mp.data.anniversary.evidence.open', () => auditCtx.window.mp.data.anniversary.evidence.open({ candidate_id: 'cand_1', message_id: 'msg_1' }), { candidate_id: 'cand_1', message_id: 'msg_1' }],
+      ['mp.data.anniversary.models.get', () => auditCtx.window.mp.data.anniversary.models.get({}), {}],
+      ['mp.data.anniversary.progress.get', () => auditCtx.window.mp.data.anniversary.progress.get({}), {}],
+      ['mp.data.anniversary.candidate.confirm', () => auditCtx.window.mp.data.anniversary.candidate.confirm({ candidate_id: 'cand_1' }), { candidate_id: 'cand_1' }],
+      ['mp.data.anniversary.candidate.dismiss', () => auditCtx.window.mp.data.anniversary.candidate.dismiss({ candidate_id: 'cand_1' }), { candidate_id: 'cand_1' }],
+      ['mp.data.anniversary.item.create', () => auditCtx.window.mp.data.anniversary.item.create({ title: '测试', calendar_type: 'solar', origin_month: 5, origin_day: 20 }), { title: '测试', calendar_type: 'solar', origin_month: 5, origin_day: 20 }],
+      ['mp.data.anniversary.item.delete', () => auditCtx.window.mp.data.anniversary.item.delete({ candidate_id: 'manual:1' }), { candidate_id: 'manual:1' }],
+      ['mp.data.anniversary.analysis.refresh', () => auditCtx.window.mp.data.anniversary.analysis.refresh({}), {}],
+      ['mp.data.anniversary.analysis.stop', () => auditCtx.window.mp.data.anniversary.analysis.stop({}), {}],
+      ['mp.data.anniversary.model.activate', () => auditCtx.window.mp.data.anniversary.model.activate({ route_key: 'default' }), { route_key: 'default' }],
+    ]
+    for (const [idx, [method, invokeAudit, params]] of parityCases.entries()) {
+      const auditData = await invokeAudit()
+      const mockRes = mockApprove.receive({ v: 1, type: 'request', id: `p_${idx}`, source: 'web', target: 'host', method, params })
+      expect(mockRes.result?.ok).toBe(true)
+      expect(Object.keys(auditData).sort()).toEqual(Object.keys(mockRes.result!.data as Record<string, unknown>).sort())
+    }
   })
 })

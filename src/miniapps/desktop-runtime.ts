@@ -1740,7 +1740,6 @@ function validateAnniversaryBridgeParams(method: string, params: Record<string, 
     const calType = nonEmptyString(params.calendar_type)?.toLowerCase()
     if (!calType || !['solar', 'lunar'].includes(calType)) return 'calendar_type 仅支持 solar 或 lunar'
     if (!intInRange(params.origin_month, 1, 12)) return 'origin_month 必须为 1–12 的整数'
-    if (!intInRange(params.origin_day, 1, 31)) return 'origin_day 必须为 1–31 的整数'
     if (hasYear && params.origin_year !== 0 && !intInRange(params.origin_year, 1900, 2100)) {
       return 'origin_year 必须为 0 或 1900–2100 的整数'
     }
@@ -1749,6 +1748,17 @@ function validateAnniversaryBridgeParams(method: string, params: Record<string, 
     }
     if (calType === 'solar' && params.is_lunar_leap_month === true) {
       return '公历日期不支持 is_lunar_leap_month=true'
+    }
+    const month = params.origin_month as number
+    const year = hasYear && typeof params.origin_year === 'number' ? params.origin_year : 0
+    if (calType === 'lunar') {
+      if (!intInRange(params.origin_day, 1, 30)) return '农历 origin_day 必须为 1–30 的整数'
+    } else {
+      const checkYear = year === 0 ? 2000 : year
+      const maxDay = new Date(Date.UTC(checkYear, month, 0)).getUTCDate()
+      if (!intInRange(params.origin_day, 1, maxDay)) {
+        return `公历 ${month} 月 origin_day 必须为 1–${maxDay} 的整数`
+      }
     }
     return undefined
   }

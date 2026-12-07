@@ -1197,34 +1197,34 @@ export function buildAuditMockBridgeScript(params: {
       },
       anniversary: {
         home: {
-          get: function () { var d = requireScope('mp.data.anniversary.home.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.home.get', { state: 'ready', view: { saved: [], pending: [], summary: {} } }); }
+          get: function () { var d = requireScope('mp.data.anniversary.home.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.home.get', { hero: null, saved_anniversaries: [], pending_ai_discoveries: [] }); }
         },
         detail: {
-          get: function () { var d = requireScope('mp.data.anniversary.detail.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.detail.get', { item: { fingerprint: 'fp_1', title: '示例纪念日', evidence_list: [] } }); }
+          get: function () { var d = requireScope('mp.data.anniversary.detail.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.detail.get', { candidate_id: 'cand_1', title: '示例纪念日', evidences: [] }); }
         },
         evidence: {
-          open: function () { var d = requireScope('mp.data.anniversary.evidence.open', 'anniversary:read'); return d || okCall('mp.data.anniversary.evidence.open', { available: true, source_type: 'record', source_id: 'rec_1', text: '示例原文' }); }
+          open: function () { var d = requireScope('mp.data.anniversary.evidence.open', 'anniversary:read'); return d || okCall('mp.data.anniversary.evidence.open', { available: true, owner_ref: { provider: 'record', source_type: 1, record_uid: 'rec_1' } }); }
         },
         models: {
-          get: function () { var d = requireScope('mp.data.anniversary.models.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.models.get', { active_route_key: 'default', models: [] }); }
+          get: function () { var d = requireScope('mp.data.anniversary.models.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.models.get', { current_route_key: 'default', models: [], history: [] }); }
         },
         progress: {
-          get: function () { var d = requireScope('mp.data.anniversary.progress.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.progress.get', { running: false, status: 'idle' }); }
+          get: function () { var d = requireScope('mp.data.anniversary.progress.get', 'anniversary:read'); return d || okCall('mp.data.anniversary.progress.get', { sections: [] }); }
         },
         candidate: {
-          confirm: function () { var d = requireScope('mp.data.anniversary.candidate.confirm', 'anniversary:write'); return d || okCall('mp.data.anniversary.candidate.confirm', { ok: true }); },
-          dismiss: function () { var d = requireScope('mp.data.anniversary.candidate.dismiss', 'anniversary:write'); return d || okCall('mp.data.anniversary.candidate.dismiss', { ok: true }); }
+          confirm: function () { var d = requireScope('mp.data.anniversary.candidate.confirm', 'anniversary:write'); return d || okCall('mp.data.anniversary.candidate.confirm', { candidate_id: 'cand_1', decision_type: 1 }); },
+          dismiss: function () { var d = requireScope('mp.data.anniversary.candidate.dismiss', 'anniversary:write'); return d || okCall('mp.data.anniversary.candidate.dismiss', { candidate_id: 'cand_1', decision_type: 2 }); }
         },
         item: {
-          create: function () { var d = requireScope('mp.data.anniversary.item.create', 'anniversary:write'); return d || okCall('mp.data.anniversary.item.create', { ok: true, fingerprint: 'annfp:manual:1' }); },
-          delete: function () { var d = requireScope('mp.data.anniversary.item.delete', 'anniversary:write'); return d || okCall('mp.data.anniversary.item.delete', { ok: true }); }
+          create: function () { var d = requireScope('mp.data.anniversary.item.create', 'anniversary:write'); return d || okCall('mp.data.anniversary.item.create', { candidate_id: 'manual:mock', candidate_fingerprint: 'annfp:manual:mock', decision_type: 1 }); },
+          delete: function () { var d = requireScope('mp.data.anniversary.item.delete', 'anniversary:write'); return d || okCall('mp.data.anniversary.item.delete', { candidate_id: 'manual:mock', deleted: true }); }
         },
         analysis: {
           refresh: function () { var d = requireScope('mp.data.anniversary.analysis.refresh', 'anniversary:manage'); return d || okCall('mp.data.anniversary.analysis.refresh', { accepted: true }); },
           stop: function () { var d = requireScope('mp.data.anniversary.analysis.stop', 'anniversary:manage'); return d || okCall('mp.data.anniversary.analysis.stop', { stopped: true }); }
         },
         model: {
-          activate: function () { var d = requireScope('mp.data.anniversary.model.activate', 'anniversary:manage'); return d || okCall('mp.data.anniversary.model.activate', { ok: true }); }
+          activate: function () { var d = requireScope('mp.data.anniversary.model.activate', 'anniversary:manage'); return d || okCall('mp.data.anniversary.model.activate', { accepted: true, route_key: 'default' }); }
         }
       },
       recording: {

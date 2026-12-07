@@ -765,6 +765,26 @@ export class MockMiniAppBridge {
     const nonEmpty = (value: unknown) => typeof value === 'string' && value.trim() !== ''
     const intInRange = (value: unknown, min: number, max: number) =>
       typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+    const validateCalendar = (required: boolean): string | undefined => {
+      const hasAny = params.calendar_type !== undefined || params.origin_year !== undefined || params.origin_month !== undefined || params.origin_day !== undefined || params.is_lunar_leap_month !== undefined
+      if (!hasAny) return required ? '缺少必填日期字段' : undefined
+      const calType = typeof params.calendar_type === 'string' ? params.calendar_type.trim().toLowerCase() : ''
+      if (!['solar', 'lunar'].includes(calType)) return 'calendar_type 仅支持 solar 或 lunar'
+      if (!intInRange(params.origin_month, 1, 12)) return 'origin_month 不合法'
+      const hasYear = params.origin_year !== undefined && params.origin_year !== null
+      if (hasYear && params.origin_year !== 0 && !intInRange(params.origin_year, 1900, 2100)) return 'origin_year 不合法'
+      if (params.is_lunar_leap_month !== undefined && params.is_lunar_leap_month !== null && typeof params.is_lunar_leap_month !== 'boolean') return 'is_lunar_leap_month 不合法'
+      if (calType === 'solar' && params.is_lunar_leap_month === true) return '公历不支持闰月'
+      const month = params.origin_month as number
+      const year = hasYear && typeof params.origin_year === 'number' ? params.origin_year : 0
+      if (calType === 'lunar') {
+        if (!intInRange(params.origin_day, 1, 30)) return '农历日期范围 1–30'
+      } else {
+        const maxDay = new Date(Date.UTC(year === 0 ? 2000 : year, month, 0)).getUTCDate()
+        if (!intInRange(params.origin_day, 1, maxDay)) return `公历 ${month} 月日期范围 1–${maxDay}`
+      }
+      return undefined
+    }
     switch (method) {
       case 'mp.data.anniversary.home.get':
         return this.ok(id, method, { hero: null, saved_anniversaries: [], pending_ai_discoveries: [] })
@@ -775,31 +795,32 @@ export class MockMiniAppBridge {
         if (!nonEmpty(params.candidate_id) || !nonEmpty(params.message_id)) {
           return this.err(id, method, 'invalid_request', 'anniversary.evidence.open 需要非空 candidate_id 与 message_id')
         }
-        return this.ok(id, method, { available: true, owner_ref: { source_type: 1, record_uid: 'rec_1' } })
+        return this.ok(id, method, { available: true, owner_ref: { provider: 'record', source_type: 1, record_uid: 'rec_1' } })
       case 'mp.data.anniversary.models.get':
         if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'getAnniversaryModels 不接受额外参数')
         return this.ok(id, method, { current_route_key: 'default', models: [], history: [] })
       case 'mp.data.anniversary.progress.get':
         if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'getAnniversaryProgress 不接受额外参数')
         return this.ok(id, method, { sections: [] })
-      case 'mp.data.anniversary.candidate.confirm':
+      case 'mp.data.anniversary.candidate.confirm': {
         if (!nonEmpty(params.candidate_id)) {
           return this.err(id, method, 'invalid_request', 'anniversary.candidate.confirm 需要非空 candidate_id')
         }
-        if (params.calendar_type !== undefined) {
-          if (!['solar', 'lunar'].includes(String(params.calendar_type ?? '').trim().toLowerCase()) || !intInRange(params.origin_month, 1, 12) || !intInRange(params.origin_day, 1, 31)) {
-            return this.err(id, method, 'invalid_request', 'anniversary.candidate.confirm 日期参数不合法')
-          }
-        }
+        const calErr = validateCalendar(false)
+        if (calErr) return this.err(id, method, 'invalid_request', calErr)
         return this.ok(id, method, { candidate_id: String(params.candidate_id).trim(), decision_type: 1 })
+      }
       case 'mp.data.anniversary.candidate.dismiss':
         if (!nonEmpty(params.candidate_id)) return this.err(id, method, 'invalid_request', 'anniversary.candidate.dismiss 需要非空 candidate_id')
         return this.ok(id, method, { candidate_id: String(params.candidate_id).trim(), decision_type: 2 })
-      case 'mp.data.anniversary.item.create':
-        if (!nonEmpty(params.title) || !['solar', 'lunar'].includes(String(params.calendar_type ?? '').trim().toLowerCase()) || !intInRange(params.origin_month, 1, 12) || !intInRange(params.origin_day, 1, 31)) {
-          return this.err(id, method, 'invalid_request', 'anniversary.item.create 参数不合法')
+      case 'mp.data.anniversary.item.create': {
+        if (!nonEmpty(params.title)) {
+          return this.err(id, method, 'invalid_request', 'anniversary.item.create 需要非空 title')
         }
+        const calErr = validateCalendar(true)
+        if (calErr) return this.err(id, method, 'invalid_request', calErr)
         return this.ok(id, method, { candidate_id: 'manual:mock', candidate_fingerprint: 'annfp:manual:mock', decision_type: 1 })
+      }
       case 'mp.data.anniversary.item.delete':
         if (!nonEmpty(params.candidate_id)) return this.err(id, method, 'invalid_request', 'anniversary.item.delete 需要非空 candidate_id')
         if (!this.confirmAction('delete', { count: 1, titles: [String(params.candidate_id).trim()] })) {
