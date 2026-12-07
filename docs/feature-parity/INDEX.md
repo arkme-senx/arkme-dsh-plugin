@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v41
+# 跨端功能契约与避坑索引 v42
 
-> 最新编辑时间：2026-12-06 21:25 (UTC+08:00)
+> 最新编辑时间：2026-12-08 11:45 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **电子表格（`.xlsx`/`.csv`）客户端内直接预览与本机打开** | 🟢 3 轮评审 + 197 项相关单测 + `user_id=11` 真数据 + Chromium 浅深色/5000×200 虚拟滚动实测全过（PR `#1585`） | v2 | [spreadsheet-inline-preview.md](spreadsheet-inline-preview.md) | `src/client/spreadsheet-parser.ts`、`src/client/ArkmeSpreadsheetViewer.tsx`、`src/client/ArkmeFileViewer.tsx`、`src/standalone-local-file-opener.ts`、`src/standalone-core.ts` | 2026-12-07 22:16 |
 | 桌面端探索-事件下线与事件订阅小程序 16 项平台原语对齐 | ✅ 已完成验证，合入 `dev`（`codex/c20261204-remove-explore-events`） | v1 | [miniapp-event-platform-desktop.md](./miniapp-event-platform-desktop.md) | `src/explore-contract.ts`, `src/services/explore-service.ts`, `src/client/explore/ExploreNavigation.tsx`, `src/client/ArkmeAutomaticAiSettings.tsx`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/validator.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-04 13:56 |
 | 录音导入来源时区与历史校正预览 | 本地回归与真账号 Web 候选验收通过，未发版 | v1 | [recording-import-time-zone.md](./recording-import-time-zone.md) | `recording-import-time.ts`, 上传窗口、目录预检、Host gateway/state-store | 2026-12-03 20:10 |
 | 桌面语言、时区与录音上传目录持久保存 | 本地设置实测通过，原生目录定位待实测 | v1 | [desktop-preferences-and-upload-directory.md](./desktop-preferences-and-upload-directory.md) | 通用设置 owner、preload、原生录音 picker | 2026-12-03 10:26 |

@@ -6,6 +6,12 @@ import { join } from 'node:path'
 import { ArkmeService } from '../src/arkme-service.js'
 import type { ArkmeSessionCredentials, ArkmeSessionStore } from '../src/keychain-store.js'
 import { startArkmeStandaloneCore, type StandaloneCoreHandle } from '../src/standalone-core.js'
+import {
+  buildWebCookieAad,
+  createSignedWebSessionId,
+  deriveWebCookieAesKey,
+  encryptWebSessionCookie,
+} from '../src/web-cookie-session-store.js'
 
 function createMemorySessionStore(): ArkmeSessionStore {
   let stored: ArkmeSessionCredentials | undefined
@@ -369,5 +375,123 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
     } finally {
       resumeSpy.mockRestore()
     }
+  })
+
+  it('attaches native local file opener in desktop standalone mode and refuses local open in webMode', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-local-open-'))
+    const openedPaths: string[] = []
+    const sessionStore = createMemorySessionStore()
+    await sessionStore.write({ accessToken: 'acc_42', refreshToken: 'ref_42', userId: 42 })
+
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state-desktop'),
+      sessionStore,
+      pendingSessionStore: createMemorySessionStore(),
+      openLocalPath: async (targetPath: string) => {
+        openedPaths.push(targetPath)
+      },
+    })
+
+    const desktopBaseUrl = core.url.replace(/\/+$/, '')
+    const stagedRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+      body: JSON.stringify({
+        operation: 'files.stage-bytes',
+        params: {
+          fileName: 'report.xlsx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          contentBase64: Buffer.from('PK\x03\x04demo').toString('base64'),
+        },
+      }),
+    })
+    expect(stagedRes.status).toBe(200)
+    const stagedJson = await stagedRes.json() as { ok: boolean; value: { fileRef: string } }
+    expect(stagedJson.ok).toBe(true)
+
+    const openRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+      body: JSON.stringify({ operation: 'files.local.open', params: { fileRef: stagedJson.value.fileRef } }),
+    })
+    expect(openRes.status).toBe(200)
+    const openJson = await openRes.json() as { ok: boolean; value: { opened: boolean } }
+    expect(openJson.ok).toBe(true)
+    expect(openJson.value.opened).toBe(true)
+    expect(openedPaths.length).toBe(1)
+    expect(openedPaths[0]?.endsWith('report.xlsx')).toBe(true)
+
+    const folderRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+      body: JSON.stringify({ operation: 'files.local.open-folder', params: { fileRef: stagedJson.value.fileRef } }),
+    })
+    expect(folderRes.status).toBe(200)
+    const folderJson = await folderRes.json() as { ok: boolean; value: { folderOpened: boolean } }
+    expect(folderJson.ok).toBe(true)
+    expect(folderJson.value.folderOpened).toBe(true)
+    expect(openedPaths.length).toBe(2)
+
+    await core.close()
+    core = undefined
+
+    const webOpenedPaths: string[] = []
+    const cookieSecret = 'test-web-cookie-secret-0123456789abcdef'
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state-web'),
+      webMode: true,
+      cookieSecret,
+      openLocalPath: async (targetPath: string) => {
+        webOpenedPaths.push(targetPath)
+      },
+    })
+    const webBaseUrl = core.url.replace(/\/+$/, '')
+    const { sid, signedValue } = createSignedWebSessionId(cookieSecret)
+    const sessionKey = deriveWebCookieAesKey(cookieSecret, 'session', 'arkme_web_session_test')
+    const sessionCookie = encryptWebSessionCookie(
+      { accessToken: 'acc_42', refreshToken: 'ref_42', userId: 42 },
+      sessionKey,
+      Date.now(),
+      3600,
+      buildWebCookieAad('session', 'arkme_web_session_test', sid),
+    )
+    const webCookieHeader = `arkme_web_sid_test=${signedValue}; arkme_web_session_test=${sessionCookie}`
+    const webStagedRes = await fetch(`${webBaseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: webBaseUrl,
+        cookie: webCookieHeader,
+      },
+      body: JSON.stringify({
+        operation: 'files.stage-bytes',
+        params: {
+          fileName: 'web-report.xlsx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          contentBase64: Buffer.from('PK\x03\x04demo').toString('base64'),
+        },
+      }),
+    })
+    expect(webStagedRes.status).toBe(200)
+    const webStagedJson = await webStagedRes.json() as { ok: boolean; value: { fileRef: string } }
+    expect(webStagedJson.ok).toBe(true)
+
+    const webOpenRes = await fetch(`${webBaseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: webBaseUrl,
+        cookie: webCookieHeader,
+      },
+      body: JSON.stringify({ operation: 'files.local.open', params: { fileRef: webStagedJson.value.fileRef } }),
+    })
+    const webOpenJson = await webOpenRes.json() as { ok: boolean; error?: { code?: string } }
+    expect(webOpenJson.ok).toBe(false)
+    expect(webOpenJson.error?.code).toBe('file-open-failed')
+    expect(webOpenedPaths).toEqual([])
   })
 })
