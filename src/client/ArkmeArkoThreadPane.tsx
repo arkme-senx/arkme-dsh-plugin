@@ -30,6 +30,7 @@ import {
 import { arkmeArkoProfileStore, arkoPresentationName } from './arko-profile-store.js'
 import {
   arkoWorkroomsStore,
+  resolveDesktopWorkroomReportTargetAsync,
   useArkoThreadPresence,
   useUnifiedArkoWorkrooms,
 } from './arko-workrooms-store.js'
@@ -345,6 +346,7 @@ export function ArkmeArkoThreadPane({
   )
   const [destination, setDestination] = useState<ArkoHomeDestination>('cloud')
   const [messages, setMessages] = useState<ThreadMessageItem[]>([])
+  const [loadedSessionId, setLoadedSessionId] = useState<number>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [draft, setDraft] = useState('')
@@ -353,6 +355,49 @@ export function ArkmeArkoThreadPane({
   const [arkoNavMode, setArkoNavMode] = useArkoNavMode()
   const bodyRef = useRef<HTMLDivElement>(null)
   const sendingRef = useRef(false)
+  const accountKeyRef = useRef(accountKey)
+  accountKeyRef.current = accountKey
+  const [highlightedMsgId, setHighlightedMsgId] = useState<number>()
+  const originHighlightTimerRef = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => {
+    if (originHighlightTimerRef.current !== undefined) {
+      window.clearTimeout(originHighlightTimerRef.current)
+      originHighlightTimerRef.current = undefined
+    }
+  }, [])
+
+  useEffect(() => {
+    const anchor = ui.arkoOriginAnchor
+    if (!anchor || loading || loadedSessionId !== sessionId) return
+    if (error !== '') return
+    const { revision, origin } = anchor
+    if (origin.surface !== 'arko_thread' || origin.sessionId !== sessionId) return
+    arkmeUi.consumeArkoOriginAnchor(revision)
+    const targetMsgId = origin.messageId
+    const targetRunUid = origin.runUid
+    const matched = messages.find(m =>
+      (targetMsgId !== undefined && m.messageId === targetMsgId)
+      || (targetRunUid !== undefined && targetRunUid !== '' && m.runUid === targetRunUid),
+    )
+    if (matched?.messageId !== undefined) {
+      const matchedId = matched.messageId
+      setHighlightedMsgId(matchedId)
+      requestAnimationFrame(() => {
+        const el = bodyRef.current?.querySelector(`[data-arkme-thread-message-id="${String(matchedId)}"]`)
+        if (el && typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        }
+      })
+      if (originHighlightTimerRef.current !== undefined) {
+        window.clearTimeout(originHighlightTimerRef.current)
+      }
+      originHighlightTimerRef.current = window.setTimeout(() => {
+        originHighlightTimerRef.current = undefined
+        setHighlightedMsgId(current => (current === matchedId ? undefined : current))
+      }, 2200)
+    }
+  }, [error, loadedSessionId, loading, messages, sessionId, ui.arkoOriginAnchor?.revision])
 
   const cloudMeta = unified.snapshot.cloudItems.find(item => item.sessionId === sessionId)
   const effectiveTitle = cloudMeta?.title || propTitle || tr('分支对话')
@@ -398,12 +443,16 @@ export function ArkmeArkoThreadPane({
         }
       }
     } finally {
-      if (!signal?.aborted) setLoading(false)
+      if (!signal?.aborted) {
+        setLoadedSessionId(sessionId)
+        setLoading(false)
+      }
     }
   }, [scrollToBottom, sessionId])
 
   useEffect(() => {
     setMessages([])
+    setLoadedSessionId(undefined)
     setActiveRun(undefined)
     setSending(false)
     setLoading(true)
@@ -617,7 +666,11 @@ export function ArkmeArkoThreadPane({
 
   const switchToLocalDsh = useCallback(() => {
     const engine = getDesktopDshEngineState()
-    if (engine.upright && engine.status === 'idle') void startDesktopDshEngine()
+    if (engine.upright && engine.status !== 'ready') {
+      if (engine.status === 'idle') void startDesktopDshEngine()
+      arkmeUi.showHarness()
+      return
+    }
     openLocalHarnessSessionFromArko(
       undefined,
       () => { arkmeUi.showHarness() },
@@ -729,12 +782,36 @@ export function ArkmeArkoThreadPane({
                   if (onOpenRelatedThread) onOpenRelatedThread(targetId, targetTitle)
                   else arkmeUi.showArkoThread(targetId, targetTitle)
                 }}
+                onOpenDesktopTarget={(runtimeRef, sessionRef, targetTitle, desktopName) => {
+                  if (!accountKey) return
+                  const clickAccountKey = accountKey
+                  void resolveDesktopWorkroomReportTargetAsync(clickAccountKey, {
+                    runtimeRef,
+                    sessionRef,
+                    title: targetTitle,
+                    ...(desktopName === undefined ? {} : { desktopName }),
+                  }).then(target => {
+                    if (accountKeyRef.current !== clickAccountKey) return
+                    openAccountHarnessSessionFromArko(
+                      { runtimeRef: target.runtimeRef, sessionRef: target.sessionRef, local: target.local },
+                      userId,
+                      clickAccountKey,
+                      () => { arkmeUi.showHarness() },
+                    )
+                  }).catch(caught => {
+                    if (accountKeyRef.current !== clickAccountKey) return
+                    setError(caught instanceof Error ? caught.message : tr('无法打开电脑端任务，请稍后重试'))
+                  })
+                }}
               />
             </div>
           }
           if (item.delegatedFromMain !== undefined) {
             return <div key={item.id} style={styles.row}>
-              <ArkoDelegatedHandoffCardView meta={item.delegatedFromMain} />
+              <ArkoDelegatedHandoffCardView
+                meta={item.delegatedFromMain}
+                onOpenOrigin={origin => { arkmeUi.showArkoOrigin(origin) }}
+              />
             </div>
           }
           const isUser = item.role === 'user'
@@ -746,7 +823,22 @@ export function ArkmeArkoThreadPane({
             ? stripStickerWorkshopJobMarkers(item.text)
             : item.text
           const showBubble = isUser || displayBubbleText.trim() !== '' || stickerWorkshopJobRefs.length === 0
-          return <div key={item.id} style={{ ...styles.row, ...(isUser ? styles.rowMe : {}) }}>
+          const isHighlighted = highlightedMsgId !== undefined && item.messageId === highlightedMsgId
+          return <div
+            key={item.id}
+            data-arkme-thread-message-id={item.messageId}
+            style={{
+              ...styles.row,
+              ...(isUser ? styles.rowMe : {}),
+              ...(isHighlighted ? {
+                borderRadius: 12,
+                padding: '6px 8px',
+                background: 'color-mix(in srgb, #2563eb 10%, transparent)',
+                boxShadow: 'inset 0 0 0 1.5px color-mix(in srgb, #2563eb 40%, transparent)',
+                transition: 'background 0.3s ease',
+              } : {}),
+            }}
+          >
             {!isUser && <ArkmeArkoAvatar size={28} />}
             <div style={{ display: 'flex', flexDirection: 'column', maxWidth: '82%', alignItems: isUser ? 'flex-end' : 'flex-start' }}>
               {showBubble && <div

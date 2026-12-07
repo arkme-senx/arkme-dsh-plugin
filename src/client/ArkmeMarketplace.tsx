@@ -1,7 +1,10 @@
 // PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md (跨端对齐必读：扩展时间展示与发布审核异常态直出)
+// PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：我的扩展能力兼容升级汇总、卡片徽标与一键 Arko 升级)
+// PARITY_SPEC: docs/feature-parity/unified-market-desktop.md (跨端对齐必读：桌面端统一市集、4类作品回流与老DSH插件强隔离)
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
 import { tr, useArkmeLocale, arkmeIntlLocale } from './locale.js'
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -14,10 +17,15 @@ import type {
   ArkmeExtensionInstallPreview, ArkmeExtensionInstallTaskSnapshot,
   ArkmeExtensionCompleteDeleteResult, ArkmeExtensionEnabledResult, ArkmeExtensionPreviewItem, ArkmeExtensionPublishResult, ArkmeExtensionUpdateResolution,
   ArkmeInstalledExtensionView, ArkmeSharedExtensionDetail, ArkmeExtensionAuditResult,
+  MiniAppPendingCapabilityUpgradeSummary, MiniAppPlatformCapability,
 } from '../extensions/types.js'
 import type { ArkmeDesktopQuarantineStatus } from '../extensions/desktop-quarantine.js'
 import { effectiveExtensionPublisherRole } from '../extensions/publisher-role.js'
-import { ARKME_EXTENSION_RUNTIME_UNAVAILABLE_MESSAGE } from '../extensions/types.js'
+import {
+  ARKME_EXTENSION_RUNTIME_UNAVAILABLE_MESSAGE,
+  mergeFreshCapabilityCompat,
+  resolvePendingCapabilityDetails,
+} from '../extensions/types.js'
 import type { ArkmeOpenPrivateChatResult, ArkmeSourceItem } from '../types.js'
 import type { ArkmeMyExtensionItem, ArkmeMyExtensionPage } from '../extensions/owned-types.js'
 import { ArkmeExtensionIcon } from './ArkmeExtensionIcon.js'
@@ -49,7 +57,7 @@ import {
 } from './my-extension-model.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
-import { arkmeUi, type ArkmeWorldTarget } from './ui-controller.js'
+import { arkmeUi, type ArkmeMarketplaceNavigationIntent, type ArkmeWorldTarget } from './ui-controller.js'
 import {
   DEFAULT_MARKETPLACE_SORT, readMarketplaceSortPreference, writeMarketplaceSortPreference,
   type MarketplaceSort,
@@ -891,6 +899,102 @@ export function ArkmeExtensionManifestDetails({ manifest }: { manifest: unknown 
   </section>
 }
 
+export function buildMiniAppCapabilityUpgradePrompt(
+  app: { extensionId: string; name: string; version?: string },
+  capabilities: readonly MiniAppPlatformCapability[],
+  preferredCapabilityId?: string,
+): string {
+  const normalizedPref = preferredCapabilityId?.trim()
+  const preferred = normalizedPref
+    ? capabilities.find(cap => cap.capability_id === normalizedPref)
+    : undefined
+  if (preferred?.arko_upgrade_prompt?.trim()) {
+    return preferred.arko_upgrade_prompt.trim()
+  }
+  const uniquePrompts: string[] = []
+  for (const cap of capabilities) {
+    const text = cap.arko_upgrade_prompt?.trim()
+    if (text && !uniquePrompts.includes(text)) uniquePrompts.push(text)
+  }
+  if (uniquePrompts.length > 0) {
+    return uniquePrompts.join('\n\n')
+  }
+  const capSummary = capabilities
+    .map(cap => `${cap.title}（${cap.capability_id}）`)
+    .join('、')
+  const versionText = app.version?.trim()
+    ? `，当前版本 v${app.version.trim().replace(/^v/i, '')}`
+    : ''
+  return `请帮我把即我小程序「${app.name}」（extension_id: ${app.extensionId}${versionText}）升级兼容平台新能力：${capSummary || '平台最新能力'}。请保留原有功能与数据，按最新小程序规范补充权限声明、接口接入并通过校验后发布新版本。`
+}
+
+export function ArkmeMiniAppPlatformCapabilitiesSection({
+  capabilities,
+  extensionId,
+  pendingUpgrades,
+  onUpgradeWithArko,
+}: {
+  capabilities?: readonly MiniAppPlatformCapability[] | undefined
+  extensionId?: string | undefined
+  pendingUpgrades?: readonly MiniAppPlatformCapability[] | undefined
+  onUpgradeWithArko?: (() => void) | undefined
+}) {
+  if (!capabilities || capabilities.length === 0) return null
+  return <section style={styles.detailSection} data-miniapp-detail-capabilities="true">
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
+      <div style={styles.detailLabel}>{tr('平台能力支持')}</div>
+      {extensionId !== undefined && pendingUpgrades !== undefined && pendingUpgrades.length > 0 && onUpgradeWithArko !== undefined && (
+        <button
+          data-arkme-feedback="neutral"
+          type="button"
+          data-miniapp-detail-upgrade-button={extensionId}
+          style={{
+            ...styles.restartLater,
+            height: 26,
+            padding: '0 10px',
+            fontSize: 11,
+            borderColor: colors.accent,
+            color: colors.accent,
+            background: colors.accentSoft,
+          }}
+          onClick={onUpgradeWithArko}
+        >{tr('一键让 Arko 升级兼容')}</button>
+      )}
+    </div>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      {capabilities.map(cap => {
+        const supported = cap.status === 'supported'
+        return (
+          <div
+            key={cap.capability_id}
+            data-miniapp-detail-capability={cap.capability_id}
+            data-miniapp-detail-capability-status={cap.status}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 2,
+              padding: '7px 10px',
+              borderRadius: 9,
+              border: `1px solid ${colors.border}`,
+              background: colors.subtle,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: supported ? colors.text : colors.secondary }}>{cap.title}</span>
+              <span style={{ fontSize: 11, fontWeight: 500, color: supported ? '#16A34A' : colors.caption }}>
+                {supported ? `✓ ${tr('已支持')}` : `○ ${tr('暂未适配')}`}
+              </span>
+            </div>
+            {!supported && cap.user_missing_hint && (
+              <div style={{ fontSize: 11, color: colors.caption, lineHeight: '16px' }}>{cap.user_missing_hint}</div>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  </section>
+}
+
 function auditVerdictLabel(result: ArkmeExtensionAuditResult): string {
   if (result.verdict === 'pass') return 'AI 审核通过'
   if (result.verdict === 'reject') return 'AI 审核建议拒绝'
@@ -1530,6 +1634,7 @@ export function ArkmeExtensionLifecycleRow({
 
 export function MyExtensionCard({
   item, installed, toggleBusy = false, experienceBusy = false, deleteBusy = false,
+  pendingCapabilityUpgrades, onUpgradeWithArko,
   onPublish, onEdit, onOpen, onExperience, onRefresh, onDelete, onToggle,
 }: {
   item: ArkmeMyExtensionItem
@@ -1537,6 +1642,8 @@ export function MyExtensionCard({
   toggleBusy?: boolean | undefined
   experienceBusy?: boolean | undefined
   deleteBusy?: boolean | undefined
+  pendingCapabilityUpgrades?: readonly MiniAppPlatformCapability[] | undefined
+  onUpgradeWithArko?(): void
   onPublish?(): void
   onEdit?(): void
   onOpen?(): void
@@ -1558,6 +1665,19 @@ export function MyExtensionCard({
     ...(item.published?.artifactKind === undefined ? {} : { artifact_kind: item.published.artifactKind }),
     ...(item.published?.extensionId === undefined ? {} : { extension_id: item.published.extensionId }),
   })
+  const effectivePendingUpgrades = pendingCapabilityUpgrades ?? (() => {
+    if (item.published === undefined) return []
+    const merged = mergeFreshCapabilityCompat({
+      platform_capabilities: item.published.platformCapabilities,
+      pending_capability_upgrades: item.published.pendingCapabilityUpgrades,
+    })
+    return resolvePendingCapabilityDetails(merged.pending_capability_upgrades, merged.platform_capabilities)
+  })()
+  const upgradeableExtensionId = miniApp && effectivePendingUpgrades.length > 0 ? item.published?.extensionId : undefined
+  const upgradeHintText = upgradeableExtensionId !== undefined
+    ? (effectivePendingUpgrades[0]?.author_upgrade_hint?.trim()
+      || tr('可接入能力：{v0}', { v0: effectivePendingUpgrades.map(cap => cap.title).join('、') }))
+    : ''
   const badges: Array<{ label: string; style?: CSSProperties }> = []
   for (const state of item.states) {
     if (state === 'published' && health.statusBadge !== undefined) {
@@ -1587,12 +1707,23 @@ export function MyExtensionCard({
             ...styles.stateBadge,
             ...(miniApp ? { background: colors.accentSoft, color: colors.accent } : {}),
           }}>{miniApp ? tr("移动端小程序") : tr("桌面端插件")}</span>
+          {upgradeableExtensionId !== undefined && (
+            <span
+              data-miniapp-upgrade-badge={upgradeableExtensionId}
+              style={{ ...styles.stateBadge, background: colors.accentSoft, color: colors.accent }}
+            >{tr('可升级兼容')}</span>
+          )}
           {badges.map(badge => <span key={badge.label} style={{ ...styles.stateBadge, ...badge.style }}>{badge.label}</span>)}
           {item.persisted?.artifactContractVersion === 3 && <span style={styles.stateBadge}>{tr("V3 原生")}</span>}
         </span>
       </span>
       <span style={styles.description}>{item.description || '这个扩展还没有填写说明。'}</span>
       {metaText !== '' && <span style={styles.meta} data-extension-time={timeMeta.label !== '' ? 'true' : undefined} title={timeMeta.title || undefined}>{metaText}</span>}
+      {upgradeHintText !== '' && (
+        <span style={{ ...styles.meta, color: colors.accent }} data-miniapp-upgrade-hint={upgradeableExtensionId}>
+          {upgradeHintText}
+        </span>
+      )}
       {health.alert !== undefined && (
         <span
           role={health.alert.tone === 'danger' ? 'alert' : 'status'}
@@ -1602,6 +1733,20 @@ export function MyExtensionCard({
       )}
     </span>
     <span style={styles.actionGroup}>
+      {upgradeableExtensionId !== undefined && onUpgradeWithArko !== undefined && (
+        <button
+          data-arkme-feedback="neutral"
+          type="button"
+          data-miniapp-upgrade-button={upgradeableExtensionId}
+          style={{
+            ...styles.installSmall,
+            borderColor: colors.accent,
+            color: colors.accent,
+            background: colors.accentSoft,
+          }}
+          onClick={onUpgradeWithArko}
+        >{tr('一键让 Arko 升级兼容')}</button>
+      )}
       {miniApp && item.published !== undefined && onExperience !== undefined && health.canExperience && (
         <button data-arkme-feedback="primary" type="button" style={{ ...styles.installSmall, background: ARKME_EXTENSION_PRIMARY_ACTION_BG, color: ARKME_EXTENSION_PRIMARY_ACTION_FG }} disabled={experienceBusy} onClick={onExperience}>{experienceBusy ? tr("启动中…") : tr("体验")}</button>
       )}
@@ -1826,8 +1971,10 @@ function normalizedInitialMarketplaceExtensionId(extensionId: string | undefined
 
 export function ArkmeMarketplace({
   currentSessionId, currentUserId, currentUserAvatarRef, shareRef, shareAction, initialExtensionId, initialAuthorFilter,
+  initialMarketplaceIntent,
   onShareResolved, onShareExit, onClose,
   displayMode = 'dialog', onPrivateChatOpened, sortingEnabled = true, closeOnDetailClose = false,
+  legacyDshIsolated = false, onBackToUnifiedMarket, detailOnly = false,
 }: {
   currentSessionId?: string | undefined
   currentUserId?: number | undefined
@@ -1836,6 +1983,7 @@ export function ArkmeMarketplace({
   shareAction?: ArkmeExtensionShareAction | undefined
   initialExtensionId?: string | undefined
   initialAuthorFilter?: MarketplaceAuthorFilter | undefined
+  initialMarketplaceIntent?: ArkmeMarketplaceNavigationIntent | undefined
   onShareResolved?(extensionId: string): void
   onShareExit?(): void
   onClose?: (() => void) | undefined
@@ -1843,22 +1991,33 @@ export function ArkmeMarketplace({
   onPrivateChatOpened?: ((source: ArkmeSourceItem) => void) | undefined
   sortingEnabled?: boolean
   closeOnDetailClose?: boolean
+  legacyDshIsolated?: boolean
+  onBackToUnifiedMarket?: (() => void) | undefined
+  detailOnly?: boolean
 }) {
   useArkmeLocale()
   const initialDetailId = normalizedInitialMarketplaceExtensionId(initialExtensionId)
-  const [tab, setTab] = useState<Tab>('discover')
+  const initialTab: Tab = legacyDshIsolated
+    ? (initialMarketplaceIntent?.legacyTab ?? initialMarketplaceIntent?.tab ?? 'discover')
+    : (initialMarketplaceIntent?.tab ?? 'discover')
+  const [tab, setTab] = useState<Tab>(initialTab)
   const [discoverItems, setDiscoverItems] = useState<ArkmeExtensionCatalogItem[]>([])
   const [publishedItems, setPublishedItems] = useState<ArkmeExtensionCatalogItem[]>([])
   const [discoverOwnerWarning, setDiscoverOwnerWarning] = useState('')
   const [myExtensions, setMyExtensions] = useState<ArkmeMyExtensionItem[]>([])
   const [myExtensionWarnings, setMyExtensionWarnings] = useState<ArkmeMyExtensionPage['warnings']>([])
+  const [pendingUpgradeSummary, setPendingUpgradeSummary] = useState<MiniAppPendingCapabilityUpgradeSummary>()
+  const [upgradeOnly, setUpgradeOnly] = useState<boolean>(initialMarketplaceIntent?.upgradeOnly === true)
+  const [upgradeCapabilityFilter, setUpgradeCapabilityFilter] = useState<string | undefined>(
+    () => initialMarketplaceIntent?.capabilityId?.trim() || undefined,
+  )
   const [installed, setInstalled] = useState<ArkmeInstalledExtensionView[]>([])
   const [desktopQuarantine, setDesktopQuarantine] = useState<ArkmeDesktopQuarantineStatus>()
   const [updates, setUpdates] = useState<ArkmeExtensionUpdateResolution[]>([])
   const [lifecycleCatalogItems, setLifecycleCatalogItems] = useState<Record<string, ArkmeExtensionCatalogItem>>({})
   const [detail, setDetail] = useState<ArkmeExtensionCatalogItem>()
   const [detailRequestedExtensionId, setDetailRequestedExtensionId] = useState<string | undefined>(() => initialDetailId)
-  const [loadingTab, setLoadingTab] = useState<Tab | undefined>(shareRef === undefined ? 'discover' : undefined)
+  const [loadingTab, setLoadingTab] = useState<Tab | undefined>(shareRef === undefined ? initialTab : undefined)
   const [detailBusy, setDetailBusy] = useState(initialDetailId !== undefined)
   const [detailError, setDetailError] = useState('')
   const [installTask, setInstallTask] = useState<ArkmeExtensionInstallTaskSnapshot>()
@@ -1899,7 +2058,9 @@ export function ArkmeMarketplace({
   const [loadingMoreDiscover, setLoadingMoreDiscover] = useState(false)
   const [loadMoreDiscoverError, setLoadMoreDiscoverError] = useState('')
   const [authorFilter, setAuthorFilter] = useState<MarketplaceAuthorFilter | undefined>(() => initialAuthorFilter)
-  const [scopeFilter, setScopeFilter] = useState<'all' | 'desktop' | 'miniapp'>('all')
+  const [scopeFilter, setScopeFilter] = useState<'all' | 'desktop' | 'miniapp'>(
+    () => initialMarketplaceIntent?.scope ?? 'all',
+  )
   const [miniAppPlayer, setMiniAppPlayer] = useState<{ session: DesktopMiniAppSessionSummary; shareUrl?: string }>()
   const [stickerMarketOpen, setStickerMarketOpen] = useState(false)
   const [miniAppOpeningId, setMiniAppOpeningId] = useState<string>()
@@ -1907,12 +2068,18 @@ export function ArkmeMarketplace({
   const [authorCardOpen, setAuthorCardOpen] = useState(false)
   const [authorActionBusy, setAuthorActionBusy] = useState(false)
   const [authorActionError, setAuthorActionError] = useState('')
+  const tabRef = useRef<Tab>(initialTab)
+  tabRef.current = tab
+  const lastAppliedIntentRevisionRef = useRef<number | undefined>(initialMarketplaceIntent?.revision)
+  const initialNonDiscoverLoadedRef = useRef(false)
+  const prevUserIdRef = useRef(currentUserId)
   const requestSequence = useRef(0)
   const requestController = useRef<AbortController>()
   const discoverCompanionControllers = useRef(new Set<AbortController>())
   const discoverInstalledReady = useRef(false)
   const discoverOwnedReady = useRef(false)
   const discoverCompanionsPending = useRef(false)
+  const pendingUpgradeSummaryEpoch = useRef(0)
   const loadMoreController = useRef<AbortController>()
   const loadMoreSequence = useRef(0)
   const loadingMoreDiscoverRef = useRef(false)
@@ -1993,10 +2160,14 @@ export function ArkmeMarketplace({
         }))
     }
     if (!discoverOwnedReady.current) {
+      const summaryEpoch = ++pendingUpgradeSummaryEpoch.current
       reads.push(callArkme<ArkmeExtensionCatalogPage>('extensions.my-list', undefined, controller.signal)
         .then(owned => {
           if (controller.signal.aborted) return
-          setPublishedItems(owned.items)
+          if (summaryEpoch === pendingUpgradeSummaryEpoch.current) {
+            setPublishedItems(owned.items)
+            setPendingUpgradeSummary(owned.pending_capability_upgrade_summary)
+          }
           setDiscoverOwnerWarning('')
           discoverOwnedReady.current = true
         }).catch(caught => {
@@ -2023,8 +2194,11 @@ export function ArkmeMarketplace({
     discoverInstalledReady.current = false
     discoverOwnedReady.current = false
     discoverCompanionsPending.current = false
+    pendingUpgradeSummaryEpoch.current += 1
+    setPendingUpgradeSummary(undefined)
     setInstalled([])
     setPublishedItems([])
+    setPendingUpgradeSummary(undefined)
     setLoadedTabs(new Set())
   }, [currentUserId])
 
@@ -2065,6 +2239,7 @@ export function ArkmeMarketplace({
   }, [currentUserId])
 
   useEffect(() => {
+    if (detailOnly) return
     const controller = new AbortController()
     void callArkme<ArkmeDesktopQuarantineStatus>(
       'extensions.quarantine.status',
@@ -2072,9 +2247,10 @@ export function ArkmeMarketplace({
       controller.signal,
     ).then(value => { setDesktopQuarantine(parseArkmeDesktopQuarantineStatus(value)) }).catch(() => undefined)
     return () => { controller.abort() }
-  }, [])
+  }, [detailOnly])
 
   useEffect(() => {
+    if (detailOnly) return
     classificationController.current?.abort()
     const controller = new AbortController()
     classificationController.current = controller
@@ -2095,7 +2271,7 @@ export function ArkmeMarketplace({
       }
     })
     return () => { controller.abort() }
-  }, [])
+  }, [detailOnly])
 
   const load = async (
     target: Tab,
@@ -2136,6 +2312,7 @@ export function ArkmeMarketplace({
           if (category === 'all') setCatalogTotal(page.total)
         }
       } else if (target === 'mine') {
+        const summaryEpoch = ++pendingUpgradeSummaryEpoch.current
         const [page, local] = await Promise.all([
           callArkme<ArkmeMyExtensionPage>('extensions.mine.list', {
             ...(currentSessionId === undefined || currentSessionId.trim() === '' ? {} : { currentSessionId: currentSessionId.trim() }),
@@ -2143,31 +2320,56 @@ export function ArkmeMarketplace({
           callArkme<ArkmeInstalledExtensionView[]>('extensions.installed-list', undefined, controller.signal),
         ])
         if (sequence === requestSequence.current) {
-          setMyExtensions(page.items); setMyExtensionWarnings(page.warnings); acceptInstalled(local)
+          setMyExtensions(page.items)
+          setMyExtensionWarnings(page.warnings)
+          if (summaryEpoch === pendingUpgradeSummaryEpoch.current) {
+            const rawSummary = page.pendingCapabilityUpgradeSummary
+              ?? (page as ArkmeMyExtensionPage & { pending_capability_upgrade_summary?: MiniAppPendingCapabilityUpgradeSummary }).pending_capability_upgrade_summary
+            setPendingUpgradeSummary(rawSummary)
+          }
+          acceptInstalled(local)
         }
       } else if (target === 'installed') {
+        const summaryEpoch = ++pendingUpgradeSummaryEpoch.current
+        let ownedFailed = false
         const [local, owned] = await Promise.all([
           callArkme<ArkmeInstalledExtensionView[]>('extensions.installed-list', undefined, controller.signal),
           callArkme<ArkmeExtensionCatalogPage>('extensions.my-list', undefined, controller.signal)
-            .catch(() => ({ items: [], total: 0 })),
+            .catch((): ArkmeExtensionCatalogPage => {
+              ownedFailed = true
+              return { items: [], total: 0 }
+            }),
         ])
         const catalogItems = await loadLifecycleCatalogItems(local.map(item => item.extensionId), owned.items, controller.signal)
         if (sequence === requestSequence.current) {
-          acceptInstalled(local); setLifecycleCatalogItems(catalogItems); setPublishedItems(owned.items)
+          acceptInstalled(local); setLifecycleCatalogItems(catalogItems)
+          if (!ownedFailed && summaryEpoch === pendingUpgradeSummaryEpoch.current) {
+            setPublishedItems(owned.items)
+            setPendingUpgradeSummary(owned.pending_capability_upgrade_summary)
+          }
         }
       } else {
+        const summaryEpoch = ++pendingUpgradeSummaryEpoch.current
+        let ownedFailed = false
         const [local, available, owned] = await Promise.all([
           callArkme<ArkmeInstalledExtensionView[]>('extensions.installed-list', undefined, controller.signal),
           callArkme<ArkmeExtensionUpdateResolution[]>('extensions.updates', undefined, controller.signal),
           callArkme<ArkmeExtensionCatalogPage>('extensions.my-list', undefined, controller.signal)
-            .catch(() => ({ items: [], total: 0 })),
+            .catch((): ArkmeExtensionCatalogPage => {
+              ownedFailed = true
+              return { items: [], total: 0 }
+            }),
         ])
         const actionable = actionableExtensionUpdates(available)
         const catalogItems = await loadLifecycleCatalogItems(
           actionable.map(item => item.extension_id), owned.items, controller.signal,
         )
         if (sequence === requestSequence.current) {
-          acceptInstalled(local); setUpdates(available); setLifecycleCatalogItems(catalogItems); setPublishedItems(owned.items)
+          acceptInstalled(local); setUpdates(available); setLifecycleCatalogItems(catalogItems)
+          if (!ownedFailed && summaryEpoch === pendingUpgradeSummaryEpoch.current) {
+            setPublishedItems(owned.items)
+            setPendingUpgradeSummary(owned.pending_capability_upgrade_summary)
+          }
         }
       }
       if (sequence === requestSequence.current) setLoadedTabs(current => new Set(current).add(target))
@@ -2236,12 +2438,15 @@ export function ArkmeMarketplace({
   }, [displayMode, tab, discoverNextCursor, discoverItems.length, loadingMoreDiscover, loadingTab, loadMoreDiscoverError])
 
   useEffect(() => {
+    if (detailOnly) return
     if (shareRef !== undefined) return
+    if (tabRef.current !== 'discover') return
     if (preserveResolvedShareDetail.current) {
       preserveResolvedShareDetail.current = false
       return
     }
     const timer = window.setTimeout(() => {
+      if (tabRef.current !== 'discover') return
       void load('discover', extensionTabLoadMode(loadedTabs, 'discover'), normalizedInitialMarketplaceExtensionId(initialExtensionId) !== undefined)
     }, searchQuery.trim() === '' ? 0 : 250)
     return () => {
@@ -2249,7 +2454,44 @@ export function ArkmeMarketplace({
       requestController.current?.abort()
       loadMoreController.current?.abort()
     }
-  }, [shareRef, searchQuery, sort, category, sortingEnabled, authorFilter?.ownerUserId, currentUserId, initialExtensionId])
+  }, [detailOnly, shareRef, searchQuery, sort, category, sortingEnabled, authorFilter?.ownerUserId, currentUserId, initialExtensionId])
+
+  useEffect(() => {
+    if (detailOnly) return
+    if (shareRef !== undefined) return
+    if (initialNonDiscoverLoadedRef.current) return
+    if (initialTab !== 'discover') {
+      initialNonDiscoverLoadedRef.current = true
+      void load(initialTab, 'initial')
+    }
+  }, [])
+
+  useEffect(() => {
+    if (detailOnly) return
+    if (prevUserIdRef.current === currentUserId) return
+    prevUserIdRef.current = currentUserId
+    if (shareRef === undefined && tabRef.current !== 'discover') {
+      void load(tabRef.current, 'initial')
+    }
+  }, [detailOnly, currentUserId, shareRef])
+
+  useEffect(() => {
+    if (detailOnly) return
+    if (initialMarketplaceIntent === undefined) return
+    if (lastAppliedIntentRevisionRef.current === initialMarketplaceIntent.revision) return
+    lastAppliedIntentRevisionRef.current = initialMarketplaceIntent.revision
+    const nextTab: Tab = legacyDshIsolated
+      ? (initialMarketplaceIntent.legacyTab ?? initialMarketplaceIntent.tab ?? tabRef.current)
+      : (initialMarketplaceIntent.tab ?? tabRef.current)
+    tabRef.current = nextTab
+    setTab(nextTab)
+    if (initialMarketplaceIntent.scope !== undefined) setScopeFilter(initialMarketplaceIntent.scope)
+    if (initialMarketplaceIntent.upgradeOnly !== undefined) setUpgradeOnly(initialMarketplaceIntent.upgradeOnly)
+    setUpgradeCapabilityFilter(initialMarketplaceIntent.capabilityId?.trim() || undefined)
+    setError(''); setDetail(undefined); setDetailRequestedExtensionId(undefined); setDetailError('')
+    setSharedDetail(undefined)
+    void load(nextTab, extensionTabLoadMode(loadedTabs, nextTab))
+  }, [detailOnly, legacyDshIsolated, initialMarketplaceIntent?.revision])
 
   useEffect(() => {
     if (shareRef === undefined) return
@@ -2304,6 +2546,7 @@ export function ArkmeMarketplace({
   const switchTab = (target: Tab) => {
     if (shareRef !== undefined) { setSharedDetail(undefined); onShareExit?.() }
     const selection = extensionTabSelection(tab, target, loadedTabs)
+    tabRef.current = target
     if (selection.changed) {
       setTab(target); setError(''); setDetail(undefined); setDetailRequestedExtensionId(undefined); setDetailError('')
       setInstallError(''); setInstallTask(undefined); setUninstallConfirmExtensionId(undefined); setDeleteConfirmExtensionId(undefined)
@@ -2326,7 +2569,12 @@ export function ArkmeMarketplace({
       const local = installed.find(item => item.extensionId === extensionId)
       if (tab === 'discover' && ownedListed?.visibility === 'private') {
         const preview = await callArkme<ArkmeExtensionInstallPreview>('extensions.install.preview', { extensionId })
-        setDetail({ ...ownedListed, version: preview.version, manifest: preview.manifest })
+        setDetail({
+          ...ownedListed,
+          version: preview.version,
+          manifest: preview.manifest,
+          ...mergeFreshCapabilityCompat(preview, ownedListed),
+        })
         return
       }
       if (tab === 'mine' && listed !== undefined
@@ -2335,26 +2583,55 @@ export function ArkmeMarketplace({
         return
       }
       if (tab === 'mine') {
-        const preview = await callArkme<ArkmeExtensionInstallPreview>('extensions.install.preview', { extensionId })
-        setDetail({
-          extension_id: extensionId,
-          name: listed?.name ?? preview.manifest.name,
-          description: listed?.description ?? preview.manifest.description,
-          ...(listed?.owner_user_id === undefined ? {} : { owner_user_id: listed.owner_user_id }),
-          ...(listed?.owner_name === undefined ? {} : { owner_name: listed.owner_name }),
-          ...(listed?.owner_arkme_id === undefined ? {} : { owner_arkme_id: listed.owner_arkme_id }),
-          ...(listed?.icon_ref === undefined ? {} : { icon_ref: listed.icon_ref }),
-          visibility: listed?.visibility ?? 'private',
-          version: preview.version,
-          manifest: preview.manifest,
-        })
+        try {
+          const preview = await callArkme<ArkmeExtensionInstallPreview>('extensions.install.preview', { extensionId })
+          setDetail({
+            extension_id: extensionId,
+            name: listed?.name ?? preview.manifest.name,
+            description: listed?.description ?? preview.manifest.description,
+            ...(listed?.owner_user_id === undefined ? {} : { owner_user_id: listed.owner_user_id }),
+            ...(listed?.owner_name === undefined ? {} : { owner_name: listed.owner_name }),
+            ...(listed?.owner_arkme_id === undefined ? {} : { owner_arkme_id: listed.owner_arkme_id }),
+            ...(listed?.icon_ref === undefined ? {} : { icon_ref: listed.icon_ref }),
+            ...mergeFreshCapabilityCompat(preview, listed),
+            visibility: listed?.visibility ?? 'private',
+            version: preview.version,
+            manifest: preview.manifest,
+          })
+        } catch (previewError) {
+          // Without DSH Harness running, extensions.install.preview is unavailable; fall back to cloud catalog detail / my-list
+          try {
+            const remote = await callArkme<ArkmeExtensionCatalogItem>('extensions.catalog.detail', { extensionId })
+            setDetail({
+              ...remote,
+              ...mergeFreshCapabilityCompat(remote, listed),
+            })
+          } catch {
+            const owned = await callArkme<ArkmeExtensionCatalogPage>('extensions.my-list').catch(() => undefined)
+            const matchedOwned = owned?.items.find(item => item.extension_id === extensionId)
+            if (matchedOwned !== undefined) {
+              setDetail({
+                ...matchedOwned,
+                ...mergeFreshCapabilityCompat(matchedOwned, listed),
+              })
+            } else if (listed !== undefined) {
+              setDetail(listed)
+            } else {
+              throw previewError
+            }
+          }
+        }
       } else {
         try {
           const remote = await callArkme<ArkmeExtensionCatalogItem>('extensions.catalog.detail', { extensionId })
-          setDetail(local === undefined ? remote : {
-            ...installedExtensionCatalogItem(local),
+          const enrichedRemote: ArkmeExtensionCatalogItem = {
             ...remote,
-            manifest: remote.manifest ?? local.manifest,
+            ...mergeFreshCapabilityCompat(remote, listed),
+          }
+          setDetail(local === undefined ? enrichedRemote : {
+            ...installedExtensionCatalogItem(local),
+            ...enrichedRemote,
+            manifest: enrichedRemote.manifest ?? local.manifest,
           })
         } catch (caught) {
           if (local === undefined) throw caught
@@ -2668,12 +2945,16 @@ export function ArkmeMarketplace({
         ? applyEditedMyExtension(candidate, result.extension)
         : candidate))
       setDiscoverItems(current => current.map(candidate => candidate.extension_id === extensionId
-        ? { ...candidate, ...result.extension }
+        ? { ...candidate, ...result.extension, ...mergeFreshCapabilityCompat(result.extension, candidate) }
         : candidate))
       setPublishedItems(current => current.some(candidate => candidate.extension_id === extensionId)
-        ? current.map(candidate => candidate.extension_id === extensionId ? { ...candidate, ...result.extension } : candidate)
+        ? current.map(candidate => candidate.extension_id === extensionId
+          ? { ...candidate, ...result.extension, ...mergeFreshCapabilityCompat(result.extension, candidate) }
+          : candidate)
         : [result.extension, ...current])
-      setDetail(current => current?.extension_id === extensionId ? { ...current, ...result.extension } : current)
+      setDetail(current => current?.extension_id === extensionId
+        ? { ...current, ...result.extension, ...mergeFreshCapabilityCompat(result.extension, current) }
+        : current)
       setEditItem(nextItem)
       await load('mine', 'refresh')
       if (result.kind === 'metadata-saved-icon-failed') {
@@ -2735,9 +3016,17 @@ export function ArkmeMarketplace({
 
   const openAuthorExtensions = () => {
     if (detail?.owner_user_id === undefined || !Number.isSafeInteger(detail.owner_user_id) || detail.owner_user_id <= 0) return
+    const authorName = extensionCommunityAuthor(detail).name
+    if (detailOnly) {
+      setAuthorCardOpen(false)
+      closeDetail(false)
+      onClose?.()
+      arkmeUi.showAuthorExtensions(detail.owner_user_id, authorName)
+      return
+    }
     setAuthorFilter({
       ownerUserId: detail.owner_user_id,
-      ownerName: extensionCommunityAuthor(detail).name,
+      ownerName: authorName,
     })
     setCategory('all')
     setTab('discover')
@@ -2755,6 +3044,7 @@ export function ArkmeMarketplace({
     : discoverItems)
     .filter(item => matchesQuery(item.name, item.description))
     .filter(item => {
+      if (legacyDshIsolated) return !isMiniAppArtifact(item)
       if (scopeFilter === 'all') return true
       const miniApp = isMiniAppArtifact(item)
       return scopeFilter === 'miniapp' ? miniApp : !miniApp
@@ -2772,13 +3062,72 @@ export function ArkmeMarketplace({
       setMiniAppOpeningId(undefined)
     }
   }
+  const launchArkoMiniAppUpgrade = (
+    app: { extensionId: string; name: string; version?: string },
+    capabilities: readonly MiniAppPlatformCapability[],
+  ) => {
+    const prompt = buildMiniAppCapabilityUpgradePrompt(app, capabilities, upgradeCapabilityFilter)
+    const auth = arkmeAuthStore.getSnapshot().auth
+    const userId = currentUserId ?? (auth?.status === 'authenticated' ? auth.userId : undefined)
+    const draftKey = arkmeArkoComposerDraftKey(userId)
+    if (draftKey !== undefined) {
+      arkmeComposerDraftStore.setRichText(draftKey, prompt, [])
+    }
+    if (detailRequestedExtensionId !== undefined || detail !== undefined) closeDetail(false)
+    if (displayMode === 'dialog') onClose?.()
+    arkmeUi.showArkoWithPrefill(prompt)
+  }
+  const publishedItemsById = new Map(publishedItems.map(item => [item.extension_id, item]))
+  const capabilityCompatForMyItem = (item: ArkmeMyExtensionItem) => {
+    const extensionId = item.published?.extensionId
+    const cached = extensionId !== undefined ? publishedItemsById.get(extensionId) : undefined
+    return mergeFreshCapabilityCompat(
+      {
+        platform_capabilities: item.published?.platformCapabilities,
+        pending_capability_upgrades: item.published?.pendingCapabilityUpgrades,
+      },
+      cached,
+    )
+  }
+  const pendingUpgradesForMyItem = (item: ArkmeMyExtensionItem): MiniAppPlatformCapability[] => {
+    const extensionId = item.published?.extensionId
+    const miniApp = isMiniAppArtifact({
+      ...(item.published?.artifactKind === undefined ? {} : { artifact_kind: item.published.artifactKind }),
+      ...(extensionId === undefined ? {} : { extension_id: extensionId }),
+    })
+    if (!miniApp) return []
+    const merged = capabilityCompatForMyItem(item)
+    return resolvePendingCapabilityDetails(merged.pending_capability_upgrades, merged.platform_capabilities)
+  }
+  const pendingUpgradeItems = myExtensions.filter(item => pendingUpgradesForMyItem(item).length > 0)
+  const pendingUpgradeCount = pendingUpgradeItems.length > 0
+    ? pendingUpgradeItems.length
+    : (pendingUpgradeSummary?.pending_app_count ?? 0)
+  const matchingCapabilityUpgradeItems = upgradeCapabilityFilter
+    ? pendingUpgradeItems.filter(item => pendingUpgradesForMyItem(item).some(cap => cap.capability_id === upgradeCapabilityFilter))
+    : pendingUpgradeItems
+  const scopedMyExtensions = legacyDshIsolated
+    ? myExtensions.filter(item => !isMiniAppArtifact({
+      ...(item.published?.artifactKind === undefined ? {} : { artifact_kind: item.published.artifactKind }),
+      ...(item.published?.extensionId === undefined ? {} : { extension_id: item.published.extensionId }),
+    }))
+    : myExtensions
+  const visibleMyExtensions = upgradeOnly
+    ? matchingCapabilityUpgradeItems
+    : scopedMyExtensions
+  const pendingUpgradeSummaryHint = pendingUpgradeSummary?.capabilities
+    ?.map(cap => cap.author_upgrade_hint?.trim() || cap.title)
+    .filter(Boolean)
+    .slice(0, 2)
+    .join(' · ') || ''
   useEffect(() => {
+    if (detailOnly || legacyDshIsolated) return
     let active = true
     void callArkme<DesktopMiniAppSessionSummary | null>('miniapps.desktop.latest')
       .then((session) => { if (active && session) setLatestMiniAppSession(session) })
       .catch(() => undefined)
     return () => { active = false }
-  }, [tab])
+  }, [tab, detailOnly, legacyDshIsolated])
   const visibleInstalled = installed.filter(item => matchesQuery(item.manifest.name, item.manifest.description))
   const visibleUpdates = actionableExtensionUpdates(updates).filter(item => {
     const local = installed.find(installedItem => installedItem.extensionId === item.extension_id)
@@ -2861,6 +3210,271 @@ export function ArkmeMarketplace({
     </button>)}
   </nav>
 
+  const detailOverlayNode = detailModalOpen ? <div
+    style={styles.detailModalBackdrop}
+    data-extension-detail-backdrop="true"
+    onMouseDown={event => {
+      if (event.target === event.currentTarget && actionBusyExtensionId === undefined && !detailBusy) closeDetail()
+    }}
+  >
+    <section
+      ref={detailDialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="arkme-extension-detail-title"
+      tabIndex={-1}
+      style={styles.detailModal}
+      data-extension-detail-modal="true"
+      onKeyDown={event => {
+        if (event.key !== 'Tab') return
+        const focusable = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+          .filter(element => element.offsetParent !== null)
+        const first = focusable[0]
+        const last = focusable.at(-1)
+        if (first === undefined || last === undefined) { event.preventDefault(); return }
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
+      }}
+    >
+      <ArkmeExtensionDetailHeader
+        title={detail?.name ?? tr("扩展详情")}
+        copyAvailable={detail?.share !== undefined}
+        copyNotice={shareNotice}
+        onCopy={() => { setShareNotice(''); void copyShareLink() }}
+        onClose={() => { closeDetail() }}
+      />
+      <div style={styles.detailModalBody}>
+        {detailBusy && <div style={styles.detailModalState} aria-label={tr("正在加载扩展详情")}><LoadingState /></div>}
+        {!detailBusy && detailError !== '' && <div style={styles.detailModalState} role="alert">
+          <div>
+            <div>{detailError}</div>
+            <div style={styles.detailModalErrorActions}>
+              <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={() => { closeDetail() }}>{tr("关闭")}</button>
+              {detailRequestedExtensionId !== undefined && <button data-arkme-feedback="primary"
+                type="button" style={styles.primaryButton}
+                onClick={() => { void inspect(detailRequestedExtensionId) }}
+              >{tr("重新加载")}</button>}
+            </div>
+          </div>
+        </div>}
+        {!detailBusy && detailError === '' && detail !== undefined && (() => {
+          const detailHealth = resolveExtensionPublishHealth({
+            version: detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version,
+            status: detail.status,
+            revocationReason: detail.revocation_reason,
+            latestPublish: detail.latest_publish,
+            hasCloudRecord: true,
+          })
+          return <div style={styles.detail}>
+          {installError !== '' && <div style={styles.error} role="alert">{installError}</div>}
+          {restartNotice !== '' && <div style={styles.restartNotice} role="status">{restartNotice}</div>}
+          {detailTask !== undefined && !detailTask.done && <div style={styles.installStatus} role="status">{detailTask.message}</div>}
+          {detailHealth.alert !== undefined && (
+            <div
+              role={detailHealth.alert.tone === 'danger' ? 'alert' : 'status'}
+              data-extension-detail-publish-alert={detailHealth.alert.tone}
+              style={{ ...publishAlertStyle(detailHealth.alert.tone), marginTop: 0, marginBottom: 12, padding: '10px 12px', fontSize: 12 }}
+            >{detailHealth.alert.text}</div>
+          )}
+
+          <div style={{ ...styles.detailLead, ...(detailHasPreviews ? {} : styles.detailLeadWithoutPreview) }} data-detail-has-preview={detailHasPreviews ? 'true' : 'false'}>
+            <div style={styles.detailIdentity}>
+              <div style={styles.detailHero}>
+                <ArkmeExtensionAvatar extensionId={detail.extension_id} iconRef={detail.icon_ref} size={58} />
+                <div style={styles.cardBody}>
+                  <div style={styles.detailTitleRow}>
+                    <h3 style={styles.detailName}>{detail.name}</h3>
+                    <span style={{
+                      ...styles.stateBadge,
+                      ...(isMiniAppArtifact(detail) ? { background: colors.accentSoft, color: colors.accent } : {}),
+                    }}>{tr(extensionScopeLabel(detail))}</span>
+                    {detailHealth.statusBadge !== undefined && (
+                      <span style={{ ...styles.stateBadge, ...publishToneBadgeStyle(detailHealth.statusBadge.tone) }}>
+                        {tr(detailHealth.statusBadge.label)}
+                      </span>
+                    )}
+                    {isMiniAppArtifact(detail) ? (
+                      detailHealth.canExperience ? <div style={styles.detailTitleActions} data-extension-lifecycle-actions="title">
+                        <button
+                          data-arkme-feedback="primary"
+                          type="button"
+                          style={styles.primaryButton}
+                          disabled={miniAppOpeningId === detail.extension_id}
+                          onClick={() => { void openMiniAppExperience(detail.extension_id, detail.share?.url) }}
+                        >{miniAppOpeningId === detail.extension_id ? tr("启动中…") : tr("立即体验")}</button>
+                      </div> : null
+                    ) : ((detailInstalled !== undefined || detailPrimaryActionVisible) && <div
+                      style={styles.detailTitleActions}
+                      data-extension-lifecycle-actions="title"
+                    >
+                      {detailPrimaryActionVisible && ((detailTask !== undefined && !detailTask.done)
+                        || actionBusyExtensionId === detail.extension_id
+                        ? <InstallLoadingButton
+                            task={detailTask}
+                            onPause={() => { void controlInstall('extensions.install.pause') }}
+                            onResume={() => { void controlInstall('extensions.install.resume') }}
+                          />
+                        : <button data-arkme-feedback="primary"
+                            type="button" style={styles.primaryButton} disabled={actionBusyExtensionId === detail.extension_id}
+                            onClick={() => {
+                              if (detailUpdateAvailable && detailUpdate?.latest_version !== undefined) {
+                                void startInstall({ extensionId: detail.extension_id, version: detailUpdate.latest_version })
+                              } else void startInstall(extensionDirectInstallTarget(detail))
+                            }}
+                          >{detailPrimaryActionLabel}</button>)}
+                      {detailInstalled !== undefined && <div style={styles.detailEnabledControl}>
+                        <span>{extensionEnabledLabel(detailInstalled)}</span>
+                        <ArkmeExtensionToggle
+                          item={detailInstalled}
+                          busy={actionBusyExtensionId === detail.extension_id}
+                          onChange={enabled => { void toggleEnabled(detail.extension_id, enabled) }}
+                        />
+                      </div>}
+                    </div>)}
+                  </div>
+                  <ArkmeExtensionDetailMetrics item={detail} />
+                  <ArkmeExtensionAuthorPopover
+                    item={detail}
+                    open={authorCardOpen}
+                    currentUserId={currentUserId}
+                    actionBusy={authorActionBusy}
+                    actionError={authorActionError}
+                    style={{ marginTop: 10 }}
+                    onToggle={() => { setAuthorCardOpen(value => !value); setAuthorActionError('') }}
+                    onPrivateChat={() => { void openAuthorPrivateChat() }}
+                    onOtherExtensions={openAuthorExtensions}
+                    onWorld={openAuthorWorld}
+                  />
+                  {!isMiniAppArtifact(detail) && detailPrimaryActionVisible && <div style={styles.detailAuditAction}>
+                    <ArkmeExtensionAuditAction
+                      extensionId={detail.extension_id}
+                      busyExtensionId={auditBusyExtensionId}
+                      onRun={extensionId => { void runAudit(extensionId) }}
+                    />
+                  </div>}
+                </div>
+              </div>
+              {!isMiniAppArtifact(detail) && detailInstallAction.disabled && detailInstalled === undefined && <div style={styles.detailHint}>{tr("该扩展的制品上传或发布尚未完成，目前没有可安装版本。")}</div>}
+            </div>
+            {detailHasPreviews && <div style={styles.detailPreview}>
+              <ArkmeExtensionPreviewGallery
+                key={detail.extension_id}
+                extensionId={detail.extension_id}
+                extensionName={detail.name}
+                previews={detail.preview_images ?? []}
+              />
+            </div>}
+          </div>
+
+          <ArkmeExtensionAuditFeedback error={auditError} result={auditResult} />
+
+          <div style={styles.detailColumns}>
+            <div style={styles.detailAbout}>
+              <h3 style={styles.detailSectionTitle}>{tr("关于")}</h3>
+              <div style={{ ...styles.detailValue, marginTop: 0, whiteSpace: 'pre-wrap' }}>{detail.description || '这个扩展还没有填写说明。'}</div>
+              <ArkmeExtensionManifestDetails manifest={detail.manifest} />
+              {isMiniAppArtifact(detail) && (() => {
+                const detailCompat = mergeFreshCapabilityCompat(detail)
+                const detailPendingUpgrades = resolvePendingCapabilityDetails(
+                  detailCompat.pending_capability_upgrades,
+                  detailCompat.platform_capabilities,
+                )
+                return (
+                  <ArkmeMiniAppPlatformCapabilitiesSection
+                    capabilities={detailCompat.platform_capabilities}
+                    extensionId={detail.extension_id}
+                    pendingUpgrades={detailPendingUpgrades}
+                    {...(detailPendingUpgrades.length > 0 && (
+                      tab === 'mine'
+                      || (currentUserId !== undefined && detail.owner_user_id === currentUserId)
+                      || myExtensions.some(item => item.published?.extensionId === detail.extension_id)
+                    ) ? {
+                      onUpgradeWithArko: () => {
+                        launchArkoMiniAppUpgrade(
+                          {
+                            extensionId: detail.extension_id,
+                            name: detail.name,
+                            ...(detail.version ?? detail.latest_stable_version
+                              ? { version: (detail.version ?? detail.latest_stable_version)! }
+                              : {}),
+                          },
+                          detailPendingUpgrades,
+                        )
+                      },
+                    } : {})}
+                  />
+                )
+              })()}
+            </div>
+            <aside style={styles.detailFacts} aria-label={tr("扩展详细信息")}>
+              <h3 style={styles.detailSectionTitle}>{tr("详情")}</h3>
+              <section style={styles.detailSection}>
+                <div style={styles.detailLabel}>{tr("使用范围")}</div>
+                <div style={styles.detailValue}>{isMiniAppArtifact(detail) ? tr("移动端小程序（支持桌面端实时体验）") : tr("桌面端插件")}</div>
+              </section>
+              {detailInstalled !== undefined && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("已安装版本")}</div><div style={styles.detailValue}>{displayVersion(detailInstalled.installedVersion)}</div></section>}
+              {(detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version) !== undefined && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("市场最新版本")}</div><div style={styles.detailValue}>{displayVersion(detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version)}</div></section>}
+              {detail.created_at !== undefined && formatMarketplaceDateTime(detail.created_at) !== '' && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("创建时间")}</div><div style={styles.detailValue}>{formatMarketplaceDateTime(detail.created_at)}</div></section>}
+              {detail.updated_at !== undefined && formatMarketplaceDateTime(detail.updated_at) !== '' && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("更新时间")}</div><div style={styles.detailValue}>{formatMarketplaceDateTime(detail.updated_at)}</div></section>}
+              {detail.source !== undefined && <section style={styles.detailSection}>
+                <div style={styles.detailLabel}>{tr("来源")}</div>
+                <div style={styles.detailValue}><ArkmeExtensionSourceLink source={detail.source} /></div>
+              </section>}
+              {(detailInstalled !== undefined || canDeleteDetail) && <div style={styles.detailDangerZone} aria-label={tr("扩展危险操作")}>
+                {detailInstalled !== undefined && (uninstallConfirmExtensionId === detail.extension_id
+                  ? <div style={styles.detailConfirm} role="alert">{tr("卸载只删除当前设备中的扩展制品和 Profile 依赖；如果只是暂时不使用，请关闭上方开关。")}<div style={styles.detailConfirmActions}>
+                      <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={() => { setUninstallConfirmExtensionId(undefined) }}>{tr("取消")}</button>
+                      <button data-arkme-feedback="danger" type="button" style={{ ...styles.detailDanger, marginTop: 0 }} disabled={actionBusyExtensionId === detail.extension_id} onClick={() => { void uninstall(detail.extension_id) }}>{tr("确认卸载")}</button>
+                    </div>
+                  </div>
+                  : <button data-arkme-feedback="danger"
+                    type="button" style={styles.detailDanger} disabled={actionBusyExtensionId === detail.extension_id}
+                    onClick={() => { setDeleteConfirmExtensionId(undefined); setUninstallConfirmExtensionId(detail.extension_id) }}
+                  >{tr("卸载本地扩展")}</button>)}
+                {canDeleteDetail && (deleteConfirmExtensionId === detail.extension_id
+                  ? <div style={styles.detailConfirm} role="alert">{tr("删除会将这个扩展从市集中移除，但不会自动卸载当前设备中的本地副本。")}<div style={styles.detailConfirmActions}>
+                      <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={() => { setDeleteConfirmExtensionId(undefined) }}>{tr("取消")}</button>
+                      <button data-arkme-feedback="danger" type="button" style={{ ...styles.detailDanger, marginTop: 0 }} disabled={actionBusyExtensionId === detail.extension_id} onClick={() => { void deletePublishedExtension(detail.extension_id) }}>{tr("确认删除")}</button>
+                    </div>
+                  </div>
+                  : <button data-arkme-feedback="danger"
+                    type="button" style={styles.detailDanger} disabled={actionBusyExtensionId === detail.extension_id}
+                    onClick={() => { setUninstallConfirmExtensionId(undefined); setDeleteConfirmExtensionId(detail.extension_id) }}
+                  >{tr("删除市集扩展")}</button>)}
+              </div>}
+            </aside>
+          </div>
+
+          {detail.visibility === 'public' && <ArkmeExtensionReviews
+            extensionId={detail.extension_id}
+            {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
+            canCreateTopLevelReview={detail.owner_user_id === undefined || detail.owner_user_id !== currentUserId}
+            {...(detail.rating_summary === undefined ? {} : { initialRatingSummary: detail.rating_summary })}
+          />}
+        </div>
+        })()}
+      </div>
+    </section>
+  </div> : null
+
+  if (detailOnly) {
+    const detailOnlyView = <>
+      {detailOverlayNode}
+      {restartPrompt !== undefined && <ArkmeExtensionRestartDialog
+        kind={restartPrompt.kind}
+        restarting={restarting}
+        onLater={() => { setRestartPrompt(undefined) }}
+        onRestart={() => { void restartNow() }}
+      />}
+      {miniAppPlayer !== undefined && <ArkmeMiniAppPlayerModal
+        session={miniAppPlayer.session}
+        {...(miniAppPlayer.shareUrl === undefined ? {} : { shareUrl: miniAppPlayer.shareUrl })}
+        onClose={() => { setMiniAppPlayer(undefined) }}
+      />}
+    </>
+    return typeof document === 'undefined' ? detailOnlyView : createPortal(detailOnlyView, document.body)
+  }
+
   const dialog = <div style={displayMode === 'page' ? styles.pageBackdrop : styles.backdrop} onMouseDown={event => {
     if (displayMode === 'dialog' && event.target === event.currentTarget) onClose?.()
   }}>
@@ -2884,10 +3498,50 @@ export function ArkmeMarketplace({
         onClick={onClose}
        />
     </header>}
-    {displayMode === 'page' && <header data-arkme-window-drag-region="marketplace" style={styles.marketPageHeader} data-market-header-layer="primary">
-      <h2 id="arkme-marketplace-title" style={styles.marketPageTitle}>{tr("市集")}</h2>
+    {displayMode === 'page' && <header
+      data-arkme-window-drag-region="marketplace"
+      style={{ ...styles.marketPageHeader, ...(legacyDshIsolated ? { gap: 18 } : {}) }}
+      data-market-header-layer="primary"
+      {...(legacyDshIsolated ? { 'data-legacy-dsh-market-header': 'true' } : {})}
+    >
+      {legacyDshIsolated && onBackToUnifiedMarket !== undefined && <button
+        type="button"
+        data-arkme-feedback="neutral"
+        data-legacy-dsh-back-to-unified="true"
+        style={{
+          height: 30,
+          padding: '0 10px',
+          borderRadius: 8,
+          border: `1px solid ${colors.border}`,
+          background: colors.surface,
+          color: colors.text,
+          font: 'inherit',
+          fontSize: 12,
+          fontWeight: 500,
+          cursor: 'pointer',
+          flex: 'none',
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4,
+        }}
+        onClick={onBackToUnifiedMarket}
+      >{tr('← 返回市集')}</button>}
+      <h2 id="arkme-marketplace-title" style={styles.marketPageTitle}>
+        {legacyDshIsolated ? tr('桌面插件') : tr('市集')}
+      </h2>
+      {legacyDshIsolated && <span
+        style={{
+          padding: '2px 7px',
+          borderRadius: 999,
+          fontSize: 10.5,
+          fontWeight: 600,
+          color: colors.secondary,
+          background: colors.subtle,
+          flex: 'none',
+        }}
+      >{tr('旧版 DSH')}</span>}
       {renderTabNavigation(true)}
-      <button
+      {!legacyDshIsolated && <button
         type="button"
         data-arkme-feedback="neutral"
         data-arkme-marketplace-sticker-entry="true"
@@ -2905,7 +3559,7 @@ export function ArkmeMarketplace({
           flex: 'none',
         }}
         onClick={() => { setStickerMarketOpen(true) }}
-      >{tr('表情包市场')}</button>
+      >{tr('表情包市场')}</button>}
     </header>}
     {displayMode === 'dialog' && renderTabNavigation(false)}
     {displayMode === 'page' && tab === 'discover' && <div style={styles.marketplaceToolbar} data-market-header-layer="secondary">
@@ -2928,7 +3582,7 @@ export function ArkmeMarketplace({
         >×</button>
       </span>}
       <div style={styles.discoverControls}>
-        <div role="group" aria-label={tr("使用范围筛选")} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: 2, borderRadius: 9, border: `1px solid ${colors.border}`, background: colors.surface }}>
+        {!legacyDshIsolated && <div role="group" aria-label={tr("使用范围筛选")} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: 2, borderRadius: 9, border: `1px solid ${colors.border}`, background: colors.surface }}>
           {([
             ['all', tr('全部')],
             ['desktop', tr('桌面端')],
@@ -2954,7 +3608,7 @@ export function ArkmeMarketplace({
               }}
             >{label}</button>
           ))}
-        </div>
+        </div>}
         <MarketplaceMenu
           ariaLabel={tr("扩展分类")}
           triggerLabel={tr("分类：{v0}", { v0: selectedCategoryName })}
@@ -3083,18 +3737,99 @@ export function ArkmeMarketplace({
         )}
       {!busy && error === '' && sharedDetail === undefined && (displayMode === 'page' || detail === undefined) && tab === 'mine' && <>
         <ArkmeExtensionPublishHistory sdk={extensionSdk} onPublished={() => { setRestartNotice('扩展已发布。'); void load('mine', 'refresh') }} />
-        {myExtensions.map(item => {
+        {pendingUpgradeCount > 0 && (
+          <div
+            data-miniapp-upgrade-summary="true"
+            style={{
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
+              marginBottom: 12, padding: '10px 14px', borderRadius: 12,
+              border: `1px solid ${colors.border}`, background: colors.accentSoft,
+            }}
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 13, fontWeight: 650, color: colors.text }}>
+                {tr('平台新增能力：{v0} 个小程序可一键升级兼容', { v0: String(pendingUpgradeCount) })}
+              </div>
+              {pendingUpgradeSummaryHint !== '' && (
+                <div style={{ fontSize: 12, color: colors.secondary, marginTop: 2 }}>
+                  {pendingUpgradeSummaryHint}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              data-arkme-feedback="neutral"
+              data-miniapp-upgrade-filter-toggle="true"
+              aria-pressed={upgradeOnly}
+              style={styles.restartLater}
+              onClick={() => {
+                setUpgradeOnly(current => {
+                  const next = !current
+                  if (!next) setUpgradeCapabilityFilter(undefined)
+                  return next
+                })
+              }}
+            >{upgradeOnly ? tr('查看全部') : tr('仅看可升级')}</button>
+          </div>
+        )}
+        {upgradeOnly && visibleMyExtensions.length === 0 && myExtensions.length > 0 && (
+          <div
+            data-miniapp-upgrade-empty="true"
+            style={{
+              padding: '16px 14px',
+              borderRadius: 12,
+              border: `1px solid ${colors.border}`,
+              background: colors.surface,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              marginBottom: 10,
+            }}
+          >
+            <div style={{ fontSize: 13, color: colors.secondary }}>
+              {upgradeCapabilityFilter
+                ? tr('当前作品均已完成该项平台能力适配。')
+                : tr('当前没有需要升级兼容的小程序。')}
+            </div>
+            <button
+              type="button"
+              data-arkme-feedback="neutral"
+              style={styles.restartLater}
+              onClick={() => {
+                setUpgradeOnly(false)
+                setUpgradeCapabilityFilter(undefined)
+              }}
+            >{tr('查看全部')}</button>
+          </div>
+        )}
+        {visibleMyExtensions.map(item => {
           const extensionId = item.published?.extensionId
           const miniApp = isMiniAppArtifact({
             ...(item.published?.artifactKind === undefined ? {} : { artifact_kind: item.published.artifactKind }),
             ...(extensionId === undefined ? {} : { extension_id: extensionId }),
           })
           const local = !miniApp && extensionId !== undefined ? installed.find(candidate => candidate.extensionId === extensionId) : undefined
+          const itemCompat = capabilityCompatForMyItem(item)
+          const itemPendingUpgrades = pendingUpgradesForMyItem(item)
           return <MyExtensionCard
             key={item.ownedRef}
             item={item}
             experienceBusy={extensionId !== undefined && miniAppOpeningId === extensionId}
             deleteBusy={extensionId !== undefined && actionBusyExtensionId === extensionId}
+            {...(itemPendingUpgrades.length > 0 && extensionId !== undefined ? {
+              pendingCapabilityUpgrades: itemPendingUpgrades,
+              onUpgradeWithArko: () => {
+                launchArkoMiniAppUpgrade(
+                  {
+                    extensionId,
+                    name: item.name,
+                    ...(item.published?.version === undefined ? {} : { version: item.published.version }),
+                  },
+                  itemPendingUpgrades,
+                )
+              },
+            } : {})}
             {...(local === undefined ? {} : {
               installed: local,
               toggleBusy: actionBusyExtensionId === extensionId,
@@ -3132,12 +3867,27 @@ export function ArkmeMarketplace({
 					...(published.iconRef === undefined ? {} : { icon_ref: published.iconRef }),
 					...(published.previewImages === undefined ? {} : { preview_images: published.previewImages }),
 					...(published.previewRevision === undefined ? {} : { preview_revision: published.previewRevision }),
+					...(itemCompat.platform_capabilities === undefined ? {} : { platform_capabilities: itemCompat.platform_capabilities }),
+					...(itemCompat.pending_capability_upgrades === undefined ? {} : { pending_capability_upgrades: itemCompat.pending_capability_upgrades }),
 					...(published.source === undefined ? {} : { source: published.source }),
 					...(published.share === undefined ? {} : { share: published.share }),
 				})
 			}}
           />
         })}
+        {upgradeOnly && myExtensions.length > 0 && visibleMyExtensions.length === 0 && (
+          <div style={styles.empty} data-miniapp-upgrade-empty="true">
+            <span style={styles.emptyIcon}><ArkmeExtensionIcon size={22} /></span>
+            <span style={styles.emptyTitle}>{tr('暂无待升级兼容的小程序')}</span>
+            <span style={styles.emptyDesc}>{tr('你的小程序均已适配当前平台推荐能力。')}</span>
+            <button
+              type="button"
+              data-arkme-feedback="neutral"
+              style={{ ...styles.restartLater, marginTop: 10 }}
+              onClick={() => { setUpgradeOnly(false); setUpgradeCapabilityFilter(undefined) }}
+            >{tr('查看全部')}</button>
+          </div>
+        )}
         {myExtensions.length === 0 && <EmptyState tab="mine" />}
       </>}
       {!busy && error === '' && sharedDetail === undefined && detail === undefined && tab === 'installed' && <>
@@ -3201,220 +3951,7 @@ export function ArkmeMarketplace({
         {visibleUpdates.length === 0 && <EmptyState tab="updates" />}
       </>}
     </main>
-    {detailModalOpen && <div
-      style={styles.detailModalBackdrop}
-      data-extension-detail-backdrop="true"
-      onMouseDown={event => {
-        if (event.target === event.currentTarget && actionBusyExtensionId === undefined && !detailBusy) closeDetail()
-      }}
-    >
-      <section
-        ref={detailDialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="arkme-extension-detail-title"
-        tabIndex={-1}
-        style={styles.detailModal}
-        data-extension-detail-modal="true"
-        onKeyDown={event => {
-          if (event.key !== 'Tab') return
-          const focusable = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-            .filter(element => element.offsetParent !== null)
-          const first = focusable[0]
-          const last = focusable.at(-1)
-          if (first === undefined || last === undefined) { event.preventDefault(); return }
-          if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
-          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
-        }}
-      >
-        <ArkmeExtensionDetailHeader
-          title={detail?.name ?? tr("扩展详情")}
-          copyAvailable={detail?.share !== undefined}
-          copyNotice={shareNotice}
-          onCopy={() => { setShareNotice(''); void copyShareLink() }}
-          onClose={() => { closeDetail() }}
-        />
-        <div style={styles.detailModalBody}>
-          {detailBusy && <div style={styles.detailModalState} aria-label={tr("正在加载扩展详情")}><LoadingState /></div>}
-          {!detailBusy && detailError !== '' && <div style={styles.detailModalState} role="alert">
-            <div>
-              <div>{detailError}</div>
-              <div style={styles.detailModalErrorActions}>
-                <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={() => { closeDetail() }}>{tr("关闭")}</button>
-                {detailRequestedExtensionId !== undefined && <button data-arkme-feedback="primary"
-                  type="button" style={styles.primaryButton}
-                  onClick={() => { void inspect(detailRequestedExtensionId) }}
-                >{tr("重新加载")}</button>}
-              </div>
-            </div>
-          </div>}
-          {!detailBusy && detailError === '' && detail !== undefined && (() => {
-            const detailHealth = resolveExtensionPublishHealth({
-              version: detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version,
-              status: detail.status,
-              revocationReason: detail.revocation_reason,
-              latestPublish: detail.latest_publish,
-              hasCloudRecord: true,
-            })
-            return <div style={styles.detail}>
-            {installError !== '' && <div style={styles.error} role="alert">{installError}</div>}
-            {restartNotice !== '' && <div style={styles.restartNotice} role="status">{restartNotice}</div>}
-            {detailTask !== undefined && !detailTask.done && <div style={styles.installStatus} role="status">{detailTask.message}</div>}
-            {detailHealth.alert !== undefined && (
-              <div
-                role={detailHealth.alert.tone === 'danger' ? 'alert' : 'status'}
-                data-extension-detail-publish-alert={detailHealth.alert.tone}
-                style={{ ...publishAlertStyle(detailHealth.alert.tone), marginTop: 0, marginBottom: 12, padding: '10px 12px', fontSize: 12 }}
-              >{detailHealth.alert.text}</div>
-            )}
-
-            <div style={{ ...styles.detailLead, ...(detailHasPreviews ? {} : styles.detailLeadWithoutPreview) }} data-detail-has-preview={detailHasPreviews ? 'true' : 'false'}>
-              <div style={styles.detailIdentity}>
-                <div style={styles.detailHero}>
-                  <ArkmeExtensionAvatar extensionId={detail.extension_id} iconRef={detail.icon_ref} size={58} />
-                  <div style={styles.cardBody}>
-                    <div style={styles.detailTitleRow}>
-                      <h3 style={styles.detailName}>{detail.name}</h3>
-                      <span style={{
-                        ...styles.stateBadge,
-                        ...(isMiniAppArtifact(detail) ? { background: colors.accentSoft, color: colors.accent } : {}),
-                      }}>{tr(extensionScopeLabel(detail))}</span>
-                      {detailHealth.statusBadge !== undefined && (
-                        <span style={{ ...styles.stateBadge, ...publishToneBadgeStyle(detailHealth.statusBadge.tone) }}>
-                          {tr(detailHealth.statusBadge.label)}
-                        </span>
-                      )}
-                      {isMiniAppArtifact(detail) ? (
-                        detailHealth.canExperience ? <div style={styles.detailTitleActions} data-extension-lifecycle-actions="title">
-                          <button
-                            data-arkme-feedback="primary"
-                            type="button"
-                            style={styles.primaryButton}
-                            disabled={miniAppOpeningId === detail.extension_id}
-                            onClick={() => { void openMiniAppExperience(detail.extension_id, detail.share?.url) }}
-                          >{miniAppOpeningId === detail.extension_id ? tr("启动中…") : tr("立即体验")}</button>
-                        </div> : null
-                      ) : ((detailInstalled !== undefined || detailPrimaryActionVisible) && <div
-                        style={styles.detailTitleActions}
-                        data-extension-lifecycle-actions="title"
-                      >
-                        {detailPrimaryActionVisible && ((detailTask !== undefined && !detailTask.done)
-                          || actionBusyExtensionId === detail.extension_id
-                          ? <InstallLoadingButton
-                              task={detailTask}
-                              onPause={() => { void controlInstall('extensions.install.pause') }}
-                              onResume={() => { void controlInstall('extensions.install.resume') }}
-                            />
-                          : <button data-arkme-feedback="primary"
-                              type="button" style={styles.primaryButton} disabled={actionBusyExtensionId === detail.extension_id}
-                              onClick={() => {
-                                if (detailUpdateAvailable && detailUpdate?.latest_version !== undefined) {
-                                  void startInstall({ extensionId: detail.extension_id, version: detailUpdate.latest_version })
-                                } else void startInstall(extensionDirectInstallTarget(detail))
-                              }}
-                            >{detailPrimaryActionLabel}</button>)}
-                        {detailInstalled !== undefined && <div style={styles.detailEnabledControl}>
-                          <span>{extensionEnabledLabel(detailInstalled)}</span>
-                          <ArkmeExtensionToggle
-                            item={detailInstalled}
-                            busy={actionBusyExtensionId === detail.extension_id}
-                            onChange={enabled => { void toggleEnabled(detail.extension_id, enabled) }}
-                          />
-                        </div>}
-                      </div>)}
-                    </div>
-                    <ArkmeExtensionDetailMetrics item={detail} />
-                    <ArkmeExtensionAuthorPopover
-                      item={detail}
-                      open={authorCardOpen}
-                      currentUserId={currentUserId}
-                      actionBusy={authorActionBusy}
-                      actionError={authorActionError}
-                      style={{ marginTop: 10 }}
-                      onToggle={() => { setAuthorCardOpen(value => !value); setAuthorActionError('') }}
-                      onPrivateChat={() => { void openAuthorPrivateChat() }}
-                      onOtherExtensions={openAuthorExtensions}
-                      onWorld={openAuthorWorld}
-                    />
-                    {!isMiniAppArtifact(detail) && detailPrimaryActionVisible && <div style={styles.detailAuditAction}>
-                      <ArkmeExtensionAuditAction
-                        extensionId={detail.extension_id}
-                        busyExtensionId={auditBusyExtensionId}
-                        onRun={extensionId => { void runAudit(extensionId) }}
-                      />
-                    </div>}
-                  </div>
-                </div>
-                {!isMiniAppArtifact(detail) && detailInstallAction.disabled && detailInstalled === undefined && <div style={styles.detailHint}>{tr("该扩展的制品上传或发布尚未完成，目前没有可安装版本。")}</div>}
-              </div>
-              {detailHasPreviews && <div style={styles.detailPreview}>
-                <ArkmeExtensionPreviewGallery
-                  key={detail.extension_id}
-                  extensionId={detail.extension_id}
-                  extensionName={detail.name}
-                  previews={detail.preview_images ?? []}
-                />
-              </div>}
-            </div>
-
-            <ArkmeExtensionAuditFeedback error={auditError} result={auditResult} />
-
-            <div style={styles.detailColumns}>
-              <div style={styles.detailAbout}>
-                <h3 style={styles.detailSectionTitle}>{tr("关于")}</h3>
-                <div style={{ ...styles.detailValue, marginTop: 0, whiteSpace: 'pre-wrap' }}>{detail.description || '这个扩展还没有填写说明。'}</div>
-                <ArkmeExtensionManifestDetails manifest={detail.manifest} />
-              </div>
-              <aside style={styles.detailFacts} aria-label={tr("扩展详细信息")}>
-                <h3 style={styles.detailSectionTitle}>{tr("详情")}</h3>
-                <section style={styles.detailSection}>
-                  <div style={styles.detailLabel}>{tr("使用范围")}</div>
-                  <div style={styles.detailValue}>{isMiniAppArtifact(detail) ? tr("移动端小程序（支持桌面端实时体验）") : tr("桌面端插件")}</div>
-                </section>
-                {detailInstalled !== undefined && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("已安装版本")}</div><div style={styles.detailValue}>{displayVersion(detailInstalled.installedVersion)}</div></section>}
-                {(detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version) !== undefined && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("市场最新版本")}</div><div style={styles.detailValue}>{displayVersion(detailUpdate?.latest_version ?? detail.version ?? detail.latest_stable_version)}</div></section>}
-                {detail.created_at !== undefined && formatMarketplaceDateTime(detail.created_at) !== '' && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("创建时间")}</div><div style={styles.detailValue}>{formatMarketplaceDateTime(detail.created_at)}</div></section>}
-                {detail.updated_at !== undefined && formatMarketplaceDateTime(detail.updated_at) !== '' && <section style={styles.detailSection}><div style={styles.detailLabel}>{tr("更新时间")}</div><div style={styles.detailValue}>{formatMarketplaceDateTime(detail.updated_at)}</div></section>}
-                {detail.source !== undefined && <section style={styles.detailSection}>
-                  <div style={styles.detailLabel}>{tr("来源")}</div>
-                  <div style={styles.detailValue}><ArkmeExtensionSourceLink source={detail.source} /></div>
-                </section>}
-                {(detailInstalled !== undefined || canDeleteDetail) && <div style={styles.detailDangerZone} aria-label={tr("扩展危险操作")}>
-                  {detailInstalled !== undefined && (uninstallConfirmExtensionId === detail.extension_id
-                    ? <div style={styles.detailConfirm} role="alert">{tr("卸载只删除当前设备中的扩展制品和 Profile 依赖；如果只是暂时不使用，请关闭上方开关。")}<div style={styles.detailConfirmActions}>
-                        <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={() => { setUninstallConfirmExtensionId(undefined) }}>{tr("取消")}</button>
-                        <button data-arkme-feedback="danger" type="button" style={{ ...styles.detailDanger, marginTop: 0 }} disabled={actionBusyExtensionId === detail.extension_id} onClick={() => { void uninstall(detail.extension_id) }}>{tr("确认卸载")}</button>
-                      </div>
-                    </div>
-                    : <button data-arkme-feedback="danger"
-                      type="button" style={styles.detailDanger} disabled={actionBusyExtensionId === detail.extension_id}
-                      onClick={() => { setDeleteConfirmExtensionId(undefined); setUninstallConfirmExtensionId(detail.extension_id) }}
-                    >{tr("卸载本地扩展")}</button>)}
-                  {canDeleteDetail && (deleteConfirmExtensionId === detail.extension_id
-                    ? <div style={styles.detailConfirm} role="alert">{tr("删除会将这个扩展从市集中移除，但不会自动卸载当前设备中的本地副本。")}<div style={styles.detailConfirmActions}>
-                        <button data-arkme-feedback="neutral" type="button" style={styles.restartLater} onClick={() => { setDeleteConfirmExtensionId(undefined) }}>{tr("取消")}</button>
-                        <button data-arkme-feedback="danger" type="button" style={{ ...styles.detailDanger, marginTop: 0 }} disabled={actionBusyExtensionId === detail.extension_id} onClick={() => { void deletePublishedExtension(detail.extension_id) }}>{tr("确认删除")}</button>
-                      </div>
-                    </div>
-                    : <button data-arkme-feedback="danger"
-                      type="button" style={styles.detailDanger} disabled={actionBusyExtensionId === detail.extension_id}
-                      onClick={() => { setUninstallConfirmExtensionId(undefined); setDeleteConfirmExtensionId(detail.extension_id) }}
-                    >{tr("删除市集扩展")}</button>)}
-                </div>}
-              </aside>
-            </div>
-
-            {detail.visibility === 'public' && <ArkmeExtensionReviews
-              extensionId={detail.extension_id}
-              {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
-              canCreateTopLevelReview={detail.owner_user_id === undefined || detail.owner_user_id !== currentUserId}
-              {...(detail.rating_summary === undefined ? {} : { initialRatingSummary: detail.rating_summary })}
-            />}
-          </div>
-          })()}
-        </div>
-      </section>
-    </div>}
+    {detailOverlayNode}
     {restartPrompt !== undefined && <ArkmeExtensionRestartDialog
       kind={restartPrompt.kind}
       restarting={restarting}

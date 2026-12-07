@@ -829,4 +829,112 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     expect((await mp.local.remove('m_0')).key_count).toBe(499)
     expect((await mp.local.clear())).toEqual({ cleared: true, key_count: 0, bytes_used: 0 })
   })
+
+  it('pullCloudBundle verifies Ed25519 + SHA-256, extracts safely, enforces overwrite guard, and preserves existing dir on tampered signature', async () => {
+    const srcDir = makeTempDir('arkme-mp-pull-src-')
+    writeSampleMiniApp(srcDir, 3)
+    const packed = packMiniAppDirectoryToZip(srcDir)
+    const extId = 'mp-abcdef0123456789abcdef0123456789'
+    const publishedAt = 1795435200000
+    const signer = makeSignedKeyPair()
+    const validSig = signer.signEnvelope({
+      format_version: 4,
+      artifact_kind: 'arkme-miniapp',
+      extension_id: extId,
+      version: '1.0.0',
+      execution_model: 'arkme-miniapp-webview',
+      artifact_sha256: packed.artifactSha256,
+      manifest_sha256: packed.manifestSha256,
+      published_at: publishedAt,
+      signing_key_id: signer.keyId,
+    })
+
+    let tamperSignature = false
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({
+        extension_id: extId,
+        version: '1.0.0',
+        artifact_kind: 'arkme-miniapp',
+        artifact_url: 'https://cdn.example.com/miniapp.zip',
+        artifact_sha256: packed.artifactSha256,
+        manifest_sha256: packed.manifestSha256,
+        published_at: publishedAt,
+        signing_key_id: signer.keyId,
+        signature: tamperSignature ? 'AAAA' : validSig,
+      }) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34567,
+      trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      fetchImpl: (async () => new Response(new Uint8Array(packed.zipBytes), { status: 200 })) as typeof fetch,
+    })
+    activeRuntimes.push(runtime)
+
+    const wsDir = makeTempDir('arkme-mp-pull-dest-')
+    const targetDir = path.join(wsDir, '.arkme-miniapps', extId)
+
+    // 1. Clean pull succeeds and extracts verified bundle
+    const pulled = await runtime.pullCloudBundle({ extensionId: extId, destDir: targetDir })
+    expect(pulled.extensionId).toBe(extId)
+    expect(pulled.version).toBe('1.0.0')
+    expect(pulled.files).toEqual(expect.arrayContaining(['manifest.json', 'index.html', 'icon.png']))
+    expect(pulled.manifest.name).toBe('习惯打卡')
+    expect(readFileSync(path.join(targetDir, 'index.html'), 'utf8')).toContain('Hello MiniApp')
+
+    // 2. Second pull without overwrite fails safely without wiping local edits
+    writeFileSync(path.join(targetDir, 'local-edit.txt'), 'keep-me')
+    await expect(runtime.pullCloudBundle({ extensionId: extId, destDir: targetDir })).rejects.toThrow(/非空/)
+    expect(readFileSync(path.join(targetDir, 'local-edit.txt'), 'utf8')).toBe('keep-me')
+
+    // 3. Tampered signature with overwrite=true fails BEFORE touching existing targetDir
+    tamperSignature = true
+    await expect(runtime.pullCloudBundle({ extensionId: extId, destDir: targetDir, overwrite: true })).rejects.toThrow(/签名校验失败/)
+    expect(readFileSync(path.join(targetDir, 'local-edit.txt'), 'utf8')).toBe('keep-me')
+
+    // 4. Valid signature with overwrite=true replaces atomically
+    tamperSignature = false
+    const repulled = await runtime.pullCloudBundle({ extensionId: extId, destDir: targetDir, overwrite: true })
+    expect(repulled.version).toBe('1.0.0')
+    expect(readFileSync(path.join(targetDir, 'index.html'), 'utf8')).toContain('Hello MiniApp')
+
+    // 5. Large valid bundle between 6 MiB and 12 MiB (matches ARKME_MINIAPP_LIMITS.maxExtractedBytes = 12 MiB)
+    const bigSrcDir = makeTempDir('arkme-mp-pull-big-src-')
+    writeSampleMiniApp(bigSrcDir, 3)
+    writeFileSync(path.join(bigSrcDir, 'big-bundle.js'), '// '.concat('a'.repeat(7 * 1024 * 1024)))
+    const bigPacked = packMiniAppDirectoryToZip(bigSrcDir)
+    const bigSig = signer.signEnvelope({
+      format_version: 4,
+      artifact_kind: 'arkme-miniapp',
+      extension_id: extId,
+      version: '2.0.0',
+      execution_model: 'arkme-miniapp-webview',
+      artifact_sha256: bigPacked.artifactSha256,
+      manifest_sha256: bigPacked.manifestSha256,
+      published_at: publishedAt,
+      signing_key_id: signer.keyId,
+    })
+    const bigRuntime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({
+        extension_id: extId,
+        version: '2.0.0',
+        artifact_kind: 'arkme-miniapp',
+        artifact_url: 'https://cdn.example.com/big-miniapp.zip',
+        artifact_sha256: bigPacked.artifactSha256,
+        manifest_sha256: bigPacked.manifestSha256,
+        published_at: publishedAt,
+        signing_key_id: signer.keyId,
+        signature: bigSig,
+      }) as never),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34568,
+      trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      fetchImpl: (async () => new Response(new Uint8Array(bigPacked.zipBytes), { status: 200 })) as typeof fetch,
+    })
+    activeRuntimes.push(bigRuntime)
+    const bigTarget = path.join(wsDir, '.arkme-miniapps', 'big-out')
+    const bigPulled = await bigRuntime.pullCloudBundle({ extensionId: extId, version: '2.0.0', destDir: bigTarget })
+    expect(bigPulled.files).toContain('big-bundle.js')
+    expect(readFileSync(path.join(bigTarget, 'big-bundle.js'), 'utf8').length).toBeGreaterThan(7 * 1024 * 1024)
+  })
 })

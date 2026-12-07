@@ -51,6 +51,7 @@ import type {
 import type { ArkmeCaptchaResult } from './types.js'
 import { ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES, ARKME_WORLD_PUBLISH_MAX_IMAGES } from './types.js'
 import type { ArkmeExtensionManager } from './extensions/manager.js'
+import type { ArkmeCloudMarketClient } from './extensions/cloud-market-client.js'
 import type { ArkmeExtensionInstallTasks } from './extensions/install-tasks.js'
 import type { ArkmeOwnedExtensionInventory } from './extensions/owned-inventory.js'
 import type { ArkmeDesktopExtensionQuarantine } from './extensions/desktop-quarantine.js'
@@ -103,7 +104,7 @@ function searchScopeParam(params: Record<string, unknown> | undefined): { search
 }
 
 function requestBytesLimit(operation: string, params?: unknown): number {
-  if (operation === 'recordings.transcript.page' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
+  if (operation === 'recordings.transcript.page' || operation === 'recordings.transcript.seek' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
   if (operation === 'team.world' && params && typeof params === 'object' && (params as Record<string, unknown>).action === 'image-upload') return Math.ceil(ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES / 3) * 4 + 64 * 1024
   if (operation === 'dictation.transcribe') return 600 * 1024
   if (operation === 'models.hub.media.execute') return 512 * 1024
@@ -206,7 +207,7 @@ function browserUserBanSnapshot(snapshot: ArkmeUserBanOwnerSnapshot): ArkmeUserB
 async function resolveExtensionShareLinkMetadata(
   rawUrl: string,
   pageMetadata: ArkmeLinkMetadata | null,
-  extensionManager: ArkmeExtensionManager | undefined,
+  extensionManager: Pick<ArkmeExtensionManager, 'readSharedDetail'> | undefined,
   signal?: AbortSignal,
 ): Promise<ArkmeLinkMetadata | null> {
   const shareRef = arkmeExtensionShareRefFromLink(rawUrl)
@@ -234,7 +235,7 @@ async function resolveArkmeLinkMetadata(
   service: ArkmeService,
   url: string,
   options: { signal?: AbortSignal },
-  extensionManager?: ArkmeExtensionManager,
+  extensionManager?: Pick<ArkmeExtensionManager, 'readSharedDetail'>,
 ): Promise<ArkmeLinkMetadata | null> {
   const pageMetadata = await service.resolveLinkMetadata(url, options)
   return await resolveExtensionShareLinkMetadata(url, pageMetadata, extensionManager, options.signal)
@@ -264,10 +265,13 @@ function billingUuidParam(
   return value
 }
 
-function billingPaymentMethodParam(params: Record<string, unknown>): ArkmeBillingPaymentMethod {
+function billingPaymentMethodParam(
+  params: Record<string, unknown>,
+  code = 'billing-payment-method-invalid',
+): ArkmeBillingPaymentMethod {
   const value = stringParam(params, 'paymentMethod')
   if (value !== 'alipay_pc_web' && value !== 'wechat_native') {
-    throw new ArkmePluginError('billing-payment-method-invalid', '支付方式无效', false, 400)
+    throw new ArkmePluginError(code, '支付方式无效', false, 400)
   }
   return value
 }
@@ -432,7 +436,7 @@ function conversationDirectoryEntryKindParam(params: Record<string, unknown>): '
 function extensionCatalogSortParam(params: Record<string, unknown>): ArkmeExtensionCatalogSort | undefined {
   const value = stringParam(params, 'sort')
   if (value === '') return undefined
-  if (value === 'rating' || value === 'comments' || value === 'opens' || value === 'created_at') return value
+  if (value === 'published_at' || value === 'rating' || value === 'comments' || value === 'opens' || value === 'created_at') return value
   throw new ArkmePluginError('extension-catalog-sort-invalid', '市集排序参数无效', false, 400)
 }
 
@@ -964,6 +968,7 @@ export interface ArkmeHostApiOptions {
     'status' | 'check' | 'acknowledge' | 'install' | 'installStatus'
   >
   extensionManager?: () => ArkmeExtensionManager | undefined
+  cloudMarketClient?: () => ArkmeCloudMarketClient | undefined
   extensionInstallTasks?: () => ArkmeExtensionInstallTasks | undefined
   ownedExtensionInventory?: () => ArkmeOwnedExtensionInventory | undefined
   extensionRuntime?: ArkmeExtensionRuntimeInvoker
@@ -974,7 +979,7 @@ export interface ArkmeHostApiOptions {
   openApiMcpController?: Pick<ManagedOpenApiMcpController, 'status' | 'retry'>
   teamService?: TeamServicePort
   teamCodex?: TeamCodexService
-  miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime
+  miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime | (() => ArkmeDesktopMiniAppRuntime | undefined)
 }
 
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {
@@ -1105,7 +1110,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if (['recordings.import.strategies.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
         throw new ArkmePluginError('origin-required', '录音导入策略登记必须从本机页面发起', false, 403)
       }
-      if (['arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
+      if (['beans.topup.create', 'beans.aiPoints.purchase', 'arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
         .includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       }
@@ -1170,11 +1175,16 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         return
       }
 
-      if (request.operation.startsWith('miniapps.desktop.') && isLoopback(req.socket.remoteAddress) && options.miniAppDesktopRuntime) {
+      const activeMiniAppDesktopRuntime = request.operation.startsWith('miniapps.desktop.')
+        ? (typeof options.miniAppDesktopRuntime === 'function'
+          ? options.miniAppDesktopRuntime()
+          : options.miniAppDesktopRuntime)
+        : undefined
+      if (activeMiniAppDesktopRuntime && isLoopback(req.socket.remoteAddress)) {
         const rawAncestor = req.headers['x-arkme-frame-ancestor-origin']
         const ancestorHeader = Array.isArray(rawAncestor) ? rawAncestor[0] : rawAncestor
         if (typeof ancestorHeader === 'string' && ancestorHeader.trim() !== '') {
-          options.miniAppDesktopRuntime.registerAllowedFrameAncestor(ancestorHeader)
+          activeMiniAppDesktopRuntime.registerAllowedFrameAncestor(ancestorHeader)
         }
       }
 
@@ -1195,8 +1205,9 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         options.accountSessions?.(),
         options.teamCodex,
         options.migrationManager,
-        options.miniAppDesktopRuntime,
+        activeMiniAppDesktopRuntime,
         options.extensionRuntime,
+        options.cloudMarketClient?.(),
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1256,7 +1267,10 @@ export async function dispatchArkmeHostOperation(
   migrationManager?: AppMigrationManager,
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime,
   extensionRuntime?: ArkmeExtensionRuntimeInvoker,
+  cloudMarketClient?: ArkmeCloudMarketClient,
 ): Promise<unknown> {
+  const marketReader = (): ArkmeExtensionManager | ArkmeCloudMarketClient =>
+    extensionManager ?? cloudMarketClient ?? requireExtensionManager(undefined)
   if (operation.startsWith('device.lock.') && Object.keys(params).length !== 0) throw new ArkmePluginError('invalid-params', '锁定操作不接受验证结果或额外参数', false, 400)
   if (operation === 'explore.settings') return service.exploreSettings(params.module, requestSignal, {part:params.part,expectedAccountScope:params.expectedAccountScope})
   if (operation === 'explore.settings.save') return service.saveExploreSettings(params, requestSignal)
@@ -1274,6 +1288,7 @@ export async function dispatchArkmeHostOperation(
   if (operation === 'explore.detail') return service.exploreDetail(stringParam(params, 'ref'), typeof params.cursor === 'string' ? params.cursor : undefined, requestSignal, params.part === 'overview' || params.part === 'records' ? params.part : undefined)
   if (operation === 'explore.enrich') return service.exploreEnrich(params.refs, requestSignal)
   if (operation === 'explore.mutate') return service.exploreMutate(params as unknown as ExploreMutation, requestSignal)
+  if (operation === 'explore.record-entities') return service.exploreRecordEntities(stringParam(params, 'recordUid'), requestSignal)
   if (operation === 'explore.source') return service.exploreSource(stringParam(params, 'ref'), requestSignal)
   if (operation === 'team.app.group.request' || operation === 'team.app.workspace.request') return await service.executeTeamApp(operation, params, requestSignal)
   if (operation === 'team.app.group.context') return await service.executeTeamApp(operation, params, requestSignal)
@@ -1315,13 +1330,13 @@ export async function dispatchArkmeHostOperation(
     case 'chat.sync.retry': return await service.retryMessageSync(requestSignal)
     case 'chat.realtime.state': return service.chatRealtimeState()
     case 'link.metadata': return await resolveArkmeLinkMetadata(
-      service, stringParam(params, 'url'), requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager,
+      service, stringParam(params, 'url'), requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager ?? cloudMarketClient,
     )
     case 'share.preview': return await service.resolveSharePreview(stringParam(params, 'url'), requestSignal)
     case 'source.link-metadata.resolve': {
       const url = stringParam(params, 'url')
       return await resolveArkmeLinkMetadata(
-        service, url, requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager,
+        service, url, requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager ?? cloudMarketClient,
       ) ?? arkmeRequiredLinkMetadataFallback(url)
     }
     case 'plugin.update.status': return await requireUpdateManager(updateManager).status()
@@ -1663,6 +1678,59 @@ export async function dispatchArkmeHostOperation(
     case 'billing.order.status': return await service.billingOrderStatus(billingUuidParam(
       params, 'orderId', 'billing-order-id-invalid', '支付订单标识无效',
     ))
+    case 'beans.wallet.query': return await service.beansWallet(
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.ledger.query': {
+      if (params.entryType !== undefined && typeof params.entryType !== 'string') {
+        throw new ArkmePluginError('beans-query-invalid', '账单查询参数无效', false, 400)
+      }
+      return await service.beansLedger(
+        {
+          ...(typeof params.entryType === 'string' && params.entryType !== '' ? { entryType: params.entryType as import('./jiwo-beans.js').ArkmeBeansLedgerEntryType } : {}),
+          ...(params.beforeId === undefined ? {} : { beforeId: numberParam(params, 'beforeId', Number.NaN) }),
+          ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', Number.NaN) }),
+        },
+        stringParam(params, 'expectedAccountScope'),
+        requestSignal,
+      )
+    }
+    case 'beans.topup.products': return await service.beansTopupProducts(
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.topup.create': return await service.createBeansTopupOrder(
+      {
+        productCode: billingIdentifierParam(params, 'productCode', 'beans-product-invalid', '充值档位无效'),
+        paymentMethod: billingPaymentMethodParam(params, 'beans-payment-method-invalid'),
+        clientRequestId: billingUuidParam(params, 'clientRequestId', 'beans-client-request-id-invalid', '支付请求标识无效'),
+      },
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.topup.status': return await service.beansTopupOrderStatus(
+      billingUuidParam(params, 'orderId', 'beans-order-id-invalid', '支付订单标识无效'),
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.aiPoints.products': return await service.beansAiPointsProducts(
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.aiPoints.purchase': return await service.purchaseAiPointsWithBeans(
+      {
+        productCode: billingIdentifierParam(params, 'productCode', 'beans-product-invalid', '积分套餐无效'),
+        clientRequestId: billingUuidParam(params, 'clientRequestId', 'beans-client-request-id-invalid', '兑换请求标识无效'),
+      },
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
+    case 'beans.aiPoints.status': return await service.beansSpendOrderStatus(
+      billingUuidParam(params, 'orderId', 'beans-order-id-invalid', '兑换订单标识无效'),
+      stringParam(params, 'expectedAccountScope'),
+      requestSignal,
+    )
     case 'voiceprint.status': return await service.myVoiceprint()
     case 'voiceprint.grants': return await service.outboundVoiceprintGrants({
       cursor: stringParam(params, 'cursor').trim(),
@@ -1912,7 +1980,70 @@ export async function dispatchArkmeHostOperation(
       ...(params.timeZone === undefined ? [] as const : [stringParam(params, 'timeZone')] as const),
     )
     case 'recordings.day.review': return await service.recordingDayReview(numberParam(params, 'dateStamp', Number.NaN), stringParam(params, 'viewRef'), stringParam(params, 'cursor'), requestSignal)
-    case 'recordings.day.overview': return await service.recordingDayOverview(numberParam(params, 'dateStamp', Number.NaN), stringParam(params, 'viewRef'), stringParam(params, 'cursor'), requestSignal)
+    case 'recordings.day.overview': {
+      const source = params.source === undefined ? undefined : params.source
+      if (source !== undefined && source !== 'system' && source !== 'doubao') {
+        throw new ArkmePluginError('recording-source-invalid', '转写来源无效', false, 400)
+      }
+      const hasOptions = params.window !== undefined || source !== undefined || params.retainedSnapshot === true
+      return hasOptions
+        ? await service.recordingDayOverview(
+          numberParam(params, 'dateStamp', Number.NaN),
+          stringParam(params, 'viewRef'),
+          stringParam(params, 'cursor'),
+          requestSignal,
+          {
+            ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
+            ...(source === undefined ? {} : { source }),
+            ...(params.retainedSnapshot === true ? { retainedSnapshot: true } : {}),
+          },
+        )
+        : await service.recordingDayOverview(
+          numberParam(params, 'dateStamp', Number.NaN),
+          stringParam(params, 'viewRef'),
+          stringParam(params, 'cursor'),
+          requestSignal,
+        )
+    }
+    case 'recordings.transcript.seek': {
+      const source = params.source ?? 'system'
+      if (source !== 'system' && source !== 'doubao') {
+        throw new ArkmePluginError('recording-source-invalid', '转写来源无效', false, 400)
+      }
+      const direction = params.direction === undefined ? 'around' : params.direction
+      if (direction !== 'around' && direction !== 'before' && direction !== 'after') {
+        throw new ArkmePluginError('recording-seek-input-invalid', '转写定位方向无效', false, 400)
+      }
+      if (params.cursor !== undefined && typeof params.cursor !== 'string') {
+        throw new ArkmePluginError('recording-seek-input-invalid', '转写定位分页参数无效', false, 400)
+      }
+      return await service.recordingTranscriptSeek({
+        dateStamp: numberParam(params, 'dateStamp', Number.NaN),
+        source,
+        direction,
+        ...(params.targetAtMillis === undefined ? {} : { targetAtMillis: numberParam(params, 'targetAtMillis', Number.NaN) }),
+        ...(typeof params.cursor === 'string' && params.cursor ? { cursor: params.cursor } : {}),
+        ...(params.beforeCount === undefined ? {} : { beforeCount: numberParam(params, 'beforeCount', 20) }),
+        ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 80) }),
+        ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
+      }, requestSignal)
+    }
+    case 'recordings.cache.read': return await service.readCachedRecordingDay(
+      numberParam(params, 'dateStamp', Number.NaN),
+      params.window === undefined ? undefined : recordingWindowParam(params.window),
+      params.limit === undefined ? 120 : numberParam(params, 'limit', 120),
+      requestSignal,
+    )
+    case 'recordings.cache.calendar': return await service.readCachedRecordingCalendar(
+      numberParam(params, 'fromStamp', Number.NaN),
+      numberParam(params, 'toStamp', Number.NaN),
+      requestSignal,
+      ...(params.timeZone === undefined ? [] as const : [stringParam(params, 'timeZone')] as const),
+    )
+    case 'recordings.cache.surface-state': return await service.accessRecordingSurfaceState(
+      params.state === undefined ? undefined : params.state as import('./types.js').ArkmeRecordingSurfaceState,
+      requestSignal,
+    )
     case 'recordings.transcript.locate': {
       if (params.version !== undefined && (typeof params.version !== 'string' || !params.version.trim())) {
         throw new ArkmePluginError('recording-location-input-invalid', '原句定位参数无效', false, 400)
@@ -2041,6 +2172,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'recordings.import.file': return await service.importRecordingFile({
       ...(params.strategy === undefined ? {} : { strategy: recordingStrategy(params.strategy) }),
       fileRef: stringParam(params, 'fileRef').trim(),
+      ...(params.timeZone === undefined ? {} : { timeZone: stringParam(params, 'timeZone') }),
       startAtMillis: numberParam(params, 'startAtMillis', Number.NaN),
       ownership: recordingImportOwnershipParam(params),
     }, requestSignal)
@@ -2090,6 +2222,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     )
     case 'recordings.import.session.update-start': return await service.updateRecordingImportSessionStart(
       stringParam(params, 'sessionRef').trim(), Math.trunc(numberParam(params, 'startAtMillis', Number.NaN)), requestSignal,
+      params.timeZone === undefined ? undefined : stringParam(params, 'timeZone'),
     )
     case 'recordings.import.session.update-ownership': return await service.updateRecordingImportSessionOwnership(
       stringParam(params, 'sessionRef').trim(), recordingImportOwnershipParam(params), requestSignal,
@@ -2424,6 +2557,35 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     }, requestSignal)
     case 'appearance.theme.market.unpublish': return await service.unpublishAppearanceThemeMarket(
       stringParam(params, 'recordUid'),
+      requestSignal,
+    )
+    case 'music-works.public.list': return await service.listPublicMusicWorks({
+      ...(params.sort === 'latest' || params.sort === 'recommend' || params.sort === 'hot' ? { sort: params.sort } : {}),
+      ...(typeof params.query === 'string' ? { query: params.query } : {}),
+      ...(typeof params.cursor === 'string' ? { cursor: params.cursor } : {}),
+      ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+    }, requestSignal)
+    case 'music-works.mine.list': return await service.listMyMusicWorks({
+      ...(params.visibility === 'all' || params.visibility === 'public' || params.visibility === 'private' ? { visibility: params.visibility } : {}),
+      ...(typeof params.cursor === 'string' ? { cursor: params.cursor } : {}),
+      ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+    }, requestSignal)
+    case 'music-works.detail': return await service.getMusicWorkDetail(
+      stringParam(params, 'work_id') || stringParam(params, 'workId'),
+      requestSignal,
+    )
+    case 'music-works.publish': return await service.publishMusicWork({
+      work_id: stringParam(params, 'work_id') || stringParam(params, 'workId'),
+      ...(typeof params.title === 'string' ? { title: params.title } : {}),
+      ...(typeof params.description === 'string' ? { description: params.description } : {}),
+      ...(typeof params.cover_url === 'string' ? { cover_url: params.cover_url } : {}),
+      ...(typeof params.cover_style === 'string' ? { cover_style: params.cover_style } : {}),
+      ...(Array.isArray(params.style_tags) ? { style_tags: params.style_tags.filter((v): v is string => typeof v === 'string') } : {}),
+      ...(params.publisher_type === 'person' || params.publisher_type === 'team' ? { publisher_type: params.publisher_type } : {}),
+      ...(typeof params.team_id === 'number' ? { team_id: params.team_id } : {}),
+    }, requestSignal)
+    case 'music-works.unpublish': return await service.unpublishMusicWork(
+      stringParam(params, 'work_id') || stringParam(params, 'workId'),
       requestSignal,
     )
     case 'arko.models': return await service.arkoModelCatalog()
@@ -2820,6 +2982,38 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       return service.setArchiveState({ sourceRef: stringParam(params, 'sourceRef'), selfArchived: params.selfArchived, expectedRevision: Number(params.expectedRevision) }, requestSignal)
     }
+    case 'archives.records.archive': {
+      const sourceRef = stringParam(params, 'sourceRef')
+      const messageActionRef = stringParam(params, 'messageActionRef')
+      if (!sourceRef || !messageActionRef || messageActionRef.length > MAX_MESSAGE_ACTION_REF_CHARS) {
+        throw new ArkmePluginError('archive-input-invalid', '归档参数不完整，请刷新重试', false, 400)
+      }
+      return service.archiveRecord(sourceRef, messageActionRef, requestSignal)
+    }
+    case 'archives.records.unarchive': {
+      const sourceRef = stringParam(params, 'sourceRef')
+      const messageActionRef = stringParam(params, 'messageActionRef')
+      if (!sourceRef || !messageActionRef || messageActionRef.length > MAX_MESSAGE_ACTION_REF_CHARS
+        || !Number.isSafeInteger(params.expectedRevision) || Number(params.expectedRevision) < 0) {
+        throw new ArkmePluginError('archive-input-invalid', '取消归档参数不完整，请刷新重试', false, 400)
+      }
+      return service.unarchiveRecord(sourceRef, messageActionRef, Number(params.expectedRevision), requestSignal)
+    }
+    case 'archives.records.topics': return service.listArchivedRecordTopics(requestSignal)
+    case 'archives.records.page': {
+      const sourceRef = stringParam(params, 'sourceRef')
+      if (!sourceRef) {
+        throw new ArkmePluginError('archive-input-invalid', '缺少主题引用，请刷新重试', false, 400)
+      }
+      const cursor = timelineCursorParam(params)
+      const limit = numberParam(params, 'limit', 50)
+      return service.listArchivedTopicRecords(sourceRef, {
+        limit,
+        ...(cursor === undefined ? {} : { cursor }),
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+      })
+    }
+    case 'archives.records.uids': return service.listArchivedRecordUids(requestSignal)
     case 'topic.hidden-source': return await service.hiddenTopicSource(stringParam(params, 'sourceRef'), requestSignal)
     case 'topic.home-visibility': {
       if (params.showInHome !== undefined && typeof params.showInHome !== 'boolean') {
@@ -3303,6 +3497,29 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     )
     case 'source.ai-polish.retry': return await service.retryGroupAiPolish(
       stringParam(params, 'retryRef'),
+    )
+    case 'source.ai-polish.models': return await service.listGroupAiPolishModels(
+      stringParam(params, 'sourceRef'),
+    )
+    case 'source.ai-polish.update-owner-options': return await service.updateGroupAiPolishOwnerOptions(
+      stringParam(params, 'sourceRef'),
+      {
+        ...(typeof params.allowMemberManage === 'boolean' ? { allowMemberManage: params.allowMemberManage } : {}),
+        ...(typeof params.modelRoute === 'string' ? { modelRoute: params.modelRoute } : {}),
+      },
+    )
+    case 'source.ai-polish.delete-rule': return await service.deleteGroupAiPolishRule(
+      stringParam(params, 'sourceRef'),
+      stringParam(params, 'ruleRef'),
+    )
+    case 'source.ai-polish.preview': return await service.previewGroupAiPolishText(
+      stringParam(params, 'sourceRef'),
+      {
+        sampleText: stringParam(params, 'sampleText'),
+        ...(stringParam(params, 'ruleRef').trim() === '' ? {} : { ruleRef: stringParam(params, 'ruleRef').trim() }),
+        ...(stringParam(params, 'ruleText').trim() === '' ? {} : { ruleText: stringParam(params, 'ruleText').trim() }),
+        ...(stringParam(params, 'modelRoute').trim() === '' ? {} : { modelRoute: stringParam(params, 'modelRoute').trim() }),
+      },
     )
     case 'group.common.list': return await service.listCommonGroups(stringParam(params, 'sourceRef'), {
       ...(typeof params.cursor === 'string' ? { cursor: params.cursor } : {}), ...(requestSignal ? { signal: requestSignal } : {}),
@@ -3801,7 +4018,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       if (ownerUserId !== 0 && (!Number.isSafeInteger(ownerUserId) || ownerUserId < 0)) {
         throw new ArkmePluginError('extension-catalog-owner-invalid', '市集作者筛选参数无效', false, 400)
       }
-      return await enrichExtensionPageAuthors(service, await requireExtensionManager(extensionManager).searchCatalog({
+      const catalogQuery = {
         query: stringParam(params, 'query'),
         cursor: stringParam(params, 'cursor'),
         limit: numberParam(params, 'limit', 20),
@@ -3810,26 +4027,40 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(stringParam(params, 'excludeExtensionId').trim() === '' ? {} : {
           excludeExtensionId: stringParam(params, 'excludeExtensionId').trim(),
         }),
-      }))
+      }
+      const reader = marketReader()
+      return await enrichExtensionPageAuthors(
+        service,
+        await (requestSignal === undefined ? reader.searchCatalog(catalogQuery) : reader.searchCatalog(catalogQuery, requestSignal)),
+      )
     }
-    case 'extensions.classification.tree': return await requireExtensionManager(extensionManager).classificationTree(
-      numberParam(params, 'limit', 30),
-    )
+    case 'extensions.classification.tree': {
+      const limit = numberParam(params, 'limit', 30)
+      const reader = marketReader()
+      return await (requestSignal === undefined ? reader.classificationTree(limit) : reader.classificationTree(limit, requestSignal))
+    }
     case 'extensions.classification.items': {
       const sort = extensionCatalogSortParam(params)
-      return await enrichExtensionPageAuthors(service, await requireExtensionManager(extensionManager).classificationItems({
+      const classQuery = {
         categoryId: stringParam(params, 'categoryId'),
         query: stringParam(params, 'query'),
         cursor: stringParam(params, 'cursor'),
         limit: numberParam(params, 'limit', 20),
         ...(sort === undefined ? {} : { sort }),
-      }))
+      }
+      const reader = marketReader()
+      return await enrichExtensionPageAuthors(
+        service,
+        await (requestSignal === undefined ? reader.classificationItems(classQuery) : reader.classificationItems(classQuery, requestSignal)),
+      )
     }
     case 'extensions.catalog.detail': {
-      const item = await requireExtensionManager(extensionManager).inspect(stringParam(params, 'extensionId'))
+      const extensionId = stringParam(params, 'extensionId')
+      const reader = marketReader()
+      const item = await (requestSignal === undefined ? reader.inspect(extensionId) : reader.inspect(extensionId, requestSignal))
       return (await enrichExtensionAuthors(service, [item]))[0]
     }
-    case 'extensions.audit.check': return await requireExtensionManager(extensionManager).auditExtension({
+    case 'extensions.audit.check': return await marketReader().auditExtension({
       extensionId: stringParam(params, 'extensionId'),
       trigger: 'market_detail',
     })
@@ -3847,10 +4078,13 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'parentReviewRef') === '' ? {} : { parentReviewRef: stringParam(params, 'parentReviewRef') }),
       clientMutationId: stringParam(params, 'clientMutationId'),
     })
-    case 'extensions.my-list': return await enrichExtensionPageAuthors(
-      service,
-      await requireExtensionManager(extensionManager).myList(),
-    )
+    case 'extensions.my-list': {
+      const reader = marketReader()
+      return await enrichExtensionPageAuthors(
+        service,
+        await (requestSignal === undefined ? reader.myList() : reader.myList(requestSignal)),
+      )
+    }
     case 'miniapps.desktop.latest': {
       return miniAppDesktopRuntime?.getLatestSession() ?? null
     }
@@ -3901,10 +4135,12 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
       }
       const sessionId = stringParam(params, 'sessionId').trim()
+      const visitId = stringParam(params, 'visitId').trim()
       const envelope = params.envelope && typeof params.envelope === 'object' ? params.envelope as Record<string, unknown> : {}
       const confirmationToken = stringParam(params, 'confirmationToken').trim()
       return await miniAppDesktopRuntime.handleBridgeCall({
         sessionId,
+        ...(visitId === '' ? {} : { visitId }),
         envelope,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
@@ -4005,22 +4241,28 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(rawDuration === undefined ? {} : { durationMs: rawDuration }),
       })
     }
-    case 'extensions.metadata.update': return await requireExtensionManager(extensionManager).updateMetadata({
+    case 'extensions.metadata.update': return await marketReader().updateMetadata({
       extensionId: stringParam(params, 'extensionId'),
       name: stringParam(params, 'name'),
       description: stringParam(params, 'description'),
       visibility: extensionEditableVisibilityParam(params),
       clientMutationId: stringParam(params, 'clientMutationId'),
     })
-	case 'extensions.share.rotate': return await requireExtensionManager(extensionManager).rotateShareLink({
+	case 'extensions.share.rotate': return await marketReader().rotateShareLink({
 		extensionId: stringParam(params, 'extensionId'),
 		clientMutationId: stringParam(params, 'clientMutationId'),
 	})
-	case 'extensions.share.detail': return await requireExtensionManager(extensionManager).readSharedDetail(
-		stringParam(params, 'shareRef'),
-	)
+	case 'extensions.share.detail': {
+		const shareRef = stringParam(params, 'shareRef')
+		const reader = marketReader()
+		return await (requestSignal === undefined ? reader.readSharedDetail(shareRef) : reader.readSharedDetail(shareRef, requestSignal))
+	}
 	case 'extensions.share.resolve': {
-		const item = await requireExtensionManager(extensionManager).resolveSharedCatalogDetail(stringParam(params, 'shareRef'))
+		const shareRef = stringParam(params, 'shareRef')
+		const reader = marketReader()
+		const item = await (requestSignal === undefined
+			? reader.resolveSharedCatalogDetail(shareRef)
+			: reader.resolveSharedCatalogDetail(shareRef, requestSignal))
 		return (await enrichExtensionAuthors(service, [item]))[0]
 	}
     case 'extensions.delete': return await requireOwnedExtensionInventory(ownedExtensionInventory).delete({
@@ -4040,9 +4282,20 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'extensions.publish.list': return await requireExtensionManager(extensionManager).publishSessions(numberParam(params, 'limit', 20), numberParam(params, 'offset', 0), requestSignal)
     case 'extensions.publish.status': return await requireExtensionManager(extensionManager).publishStatus(stringParam(params, 'publishSessionId'), requestSignal)
     case 'extensions.publish.resume': return await requireExtensionManager(extensionManager).resumePublish(stringParam(params, 'publishSessionId'), requestSignal)
-    case 'extensions.mine.list': return await requireOwnedExtensionInventory(ownedExtensionInventory).list({
-      ...(stringParam(params, 'currentSessionId').trim() === '' ? {} : { currentSessionId: stringParam(params, 'currentSessionId').trim() }),
-    })
+    case 'extensions.mine.list': {
+      if (ownedExtensionInventory !== undefined) {
+        return await ownedExtensionInventory.list({
+          ...(stringParam(params, 'currentSessionId').trim() === '' ? {} : { currentSessionId: stringParam(params, 'currentSessionId').trim() }),
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+      }
+      if (cloudMarketClient !== undefined) {
+        return await cloudMarketClient.listOwnedCloud(requestSignal)
+      }
+      return await requireOwnedExtensionInventory(ownedExtensionInventory).list({
+        ...(stringParam(params, 'currentSessionId').trim() === '' ? {} : { currentSessionId: stringParam(params, 'currentSessionId').trim() }),
+      })
+    }
     case 'extensions.mine.publish': return await requireOwnedExtensionInventory(ownedExtensionInventory).publish({
       ownedRef: stringParam(params, 'ownedRef'),
       name: stringParam(params, 'name'),

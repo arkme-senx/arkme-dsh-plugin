@@ -1,3 +1,4 @@
+import { createRecordingTimeContext } from '../src/recording-import-time.js'
 import { createRef } from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -55,6 +56,8 @@ async function choose(renderer: ReactTestRenderer) {
   await act(async () => {
     renderer.root.findByProps({ 'aria-label': '选择录音文件' }).props.onChange({ target: { files: [new File(['data'], 'sample.wav')], value: '' } })
   })
+  await settle()
+  await act(async () => { renderer.root.findAll(node => node.type === 'button' && node.children.includes('确认所选时间与时区'))[0]!.props.onClick() })
   await settle()
 }
 async function submit(renderer: ReactTestRenderer) {
@@ -127,7 +130,7 @@ it('resumes a submitted journal entry in a hidden page and releases the queue af
   const account = `test:${crypto.randomUUID()}`, store = journal(), file = new File(['data'], 'sample.wav')
   await store.change([{ id: 'submitted', accountKey: account, fileName: file.name, fileSize: file.size,
     lastModified: file.lastModified, mimeType: file.type, source: { kind: 'file', file }, selected: true,
-    startAt: '2026-10-26T10:00', ownership: 'self', submission: 'original-group', error: '' }], [])
+    startAt: '2026-10-26T10:00', timeContext: createRecordingTimeContext('2026-10-26T10:00', 'UTC', 'UTC'), ownership: 'self', submission: 'original-group', error: '' }], [])
   await mount(account, store); await settle()
   expect(uploadArkmeRecording).toHaveBeenCalledTimes(1)
   expect(vi.mocked(uploadArkmeRecording).mock.calls[0]![4]).toMatchObject({ clientTaskId: 'submitted' })

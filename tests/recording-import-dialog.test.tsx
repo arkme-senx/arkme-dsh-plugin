@@ -1,3 +1,4 @@
+import { createRecordingTimeContext } from '../src/recording-import-time.js'
 import { cloneElement, createRef, useLayoutEffect, useRef, type ReactElement, type Ref } from 'react'
 import { FileAudio } from '@phosphor-icons/react/dist/icons/FileAudio'
 import { recordingImportBatchID } from '../src/recording-workflow-contract.js'
@@ -106,13 +107,78 @@ describe('recording import dialog behavior', () => {
     vi.unstubAllGlobals()
   })
 
-  async function choose(files: File[]) {
+  async function choose(files: File[], confirm = true) {
     const input = renderer.root.findByProps({ 'aria-label': '选择录音文件' })
     await act(async () => {
       input.props.onChange({ target: { files, value: 'selected' } })
       await tick()
     })
+    if (confirm) await act(async () => { button(renderer, '确认所选时间与时区').props.onClick(); await tick() })
   }
+
+  it('requires confirmation for an unknown filename instead of treating a suggested time as fact', async () => {
+    await choose([new File(['audio'], 'meeting.wav')], false)
+    await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
+    expect(mocks.uploadArkmeRecording).not.toHaveBeenCalled()
+    expect(renderedText(renderer.root)).toContain('未从文件识别到录音时间')
+    await act(async () => { button(renderer, '确认所选时间与时区').props.onClick(); await tick() })
+    await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
+    expect(mocks.uploadArkmeRecording).toHaveBeenCalledOnce()
+  })
+
+  it('uploads China filename clocks as China instants, independently of the host timezone', async () => {
+    await act(async () => { renderer.root.findByProps({ 'aria-label': '录音时间所属时区' }).props.onChange({ target: { value: 'Asia/Shanghai' } }) })
+    await choose([new File(['audio'], '20261203095021.WAV')], false)
+    await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
+    expect(mocks.uploadArkmeRecording.mock.calls[0]![2]).toBe(Date.parse('2026-12-03T01:50:21Z'))
+    expect(mocks.uploadArkmeRecording.mock.calls[0]![4]).toMatchObject({ timeZone: 'UTC' })
+  })
+
+  it('pauses an old submitted queue until its missing source timezone is confirmed', async () => {
+    const journal = memoryJournal(), file = new File(['audio'], '20261203095021.WAV')
+    journal.records.set('legacy', { id: 'legacy', accountKey: 'prod:42', fileName: file.name, fileSize: file.size,
+      lastModified: file.lastModified, mimeType: 'audio/wav', source: { kind: 'file', file }, selected: true,
+      startAt: '2026-12-03T09:50:21', ownership: 'self', submission: 'old', error: '' })
+    await remount(journal)
+    expect(mocks.uploadArkmeRecording).not.toHaveBeenCalled()
+    expect(renderedText(renderer.root)).toContain('请确认旧队列')
+    expect(journal.records.get('legacy')?.timeContext).toBeUndefined()
+  })
+
+  it('requires an explicit offset for a repeated DST time and preserves that choice in the queue', async () => {
+    const journal=memoryJournal(); await remount(journal)
+    await act(async () => { renderer.root.findByProps({ 'aria-label': '录音时间所属时区' }).props.onChange({ target: { value: 'America/Los_Angeles' } }) })
+    await choose([new File(['audio'], '20261101013000.WAV')], false)
+    await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
+    expect(mocks.uploadArkmeRecording).not.toHaveBeenCalled()
+    await act(async () => { renderer.root.findByProps({ 'aria-label': 'UTC 偏移 20261101013000.WAV' }).props.onChange({ target: { value: '-480' } }); await tick() })
+    expect([...journal.records.values()][0]?.timeContext?.startAtMillis).toBe(Date.parse('2026-11-01T09:30Z'))
+    await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
+    expect(mocks.uploadArkmeRecording.mock.calls[0]![2]).toBe(Date.parse('2026-11-01T09:30Z'))
+  })
+
+  it.each(['2026-12-03T09:50:21', '2026-12-03T23:59:59'])(
+    'imports and retries %s even when its start or end is ahead of the system clock', async value => {
+      vi.spyOn(Date, 'now').mockReturnValue(new Date('2026-12-03T06:00:00').getTime())
+      const journal = memoryJournal(); await remount(journal)
+      const name = '20261203095021.WAV'
+      await choose([new File(['audio'], name)])
+      await act(async () => {
+        renderer.root.findByProps({ label: `${name}录音开始时间` }).props.onValueChange(value)
+        await tick()
+      })
+      expect(renderedText(renderer.root)).not.toContain('录音结束时间不能晚于当前时间')
+      mocks.uploadArkmeRecording.mockRejectedValueOnce(new Error('录音结束时间不能晚于当前时间'))
+      await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
+      expect(mocks.uploadArkmeRecording).toHaveBeenCalledOnce()
+      await act(async () => {
+        renderer.root.findByProps({ 'aria-label': `重试 ${name}` }).props.onClick(); await tick()
+      })
+      expect(mocks.uploadArkmeRecording).toHaveBeenCalledTimes(2)
+      expect(mocks.uploadArkmeRecording.mock.calls[1]![2]).toBe(new Date(value).getTime())
+      expect(renderedText(renderer.root)).not.toContain('录音结束时间不能晚于当前时间')
+    },
+  )
 
   it('shows total duration or a dash without exposing internal confirmation states', async () => {
     const partial = { ...parseRecordingDelivery(deliveryFixture.awaiting_end)!, audioDurationMs: 65000 }
@@ -154,7 +220,7 @@ describe('recording import dialog behavior', () => {
     })
     const journal = memoryJournal(); await remount(journal)
     await choose([new File(['a'], 'one.m4a'), new File(['b'], 'two.m4a')])
-    expect(renderer.root.findAllByType('select')).toHaveLength(0)
+    expect(renderer.root.findAllByProps({ 'aria-label': '录音策略' })).toHaveLength(0)
     let release!: () => void
     mocks.uploadArkmeRecording.mockImplementationOnce(async () => await new Promise(resolve => { release = () => resolve({ kind: 'local', phase: 'accepted' }) }))
     await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
@@ -201,7 +267,7 @@ describe('recording import dialog behavior', () => {
     const ids = [recordingImportBatchID(), recordingImportBatchID()]
     for (const [index, id] of ids.entries()) journal.records.set(id, {
       id, accountKey: 'prod:42', fileName: `native-${index}.wav`, fileSize: 1, lastModified: 1, mimeType: 'audio/wav',
-      source: { kind: 'desktop', token: String(index) }, selected: true, startAt: '2024-08-30T00:00', ownership: 'self', error: '',
+      source: { kind: 'desktop', token: String(index) }, selected: true, startAt: '2024-08-30T00:00', timeContext: createRecordingTimeContext('2024-08-30T00:00', 'UTC', 'UTC'), ownership: 'self', error: '',
       submission: 'legacy-submission', strategy: 'system-sd-asr/v1',
     })
     const original = mocks.callArkme.getMockImplementation()!
@@ -915,7 +981,7 @@ describe('recording import dialog behavior', () => {
     expect(renderedText(rows[1]!)).toContain('1B')
     expect(renderedText(rows[1]!)).toContain('1秒')
     expect(renderedText(rows[1]!)).not.toContain('00:00:01')
-    expect(JSON.stringify(renderer.toJSON())).not.toContain('录音时间')
+    expect(renderedText(renderer.root.findAllByProps({ role: 'row' })[0]!)).not.toContain('录音时间')
     expect(JSON.stringify(renderer.toJSON())).not.toContain('返回上传')
     expect(renderedText(rows[0]!)).toContain('处理耗时')
   })
@@ -1516,7 +1582,7 @@ describe('recording import dialog behavior', () => {
     })
 
     expect(mocks.callArkme).toHaveBeenCalledWith('recordings.import.session.update-start', {
-      sessionRef: 'session-edit', startAtMillis: new Date(nextValue).getTime(),
+      sessionRef: 'session-edit', startAtMillis: new Date(nextValue).getTime(), timeZone: 'UTC',
     })
     expect(renderer.root.findByProps({ label: '修改时间.wav录音开始时间' }).props.value).toBe(nextValue)
     expect(renderedText(renderer.root.findByProps({ role: 'alert' }))).toContain('任务刷新失败')
@@ -2143,6 +2209,7 @@ describe('recording import dialog behavior', () => {
     expect(preventDefault).toHaveBeenCalledOnce()
     await act(async () => { trigger.props.onClick({ type: 'click', isTrusted: true, detail: 1 }); await tick() })
     expect(choose).toHaveBeenCalledOnce()
+    expect(choose).toHaveBeenCalledWith(expect.objectContaining({ id: 'arkme-recording-import', startIn: 'music', multiple: true }))
     expect(renderer.root.findAllByProps({ 'data-arkme-recording-picker-toast': true })).toHaveLength(0)
     expect(mocks.uploadArkmeRecording).not.toHaveBeenCalled()
   })

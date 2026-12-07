@@ -1,9 +1,13 @@
+// PARITY_SPEC: docs/feature-parity/group-ai-polish-v2.md (跨端对齐必读：发送优先服务端异步润色、群主模型库与权限边界)
 import type {TeamRepresentationSelection} from '../team-group-contract.js'
 import { randomUUID } from 'node:crypto'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
+  ArkmeGroupAiPolishModelsResult,
   ArkmeGroupAiPolishMutationResult,
   ArkmeGroupAiPolishNotice,
+  ArkmeGroupAiPolishOwnerAlert,
+  ArkmeGroupAiPolishPreviewResult,
   ArkmeGroupAiPolishRuleCandidate,
   ArkmeGroupAiPolishSnapshot,
   ArkmeGroupAiPolishThreadMessage,
@@ -16,9 +20,17 @@ import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './se
 import { SourceService } from './source-service.js'
 import { GROUP_AI_POLISH_MEMBERSHIP_REQUIRED } from '../group-ai-polish-access.js'
 
+const DEFAULT_GROUP_AI_POLISH_MODEL_ROUTE = 'managed-ai/deepseek-v4-flash'
+
 export interface ArkmeAiPolishConfigSnapshot {
   enabled: boolean
   canManage: boolean
+  canManageModel: boolean
+  allowMemberManage: boolean
+  modelRoute: string
+  modelDisplayName: string
+  defaultModelRoute: string
+  ownerBillingAlert?: ArkmeGroupAiPolishOwnerAlert
   viewerRole: number
   activeRuleUid: string
   activeRuleName: string
@@ -371,7 +383,161 @@ export class GroupAiPolishService {
   }
 
   private permissionDenied(): ArkmePluginError {
-    return new ArkmePluginError('group-ai-polish-forbidden', '服务端未授予当前账号该群的 AI 润色设置权限；请确认账号仍在群内，以及服务端已支持全体群成员设置', false, 403)
+    return new ArkmePluginError('group-ai-polish-forbidden', '服务端未授予当前账号该群的 AI 润色设置权限（默认仅群主可修改，群主可开启允许群成员修改规则）', false, 403)
+  }
+
+  async listGroupAiPolishModels(
+    sourceRef: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishModelsResult> {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef, session.userId)
+    if (source.kind !== 'group_chat') {
+      throw new ArkmePluginError('group-ai-polish-source-invalid', 'AI 表达润色仅支持群聊', false)
+    }
+    const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+      '/api/v1/chats/ai-polish/models/query',
+      { chat_session_uid: source.ownerRef },
+      session,
+      options.signal,
+    )
+    const defaultRouteKey = stringValue(data.default_route_key).trim() || DEFAULT_GROUP_AI_POLISH_MODEL_ROUTE
+    const items = listValue(data.items).map(raw => {
+      const item = objectValue(raw)
+      const costDescription = stringValue(item.cost_description).trim()
+      return {
+        routeKey: stringValue(item.route_key).trim(),
+        displayName: stringValue(item.display_name).trim(),
+        provider: stringValue(item.provider).trim(),
+        providerLabel: stringValue(item.provider_label).trim(),
+        isOfficial: booleanValue(item.is_official),
+        recommended: booleanValue(item.recommended),
+        isDefault: booleanValue(item.is_default),
+        ...(costDescription === '' ? {} : { costDescription }),
+      }
+    }).filter(item => item.routeKey !== '' && item.displayName !== '')
+    return { defaultRouteKey, items }
+  }
+
+  async updateGroupAiPolishOwnerOptions(
+    sourceRef: string,
+    patch: { allowMemberManage?: boolean; modelRoute?: string },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishSnapshot> {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef, session.userId)
+    if (source.kind !== 'group_chat') {
+      throw new ArkmePluginError('group-ai-polish-source-invalid', 'AI 表达润色仅支持群聊', false)
+    }
+    const current = await this.queryGroupAiPolishConfig(source.ownerRef, session, options.signal, true)
+    if (!current.canManageModel) {
+      throw new ArkmePluginError('group-ai-polish-owner-only', '仅群主可修改润色模型与群成员管理权限', false, 403)
+    }
+    await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+      '/api/v1/chats/ai-polish/settings/update',
+      {
+        chat_session_uid: source.ownerRef,
+        enabled: current.enabled,
+        active_rule_uid: current.activeRuleUid,
+        ...(patch.allowMemberManage === undefined ? {} : { allow_member_manage: patch.allowMemberManage }),
+        ...(patch.modelRoute === undefined ? {} : { model_route: patch.modelRoute.trim() }),
+        update_at: Math.max(Date.now(), current.updatedAtMillis + 1),
+      },
+      session,
+      options.signal,
+    )
+    this.invalidateAiPolishReadCache(session.userId, source.ownerRef)
+    const next = await this.queryGroupAiPolishConfig(source.ownerRef, session, options.signal, true)
+    return this.groupAiPolishSnapshot(sourceRef, source.displayName, next)
+  }
+
+  async deleteGroupAiPolishRule(
+    sourceRef: string,
+    ruleRef: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishSnapshot> {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef, session.userId)
+    if (source.kind !== 'group_chat') {
+      throw new ArkmePluginError('group-ai-polish-source-invalid', 'AI 表达润色仅支持群聊', false)
+    }
+    const current = await this.queryGroupAiPolishConfig(source.ownerRef, session, options.signal, true)
+    if (!current.canManage) throw this.permissionDenied()
+    const normalizedRef = ruleRef.trim()
+    const target = current.rules.find(rule => rule.ruleUid === normalizedRef)
+    if (target === undefined) {
+      throw new ArkmePluginError('group-ai-polish-rule-not-found', '规则已删除或不可用', false, 404)
+    }
+    if (current.enabled && current.activeRuleUid === target.ruleUid) {
+      throw new ArkmePluginError('group-ai-polish-rule-active', '当前正在生效的规则不能删除，请先切换或关闭润色', false, 409)
+    }
+    await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+      '/api/v1/chats/ai-polish/rules/upsert',
+      {
+        chat_session_uid: source.ownerRef,
+        rule_uid: target.ruleUid,
+        name: target.name,
+        rule_text: target.ruleText,
+        status: 2,
+        update_at: Math.max(Date.now(), target.ruleVersion + 1),
+      },
+      session,
+      options.signal,
+    )
+    if (!current.enabled && current.activeRuleUid === target.ruleUid) {
+      await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+        '/api/v1/chats/ai-polish/settings/update',
+        {
+          chat_session_uid: source.ownerRef,
+          enabled: false,
+          active_rule_uid: '',
+          update_at: Math.max(Date.now(), current.updatedAtMillis + 1),
+        },
+        session,
+        options.signal,
+      )
+    }
+    this.invalidateAiPolishReadCache(session.userId, source.ownerRef)
+    const next = await this.queryGroupAiPolishConfig(source.ownerRef, session, options.signal, true)
+    return this.groupAiPolishSnapshot(sourceRef, source.displayName, next)
+  }
+
+  async previewGroupAiPolishText(
+    sourceRef: string,
+    input: { sampleText: string; ruleRef?: string; ruleText?: string; modelRoute?: string },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishPreviewResult> {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef, session.userId)
+    if (source.kind !== 'group_chat') {
+      throw new ArkmePluginError('group-ai-polish-source-invalid', 'AI 表达润色仅支持群聊', false)
+    }
+    const sampleText = input.sampleText.trim()
+    if (sampleText === '') {
+      throw new ArkmePluginError('group-ai-polish-preview-empty', '请输入要试润色的示例文本', false)
+    }
+    const current = await this.queryGroupAiPolishConfig(source.ownerRef, session, options.signal, true)
+    if (!current.canManage) throw this.permissionDenied()
+    const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+      '/api/v1/chats/ai-polish/text/preview',
+      {
+        chat_session_uid: source.ownerRef,
+        sample_text: sampleText,
+        ...(input.ruleRef !== undefined && input.ruleRef.trim() !== '' ? { rule_uid: input.ruleRef.trim() } : {}),
+        ...(input.ruleText !== undefined && input.ruleText.trim() !== '' ? { rule_text: input.ruleText.trim() } : {}),
+        ...(input.modelRoute !== undefined && input.modelRoute.trim() !== '' ? { model_route: input.modelRoute.trim() } : {}),
+      },
+      session,
+      options.signal,
+    )
+    const modelVersion = stringValue(data.model_version).trim()
+    const promptVersion = stringValue(data.prompt_version).trim()
+    return {
+      action: numberValue(data.action),
+      polishedText: stringValue(data.polished_text) || sampleText,
+      ...(modelVersion === '' ? {} : { modelVersion }),
+      ...(promptVersion === '' ? {} : { promptVersion }),
+    }
   }
 
   async prepareEnableGroupAiPolishForSource(
@@ -477,7 +643,7 @@ export class GroupAiPolishService {
       if (!current.canManage) throw this.permissionDenied()
       const updated = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
         '/api/v1/chats/ai-polish/settings/update',
-        { chat_session_uid: pending.chatSessionUid, enabled: false, active_rule_uid: '', update_at: Date.now() },
+        { chat_session_uid: pending.chatSessionUid, enabled: false, active_rule_uid: current.activeRuleUid, update_at: Date.now() },
         session,
         options.signal,
       )
@@ -553,82 +719,19 @@ export class GroupAiPolishService {
       session: ArkmeSessionCredentials,
       options: { representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; contentPayload?: Record<string, unknown>; signal?: AbortSignal } = {},
     ): Promise<ArkmeSourceSendResult> {
-      let config: ArkmeAiPolishConfigSnapshot
-      try {
-        config = await this.queryGroupAiPolishConfig(chatSessionUid, session, options.signal)
-      } catch {
-        return await this.chat.sendChatSourceTextRaw(
-          sourceRef, chatSessionUid, originalText, recordUid, relationUid, session, undefined, options.contentPayload, options.signal, options,
-        )
-      }
-      if (!config.enabled || config.activeRuleUid === '') {
-        return await this.chat.sendChatSourceTextRaw(
-          sourceRef, chatSessionUid, originalText, recordUid, relationUid, session, undefined, options.contentPayload, options.signal, options,
-        )
-      }
-      const taskUid = randomUUID()
-      let polished: ArkmeAiPolishTextResult
-      try {
-        const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
-          '/api/v1/chats/ai-polish/text/polish',
-          {
-            task_uid: taskUid,
-            chat_session_uid: chatSessionUid,
-            attempt: 1,
-            original_text: originalText,
-            extra: { input_source: 'dsh_plugin', content_kind: 'plain_text' },
-          },
-          session,
-          options.signal,
-        )
-        polished = this.aiPolishTextResult(data)
-      } catch (error) {
-        const sent = await this.chat.sendChatSourceTextRaw(
-          sourceRef, chatSessionUid, originalText, recordUid, relationUid, session, undefined, options.contentPayload, options.signal, options,
-        )
-        return this.withFailedAiPolishRetry(
-          sent, sourceRef, chatSessionUid, relationUid, recordUid, originalText, 1, session.userId,
-          safeFailureMessage(error),
-        )
-      }
-      if (polished.state === 1 && polished.action === 1 && polished.polishedText !== '') {
-        const activeRule = config.rules.find(rule => rule.ruleUid === polished.ruleUid)
-        const sent = await this.chat.sendChatSourceTextRaw(
-          sourceRef,
-          chatSessionUid,
-          originalText,
-          recordUid,
-          relationUid,
-          session,
-          {
-            revision_uid: polished.revisionUid,
-            attempt_uid: polished.taskUid || taskUid,
-            original_text: originalText,
-            polished_text: polished.polishedText,
-            rule_uid: polished.ruleUid,
-            rule_name: activeRule?.name ?? config.activeRuleName,
-            model: polished.modelVersion,
-            prompt: polished.promptVersion,
-            ...(Object.keys(polished.extra).length === 0 ? {} : { extra: polished.extra }),
-          },
-          options.contentPayload,
-          options.signal,
-          options,
-        )
-        return {
-          ...sent,
-          aiPolish: { state: 'polished', originalText, polishedText: polished.polishedText },
-        }
-      }
-      const sent = await this.chat.sendChatSourceTextRaw(
-        sourceRef, chatSessionUid, originalText, recordUid, relationUid, session, undefined, options.contentPayload, options.signal, options,
-      )
-      if (polished.action === 2) {
-        return { ...sent, aiPolish: { state: 'kept_original', originalText } }
-      }
-      return this.withFailedAiPolishRetry(
-        sent, sourceRef, chatSessionUid, relationUid, recordUid, originalText,
-        Math.max(1, polished.attempt), session.userId, polished.failureMessage || '润色失败',
+      // V2 发送优先铁律：桌面端不再在发送前串行阻塞等待 AI 润色，立即发出原始消息；
+      // 群聊若开启润色，由服务端发后异步润色并经 MessageReedited SSE 原地无感刷新气泡。
+      return await this.chat.sendChatSourceTextRaw(
+        sourceRef,
+        chatSessionUid,
+        originalText,
+        recordUid,
+        relationUid,
+        session,
+        undefined,
+        options.contentPayload,
+        options.signal,
+        options,
       )
     }
   
@@ -686,11 +789,21 @@ export class GroupAiPolishService {
         fresh ? { lane: 'interactive-read' } : {
           lane: 'background-read',
           key: `ai-polish:settings:${chatSessionUid}`,
-          cacheMs: 15_000,
+          // Align below the 3s sidebar poll interval so cross-device rule changes
+          // reflect in the group header within one poll cycle instead of up to 15s.
+          cacheMs: 2_500,
           failureCooldownMs: 5_000,
         },
       )
       const config = objectValue(data.config ?? data.setting ?? data.settings ?? data)
+      const configExtra = objectValue(config.extra)
+      const rawAlert = objectValue(configExtra.owner_billing_alert)
+      const alertMessage = stringValue(rawAlert.message).trim()
+      const ownerBillingAlert: ArkmeGroupAiPolishOwnerAlert | undefined = alertMessage === '' ? undefined : {
+        reason: stringValue(rawAlert.reason).trim(),
+        message: alertMessage,
+        occurredAtMillis: numberValue(rawAlert.occurred_at),
+      }
       const activeRuleUid = stringValue(config.active_rule_uid).trim()
       const rules = listValue(data.rules).map(raw => objectValue(raw)).map(rule => {
         const extra = objectValue(rule.extra)
@@ -705,6 +818,12 @@ export class GroupAiPolishService {
       return {
         enabled: booleanValue(config.enabled ?? config.is_enabled),
         canManage: booleanValue(data.can_manage),
+        canManageModel: booleanValue(data.can_manage_model),
+        allowMemberManage: booleanValue(config.allow_member_manage),
+        modelRoute: stringValue(config.model_route).trim(),
+        modelDisplayName: stringValue(config.model_display_name_snapshot).trim(),
+        defaultModelRoute: stringValue(config.default_model_route).trim() || DEFAULT_GROUP_AI_POLISH_MODEL_ROUTE,
+        ...(ownerBillingAlert === undefined ? {} : { ownerBillingAlert }),
         viewerRole: numberValue(data.viewer_role),
         activeRuleUid,
         activeRuleName: rules.find(rule => rule.ruleUid === activeRuleUid)?.name ?? '',
@@ -723,13 +842,19 @@ export class GroupAiPolishService {
         groupName,
         enabled: config.enabled,
         canManage: config.canManage,
+        canManageModel: config.canManageModel,
+        allowMemberManage: config.allowMemberManage,
+        modelRoute: config.modelRoute,
+        modelDisplayName: config.modelDisplayName,
+        defaultModelRoute: config.defaultModelRoute,
+        ...(config.ownerBillingAlert === undefined ? {} : { ownerBillingAlert: config.ownerBillingAlert }),
         viewerRole: config.viewerRole,
         activeRuleName: config.activeRuleName,
         rules: config.rules.map(rule => ({
           ruleRef: rule.ruleUid,
           name: rule.name,
           ruleText: rule.ruleText,
-          isActive: rule.ruleUid === config.activeRuleUid,
+          isActive: config.enabled && rule.ruleUid === config.activeRuleUid,
           ...(rule.threadMessages.length === 0 ? {} : { threadMessages: rule.threadMessages }),
         })),
         updatedAtMillis: config.updatedAtMillis,
@@ -756,7 +881,8 @@ export class GroupAiPolishService {
       return listValue(data.notices).map(raw => objectValue(raw)).map(notice => {
         const kind = numberValue(notice.notice_kind)
         const rule = stringValue(notice.rule_name).trim() || stringValue(notice.rule_text).trim()
-        const actor = compactAiPolishActorLabel(notice.actor_display_name_snapshot)
+        const extra = objectValue(notice.extra)
+        const actor = compactAiPolishActorLabel(stringValue(notice.actor_display_name_snapshot).trim() || extra.actor_display_name)
         return {
           noticeUid: stringValue(notice.notice_uid).trim(),
           sourceKey: stringValue(notice.source_key).trim(),
@@ -764,7 +890,9 @@ export class GroupAiPolishService {
             ? actor === '' ? `AI润色已开启：${rule}` : `${actor}开启了 AI 润色：${rule}`
             : kind === 2
               ? actor === '' ? `AI润色规则已修改：${rule}` : `${actor}修改了 AI 润色规则：${rule}`
-              : '',
+              : kind === 3
+                ? actor === '' ? 'AI 润色已关闭' : `${actor}关闭了 AI 润色`
+                : '',
           createdAtMillis: numberValue(notice.created_at),
           status: numberValue(notice.status),
         }

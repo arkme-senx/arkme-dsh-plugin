@@ -1,3 +1,5 @@
+import { recordingTimeZone } from '../recording-import-time.js'
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { RecordingFavoriteRequest, RecordingFavoriteResult } from '../recording-favorite-contract.js'
 export type * from '../recording-favorite-contract.js'
 import type { ArkmeRecordReeditPrepareInput, ArkmeRecordReeditEditorSnapshot, ArkmeRecordReeditSubmissionView } from '../record-reedit-contract.js'
@@ -134,6 +136,48 @@ import type { ArkmeAiPointsAccount, ArkmeAiPointsPage, ArkmeAiPointsQuery } from
 import type { ArkmeAiPointsStatistics, ArkmeAiPointsStatisticsQuery, ArkmeAiPointsRangePage, ArkmeAiPointsRangeQuery } from '../ai-points-statistics.js'
 export type { ArkmeAiPointsStatistics, ArkmeAiPointsStatisticsQuery, ArkmeAiPointsRangePage, ArkmeAiPointsRangeQuery } from '../ai-points-statistics.js'
 export type { ArkmeAiPointsAccount, ArkmeAiPointsPage, ArkmeAiPointsQuery, ArkmeAiPointsConsumption } from '../ai-points.js'
+import type {
+  ArkmeBeansAiPointsProduct,
+  ArkmeBeansAiPointsProductList,
+  ArkmeBeansLedgerEntryType,
+  ArkmeBeansLedgerItem,
+  ArkmeBeansLedgerPage,
+  ArkmeBeansLedgerQuery,
+  ArkmeBeansPurchaseAiPointsInput,
+  ArkmeBeansPurchaseAiPointsResult,
+  ArkmeBeansSpendOrder,
+  ArkmeBeansSpendOrderStatus,
+  ArkmeBeansTopupCreateInput,
+  ArkmeBeansTopupOrder,
+  ArkmeBeansTopupOrderStatus,
+  ArkmeBeansTopupProduct,
+  ArkmeBeansTopupProductList,
+  ArkmeBeansWallet,
+} from '../jiwo-beans.js'
+export type {
+  ArkmeBeansAiPointsProduct,
+  ArkmeBeansAiPointsProductList,
+  ArkmeBeansLedgerEntryType,
+  ArkmeBeansLedgerItem,
+  ArkmeBeansLedgerPage,
+  ArkmeBeansLedgerQuery,
+  ArkmeBeansPurchaseAiPointsInput,
+  ArkmeBeansPurchaseAiPointsResult,
+  ArkmeBeansSpendOrder,
+  ArkmeBeansSpendOrderStatus,
+  ArkmeBeansTopupCreateInput,
+  ArkmeBeansTopupOrder,
+  ArkmeBeansTopupOrderStatus,
+  ArkmeBeansTopupProduct,
+  ArkmeBeansTopupProductList,
+  ArkmeBeansWallet,
+} from '../jiwo-beans.js'
+export { formatJiwoBeans } from '../jiwo-beans.js'
+export type {
+  ArkmeBillingPaymentAction,
+  ArkmeBillingPaymentMethod,
+  ArkmeBillingPaymentMethodOption,
+} from '../types.js'
 import { observeDshAccountSession } from '../dsh-remote/account-session-observer.js'
 import type { ArkmeCommonGroupPage } from '../common-groups.js'
 export type { ArkmeCommonGroupPage } from '../common-groups.js'
@@ -142,8 +186,30 @@ export type { DshDirectoryDelta, DshDirectorySession } from '../dsh-remote/accou
 import type { DshAccountSessionCommandOptions, DshAccountSessionPage, DshAccountSessionHistory, DshAccountSessionCursor, DshSessionHistoryCursor } from '../dsh-remote/account-session-types.js'
 export type { DshAccountSessionCommandOptions, DshAccountSessionOperation, DshAccountSession, DshAccountSessionPage, DshAccountSessionHistory, DshAccountSessionCursor, DshSessionHistoryCursor } from '../dsh-remote/account-session-types.js'
 export type { HistorySyncStatus, HistorySyncState } from '../local-history-cloud-repair.js'
-import type { ArkmeArchivePage, ArkmeArchiveState, ArkmeArchiveSetInput, ArkmeArchiveSetResult } from '../archive-contract.js'
-export type { ArkmeArchivePage, ArkmeArchiveState, ArkmeArchiveEntry, ArkmeArchiveSetInput, ArkmeArchiveSetResult, ArkmeArchivePort } from '../archive-contract.js'
+import type {
+  ArkmeArchivePage,
+  ArkmeArchiveState,
+  ArkmeArchiveSetInput,
+  ArkmeArchiveSetResult,
+  ArkmeArchivedRecordPage,
+  ArkmeArchivedRecordTopic,
+  ArkmeRecordArchiveResult,
+  ArkmeRecordArchiveState,
+} from '../archive-contract.js'
+export type {
+  ArkmeArchivePage,
+  ArkmeArchiveState,
+  ArkmeArchiveEntry,
+  ArkmeArchiveSetInput,
+  ArkmeArchiveSetResult,
+  ArkmeArchivePort,
+  ArkmeRecordArchiveState,
+  ArkmeArchivedRecordTopic,
+  ArkmeArchivedRecordEntry,
+  ArkmeArchivedRecordPage,
+  ArkmeRecordArchiveResult,
+  ArkmeRecordArchivePort,
+} from '../archive-contract.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import { ARKME_MESSAGE_READ_RECEIPT_MAX_ITEMS, ARKME_PROVIDER_CONTRACT_VERSION } from '../types.js'
 import type { ArkmeDirectMessageAdmission } from '../direct-message-admission.js'
@@ -1057,6 +1123,63 @@ export class ArkmeSdk {
   }
   async aiPointsConsumptionRange(expectedAccountScope: string, query: ArkmeAiPointsRangeQuery, signal?: AbortSignal): Promise<ArkmeAiPointsRangePage> {
     signal=this.scopedAccountSignal(signal);await this.requirePointsStatistics(signal); return this.call('account.points.consumption.range', { expectedAccountScope, ...query }, signal)
+  }
+
+  private async requireJiwoBeans(expectedAccountScope: string, signal?: AbortSignal): Promise<void> {
+    if (typeof expectedAccountScope !== 'string' || expectedAccountScope.trim() === '') {
+      throw new ArkmeClientError({ code: 'beans-account-changed', message: '账号标识无效，请重新读取即我豆余额', retryable: false })
+    }
+    if ((await this.capabilities(signal)).features.jiwoBeansV1 !== true) {
+      throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持即我豆，请升级', retryable: false })
+    }
+  }
+
+  async beansWallet(expectedAccountScope: string, signal?: AbortSignal): Promise<ArkmeBeansWallet> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.wallet.query', { expectedAccountScope }, signal)
+  }
+
+  async beansLedger(expectedAccountScope: string, query: ArkmeBeansLedgerQuery = {}, signal?: AbortSignal): Promise<ArkmeBeansLedgerPage> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.ledger.query', { expectedAccountScope, ...query }, signal)
+  }
+
+  async beansTopupProducts(expectedAccountScope: string, signal?: AbortSignal): Promise<ArkmeBeansTopupProductList> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.topup.products', { expectedAccountScope }, signal)
+  }
+
+  async createBeansTopupOrder(expectedAccountScope: string, input: ArkmeBeansTopupCreateInput, signal?: AbortSignal): Promise<ArkmeBeansTopupOrder> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.topup.create', { expectedAccountScope, ...input }, signal)
+  }
+
+  async beansTopupOrderStatus(expectedAccountScope: string, orderId: string, signal?: AbortSignal): Promise<ArkmeBeansTopupOrder> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.topup.status', { expectedAccountScope, orderId }, signal)
+  }
+
+  async beansAiPointsProducts(expectedAccountScope: string, signal?: AbortSignal): Promise<ArkmeBeansAiPointsProductList> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.aiPoints.products', { expectedAccountScope }, signal)
+  }
+
+  async purchaseAiPointsWithBeans(expectedAccountScope: string, input: ArkmeBeansPurchaseAiPointsInput, signal?: AbortSignal): Promise<ArkmeBeansPurchaseAiPointsResult> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.aiPoints.purchase', { expectedAccountScope, ...input }, signal)
+  }
+
+  async beansSpendOrderStatus(expectedAccountScope: string, orderId: string, signal?: AbortSignal): Promise<ArkmeBeansSpendOrder> {
+    signal = this.scopedAccountSignal(signal)
+    await this.requireJiwoBeans(expectedAccountScope, signal)
+    return this.call('beans.aiPoints.status', { expectedAccountScope, orderId }, signal)
   }
 
   async state(signal?: AbortSignal): Promise<ArkmeProviderState> {
@@ -2306,6 +2429,38 @@ export class ArkmeSdk {
     if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 || typeof input.selfArchived !== 'boolean') throw new TypeError('Invalid archive precondition')
     return this.call('archives.set', { ...input }, signal)
   }
+  async archiveRecord(sourceRef: string, messageActionRef: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveResult> {
+    await this.requireArchiveCapability(signal)
+    if (sourceRef.trim() === '' || messageActionRef.trim() === '') throw new TypeError('Invalid record archive target')
+    return this.call('archives.records.archive', { sourceRef, messageActionRef }, signal)
+  }
+  async unarchiveRecord(sourceRef: string, messageActionRef: string, expectedRevision: number, signal?: AbortSignal): Promise<ArkmeRecordArchiveState> {
+    await this.requireArchiveCapability(signal)
+    if (sourceRef.trim() === '' || messageActionRef.trim() === '' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      throw new TypeError('Invalid record unarchive precondition')
+    }
+    return this.call('archives.records.unarchive', { sourceRef, messageActionRef, expectedRevision }, signal)
+  }
+  async listArchivedRecordTopics(signal?: AbortSignal): Promise<ArkmeArchivedRecordTopic[]> {
+    await this.requireArchiveCapability(signal)
+    return this.call('archives.records.topics', {}, signal)
+  }
+  async listArchivedTopicRecords(
+    sourceRef: string,
+    options: { cursor?: ArkmeTimelineCursor; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<ArkmeArchivedRecordPage> {
+    await this.requireArchiveCapability(options.signal)
+    if (sourceRef.trim() === '') throw new TypeError('Arkme topic source reference must not be empty')
+    return this.call('archives.records.page', {
+      sourceRef,
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+      ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+    }, options.signal)
+  }
+  async listArchivedRecordUids(signal?: AbortSignal): Promise<string[]> {
+    await this.requireArchiveCapability(signal)
+    return this.call('archives.records.uids', {}, signal)
+  }
   private async requireArchiveCapability(signal?: AbortSignal): Promise<void> {
     if ((await this.capabilities(signal)).features.entityArchive !== true) throw new Error('当前 Provider 不支持归档管理')
   }
@@ -3067,12 +3222,14 @@ export class ArkmeSdk {
     signal?.throwIfAborted()
     if (!/^arkme-file-v1\.[0-9a-f-]{36}$/.test(input.fileRef)
       || !Number.isSafeInteger(input.startAtMillis)
-      || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis) || input.startAtMillis > Date.now()
+      || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis)
       || !['self', 'other'].includes(input.ownership)) throw new TypeError('Invalid recording import input')
+    const timeZone = input.timeZone === undefined ? undefined : recordingTimeZone(input.timeZone)
     await this.requireRecordingFileImport(signal)
     if (input.strategy !== undefined && (await this.capabilities(signal)).features.recordingStrategiesV1 !== true) throw new Error('当前 Provider 不支持选择录音策略')
     return this.call('recordings.import.file', {
       ...(input.strategy === undefined ? {} : { strategy: input.strategy }),
+      ...(timeZone === undefined ? {} : { timeZone }),
       fileRef: input.fileRef, startAtMillis: input.startAtMillis, ownership: input.ownership,
     }, signal)
   }

@@ -10,6 +10,11 @@ export {
   isValidMiniAppGrantRangeForScope,
   type MiniAppAIDeclaration,
   type MiniAppAISlot,
+  type MiniAppActivityActionSpecEntry,
+  type MiniAppActivityMetricAggMode,
+  type MiniAppActivitySpecDeclaration,
+  type MiniAppActivitySpecEntry,
+  type MiniAppActivitySpecMode,
   type MiniAppArrangementItem,
   type MiniAppBridgeErrorCode,
   type MiniAppDisplayDeclaration,
@@ -58,4 +63,23 @@ export {
   type JotmoOpenAPIClientOptions,
   type StoredOAuthCredentials,
 } from './openapi-client.js'
+export {
+  auditMiniAppDirectory,
+  formatMiniAppAuditRepairPrompt,
+  type AuditRuntimeTelemetry,
+  type MiniAppAuditCapabilityHint,
+  type MiniAppAuditDomain,
+  type MiniAppAuditIssue,
+  type MiniAppAuditOptions,
+  type MiniAppAuditReport,
+  type MiniAppAuditRuntimePass,
+  type MiniAppAuditSeverity,
+  type MiniAppAuditViewportSpec,
+} from './audit.js'
+export {
+  MINIAPP_AUDIT_DARK_THEME,
+  MINIAPP_AUDIT_LIGHT_THEME,
+  buildDesktopAppShellBaselineCSS,
+  type LiveDomAuditSnapshot,
+} from './audit-probe.js'
 export { installExternalSkill, parseCliArgs, runCli, writeZeroBuildMiniAppTemplate } from './cli.js'

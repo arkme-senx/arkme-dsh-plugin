@@ -1,3 +1,9 @@
+import {
+  combineMediaPreviewPrefix,
+  formatArkoWorkroomReportPreview,
+  formatContentBlocksMediaMarker,
+  normalizePreviewDisplayText,
+} from '../message-preview.js'
 import type { ArkmeArkoHistoryItem } from '../types.js'
 
 export const ARKO_CONVERSATION_PREVIEW_FALLBACK = '对话并处理 Arkme 业务'
@@ -25,7 +31,7 @@ export interface ArkmeArkoHistoryPreviewRequest {
 }
 
 export function normalizeArkoConversationPreview(text: string): string {
-  return text.replace(/\s+/g, ' ').trim()
+  return normalizePreviewDisplayText(text, { isMarkdown: true, maxLength: 300 })
 }
 
 export function latestArkoConversationPreview(
@@ -104,12 +110,18 @@ export class ArkmeArkoConversationPreviewStore {
     if (this.snapshot.userId !== request.userId
       || this.latestHistoryRequestId !== request.requestId
       || this.surfaceRevision !== request.surfaceRevision) return false
-    const latest = latestArkoConversationPreview(items.map(item => ({
-      key: `history:${String(item.messageId)}`,
-      text: item.text.trim() || (item.contentBlocks?.length ? '[图片]' : ''),
-      createdAtMillis: item.createdAtMillis,
-      messageId: item.messageId,
-    })))
+    const latest = latestArkoConversationPreview(items.map(item => {
+      const reportPreview = formatArkoWorkroomReportPreview(item.workroomReport)
+      const bodyText = normalizeArkoConversationPreview(item.text)
+      const mediaMarker = formatContentBlocksMediaMarker(item.contentBlocks)
+      const text = reportPreview ?? combineMediaPreviewPrefix(mediaMarker, bodyText)
+      return {
+        key: `history:${String(item.messageId)}`,
+        text,
+        createdAtMillis: item.createdAtMillis,
+        messageId: item.messageId,
+      }
+    }))
     if (latest === undefined) {
       this.publish({ revision: this.snapshot.revision + 1, userId: request.userId })
     } else {

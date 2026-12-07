@@ -6,11 +6,15 @@ import type { ArkmeArkoConversation, ArkmeArkoWorkroomReportCard } from '../src/
 import { ArkoService } from '../src/services/arko-service.js'
 import { ArkmePluginError } from '../src/services/service-error.js'
 import {
+  ArkoWorkroomsStore,
   buildUnifiedSwitcherEntries,
   buildUnifiedWorkroomStripItems,
   mapDshAccountSessionsToDesktopWorkrooms,
   mergeDesktopWorkroomsWithActivity,
+  resolveDesktopWorkroomReportTarget,
+  resolveDesktopWorkroomReportTargetAsync,
 } from '../src/client/arko-workrooms-store.js'
+import * as clientApi from '../src/client/api.js'
 import {
   ArkoDelegatedHandoffCardView,
   ArkoUnifiedSwitcherDrawer,
@@ -117,6 +121,10 @@ describe('Phase 2 backend Arko Workrooms protocol', () => {
     expect(page.items[1]?.delegatedFromMain).toEqual({
       handoffBrief: '汇总本周产品反馈',
       instruction: '请帮我汇总本周产品反馈并按紧急程度排序',
+      origin: {
+        surface: 'arko_main',
+        label: 'Arko 主对话',
+      },
     })
   })
 
@@ -322,12 +330,92 @@ describe('Phase 2 Workroom UI components', () => {
 
     expect(container.textContent).toContain('生成季度复盘大纲')
     expect(container.textContent).toContain('已完成 5 个核心模块梳理。')
-    expect(container.textContent).toContain('↳ 由主对话委托')
+    expect(container.textContent).toContain('来自')
+    expect(container.textContent).toContain('Arko 主对话')
     expect(container.textContent).toContain('梳理季度复盘')
 
     const openBtn = container.querySelector<HTMLButtonElement>('[data-arkme-workroom-report-open="501"]')!
     act(() => { openBtn.click() })
     expect(onOpen).toHaveBeenCalledWith(501, '生成季度复盘大纲')
+
+    const onOpenDesktop = vi.fn()
+    const desktopReport: ArkmeArkoWorkroomReportCard = {
+      sourceKind: 'workroom',
+      executorKind: 'desktop_dsh',
+      workroomId: 'dsh:rt-mac-1:sess-42',
+      runtimeRef: 'rt-mac-1',
+      sessionRef: 'sess-42',
+      desktopName: 'Tison Mac',
+      taskUid: '',
+      occurrenceUid: '',
+      sourceRunUid: '',
+      title: '修改11万行小程序',
+      status: 'completed',
+      summary: '已完成重构并发布预览草稿 v1.4.0。',
+      completedAtMillis: Date.now() - 30_000,
+      targetDeleted: false,
+    }
+    const desktopContainer = mount(<ArkoWorkroomReportCardView
+      card={desktopReport}
+      onOpenTarget={onOpen}
+      onOpenDesktopTarget={onOpenDesktop}
+    />)
+    expect(desktopContainer.textContent).toContain('电脑端 · Tison Mac')
+    expect(desktopContainer.textContent).toContain('查看电脑端任务')
+    const desktopOpenBtn = desktopContainer.querySelector<HTMLButtonElement>('[data-arkme-workroom-report-open="dsh:rt-mac-1:sess-42"]')!
+    act(() => { desktopOpenBtn.click() })
+    expect(onOpenDesktop).toHaveBeenCalledWith('rt-mac-1', 'sess-42', '修改11万行小程序', 'Tison Mac')
+
+    // Local runtime normalization: mapDshAccountSessionsToDesktopWorkrooms sets local runtimeRef=""
+    const localMatched = resolveDesktopWorkroomReportTarget({
+      runtimeRef: 'rt-local-1',
+      sessionRef: 'sess-local-9',
+      title: '本机任务',
+      desktopName: 'Tison Mac',
+      localRuntimeRef: 'rt-local-1',
+      desktopItems: [
+        {
+          key: 'local:sess-local-9',
+          runtimeRef: '',
+          sessionRef: 'sess-local-9',
+          title: '本机任务',
+          desktopName: 'Tison Mac',
+          local: true,
+          sameDesktop: true,
+          online: true,
+          status: 'completed',
+          unread: false,
+          updatedAtMillis: 1000,
+        },
+      ],
+    })
+    expect(localMatched.local).toBe(true)
+    expect(localMatched.runtimeRef).toBe('')
+    expect(localMatched.sessionRef).toBe('sess-local-9')
+
+    // Fallback when local session hasn't loaded into desktopItems yet still marks local=true & runtimeRef=""
+    const localFallback = resolveDesktopWorkroomReportTarget({
+      runtimeRef: 'rt-local-1',
+      sessionRef: 'sess-local-new',
+      title: '新本机任务',
+      desktopName: 'Tison Mac',
+      localRuntimeRef: 'rt-local-1',
+      desktopItems: [],
+    })
+    expect(localFallback.local).toBe(true)
+    expect(localFallback.runtimeRef).toBe('')
+
+    // Remote desktop session preserves remote runtimeRef and local=false
+    const remoteFallback = resolveDesktopWorkroomReportTarget({
+      runtimeRef: 'rt-other-2',
+      sessionRef: 'sess-remote-7',
+      title: '远端任务',
+      desktopName: 'Office PC',
+      localRuntimeRef: 'rt-local-1',
+      desktopItems: [],
+    })
+    expect(remoteFallback.local).toBe(false)
+    expect(remoteFallback.runtimeRef).toBe('rt-other-2')
   })
 
   it('renders unified WorkroomStrip drawer with cancel and mark-all-read actions', () => {
@@ -441,5 +529,51 @@ describe('Phase 2 Workroom UI components', () => {
     const threadOption = container.querySelector<HTMLButtonElement>('[data-arkme-arko-dest-option="cloud-thread"]')!
     act(() => { threadOption.click() })
     expect(onChange).toHaveBeenCalledWith('cloud-thread')
+  })
+
+  it('resolves cold-start local desktop report targets by coalescing desktop identity refresh', async () => {
+    let resolveDesktopsList!: (val: unknown) => void
+    const desktopsPromise = new Promise(resolve => { resolveDesktopsList = resolve })
+    const callSpy = vi.spyOn(clientApi, 'callArkme').mockImplementation((method: string) => {
+      if (method === 'arko.conversations.list') {
+        return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 })
+      }
+      if (method === 'remote.sessions.list') {
+        return Promise.resolve({ items: [], localRuntime: { runtimeRef: 'rt-local-cold', desktopName: 'Tison Mac' } })
+      }
+      if (method === 'remote.desktops.list') {
+        return desktopsPromise as Promise<unknown>
+      }
+      return Promise.resolve({})
+    })
+    try {
+      const store = new ArkoWorkroomsStore()
+      // Simulate cold start: refresh is in-flight, localRuntimeRef is still undefined.
+      const initialRefresh = store.refresh('test:42', { silent: true })
+      expect(store.getSnapshot().localRuntimeRef).toBeUndefined()
+
+      // Clicking a cached local report card awaits the in-flight refresh without launching duplicate RPCs.
+      const resolvedPromise = resolveDesktopWorkroomReportTargetAsync(
+        'test:42',
+        { runtimeRef: 'rt-local-cold', sessionRef: 'sess-cold-1', title: '本地任务', desktopName: 'Tison Mac' },
+        store,
+      )
+      resolveDesktopsList({
+        localRuntimeRef: 'rt-local-cold',
+        localDesktopName: 'Tison Mac',
+        items: [{ runtimeRef: 'rt-local-cold', desktopName: 'Tison Mac', local: true, online: true, presence: 'online' }],
+      })
+      await initialRefresh
+      const target = await resolvedPromise
+      expect(target.local).toBe(true)
+      expect(target.runtimeRef).toBe('')
+      expect(target.sessionRef).toBe('sess-cold-1')
+      expect(target.key).toBe('local:sess-cold-1')
+      // Only 1 remote.desktops.list call across both concurrent refresh + click.
+      const desktopListCalls = callSpy.mock.calls.filter(([method]) => method === 'remote.desktops.list')
+      expect(desktopListCalls).toHaveLength(1)
+    } finally {
+      callSpy.mockRestore()
+    }
   })
 })

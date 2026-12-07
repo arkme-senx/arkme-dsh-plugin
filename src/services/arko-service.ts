@@ -16,6 +16,7 @@ import type {
   ArkmeArkoConversation,
   ArkmeArkoConversationPage,
   ArkmeArkoConversationSummary,
+  ArkmeArkoDelegationOrigin,
   ArkmeArkoDelegatedHandoffMeta,
   ArkmeArkoHistoryItem,
   ArkmeArkoHistoryPage,
@@ -236,12 +237,23 @@ function parseArkoWorkroomReportCard(
   const sourceKind = rawKind === 'schedule' ? 'schedule' : 'workroom'
   const rawTargetSessionId = numberValue(report.target_session_id)
   const targetSessionId = Number.isSafeInteger(rawTargetSessionId) && rawTargetSessionId > 0 ? rawTargetSessionId : undefined
+  const rawExecutorKind = stringValue(report.executor_kind).trim()
+  const executorKind = rawExecutorKind === 'desktop_dsh' || rawExecutorKind === 'cloud_camellia' ? rawExecutorKind : undefined
+  const workroomId = optionalString(report.workroom_id)
+  const runtimeRef = optionalString(report.runtime_ref)
+  const sessionRef = optionalString(report.session_ref)
+  const desktopName = optionalString(report.desktop_name)
   const summaryRaw = stringValue(report.summary).trim()
   const summary = summaryRaw !== '' ? summaryRaw : fallbackContent.trim()
   const completedAtMillis = normalizeEpochMillis(report.completed_at ?? data.created_at_ms ?? data.created_at)
   return {
     sourceKind,
+    ...(executorKind === undefined ? {} : { executorKind }),
     ...(targetSessionId === undefined ? {} : { targetSessionId }),
+    ...(workroomId === undefined ? {} : { workroomId }),
+    ...(runtimeRef === undefined ? {} : { runtimeRef }),
+    ...(sessionRef === undefined ? {} : { sessionRef }),
+    ...(desktopName === undefined ? {} : { desktopName }),
     taskUid: stringValue(report.task_uid).trim(),
     occurrenceUid: stringValue(report.occurrence_uid).trim(),
     sourceRunUid: stringValue(report.source_run_uid).trim(),
@@ -253,14 +265,45 @@ function parseArkoWorkroomReportCard(
   }
 }
 
+function parseArkoDelegationOrigin(extra: Record<string, unknown>): ArkmeArkoDelegationOrigin | undefined {
+  const rawObj = objectValue(extra.delegation_origin)
+  if (Object.keys(rawObj).length > 0) {
+    const surface = stringValue(rawObj.surface).trim().toLowerCase() || 'arko_main'
+    const label = stringValue(rawObj.label).trim() || 'Arko 主对话'
+    const rawSid = numberValue(rawObj.session_id)
+    const rawMid = numberValue(rawObj.message_id)
+    const runUid = optionalString(rawObj.run_uid)
+    const targetUid = optionalString(rawObj.target_uid)
+    return {
+      surface,
+      label,
+      ...(Number.isSafeInteger(rawSid) && rawSid > 0 ? { sessionId: rawSid } : {}),
+      ...(Number.isSafeInteger(rawMid) && rawMid > 0 ? { messageId: rawMid } : {}),
+      ...(runUid !== undefined ? { runUid } : {}),
+      ...(targetUid !== undefined ? { targetUid } : {}),
+    }
+  }
+  if (extra.delegated_from_main === true) {
+    const parentSid = numberValue(extra.parent_main_session_id)
+    return {
+      surface: 'arko_main',
+      label: 'Arko 主对话',
+      ...(Number.isSafeInteger(parentSid) && parentSid > 0 ? { sessionId: parentSid } : {}),
+    }
+  }
+  return undefined
+}
+
 function parseArkoDelegatedFromMain(
   extra: Record<string, unknown>,
   fallbackContent: string,
 ): ArkmeArkoDelegatedHandoffMeta | undefined {
-  if (extra.delegated_from_main !== true) return undefined
+  const origin = parseArkoDelegationOrigin(extra)
+  if (extra.delegated_from_main !== true && origin === undefined) return undefined
   return {
     handoffBrief: stringValue(extra.handoff_brief).trim(),
     instruction: fallbackContent.trim(),
+    ...(origin === undefined ? {} : { origin }),
   }
 }
 
@@ -402,6 +445,19 @@ function safeFailureMessage(error: unknown): string {
   if (error instanceof Error && error.message.trim() !== '') return error.message
   return 'Arkme请求失败'
 }
+
+const ARKO_TURN_DEFINITIVE_REJECTION_CODES = new Set([
+  'arkme-code-1001',
+  'arkme-code-1101',
+  'arkme-code-1102',
+  'arkme-code-1106',
+  'arkme-code-1107',
+  'arkme-code-1108',
+  'arkme-code-1202',
+  'arkme-code-1206',
+  'arkme-code-1207',
+  'arkme-code-1208',
+])
 
 export class ArkoService {
   private readonly historyCodec: EncryptedReferenceCodec
@@ -1079,7 +1135,7 @@ export class ArkoService {
       signal,
     ).catch(async error => {
       if (!(error instanceof ArkmePluginError)
-        || !['arkme-code-1108', 'arkme-code-1202', 'arkme-code-1206', 'arkme-code-1207'].includes(error.code)) throw error
+        || !ARKO_TURN_DEFINITIVE_REJECTION_CODES.has(error.code)) throw error
       // These intake errors prove the turn was never accepted. Release its
       // frozen request so that the user can change the model or attachments.
       await this.runtime.stateStore.acknowledgeArkoTurn(stored.turn.userId, stored.turn.clientTurnUid).catch(() => undefined)

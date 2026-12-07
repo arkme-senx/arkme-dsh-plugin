@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：平台能力演进与存量小程序兼容升级契约)
 export const ARKME_EXTENSION_FORMAT = 'arkme-cordis-extension' as const
 export const ARKME_EXTENSION_FORMAT_VERSION = 1 as const
 export const ARKME_EXTENSION_MAX_BYTES = 100 * 1024 * 1024
@@ -18,9 +19,112 @@ export type ArkmeNativeCapability =
   | 'native_addon'
   | 'profile_patch_override'
   | 'external_package_reference'
-export type ArkmeExtensionCatalogSort = 'rating' | 'comments' | 'opens' | 'created_at'
+export type ArkmeExtensionCatalogSort = 'published_at' | 'rating' | 'comments' | 'opens' | 'created_at'
 export type ArkmeExtensionClassificationStatus = 'unavailable' | 'building' | 'ready' | 'failed' | 'empty'
 export type ArkmeExtensionPublisherRole = 'author' | 'importer'
+
+export type MiniAppPlatformCapabilityTier = 'recommended' | 'optional' | 'required_migration'
+export type MiniAppPlatformCapabilityStatus = 'supported' | 'not_adopted'
+
+export interface MiniAppPlatformCapability {
+  capability_id: string
+  title: string
+  tier: MiniAppPlatformCapabilityTier
+  status: MiniAppPlatformCapabilityStatus
+  introduced_at?: string
+  summary?: string
+  user_missing_hint?: string
+  author_upgrade_hint?: string
+  arko_upgrade_prompt?: string
+}
+
+export interface MiniAppCapabilityUpgradeOverview {
+  capability_id: string
+  title: string
+  tier: MiniAppPlatformCapabilityTier
+  affected_app_count: number
+  author_upgrade_hint?: string
+}
+
+export interface MiniAppPendingCapabilityUpgradeSummary {
+  pending_app_count: number
+  capabilities?: MiniAppCapabilityUpgradeOverview[]
+}
+
+const KNOWN_MINIAPP_CAPABILITY_TITLES: Readonly<Record<string, string>> = {
+  activity_semantic_v1: '应用内活动足迹',
+  notification_v1: '小程序通知',
+  native_ui_kit_v2: '原生交互组件 Kit v2',
+  session_room_v1: '多人会话房间',
+}
+
+export function normalizePendingCapabilityUpgrades(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue
+    const id = entry.trim()
+    if (id === '' || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+export function resolvePendingCapabilityDetails(
+  pendingIds: readonly string[] | undefined,
+  platformCapabilities: readonly MiniAppPlatformCapability[] | undefined,
+): MiniAppPlatformCapability[] {
+  const capabilities = platformCapabilities ?? []
+  if (pendingIds === undefined) {
+    return capabilities.filter(
+      cap => cap.status === 'not_adopted' && (cap.tier === 'recommended' || cap.tier === 'required_migration'),
+    )
+  }
+  const normalizedIds = normalizePendingCapabilityUpgrades(pendingIds) ?? []
+  if (normalizedIds.length === 0) return []
+  const byId = new Map(capabilities.map(cap => [cap.capability_id, cap]))
+  return normalizedIds.map(id => byId.get(id) ?? {
+    capability_id: id,
+    title: KNOWN_MINIAPP_CAPABILITY_TITLES[id] ?? id,
+    tier: 'recommended',
+    status: 'not_adopted',
+  })
+}
+
+export function mergeFreshCapabilityCompat(
+  fresh: {
+    platform_capabilities?: MiniAppPlatformCapability[] | undefined
+    pending_capability_upgrades?: readonly string[] | undefined
+  },
+  cached?: {
+    platform_capabilities?: MiniAppPlatformCapability[] | undefined
+    pending_capability_upgrades?: readonly string[] | undefined
+  },
+): {
+  platform_capabilities?: MiniAppPlatformCapability[]
+  pending_capability_upgrades?: string[]
+} {
+  const freshEvaluated = fresh.platform_capabilities !== undefined || fresh.pending_capability_upgrades !== undefined
+  if (freshEvaluated) {
+    const pendingUpgrades = fresh.pending_capability_upgrades !== undefined
+      ? (normalizePendingCapabilityUpgrades(fresh.pending_capability_upgrades) ?? [])
+      : []
+    return {
+      ...(fresh.platform_capabilities === undefined ? {} : { platform_capabilities: fresh.platform_capabilities }),
+      pending_capability_upgrades: pendingUpgrades,
+    }
+  }
+  const cachedPlatformCapabilities = cached?.platform_capabilities
+  const cachedPendingUpgrades = cached?.pending_capability_upgrades !== undefined
+    ? (normalizePendingCapabilityUpgrades(cached.pending_capability_upgrades) ?? [])
+    : (cachedPlatformCapabilities !== undefined ? [] : undefined)
+  return {
+    ...(cachedPlatformCapabilities === undefined ? {} : { platform_capabilities: cachedPlatformCapabilities }),
+    ...(cachedPendingUpgrades === undefined ? {} : { pending_capability_upgrades: cachedPendingUpgrades }),
+  }
+}
 
 export interface ArkmeExtensionRatingSummary {
   average: number
@@ -117,6 +221,11 @@ export interface ArkmeExtensionCatalogItem {
   owner_arkme_id?: string
   owner_avatar_ref?: string
   owner_avatar_fallback?: ArkmeExtensionReviewAvatarFallback
+  author_nick_name?: string
+  author_head_img?: string
+  publisher_type?: 'person' | 'team' | string
+  publisher_team_id?: number
+  public_published_at?: number
   source_author?: ArkmeExtensionSourceAuthor
   publisher_role?: ArkmeExtensionPublisherRole
   visibility: ArkmeExtensionVisibility
@@ -146,6 +255,8 @@ export interface ArkmeExtensionCatalogItem {
   preview_images?: ArkmeExtensionPreviewItem[]
   preview_revision?: number
   rating_summary?: ArkmeExtensionRatingSummary
+  platform_capabilities?: MiniAppPlatformCapability[]
+  pending_capability_upgrades?: string[]
 	source?: ArkmeExtensionSource
 	share?: ArkmeExtensionShare
 }
@@ -166,6 +277,7 @@ export interface ArkmeExtensionCatalogPage {
   items: ArkmeExtensionCatalogItem[]
   total: number
   next_cursor?: string
+  pending_capability_upgrade_summary?: MiniAppPendingCapabilityUpgradeSummary
   capabilities?: {
     sorts: ArkmeExtensionCatalogSort[]
     cursor: boolean
@@ -525,6 +637,8 @@ export interface ArkmeExtensionInstallResolution {
   audit_status?: 'approved' | 'warning' | 'rejected'
   audit_risk_level?: ArkmeExtensionAuditRiskLevel
   audit_reason?: string
+  platform_capabilities?: MiniAppPlatformCapability[]
+  pending_capability_upgrades?: string[]
 }
 
 export interface ArkmeExtensionInstallPreview {
@@ -544,6 +658,8 @@ export interface ArkmeExtensionInstallPreview {
   audit_status?: 'approved' | 'warning' | 'rejected'
   audit_risk_level?: ArkmeExtensionAuditRiskLevel
   audit_reason?: string
+  platform_capabilities?: MiniAppPlatformCapability[]
+  pending_capability_upgrades?: string[]
 }
 
 export interface ArkmeInstalledExtension {

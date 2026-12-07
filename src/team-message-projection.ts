@@ -36,7 +36,8 @@ export function withoutTeamMessageMaterial(message: TeamMessage): TeamMessage {
 
 /** A directory identity is retained while its content preview is revalidated. */
 export function withoutTeamConversationMaterial(conversation: TeamConversation): TeamConversation {
+  const { recalledPreview: _recalled, worldAlertPreview: _worldAlert, ...base } = conversation
   const previous = conversation.preview?.status ?? ''
   const status = ['unavailable', 'deleted', 'protected', 'moderated'].includes(previous) ? previous : 'revalidating'
-  return { ...conversation, preview: { status, text: '', hasMedia: false } }
+  return { ...base, preview: { status, text: '', hasMedia: false } }
 }

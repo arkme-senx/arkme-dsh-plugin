@@ -628,11 +628,15 @@ export function ArkoDestinationPicker({
     .sort((left, right) => left.desktopName.localeCompare(right.desktopName))
   const effectiveLocalReady = !isWebMode && (engine.upright ? engine.status === 'ready' : localReady)
   const onlineDesktopCount = (effectiveLocalReady ? 1 : 0) + peerDesktops.length
+  const localInstallPercent = Math.max(0, Math.min(100, Math.round(engine.installPercent ?? 0)))
   const localStatusText = isWebMode
     ? tr('需桌面端')
     : engine.upright
       ? engine.status === 'ready' ? tr('就绪')
-        : engine.status === 'failed' ? tr('引擎异常')
+        : engine.status === 'not-installed' ? tr('未安装 · 点击开启')
+        : engine.status === 'downloading' ? tr('下载中 {v0}%', { v0: String(localInstallPercent) })
+        : engine.status === 'installing' ? tr('安装中')
+        : engine.status === 'failed' ? (engine.failureStage === 'install' ? tr('下载失败') : tr('引擎异常'))
         : engine.status === 'starting' ? tr('启动中')
         : tr('按需待机')
       : (localReady ? tr('就绪') : tr('准备中'))
@@ -641,7 +645,7 @@ export function ArkoDestinationPicker({
     : engine.upright
       ? engine.status === 'ready' ? '#20c66a'
         : engine.status === 'failed' ? '#f57c00'
-        : engine.status === 'starting' ? '#5686fe'
+        : engine.status === 'downloading' || engine.status === 'installing' || engine.status === 'starting' ? '#5686fe'
         : '#9aa0a6'
       : (localReady ? '#20c66a' : '#9aa0a6')
 
@@ -759,6 +763,14 @@ export function ArkoDestinationPicker({
         onClick={event => {
           event.stopPropagation()
           setOpen(false)
+          if (
+            engine.upright
+            && (engine.status === 'not-installed' || engine.status === 'downloading' || engine.status === 'installing')
+            && onOpenDshEngine
+          ) {
+            onOpenDshEngine()
+            return
+          }
           onChange('local')
         }}
       >
@@ -777,7 +789,11 @@ export function ArkoDestinationPicker({
             }}>{tr('本机')}</span>
             {!effectiveLocalReady && <span style={{ fontSize: 11, fontWeight: 500, color: arkmeTheme.tertiary }}>{localStatusText}</span>}
           </span>
-          <span style={styles.destOptionDesc}>{tr('操作这台电脑里的文件、终端与本地工具')}</span>
+          <span style={styles.destOptionDesc}>
+            {engine.upright && engine.status === 'not-installed'
+              ? tr('首次使用需按需下载并启动 DeepSeek Harness 引擎')
+              : tr('操作这台电脑里的文件、终端与本地工具')}
+          </span>
         </span>
       </button>}
 
@@ -865,22 +881,34 @@ export function ArkoHomeHero({
   const isWebMode = engine.runtimeMode === 'web'
   const effectiveReady = !isWebMode && (engine.upright ? engine.status === 'ready' : localReady)
   const hostPrefix = localDesktopName?.trim() ? `${localDesktopName.trim()} · ` : ''
+  const installPercent = Math.max(0, Math.min(100, Math.round(engine.installPercent ?? 0)))
   const engineDotColor = isWebMode
     ? '#5686fe'
     : engine.upright
       ? engine.status === 'ready' ? '#20c66a'
         : engine.status === 'failed' ? '#f57c00'
-        : engine.status === 'starting' ? '#5686fe'
+        : engine.status === 'downloading' || engine.status === 'installing' || engine.status === 'starting' ? '#5686fe'
         : '#9aa0a6'
       : (localReady ? '#20c66a' : '#9aa0a6')
   const engineLabel = isWebMode
     ? tr('Web 模式 · 如需本机开发请下载桌面端')
     : engine.upright
       ? engine.status === 'ready' ? `${hostPrefix}${tr('本机 dsh 就绪')}`
-        : engine.status === 'failed' ? `${hostPrefix}${tr('本机 dsh 异常 · 点击修复')}`
+        : engine.status === 'not-installed' ? `${hostPrefix}${tr('本机 dsh 未安装 · 点击开启')}`
+        : engine.status === 'downloading' ? `${hostPrefix}${tr('本机 dsh 下载中 {v0}%', { v0: String(installPercent) })}`
+        : engine.status === 'installing' ? `${hostPrefix}${tr('本机 dsh 安装中…')}`
+        : engine.status === 'failed' ? `${hostPrefix}${engine.failureStage === 'install' ? tr('本机 dsh 下载失败 · 点击重试') : tr('本机 dsh 异常 · 点击修复')}`
         : engine.status === 'starting' ? `${hostPrefix}${tr('本机 dsh 后台启动中…')}`
         : `${hostPrefix}${tr('本机 dsh 按需待机')}`
       : (effectiveReady ? `${hostPrefix}${tr('本机 dsh 就绪')}` : `${hostPrefix}${tr('本机 dsh 预热中')}`)
+  const engineActionable = isWebMode || (
+    engine.upright && (
+      engine.status === 'not-installed'
+      || engine.status === 'downloading'
+      || engine.status === 'installing'
+      || engine.status === 'failed'
+    )
+  )
 
   return <div style={styles.hero} data-arkme-arko-home-hero="true">
     <div style={styles.heroHeadingRow}>
@@ -889,10 +917,10 @@ export function ArkoHomeHero({
     </div>
     <div style={styles.telemetry} data-arkme-arko-telemetry="true">
       <span style={{ ...styles.statusDot, background: engineDotColor }} aria-hidden />
-      {(isWebMode || (engine.upright && engine.status === 'failed')) && onOpenDshEngine !== undefined ? <button
+      {engineActionable && onOpenDshEngine !== undefined ? <button
         type="button"
         data-arkme-dsh-telemetry-repair="true"
-        style={{ border: 0, padding: 0, background: 'transparent', color: isWebMode ? '#4a75e8' : '#ea580c', font: 'inherit', fontWeight: 600, cursor: 'pointer' }}
+        style={{ border: 0, padding: 0, background: 'transparent', color: engine.status === 'failed' ? '#ea580c' : '#4a75e8', font: 'inherit', fontWeight: 600, cursor: 'pointer' }}
         onClick={onOpenDshEngine}
       >
         {engineLabel}

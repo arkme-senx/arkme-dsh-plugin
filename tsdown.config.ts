@@ -78,6 +78,7 @@ export default defineConfig([
     clean: false,
     deps: {
       alwaysBundle: [
+        '@deepseek-ai/dsh-session/surface',
         'mediabunny',
         'pinyin-pro',
         'yazl',
@@ -85,6 +86,9 @@ export default defineConfig([
         'remark-parse',
         'remark-gfm',
         'micromark-util-decode-string',
+        'ws',
+        'semver',
+        'yaml',
       ],
     },
     outputOptions: {

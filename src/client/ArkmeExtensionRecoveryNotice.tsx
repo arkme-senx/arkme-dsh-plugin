@@ -59,7 +59,7 @@ const defaultRequest: ArkmeExtensionRecoveryNoticeRequest = async (operation, pa
 
 export function ArkmeExtensionRecoveryNotice({
   request = defaultRequest,
-  onOpenExtensions = () => { arkmeUi.showExtensions() },
+  onOpenExtensions = () => { arkmeUi.showMarketplace({ legacyDsh: true, legacyTab: 'installed' }) },
 }: ArkmeExtensionRecoveryNoticeProps) {
   useArkmeLocale()
   const [status, setStatus] = useState<ArkmeDesktopQuarantineStatus>()

@@ -123,6 +123,7 @@ export class GroupService {
     const query = options.query?.trim().toLocaleLowerCase() ?? ''
     const requestedGroupSourceRefs = [...new Set((options.groupSourceRefs ?? [])
       .map(value => value.trim()).filter(value => value !== ''))].slice(0, 20)
+    const capturedEpoch = this.source.currentPrivacyEpoch?.(session.userId)
     const [membersData, directoryData, inviteData] = await Promise.all([
       this.runtime.authenticatedChatPost<Record<string, unknown>>(
         '/api/v1/chats/members/list', { chat_session_uid: source.ownerRef, active_only: true }, session, options.signal,
@@ -193,7 +194,7 @@ export class GroupService {
       const groupIndex = groups.push(groupItem) - 1
       groupSessionUidByIndex.set(groupIndex, groupSessionUid)
       sourceByGroupUid.set(groupSessionUid, groupItem)
-      this.source.setChatSource(session.userId, groupSessionUid, groupItem)
+      this.source.setChatSource(session.userId, groupSessionUid, groupItem, capturedEpoch)
     }
     try {
       await this.source.hydrateSourceAvatars(groups, new Map(), groupSessionUidByIndex, session, options.signal)
@@ -457,6 +458,7 @@ export class GroupService {
     if (source.kind !== 'group_chat') {
       throw new ArkmePluginError('group-source-invalid', '仅支持查看群聊成员', false)
     }
+    const capturedEpoch = this.source.currentPrivacyEpoch?.(session.userId)
     const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
       '/api/v1/chats/members/list',
       { chat_session_uid: source.ownerRef, active_only: options.activeOnly !== false },
@@ -507,7 +509,7 @@ export class GroupService {
       || left.userId - right.userId)
     const self = members.find(item => item.isSelf)
     const resultSource = await this.source.sourceItem(source)
-    this.source.setChatSourceByKey(source.groupDelegation?await this.source.sourceScopeKey(source):`${String(session.userId)}:${source.ownerRef}`, resultSource)
+    this.source.setChatSourceByKey(source.groupDelegation?await this.source.sourceScopeKey(source):`${String(session.userId)}:${source.ownerRef}`, resultSource, capturedEpoch)
     return {
       source: resultSource,
       items: members,

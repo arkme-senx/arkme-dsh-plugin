@@ -1,15 +1,20 @@
 import type { TeamChannel, TeamConversation } from '../team-app-contract.js'
 import { ARKME_DSH_INPUT_TOPIC_KIND, isArkmeDSHInputTopic } from '../topic-policy.js'
 import type { TeamWorldTarget } from '../team-world-contract.js'
-import type { ExploreModule } from '../explore-contract.js'
+import type { ExploreItem, ExploreModule } from '../explore-contract.js'
 import type { TeamMessageIntent } from './team-messaging-events.js'
-import type { ArkmeRecordingSearchIdentity, ArkmeRecordingTarget } from '../types.js'
+import type { ArkmeRecordingSearchIdentity, ArkmeRecordingTarget, ArkmeArkoDelegationOrigin } from '../types.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import type { ArkmeBotSummary, ArkmeSourceItem } from '../types.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
 import type { CodexConversationTarget } from './redesign/contacts/codex-conversation-target.js'
+import type {
+  UnifiedMarketCategory,
+  UnifiedMarketHighlightTarget,
+  UnifiedMarketSection,
+} from './unified-market-model.js'
 
 /** Keep legacy navigation arguments when an old record has no occurrence sequence. */
 export function conversationTargetIdentity(item: { recordOwnerUserId?: RecordOwnerId | undefined; sequence?: number | undefined }) {
@@ -30,10 +35,16 @@ function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourc
     && left.notificationAllowed === right.notificationAllowed
     && left.directMessageAdmissionApplicable === right.directMessageAdmissionApplicable
     && left.isMuted === right.isMuted && left.isPinned === right.isPinned
+    && left.privacyLocked === right.privacyLocked
     && left.chatPolicyUpdatedAtMillis === right.chatPolicyUpdatedAtMillis
     && left.chatNotificationPolicyUpdatedAtMillis === right.chatNotificationPolicyUpdatedAtMillis
     && left.latestActivityAtMillis === right.latestActivityAtMillis && left.latestActivityKind === right.latestActivityKind
     && left.latestPreviewUpdatedAtMillis === right.latestPreviewUpdatedAtMillis
+    && left.latestPreviewState === right.latestPreviewState
+    && left.previewClearedUnverified === right.previewClearedUnverified
+    && left.authoritativePreviewRevision === right.authoritativePreviewRevision
+    && left.worldSubscriptionAlertAtMillis === right.worldSubscriptionAlertAtMillis
+    && left.worldSubscriptionAlertUnreadCount === right.worldSubscriptionAlertUnreadCount
     && left.latestSequence === right.latestSequence
     && left.avatarRef === right.avatarRef && (left.avatarRefs ?? []).join('|') === (right.avatarRefs ?? []).join('|')
     && JSON.stringify(left.groupAvatar) === JSON.stringify(right.groupAvatar)
@@ -78,6 +89,7 @@ export interface ArkmeUiState {
   statisticsMonth?: string
   calendarInitialDate?: string
   exploreModule?: ExploreModule
+  exploreTarget?: { revision: number; module: ExploreModule; item: ExploreItem }
   codexTarget?: CodexConversationTarget
   productMode?: 'conversations' | 'contacts'
   selectedSource?: ArkmeSourceItem
@@ -97,6 +109,9 @@ export interface ArkmeUiState {
   extensionShareAction?: ArkmeExtensionShareAction
   extensionDetailId?: string
   extensionAuthorFilter?: ArkmeExtensionAuthorFilter
+  extensionMarketplaceIntent?: ArkmeMarketplaceNavigationIntent
+  arkoPrefillDraft?: ArkmeArkoPrefillDraft
+  arkoOriginAnchor?: { revision: number; origin: ArkmeArkoDelegationOrigin }
   locationOpen?: boolean
   calendarOpen?: boolean
   worldTarget?: ArkmeWorldViewTarget
@@ -118,6 +133,28 @@ function viewStateOf(state: ArkmeUiState): ArkmeUiViewState {
 export interface ArkmeExtensionAuthorFilter {
   ownerUserId: number
   ownerName: string
+}
+
+export interface ArkmeMarketplaceNavigationIntent {
+  revision: number
+  /** Unified Market v2 routing (preferred) */
+  section?: UnifiedMarketSection
+  category?: UnifiedMarketCategory
+  highlight?: UnifiedMarketHighlightTarget
+  forceLatestSort?: boolean
+  /** Isolated legacy DSH plugin panel routing */
+  legacyDsh?: boolean
+  legacyTab?: 'discover' | 'installed' | 'mine' | 'updates'
+  /** Legacy fields kept for backward compatibility with existing deep links */
+  tab?: 'discover' | 'installed' | 'mine' | 'updates'
+  scope?: 'all' | 'desktop' | 'miniapp'
+  upgradeOnly?: boolean
+  capabilityId?: string
+}
+
+export interface ArkmeArkoPrefillDraft {
+  revision: number
+  text: string
 }
 
 export interface ArkmeWorldTarget {
@@ -174,7 +211,11 @@ export class ArkmeUiController {
   private conversationTargetRevision = 0
   private notificationActivationRevision = 0
   private searchTargetRevision = 0
+  private exploreTargetRevision = 0
   private recordingTargetRevision = 0
+  private extensionMarketplaceIntentRevision = 0
+  private arkoPrefillRevision = 0
+  private arkoOriginAnchorRevision = 0
 
   readonly getSnapshot = (): ArkmeUiState => this.state
   /** Navigation and presentation state, stable across projection-only invalidations. */
@@ -229,7 +270,7 @@ export class ArkmeUiController {
         this.lastSelfSource = undefined
         this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
       }
-      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, ...stateWithoutSelection } = this.state
+      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...stateWithoutSelection } = this.state
       const { calendarOpen: _activeCalendar, productMode: _activeProductMode, webLoginDialogOpen: _dialogFromCalendar, ...stateWithoutCalendar } = this.state
       const state = resetSelection ? stateWithoutSelection : stateWithoutCalendar
       const startsClientConversation = state.mode === 'login'
@@ -249,7 +290,7 @@ export class ArkmeUiController {
     this.lastCloudArko = undefined
     this.lastSelfSource = undefined
     this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
-    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, ...rest } = this.state
+    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'login',
@@ -417,8 +458,25 @@ export class ArkmeUiController {
 
   showExplore(module: ExploreModule): void {
     this.leaveContacts()
-    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, exploreTarget: _exploreTarget, ...rest } = this.state
     this.publish({ ...rest, mode: 'explore', exploreModule: module })
+  }
+
+  showExploreEntity(item: ExploreItem): void {
+    this.leaveContacts()
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'explore',
+      exploreModule: 'relations',
+      exploreTarget: { revision: ++this.exploreTargetRevision, module: 'relations', item },
+    })
+  }
+
+  consumeExploreTarget(revision: number): void {
+    if (this.state.exploreTarget?.revision !== revision) return
+    const { exploreTarget: _exploreTarget, ...rest } = this.state
+    this.publish(rest)
   }
 
   showRecordingTarget(dateStamp: number, startAtMillis: number, segment?: ArkmeRecordingSearchIdentity, window?: import('../types.js').ArkmeRecordingWindow, transcriptSearchQuery?: string): void {
@@ -478,8 +536,43 @@ export class ArkmeUiController {
   showExtensions(): void {
     this.leaveContacts()
     const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
-    const { extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter, ...withoutExtensionIntent } = rest
+    const { extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...withoutExtensionIntent } = rest
     this.publish({ ...withoutExtensionIntent, mode: 'extensions' })
+  }
+
+  showMarketplace(options: Omit<ArkmeMarketplaceNavigationIntent, 'revision'> = {}): void {
+    this.leaveContacts()
+    const {
+      selectedSource: _selectedSource,
+      recordingTarget: _recordingTarget,
+      calendarOpen: _calendarOpen,
+      productMode: _productMode,
+      extensionShareRef: _extensionShareRef,
+      extensionShareAction: _extensionShareAction,
+      extensionDetailId: _extensionDetailId,
+      extensionAuthorFilter: _extensionAuthorFilter,
+      extensionMarketplaceIntent: _extensionMarketplaceIntent,
+      webLoginDialogOpen: _webLoginDialogOpen,
+      ...rest
+    } = this.state
+    const capabilityId = options.capabilityId?.trim()
+    this.publish({
+      ...rest,
+      mode: 'extensions',
+      extensionMarketplaceIntent: {
+        revision: ++this.extensionMarketplaceIntentRevision,
+        ...(options.section === undefined ? {} : { section: options.section }),
+        ...(options.category === undefined ? {} : { category: options.category }),
+        ...(options.highlight === undefined ? {} : { highlight: options.highlight }),
+        ...(options.forceLatestSort === undefined ? {} : { forceLatestSort: options.forceLatestSort }),
+        ...(options.legacyDsh === undefined ? {} : { legacyDsh: options.legacyDsh }),
+        ...(options.legacyTab === undefined ? {} : { legacyTab: options.legacyTab }),
+        ...(options.tab === undefined ? {} : { tab: options.tab }),
+        ...(options.scope === undefined ? {} : { scope: options.scope }),
+        ...(options.upgradeOnly === undefined ? {} : { upgradeOnly: options.upgradeOnly }),
+        ...(capabilityId ? { capabilityId } : {}),
+      },
+    })
   }
 
   showAuthorExtensions(ownerUserId: number, ownerName: string): void {
@@ -495,6 +588,7 @@ export class ArkmeUiController {
       extensionShareRef: _extensionShareRef,
       extensionShareAction: _extensionShareAction,
       extensionDetailId: _extensionDetailId,
+      extensionMarketplaceIntent: _extensionMarketplaceIntent,
       ...rest
     } = this.state
     this.publish({
@@ -508,7 +602,7 @@ export class ArkmeUiController {
     this.leaveContacts()
     const normalized = extensionId.trim()
     if (normalized === '') throw new TypeError('插件 ID 不能为空')
-    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionAuthorFilter: _extensionAuthorFilter, ...rest } = this.state
+    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction, extensionAuthorFilter: _extensionAuthorFilter, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...rest } = this.state
     this.publish({ ...rest, mode: 'extensions', extensionDetailId: normalized })
   }
 
@@ -626,6 +720,7 @@ export class ArkmeUiController {
       calendarOpen: _calendarOpen, productMode: _productMode, conversationTarget: _conversationTarget,
       extensionShareRef: _extensionShareRef, extensionShareAction: _extensionShareAction,
       extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter,
+      extensionMarketplaceIntent: _extensionMarketplaceIntent,
       webLoginDialogOpen: _webLoginDialogOpen, ...rest } = this.state
     this.publish({ ...rest, mode: 'notifications' })
   }
@@ -652,6 +747,84 @@ export class ArkmeUiController {
     this.lastCloudArko = this.lastConversationDestination
     const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
     this.publish({ ...rest, mode: 'arko' })
+  }
+
+  showArkoOrigin(origin: ArkmeArkoDelegationOrigin): void {
+    this.leaveContacts()
+    if (origin.surface === 'arko_thread' && origin.sessionId !== undefined && Number.isSafeInteger(origin.sessionId) && origin.sessionId > 0) {
+      const normalizedTitle = origin.label?.trim() || undefined
+      this.lastConversationDestination = {
+        kind: 'arko',
+        threadSessionId: origin.sessionId,
+        ...(normalizedTitle === undefined ? {} : { threadTitle: normalizedTitle }),
+      }
+      this.lastCloudArko = this.lastConversationDestination
+      const {
+        selectedSource: _selectedSource,
+        calendarOpen: _calendarOpen,
+        productMode: _productMode,
+        arkoSplitWorkroom: _arkoSplitWorkroom,
+        arkoThreadSessionId: _arkoThreadSessionId,
+        arkoThreadTitle: _arkoThreadTitle,
+        ...rest
+      } = this.state
+      this.publish({
+        ...rest,
+        mode: 'arko',
+        arkoHomeExecutionMode: 'cloud',
+        arkoThreadSessionId: origin.sessionId,
+        ...(normalizedTitle === undefined ? {} : { arkoThreadTitle: normalizedTitle }),
+        arkoOriginAnchor: { revision: ++this.arkoOriginAnchorRevision, origin },
+      })
+      return
+    }
+    this.lastConversationDestination = { kind: 'arko' }
+    this.lastCloudArko = this.lastConversationDestination
+    const { selectedSource: _selectedSource, calendarOpen: _calendarOpen, productMode: _productMode, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'arko',
+      arkoHomeExecutionMode: 'cloud',
+      arkoOriginAnchor: { revision: ++this.arkoOriginAnchorRevision, origin },
+    })
+  }
+
+  consumeArkoOriginAnchor(revision: number): void {
+    if (this.state.arkoOriginAnchor?.revision !== revision) return
+    const { arkoOriginAnchor: _anchor, ...rest } = this.state
+    this.publish(rest)
+  }
+
+  showArkoWithPrefill(prompt: string): void {
+    const text = prompt.trim()
+    this.leaveContacts()
+    this.lastConversationDestination = { kind: 'arko' }
+    this.lastCloudArko = this.lastConversationDestination
+    const {
+      selectedSource: _selectedSource,
+      calendarOpen: _calendarOpen,
+      productMode: _productMode,
+      arkoThreadSessionId: _arkoThreadSessionId,
+      arkoThreadTitle: _arkoThreadTitle,
+      extensionShareRef: _extensionShareRef,
+      extensionShareAction: _extensionShareAction,
+      extensionDetailId: _extensionDetailId,
+      extensionAuthorFilter: _extensionAuthorFilter,
+      extensionMarketplaceIntent: _extensionMarketplaceIntent,
+      ...rest
+    } = this.state
+    this.publish({
+      ...rest,
+      mode: 'arko',
+      arkoHomeExecutionMode: 'cloud',
+      ...(text === '' ? {} : { arkoPrefillDraft: { revision: ++this.arkoPrefillRevision, text } }),
+    })
+  }
+
+  consumeArkoPrefillDraft(revision: number): void {
+    if (this.state.arkoPrefillDraft?.revision !== revision) return
+    const { arkoPrefillDraft: _draft, ...rest } = this.state
+    this.publish(rest)
   }
 
   showArkoThread(sessionId: number, title?: string): void {
@@ -748,7 +921,7 @@ export class ArkmeUiController {
   openExtensionShare(shareRef: string, action?: ArkmeExtensionShareAction): void {
     this.leaveContacts()
     const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
-    const { extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter, extensionShareAction: _extensionShareAction, ...withoutDetail } = rest
+    const { extensionDetailId: _extensionDetailId, extensionAuthorFilter: _extensionAuthorFilter, extensionShareAction: _extensionShareAction, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...withoutDetail } = rest
     this.publish({
       ...withoutDetail,
       mode: 'extensions',
@@ -815,6 +988,7 @@ export class ArkmeUiController {
       extensionShareAction: _extensionShareAction,
       extensionDetailId: _extensionDetailId,
       extensionAuthorFilter: _extensionAuthorFilter,
+      extensionMarketplaceIntent: _extensionMarketplaceIntent,
       webLoginDialogOpen: _webLoginDialogOpen,
       ...rest
     } = this.state
@@ -941,6 +1115,8 @@ export class ArkmeUiController {
       && next.extensionDetailId === this.state.extensionDetailId
       && next.extensionAuthorFilter?.ownerUserId === this.state.extensionAuthorFilter?.ownerUserId
       && next.extensionAuthorFilter?.ownerName === this.state.extensionAuthorFilter?.ownerName
+      && next.extensionMarketplaceIntent?.revision === this.state.extensionMarketplaceIntent?.revision
+      && next.arkoPrefillDraft?.revision === this.state.arkoPrefillDraft?.revision
       && next.webLoginDialogOpen === this.state.webLoginDialogOpen
       && sameWorldTarget(next.worldTarget, this.state.worldTarget)
       && JSON.stringify(next.worldTeamTarget) === JSON.stringify(this.state.worldTeamTarget)

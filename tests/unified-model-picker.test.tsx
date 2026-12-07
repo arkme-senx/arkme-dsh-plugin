@@ -37,6 +37,9 @@ beforeEach(() => {
     if (op === 'account.points.query') return { accountScope: 'production:42', unit: 'ai_points', availablePoints: '123.45', reservedPoints: '7.9' }
     if (op === 'billing.quota') return { availableNanoCny: '1234500000', totalNanoCny: '1234500000', reservedNanoCny: '0', currency: 'CNY' }
     if (op === 'billing.products') return { items: [] }
+    if (op === 'beans.wallet.query') return { accountScope: 'production:42', unit: 'jiwo_beans', beansPerCny: 10, pointsPerBean: 10, availableBeans: 180, accountVersion: 1, updatedAt: 1 }
+    if (op === 'beans.aiPoints.products') return { accountScope: 'production:42', unit: 'jiwo_beans', pointsPerBean: 10, products: [] }
+    if (op === 'beans.topup.products') return { accountScope: 'production:42', currency: 'CNY', unit: 'jiwo_beans', beansPerCny: 10, products: [] }
     throw Error('Unexpected ' + op)
   })
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
@@ -151,8 +154,8 @@ it('preserves a recording draft when recharge is opened and closed without creat
   const apply = vi.fn(async () => true)
   await act(async () => root.render(<UnifiedModelPicker scene="recording-summary" scopeLabel="录音" models={[other, alternative]} currentId={other.id} onApply={apply} onClose={() => {}}/>))
   await choose('模型 C'); await click('充值')
-  expect(document.querySelector('[aria-label="关闭充值弹窗"]')).not.toBeNull()
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭充值弹窗"]')!.click())
+  expect(document.querySelector('[aria-label="关闭弹窗"]')).not.toBeNull()
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭弹窗"]')!.click())
   expect(option('模型 C').getAttribute('aria-selected')).toBe('true')
   expect(apply).not.toHaveBeenCalled()
   expect(mocks.callArkme.mock.calls.some(([op]) => op === 'billing.order.create')).toBe(false)

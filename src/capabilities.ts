@@ -9,7 +9,7 @@ export const automaticCapabilityDescriptions: Record<AutomaticCapabilityKey, str
   record_thought: 'Arko 会阅读你开启后新增的快记，在有想法时给出回应。',
   chat_thought: 'Arko 会根据你开启后的聊天内容给出想法，仅你自己可见。',
   arrangement_recognition: '从开启后的快记、录音总结和通话中识别自己的安排。',
-  offline_context: '自动分析录音与聊天内容，识别相关的线下交流。开启后会分析历史录音和聊天内容，运行时消耗 AI 额度。',
+  offline_context: '自动分析开启后的新录音与聊天内容，识别相关的线下交流并融入对应会话上下文，仅你可见；单日设有 AI 额度封顶。',
   goal_insight: '根据开启后的新材料自动更新目标。',
   event_insight: '使用当前选择的模型整理事件。会处理所选模型尚未完成的历史记录，并持续分析新材料，运行时消耗 AI 额度。',
   anniversary_insight: '根据开启后的新材料自动更新纪念日，使用所选模型并消耗 AI 额度。手动重新分析由你单独触发。',

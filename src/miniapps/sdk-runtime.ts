@@ -1,5 +1,14 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import type { ArkmeMiniAppSDK } from './sdk-types.generated.js'
+import type {
+  ArkmeMiniAppSDK,
+  MiniAppActivityBeginInput,
+  MiniAppActivityBeginResult,
+  MiniAppActivityCapabilities,
+  MiniAppActivityEmitInput,
+  MiniAppActivityEmitResult,
+  MiniAppActivityEndInput,
+  MiniAppActivityEndResult,
+} from './sdk-types.generated.js'
 import {
   ARKME_MINIAPP_LIMITS,
   type MiniAppArrangementItem,
@@ -208,7 +217,11 @@ export class MiniAppBridgeClient {
               method === 'mp.data.arrangement.update' ||
               method === 'mp.data.arrangement.transition' ||
               method === 'mp.data.record.create' ||
+              method === 'mp.data.event.rule.confirm' ||
+              method === 'mp.data.event.rule.delete' ||
+              method === 'mp.data.event.process.recalibrate' ||
               method === 'mp.room.inviteToChat' ||
+              method === 'mp.room.shareCurrentRoom' ||
               method === 'mp.room.createOpenRoom'
             )
             ? Math.max(this.requestTimeoutMs, 120_000)
@@ -568,6 +581,33 @@ export function notificationHistory(
   return client.request('mp.notification.history', params)
 }
 
+export function activityCapabilities(
+  client: MiniAppBridgeClient,
+): Promise<MiniAppActivityCapabilities> {
+  return client.request('mp.activity.capabilities', {})
+}
+
+export function activityBegin(
+  client: MiniAppBridgeClient,
+  params: MiniAppActivityBeginInput,
+): Promise<MiniAppActivityBeginResult> {
+  return client.request('mp.activity.begin', params as unknown as Record<string, unknown>)
+}
+
+export function activityEmit(
+  client: MiniAppBridgeClient,
+  params: MiniAppActivityEmitInput,
+): Promise<MiniAppActivityEmitResult> {
+  return client.request('mp.activity.emit', params as unknown as Record<string, unknown>)
+}
+
+export function activityEnd(
+  client: MiniAppBridgeClient,
+  params: MiniAppActivityEndInput,
+): Promise<MiniAppActivityEndResult> {
+  return client.request('mp.activity.end', params as unknown as Record<string, unknown>)
+}
+
 /**
  * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
  */
@@ -662,6 +702,12 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       },
       history: (params?: { limit?: number; cursor?: string }) => notificationHistory(client, params),
     },
+    activity: {
+      capabilities: () => activityCapabilities(client),
+      begin: (params: MiniAppActivityBeginInput) => activityBegin(client, params),
+      emit: (params: MiniAppActivityEmitInput) => activityEmit(client, params),
+      end: (params: MiniAppActivityEndInput) => activityEnd(client, params),
+    },
     storage: {
       get: (params: { keys: string[] }) => storageGet(client, params),
       set: (params: { items: Record<string, string> }) => storageSet(client, params),
@@ -696,12 +742,13 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
     room: {
       getContext: () => client.request('mp.room.getContext', {}),
       inviteToChat: (params?: { max_seats?: number; allow_spectators?: boolean; auto_claim_seat?: boolean; seat_labels?: string[] }) => client.request('mp.room.inviteToChat', params ?? {}),
+      shareCurrentRoom: (params?: { room_id?: string }) => client.request('mp.room.shareCurrentRoom', params ?? {}),
       createOpenRoom: (params?: { max_seats?: number; allow_spectators?: boolean; auto_claim_seat?: boolean; seat_labels?: string[] }) => client.request('mp.room.createOpenRoom', params ?? {}),
       getSnapshot: (params?: { room_id?: string }) => client.request('mp.room.getSnapshot', params ?? {}),
       claimSeat: (params: { room_id?: string; seat_index?: number; expected_room_version: number }) => client.request('mp.room.claimSeat', params),
       leaveSeat: (params: { room_id?: string; expected_room_version: number }) => client.request('mp.room.leaveSeat', params),
       setReady: (params: { room_id?: string; ready: boolean; expected_room_version: number }) => client.request('mp.room.setReady', params),
-      updateStatus: (params: { room_id?: string; target_status: 'playing' | 'finished'; expected_room_version: number }) => client.request('mp.room.updateStatus', params),
+      updateStatus: (params: { room_id?: string; target_status: 'waiting' | 'playing' | 'finished'; expected_room_version: number }) => client.request('mp.room.updateStatus', params),
       emitMilestone: (params: { room_id?: string; kind: 'match_result' | 'coop_achievement' | 'group_highlight'; template_key: string; stats?: Record<string, number>; winner_member_token?: string; idempotency_key: string }) => client.request('mp.room.emitMilestone', params),
       host: {
         kick: (params: { room_id?: string; target_member_token: string; expected_room_version: number }) => client.request('mp.room.host.kick', params),
@@ -712,6 +759,12 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         delete: (params: { room_id?: string; items: Array<Record<string, unknown>> }) => client.request('mp.room.state.delete', params),
         query: (params: { room_id?: string; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.room.state.query', params),
         sync: (params: { room_id?: string; collection?: string; since_seq: number; limit?: number }) => client.request('mp.room.state.sync', params),
+      },
+      realtime: {
+        connect: (params?: { room_id?: string; transport?: 'ws' | 'sse' }) => client.request('mp.room.realtime.connect', params ?? {}),
+        send: (params: { kind: 'input' | 'state' | 'event'; target?: 'all' | 'others' | 'authority'; seq?: number; payload: Record<string, unknown> }) => client.request('mp.room.realtime.send', params),
+        disconnect: () => client.request('mp.room.realtime.disconnect', {}),
+        getStatus: () => client.request('mp.room.realtime.getStatus', {}),
       },
     },
   }

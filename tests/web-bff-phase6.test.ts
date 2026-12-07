@@ -1015,14 +1015,20 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
     await new Promise(resolve => setTimeout(resolve, 50))
   })
 
-  it('builds standalone-core.js without top-level Cordis, DSH runtime, Sentry, ali-oss, or sharp static imports', () => {
+  it('builds standalone-core.js without top-level non-builtin static imports so requiredPlugin boots without Harness', async () => {
     const coreBundlePath = join(process.cwd(), 'lib', 'standalone-core.js')
     if (!existsSync(coreBundlePath)) return
+    const ts = await import('typescript')
     const source = readFileSync(coreBundlePath, 'utf8')
-    const staticImports = [...source.matchAll(/^import(?!\s*\()[\s\S]*?(?:from\s+)?['"]([^'"]+)['"];?$/gm)]
-      .map(match => match[1])
+    const sf = ts.createSourceFile('standalone-core.js', source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS)
+    const staticImports: string[] = []
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        staticImports.push(stmt.moduleSpecifier.text)
+      }
+    }
     expect(staticImports.length).toBeGreaterThan(0)
-    expect(staticImports.filter(specifier => specifier.startsWith('@deepseek-ai/'))).toEqual([])
+    expect(staticImports.filter(specifier => !specifier.startsWith('node:'))).toEqual([])
     expect(staticImports).not.toContain('@deepseek-ai/cordis')
     expect(staticImports).not.toContain('@deepseek-ai/dsh-session')
     expect(staticImports).not.toContain('@deepseek-ai/dsh-tools')
@@ -1030,5 +1036,75 @@ describe('Phase 6 Web BFF cookie store, origin trust, compression, isolation, an
     expect(staticImports).not.toContain('@sentry/node')
     expect(staticImports).not.toContain('ali-oss')
     expect(staticImports).not.toContain('sharp')
+    expect(staticImports).not.toContain('ws')
+    expect(staticImports).not.toContain('semver')
+    // Bundled @deepseek-ai/dsh-session/surface validators must be inlined into standalone-core.js (Codex Finding #3)
+    expect(source).toContain('validateSurfaceMetadata')
+    expect(source).toContain('validateSessionEventData')
+  })
+
+  it('inspects PNG/JPEG/EXIF dimensions without sharp and accepts harnessNodeModules via engine-target control route (Codex Finding #3)', async () => {
+    const { inspectImageBytes, getHarnessNodeModulesPath, setHarnessNodeModulesPath } = await import('../src/services/sharp-loader.js')
+    const { validateSessionEventData, validateSurfaceMetadata } = await import('@deepseek-ai/dsh-session/surface')
+
+    // Valid 1x1 PNG (IHDR + IDAT + IEND)
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    )
+    expect(inspectImageBytes(png)).toEqual({
+      format: 'png',
+      width: 1,
+      height: 1,
+      orientedWidth: 1,
+      orientedHeight: 1,
+    })
+    expect(inspectImageBytes(Buffer.from('not-an-image'))).toBeUndefined()
+
+    // Surface validators are pure JS and validate a canonical user/message event
+    const event = {
+      seq: 1,
+      time: 1_700_000_000_000,
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    }
+    expect(() => { validateSurfaceMetadata(event as never) }).not.toThrow()
+    expect(() => { validateSessionEventData(event as never, 'cloud session event') }).not.toThrow()
+
+    // Control route /_arkme-core/engine-target updates harnessNodeModules dynamically without restarting standalone-core
+    const fixtureRoot = mkdtempSync(join(tmpdir(), 'arkme-core-hm-'))
+    const handle = await startArkmeStandaloneCore({
+      environment: 'prod',
+      port: 0,
+      dshHome: join(fixtureRoot, 'dsh'),
+      stateDirectory: join(fixtureRoot, 'state'),
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      assetDirectory: createFixtureShellAssets(fixtureRoot),
+      webMode: false,
+      fetchImpl: async () => new Response(JSON.stringify({ code: 0 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    })
+    activeHandles.push(handle)
+    const prevPath = getHarnessNodeModulesPath()
+    try {
+      const targetModules = '/tmp/fake-release/harness/node_modules'
+      const res = await fetch(`${handle.url}_arkme-core/engine-target`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': handle.controlToken,
+        },
+        body: JSON.stringify({ origin: null, harnessNodeModules: targetModules }),
+      })
+      expect(res.status).toBe(200)
+      expect(getHarnessNodeModulesPath()).toBe(targetModules)
+    } finally {
+      setHarnessNodeModulesPath(prevPath)
+      await handle.close()
+    }
   })
 })

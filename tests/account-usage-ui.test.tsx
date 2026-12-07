@@ -19,7 +19,8 @@ const voice = { accountScope: 'prod:11', usedSeconds: 300, remainingSeconds: 690
 const balance = { availableNanoCny: '12500000000', totalNanoCny: '15000000000', reservedNanoCny: '2500000000', currency: 'CNY' }
 const recording = { accountScope: 'prod:11', month: '2026-09', totalSeconds: 1296000, usedSeconds: 3600, remainingSeconds: 1292400, pendingChildCount: 2, statisticsStartedAtMicros: 1,
   breakdown: [1, 2, 3].map(recordingKind => ({ recordingKind, recordingDurationMillis: recordingKind === 3 ? null : 3600000, speechDurationMillis: 1200000, requestedSeconds: 1200, deductedSeconds: 1200, waivedSeconds: 0 })) }
-const defaultValue = (operation: string) => operation === 'account.usage.recording' ? recording : operation === 'billing.quota' ? balance : operation === 'account.usage.voice' ? voice : operation === 'account.points.query' ? points : storage
+const beansWallet = { accountScope: 'prod:11', unit: 'jiwo_beans' as const, beansPerCny: 10, pointsPerBean: 10, availableBeans: 180, accountVersion: 1, updatedAt: 1 }
+const defaultValue = (operation: string) => operation === 'beans.wallet.query' ? beansWallet : operation === 'beans.aiPoints.products' ? { accountScope: 'prod:11', unit: 'jiwo_beans', pointsPerBean: 10, products: [] } : operation === 'account.usage.recording' ? recording : operation === 'billing.quota' ? balance : operation === 'account.usage.voice' ? voice : operation === 'account.points.query' ? points : storage
 beforeEach(() => {
   connectArkmeLocale({ getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} });
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
@@ -116,7 +117,7 @@ describe('account points and independent usage', () => {
     const notes = [...document.querySelectorAll('[role="tooltip"]')].map(note => note.textContent)
     expect(notes).toEqual(locale === 'zh' ? ['永久 2,020 · 月度 320（10/31 到期）'] : ['Permanent 2,020 · Monthly 320 (expires 10/31)'])
     expect(host.textContent).not.toContain('赠送积分到期时间')
-    expect(mocks.call.mock.calls.map(call => call[0])).toEqual(['account.points.query', 'account.usage.storage', 'account.usage.voice', 'account.usage.recording'])
+    expect(mocks.call.mock.calls.map(call => call[0])).toEqual(['beans.wallet.query', 'account.points.query', 'account.usage.storage', 'account.usage.voice', 'account.usage.recording'])
   })
   it('shows remaining permanent gifts and preserves separate future-source expiries', async () => {
     const account = { ...points, availablePoints: '1178.1234568', grantedPoints: '28.1234568', grants: [
@@ -159,8 +160,9 @@ describe('account points and independent usage', () => {
   })
   it('shows one point unit and distinct funding, retaining storage and voice units', async () => {
     await render()
-    expect(host.querySelectorAll('.arkme-usage-metric')).toHaveLength(4)
+    expect(host.querySelectorAll('.arkme-usage-metric')).toHaveLength(5)
     expect(host.querySelectorAll('[role="progressbar"]')).toHaveLength(3)
+    expect(host.textContent).toContain('可用 180 即我豆')
     expect(host.textContent).toContain('可用 1,250 积分')
     const balanceLine = host.querySelector('[data-usage-kind="ai-points"] p')!
     expect(balanceLine.textContent).toContain('可用 1,250 积分')
@@ -173,7 +175,7 @@ describe('account points and independent usage', () => {
     expect(host.textContent).toContain('已用 1 GB / 共 10 GB')
     expect(host.textContent).toContain('已用 5 分 / 剩余 1 小时 55 分')
     expect(host.querySelector('[data-usage-kind="recording-transcription"]')?.textContent).toContain('360 小时')
-    expect(mocks.call.mock.calls.map(call => call[0])).toEqual(['account.points.query', 'account.usage.storage', 'account.usage.voice', 'account.usage.recording'])
+    expect(mocks.call.mock.calls.map(call => call[0])).toEqual(['beans.wallet.query', 'account.points.query', 'account.usage.storage', 'account.usage.voice', 'account.usage.recording'])
     for (const text of ['Token', '实体提取', '阿森有想法', '¥', '永久免费']) expect(host.textContent).not.toContain(text)
   })
   it('loads fresh quotas after leaving and reopening without a refresh button', async () => {
@@ -183,7 +185,7 @@ describe('account points and independent usage', () => {
     await render()
     expect(host.textContent).toContain('可用 300 积分')
     expect(host.textContent).toContain('已用 10 分 / 剩余 1 小时 50 分')
-    expect(mocks.call).toHaveBeenCalledTimes(8)
+    expect(mocks.call).toHaveBeenCalledTimes(10)
     expect(host.querySelector('[aria-label="刷新用量与额度"]')).toBeNull()
   })
   it.each(['account.points.query', 'account.usage.storage', 'account.usage.voice', 'account.usage.recording'])('isolates and retries %s failure without inventing zeros', async failed => {
@@ -222,7 +224,7 @@ describe('account points and independent usage', () => {
     await render()
     mocks.call.mockImplementation(async operation => ({ ...defaultValue(operation), accountScope: 'test:11', ...(operation === 'account.points.query' ? { availablePoints: '88' } : {}) }))
     await render('test:11')
-    await act(async () => { pending[0]!(points); pending[1]!(storage); pending[2]!(voice); pending[3]!(recording) })
+    await act(async () => { pending[0]!(beansWallet); pending[1]!(points); pending[2]!(storage); pending[3]!(voice); pending[4]!(recording) })
     expect(host.textContent).toContain('可用 88 积分')
     expect(host.textContent).not.toContain('1,250')
   })
@@ -290,12 +292,27 @@ describe('account points and independent usage', () => {
     await act(async () => root.render(<ArkmeAccountUsageDialog accountScope="prod:11" onViewMembership={onViewMembership} onClose={() => {}} />))
     const recharge = document.querySelector<HTMLButtonElement>('[data-usage-kind="ai-points"] button')!
     recharge.focus(); await act(async () => recharge.click())
-    expect(document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')?.open).toBe(true)
-    expect(document.querySelector('[aria-label="积分充值"]')).not.toBeNull()
-    expect(mocks.call.mock.calls.some(call => call[0].startsWith('billing.order.'))).toBe(false)
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭充值弹窗"]')!.click())
+    const aiDialog = document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')
+    expect(aiDialog?.open).toBe(true)
+    expect(aiDialog?.querySelector('h2')?.textContent).toBe('充值 AI 额度')
+    expect(mocks.call.mock.calls.some(call => call[0].startsWith('billing.order.') || call[0] === 'beans.topup.create' || call[0] === 'beans.aiPoints.purchase')).toBe(false)
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭弹窗"]')!.click())
     expect(document.querySelector('.arkme-billing-modal-host')).toBeNull()
     expect(document.activeElement).toBe(recharge)
+
+    const beansTopup = document.querySelector<HTMLButtonElement>('[data-usage-kind="jiwo-beans"] button.arkme-usage-action')!
+    await act(async () => beansTopup.click())
+    const topupDialog = document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')
+    expect(topupDialog?.querySelector('h2')?.textContent).toBe('即我豆')
+    expect(topupDialog?.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('充值')
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭弹窗"]')!.click())
+
+    const beansLedger = document.querySelector<HTMLButtonElement>('[data-usage-kind="jiwo-beans"] button.arkme-beans-disclosure')!
+    await act(async () => beansLedger.click())
+    const ledgerDialog = document.querySelector<HTMLDialogElement>('.arkme-billing-modal-host')
+    expect(ledgerDialog?.querySelector('h2')?.textContent).toBe('即我豆')
+    expect(ledgerDialog?.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('账单明细')
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭弹窗"]')!.click())
   })
   it('retains exact unrelated duration/storage formatting and depletion thresholds', () => {
     for (const [value, text] of [[0, '0 秒'], [1, '1 秒'], [61, '1 分 1 秒'], [3661, '1 小时 1 分 1 秒']] as const) expect(formatUsageSeconds(value)).toBe(text)
@@ -315,15 +332,15 @@ describe('compact summary and dialog', () => {
   it('shows unknown values as pending while retaining all independent quota rows', async () => {
     mocks.call.mockImplementation(() => new Promise(() => {}))
     await act(async () => root.render(<ArkmeAccountUsage accountScope="prod:11" onOpenDetails={() => {}} />))
-    expect(host.querySelectorAll('.arkme-usage-summary-row')).toHaveLength(4)
+    expect(host.querySelectorAll('.arkme-usage-summary-row')).toHaveLength(5)
     expect(host.querySelectorAll('[role="progressbar"]')).toHaveLength(0)
-    expect([...host.querySelectorAll('.arkme-usage-summary-total')].map(el => el.textContent)).toEqual(['读取中…', '读取中…', '读取中…', '读取中…'])
+    expect([...host.querySelectorAll('.arkme-usage-summary-total')].map(el => el.textContent)).toEqual(['读取中…', '读取中…', '读取中…', '读取中…', '读取中…'])
   })
   it('floors available points in the compact summary and preserves measured storage/voice bars', async () => {
     const open = vi.fn()
     mocks.call.mockImplementation(async operation => operation === 'account.points.query' ? { ...points, availablePoints: '1980.9999999' } : defaultValue(operation))
     await act(async () => root.render(<ArkmeAccountUsage accountScope="prod:11" onOpenDetails={open} />))
-    expect([...host.querySelectorAll('.arkme-usage-summary-total')].map(el => el.textContent)).toEqual(['1,980 积分', '10 GB', '2 小时', '360 小时'])
+    expect([...host.querySelectorAll('.arkme-usage-summary-total')].map(el => el.textContent)).toEqual(['180 豆', '1,980 积分', '10 GB', '2 小时', '360 小时'])
     expect(host.querySelectorAll('[role="progressbar"]')).toHaveLength(3)
     expect(host.textContent).not.toContain('Token')
     expect(host.querySelector('[data-usage-kind="storage"] [role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('10')

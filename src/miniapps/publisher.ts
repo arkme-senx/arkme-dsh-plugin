@@ -1,9 +1,24 @@
 // PARITY_SPEC: docs/feature-parity/creation-context.md (跨端对齐必读：桌面端小程序发布透传统一 creation_context)
+// PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：平台能力演进与存量小程序兼容升级契约)
 import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import type { CreationContext } from '../creation-context.js'
+import type {
+  MiniAppCapabilityUpgradeOverview,
+  MiniAppPendingCapabilityUpgradeSummary,
+  MiniAppPlatformCapability,
+  MiniAppPlatformCapabilityStatus,
+  MiniAppPlatformCapabilityTier,
+} from '../extensions/types.js'
+export type {
+  MiniAppCapabilityUpgradeOverview,
+  MiniAppPendingCapabilityUpgradeSummary,
+  MiniAppPlatformCapability,
+  MiniAppPlatformCapabilityStatus,
+  MiniAppPlatformCapabilityTier,
+} from '../extensions/types.js'
 import {
   ARKME_MINIAPP_FORMAT,
   ARKME_MINIAPP_LIMITS,
@@ -148,6 +163,8 @@ export interface MiniAppDetailResult {
   created_at?: number
   updated_at?: number
   is_owner?: boolean
+  publisher_type?: string
+  can_update_team?: boolean
   can_customize?: boolean
   can_publish_public?: boolean
   can_unpublish?: boolean
@@ -159,6 +176,8 @@ export interface MiniAppDetailResult {
   origin_context?: Record<string, unknown>
   creation_context?: CreationContext
   version_origin_contexts?: Array<Record<string, unknown>>
+  platform_capabilities?: MiniAppPlatformCapability[]
+  pending_capability_upgrades?: string[]
 }
 
 export type MiniAppAuthedPost = <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<T>
@@ -183,6 +202,7 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
     age_rating: manifest.age_rating ?? '4+',
     ...(manifest.display ? { display: manifest.display } : {}),
     ...(manifest.room ? { room: manifest.room } : {}),
+    ...(manifest.conversation ? { conversation: manifest.conversation } : {}),
     storage: {
       schema_version: manifest.storage?.schema_version ?? 1,
     },
@@ -192,6 +212,7 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
       default_range: entry.default_range ?? defaultMiniAppGrantRangeForScope(entry.scope),
       reason: entry.reason,
     })),
+    ...(manifest.activity_spec ? { activity_spec: manifest.activity_spec } : {}),
     ...(manifest.ai ? { ai: manifest.ai } : {}),
     ...(manifest.pipelines && manifest.pipelines.length > 0 ? { pipelines: manifest.pipelines } : {}),
     allowed_external_urls: [],

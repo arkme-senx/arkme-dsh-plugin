@@ -5,15 +5,17 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
 import { chmod, copyFile, lstat, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { CustomSource, Input, MATROSKA, MP4, QTFF, WEBM } from 'mediabunny'
 import { arkmeNormalizedFileMimeType, arkmePickedFileKind, type ArkmeFileOpenResult, type ArkmeFilePolicy, type ArkmeFileProgress, type ArkmeFileReception, type ArkmeFileSendInput, type ArkmeFileSendTask, type ArkmeLocalFile } from '../file-transfer-contract.js'
 import type { ArkmeUploadedAsset, ArkmeSourceSendResult } from '../types.js'
 import { ArkmePluginError } from './service.js'
+import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { ARKME_TOOL_FILE_MAX_BYTES } from '../file-transfer-contract.js'
 import { arkmeFileBackgroundSound, assertArkmeBackgroundSoundLocalFiles } from '../record-background-sound.js'
 import { isLongArticleImageMimeType, LONG_ARTICLE_IMAGE_MAX_BYTES } from '../long-article-content.js'
 
 type Metadata = Pick<ArkmeLocalFile, 'fileName' | 'mimeType' | 'size'>
-interface StoredFile extends ArkmeLocalFile { sha256: string; createdAtMillis: number; asset?: ArkmeUploadedAsset; retention?: 'references'; longArticle?: true }
+interface StoredFile extends ArkmeLocalFile { sha256: string; createdAtMillis: number; lastAccessedAtMillis?: number; asset?: ArkmeUploadedAsset; retention?: 'references'; longArticle?: true }
 interface StoredSendTask extends ArkmeFileSendTask { orderedPipeline?: true; awaitingPipeline?: true; inlinePhotoPreviewSupported?: true; photoThumbnailSupported?: true; photoThumbnails?: Record<string, ProgressiveTarget>; completions?: Record<string, { generation: number; completion: ArkmeUploadCompletion }>; retryAfterMillis?: number; sourceKey?: string; contentDigest?: string }
 interface FileState { version: 1; files: Record<string, StoredFile>; tasks: StoredSendTask[]; textTasks: StoredSendTask[]; originals: Record<string, string>; teamSends?: TeamSendTask[] }
 export type FileTransferSendOutcome =
@@ -65,22 +67,81 @@ const validLocation = (location: ArkmeFileSendInput['location']): boolean => loc
 )
 async function readPhotoPresentation(path: string): Promise<Pick<ArkmeLocalFile, 'imageDimensions' | 'inlinePhotoPreview'>> {
   try {
-    const { default: sharp } = await import('sharp')
-    const image = sharp(path)
-    const { autoOrient } = await image.metadata()
-    const { width, height } = autoOrient
-    if (width <= 0 || height <= 0) return {}
-    const thumbnail = await image.rotate().resize(32, 32, { fit: 'inside', withoutEnlargement: true })
-      .flatten({ background: '#eee' }).jpeg({ quality: 35 }).toBuffer().catch(() => undefined)
-    return { imageDimensions: autoOrient, ...(thumbnail && thumbnail.length <= 1536 ? { inlinePhotoPreview: thumbnail.toString('base64') } : {}) }
+    const sharp = await loadOptionalSharp()
+    if (sharp !== undefined) {
+      const image = sharp(path)
+      const { autoOrient } = await image.metadata()
+      const { width, height } = autoOrient
+      if (width <= 0 || height <= 0) return {}
+      const thumbnail = await image.rotate().resize(32, 32, { fit: 'inside', withoutEnlargement: true })
+        .flatten({ background: '#eee' }).jpeg({ quality: 35 }).toBuffer().catch(() => undefined)
+      return { imageDimensions: autoOrient, ...(thumbnail && thumbnail.length <= 1536 ? { inlinePhotoPreview: thumbnail.toString('base64') } : {}) }
+    }
+    const info = await stat(path)
+    if (info.size <= 0 || info.size > 10 * 1024 * 1024) return {}
+    const bytes = await readFile(path)
+    const inspected = inspectImageBytes(bytes)
+    if (inspected === undefined) return {}
+    const imageDimensions = { width: inspected.orientedWidth, height: inspected.orientedHeight }
+    let inlinePhotoPreview: string | undefined
+    if (inspected.format === 'png' || inspected.format === 'jpeg') {
+      const bridged = await requestDesktopImageBridge('image.thumbnail', {
+        contentBase64: bytes.toString('base64'),
+        maxSide: 32,
+        quality: 35,
+        maxBytes: 1536,
+      }).catch(() => undefined)
+      if (typeof bridged?.thumbnailBase64 === 'string' && bridged.thumbnailBase64 !== '') {
+        inlinePhotoPreview = bridged.thumbnailBase64
+      }
+    }
+    return { imageDimensions, ...(inlinePhotoPreview ? { inlinePhotoPreview } : {}) }
   } catch {
     // Some image formats can still be sent even when local metadata is unavailable.
+  }
+  return {}
+}
+const MAX_VIDEO_PROBE_READ_BYTES = 32 * 1024 * 1024
+async function readVideoDurationSec(filePath: string): Promise<Pick<ArkmeLocalFile, 'durationSec'>> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined
+  let input: Input | undefined
+  try {
+    handle = await open(filePath, 'r')
+    const fileSize = (await handle.stat()).size
+    if (fileSize <= 0) return {}
+    const fileHandle = handle
+    input = new Input({
+      source: new CustomSource({
+        getSize: () => fileSize,
+        read: async (start, end) => {
+          const length = Math.max(0, end - start)
+          if (length > MAX_VIDEO_PROBE_READ_BYTES) throw new Error('video-metadata-read-too-large')
+          const bytes = new Uint8Array(length)
+          const { bytesRead } = await fileHandle.read(bytes, 0, length, start)
+          return bytes.subarray(0, bytesRead)
+        },
+        prefetchProfile: 'fileSystem',
+      }),
+      formats: [MP4, QTFF, WEBM, MATROSKA],
+    })
+    if (!await input.canRead()) return {}
+    const tracks = await input.getTracks()
+    const durationSeconds = await input.getDurationFromMetadata(tracks) ?? await input.computeDuration(tracks)
+    if (typeof durationSeconds === 'number' && Number.isFinite(durationSeconds) && durationSeconds > 0) {
+      return { durationSec: Math.max(1, Math.round(durationSeconds)) }
+    }
+  } catch {
+    // Video uploads must succeed even if container metadata cannot be probed locally.
+  } finally {
+    input?.dispose()
+    await handle?.close().catch(() => {})
   }
   return {}
 }
 const publicFile = (file: ArkmeLocalFile): ArkmeLocalFile => ({ fileRef: file.fileRef, fileName: file.fileName, mimeType: file.mimeType, size: file.size, fileKind: file.fileKind,
   ...(file.imageDimensions ? { imageDimensions: file.imageDimensions } : {}),
   ...(file.inlinePhotoPreview ? { inlinePhotoPreview: file.inlinePhotoPreview } : {}),
+  ...(file.durationSec && Number.isFinite(file.durationSec) && file.durationSec > 0 ? { durationSec: Math.round(file.durationSec) } : {}),
   ...(file.origin === 'local' || file.origin === 'received' ? { origin: file.origin } : {}) })
 const nativeOpenFileName = (fileName: string): string => {
   const cleaned = fileName.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_').trim().replace(/^[. ]+|[. ]+$/g, '')
@@ -106,9 +167,14 @@ export class FileTransfers {
   private photoThumbnailQueue: Promise<void> = Promise.resolve()
   private photoThumbnailDrain: AbortController | undefined
   private uploadQueue: Promise<void> = Promise.resolve()
+  private static readonly MAX_CONCURRENT_RECEPTIONS = 4
+  private static readonly MAX_QUEUED_RECEPTIONS = 16
+  private static readonly RECEIVED_ACCESS_TOUCH_INTERVAL_MS = 60 * 60_000
   private readonly jobs = new Set<Promise<void>>()
   private readonly controllers = new Set<AbortController>()
   private readonly receptions = new Map<string, ArkmeFileReception>()
+  private activeReceptions = 0
+  private readonly receptionWaiters: Array<{ wake: () => void; cancel: () => void }> = []
   private readonly policy: ArkmeFilePolicy
   private recoveryTimer: ReturnType<typeof setTimeout> | undefined
   private recovering: Promise<void> | undefined
@@ -128,6 +194,7 @@ export class FileTransfers {
     ++this.recoveryGeneration; clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined; this.recovering = undefined; this.recoveryUser = undefined
     for (const controller of this.controllers) controller.abort()
     for (const job of this.queuedBodies.splice(0)) { this.scheduled.delete(job.key); this.controllers.delete(job.controller); job.done() }
+    for (const waiter of this.receptionWaiters.splice(0)) waiter.cancel()
     this.receptions.clear()
   }
   dispose(): void { this.closed = true; this.cancelActive() }
@@ -426,7 +493,15 @@ export class FileTransfers {
   async stage(temporaryPath: string, metadata: Metadata, expectedUserId?: number, retention?: 'references'): Promise<ArkmeLocalFile> {
     return await this.stageLocal(temporaryPath, metadata, expectedUserId, retention, false, 'local')
   }
-  private async stageLocal(temporaryPath: string, metadata: Metadata, expectedUserId: number | undefined, retention: 'references' | undefined, longArticle: boolean, origin: 'local' | 'received'): Promise<ArkmeLocalFile> {
+  private async stageLocal(
+    temporaryPath: string,
+    metadata: Metadata,
+    expectedUserId: number | undefined,
+    retention: 'references' | undefined,
+    longArticle: boolean,
+    origin: 'local' | 'received',
+    options?: { precomputedSha256?: string; moveSource?: boolean; originalMediaRef?: string; signal?: AbortSignal },
+  ): Promise<ArkmeLocalFile> {
     const userId = await this.ports.currentUser()
     if (expectedUserId !== undefined && expectedUserId !== userId) throw fail('file-account-changed', '账号已切换，本次文件导入已取消')
     const normalizedMetadata = { ...metadata, mimeType: arkmeNormalizedFileMimeType(metadata.mimeType, metadata.fileName) }
@@ -441,18 +516,51 @@ export class FileTransfers {
       }
       const info = await stat(temporaryPath)
       if (!info.isFile() || info.size !== metadata.size) throw fail('file-size-mismatch', '本地文件不完整')
-      const hash = createHash('sha256')
-      for await (const chunk of createReadStream(temporaryPath)) hash.update(chunk)
+      let sha256 = options?.precomputedSha256
+      if (sha256 === undefined) {
+        const hash = createHash('sha256')
+        for await (const chunk of createReadStream(temporaryPath)) hash.update(chunk)
+        sha256 = hash.digest('hex')
+      }
       const fileKind = arkmePickedFileKind(normalizedMetadata.mimeType, normalizedMetadata.fileName)
       const photoPresentation = fileKind === 1 && origin === 'local' && !longArticle ? await readPhotoPresentation(temporaryPath) : {}
-      await this.assertUser(userId)
+      const videoMetadata = fileKind === 3 && origin === 'local' && !longArticle ? await readVideoDurationSec(temporaryPath) : {}
+      await this.assertUser(userId, options?.signal)
+      const now = Date.now()
       const ref = `arkme-file-v1.${randomUUID()}`
-      const file: StoredFile = { ...normalizedMetadata, origin, fileRef: ref, fileKind, ...photoPresentation, sha256: hash.digest('hex'), createdAtMillis: Date.now(), ...(retention ? { retention } : {}), ...(longArticle ? { longArticle: true as const } : {}) }
-      await copyFile(temporaryPath, this.path(userId, ref))
-      await chmod(this.path(userId, ref), 0o600)
-      state.files[ref] = file
-      try { await this.save(userId, state) }
-      catch (error) { delete state.files[ref]; await unlink(this.path(userId, ref)).catch(() => {}); throw error }
+      const file: StoredFile = {
+        ...normalizedMetadata, origin, fileRef: ref, fileKind, ...photoPresentation, ...videoMetadata,
+        sha256, createdAtMillis: now,
+        ...(origin === 'received' ? { lastAccessedAtMillis: now } : {}),
+        ...(retention ? { retention } : {}),
+        ...(longArticle ? { longArticle: true as const } : {}),
+      }
+      const targetPath = this.path(userId, ref)
+      if (options?.moveSource === true) {
+        try { await rename(temporaryPath, targetPath) }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+          await copyFile(temporaryPath, targetPath)
+        }
+      } else {
+        await copyFile(temporaryPath, targetPath)
+      }
+      const previousOriginal = options?.originalMediaRef === undefined ? undefined : state.originals[options.originalMediaRef]
+      try {
+        await chmod(targetPath, 0o600)
+        state.files[ref] = file
+        if (options?.originalMediaRef !== undefined) state.originals[options.originalMediaRef] = ref
+        await this.save(userId, state)
+      }
+      catch (error) {
+        delete state.files[ref]
+        if (options?.originalMediaRef !== undefined) {
+          if (previousOriginal === undefined) delete state.originals[options.originalMediaRef]
+          else state.originals[options.originalMediaRef] = previousOriginal
+        }
+        await unlink(targetPath).catch(() => {})
+        throw error
+      }
       return publicFile(file)
     })
   }
@@ -468,18 +576,23 @@ export class FileTransfers {
     for (const ref of editRefs) retained.add(ref)
     const completed = new Set([...state.tasks.filter(task => task.state === 'sent').flatMap(task => task.fileRefs), ...(state.teamSends ?? []).filter(task => ['sent', 'cancelled'].includes(task.state)).flatMap(task => task.fileRefs)])
     const expired = Object.values(state.files).filter(file => {
-      if (Date.now() - file.createdAtMillis < 7 * 24 * 3600_000 || retained.has(file.fileRef)
+      const lastActivityMillis = file.lastAccessedAtMillis ?? file.createdAtMillis
+      if (Date.now() - lastActivityMillis < 7 * 24 * 3600_000 || retained.has(file.fileRef)
         || this.uploadingRefs.has(`${userId}:${file.fileRef}`)) return false
-      return file.retention === 'references' ? this.ports.retainedFileRefs !== undefined : completed.has(file.fileRef)
+      if (file.retention === 'references') return this.ports.retainedFileRefs !== undefined
+      return completed.has(file.fileRef) || file.origin === 'received'
     })
     const expiredRefs = new Set(expired.map(file => file.fileRef))
     const tasks = state.tasks.filter(task => task.state !== 'sent' || Date.now() - task.createdAtMillis < 7 * 24 * 3600_000
       || task.fileRefs.some(ref => state.files[ref] !== undefined && !expiredRefs.has(ref)))
     const teamSends = state.teamSends?.filter(task => !['sent', 'cancelled'].includes(task.state) || Date.now() - (task.completedAtMillis ?? task.createdAtMillis) < 7 * 24 * 3600_000
       || task.fileRefs.some(ref => state.files[ref] !== undefined && !expiredRefs.has(ref)))
-    if (expired.length === 0 && tasks.length === state.tasks.length && teamSends?.length === state.teamSends?.length) return
-    const previous = { files: state.files, tasks: state.tasks, teamSends: state.teamSends }
+    const originalsEntries = Object.entries(state.originals).filter(([, localRef]) => !expiredRefs.has(localRef))
+    const originalsRemoved = originalsEntries.length !== Object.keys(state.originals).length
+    if (expired.length === 0 && !originalsRemoved && tasks.length === state.tasks.length && teamSends?.length === state.teamSends?.length) return
+    const previous = { files: state.files, tasks: state.tasks, teamSends: state.teamSends, originals: state.originals }
     state.files = Object.fromEntries(Object.entries(state.files).filter(([ref]) => !expiredRefs.has(ref)))
+    state.originals = Object.fromEntries(originalsEntries)
     state.tasks = tasks
     if (teamSends) state.teamSends = teamSends
     try { await this.save(userId, state) }
@@ -530,6 +643,11 @@ export class FileTransfers {
         await this.assertUser(userId, operationSignal)
         const { file } = await this.readLocal(ref)
         await this.assertUser(userId, operationSignal)
+        const state = await this.state(userId)
+        if (state.files[ref]?.origin === 'received') {
+          state.files[ref].lastAccessedAtMillis = Date.now()
+          await this.save(userId, state).catch(() => {})
+        }
         return { file, path: await this.nativeOpenPath(userId, ref, file) }
       })
       await this.assertUser(userId, operationSignal)
@@ -830,7 +948,7 @@ export class FileTransfers {
             }
           }
           await this.assertUser(userId, controller.signal)
-          asset = { ...asset, fileName: stored.fileName }
+          asset = { ...asset, fileName: stored.fileName, ...(stored.durationSec && stored.durationSec > 0 ? { durationSec: Math.round(stored.durationSec) } : {}) }
           await this.exclusive(async () => {
             stored.asset = asset
             await this.save(userId, state)
@@ -1120,7 +1238,7 @@ export class FileTransfers {
               controller.signal,
             )
             // A reused blob retains this attachment's display name and original ordering.
-            file.asset = { ...file.asset, fileName: file.fileName }
+            file.asset = { ...file.asset, fileName: file.fileName, ...(stored.durationSec && stored.durationSec > 0 ? { durationSec: Math.round(stored.durationSec) } : {}) }
             stored.asset = file.asset
             file.progress = { phase: 'ready', sentBytes: file.size, totalBytes: file.size }
             await this.saveTask(userId, state, task)
@@ -1266,6 +1384,46 @@ export class FileTransfers {
     }
   }
 
+  private async acquireReceptionSlot(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (this.activeReceptions < FileTransfers.MAX_CONCURRENT_RECEPTIONS) {
+      this.activeReceptions += 1
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        wake: () => {
+          signal.removeEventListener('abort', onAbort)
+          if (signal.aborted) {
+            this.receptionWaiters.shift()?.wake()
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+            return
+          }
+          this.activeReceptions += 1
+          resolve()
+        },
+        cancel: () => {
+          signal.removeEventListener('abort', onAbort)
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        },
+      }
+      const onAbort = () => {
+        const index = this.receptionWaiters.indexOf(waiter)
+        if (index >= 0) this.receptionWaiters.splice(index, 1)
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.receptionWaiters.push(waiter)
+    })
+  }
+
+  private releaseReceptionSlot(): void {
+    this.activeReceptions = Math.max(0, this.activeReceptions - 1)
+    if (this.activeReceptions < FileTransfers.MAX_CONCURRENT_RECEPTIONS) {
+      this.receptionWaiters.shift()?.wake()
+    }
+  }
+
   async reception(mediaRef: string, start = false): Promise<ArkmeFileReception> {
     const userId = await this.ports.currentUser()
     const ordinary=mediaRef.startsWith('arkme-media-v1.')&&mediaRef.length<=100
@@ -1275,40 +1433,89 @@ export class FileTransfers {
     const key = `${userId}:${mediaRef}`
     const localRef = state.originals[mediaRef]
     if (localRef) {
-      try { const { file } = await this.readLocal(localRef); return { state: 'ready', receivedBytes: file.size, totalBytes: file.size, file } }
-      catch { delete state.originals[mediaRef] }
+      try {
+        const { file } = await this.readLocal(localRef)
+        const stored = state.files[localRef]
+        if (stored?.origin === 'received'
+          && Date.now() - (stored.lastAccessedAtMillis ?? stored.createdAtMillis) >= FileTransfers.RECEIVED_ACCESS_TOUCH_INTERVAL_MS) {
+          await this.exclusive(async () => {
+            const latest = await this.state(userId)
+            if (latest.files[localRef]?.origin === 'received') {
+              latest.files[localRef].lastAccessedAtMillis = Date.now()
+              await this.save(userId, latest)
+            }
+          }).catch(() => {})
+        }
+        return { state: 'ready', receivedBytes: file.size, totalBytes: file.size, file }
+      } catch {
+        await this.exclusive(async () => {
+          const latest = await this.state(userId)
+          if (latest.originals[mediaRef] === localRef) {
+            delete latest.originals[mediaRef]
+            await this.save(userId, latest)
+          }
+        }).catch(() => {})
+      }
     }
     const existing = this.receptions.get(key)
     if (existing?.state === 'receiving' || !start) return clone(existing ?? { state: 'missing', receivedBytes: 0, totalBytes: 0 })
-    if ([...this.receptions.values()].filter(value => value.state === 'receiving').length >= 2) throw fail('file-download-busy', '已有两个文件正在接收，请稍后重试')
+    const inFlightCount = [...this.receptions.values()].filter(value => value.state === 'receiving').length
+    if (inFlightCount >= FileTransfers.MAX_CONCURRENT_RECEPTIONS + FileTransfers.MAX_QUEUED_RECEPTIONS) {
+      throw fail('file-download-busy', '已有较多文件正在接收，请稍后重试')
+    }
     const progress: ArkmeFileReception = { state: 'receiving', receivedBytes: 0, totalBytes: 0 }
     this.receptions.set(key, progress)
     const controller = new AbortController(); this.controllers.add(controller)
     const temporary = join(this.root(userId), `${randomUUID()}.download`)
     const job = (async () => {
+      let slotAcquired = false
       try {
+        await this.acquireReceptionSlot(controller.signal)
+        slotAcquired = true
+        await this.assertUser(userId, controller.signal)
         const { response, descriptor } = await this.ports.fetchMedia(mediaRef, controller.signal)
         if (!response.ok || !response.body) throw fail('file-download-failed', '原文件接收失败')
         const declared = Number(response.headers.get('content-length')) || descriptor.size
         if (declared > this.policy.maxFileBytes) throw fail('file-download-too-large', '原文件超出本地文件大小限制')
         progress.totalBytes = Math.max(0, declared)
+        const hash = createHash('sha256')
+        let bytesSinceUserCheck = 0
+        let lastUserCheckAt = 0
         const handle = await open(temporary, 'wx', 0o600)
         try {
           for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-            await this.assertUser(userId, controller.signal)
+            controller.signal.throwIfAborted()
+            const now = Date.now()
+            if (bytesSinceUserCheck === 0 || bytesSinceUserCheck >= 256 * 1024 || now - lastUserCheckAt >= 200) {
+              await this.assertUser(userId, controller.signal)
+              bytesSinceUserCheck = 0
+              lastUserCheckAt = now
+            }
             progress.receivedBytes += chunk.length
+            bytesSinceUserCheck += chunk.length
             if (progress.receivedBytes > this.policy.maxFileBytes) throw fail('file-download-too-large', '原文件超出本地文件大小限制')
+            hash.update(chunk)
             await handle.write(chunk)
           }
         } finally { await handle.close() }
         if (!progress.receivedBytes || (declared > 0 && progress.receivedBytes !== declared) || (descriptor.size > 0 && progress.receivedBytes !== descriptor.size)) throw fail('file-download-incomplete', '原文件接收不完整，请重试')
         await this.assertUser(userId, controller.signal)
-        const file = await this.stageLocal(temporary, { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes }, userId, undefined, false, 'received')
-        state.originals[mediaRef] = file.fileRef
-        await this.save(userId, state)
+        const file = await this.stageLocal(
+          temporary,
+          { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes },
+          userId,
+          undefined,
+          false,
+          'received',
+          { precomputedSha256: hash.digest('hex'), moveSource: true, originalMediaRef: mediaRef, signal: controller.signal },
+        )
         progress.file = file; progress.state = 'ready'
       } catch (error) { progress.state = 'failed'; progress.error = error instanceof ArkmePluginError ? error.message : '文件接收失败，请重试' }
-      finally { await unlink(temporary).catch(() => {}); this.controllers.delete(controller) }
+      finally {
+        if (slotAcquired) this.releaseReceptionSlot()
+        await unlink(temporary).catch(() => {})
+        this.controllers.delete(controller)
+      }
     })()
     this.jobs.add(job); void job.finally(() => this.jobs.delete(job))
     return clone(progress)

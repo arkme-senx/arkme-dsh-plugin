@@ -31,8 +31,12 @@ function fixture(){
     if(path.endsWith('/experience/home'))return home()
     if(path.endsWith('/section/get'))return {snapshot_id:state.version,items:state.factDeleted?[]:[fact()],has_more:false}
     if(path.startsWith('/api/v1/relation/list'))return {entities:state.entities,private_chats:[]}
-    if(path.endsWith('/detail-full')||path==='/api/v1/entity/detail')return state.entities.find(x=>x.entity_id===body.entity_id)!
+    if(path.endsWith('/detail-full')||path==='/api/v1/entity/detail'){
+      const found=state.entities.find(x=>x.entity_id===body.entity_id)!
+      return state.detailRedirect&&body.entity_id===state.detailRedirect.from?{...found,entity_id:state.detailRedirect.to,name:state.detailRedirect.name}:found
+    }
     if(path.endsWith('/entity/records/list'))return {records:state.relationRecords??[{record_uid:'private-record',content:'来源文字',created_at:1000,sender_is_self:true}],has_more:false,total:1}
+    if(path==='/api/v1/entity/record-entities')return state.recordEntitiesResponse??{record_uid:body.record_uid,record_version:1,text_sha256:'',is_analyzed:true,entities:[],mentions:[]}
     if(path.endsWith('/event/stream'))return {items:[{event_record_id:'private-event-record',event_id:'study',event_name:'学习',summary:'学习了新内容',occurred_at:1000}],total:1,user_progress:{active:false,can_trigger:true}}
     if(path.endsWith('/event/plaza'))return {all:[{event_id:'study',event_name:'学习'},{event_id:'exercise',event_name:'运动'}]}
     if(path.endsWith('/event/detail'))return {event_id:'study',event_name:'学习',records:[{event_record_id:'private-event-record',source_record_uid:'private-record',summary:'事件整理',occurred_at:1000,fields:{reflection:'新的思考'}}]}
@@ -58,7 +62,7 @@ function fixture(){
   return {service,state,writes,calls,recording,records,privacy,sources,switchAccount:()=>{user=22;epochCallback()}}
 }
 describe('Explore domain migration',()=>{
-  it.each<ExploreModule>(['profile','relations','events','goals','anniversaries'])('loads actual-shaped %s contracts and opens its detail without leaking owner refs',async module=>{
+  it.each<ExploreModule>(['profile','relations','goals','anniversaries'])('loads actual-shaped %s contracts and opens its detail without leaking owner refs',async module=>{
     const f=fixture(),page=await f.service.page({module})
     expect(page.items.length).toBeGreaterThan(0)
     expect(JSON.stringify(page)).not.toMatch(/private-person|private-fact|private-goal|private-run|private-anniversary|private-record/)
@@ -121,12 +125,11 @@ describe('Explore domain migration',()=>{
     await expect(f.service.enrich([page.items[0]!.ref])).rejects.toThrow()
     expect(f.sources.privateRemarksByUserIds).not.toHaveBeenCalled()
   })
-  it('reclassifies using the owner catalog, including categories without loaded occurrences',async()=>{
-    const f=fixture(),page=await f.service.page({module:'events'}),detail=await f.service.detail(page.items[0]!.ref)
-    expect(detail.reclassifyTargets?.map(x=>x.label)).toEqual(['运动'])
-    await f.service.mutate({ref:page.items[0]!.ref,action:'reclassify',targetRef:detail.reclassifyTargets![0]!.ref})
-    expect(f.writes.at(-1)?.body).toEqual({event_record_id:'private-event-record',source_event_id:'study',target_event_id:'exercise'})
-    await expect(f.service.mutate({ref:page.items[0]!.ref,action:'reclassify',targetRef:page.items[0]!.ref})).rejects.toThrow()
+  it('rejects retired explore events module reads and settings requests',async()=>{
+    const f=fixture()
+    await expect(f.service.page({module:'events' as ExploreModule})).rejects.toMatchObject({code:'explore-unavailable'})
+    await expect(f.service.settings('events')).rejects.toMatchObject({code:'explore-unavailable'})
+    expect(f.calls).toHaveLength(0)
   })
   it('keeps paused processing distinct from active processing',()=>{
     expect(profileProgress({processing:{phase:'paused',processed_units:5,total_units:10,planning_complete:true}})).toMatchObject({active:false,label:'整理已暂停',completed:5,total:10})
@@ -184,8 +187,8 @@ describe('Explore domain migration',()=>{
     expect(a.models).toEqual([])
     expect(a.sources.map(x=>x.key)).toEqual(['personal_record','native_chat'])
     expect(f.calls.some(x=>x.path.includes('/model/'))).toBe(false)
-    const eventModels=await f.service.settings('events')
-    await expect(f.service.saveSettings({ref:a.ref,modelRef:eventModels.models[0]!.ref})).rejects.toThrow()
+    const goalModels=await f.service.settings('goals')
+    await expect(f.service.saveSettings({ref:a.ref,modelRef:goalModels.models[0]!.ref})).rejects.toThrow()
     await expect(f.service.saveSettings({ref:a.ref,sources:['wechat_import']})).rejects.toThrow()
     await expect(f.service.saveSettings({ref:a.ref,sources:['unknown']})).rejects.toThrow()
     await f.service.saveSettings({ref:a.ref,sources:['personal_record','native_chat']})
@@ -198,10 +201,10 @@ describe('Explore model selection',()=>{
     const f=fixture(),directory=await f.service.modelDirectory('prod:11')
     expect(directory.models).toHaveLength(2);expect(directory.failures).toEqual([])
     expect(directory.models.every(model=>!model.explore&&!!model.exploreRouteKey)).toBe(true)
-    expect(f.calls.filter(call=>call.path.endsWith('/model/list')||call.path.endsWith('/event-model/list')||call.path.endsWith('/model-panel/get'))).toHaveLength(4)
+    expect(f.calls.filter(call=>call.path.endsWith('/model/list')||call.path.endsWith('/model-panel/get'))).toHaveLength(3)
     expect(f.writes).toHaveLength(0)
   })
-  it.each(['profile','events','goals','anniversaries'] as const)('reads %s choices without starting analysis and retains stable identities across refreshes',async module=>{
+  it.each(['profile','goals','anniversaries'] as const)('reads %s choices without starting analysis and retains stable identities across refreshes',async module=>{
     const f=fixture(),a=await f.service.settings(module,undefined,{part:'models',expectedAccountScope:'prod:11'})
     const b=await f.service.settings(module,undefined,{part:'models'})
     expect(a.accountScope).toBe('prod:11');expect(a.models.map(x=>x.key)).toEqual(b.models.map(x=>x.key))
@@ -210,7 +213,7 @@ describe('Explore model selection',()=>{
     expect(f.calls.some(x=>x.path.endsWith('/experience/home'))).toBe(false)
   })
   it.each([
-    ['profile','/api/v1/personal-profile/v3/model/activate'],['events','/api/v1/event-model/activate'],
+    ['profile','/api/v1/personal-profile/v3/model/activate'],
     ['goals','/api/v1/insight/goal/model/activate'],['anniversaries','/api/v1/insight/anniversary/model/activate'],
   ] as const)('activates %s through its existing owner and confirms the effective selection',async(module,path)=>{
     const f=fixture(),settings=await f.service.settings(module,undefined,{part:'models'})
@@ -225,22 +228,22 @@ describe('Explore model selection',()=>{
     expect(f.writes).toEqual([])
   })
   it('rejects stale choices and cross-account settings before any model write',async()=>{
-    const f=fixture(),settings=await f.service.settings('events',undefined,{part:'models'})
+    const f=fixture(),settings=await f.service.settings('goals',undefined,{part:'models'})
     f.state.removeModelB=true
     await expect(f.service.saveSettings({ref:settings.ref,modelRef:settings.models[1]!.ref})).rejects.toThrow()
     f.switchAccount()
     await expect(f.service.saveSettings({ref:settings.ref,modelRef:settings.models[0]!.ref})).rejects.toThrow()
-    await expect(f.service.settings('events',undefined,{part:'models',expectedAccountScope:'prod:11'})).rejects.toThrow()
+    await expect(f.service.settings('goals',undefined,{part:'models',expectedAccountScope:'prod:11'})).rejects.toThrow()
     expect(f.writes).toEqual([])
   })
   it('does not report a model as applied when the owner still returns the previous selection',async()=>{
-    const f=fixture(),settings=await f.service.settings('events',undefined,{part:'models'});f.state.ignoreModelWrite=true
+    const f=fixture(),settings=await f.service.settings('goals',undefined,{part:'models'});f.state.ignoreModelWrite=true
     await expect(f.service.saveSettings({ref:settings.ref,modelRef:settings.models[1]!.ref})).rejects.toThrow('暂时无法确认生效状态')
     expect(f.writes).toHaveLength(1)
   })
-  it.each(['profile','events'] as const)('retains %s choices while disabled but does not bypass automatic AI authorization on activation',async module=>{
+  it('retains profile choices while disabled but does not bypass automatic AI authorization on activation',async()=>{
     const f=fixture();f.state.analysisEnabled=false
-    const settings=await f.service.settings(module,undefined,{part:'models'})
+    const settings=await f.service.settings('profile',undefined,{part:'models'})
     expect(settings.models).toHaveLength(2)
     await expect(f.service.saveSettings({ref:settings.ref,modelRef:settings.models[1]!.ref})).rejects.toThrow('自动使用额度')
     expect(f.writes).toEqual([])
@@ -311,4 +314,57 @@ it('deduplicates canonical relation sources across different person parents, nor
  expect(foreign.evidence[0]!.key).not.toBe(first.evidence[0]!.key)
  expect(foreign.evidence[0]!.ref).toBeUndefined()
  expect(mergeExploreEvidence(merged,foreign.evidence)).toHaveLength(2)
+})
+
+it('enforces canonical entity types on update_entity and passes block_future on block',async()=>{
+ const f=fixture(),page=await f.service.page({module:'relations'}),ref=page.items[0]!.ref
+ await expect(f.service.mutate({ref,action:'update_entity',entityType:5})).rejects.toThrow('实体分类无效')
+ await expect(f.service.mutate({ref,action:'update_entity',entityType:9})).rejects.toThrow('实体分类无效')
+ await f.service.mutate({ref,action:'update_entity',name:'Supabase',entityType:8,gloss:'数据库',aliases:['SB','SB'],asrWrongAliases:['苏帕贝斯'],speechBoostPinned:true})
+ expect(f.calls.at(-1)).toMatchObject({
+  path:'/api/v1/entity/update',
+  body:{entity_id:'private-person-0',name:'Supabase',type:8,gloss:'数据库',aliases:['SB'],asr_wrong_aliases:['苏帕贝斯'],speech_boost_pinned:true},
+ })
+ await f.service.mutate({ref,action:'block'})
+ expect(f.calls.at(-1)).toMatchObject({path:'/api/v1/entity/delete',body:{entity_id:'private-person-0',block_future:true}})
+})
+
+it('blocks recordEntities for privacy-locked records without calling upstream relation service',async()=>{
+ const f=fixture()
+ f.privacy.lockedRecordUids.mockResolvedValueOnce(new Set(['locked-rec-1']))
+ f.calls.length=0
+ const res=await f.service.recordEntities('locked-rec-1')
+ expect(res).toEqual({recordUid:'locked-rec-1',recordVersion:0,textSha256:'',isAnalyzed:false,entities:[],mentions:[]})
+ expect(f.calls).toHaveLength(0)
+})
+
+it('preserves selected item key while updating canonical ref on merged_into redirect',async()=>{
+ const f=fixture(),page=await f.service.page({module:'relations'}),item=page.items[0]!
+ f.state.detailRedirect={from:'private-person-0',to:'canonical-target-99',name:'合并后目标'}
+ const detail=await f.service.detail(item.ref,undefined,undefined,'overview')
+ expect(detail.item.key).toBe(item.key)
+ expect(detail.item.ref).not.toBe(item.ref)
+ await f.service.mutate({ref:detail.item.ref,action:'update_entity',speechBoostPinned:true})
+ expect(f.calls.at(-1)).toMatchObject({path:'/api/v1/entity/update',body:{entity_id:'canonical-target-99',speech_boost_pinned:true}})
+})
+
+it('normalizes and seals recordEntities payload without leaking raw entity IDs',async()=>{
+ const f=fixture()
+ f.state.recordEntitiesResponse={
+  record_uid:'rec-42',record_version:3,text_sha256:'ABCDEF',is_analyzed:true,
+  entities:[{entity_id:'raw-ent-1',name:'Supabase',type:8}],
+  mentions:[
+   {mention_id:'m1',entity_id:'raw-ent-1',canonical_name:'Supabase',entity_type:8,lifecycle_state:'active',rune_start:0,rune_end:8,surface_text:'Supabase',confidence:0.95},
+   {entity_id:'raw-ent-1',canonical_name:'Supabase',entity_type:8,lifecycle_state:'candidate',rune_start:10,rune_end:18,surface_text:'Supabase'},
+   {entity_id:'raw-ent-bad',canonical_name:'Bad',entity_type:6,lifecycle_state:'active',rune_start:5,rune_end:2,surface_text:'Bad'},
+  ],
+ }
+ const res=await f.service.recordEntities('rec-42')
+ expect(res.textSha256).toBe('abcdef')
+ expect(res.entities).toHaveLength(1)
+ expect(res.mentions).toHaveLength(2)
+ expect(res.mentions[0]!.key).toBe(res.entities[0]!.key)
+ expect(res.mentions[1]!.ref).toBe(res.mentions[0]!.ref)
+ expect(res.mentions[1]!.lifecycleState).toBe('candidate')
+ expect(JSON.stringify(res)).not.toContain('raw-ent-1')
 })

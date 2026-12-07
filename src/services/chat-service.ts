@@ -170,6 +170,7 @@ export function arkmeRichContentPayload(
       render_role: 1,
       sort_order: index,
       file_name: asset.fileName,
+      ...(asset.durationSec && Number.isFinite(asset.durationSec) && asset.durationSec > 0 ? { duration_sec: Math.round(asset.durationSec) } : {}),
     })),
     ...arkmeBackgroundSoundContent(backgroundSound, assets.length).refs,
   ]
@@ -299,7 +300,15 @@ export interface ArkmeChatRealtimePort {
   beginLocalReadCursor(userId: number, sessionUid: string, sequence: number): (confirmedSequence?: number) => void
   emitChatClientEvent(event: Parameters<import('./chat-realtime-service.js').ChatRealtimeService['emitChatClientEvent']>[0]): void
   nextChatClientRevision(): number
-  scheduleChatSessionProjection(chatSessionUid: string, latestSequence: number): void
+  scheduleChatSessionProjection(
+    chatSessionUid: string,
+    latestSequence: number,
+    notificationHint?: unknown,
+    refreshTimeline?: boolean,
+    refreshPreview?: boolean,
+    minimumActivityAtMillis?: number,
+    previewUpdatedAtMillis?: number,
+  ): void
   invalidateRecordProjection(options?: { contentOnly?: boolean }): Promise<void>
   refreshAttentionSummary(): Promise<void>
 }
@@ -3070,6 +3079,7 @@ export class ChatService {
     return this.withChatRecall(sourceRef, signal, async (owner, chatUid, userId) => {
       const sourceKey = await this.source.chatDirectorySourceKey(userId, chatUid)
       const event = await owner.change(command)
+      this.realtime?.scheduleChatSessionProjection?.(chatUid, 0, undefined, false, true, 0, event.createdAtMillis || Date.now())
       return { event, sourceKey }
     })
   }
@@ -3097,6 +3107,9 @@ export class ChatService {
       throw new ArkmePluginError('chat-message-action-unconfirmed', '无法确认消息操作结果', true, 502)
     }
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换', false, 409)
+    if (!source.groupDelegation) {
+      this.realtime?.scheduleChatSessionProjection?.(reference.chatSessionUid, reference.sourceSequence, undefined, false, true, 0, changedAtMillis)
+    }
     return {
       timelineItemKey: await this.source.chatTimelineItemKey(session.userId, reference.chatSessionUid, reference.relationUid),
       sourceKey: await this.source.chatDirectorySourceKey(session.userId, reference.chatSessionUid),
@@ -4094,6 +4107,125 @@ nextPublic = next
       : { ...identity, kind: 'chat', chatSessionUid: reference.chatSessionUid, relationUid: reference.relationUid, recordOwnerUserId: reference.recordOwnerUserId, ...(source.groupDelegation ? {chatAccessRef: source.groupDelegation.accessRef,audienceKey:await this.source.sourceScopeKey(source)} : {}) }
   }
 
+  async resolveTopicRecordArchiveTarget(sourceRef: string, messageActionRef: string): Promise<{ viewerUserId: number; topicUid: string; recordUid: string }> {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef.trim(), session.userId)
+    if (source.kind !== 'topic') {
+      throw new ArkmePluginError('archive-target-invalid', '仅支持个人主题内的快记归档', false, 400)
+    }
+    const reference = await this.openMessageActionRef(messageActionRef, session.userId, source)
+    if (reference.sourceKind !== 'record' || reference.recordOwnerUserId !== session.userId || !reference.recordUid) {
+      throw new ArkmePluginError('record-archive-unavailable', '这条快记暂不能归档', false, 403)
+    }
+    return { viewerUserId: session.userId, topicUid: source.ownerRef, recordUid: reference.recordUid }
+  }
+
+  /** Re-checks live topic/record privacy, ownership, and personal-topic eligibility before archive writes. */
+  async verifyTopicRecordArchivePolicy(input: {
+    session: ArkmeSessionCredentials
+    topicUid: string
+    recordUid: string
+    action: 'archive' | 'unarchive'
+    signal?: AbortSignal
+  }): Promise<{ policyTopicUids: string[] }> {
+    const topicUid = input.topicUid.trim()
+    const recordUid = input.recordUid.trim()
+    if (!topicUid || !recordUid) {
+      throw new ArkmePluginError('archive-contract-invalid', '归档数据无效，请刷新后重试', false, 502)
+    }
+    const [topicMeta, recordRaw] = await Promise.all([
+      readTopicMetadata(this.runtime, input.session, topicUid, input.signal, { bypassCache: true }),
+      this.runtime.authenticatedPost<Record<string, unknown>>(
+        '/api/v1/records/detail',
+        { record_uid: recordUid },
+        input.session,
+        input.signal,
+        { bypassCache: true, cacheMs: 0, lane: 'interactive-read' },
+      ),
+    ])
+    if (topicMeta.privacyState === 2) {
+      throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不能在 Arkme 插件中操作', false, 403)
+    }
+    if (topicMeta.topicKind !== 1) {
+      throw new ArkmePluginError('archive-target-invalid', '仅支持个人主题内的快记归档', false, 400)
+    }
+    const core = objectValue(recordRaw.record_core)
+    if (stringValue(core.record_uid).trim() !== recordUid || recordOwnerId(core.owner_user_id) !== input.session.userId) {
+      throw new ArkmePluginError('record-archive-unavailable', input.action === 'archive' ? '这条快记暂不能归档' : '这条快记暂不能取消归档', false, 409)
+    }
+    const accessState = numberValue(core.content_access_state ?? recordRaw.content_access_state)
+    if (arkmePrivacyLockedRecord(recordRaw) || accessState === 2) {
+      throw new ArkmePluginError('record-privacy-locked', '隐私锁快记不能在 Arkme 插件中操作', false, 403)
+    }
+    if (numberValue(core.status) !== 1 || accessState !== 1 || isDshAgentInputRawRecord(recordRaw)) {
+      throw new ArkmePluginError('record-archive-unavailable', input.action === 'archive' ? '这条快记暂不能归档' : '这条快记暂不能取消归档', false, 409)
+    }
+    const primaryTopicUid = stringValue(objectValue(recordRaw.topic_core).topic_uid).trim()
+    const policyTopicUids = [topicUid]
+    if (primaryTopicUid !== '' && primaryTopicUid !== topicUid) {
+      const primaryMeta = await readTopicMetadata(this.runtime, input.session, primaryTopicUid, input.signal, { bypassCache: true })
+      if (primaryMeta.privacyState === 2) {
+        throw new ArkmePluginError('topic-privacy-locked', '隐私锁主题不能在 Arkme 插件中操作', false, 403)
+      }
+      if (primaryMeta.topicKind !== 1) {
+        throw new ArkmePluginError('archive-target-invalid', '仅支持个人主题内的快记归档', false, 400)
+      }
+      policyTopicUids.push(primaryTopicUid)
+    }
+    return { policyTopicUids }
+  }
+
+  async hydrateArchivedTopicRecords(input: {
+    session: ArkmeSessionCredentials
+    sourceRef: string
+    topicUid: string
+    topicTitle: string
+    rawRecords: readonly Record<string, unknown>[]
+    signal?: AbortSignal
+  }): Promise<ArkmeTimelineItem[]> {
+    if (input.rawRecords.length === 0) return []
+    const [lockedRecordUids, topicHierarchyKey, signingKey] = await Promise.all([
+      this.privacy.lockedRecordUids(input.session, input.signal),
+      this.source.topicHierarchyKey(input.session.userId, input.topicUid),
+      this.runtime.stateStore.uniqueCode(),
+    ])
+    const visibleRaw: Record<string, unknown>[] = []
+    for (const raw of input.rawRecords) {
+      const uid = this.record.recordUid(raw)
+      if (!uid || isDshAgentInputRawRecord(raw) || arkmePrivacyLockedRecord(raw) || lockedRecordUids.has(uid)) continue
+      visibleRaw.push(raw)
+    }
+    if (visibleRaw.length === 0) return []
+    const media = await this.media.hydrateRecordMediaPage(visibleRaw, input.session, input.signal)
+    const topicSourcePayload: ArkmeSourceRefPayload = {
+      version: 1,
+      userId: input.session.userId,
+      kind: 'topic',
+      ownerRef: input.topicUid,
+      displayName: input.topicTitle,
+    }
+    const items: ArkmeTimelineItem[] = []
+    for (const raw of visibleRaw) {
+      const recordUid = this.record.recordUid(raw)
+      const displayItems = media.displayItemsByRecordUid.get(recordUid)
+      const base = this.record.recordTimelineItemFromRaw(raw, input.session.userId, {
+        ...(displayItems === undefined ? {} : { displayItems }),
+        isMe: true,
+        selfTopic: {
+          topicHierarchyKey,
+          sourceRef: input.sourceRef,
+          title: input.topicTitle,
+        },
+        mediaUnavailable: media.unavailableRecordUids.has(recordUid),
+      })
+      if (base.itemUid === '') continue
+      if (base.forwardRecords !== undefined) await this.record.hydrateForwardAvatars(raw, input.session.userId, base)
+      items.push(this.withRecordMessageActionRef(topicSourcePayload, base, input.session.userId, signingKey))
+    }
+    this.hydrateTimelineExtensionParents(items)
+    return items
+  }
+
   async reactionTarget(sourceRef: string, messageActionRef: string): Promise<import('./reaction-service.js').ReactionWireTarget> {
     const session = await this.runtime.requireSession()
     const source = await this.source.openSourceRef(sourceRef.trim(), session.userId)
@@ -5011,11 +5143,13 @@ nextPublic = next
         const sequence = numberValue(data.seq ?? data.sequence)
         if (!targetSource.groupDelegation) this.realtime.scheduleChatSessionProjection(targetSource.ownerRef, sequence)
         const representation = await new GroupRepresentationCodec(this.runtime).snapshot(data.representation,session.userId)
+        const auditStatus = data.audit_status === undefined || data.audit_status === null ? undefined : numberValue(data.audit_status)
         return {
           ...(representation === undefined ? {} : { representation }),
           sourceRef: targetSourceRef,
           itemUid: stringValue(data.record_uid).trim() || recordUid,
-          status: numberValue(data.audit_status ?? data.status) || 1,
+          status: 1,
+          ...(auditStatus === undefined ? {} : { auditStatus }),
           ...(sequence > 0 ? { sequence } : {}),
           localState: 'synced',
         }
@@ -5599,11 +5733,13 @@ nextPublic = next
         },
       )
       const sequence = numberValue(result.seq)
+      const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
       if (!source.groupDelegation) this.realtime.scheduleChatSessionProjection(chatSessionUid, sequence)
       return await this.withConfirmedSendReferences({
         sourceRef,
         itemUid: stringValue(result.record_uid).trim() || recordUid,
-        status: numberValue(result.audit_status),
+        status: 1,
+        ...(auditStatus === undefined ? {} : { auditStatus }),
         sequence,
         localState: 'synced',
       }, session, {
@@ -5741,6 +5877,7 @@ nextPublic = next
           ...listValue(contentPayload?.media_refs).map(objectValue).map(ref => ({ ...ref, sort_order: order.get(stringValue(ref.file_asset_uid)) ?? numberValue(ref.sort_order) })),
           ...pending.map(file => ({ file_asset_uid: '', file_name: file.fileName, content_file_role: file.backgroundSound ? 4 : 1,
             ...(file.backgroundSound ? { binding_type: 4 } : {}), render_role: 1, sort_order: file.sortOrder,
+            ...(file.durationSec && Number.isFinite(file.durationSec) && file.durationSec > 0 ? { duration_sec: Math.round(file.durationSec) } : {}),
             upload: { attachment_uid: file.attachmentUid, generation: file.generation, state: 'pending', kind: file.fileKind, size: file.size,
               ...(file.fileKind === 1 && file.imageDimensions && file.imageDimensions.width <= 65535 && file.imageDimensions.height <= 65535
                 ? { width: file.imageDimensions.width, height: file.imageDimensions.height, ...(file.inlinePhotoPreview ? { inline_preview: file.inlinePhotoPreview } : {}) }
@@ -5830,11 +5967,13 @@ nextPublic = next
         { trackWriteOutcome: true },
       )
       const sequence = numberValue(result.seq)
+      const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
       if (!source.groupDelegation) this.realtime.scheduleChatSessionProjection(source.ownerRef, sequence)
       return await this.withConfirmedSendReferences({
         sourceRef,
         itemUid: stringValue(result.record_uid).trim() || recordUid,
-        status: numberValue(result.audit_status ?? result.status),
+        status: 1,
+        ...(auditStatus === undefined ? {} : { auditStatus }),
         sequence,
         localState: 'synced',
       }, session, {
@@ -6036,10 +6175,12 @@ nextPublic = next
       }, session, options.signal,
     )
     const representation = await new GroupRepresentationCodec(this.runtime).snapshot(result.representation, session.userId)
+    const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
     return {
       sourceRef,
       itemUid: stringValue(result.record_uid).trim() || recordUid,
-      status: numberValue(result.audit_status ?? result.status),
+      status: 1,
+      ...(auditStatus === undefined ? {} : { auditStatus }),
       sequence: numberValue(result.seq),
       localState: 'synced',
       ...(representation === undefined ? {} : { representation }),
@@ -6103,10 +6244,12 @@ nextPublic = next
       }, session, signal,
     )
     const representation = await new GroupRepresentationCodec(this.runtime).snapshot(result.representation, session.userId)
+    const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
     return {
       sourceRef: input.sourceRef,
       itemUid: stringValue(result.record_uid).trim() || recordUid,
-      status: numberValue(result.audit_status ?? result.status),
+      status: 1,
+      ...(auditStatus === undefined ? {} : { auditStatus }),
       sequence: numberValue(result.seq),
       localState: 'synced',
       ...(representation === undefined ? {} : { representation }),
@@ -6139,7 +6282,8 @@ nextPublic = next
     const actual=objectValue(result.representation)
     if(expected?Object.entries(expected).some(([key,value])=>actual[key]!==value):result.representation!==undefined&&result.representation!==null)throw new ArkmePluginError('team-identity-receipt-conflict','该发送标识已接受另一身份，请核对原消息',false,409)
     const representation=await new GroupRepresentationCodec(this.runtime).snapshot(result.representation,session.userId)
-    return {sourceRef:input.sourceRef,itemUid:input.recordUid,status:numberValue(result.audit_status),sequence:numberValue(result.seq),localState:'synced',...(representation===undefined?{}:{representation})}
+    const auditStatus=result.audit_status===undefined||result.audit_status===null?undefined:numberValue(result.audit_status)
+    return {sourceRef:input.sourceRef,itemUid:input.recordUid,status:1,...(auditStatus===undefined?{}:{auditStatus}),sequence:numberValue(result.seq),localState:'synced',...(representation===undefined?{}:{representation})}
   }
   async confirmLongArticlePublication(sourceRef: string, input: import('../types.js').ArkmeLongArticlePublishInput, userId: number, signal?: AbortSignal): Promise<ArkmeSourceSendResult> {
     const session = await this.runtime.requireSession()
@@ -6212,6 +6356,7 @@ nextPublic = next
       ...this.record.recordTimelineItemFromRaw({ record_core: core }, session.userId), contentBlocks,
       ...(data.message_actions_v2 === true ? { messageActionsV2: true } : {}),
       ...(representation ? { representation } : {}),
+      ...(relation.audit_status === undefined || relation.audit_status === null ? {} : { auditStatus: numberValue(relation.audit_status) }),
       senderName: stringValue(relation.display_name_snapshot)||reference.senderName, isMe: reference.senderUserId === session.userId,
       recordOwnerUserId: reference.recordOwnerUserId,
       messageActionRef: this.sealMessageActionRef(this.messageActionRefPayload({ ...reference,
@@ -6674,6 +6819,7 @@ nextPublic = next
           textFormat: arkmeRecordTextFormat(payload),
           ...(conversationPreview === '' ? {} : { conversationPreview }),
           status: numberValue(record.status),
+          ...(relation.audit_status === undefined || relation.audit_status === null ? {} : { auditStatus: numberValue(relation.audit_status) }),
           sequence: numberValue(relation.seq),
           ...(numberValue(record.version ?? payload.version) > 0 ? { recordVersion: numberValue(record.version ?? payload.version) } : {}),
           ...(aiPolish === undefined ? {} : { aiPolish }),
@@ -7775,6 +7921,7 @@ nextPublic = next
         textFormat: arkmeRecordTextFormat(payload),
         ...(conversationPreview === '' ? {} : { conversationPreview }),
         status: recordStatus,
+        ...(relation.audit_status === undefined || relation.audit_status === null ? {} : { auditStatus: numberValue(relation.audit_status) }),
         sequence: numberValue(relation.seq),
         ...(numberValue(record.version ?? payload.version) > 0 ? { recordVersion: numberValue(record.version ?? payload.version) } : {}),
         ...(aiPolish === undefined ? {} : { aiPolish }),

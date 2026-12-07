@@ -2,15 +2,24 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { readdirSync, readFileSync, rmSync } from 'node:fs'
+import { readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
+import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
+import { setHarnessNodeModulesPath } from './services/sharp-loader.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
-import type { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import { ArkmeCloudMarketClient } from './extensions/cloud-market-client.js'
+import { createArkmeExtensionIconReadHandler } from './extensions/icon-routes.js'
+import { createArkmeExtensionPreviewReadHandler } from './extensions/preview-routes.js'
+import {
+  ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
+  resolveExtensionTrustedSigningKeys,
+} from './extensions/trusted-signing-keys.js'
+import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
@@ -123,6 +132,8 @@ interface ArkmeCoreRuntime {
   reconcileWebRequest(): ArkmeSessionCredentials | undefined
   matchRoute(pathname: string): HttpHandler | undefined
   matchUpgrade(pathname: string): UpgradeHandler | undefined
+  hasLocalMiniAppSession(sessionId: string): boolean
+  hasLocalLatestMiniAppSession(): boolean
   isChatRealtimeRunning(): boolean
   close(cleanupStateDir?: boolean): Promise<void>
 }
@@ -141,6 +152,15 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'remote.desktops.list',
   'remote.sessions.list',
   'remote.session.read',
+  'extensions.catalog.list',
+  'extensions.catalog.detail',
+  'extensions.classification.tree',
+  'extensions.classification.items',
+  'extensions.my-list',
+  'extensions.mine.list',
+  'extensions.share.detail',
+  'extensions.share.resolve',
+  'extensions.reviews.list',
 ])
 
 const PRE_DELIVERY_CONNECT_ERROR_CODES = new Set([
@@ -300,6 +320,19 @@ function defaultCoreConfig(environment: 'prod' | 'test', stateDirectory: string,
 function readOptionalAsset(relativePath: string): Buffer | undefined {
   try {
     return readFileSync(new URL(relativePath, import.meta.url))
+  } catch {
+    return undefined
+  }
+}
+
+function readInstalledStandalonePluginVersion(): string | undefined {
+  const raw = readOptionalAsset('../package.json')
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw.toString('utf8')) as { name?: unknown; version?: unknown }
+    return parsed.name === '@senguoyun/dsh-arkme' && typeof parsed.version === 'string' && parsed.version.trim() !== ''
+      ? parsed.version.trim()
+      : undefined
   } catch {
     return undefined
   }
@@ -854,13 +887,48 @@ function createArkmeCoreRuntime(params: {
     }),
     transport: cloudRemoteRealtime,
     connected: signal => ensureCloudRemoteConnected(AbortSignal.any([signal, AbortSignal.timeout(30_000)])),
+    cloudHistoryValidators: {
+      validateSurfaceMetadata: event => { validateSurfaceMetadata(event as never) },
+      validateSessionEventData: (event, subject) => { validateSessionEventData(event as never, subject) },
+    },
   })
   const stopRemoteAccountScope = service.accountScope.subscribe(() => {
     resetCloudRemote()
   })
 
+  const cloudMarketClient = new ArkmeCloudMarketClient(
+    async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
+    fetchImpl as typeof fetch,
+  )
+  let ownedStandaloneMiniAppRuntime: ArkmeDesktopMiniAppRuntime | undefined
+  const getStandaloneMiniAppRuntime = (): ArkmeDesktopMiniAppRuntime | undefined => {
+    if (webMode) return undefined
+    if (params.miniAppDesktopRuntime) return params.miniAppDesktopRuntime
+    if (ownedStandaloneMiniAppRuntime === undefined) {
+      ownedStandaloneMiniAppRuntime = new ArkmeDesktopMiniAppRuntime({
+        extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
+          path,
+          body,
+          signal,
+          path === '/api/v1/miniapps/collection/events/wait'
+            ? { lane: 'background-read', requestTimeoutMs: 35_000 }
+            : {},
+        ),
+        runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
+        currentUserId: async () => (await sessionStore.read())?.userId,
+        webPort: boundPort,
+        trustedSigningKeys: resolveExtensionTrustedSigningKeys(environment, ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
+        cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
+        fetchImpl: fetchImpl as typeof fetch,
+        activityLedger: service.activityLedger,
+      })
+    }
+    return ownedStandaloneMiniAppRuntime
+  }
+
   const hostApiHandler = createArkmeHostApi(service, {
-    ...(!webMode && params.miniAppDesktopRuntime ? { miniAppDesktopRuntime: params.miniAppDesktopRuntime } : {}),
+    ...(!webMode ? { miniAppDesktopRuntime: getStandaloneMiniAppRuntime } : {}),
+    cloudMarketClient: () => cloudMarketClient,
     ...(localRecorder ? { localRecorder } : {}),
     expectedPort: boundPort,
     allowNonLoopback,
@@ -905,6 +973,8 @@ function createArkmeCoreRuntime(params: {
     { kind: 'exact', path: `${routePath}/files/local`, handler: createArkmeLocalFileHandler(service, richMediaOptions) },
     { kind: 'exact', path: `${routePath}/media`, handler: createArkmeMediaHandler(service, richMediaOptions) },
     { kind: 'exact', path: `${routePath}/voiceprint/enroll`, handler: createArkmeVoiceprintEnrollmentHandler(service, { expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}) }) },
+    { kind: 'exact', path: `${routePath}/extension-icon`, handler: createArkmeExtensionIconReadHandler({ expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}), manager: () => cloudMarketClient }) },
+    { kind: 'exact', path: `${routePath}/extension-preview`, handler: createArkmeExtensionPreviewReadHandler({ expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}), manager: () => cloudMarketClient }) },
   ]
   if (localRecorder) {
     routes.push(
@@ -955,6 +1025,7 @@ function createArkmeCoreRuntime(params: {
     realtimeEvents.close()
     dictationSocket?.close()
     migrationManager.dispose()
+    if (ownedStandaloneMiniAppRuntime) await ownedStandaloneMiniAppRuntime.close().catch(() => undefined)
     if (localRecorder) await localRecorder.dispose().catch(() => undefined)
     await service.activityLedger.persistPending()
     service.dispose()
@@ -981,6 +1052,14 @@ function createArkmeCoreRuntime(params: {
     matchRoute,
     matchUpgrade(pathname: string) {
       return upgrades.get(pathname)
+    },
+    hasLocalMiniAppSession(sessionId: string) {
+      return (params.miniAppDesktopRuntime?.hasSession(sessionId) ?? false)
+        || (ownedStandaloneMiniAppRuntime?.hasSession(sessionId) ?? false)
+    },
+    hasLocalLatestMiniAppSession() {
+      return (params.miniAppDesktopRuntime?.getLatestSession() ?? null) !== null
+        || (ownedStandaloneMiniAppRuntime?.getLatestSession() ?? null) !== null
     },
     isChatRealtimeRunning() {
       return stopChatRealtime !== undefined
@@ -1013,6 +1092,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   const maxWebSessions = Math.max(1, Math.trunc(options.maxWebSessions ?? DEFAULT_MAX_WEB_SESSIONS))
   const webSessionIdleTimeoutMs = Math.max(10_000, Math.trunc(options.webSessionIdleTimeoutMs ?? DEFAULT_WEB_SESSION_IDLE_MS))
   let dshTarget: DshEngineProxyTarget | undefined = webMode ? undefined : options.initialDshTarget
+  let standaloneLatestSupersededByDsh = false
 
   const startedAtMillis = Date.now()
   let server: Server | undefined
@@ -1067,6 +1147,8 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     [`${routePath}/files/local`, new Set(['GET', 'HEAD'])],
     [`${routePath}/media`, new Set(['GET', 'HEAD'])],
     [`${routePath}/voiceprint/enroll`, new Set(['POST'])],
+    [`${routePath}/extension-icon`, new Set(['GET', 'HEAD'])],
+    [`${routePath}/extension-preview`, new Set(['GET', 'HEAD'])],
   ])
 
   let desktopRuntime: ArkmeCoreRuntime | undefined
@@ -1212,6 +1294,10 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
           const body = JSON.parse((await readRequestBody(req, 64 * 1024)).toString('utf8')) as {
             origin?: string | null
             cookieHeader?: string
+            harnessNodeModules?: string
+          }
+          if (typeof body.harnessNodeModules === 'string' && body.harnessNodeModules.trim() !== '') {
+            setHarnessNodeModulesPath(body.harnessNodeModules)
           }
           if (typeof body.origin === 'string' && body.origin.trim() !== '') {
             dshTarget = {
@@ -1229,11 +1315,13 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       }
 
       if (pathname === '/arkme-standalone/health') {
+        const pluginVersion = readInstalledStandalonePluginVersion()
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify({
           ok: true,
           mode: webMode ? 'web-bff' : 'standalone-core',
           webMode,
+          ...(pluginVersion ? { pluginVersion } : {}),
           dshConnected: dshTarget !== undefined,
           hasShellJs: shellJsAsset !== undefined,
           hasShellCss: shellCssAsset !== undefined,
@@ -1376,11 +1464,25 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
           try {
             const rawBody = await readRequestBody(req)
             let parsedOp: unknown
+            let parsedSessionId = ''
             try {
-              parsedOp = (JSON.parse(rawBody.toString('utf8')) as { operation?: unknown }).operation
+              const parsedBody = JSON.parse(rawBody.toString('utf8')) as {
+                operation?: unknown
+                params?: { sessionId?: unknown }
+              }
+              parsedOp = parsedBody.operation
+              if (typeof parsedBody.params?.sessionId === 'string') {
+                parsedSessionId = parsedBody.params.sessionId.trim()
+              }
             } catch { /* fall through */ }
-            if (options.miniAppDesktopRuntime && typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.desktop.')) {
-              if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
+            if (typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.desktop.')) {
+              const pinnedToStandalone = options.miniAppDesktopRuntime !== undefined
+                || (parsedSessionId !== '' && runtime.hasLocalMiniAppSession(parsedSessionId))
+                || (parsedOp === 'miniapps.desktop.latest' && !standaloneLatestSupersededByDsh && runtime.hasLocalLatestMiniAppSession())
+              if (pinnedToStandalone) {
+                if (parsedOp === 'miniapps.desktop.open') standaloneLatestSupersededByDsh = false
+                if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
+              }
             }
             if (shouldForwardOperationToDsh(parsedOp)) {
               // Validate original request Origin BEFORE rewriting Origin/Host in proxyHttpRequest
@@ -1404,19 +1506,25 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 }
               }
               if (dshTarget === undefined) {
-                if (typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.')) {
+                if (typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && !parsedOp.startsWith('miniapps.desktop.')) {
                   res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
                     ok: false,
                     error: {
                       code: 'dsh-engine-not-ready',
-                      message: '本机 DSH 引擎正在启动中，请稍候片刻再点击「体验」',
+                      message: '本机电脑引擎（DSH）尚未启动，请先下载并启动本机引擎后再使用该功能',
                       retryable: true,
                     },
                   }))
                   return
                 }
+                if (typeof parsedOp === 'string' && parsedOp === 'miniapps.desktop.open') {
+                  standaloneLatestSupersededByDsh = false
+                }
                 if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
               } else {
+                if (typeof parsedOp === 'string' && parsedOp === 'miniapps.desktop.open') {
+                  standaloneLatestSupersededByDsh = true
+                }
                 const extraHeaders = typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && boundPort > 0
                   ? { [FRAME_ANCESTOR_ORIGIN_HEADER]: `http://127.0.0.1:${boundPort}` }
                   : undefined
@@ -1641,6 +1749,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     setDshEngineTarget(target) {
       if (webMode) return
       dshTarget = target
+      if (target === undefined) standaloneLatestSupersededByDsh = false
     },
     getDshEngineTarget() { return dshTarget },
     close,
@@ -1715,8 +1824,19 @@ function installBrokenStdioErrorGuard(): void {
   process.stderr?.on('error', handleStreamError)
 }
 
-const isEntrypoint = process.argv[1] !== undefined
-  && fileURLToPath(import.meta.url) === process.argv[1]
+function isStandaloneCoreEntrypoint(): boolean {
+  const arg = process.argv[1]
+  if (arg === undefined) return false
+  const current = fileURLToPath(import.meta.url)
+  if (current === arg) return true
+  try {
+    return realpathSync(current) === realpathSync(arg)
+  } catch {
+    return false
+  }
+}
+
+const isEntrypoint = isStandaloneCoreEntrypoint()
 
 if (isEntrypoint) {
   installBrokenStdioErrorGuard()

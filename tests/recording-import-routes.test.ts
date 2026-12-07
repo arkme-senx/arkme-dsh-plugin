@@ -314,3 +314,23 @@ describe('recording import route', () => {
     expect(await readdir(root)).toEqual(['protected.upload'])
   })
 })
+
+it.each([
+  [{kind:'archive-time-zone-v1',timeZone:'Asia/Shanghai'},202],
+  [{kind:'archive-time-zone-v1',timeZone:'invalid'},400],
+  [{kind:'archive-time-zone-v1',timeZone:'Asia/Shanghai',batchId:'broken'},400],
+  [{timeZone:'Asia/Shanghai'},400],
+])('keeps the native v1 archive-zone envelope distinct from a damaged workflow batch: %j',async(transport,status)=>{
+  const root=await mkdtemp(join(tmpdir(),'arkme-archive-envelope-')),accept=vi.fn(async()=>({importRef:'local-test'}))
+  const options={expectedPort:0,allowNonLoopback:false,temporaryDirectory:root}
+  const handler=createArkmeRecordingImportHandler(routeService(accept) as never,options)
+  const server=createServer((req,res)=>{void handler(req,res)});servers.push(server)
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
+  const port=(server.address() as {port:number}).port;options.expectedPort=port
+  const response=await rawRequest(port,{headers:{origin:`http://127.0.0.1:${port}`,'content-type':'audio/wav','content-length':'5',
+    'x-arkme-file-name':'test.wav','x-arkme-start-at':'1796256000000','x-arkme-belong-user':'42','x-arkme-recording-kind':'3',
+    'x-arkme-import-batch':encodeURIComponent(JSON.stringify(transport))},body:'bytes'})
+  expect(response.status).toBe(status)
+  if(status===202){expect(accept.mock.calls[0]![1]).toMatchObject({timeZone:'Asia/Shanghai'});expect(accept.mock.calls[0]![1]).not.toHaveProperty('batch')}
+  else{expect(accept).not.toHaveBeenCalled();expect(await readdir(root)).toEqual([])}
+})

@@ -1,3 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time-zone.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { recordingTimeZone } from './recording-import-time.js'
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { recordingStrategy } from './recording-strategy-contract.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
@@ -24,7 +27,7 @@ export async function importStagedRecording(
 ): Promise<PublicRecordingImportJob> {
   signal?.throwIfAborted()
   if (!Number.isSafeInteger(input.startAtMillis)
-    || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis) || input.startAtMillis > Date.now()) {
+    || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis)) {
     throw new ArkmePluginError('recording-import-start-invalid', '录音开始时间无效', false)
   }
   if (input.ownership !== 'self' && input.ownership !== 'other') {
@@ -66,6 +69,7 @@ export async function importStagedRecording(
       fileSize: copied,
       sha256: hash.digest('hex'),
       startAtMillis: input.startAtMillis,
+      timeZone: recordingTimeZone(member?.batch.timeZone ?? input.timeZone ?? 'UTC'),
       belongUserId: input.ownership === 'self' ? expectedUserId : 0,
       recordingKind: 3,
       ...(input.strategy === undefined ? {} : { strategy: input.strategy }),
@@ -101,13 +105,15 @@ export async function importStagedRecordingBatch(
   if (!inputs.length || inputs.length > 10_000 || new Set(inputs.map(row => row.fileRef)).size !== inputs.length) {
     throw new ArkmePluginError('recording-import-input-invalid', '请选择一到一万个不重复的录音文件', false)
   }
+  const zones = new Set(inputs.map(row => recordingTimeZone(row.timeZone ?? 'UTC')))
+  if (zones.size !== 1) throw new ArkmePluginError('recording-import-zone-conflict', '归档时区不同的文件请分批导入', false)
   const userId = await recording.recordingImportUserId()
   const candidates: Array<{ key: string; isNew: boolean; strategy?: import('./recording-strategy-contract.js').RecordingStrategy }> = []
   const locals: Array<Awaited<ReturnType<FileTransfers['readLocal']>>> = []
   for (const input of inputs) {
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(input.startAtMillis) || !isRecordingInstantOnOrAfterUnixEpoch(input.startAtMillis)
-      || input.startAtMillis > Date.now() || !['self', 'other'].includes(input.ownership)) {
+      || !['self', 'other'].includes(input.ownership)) {
       throw new ArkmePluginError('recording-import-input-invalid', '请提供真实录音开始时间和有效归属', false)
     }
     const strategy = recordingStrategy(input.strategy)
@@ -147,7 +153,7 @@ export async function importStagedRecordingBatch(
     }
     if (existing.has(i)) candidates[i]!.isNew = false
   }
-  const plan = await planner(userId, candidates, signal)
+  const plan = await planner(userId, candidates, signal, [...zones][0]!)
   const result: RecordingFileBatchResult = { supported: plan.supported,
     batchIds: [...new Set(Object.values(plan.members).map(member => member.batch.batchId))], remaining: inputs.length, items: [] }
   for (let i = 0; i < inputs.length; i++) {

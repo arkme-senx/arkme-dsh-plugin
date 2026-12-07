@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/unified-market-desktop.md (跨端对齐必读：桌面端统一市集、4类作品回流与老DSH插件强隔离)
 import { ArrowCounterClockwise } from '@phosphor-icons/react/dist/icons/ArrowCounterClockwise'
 import { Check } from '@phosphor-icons/react/dist/icons/Check'
 import { Copy } from '@phosphor-icons/react/dist/icons/Copy'
@@ -39,6 +40,7 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
 import { tr, useArkmeLocale } from './locale.js'
+import { arkmeUi } from './ui-controller.js'
 
 const inflightActionUids = new Set<string>()
 
@@ -697,10 +699,12 @@ export function ArkmeThemeShareDialog({
   theme,
   cardLayout,
   onClose,
+  onPublishedToMarket,
 }: {
   theme: AppearanceTheme
   cardLayout?: MessageCardLayout
   onClose(): void
+  onPublishedToMarket?(result: { recordUid?: string; shareSid: string; name: string }): void
 }) {
   useArkmeLocale()
   const [link, setLink] = useState<ArkmeAppearanceThemeShareLink>()
@@ -800,16 +804,40 @@ export function ArkmeThemeShareDialog({
     setStatusMessage('')
     try {
       const created = await ensureShareLink()
-      const res = await callArkme<{ created: boolean; state: 'published' | 'pending' | 'rejected' }>('appearance.theme.market.publish', {
+      const res = await callArkme<{ created: boolean; state: 'published' | 'pending' | 'rejected'; recordUid?: string }>('appearance.theme.market.publish', {
         shareSid: created.sid,
         name: theme.name,
         theme: theme as unknown as Record<string, unknown>,
         cardLayout: cardLayout ? (cardLayout as unknown as Record<string, unknown>) : null,
         caption,
       })
-      if (res.state === 'pending') setStatusMessage(tr('已提交上架到主题市场，审核通过后将在主题市场与世界展示'))
-      else if (res.state === 'rejected') setError(tr('主题名称或简介未通过审核，请修改后重试'))
-      else setStatusMessage(tr('已上架到主题市场并同步到世界，其他用户现可一键应用你的桌面/移动端主题'))
+      if (res.state === 'pending') {
+        setStatusMessage(tr('已提交上架到主题市场，审核通过后将在市集展示'))
+      } else if (res.state === 'rejected') {
+        setError(tr('主题名称或简介未通过审核，请修改后重试'))
+      } else if (res.created) {
+        if (onPublishedToMarket !== undefined) {
+          onPublishedToMarket({
+            ...(res.recordUid ? { recordUid: res.recordUid } : {}),
+            shareSid: created.sid,
+            name: theme.name,
+          })
+        } else {
+          onClose()
+          arkmeUi.showMarketplace({
+            section: 'published',
+            category: 'all',
+            forceLatestSort: true,
+            highlight: {
+              category: 'theme',
+              id: res.recordUid || created.sid,
+              title: theme.name,
+            },
+          })
+        }
+      } else {
+        setStatusMessage(tr('已更新主题市场内容并同步到世界'))
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : tr('上架到主题市场失败'))
     } finally {

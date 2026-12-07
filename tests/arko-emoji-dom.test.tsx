@@ -274,6 +274,85 @@ describe('Arko emoji input and send boundary', () => {
     expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(0)
   })
 
+  it('keeps restored pending-turn bubbles when disk timeline cache resolves after pending read', async () => {
+    await imageDraft()
+    await act(async () => { arkmeComposerDraftStore.setText(draftKey, '请看这张截图') })
+    ask.mockRejectedValueOnce(new ArkmeClientError({ code: 'network', message: '超时', retryable: true }))
+    await send()
+    await act(async () => { root.render(null) })
+    arkoTimelineMemory.clear()
+
+    const original = vi.mocked(callArkme).getMockImplementation()!
+    let resolveCache!: (value: unknown) => void
+    const cachePromise = new Promise(resolve => { resolveCache = resolve })
+    vi.mocked(callArkme).mockImplementation(async (method, input, signal) => {
+      if (method === 'arko.timeline.cache' && !(input as { value?: unknown } | undefined)?.value) {
+        return await cachePromise as never
+      }
+      return await original(method, input, signal)
+    })
+
+    await mount()
+    expect(host.querySelector('[aria-label="消息图片"] img')).not.toBeNull()
+    expect(host.textContent).toContain('请看这张截图')
+
+    await act(async () => {
+      resolveCache({
+        schemaVersion: 1,
+        savedAtMillis: Date.now(),
+        session: { sessionId: 88 },
+        interactions: [],
+        messages: [{
+          id: 'history:10',
+          messageId: 10,
+          sessionId: 88,
+          role: 'assistant',
+          text: '之前那条正常回复',
+          status: 'done',
+          createdAtMillis: 1_786_000_000_000,
+        }],
+      })
+      await Promise.resolve()
+    })
+
+    expect(host.textContent).toContain('之前那条正常回复')
+    expect(host.textContent).toContain('请看这张截图')
+    expect(host.querySelector('[aria-label="消息图片"] img')).not.toBeNull()
+  })
+
+  it('allows discarding a stuck pending image turn to unlock the composer while preserving the draft', async () => {
+    await imageDraft()
+    await act(async () => { arkmeComposerDraftStore.setText(draftKey, '带图重发文本') })
+    ask.mockRejectedValueOnce(new ArkmeClientError({ code: 'network', message: '超时', retryable: true }))
+    await send()
+    expect(editor().getAttribute('aria-disabled')).toBe('true')
+    const discardButton = [...host.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === '放弃本次发送')!
+    expect(discardButton).toBeDefined()
+    await click(discardButton)
+    expect(await readArkoPendingTurn(10001)).toBeUndefined()
+    expect(editor().getAttribute('aria-disabled')).toBe('false')
+    expect(host.querySelector('[aria-label="消息图片"]')).toBeNull()
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(1)
+    expect(serialized()).toBe('带图重发文本')
+    await send()
+    expect(ask).toHaveBeenCalledTimes(2)
+    expect(ask.mock.calls[1]![0].clientTurnUid).not.toBe(ask.mock.calls[0]![0].clientTurnUid)
+  })
+
+  it('restores the text draft when discarding a pending text-only turn', async () => {
+    ask.mockRejectedValueOnce(new Error('connection lost'))
+    await mount()
+    await act(async () => { arkmeComposerDraftStore.setText(draftKey, '待恢复纯文本') })
+    await send()
+    expect(serialized()).toBe('')
+    expect(editor().getAttribute('aria-disabled')).toBe('true')
+    const discardButton = [...host.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === '放弃本次发送')!
+    await click(discardButton)
+    expect(await readArkoPendingTurn(10001)).toBeUndefined()
+    expect(editor().getAttribute('aria-disabled')).toBe('false')
+    expect(serialized()).toBe('待恢复纯文本')
+  })
+
   it('stages dropped images in order and reports unsupported files without submitting anything', async () => {
     vi.spyOn(ArkmeSdk.prototype, 'fileCapabilities').mockResolvedValue({ version: 1, maxAttachments: 9, maxImageBytes: 1024, maxFileBytes: 1024 })
     const second = { ...imageFile, fileRef: imageFile.fileRef.replace('11111111', '22222222'), fileName: 'second.png' }

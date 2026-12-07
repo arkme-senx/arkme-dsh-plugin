@@ -51,16 +51,189 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'quick_note:read',
   'quick_note:write',
   'person:read',
+  'event:read',
+  'event:write',
+  'event:manage',
   'recording:read',
   'call:read',
   'chat:read',
   'room:session',
   'room:state',
+  'conversation:mount',
+  'conversation:state',
   'notification:send',
+  'activity:write',
 ])
 
 const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
-const ROOM_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['room:session', 'room:state', 'storage:private', 'ai:complete'])
+const ROOM_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['room:session', 'room:state', 'storage:private', 'ai:complete', 'activity:write'])
+const CONVERSATION_SCOPES = new Set<string>(['conversation:mount', 'conversation:state'])
+const CONVERSATION_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['conversation:mount', 'conversation:state', 'storage:private', 'ai:complete', 'activity:write'])
+const CONVERSATION_KINDS = new Set<string>(['direct', 'group', 'quick_note'])
+const CONVERSATION_MOUNT_MODES = new Set<string>(['all', 'selected', 'none'])
+const CONVERSATION_WRITE_POLICIES = new Set<string>(['', 'any_member', 'creator_or_group_owner'])
+const CONVERSATION_DELETE_POLICIES = new Set<string>(['', 'any_member', 'creator_only', 'creator_or_group_owner'])
+const CONVERSATION_SEARCH_KIND_RE = /^[a-z][a-z0-9_-]{0,31}$/
+const ACTIVITY_KIND_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const ACTIVITY_METRIC_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/
+const ACTIVITY_METRIC_AGG_MODES = new Set(['delta_sum', 'count', 'max', 'last', 'none'])
+const ACTIVITY_FORBIDDEN_METRIC_TERMS = [
+  'password',
+  'passwd',
+  'pwd',
+  'token',
+  'secret',
+  'authorization',
+  'cookie',
+  'apikey',
+  'privatekey',
+] as const
+
+function isForbiddenActivityMetricKey(key: string): boolean {
+  const lower = key.toLowerCase()
+  const compact = lower.replace(/[_-]/g, '')
+  return ACTIVITY_FORBIDDEN_METRIC_TERMS.some((term) => lower.includes(term) || compact.includes(term))
+}
+
+export function stripJSComments(source: string): string {
+  let out = ''
+  let chunkStart = 0
+  let quote = ''
+  let escaped = false
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]!
+    if (quote) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === quote) {
+        quote = ''
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch
+      continue
+    }
+    if (ch === '/' && source[i + 1] === '/' && source[i - 1] !== '\\') {
+      out += source.slice(chunkStart, i)
+      const nl = source.indexOf('\n', i + 2)
+      if (nl === -1) {
+        chunkStart = source.length
+        break
+      }
+      out += '\n'
+      i = nl
+      chunkStart = nl + 1
+      continue
+    }
+    if (ch === '/' && source[i + 1] === '*' && source[i - 1] !== '\\') {
+      out += source.slice(chunkStart, i)
+      const end = source.indexOf('*/', i + 2)
+      if (end === -1) {
+        chunkStart = source.length
+        break
+      }
+      out += ' '
+      i = end + 1
+      chunkStart = end + 2
+    }
+  }
+  if (chunkStart < source.length) out += source.slice(chunkStart)
+  return out
+}
+
+function extractForbiddenMetricKeysFromActivityCallArgs(callArgs: string): string[] {
+  const found: string[] = []
+  const metricsRe = /\bmetrics\s*:\s*\{/g
+  let m: RegExpExecArray | null
+  while ((m = metricsRe.exec(callArgs)) !== null) {
+    const start = m.index + m[0].length
+    let depth = 1
+    let quote = ''
+    let escaped = false
+    let i = start
+    let keyBuf = ''
+    let expectKey = true
+    const flushKey = (raw: string) => {
+      const k = raw.trim().replace(/^['"`]|['"`]$/g, '')
+      if (k !== '' && isForbiddenActivityMetricKey(k) && !found.includes(k)) {
+        found.push(k)
+      }
+    }
+    for (; i < callArgs.length && depth > 0; i++) {
+      const ch = callArgs[i]!
+      if (quote) {
+        if (expectKey && depth === 1) keyBuf += ch
+        if (escaped) { escaped = false } else if (ch === '\\') { escaped = true } else if (ch === quote) { quote = '' }
+        continue
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch
+        if (expectKey && depth === 1) keyBuf += ch
+        continue
+      }
+      if (ch === '{') {
+        depth++
+        expectKey = false
+      } else if (ch === '}') {
+        if (depth === 1 && expectKey && keyBuf.trim() !== '') {
+          flushKey(keyBuf)
+          keyBuf = ''
+        }
+        depth--
+      } else if (depth === 1) {
+        if (ch === ':' && expectKey) {
+          flushKey(keyBuf)
+          keyBuf = ''
+          expectKey = false
+        } else if (ch === ',') {
+          if (expectKey && keyBuf.trim() !== '') flushKey(keyBuf)
+          keyBuf = ''
+          expectKey = true
+        } else if (expectKey) {
+          keyBuf += ch
+        }
+      }
+    }
+  }
+  return found
+}
+
+function extractJSStringLiterals(nonCommentSource: string): Set<string> {
+  const literals = new Set<string>()
+  for (let i = 0; i < nonCommentSource.length; i++) {
+    const q = nonCommentSource[i]!
+    if (q !== '"' && q !== "'" && q !== '`') continue
+    let val = ''
+    let escaped = false
+    let dynamic = false
+    let j = i + 1
+    for (; j < nonCommentSource.length; j++) {
+      const ch = nonCommentSource[j]!
+      if (escaped) {
+        val += ch
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (q === '`' && ch === '$' && nonCommentSource[j + 1] === '{') {
+        dynamic = true
+      }
+      if (ch === q) {
+        if (!dynamic && val !== '') literals.add(val)
+        break
+      }
+      val += ch
+    }
+    i = j
+  }
+  return literals
+}
 const ROOM_TEMPLATE_KEY_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/
 const ROOM_PLACEHOLDER_RE = /\{([^{}]+)\}/g
 const ROOM_STAT_KEY_RE = /^[a-z0-9_]{1,24}$/
@@ -178,6 +351,8 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
         errors.push({ severity: 'error', code: 'manifest_permission_required', path: `manifest.json#permissions[${i}]`, message: 'required 必须为布尔值' })
       } else if (p.scope === 'notification:send' && p.required !== false) {
         errors.push({ severity: 'error', code: 'manifest_permission_required', path: `manifest.json#permissions[${i}]`, message: 'notification:send 权限必须声明为可选 (required: false)，禁止作为安装前置条件' })
+      } else if (p.scope === 'activity:write' && p.required !== false) {
+        errors.push({ severity: 'error', code: 'manifest_permission_required', path: `manifest.json#permissions[${i}]`, message: 'activity:write 权限必须声明为可选 (required: false)，禁止作为安装前置条件' })
       }
       if (validScope) {
         const scope = p.scope as MiniAppPermissionScope
@@ -212,6 +387,135 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
         })
       }
     }
+
+    const hasConversationScope = [...seen].some((s) => CONVERSATION_SCOPES.has(s))
+    if (hasConversationScope) {
+      if (seen.has('conversation:state') && !seen.has('conversation:mount')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_conversation_permission_missing',
+          path: 'manifest.json#permissions',
+          message: '声明 conversation:state 权限时必须同时声明 conversation:mount',
+        })
+      }
+      const forbidden = [...seen].filter((s) => !CONVERSATION_ALLOWED_COEXISTENCE_SCOPES.has(s))
+      if (forbidden.length > 0) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_conversation_personal_data_conflict',
+          path: 'manifest.json#permissions',
+          message: `对话协同小程序（conversation:*）禁止与个人敏感数据、房间、媒体、管线或通知权限共存（冲突权限: ${forbidden.join(', ')}）`,
+        })
+      }
+    }
+  }
+
+  if (obj.conversation === undefined) {
+    if (declaredScopeSet.has('conversation:mount')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_conversation_decl_missing',
+        path: 'manifest.json#conversation',
+        message: '声明 conversation:mount 权限时必须在 manifest.json 配置 conversation 块',
+      })
+    }
+  } else {
+    if (!declaredScopeSet.has('conversation:mount')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_conversation_permission_missing',
+        path: 'manifest.json#conversation',
+        message: 'manifest.json 配置了 conversation 块时必须在 permissions 中声明 conversation:mount',
+      })
+    }
+    const conv = obj.conversation as Record<string, unknown>
+    if (!conv || typeof conv !== 'object' || Array.isArray(conv)) {
+      errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation', message: 'conversation 必须为对象' })
+    } else {
+      if (!Array.isArray(conv.supported_kinds) || conv.supported_kinds.length < 1 || conv.supported_kinds.length > 3) {
+        errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.supported_kinds', message: 'conversation.supported_kinds 必须声明 1..3 种支持的对话类型（direct/group/quick_note）' })
+      } else {
+        const seenKinds = new Set<string>()
+        for (let i = 0; i < conv.supported_kinds.length; i++) {
+          const rawKind = conv.supported_kinds[i]
+          const kind = typeof rawKind === 'string' ? rawKind.trim() : ''
+          if (!CONVERSATION_KINDS.has(kind)) {
+            errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 仅支持 direct / group / quick_note: ${String(rawKind)}` })
+          } else if (seenKinds.has(kind)) {
+            errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 包含重复项: ${kind}` })
+          } else {
+            seenKinds.add(kind)
+          }
+        }
+      }
+      if (conv.default_mount_mode !== undefined) {
+        const mode = typeof conv.default_mount_mode === 'string' ? conv.default_mount_mode.trim() : ''
+        if (!CONVERSATION_MOUNT_MODES.has(mode)) {
+          errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.default_mount_mode', message: 'conversation.default_mount_mode 仅支持 all / selected / none' })
+        }
+      }
+      if (conv.badge_collection !== undefined) {
+        const bc = typeof conv.badge_collection === 'string' ? conv.badge_collection.trim() : ''
+        if (bc !== '' && !COLLECTION_NAME_RE.test(bc)) {
+          errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.badge_collection', message: 'conversation.badge_collection 集合名不合法' })
+        }
+      }
+      if (conv.badge_filter_tag !== undefined) {
+        const bft = typeof conv.badge_filter_tag === 'string' ? conv.badge_filter_tag.trim() : ''
+        if (typeof conv.badge_filter_tag !== 'string' || [...bft].length > 32) {
+          errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.badge_filter_tag', message: 'conversation.badge_filter_tag 必须为 ≤ 32 字字符串' })
+        }
+      }
+      if (conv.collections !== undefined) {
+        if (!conv.collections || typeof conv.collections !== 'object' || Array.isArray(conv.collections)) {
+          errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.collections', message: 'conversation.collections 必须为键值对象' })
+        } else {
+          const entries = Object.entries(conv.collections as Record<string, unknown>)
+          if (entries.length > 16) {
+            errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.collections', message: 'conversation.collections 最多声明 16 个集合' })
+          }
+          for (const [colName, rawCol] of entries) {
+            const colPath = `manifest.json#conversation.collections.${colName}`
+            if (!COLLECTION_NAME_RE.test(colName)) {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: colPath, message: `conversation.collections 集合名不合法: ${colName}` })
+            }
+            if (!rawCol || typeof rawCol !== 'object' || Array.isArray(rawCol)) {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: colPath, message: 'conversation 集合配置必须为对象' })
+              continue
+            }
+            const col = rawCol as Record<string, unknown>
+            if (col.write_policy !== undefined && (typeof col.write_policy !== 'string' || !CONVERSATION_WRITE_POLICIES.has(col.write_policy.trim()))) {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.write_policy`, message: `write_policy 不合法: ${String(col.write_policy)}` })
+            }
+            if (col.delete_policy !== undefined && (typeof col.delete_policy !== 'string' || !CONVERSATION_DELETE_POLICIES.has(col.delete_policy.trim()))) {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.delete_policy`, message: `delete_policy 不合法: ${String(col.delete_policy)}` })
+            }
+            if (col.creator_owned_fields !== undefined) {
+              if (!Array.isArray(col.creator_owned_fields) || col.creator_owned_fields.length > 16) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.creator_owned_fields`, message: 'creator_owned_fields 必须为长度 ≤ 16 的字符串数组' })
+              } else {
+                for (let fIdx = 0; fIdx < col.creator_owned_fields.length; fIdx++) {
+                  const rawField = col.creator_owned_fields[fIdx]
+                  const field = typeof rawField === 'string' ? rawField.trim() : ''
+                  if (!field || field.length > 64) {
+                    errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.creator_owned_fields[${fIdx}]`, message: 'creator_owned_fields 字段名必须为 1..64 字符' })
+                  }
+                }
+              }
+            }
+            if (col.searchable !== undefined && typeof col.searchable !== 'boolean') {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.searchable`, message: 'searchable 必须为布尔值' })
+            }
+            if (col.search_kind !== undefined) {
+              const sk = typeof col.search_kind === 'string' ? col.search_kind.trim() : ''
+              if (sk !== '' && !CONVERSATION_SEARCH_KIND_RE.test(sk)) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.search_kind`, message: `search_kind 不合法: ${String(col.search_kind)}` })
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   if (obj.room !== undefined) {
@@ -240,6 +544,9 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
       }
       if (rm.allow_open_invite !== undefined && typeof rm.allow_open_invite !== 'boolean') {
         errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room.allow_open_invite', message: 'room.allow_open_invite 必须为布尔值' })
+      }
+      if (rm.realtime !== undefined && typeof rm.realtime !== 'boolean') {
+        errors.push({ severity: 'error', code: 'manifest_room_config_invalid', path: 'manifest.json#room.realtime', message: 'room.realtime 必须为布尔值' })
       }
       if (rm.default_seat_labels !== undefined) {
         if (!Array.isArray(rm.default_seat_labels) || rm.default_seat_labels.length > (typeof maxSeats === 'number' ? maxSeats : 12)) {
@@ -473,6 +780,144 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
     const st = obj.storage as Record<string, unknown>
     if (!st || typeof st !== 'object' || typeof st.schema_version !== 'number' || !Number.isInteger(st.schema_version) || st.schema_version < 1) {
       errors.push({ severity: 'error', code: 'manifest_storage_schema', path: 'manifest.json', message: 'storage.schema_version 必须为正整数' })
+    }
+  }
+
+  if (obj.activity_spec !== undefined) {
+    const spec = obj.activity_spec as Record<string, unknown>
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+      errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: 'manifest.json#activity_spec', message: 'activity_spec 必须为对象' })
+    } else {
+      if (spec.spec_version !== 1) {
+        errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: 'manifest.json#activity_spec.spec_version', message: 'activity_spec.spec_version 必须为 1' })
+      }
+      const mode = typeof spec.mode === 'string' ? spec.mode.trim() : ''
+      if (mode !== 'semantic' && mode !== 'lifecycle_only') {
+        errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: 'manifest.json#activity_spec.mode', message: 'activity_spec.mode 仅支持 "semantic" 或 "lifecycle_only"' })
+      }
+      if (mode === 'semantic' && !declaredScopes.has('activity:write')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_activity_spec_permission_missing',
+          path: 'manifest.json#activity_spec',
+          message: 'activity_spec.mode="semantic" 必须在 permissions 中声明可选权限 activity:write (required: false)',
+        })
+      }
+
+      const validateMetricKeyList = (rawKeys: unknown, keyPath: string) => {
+        if (rawKeys === undefined) return
+        if (!Array.isArray(rawKeys) || rawKeys.length > 32) {
+          errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: keyPath, message: '指标键列表必须为长度 ≤ 32 的数组' })
+          return
+        }
+        for (let kIdx = 0; kIdx < rawKeys.length; kIdx++) {
+          const rawKey = rawKeys[kIdx]
+          const key = typeof rawKey === 'string' ? rawKey.trim() : ''
+          if (!ACTIVITY_METRIC_KEY_RE.test(key)) {
+            errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${keyPath}[${kIdx}]`, message: `非法的活动指标键名: ${String(rawKey)}` })
+          } else if (isForbiddenActivityMetricKey(key)) {
+            errors.push({ severity: 'error', code: 'activity_secret_metric_key', path: `${keyPath}[${kIdx}]`, message: `activity_spec 禁止声明敏感指标键: ${key}` })
+          }
+        }
+      }
+
+      const declaredActivityKinds = new Set<string>()
+      const declaredActionKinds = new Set<string>()
+
+      if (spec.activities !== undefined) {
+        if (!Array.isArray(spec.activities) || spec.activities.length > 32) {
+          errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: 'manifest.json#activity_spec.activities', message: 'activity_spec.activities 必须为长度 ≤ 32 的数组' })
+        } else {
+          for (let i = 0; i < spec.activities.length; i++) {
+            const entry = spec.activities[i] as Record<string, unknown> | undefined
+            const entryPath = `manifest.json#activity_spec.activities[${i}]`
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: entryPath, message: 'activities 项必须为对象' })
+              continue
+            }
+            const kind = typeof entry.kind === 'string' ? entry.kind.trim() : ''
+            if (!ACTIVITY_KIND_RE.test(kind)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${entryPath}.kind`, message: `activity kind 格式不合法: ${kind || '(empty)'}` })
+            } else if (declaredActivityKinds.has(kind)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${entryPath}.kind`, message: `重复声明 activity kind: ${kind}` })
+            } else {
+              declaredActivityKinds.add(kind)
+            }
+            const label = typeof entry.label === 'string' ? entry.label.trim() : ''
+            const labelLen = [...label].length
+            if (labelLen < 1 || labelLen > 40 || /[<>]/.test(label) || /https?:\/\//i.test(label)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${entryPath}.label`, message: 'activity label 必须为 1..40 字且不含 HTML 或外链' })
+            }
+            validateMetricKeyList(entry.metrics, `${entryPath}.metrics`)
+            validateMetricKeyList(entry.metric_keys, `${entryPath}.metric_keys`)
+          }
+        }
+      }
+
+      if (spec.actions !== undefined) {
+        if (!Array.isArray(spec.actions) || spec.actions.length > 64) {
+          errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: 'manifest.json#activity_spec.actions', message: 'activity_spec.actions 必须为长度 ≤ 64 的数组' })
+        } else {
+          for (let i = 0; i < spec.actions.length; i++) {
+            const entry = spec.actions[i] as Record<string, unknown> | undefined
+            const entryPath = `manifest.json#activity_spec.actions[${i}]`
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: entryPath, message: 'actions 项必须为对象' })
+              continue
+            }
+            const kind = typeof entry.kind === 'string' ? entry.kind.trim() : ''
+            if (!ACTIVITY_KIND_RE.test(kind)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${entryPath}.kind`, message: `action kind 格式不合法: ${kind || '(empty)'}` })
+            } else if (declaredActionKinds.has(kind)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${entryPath}.kind`, message: `重复声明 action kind: ${kind}` })
+            } else {
+              declaredActionKinds.add(kind)
+            }
+            const label = typeof entry.label === 'string' ? entry.label.trim() : ''
+            const labelLen = [...label].length
+            if (labelLen < 1 || labelLen > 40 || /[<>]/.test(label) || /https?:\/\//i.test(label)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${entryPath}.label`, message: 'action label 必须为 1..40 字且不含 HTML 或外链' })
+            }
+            if (entry.activity_kind !== undefined) {
+              const parentKind = typeof entry.activity_kind === 'string' ? entry.activity_kind.trim() : ''
+              if (!ACTIVITY_KIND_RE.test(parentKind)) {
+                errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${entryPath}.activity_kind`, message: `action activity_kind 格式不合法: ${String(entry.activity_kind)}` })
+              } else if (declaredActivityKinds.size > 0 && !declaredActivityKinds.has(parentKind)) {
+                errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${entryPath}.activity_kind`, message: `action activity_kind 引用了未声明的 activity: ${parentKind}` })
+              }
+            }
+            validateMetricKeyList(entry.metrics, `${entryPath}.metrics`)
+            validateMetricKeyList(entry.metric_keys, `${entryPath}.metric_keys`)
+          }
+        }
+      }
+
+      if (mode === 'semantic' && declaredActivityKinds.size === 0 && declaredActionKinds.size === 0) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_activity_spec_invalid',
+          path: 'manifest.json#activity_spec',
+          message: 'activity_spec.mode="semantic" 至少需声明 1 个 activities 或 actions 语义类型',
+        })
+      }
+
+      if (spec.metric_agg !== undefined) {
+        if (!spec.metric_agg || typeof spec.metric_agg !== 'object' || Array.isArray(spec.metric_agg)) {
+          errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: 'manifest.json#activity_spec.metric_agg', message: 'activity_spec.metric_agg 必须为键值对象' })
+        } else {
+          for (const [rawKey, rawAgg] of Object.entries(spec.metric_agg as Record<string, unknown>)) {
+            const key = rawKey.trim()
+            if (!ACTIVITY_METRIC_KEY_RE.test(key)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `manifest.json#activity_spec.metric_agg.${rawKey}`, message: `metric_agg 键名不合法: ${rawKey}` })
+            } else if (isForbiddenActivityMetricKey(key)) {
+              errors.push({ severity: 'error', code: 'activity_secret_metric_key', path: `manifest.json#activity_spec.metric_agg.${rawKey}`, message: `activity_spec.metric_agg 禁止声明敏感指标键: ${key}` })
+            }
+            if (typeof rawAgg !== 'string' || !ACTIVITY_METRIC_AGG_MODES.has(rawAgg)) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `manifest.json#activity_spec.metric_agg.${rawKey}`, message: `metric_agg 聚合模式不合法: ${String(rawAgg)}` })
+            }
+          }
+        }
+      }
     }
   }
 
@@ -714,15 +1159,27 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:query|batchGet|search)\b|['"]mp\.data\.quickNote\.(?:query|batchGet|search)['"]`, 'g'), 'quick_note:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})quickNote(?:${dot})(?:create|update|move)\b|['"]mp\.data\.quickNote\.(?:create|update|move)['"]`, 'g'), 'quick_note:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})person(?:${dot})resolve\b|['"]mp\.data\.person\.resolve['"]`, 'g'), 'person:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:catalog(?:${dot})list|stream(?:${dot})query|detail(?:${dot})get)\b|['"]mp\.data\.event\.(?:catalog\.list|stream\.query|detail\.get)['"]`, 'g'), 'event:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:note(?:${dot})create|record(?:${dot})feedback|subscription(?:${dot})set|rule(?:${dot})(?:draft|confirm|update|delete))\b|['"]mp\.data\.event\.(?:note\.create|record\.feedback|subscription\.set|rule\.(?:draft|confirm|update|delete))['"]`, 'g'), 'event:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:settings(?:${dot})(?:getSourceScope|setSourceScope)|model(?:${dot})(?:list|mutate)|process(?:${dot})(?:trigger|recalibrate))\b|['"]mp\.data\.event\.(?:settings\.(?:getSourceScope|setSourceScope)|model\.(?:list|mutate)|process\.(?:trigger|recalibrate))['"]`, 'g'), 'event:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],
-    [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|inviteToChat|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock))\b|['"]mp\.room\.(?:getContext|inviteToChat|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|updateStatus|emitMilestone|host\.(?:kick|lock))['"]`, 'g'), 'room:session'],
+    [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock)|hostKick|hostLock|realtime(?:${dot})(?:connect|send|disconnect|getStatus))\b|['"]mp\.room\.(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host\.(?:kick|lock)|hostKick|hostLock|realtime\.(?:connect|send|disconnect|getStatus))['"]`, 'g'), 'room:session'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})state(?:${dot})(?:upsert|delete|query|sync)\b|['"]mp\.room\.state\.(?:upsert|delete|query|sync)['"]`, 'g'), 'room:state'],
+    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:getContext|getMountSettings|openMountPicker|listSpaces)\b|['"]mp\.conversation\.(?:getContext|getMountSettings|openMountPicker|listSpaces)['"]`, 'g'), 'conversation:mount'],
+    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync)\b|['"]mp\.conversation\.collection\.(?:upsert|delete|query|sync|resync)['"]`, 'g'), 'conversation:state'],
     [new RegExp(String.raw`\bmp(?:${dot})notification(?:${dot})(?:send|requestPermission|history|schedule)\b|['"]mp\.notification\.(?:send|requestPermission|history|schedule(?:\.(?:upsert|list|delete))?)['"]`, 'g'), 'notification:send'],
   ]
   for (const [re, scope] of rules) {
     if (re.test(source)) scopes.add(scope)
+  }
+
+  // Only detect activity:write from non-comment mp.activity.{begin,emit,end} calls (capabilities() is permission-free).
+  const nonCommentSource = stripJSComments(source)
+  const activityWriteRe = new RegExp(String.raw`\bmp(?:${dot})activity(?:${dot})(?:begin|emit|end)\b|['"]mp\.activity\.(?:begin|emit|end)['"]`, 'g')
+  if (activityWriteRe.test(nonCommentSource)) {
+    scopes.add('activity:write')
   }
 
   // Match server extractMiniAppBridgePermissions: inspect mp.ai.complete(...) calls to distinguish
@@ -781,7 +1238,7 @@ function findViewportMetaTag(html: string): string | null {
   return null
 }
 
-function stripHTMLComments(html: string): string {
+export function stripHTMLComments(html: string): string {
   let out = ''
   let pos = 0
   while (pos < html.length) {
@@ -798,7 +1255,7 @@ function stripHTMLComments(html: string): string {
   return out
 }
 
-function stripCSSComments(css: string): string {
+export function stripCSSComments(css: string): string {
   let out = ''
   let chunkStart = 0
   let quote = ''
@@ -887,16 +1344,21 @@ function extractSubjectCompoundSelector(selector: string): string {
   return trimmed.slice(lastSplit + 1).trim()
 }
 
+const HARDCODED_BW_COLOR_RE = /^(?:#(?:fff|ffffff|000|000000)|white|black|rgb\(\s*(?:255\s*,\s*255\s*,\s*255|0\s*,\s*0\s*,\s*0)\s*\))(?:\s*!important)?$/i
+
 function scanCSSMobileUXWarnings(
   css: string,
-  options: { allowZoom: boolean; horizontalScroll: boolean },
-): { smallInputFont: boolean; fixedWideBody: boolean } {
-  if (options.allowZoom && options.horizontalScroll) {
-    return { smallInputFont: false, fixedWideBody: false }
-  }
+  options: { allowZoom: boolean; horizontalScroll: boolean; checkThemeColors?: boolean },
+): { smallInputFont: boolean; fixedWideBody: boolean; hardcodedThemeColors: boolean; usesArkmeThemeToken: boolean } {
   const clean = stripCSSComments(css)
+  const usesArkmeThemeToken = /--arkme-[a-z0-9-]+/i.test(clean)
+  const checkThemeColors = options.checkThemeColors !== false && !usesArkmeThemeToken
+  if (options.allowZoom && options.horizontalScroll && !checkThemeColors) {
+    return { smallInputFont: false, fixedWideBody: false, hardcodedThemeColors: false, usesArkmeThemeToken }
+  }
   let smallInputFont = false
   let fixedWideBody = false
+  let hardcodedThemeColors = false
 
   type Frame =
     | { kind: 'at'; skip: boolean }
@@ -916,8 +1378,10 @@ function scanCSSMobileUXWarnings(
       if (!options.allowZoom && !smallInputFont && /^(?:input|textarea|select)(?:$|[.#:\[])/i.test(subject)) {
         targetsInput = true
       }
-      if (!options.horizontalScroll && !fixedWideBody && /^(?:html|body)(?:$|[.#:\[])/i.test(subject)) {
-        targetsRoot = true
+      if ((!options.horizontalScroll && !fixedWideBody) || (checkThemeColors && !hardcodedThemeColors)) {
+        if (/^(?:html|body)(?:$|[.#:\[])/i.test(subject)) {
+          targetsRoot = true
+        }
       }
     }
     if (!targetsInput && !targetsRoot) return
@@ -933,18 +1397,22 @@ function scanCSSMobileUXWarnings(
           const px = Number(m[1])
           if (px > 0 && px < 16) smallInputFont = true
         }
-      } else if (targetsRoot && !fixedWideBody && (prop === 'width' || prop === 'min-width')) {
+      } else if (targetsRoot && !options.horizontalScroll && !fixedWideBody && (prop === 'width' || prop === 'min-width')) {
         const m = /^(\d+(?:\.\d+)?)px(?:\s*!important)?$/i.exec(val)
         if (m) {
           const px = Number(m[1])
           if (px > 430) fixedWideBody = true
+        }
+      } else if (targetsRoot && checkThemeColors && !hardcodedThemeColors && (prop === 'background' || prop === 'background-color' || prop === 'color')) {
+        if (!val.includes('var(') && HARDCODED_BW_COLOR_RE.test(val)) {
+          hardcodedThemeColors = true
         }
       }
     }
   }
 
   for (let i = 0; i < clean.length; i++) {
-    if ((options.allowZoom || smallInputFont) && (options.horizontalScroll || fixedWideBody)) break
+    if ((options.allowZoom || smallInputFont) && (options.horizontalScroll || fixedWideBody) && (!checkThemeColors || hardcodedThemeColors)) break
     const ch = clean[i]!
     if (quote) {
       if (escaped) { escaped = false } else if (ch === '\\') { escaped = true } else if (ch === quote) { quote = '' }
@@ -981,7 +1449,7 @@ function scanCSSMobileUXWarnings(
     }
   }
 
-  return { smallInputFont, fixedWideBody }
+  return { smallInputFont, fixedWideBody, hardcodedThemeColors, usesArkmeThemeToken }
 }
 
 export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes?: number }): MiniAppVerificationReport {
@@ -992,6 +1460,10 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
   const detectedScopes = new Set<MiniAppPermissionScope>()
   const relativeFiles: string[] = []
   const seenLowerPaths = new Set<string>()
+  const nonCommentJsSources: Array<{ path: string; code: string }> = []
+  let hasHtmlCanvas = false
+  let anyCssUsesArkmeToken = false
+  const hardcodedThemeCssFiles: string[] = []
 
   if (options?.archiveBytes !== undefined && options.archiveBytes > ARKME_MINIAPP_LIMITS.maxArchiveBytes) {
     errors.push({
@@ -1092,6 +1564,9 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
         errors.push({ severity: 'error', code: 'miniapp_iframe_forbidden', path: rel, message: 'HTML 禁止 <iframe>（CSP 拦截会导致白屏）' })
       }
       const htmlVisible = stripHTMLComments(html)
+      if (/<\s*canvas\b/i.test(htmlVisible)) {
+        hasHtmlCanvas = true
+      }
       const viewportTag = findViewportMetaTag(htmlVisible)
       if (!viewportTag) {
         warnings.push({ severity: 'warning', code: 'mobile_viewport_missing', path: rel, message: '建议在 <head> 中声明 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"> 以保证手机端满屏与安全区适配' })
@@ -1124,6 +1599,29 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       for (const scope of extractMiniAppScopesFromCode(code)) {
         detectedScopes.add(scope)
       }
+      const strippedCode = stripJSComments(code)
+      nonCommentJsSources.push({ path: rel, code: strippedCode })
+      if (/\b(?:localStorage|sessionStorage)\s*(?:\?\.|\.)\s*setItem\s*\(|\bdocument\s*\.\s*cookie\s*=/.test(strippedCode)) {
+        warnings.push({
+          severity: 'warning',
+          code: 'storage_non_persistent_web_storage',
+          path: rel,
+          message: '检测到 localStorage / sessionStorage / document.cookie 写入；iOS 小程序容器使用非持久化沙箱，关闭后会清空数据，请改用 mp.storage 或 mp.collection',
+        })
+      }
+      const activityCallRe = /\bmp(?:\?\.|\.)activity(?:\?\.|\.)(?:begin|emit|end)(?:\?\.)?\s*\(/g
+      let actMatch: RegExpExecArray | null
+      while ((actMatch = activityCallRe.exec(strippedCode)) !== null) {
+        const args = extractCallArgSlice(strippedCode, actMatch.index + actMatch[0].length)
+        for (const forbiddenKey of extractForbiddenMetricKeysFromActivityCallArgs(args)) {
+          errors.push({
+            severity: 'error',
+            code: 'activity_secret_metric_key',
+            path: rel,
+            message: `mp.activity.* 指标禁止包含敏感键名: ${forbiddenKey}`,
+          })
+        }
+      }
     } else if (ext === 'css') {
       const css = readFileSync(full, 'utf8')
       if (/url\s*\(\s*["']?\s*(?:https?:|\/\/)/i.test(css) || /@import\s+(?:url\s*\()?\s*["']?\s*(?:https?:|\/\/)/i.test(css)) {
@@ -1135,7 +1633,14 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
       const uxHints = scanCSSMobileUXWarnings(css, {
         allowZoom: manifest?.display?.allow_zoom === true,
         horizontalScroll: manifest?.display?.horizontal_scroll === true,
+        checkThemeColors: manifest?.display?.theme !== 'light' && manifest?.display?.theme !== 'dark' && manifest?.display?.ui_kit !== 'arkme-v1',
       })
+      if (uxHints.usesArkmeThemeToken) {
+        anyCssUsesArkmeToken = true
+      }
+      if (uxHints.hardcodedThemeColors) {
+        hardcodedThemeCssFiles.push(rel)
+      }
       if (uxHints.smallInputFont) {
         warnings.push({ severity: 'warning', code: 'mobile_input_font_too_small', path: rel, message: '检测到 input/textarea/select 字号小于 16px，建议 ≥ 16px 以避免 iOS 输入聚焦视觉跳动' })
       }
@@ -1148,8 +1653,45 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
     }
   }
 
-  if (manifest?.display?.pull_to_refresh === true && (manifest.display.immersive || manifest.display.orientation === 'landscape' || manifest.display.horizontal_scroll || manifest.display.disable_bounce)) {
+  if (!anyCssUsesArkmeToken && hardcodedThemeCssFiles.length > 0 && manifest?.display?.theme !== 'light' && manifest?.display?.theme !== 'dark' && manifest?.display?.ui_kit !== 'arkme-v1') {
+    const listedFiles = hardcodedThemeCssFiles.slice(0, 3).join('、')
+    const extraSuffix = hardcodedThemeCssFiles.length > 3 ? ` 等 ${hardcodedThemeCssFiles.length} 个文件` : ''
+    warnings.push({
+      severity: 'warning',
+      code: 'mobile_hardcoded_theme_colors',
+      path: hardcodedThemeCssFiles[0]!,
+      message: `检测到 ${listedFiles}${extraSuffix} 对 html/body 硬编码纯白或纯黑颜色且未使用任何 --arkme-* 主题变量，深色模式下易发生反差错乱（建议使用 var(--arkme-page) / var(--arkme-primary-text)，或显式声明 display.theme）`,
+    })
+  }
+
+  const combinedNonCommentJs = nonCommentJsSources.map((s) => s.code).join('\n')
+  if (hasHtmlCanvas && /\b(?:getContext\s*\(|requestAnimationFrame\s*\()/.test(combinedNonCommentJs) && manifest?.display?.immersive !== true && manifest?.display?.disable_bounce !== true) {
+    warnings.push({
+      severity: 'warning',
+      code: 'mobile_canvas_display_recommended',
+      path: 'manifest.json#display',
+      message: '检测到 Canvas 渲染或游戏循环但未声明 display.immersive / display.disable_bounce，建议显式开启以避免移动端橡皮筋回弹干扰手势操控',
+    })
+  }
+
+  const pullRefreshIgnored = Boolean(manifest?.display?.immersive || manifest?.display?.orientation === 'landscape' || manifest?.display?.horizontal_scroll || manifest?.display?.disable_bounce)
+  if (manifest?.display?.pull_to_refresh === true && pullRefreshIgnored) {
     warnings.push({ severity: 'warning', code: 'mobile_pull_refresh_ignored', path: 'manifest.json#display.pull_to_refresh', message: '沉浸、横屏、横滚或禁回弹页面不会接管下拉刷新手势；请确认该显式配置符合交互预期' })
+  } else if (manifest?.display?.pull_to_refresh === true && nonCommentJsSources.length > 0 && !/\bstopPullRefresh\b/.test(combinedNonCommentJs)) {
+    warnings.push({
+      severity: 'warning',
+      code: 'mobile_pull_refresh_missing_stop',
+      path: 'manifest.json#display.pull_to_refresh',
+      message: '已开启 display.pull_to_refresh，但代码中未检测到 mp.ui.stopPullRefresh() 调用，可能导致下拉刷新指示器长时间转圈直至 30 秒超时',
+    })
+  }
+
+  if (/\bmp(?:\?\.|\.)ui(?:\?\.|\.)setBackButton\b|['"]mp\.ui\.setBackButton['"]/.test(combinedNonCommentJs) && !/['"`]nav\.back['"`]/.test(combinedNonCommentJs)) {
+    warnings.push({
+      severity: 'warning',
+      code: 'mobile_back_button_missing_listener',
+      message: '代码调用了 mp.ui.setBackButton，但未检测到对 nav.back 事件的监听，点击宿主返回键或右滑返回可能无响应',
+    })
   }
 
   // Bidirectional mp.* permission alignment
@@ -1173,6 +1715,36 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
           path: 'manifest.json',
           message: `manifest.json 声明了未使用的权限 ${decl}，建议按最小权限原则移除`,
         })
+      }
+    }
+
+    if (manifest.activity_spec?.mode === 'semantic') {
+      const combinedJs = nonCommentJsSources.map((s) => s.code).join('\n')
+      const hasNonCommentActivityCall = /\bmp(?:\?\.|\.)activity(?:\?\.|\.)(?:begin|emit|end)\b|['"]mp\.activity\.(?:begin|emit|end)['"]/.test(combinedJs)
+      if (!hasNonCommentActivityCall) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_activity_spec_unwired',
+          path: 'manifest.json#activity_spec',
+          message: 'manifest.json 声明了 activity_spec.mode="semantic"，但未在非注释 JS 代码中检测到 mp.activity.{begin,emit,end} 调用',
+        })
+      } else {
+        const declaredKinds = [
+          ...(manifest.activity_spec.activities ?? []).map((a) => a.kind),
+          ...(manifest.activity_spec.actions ?? []).map((a) => a.kind),
+        ]
+        if (declaredKinds.length > 0) {
+          const literals = extractJSStringLiterals(combinedJs)
+          const referencedAnyDeclaredKind = declaredKinds.some((k) => literals.has(k))
+          if (!referencedAnyDeclaredKind) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_activity_spec_kind_unreferenced',
+              path: 'manifest.json#activity_spec',
+              message: `非注释 JS 代码中的 mp.activity.* 调用未引用任何在 activity_spec 中声明的语义类型（${declaredKinds.join(', ')}）`,
+            })
+          }
+        }
       }
     }
   }

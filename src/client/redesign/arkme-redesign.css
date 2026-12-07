@@ -665,22 +665,404 @@ body[data-ds-dark-theme] .arkme-account-info-edit { color: var(--dsw-alias-label
 .arkme-account-logout > button:disabled { cursor: default; opacity: .6; }
 [data-arkme-settings-view="general"] .arkme-redesign-settings-group:last-child { border-bottom: 0; }
 .arkme-about-heading { margin: 0 0 20px; color: inherit; font: inherit; font-size: 18px; font-weight: 600; line-height: 1.5; }
+.arkme-archive-group { display: flex; flex-direction: column; gap: 12px; }
+.arkme-archive-segmented {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-self: flex-start;
+  min-width: 196px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-hover, #f2f3f5);
+  border: 1px solid var(--dsw-alias-border-standard, rgba(0, 0, 0, .05));
+}
+.arkme-archive-segment {
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 18px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #686d78);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background-color .16s ease, color .16s ease, box-shadow .16s ease;
+}
+.arkme-archive-segment:hover:not([aria-selected="true"]) {
+  color: var(--dsw-alias-label-primary, #1f2329);
+}
+.arkme-archive-segment[aria-selected="true"] {
+  background: var(--dsw-alias-bg-base, #fff);
+  color: var(--dsw-alias-label-primary, #1f2329);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, .08), 0 0 0 1px rgba(15, 23, 42, .04);
+}
+.arkme-archive-segment:focus-visible,
+.arkme-archive-icon-btn:focus-visible,
+.arkme-archived-records-back:focus-visible,
+.arkme-archived-record-copy-btn:focus-visible,
+.arkme-archived-record-unarchive-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #4d6bfe);
+  outline-offset: 2px;
+}
 .arkme-archive-list { list-style: none; margin: 0; padding: 0; }
 .arkme-archive-row { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 48px; padding: 8px 0; }
 .arkme-archive-row + .arkme-archive-row::before { content: ""; position: absolute; top: 0; left: 28px; right: 0; height: 1px; background: var(--dsw-alias-border-standard, #ededee); }
 .arkme-archive-topic { display: flex; align-items: center; gap: 10px; flex: 1 1 160px; min-width: 0; padding: 6px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .arkme-archive-topic > svg { flex: none; color: var(--dsw-alias-label-secondary, #858992); }
-.arkme-archive-title-group { display: flex; flex-direction: column; min-width: 0; gap: 4px; }
-.arkme-archive-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arkme-archive-title-group { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 3px; }
+.arkme-archive-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .arkme-archive-inherited { color: var(--dsw-alias-label-secondary, #858992); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .arkme-archive-action { border: 0; border-radius: 6px; padding: 6px 8px; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
 .arkme-archive-action:hover, .arkme-archive-action:focus-visible { background: var(--dsw-alias-bg-hover, #f3f4f7); }
 .arkme-archive-action:disabled, .arkme-archive-topic:disabled { opacity: .5; cursor: default; }
-.arkme-archive-empty { min-height: 220px; display: grid; place-items: center; color: var(--dsw-alias-label-tertiary, #b8bdc6); }
+.arkme-archive-empty { min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 28px 16px; text-align: center; color: var(--dsw-alias-label-tertiary, #b8bdc6); }
+.arkme-archive-empty-title { margin: 4px 0 0; font-size: 14px; font-weight: 500; color: var(--dsw-alias-label-secondary, #686d78); }
+.arkme-archive-empty-hint { margin: 0; max-width: 280px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #8f959e); }
 .arkme-archive-loading { display: flex; justify-content: center; padding: 20px; color: var(--dsw-alias-label-secondary, #858992); }
 .arkme-archive-loading > svg { animation: arkme-archive-spin 1s linear infinite; }
 .arkme-archive-feedback { padding: 12px 0; color: var(--dsw-alias-label-secondary, #858992); font-size: 12px; }
+.arkme-archive-error-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: 8px; background: var(--dsw-alias-bg-hover, #f5f6f8); }
 .arkme-archive-more { display: block; margin: 12px auto 0; }
+.arkme-archive-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #686d78);
+  cursor: pointer;
+}
+.arkme-archive-icon-btn:hover:not(:disabled) { background: var(--dsw-alias-bg-hover, #f3f4f7); color: var(--dsw-alias-label-primary, #1f2329); }
+.arkme-archive-icon-btn:disabled { opacity: .45; cursor: default; }
+
+/* 已归档快记：按主题分组 */
+.arkme-archived-topic-group-row { padding: 4px 0; }
+.arkme-archived-topic-group-row + .arkme-archived-topic-group-row::before { left: 46px; }
+.arkme-archived-topic-group-btn {
+  padding: 8px 10px;
+  border-radius: 10px;
+  gap: 12px;
+  transition: background-color .14s ease;
+}
+.arkme-archived-topic-group-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-hover, #f3f4f7);
+}
+.arkme-archived-topic-icon {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-hover, #f2f3f5);
+  color: var(--dsw-alias-label-secondary, #646a73);
+}
+.arkme-archived-topic-icon.is-locked {
+  color: var(--dsw-alias-label-tertiary, #8f959e);
+}
+.arkme-archived-topic-chevron {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary, #9ea4ae);
+}
+
+/* 已归档快记：单主题快记列表与卡片 */
+.arkme-archived-records-drawer-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.arkme-archived-records-embedded {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.arkme-archived-records-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+.arkme-archived-records-scroll.is-drawer {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 16px 20px;
+}
+.arkme-archived-records-subheader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 8px;
+  border-bottom: 1px solid var(--dsw-alias-border-standard, #ededee);
+}
+.arkme-archived-records-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 4px 8px 4px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #646a73);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.arkme-archived-records-back:hover {
+  background: var(--dsw-alias-bg-hover, #f3f4f7);
+  color: var(--dsw-alias-label-primary, #1f2329);
+}
+.arkme-archived-records-subtitle {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #686d78);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arkme-archived-records-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.arkme-archived-record-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-standard, #e8eaed);
+  background: var(--dsw-alias-bg-base, #fff);
+  transition: border-color .15s ease, box-shadow .15s ease;
+  overflow: hidden;
+}
+.arkme-archived-record-card:hover {
+  border-color: var(--dsw-alias-border-l2, #d4d8df);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, .05);
+}
+.arkme-archived-record-body {
+  padding: 12px 14px 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-primary, #1f2329);
+}
+.arkme-archived-record-content {
+  position: relative;
+  min-width: 0;
+}
+.arkme-archived-record-mark-paint-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.arkme-archived-record-mark-paint {
+  position: absolute;
+  border-radius: 2px;
+  background-color: rgba(233, 180, 47, .24);
+}
+.arkme-archived-records-drawer:focus {
+  outline: none;
+}
+.arkme-archived-record-annotations {
+  margin-top: 8px;
+}
+.arkme-archived-record-card button.arkme-archived-record-annotations-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid rgba(233, 180, 47, .36);
+  border-radius: 999px;
+  background: rgba(233, 180, 47, .11);
+  color: var(--dsw-alias-label-secondary, #5c626d);
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  cursor: pointer;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+}
+.arkme-archived-record-card button.arkme-archived-record-annotations-toggle:hover {
+  background: rgba(233, 180, 47, .19);
+  border-color: rgba(233, 180, 47, .52);
+  color: var(--dsw-alias-label-primary, #1f2329);
+}
+.arkme-archived-record-card button.arkme-archived-record-annotations-toggle:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #4d6bfe);
+  outline-offset: 2px;
+}
+.arkme-archived-record-annotations-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arkme-archived-record-annotations-caret {
+  flex: none;
+  transition: transform .15s ease;
+}
+.arkme-archived-record-annotations-caret.is-open {
+  transform: rotate(180deg);
+}
+.arkme-archived-record-annotations-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.arkme-archived-record-annotation-item {
+  padding: 6px 10px;
+  border-left: 2.5px solid rgba(233, 180, 47, .75);
+  border-radius: 0 7px 7px 0;
+  background: var(--dsw-alias-bg-secondary, rgba(233, 180, 47, .06));
+}
+.arkme-archived-record-annotation-quote {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-primary, #1f2329);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.arkme-archived-record-annotation-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--dsw-alias-label-tertiary, #8f959e);
+}
+.arkme-archived-record-reactions {
+  margin-top: 2px;
+}
+.arkme-archived-record-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 8px 14px;
+  border-top: 1px solid var(--dsw-alias-border-standard, rgba(0, 0, 0, .05));
+  background: var(--dsw-alias-bg-secondary, rgba(0, 0, 0, .015));
+}
+.arkme-archived-record-meta {
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary, #8f959e);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arkme-archived-record-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.arkme-archived-record-card button.arkme-archived-record-copy-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #686d78);
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+.arkme-archived-record-card button.arkme-archived-record-copy-btn:hover {
+  background: var(--dsw-alias-bg-hover, rgba(0, 0, 0, .06));
+  color: var(--dsw-alias-label-primary, #1f2329);
+}
+.arkme-archived-record-card button.arkme-archived-record-unarchive-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .10));
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-base, #fff);
+  color: var(--dsw-alias-label-primary, #2b2f36);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background-color .14s ease, border-color .14s ease;
+}
+.arkme-archived-record-card button.arkme-archived-record-unarchive-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-hover, #f3f4f7);
+  border-color: var(--dsw-alias-border-l3, rgba(0, 0, 0, .18));
+}
+.arkme-archived-record-card button.arkme-archived-record-unarchive-btn:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+body[data-ds-dark-theme] .arkme-archive-segmented {
+  background: rgba(255, 255, 255, .07);
+  border-color: rgba(255, 255, 255, .06);
+}
+body[data-ds-dark-theme] .arkme-archive-segment[aria-selected="true"] {
+  background: rgba(255, 255, 255, .14);
+  color: var(--dsw-alias-label-primary, #f3f4f6);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .35);
+}
+body[data-ds-dark-theme] .arkme-archived-topic-icon {
+  background: rgba(255, 255, 255, .08);
+}
+body[data-ds-dark-theme] .arkme-archived-record-card {
+  background: rgba(255, 255, 255, .03);
+  border-color: rgba(255, 255, 255, .09);
+}
+body[data-ds-dark-theme] .arkme-archived-record-card:hover {
+  border-color: rgba(255, 255, 255, .18);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .28);
+}
+body[data-ds-dark-theme] .arkme-archived-record-footer {
+  background: rgba(255, 255, 255, .025);
+  border-top-color: rgba(255, 255, 255, .07);
+}
+body[data-ds-dark-theme] .arkme-archived-record-card button.arkme-archived-record-unarchive-btn {
+  background: rgba(255, 255, 255, .06);
+  border-color: rgba(255, 255, 255, .14);
+  color: var(--dsw-alias-label-primary, #e5e7eb);
+}
+body[data-ds-dark-theme] .arkme-archived-record-mark-paint {
+  background-color: rgba(244, 194, 67, .26);
+}
+body[data-ds-dark-theme] .arkme-archived-record-card button.arkme-archived-record-annotations-toggle {
+  background: rgba(244, 194, 67, .13);
+  border-color: rgba(244, 194, 67, .32);
+  color: var(--dsw-alias-label-secondary, #c6cbd3);
+}
+body[data-ds-dark-theme] .arkme-archived-record-card button.arkme-archived-record-annotations-toggle:hover {
+  background: rgba(244, 194, 67, .22);
+  border-color: rgba(244, 194, 67, .48);
+  color: var(--dsw-alias-label-primary, #f3f4f6);
+}
+body[data-ds-dark-theme] .arkme-archived-record-annotation-item {
+  background: rgba(244, 194, 67, .08);
+  border-left-color: rgba(244, 194, 67, .78);
+}
+body[data-ds-dark-theme] .arkme-archived-record-card button.arkme-archived-record-unarchive-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, .13);
+}
+
 @keyframes arkme-archive-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .arkme-archive-loading > svg { animation: none; } }
 .arkme-account-feedback {

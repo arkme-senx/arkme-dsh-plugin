@@ -287,7 +287,7 @@ export const mobileEnglish: Record<string, string> = {
   "阿森": "Arko",
   "麦克风": "Microphone",
   "移动网络": "Mobile network",
-  "仅支持1970年至今的日期": "Only supports dates from 1970 to present",
+  "仅支持1970年及以后的日期": "Only supports dates from 1970 onwards",
   "未开启": "Not enabled",
   "等待中": "Waiting",
   "待导入": "Pending Import",

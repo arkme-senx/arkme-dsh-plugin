@@ -41,7 +41,7 @@ export class DshRemoteRuntimeStore {
   private state: PersistedRuntimeState | undefined
   private queue: Promise<void> = Promise.resolve()
 
-  constructor(directory: string) {
+  constructor(directory: string, private readonly readOnly = false) {
     this.path = join(directory, 'dsh-remote', 'runtime-state.json')
   }
 
@@ -255,7 +255,7 @@ export class DshRemoteRuntimeStore {
         }
       }
       this.state = { schemaVersion: 2, accounts }
-      if (raw.schemaVersion !== 2) await this.persist(this.state)
+      if (raw.schemaVersion !== 2 && !this.readOnly) await this.persist(this.state)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw new DshRemoteError('REMOTE_STORAGE_FAILED', '远控 Runtime 状态已损坏', false, {}, { cause: error })
@@ -267,6 +267,7 @@ export class DshRemoteRuntimeStore {
   }
 
   private async persist(state: PersistedRuntimeState): Promise<void> {
+    if (this.readOnly) throw new DshRemoteError('REMOTE_STORAGE_FAILED', '历史 DSH 实例只读')
     const directory = dirname(this.path)
     await mkdir(directory, { recursive: true, mode: 0o700 })
     await securePrivateDirectory(directory)

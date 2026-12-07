@@ -1,11 +1,11 @@
 import type { ChatSyncProjection } from '../chat-message-sync.js'
-import { retainNewerArkmeChatActivity } from '../chat-activity-preview.js'
+import { retainNewerArkmeChatActivity, stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { mergeBotDirectorySnapshots } from '../bot-chat-directory-projection.js'
 import { projectArkmeConversationAttention } from '../conversation-attention.js'
 import type { ArkmeChatPinProjection, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { reconcileArkmeProviderInstance } from './provider-instance-runtime.js'
-import { retainNewerArkmeChatPolicy } from '../chat-policy-projection.js'
+import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import { arkmeBadgeUnreadCount, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { ArkmeClientError, callArkme } from './api.js'
 import { arkmeChatSourceIdentityKey, arkmeSourceIdentityKey } from './source-identity.js'
@@ -203,10 +203,29 @@ function mergeSourceProjection(
   // sessions-delta is additive: omitted peer identity and avatar metadata are
   // removed only by a complete directory baseline, which bypasses this merge.
   const sourceWithMetadata = retainRealtimeSourceMetadata(existing, source)
-  const merged = existing !== undefined && sourceSequence < existingSequence
+  const stale = existing !== undefined && sourceSequence < existingSequence
+  const authoritativePreviewReplacement = !stale
+    && source.privacyLocked !== true
+    && source.previewClearedUnverified !== true
+    && source.authoritativePreviewRevision !== undefined
+    && source.authoritativePreviewRevision > (existing?.authoritativePreviewRevision ?? 0)
+  const maxAuthoritativePreviewRevision = Math.max(
+    existing?.authoritativePreviewRevision ?? 0,
+    source.authoritativePreviewRevision ?? 0,
+  )
+  let merged: ArkmeSourceItem = stale
     ? (() => {
-        const latestPreview = existing.latestPreview ?? sourceWithMetadata.latestPreview
-        return {
+        if (existing.previewClearedUnverified === true) {
+          return stripUnverifiedClearedChatPreview({
+            ...sourceWithMetadata,
+            activeAtMillis: existing.activeAtMillis,
+            unreadCount: existing.unreadCount,
+            ...(existing.hasUnreadMention === undefined ? {} : { hasUnreadMention: existing.hasUnreadMention }),
+            ...(existing.latestSequence === undefined ? {} : { latestSequence: existing.latestSequence }),
+          })
+        }
+        const latestPreview = existing.latestPreview ?? (existing.latestPreviewState === 'confirmed_empty' ? undefined : sourceWithMetadata.latestPreview)
+        const next: ArkmeSourceItem = {
           ...sourceWithMetadata,
           ...(latestPreview === undefined ? {} : { latestPreview }),
           activeAtMillis: existing.activeAtMillis,
@@ -214,24 +233,126 @@ function mergeSourceProjection(
           ...(existing.hasUnreadMention === undefined ? {} : { hasUnreadMention: existing.hasUnreadMention }),
           ...(existing.latestSequence === undefined ? {} : { latestSequence: existing.latestSequence }),
         }
+        delete next.previewClearedUnverified
+        if (latestPreview === undefined) delete next.latestPreview
+        for (const field of [
+          'latestPreviewState',
+          'latestPreviewUnavailable',
+          'latestActivityAtMillis',
+          'latestActivityKind',
+          'latestPreviewUpdatedAtMillis',
+          'worldSubscriptionAlertAtMillis',
+          'worldSubscriptionAlertUnreadCount',
+        ] as const) {
+          if (existing[field] !== undefined) Object.assign(next, { [field]: existing[field] })
+          else delete next[field]
+        }
+        return next
       })()
     : {
         ...(() => {
           const hasUnreadMention = mergeUnreadMention(existing, source)
+          const worldAlertRevoked = existing?.worldSubscriptionAlertAtMillis !== undefined
+            && source.worldSubscriptionAlertAtMillis === undefined
+            && (source.latestPreviewState !== undefined || source.latestPreviewUpdatedAtMillis !== undefined || source.previewClearedUnverified === true)
+          const confirmedEmpty = source.latestPreviewState === 'confirmed_empty'
+          const activeAtMillis = confirmedEmpty || worldAlertRevoked || authoritativePreviewReplacement
+            ? source.activeAtMillis
+            : Math.max(existing?.activeAtMillis ?? 0, source.activeAtMillis)
           return {
             ...sourceWithMetadata,
-            activeAtMillis: Math.max(existing?.activeAtMillis ?? 0, source.activeAtMillis),
+            activeAtMillis,
             ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
           }
         })(),
       }
+  if (!stale) {
+    const incomingCarriesVerifiedPreview = source.previewClearedUnverified !== true && (
+      source.privacyLocked === true
+      || source.latestPreviewState !== undefined
+      || authoritativePreviewReplacement
+      || source.latestPreviewUpdatedAtMillis !== undefined
+      || (
+        existing !== undefined
+        && sourceSequence > existingSequence
+        && (
+          (source.latestPreview !== undefined && source.latestPreview !== '')
+          || source.latestActivityAtMillis !== undefined
+          || source.worldSubscriptionAlertAtMillis !== undefined
+        )
+      )
+    )
+    const confirmedEmptyCarriedOverByNewMessage = existing !== undefined
+      && source.previewClearedUnverified !== true
+      && source.latestPreviewState === 'confirmed_empty'
+      && sourceSequence > existingSequence
+      && source.latestPreview !== undefined
+      && source.latestPreview !== ''
+      && source.latestActivityKind === undefined
+      && source.worldSubscriptionAlertAtMillis === undefined
+    if (source.previewClearedUnverified === true) {
+      merged = stripUnverifiedClearedChatPreview(merged)
+    } else if (existing?.previewClearedUnverified === true && !incomingCarriesVerifiedPreview) {
+      merged = stripUnverifiedClearedChatPreview({ ...merged, activeAtMillis: existing.activeAtMillis })
+    } else if (authoritativePreviewReplacement) {
+      delete merged.previewClearedUnverified
+      if (source.latestPreview === undefined || source.latestPreview === '') delete merged.latestPreview
+      else merged.latestPreview = source.latestPreview
+      if (source.latestPreviewState === 'confirmed_empty') {
+        merged.latestPreviewUnavailable = false
+      }
+    } else if (source.latestPreviewState === 'confirmed_empty' && !confirmedEmptyCarriedOverByNewMessage) {
+      delete merged.previewClearedUnverified
+      if (source.latestPreview === undefined || source.latestPreview === '') delete merged.latestPreview
+      else merged.latestPreview = source.latestPreview
+      if (source.latestActivityAtMillis === undefined) {
+        delete merged.latestActivityAtMillis
+        delete merged.latestActivityKind
+      } else {
+        merged.latestActivityAtMillis = source.latestActivityAtMillis
+        if (source.latestActivityKind === undefined) delete merged.latestActivityKind
+        else merged.latestActivityKind = source.latestActivityKind
+      }
+      if (source.worldSubscriptionAlertAtMillis === undefined) {
+        delete merged.worldSubscriptionAlertAtMillis
+        delete merged.worldSubscriptionAlertUnreadCount
+      } else {
+        merged.worldSubscriptionAlertAtMillis = source.worldSubscriptionAlertAtMillis
+        if (source.worldSubscriptionAlertUnreadCount === undefined) delete merged.worldSubscriptionAlertUnreadCount
+        else merged.worldSubscriptionAlertUnreadCount = source.worldSubscriptionAlertUnreadCount
+      }
+      merged.latestPreviewUnavailable = false
+      merged.latestPreviewState = 'confirmed_empty'
+    } else if (source.privacyLocked !== true && source.latestPreview !== undefined && source.latestPreview !== '') {
+      delete merged.previewClearedUnverified
+      const hasMessagePreview = source.latestActivityKind === 'record'
+        || (existing !== undefined && sourceSequence > existingSequence)
+        || (source.latestActivityKind === undefined && source.worldSubscriptionAlertAtMillis === undefined)
+      if (confirmedEmptyCarriedOverByNewMessage
+        || source.latestPreviewState === 'has_preview'
+        || (hasMessagePreview && (
+          source.latestPreviewState === 'scan_exhausted'
+          || (source.latestPreviewState === undefined && (existing?.latestPreviewState === 'confirmed_empty' || existing?.latestPreviewState === 'scan_exhausted'))
+        ))) {
+        merged.latestPreviewState = 'has_preview'
+        merged.latestPreviewUnavailable = false
+      }
+    } else if (incomingCarriesVerifiedPreview) {
+      delete merged.previewClearedUnverified
+    }
+  }
+  if (maxAuthoritativePreviewRevision > 0) merged.authoritativePreviewRevision = maxAuthoritativePreviewRevision
   if (existing && sourceSequence <= existingSequence && (source.readSequence ?? -1) < (existing.readSequence ?? -1)) {
     if (existing.readSequence !== undefined) merged.readSequence = existing.readSequence
     merged.unreadCount = existing.unreadCount
     if (existing.hasUnreadMention === undefined) delete merged.hasUnreadMention
     else merged.hasUnreadMention = existing.hasUnreadMention
   }
-  return applyReadWatermark(projectSourceAttention(retainNewerArkmeChatActivity(existing, retainNewerArkmeChatPolicy(existing, merged))), watermarks, indexes, sourceKey)
+  const policyProjected = retainNewerArkmeChatPolicy(existing, merged)
+  const activityProjected = authoritativePreviewReplacement
+    ? (policyProjected.privacyLocked === true ? stripPrivacyLockedChatPreview(policyProjected) : policyProjected)
+    : retainNewerArkmeChatActivity(existing, policyProjected)
+  return applyReadWatermark(projectSourceAttention(activityProjected), watermarks, indexes, sourceKey)
 }
 
 function sourceUpdate(update: ArkmeSourceItem | ArkmeChatDirectorySourceUpdate): ArkmeChatDirectorySourceUpdate {
@@ -268,9 +389,14 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   avatarRef: true,
   latestPreview: true,
   latestPreviewUnavailable: true,
+  latestPreviewState: true,
+  previewClearedUnverified: true,
+  authoritativePreviewRevision: true,
   latestActivityAtMillis: true,
   latestActivityKind: true,
   latestPreviewUpdatedAtMillis: true,
+  worldSubscriptionAlertAtMillis: true,
+  worldSubscriptionAlertUnreadCount: true,
   activeAtMillis: true,
   unreadCount: true,
   badgeUnreadCount: true,
@@ -278,6 +404,7 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   hasUnreadMention: true,
   isMuted: true,
   isPinned: true,
+  privacyLocked: true,
   chatPolicyUpdatedAtMillis: true,
   chatNotificationPolicyUpdatedAtMillis: true,
   latestSequence: true,
@@ -699,9 +826,15 @@ export class ArkmeChatDirectoryStore {
       const pin = byKey.get(source.sourceKey)
       if (pin === undefined) return source
       const projected = retainNewerArkmeChatPolicy(source, {
-        ...source, isPinned: pin.pinned, chatPolicyUpdatedAtMillis: pin.policyUpdatedAtMillis,
+        ...source,
+        isPinned: pin.pinned,
+        ...(pin.privacyLocked === undefined ? {} : { privacyLocked: pin.privacyLocked }),
+        chatPolicyUpdatedAtMillis: pin.policyUpdatedAtMillis,
       })
-      if (source.isPinned === projected.isPinned && source.chatPolicyUpdatedAtMillis === projected.chatPolicyUpdatedAtMillis) return source
+      if (source.isPinned === projected.isPinned
+        && source.privacyLocked === projected.privacyLocked
+        && source.latestPreview === projected.latestPreview
+        && source.chatPolicyUpdatedAtMillis === projected.chatPolicyUpdatedAtMillis) return source
       changed = true
       return projected
     })

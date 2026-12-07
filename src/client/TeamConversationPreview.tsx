@@ -15,6 +15,7 @@ import { tr } from './locale.js'
 import { suspendArkmeVisibleReadIntent } from './read-intent-visibility.js'
 import { groupTeamConversations, readTeamDirectory, refreshTeamDirectory, subscribeTeamDirectory } from './team-conversation-directory.js'
 import { openTeamMessages, revokeTeamConversationRead, subscribeTeamMessageChanges } from './team-messaging-events.js'
+import { formatTeamConversationPreview } from '../message-preview.js'
 import { mergeTeamMessages,withoutTeamConversationMaterial } from '../team-message-projection.js'
 import {invalidateTeamMessageRead,isTeamAccessDenied,teamChangeAffectsConversationPreview,teamChangeAffectsSource,teamChangeInConversation} from './team-source-read.js'
 import { teamDirectoryPreferences, type TeamEntryTarget } from './team-directory-preferences.js'
@@ -75,7 +76,7 @@ export function TeamConversationPreview({ accountKey, target, onClose }: { accou
           {group&&group.conversations.length===0&&group.groupCount>0&&<p style={{fontSize:13,color:arkmeTheme.secondary}}>{group.preview||tr('团队群聊')}</p>}
           {group?.conversations.map(c => <button key={c.key} style={{ ...button, width: '100%', textAlign: 'left', padding: '12px 0', borderBottom: `1px solid ${arkmeTheme.borderSoft}`, color: arkmeTheme.text }} onClick={() => setChosen(c)}>
             <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 14 }}><span style={{ minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>{c.visitor?.nickname ?? '用户'}</span><TeamVisitorMembership conversation={c} />{c.unread > 0 && <span style={{ marginLeft: 'auto', flexShrink: 0, color: arkmeTheme.accent }}>{c.unread} 条未读</span>}</span>
-            <span style={{ display: 'block', marginTop: 5, fontSize: 12, color: arkmeTheme.secondary, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{c.preview?.status === 'available' ? c.preview.text || (c.preview.hasMedia ? '[附件]' : '[消息]') : c.preview?.status === 'revalidating' ? tr('正在确认…') : '内容暂不可用'}</span>
+            <span style={{ display: 'block', marginTop: 5, fontSize: 12, color: arkmeTheme.secondary, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{(() => { const resolved = formatTeamConversationPreview(c); return resolved.text ? tr(resolved.text) : (c.preview?.status === 'available' ? tr('[消息]') : '') })()}</span>
           </button>)}
           {directory.error && <p role="alert">{directory.error}</p>}
           {(directory.hasMore || directory.error) && <button style={button} disabled={directory.loading} onClick={() => { void refreshTeamDirectory(accountKey, !directory.error) }}>{directory.loading ? '正在加载…' : directory.error ? '重试' : '加载更多对话'}</button>}

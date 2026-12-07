@@ -1637,6 +1637,7 @@ export interface ArkmeProviderCapabilities {
  modelHubV1?:boolean
  externalAiGrantsV1?: true
  aiPointsStatisticsV1?:boolean
+ jiwoBeansV1?: true
 
     authStatus: true
     realtimeDictationV1?: true
@@ -2010,11 +2011,20 @@ export interface ArkmeSourceItem {
   groupAvatar?: ArkmeGroupAvatarPresentation
   latestPreview?: string
   latestPreviewUnavailable?: boolean
+  /** Authoritative 3-state preview completeness contract from Chat/Team list/detail. */
+  latestPreviewState?: 'has_preview' | 'confirmed_empty' | 'scan_exhausted'
+  /** Authoritative Host clear when a drifted chat's preview could not be re-verified; distinct from confirmed_empty. */
+  previewClearedUnverified?: true
+  /** Monotonic Host-owned revision for an authoritative /chats/detail snapshot without concurrent live mutation (non-forged, never Date.now()). */
+  authoritativePreviewRevision?: number
   /** Server-selected activity freshness, independent of the message/read sequence. No participant IDs. */
   latestActivityAtMillis?: number
-  latestActivityKind?: 'member_joined' | 'record'
+  latestActivityKind?: 'member_joined' | 'record' | 'message_recalled' | 'recall_policy'
   /** Server mutation time when a lifecycle change reselects an earlier activity. */
   latestPreviewUpdatedAtMillis?: number
+  /** Private-chat world subscription alert publish timestamp and unread count (cleared when revoked). */
+  worldSubscriptionAlertAtMillis?: number
+  worldSubscriptionAlertUnreadCount?: number
   activeAtMillis: number
   unreadCount: number
   /** Attention count after applying mute/notification policy; raw unreadCount remains authoritative. */
@@ -2026,6 +2036,8 @@ export interface ArkmeSourceItem {
   isMuted?: boolean
   /** Server-persisted conversation pin state for private and group chats. */
   isPinned?: boolean
+  /** Authoritative Chat privacy-lock state (`privacy_state !== 1`); strips preview/activity/world-alert across caches. */
+  privacyLocked?: boolean
   /** Chat policy.update_at for ordering pin projections; independent of message sequence. */
   chatPolicyUpdatedAtMillis?: number
   /** Policy version proving mute/notify projection; pin-only events cannot advance it. */
@@ -2051,6 +2063,7 @@ export interface ArkmeSourceItem {
 export interface ArkmeChatPinProjection {
   sourceKey: string
   pinned: boolean
+  privacyLocked?: boolean
   policyUpdatedAtMillis: number
 }
 
@@ -2336,6 +2349,8 @@ export interface ArkmeTimelineItem {
   /** Safe rich preview retained from raw Chat metadata even when media delivery URLs are unavailable. */
   conversationPreview?: string
   status: number
+  /** Server-side moderation status (0/2=pass, 1=pending, 3=rejected), separated from delivery/hydration status. */
+  auditStatus?: number
   sequence?: number
   recordVersion?: number
   aiPolish?: ArkmeTimelineAiPolish
@@ -2589,11 +2604,46 @@ export interface ArkmeGroupAiPolishThreadMessage {
   ruleRef?: string
 }
 
+export interface ArkmeGroupAiPolishModelOption {
+  routeKey: string
+  displayName: string
+  provider: string
+  providerLabel: string
+  isOfficial: boolean
+  recommended: boolean
+  isDefault: boolean
+  costDescription?: string
+}
+
+export interface ArkmeGroupAiPolishModelsResult {
+  defaultRouteKey: string
+  items: ArkmeGroupAiPolishModelOption[]
+}
+
+export interface ArkmeGroupAiPolishPreviewResult {
+  action: number
+  polishedText: string
+  modelVersion?: string
+  promptVersion?: string
+}
+
+export interface ArkmeGroupAiPolishOwnerAlert {
+  reason: string
+  message: string
+  occurredAtMillis: number
+}
+
 export interface ArkmeGroupAiPolishSnapshot {
   sourceRef: string
   groupName: string
   enabled: boolean
   canManage: boolean
+  canManageModel?: boolean
+  allowMemberManage?: boolean
+  modelRoute?: string
+  modelDisplayName?: string
+  defaultModelRoute?: string
+  ownerBillingAlert?: ArkmeGroupAiPolishOwnerAlert
   viewerRole: number
   activeRuleName: string
   rules: ArkmeGroupAiPolishRule[]
@@ -2644,6 +2694,7 @@ export interface ArkmeContentBlock {
   imageDimensions?: { width: number; height: number }
   inlinePhotoPreview?: string
   thumbnailRef?: string
+  videoVariants?: { h264Url?: string; hevcUrl?: string; posterUrl?: string }
   attachmentUid?: string
   attachmentState?: 'pending' | 'failed'
   uploadProgress?: import('./file-transfer-contract.js').ArkmeFileProgress
@@ -2657,6 +2708,7 @@ export interface ArkmeUploadedAsset {
   mimeType: string
   size: number
   fileKind: 1 | 2 | 3 | 4
+  durationSec?: number
 }
 
 /** Explicit background-audio role. Ordinary `audio/*` assets never acquire this role implicitly. */
@@ -3075,6 +3127,8 @@ export interface ArkmeSourceSendResult {
   /** Observed membership for a confirmed personal Record creation. */
   recordTopicAssignmentRef?: string
   status: number
+  /** Server-side moderation status (0/2=pass, 1=pending, 3=rejected), separated from delivery/hydration status. */
+  auditStatus?: number
   sequence?: number
   localState: 'synced' | 'failed'
   error?: string
@@ -3904,6 +3958,49 @@ export interface ArkmeRecordingTranscriptPageOptions {
   signal?: AbortSignal | undefined
 }
 
+export interface ArkmeRecordingTranscriptSeekPage {
+  dateStamp: number
+  transcriptSource: ArkmeRecordingTranscriptSource
+  viewRef: string
+  retainedSnapshot?: true
+  window?: ArkmeRecordingWindow
+  items: ArkmeRecordingWorkbenchItem[]
+  focusItemId?: string
+  prevCursor: string
+  nextCursor: string
+  hasMoreBefore: boolean
+  hasMoreAfter: boolean
+  totalItems?: number
+  fromCache?: boolean
+}
+
+export interface ArkmeRecordingCachedDaySnapshot {
+  day?: ArkmeRecordingDay
+  overview?: ArkmeRecordingDayOverview
+  itemsComplete: boolean
+  totalCachedItems: number
+  cachedAtMillis: number
+}
+
+export interface ArkmeRecordingSurfaceDayViewState {
+  tab: 'transcript' | 'summary' | 'timeline' | 'files'
+  summaryVersionId: string
+  timelineVersionId: string
+  scrollTop?: number
+  anchorItemId?: string
+  anchorTime?: number
+  anchorOffset?: number
+}
+
+export interface ArkmeRecordingSurfaceState {
+  selectedDateStamp: number
+  selectedDateCivilKey: string
+  visibleMonthStamp: number
+  timeZone?: string
+  dayViews?: Record<string, ArkmeRecordingSurfaceDayViewState>
+  updatedAtMillis: number
+}
+
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
   'itemId' | 'itemRef' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
     textPreview?: string
@@ -4289,7 +4386,12 @@ export interface ArkmeArkoConversationPage {
 
 export interface ArkmeArkoWorkroomReportCard {
   sourceKind: 'workroom' | 'schedule'
+  executorKind?: 'cloud_camellia' | 'desktop_dsh'
   targetSessionId?: number
+  workroomId?: string
+  runtimeRef?: string
+  sessionRef?: string
+  desktopName?: string
   taskUid: string
   occurrenceUid: string
   sourceRunUid: string
@@ -4300,9 +4402,19 @@ export interface ArkmeArkoWorkroomReportCard {
   targetDeleted: boolean
 }
 
+export interface ArkmeArkoDelegationOrigin {
+  surface: string
+  label: string
+  sessionId?: number
+  messageId?: number
+  runUid?: string
+  targetUid?: string
+}
+
 export interface ArkmeArkoDelegatedHandoffMeta {
   handoffBrief: string
   instruction: string
+  origin?: ArkmeArkoDelegationOrigin
 }
 
 export interface ArkmeArkoHistoryItem {
@@ -4715,6 +4827,7 @@ export type ArkmePluginOperation =
   | 'recordings.strategies.preference.set'
   | 'recordings.transcript.versions'
   | 'recordings.transcript.page'
+  | 'recordings.transcript.seek'
   | 'recordings.transcript.locate'
   | 'recordings.transcript.context'
   | 'recordings.transcript.search'
@@ -4729,7 +4842,7 @@ export type ArkmePluginOperation =
   | 'explore.settings' | 'explore.settings.save'
   | 'relations.list' | 'relations.records'
   | 'people.list' | 'people.open-chat' | 'people.identities'
-  | 'explore.list' | 'explore.detail' | 'explore.enrich' | 'explore.mutate' | 'explore.source'
+  | 'explore.list' | 'explore.detail' | 'explore.enrich' | 'explore.mutate' | 'explore.source' | 'explore.record-entities'
   | 'recordings.entities.start'
   | 'recordings.entities'
   | 'recordings.entities.occurrences'
@@ -4906,6 +5019,14 @@ export type ArkmePluginOperation =
   | 'data.recover'
   | 'billing.order.create'
   | 'billing.order.status'
+  | 'beans.wallet.query'
+  | 'beans.ledger.query'
+  | 'beans.topup.products'
+  | 'beans.topup.create'
+  | 'beans.topup.status'
+  | 'beans.aiPoints.products'
+  | 'beans.aiPoints.purchase'
+  | 'beans.aiPoints.status'
   | 'contacts.search'
   | 'directory.list'
   | 'private-interaction.summary'
@@ -5149,6 +5270,10 @@ export type ArkmePluginOperation =
   | 'source.ai-polish.prepare-disable'
   | 'source.ai-polish.confirm-disable'
   | 'source.ai-polish.retry'
+  | 'source.ai-polish.models'
+  | 'source.ai-polish.update-owner-options'
+  | 'source.ai-polish.delete-rule'
+  | 'source.ai-polish.preview'
   | 'group.members'
   | 'group.common.list'
   | 'group.common.sync'
@@ -5282,6 +5407,11 @@ export type ArkmePluginOperation =
   | 'archives.list'
   | 'archives.state'
   | 'archives.set'
+  | 'archives.records.archive'
+  | 'archives.records.unarchive'
+  | 'archives.records.topics'
+  | 'archives.records.page'
+  | 'archives.records.uids'
   | 'topic.dissolve'
   | 'topic.dissolve.status'
   | 'topic.dissolve.active'
@@ -5348,6 +5478,9 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'recordings.day.review'
   | 'recordings.day.overview'
   | 'recordings.day'
+  | 'recordings.cache.read'
+  | 'recordings.cache.calendar'
+  | 'recordings.cache.surface-state'
   | 'recordings.compare'
   | 'recordings.compare.start'
   | 'recordings.voice-triggers'
@@ -5421,6 +5554,11 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'appearance.theme.market.query'
   | 'appearance.theme.market.publish'
   | 'appearance.theme.market.unpublish'
+  | 'music-works.public.list'
+  | 'music-works.mine.list'
+  | 'music-works.detail'
+  | 'music-works.publish'
+  | 'music-works.unpublish'
   | 'arko.models'
   | 'arko.model.activate'
   | 'arko.history'

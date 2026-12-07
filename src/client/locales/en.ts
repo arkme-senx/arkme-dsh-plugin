@@ -1,5 +1,26 @@
 /** Application copy only. User-authored text is never looked up in this table. */
 export const arkmeEnglish: Record<string, string> = Object.fromEntries(`
+录音时间所属时区|Recording source timezone
+来源时区|Source timezone
+来源时区 {v0}|Source timezone: {v0}
+确认所选时间与时区|Confirm selected times and timezone
+确认时间与时区|Confirm time and timezone
+中国（北京时间 UTC+08:00）|China (Beijing UTC+08:00)
+日历与归档时区：{v0}|Calendar and archive timezone: {v0}
+请选择 UTC 偏移|Choose UTC offset
+UTC 偏移 {v0}|UTC offset: {v0}
+请确认旧队列的录音来源时区后再导入|Confirm the recording source timezone before continuing this older queue.
+未从文件识别到录音时间，请确认或修改后再导入|No recording time was found in the file. Confirm or edit the time before importing.
+录音时间无效，或该时间在所选时区不存在|The recording time is invalid or does not exist in the selected timezone.
+该时间因夏令时出现两次，请选择 UTC 偏移|This time occurs twice because of daylight saving. Choose a UTC offset.
+所选 UTC 偏移与录音时间不匹配|The UTC offset does not match this recording time.
+录音来源时区无效|Invalid recording source timezone.
+所选文件的归档时区不同，请分批导入|The selected files have different archive timezones. Import them separately.
+录音时区确认失败|Could not confirm the recording timezone.
+请选择明确的录音时区|Choose an explicit recording timezone.
+请选择有效的录音来源时区|Choose a valid recording source timezone.
+
+本机设置保存失败，请重新选择后重试|Could not save your settings on this computer. Select the option again to retry.
 最近授权于 {time}|Last authorized {time}
 {name}（本机）|{name} (Local)
 {name} 中已存在自定义或非当前账号/环境的 jotmo 配置，为避免覆盖原有设置未自动替换，请手动检查或更新。|A custom jotmo MCP entry (or one from another account/environment) already exists in {name} and was kept untouched. Review or update it manually.
@@ -350,7 +371,7 @@ Arko 回复建议|Arko suggestions
 AI 自动分析|Automatic AI analysis
 自动使用额度|Automatic allowance usage
 录音时说「帮我记一下」和要记的内容，上传后保存为快记，必要时由你确认。仅处理开启后新上传的录音，使用 AI 额度。|While recording, say “帮我记一下” followed by your note. After upload, it is saved as a note, with your confirmation when needed. Only recordings newly uploaded after enabling are processed. Uses AI allowance.
-自动分析录音与聊天内容，识别相关的线下交流。开启后会分析历史录音和聊天内容，运行时消耗 AI 额度。|Automatically analyze recordings and chats to identify related in-person conversations. Enabling this also analyzes historical recordings and chats and uses AI allowance.
+自动分析开启后的新录音与聊天内容，识别相关的线下交流并融入对应会话上下文，仅你可见；单日设有 AI 额度封顶。|Automatically analyze new recordings and chats after enabling to link related in-person conversations into your private chat context (subject to a daily AI quota cap).
 自动整理个人档案|Automatically organize my profile
 自动识别安排|Automatically recognize plans
 自动识别快记实体|Automatically recognize entities in notes
@@ -707,6 +728,7 @@ Agent · 内容由 AI 生成，仅供参考|Agent · AI-generated content; verif
 模型选择|Models
 上一次发送结果尚未确认，请先用原请求标识完成对账。|The previous request is unconfirmed. Check its status before retrying.
 重试确认|Check again
+放弃本次发送|Discard pending send
 正在加载更早内容…|Loading earlier content…
 暂无对话记录|No conversations yet
 思考内容|Reasoning
@@ -2627,4 +2649,189 @@ WorkBuddy 已连接|WorkBuddy connected
 该密钥不属于当前即我客户端管理的专属连接，请在开发者控制台手动管理|This key is not managed by this Arkme client. Manage it in the Developer Console.
 云端网页版不支持自动写入本机客户端配置，请改用手动配置方式|Cloud web mode cannot write local client configs automatically. Use the manual setup instructions instead.
 在终端运行以下命令添加，再在 Claude Code 中输入 /mcp 选择 jotmo 走浏览器授权：|Run the command below in your terminal, then enter /mcp in Claude Code and select jotmo to authorize in your browser:
+已归档|Archived
+已归档分类|Archive category
+已归档快记|Archived notes
+已归档快记列表|Archived notes list
+已归档快记操作|Archived note actions
+暂无已归档快记|No archived notes
+暂无已归档主题|No archived topics
+归档|Archive
+取消归档|Unarchive
+取消归档中…|Unarchiving…
+已取消归档，快记已回到主题|Unarchived. The note is back in its topic
+归档于 {v0}|Archived on {v0}
+记录于 {v0}|Recorded on {v0}
+「{v0}」中已归档的快记|Archived notes in "{v0}"
+{v0} 条快记|{v0} notes
+隐私主题，暂不支持在此查看已归档快记|Private topic; archived notes cannot be viewed here
+查看「{v0}」的已归档快记|View archived notes in "{v0}"
+返回已归档快记主题列表|Back to archived note topics
+刷新已归档快记|Refresh archived notes
+关闭已归档快记|Close archived notes
+调整已归档快记面板宽度|Resize archived notes panel
+这条快记暂不能归档|This note cannot be archived right now
+这条快记暂不能取消归档|This note cannot be unarchived right now
+操作未确认，请刷新当前状态后重试|Action not confirmed. Refresh and try again
+网络不可用，请稍后重试|Network unavailable. Please try again later
+归档失败，请重试|Failed to archive. Please try again
+取消归档失败，请重试|Failed to unarchive. Please try again
+在主题内右键快记选择「归档」后，快记会保存在这里，可随时恢复到原主题。|Right-click a note in a topic and select Archive to store it here. You can restore it anytime.
+在主题内右键单条快记选择「归档」后，会按所属主题整理在这里。|Right-click a note in a topic and select Archive to organize it here by topic.
+已归档长文详情|Archived long article
+原文已修改 · 查看未定位标记|Original text changed · View unlocated highlights
+原文已修改 · {v0} 处未定位标记|Original text changed · {v0} unlocated highlights
+查看未定位标记|View unlocated highlights
+{v0} 处未定位标记|{v0} unlocated highlights
+展开未定位标记|Expand unlocated highlights
+收起未定位标记|Collapse unlocated highlights
+未定位标记|Unlocated highlights
+当前展示未包含完整原文，标记暂未定位|Full text is not shown here; highlight position unavailable
+原文已修改，标记未定位|Original text changed; highlight position unavailable
+原文已修改，定位已失效|Original text changed; position outdated
+当前主题已不可查看|This topic is no longer viewable
+当前内容已不可查看|This content is no longer viewable
+隐私锁主题不能在 Arkme 插件中查看|Private-locked topics cannot be viewed in the Arkme plugin
+隐私锁保护的内容暂不支持此操作|This action is not supported on privacy-locked content
+已归档主题内的快记暂不能单独归档|Notes inside an archived topic cannot be archived individually
+仅支持个人主题已归档快记|Only archived notes inside personal topics are supported
+仅支持个人主题内的快记归档|Only notes inside personal topics can be archived
+开启 DeepSeek Harness 本机引擎|Enable DeepSeek Harness local engine
+首次使用本机能力需按需下载 DeepSeek Harness 运行时，启动后即可在 Arko 中直接操作这台电脑。|Download the DeepSeek Harness runtime on demand for first-time local access, then work directly on this computer in Arko.
+下载并启动 Harness 引擎以使用扩展市集|Download & start Harness engine for Marketplace
+扩展市集、桌面小程序与 Cordis 创造模式运行在 DeepSeek Harness 本机引擎中；首次点击即可按需下载并启动。|Extensions Marketplace, desktop MiniApps, and Cordis Create mode run on the DeepSeek Harness local engine. Click below to download and start on demand.
+下载并启动 Harness 引擎以打开小程序|Download & start Harness engine for MiniApps
+桌面小程序依赖 DeepSeek Harness 本机引擎运行；下载并启动后即可立即使用。|Desktop MiniApps run on the DeepSeek Harness local engine. Download and start it to continue.
+开启 DeepSeek Harness 本机工作台|Enable DeepSeek Harness local workspace
+首次安装仅加载即我核心组件以实现秒开体验；点击下方按钮即可按需下载并启动本机引擎。|First install loads only Arkme core for instant launch. Click below to download and start the local engine on demand.
+正在下载 DeepSeek Harness 运行时… {v0}%|Downloading DeepSeek Harness runtime… {v0}%
+正在校验运行时文件完整性…|Verifying runtime package integrity…
+正在安装 DeepSeek Harness 运行环境…|Installing DeepSeek Harness runtime…
+先用云端 Arko|Use Cloud Arko for now
+正在下载 DeepSeek Harness 引擎…|Downloading DeepSeek Harness engine…
+正在安装并准备本机引擎…|Installing and preparing local engine…
+本机电脑引擎（DSH）下载或安装失败|Failed to download or install local engine (DSH)
+约 {v0}|~{v0}
+首次按需安装完成后将自动启动本机引擎，并在就绪后自动切入工作台。|Once on-demand installation completes, the local engine will start automatically and enter the workspace.
+DeepSeek Harness 运行时下载或完整性校验未完成，已保留即我主程序正常运行，请检查网络后重试。|The DeepSeek Harness runtime download or verification did not finish. The main Arkme app stays unaffected—check your network and retry.
+本机文件与终端|Local files & terminal
+读写本地项目目录，执行命令行与自动化脚本|Read/write local project folders and run shell commands or scripts
+扩展市集与小程序|Marketplace & MiniApps
+安装运行桌面小程序与 Cordis 创造模式扩展|Install and run desktop MiniApps and Cordis Create extensions
+安装后自动预热|Auto-warm once installed
+仅首次按需下载，装好后每次启动自动后台预热|Downloaded only once on demand; warms up automatically on future launches
+即将完成|Almost done
+1. 下载运行时|1. Download runtime
+2. 完整性校验|2. Verify integrity
+3. 安装并启动|3. Install & start
+可随时切回云端 Arko 或聊天，下载与安装会在后台继续，完成后自动就绪。|You can switch back to Cloud Arko or chats anytime—download and setup continue in the background.
+下载并启动 Harness 引擎|Download & start Harness engine
+取消下载|Cancel download
+重新下载并启动|Retry download & start
+未安装 · 点击开启|Not installed · Click to enable
+下载中 {v0}%|Downloading {v0}%
+安装中|Installing
+下载失败|Download failed
+首次使用需按需下载并启动 DeepSeek Harness 引擎|First-time use downloads and starts the DeepSeek Harness engine on demand
+本机 dsh 未安装 · 点击开启|Local DSH not installed · Click to enable
+本机 dsh 下载中 {v0}%|Downloading local DSH {v0}%
+本机 dsh 安装中…|Installing local DSH…
+本机 dsh 下载失败 · 点击重试|Local DSH download failed · Click to retry
+（约 {v0}）| (~{v0})
+尚未安装 · 首次使用本机能力或扩展市集时按需下载{v0}，安装后自动后台预热|Not installed · Downloads on demand when using local tools or Marketplace{v0}; auto-warms once installed
+正在下载 DeepSeek Harness 运行时… {v0}%（不影响云端 Arko 与聊天）|Downloading DeepSeek Harness runtime… {v0}% (Cloud Arko and chats remain available)
+正在校验运行时完整性…|Verifying runtime integrity…
+下载或安装失败 · 不影响云端 Arko 与聊天，可随时重试|Download or install failed · Cloud Arko and chats remain available; retry anytime
+安装 DeepSeek Harness 后生效：开启后在桌面端首屏渲染完成约 2 秒后自动后台预热；关闭后仅按需启动|Takes effect once DeepSeek Harness is installed: auto-warms ~2s after first paint when enabled, or starts only on demand when off
+重新下载并启动本机电脑引擎|Retry downloading & starting local engine
+下载并启动本机电脑引擎|Download & start local computer engine
+按需下载 DeepSeek Harness 运行时并启动，开启本机文件、终端与扩展市集能力|Download and start DeepSeek Harness on demand for local files, terminal, and Marketplace
+正在准备下载本机电脑引擎…|Preparing local engine download…
+中止当前 DeepSeek Harness 下载，后续随时可重新开启|Stop the current DeepSeek Harness download; you can enable it again anytime
+打开桌面小程序需要使用即我桌面端|Opening desktop MiniApps requires the Arkme desktop app
+打开本机小程序需要先下载并启动本机电脑引擎（DeepSeek Harness）|Opening local MiniApps requires downloading and starting the local engine (DeepSeek Harness)
+下载并启动引擎|Download & start engine
+查看详情|View details
+正在下载本机电脑引擎（{v0}%），完成后即可打开小程序|Downloading local engine ({v0}%). You can open the MiniApp once ready.
+正在安装本机电脑引擎，完成后即可打开小程序…|Installing local engine. You can open the MiniApp once ready…
+本机电脑引擎尚未启动，启动后即可打开该小程序|Local engine is not running yet. Start it to open this MiniApp.
+立即启动|Start now
+本机电脑引擎正在启动，完成后即可打开小程序…|Local engine is starting. You can open the MiniApp once ready…
+本机电脑引擎未就绪，请查看并修复后再打开小程序|Local engine is not ready. Inspect and repair it before opening MiniApps.
+查看并修复|Inspect & repair
+不影响日常使用：Arko 云端主对话、分支对话、所有群私聊、发给自己、录音与日程均可正常使用。|Daily workflows are unaffected: Cloud Arko, threads, group & direct chats, Note to Self, recordings, and calendar stay available.
+桌面截图问 DSH 需要使用即我桌面端|Sending screenshots to DSH requires the Arkme desktop app
+本机电脑引擎（DeepSeek Harness）启动超时，请切换到工作台查看状态后重试|Local engine (DeepSeek Harness) timed out while starting. Open the workspace to check status and retry
+本机电脑引擎（DSH）界面尚未挂载完成，请稍后重试|Local engine (DSH) surface is still loading. Please try again shortly
+已保留你的截图（{v0}），完成本机引擎准备后将自动填入 DSH 输入框。|Your screenshot ({v0}) is saved and will be attached to the DSH composer automatically once the local engine is ready.
+取消保留|Discard
+下载并启动本机引擎后，将自动打开项目目录选择器。|The project directory picker will open automatically once the local engine is downloaded and started.
+即我豆|Jiwo Beans
+豆|Beans
+账单明细|Ledger
+充值 AI 额度|Recharge AI Quota
+充值即我豆|Top up Jiwo Beans
+即我豆账单明细|Jiwo Beans Ledger
+‹ 返回充值 AI 额度|‹ Back to AI Quota Recharge
+即我豆余额|Jiwo Beans Balance
+AI 额度充值档位|AI Quota Recharge Tiers
+选择充值档位|Select Recharge Tier
+正在加载充值档位…|Loading recharge tiers…
+当前暂无可用的充值档位|No recharge tiers available right now
+正在充值…|Recharging…
+即我豆不足（差 {v0} 豆），去充值|Insufficient Beans ({v0} short), top up
+使用 {v0} 即我豆充值 {v1}|Use {v0} Jiwo Beans for {v1}
+即我豆充值档位|Jiwo Beans Top-up Tiers
+微信扫码支付|WeChat QR Pay
+支付宝网页支付|Alipay Web Pay
+正在创建订单…|Creating order…
+返回继续充值 AI 额度|Back to AI Quota Recharge
+该笔充值订单已退款或撤销|This top-up order was refunded or revoked
+二维码生成失败，请重新生成支付订单|Failed to render QR code, please regenerate
+支付宝收银台已在浏览器中打开，支付完成后将自动到账|Alipay checkout opened in browser; balance updates automatically after payment
+支付订单已过期或关闭|Payment order expired or closed
+返回选择档位|Back to tiers
+账单类型筛选|Ledger filter
+暂无即我豆记录|No Jiwo Beans records yet
+余额|Balance
+即我豆余额：{v0}|Jiwo Beans Balance: {v0}
+即我豆充值|Jiwo Beans Top-up
+额度充值退回|AI Quota Refund
+充值退款扣回|Refund Clawback
+系统调整|System Adjustment
+微信支付|WeChat Pay
+支付宝|Alipay
+消费|Spent
+充值成功，已增加 {v0}（消耗 {v1} 即我豆）|Recharged: +{v0} ({v1} Jiwo Beans spent)
+充值成功，{v0} 即我豆已到账|Top-up complete: {v0} Jiwo Beans credited
+剩余支付时间：{v0}|Time remaining: {v0}
+我已完成支付，刷新状态|I have paid — check status
+重新检查状态|Check status again
+继续其他操作|Continue
+AI 额度仍在到账中，可点击下方按钮刷新状态。|AI quota delivery is still in progress. Click below to refresh status.
+AI 额度到账中，请稍候…|Delivering AI quota, please wait…
+充值未完成，已自动退回 {v0} 即我豆|Recharge incomplete; {v0} Jiwo Beans refunded automatically
+确认充值 AI 额度|Confirm AI Quota Recharge
+将使用 {v0} 即我豆为 AI 额度充值 {v1}，到账后永久有效且不可退回即我豆。|Use {v0} Jiwo Beans to recharge {v1} of AI quota. Credited points never expire and cannot be refunded back to Jiwo Beans.
+确认充值|Confirm Recharge
+Apple 支付|Apple Pay
+服务暂时异常，请稍后重试|Service temporarily unavailable. Please try again later.
+网络连接异常，请稍后重试|Network error. Please try again later.
+即我豆余额不足，请先充值|Not enough Jiwo Beans. Please top up first.
+当前档位暂不可用，请刷新后重选|This package is currently unavailable. Please refresh and choose again.
+未找到对应订单，请刷新后重试|Order not found. Please refresh and try again.
+订单已关闭或过期，请重新发起|This order has expired or closed. Please start again.
+订单状态已变更，请重新发起|Order status changed. Please start again.
+支付校验未通过，请稍后重试|Payment verification failed. Please try again later.
+操作未能完成，请刷新后重试|Action could not be completed. Please refresh and try again.
+支付结果确认中，请稍候|Confirming payment. Please wait.
+订单正在处理中，请稍候重试|Order is being processed. Please wait and try again.
+账号已切换，请重新读取即我豆余额|Account changed. Please reload your Jiwo Beans balance.
+操作暂时失败，请稍后重试|Something went wrong. Please try again later.
+关闭弹窗|Close dialog
+请求过于频繁，请稍候再试|Too many requests. Please wait a moment and try again.
+请先登录即我后再试|Please sign in to Arkme and try again.
+当前账号暂不可用，请检查账号状态后重试|This account is currently unavailable. Please check your account status and try again.
+AI 额度读取失败，请点击刷新重试|Failed to load AI quota. Click Refresh to retry.
+充值入账|Top-up
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

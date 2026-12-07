@@ -110,6 +110,9 @@ export class MockMiniAppBridge {
   private notificationRules = new Map<string, MiniAppNotificationRule>()
   private notifications: MiniAppNotificationRecord[] = []
   private notificationPromptDismissedInSession = false
+  private activityPaused = false
+  private activitySeqCounter = 0
+  private activities = new Map<string, { activityId: string; kind: string; lastSeq: number; totalActions: number; ended: boolean }>()
   private storedSchemaVersion: number
   private readonly targetSchemaVersion: number
 
@@ -199,6 +202,70 @@ export class MockMiniAppBridge {
     this.storedSchemaVersion = version
   }
 
+  public setActivityPaused(paused: boolean): void {
+    this.activityPaused = paused
+  }
+
+  private handleActivity(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    const granted = this.granted.has('activity:write')
+    if (method === 'mp.activity.capabilities') {
+      return this.ok(id, method, { supported: true, version: 2, granted, paused: this.activityPaused })
+    }
+    if (!granted) {
+      return this.ok(id, method, {
+        ok: false,
+        ...(method === 'mp.activity.end' ? { activity_id: String(params.activity_id ?? '') } : {}),
+        queued: false,
+        granted: false,
+        reason: 'permission_denied',
+      })
+    }
+    if (this.activityPaused) {
+      return this.ok(id, method, {
+        ok: false,
+        ...(method === 'mp.activity.end' ? { activity_id: String(params.activity_id ?? '') } : {}),
+        queued: false,
+        granted: true,
+        reason: 'policy_paused',
+      })
+    }
+    if (method === 'mp.activity.begin') {
+      const kind = typeof params.kind === 'string' ? params.kind.trim().toLowerCase() : ''
+      if (!kind) return this.ok(id, method, { ok: false, queued: false, granted: true, reason: 'invalid_kind' })
+      this.activitySeqCounter += 1
+      const activityId = `act_mock_${this.activitySeqCounter}`
+      this.activities.set(activityId, { activityId, kind, lastSeq: 0, totalActions: 0, ended: false })
+      return this.ok(id, method, { ok: true, activity_id: activityId, queued: true, granted: true })
+    }
+    if (method === 'mp.activity.emit') {
+      const kind = typeof params.kind === 'string' ? params.kind.trim().toLowerCase() : ''
+      if (!kind) return this.ok(id, method, { ok: false, queued: false, granted: true, reason: 'invalid_kind' })
+      const requestedId = typeof params.activity_id === 'string' ? params.activity_id.trim() : ''
+      let rec = requestedId ? this.activities.get(requestedId) : [...this.activities.values()].reverse().find((a) => !a.ended)
+      if (requestedId && (!rec || rec.ended)) {
+        return this.ok(id, method, { ok: false, queued: false, granted: true, reason: 'unknown_activity' })
+      }
+      if (!rec) {
+        this.activitySeqCounter += 1
+        const activityId = `act_mock_${this.activitySeqCounter}`
+        rec = { activityId, kind, lastSeq: 0, totalActions: 0, ended: false }
+        this.activities.set(activityId, rec)
+      }
+      rec.lastSeq += 1
+      rec.totalActions += 1
+      return this.ok(id, method, { ok: true, queued: true, seq: rec.lastSeq, granted: true })
+    }
+    if (method === 'mp.activity.end') {
+      const activityId = typeof params.activity_id === 'string' ? params.activity_id.trim() : ''
+      const rec = this.activities.get(activityId)
+      if (!rec) return this.ok(id, method, { ok: false, activity_id: activityId, queued: false, granted: true, reason: 'unknown_activity' })
+      if (rec.ended) return this.ok(id, method, { ok: true, activity_id: activityId, queued: false, total_actions: rec.totalActions, granted: true, reason: 'already_ended' })
+      rec.ended = true
+      return this.ok(id, method, { ok: true, activity_id: activityId, queued: true, total_actions: rec.totalActions, granted: true })
+    }
+    return this.err(id, method, 'method_not_found', `Unsupported activity method: ${method}`)
+  }
+
   public receive(req: MiniAppBridgeRequestEnvelope): MiniAppBridgeResponseEnvelope {
     if (req.v !== 1 || req.source !== 'web') {
       return this.err(req.id ?? '', req.method ?? '', 'invalid_request', 'Invalid bridge envelope')
@@ -244,8 +311,14 @@ export class MockMiniAppBridge {
     if (method.startsWith('mp.data.arrangement.')) {
       return this.handleArrangement(id, method, params)
     }
+    if (method.startsWith('mp.data.event.')) {
+      return this.handleEvent(id, method, params)
+    }
     if (method.startsWith('mp.notification.')) {
       return this.handleNotification(id, method, params)
+    }
+    if (method.startsWith('mp.activity.')) {
+      return this.handleActivity(id, method, params)
     }
     if (method === 'mp.ai.complete') {
       return this.err(id, method, 'bridge_unsupported', 'mp.ai.complete opens in P2')
@@ -556,6 +629,111 @@ export class MockMiniAppBridge {
     }
 
     return this.err(id, method, 'method_not_found', `Unknown arrangement method: ${method}`)
+  }
+
+  private handleEvent(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    const scopeMap: Record<string, MiniAppPermissionScope> = {
+      'mp.data.event.catalog.list': 'event:read',
+      'mp.data.event.stream.query': 'event:read',
+      'mp.data.event.detail.get': 'event:read',
+      'mp.data.event.note.create': 'event:write',
+      'mp.data.event.record.feedback': 'event:write',
+      'mp.data.event.subscription.set': 'event:write',
+      'mp.data.event.rule.draft': 'event:write',
+      'mp.data.event.rule.confirm': 'event:write',
+      'mp.data.event.rule.update': 'event:write',
+      'mp.data.event.rule.delete': 'event:write',
+      'mp.data.event.settings.getSourceScope': 'event:manage',
+      'mp.data.event.settings.setSourceScope': 'event:manage',
+      'mp.data.event.model.list': 'event:manage',
+      'mp.data.event.model.mutate': 'event:manage',
+      'mp.data.event.process.trigger': 'event:manage',
+      'mp.data.event.process.recalibrate': 'event:manage',
+    }
+    const requiredScope = scopeMap[method]
+    if (!requiredScope) {
+      return this.err(id, method, 'method_not_found', `Unknown event method: ${method}`)
+    }
+    const range = this.granted.get(requiredScope)
+    if (!this.granted.has(requiredScope) || range !== 'all') {
+      return this.err(id, method, 'permission_denied', `Missing ${requiredScope} (range=all)`)
+    }
+    const nonEmpty = (value: unknown) => typeof value === 'string' && value.trim() !== ''
+    switch (method) {
+      case 'mp.data.event.catalog.list':
+        return this.ok(id, method, { subscribed: [], recommended: [], all: [], total: 0 })
+      case 'mp.data.event.stream.query':
+        return this.ok(id, method, { items: [], total: 0, has_more: false })
+      case 'mp.data.event.detail.get':
+        if (!nonEmpty(params.event_id)) return this.err(id, method, 'invalid_request', 'event.detail.get 需要非空 event_id')
+        return this.ok(id, method, { event_id: String(params.event_id).trim(), event_name: 'Mock Event', records: [], has_more: false })
+      case 'mp.data.event.note.create':
+        if (!nonEmpty(params.text)) return this.err(id, method, 'invalid_request', 'event.note.create 需要非空 text')
+        return this.ok(id, method, { ok: true })
+      case 'mp.data.event.record.feedback':
+        if (!nonEmpty(params.event_record_id) || !['dismiss', 'reclassify', 'edit_fields'].includes(String(params.action ?? '').trim())) {
+          return this.err(id, method, 'invalid_request', 'event.record.feedback 需要合法的 event_record_id 与 action')
+        }
+        return this.ok(id, method, { ok: true })
+      case 'mp.data.event.subscription.set':
+        if (!nonEmpty(params.event_id) || typeof params.subscribed !== 'boolean') {
+          return this.err(id, method, 'invalid_request', 'event.subscription.set 需要非空 event_id 与布尔值 subscribed')
+        }
+        return this.ok(id, method, { ok: true, event_id: String(params.event_id).trim(), subscribed: params.subscribed })
+      case 'mp.data.event.rule.draft':
+        if (!nonEmpty(params.message)) return this.err(id, method, 'invalid_request', 'event.rule.draft 需要非空 message')
+        return this.ok(id, method, { draft_id: 'draft_mock_1', request_id: 'req_mock_1' })
+      case 'mp.data.event.rule.confirm':
+        if (!nonEmpty(params.draft_id) || !nonEmpty(params.request_id)) {
+          return this.err(id, method, 'invalid_request', 'event.rule.confirm 需要非空 draft_id 与 request_id')
+        }
+        if (!this.confirmAction('batch_update', { count: 1, titles: [String(params.draft_id).trim()] })) {
+          return this.err(id, method, 'confirmation_rejected', '用户取消了事件规则创建')
+        }
+        return this.ok(id, method, { ok: true, event_id: 'evt_custom_mock_1' })
+      case 'mp.data.event.rule.update':
+        if (!nonEmpty(params.event_id)) return this.err(id, method, 'invalid_request', 'event.rule.update 需要非空 event_id')
+        return this.ok(id, method, { ok: true })
+      case 'mp.data.event.rule.delete':
+        if (!nonEmpty(params.event_id)) return this.err(id, method, 'invalid_request', 'event.rule.delete 需要非空 event_id')
+        if (!this.confirmAction('delete', { count: 1, titles: [String(params.event_id).trim()] })) {
+          return this.err(id, method, 'confirmation_rejected', '用户取消了删除自定义事件')
+        }
+        return this.ok(id, method, { ok: true })
+      case 'mp.data.event.settings.getSourceScope':
+        if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'getEventSourceScope 不接受额外参数')
+        return this.ok(id, method, { source_channels: [], options: [] })
+      case 'mp.data.event.settings.setSourceScope':
+        if (
+          !Array.isArray(params.source_channels) ||
+          params.source_channels.length === 0 ||
+          !params.source_channels.every((channel) => typeof channel === 'string' && channel.trim() !== '')
+        ) {
+          return this.err(id, method, 'invalid_request', '至少需保留 1 个有效的事件识别数据渠道')
+        }
+        return this.ok(id, method, { ok: true, source_channels: params.source_channels })
+      case 'mp.data.event.model.list':
+        if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'listEventModels 不接受额外参数')
+        return this.ok(id, method, { items: [], automation_enabled: true })
+      case 'mp.data.event.model.mutate':
+        if (!['enable', 'select', 'activate', 'retry', 'disable'].includes(String(params.action ?? '').trim().toLowerCase()) || !nonEmpty(params.route_key)) {
+          return this.err(id, method, 'invalid_request', 'event.model.mutate 需要合法的 action 与非空 route_key')
+        }
+        return this.ok(id, method, { accepted: true })
+      case 'mp.data.event.process.trigger':
+        return this.ok(id, method, { accepted: true })
+      case 'mp.data.event.process.recalibrate': {
+        if (params.range_key !== undefined && (typeof params.range_key !== 'string' || !['', '7d', '30d', 'all'].includes(params.range_key.trim()))) {
+          return this.err(id, method, 'invalid_request', 'range_key 仅支持 7d、30d 或 all')
+        }
+        if (!this.confirmAction('batch_update', { count: 1, titles: [String(params.range_key ?? '30d')] })) {
+          return this.err(id, method, 'confirmation_rejected', '用户取消了事件重新校准')
+        }
+        return this.ok(id, method, { accepted: true })
+      }
+      default:
+        return this.err(id, method, 'method_not_found', `Unknown event method: ${method}`)
+    }
   }
 
   private handleNotification(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {

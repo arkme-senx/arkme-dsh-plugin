@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/desktop-preferences-and-upload-directory.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { readDesktopPresentationPreference, saveDesktopPresentationPreference } from './desktop-presentation-preferences.js'
 import { useSyncExternalStore } from 'react'
 import { recordingBatchOffset, recordingZonedDate, recordingZonedWindow } from '../recording-time.js'
 
@@ -17,7 +19,7 @@ function normalize(value: string | null): string {
 }
 
 function readPreference() {
-  try { return normalize(localStorage.getItem(key)) } catch { return 'system' }
+  try { return normalize(readDesktopPresentationPreference().displayTimeZone ?? localStorage.getItem(key)) } catch { return 'system' }
 }
 
 function publish(value: string) {
@@ -57,6 +59,7 @@ function subscribe(listener: () => void) {
 
 export function setArkmeDisplayTimeZone(value: string) {
   const next = normalize(value)
+  if (!saveDesktopPresentationPreference({ displayTimeZone: next })) return
   try { localStorage.setItem(key, next) } catch { /* Keep the current session usable. */ }
   publish(next)
 }

@@ -1,6 +1,8 @@
+import { recordingBatchOffset } from '../../recording-time.js'
+import { RecordingUtcOffsetChoice } from './RecordingUtcOffsetChoice.js'
 import { RecordingSnapshotDialog } from './RecordingSnapshotDialog.js'
 import type { ArkmeRecordingWindow } from '../../types.js'
-import { useArkmeDisplayTimeZone } from '../display-time-zone.js'
+import { useArkmeDisplayTimeZone, useArkmeEffectiveTimeZone } from '../display-time-zone.js'
 import { recordingDisplayName } from './recording-display-name.js'
 import { useRecordingComparisonAvailability } from './useRecordingComparisonAvailability.js'
 import { RecordingStrategyComparison } from './RecordingStrategyComparison.js'
@@ -15,7 +17,7 @@ import { arkmeTheme as theme } from '../arkme-theme.js'
 import { withArkmeReadDeadline } from '../read-deadline.js'
 import type { PublicRecordingImportCurrentSnapshot, PublicRecordingImportHistoryPage } from '../../recording-import-shared.js'
 import { recordingAudioDurationLabel } from './recording-audio-duration.js'
-import { recordingImportEndTimeError, recordingImportLocalInputValue } from './ArkmeRecordingImportDialog.js'
+import { recordingImportStartTimeError, recordingImportLocalInputValue } from './ArkmeRecordingImportDialog.js'
 import { recordingFileDisplayEnd, recordingFileExpectedBytes, mergeRecordingFiles, recordingFileDayBounds, recordingFileKey, recordingFileMatchesDay, recordingFileStatusLabel, recordingTaskStatusLabel, type RecordingFile } from './recording-day-files.js'
 
 export interface RecordingFilesCount {
@@ -35,7 +37,7 @@ interface Props {
   onChanged(): void
   onCountChange?(value: RecordingFilesCount): void
 }
-type Action = { kind: 'delete' | 'start' | 'ownership'; file: RecordingFile }
+type Action = { kind: 'delete' | 'start' | 'ownership'; file: RecordingFile; timeZone: string; offsetMinutes?: number }
 interface FileRead {
   version: string
   complete: boolean
@@ -69,6 +71,7 @@ export function ArkmeRecordingFiles(props: Props) {
 
 function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, refreshRevision, onChanged, onCountChange }: Props) {
   const timeZone = useArkmeDisplayTimeZone()
+  const effectiveTimeZone = useArkmeEffectiveTimeZone()
   const [comparison, setComparison] = useState<{sessionRef: string; fileName: string}>()
   const [current, setCurrent] = useState<RecordingFile[]>([])
   const [history, setHistory] = useState<RecordingFile[]>([])
@@ -248,15 +251,15 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     .sort((a, b) => a.startAtMillis - b.startAtMillis || recordingFileKey(a).localeCompare(recordingFileKey(b))), [history, current, dateStamp, dayWindow])
   const openAction = (file: RecordingFile, kind: Action['kind']) => {
     setMenu(undefined)
-    setStart(recordingImportLocalInputValue(new Date(file.startAtMillis)))
-    setOwnership(file.ownership); setMutationError(''); setNotice(''); setAction({ file, kind })
+    setStart(recordingImportLocalInputValue(new Date(file.startAtMillis), effectiveTimeZone))
+    setOwnership(file.ownership); setMutationError(''); setNotice(''); setAction({ file, kind, timeZone: effectiveTimeZone, offsetMinutes: recordingBatchOffset(file.startAtMillis, effectiveTimeZone) / 60_000 })
   }
   const mutate = async () => {
     if (!action || busy) return
     const { file, kind } = action
-    const startAtMillis = parseArkmeLocalDateTime(start)
+    const startAtMillis = parseArkmeLocalDateTime(start, action.timeZone, action.offsetMinutes)
     if (kind === 'start') {
-      const error = recordingImportEndTimeError(startAtMillis, Math.max(0, file.endAtMillis - file.startAtMillis))
+      const error = recordingImportStartTimeError(startAtMillis)
       if (error) { setMutationError(tr(error)); return }
     }
     const controller = new AbortController(); mutation.current = controller
@@ -275,7 +278,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
       } else if (kind === 'delete') {
         await callArkme('recordings.import.session.delete', { sessionRef: file.sessionRef }, controller.signal)
       } else if (kind === 'start') {
-        await callArkme('recordings.import.session.update-start', { sessionRef: file.sessionRef, startAtMillis }, controller.signal)
+        await callArkme('recordings.import.session.update-start', { sessionRef: file.sessionRef, startAtMillis, timeZone: action.timeZone }, controller.signal)
       } else {
         await callArkme('recordings.import.session.update-ownership', { sessionRef: file.sessionRef, ownership }, controller.signal)
       }
@@ -373,7 +376,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
       <h3 style={{ marginTop: 0 }}>{tr(action.kind === 'delete' ? '删除音频文件' : action.kind === 'start' ? '修改录音时间' : '修改数据归属')}</h3>
       <p style={{ overflowWrap: 'anywhere' }}>{recordingDisplayName(action.file)}</p><p style={note}>{instant(action.file.startAtMillis, true, timeZone)} — {instant(recordingFileDisplayEnd(action.file), true, timeZone)}</p>
       {action.kind === 'delete' ? <p style={note}>{tr('将删除整份音频及关联录音数据，跨日部分也会受影响。删除后无法恢复。')}</p>
-        : action.kind === 'start' ? <div style={note}>{tr('录音开始时间')} <ArkmeLocalDateTimeInput label={tr('录音开始时间')} value={start} onValueChange={setStart} disabled={busy} style={control} /></div>
+        : action.kind === 'start' ? <div style={note}>{tr('录音开始时间')} ({action.timeZone}) <ArkmeLocalDateTimeInput label={tr('录音开始时间')} value={start} onValueChange={value => { setStart(value); setAction(current => { if (!current) return current; const { offsetMinutes: _offset, ...rest } = current; return rest }) }} disabled={busy} style={control} /><RecordingUtcOffsetChoice value={start} timeZone={action.timeZone} offsetMinutes={action.offsetMinutes} label={tr('请选择 UTC 偏移')} disabled={busy} onChange={offset => setAction(current => { if (!current) return current; const { offsetMinutes: _offset, ...rest } = current; return { ...rest, ...(offset === undefined ? {} : { offsetMinutes: offset }) } })} /></div>
           : <><select aria-label={tr('文件数据归属')} value={ownership} disabled={busy} onChange={event => setOwnership(event.target.value as 'self' | 'other')} style={control}><option value="self">{tr('我的')}</option><option value="other">{tr('他人')}</option></select><p style={note}>{tr('我的数据写入时间轴，他人仅保存')}</p></>}
       {mutationError && <p role="alert" style={{ ...note, color: theme.danger }}>{mutationError}</p>}
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}><button type="button" style={button} disabled={busy} onClick={() => setAction(undefined)}>{tr('取消')}</button><button type="button" style={{ ...button, color: action.kind === 'delete' ? theme.danger : theme.text }} disabled={busy} onClick={() => { void mutate() }}>{tr(busy ? '处理中…' : action.kind === 'delete' ? '确认删除' : '保存')}</button></div>

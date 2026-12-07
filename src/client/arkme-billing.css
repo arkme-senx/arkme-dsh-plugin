@@ -15,35 +15,60 @@
   position: fixed;
   z-index: 120;
   inset: 0;
+  box-sizing: border-box;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 28px;
-  background: rgba(24, 27, 34, .24);
+  background: var(--dsw-alias-bg-mask-1, rgba(24, 27, 34, .28));
   backdrop-filter: blur(3px);
 }
 .arkme-billing-recharge-dialog,
 .arkme-billing-payment-dialog {
   width: min(620px, 100%);
-  max-height: min(720px, calc(100vh - 56px));
-  overflow-y: auto;
-  border: 1px solid #dedfe3;
-  border-radius: 20px;
-  background: #fff;
-  color: #20232c;
-  box-shadow: 0 24px 72px rgba(25, 28, 35, .18);
-}
-.arkme-billing-payment-dialog { width: min(420px, 100%); }
-.arkme-billing-dialog-header {
-  min-height: 78px;
-  padding: 20px 22px 16px;
+  max-width: 100%;
+  max-height: min(720px, calc(100dvh - 48px));
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 18px;
-  border-bottom: 1px solid #ececef;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .10));
+  border-radius: 20px;
+  background: var(--dsw-alias-bg-base, #ffffff);
+  color: var(--dsw-alias-label-primary, #17191c);
+  box-shadow: var(--dsw-shadow-lv2, 0 24px 72px rgba(25, 28, 35, .18));
 }
-.arkme-billing-dialog-header h2 { margin: 0; font-size: 18px; line-height: 25px; font-weight: 600; }
-.arkme-billing-dialog-header p { margin: 4px 0 0; overflow-wrap: anywhere; color: #8a8e96; font-size: 12px; line-height: 18px; }
+.arkme-billing-recharge-dialog *,
+.arkme-billing-payment-dialog * { box-sizing: border-box; }
+.arkme-billing-payment-dialog { width: min(420px, 100%); }
+
+.arkme-billing-dialog-header {
+  flex: none;
+  padding: 18px 24px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .08));
+}
+.arkme-billing-dialog-header.has-tabs {
+  padding-bottom: 10px;
+  border-bottom: 0;
+}
+.arkme-billing-dialog-header h2 {
+  margin: 0;
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+.arkme-billing-dialog-header p {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font-size: 12px;
+  line-height: 18px;
+}
 .arkme-billing-dialog-header > button {
   width: 32px;
   height: 32px;
@@ -51,110 +76,606 @@
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 9px;
+  border-radius: 8px;
   background: transparent;
-  color: #777c85;
+  color: var(--dsw-alias-label-secondary, #5c6470);
   font: inherit;
-  font-size: 22px;
   cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
 }
-.arkme-billing-dialog-header > button:hover { background: #f3f3f5; color: #20232c; }
-.arkme-billing-dialog-body { padding: 18px 22px 22px; }
+.arkme-billing-dialog-header > button:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, .06));
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+
+/* Primary wallet navigation tabs — matches ArkmePointsHistoryDialog underline tab bar */
+.arkme-beans-nav-tabs {
+  flex: none;
+  display: flex;
+  gap: 28px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .08));
+}
+.arkme-beans-nav-tabs > button {
+  position: relative;
+  padding: 9px 1px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+.arkme-beans-nav-tabs > button:hover:not(:disabled):not([aria-selected="true"]) {
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+.arkme-beans-nav-tabs > button[aria-selected="true"] {
+  color: var(--dsw-alias-label-primary, #17191c);
+  font-weight: 600;
+}
+.arkme-beans-nav-tabs > button[aria-selected="true"]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+}
+
+.arkme-billing-dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 18px 24px 24px;
+}
+
+.arkme-beans-back-row {
+  margin-bottom: 10px;
+}
+.arkme-beans-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+.arkme-beans-back-btn:hover:not(:disabled) {
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+
 .arkme-billing-dialog-balance {
   min-height: 48px;
-  padding: 0 2px 16px;
+  padding: 0 0 16px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   column-gap: 12px;
-  border-bottom: 1px solid #ececef;
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, .06));
 }
-.arkme-billing-dialog-balance > span { grid-column: 1; color: #8a8e96; font-size: 11px; line-height: 16px; }
-.arkme-billing-dialog-balance > strong { grid-column: 1; font-size: 22px; line-height: 28px; font-weight: 600; }
+.arkme-billing-dialog-balance > span,
+.arkme-billing-balance-text > span {
+  grid-column: 1;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font-size: 12px;
+  line-height: 18px;
+}
+.arkme-billing-dialog-balance > strong,
+.arkme-billing-balance-text > strong {
+  grid-column: 1;
+  font-size: 24px;
+  line-height: 30px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+.arkme-billing-balance-text {
+  grid-column: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.arkme-billing-balance-sub {
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
 .arkme-billing-dialog-balance > button,
 .arkme-billing-error > button {
   grid-column: 2;
-  grid-row: 1 / span 2;
-  height: 30px;
-  padding: 0 12px;
-  border: 1px solid #dfe1e5;
-  border-radius: 9px;
-  background: #fff;
-  color: #626772;
+  grid-row: 1 / -1;
+  flex: none;
+  white-space: nowrap;
+  min-height: 30px;
+  padding: 5px 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .10));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base, #ffffff);
+  color: var(--dsw-alias-label-secondary, #5c6470);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
+.arkme-billing-dialog-balance > button:hover:not(:disabled),
+.arkme-billing-error > button:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-layer-2, #f3f4f6);
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+
 .arkme-billing-products-section,
-.arkme-billing-payment-section { padding-top: 17px; }
+.arkme-billing-payment-section { padding-top: 18px; }
 .arkme-billing-products-section h3,
-.arkme-billing-payment-section h3 { margin: 0 0 11px; font-size: 12px; line-height: 18px; font-weight: 500; color: #747984; }
+.arkme-billing-payment-section h3 {
+  margin: 0 0 11px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+}
+
 .arkme-billing-product-grid { width: 100%; }
 .arkme-billing-product-grid > button {
   min-width: 0;
-  min-height: 62px;
-  padding: 9px 11px;
+  min-height: 66px;
+  padding: 10px 13px;
   display: grid;
   align-content: center;
   gap: 4px;
-  border: 1px solid #dfe1e5;
-  border-radius: 11px;
-  background: #fff;
-  color: #20232c;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .10));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-base, #ffffff);
+  color: var(--dsw-alias-label-primary, #17191c);
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
-.arkme-billing-product-grid > button:hover { background: #f8f8f9; border-color: #cfd2d8; }
-.arkme-billing-product-grid > button.is-selected { border-color: #75839e; box-shadow: 0 0 0 1px #75839e; }
-.arkme-billing-product-grid > button > span { overflow: hidden; font-size: 12px; line-height: 17px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }
-.arkme-billing-product-grid > button > strong { font-size: 14px; line-height: 19px; font-weight: 600; }
+.arkme-billing-product-grid > button:hover:not(:disabled):not(.is-selected) {
+  background: var(--dsw-alias-bg-layer-1, #f8f9fa);
+  border-color: var(--dsw-alias-label-tertiary, #8d95a0);
+}
+.arkme-billing-product-grid > button.is-selected {
+  border-color: var(--dsw-alias-label-primary, #17191c);
+  box-shadow: 0 0 0 0.5px var(--dsw-alias-label-primary, #17191c);
+  background: var(--dsw-alias-bg-layer-1, #f8f9fa);
+}
+.arkme-billing-product-grid > button > span {
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.arkme-billing-product-grid > button.is-selected > span {
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+.arkme-billing-product-grid > button > strong {
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, #17191c);
+  font-variant-numeric: tabular-nums;
+}
+
 .arkme-billing-payment-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .arkme-billing-payment-actions > button {
+  flex: 1 1 180px;
   min-width: 154px;
-  height: 38px;
-  padding: 0 14px;
+  min-height: 42px;
+  padding: 9px 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  border: 1px solid #dfe1e5;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .10));
   border-radius: 10px;
-  background: #fff;
-  color: #333842;
+  background: var(--dsw-alias-bg-base, #ffffff);
+  color: var(--dsw-alias-label-primary, #17191c);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
 }
-.arkme-billing-payment-actions > button:hover { background: #f7f7f8; border-color: #cfd3da; }
+.arkme-billing-payment-actions > button:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-layer-1, #f8f9fa);
+  border-color: var(--dsw-alias-label-tertiary, #8d95a0);
+}
+.arkme-billing-payment-actions > button.arkme-beans-primary-cta {
+  flex: 1 1 100%;
+  min-height: 42px;
+  border-color: var(--dsw-alias-button-primary-fill, #17191c);
+  background: var(--dsw-alias-button-primary-fill, #17191c);
+  color: var(--dsw-alias-label-primary-inverted, #ffffff);
+  font-weight: 600;
+}
+.arkme-billing-payment-actions > button.arkme-beans-primary-cta:hover:not(:disabled) {
+  border-color: var(--dsw-alias-button-primary-fill, #17191c);
+  background: var(--dsw-alias-button-primary-fill, #17191c);
+  opacity: .88;
+}
+
 .arkme-billing-payment-actions > button:disabled,
-.arkme-billing-product-grid > button:disabled { opacity: .48; cursor: default; }
+.arkme-billing-product-grid > button:disabled,
+.arkme-billing-dialog-balance > button:disabled,
+.arkme-billing-error > button:disabled,
+.arkme-beans-nav-tabs > button:disabled,
+.arkme-beans-back-btn:disabled,
+.arkme-beans-secondary-btn:disabled,
+.arkme-billing-primary-action:disabled { opacity: .45; cursor: default; }
+
 .arkme-billing-platform-icon { width: 18px; height: 18px; flex: none; }
-.arkme-billing-platform-icon.is-alipay { color: #1677ff; }
+.arkme-billing-platform-icon.is-alipay { color: #009fe8; }
 .arkme-billing-platform-icon.is-wechat { color: #07c160; }
-.arkme-billing-state { margin: 12px 0 2px; color: #858992; font-size: 12px; line-height: 18px; }
-.arkme-billing-error { margin-top: 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px; color: #b54841; font-size: 12px; line-height: 18px; }
+
+.arkme-billing-state {
+  margin: 12px 0 2px;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font-size: 12px;
+  line-height: 18px;
+}
+.arkme-beans-notice {
+  margin-top: 14px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1, #f8f9fa);
+  border: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, .06));
+  color: var(--dsw-alias-label-primary, #17191c);
+  font-size: 13px;
+  line-height: 19px;
+}
+.arkme-beans-notice.is-success {
+  color: #15803d;
+}
+.arkme-beans-confirm-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1, #f8f9fa);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .10));
+  color: var(--dsw-alias-label-primary, #17191c);
+  font-size: 13px;
+  line-height: 20px;
+}
+.arkme-beans-confirm-card > p {
+  margin: 0 0 12px;
+}
+.arkme-billing-error {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--dsw-alias-state-error-primary, #c2413b);
+  font-size: 12px;
+  line-height: 18px;
+}
 .arkme-billing-error.is-purchase { justify-content: flex-start; }
-.arkme-billing-payment-content { padding: 28px 24px 18px; display: grid; justify-items: center; gap: 10px; text-align: center; }
+
+.arkme-billing-payment-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 28px 24px 18px;
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  text-align: center;
+}
 .arkme-billing-payment-content > .arkme-billing-platform-icon { width: 38px; height: 38px; margin-bottom: 4px; }
 .arkme-billing-payment-content > img { width: 210px; height: 210px; border-radius: 10px; }
 .arkme-billing-payment-content > strong { font-size: 14px; line-height: 21px; font-weight: 600; }
-.arkme-billing-payment-content > p { margin: 0; color: #858992; font-size: 12px; line-height: 18px; }
-.arkme-billing-payment-content.is-paid > strong { color: #16794f; font-size: 18px; line-height: 25px; }
+.arkme-billing-payment-content > p {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font-size: 12px;
+  line-height: 18px;
+}
+.arkme-billing-payment-content.is-paid > strong { color: #15803d; font-size: 18px; line-height: 25px; }
 .arkme-billing-payment-content.is-paid > .arkme-billing-error { justify-content: center; }
-.arkme-billing-payment-content.is-crediting > strong { color: #335f9e; }
-.arkme-billing-dialog-actions { padding: 0 22px 20px; display: flex; justify-content: center; flex-wrap: wrap; gap: 9px; }
+.arkme-billing-payment-content.is-crediting > strong { color: var(--dsw-alias-label-primary, #17191c); }
+
+.arkme-billing-dialog-actions {
+  flex: none;
+  padding: 0 24px 20px;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 9px;
+}
 .arkme-billing-dialog-actions > button,
-.arkme-billing-primary-action {
-  height: 34px;
-  padding: 0 14px;
-  border: 1px solid #dfe1e5;
+.arkme-billing-primary-action,
+.arkme-beans-secondary-btn {
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .10));
   border-radius: 9px;
-  background: #fff;
-  color: #3c424d;
+  background: var(--dsw-alias-bg-base, #ffffff);
+  color: var(--dsw-alias-label-primary, #17191c);
   font: inherit;
   font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+.arkme-billing-dialog-actions > button:hover:not(:disabled):not(.arkme-billing-primary-action),
+.arkme-beans-secondary-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-layer-2, #f3f4f6);
 }
 .arkme-billing-dialog-actions > .arkme-billing-primary-action,
-.arkme-billing-payment-content > .arkme-billing-primary-action { border-color: #20232d; background: #20232d; color: #fff; }
+.arkme-billing-payment-content > .arkme-billing-primary-action,
+.arkme-beans-confirm-actions > .arkme-billing-primary-action,
+.arkme-beans-checkout-actions > .arkme-billing-primary-action {
+  border-color: var(--dsw-alias-button-primary-fill, #17191c);
+  background: var(--dsw-alias-button-primary-fill, #17191c);
+  color: var(--dsw-alias-label-primary-inverted, #ffffff);
+  font-weight: 600;
+}
+.arkme-billing-dialog-actions > .arkme-billing-primary-action:hover:not(:disabled),
+.arkme-billing-payment-content > .arkme-billing-primary-action:hover:not(:disabled),
+.arkme-beans-confirm-actions > .arkme-billing-primary-action:hover:not(:disabled),
+.arkme-beans-checkout-actions > .arkme-billing-primary-action:hover:not(:disabled) {
+  opacity: .88;
+}
+
+.arkme-beans-confirm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.arkme-beans-checkout-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 18px 8px 4px;
+  gap: 8px;
+}
+.arkme-beans-checkout-summary {
+  margin: 0;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+.arkme-beans-checkout-method {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+}
+.arkme-beans-checkout-method .arkme-billing-platform-icon {
+  width: 16px;
+  height: 16px;
+}
+.arkme-beans-qr-frame {
+  padding: 10px;
+  margin: 6px 0 4px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .10));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.arkme-beans-checkout-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 10px;
+  width: 100%;
+}
+.arkme-beans-checkout-actions > button {
+  min-height: 36px;
+  padding: 6px 16px;
+  line-height: 18px;
+}
+
+/* Secondary filter control — matches ArkmePointsHistoryDialog / ArkmeArchive segmented track */
+.arkme-beans-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 6px;
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-layer-2, #f3f4f6);
+}
+.arkme-beans-segmented > button {
+  min-height: 28px;
+  padding: 4px 14px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.arkme-beans-segmented > button:hover:not([aria-pressed="true"]) {
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+.arkme-beans-segmented > button[aria-pressed="true"] {
+  background: var(--dsw-alias-bg-base, #ffffff);
+  color: var(--dsw-alias-label-primary, #17191c);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, .08), 0 0 0 1px rgba(15, 23, 42, .04);
+}
+
+.arkme-billing-recharge-dialog button:focus-visible,
+.arkme-billing-payment-dialog button:focus-visible,
+.arkme-beans-checkout-card:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #4f79ff);
+  outline-offset: 2px;
+}
+
+/* Clean hairline-divided ledger rows — matches ArkmePointsHistoryDialog */
+.arkme-beans-ledger-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.arkme-beans-ledger-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 2px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, .06));
+}
+.arkme-beans-ledger-item:last-child {
+  border-bottom: 0;
+}
+.arkme-beans-ledger-item > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.arkme-beans-ledger-title {
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+.arkme-beans-ledger-title > strong {
+  font-weight: 500;
+}
+.arkme-beans-ledger-provider {
+  color: var(--dsw-alias-label-secondary, #5c6470);
+}
+.arkme-beans-ledger-meta {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font-variant-numeric: tabular-nums;
+}
+.arkme-beans-delta {
+  flex: none;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 19px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary, #17191c);
+}
+.arkme-beans-delta.is-positive { color: #15803d; }
+.arkme-beans-delta.is-negative { color: var(--dsw-alias-state-error-primary, #c2413b); }
+.arkme-beans-load-more {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+}
+.arkme-beans-empty {
+  padding: 28px 0;
+  margin: 0;
+  text-align: center;
+  color: var(--dsw-alias-label-secondary, #5c6470);
+  font-size: 13px;
+}
+
+/* Dark theme adjustments — keep strictly neutral high-contrast, never hijack with chat accent */
+body[data-ds-dark-theme] .arkme-billing-product-grid > button,
+body[data-ds-dark-theme] .arkme-billing-payment-actions > button,
+body[data-ds-dark-theme] .arkme-billing-dialog-balance > button,
+body[data-ds-dark-theme] .arkme-billing-error > button,
+body[data-ds-dark-theme] .arkme-beans-secondary-btn,
+body[data-ds-dark-theme] .arkme-billing-dialog-actions > button {
+  background: var(--dsw-alias-bg-layer-1, #1b1e24);
+  border-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, .12));
+  color: var(--dsw-alias-label-primary, #eceff4);
+}
+body[data-ds-dark-theme] .arkme-billing-product-grid > button:hover:not(:disabled):not(.is-selected),
+body[data-ds-dark-theme] .arkme-billing-payment-actions > button:hover:not(:disabled),
+body[data-ds-dark-theme] .arkme-billing-dialog-balance > button:hover:not(:disabled),
+body[data-ds-dark-theme] .arkme-billing-error > button:hover:not(:disabled),
+body[data-ds-dark-theme] .arkme-beans-secondary-btn:hover:not(:disabled),
+body[data-ds-dark-theme] .arkme-billing-dialog-actions > button:hover:not(:disabled):not(.arkme-billing-primary-action) {
+  background: var(--dsw-alias-bg-layer-2, #232730);
+  border-color: var(--dsw-alias-label-tertiary, #7c8594);
+}
+body[data-ds-dark-theme] .arkme-billing-product-grid > button.is-selected {
+  border-color: var(--dsw-alias-label-primary, #eceff4);
+  box-shadow: 0 0 0 0.5px var(--dsw-alias-label-primary, #eceff4);
+  background: var(--dsw-alias-bg-layer-2, #232730);
+}
+body[data-ds-dark-theme] .arkme-beans-segmented {
+  background: var(--dsw-alias-bg-layer-1, rgba(255, 255, 255, .07));
+}
+body[data-ds-dark-theme] .arkme-beans-segmented > button[aria-pressed="true"] {
+  background: var(--dsw-alias-bg-layer-3, #262b35);
+  color: var(--dsw-alias-label-primary, #eceff4);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .35), 0 0 0 1px var(--dsw-alias-border-l2, rgba(255, 255, 255, .10));
+}
+body[data-ds-dark-theme] .arkme-beans-delta.is-positive,
+body[data-ds-dark-theme] .arkme-beans-notice.is-success,
+body[data-ds-dark-theme] .arkme-billing-payment-content.is-paid > strong {
+  color: #4ade80;
+}
+body[data-ds-dark-theme] .arkme-billing-error,
+body[data-ds-dark-theme] .arkme-beans-delta.is-negative {
+  color: var(--dsw-alias-state-error-primary, #ef6461);
+}
+body[data-ds-dark-theme] .arkme-billing-dialog-actions > .arkme-billing-primary-action,
+body[data-ds-dark-theme] .arkme-billing-payment-content > .arkme-billing-primary-action,
+body[data-ds-dark-theme] .arkme-beans-confirm-actions > .arkme-billing-primary-action,
+body[data-ds-dark-theme] .arkme-beans-checkout-actions > .arkme-billing-primary-action,
+body[data-ds-dark-theme] .arkme-billing-payment-actions > button.arkme-beans-primary-cta {
+  border-color: var(--dsw-alias-button-primary-fill, #f3f5f8);
+  background: var(--dsw-alias-button-primary-fill, #f3f5f8);
+  color: var(--dsw-alias-label-primary-inverted, #15171b);
+}
+body[data-ds-dark-theme] .arkme-billing-payment-actions > button.arkme-beans-primary-cta:hover:not(:disabled) {
+  border-color: var(--dsw-alias-button-primary-fill, #f3f5f8);
+  background: var(--dsw-alias-button-primary-fill, #f3f5f8);
+  opacity: .88;
+}
+
+@media (max-width: 520px) {
+  .arkme-billing-backdrop { padding: 14px; }
+  .arkme-billing-recharge-dialog,
+  .arkme-billing-payment-dialog { border-radius: 16px; }
+  .arkme-billing-dialog-header { padding: 16px 16px 12px; }
+  .arkme-billing-dialog-header.has-tabs { padding-bottom: 8px; }
+  .arkme-beans-nav-tabs { padding: 0 16px; gap: 22px; }
+  .arkme-billing-dialog-body { padding: 16px 16px 20px; }
+  .arkme-billing-dialog-actions { padding: 0 16px 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .arkme-billing-dialog-header > button,
+  .arkme-beans-nav-tabs > button,
+  .arkme-beans-back-btn,
+  .arkme-billing-dialog-balance > button,
+  .arkme-billing-error > button,
+  .arkme-billing-product-grid > button,
+  .arkme-billing-payment-actions > button,
+  .arkme-billing-dialog-actions > button,
+  .arkme-billing-primary-action,
+  .arkme-beans-secondary-btn,
+  .arkme-beans-segmented > button { transition: none; }
+}

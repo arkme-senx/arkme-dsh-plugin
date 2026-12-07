@@ -171,7 +171,7 @@ describe('SourceService', () => {
     for (const status of ['unavailable', 'missing', 3, 2, 4]) {
       const updated = await service.chatSourceFromBundle({ ...bundle, session: { ...bundle.session, last_seq: 10 },
         latest_preview: { record: { status, payload: { text_content: '不得使用的正文' } } } }, session, cached, [], { previewSnapshot: true })
-      expect(updated.latestPreview ?? '').toBe(status === 'unavailable' || status === 3 ? '新消息' : '')
+      expect(updated.latestPreview ?? '').toBe(status === 'unavailable' || status === 3 ? '新消息' : status === 4 ? '已隐藏' : '')
     }
   })
 
@@ -508,7 +508,7 @@ describe('SourceService', () => {
           text_content: '  图文\n正文  ',
           content_payload: { media_refs: [{ file_type: 1, file_name: 'photo.png' }] },
         },
-        expected: '[图片]图文 正文',
+        expected: '[图片] 图文 正文',
       },
       {
         name: 'media and rich emoji token',
@@ -516,7 +516,7 @@ describe('SourceService', () => {
           text_content: '说明[jm_emoji:red_angry_face]',
           content_payload: { media_refs: [{ file_type: 1, file_name: 'photo.png' }] },
         },
-        expected: '[图片]说明[jm_emoji:red_angry_face]',
+        expected: '[图片] 说明[jm_emoji:red_angry_face]',
       },
       {
         name: 'media priority ignores payload order',
@@ -529,7 +529,7 @@ describe('SourceService', () => {
             { file_type: 6, file_name: 'contract.pdf' },
           ] },
         },
-        expected: '[文件]混合',
+        expected: '[文件] 混合',
       },
       {
         name: 'business file type wins over misleading MIME',
@@ -584,7 +584,7 @@ describe('SourceService', () => {
           text_content: '[jm_emoji:not_exists]',
           content_payload: { media_refs: [{ render_role: 3, file_type: 1, file_name: 'sticker.webp' }] },
         },
-        expected: '[表情][jm_emoji:not_exists]',
+        expected: '[表情] [jm_emoji:not_exists]',
       },
     ]
 
@@ -606,7 +606,7 @@ describe('SourceService', () => {
         text_format: 'markdown',
         media_refs: [{ file_type: 1, file_name: 'photo.png' }],
       },
-    })).toBe('[图片]发布 正文')
+    })).toBe('[图片] 发布 正文')
     expect(arkmeChatConversationPreview({
       record: {
         summary: '旧摘要',
@@ -615,7 +615,7 @@ describe('SourceService', () => {
           media_refs: [{ file_type: 6, file_name: 'contract.pdf' }],
         },
       },
-    })).toBe('[文件]新的 内容')
+    })).toBe('[文件] 新的 内容')
   })
 
   it('keeps Markdown summaries in legacy timeline media previews', () => {
@@ -623,7 +623,7 @@ describe('SourceService', () => {
       itemUid: 'markdown-image', title: '', textContent: '# 标题\n\n**正文**', textFormat: 'markdown',
       sendAtMillis: 1, senderName: '我', isMe: true, status: 1, displayKind: 0,
       contentBlocks: [{ kind: 'image', mediaRef: 'image-ref', sortOrder: 0 }],
-    })).toBe('[图片]标题 正文')
+    })).toBe('[图片] 标题 正文')
   })
 
   it('does not interpret plain-text preview punctuation as Markdown', () => {
@@ -634,14 +634,14 @@ describe('SourceService', () => {
     expect(arkmeTimelineConversationPreview({
       itemUid: 'rich-item', title: '', textContent: '正文', sendAtMillis: 1, senderName: '我', isMe: true,
       status: 1, displayKind: 0,
-      conversationPreview: '[图片]正文',
+      conversationPreview: '[图片] 正文',
       contentBlocks: [],
-    })).toBe('[图片]正文')
+    })).toBe('[图片] 正文')
     expect(arkmeTimelineConversationPreview({
       itemUid: 'legacy-file-item', title: '', textContent: '正文', sendAtMillis: 1, senderName: '我', isMe: true,
       status: 1, displayKind: 0,
       contentBlocks: [{ kind: 'file', mediaRef: 'file-ref', fileName: '方案.pdf', mimeType: 'application/pdf', size: 1, sortOrder: 0 }],
-    })).toBe('[文件]正文')
+    })).toBe('[文件] 正文')
   })
 
   it('updates only the chat pin while preserving unrelated policy fields', async () => {
@@ -805,7 +805,7 @@ describe('SourceService', () => {
     ]))
     expect(requests).toEqual([
       { path: '/api/v1/chats/contacts/list', body: { limit: 50, offset: 0 } },
-      { path: '/api/v1/chats/list', body: { limit: 50 } },
+      { path: '/api/v1/chats/list', body: { limit: 50, privacy_state: 1 } },
     ])
   })
 
@@ -1035,8 +1035,8 @@ describe('SourceService', () => {
     })
     expect(listBodies).toHaveLength(2)
     expect(listBodies).toEqual(expect.arrayContaining([
-      { limit: 30 },
-      { limit: 30, session_kind: 2 },
+      { limit: 30, privacy_state: 1 },
+      { limit: 30, privacy_state: 1, session_kind: 2 },
     ]))
   })
 
@@ -1113,11 +1113,11 @@ describe('SourceService', () => {
     const defaultCategory = result.items.find(item => item.kind === 'default_category')
     expect(result.items.some(item => item.topicKind === 3)).toBe(false)
     expect(result.items.filter(item => item.kind === 'topic')).toMatchObject([{ displayName: 'DSH Agent Input', recordCount: 1 }])
-    expect(result.items[0]).toMatchObject({ latestPreview: '[视频]普通发给自己', activeAtMillis: 190 })
+    expect(result.items[0]).toMatchObject({ latestPreview: '[视频] 普通发给自己', activeAtMillis: 190 })
 
     expect(defaultCategory).toMatchObject({
       displayName: '未分类',
-      latestPreview: '[视频]普通发给自己',
+      latestPreview: '[视频] 普通发给自己',
       activeAtMillis: 190,
     })
   })
@@ -1304,7 +1304,7 @@ describe('Chat directory pin owner boundary', () => {
         await expect(service.setChatDirectoryPin(source.sourceRef, pinned)).resolves.toEqual({ sourceRef: source.sourceRef, pinned, policyUpdatedAtMillis: expect.any(Number) })
         expect(requests.map(request => request.path)).toEqual(['/api/v1/chats/policy/update'])
         expect(requests[0]?.body).toEqual({ chat_session_uid: 'chat-1', patch: { pin_state: pinned ? 2 : 1 } })
-        expect(service.cachedChatSource(42, 'chat-1')).toEqual({ ...before, isPinned: pinned, chatPolicyUpdatedAtMillis: expect.any(Number), chatNotificationPolicyUpdatedAtMillis: expect.any(Number) })
+        expect(service.cachedChatSource(42, 'chat-1')).toEqual({ ...before, isPinned: pinned, privacyLocked: true, chatPolicyUpdatedAtMillis: expect.any(Number), chatNotificationPolicyUpdatedAtMillis: expect.any(Number) })
         expect(service.cachedChatSource(43, 'chat-1')).toEqual(otherAccountBefore)
       })
     }
@@ -1554,4 +1554,400 @@ it('resolves a current-account self target without reading personal content', as
   await expect(service.openSourceRef(target.sourceRef, 42)).resolves.toMatchObject({ userId: 42, kind: 'send_to_self', ownerRef: 'all' })
   await expect(service.openSourceRef(target.sourceRef, 43)).rejects.toBeDefined()
   expect(fetchImpl).not.toHaveBeenCalled()
+})
+
+describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coalescing and stale caches', () => {
+  it('starts a fresh /api/v1/chats/list request when refresh=true arrives during a pending pre-lock listSources read, and prevents slow stale completion from polluting caches', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    let locked = false
+    let releaseFirstList!: (response: Response) => void
+    let releaseFirstProfile!: (response: Response) => void
+    let listCalls = 0
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === '/api/v1/chats/list') {
+        listCalls += 1
+        if (listCalls === 1) {
+          return await new Promise<Response>(resolve => { releaseFirstList = resolve })
+        }
+        const items = locked
+          ? [{
+              session: { chat_session_uid: 'chat-public', session_kind: 1, status: 1, last_seq: 5, last_active_at: 2000 },
+              private_counterpart: { user_id: 202, display_name_snapshot: '公开联系人' },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 2000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 5, read_seq: 5 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 5, attach_at: 2000 }, record: { status: 1, payload: { text_content: '公开消息' } } },
+            }]
+          : []
+        return new Response(JSON.stringify({ code: 200, data: { has_more: false, items } }), { status: 200 })
+      }
+      if (path === '/api/v1/auth/get-public-users-by-ids') {
+        // Stall avatar hydration for the first (pre-lock) read so it finishes AFTER the second (post-lock) refresh completes.
+        if (releaseFirstProfile === undefined) {
+          return await new Promise<Response>(resolve => { releaseFirstProfile = resolve })
+        }
+        return new Response(JSON.stringify({ code: 200, data: { users: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore, fetchImpl)
+    const service = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+
+    try {
+      // 1) Start an ordinary non-refresh listSources read while chat-secret is still unlocked.
+      const stalePending = service.listSources('root', { limit: 30 })
+      await vi.waitFor(() => { expect(releaseFirstList).toBeTypeOf('function') })
+
+      // 2) Chat becomes privacy-locked on server BEFORE the first read completes.
+      locked = true
+
+      // 3) Privacy-safe refresh=true arrives WITHOUT prior invalidateSourceListCache.
+      //    Must NOT join the pre-lock transport in-flight flight!
+      const freshPending = service.listSources('root', { limit: 30, refresh: true })
+
+      // Release the first HTTP response (contains pre-lock chat-secret); its avatar hydration remains stalled.
+      releaseFirstList(new Response(JSON.stringify({
+        code: 200,
+        data: {
+          has_more: false,
+          items: [
+            {
+              session: { chat_session_uid: 'chat-secret', session_kind: 1, status: 1, last_seq: 9, last_active_at: 3000 },
+              private_counterpart: { user_id: 101, display_name_snapshot: '绝密联系人' },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 1000 },
+              unread_snapshot: { unread_count: 1, session_last_seq: 9, read_seq: 8 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 9, attach_at: 3000 }, record: { status: 1, payload: { text_content: '绝密明文' } } },
+            },
+            {
+              session: { chat_session_uid: 'chat-public', session_kind: 1, status: 1, last_seq: 5, last_active_at: 2000 },
+              private_counterpart: { user_id: 202, display_name_snapshot: '公开联系人' },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 2000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 5, read_seq: 5 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 5, attach_at: 2000 }, record: { status: 1, payload: { text_content: '公开消息' } } },
+            },
+          ],
+        },
+      }), { status: 200 }))
+
+      await vi.waitFor(() => { expect(releaseFirstProfile).toBeTypeOf('function') })
+
+      // The refresh=true read issues a 2nd /api/v1/chats/list request and returns only post-lock chat-public.
+      const fresh = await freshPending
+      expect(listCalls).toBe(2)
+      expect(fresh.items.map(item => item.displayName)).toEqual(['公开联系人'])
+      expect(JSON.stringify(fresh)).not.toContain('绝密明文')
+      expect(service.cachedChatSource(42, 'chat-secret')).toBeUndefined()
+
+      // 4) Now let the slow first (pre-lock) request finish AFTER freshPending already completed.
+      releaseFirstProfile(new Response(JSON.stringify({ code: 200, data: { users: [] } }), { status: 200 }))
+      await stalePending
+
+      // Slow first request MUST NOT pollute sourceListCache or chatSourceCache!
+      expect(service.cachedChatSource(42, 'chat-secret')).toBeUndefined()
+      const cachedRead = await service.listSources('root', { limit: 30 })
+      expect(listCalls).toBe(2)
+      expect(cachedRead.items.map(item => item.displayName)).toEqual(['公开联系人'])
+      expect(JSON.stringify(cachedRead)).not.toContain('绝密明文')
+    } finally {
+      runtime.dispose()
+    }
+  })
+
+  it('prunes unconfirmed chatSourceCache entries scoped strictly to the target user', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore)
+    const service = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+    try {
+      const make = async (userId: number, uid: string, preview: string) => ({
+        ...await service.sourceItem({ version: 1, userId, kind: 'private_chat', ownerRef: uid, displayName: uid }),
+        latestPreview: preview,
+      })
+      service.setChatSource(42, 'keep-1', await make(42, 'keep-1', '保留'))
+      service.setChatSource(42, 'orphan-locked', await make(42, 'orphan-locked', '绝密缓存'))
+      service.setChatSource(99, 'other-account', await make(99, 'other-account', '其他账号'))
+
+      expect(service.listCachedChatSourceUids(42).sort()).toEqual(['keep-1', 'orphan-locked'])
+      service.pruneChatSourceCache(42, new Set(['keep-1']))
+      expect(service.cachedChatSource(42, 'keep-1')?.latestPreview).toBe('保留')
+      expect(service.cachedChatSource(42, 'orphan-locked')).toBeUndefined()
+      expect(service.cachedChatSource(99, 'other-account')?.latestPreview).toBe('其他账号')
+
+      service.pruneChatSourceCache(42)
+      expect(service.listCachedChatSourceUids(42)).toEqual([])
+      expect(service.cachedChatSource(99, 'other-account')?.latestPreview).toBe('其他账号')
+    } finally {
+      runtime.dispose()
+    }
+  })
+
+  it('[Backend R5-001 / R6-001] discards stale in-flight listGroupSources across privacy epoch advance, retries once to fetch filtered groups without returning locked chats, and keeps chatSourceCache clean', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    let releaseFirstGroupList!: (response: Response) => void
+    let groupListCalls = 0
+    let displaySnapshotsCalls = 0
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (path === '/api/v1/chats/list' && body.session_kind === 2) {
+        groupListCalls += 1
+        if (groupListCalls === 1) {
+          return await new Promise<Response>(resolve => { releaseFirstGroupList = resolve })
+        }
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            has_more: false,
+            items: [{
+              session: { chat_session_uid: 'group-public', session_kind: 2, status: 1, title: '公开群', last_seq: 6, last_active_at: 4500 },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 4500 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 6, read_seq: 6 },
+              latest_preview_state: 'has_preview',
+              latest_preview: { relation: { seq: 6, attach_at: 4500 }, record: { status: 1, payload: { text_content: '公开群消息' } } },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (path === '/api/v1/chats/display-snapshots') {
+        displaySnapshotsCalls += 1
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [{
+              session: { chat_session_uid: 'group-secret', session_kind: 2, status: 1, title: '绝密群', last_seq: 12, last_active_at: 4000 },
+              current_policy: { user_id: 42, pin_state: 1, privacy_state: 2, mute_state: 1, notify_state: 1, update_at: 5000 },
+              unread_snapshot: { unread_count: 0, session_last_seq: 12, read_seq: 12 },
+            }],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [], users: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore, fetchImpl)
+    const service = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+
+    try {
+      const otherUserItem = {
+        ...await service.sourceItem({ version: 1, userId: 99, kind: 'group_chat', ownerRef: 'other-group', displayName: '他账号群' }),
+        latestPreview: '其他账号内容',
+      }
+      service.setChatSource(99, 'other-group', otherUserItem)
+      const publicItem = {
+        ...await service.sourceItem({ version: 1, userId: 42, kind: 'private_chat', ownerRef: 'chat-public', displayName: '公开私聊' }),
+        latestPreview: '公开内容',
+      }
+      service.setChatSource(42, 'chat-public', publicItem)
+
+      // 1) Start listGroupSources while group-secret is still unlocked.
+      const staleGroupList = service.listGroupSources({ limit: 30, firstPaint: true })
+      await vi.waitFor(() => { expect(releaseFirstGroupList).toBeTypeOf('function') })
+
+      // 2) While listGroupSources is in flight, group-secret is privacy-locked and directory scan prunes chatSourceCache.
+      service.pruneChatSourceCache(42, new Set(['chat-public']))
+      expect(service.cachedChatSource(42, 'chat-public')?.latestPreview).toBe('公开内容')
+      expect(service.cachedChatSource(99, 'other-group')?.latestPreview).toBe('其他账号内容')
+
+      // 3) Release the pre-lock listGroupSources response containing group-secret plaintext.
+      releaseFirstGroupList(new Response(JSON.stringify({
+        code: 200,
+        data: {
+          has_more: false,
+          items: [{
+            session: { chat_session_uid: 'group-secret', session_kind: 2, status: 1, title: '绝密群', last_seq: 12, last_active_at: 4000 },
+            current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 4000 },
+            unread_snapshot: { unread_count: 2, session_last_seq: 12, read_seq: 10 },
+            latest_preview_state: 'has_preview',
+            latest_preview: { relation: { seq: 12, attach_at: 4000 }, record: { status: 1, payload: { text_content: '绝密群明文' } } },
+          }],
+        },
+      }), { status: 200 }))
+      const result = await staleGroupList
+
+      // Stale in-flight listGroupSources MUST be discarded and refetched under the new epoch:
+      // neither returning group-secret nor repopulating chatSourceCache!
+      expect(groupListCalls).toBe(2)
+      expect(result.items.map(item => item.displayName)).toEqual(['公开群'])
+      expect(JSON.stringify(result)).not.toContain('绝密群')
+      expect(JSON.stringify(result)).not.toContain('绝密群明文')
+      expect(service.cachedChatSource(42, 'group-secret')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'group-public')?.latestPreview).toBe('公开群消息')
+
+      // 4) Subsequent chatSourcesBySessionUids MUST miss cache, query server, and never return pre-lock plaintext!
+      const resolved = await service.chatSourcesBySessionUids(['group-secret'])
+      expect(displaySnapshotsCalls).toBe(1)
+      expect(resolved.get('group-secret')?.privacyLocked).toBe(true)
+      expect(resolved.get('group-secret')?.latestPreview).toBeUndefined()
+      expect(JSON.stringify(resolved.get('group-secret'))).not.toContain('绝密群明文')
+    } finally {
+      runtime.dispose()
+    }
+  })
+
+  it('[Backend R6-001] retries listSources once on privacy epoch advance, throws retryable privacy-epoch-stale if epoch keeps advancing, and honors AbortSignal without retrying', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    const pendingReleases: Array<(response: Response) => void> = []
+    let listCalls = 0
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === '/api/v1/chats/list') {
+        listCalls += 1
+        return await new Promise<Response>(resolve => { pendingReleases.push(resolve) })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [], users: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore, fetchImpl)
+    const service = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+
+    const makeListResponse = (uid: string, name: string, preview: string) => new Response(JSON.stringify({
+      code: 200,
+      data: {
+        has_more: false,
+        items: [{
+          session: { chat_session_uid: uid, session_kind: 1, status: 1, last_seq: 5, last_active_at: 3000 },
+          private_counterpart: { user_id: 101, display_name_snapshot: name },
+          current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 3000 },
+          unread_snapshot: { unread_count: 1, session_last_seq: 5, read_seq: 4 },
+          latest_preview_state: 'has_preview',
+          latest_preview: { relation: { seq: 5, attach_at: 3000 }, record: { status: 1, payload: { text_content: preview } } },
+        }],
+      },
+    }), { status: 200 })
+
+    try {
+      // 1) Single privacy epoch advance during listSources('root'): discards stale response and retries once.
+      const read1 = service.listSources('root', { limit: 30, firstPaint: true })
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      service.pruneChatSourceCache(42, new Set())
+      pendingReleases.shift()!(makeListResponse('chat-locked', '已加锁会话', '绝密旧预览'))
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      pendingReleases.shift()!(makeListResponse('chat-safe', '安全会话', '最新公开预览'))
+      const listed = await read1
+      expect(listCalls).toBe(2)
+      expect(listed.items.map(item => item.displayName)).toEqual(['安全会话'])
+      expect(JSON.stringify(listed)).not.toContain('绝密旧预览')
+      expect(service.cachedChatSource(42, 'chat-locked')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'chat-safe')?.latestPreview).toBe('最新公开预览')
+
+      // 2) Continuous privacy epoch advances exhaust bounded retry budget (1) and throw retryable privacy-epoch-stale.
+      const read2 = service.listSources('root', { limit: 30, refresh: true, firstPaint: true })
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      service.pruneChatSourceCache(42, new Set())
+      pendingReleases.shift()!(makeListResponse('chat-stale-1', '过期1', '过期明文1'))
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      service.pruneChatSourceCache(42, new Set())
+      pendingReleases.shift()!(makeListResponse('chat-stale-2', '过期2', '过期明文2'))
+      await expect(read2).rejects.toMatchObject({ code: 'privacy-epoch-stale', retryable: true })
+      expect(listCalls).toBe(4)
+      expect(service.cachedChatSource(42, 'chat-stale-1')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'chat-stale-2')).toBeUndefined()
+
+      // 3) Aborted signal does NOT retry after privacy epoch advance.
+      const controller = new AbortController()
+      const read3 = service.listGroupSources({ limit: 30, firstPaint: true, signal: controller.signal })
+      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+      service.pruneChatSourceCache(42, new Set())
+      controller.abort()
+      pendingReleases.shift()!(makeListResponse('group-aborted', '取消群', '取消明文'))
+      await expect(read3).rejects.toMatchObject({ name: 'AbortError' })
+      expect(listCalls).toBe(5)
+      expect(service.cachedChatSource(42, 'group-aborted')).toBeUndefined()
+    } finally {
+      runtime.dispose()
+    }
+  })
+
+  it('[Backend R5-001] prevents in-flight chatSourcesBySessionUids from polluting cache or returning evicted cached rows across privacy epoch advance', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    let releaseSnapshots!: (response: Response) => void
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === '/api/v1/chats/display-snapshots') {
+        return await new Promise<Response>(resolve => { releaseSnapshots = resolve })
+      }
+      return new Response(JSON.stringify({ code: 200, data: { items: [] } }), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(config, sessions, {
+      async uniqueCode() { return 'device-secret' },
+    } as StateStore, fetchImpl)
+    const service = new SourceService(runtime, new ProfileService(runtime), {
+      async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } },
+      recordItem() { return undefined },
+    })
+
+    try {
+      const cachedLocked = {
+        ...await service.sourceItem({ version: 1, userId: 42, kind: 'private_chat', ownerRef: 'chat-cached', displayName: '已缓存旧私聊' }),
+        latestPreview: '缓存绝密明文',
+      }
+      service.setChatSource(42, 'chat-cached', cachedLocked)
+
+      // Request both a cached UID and a cache-miss UID; the cache-miss batch suspends in flight.
+      const pending = service.chatSourcesBySessionUids(['chat-cached', 'chat-inflight'])
+      await vi.waitFor(() => { expect(releaseSnapshots).toBeTypeOf('function') })
+
+      // While in flight, privacy lock evicts both entries and advances user 42's privacy epoch.
+      service.pruneChatSourceCache(42, new Set())
+
+      releaseSnapshots(new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [{
+            session: { chat_session_uid: 'chat-inflight', session_kind: 1, status: 1, last_seq: 5, last_active_at: 3000 },
+            private_counterpart: { user_id: 201, display_name_snapshot: '在途旧私聊' },
+            current_policy: { user_id: 42, pin_state: 1, privacy_state: 1, mute_state: 1, notify_state: 1, update_at: 3000 },
+            unread_snapshot: { unread_count: 1, session_last_seq: 5, read_seq: 4 },
+          }],
+        },
+      }), { status: 200 }))
+
+      const result = await pending
+      expect(service.cachedChatSource(42, 'chat-inflight')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'chat-cached')).toBeUndefined()
+      expect(result.has('chat-cached')).toBe(false)
+      expect(result.has('chat-inflight')).toBe(false)
+    } finally {
+      runtime.dispose()
+    }
+  })
 })

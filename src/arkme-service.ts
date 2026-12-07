@@ -80,6 +80,12 @@ import type { TeamSendInput } from './team-send-contract.js'
 import { SelfRoleService } from './services/self-role-service.js'
 import { teamCodexPost, teamCodexBytes } from './services/team-codex-transport.js'
 import { AiPointsService } from './services/ai-points-service.js'
+import { JiwoBeansService } from './services/jiwo-beans-service.js'
+import type {
+  ArkmeBeansLedgerQuery,
+  ArkmeBeansPurchaseAiPointsInput,
+  ArkmeBeansTopupCreateInput,
+} from './jiwo-beans.js'
 import { ModelDirectoryService } from './services/model-directory-service.js'
 import { ThoughtRealtimeService } from './services/thought-realtime-service.js'
 import { readRecordThoughts } from './services/record-thought-service.js'
@@ -88,6 +94,7 @@ import type { ArkmeAiPointsStatisticsQuery, ArkmeAiPointsRangeQuery } from './ai
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { SelfRoleAvatarStore } from './self-role-avatar-store.js'
+import { MusicWorkService } from './services/music-work-service.js'
 import { RecordingPresenceWriter, type CapturePresenceFact } from './services/recording-presence-writer.js'
 import { TeamAppService } from './services/team-app-service.js'
 import type { TeamAppOperation } from './team-app-contract.js'
@@ -108,7 +115,16 @@ import { RecordEditHistoryService } from './services/record-edit-history-service
 import type { ArkmeRecordEditHistoryPage } from './record-edit-history.js'
 import { arkmeRecordTextFormat } from './markdown.js'
 import { ArchiveService } from './services/archive-service.js'
-import type { ArkmeArchivePage, ArkmeArchiveState, ArkmeArchiveSetInput, ArkmeArchiveSetResult } from './archive-contract.js'
+import type {
+  ArkmeArchivePage,
+  ArkmeArchiveState,
+  ArkmeArchiveSetInput,
+  ArkmeArchiveSetResult,
+  ArkmeArchivedRecordPage,
+  ArkmeArchivedRecordTopic,
+  ArkmeRecordArchiveResult,
+  ArkmeRecordArchiveState,
+} from './archive-contract.js'
 import type { RecordOwnerId } from './record-owner-id.js'
 import { RecordDeletionService } from './services/record-deletion-service.js'
 import { RecordTopicAssignmentService } from './services/record-topic-assignment-service.js'
@@ -332,8 +348,10 @@ import type {
   ArkmeDirectTextSendResult,
   ArkmeFileAssetDisplayItem, ArkmeFavoriteStickerList, ArkmeFavoriteStickerAddInput, ArkmeFavoriteStickerManageAction,
   ArkmeGroupCommandResult,
+  ArkmeGroupAiPolishModelsResult,
   ArkmeGroupAiPolishMutationResult,
   ArkmeGroupAiPolishNotice,
+  ArkmeGroupAiPolishPreviewResult,
   ArkmeGroupAiPolishRuleCandidate,
   ArkmeGroupAiPolishSnapshot,
   ArkmeGroupJoinRestrictionMutationResult,
@@ -847,6 +865,7 @@ export class ArkmeService {
   async exploreDetail(ref: string, cursor?: string, signal?: AbortSignal, part?: import('./explore-contract.js').ExploreDetailPart) { return this.explore.detail(ref, cursor, signal, part) }
   async exploreEnrich(refs: unknown, signal?: AbortSignal) { return this.explore.enrich(refs, signal) }
   async exploreMutate(input: ExploreMutation, signal?: AbortSignal) { return this.explore.mutate(input, signal) }
+  async exploreRecordEntities(recordUid: string, signal?: AbortSignal) { return this.explore.recordEntities(recordUid, signal) }
   async relationPage(query: Omit<ExploreQuery,'module'>, signal?: AbortSignal) { return this.explore.relationPage(query,signal) }
   async relationRecords(query: {ref:string;cursor?:string}, signal?: AbortSignal) { return this.explore.relationRecordsPage(query.ref,query.cursor,signal) }
   async peopleIdentities(action: unknown, params: Record<string, unknown>, signal?: AbortSignal) { return this.people.identityAction(action, params, signal) }
@@ -1156,6 +1175,11 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       undefined,
       (input, signal) => this.teamForward.forwardRecords(input, signal),
     )
+    this.archives.recordDeps = {
+      resolveTopicRecordTarget: (sourceRef, messageActionRef) => this.chat.resolveTopicRecordArchiveTarget(sourceRef, messageActionRef),
+      verifyTopicRecordPolicy: input => this.chat.verifyTopicRecordArchivePolicy(input),
+      hydrateArchivedTopicRecords: input => this.chat.hydrateArchivedTopicRecords(input),
+    }
     this.stickerPacks = new StickerPackService(this.runtime)
     this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, undefined, this.offlineContexts)
     this.realtime.audienceSourceAliases=key=>this.unifiedTimeline.audienceAliases(key)
@@ -1358,6 +1382,14 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   async aiPointsConsumption(query: ArkmeAiPointsQuery, expectedScope?: string, signal?: AbortSignal) { return await new AiPointsService(this.runtime).consumption(query, expectedScope, signal) }
   async aiPointsStatistics(query: ArkmeAiPointsStatisticsQuery, expectedScope?: string, signal?: AbortSignal) { return await new AiPointsService(this.runtime).statistics(query, expectedScope, signal) }
   async aiPointsConsumptionRange(query: ArkmeAiPointsRangeQuery, expectedScope?: string, signal?: AbortSignal) { return await new AiPointsService(this.runtime).consumptionRange(query, expectedScope, signal) }
+  async beansWallet(expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).wallet(expectedScope, signal) }
+  async beansLedger(query: ArkmeBeansLedgerQuery = {}, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).ledger(query, expectedScope, signal) }
+  async beansTopupProducts(expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).topupProducts(expectedScope, signal) }
+  async createBeansTopupOrder(input: ArkmeBeansTopupCreateInput, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).createTopupOrder(input, expectedScope, signal) }
+  async beansTopupOrderStatus(orderId: string, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).topupOrderStatus(orderId, expectedScope, signal) }
+  async beansAiPointsProducts(expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).aiPointsProducts(expectedScope, signal) }
+  async purchaseAiPointsWithBeans(input: ArkmeBeansPurchaseAiPointsInput, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).purchaseAiPoints(input, expectedScope, signal) }
+  async beansSpendOrderStatus(orderId: string, expectedScope?: string, signal?: AbortSignal) { return await new JiwoBeansService(this.runtime).spendOrderStatus(orderId, expectedScope, signal) }
 
   async accountTokenUsage(expectedScope: string) { return await new AccountUsageService(this.runtime).tokens(expectedScope) }
   async accountStorageUsage(expectedScope: string) { return await new AccountUsageService(this.runtime).storage(expectedScope) }
@@ -1728,6 +1760,7 @@ arkoImagesV1:true,
         accountModelsV1:true,
         modelHubV1:true,
         aiPointsStatisticsV1:true,
+        jiwoBeansV1: true,
         automaticCapabilitiesV1: true,
         loginDevicesV1: true,
         recordingVoiceTriggersV2: true,
@@ -2079,7 +2112,27 @@ recordingAnalysisV1: true,
   async searchRecordingDayTranscript(dateStamp: number, query: string, signal?: AbortSignal) {
     return await this.recording.searchDayTranscript(dateStamp, query, signal)
   }
-  async recordingDayOverview(dateStamp: number, viewRef: string, cursor: string, signal?: AbortSignal): Promise<import('./types.js').ArkmeRecordingDayOverview> { return await this.recording.recordingDayOverview(dateStamp, viewRef, cursor, signal) }
+  async recordingDayOverview(
+    dateStamp: number,
+    viewRef: string,
+    cursor: string,
+    signal?: AbortSignal,
+    options?: { window?: ArkmeRecordingWindow; source?: import('./types.js').ArkmeRecordingTranscriptSource; retainedSnapshot?: boolean },
+  ): Promise<import('./types.js').ArkmeRecordingDayOverview> {
+    return await this.recording.recordingDayOverview(dateStamp, viewRef, cursor, signal, options)
+  }
+  async recordingTranscriptSeek(input: Parameters<RecordingService['recordingTranscriptSeek']>[0], signal?: AbortSignal) {
+    return await this.recording.recordingTranscriptSeek(input, signal)
+  }
+  async readCachedRecordingDay(dateStamp: number, window?: ArkmeRecordingWindow, limit?: number, signal?: AbortSignal) {
+    return await this.recording.readCachedRecordingDay(dateStamp, window, limit, signal)
+  }
+  async readCachedRecordingCalendar(fromStamp: number, toStamp: number, signal?: AbortSignal, timeZone?: string) {
+    return await this.recording.readCachedRecordingCalendar(fromStamp, toStamp, signal, timeZone)
+  }
+  async accessRecordingSurfaceState(state?: import('./types.js').ArkmeRecordingSurfaceState, signal?: AbortSignal) {
+    return await this.recording.accessRecordingSurfaceState(state, signal)
+  }
   async recordingDayReview(dateStamp: number, viewRef: string, cursor: string, signal?: AbortSignal): Promise<{ viewRef: string; items: import('./types.js').ArkmeRecordingWorkbenchItem[] }> { return await this.recording.recordingDayReview(dateStamp, viewRef, cursor, signal) }
   async recordingDay(dateStamp: number, signal?: AbortSignal, window?: import('./types.js').ArkmeRecordingWindow): Promise<ArkmeRecordingDay> { return await this.recording.recordingDay(dateStamp, signal, window) }
   async recordingDayPart(dateStamp: number, part: import('./types.js').ArkmeRecordingDayPart, signal?: AbortSignal, window?: import('./types.js').ArkmeRecordingWindow) { return await this.recording.recordingDayPart(dateStamp, part, signal, window) }
@@ -2125,7 +2178,7 @@ recordingAnalysisV1: true,
   /** @internal Built-in loopback UI only. */ async registerRecordingImportTasks(tasks: unknown, expectedUserId: number, signal?: AbortSignal) { return this.recording.registerRecordingImportTasks(tasks, expectedUserId, signal) }
   /** @internal Built-in loopback UI only. */ async registerRecordingImportStrategies(tasks: unknown, expectedUserId: number, signal?: AbortSignal): Promise<void> { await this.recording.registerRecordingImportStrategies(tasks, expectedUserId, signal) }
   /** @internal Built-in loopback UI only. */ async recordingImportReceipt(taskId: string, expectedUserId: number): Promise<PublicRecordingImportJob | null> { return await this.recording.recordingImportReceipt(taskId, expectedUserId) }
-  /** @internal Built-in loopback UI only. */ async acceptRecordingImport(sourceHandle: string, metadata: { clientTaskId?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind?: 0 | 1 | 3 }, expectedUserId: number): Promise<PublicRecordingImportJob> { return await this.recording.acceptRecordingImport(sourceHandle, metadata, expectedUserId) }
+  /** @internal Built-in loopback UI only. */ async acceptRecordingImport(sourceHandle: string, metadata: { clientTaskId?: string; timeZone?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind?: 0 | 1 | 3 }, expectedUserId: number): Promise<PublicRecordingImportJob> { return await this.recording.acceptRecordingImport(sourceHandle, metadata, expectedUserId) }
   async importRecordingFile(input: RecordingFileImportInput, signal?: AbortSignal): Promise<PublicRecordingImportJob> {
     const result = await this.importRecordingFiles([input], signal)
     const item = result.items[0]
@@ -2155,7 +2208,7 @@ recordingAnalysisV1: true,
   /** @internal Built-in loopback UI only. */ async recordingImportHistory(input: { toMillis: number; limit: number; offset: number; includeLongRecordings?: boolean }, signal?: AbortSignal): Promise<PublicRecordingImportHistoryPage> { return await this.recording.recordingImportHistory(input, signal) }
   /** Account-bound retry shared by the UI and recording tool. */ async retryRecordingImport(importRef: string, expectedRevision: number, signal?: AbortSignal): Promise<PublicRecordingImportJob> { return await this.recording.retryRecordingImport(importRef, expectedRevision, signal) }
   /** @internal Built-in loopback UI only. */ async cancelRecordingImport(importRef: string, expectedRevision: number): Promise<PublicRecordingImportJob> { return await this.recording.cancelRecordingImport(importRef, expectedRevision) }
-  /** @internal Built-in loopback UI only. */ async updateRecordingImportSessionStart(sessionRef: string, startAtMillis: number, signal?: AbortSignal): Promise<void> { await this.recording.updateRecordingImportSessionStart(sessionRef, startAtMillis, signal) }
+  /** @internal Built-in loopback UI only. */ async updateRecordingImportSessionStart(sessionRef: string, startAtMillis: number, signal?: AbortSignal, timeZone?: string): Promise<void> { await this.recording.updateRecordingImportSessionStart(sessionRef, startAtMillis, signal, timeZone) }
   /** @internal Built-in loopback UI only. */ async updateRecordingImportSessionOwnership(sessionRef: string, ownership: 'self' | 'other', signal?: AbortSignal): Promise<void> { await this.recording.updateRecordingImportSessionOwnership(sessionRef, ownership, signal) }
   async retryRecordingTranscription(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.retryRecordingTranscription(sessionRef, signal) }
   /** @internal Built-in loopback UI only. */ async deleteRecordingImportSession(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.deleteRecordingImportSession(sessionRef, signal) }
@@ -2285,6 +2338,41 @@ recordingAnalysisV1: true,
 
   async unpublishAppearanceThemeMarket(recordUid: string, signal?: AbortSignal): Promise<{ ok: true }> {
     return await new AppearanceThemeService(this.runtime).unpublishMarket(recordUid, signal)
+  }
+
+  async listPublicMusicWorks(
+    options: { sort?: import('./music-work-contract.js').MusicWorkPublicSort; query?: string; cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkListPage> {
+    return await new MusicWorkService(this.runtime).listPublic(options, signal)
+  }
+
+  async listMyMusicWorks(
+    options: { visibility?: '' | 'all' | 'public' | 'private'; cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkListPage> {
+    return await new MusicWorkService(this.runtime).listMine(options, signal)
+  }
+
+  async getMusicWorkDetail(
+    workId: string,
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkDetailView> {
+    return await new MusicWorkService(this.runtime).detail(workId, signal)
+  }
+
+  async publishMusicWork(
+    input: import('./music-work-contract.js').MusicWorkPublishInput,
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkPublishResult> {
+    return await new MusicWorkService(this.runtime).publish(input, signal)
+  }
+
+  async unpublishMusicWork(
+    workId: string,
+    signal?: AbortSignal,
+  ): Promise<import('./music-work-contract.js').MusicWorkDetailView | undefined> {
+    return await new MusicWorkService(this.runtime).unpublish(workId, signal)
   }
 
   async arkoModelCatalog(signal?: AbortSignal): Promise<ArkmeArkoModelCatalog> {
@@ -2556,6 +2644,41 @@ recordingAnalysisV1: true,
     return result
   }
 
+  async archiveRecord(sourceRef: string, messageActionRef: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveResult> {
+    const result = await this.archives.archiveRecord(sourceRef, messageActionRef, signal)
+    if (!result.alreadyArchived) {
+      await Promise.all([
+        this.realtime.invalidateRecordProjection(),
+        this.realtime.invalidateTopicDirectoryProjection(),
+      ])
+    }
+    return result
+  }
+
+  async unarchiveRecord(sourceRef: string, messageActionRef: string, expectedRevision: number, signal?: AbortSignal): Promise<ArkmeRecordArchiveState> {
+    const result = await this.archives.unarchiveRecord(sourceRef, messageActionRef, expectedRevision, signal)
+    await Promise.all([
+      this.realtime.invalidateRecordProjection(),
+      this.realtime.invalidateTopicDirectoryProjection(),
+    ])
+    return result
+  }
+
+  async listArchivedRecordTopics(signal?: AbortSignal): Promise<ArkmeArchivedRecordTopic[]> {
+    return this.archives.listArchivedRecordTopics(signal)
+  }
+
+  async listArchivedTopicRecords(
+    sourceRef: string,
+    options: { cursor?: ArkmeTimelineCursor; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<ArkmeArchivedRecordPage> {
+    return this.archives.listArchivedTopicRecords(sourceRef, options)
+  }
+
+  async listArchivedRecordUids(signal?: AbortSignal): Promise<string[]> {
+    return this.archives.listArchivedRecordUids(signal)
+  }
+
   async hiddenTopicSource(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem | null> {
     return await this.source.hiddenTopicSource(sourceRef, signal)
   }
@@ -2758,6 +2881,37 @@ recordingAnalysisV1: true,
     options: { signal?: AbortSignal } = {},
   ): Promise<ArkmeGroupAiPolishMutationResult> {
     return await this.aiPolish.confirmDisableGroupAiPolish(confirmationRef, options)
+  }
+
+  async listGroupAiPolishModels(
+    sourceRef: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishModelsResult> {
+    return await this.aiPolish.listGroupAiPolishModels(sourceRef, options)
+  }
+
+  async updateGroupAiPolishOwnerOptions(
+    sourceRef: string,
+    patch: { allowMemberManage?: boolean; modelRoute?: string },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishSnapshot> {
+    return await this.aiPolish.updateGroupAiPolishOwnerOptions(sourceRef, patch, options)
+  }
+
+  async deleteGroupAiPolishRule(
+    sourceRef: string,
+    ruleRef: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishSnapshot> {
+    return await this.aiPolish.deleteGroupAiPolishRule(sourceRef, ruleRef, options)
+  }
+
+  async previewGroupAiPolishText(
+    sourceRef: string,
+    input: { sampleText: string; ruleRef?: string; ruleText?: string; modelRoute?: string },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupAiPolishPreviewResult> {
+    return await this.aiPolish.previewGroupAiPolishText(sourceRef, input, options)
   }
 
   async listCommonGroups(sourceRef: string, options: { cursor?: string; signal?: AbortSignal } = {}) { return await this.commonGroups.list(sourceRef, options) }
@@ -3257,7 +3411,7 @@ recordingAnalysisV1: true,
       const page = await this.unifiedTimeline.read(sourceRef, {
         ...options.cursor?.unified, ...(options.limit === undefined ? {} : { limit: options.limit }),
       }, options.signal, options.background === true, options.firstPaint === true, options.deferBotProfiles === true)
-      if (!options.cursor?.unified?.cacheOnly && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
+      if (!options.cursor?.unified?.cacheOnly && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
       return await this.withSelfRoleSnapshots(page, session.userId)
     }
     const selfFeed = source.kind === 'send_to_self' ? this.runtime.stateStore.selfFeed : undefined

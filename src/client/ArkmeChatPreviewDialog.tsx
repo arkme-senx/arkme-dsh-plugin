@@ -9,7 +9,7 @@ import { createPortal } from 'react-dom'
 import type { ArkmeSourceItem } from '../types.js'
 import { ArkmeDirectorySourceAvatar, ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { ArkmeMessageContent } from './ArkmeRichContent.js'
-import { ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
+import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeChatTimelineDelta } from './chat-directory-store.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
@@ -91,6 +91,7 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
                 <ArkmeMessageContent item={item} presentation="detail" />
               </div>
             </ArkmeMessageReadReceiptLine>
+            <ArkmeMessageAuditStatus source={source} item={item} own={item.isMe} />
           </div>
         </article></Fragment>})
   if (typeof document === 'undefined') return null

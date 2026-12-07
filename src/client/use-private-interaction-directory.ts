@@ -47,7 +47,18 @@ export function watchPrivateInteractionDirectory({ read, publish, subscribe, sub
   const peerChanges = new Map<string, { row?: ArkmeSourceItem; revision: number; groupOnly?: true }>()
   const groupOnlyRow = (key: string, source: ArkmeSourceItem | undefined): ArkmeSourceItem | undefined => {
     if (source?.privateInteraction === undefined) return undefined
-    const { latestPreview: _preview, latestSequence: _sequence, ...base } = source
+    const {
+      latestPreview: _preview,
+      latestPreviewState: _previewState,
+      previewClearedUnverified: _previewClearedUnverified,
+      authoritativePreviewRevision: _authoritativePreviewRevision,
+      latestActivityAtMillis: _activityAt,
+      latestActivityKind: _activityKind,
+      worldSubscriptionAlertAtMillis: _worldAlertAt,
+      worldSubscriptionAlertUnreadCount: _worldAlertUnread,
+      latestSequence: _sequence,
+      ...base
+    } = source
     return applyPrivateInteractionDirectory([{ ...base, activeAtMillis: 0 }],
       new Map([[key, source.privateInteraction]]))[0]
   }

@@ -1461,7 +1461,7 @@ describe('RecordingService', () => {
     expect(status).not.toHaveProperty('childId')
   })
 
-  it('rejects an import whose owner-verified duration would end in the future', async () => {
+  it.each([-500, 16 * 60 * 60 * 1000])('accepts an import ending in the future with start offset %s ms', async offset => {
     const root = await mkdtemp(join(tmpdir(), 'arkme-recording-future-end-'))
     const path = join(root, 'voice.upload')
     const bytes = oneSecondMonoWav()
@@ -1473,11 +1473,12 @@ describe('RecordingService', () => {
     const store = new ArkmeStateStore(root)
     const service = new RecordingService(new ServiceRuntime(config, sessions, store), dependencies())
 
+    const startAtMillis = Date.now() + offset
     await expect(service.acceptRecordingImport(path, {
       fileName: 'voice.wav', mimeType: 'audio/wav', fileSize: bytes.length,
-      sha256: 'f'.repeat(64), startAtMillis: Date.now(), belongUserId: 42,
-    }, 42)).rejects.toMatchObject({ code: 'recording-import-end-invalid', retryable: false })
-    await expect(store.listRecordingImportJobs(42)).resolves.toEqual([])
+      sha256: 'f'.repeat(64), startAtMillis, belongUserId: 42,
+    }, 42)).resolves.toMatchObject({ phase: 'prepared', startAtMillis, endAtMillis: startAtMillis + 1000 })
+    expect(await store.listRecordingImportJobs(42)).toHaveLength(1)
   })
 
   it('accepts the desktop lower-bound recording start time at the Unix epoch', async () => {
@@ -1989,7 +1990,7 @@ describe('RecordingService', () => {
 
     await expect(service.updateRecordingImportSessionStart(
       ownerTask!.sessionRef!,
-      Date.now() + 60_000,
+      -1,
     )).rejects.toMatchObject({ code: 'recording-import-start-invalid', retryable: false })
     expect(gateway.updateOwnerSessionStart).not.toHaveBeenCalled()
 
@@ -1998,7 +1999,7 @@ describe('RecordingService', () => {
       viewerUserId: 42, sessionId: 'session-owner',
     })
     expect(gateway.updateOwnerSessionStart).toHaveBeenCalledWith({
-      viewerUserId: 42, sessionId: 'session-owner', startAtMillis: startAtMillis + 2_000,
+      viewerUserId: 42, sessionId: 'session-owner', startAtMillis: startAtMillis + 2_000, timeZone: 'UTC',
     })
     expect((await store.getRecordingImportJob(42, 'accepted-owner'))?.startAtMillis).toBe(startAtMillis)
 
@@ -2017,7 +2018,7 @@ describe('RecordingService', () => {
     await expect(store.getRecordingImportJob(42, 'accepted-owner')).resolves.toBeUndefined()
   })
 
-  it('validates a start edit against the current Audio owner duration rather than the sealed UI snapshot', async () => {
+  it('allows a start edit whose current Audio owner duration ends in the future', async () => {
     const root = await mkdtemp(join(tmpdir(), 'arkme-recording-owner-current-duration-'))
     const sessions: ArkmeSessionStore = {
       async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
@@ -2044,12 +2045,14 @@ describe('RecordingService', () => {
     )
     const owner = (await service.recordingImportList()).items.find(item => item.kind === 'owner')
 
-    await expect(service.updateRecordingImportSessionStart(owner!.sessionRef!, now - 1_000))
-      .rejects.toMatchObject({ code: 'recording-import-end-invalid', retryable: false })
+    await expect(service.updateRecordingImportSessionStart(owner!.sessionRef!, now + 16 * 60 * 60 * 1000))
+      .resolves.toBeUndefined()
     expect(gateway.loadOwnerSession).toHaveBeenCalledWith({
       viewerUserId: 42, sessionId: 'session-current-duration',
     })
-    expect(gateway.updateOwnerSessionStart).not.toHaveBeenCalled()
+    expect(gateway.updateOwnerSessionStart).toHaveBeenCalledWith({
+      viewerUserId: 42, sessionId: 'session-current-duration', startAtMillis: now + 16 * 60 * 60 * 1000, timeZone: 'UTC',
+    })
   })
 
   it('blocks owner mutations while the exact local orchestration job is still actionable', async () => {

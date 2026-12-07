@@ -15,7 +15,7 @@ export async function callLocalRecorder(owner: LocalRecorderOwner, operation: st
       case 'recorders.local.stop': return await owner.stop(id)
       case 'recorders.local.recordings': return await owner.recordings(id, Number(params.offset), Number(params.revision))
       case 'recorders.local.prepare': return await owner.prepare(id, recording)
-      case 'recorders.local.import': return await owner.importAudio(id, recording, Number(params.startAtMillis), String(params.ownership))
+      case 'recorders.local.import': return await owner.importAudio(id, recording, Number(params.startAtMillis), String(params.ownership), params.timeZone === undefined ? undefined : String(params.timeZone))
       default: throw new ArkmePluginError('invalid-operation', '未知本地设备操作', false, 400)
     }
   } catch (error) {

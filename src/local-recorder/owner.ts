@@ -1,3 +1,5 @@
+import { recordingTimeZone } from '../recording-import-time.js'
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { randomUUID, createHash } from 'node:crypto'
 import { copyFile, mkdir, open, readFile, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -311,24 +313,25 @@ export class LocalRecorderOwner {
     await this.guard(account)
     return { ...media, signal: this.mediaLifetime.signal }
   }
-  async importAudio(id: string, recordingId: string, startAtMillis: number, ownership: string): Promise<unknown> {
-    const account = await this.account(), key = `${account.scope}:${id}:${recordingId}:${startAtMillis}:${ownership}`
+  async importAudio(id: string, recordingId: string, startAtMillis: number, ownership: string, timeZone?: string): Promise<unknown> {
+    const account = await this.account(), key = `${account.scope}:${id}:${recordingId}:${startAtMillis}:${ownership}:${timeZone ?? 'UTC'}`
     let promise = this.importing.get(key)
     if (!promise) {
-      promise = this.admitAudio(id, recordingId, startAtMillis, ownership).finally(() => this.importing.delete(key))
+      promise = this.admitAudio(id, recordingId, startAtMillis, ownership, timeZone).finally(() => this.importing.delete(key))
       this.importing.set(key, promise)
     }
     return await promise
   }
-  private async admitAudio(id: string, recordingId: string, startAtMillis: number, ownership: string) {
+  private async admitAudio(id: string, recordingId: string, startAtMillis: number, ownership: string, timeZone?: string) {
+    const archiveZone = recordingTimeZone(timeZone ?? 'UTC')
     const account = await this.account(), row = await this.load(account, id)
     if (!row.device.recordings.find(item => item.id === recordingId)?.complete) throw fail('录音尚未结束，请完成同步后再导入')
-    if (!Number.isSafeInteger(startAtMillis) || startAtMillis <= 0 || startAtMillis > Date.now()
+    if (!Number.isSafeInteger(startAtMillis) || startAtMillis <= 0
       || !['self', 'other'].includes(ownership)) throw fail('请核对真实录音时间及归属', 400)
     const prepared = await this.prepare(id, recordingId)
     const audio = await this.resolveAudio(prepared.ref)
     if (audio.durationMillis > MAX_RECORDING_IMPORT_DURATION_MILLIS) throw fail('导入单条录音最长支持 10 小时，请先分段导出')
-    const receiptPath = join(this.deviceDirectory(account, id), `import-${digest(`${audio.hash}:${startAtMillis}:${ownership}`)}.json`)
+    const receiptPath = join(this.deviceDirectory(account, id), `import-${digest(`${audio.hash}:${startAtMillis}:${ownership}${timeZone === undefined ? '' : ':' + archiveZone}`)}.json`)
     let taskId = ''
     try { taskId = JSON.parse(await readFile(receiptPath, 'utf8')).taskId as string } catch { /* New admission. */ }
     if (taskId && validRecordingImportTaskId(taskId)) {
@@ -342,7 +345,7 @@ export class LocalRecorderOwner {
       await copyFile(audio.path, temporary); await this.guard(account)
       if (await this.service.recordingImportUserId() !== account.userId) throw fail('账号已切换，导入已停止')
       const job = await this.service.acceptRecordingImport(temporary, { clientTaskId: taskId, fileName: audio.fileName,
-        mimeType: 'audio/wav', fileSize: audio.size, sha256: audio.hash, startAtMillis,
+        mimeType: 'audio/wav', fileSize: audio.size, sha256: audio.hash, startAtMillis, timeZone: archiveZone,
         belongUserId: ownership === 'self' ? account.userId : 0, recordingKind: 0 }, account.userId)
       accepted = true; await this.guard(account); return job
     } finally { if (!accepted) await unlink(temporary).catch(() => undefined) }

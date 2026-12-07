@@ -1,5 +1,6 @@
 import { WorldSubscriberNoticeActions } from './WorldSubscriptions.js'
 import { useEffect, useState } from 'react'
+import { isPlatformCapabilityNotice } from '../miniapp-notification-contract.js'
 import type { ArkmeArrangementDetail } from '../types.js'
 import type { ArkmeNotificationItem, ArkmeNotificationKind } from './ArkmeNotificationCenter.js'
 import officialIcon from '../../assets/notification-icons/verify-linear.svg'
@@ -78,7 +79,13 @@ export function ArkmeNotificationMessage({ item, scope, category, timeLabel, onO
             {canExpand && <button type="button" className="arkme-notification-link" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{expanded ? tr('收起') : item.kind === 'arrangement' && !readOnly ? tr('查看安排') : tr('展开全文')}</button>}
             {!readOnly && (item.kind === 'world' || item.kind === 'subscription' && (item.subscription?.kind === 'subscriber' || item.subscription?.publication)) && <div><button type="button" className="arkme-notification-link" disabled={busy} onClick={() => onOpen(item)}>{item.subscription ? tr(item.subscription.kind === 'subscriber' ? '查看订阅者' : '查看公开内容') : tr('查看互动')} →</button></div>}
             {!readOnly && item.favorite && <div><button type="button" className="arkme-notification-link" disabled={busy} onClick={() => onOpen(item)}>{tr('查看收藏片段')} →</button></div>}
-            {!readOnly && item.miniApp && <div><button type="button" className="arkme-notification-link" disabled={busy} onClick={() => onOpen(item)}>{tr('打开小程序')} →</button></div>}
+            {!readOnly && item.miniApp && <div><button
+              type="button"
+              className="arkme-notification-link"
+              data-miniapp-platform-upgrade-action={isPlatformCapabilityNotice(item.miniApp) ? 'true' : undefined}
+              disabled={busy}
+              onClick={() => onOpen(item)}
+            >{isPlatformCapabilityNotice(item.miniApp) ? tr('查看可升级小程序') : tr('打开小程序')} →</button></div>}
             {!readOnly && item.subscription?.kind === 'subscriber' && <WorldSubscriberNoticeActions account={scope} notice={item.subscription} />}
           </>}
         </div>

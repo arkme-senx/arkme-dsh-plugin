@@ -7,6 +7,7 @@ import { FileTransfers, type FileTransferSendOutcome } from './services/file-tra
 import type { ChatService } from './services/chat-service.js'
 import type { MediaService } from './services/media-service.js'
 import { ArkmePluginError, type ServiceRuntime } from './services/service.js'
+import { loadOptionalSharp } from './services/sharp-loader.js'
 import type { SourceService } from './services/source-service.js'
 export type { ArkmeFileSendInput, ArkmeLocalFile } from './file-transfer-contract.js'
 export type { FileTransfers } from './services/file-transfers.js'
@@ -38,7 +39,8 @@ export function createArkmeFileTransfers(options: {
     progressive: {
       supported: (userId, signal) => progressive.supported(userId, signal),
       uploadPhotoThumbnail: async (path, target, expectedUserId, signal) => {
-        const { default: sharp } = await import('sharp')
+        const sharp = await loadOptionalSharp()
+        if (sharp === undefined) return
         const image = await sharp(path, { limitInputPixels: 40_000_000 }).rotate()
           .resize(720, 720, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toBuffer()
         signal.throwIfAborted()
@@ -122,7 +124,7 @@ export function createArkmeFileTransfers(options: {
         const page=await options.chat.readSource(input.sourceRef,{limit:100,signal})
         const item=page.items.find(value=>value.itemUid===input.recordUid&&value.isMe)
         if(!item)return undefined
-        result={sourceRef:input.sourceRef,itemUid:item.itemUid,status:item.status,...(item.sequence===undefined?{}:{sequence:item.sequence}),localState:'synced'}
+        result={sourceRef:input.sourceRef,itemUid:item.itemUid,status:item.status,...(item.auditStatus===undefined?{}:{auditStatus:item.auditStatus}),...(item.sequence===undefined?{}:{sequence:item.sequence}),localState:'synced'}
       }
       if (input.location === undefined) return result
       try {

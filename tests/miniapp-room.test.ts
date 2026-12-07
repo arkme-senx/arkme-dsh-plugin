@@ -185,6 +185,7 @@ describe('miniapp session rooms validator & publisher (Phase 1)', () => {
     expect(check.ok).toBe(true)
     for (const sig of [
       'getContext():',
+      'shareCurrentRoom(',
       'getSnapshot(',
       'updateStatus(',
       'expected_room_version: number',
@@ -192,12 +193,47 @@ describe('miniapp session rooms validator & publisher (Phase 1)', () => {
       'lock(params:',
       'query(params:',
       'delete(params:',
+      'realtime?: {',
+      "'room.realtime'",
     ]) {
       expect(check.expected).toContain(sig)
     }
     expect(check.expected).not.toContain('getInfo(')
     expect(check.expected).not.toContain('setStatus(')
     expect(check.expected).not.toContain('setLock(')
+  })
+
+  it('allows TypeScript consumers to subscribe to room.realtime events via generated SDK types', () => {
+    // Compile-time contract check against sdk-types.generated.d.ts
+    type CheckOnEvent = (sdk: import('../src/miniapps/sdk-types.generated').ArkmeMiniAppSDK) => void
+    const verifyConsumer: CheckOnEvent = (sdk) => {
+      const off = sdk.onEvent('room.realtime', (_payload) => {})
+      void off()
+      void sdk.room?.shareCurrentRoom?.()
+      void sdk.room?.realtime?.connect({ transport: 'ws' })
+      void sdk.room?.realtime?.send({ kind: 'input', target: 'authority', payload: { steer: 1 } })
+    }
+    expect(typeof verifyConsumer).toBe('function')
+  })
+
+  it('validates room.realtime boolean flag and detects shareCurrentRoom/realtime.* scopes', () => {
+    const ok = validateMiniAppManifest({
+      ...baseManifest,
+      room: { ...baseManifest.room, realtime: true },
+    })
+    expect(ok.errors).toEqual([])
+    expect(ok.manifest?.room?.realtime).toBe(true)
+
+    const bad = validateMiniAppManifest({
+      ...baseManifest,
+      room: { ...baseManifest.room, realtime: 'ws' },
+    })
+    expect(bad.errors.some((e) => e.code === 'manifest_room_config_invalid' && e.path === 'manifest.json#room.realtime')).toBe(true)
+
+    const scopesShare = extractMiniAppScopesFromCode('await window.mp.room.shareCurrentRoom()')
+    expect(scopesShare).toContain('room:session')
+    const scopesRT = extractMiniAppScopesFromCode('await window.mp.room.realtime.connect({}); await mp.room.realtime.send({ kind: "input", payload: {} })')
+    expect(scopesRT).toContain('room:session')
   })
 
   it('validates the official gomoku-duel reference sample bundle cleanly when present', () => {

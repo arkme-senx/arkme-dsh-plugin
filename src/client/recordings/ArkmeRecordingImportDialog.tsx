@@ -1,6 +1,13 @@
+// PARITY_SPEC: docs/feature-parity/recording-import-time-zone.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { RecordingUtcOffsetChoice } from './RecordingUtcOffsetChoice.js'
+import { RecordingTimeZoneInput } from './RecordingTimeZoneInput.js'
+import { recordingBatchOffset } from '../../recording-time.js'
+import { createRecordingTimeContext, recordingContextInstant, recordingFileNameInstant, recordingFileNameWallClock, recordingImportTimeError, recordingTimeZone, validRecordingTimeContext, recordingWallClockValue, parseRecordingWallClock, type RecordingImportTimeContext } from '../../recording-import-time.js'
+// PARITY_SPEC: docs/feature-parity/desktop-preferences-and-upload-directory.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { registerImportManifest } from './recording-import-registration.js'
 import { RecordingImportQueue } from '../../recording-import-queue.js'
-import { recordingCalendarDate, recordingCivilKey, useArkmeDisplayTimeZone } from '../display-time-zone.js'
+import { recordingCalendarDate, recordingCivilKey, getArkmeEffectiveTimeZone, useArkmeDisplayTimeZone, useArkmeEffectiveTimeZone } from '../display-time-zone.js'
 import { recordingAudioDurationLabel } from './recording-audio-duration.js'
 import { recordingDisplayName } from './recording-display-name.js'
 import { recordingFileExpectedBytes, recordingTaskStatusLabel } from './recording-day-files.js'
@@ -52,6 +59,8 @@ interface StagedRecording {
   preparing?: boolean
   selection?: ArkmeRecordingSelection
   startAt: string
+  timeContext?: RecordingImportTimeContext
+  timeZoneEditing?: boolean
   strategy?: RecordingStrategy
   ownership: Ownership
   submitting: boolean
@@ -72,7 +81,7 @@ type ImportDeletion =
   | { kind: 'owner'; task: PublicRecordingImportOwnerTask | PublicRecordingImportHistoryItem; history: boolean }
 
 type OwnerMutationIntent =
-  | { kind: 'start'; sessionRef: string; startAtMillis: number }
+  | { kind: 'start'; sessionRef: string; startAtMillis: number; timeZone: string }
   | { kind: 'ownership'; sessionRef: string; ownership: Ownership }
   | { kind: 'delete'; sessionRef: string }
 
@@ -230,26 +239,25 @@ const activeOwnerStatuses = new Set<RecordingImportDisplayStatus>([
 const workflowHelp = '处理完成后将通知你，并自动更新对应日期的总结和时间轴。批次续传与自动整理期限为 30 天，通知保留 90 天；已有录音和整理结果不受影响。'
 const workflowUnavailable = '录音仍可导入；完成通知与自动整理暂不可用。'
 
-export function recordingImportLocalInputValue(date: Date): string {
-  const offset = date.getTimezoneOffset() * 60_000
-  return new Date(date.getTime() - offset).toISOString().slice(0, 19)
+export function recordingImportLocalInputValue(date: Date, timeZone = getArkmeEffectiveTimeZone()): string {
+  return recordingWallClockValue(date.getTime(), timeZone)
 }
 
-export function recordingImportStartFromFileName(fileName: string, fallbackStartAtMillis: number): number {
-  const match = /(?:^|\D)(20\d{2})(\d{2})(\d{2})[_\-. ]?(\d{2})(\d{2})(\d{2})(?:\D|$)/.exec(fileName)
-  if (match === null) return fallbackStartAtMillis
-  const values = match.slice(1).map(Number)
-  const parsedDate = new Date(values[0]!, values[1]! - 1, values[2]!, values[3]!, values[4]!, values[5]!)
-  if (parsedDate.getFullYear() !== values[0] || parsedDate.getMonth() !== values[1]! - 1
-    || parsedDate.getDate() !== values[2] || parsedDate.getHours() !== values[3]
-    || parsedDate.getMinutes() !== values[4] || parsedDate.getSeconds() !== values[5]) return fallbackStartAtMillis
-  return parsedDate.getTime()
+export function recordingImportStartFromFileName(fileName: string, fallbackStartAtMillis: number, timeZone?: string): number {
+  const absolute = recordingFileNameInstant(fileName)
+  if (absolute !== undefined) return absolute
+  const clock = recordingFileNameWallClock(fileName)
+  return clock === undefined ? fallbackStartAtMillis : timeZone ? parseRecordingWallClock(clock, timeZone) : NaN
 }
 
-export function recordingImportEndTimeError(startAtMillis: number, durationMillis: number, nowMillis = Date.now()): string {
+function stagedStart(row: Pick<StagedRecording, 'startAt' | 'timeContext' | 'timeZoneEditing'>): number {
+  return row.timeZoneEditing ? NaN : recordingContextInstant(row.startAt, row.timeContext)
+}
+
+export function recordingImportStartTimeError(startAtMillis: number): string {
   if (!Number.isSafeInteger(startAtMillis)) return '录音开始时间无效'
-  if (!isRecordingInstantOnOrAfterUnixEpoch(startAtMillis)) return '仅支持1970年至今的日期'
-  return startAtMillis + durationMillis > nowMillis ? '录音结束时间不能晚于当前时间' : ''
+  if (!isRecordingInstantOnOrAfterUnixEpoch(startAtMillis)) return '仅支持1970年及以后的日期'
+  return ''
 }
 
 export function hasRecordingImportCalendarChange(previous: readonly RecordingImportSnapshot[], next: readonly RecordingImportSnapshot[]): boolean {
@@ -321,14 +329,12 @@ function fileSizeLabel(bytes: number): string {
   return `${formatted}${units[unitIndex]}`
 }
 
-function recordingImportEndLabel(startAtMillis: number, durationMillis: number): string {
+function recordingImportEndLabel(startAtMillis: number, durationMillis: number, timeZone = getArkmeEffectiveTimeZone()): string {
   if (!Number.isFinite(startAtMillis) || !Number.isFinite(durationMillis)) return '—'
-  const start = new Date(startAtMillis)
-  const end = new Date(startAtMillis + Math.max(0, durationMillis))
-  const time = [end.getHours(), end.getMinutes(), end.getSeconds()].map(value => String(value).padStart(2, '0')).join(':')
-  const startDay = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate())
-  const endDay = Date.UTC(end.getFullYear(), end.getMonth(), end.getDate())
-  const dayDifference = Math.max(0, Math.round((endDay - startDay) / 86_400_000))
+  const start = recordingWallClockValue(startAtMillis, timeZone)
+  const end = recordingWallClockValue(startAtMillis + Math.max(0, durationMillis), timeZone)
+  const time = end.slice(11, 19)
+  const dayDifference = Math.max(0, Math.round((Date.parse(end.slice(0, 10) + 'T00:00:00Z') - Date.parse(start.slice(0, 10) + 'T00:00:00Z')) / 86_400_000))
   return `${time}${dayDifference === 0 ? '' : ` +${String(dayDifference)}`}`
 }
 
@@ -736,7 +742,7 @@ function summarizeImportQueue(rows: readonly StagedRecording[], jobs: readonly R
   }
   for (const row of rows) {
     failed ||= row.error !== ''
-    const startAt = parseArkmeLocalDateTime(row.startAt)
+    const startAt = stagedStart(row)
     const day = timeZone && Number.isFinite(startAt) ? recordingCivilKey(recordingCalendarDate(startAt, timeZone)) : row.startAt.slice(0, 10)
     if (row.submitting) {
       if (localSources.has(sourceKey(row.file.name, startAt, row.file.size))) continue
@@ -779,6 +785,11 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
 }>(function ArkmeRecordingImportDialog({ importPath, defaultStartAtMillis, currentUserId, accountKey = `prod:${currentUserId}`, journal, foreground = true, onAccepted, onFeedbackChange }, ref) {
   const helpId = useId()
   const timeZone = useArkmeDisplayTimeZone()
+  const displayTimeZone = useArkmeEffectiveTimeZone()
+  const timeZoneListId = useId()
+  const [sourceTimeZone, setSourceTimeZone] = useState(() => displayTimeZone)
+  useEffect(() => { setSourceTimeZone(displayTimeZone) }, [displayTimeZone])
+  const timeZoneOptions = [...new Set([sourceTimeZone, displayTimeZone, 'Asia/Shanghai', 'America/Los_Angeles', 'UTC', ...Intl.supportedValuesOf('timeZone')])]
   const dialogRef = useRef<HTMLDialogElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const pickerRef = useRef<RecordingFilePicker>()
@@ -837,7 +848,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
   const [history, setHistory] = useState<HistoryState>()
   const [processingDetails, setProcessingDetails] = useState<{ sourceKey: string; left: number; top: number; width: number }>()
   const [statusDetails, setStatusDetails] = useState<{ task: ImportTask; left: number; top: number }>()
-  const [ownerStartOverrides, setOwnerStartOverrides] = useState<Record<string, string>>({})
+  const [ownerStartOverrides, setOwnerStartOverrides] = useState<Record<string, { value: string; timeZone: string; offsetMinutes?: number }>>({})
   const [durationNowMillis, setDurationNowMillis] = useState(() => Date.now())
   const selectableRows = useMemo(() => rows.filter(row => !row.submitting), [rows])
   const selectedRows = useMemo(() => selectableRows.filter(row => row.selected), [selectableRows])
@@ -888,7 +899,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     id: row.id, accountKey, fileName: row.file.name, fileSize: row.file.size,
     lastModified: row.file.lastModified, mimeType: row.file.type,
     source: row.source ?? { kind: 'file', file: row.file }, selected: row.selected,
-    startAt: row.startAt, ...(row.strategy === undefined ? {} : { strategy: row.strategy }), ownership: row.ownership, error: row.error,
+    startAt: row.startAt, ...(validRecordingTimeContext(row.timeContext) ? { timeContext: row.timeContext } : {}), ...(row.strategy === undefined ? {} : { strategy: row.strategy }), ownership: row.ownership, error: row.error,
     ...(row.needsAccess ? { needsAccess: true } : {}),
     ...(row.submission === undefined ? {} : { submission: row.submission }),
     ...(row.batch === undefined ? {} : { batch: row.batch }),
@@ -996,7 +1007,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
       journalIDs.current = new Set(saved.map(row => row.id))
       const restored: StagedRecording[] = saved.map(row => ({
         id: row.id, file: importFilePlaceholder(row), source: row.source, selected: row.selected,
-        startAt: row.startAt, ...(row.strategy === undefined ? {} : { strategy: row.strategy }), ownership: row.ownership, submitting: false, validating: false, error: row.error,
+        startAt: row.startAt, ...(validRecordingTimeContext(row.timeContext) ? { timeContext: row.timeContext } : {}), ...(row.strategy === undefined ? {} : { strategy: row.strategy }), ownership: row.ownership, submitting: false, validating: false, error: validRecordingTimeContext(row.timeContext) ? row.error : '请确认旧队列的录音来源时区后再导入',
         ...(row.needsAccess ? { needsAccess: true } : {}),
         ...(row.batch === undefined ? {} : { batch: row.batch }),
         ...(row.submission === undefined ? {} : { submission: row.submission }),
@@ -1005,7 +1016,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
       setQueueReady(true)
       setQueueNotice(saved.length ? '已恢复上次导入队列。' : '')
       // Resume only submitted groups; merely selected candidates stay untouched.
-      const groups = new Set(restored.filter(row => row.submission && !row.error).map(row => row.submission!))
+      const groups = new Set(restored.filter(row => row.timeContext && row.submission && !row.error).map(row => row.submission!))
       for (const group of groups) submitRows(undefined, group)
     }, () => { setQueueNotice('正在准备导入队列；若其他窗口正在使用，结束后会自动接续。') }).catch(reason => {
       if (!controller.signal.aborted) { setError(reason instanceof Error ? reason.message : '导入队列恢复失败'); setQueueNotice('队列未就绪，请重新打开上传窗口重试。'); setQueueRequested(false) }
@@ -1168,11 +1179,17 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     if (duplicateFileNames.length > 0) {
       setError(tr("同一批次不能包含同名录音：{v0}", { v0: [...new Set(duplicateFileNames)].join('、') }))
     }
-    const additions = unique.map((file, index): StagedRecording => ({
-      id: recordingImportBatchID(), file, ...(sources?.get(file) ? { source: sources.get(file)! } : {}), selected: true, validating: true,
-      startAt: recordingImportLocalInputValue(new Date(recordingImportStartFromFileName(file.name, defaultStartAtMillis))),
-      ownership: 'self', submitting: false, error: '',
-    }))
+    const additions = unique.map((file): StagedRecording => {
+      const instant = recordingFileNameInstant(file.name)
+      const clock = recordingFileNameWallClock(file.name)
+      const startAt = instant !== undefined ? recordingWallClockValue(instant, sourceTimeZone)
+        : clock ?? recordingWallClockValue(defaultStartAtMillis, sourceTimeZone)
+      const timeContext = createRecordingTimeContext(startAt, sourceTimeZone, displayTimeZone,
+        instant !== undefined ? 'explicit-offset' : clock ? 'filename' : 'suggested')
+      if (instant !== undefined) { timeContext.startAtMillis = instant; timeContext.offsetMinutes = recordingBatchOffset(instant, sourceTimeZone) / 60_000 }
+      return { id: recordingImportBatchID(), file, ...(sources?.get(file) ? { source: sources.get(file)! } : {}), selected: true, validating: true,
+        startAt, timeContext, ownership: 'self', submitting: false, error: '' }
+    })
     if (additions.length === 0) return
     publishRows(current => [...current, ...additions])
     const lifecycleSignal = lifecycleAbortRef.current?.signal
@@ -1216,7 +1233,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
           return file
         })
       } else if (picker) {
-        const handles = await picker.call(window, { multiple: true, types: [{ description: '录音', accept: { 'audio/*': ['.wav', '.mp3', '.m4a'] } }] })
+        const handles = await picker.call(window, { id: 'arkme-recording-import', startIn: 'music', multiple: true, types: [{ description: '录音', accept: { 'audio/*': ['.wav', '.mp3', '.m4a'] } }] })
         files = handles.map(handle => {
           const file = importFilePlaceholder({ fileName: handle.name, fileSize: 0, lastModified: 0, mimeType: '' })
           sources.set(file, { kind: 'handle', handle })
@@ -1295,7 +1312,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     publishRows(current => current.map(row => row.id === id ? { ...row, ...update } : row))
   }
 
-  const editStagedMetadata = async (id: string, update: Pick<Partial<StagedRecording>, 'startAt' | 'ownership'>) => {
+  const editStagedMetadata = async (id: string, update: Pick<Partial<StagedRecording>, 'startAt' | 'ownership' | 'timeContext' | 'timeZoneEditing'>) => {
     const row = rowsRef.current.find(item => item.id === id)
     if (!row || row.submitting) return
     if (!row.submission) { updateRow(id, { ...update, error: '' }); return }
@@ -1315,6 +1332,26 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     } catch (reason) {
       if (!signal?.aborted) setError(reason instanceof Error ? reason.message : '任务参数修改失败，请重试')
     } finally { if (!signal?.aborted) setPending(false) }
+  }
+
+  const stagedZoneUpdate = (row: StagedRecording, zone: string, confirmTime = false) => {
+    const context = row.timeContext
+    const fixed = context?.basis === 'explicit-offset' ? context.startAtMillis : undefined
+    const clock = fixed === undefined ? row.startAt : recordingWallClockValue(fixed, zone)
+    const next = createRecordingTimeContext(clock, zone, confirmTime ? displayTimeZone : context?.archiveTimeZone ?? displayTimeZone,
+      fixed !== undefined ? 'explicit-offset' : confirmTime ? 'manual' : context?.basis ?? 'manual')
+    if (fixed !== undefined) { next.startAtMillis = fixed; next.offsetMinutes = recordingBatchOffset(fixed, zone) / 60_000 }
+    return { startAt: clock, timeContext: next, timeZoneEditing: false }
+  }
+  const confirmStagedZone = async (row: StagedRecording, zone: string, confirmTime = false) => {
+    await editStagedMetadata(row.id, stagedZoneUpdate(row, zone, confirmTime))
+  }
+  const confirmSelectedTimes = async () => {
+    const eligible = selectedRows.filter(row => !row.batch || !row.timeContext)
+    const fresh = new Map(eligible.filter(row => !row.submission).map(row => [row.id, stagedZoneUpdate(row, sourceTimeZone, true)]))
+    // Confirm a large fresh selection in one durable transaction, before any upload.
+    publishRows(current => current.map(row => fresh.has(row.id) ? { ...row, ...fresh.get(row.id)!, error: '' } : row))
+    for (const row of eligible.filter(row => row.submission)) await confirmStagedZone(row, sourceTimeZone, true)
   }
 
   const skipDuplicateRows = () => {
@@ -1340,8 +1377,8 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     if (!remaining.length) return
     const inspected = await Promise.all(remaining.map(async row => {
       const selection = await prepareFile(row)
-      const start = parseArkmeLocalDateTime(row.startAt)
-      const validationError = selection.ok ? recordingImportEndTimeError(start, selection.durationMillis ?? 0) : selection.message
+      const start = stagedStart(row)
+      const validationError = selection.ok ? recordingImportTimeError(row.startAt, row.timeContext) || recordingImportStartTimeError(start) : selection.message
       if (!controller.signal.aborted && validationError !== '') updateRow(row.id, { error: validationError })
       return { row: { ...row, selection }, start, error: validationError }
     }))
@@ -1397,7 +1434,9 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     }
     if (controller.signal.aborted) return
     if (batchId !== undefined) {
-      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+      const zones = new Set(newMembers.map(({ row }) => row.timeContext!.archiveTimeZone))
+      if (zones.size !== 1) { setError('所选文件的归档时区不同，请分批导入'); return }
+      const timeZone = [...zones][0]!
       const manifest = new Map<string, RecordingImportBatch>()
       newMembers.forEach(({ row }, itemIndex) => {
         row.batch = { batchId, itemIndex, itemCount: newMembers.length, timeZone }
@@ -1442,7 +1481,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
               'X-Arkme-File-Name': encodeURIComponent(row.file.name), 'X-Arkme-Start-At': String(start),
               'X-Arkme-Belong-User': String(row.ownership === 'self' ? currentUserId : 0), 'X-Arkme-Recording-Kind': '3',
               'X-Arkme-Import-Task': row.id,
-              ...(row.batch ? { 'X-Arkme-Import-Batch': encodeURIComponent(JSON.stringify(row.batch)) } : {}),
+              'X-Arkme-Import-Batch': encodeURIComponent(JSON.stringify(row.batch ?? { kind: 'archive-time-zone-v1', timeZone: row.timeContext!.archiveTimeZone })),
             },
           }) as Promise<PublicRecordingImportJob> : uploadArkmeRecording(
             importPath,
@@ -1452,6 +1491,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
             {
               ...(row.batch === undefined ? {} : { batch: row.batch }),
               clientTaskId: row.id,
+              timeZone: row.timeContext!.archiveTimeZone,
               ...(row.strategy === undefined ? {} : { strategy: row.strategy }),
               signal: controller.signal,
               onProgress: progress => {
@@ -1686,6 +1726,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
         await callArkme('recordings.import.session.update-start', {
           sessionRef: intent.sessionRef,
           startAtMillis: intent.startAtMillis,
+          timeZone: intent.timeZone,
         })
       } else if (intent.kind === 'ownership') {
         await callArkme('recordings.import.session.update-ownership', {
@@ -1707,17 +1748,19 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     } finally { if (!lifecycleSignal?.aborted) setPending(false) }
   }
 
-  const changeOwnerStart = (task: ImportTask, historyView: boolean, value: string) => {
+  const changeOwnerStart = (task: ImportTask, historyView: boolean, value: string, offsetMinutes?: number) => {
     const sessionRef = taskSessionRef(task)
     if (sessionRef === undefined) return
     const key = sessionRef
-    const startAtMillis = parseArkmeLocalDateTime(value)
-    const validationError = recordingImportEndTimeError(startAtMillis, Math.max(0, task.endAtMillis - task.startAtMillis))
+    const editZone = ownerStartOverrides[key]?.timeZone ?? displayTimeZone
+    const startAtMillis = parseArkmeLocalDateTime(value, editZone, offsetMinutes ?? ownerStartOverrides[key]?.offsetMinutes)
+    const validationError = recordingImportStartTimeError(startAtMillis)
     if (validationError !== '') { setError(validationError); return }
     void mutateOwner({
       kind: 'start',
       sessionRef,
       startAtMillis,
+      timeZone: editZone,
     }, historyView).finally(() => {
       setOwnerStartOverrides(current => {
         const next = { ...current }
@@ -1769,18 +1812,21 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
   const taskTimeEditor = (task: ImportTask, historyView: boolean, displayName: string) => {
     const sessionRef = taskSessionRef(task)
     const key = sessionRef ?? ('importRef' in task ? task.importRef : task.taskKey)
-    const value = ownerStartOverrides[key] ?? recordingImportLocalInputValue(new Date(task.startAtMillis))
-    const displayedStartAtMillis = ownerStartOverrides[key] === undefined ? task.startAtMillis : parseArkmeLocalDateTime(value)
+    const value = ownerStartOverrides[key]?.value ?? recordingImportLocalInputValue(new Date(task.startAtMillis), displayTimeZone)
+    const displayedStartAtMillis = ownerStartOverrides[key] === undefined ? task.startAtMillis : parseArkmeLocalDateTime(value, ownerStartOverrides[key]?.timeZone ?? displayTimeZone, ownerStartOverrides[key]?.offsetMinutes)
     const end = 'delivery' in task && task.delivery ? task.delivery.displayEndAt : task.endAtMillis
-    const endLabel = end === null ? tr('待确认') : recordingImportEndLabel(displayedStartAtMillis, Math.max(0, end - task.startAtMillis))
+    const endLabel = end === null ? tr('待确认') : recordingImportEndLabel(displayedStartAtMillis, Math.max(0, end - task.startAtMillis), ownerStartOverrides[key]?.timeZone ?? displayTimeZone)
     return <span style={styles.fileCell}><span style={styles.fileName} title={displayName}>{displayName}</span><span style={styles.timeEditor}><ArkmeLocalDateTimeInput
       style={styles.timeInput}
       label={tr("{v0}录音开始时间", { v0: displayName })}
       value={value}
       disabled={pending || sessionRef === undefined}
-      onValueChange={next => setOwnerStartOverrides(current => ({ ...current, [key]: next }))}
-      onCommit={next => { if (next !== recordingImportLocalInputValue(new Date(task.startAtMillis))) changeOwnerStart(task, historyView, next) }}
-    /><span aria-hidden>–</span><span style={styles.endTime} aria-label={tr("{v0}录音结束时间", { v0: displayName })}>{endLabel}</span></span></span>
+      onValueChange={next => setOwnerStartOverrides(current => ({ ...current, [key]: { value: next, timeZone: current[key]?.timeZone ?? displayTimeZone } }))}
+      onCommit={next => { if (next !== recordingImportLocalInputValue(new Date(task.startAtMillis), ownerStartOverrides[key]?.timeZone ?? displayTimeZone)) changeOwnerStart(task, historyView, next) }}
+    /><span aria-hidden>–</span><span style={styles.endTime} aria-label={tr("{v0}录音结束时间", { v0: displayName })}>{endLabel}</span></span>{ownerStartOverrides[key] && <RecordingUtcOffsetChoice value={value} timeZone={ownerStartOverrides[key]!.timeZone} offsetMinutes={ownerStartOverrides[key]!.offsetMinutes} label={tr('UTC 偏移 {v0}', { v0: displayName })} disabled={pending} onChange={offset => {
+      setOwnerStartOverrides(current => ({ ...current, [key]: { value, timeZone: current[key]?.timeZone ?? displayTimeZone, ...(offset === undefined ? {} : { offsetMinutes: offset }) } }))
+      if (offset !== undefined) changeOwnerStart(task, historyView, value, offset)
+    }} />}</span>
   }
 
   const taskOwnership = (task: ImportTask, historyView: boolean, displayName: string) => <span style={styles.ownership} aria-label={tr("{v0}数据归属", { v0: displayName })}>
@@ -1906,6 +1952,17 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
             {hasImportCandidates && <button data-arkme-feedback="primary" type="button" style={{ ...styles.primaryButton, flexShrink: 0, ...(importDisabled ? { borderColor: arkmeTheme.subtle, background: arkmeTheme.subtle, color: desktop.tertiary, cursor: 'default' } : {}) }} disabled={importDisabled} onClick={() => { void submitRows() }}><UploadSimple size={16} aria-hidden />{tr("导入")}</button>}
             {dragging && <span style={styles.dragOverlay}>{tr("松开上传至 Arkme")}</span>}
           </div>
+          <div style={{ padding: '8px 24px', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}>
+            <label>{tr('录音时间所属时区')} <select aria-label={tr('录音时间所属时区')} value={sourceTimeZone} disabled={pending} onChange={event => setSourceTimeZone(recordingTimeZone(event.target.value))}>
+              {timeZoneOptions.map(zone => <option key={zone} value={zone}>{zone === 'Asia/Shanghai' ? tr('中国（北京时间 UTC+08:00）') : zone}</option>)}
+            </select></label>
+            <button type="button" style={styles.historyButton} disabled={pending || !selectedRows.length} onClick={() => {
+              void confirmSelectedTimes()
+                .catch(reason => setError(reason instanceof Error ? reason.message : '录音时区确认失败'))
+            }}>{tr('确认所选时间与时区')}</button>
+            <span>{tr('日历与归档时区：{v0}', { v0: displayTimeZone })}</span>
+            <datalist id={timeZoneListId}>{timeZoneOptions.map(zone => <option key={zone} value={zone} />)}</datalist>
+          </div>
           {submittingRows.length > 0
             ? <p role="status" aria-live="polite" aria-label={tr('录音导入队列')} style={styles.srOnly}>{submittingRows.some(row => row.validating)
               ? tr('已加入导入队列 · {v0} 个文件，正在准备 {v1} 个。可以关闭此窗口，后台继续处理。', { v0: String(submittingRows.length), v1: String(submittingRows.filter(row => row.validating).length) })
@@ -1921,8 +1978,8 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
             <span style={styles.fileHeader}>{tr("文件名称")}<span style={styles.fileCount}>{tr("共 {v0} 个", { v0: String(rows.length + visibleJobs.length) })}{selectedRows.length > 0 && ` · ${tr("已选 {v0} 个", { v0: String(selectedRows.length) })}`}</span></span>
             <span style={styles.cellCenter}>{tr("录音时长")}</span><span style={styles.cellCenter}>{tr("文件大小")}</span><span style={styles.cellCenter} title={tr("我的数据写入时间轴，他人仅保存")}>{tr("数据归属")}</span><span style={styles.cellCenter}>{tr("上传状态")}</span><span style={styles.cellCenter} title={tr("包含排队等待，不代表网络传输耗时")}>{tr("处理耗时")}</span><span />
           </div><div role="rowgroup" aria-label={tr("录音文件列表")}>{rows.map(row => {
-            const start = parseArkmeLocalDateTime(row.startAt); const duration = row.selection?.ok === true ? row.selection.durationMillis ?? 0 : 0
-            const timeError = row.selection?.ok === true ? recordingImportEndTimeError(start, duration) : ''
+            const start = stagedStart(row); const duration = row.selection?.ok === true ? row.selection.durationMillis ?? 0 : 0
+            const timeError = row.selection?.ok === true ? recordingImportTimeError(row.startAt, row.timeContext) || recordingImportStartTimeError(start) : ''
             const rowLocked = pending || row.submitting || row.batch !== undefined
             const rowError = row.error || (row.selection?.ok === false ? row.selection.message : '')
             const uploadActive = row.submitting && (row.uploadStartedAtMillis ?? 0) > 0
@@ -1931,7 +1988,17 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
             return <div key={row.id} style={styles.row} role="row">
               <span style={styles.cellCenter}>{row.submitting ? null : <input style={styles.checkbox} aria-label={tr("选择 {v0}", { v0: row.file.name })} type="checkbox" checked={row.selected} disabled={pending} onChange={event => { updateRow(row.id, { selected: event.target.checked }) }} />}</span>
               <span style={styles.fileCell}><span style={styles.fileName}>{row.file.name}</span><span style={styles.timeEditor}><ArkmeLocalDateTimeInput style={styles.timeInput} label={tr("{v0}录音开始时间", { v0: row.file.name })} value={row.startAt} disabled={rowLocked}
-                onValueChange={next => { void editStagedMetadata(row.id, { startAt: next }) }} /><span aria-hidden>–</span><span style={styles.endTime} aria-label={tr("{v0}录音结束时间", { v0: row.file.name })}>{row.selection?.ok === true ? recordingImportEndLabel(start, duration) : '—'}</span></span>{timeError !== '' && <small style={styles.error}>{timeError}</small>}{rowError !== '' && rowError !== timeError && <small style={styles.error}>{rowError}</small>}</span>
+                onValueChange={next => { void editStagedMetadata(row.id, { startAt: next, timeContext: createRecordingTimeContext(next, row.timeContext?.sourceTimeZone ?? sourceTimeZone, row.timeContext?.archiveTimeZone ?? displayTimeZone) }) }} /><span aria-hidden>–</span><span style={styles.endTime} aria-label={tr("{v0}录音结束时间", { v0: row.file.name })}>{row.selection?.ok === true ? recordingImportEndLabel(start, duration, row.timeContext?.sourceTimeZone ?? sourceTimeZone) : '—'}</span></span><span style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 12 }}>
+                <span>{tr('来源时区')}</span><RecordingTimeZoneInput value={row.timeContext?.sourceTimeZone ?? sourceTimeZone} list={timeZoneListId}
+                  label={tr('来源时区 {v0}', { v0: row.file.name })} disabled={rowLocked && Boolean(row.timeContext)}
+                  onEditing={() => updateRow(row.id, { timeZoneEditing: true })}
+                  onCommit={zone => { void confirmStagedZone(row, zone) }} />
+                {!row.timeContext || row.timeContext.basis === 'suggested' ? <button type="button" disabled={pending || row.submitting} style={styles.historyButton} onClick={() => { void confirmStagedZone(row, row.timeContext?.sourceTimeZone ?? sourceTimeZone, true) }}>{tr('确认时间与时区')}</button> : null}
+                {row.timeContext && <RecordingUtcOffsetChoice value={row.startAt} timeZone={row.timeContext.sourceTimeZone} offsetMinutes={row.timeContext.offsetMinutes}
+                  label={tr('UTC 偏移 {v0}', { v0: row.file.name })} disabled={rowLocked} onChange={offset => {
+                    void editStagedMetadata(row.id, { timeContext: createRecordingTimeContext(row.startAt, row.timeContext!.sourceTimeZone, row.timeContext!.archiveTimeZone, row.timeContext!.basis, offset) })
+                  }} />}
+              </span>{timeError !== '' && <small style={styles.error}>{timeError}</small>}{rowError !== '' && rowError !== timeError && <small style={styles.error}>{rowError}</small>}</span>
               <span style={styles.cellCenter}>{row.selection?.ok === true ? recordingAudioDurationLabel(duration) : '—'}</span><span style={styles.cellCenter}>{row.file.size === 0 && row.source?.kind === 'handle' ? '—' : fileSizeLabel(row.file.size)}</span>
               <span style={styles.ownership} aria-label={tr("{v0}数据归属", { v0: row.file.name })}><button data-arkme-feedback="neutral" type="button" aria-pressed={row.ownership === 'self'} disabled={rowLocked} style={{ ...styles.ownershipButton, ...(row.ownership === 'self' ? styles.ownershipSelected : {}) }} onClick={() => { if (row.ownership !== 'self') setOwnershipChange({ kind: 'staged', id: row.id, ownership: 'self' }) }}>{tr("我的")}</button><button data-arkme-feedback="neutral" type="button" aria-pressed={row.ownership === 'other'} disabled={rowLocked} style={{ ...styles.ownershipButton, ...(row.ownership === 'other' ? styles.ownershipSelected : {}) }} onClick={() => { if (row.ownership !== 'other') setOwnershipChange({ kind: 'staged', id: row.id, ownership: 'other' }) }}>{tr("他人")}</button></span>
               <span style={styles.status}>{row.needsAccess ? <button type="button" style={styles.historyButton} disabled={pending} onClick={() => { void restoreAccess(row) }}>恢复访问</button> : row.validating ? <span title={tr('正在读取文件并校验格式与时长；云端文件可能需要先由系统下载。')}>{row.preparing ? tr('正在准备') : tr('等待准备')}</span> : rowError !== '' ? <><small style={styles.error}>{row.selection?.ok === true ? tr('导入失败') : tr('准备失败')}</small><button type="button" aria-label={tr('重试 {v0}', { v0: row.file.name })} disabled={pending} style={styles.historyButton} onClick={() => { void submitRows(row.id) }}>{tr('重试')}</button></> : row.submitting ? uploadActive ? <><span style={styles.progress} aria-label={tr("上传进度 {v0}%", { v0: String(Math.round(uploadProgress * 100)) })}><span style={{ ...styles.progressValue, display: 'block', width: `${String(uploadProgress * 100)}%` }} /></span><span>{tr("上传中")}</span></> : tr("排队中") : tr("待导入")}</span><span style={styles.cellCenter}>{processingDurationCell(processingSource)}</span>

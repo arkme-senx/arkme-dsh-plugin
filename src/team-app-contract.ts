@@ -47,6 +47,17 @@ export interface TeamChannel {
   /** Older Host responses and retained snapshots use canManage when absent. */
   canPause?: boolean
 }
+export interface TeamConversationPreview {
+  text: string
+  summary?: string
+  status: string
+  hasMedia: boolean
+  templateKind?: number
+  eventKind?: string
+  recallPolicyMode?: string
+  recallOwn?: boolean
+  recallSenderName?: string
+}
 export interface TeamConversation {
   sourceOnly?:boolean
   hasGroupSources?:boolean
@@ -57,7 +68,12 @@ export interface TeamConversation {
   lastSeq: number; latestTeamReplySeq: number; myReadSeq: number; unread: number; needsReply: boolean
   notificationPolicy?: TeamNotificationPolicy; attentionUnread?: number
   blocked: boolean; revision: number; updatedAt: number
-  preview?: { text: string; summary?: string; status: string; hasMedia: boolean; templateKind?: number }
+  preview?: TeamConversationPreview
+  recalledPreview?: TeamConversationPreview
+  latestPreviewState?: 'has_preview' | 'confirmed_empty' | 'scan_exhausted'
+  worldAlertPreview?: string
+  worldAlertAt?: number
+  worldAlertUnread?: number
 }
 export function hasTeamDirectEntry(conversation: TeamConversation): boolean {
   return conversation.lastSeq > 0 || conversation.side === 'team' && conversation.memberInitiated === true

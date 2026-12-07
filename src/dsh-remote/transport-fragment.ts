@@ -5,6 +5,8 @@ import { DshRemoteError } from './errors.js'
 const DIRECT_PLAINTEXT_BYTES = 32 * 1024
 const FRAGMENT_CHUNK_BYTES = 32 * 1024
 const MAX_FRAGMENT_COUNT = 2048
+const READ_RESPONSE_TTL_MILLIS = 45_000
+const TRANSFER_TTL_MILLIS = 120_000
 type FragmentProducer = { runtimeRef: string; leaseGeneration: number }
 
 export interface DshRemoteOutboundPlaintext {
@@ -77,9 +79,12 @@ export class DshRemoteFragmentReader {
   constructor(private readonly maximumActiveTransfers = 4) {
     if (!Number.isInteger(maximumActiveTransfers) || maximumActiveTransfers < 1 || maximumActiveTransfers > 128) throw new RangeError('分片接收数量上限无效')
   }
+  private transferTtlMillis(transfer: { readResponse: string | undefined }): number {
+    return transfer.readResponse !== undefined ? READ_RESPONSE_TTL_MILLIS : TRANSFER_TTL_MILLIS
+  }
   hasTransfer(id: string): boolean {
     const transfer = this.transfers.get(id)
-    return transfer !== undefined && Date.now() - transfer.started <= 45_000
+    return transfer !== undefined && Date.now() - transfer.started <= this.transferTtlMillis(transfer)
   }
   releaseReadResponse(value: Record<string, unknown>, producer: FragmentProducer): void {
     const transfer = this.transfers.get(String(value.transferRef))
@@ -97,7 +102,7 @@ export class DshRemoteFragmentReader {
     const active = this.transfers.get(id)?.producer
     if (active && (active.runtimeRef !== producer?.runtimeRef || active.leaseGeneration !== producer?.leaseGeneration)) return
     try {
-      for (const [key, transfer] of this.transfers) if (Date.now() - transfer.started > 45_000) this.transfers.delete(key)
+      for (const [key, transfer] of this.transfers) if (Date.now() - transfer.started > this.transferTtlMillis(transfer)) this.transfers.delete(key)
       const count = Number(payload.fragment_count), index = Number(payload.fragment_index), bytes = Number(payload.payload_bytes)
       if (payload.protocol_major !== 1 || payload.kind !== 'fragment' || !Number.isSafeInteger(count) || count < 2 || count > 2048
         || !Number.isSafeInteger(index) || index < 0 || index >= count || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 64 * 1024 * 1024

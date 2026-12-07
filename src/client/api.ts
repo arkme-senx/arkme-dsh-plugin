@@ -27,6 +27,7 @@ export interface RecordingImportUploadOptions {
   recordingDevice?: import('../recording-snapshot.js').RecordingDevice
   clientTaskId?: string
   batch?: RecordingImportBatch
+  timeZone?: string
   signal?: AbortSignal
   onProgress?: (progress: RecordingImportUploadProgress) => void
   /** Retained only for retrying queue entries created by older clients. */
@@ -76,7 +77,7 @@ export async function uploadArkmeRecording(
     request.setRequestHeader('X-Arkme-Recording-Kind', String(options.recordingKind ?? 3))
     if (options.strategy) request.setRequestHeader('X-Arkme-Recording-Strategy', options.strategy)
     if (options.clientTaskId) request.setRequestHeader('X-Arkme-Import-Task', options.clientTaskId)
-    if (options.batch) request.setRequestHeader('X-Arkme-Import-Batch', encodeURIComponent(JSON.stringify(options.batch)))
+    if (options.batch || options.timeZone) request.setRequestHeader('X-Arkme-Import-Batch', encodeURIComponent(JSON.stringify(options.batch ?? { kind: 'archive-time-zone-v1', timeZone: options.timeZone })))
     request.upload.onprogress = event => {
       options.onProgress?.({
         uploadedBytes: Math.max(0, Math.min(file.size, Math.trunc(event.loaded))),
@@ -190,8 +191,12 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'recordings.day.review'
   | 'recordings.day.overview'
   | 'recordings.day'
+  | 'recordings.cache.read'
+  | 'recordings.cache.calendar'
+  | 'recordings.cache.surface-state'
   | 'recordings.transcript.versions'
   | 'recordings.transcript.page'
+  | 'recordings.transcript.seek'
   | 'recordings.transcript.locate'
   | 'recordings.transcript.context'
   | 'recordings.transcript.search'
@@ -274,6 +279,11 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'appearance.theme.market.query'
   | 'appearance.theme.market.publish'
   | 'appearance.theme.market.unpublish'
+  | 'music-works.public.list'
+  | 'music-works.mine.list'
+  | 'music-works.detail'
+  | 'music-works.publish'
+  | 'music-works.unpublish'
   | 'remote.desktops.list'
   | 'arko.models'
   | 'arko.model.activate'
