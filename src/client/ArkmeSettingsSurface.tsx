@@ -29,6 +29,7 @@ import type {
   ArkmeProviderCapabilities,
   ArkmeUserProfile,
   ArkmeUserProfileSnapshot,
+  ArkmeWorldExternalIndexSetting,
 } from '../types.js'
 import { callArkme } from './api.js'
 import { ArkmeExternalAi } from './ArkmeExternalAi.js'
@@ -138,6 +139,108 @@ export function BackgroundSoundSettingsRow({
 }) {
   return <ArkmeSettingsToggleRow title={tr("文字背景音")} description={description}
     checked={checked} busy={busy} disabled={disabled} onChange={onChange} />
+}
+
+export function WorldExternalIndexSettingsRow({
+  scope,
+  userId,
+}: {
+  scope: string
+  userId: number
+}) {
+  useArkmeLocale()
+  const [allowExternalIndex, setAllowExternalIndex] = useState<boolean>()
+  const [externalIndexBusy, setExternalIndexBusy] = useState(false)
+  const [error, setError] = useState('')
+  const controllerRef = useRef<AbortController>()
+  const busyRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  const isSameAccount = useCallback(() => {
+    const current = arkmeAuthStore.getSnapshot().auth
+    return mountedRef.current
+      && current?.status === 'authenticated'
+      && `${current.environment}:${String(current.userId)}` === scope
+      && current.userId === userId
+  }, [scope, userId])
+
+  const load = useCallback(async () => {
+    controllerRef.current?.abort()
+    const abort = new AbortController()
+    controllerRef.current = abort
+    busyRef.current = true
+    setExternalIndexBusy(true)
+    setError('')
+    setAllowExternalIndex(undefined)
+    try {
+      const result = await callArkme<ArkmeWorldExternalIndexSetting>(
+        'world.external-index-setting.get',
+        { expectedUserId: userId },
+        abort.signal,
+      )
+      if (abort.signal.aborted || !isSameAccount()) return
+      setAllowExternalIndex(result.allow_external_index !== false)
+    } catch (caught) {
+      if (!abort.signal.aborted && isSameAccount()) {
+        setError(caught instanceof Error ? caught.message : tr('读取失败'))
+      }
+    } finally {
+      if (controllerRef.current === abort) {
+        busyRef.current = false
+        if (!abort.signal.aborted && mountedRef.current) setExternalIndexBusy(false)
+      }
+    }
+  }, [isSameAccount, userId])
+
+  useEffect(() => {
+    mountedRef.current = true
+    void load()
+    return () => {
+      mountedRef.current = false
+      controllerRef.current?.abort()
+    }
+  }, [load])
+
+  const change = async (nextAllow: boolean) => {
+    if (allowExternalIndex === undefined || busyRef.current) return
+    const abort = new AbortController()
+    controllerRef.current = abort
+    busyRef.current = true
+    setExternalIndexBusy(true)
+    setError('')
+    try {
+      const result = await callArkme<ArkmeWorldExternalIndexSetting>(
+        'world.external-index-setting.set',
+        { allowExternalIndex: nextAllow, expectedUserId: userId },
+        abort.signal,
+      )
+      if (abort.signal.aborted || !isSameAccount()) return
+      setAllowExternalIndex(result.allow_external_index !== false)
+    } catch (caught) {
+      if (!abort.signal.aborted && isSameAccount()) {
+        setError(caught instanceof Error ? caught.message : tr('保存失败'))
+      }
+    } finally {
+      if (controllerRef.current === abort) {
+        busyRef.current = false
+        if (!abort.signal.aborted && mountedRef.current) setExternalIndexBusy(false)
+      }
+    }
+  }
+
+  return <ArkmeSettingsToggleRow
+    title={tr('允许公开到世界的内容被搜索引擎和 AI 检索')}
+    description={tr('开启后，你公开到世界的内容可被搜索引擎和 AI 检索与引用；关闭后将仅限站内可见，已发布内容也可随时撤回或单独调整。')}
+    checked={allowExternalIndex ?? true}
+    busy={externalIndexBusy}
+    disabled={allowExternalIndex === undefined}
+    status={externalIndexBusy ? tr(allowExternalIndex === undefined ? '读取中…' : '正在保存…') : undefined}
+    feedback={error ? <div className="arkme-settings-toggle-error" role="alert">
+      <span>{error}</span>
+      <button type="button" disabled={externalIndexBusy} onClick={() => { void load() }}>{tr('重试')}</button>
+    </div> : undefined}
+    onChange={nextAllow => { void change(nextAllow) }}
+  />
 }
 
 interface VersionSettingsRowProps {
@@ -1227,6 +1330,7 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
       </SettingsGroup>}
 
       {authenticated && authenticatedUserId !== undefined ? <SettingsGroup title={tr("隐私与权限")}>
+        {authenticatedAccountKey && <WorldExternalIndexSettingsRow key={`world-external-index:${authenticatedAccountKey}`} scope={authenticatedAccountKey} userId={authenticatedUserId} />}
         {authenticatedAccountKey && <ArkmeReactionHistoryLock key={authenticatedAccountKey} scope={authenticatedAccountKey} />}
         <BackgroundSoundSettingsRow
           checked={backgroundSoundCapability === 'supported' && backgroundSoundEligibility === 'eligible' && backgroundSoundEnabled}

@@ -138,3 +138,13 @@ it('reads a team World share from the current public owner and projects no publi
   expect(result).toEqual({ kind: 'public-record', state: 'ready', author: '研发团队', authorKind: 'team', summary: '公开正文' })
   expect(String((f.fetchImpl.mock.calls[0] as unknown as [string])[0])).toBe('https://world.example.com/api/public/v1/world/read')
 })
+
+it('resolves permanent /p/{uid} links through world/read and keeps /world generic without bogus user lookups', async () => {
+  const f = setup(async () => new Response(JSON.stringify({ code: 200, data: { record_uid: 'post-42', principal: { kind: 'person', user_id: 7, name: '作者' }, headline: '标题', text_content: '公开内容' } })))
+  expect(await f.service.resolve('https://jiwo.cc/p/post-42')).toEqual({ kind: 'public-record', state: 'ready', title: '标题', author: '作者', summary: '公开内容' })
+  expect(f.fetchImpl).toHaveBeenCalledTimes(1)
+  expect(f.fetchImpl.mock.calls[0]).toEqual(['https://world.example.com/api/public/v1/world/read', expect.objectContaining({ body: '{"record_uid":"post-42"}' })])
+  f.fetchImpl.mockClear()
+  expect(await f.service.resolve('https://jiwo.cc/world')).toEqual({ kind: 'world', state: 'generic' })
+  expect(f.fetchImpl).not.toHaveBeenCalled()
+})

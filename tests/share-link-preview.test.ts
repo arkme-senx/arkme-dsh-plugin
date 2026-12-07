@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { identityShareTarget } from '../src/identity-share-link.js'
 import { collectShareLinks, parseShareLink, previewImageUrl, projectSharePreview, sharePreviewIsOwnMessage } from '../src/share-link-preview.js'
 
 const url = 'https://jiwo.cc/s/Abcdef1234567890'
@@ -27,12 +28,33 @@ describe('internal share recognition and bounded projection', () => {
   })
   it.each([
     ['/app/forward/abc?code=x&s=12', 'conversation'], ['/share/chat/forward/abc', 'conversation'],
+    ['/world', 'world'], ['/app/world', 'world'], ['/world?tag=ai', 'world'],
+    ['/p/record-uid', 'public-record'], ['/app/p/record-uid', 'public-record'],
+    ['/p/7%3Aimported-record', 'public-record'],
     ['/shijie/tison', 'world'], ['/app/shijie/tison/record/record-uid', 'public-record'],
+    ['/tison/record/record-uid', 'public-record'],
     ['/share/topic/subject?code=x&s=12', 'topic'], [`/share/call/${'a'.repeat(24)}.${'b'.repeat(64)}`, 'call'],
     ['/share-call?token=x', 'call-invite'], ['/v?p=preview#t=binding', 'voiceprint'],
     ['/app/voiceprint/invite#t=secret', 'voiceprint'], ['/app/auto-sticker/invite?a=b', 'auto-sticker'],
     [`/share/extension/extshare_${'a'.repeat(32)}`, 'extension'],
   ])('classifies %s', (path, kind) => expect(parseShareLink(`https://jiwo.cc${path}`)?.kind).toBe(kind))
+  it('parses permanent /p/{uid}, /world, and legacy world URLs while rejecting invalid encodings and reserved paths', () => {
+    expect(parseShareLink('https://jiwo.cc/p/rec-123')).toMatchObject({ kind: 'public-record', id: 'rec-123', environment: 'prod' })
+    expect(parseShareLink('https://jiwo.cc/p/7%3Aimported-record')).toMatchObject({ kind: 'public-record', id: '7:imported-record' })
+    expect(parseShareLink('https://jiwo.cc/shijie/tison/record/rec-123')).toMatchObject({ kind: 'public-record', id: 'rec-123' })
+    expect(parseShareLink('https://jiwo.cc/tison/record/rec-123')).toMatchObject({ kind: 'public-record', id: 'rec-123' })
+    expect(parseShareLink('https://jiwo.cc/world')).toMatchObject({ kind: 'world', id: '', environment: 'prod' })
+    expect(identityShareTarget('https://jiwo.cc/world')).toBeUndefined()
+    expect(identityShareTarget('https://jiwo.cc/p/rec-123')).toBeUndefined()
+    expect(identityShareTarget('https://jiwo.cc/shijie/tison')).toMatchObject({ kind: 'world', id: 'tison' })
+    for (const bad of [
+      'https://jiwo.cc/p/7%253Aimported', 'https://jiwo.cc/p/7%2Fimported',
+      'https://jiwo.cc/p/rec-123?secret=1', 'https://jiwo.cc/p/rec-123#frag',
+      'https://jiwo.cc/world/record/rec-123', 'https://jiwo.cc/world#frag',
+    ]) {
+      expect(parseShareLink(bad)).toBeUndefined()
+    }
+  })
   it('never includes voiceprint binding secret in its preview identifier', () => {
     expect(parseShareLink('https://jiwo.cc/v?p=preview#t=binding')?.id).toBe('preview')
     expect(parseShareLink('https://jiwo.cc/v#t=binding')?.id).toBe('')

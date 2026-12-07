@@ -30,15 +30,16 @@ async function fixture(recordUid = 'record-1') {
 }
 
 describe('World public sharing', () => {
-  it('uses the original public record URL and only reads the publication and public author profile', async () => {
+  it('uses the permanent /p/{recordUid} public URL and only reads the publication', async () => {
     const f = await fixture()
-    expect(await f.world.shareWorldRecord(f.target, 42)).toEqual({ url: 'https://app-test.arkme.ai/shijie/author_7/record/record-1', title: '公开昵称的世界', previewText: '公开正文' })
-    expect(f.fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/api/public/v1/world/read', '/api/v1/auth/get-public-users-by-ids'])
+    expect(await f.world.shareWorldRecord(f.target, 42)).toEqual({ url: 'https://app-test.arkme.ai/p/record-1', title: '公开昵称的世界', previewText: '公开正文' })
+    expect(f.readAuthor).not.toHaveBeenCalled()
+    expect(f.fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/api/public/v1/world/read'])
   })
   it('round-trips namespaced legacy IDs while rejecting encoded path separators and double encoding', async () => {
     const f = await fixture('7:imported-record')
     const share = await f.world.shareWorldRecord(f.target, 42)
-    expect(share.url).toBe('https://app-test.arkme.ai/shijie/author_7/record/7%3Aimported-record')
+    expect(share.url).toBe('https://app-test.arkme.ai/p/7%3Aimported-record')
     expect(parseShareLink(share.url)).toMatchObject({ kind: 'public-record', id: '7:imported-record' })
     expect(parseShareLink(share.url.replace('7%3A', '7%253A'))).toBeUndefined()
     expect(parseShareLink(share.url.replace('7%3A', '7%2F'))).toBeUndefined()
@@ -48,19 +49,20 @@ describe('World public sharing', () => {
     await expect(f.world.shareWorldRecord(f.target, 42)).rejects.toMatchObject({ httpStatus: 404 })
     expect(f.readAuthor).not.toHaveBeenCalled()
   })
-  it('does not reuse another account reference or a missing author identity', async () => {
+  it('does not reuse another account reference', async () => {
     const f = await fixture()
     await expect(f.world.shareWorldRecord(f.target, 99)).rejects.toMatchObject({ code: 'world-account-changed' })
     expect(f.fetcher).not.toHaveBeenCalled()
-    f.readAuthor.mockResolvedValue({ items: [] })
-    await expect(f.world.shareWorldRecord(f.target, 42)).rejects.toMatchObject({ code: 'world-share-author-invalid' })
   })
   it('rejects a response arriving after an account change and a cross-environment URL', async () => {
     const f = await fixture()
     f.config.shareWebsite = 'https://app.arkme.ai'
     await expect(f.world.shareWorldRecord(f.target, 42)).rejects.toMatchObject({ code: 'world-share-url-invalid' })
     f.config.shareWebsite = 'https://app-test.arkme.ai'
-    f.readAuthor.mockImplementation(async () => { f.changeAccount(); return { items: [{ user_id: 7, jotmo_id: 'author_7' }] } })
+    f.fetcher.mockImplementationOnce(async () => {
+      f.changeAccount()
+      return new Response(JSON.stringify({ code: 200, data: f.raw }))
+    })
     await expect(f.world.shareWorldRecord(f.target, 42)).rejects.toMatchObject({ code: 'world-account-changed' })
   })
   it('rechecks publication before forwarding and sends only its URL and the new comment', async () => {
@@ -68,18 +70,18 @@ describe('World public sharing', () => {
     const service = { world: f.world, chat: { sendSourceText: send } } as unknown as ArkmeService
     const options = { targetSourceRef: 'target', recordUid: 'ccfe56ca-4d7a-4c95-b383-fce1c65a635b', commentText: '我的附言' }
     await ArkmeService.prototype.forwardWorldRecord.call(service, f.target, 42, options)
-    expect(send).toHaveBeenCalledWith('target', '我的附言\n\nhttps://app-test.arkme.ai/shijie/author_7/record/record-1', { recordUid: options.recordUid, expectedUserId: 42 })
+    expect(send).toHaveBeenCalledWith('target', '我的附言\n\nhttps://app-test.arkme.ai/p/record-1', { recordUid: options.recordUid, expectedUserId: 42 })
     send.mockClear(); f.raw.is_public = false
     await expect(ArkmeService.prototype.forwardWorldRecord.call(service, f.target, 42, options)).rejects.toMatchObject({ httpStatus: 404 })
     expect(send).not.toHaveBeenCalled()
   })
 })
 
-it('shares team ownership without looking up the publishing actor as a person', async () => {
+it('shares team ownership with the same permanent /p/{recordUid} URL without looking up the publishing actor as a person', async () => {
   const f = await fixture()
   f.raw.principal = { kind: 'team', team_id: 123, jotmo_id: 'team_123', name: '研发团队' }
   delete f.raw.user_id
-  expect(await f.world.shareWorldRecord(f.target, 42)).toEqual({ url: 'https://app-test.arkme.ai/shijie/team_123/record/record-1', title: '研发团队的世界', previewText: '公开正文' })
+  expect(await f.world.shareWorldRecord(f.target, 42)).toEqual({ url: 'https://app-test.arkme.ai/p/record-1', title: '研发团队的世界', previewText: '公开正文' })
   expect(f.readAuthor).not.toHaveBeenCalled()
   expect(f.fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/api/public/v1/world/read'])
 })

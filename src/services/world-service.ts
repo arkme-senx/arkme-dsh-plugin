@@ -4,7 +4,14 @@ import { TimelineTokenCodec } from './timeline-token.js'
 import { localWorldReactionTarget } from './world-local-reaction-service.js'
 import { arkmePeerMemberType } from '../peer-membership.js'
 import { isPublicRecordUid, parseShareLink } from '../share-link-preview.js'
-import { ARKME_DEFAULT_SHARE_WEBSITE, type ArkmeWorldShareResult } from '../types.js'
+import {
+  ARKME_DEFAULT_SHARE_WEBSITE,
+  type ArkmeWorldExternalIndexPolicy,
+  type ArkmeWorldExternalIndexSetting,
+  type ArkmeWorldRecordExternalIndexPolicyRefResult,
+  type ArkmeWorldRecordExternalIndexPolicyResult,
+  type ArkmeWorldShareResult,
+} from '../types.js'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
@@ -187,6 +194,22 @@ function normalizeWorldStickerPackMode(value: unknown): 'static' | 'animated' | 
     return normalized
   }
   return undefined
+}
+
+function normalizeWorldExternalIndexPolicy(value: unknown): ArkmeWorldExternalIndexPolicy | undefined {
+  const normalized = stringValue(value).trim()
+  if (normalized === 'inherit' || normalized === 'allow' || normalized === 'deny') {
+    return normalized
+  }
+  return undefined
+}
+
+function resolveExternalIndexOptions(
+  options?: AbortSignal | { expectedUserId?: number; signal?: AbortSignal },
+): { expectedUserId?: number; signal?: AbortSignal } {
+  if (options === undefined) return {}
+  if ('aborted' in options) return { signal: options }
+  return options
 }
 
 function worldExtensionPublicationShare(
@@ -481,19 +504,8 @@ export class WorldService {
     if (stringValue(raw.record_uid) !== recordUid || stringValue(raw.parent_record_uid).trim() || !isPublicRecordUid(recordUid)) {
       throw new ArkmePluginError('world-share-unavailable', '这条内容已不可公开分享，请刷新世界', false, 404)
     }
-    let arkmeId = stringValue(objectValue(raw.team_author).jotmoId)
-    if (!raw.team_author) {
-      const ownerUserId = numberValue(raw.user_id)
-      const profiles = await this.runtime.authenticatedAuthPost<Record<string, unknown>>(
-        '/api/v1/auth/get-public-users-by-ids', { user_ids: [ownerUserId] }, session, signal,
-      )
-      const author = listValue(profiles.items).map(objectValue).find(value => numberValue(value.user_id) === ownerUserId)
-      arkmeId = [author?.jotmo_id, author?.name_slug, author?.arkme_id].map(stringValue).map(value => value.trim())
-        .find(value => /^[A-Za-z][A-Za-z0-9_-]{4,31}$/.test(value)) ?? ''
-    }
-    if (!/^[A-Za-z][A-Za-z0-9_-]{4,31}$/.test(arkmeId)) throw new ArkmePluginError('world-share-author-invalid', '暂时无法生成这条内容的公开链接，请重试', true, 502)
     let url: string
-    try { url = new URL(`/shijie/${encodeURIComponent(arkmeId)}/record/${encodeURIComponent(recordUid)}`, this.runtime.config.shareWebsite ?? ARKME_DEFAULT_SHARE_WEBSITE).href }
+    try { url = new URL(`/p/${encodeURIComponent(recordUid)}`, this.runtime.config.shareWebsite ?? ARKME_DEFAULT_SHARE_WEBSITE).href }
     catch { throw new ArkmePluginError('world-share-url-invalid', '分享地址配置暂不可用', false, 503) }
     const target = parseShareLink(url)
     if (target?.kind !== 'public-record' || target.environment !== this.runtime.config.environment || target.id !== recordUid) {
@@ -505,6 +517,129 @@ export class WorldService {
       throw new ArkmePluginError('world-account-changed', '账号已变化，请重新打开分享', false, 409)
     }
     return { url, title: stringValue(raw.headline).trim() || `${stringValue(raw.nick_name).trim() || 'Arkme用户'}的世界`, previewText: stringValue(raw.text_content).trim().slice(0, 240) }
+  }
+
+  async getExternalIndexSetting(
+    options?: AbortSignal | { expectedUserId?: number; signal?: AbortSignal },
+  ): Promise<ArkmeWorldExternalIndexSetting> {
+    const { expectedUserId, signal } = resolveExternalIndexOptions(options)
+    const epoch = this.epoch
+    const session = await this.runtime.requireSession()
+    if (expectedUserId !== undefined && expectedUserId > 0 && expectedUserId !== session.userId) {
+      throw new ArkmePluginError('world-account-changed', '账号已变化，请刷新设置后重试', false, 409)
+    }
+    const data = await this.runtime.authenticatedWorldPost<Record<string, unknown>>(
+      '/api/v1/public-record/external-index-setting/get',
+      {},
+      session,
+      signal,
+      { lane: 'interactive-read', bypassCache: true },
+    )
+    signal?.throwIfAborted()
+    const current = await this.runtime.requireSession()
+    if (epoch !== this.epoch || current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+      throw new ArkmePluginError('world-account-changed', '账号已变化，请刷新设置后重试', false, 409)
+    }
+    return {
+      allow_external_index: typeof data.allow_external_index === 'boolean' ? data.allow_external_index : true,
+    }
+  }
+
+  async setExternalIndexSetting(
+    allow: boolean,
+    options?: AbortSignal | { expectedUserId?: number; signal?: AbortSignal },
+  ): Promise<ArkmeWorldExternalIndexSetting> {
+    if (typeof allow !== 'boolean') {
+      throw new ArkmePluginError('world-external-index-setting-invalid', '外部检索设置参数无效', false, 400)
+    }
+    const { expectedUserId, signal } = resolveExternalIndexOptions(options)
+    const epoch = this.epoch
+    const session = await this.runtime.requireSession()
+    if (expectedUserId !== undefined && expectedUserId > 0 && expectedUserId !== session.userId) {
+      throw new ArkmePluginError('world-account-changed', '账号已变化，请刷新设置后重试', false, 409)
+    }
+    const data = await this.runtime.authenticatedWorldPost<Record<string, unknown>>(
+      '/api/v1/public-record/external-index-setting/set',
+      { allow_external_index: allow },
+      session,
+      signal,
+    )
+    signal?.throwIfAborted()
+    const current = await this.runtime.requireSession()
+    if (epoch !== this.epoch || current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+      throw new ArkmePluginError('world-account-changed', '账号已变化，请刷新设置后重试', false, 409)
+    }
+    return {
+      allow_external_index: typeof data.allow_external_index === 'boolean' ? data.allow_external_index : allow,
+    }
+  }
+
+  async setRecordExternalIndexPolicy(
+    recordUid: string,
+    policy: ArkmeWorldExternalIndexPolicy,
+    options?: AbortSignal | { expectedUserId?: number; signal?: AbortSignal },
+  ): Promise<ArkmeWorldRecordExternalIndexPolicyResult> {
+    const normalizedUid = recordUid.trim()
+    if (!isPublicRecordUid(normalizedUid)) {
+      throw new ArkmePluginError('world-external-index-record-invalid', '世界内容标识无效，请刷新后重试', false, 400)
+    }
+    if (policy !== 'inherit' && policy !== 'allow' && policy !== 'deny') {
+      throw new ArkmePluginError('world-external-index-policy-invalid', '外部检索策略无效，请重试', false, 400)
+    }
+    const { expectedUserId, signal } = resolveExternalIndexOptions(options)
+    const epoch = this.epoch
+    const session = await this.runtime.requireSession()
+    if (expectedUserId !== undefined && expectedUserId > 0 && expectedUserId !== session.userId) {
+      throw new ArkmePluginError('world-account-changed', '账号已变化，请刷新世界后重试', false, 409)
+    }
+    const data = await this.runtime.authenticatedWorldPost<Record<string, unknown>>(
+      '/api/v1/public-record/set-external-index-policy',
+      { record_uid: normalizedUid, policy },
+      session,
+      signal,
+    )
+    signal?.throwIfAborted()
+    const current = await this.runtime.requireSession()
+    if (epoch !== this.epoch || current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+      throw new ArkmePluginError('world-account-changed', '账号已变化，请刷新世界后重试', false, 409)
+    }
+    const resolvedPolicy = normalizeWorldExternalIndexPolicy(data.policy) ?? policy
+    return {
+      record_uid: stringValue(data.record_uid).trim() || normalizedUid,
+      policy: resolvedPolicy,
+      allow_external_index: typeof data.allow_external_index === 'boolean'
+        ? data.allow_external_index
+        : resolvedPolicy !== 'deny',
+    }
+  }
+
+  /** Browser-safe ref-based entry point: verifies opaque recordRef ownership before calling jotmo-world. */
+  async setWorldRecordExternalIndexPolicy(
+    recordRef: string,
+    policy: ArkmeWorldExternalIndexPolicy,
+    options?: AbortSignal | { expectedUserId?: number; signal?: AbortSignal },
+  ): Promise<ArkmeWorldRecordExternalIndexPolicyRefResult> {
+    if (policy !== 'inherit' && policy !== 'allow' && policy !== 'deny') {
+      throw new ArkmePluginError('world-external-index-policy-invalid', '外部检索策略无效，请重试', false, 400)
+    }
+    const { expectedUserId, signal } = resolveExternalIndexOptions(options)
+    const session = await this.runtime.requireSession()
+    if (expectedUserId !== undefined && expectedUserId > 0 && expectedUserId !== session.userId) {
+      throw new ArkmePluginError('world-account-changed', '账号已变化，请刷新世界后重试', false, 409)
+    }
+    const entry = this.openWorldRecordRef(recordRef, session.userId)
+    if (entry.ownerUserId !== session.userId) {
+      throw new ArkmePluginError('world-external-index-forbidden', '仅可调整自己发布的世界内容设置', false, 403)
+    }
+    const result = await this.setRecordExternalIndexPolicy(entry.recordUid, policy, {
+      expectedUserId: session.userId,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    return {
+      recordRef,
+      policy: result.policy,
+      allow_external_index: result.allow_external_index,
+    }
   }
 
   async listWorldRecords(
@@ -597,7 +732,7 @@ export class WorldService {
       const rawItems = listValue(data.list)
       const rootItems = rawItems.filter(isTopLevelWorldRecord)
       const resolvedAvatars = await this.resolveWorldAvatarUrls(rootItems, session, options.signal)
-      const projected = await Promise.all(rootItems.map(raw => this.worldFeedItem(raw, session.userId, resolvedAvatars, options.signal)))
+      const projected = await Promise.all(rootItems.map(raw => this.worldFeedItem(raw, session.userId, resolvedAvatars, options.signal, { ownerList: true })))
       items = projected.filter((item): item is ArkmeWorldFeedItem => item !== undefined)
       total = Math.max(0, Math.trunc(numberValue(data.total)))
       offset += rawItems.length
@@ -1483,6 +1618,7 @@ export class WorldService {
     viewerUserId: number,
     resolvedAvatars: ReadonlyMap<string, string>,
     signal?: AbortSignal,
+    options: { ownerList?: boolean } = {},
   ): Promise<ArkmeWorldFeedItem | undefined> {
     const item = objectValue(raw)
     const recordUid = stringValue(item.record_uid).trim()
@@ -1546,8 +1682,14 @@ export class WorldService {
           return textPreview === undefined ? {} : { textPreview }
         })(),
       })
+    const isSelf = !item.team_author && ownerUserId > 0 && ownerUserId === viewerUserId
+    const externalIndexPolicy = isSelf
+      ? (normalizeWorldExternalIndexPolicy(item.external_index_policy) ?? (options.ownerList ? 'inherit' : undefined))
+      : undefined
     return {
       recordRef,
+      ...(isSelf ? { isSelf: true } : {}),
+      ...(externalIndexPolicy === undefined ? {} : { externalIndexPolicy }),
       ...(recordType==='sound_excerpt'?{recordType:'sound_excerpt' as const,soundExcerpt:this.soundExcerpt(item.sound_excerpt,viewerUserId,recordUid),soundStatus:item.is_public===false?'withdrawn' as const:[2,3].includes(Number(item.check_status))?'published' as const:Number(item.check_status)===4?'rejected' as const:'pending' as const}:{}),
       ...(item.team_author ? { publisher: await this.publicPublisher(item, viewerUserId, resolvedAvatars) } : {}),
       ...(item.team_author ? { teamAuthor: objectValue(item.team_author) as { jotmoId: string; name: string } } : {}),

@@ -58,7 +58,14 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
         .then(item => {
           if (controller.signal.aborted) return
           // Keep the selected capability and composer mounted while refreshing.
-          currentItem = { ...item, recordRef: seed.recordRef, authorName: item.teamAuthor ? item.authorName : seed.authorName }
+          currentItem = {
+            ...item,
+            recordRef: seed.recordRef,
+            authorName: item.teamAuthor ? item.authorName : seed.authorName,
+            ...(item.externalIndexPolicy === undefined && seed.externalIndexPolicy !== undefined
+              ? { externalIndexPolicy: seed.externalIndexPolicy }
+              : {}),
+          }
           setState({ ref: seed.recordRef, item: currentItem, loading: false })
           if (!item.teamAuthor) {
             const labels = new AbortController(); labelsController = labels
@@ -94,6 +101,11 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
     if (seed.memberType === undefined || seed.teamAuthor) return
     setState(current => current.ref === seed.recordRef ? { ...current, item: { ...current.item, memberType: seed.memberType } } : current)
   }, [seed.recordRef, seed.memberType])
+  useEffect(() => {
+    const policy = seed.externalIndexPolicy
+    if (policy === undefined) return
+    setState(current => current.ref === seed.recordRef ? { ...current, item: { ...current.item, externalIndexPolicy: policy } } : current)
+  }, [seed.recordRef, seed.externalIndexPolicy])
   if (account !== owner.current) return null
   const view = state.ref === seed.recordRef ? state : { item: seed, loading: true, error: undefined }
   const item = { ...view.item, memberType: view.item.teamAuthor ? undefined : view.item.memberType }

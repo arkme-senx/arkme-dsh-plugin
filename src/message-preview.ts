@@ -2,6 +2,7 @@ import { arkmeEmojiTokenSafePrefix, arkmeHasKnownEmojiToken } from './arkme-emoj
 import { callRecordConversationPreview } from './call-record-presentation.js'
 import { arkmeMediaKind } from './file-transfer-contract.js'
 import { arkmeArticleImageReference, arkmeMarkdownTree, arkmeRecordTextFormat } from './markdown.js'
+import { isPublicRecordUid } from './share-link-preview.js'
 import { stripStickerWorkshopJobMarkers } from './sticker-pack-contract.js'
 import type { TeamConversation } from './team-app-contract.js'
 import type { ArkmeTimelineItem } from './types.js'
@@ -84,7 +85,7 @@ const RESERVED_WORLD_PATH_SEGMENTS = new Set([
   'api', 'app', 'share', 'events', 'download', 'artifacts', 'favicon.ico',
   'import', 'insights', 'jotmo', 'manager', 'membership', 'memory', 'office',
   'recording', 'robots.txt', 'sitemap.xml', 'test', 'webhook', 'auth', 'oauth',
-  'voiceprint', 'auto-sticker', 'shijie', 's', 'v', 'i', 'jump', 'forward', 'share-call',
+  'voiceprint', 'auto-sticker', 'shijie', 'world', 'p', 's', 'v', 'i', 'jump', 'forward', 'share-call',
 ])
 
 const SHARE_BOILERPLATE_REGEXES = [
@@ -653,6 +654,15 @@ export function classifyInternalOrShareURL(rawURL: string): string | undefined {
   if (normalizedPath.startsWith('/share/group/')) return '[群聊邀请]'
   if (normalizedPath.startsWith('/share/world/')) return '[个人世界]'
   if (normalizedPath.startsWith('/share/record/')) return '[公开快记]'
+  if (normalizedPath === '/world' && fragment === '') return '[世界]'
+  if (normalizedPath.startsWith('/p/') && parsed.search === '' && fragment === '') {
+    const rawUid = normalizedPath.slice('/p/'.length)
+    if (!rawUid.includes('/') && rawUid !== '') {
+      try {
+        if (isPublicRecordUid(decodeURIComponent(rawUid))) return '[公开快记]'
+      } catch { /* Invalid path encoding is not a public Record identity. */ }
+    }
+  }
   if (normalizedPath === '/jump') return classifyJumpAction(queryValue('type'))
   const directAction = normalizedPath.slice(1).toLowerCase()
   if (directAction === 'openvideowork') return '[视频]'
