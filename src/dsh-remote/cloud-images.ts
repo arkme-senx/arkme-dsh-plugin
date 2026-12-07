@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { readImageFile } from '@deepseek-ai/dsh-attachment-local'
 import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
 import { securePrivateDirectorySync, securePrivateFileSync } from '../private-filesystem.js'
 import type { DshAccountSessions } from './account-sessions.js'
@@ -339,7 +338,12 @@ export class DshCloudImageSync {
 
   private async readQueuedImage(row: Job, image: ImageAttachmentRef, signal: AbortSignal): Promise<StoredImageAttachment> {
     const activeReader = row.home === this.options.home ? this.options.readCurrentImage : undefined
-    const read = () => activeReader?.(image, signal) ?? readImageFile(join(row.home, 'attachments', 'v1'), image, signal)
+    const read = async (): Promise<StoredImageAttachment> => {
+      const active = activeReader?.(image, signal)
+      if (active) return await active
+      const { readImageFile } = await import('@deepseek-ai/dsh-attachment-local')
+      return await readImageFile(join(row.home, 'attachments', 'v1'), image, signal)
+    }
     try {
       return await read()
     } catch (error) {
