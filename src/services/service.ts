@@ -372,6 +372,11 @@ export class ServiceRuntime {
       image: { ...readConcurrencyOnly, maxConcurrent: 12 },
     },
     defaultServiceLimit: { ...readConcurrencyOnly, maxConcurrent: 12 },
+    serviceLimits: {
+      audio: { ...readConcurrencyOnly, maxConcurrent: 4 },
+      chat: { ...readConcurrencyOnly, maxConcurrent: 4 },
+      record: { ...readConcurrencyOnly, maxConcurrent: 12 },
+    },
     defaultRouteLimit: { ...readConcurrencyOnly, maxConcurrent: 12 },
   })
   // One bounded pool for message bodies and their awaited projection reads.
