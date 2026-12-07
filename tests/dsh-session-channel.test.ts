@@ -808,3 +808,142 @@ it('returns a known source takeover failure without acknowledging or replaying t
     expect(recover).toHaveBeenCalledOnce(); expect(native).not.toHaveBeenCalled()
   } finally { client.close(); host.close() }
 })
+
+it('serves fragmented mobile steer/queue image session.request and fragmented nativeResponse attachments while ignoring invalid session_ref bodies', async () => {
+  const listeners = new Set<(payload: any, metadata: DshRemoteTrustedEventMetadata) => void>()
+  const published: any[] = []
+  const transport = {
+    subscribeDisconnect: () => () => {},
+    subscribe: async ({ onEvent }: any) => { listeners.add(onEvent); return () => { listeners.delete(onEvent) } },
+    publish: async ({ payload, direction }: any) => {
+      published.push({ direction, payload })
+      for (const listener of [...listeners]) {
+        listener(payload, {
+          runtimeRef: 'rt-1',
+          senderRole: direction === 'request' ? 'controller' : 'host',
+          targetHostLeaseGeneration: 1,
+          acceptedAtMillis: Date.now(),
+        })
+      }
+      return { sequence: published.length }
+    },
+  } as unknown as DshRemoteRealtimeTransport
+
+  const receivedBodies: any[] = []
+  const largeAttachmentBase64 = Buffer.alloc(48 * 1024, 0x5a).toString('base64')
+  const native = vi.fn(async (_runtime: string, _session: string, body: Record<string, unknown>) => {
+    receivedBodies.push(body)
+    if (body.endpoint === 'session/attachment') {
+      return { ok: true, value: { mimeType: 'image/png', data: largeAttachmentBase64 } }
+    }
+    return { ok: true, value: { accepted: true } }
+  })
+  const host = new DshSessionChannelHost({
+    transport,
+    target: { runtimeRef: 'rt-1', hostProfileRef: 'p', hostClientRef: 'c', hostLeaseGeneration: 1 },
+    epoch: (runtime, session) => runtime === 'rt-1' && session === 'sess-running' ? 2 : undefined,
+    native,
+    failed: vi.fn(),
+  })
+  const reader = new DshRemoteFragmentReader(128)
+  const responses: Record<string, unknown>[] = []
+  try {
+    await host.start()
+    const sendFragmented = async (request: Record<string, unknown>, seed: string) => {
+      const frames = dshRemoteOutboundPayloads(request, seed)
+      expect(frames.length).toBeGreaterThanOrEqual(2)
+      for (const frame of frames) {
+        await transport.publish({
+          target: { runtimeRef: 'rt-1', hostProfileRef: 'p', hostClientRef: 'c', hostLeaseGeneration: 1, sessionChannel: true },
+          commandId: frame.commandId ?? seed,
+          direction: 'request',
+          payload: frame.value as Record<string, unknown>,
+          signal: new AbortController().signal,
+        })
+      }
+    }
+
+    // 1. Mobile fragmented steer image prompt on running task (no session_ref in body).
+    await sendFragmented({
+      kind: 'session.request',
+      runtimeRef: 'rt-1',
+      sessionRef: 'sess-running',
+      requestRef: 'req-steer-img',
+      expiresAt: Date.now() + 120_000,
+      body: {
+        mode: 'call',
+        endpoint: 'session/prompt',
+        payload: {
+          args: {
+            request: {
+              sessionId: 'sess-running',
+              mode: 'steer',
+              requestId: 'rpc-steer-img',
+              content: [
+                { type: 'text', text: '看下这张截图' },
+                { type: 'image', mimeType: 'image/jpeg', data: 'x'.repeat(40_000) },
+              ],
+            },
+          },
+        },
+      },
+    }, 'steer-img')
+    await vi.waitFor(() => expect(native).toHaveBeenCalledTimes(1))
+
+    // 2. Invalid session.request carrying session_ref in body must not execute native.
+    await sendFragmented({
+      kind: 'session.request',
+      runtimeRef: 'rt-1',
+      sessionRef: 'sess-running',
+      requestRef: 'req-invalid-body',
+      expiresAt: Date.now() + 120_000,
+      body: {
+        session_ref: 'sess-running',
+        mode: 'call',
+        endpoint: 'session/prompt',
+        payload: { args: { request: { sessionId: 'sess-running', mode: 'steer', requestId: 'rpc-bad', content: [{ type: 'text', text: 'y'.repeat(40_000) }] } } },
+      },
+    }, 'invalid-body')
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(native).toHaveBeenCalledTimes(1)
+
+    // 3. Attachment read returns fragmented nativeResponse: true frames that reassemble cleanly.
+    const beforeAttachment = published.length
+    await transport.publish({
+      target: { runtimeRef: 'rt-1', hostProfileRef: 'p', hostClientRef: 'c', hostLeaseGeneration: 1, sessionChannel: true },
+      commandId: 'req-att-1',
+      direction: 'request',
+      payload: {
+        kind: 'session.request',
+        runtimeRef: 'rt-1',
+        sessionRef: 'sess-running',
+        requestRef: 'req-att-1',
+        expiresAt: Date.now() + 60_000,
+        body: {
+          mode: 'call',
+          endpoint: 'session/attachment',
+          payload: { args: { request: { sessionId: 'sess-running', attachmentId: 'att-1' } } },
+        },
+      },
+      signal: new AbortController().signal,
+    })
+    await vi.waitFor(() => {
+      const eventFrames = published.slice(beforeAttachment).filter(entry => entry.direction === 'event').map(entry => entry.payload)
+      expect(eventFrames.some(frame => frame.kind === 'fragment' && frame.nativeResponse === true)).toBe(true)
+      for (const frame of eventFrames) {
+        const assembled = reader.accept(frame)
+        if (assembled) responses.push(assembled)
+      }
+      expect(responses.some(reply => reply.requestRef === 'req-att-1')).toBe(true)
+    })
+    const attachmentReply = responses.find(reply => reply.requestRef === 'req-att-1')!
+    expect(attachmentReply).toMatchObject({
+      kind: 'session.response',
+      runtimeRef: 'rt-1',
+      sessionRef: 'sess-running',
+      requestRef: 'req-att-1',
+      value: { ok: true, value: { mimeType: 'image/png', data: largeAttachmentBase64 } },
+    })
+    expect(receivedBodies[0]).not.toHaveProperty('session_ref')
+  } finally { host.close() }
+})
