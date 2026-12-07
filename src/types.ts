@@ -3958,6 +3958,49 @@ export interface ArkmeRecordingTranscriptPageOptions {
   signal?: AbortSignal | undefined
 }
 
+export interface ArkmeRecordingTranscriptSeekPage {
+  dateStamp: number
+  transcriptSource: ArkmeRecordingTranscriptSource
+  viewRef: string
+  retainedSnapshot?: true
+  window?: ArkmeRecordingWindow
+  items: ArkmeRecordingWorkbenchItem[]
+  focusItemId?: string
+  prevCursor: string
+  nextCursor: string
+  hasMoreBefore: boolean
+  hasMoreAfter: boolean
+  totalItems?: number
+  fromCache?: boolean
+}
+
+export interface ArkmeRecordingCachedDaySnapshot {
+  day?: ArkmeRecordingDay
+  overview?: ArkmeRecordingDayOverview
+  itemsComplete: boolean
+  totalCachedItems: number
+  cachedAtMillis: number
+}
+
+export interface ArkmeRecordingSurfaceDayViewState {
+  tab: 'transcript' | 'summary' | 'timeline' | 'files'
+  summaryVersionId: string
+  timelineVersionId: string
+  scrollTop?: number
+  anchorItemId?: string
+  anchorTime?: number
+  anchorOffset?: number
+}
+
+export interface ArkmeRecordingSurfaceState {
+  selectedDateStamp: number
+  selectedDateCivilKey: string
+  visibleMonthStamp: number
+  timeZone?: string
+  dayViews?: Record<string, ArkmeRecordingSurfaceDayViewState>
+  updatedAtMillis: number
+}
+
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
   'itemId' | 'itemRef' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
     textPreview?: string
@@ -4784,6 +4827,7 @@ export type ArkmePluginOperation =
   | 'recordings.strategies.preference.set'
   | 'recordings.transcript.versions'
   | 'recordings.transcript.page'
+  | 'recordings.transcript.seek'
   | 'recordings.transcript.locate'
   | 'recordings.transcript.context'
   | 'recordings.transcript.search'
@@ -5434,6 +5478,9 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'recordings.day.review'
   | 'recordings.day.overview'
   | 'recordings.day'
+  | 'recordings.cache.read'
+  | 'recordings.cache.calendar'
+  | 'recordings.cache.surface-state'
   | 'recordings.compare'
   | 'recordings.compare.start'
   | 'recordings.voice-triggers'

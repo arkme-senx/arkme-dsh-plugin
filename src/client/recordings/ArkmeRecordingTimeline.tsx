@@ -441,8 +441,9 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
     }
     return [...speakers.values()].sort((left, right) => right.durationMillis - left.durationMillis)
   }, [items])
+  const speakerAnchorItem = (speaker: { items: RecordingTimelineItem[] }) => speaker.items.find(item => item.itemRef) ?? speaker.items[0]!
   const totalSpeakerDurationMillis = allDaySpeakers.reduce((sum, speaker) => sum + speaker.durationMillis, 0)
-  const consistency = useRecordingConsistency(loading ? [] : allDaySpeakers.map(speaker => speaker.items[0]!.itemRef).filter(Boolean))
+  const consistency = useRecordingConsistency(loading ? [] : allDaySpeakers.map(speaker => speakerAnchorItem(speaker).itemRef).filter(Boolean))
   const consistencyByRef = new Map(consistency.groups.map(group => [group.anchorRef, group]))
   const reviewSpeaker = (event: React.MouseEvent<HTMLButtonElement>, item: RecordingTimelineItem) => {
     event.preventDefault(); event.stopPropagation()
@@ -789,7 +790,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
       <details ref={legendRef} open={legendOpen} style={styles.legend} data-timeline-layer="speakers" onToggle={event => { setLegendOpen(event.currentTarget.open) }}>
       <summary ref={legendSummaryRef} style={styles.legendSummary} aria-label={tr("全天说话人图例")}>
         <span style={styles.legendItems}>
-          {allDaySpeakers.slice(0, visibleSpeakerCount).map(speaker => <button data-arkme-feedback="neutral" type="button" key={speaker.key} title={speaker.label} aria-label={tr("查看 {v0} 声音一致性", { v0: speaker.label })} style={styles.legendItem} onClick={event => { reviewSpeaker(event, speaker.items[0]!) }}>
+          {allDaySpeakers.slice(0, visibleSpeakerCount).map(speaker => <button data-arkme-feedback="neutral" type="button" key={speaker.key} title={speaker.label} aria-label={tr("查看 {v0} 声音一致性", { v0: speaker.label })} style={styles.legendItem} onClick={event => { reviewSpeaker(event, speakerAnchorItem(speaker)) }}>
             {speaker.avatarRef === undefined
               ? <span aria-hidden style={{ ...styles.legendDot, background: recordingSpeakerColor(speaker.colorIndex) }} />
               : <ArkmeUserAvatar avatarRef={speaker.avatarRef} size={12} label={tr("{v0}头像", { v0: speaker.label })} />}
@@ -803,7 +804,8 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
         <span style={styles.legendPanelList}>
           {allDaySpeakers.map(speaker => {
             const percentage = totalSpeakerDurationMillis <= 0 ? 0 : speaker.durationMillis / totalSpeakerDurationMillis * 100
-            const group = consistencyByRef.get(speaker.items[0]!.itemRef)
+            const anchorItem = speakerAnchorItem(speaker)
+            const group = consistencyByRef.get(anchorItem.itemRef)
             return <span key={speaker.key} style={styles.legendPanelItem}>
               <span style={styles.legendPanelPrimary}>
               <span style={styles.legendPanelIdentity}>
@@ -821,7 +823,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
               <span style={styles.legendMetric}>{percentage.toFixed(1)}%</span>
               </span>
               <span style={styles.legendPanelMeta}>
-                <button type="button" aria-label={tr('查看 {v0} 声音一致性', { v0: speaker.label })} style={{ border: 0, padding: '2px 5px', marginRight: 8, borderRadius: 4, background: desktop.hover, color: desktop.text, cursor: 'pointer', font: 'inherit', fontSize: 11 }} onClick={event => reviewSpeaker(event, speaker.items[0]!)}>{tr('一致性')} {tr(recordingConsistencyLabel(group, consistency.error))}{group?.reviewCount != null && group.reviewCount > 0 ? ` · ${tr('{v0} 段待复核', { v0: group.reviewCount })}` : ''}</button>
+                <button type="button" aria-label={tr('查看 {v0} 声音一致性', { v0: speaker.label })} style={{ border: 0, padding: '2px 5px', marginRight: 8, borderRadius: 4, background: desktop.hover, color: desktop.text, cursor: 'pointer', font: 'inherit', fontSize: 11 }} onClick={event => reviewSpeaker(event, anchorItem)}>{tr('一致性')} {tr(recordingConsistencyLabel(group, consistency.error))}{group?.reviewCount != null && group.reviewCount > 0 ? ` · ${tr('{v0} 段待复核', { v0: group.reviewCount })}` : ''}</button>
                 {group && <span style={{ ...styles.legendMetric, marginRight: 8 }}>{tr('已分析 {v0}/{v1}', { v0: group.analyzedCount, v1: group.totalCount })}</span>}
                 <span style={styles.legendMetric}>{tr("占比")} {percentage.toFixed(1)}%</span>
                 <span style={{ ...styles.legendMetric, margin: '0 8px' }}>•</span>

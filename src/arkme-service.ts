@@ -2112,7 +2112,27 @@ recordingAnalysisV1: true,
   async searchRecordingDayTranscript(dateStamp: number, query: string, signal?: AbortSignal) {
     return await this.recording.searchDayTranscript(dateStamp, query, signal)
   }
-  async recordingDayOverview(dateStamp: number, viewRef: string, cursor: string, signal?: AbortSignal): Promise<import('./types.js').ArkmeRecordingDayOverview> { return await this.recording.recordingDayOverview(dateStamp, viewRef, cursor, signal) }
+  async recordingDayOverview(
+    dateStamp: number,
+    viewRef: string,
+    cursor: string,
+    signal?: AbortSignal,
+    options?: { window?: ArkmeRecordingWindow; source?: import('./types.js').ArkmeRecordingTranscriptSource; retainedSnapshot?: boolean },
+  ): Promise<import('./types.js').ArkmeRecordingDayOverview> {
+    return await this.recording.recordingDayOverview(dateStamp, viewRef, cursor, signal, options)
+  }
+  async recordingTranscriptSeek(input: Parameters<RecordingService['recordingTranscriptSeek']>[0], signal?: AbortSignal) {
+    return await this.recording.recordingTranscriptSeek(input, signal)
+  }
+  async readCachedRecordingDay(dateStamp: number, window?: ArkmeRecordingWindow, limit?: number, signal?: AbortSignal) {
+    return await this.recording.readCachedRecordingDay(dateStamp, window, limit, signal)
+  }
+  async readCachedRecordingCalendar(fromStamp: number, toStamp: number, signal?: AbortSignal, timeZone?: string) {
+    return await this.recording.readCachedRecordingCalendar(fromStamp, toStamp, signal, timeZone)
+  }
+  async accessRecordingSurfaceState(state?: import('./types.js').ArkmeRecordingSurfaceState, signal?: AbortSignal) {
+    return await this.recording.accessRecordingSurfaceState(state, signal)
+  }
   async recordingDayReview(dateStamp: number, viewRef: string, cursor: string, signal?: AbortSignal): Promise<{ viewRef: string; items: import('./types.js').ArkmeRecordingWorkbenchItem[] }> { return await this.recording.recordingDayReview(dateStamp, viewRef, cursor, signal) }
   async recordingDay(dateStamp: number, signal?: AbortSignal, window?: import('./types.js').ArkmeRecordingWindow): Promise<ArkmeRecordingDay> { return await this.recording.recordingDay(dateStamp, signal, window) }
   async recordingDayPart(dateStamp: number, part: import('./types.js').ArkmeRecordingDayPart, signal?: AbortSignal, window?: import('./types.js').ArkmeRecordingWindow) { return await this.recording.recordingDayPart(dateStamp, part, signal, window) }

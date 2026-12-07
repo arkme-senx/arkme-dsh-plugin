@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v40
+# 跨端功能契约与避坑索引 v46
 
-> 最新编辑时间：2026-12-04 13:56 (UTC+08:00)
+> 最新编辑时间：2026-12-07 03:20 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| 桌面端录音板块极速加载、横向时间轴直跳与持久化缓存 | 🟠 已合入 `dev` 对接 `TEST_jotmo-audio-backend` #668 联调，待合入 `master` 发版（`feat/c20261206-recording-fast-load`） | v4 | [recording-fast-load-cache.md](./recording-fast-load-cache.md) | `src/recording-cache-store.ts`, `src/services/recording-service.ts`, `src/services/recording-transcript-versions.ts`, `src/client/recordings/recording-day-cache.ts`, `src/client/recordings/useRecordingTranscriptSeek.ts`, `src/client/ArkmeRecordingSurface.tsx` | 2026-12-07 03:20 |
 | **DSH 会话图片云端存储与补传** | 待合入 `dev` | v1 | [dsh-cloud-images.md](dsh-cloud-images.md) | `src/dsh-remote/cloud-images.ts`、`src/dsh-remote/account-sessions.ts` | 2026-12-07 |
 | 桌面端探索-事件下线与事件订阅小程序 16 项平台原语对齐 | ✅ 已完成验证，合入 `dev`（`codex/c20261204-remove-explore-events`） | v1 | [miniapp-event-platform-desktop.md](./miniapp-event-platform-desktop.md) | `src/explore-contract.ts`, `src/services/explore-service.ts`, `src/client/explore/ExploreNavigation.tsx`, `src/client/ArkmeAutomaticAiSettings.tsx`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/validator.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-04 13:56 |
 | 录音导入来源时区与历史校正预览 | 本地回归与真账号 Web 候选验收通过，未发版 | v1 | [recording-import-time-zone.md](./recording-import-time-zone.md) | `recording-import-time.ts`, 上传窗口、目录预检、Host gateway/state-store | 2026-12-03 20:10 |
