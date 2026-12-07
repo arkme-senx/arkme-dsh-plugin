@@ -1,4 +1,5 @@
-import { validDayReviewModelRoute, parseDayReviewModels, assertDayReviewEnvelope, emptyDayReviewState, parseDayReviewQuery, parseDayReviewResult, parseDayReviewState, reviewKinds, reviewObject, reviewText, type DayReviewQuery, type DayReviewOriginalEvidence, type DayReviewEvidenceQuery } from '../calendar-day-review.js'
+// PARITY_SPEC: docs/feature-parity/full-data-day-review-v2.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { DAY_REVIEW_LEGACY_SOURCES, validDayReviewModelRoute, parseDayReviewModels, assertDayReviewEnvelope, emptyDayReviewState, parseDayReviewQuery, parseDayReviewResult, parseDayReviewState, reviewKinds, reviewObject, reviewText, type DayReviewQuery, type DayReviewOriginalEvidence, type DayReviewEvidenceQuery, type DayReviewSource } from '../calendar-day-review.js'
 import { parseReviewPromptConfig, parseReviewPromptSupport, sameReviewPrompts, type ReviewPromptSupport } from '../calendar-day-review-prompts.js'
 import type { ExploreSource } from '../explore-contract.js'
 import type { ArkmeCallDetail, ArkmeRecordingWindow } from '../types.js'
@@ -58,9 +59,28 @@ export class CalendarDayReviewService {
     const v = reviewObject(value)
     if (v.supported === false) return null
     if (v.supported !== true || v.schema_version !== 1 || v.scope !== 'calendar_day'
-      || v.resume !== true || v.freshness_v1 !== true || v.durable_jobs !== true || v.source_navigation !== true || v.idempotent_create !== true
-      || reviewKinds(v.source_kinds).length !== 5) throw new ArkmePluginError('calendar-review-contract', '日历回顾服务版本暂不兼容，请更新后重试', false, 409)
+      || v.resume !== true || v.freshness_v1 !== true || v.durable_jobs !== true || v.source_navigation !== true || v.idempotent_create !== true) {
+      throw new ArkmePluginError('calendar-review-contract', '日历回顾服务版本暂不兼容，请更新后重试', false, 409)
+    }
+    let declaredKinds: DayReviewSource[]
+    try { declaredKinds = reviewKinds(v.source_kinds) }
+    catch { throw new ArkmePluginError('calendar-review-contract', '日历回顾服务版本暂不兼容，请更新后重试', false, 409) }
+    if (!DAY_REVIEW_LEGACY_SOURCES.every(k => declaredKinds.includes(k))) {
+      throw new ArkmePluginError('calendar-review-contract', '日历回顾服务版本暂不兼容，请更新后重试', false, 409)
+    }
     return v
+  }
+  private availableSourceKinds(capability: Record<string, unknown>): DayReviewSource[] {
+    const legacy: DayReviewSource[] = [...DAY_REVIEW_LEGACY_SOURCES]
+    if (capability.activity_source_v1 === true && Array.isArray(capability.extended_source_kinds)) {
+      try {
+        const extended = reviewKinds(capability.extended_source_kinds)
+        if (legacy.every(k => extended.includes(k))) return extended
+      } catch {
+        // Fall back to validated legacy source_kinds if extended_source_kinds is malformed.
+      }
+    }
+    return legacy
   }
   async state(input: unknown, signal?: AbortSignal) {
     const { query, epoch, session } = await this.context(input, signal)
@@ -70,6 +90,7 @@ export class CalendarDayReviewService {
     const value = await this.request('state', this.body(query), session, signal)
     await this.guard(query, session, epoch, signal)
     const state = parseDayReviewState(value, query)
+    state.availableSourceKinds = this.availableSourceKinds(supported)
     const pending = await this.pending(query)
     if (pending) state.pendingRequestId = reviewText(pending.requestId)
     await this.guard(query, session, epoch, signal)
@@ -99,9 +120,12 @@ export class CalendarDayReviewService {
     const reuseResultId = v.reuseResultId === undefined ? undefined : reviewText(v.reuseResultId)
     const request = { ...query, sourceKinds: sources, requestId, ...(modelCode ? { modelCode } : {}), ...(modelRoute ? { modelRoute } : {}), ...(promptConfig ? { promptConfig } : {}), ...(reuseResultId ? { reuseResultId } : {}) }
     const pending = await this.pending(query)
+    let allowedKinds: DayReviewSource[] | undefined
     if (!pending || modelRoute) {
       const capability = await this.capabilities(session, signal)
       if (!capability) throw unavailable()
+      allowedKinds = this.availableSourceKinds(capability)
+      if (!pending && sources.some(k => !allowedKinds!.includes(k))) throw new ArkmePluginError('calendar-review-not-accepted', '当前后端暂不支持所选资料来源（如操作足迹），请更新服务或调整生成范围后重试', false, 409)
       if (modelRoute && capability.unified_models_v1 !== true) throw new ArkmePluginError('calendar-review-model-unsupported', '当前服务尚不支持此模型，选择已保留且未改用其他模型', false, 409)
       if (modelCode && capability.model_selection_v1 !== true) throw new ArkmePluginError('calendar-review-model-unsupported', '服务尚不支持自选模型，未提交生成', false, 409)
       if ((promptConfig && capability.prompt_config_v1 !== true) || (reuseResultId && capability.snapshot_reuse !== true)) throw new ArkmePluginError('calendar-review-prompt-unsupported', '服务尚不支持自定义提示词或复用资料，未提交生成', false, 409)
@@ -124,6 +148,7 @@ export class CalendarDayReviewService {
     }
     await this.guard(query, session, epoch, signal)
     const state = parseDayReviewState(value, query), receipt = reviewObject(reviewObject(value).submission)
+    if (allowedKinds) state.availableSourceKinds = allowedKinds
     if (receipt.request_id !== requestId || typeof receipt.job_id !== 'string'
       || JSON.stringify(reviewKinds(receipt.source_kinds)) !== JSON.stringify(sources)
       || JSON.stringify(receipt.outputs) !== JSON.stringify(['summary', 'timeline'])
@@ -198,7 +223,7 @@ export class CalendarDayReviewService {
     let result: DayReviewOpenSource
     if (material.kind === 'audio') result = await this.recording.exploreRecordingEvidence({ container_id: owner.session_id, child_id: owner.child_id, item_ordinal: owner.item_index, transcript_source: owner.transcript_source, start_at: owner.start_at }, reviewText(owner.quote, 10000), signal, reviewObject(material.window) as unknown as ArkmeRecordingWindow)
     else if (material.kind === 'call' && material.subtype === 'trtc') result = { kind: 'call', detail: await this.calls.arrangementCallDetail(reviewText(owner.id), signal, { ...(typeof material.start_at === 'number' ? { startMillis: material.start_at } : {}), quote: reviewText(material.text, 32 * 1024 * 1024) }) }
-    else if (material.kind === 'call') result = { kind: 'evidence', evidence: await this.evidence({ ...query, resultId, sourceRef }, signal) }
+    else if (material.kind === 'call' || material.kind === 'activity') result = { kind: 'evidence', evidence: await this.evidence({ ...query, resultId, sourceRef }, signal) }
     else if (['self', 'location'].includes(String(material.kind))) {
       const uid = reviewText(owner.record_uid)
       const raw = await this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/records/detail', { record_uid: uid }, session, signal, { lane: 'interactive-read', bypassCache: true })
