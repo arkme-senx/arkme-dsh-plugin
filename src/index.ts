@@ -20,6 +20,7 @@ import { DshNativeTransport } from './dsh-remote/native-transport.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
 import { accountSessionTools } from './dsh-remote/account-session-tools.js'
 import { adaptSessionPersistence } from './dsh-remote/session-persistence.js'
+import { DshCloudImageSync } from './dsh-remote/cloud-images.js'
 import { currentDesktopSessionTool } from './dsh-remote/current-session-tool.js'
 import { HARNESS_SESSION_CLIENT_PATH } from './harness-embed-contract.js'
 import { HARNESS_LAYOUT_MODULES, type HarnessLayoutPart } from './harness-conversation-layout-contract.js'
@@ -759,6 +760,7 @@ export function apply(ctx: Context, config: Config): void {
       ownerAccountId: (id: string) => localSessions.cloud.ownerAccountId(id),
     } : new DshRemoteSessionOwnershipStore(stateDirectory, profileRef)
     const desktopComputerName = process.env.ARKME_DESKTOP_COMPUTER_NAME?.trim()
+    let imageSync: DshCloudImageSync | undefined
     const host = new ArkmeRemoteRealtimeHost({
       featureEnabled: config.dshRemoteFeatureEnabled,
       transportAvailable: true,
@@ -766,6 +768,7 @@ export function apply(ctx: Context, config: Config): void {
       profileRef, hostClientRef, secretBroker,
       runtimeStore: new DshRemoteRuntimeStore(stateDirectory),
       sessionOwnership,
+      captureImages: (account, runtime, session, entries) => imageSync?.capture(account, runtime, session, entries),
       controlPlane,
       realtime, apiProxy, ...(nativeTransport ? { nativeTransport } : {}),
       ...(localSessions ? { captureHistory: (sessionRef, signal) => localSessions.captureHistory(sessionRef, signal), sessionChannel: {
@@ -850,6 +853,48 @@ export function apply(ctx: Context, config: Config): void {
     })
     accountSessions = directory
     remoteHost = host
+    apiCtx.effect(() => {
+      let active: Promise<void> | undefined
+      let owner: string | undefined
+      let controller = new AbortController()
+      try {
+        imageSync = new DshCloudImageSync(join(stateDirectory, 'dsh-remote', 'cloud-images'), {
+          home: dshHome, environment: config.environment, ownership: sessionOwnership, directory,
+          ...(localSessions ? {
+            discoverRetired: (runtime, session, signal) => localSessions.discover(runtime, session, signal, { syncHistory: false }),
+          } : {}),
+          readCurrentImage: (image, signal) => apiCtx.get('attachments')?.readImage(image, signal),
+          request: { post: (path, body, signal) => service.dshRemotePost(path, body, signal) },
+          onError: () => ctx.logger.warn('dsh-arkme: cloud image upload deferred'),
+        })
+      } catch {
+        ctx.logger.warn('dsh-arkme: cloud image queue unavailable')
+        return () => {}
+      }
+      const queue = imageSync
+      const timer = setInterval(() => {
+        const status = host.getStatus()
+        if (owner !== status.accountId) {
+          owner = status.accountId
+          controller.abort()
+          controller = new AbortController()
+        }
+        if (active) return
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)])
+        active = queue.tick(status, signal).catch(() => {
+          if (!signal.aborted) ctx.logger.warn('dsh-arkme: cloud image scan deferred')
+        }).finally(() => { active = undefined })
+      }, 3000)
+      timer.unref()
+      return async () => {
+        clearInterval(timer)
+        controller.abort()
+        imageSync = undefined
+        await active
+        queue.close()
+      }
+    }, 'arkme: DSH cloud images')
+
     if (config.toolProfile !== 'disabled') {
       apiCtx.effect(() => apiCtx.tools.register(currentDesktopSessionTool(host)), 'arkme: current DSH session read tool')
       for (const tool of accountSessionTools(directory)) apiCtx.effect(() => apiCtx.tools.register(tool), `arkme: ${tool.name}`)

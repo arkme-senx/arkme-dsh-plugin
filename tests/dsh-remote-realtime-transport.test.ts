@@ -487,3 +487,79 @@ it('closes the transport when it cannot restore the Host command channel', async
     await transport.disconnect()
   }
 })
+
+it('paces fragmented publishes under the server namespace rate limit and retries transient backpressure with the same command id', async () => {
+  const socket = new FakeSocket()
+  const transport = new ArkmeRemoteRealtimeTransport(() => socket, 10_000, {
+    publishQuotaPerWindow: 4,
+    publishQuotaWindowMillis: 80,
+    fragmentBackpressureRetryBaseMillis: 20,
+  })
+  const controller = new AbortController()
+  const connecting = transport.connect({ profileRef: 'host-profile', clientRef: 'host-client', signal: controller.signal })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  socket.open()
+  await connecting
+  const originalSend = socket.send.bind(socket)
+  let windowStart = 0, windowCount = 0, quotaViolations = 0, publishCount = 0
+  const failOnPublish = new Set([2, 7])
+  const failedCommandIds = new Set<string>()
+  const retriedCommandIds: string[] = []
+  socket.send = data => {
+    const frame = JSON.parse(data)
+    if (frame.type === 'channel.publish') {
+      publishCount += 1
+      if (failedCommandIds.delete(frame.command_id)) retriedCommandIds.push(frame.command_id)
+      if (failOnPublish.delete(publishCount)) {
+        failedCommandIds.add(frame.command_id)
+        socket.sent.push(data)
+        queueMicrotask(() => socket.serverFrame({
+          type: 'error', request_id: frame.request_id,
+          code: 'REMOTE_TRANSPORT_FAILED', message: 'namespace publish rate limit reached', retryable: true,
+        }))
+        return
+      }
+      const now = Date.now()
+      if (windowStart === 0 || now - windowStart >= 60) {
+        windowStart = now; windowCount = 1
+      } else {
+        windowCount += 1
+        if (windowCount > 5) {
+          quotaViolations += 1
+          socket.sent.push(data)
+          queueMicrotask(() => socket.serverFrame({
+            type: 'error', request_id: frame.request_id,
+            code: 'REMOTE_TRANSPORT_FAILED', message: 'rate limited', retryable: true,
+          }))
+          return
+        }
+      }
+    }
+    originalSend(data)
+  }
+  try {
+    const fragment = (index: number) => ({
+      protocol: 'dsh.remote-fragment',
+      protocol_major: 1,
+      kind: 'fragment',
+      transfer_ref: 'tr-pace-1',
+      fragment_index: index,
+      fragment_count: 10,
+      payload_bytes: 100,
+      payload_sha256: 'abc',
+      chunk: 'AAAA',
+    })
+    await Promise.all(Array.from({ length: 10 }, (_, idx) =>
+      transport.publish({
+        target,
+        commandId: `frag-pace-${idx}`,
+        direction: 'event',
+        payload: fragment(idx),
+        signal: controller.signal,
+      })))
+    expect(quotaViolations).toBe(0)
+    expect(retriedCommandIds).toHaveLength(2)
+  } finally {
+    await transport.disconnect()
+  }
+})
