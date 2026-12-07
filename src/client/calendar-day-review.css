@@ -22,15 +22,31 @@
 .day-review-result-meta, .day-review-coverage { font-size: 12px; color: var(--day-muted); margin-top: 12px; }
 .day-review-coverage summary { cursor: pointer; }
 .day-review-coverage p { padding: 4px 16px; }
-.day-review-points { display: grid; gap: 14px; margin-top: 22px; }
+.day-review-points { display: grid; gap: 16px; margin-top: 22px; }
 .day-review-points article { border-left: 2px solid var(--day-border); padding: 2px 16px; }
+.day-review-section-title { font-size: 14px; font-weight: 600; margin: 0 0 6px; color: var(--day-text); }
 .day-review-points p, .day-review-events p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .day-review-citations { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 7px; }
 .day-review-citations button { font-size: 12px; text-align: left; overflow-wrap: anywhere; }
-.day-review-events { margin-top: 24px; }
+.day-review-scope-bar { display: inline-flex; gap: 6px; margin-top: 16px; padding: 3px; border-radius: 8px; background: var(--day-layer); border: 1px solid var(--day-border); }
+.day-review-scope-bar button { border: 0; background: none; color: var(--day-muted); font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer; }
+.day-review-scope-bar button[aria-pressed=true] { background: var(--day-tint); color: var(--day-text); font-weight: 600; }
+.day-review-events { margin-top: 20px; }
 .day-review-events article { display: grid; grid-template-columns: 94px minmax(0, 1fr); gap: 16px; padding-bottom: 24px; }
+.day-review-events article[data-bystander=true] { opacity: 0.78; }
 .day-review-events time { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--day-muted); padding-top: 3px; }
-.day-review-events h3 { font-size: 14px; font-weight: 600; margin-bottom: 5px; }
+.day-review-event-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 5px; }
+.day-review-events h3 { font-size: 14px; font-weight: 600; margin: 0; }
+.day-review-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.day-review-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--day-layer); border: 1px solid var(--day-border); color: var(--day-muted); }
+.day-review-parallel { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--day-layer); border-left: 2px solid var(--day-accent); font-size: 12px; }
+.day-review-parallel strong, .day-review-todos strong { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; color: var(--day-text); }
+.day-review-parallel ul, .day-review-todos ul, .day-review-quotes ul { margin: 0; padding-left: 16px; display: grid; gap: 3px; color: var(--day-text); }
+.day-review-details { margin-top: 8px; display: grid; gap: 6px; font-size: 12px; color: var(--day-muted); }
+.day-review-meta-chips { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.day-review-todos { padding: 6px 10px; border-radius: 6px; background: var(--day-tint); color: var(--day-text); }
+.day-review-quotes summary { cursor: pointer; color: var(--day-muted); font-size: 12px; }
+.day-review-quotes ul { margin-top: 4px; font-style: italic; color: var(--day-muted); }
 @container (max-width: 480px) { .day-review-events article { grid-template-columns: 1fr; gap: 5px; } .day-review-actions { margin-left: 0; } }
 
 .day-review-prompt-editor { margin-top: 14px; padding: 16px; border: 1px solid var(--day-border); border-radius: 10px; background: var(--day-layer); font-size: 13px; }

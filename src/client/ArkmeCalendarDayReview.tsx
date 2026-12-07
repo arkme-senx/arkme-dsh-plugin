@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/full-data-day-review-v2.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { UnifiedModelPicker } from './UnifiedModelPicker.js'
 import { dayReviewModelChoices } from '../model-directory.js'
 import type { DayReviewModels } from '../calendar-day-review.js'
@@ -36,6 +37,7 @@ function DayReviewContent({ query, view, refreshVersion }: { query: DayReviewQue
   useArkmeLocale()
   const [state, setState] = useState<DayReviewState>(), [loading, setLoading] = useState(true), [error, setError] = useState('')
   const [sources, setSources] = useState<DayReviewSource[]>([...DAY_REVIEW_SOURCES]), [submitting, setSubmitting] = useState(false)
+  const [timelineScope, setTimelineScope] = useState<'mainline' | 'all'>('mainline')
   const [selectedVersion, updateSelectedVersion] = useState(''), [historical, setHistorical] = useState<DayReviewResult>(), [versionLoading, setVersionLoading] = useState(false)
   const [source, setSource] = useState<DayReviewOpenSource>(), [sourceLoading, setSourceLoading] = useState(''), [sourceError, setSourceError] = useState('')
   const [showOriginal, setShowOriginal] = useState(false), [uncertain, setUncertain] = useState(false)
@@ -58,14 +60,23 @@ function DayReviewContent({ query, view, refreshVersion }: { query: DayReviewQue
   const clearSource = useCallback(() => { sourceTarget.current = undefined; setSource(undefined); setSourceLoading('') }, [])
   const apply = useCallback((value: DayReviewState) => {
     readFailed.current = false
-    setState(value)
+    setState(prev => ({
+      ...value,
+      ...(value.availableSourceKinds?.length ? { availableSourceKinds: value.availableSourceKinds } : prev?.availableSourceKinds?.length ? { availableSourceKinds: prev.availableSourceKinds } : {}),
+    }))
     if (value.resultError) {
       setReuse(undefined); clearSource(); setHistorical(undefined); setSelectedVersion(''); setVersionLoading(false)
       sourceRequest.current?.abort(); versionRequest.current?.abort()
     }
     setUncertain(!!value.pendingRequestId)
     if (value.pendingRequestId) requestId.current = value.pendingRequestId
-    if (!selectionTouched.current && value.result) setSources(value.result.sourceKinds)
+    const allowed = value.availableSourceKinds?.length ? value.availableSourceKinds : undefined
+    if (!selectionTouched.current) {
+      if (value.result) setSources(allowed ? value.result.sourceKinds.filter(k => allowed.includes(k)) : value.result.sourceKinds)
+      else if (allowed) setSources(allowed)
+    } else if (allowed) {
+      setSources(current => current.filter(k => allowed.includes(k)))
+    }
     // A refreshed job may belong to another client; only the matching create reply acknowledges this submission.
   }, [clearSource, setSelectedVersion])
   const read = useCallback(async function readLatest(retryAfterFailure = false): Promise<void> {
@@ -131,8 +142,11 @@ function DayReviewContent({ query, view, refreshVersion }: { query: DayReviewQue
     const timer = setTimeout(() => { if (typeof document === 'undefined' || document.visibilityState === 'visible') void read() }, 5000)
     return () => clearTimeout(timer)
   }, [active, loading, submitting, error, read])
+  const availableSources = state?.availableSourceKinds?.length ? state.availableSourceKinds : DAY_REVIEW_SOURCES
+  const effectiveSources = sources.filter(k => availableSources.includes(k))
   const generate = async (selectedModel?: string, selectedRoute?: string) => {
-    if (submittingRef.current || (active && !uncertain) || !state?.supported || !sources.length || (!uncertain && prompts.block)) return
+    const submittedSources = reuse?.sourceKinds ?? effectiveSources
+    if (submittingRef.current || (active && !uncertain) || !state?.supported || (!uncertain && !submittedSources.length) || (!uncertain && prompts.block)) return
     submittingRef.current = true; setSubmitting(true); setError(''); setLoading(false)
     readRequest.current?.abort(); versionRequest.current?.abort(); setVersionLoading(false)
     const controller = new AbortController(); writeRequest.current = controller
@@ -140,7 +154,7 @@ function DayReviewContent({ query, view, refreshVersion }: { query: DayReviewQue
     // Retain the same id after a lost acknowledgement; do not start a second billable job.
     requestId.current ||= crypto.randomUUID()
     const config = prompts.draft.saved ?? prompts.support?.defaults
-    pendingSubmission.current ??= { ...q, ...(selectedModel ? { modelCode: selectedModel } : {}), ...(selectedRoute ? { modelRoute: selectedRoute } : {}), sourceKinds: reuse?.sourceKinds ?? [...sources], requestId: requestId.current,
+    pendingSubmission.current ??= { ...q, ...(selectedModel ? { modelCode: selectedModel } : {}), ...(selectedRoute ? { modelRoute: selectedRoute } : {}), sourceKinds: [...submittedSources], requestId: requestId.current,
       ...(config ? { promptConfig: promptConfigOnly(config) } : {}), ...(reuse ? { reuseResultId: reuse.id } : {}) }
     try {
       const value = await (uncertain ? callArkme<DayReviewState>('calendar.day-review.reconcile', { ...q }, controller.signal) : callArkme<DayReviewState>('calendar.day-review.create', pendingSubmission.current!, controller.signal))
@@ -212,18 +226,21 @@ function DayReviewContent({ query, view, refreshVersion }: { query: DayReviewQue
     return evidence && <button type="button" key={ref} className="arkme-day-source" disabled={sourceLoading === ref}
       onClick={() => void openSource(ref)}>{sourceLoading === ref ? tr('正在打开…') : evidence.label}</button>
   })}</div>
+  const hasBystanderTimeline = !!result?.timeline.some(ev => ev.selfActive === false)
+  const activeTimelineCount = result ? result.timeline.filter(ev => ev.selfActive !== false).length : 0
+  const visibleTimeline = result ? (hasBystanderTimeline && timelineScope === 'mainline' ? result.timeline.filter(ev => ev.selfActive !== false) : result.timeline) : []
   return <div className="calendar-day-review" aria-label={tr(view === 'summary' ? '日总结内容' : '时间轴内容')}>
     <div className="day-review-controls">
       <fieldset disabled={modelLoading || submitting || active || uncertain || !!reuse}><legend>{tr('生成范围')}</legend>
-        {DAY_REVIEW_SOURCES.map(kind => <label key={kind}><input type="checkbox" checked={sources.includes(kind)} onChange={event => {
+        {availableSources.map(kind => <label key={kind}><input type="checkbox" checked={sources.includes(kind)} onChange={event => {
           selectionTouched.current = true; requestId.current = ''
-          setSources(current => event.target.checked ? DAY_REVIEW_SOURCES.filter(x => x === kind || current.includes(x)) : current.filter(x => x !== kind))
+          setSources(current => event.target.checked ? availableSources.filter(x => x === kind || current.includes(x)) : current.filter(x => x !== kind))
         }} />{tr(DAY_REVIEW_LABELS[kind])}</label>)}
       </fieldset>
       <div className="day-review-actions">
         <button type="button" className="arkme-day-source" aria-expanded={prompts.open} onClick={prompts.toggle}>{tr('提示词')}{prompts.draft.editing ? ' · ' + tr('未保存') : prompts.draft.saved ? ' · ' + tr('自定义') : ''}</button>
         <button type="button" className="arkme-day-source" title={tr('刷新生成进度和资料状态，不会重新生成或扣费')} disabled={loading || submitting} onClick={() => void read(true)}>{tr('刷新')}</button>
-        <button type="button" className="day-review-generate" disabled={modelLoading || !state?.supported || !sources.length || submitting || (active && !uncertain) || loading || (!uncertain && !!prompts.block)} onClick={() => void chooseModel()}>
+        <button type="button" className="day-review-generate" disabled={modelLoading || !state?.supported || (!uncertain && !effectiveSources.length) || submitting || (active && !uncertain) || loading || (!uncertain && !!prompts.block)} onClick={() => void chooseModel()}>
           {tr(modelLoading ? '正在读取模型…' : submitting ? '正在提交…' : uncertain ? '核对提交' : active ? '正在生成…' : state?.result ? '更新回顾' : '生成当天回顾')}</button>
       </div>
     </div>
@@ -274,11 +291,48 @@ function DayReviewContent({ query, view, refreshVersion }: { query: DayReviewQue
       </details>
       {sourceError && <p role="alert" className="day-review-error">{sourceError}</p>}
       {view === 'summary' ? <div className="day-review-points">{result.summary.map((point, i) => <article key={`${result.id}:${i}`}>
+        {point.sectionTitle && <h3 className="day-review-section-title">{point.sectionTitle}</h3>}
         <p>{point.text}</p>{citations(point.sourceRefs)}</article>)}{!result.summary.length && <p className="day-review-status">{tr('所选资料中没有可归纳的内容')}</p>}</div>
-        : <div className="day-review-events">{result.timeline.map((event, i) => <article key={`${result.id}:${i}`}>
-          <time>{time(event.startAtMillis)}{event.startAtMillis !== null && event.endAtMillis !== null && event.endAtMillis > event.startAtMillis && <>–{time(event.endAtMillis)}</>}</time>
-          <div><h3>{event.title}</h3><p>{event.text}</p>{citations(event.sourceRefs)}</div>
-        </article>)}{!result.timeline.length && <p className="day-review-status">{tr('所选资料中没有可确定时间的事件')}</p>}</div>}
+        : <>
+          {hasBystanderTimeline && <div className="day-review-scope-bar" role="group" aria-label={tr('时间轴范围筛选')}>
+            <button type="button" aria-pressed={timelineScope === 'mainline'} onClick={() => setTimelineScope('mainline')}>
+              {tr('我的主线')} ({activeTimelineCount})
+            </button>
+            <button type="button" aria-pressed={timelineScope === 'all'} onClick={() => setTimelineScope('all')}>
+              {tr('全部动态')} ({result.timeline.length})
+            </button>
+          </div>}
+          <div className="day-review-events">{visibleTimeline.map((event, i) => <article key={`${result.id}:${i}`} data-importance={event.importance ?? 'medium'} data-bystander={event.selfActive === false ? 'true' : 'false'}>
+            <time>{time(event.startAtMillis)}{event.startAtMillis !== null && event.endAtMillis !== null && event.endAtMillis > event.startAtMillis && <>–{time(event.endAtMillis)}</>}</time>
+            <div className="day-review-event-body">
+              <div className="day-review-event-header">
+                <h3>{event.title}</h3>
+                {event.badges?.length ? <span className="day-review-badges">{event.badges.map(b => <span key={b} className="day-review-badge">{b}</span>)}</span> : null}
+              </div>
+              <p>{event.text}</p>
+              {event.parallelActions?.length ? <div className="day-review-parallel">
+                <strong>{tr('同步并行动作')}</strong>
+                <ul>{event.parallelActions.map((act, idx) => <li key={idx}>{act}</li>)}</ul>
+              </div> : null}
+              {event.details && (event.details.scene || event.details.roles.length > 0 || event.details.mood || event.details.todos.length > 0 || event.details.quotes.length > 0) ? <div className="day-review-details">
+                {(event.details.scene || event.details.roles.length > 0 || event.details.mood) && <div className="day-review-meta-chips">
+                  {event.details.scene && <span>{tr('场景')}：{event.details.scene}</span>}
+                  {event.details.roles.length > 0 && <span>{tr('角色')}：{event.details.roles.join('、')}</span>}
+                  {event.details.mood && <span>{tr('情绪')}：{event.details.mood}</span>}
+                </div>}
+                {event.details.todos.length > 0 && <div className="day-review-todos">
+                  <strong>{tr('待办')}</strong>
+                  <ul>{event.details.todos.map((todo, idx) => <li key={idx}>{todo}</li>)}</ul>
+                </div>}
+                {event.details.quotes.length > 0 && <details className="day-review-quotes">
+                  <summary>{tr('代表性原话')} ({event.details.quotes.length})</summary>
+                  <ul>{event.details.quotes.map((qText, idx) => <li key={idx}>「{qText}」</li>)}</ul>
+                </details>}
+              </div> : null}
+              {citations(event.sourceRefs)}
+            </div>
+          </article>)}{!visibleTimeline.length && <p className="day-review-status">{hasBystanderTimeline && activeTimelineCount === 0 && timelineScope === 'mainline' ? tr('当天没有属于你的主线事件，可切换到“全部动态”查看旁观记录') : tr('所选资料中没有可确定时间的事件')}</p>}</div>
+        </>}
     </>}
     {state?.supported && !result && !active && !state.job && !selectedVersion && <div className="day-review-empty"><strong>{tr('把这一天串起来')}</strong>
       <p>{tr('综合不同来源，回顾发生了什么、形成了哪些结论。')}</p><p>{tr('每条内容都可以打开原始出处。')}</p></div>}
