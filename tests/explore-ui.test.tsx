@@ -38,14 +38,12 @@ describe('Explore interactions',()=>{
     const trigger=host.querySelector('button')!
     await act(async()=>trigger.click())
     const panel=document.querySelector('#arkme-explore-menu')!
-    expect([...panel.querySelectorAll('button')].map(x=>x.textContent)).toEqual(['统计与分析','个人档案','关系','目标','纪念日','位置'])
+    expect([...panel.querySelectorAll('button')].map(x=>x.textContent)).toEqual(['统计与分析','个人档案','关系','目标','位置'])
     await click('统计与分析');expect(arkmeUi.getViewSnapshot().mode).toBe('statistics')
     expect(document.querySelector('#arkme-explore-menu')).toBeNull()
     await act(async()=>trigger.click())
     await click('目标');expect(arkmeUi.getViewSnapshot()).toMatchObject({mode:'explore',exploreModule:'goals'})
     expect(document.querySelector('#arkme-explore-menu')).toBeNull()
-    await act(async()=>trigger.click());await click('纪念日')
-    expect(arkmeUi.getViewSnapshot()).toMatchObject({mode:'explore',exploreModule:'anniversaries'})
     const beforeLocation = arkmeUi.getViewSnapshot()
     await act(async()=>trigger.click());await click('位置')
     expect(arkmeUi.getViewSnapshot()).toMatchObject({...beforeLocation,locationOpen:true})
@@ -243,12 +241,15 @@ it.each([0,60_000])('preserves the saved overview and renews only its reference 
   }
 })
 
-it('keeps event_insight toggle in automatic AI settings and points guidance to the Event Subscription MiniApp', async () => {
+it('keeps event_insight and anniversary_insight toggles in automatic AI settings and points guidance to their MiniApps', async () => {
   mocks.call.mockImplementation(async (op, input) => {
     if (op === 'account.capabilities.query') {
       return {
         accountScope: input.expectedAccountScope,
-        settings: [{ key: 'event_insight', title: '事件整理', enabled: true, version: 2, enabledAt: 1000 }],
+        settings: [
+          { key: 'event_insight', title: '事件整理', enabled: true, version: 2, enabledAt: 1000 },
+          { key: 'anniversary_insight', title: '自动分析纪念日', enabled: true, version: 2, enabledAt: 1000 },
+        ],
       }
     }
     return page
@@ -257,4 +258,7 @@ it('keeps event_insight toggle in automatic AI settings and points guidance to t
   expect(host.textContent).toContain('自动整理事件')
   expect(host.textContent).toContain('「市集 → 事件订阅小程序」')
   expect(host.textContent).not.toContain('「探索 → 事件」')
+  expect(host.textContent).toContain('自动分析纪念日')
+  expect(host.textContent).toContain('「市集 → 纪念日小程序」')
+  expect(host.textContent).not.toContain('「探索 → 纪念日」')
 })

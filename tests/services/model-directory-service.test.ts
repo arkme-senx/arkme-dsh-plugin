@@ -134,7 +134,7 @@ it('reports mixed official publications instead of fabricating a shared revision
 it('explains account capability restrictions across picker scenes without granting business routes', async () => {
   const f = fixture()
   const model = { uid:'a', route:'user-api/a', version_route:'user-api/a/v1', name:'Own', disabled:false, execution:'cloud' as const, protocol:'openai-chat' as const, base_url:'https://example.com', model_key:'own', key_configured:true, capabilities:{ text:true, tools:false, json:false, images:false, stream:true, context_tokens:16000, output_tokens:128 } }
-  const keys = ['dsh','arko','arrangement','profile','goals','recording-summary','recording-timeline','intelligent.calendar.day-review','insight.anniversary.verify.final']
+  const keys = ['dsh','arko','arrangement','profile','goals','recording-summary','recording-timeline','intelligent.calendar.day-review']
   const scenes = keys.map(key => ({ key, name:key, group:key, biz_code:0, tools:['dsh','arko'].includes(key), stream:key==='dsh', json:['arrangement','profile','goals','intelligent.calendar.day-review'].includes(key), images:false, ...(key.startsWith('recording-') ? {min_output_tokens:512,min_input_tokens:513} : {}) }))
   const account = vi.fn(async () => ({ accountScope:'production:42', revision:1, enabled:true, models:[model], connectors:[], scenes, preferences:{ default_route:'system-default', scenes:{}, points_fallback:false as const } }))
   const service = new ModelDirectoryService(f.runtime as never, { dsh:f.dsh, arko:f.arko, recording:f.recording, account })
@@ -146,8 +146,6 @@ it('explains account capability restrictions across picker scenes without granti
   expect(unavailableLabel(own,'arko')).toBe('缺少工具调用')
   expect(unavailableLabel(own,'explore-profile')).toBe('缺少JSON 输出')
   expect(unavailableLabel(own,'recording-timeline')).toBe('输出上限需至少 512 Token')
-  expect(own.capabilityIssuesByScene?.['explore-anniversary']).toEqual([])
-  expect(modelAvailable(own,'explore-anniversary')).toBe(false) // Capability match never grants an owner route.
   const [merged] = mergeModelChoices([own],[{ ...own, capabilityIssuesByScene:undefined, arko:model.route, availabilityByScene:{arko:{available:true}} }])
   expect(modelAvailable(merged!,'arko')).toBe(false) // A stale business list cannot erase the account restriction.
   const official = value.models.find(item=>item.origin==='official' && item.arko)!

@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md, docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md, docs/feature-parity/miniapp-event-platform-desktop.md, docs/feature-parity/anniversary-miniapp-platform.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { bindingWire, executionMetadata } from '../model-execution.js'
 import { projectPersonReferences } from './person-reference-projection.js'
 import { CapabilityService } from './capability-service.js'
@@ -64,8 +64,7 @@ export class ExploreService {
     return this.runtime.authenticatedIntelligentPost<Doc>(path,body,session,signal,options)
   }
   private home(module: ExploreModule, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<Doc> {
-    if (module === 'profile') return this.request(module,'/api/v1/personal-profile/v3/experience/home',{},session,signal)
-    return this.request(module,'/api/v1/insight/anniversary/home',{source_type:0},session,signal)
+    return this.request(module,'/api/v1/personal-profile/v3/experience/home',{},session,signal)
   }
   private async analysisEnabled(module: ExploreModule, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<boolean> {
     const result = await new CapabilityService(this.runtime).query(`${this.runtime.config.environment}:${session.userId}`, signal)
@@ -161,9 +160,8 @@ export class ExploreService {
     const summary = first(raw.value,raw.ai_summary,raw.latest_update_summary,raw.summary,raw.why)
     return {key:await this.key(session,module,id),ref:await this.seal(session,{kind:'item',module,id,...extra}),title,summary,
       category: module === 'relations' ? ENTITY_TYPES[number(raw.type)] ?? '其他' : first(raw.type_label,raw.predicate_label),
-      status: first(raw.status_label,module === 'anniversaries' ? raw.status === 'pending' ? '待确认' : '已确认' : undefined,raw.state === 'pending_confirm' ? '待确认' : undefined),
+      status: first(raw.status_label,raw.state === 'pending_confirm' ? '待确认' : undefined),
       date:number(raw.last_mention_at || raw.occurred_at || raw.latest_activity_at),
-      ...(module === 'anniversaries' && raw.date_label ? {dateLabel:text(raw.date_label)} : {}),
       ...(module === 'relations' ? {count:number(raw.mention_count)} : {}),
       ...(module === 'relations' && raw.linked_contact_name ? {linkedContactName:text(raw.linked_contact_name)} : {}),
     }
@@ -278,7 +276,7 @@ export class ExploreService {
       page.total = rows.length
       if (offset+limit < rows.length) next={offset:offset+limit,version}
       }
-    } else if (module === 'goals') {
+    } else {
       const raw = await this.request(module,'/api/v1/insight/goal/list',{view:'full',limit:PAGE,offset,...(cursor.version ? {result_version:cursor.version} : {})},session,signal)
       const version=text(doc(raw.snapshot).result_version)
       if (cursor.version && cursor.version !== version) throw missing()
@@ -287,19 +285,10 @@ export class ExploreService {
       if(raw.has_more===true && number(raw.next_offset)>offset) next={offset:number(raw.next_offset),version}
       page.actions=[action('refresh','重新分析')]
       page.notice='根据已有记录整理的目标与进展。'
-    } else {
-      const raw=await this.home(module,session,signal),version=first(raw.result_version,doc(raw.snapshot).result_version)
-      const saved=list(raw.saved_anniversaries),pending=list(raw.pending_ai_discoveries)
-      page.filters=[{key:'',label:'全部',count:saved.length+pending.length},{key:'saved',label:'已确认',count:saved.length},{key:'pending',label:'待确认',count:pending.length}]
-      const rows=filter==='saved' ? saved : filter==='pending' ? pending : [...saved,...pending]
-      page.items=await Promise.all(rows.map(x=>this.item(module,{...x,status:pending.includes(x)?'pending':'saved'},session,{version})))
-      page.total=rows.length; context={version};page.actions=[action('refresh','重新分析')]
-      const unavailable=number(doc(raw.material_coverage).audio_unavailable_count)
-      if(unavailable) page.notice=`有 ${unavailable} 份录音尚未具备可分析内容，当前结果保留。`
     }
-    if(module==='goals'||module==='anniversaries') {
+    if(module==='goals') {
       try {
-        const raw=await this.request(module,'/api/v1/insight/section-summary',{section_types:[module==='goals'?3:4]},session,signal)
+        const raw=await this.request(module,'/api/v1/insight/section-summary',{section_types:[3]},session,signal)
         const progress=insightProgress(list(raw.sections)[0]??{})
         if(progress){page.progress=progress;if(progress.active)page.actions=[action('stop','停止本次分析')]}
       } catch(error) { signal?.throwIfAborted(); page.notice=[page.notice,'分析进度暂不可用，已有结果仍可查看。'].filter(Boolean).join(' ');page.actions=[] }
@@ -328,7 +317,7 @@ export class ExploreService {
       // The existing detail owner addresses core records only. An equal UID in
       // another provider must never fall through to that route.
       const provider=first(sourceIdentity.provider,owner.provider,'core_record')
-      const canOpen=(!!uid && row.content_status!=='unavailable' && (!sourceIdentity.provider || sourceIdentity.provider==='core_record')) || module==='anniversaries' && !!row.message_id
+      const canOpen=!!uid && row.content_status!=='unavailable' && (!sourceIdentity.provider || sourceIdentity.provider==='core_record')
       // Merged person facets read the same canonical source scope. The card key
       // follows the source; its opaque open ref still retains the parent permission context.
       const identity=module==='relations'&&uid ? [provider,uid] : [first(row.message_id,uid)||`${date}:${number(parent.offset)+index}`]
@@ -474,21 +463,13 @@ export class ExploreService {
       else if(records.has_more===true && number(records.next_offset)>number(cursor.offset))next={offset:number(records.next_offset)}
       actions=[action('update_entity','编辑 / 改类'),action('block','不是实体（拉黑）',true),action('delete','仅删除实体',true)]
       notice='同一实体的来源在这里汇总。涉及的人物身份以已确认的信息为准。'
-    } else if(module==='goals') {
+    } else {
       const data=await this.request(module,'/api/v1/insight/goal/detail',{goal_id:ref.id,result_version:ref.version},session,signal)
       if(ref.version && doc(data.snapshot).result_version!==ref.version)throw missing()
       raw=doc(data.item);if(raw.goal_id!==ref.id)throw missing()
       fields=[...strings(raw.analysis_bullets).map(value=>({label:'目标分析',value})),...list(raw.timeline).map(x=>({label:[text(x.occurred_date),text(x.stage_label),text(x.title)].filter(Boolean).join(' · '),value:text(x.summary)}))]
       evidence=list(raw.records)
       notice='目标内容来自分析结果，可通过来源记录核对。'
-    } else {
-      const data=await this.request(module,'/api/v1/insight/anniversary/home',{source_type:0,result_version:ref.version},session,signal)
-      if(ref.version&&first(data.result_version,doc(data.snapshot).result_version)!==ref.version)throw missing()
-      const pending=list(data.pending_ai_discoveries),saved=list(data.saved_anniversaries)
-      const found=[...saved,...pending].find(x=>x.id===ref.id);if(!found)throw missing()
-      raw={...found,status:pending.includes(found)?'pending':'saved'};evidence=list(raw.evidences)
-      fields=[{label:'日期',value:first(raw.date_label,raw.next_occurrence_label)},{label:'距离下一次',value:text(raw.countdown_label)},{label:'识别依据',value:text(raw.why)}]
-      actions=[action('confirm',raw.status==='pending'?'确认纪念日':'修改纪念日'),...(raw.status==='pending'?[action('dismiss','忽略这条识别')]:[])]
     }
     if(!Object.keys(raw).length)throw missing()
     const result:ExploreDetail={item:await this.item(module,raw,session,Object.fromEntries(Object.entries(ref).filter(([k])=>!['kind','id','module','viewer','environment','expires'].includes(k)))),fields:fields.filter(x=>x.value),evidence:await this.evidence(module,evidence,session,{...ref,offset:number(cursor.offset)}),actions,...(notice?{notice}:{})}
@@ -503,7 +484,6 @@ export class ExploreService {
     if(snapshot)result.snapshot=snapshot
     if(entityGovernance)result.entityGovernance=entityGovernance
     if(next)result.nextCursor=await this.seal(session,{kind:'detail-cursor',module,id:ref.id,...next})
-    if(module==='anniversaries')result.dateInput={calendarType:raw.calendar_type==='lunar'?'lunar':'solar',year:number(raw.origin_year),month:number(raw.origin_month),day:number(raw.origin_day),leapMonth:raw.is_lunar_leap_month===true}
     await this.guard(session,epoch,signal);return result
   }
   async mutate(input: ExploreMutation, signal?: AbortSignal): Promise<{saved:true}> {
@@ -549,19 +529,9 @@ export class ExploreService {
       if(input.speechBoostPinned!==undefined)body.speech_boost_pinned=input.speechBoostPinned===true
       if(Object.keys(body).length<=1)throw new ArkmePluginError('explore-invalid','未提供需要修改的实体字段',false,400)
       await request('/api/v1/entity/update',body);this.relationCache=undefined
-    } else if(kind==='context'&&(module==='goals'||module==='anniversaries')&&['refresh','stop'].includes(input.action)) {
-      const receipt=await request(input.action==='stop'?'/api/v1/insight/terminate':`/api/v1/insight/${module==='goals'?'goal':'anniversary'}/refresh`,input.action==='stop'?{section_type:module==='goals'?3:4}:{source_type:0})
+    } else if(kind==='context'&&module==='goals'&&['refresh','stop'].includes(input.action)) {
+      const receipt=await request(input.action==='stop'?'/api/v1/insight/terminate':'/api/v1/insight/goal/refresh',input.action==='stop'?{section_type:3}:{source_type:0})
       if(input.action==='refresh' && receipt.accepted!==true)throw new ArkmePluginError('explore-analysis-not-accepted',text(receipt.message)||'本次分析尚未接受，请查看当前任务',true,409)
-    } else if(module==='anniversaries'&&kind==='item'&&['confirm','dismiss'].includes(input.action)) {
-      await this.detail(input.ref,undefined,signal)
-      const body:Doc={candidate_id:ref.id}
-      if(input.action==='confirm') {
-        body.title=bounded(input.title,200,true)
-        if(!['solar','lunar'].includes(String(input.calendarType))||!Number.isInteger(input.month)||!Number.isInteger(input.day)||!Number.isInteger(input.year??0)||number(input.month)<1||number(input.month)>12||number(input.day)<1||number(input.day)>(input.calendarType==='lunar'?30:31)||number(input.year)<0||number(input.year)>9999)throw new ArkmePluginError('explore-date-invalid','请填写有效日期',false,400)
-        if(input.calendarType==='solar'&&new Date(number(input.year)||2000,number(input.month)-1,number(input.day)).getMonth()!==number(input.month)-1)throw new ArkmePluginError('explore-date-invalid','请填写有效日期',false,400)
-        Object.assign(body,{calendar_type:input.calendarType,origin_year:input.year??0,origin_month:input.month,origin_day:input.day,is_lunar_leap_month:input.calendarType==='lunar'&&input.leapMonth===true})
-      }
-      await request(`/api/v1/insight/anniversary/${input.action==='confirm'?'follow':'dismiss'}`,body)
     }else throw missing()
     await this.guard(session,epoch,signal);return {saved:true}
   }
@@ -587,9 +557,9 @@ export class ExploreService {
       await this.guard(session,epoch,signal)
       return {ref:await this.seal(session,{kind:'settings',module}),accountScope,models:[],sources}
     }
-    const path=module==='profile'?'/api/v1/personal-profile/v3/model/list':module==='goals'?'/api/v1/insight/goal/model/list':'/api/v1/insight/model-panel/get'
-    const raw=await this.runtime.authenticatedIntelligentPost<Doc>(path,module==='anniversaries'?{section_type:4,source_type:0,history_limit:20}:{},session,signal,{lane:'interactive-read',bypassCache:true,cacheMs:0})
-    const config=module==='anniversaries'?doc(raw.config):raw,current=first(config.effective_route_key,config.active_route_key,config.current_route_key)
+    const path=module==='profile'?'/api/v1/personal-profile/v3/model/list':'/api/v1/insight/goal/model/list'
+    const raw=await this.runtime.authenticatedIntelligentPost<Doc>(path,{},session,signal,{lane:'interactive-read',bypassCache:true,cacheMs:0})
+    const config=raw,current=first(config.effective_route_key,config.active_route_key,config.current_route_key)
     const routes=[...new Map(list(config.items??config.allowed_route_options).filter(x=>typeof x.route_key==='string'&&x.route_key.trim()&&x.route_key.length<=256).map(x=>[x.route_key,x])).values()]
     const result:ExploreSettings={ref:await this.seal(session,{kind:'settings',module}),accountScope,
       models:await Promise.all(routes.map(async x=>{
@@ -611,7 +581,7 @@ export class ExploreService {
       if(!selectedModel || selectedModel.available!==true || JSON.stringify(selectedModel.binding)!==JSON.stringify(model.binding))throw new ArkmePluginError('explore-model-unavailable','模型目录已更新或此场景尚不可用，请刷新后确认',true,409)
       if(current.models.some((x,index)=>x.selected&&available[index]?.route===model.route))return {saved:true,message:'当前已在使用该模型',settings:current}
       if(module==='profile')await this.requireAnalysis(module,session,signal)
-      const path=module==='profile'?'/api/v1/personal-profile/v3/model/activate':module==='goals'?'/api/v1/insight/goal/model/activate':'/api/v1/insight/anniversary/model/activate'
+      const path=module==='profile'?'/api/v1/personal-profile/v3/model/activate':'/api/v1/insight/goal/model/activate'
       await this.guard(session,epoch,signal)
       const response=await this.runtime.authenticatedIntelligentPost<Doc>(path,{route_key:model.route,...(model.binding?{model_binding:bindingWire(model.binding as import('../model-execution.js').ModelBinding)}:{}),...(module==='goals'?{trigger_refresh:true}:{})},session,signal,{lane:'write',bypassCache:true,cacheMs:0})
       await this.guard(session,epoch,signal)
@@ -629,19 +599,11 @@ export class ExploreService {
     await this.guard(session,epoch,signal);return {saved:true}
   }
   async source(evidenceRef: string, signal?: AbortSignal): Promise<ExploreSource> {
-    const session=await this.runtime.requireSession(),epoch=this.epoch,ref=await this.open(evidenceRef,session,'evidence'),module=this.module(ref.module)
-    let uid=text(ref.uid),result:ExploreSource
+    const session=await this.runtime.requireSession(),epoch=this.epoch,ref=await this.open(evidenceRef,session,'evidence')
+    this.module(ref.module)
+    const uid=text(ref.uid)
+    let result:ExploreSource
     if(ref.provider&&ref.provider!=='core_record')throw new ArkmePluginError('explore-source-unsupported','此来源暂不支持打开详情',false,400)
-    if(module==='anniversaries') {
-      const raw=await this.request(module,'/api/v1/insight/anniversary/evidence/open',{candidate_id:ref.parentId,message_id:ref.messageId,source_type:0,result_version:ref.version},session,signal)
-      if(raw.available!==true)throw new ArkmePluginError('explore-source-unavailable','原文已删除或当前不可访问',false,404)
-      const owner=doc(raw.owner_ref)
-      if(owner.provider==='audio') {
-        result=await this.recording.exploreRecordingEvidence(owner,text(ref.quote),signal)
-        await this.guard(session,epoch,signal);return result
-      }
-      uid=text(owner.record_uid)
-    }
     if(!uid)throw new ArkmePluginError('explore-source-missing','这条结果缺少可定位的来源',false,404)
     const raw=await this.runtime.authenticatedPost<Doc>('/api/v1/records/detail',{record_uid:uid},session,signal,{lane:'interactive-read',bypassCache:true})
     const core=doc(raw.record_core)

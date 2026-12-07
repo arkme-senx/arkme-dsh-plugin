@@ -64,13 +64,13 @@ export class ModelDirectoryService {
 }
 
 // UI scene aliases refer to the same business keys used by their existing
-// profile/goal/anniversary/calendar endpoints. Requirements stay owned
+// profile/goal/calendar endpoints. Requirements stay owned
 // by the account registry; unknown scene metadata grants no availability.
 const accountSceneKeys: Record<ModelScene, string> = {
   dsh: 'dsh', arko: 'arko', arrangement: 'arrangement',
   'recording-summary': 'recording-summary', 'recording-timeline': 'recording-timeline',
   'explore-profile': 'profile',
-  'explore-goal': 'goals', 'explore-anniversary': 'insight.anniversary.verify.final',
+  'explore-goal': 'goals',
   dayReview: 'intelligent.calendar.day-review',
 }
 function accountCapabilityIssues(model: AccountModel, scenes: AccountModelSettings['scenes']): NonNullable<ModelChoice['capabilityIssuesByScene']> {

@@ -1,13 +1,13 @@
-// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md, docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md, docs/feature-parity/miniapp-event-platform-desktop.md, docs/feature-parity/anniversary-miniapp-platform.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { ModelExecutionMetadata } from './model-execution.js'
 import type { ArkmeRecordingSearchIdentity, ArkmeRecordingWorkbenchItem, ArkmeSourceItem, ArkmeTimelineItem } from './types.js'
 
-export const EXPLORE_MODULES = ['profile', 'relations', 'goals', 'anniversaries'] as const
+export const EXPLORE_MODULES = ['profile', 'relations', 'goals'] as const
 export type ExploreModule = typeof EXPLORE_MODULES[number]
-export const EXPLORE_MODEL_MODULES = ['profile', 'goals', 'anniversaries'] as const
+export const EXPLORE_MODEL_MODULES = ['profile', 'goals'] as const
 export type ExploreModelModule = typeof EXPLORE_MODEL_MODULES[number]
 export const EXPLORE_LABELS: Record<ExploreModule | 'world', string> = {
-  profile: '个人档案', relations: '关系', goals: '目标', anniversaries: '纪念日', world: '世界',
+  profile: '个人档案', relations: '关系', goals: '目标', world: '世界',
 }
 export interface ExploreItem {
   key: string
@@ -23,7 +23,7 @@ export interface ExploreItem {
 }
 export interface ExploreFilter { key: string; label: string; count?: number }
 export interface ExploreAction {
-  id: 'activate' | 'refresh' | 'pause' | 'resume' | 'correct' | 'delete' | 'block' | 'update_entity' | 'confirm' | 'dismiss' | 'stop'
+  id: 'activate' | 'refresh' | 'pause' | 'resume' | 'correct' | 'delete' | 'block' | 'update_entity' | 'stop'
   label: string
   destructive?: boolean
 }
@@ -116,7 +116,6 @@ export interface ExploreDetail {
   evidence: ExploreEvidence[]
   actions: ExploreAction[]
   nextCursor?: string
-  dateInput?: { calendarType: 'solar' | 'lunar'; year?: number; month?: number; day?: number; leapMonth?: boolean }
   entityGovernance?: ExploreEntityGovernance
   notice?: string
 }
@@ -131,12 +130,6 @@ export interface ExploreMutation {
   ref: string
   action: ExploreAction['id']
   value?: string
-  title?: string
-  calendarType?: 'solar' | 'lunar'
-  year?: number
-  month?: number
-  day?: number
-  leapMonth?: boolean
   name?: string
   entityType?: number
   subType?: string

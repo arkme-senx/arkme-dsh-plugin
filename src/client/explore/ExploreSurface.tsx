@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md, docs/feature-parity/anniversary-miniapp-platform.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { formatArkmeDateTime } from '../display-time-zone.js'
 import { EntityGovernanceEditorForm } from '../RecordEntityPopover.js'
 import { readShowCandidateEntityUnderlines, setShowCandidateEntityUnderlines, subscribeShowCandidateEntityUnderlines } from '../entity-highlight-matcher.js'
@@ -214,15 +214,14 @@ export function ExploreSurface({module,accountScope}:{module:ExploreModule;accou
     </div>
     {capabilities&&<ArkmeDetailShell title={tr('自动使用额度')} label={tr('自动使用额度')} onClose={()=>{setCapabilities(false);void load()}}><ArkmeAutomaticAiSettings accountScope={accountScope}/></ArkmeDetailShell>}
     {settings&&<ExploreSettingsDialog module={module} onClose={()=>setSettings(false)} onChanged={()=>void load()}/>}
-    {mutation&&<ExploreMutationDialog module={module} request={mutation} detail={detail} onClose={()=>setMutation(undefined)} onSaved={()=>{const id=mutation.action.id;setMutation(undefined);setNotice(tr(id==='block'?'已拉黑并移除该实体':'已保存'));invalidateDetail();if(['delete','block','dismiss'].includes(id)){setPage(p=>p?{...p,items:p.items.filter(x=>x.key!==selected?.key),total:Math.max(0,p.total-1)}:p);setSelected(undefined)}else if(selected)void readDetail(selected);void load()}}/>}
+    {mutation&&<ExploreMutationDialog module={module} request={mutation} detail={detail} onClose={()=>setMutation(undefined)} onSaved={()=>{const id=mutation.action.id;setMutation(undefined);setNotice(tr(id==='block'?'已拉黑并移除该实体':'已保存'));invalidateDetail();if(['delete','block'].includes(id)){setPage(p=>p?{...p,items:p.items.filter(x=>x.key!==selected?.key),total:Math.max(0,p.total-1)}:p);setSelected(undefined)}else if(selected)void readDetail(selected);void load()}}/>}
     {source?.kind==='record'&&<ArkmeTimelineDetailDrawer item={source.item} canExtend={false} showOriginal={original} onToggleOriginal={()=>setOriginal(v=>!v)} onClose={()=>setSource(undefined)}/>}
     {source?.kind==='recording'&&<ExploreRecordingSource source={source} onClose={()=>setSource(undefined)}/>}
   </section>
 }
 
 function ExploreMutationDialog({module,request,detail,onClose,onSaved}:{module:ExploreModule;request:{action:ExploreAction;ref:string};detail:ExploreDetail|undefined;onClose:()=>void;onSaved:()=>void}) {
-  const [value,setValue]=useState(request.action.id==='correct'?detail?.item.summary??'':''),[title,setTitle]=useState(detail?.item.title??''),[saving,setSaving]=useState(false),[error,setError]=useState('')
-  const [calendarType,setCalendarType]=useState<'solar'|'lunar'>(detail?.dateInput?.calendarType??'solar'),[year,setYear]=useState(detail?.dateInput?.year?String(detail.dateInput.year):''),[month,setMonth]=useState(detail?.dateInput?.month?String(detail.dateInput.month):''),[day,setDay]=useState(detail?.dateInput?.day?String(detail.dateInput.day):''),[leapMonth,setLeapMonth]=useState(detail?.dateInput?.leapMonth??false)
+  const [value,setValue]=useState(request.action.id==='correct'?detail?.item.summary??'':''),[saving,setSaving]=useState(false),[error,setError]=useState('')
   const controller=useRef<AbortController>();useEffect(()=>()=>controller.current?.abort(),[])
   const id=request.action.id,needsText=id==='correct'
   if(id==='update_entity'){
@@ -246,12 +245,12 @@ function ExploreMutationDialog({module,request,detail,onClose,onSaved}:{module:E
     </ArkmeDetailShell>
   }
   const submit=async()=>{if(saving)return;const c=new AbortController();controller.current=c;setSaving(true);setError('')
-    try{const input:ExploreMutation={ref:request.ref,action:id,...(needsText?{value}:{}),...(id==='confirm'?{title,calendarType,year:year?Number(year):0,month:Number(month),day:Number(day),leapMonth}:{})}
+    try{const input:ExploreMutation={ref:request.ref,action:id,...(needsText?{value}:{})}
       await callArkme('explore.mutate',{...input},c.signal);if(!c.signal.aborted)onSaved()
     }catch(e){if(!c.signal.aborted)setError(message(e))}finally{if(!c.signal.aborted)setSaving(false)}
   }
   return <ArkmeDetailShell title={tr(request.action.label)} label={tr(request.action.label)} onClose={()=>{if(!saving)onClose()}}><form className="arkme-explore-dialog" onSubmit={e=>{e.preventDefault();void submit()}}>
-    {needsText?<label>{tr('内容')}<textarea autoFocus value={value} onChange={e=>setValue(e.target.value)} maxLength={10000} required/></label>:id==='confirm'?<><label>{tr('名称')}<input value={title} onChange={e=>setTitle(e.target.value)} maxLength={200} required/></label><label>{tr('历法')}<select value={calendarType} onChange={e=>setCalendarType(e.target.value as 'solar'|'lunar')}><option value="solar">{tr('公历')}</option><option value="lunar">{tr('农历')}</option></select></label><div className="explore-date-fields"><label>{tr('年份（可不填）')}<input type="number" min={1} max={9999} value={year} onChange={e=>setYear(e.target.value)}/></label><label>{tr('月')}<input type="number" min={1} max={12} value={month} required onChange={e=>setMonth(e.target.value)}/></label><label>{tr('日')}<input type="number" min={1} max={calendarType==='lunar'?30:31} value={day} required onChange={e=>setDay(e.target.value)}/></label></div>{calendarType==='lunar'&&<label><input style={{width:'auto',marginRight:8}} type="checkbox" checked={leapMonth} onChange={e=>setLeapMonth(e.target.checked)}/>{tr('闰月')}</label>}</>:<p className="explore-muted">{tr(id==='block'?'确认该词不是实体？拉黑后将从关系列表中移除，且后续转写/快记不再识别为实体；原始记录保留。':id==='delete'?module==='relations'?'删除该识别实体及其关联展示？原始记录保留。':'删除这条档案内容？原始记录保留。':id==='dismiss'?'忽略这条识别结果？':id==='stop'?'停止当前分析，保留已有结果。':id==='refresh'||id==='activate'||id==='resume'?'将按当前数据范围进行分析，可能产生 AI 用量。已有结果会继续保留。':request.action.label)}</p>}
+    {needsText?<label>{tr('内容')}<textarea autoFocus value={value} onChange={e=>setValue(e.target.value)} maxLength={10000} required/></label>:<p className="explore-muted">{tr(id==='block'?'确认该词不是实体？拉黑后将从关系列表中移除，且后续转写/快记不再识别为实体；原始记录保留。':id==='delete'?module==='relations'?'删除该识别实体及其关联展示？原始记录保留。':'删除这条档案内容？原始记录保留。':id==='stop'?'停止当前分析，保留已有结果。':id==='refresh'||id==='activate'||id==='resume'?'将按当前数据范围进行分析，可能产生 AI 用量。已有结果会继续保留。':request.action.label)}</p>}
     {error&&<div role="alert" className="explore-error">{error}</div>}
     <div style={{display:'flex',justifyContent:'flex-end',gap:10}}><button type="button" className="explore-button" disabled={saving} onClick={onClose}>{tr('取消')}</button><button type="submit" className="explore-button explore-primary" disabled={saving}>{saving?tr('正在保存…'):tr('确认')}</button></div>
   </form></ArkmeDetailShell>

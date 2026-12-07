@@ -65,7 +65,7 @@ describe('ArkmeUiController', () => {
     const controller = new ArkmeUiController(), listener = vi.fn()
     controller.showConversations()
     controller.subscribe(listener)
-    controller.showExplore('anniversaries')
+    controller.showExplore('profile')
     const previous = controller.getViewSnapshot()
     controller.showExplore('goals')
     expect(controller.getViewSnapshot()).not.toBe(previous)

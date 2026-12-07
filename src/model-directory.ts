@@ -2,7 +2,7 @@ import { publishedChoiceId } from './model-execution.js'
 import type { ArkmeArkoModelCatalog, ArkmeRecordingSummaryModelConfig } from './types.js'
 import type { DshRemoteModelCatalog } from './dsh-remote/types.js'
 
-export type ModelScene = 'dsh' | 'arko' | 'recording-summary' | 'recording-timeline' | 'explore-profile' | 'explore-goal' | 'explore-anniversary' | 'arrangement' | 'dayReview'
+export type ModelScene = 'dsh' | 'arko' | 'recording-summary' | 'recording-timeline' | 'explore-profile' | 'explore-goal' | 'arrangement' | 'dayReview'
 export type ModelOrigin = 'official' | 'user-provided'
 export type ModelBilling = 'arkme-points' | 'provider-account' | 'unknown'
 export interface ModelChoice {

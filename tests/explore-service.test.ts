@@ -62,7 +62,7 @@ function fixture(){
   return {service,state,writes,calls,recording,records,privacy,sources,switchAccount:()=>{user=22;epochCallback()}}
 }
 describe('Explore domain migration',()=>{
-  it.each<ExploreModule>(['profile','relations','goals','anniversaries'])('loads actual-shaped %s contracts and opens its detail without leaking owner refs',async module=>{
+  it.each<ExploreModule>(['profile','relations','goals'])('loads actual-shaped %s contracts and opens its detail without leaking owner refs',async module=>{
     const f=fixture(),page=await f.service.page({module})
     expect(page.items.length).toBeGreaterThan(0)
     expect(JSON.stringify(page)).not.toMatch(/private-person|private-fact|private-goal|private-run|private-anniversary|private-record/)
@@ -125,10 +125,12 @@ describe('Explore domain migration',()=>{
     await expect(f.service.enrich([page.items[0]!.ref])).rejects.toThrow()
     expect(f.sources.privateRemarksByUserIds).not.toHaveBeenCalled()
   })
-  it('rejects retired explore events module reads and settings requests',async()=>{
+  it('rejects retired explore events and anniversaries module reads and settings requests',async()=>{
     const f=fixture()
     await expect(f.service.page({module:'events' as ExploreModule})).rejects.toMatchObject({code:'explore-unavailable'})
     await expect(f.service.settings('events')).rejects.toMatchObject({code:'explore-unavailable'})
+    await expect(f.service.page({module:'anniversaries' as ExploreModule})).rejects.toMatchObject({code:'explore-unavailable'})
+    await expect(f.service.settings('anniversaries')).rejects.toMatchObject({code:'explore-unavailable'})
     expect(f.calls).toHaveLength(0)
   })
   it('keeps paused processing distinct from active processing',()=>{
@@ -161,26 +163,11 @@ describe('Explore domain migration',()=>{
     const f=fixture();f.state.afterRead=()=>{f.state.afterRead=()=>{};f.switchAccount()}
     await expect(f.service.page({module:'goals'})).rejects.toThrow()
   })
-  it('uses the anniversary evidence owner before opening the exact ASR source',async()=>{
-    const f=fixture(),a=await f.service.page({module:'anniversaries'}),d=await f.service.detail(a.items[0]!.ref)
-    expect(await f.service.source(d.evidence[0]!.ref!)).toMatchObject({kind:'recording'})
-    expect(f.recording.exploreRecordingEvidence).toHaveBeenCalledWith(expect.objectContaining({transcript_source:'doubao'}),'10月28日',undefined)
-    f.state.available=false
-    await expect(f.service.source(d.evidence[0]!.ref!)).rejects.toThrow()
-    expect(f.recording.exploreRecordingEvidence).toHaveBeenCalledTimes(1)
-  })
   it('checks current source privacy and never uses an inferred timestamp fallback',async()=>{
     const f=fixture(),a=await f.service.page({module:'goals'}),d=await f.service.detail(a.items[0]!.ref)
     f.privacy.lockedRecordUids.mockResolvedValue(new Set(['private-record']))
     await expect(f.service.source(d.evidence[0]!.ref!)).rejects.toThrow()
     expect(f.records.personalRecordDetail).not.toHaveBeenCalled()
-  })
-  it('validates calendar dates before any anniversary confirmation write',async()=>{
-    const f=fixture(),a=await f.service.page({module:'anniversaries'}),ref=a.items[0]!.ref
-    await expect(f.service.mutate({ref,action:'confirm',title:'生日',calendarType:'solar',year:2026,month:2,day:30})).rejects.toThrow()
-    expect(f.writes).toHaveLength(0)
-    await f.service.mutate({ref,action:'confirm',title:'生日',calendarType:'lunar',year:0,month:6,day:15,leapMonth:true})
-    expect(f.writes[0]).toMatchObject({body:{candidate_id:'private-anniversary',calendar_type:'lunar',is_lunar_leap_month:true}})
   })
   it('keeps source settings independent of model reads and rejects cross-module model refs',async()=>{
     const f=fixture(),a=await f.service.settings('profile',undefined,{part:'sources'})
@@ -201,10 +188,10 @@ describe('Explore model selection',()=>{
     const f=fixture(),directory=await f.service.modelDirectory('prod:11')
     expect(directory.models).toHaveLength(2);expect(directory.failures).toEqual([])
     expect(directory.models.every(model=>!model.explore&&!!model.exploreRouteKey)).toBe(true)
-    expect(f.calls.filter(call=>call.path.endsWith('/model/list')||call.path.endsWith('/model-panel/get'))).toHaveLength(3)
+    expect(f.calls.filter(call=>call.path.endsWith('/model/list')||call.path.endsWith('/model-panel/get'))).toHaveLength(2)
     expect(f.writes).toHaveLength(0)
   })
-  it.each(['profile','goals','anniversaries'] as const)('reads %s choices without starting analysis and retains stable identities across refreshes',async module=>{
+  it.each(['profile','goals'] as const)('reads %s choices without starting analysis and retains stable identities across refreshes',async module=>{
     const f=fixture(),a=await f.service.settings(module,undefined,{part:'models',expectedAccountScope:'prod:11'})
     const b=await f.service.settings(module,undefined,{part:'models'})
     expect(a.accountScope).toBe('prod:11');expect(a.models.map(x=>x.key)).toEqual(b.models.map(x=>x.key))
@@ -214,7 +201,7 @@ describe('Explore model selection',()=>{
   })
   it.each([
     ['profile','/api/v1/personal-profile/v3/model/activate'],
-    ['goals','/api/v1/insight/goal/model/activate'],['anniversaries','/api/v1/insight/anniversary/model/activate'],
+    ['goals','/api/v1/insight/goal/model/activate'],
   ] as const)('activates %s through its existing owner and confirms the effective selection',async(module,path)=>{
     const f=fixture(),settings=await f.service.settings(module,undefined,{part:'models'})
     const result=await f.service.saveSettings({ref:settings.ref,modelRef:settings.models[1]!.ref})

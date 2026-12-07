@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/miniapp-event-platform-desktop.md, docs/feature-parity/anniversary-miniapp-platform.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { automaticCapabilityDescriptions, type ArkmeCapabilitySetting, type ArkmeCapabilitySettings } from '../capabilities.js'
 import { callArkme } from './api.js'
@@ -26,7 +26,7 @@ const capabilityGuidance: Record<ArkmeCapabilitySetting['key'], string> = {
   offline_context: '在聊天中回看相关的线下交流，仅你可见。',
   goal_insight: '「探索 → 目标」',
   event_insight: '「市集 → 事件订阅小程序」',
-  anniversary_insight: '「探索 → 纪念日」',
+  anniversary_insight: '「市集 → 纪念日小程序」',
   record_entity: '从新快记中识别人物、地点等实体。',
   recording_voice_trigger: '录音日历「更多 → 语音触发」',
 }

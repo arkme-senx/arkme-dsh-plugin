@@ -1,6 +1,6 @@
-# 独立纪念日公开小程序平台契约（12 项原语与安全边界） v1
+# 独立纪念日公开小程序平台契约（12 项原语、安全边界与旧板块下线） v2
 
-> 最新编辑时间：2026-12-06 18:28 (UTC-08:00)
+> 最新编辑时间：2026-12-07 03:00 (UTC-08:00)
 
 本契约定义独立公开「纪念日」小程序的平台能力边界、双阶段替代策略（先稳后砍）、后端接口与实测避坑点，供 iOS / Android / HarmonyOS / Desktop / Web 及后端仓对齐使用。
 
@@ -39,9 +39,10 @@
 3. **弹窗确认超时**：`item.delete`、`analysis.stop`、`model.activate` 必须注册进 iOS `MiniAppBridge.modalGatedMethods` 及双端 JS `MODAL_TIMEOUT_MS`（120s），避免用户停留在原生确认弹窗超过 10s 被桥接层误判超时。
 4. **通知提醒可选且不阻断**：`notification:send` 在 `manifest.json` 必须 `required: false, default_range: "all"`，仅当用户点击「设提醒」时按需请求权限，拒绝不影响核心纪念日读写；`rule_key` 须满足 `^[a-z0-9][a-z0-9_-]{0,63}$`。
 
-## 5. 跨端验收检查项
+## 5. 跨端验收检查项（Phase 1 + Phase 2 实测结果）
 
-- [ ] 首次授权弹窗明确展示 3 项必需权限（`anniversary:manage` 标红高敏）+ 可选通知/活动权限（默认关闭）。
-- [ ] 老用户既有纪念日与 AI 发现无缝呈现；手动新增公历/农历（含闰月、年份未知）→ 编辑 → 原生红框确认删除闭环无误。
-- [ ] `查看原文` 在 iOS 正常跳原文，`arko_chat` / 桌面端展示已校验原文上下文并高亮 `关键原句`。
-- [ ] `重新分析`（0-token 复用提示）、5s 进度轮询 + 停止确认、历史版本回看与模型切换确认全部闭环。
+- [x] 首次授权弹窗明确展示 3 项必需权限（`anniversary:manage` 标红高敏）+ 可选通知/活动权限（默认关闭）。
+- [x] 老用户既有纪念日与 AI 发现无缝呈现；手动新增公历/农历（含闰月、年份未知）→ 编辑 → 原生红框确认删除闭环无误。
+- [x] `查看原文` 在 iOS 正常跳原文，`arko_chat` / 桌面端展示已校验原文上下文并高亮 `关键原句`。
+- [x] `重新分析`（0-token 复用提示）、5s 进度轮询 + 停止确认、历史版本回看与模型切换确认全部闭环。
+- [x] Phase 2 旧入口下线：桌面端已移除 `EXPLORE_MODULES` `'anniversaries'`、`ExploreNavigation` 纪念日项、`ExploreSurface` 纪念日日期弹窗与 `explore-anniversary` 模型场景；保留 `capabilities.ts` `'anniversary_insight'`、积分消费标签及「自动使用额度」开关（指引更新为 `「市集 → 纪念日小程序」`）。

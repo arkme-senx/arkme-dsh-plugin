@@ -4,7 +4,7 @@ import type { ModelChoice, ModelScene } from './model-directory.js'
 
 /** A module's owner authorizes its exact routes; names never imply cross-scene support. */
 export function exploreModelChoices(module: ExploreModelModule, settings: ExploreSettings): ModelChoice[] {
-  const scene: ModelScene = ({profile:'explore-profile',goals:'explore-goal',anniversaries:'explore-anniversary'} as const)[module]
+  const scene: ModelScene = ({profile:'explore-profile',goals:'explore-goal'} as const)[module]
   return settings.models.map(model => ({
     id: publishedChoiceId(model.binding, ['explore', module, model.key ?? model.ref]),
     name: model.label,
