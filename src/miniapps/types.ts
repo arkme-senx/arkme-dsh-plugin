@@ -106,6 +106,8 @@ export interface MiniAppConversationCollectionDecl {
   creator_owned_fields?: string[]
   searchable?: boolean
   search_kind?: string
+  emit_chat_cards?: boolean
+  emit_member_notifications?: boolean
 }
 
 export interface MiniAppConversationDecl {
