@@ -785,17 +785,35 @@ export class MockMiniAppBridge {
       }
       return undefined
     }
+    const validateReadFilters = (): string | undefined => {
+      if (params.result_version !== undefined && typeof params.result_version !== 'string') {
+        return 'result_version 必须为字符串'
+      }
+      if (params.source_type !== undefined && !intInRange(params.source_type, 0, 8)) {
+        return 'source_type 必须为 0–8 的整数'
+      }
+      return undefined
+    }
     switch (method) {
-      case 'mp.data.anniversary.home.get':
+      case 'mp.data.anniversary.home.get': {
+        const filterErr = validateReadFilters()
+        if (filterErr) return this.err(id, method, 'invalid_request', filterErr)
         return this.ok(id, method, { hero: null, saved_anniversaries: [], pending_ai_discoveries: [] })
-      case 'mp.data.anniversary.detail.get':
+      }
+      case 'mp.data.anniversary.detail.get': {
         if (!nonEmpty(params.candidate_id)) return this.err(id, method, 'invalid_request', 'anniversary.detail.get 需要非空 candidate_id')
+        const filterErr = validateReadFilters()
+        if (filterErr) return this.err(id, method, 'invalid_request', filterErr)
         return this.ok(id, method, { candidate_id: String(params.candidate_id).trim(), title: 'Mock Anniversary', evidences: [] })
-      case 'mp.data.anniversary.evidence.open':
+      }
+      case 'mp.data.anniversary.evidence.open': {
         if (!nonEmpty(params.candidate_id) || !nonEmpty(params.message_id)) {
           return this.err(id, method, 'invalid_request', 'anniversary.evidence.open 需要非空 candidate_id 与 message_id')
         }
+        const filterErr = validateReadFilters()
+        if (filterErr) return this.err(id, method, 'invalid_request', filterErr)
         return this.ok(id, method, { available: true, owner_ref: { provider: 'record', source_type: 1, record_uid: 'rec_1' } })
+      }
       case 'mp.data.anniversary.models.get':
         if (Object.keys(params).length > 0) return this.err(id, method, 'invalid_request', 'getAnniversaryModels 不接受额外参数')
         return this.ok(id, method, { current_route_key: 'default', models: [], history: [] })
