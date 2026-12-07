@@ -262,7 +262,7 @@ export default class LocalSessionRuntime {
   }
 
   /** Same Host path for UI, account-session Tools and the public SDK. */
-  async discover(runtimeRef: string, sessionRef: string, signal: AbortSignal): Promise<boolean> {
+  async discover(runtimeRef: string, sessionRef: string, signal: AbortSignal, options?: { syncHistory: boolean }): Promise<boolean> {
     await this.start(); await this.authorize()
     const persistence = this.ctx.get('arkmeLocalHistory')
     let identity = this.identities?.known(runtimeRef, sessionRef)
@@ -284,7 +284,7 @@ export default class LocalSessionRuntime {
       }
     }
     const found = this.hasSession(runtimeRef, sessionRef)
-    if (found && persistence?.isDiscovered(SessionId(sessionRef))) void this.repair?.enqueue(this.ownership!.address(sessionRef)!, sessionRef).catch(error => this.ctx.logger.warn('本机历史补传排队失败：%s', String(error)))
+    if (found && options?.syncHistory !== false && persistence?.isDiscovered(SessionId(sessionRef))) void this.repair?.enqueue(this.ownership!.address(sessionRef)!, sessionRef).catch(error => this.ctx.logger.warn('本机历史补传排队失败：%s', String(error)))
     return found
   }
 

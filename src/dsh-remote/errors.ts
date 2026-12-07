@@ -21,6 +21,7 @@ export type DshRemoteErrorCode =
   | 'REMOTE_REALTIME_UNAVAILABLE'
   | 'REMOTE_NETWORK_UNAVAILABLE'
   | 'REMOTE_STORAGE_FAILED'
+  | 'REMOTE_IMAGE_REFERENCE_PENDING'
   | 'REMOTE_TRANSPORT_FAILED'
 
 export class DshRemoteError extends Error {
