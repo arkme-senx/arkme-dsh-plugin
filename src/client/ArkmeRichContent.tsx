@@ -578,7 +578,7 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
         ? `${mediaRoute}?ref=${encodeURIComponent(block.thumbnailRef!)}` : undefined)
       const src = mediaAttemptUrl(block, attempt, resolvedUrl)
       if (block.kind === 'image' && src === '' && !uploadingPhoto) return <VisualMediaFallback key={tileKey} block={block} failure="retryable" style={tileStyle} onRetry={() => { onRetry(block) }} onOpenAsFile={() => { onOpenAsFile(block) }} />
-      const imageProps={src,alt:block.fileName,loading:'lazy' as const,style:{...styles.mediaImage,objectFit:singleImage?'scale-down' as const:dimensions===undefined||longImage?'contain' as const:'cover' as const,
+      const imageProps={src,alt:block.fileName,loading:'lazy' as const,decoding:'async' as const,style:{...styles.mediaImage,objectFit:singleImage?'scale-down' as const:dimensions===undefined||longImage?'contain' as const:'cover' as const,
         visibility:mediaAccess===undefined&&singleImage&&dimensions===undefined?'hidden' as const:undefined},
         onLoad:(event:{currentTarget:HTMLImageElement})=>{
           const image=event.currentTarget

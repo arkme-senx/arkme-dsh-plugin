@@ -34,7 +34,7 @@ import { ProfileService } from './profile-service.js'
 import { SelfRoleAvatarStore, MAX_SELF_ROLE_AVATAR_BYTES } from '../self-role-avatar-store.js'
 import { isRecordDynamicPhotoMotion, recordDynamicPhotoGroups } from './dynamic-photo.js'
 import { normalizeStickerMeta } from '../sticker-pack-contract.js'
-import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
+import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest } from './service.js'
 import type {RecordOwnerId} from '../record-owner-id.js'
 
 export interface ArkmeWorldImageEntry {
@@ -486,6 +486,9 @@ export class MediaService {
   private readonly mediaRefs = new Map<string, StoredMediaDescriptor>()
   private readonly stableMediaRefs = new Map<string, string>()
   private readonly mediaRefreshInFlight = new Map<string, Promise<Map<string, Record<string, unknown>>>>()
+  private readonly cdnRedirectCache = new Map<string, { target: URL; expiresAtMillis: number }>()
+  private readonly ossCredentialCache = new Map<string, { credentials: ArkmeOssCredentials; expiresAtMillis: number; client?: OssDefault }>()
+  private readonly ossCredentialInFlight = new Map<string, Promise<ArkmeOssCredentials>>()
   private readonly imageCache = new Map<string, CacheEntry<ArkmeImageBytes>>()
   private readonly imageInFlight = new Map<string, Promise<ArkmeImageBytes>>()
   private imageCacheBytes = 0
@@ -494,6 +497,7 @@ export class MediaService {
   private readonly avatarAssets = new Map<string, PendingAvatarAsset>()
   private avatarAssetTimer: ReturnType<typeof setTimeout> | undefined
   private imageGeneration = 0
+  private lastMediaRefSweepAtMillis = 0
   private readonly localAvatarReads = new Map<string, Promise<ArkmeImageBytes | undefined>>()
 
   constructor(
@@ -514,10 +518,14 @@ export class MediaService {
     this.mediaRefs.clear()
     this.stableMediaRefs.clear()
     this.mediaRefreshInFlight.clear()
+    this.cdnRedirectCache.clear()
+    this.ossCredentialCache.clear()
+    this.ossCredentialInFlight.clear()
     this.imageCache.clear()
     this.imageInFlight.clear()
     this.localAvatarReads.clear()
     this.imageCacheBytes = 0
+    this.lastMediaRefSweepAtMillis = 0
     this.imageDownloadWaiters.splice(0).forEach(resolve => { resolve() })
   }
 
@@ -767,6 +775,28 @@ export class MediaService {
     options: { method?: 'GET' | 'HEAD'; headers?: Record<string, string>; signal?: AbortSignal },
   ): Promise<Response> {
     const initialHeaders = options.headers ?? {}
+    const safeHeaders = stripSensitiveRedirectHeaders(initialHeaders)
+    const redirectCacheKey = `${this.runtime.config.environment}\0${url.toString()}`
+    const cachedRedirect = this.cdnRedirectCache.get(redirectCacheKey)
+    if (cachedRedirect !== undefined) {
+      if (cachedRedirect.expiresAtMillis > Date.now()) {
+        this.cdnRedirectCache.delete(redirectCacheKey)
+        this.cdnRedirectCache.set(redirectCacheKey, cachedRedirect)
+        try {
+          const cachedResponse = await this.runtime.fetchImpl(cachedRedirect.target, {
+            ...(options.method === undefined ? {} : { method: options.method }),
+            headers: safeHeaders,
+            redirect: 'error',
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+          })
+          if (![401, 403, 404].includes(cachedResponse.status)) return cachedResponse
+          await cachedResponse.body?.cancel().catch(() => undefined)
+        } catch (error) {
+          if (options.signal?.aborted) throw error
+        }
+      }
+      this.cdnRedirectCache.delete(redirectCacheKey)
+    }
     const response = await this.runtime.fetchImpl(url, {
       ...(options.method === undefined ? {} : { method: options.method }),
       headers: initialHeaders,
@@ -780,7 +810,18 @@ export class MediaService {
         throw new ArkmePluginError('media-redirect-rejected', '媒体重定向目标无效', false, 502)
       }
       const target = trustedCdnRedirectTarget(this.runtime.config.environment, location, url)
-      const safeHeaders = stripSensitiveRedirectHeaders(initialHeaders)
+      const now = Date.now()
+      const signedExpiry = ossSignedUrlExpiresAtMillis(target.toString())
+      const expiresAtMillis = Math.min(now + 5 * 60_000, signedExpiry === undefined ? now + 5 * 60_000 : signedExpiry - 30_000)
+      if (expiresAtMillis > now) {
+        this.cdnRedirectCache.delete(redirectCacheKey)
+        this.cdnRedirectCache.set(redirectCacheKey, { target, expiresAtMillis })
+        while (this.cdnRedirectCache.size > 512) {
+          const oldest = this.cdnRedirectCache.keys().next().value as string | undefined
+          if (oldest === undefined) break
+          this.cdnRedirectCache.delete(oldest)
+        }
+      }
       return await this.runtime.fetchImpl(target, {
         ...(options.method === undefined ? {} : { method: options.method }),
         headers: safeHeaders,
@@ -1307,6 +1348,7 @@ export class MediaService {
     const startedAtMillis = Date.now()
     const pending = this.withImageDownloadPermit(
       async () => await this.readImageUncached(session, imageRef, byteLimit, options.signal, isProfileImage && (options.refresh === true || expiredProfile !== undefined)),
+      options.signal,
     )
     this.imageInFlight.set(cacheKey, pending)
     try {
@@ -1527,9 +1569,38 @@ export class MediaService {
     }
   }
 
-  async withImageDownloadPermit<T>(operation: () => Promise<T>): Promise<T> {
+  async withImageDownloadPermit<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted()
     if (this.activeImageDownloads >= IMAGE_DOWNLOAD_CONCURRENCY) {
-      await new Promise<void>(resolve => { this.imageDownloadWaiters.push(resolve) })
+      await new Promise<void>((resolve, reject) => {
+        const wake = (): void => {
+          signal?.removeEventListener('abort', onAbort)
+          if (signal?.aborted) {
+            if (this.activeImageDownloads < IMAGE_DOWNLOAD_CONCURRENCY) {
+              this.imageDownloadWaiters.shift()?.()
+            }
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+            return
+          }
+          resolve()
+        }
+        const onAbort = (): void => {
+          const index = this.imageDownloadWaiters.indexOf(wake)
+          if (index >= 0) this.imageDownloadWaiters.splice(index, 1)
+          reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        if (signal !== undefined) {
+          if (signal.aborted) { onAbort(); return }
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
+        this.imageDownloadWaiters.push(wake)
+      })
+      if (signal?.aborted) {
+        if (this.activeImageDownloads < IMAGE_DOWNLOAD_CONCURRENCY) {
+          this.imageDownloadWaiters.shift()?.()
+        }
+        signal.throwIfAborted()
+      }
     }
     this.activeImageDownloads += 1
     try {
@@ -1652,34 +1723,16 @@ export class MediaService {
     }
     const fileId = imageFileIdFromRef(imageRef, session.userId)
     const objectPath = `${md5Text(String(session.userId))}/${String(session.userId)}/${fileId}`
-    const credentials = await this.ossCredentials(session, signal)
-    const bucket = this.runtime.config.environment === 'prod' ? 'jotmo-userfiles' : 'jotmo-userfiles-test'
     let signedUrlText: string
     try {
-      const OSS = await loadOssConstructor()
-      const client = new OSS({
-        region: 'oss-cn-hangzhou',
-        bucket,
-        secure: true,
-        accessKeyId: credentials.accessKeyId,
-        accessKeySecret: credentials.accessKeySecret,
-        stsToken: credentials.stsToken,
-        refreshSTSTokenInterval: 10 * 60 * 1000,
-        refreshSTSToken: async () => {
-          const refreshed = await this.ossCredentials(await this.runtime.requireSession(), signal)
-          return {
-            accessKeyId: refreshed.accessKeyId,
-            accessKeySecret: refreshed.accessKeySecret,
-            stsToken: refreshed.stsToken,
-          }
-        },
-      })
+      const client = await this.ossClient(session, signal)
       signedUrlText = client.signatureUrl(objectPath, {
         method: 'GET',
         expires: 120,
         process: 'image/resize,w_512',
       })
     } catch (error) {
+      if (error instanceof ArkmePluginError) throw error
       throw new ArkmePluginError('image-sign-failed', 'Arkme 图片授权签名失败', true, 502, { cause: error })
     }
     let signedUrl: URL
@@ -1946,11 +1999,7 @@ export class MediaService {
       if (legacy.length > 0) {
         await check()
         try {
-          const credentials = await this.ossCredentials(session, signal)
-          const OSS = await loadOssConstructor()
-          const client = new OSS({ region: 'oss-cn-hangzhou', secure: true,
-            bucket: this.runtime.config.environment === 'prod' ? 'jotmo-userfiles' : 'jotmo-userfiles-test',
-            accessKeyId: credentials.accessKeyId, accessKeySecret: credentials.accessKeySecret, stsToken: credentials.stsToken })
+          const client = await this.ossClient(session, signal)
           for (const ref of legacy) {
             const fileUid = stringValue(ref.file_uid).trim()
             if (fileUid === '' || fileUid === '.' || fileUid === '..' || /[\\/\x00-\x1f]/.test(fileUid)) continue
@@ -2073,10 +2122,13 @@ export class MediaService {
     lifetimeMillis?: number,
   ): string {
     const now = Date.now()
-    for (const [key, value] of this.mediaRefs) {
-      if (value.expiresAtMillis <= now) {
-        this.mediaRefs.delete(key)
-        if (value.stableKey !== undefined) this.stableMediaRefs.delete(value.stableKey)
+    if (now - this.lastMediaRefSweepAtMillis >= 10_000 || this.mediaRefs.size >= 2_000) {
+      this.lastMediaRefSweepAtMillis = now
+      for (const [key, value] of this.mediaRefs) {
+        if (value.expiresAtMillis <= now) {
+          this.mediaRefs.delete(key)
+          if (value.stableKey !== undefined) this.stableMediaRefs.delete(value.stableKey)
+        }
       }
     }
     while (this.mediaRefs.size >= 2_000) {
@@ -2349,27 +2401,94 @@ export class MediaService {
     return projected.filter(block => !motionAssets.has(block.fileAssetUid ?? '')).sort((left, right) => left.sortOrder - right.sortOrder)
   }
 
+  private async ossClient(
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<OssDefault> {
+    const cacheKey = `${String(session.userId)}:${session.refreshToken}`
+    const now = Date.now()
+    const cached = this.ossCredentialCache.get(cacheKey)
+    if (cached !== undefined && cached.expiresAtMillis > now && cached.client !== undefined) {
+      return cached.client
+    }
+    const generation = this.imageGeneration
+    const [credentials, OSS] = await Promise.all([
+      this.ossCredentials(session, signal),
+      loadOssConstructor(),
+    ])
+    signal?.throwIfAborted()
+    const refreshedEntry = this.ossCredentialCache.get(cacheKey)
+    if (refreshedEntry !== undefined && refreshedEntry.credentials === credentials && refreshedEntry.client !== undefined) {
+      return refreshedEntry.client
+    }
+    const bucket = this.runtime.config.environment === 'prod' ? 'jotmo-userfiles' : 'jotmo-userfiles-test'
+    const client = new OSS({
+      region: 'oss-cn-hangzhou',
+      bucket,
+      secure: true,
+      accessKeyId: credentials.accessKeyId,
+      accessKeySecret: credentials.accessKeySecret,
+      stsToken: credentials.stsToken,
+      refreshSTSTokenInterval: 10 * 60 * 1000,
+    })
+    if (generation === this.imageGeneration && refreshedEntry !== undefined && refreshedEntry.credentials === credentials) {
+      refreshedEntry.client = client
+    }
+    return client
+  }
+
   private async ossCredentials(
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
   ): Promise<ArkmeOssCredentials> {
-    const credentials = await this.runtime.authenticatedAuthGet<Record<string, unknown>>(
-      `/api/v1/synch/get/sts-credentials?md_5_user_id=${encodeURIComponent(md5Text(String(session.userId)))}`,
-      session,
-      signal,
-    )
-    const normalized = {
-      accessKeyId: stringValue(credentials.access_key_id).trim(),
-      accessKeySecret: stringValue(credentials.access_key_secret).trim(),
-      stsToken: stringValue(credentials.security_token).trim(),
-      expiration: stringValue(credentials.expiration).trim(),
+    const cacheKey = `${String(session.userId)}:${session.refreshToken}`
+    const now = Date.now()
+    const cached = this.ossCredentialCache.get(cacheKey)
+    if (cached !== undefined && cached.expiresAtMillis > now) return cached.credentials
+    let pending = this.ossCredentialInFlight.get(cacheKey)
+    if (pending === undefined) {
+      const generation = this.imageGeneration
+      pending = (async () => {
+        const credentials = await this.runtime.authenticatedAuthGet<Record<string, unknown>>(
+          `/api/v1/synch/get/sts-credentials?md_5_user_id=${encodeURIComponent(md5Text(String(session.userId)))}`,
+          session,
+          undefined,
+        )
+        const normalized = {
+          accessKeyId: stringValue(credentials.access_key_id).trim(),
+          accessKeySecret: stringValue(credentials.access_key_secret).trim(),
+          stsToken: stringValue(credentials.security_token).trim(),
+          expiration: stringValue(credentials.expiration).trim(),
+        }
+        const parsedExpiry = Date.parse(normalized.expiration)
+        const fetchedAt = Date.now()
+        if (normalized.accessKeyId === '' || normalized.accessKeySecret === '' || normalized.stsToken === ''
+          || normalized.expiration === '' || !Number.isFinite(parsedExpiry)
+          || parsedExpiry <= fetchedAt) {
+          throw new ArkmePluginError('image-sts-contract-invalid', 'Arkme 图片授权凭据无效或已过期', true, 502)
+        }
+        const remaining = parsedExpiry - fetchedAt
+        const safetyMargin = Math.min(60_000, Math.max(1_000, Math.floor(remaining / 4)))
+        if (generation === this.imageGeneration && remaining > safetyMargin) {
+          this.ossCredentialCache.set(cacheKey, {
+            credentials: normalized,
+            expiresAtMillis: parsedExpiry - safetyMargin,
+          })
+          while (this.ossCredentialCache.size > 16) {
+            const oldest = this.ossCredentialCache.keys().next().value as string | undefined
+            if (oldest === undefined) break
+            this.ossCredentialCache.delete(oldest)
+          }
+        }
+        return normalized
+      })().finally(() => {
+        if (this.ossCredentialInFlight.get(cacheKey) === pending) {
+          this.ossCredentialInFlight.delete(cacheKey)
+        }
+      })
+      this.ossCredentialInFlight.set(cacheKey, pending)
     }
-    if (normalized.accessKeyId === '' || normalized.accessKeySecret === '' || normalized.stsToken === ''
-      || normalized.expiration === '' || !Number.isFinite(Date.parse(normalized.expiration))
-      || Date.parse(normalized.expiration) <= Date.now()) {
-      throw new ArkmePluginError('image-sts-contract-invalid', 'Arkme 图片授权凭据无效或已过期', true, 502)
-    }
-    return normalized
+    return await waitForSharedRequest(pending, signal)
   }
 
   private async audioOssCredentials(

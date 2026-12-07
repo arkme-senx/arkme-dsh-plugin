@@ -88,16 +88,36 @@ export async function prepareAskDshNotes(items: readonly ArkmeTimelineItem[], re
     return resource ? encodeURIComponent(resource.name) : ref
   })
   const files = [new File([`# 快记摘录\n\n${markdown}\n`], '快记摘录.md', { type: 'text/markdown' })]
-  for (const [index, { block, name }] of [...resources.values()].entries()) {
-    signal.throwIfAborted(); progress?.(`正在准备原始附件 ${index + 1} / ${resources.size}：${name}`)
+  const resourceList = [...resources.values()]
+  if (resourceList.length > 0) {
+    const attachmentFiles: File[] = new Array(resourceList.length)
+    const downloadController = new AbortController()
+    const downloadSignal = AbortSignal.any([signal, downloadController.signal])
+    let nextResource = 0, downloadedCount = 0
     try {
-      const blob = await reader.original(block, signal)
-      signal.throwIfAborted()
-      files.push(new File([blob], name, { type: blob.type || block.mimeType || 'application/octet-stream' }))
+      await Promise.all(Array.from({ length: Math.min(4, resourceList.length) }, async () => {
+        while (nextResource < resourceList.length) {
+          downloadSignal.throwIfAborted()
+          const index = nextResource++
+          const { block, name } = resourceList[index]!
+          progress?.(`正在准备原始附件 ${Math.min(resourceList.length, downloadedCount + 1)} / ${resourceList.length}：${name}`)
+          try {
+            const blob = await reader.original(block, downloadSignal)
+            downloadSignal.throwIfAborted()
+            attachmentFiles[index] = new File([blob], name, { type: blob.type || block.mimeType || 'application/octet-stream' })
+            downloadedCount += 1
+          } catch (error) {
+            downloadSignal.throwIfAborted()
+            throw new Error(`${name}：${error instanceof Error ? error.message : '下载失败'}`)
+          }
+        }
+      }))
     } catch (error) {
+      downloadController.abort()
       signal.throwIfAborted()
-      throw new Error(`${name}：${error instanceof Error ? error.message : '下载失败'}`)
+      throw error
     }
+    files.push(...attachmentFiles)
   }
   return files
 }

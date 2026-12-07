@@ -88,18 +88,28 @@ export class OriginalFileStore {
         const reservation = await new OriginalFileCapacity(dir, ORIGINAL_MAX_BYTES).reserve(declared, `${key}.blob`);
         const partial = join(dir, `${key}.${randomUUID()}.partial`), file = await open(partial, 'wx', 0o600).catch(async (error) => { await reservation.release(); throw error; });
         const reader = response.body.getReader(), hash = createHash('sha256');
+        const store = this;
         let size = 0, closed = false, caching = true;
+        let pendingWrite: Promise<void> = Promise.resolve();
         let tempMeta: string | undefined;
-        const discard = async () => {
-            signal?.removeEventListener('abort', abort);
-            await reservation.release();
-            if (!closed) {
-                closed = true;
-                await file.close().catch(() => { });
-            }
-            await unlink(partial).catch(() => { });
-            if (tempMeta)
-                await unlink(tempMeta).catch(() => { });
+        let discardPromise: Promise<void> | undefined;
+        const discard = (): Promise<void> => {
+            if (discardPromise !== undefined)
+                return discardPromise;
+            discardPromise = (async () => {
+                caching = false;
+                signal?.removeEventListener('abort', abort);
+                await pendingWrite;
+                await reservation.release();
+                if (!closed) {
+                    closed = true;
+                    await file.close().catch(() => { });
+                }
+                await unlink(partial).catch(() => { });
+                if (tempMeta)
+                    await unlink(tempMeta).catch(() => { });
+            })();
+            return discardPromise;
         };
         const abort = () => { void reader.cancel().catch(() => { }).finally(discard).catch(() => { }); };
         signal?.addEventListener('abort', abort, { once: true });
@@ -109,31 +119,31 @@ export class OriginalFileStore {
             async pull(controller) {
                 try {
                     signal?.throwIfAborted();
-                    const part = await reader.read();
+                    const [part] = await Promise.all([reader.read(), pendingWrite]);
+                    signal?.throwIfAborted();
+                    if (!caching && discardPromise === undefined)
+                        await discard();
                     if (!part.done) {
-                        size += part.value.byteLength;
+                        const chunk = part.value;
+                        size += chunk.byteLength;
                         if (size > ORIGINAL_MAX_BYTES || declared > 0 && size > declared || expected > 0 && size > expected)
                             throw new Error('incomplete original');
                         if (caching) {
-                            try {
-                                await file.writeFile(part.value);
-                                hash.update(part.value);
-                            }
-                            catch {
-                                caching = false;
-                                await discard();
-                            }
+                            hash.update(chunk);
+                            pendingWrite = file.writeFile(chunk).catch(() => { caching = false; });
                         }
-                        controller.enqueue(part.value);
+                        controller.enqueue(chunk);
                         return;
                     }
                     if (!size || declared > 0 && size !== declared || expected > 0 && size !== expected)
                         throw new Error('incomplete original');
                     if (!caching) {
+                        await discard();
                         controller.close();
                         return;
                     }
                     try {
+                        const digest = hash.digest('hex');
                         await file.sync();
                         await file.close();
                         closed = true;
@@ -141,7 +151,7 @@ export class OriginalFileStore {
                         tempMeta = meta + '.' + randomUUID() + '.partial';
                         const m = await open(tempMeta, 'wx', 0o600);
                         try {
-                            await m.writeFile(JSON.stringify({ size, sha256: hash.digest('hex') }));
+                            await m.writeFile(JSON.stringify({ size, sha256: digest }));
                             await m.sync();
                         }
                         finally {
@@ -154,6 +164,17 @@ export class OriginalFileStore {
                             await rename(partial, path);
                             account(size - (prior?.isFile() ? prior.size : 0));
                             await rename(tempMeta!, meta);
+                            const published = await lstat(path).catch(() => undefined);
+                            if (published?.isFile() && published.size === size) {
+                                const verificationKey = `${user}:${key}`;
+                                store.verified.delete(verificationKey);
+                                store.verified.set(verificationKey, { mtime: published.mtimeMs, size, sha256: digest });
+                                while (store.verified.size > 4_096) {
+                                    const oldest = store.verified.keys().next().value as string | undefined;
+                                    if (oldest === undefined) break;
+                                    store.verified.delete(oldest);
+                                }
+                            }
                         });
                     }
                     catch {
