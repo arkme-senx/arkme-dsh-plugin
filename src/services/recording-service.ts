@@ -1,4 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/recording-fast-load-cache.md (跨端对齐必读：录音持久缓存、单次概览与横轴秒跳)
+import { RecordingCacheStore, recordingCalendarCacheKey, recordingDayCacheKey } from '../recording-cache-store.js'
 import { recordingTimeZone } from '../recording-import-time.js'
 import { ImportTaskOutbox, type ImportTask } from '../recording-import-task-outbox.js'
 import { recordingImportBatchID, recordingImportDeadline } from '../recording-workflow-contract.js'
@@ -17,11 +19,11 @@ import { recordingStrategy, type RecordingStrategy } from '../recording-strategy
 import { recordingUploadedByViewer } from '../recording-coverage.js'
 import { projectRecordingDailyMetrics, recordingTextCount } from '../recording-daily-metrics.js'
 import { recordingPlaybackLocator, type RecordingPlaybackLocator } from '../recording-playback-ref.js'
-import { RecordingTranscriptVersions, isPartialRetainedTranscript, type RetainedTranscriptItem, type RetainedTranscriptRange } from './recording-transcript-versions.js'
+import { RecordingTranscriptVersions, isPartialRetainedTranscript, type RetainedTranscriptItem, type RetainedTranscriptOverviewItem, type RetainedTranscriptRange } from './recording-transcript-versions.js'
 import { RecordingReadOwner, type RecordingReadView, type RecordingDayReadCursor, type RecordingOwnerFragment, type RecordingOwnerDayPage, type RecordingOwnerFact } from './recording-read-owner.js'
 import { RECORDING_DELETION_DAYS_LIMIT, RECORDING_DELETION_LIMIT, type RecordingDeletionFile, type RecordingDeletionRequest, type RecordingDeletionSelection } from '../recording-deletion-contract.js'
 import { createMessageCopyLink } from './message-copy-link-create.js'
-import type { ArkmeRecordingDaySearchCandidate, ArkmeRecordingTranscriptContext, ArkmeRecordingTranscriptLocation, ArkmeRecordingWindow } from '../types.js'
+import type { ArkmeRecordingCachedDaySnapshot, ArkmeRecordingDaySearchCandidate, ArkmeRecordingSurfaceState, ArkmeRecordingTranscriptContext, ArkmeRecordingTranscriptLocation, ArkmeRecordingTranscriptSeekPage, ArkmeRecordingWindow } from '../types.js'
 import { recordingCreateRequestUID, sameRecordingImportBatch, recordingBatchOffset } from '../recording-import-identity.js'
 import { validRecordingImportBatch, type RecordingImportBatch } from '../recording-workflow-contract.js'
 import { parseRecordingHistory, type RecordingHistoryPage } from '../recording-history.js'
@@ -310,11 +312,15 @@ export class RecordingService {
   private speakerCacheRevision = 0
   private readonly unsubscribeSpeakerAccount: () => void
   private readonly forwardGateway: RecordingForwardGateway
+  private readonly cache?: RecordingCacheStore
 
   constructor(
     private readonly runtime: ServiceRuntime,
     dependencies: RecordingServiceDependencies,
   ) {
+    if (runtime.config.fileStateDirectory) {
+      this.cache = new RecordingCacheStore(runtime.config.fileStateDirectory)
+    }
     this.readOwner = new RecordingReadOwner(runtime)
     this.transcriptVersions = new RecordingTranscriptVersions(runtime)
     this.overviewReadOwner = new RecordingReadOwner(runtime, 'background-read')
@@ -354,6 +360,7 @@ export class RecordingService {
     for (const timer of this.importRetryTimers.values()) clearTimeout(timer)
     this.importRetryTimers.clear()
     for (const run of this.importRuns.values()) run.controller.abort()
+    this.cache?.dispose()
   }
 
   async recordingForwardCapabilities(signal?: AbortSignal): Promise<{ recordTargetsSupported: boolean }> {
@@ -636,6 +643,7 @@ export class RecordingService {
 
   private async invalidateSpeakerCache(userId: number): Promise<void> {
     this.speakerCacheRevision++
+    this.cache?.invalidateAccount(this.runtime.config.environment, userId)
     try { await this.runtime.stateStore.clearRecordingSpeakerCache?.(await this.speakerCacheScope(), userId) }
     catch { /* Cache maintenance cannot change a business command outcome. */ }
   }
@@ -2113,6 +2121,7 @@ export class RecordingService {
       timeZone: recordingTimeZone(timeZone),
       ...(signal === undefined ? {} : { signal }),
     })
+    this.cache?.invalidateAccount(this.runtime.config.environment, session.userId)
   }
 
   async updateRecordingImportSessionOwnership(
@@ -2131,6 +2140,7 @@ export class RecordingService {
       belongUserId,
       ...(signal === undefined ? {} : { signal }),
     })
+    this.cache?.invalidateAccount(this.runtime.config.environment, session.userId)
   }
 
   async retryRecordingTranscription(sessionRef: string, signal?: AbortSignal): Promise<void> {
@@ -2139,6 +2149,7 @@ export class RecordingService {
     const target = await this.openRecordingImportSessionRef(sessionRef)
     await this.assertRecordingImportOwnerMutationSafe(session.userId, target.sessionId)
     await this.runtime.authenticatedAudioPost('/api/v1/audio/retry-transcription', { session_id: target.sessionId }, session, signal, { lane: 'write', bypassCache: true })
+    this.cache?.invalidateAccount(this.runtime.config.environment, session.userId)
   }
 
   async deleteRecordingImportSession(sessionRef: string, signal?: AbortSignal, authorize?: () => Promise<void>): Promise<void> {
@@ -2153,6 +2164,7 @@ export class RecordingService {
       sessionId: target.sessionId,
       ...(signal === undefined ? {} : { signal }),
     })
+    this.cache?.invalidateAccount(this.runtime.config.environment, session.userId)
     await Promise.all(jobs.filter(job => job.sessionId === target.sessionId)
       .map(async job => await this.runtime.stateStore.removeRecordingImportJob(session.userId, job.jobId)))
   }
@@ -2602,7 +2614,9 @@ export class RecordingService {
         }
       }
       await this.ensureRecordingSession(session, signal)
-      return { fromStamp: from, toStamp: to, days }
+      const result: ArkmeRecordingCalendarMonth = { fromStamp: from, toStamp: to, days }
+      this.cache?.writeCalendar(this.runtime.config.environment, session.userId, recordingCalendarCacheKey(from, to, timeZone), result)
+      return result
     }
     const data = await readCalendar(from, to)
     const durations = listValue(data.duration_ls)
@@ -2622,7 +2636,58 @@ export class RecordingService {
       cursor.setDate(cursor.getDate() + 1)
     }
     const totals = parseRecordingTotalMetrics(data.recording_totals)
-    return { fromStamp: from, toStamp: to, days, ...(totals ? { totals } : {}) }
+    const result: ArkmeRecordingCalendarMonth = { fromStamp: from, toStamp: to, days, ...(totals ? { totals } : {}) }
+    this.cache?.writeCalendar(this.runtime.config.environment, session.userId, recordingCalendarCacheKey(from, to, timeZone), result)
+    return result
+  }
+
+  async readCachedRecordingCalendar(
+    fromStamp: number,
+    toStamp: number,
+    signal?: AbortSignal,
+    timeZone?: string,
+  ): Promise<ArkmeRecordingCalendarMonth | null> {
+    const from = Math.trunc(fromStamp)
+    const to = Math.trunc(toStamp)
+    if (!(timeZone ? Number.isSafeInteger(from) && from >= -26 * 3600_000 : isRecordingLocalDateOnOrAfterMinimum(from)) || !Number.isSafeInteger(to) || to <= from
+      || to - from > 33 * 24 * 60 * 60 * 1000) {
+      return null
+    }
+    const session = await this.runtime.requireSession()
+    const cached = this.cache?.readCalendar(this.runtime.config.environment, session.userId, recordingCalendarCacheKey(from, to, timeZone)) ?? null
+    await this.ensureRecordingSession(session, signal)
+    return cached
+  }
+
+  async readCachedRecordingDay(
+    dateStamp: number,
+    window?: ArkmeRecordingWindow,
+    limit = 120,
+    signal?: AbortSignal,
+  ): Promise<ArkmeRecordingCachedDaySnapshot | null> {
+    this.validateRecordingWindow(window)
+    if (window && (!Number.isSafeInteger(dateStamp) || dateStamp < -26 * 3600_000)) return null
+    const date = window ? dateStamp : this.recordingDayStart(dateStamp).getTime()
+    const session = await this.runtime.requireSession()
+    const cached = this.cache?.readDay(this.runtime.config.environment, session.userId, recordingDayCacheKey(date, window), limit) ?? null
+    await this.ensureRecordingSession(session, signal)
+    return cached
+  }
+
+  async accessRecordingSurfaceState(
+    state?: ArkmeRecordingSurfaceState,
+    signal?: AbortSignal,
+  ): Promise<ArkmeRecordingSurfaceState | null> {
+    const session = await this.runtime.requireSession()
+    const env = this.runtime.config.environment
+    if (state !== undefined) {
+      this.cache?.writeSurfaceState(env, session.userId, state)
+      await this.ensureRecordingSession(session, signal)
+      return state
+    }
+    const cached = this.cache?.readSurfaceState(env, session.userId) ?? null
+    await this.ensureRecordingSession(session, signal)
+    return cached
   }
 
   async recordingTranscript(
@@ -2852,7 +2917,16 @@ export class RecordingService {
     return { page, profiles, session, itemKey, speakerKey, window }
   }
 
-  async recordingDayOverview(dateStamp: number, viewRef: string, cursor: string, signal?: AbortSignal): Promise<import('../types.js').ArkmeRecordingDayOverview> {
+  async recordingDayOverview(
+    dateStamp: number,
+    viewRef: string,
+    cursor: string,
+    signal?: AbortSignal,
+    options?: { window?: ArkmeRecordingWindow; source?: ArkmeRecordingTranscriptSource; retainedSnapshot?: boolean },
+  ): Promise<import('../types.js').ArkmeRecordingDayOverview> {
+    if (options?.retainedSnapshot === true || cursor.startsWith('arkme-recording-retained-page-v1.') || (!cursor && options?.window !== undefined)) {
+      return await this.recordingRetainedDayOverview(dateStamp, viewRef, cursor, signal, options)
+    }
     const { page, profiles, session, itemKey, speakerKey, window } = await this.readDayOverviewSnapshot(dateStamp, viewRef, cursor, signal)
     const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
     let textCount = 0
@@ -2865,7 +2939,569 @@ export class RecordingService {
         ...(value.speakerAvatarRef ? { speakerAvatarRef: value.speakerAvatarRef } : {}), isBackground: value.isBackground,
         recordingBelongsToViewer: value.recordingBelongsToViewer === true, textPreview: item.textPreview, textCount: item.textCount }
     })
-    return { viewRef, items, metrics: { ...projectRecordingDailyMetrics(page.storage, [], page.asrInput), textCount, speakerTextCounts } }
+    const overview: import('../types.js').ArkmeRecordingDayOverview = {
+      viewRef, items, metrics: { ...projectRecordingDailyMetrics(page.storage, [], page.asrInput), textCount, speakerTextCounts },
+    }
+    const date = window ? dateStamp : this.recordingDayStart(dateStamp).getTime()
+    this.cache?.writeDayOverview(this.runtime.config.environment, session.userId, recordingDayCacheKey(date, window), date, viewRef, overview)
+    return overview
+  }
+
+  private async enrichOverviewSpeakerAnchors(
+    date: number,
+    source: ArkmeRecordingTranscriptSource,
+    window: ArkmeRecordingWindow | undefined,
+    anchors: ReadonlyArray<{ index: number; sessionId: string; childId: string; asrItemIndex: number; startAt: number; endAt: number }>,
+    session: ArkmeSessionCredentials,
+    itemKey: Buffer,
+    speakerKey: Buffer,
+    signal?: AbortSignal,
+  ): Promise<Map<number, { itemRef: string; speakerLabel?: string; speakerAvatarRef?: string }>> {
+    const result = new Map<number, { itemRef: string; speakerLabel?: string; speakerAvatarRef?: string }>()
+    const limited = anchors.slice(0, 12)
+    if (limited.length === 0) return result
+    const wireSource = source === 'system' ? 'primary' : 'enhanced'
+    let next = 0
+    const lanes = Array.from({ length: Math.min(4, limited.length) }, async () => {
+      for (;;) {
+        const entry = limited[next++]
+        if (!entry) return
+        signal?.throwIfAborted()
+        try {
+          const page = await this.overviewReadOwner.transcript(
+            entry.sessionId, wireSource, { startAt: entry.startAt, endAt: entry.endAt }, session, { limit: 10 }, signal,
+          )
+          const match = page.items.find(item =>
+            item.locator.child_id === entry.childId && item.locator.ordinal === entry.asrItemIndex
+            && item.startAt === entry.startAt && item.endAt === entry.endAt)
+          if (!match) continue
+          const profiles = match.speaker.userId === undefined
+            ? new Map<number, { displayName: string; avatarRef?: string }>()
+            : await this.recordingSpeakerProfiles([match.speaker.userId], session, signal, false, 'background-read')
+          const projected = this.workbenchItem(date, this.ownerTranscriptItem(match, session.userId, profiles), session.userId, itemKey, speakerKey, window)
+          result.set(entry.index, {
+            itemRef: projected.itemRef,
+            speakerLabel: projected.speakerLabel,
+            ...(projected.speakerAvatarRef ? { speakerAvatarRef: projected.speakerAvatarRef } : {}),
+          })
+        } catch (error) {
+          if (signal?.aborted) throw error
+          /* Best-effort anchor enrichment must never fail the day overview. */
+        }
+      }
+    })
+    await Promise.all(lanes)
+    return result
+  }
+
+  private async recordingRetainedDayOverview(
+    dateStamp: number,
+    viewRef: string,
+    cursor: string,
+    signal?: AbortSignal,
+    options?: { window?: ArkmeRecordingWindow; source?: ArkmeRecordingTranscriptSource },
+  ): Promise<import('../types.js').ArkmeRecordingDayOverview> {
+    this.assertWorkbenchEnabled()
+    this.validateRecordingWindow(options?.window)
+    const source = options?.source ?? 'system'
+    if (source !== 'system' && source !== 'doubao') throw new ArkmePluginError('recording-source-invalid', '转写来源无效', false, 400)
+    const window = options?.window
+    const date = window ? dateStamp : this.recordingDayStart(dateStamp).getTime()
+    const range = this.retainedTranscriptRange(date, window)
+    const session = await this.runtime.requireSession()
+    const env = this.runtime.config.environment
+    const dayKey = recordingDayCacheKey(date, window)
+    const wireSource = source === 'system' ? 'primary' : 'enhanced'
+    const prefix = 'arkme-recording-retained-page-v1'
+    const pageBinding = { version: 1, viewerUserId: session.userId, environment: env, ...range, source, versionId: '' }
+    const [pageKey, itemKey, speakerKey] = await Promise.all([
+      this.recordingRefKey(prefix), this.recordingRefKey('arkme-recording-item-v1'), this.recordingRefKey('arkme-recording-speaker-v1'),
+    ])
+
+    const cachedFp = this.cache?.readOverviewFingerprint(env, session.userId, dayKey)
+    const knownSnapshotId = cachedFp && (!viewRef || cachedFp.viewRef === viewRef) ? cachedFp.rawSnapshotId : undefined
+    const knownOverviewHash = cachedFp && (!viewRef || cachedFp.viewRef === viewRef) && cachedFp.overviewHash ? cachedFp.overviewHash : undefined
+    const direct = await this.transcriptVersions.overview(
+      range, wireSource, session, {
+        ...(knownSnapshotId ? { knownSnapshotId } : {}),
+        ...(knownOverviewHash ? { knownOverviewHash } : {}),
+        lane: 'background-read',
+      }, signal,
+    )
+
+    if (direct !== undefined) {
+      const computedViewRef = createHmac('sha256', pageKey).update(JSON.stringify([pageBinding, direct.snapshot_id])).digest('base64url')
+      if (viewRef && computedViewRef !== viewRef) {
+        throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
+      }
+      await this.ensureRecordingSession(session, signal)
+      if (direct.unchanged === true && cachedFp && cachedFp.viewRef === computedViewRef) {
+        return cachedFp.overview
+      }
+      const userIds = [...new Set(direct.items.flatMap(item => item.speaker_user_id && item.speaker_user_id > 0 ? [item.speaker_user_id] : []))]
+      const profiles = await this.recordingSpeakerProfiles(userIds, session, signal, false, 'background-read')
+      await this.ensureRecordingSession(session, signal)
+
+      const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
+      let textCount = 0
+      const speakerAnchors: Array<{ index: number; sessionId: string; childId: string; asrItemIndex: number; startAt: number; endAt: number }> = []
+      const seenSpeakerAnchors = new Set<string>()
+      const items: import('../types.js').ArkmeRecordingOverviewItem[] = direct.items.map((item, index) => {
+        const partial = isPartialRetainedTranscript(item)
+        const playable = item.playable && !partial
+        const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
+        const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
+        const identity = item.speaker_partition_id
+          ? `partition:${item.speaker_partition_id}`
+          : item.speaker_reference || ''
+        const speakerKeyValue = identity
+          ? createHmac('sha256', itemKey).update(`speaker:${identity}`).digest('base64url')
+          : createHmac('sha256', speakerKey).update(JSON.stringify([session.userId, item.session_id, item.speaker.number])).digest('base64url')
+        const speakerColorIndex = identity
+          ? createHash('sha256').update(identity).digest().readUInt32BE(0)
+          : Math.abs(item.speaker.number)
+        const profile = item.speaker_user_id ? profiles.get(item.speaker_user_id) : undefined
+        const speakerLabel = item.speaker_user_id === session.userId
+          ? profile?.displayName.trim() || item.speaker.name || `说话人 ${item.speaker.number}`
+          : item.speaker.name || `说话人 ${item.speaker.number}`
+        const itemId = playable
+          ? createHash('sha256').update(`${String(session.userId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
+          : createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url')
+        const isBackground = item.is_background === true
+        const belongsToViewer = item.recording_belongs_to_viewer !== false
+        textCount += item.text_count
+        if (!isBackground && belongsToViewer) {
+          speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + item.text_count
+        }
+        if (playable && !isBackground && !seenSpeakerAnchors.has(speakerKeyValue)) {
+          seenSpeakerAnchors.add(speakerKeyValue)
+          speakerAnchors.push({ index, sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAt: item.start_at, endAt: item.end_at })
+        }
+        return {
+          itemId, itemRef: '', startAtMillis: item.start_at, endAtMillis: item.end_at,
+          speakerKey: speakerKeyValue, speakerLabel, speakerColorIndex,
+          ...(profile?.avatarRef ? { speakerAvatarRef: profile.avatarRef } : {}),
+          isBackground, recordingBelongsToViewer: belongsToViewer, playable,
+          ...activeTiming, textCount: item.text_count, textPreview: item.text_preview,
+        }
+      })
+      const enrichedAnchors = await this.enrichOverviewSpeakerAnchors(date, source, window, speakerAnchors, session, itemKey, speakerKey, signal)
+      for (const [idx, enriched] of enrichedAnchors) {
+        const target = items[idx]
+        if (!target) continue
+        target.itemRef = enriched.itemRef
+        if (enriched.speakerAvatarRef && !target.speakerAvatarRef) target.speakerAvatarRef = enriched.speakerAvatarRef
+      }
+      const overview: import('../types.js').ArkmeRecordingDayOverview = {
+        viewRef: computedViewRef, items,
+        metrics: { ...projectRecordingDailyMetrics({ bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: 1 }, []), textCount, speakerTextCounts },
+      }
+      this.cache?.writeDayOverview(env, session.userId, dayKey, date, computedViewRef, overview, direct.snapshot_id, direct.overview_hash ?? '')
+      return overview
+    }
+
+    // Legacy backend fallback (no /transcripts/current/overview): scan current/query
+    // inside Host with limit=200 WITHOUT per-page enrichment, caching full items for instant seek.
+    const playbackKey = await this.recordingRefKey('arkme-recording-retained-playback-v1')
+    const allItems: RetainedTranscriptItem[] = []
+    let nextCursor = ''
+    let snapshotId = ''
+    const seenCursors = new Set<string>()
+    do {
+      signal?.throwIfAborted()
+      const page = await this.transcriptVersions.query(range, wireSource, session, {
+        limit: 200,
+        ...(nextCursor ? { cursor: nextCursor, snapshotId } : {}),
+      }, signal)
+      if (!page) {
+        // Backend does not even have /transcripts/current/query; fall back to owner snapshot if cursor was supplied.
+        if (cursor) {
+          const fallback = await this.readDayOverviewSnapshot(dateStamp, viewRef, cursor, signal)
+          const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
+          let textCount = 0
+          const items = fallback.page.items.map(item => {
+            const value = this.workbenchItem(dateStamp, this.ownerTranscriptItem({ ...item, text: '' }, session.userId, fallback.profiles), session.userId, fallback.itemKey, fallback.speakerKey, fallback.window)
+            textCount += item.textCount
+            if (!value.isBackground && value.recordingBelongsToViewer !== false) speakerTextCounts[value.speakerKey] = (speakerTextCounts[value.speakerKey] ?? 0) + item.textCount
+            return { itemId: value.itemId, itemRef: value.itemRef, startAtMillis: value.startAtMillis, endAtMillis: value.endAtMillis,
+              speakerKey: value.speakerKey, speakerLabel: value.speakerLabel, speakerColorIndex: value.speakerColorIndex,
+              ...(value.speakerAvatarRef ? { speakerAvatarRef: value.speakerAvatarRef } : {}), isBackground: value.isBackground,
+              recordingBelongsToViewer: value.recordingBelongsToViewer === true, textPreview: item.textPreview, textCount: item.textCount }
+          })
+          return { viewRef, items, metrics: { ...projectRecordingDailyMetrics(fallback.page.storage, [], fallback.page.asrInput), textCount, speakerTextCounts } }
+        }
+        throw new ArkmePluginError('recording-overview-unavailable', '无法读取全天概览，请刷新重试', true, 502)
+      }
+      if (!snapshotId) snapshotId = page.snapshot_id
+      allItems.push(...page.items)
+      nextCursor = page.next_cursor
+      if (nextCursor && seenCursors.has(nextCursor)) throw new ArkmePluginError('recording-cursor-invalid', '录音分页未前进', true, 502)
+      seenCursors.add(nextCursor)
+    } while (nextCursor)
+
+    const computedViewRef = createHmac('sha256', pageKey).update(JSON.stringify([pageBinding, snapshotId])).digest('base64url')
+    if (viewRef && computedViewRef !== viewRef) {
+      throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
+    }
+    await this.ensureRecordingSession(session, signal)
+
+    const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
+    let textCount = 0
+    const speakerAnchors: Array<{ index: number; sessionId: string; childId: string; asrItemIndex: number; startAt: number; endAt: number }> = []
+    const seenSpeakerAnchors = new Set<string>()
+    const cachedWorkbenchItems: ArkmeRecordingWorkbenchItem[] = []
+    const items: import('../types.js').ArkmeRecordingOverviewItem[] = allItems.map((item, index) => {
+      const partial = isPartialRetainedTranscript(item)
+      const playable = item.playable && !partial
+      const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
+      const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
+      const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+      const speakerKeyValue = createHmac('sha256', speakerKey).update(JSON.stringify([session.userId, item.session_id, item.speaker.number])).digest('base64url')
+      const itemId = playable
+        ? createHash('sha256').update(`${String(session.userId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
+        : createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url')
+      const count = recordingTextCount(item.text)
+      const preview = Array.from(item.text).slice(0, 80).join('')
+      textCount += count
+      speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + count
+      if (playable && !seenSpeakerAnchors.has(speakerKeyValue)) {
+        seenSpeakerAnchors.add(speakerKeyValue)
+        speakerAnchors.push({ index, sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAt: item.start_at, endAt: item.end_at })
+      }
+      const textLength = Array.from(item.text).length
+      const retainedPlaybackRef = playable ? this.sealRecordingRefWithKey('arkme-recording-retained-playback-v1', {
+        version: 1, viewerUserId: session.userId, environment: env, sessionId: item.session_id,
+        startAt: item.start_at, endAt: item.end_at, textDigest: createHash('sha256').update(item.text).digest('hex'),
+        locator: { child_id: item.child_id, source: wireSource, ordinal: item.asr_item_index },
+      }, playbackKey) : undefined
+      cachedWorkbenchItems.push({
+        ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
+        itemId, itemRef: '', transcriptSource: source, sessionKey: '', playable, ...activeTiming,
+        startAtMillis: item.start_at, endAtMillis: item.end_at,
+        speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
+        speakerKey: speakerKeyValue, speakerLabel, canBindSpeaker: false,
+        isSelf: false, isBackground: false, text: item.text,
+        textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
+      })
+      return {
+        itemId, itemRef: '', startAtMillis: item.start_at, endAtMillis: item.end_at,
+        speakerKey: speakerKeyValue, speakerLabel, speakerColorIndex: Math.abs(item.speaker.number),
+        isBackground: false, recordingBelongsToViewer: true, playable, ...activeTiming,
+        textCount: count, textPreview: preview,
+      }
+    })
+    const enrichedAnchors = await this.enrichOverviewSpeakerAnchors(date, source, window, speakerAnchors, session, itemKey, speakerKey, signal)
+    for (const [idx, enriched] of enrichedAnchors) {
+      const target = items[idx]
+      if (target) target.itemRef = enriched.itemRef
+    }
+    const overview: import('../types.js').ArkmeRecordingDayOverview = {
+      viewRef: computedViewRef, items,
+      metrics: { ...projectRecordingDailyMetrics({ bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: 1 }, []), textCount, speakerTextCounts },
+    }
+    this.cache?.writeDayOverview(env, session.userId, dayKey, date, computedViewRef, overview, snapshotId)
+    if (source === 'system' && cachedWorkbenchItems.length > 0) {
+      this.cache?.writeDayItemsWindow(env, session.userId, dayKey, date, computedViewRef, cachedWorkbenchItems, { complete: true, retainedSnapshot: true })
+    }
+    return overview
+  }
+
+  /** Jump directly to a target timestamp in a day without scanning earlier pages. */
+  async recordingTranscriptSeek(input: {
+    dateStamp: number
+    targetAtMillis?: number
+    source?: ArkmeRecordingTranscriptSource
+    window?: ArkmeRecordingWindow
+    cursor?: string
+    direction?: 'around' | 'before' | 'after'
+    beforeCount?: number
+    limit?: number
+  }, signal?: AbortSignal): Promise<ArkmeRecordingTranscriptSeekPage> {
+    this.assertWorkbenchEnabled()
+    this.validateRecordingWindow(input.window)
+    const source = input.source ?? 'system'
+    if (source !== 'system' && source !== 'doubao') throw new ArkmePluginError('recording-source-invalid', '转写来源无效', false, 400)
+    const limit = Math.max(1, Math.min(120, Math.trunc(input.limit ?? 80)))
+    const beforeCount = Math.max(0, Math.min(60, Math.trunc(input.beforeCount ?? 20)))
+    const direction = input.direction ?? 'around'
+    const window = input.window
+    const { startAt: dayStart, endAt: dayEnd } = this.recordingDayReadRange(input.dateStamp, window)
+    const date = window ? input.dateStamp : this.recordingDayStart(input.dateStamp).getTime()
+    const session = await this.runtime.requireSession()
+    const env = this.runtime.config.environment
+    const dayKey = recordingDayCacheKey(date, window)
+    const wireSource = source === 'system' ? 'primary' : 'enhanced'
+    const localPrefix = 'arkme-recording-local-seek-v1'
+    const timePrefix = 'arkme-recording-time-seek-v1'
+    const retainedPrefix = 'arkme-recording-retained-page-v1'
+    const [localKey, timeKey] = await Promise.all([this.recordingRefKey(localPrefix), this.recordingRefKey(timePrefix)])
+
+    const sealLocal = (viewRef: string, offset: number, reverse: boolean, range?: [number, number]) => this.sealRecordingRefWithKey(localPrefix, {
+      version: 1, viewerUserId: session.userId, environment: env, dayKey, viewRef, offset, reverse, ...(range ? { range } : {}),
+    }, localKey)
+    const sealTime = (fromMs: number, toMs: number, dir: 'before' | 'after') => this.sealRecordingRefWithKey(timePrefix, {
+      version: 1, viewerUserId: session.userId, environment: env, date, ...(window ? { window } : {}), fromMs, toMs, dir,
+    }, timeKey)
+    const localContinuationCursors = (hit: NonNullable<ReturnType<RecordingCacheStore['seekDayItems']>>) => {
+      const firstStart = hit.items[0]?.startAtMillis ?? hit.range?.[0] ?? dayStart
+      const lastStart = hit.items.at(-1)?.startAtMillis ?? hit.range?.[1] ?? dayEnd
+      // Drain remaining item-indexed entries inside the contiguous cached range first;
+      // only switch to a time-window cursor at the range boundary, anchored by startAtMillis
+      // (never endAtMillis) so overlapping utterances ending earlier are never skipped.
+      const prevCursor = hit.startOffset > 0
+        ? sealLocal(hit.viewRef, hit.startOffset, true, hit.complete ? undefined : hit.range)
+        : (!hit.complete && firstStart > dayStart ? sealTime(dayStart, Math.min(dayEnd, firstStart + 1), 'before') : '')
+      const nextCursor = hit.endOffset < hit.totalItems
+        ? sealLocal(hit.viewRef, hit.endOffset, false, hit.complete ? undefined : hit.range)
+        : (!hit.complete && lastStart < dayEnd ? sealTime(Math.max(dayStart, lastStart - 1), dayEnd, 'after') : '')
+      return {
+        prevCursor,
+        nextCursor,
+        hasMoreBefore: prevCursor !== '',
+        hasMoreAfter: nextCursor !== '',
+      }
+    }
+
+    // 1. Local SQLite continuation cursor
+    if (input.cursor?.startsWith(`${localPrefix}.`)) {
+      const raw = await this.openRecordingRef(localPrefix, input.cursor)
+      const rawRange = Array.isArray(raw.range) && raw.range.length === 2
+        && Number.isSafeInteger(raw.range[0]) && Number.isSafeInteger(raw.range[1]) && Number(raw.range[1]) >= Number(raw.range[0])
+        ? [Number(raw.range[0]), Number(raw.range[1])] as [number, number]
+        : undefined
+      if (raw.environment !== env || raw.dayKey !== dayKey || typeof raw.viewRef !== 'string'
+        || !Number.isSafeInteger(raw.offset) || typeof raw.reverse !== 'boolean'
+        || (raw.range !== undefined && rawRange === undefined)) {
+        throw new ArkmePluginError('recording-cursor-invalid', '转写定位分页引用无效', false, 409)
+      }
+      const hit = this.cache?.pageDayItems(env, session.userId, dayKey, raw.viewRef, Number(raw.offset), limit, Boolean(raw.reverse), rawRange)
+      await this.ensureRecordingSession(session, signal)
+      if (!hit) throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请重新定位', true, 409)
+      return {
+        dateStamp: date, transcriptSource: source, viewRef: hit.viewRef,
+        ...(hit.retainedSnapshot ? { retainedSnapshot: true } : {}),
+        ...(window ? { window } : {}),
+        items: hit.items,
+        ...localContinuationCursors(hit),
+        totalItems: hit.totalItems, fromCache: true,
+      }
+    }
+
+    // 2. Local SQLite instant hit for initial seek
+    if (!input.cursor && direction === 'around' && input.targetAtMillis !== undefined && source === 'system') {
+      const clampedTarget = Math.max(dayStart, Math.min(dayEnd - 1, Math.trunc(input.targetAtMillis)))
+      const hit = this.cache?.seekDayItems(env, session.userId, dayKey, clampedTarget, beforeCount, limit)
+      if (hit && hit.items.length > 0) {
+        await this.ensureRecordingSession(session, signal)
+        return {
+          dateStamp: date, transcriptSource: source, viewRef: hit.viewRef,
+          ...(hit.retainedSnapshot ? { retainedSnapshot: true } : {}),
+          ...(window ? { window } : {}),
+          items: hit.items,
+          ...(hit.focusItemId ? { focusItemId: hit.focusItemId } : {}),
+          ...localContinuationCursors(hit),
+          totalItems: hit.totalItems, fromCache: true,
+        }
+      }
+    }
+
+    // 3. Direct backend around_at / bidirectional cursor via /transcripts/current/query
+    if (!input.cursor?.startsWith(`${timePrefix}.`)) {
+      const range = this.retainedTranscriptRange(date, window)
+      const binding = { version: 1, viewerUserId: session.userId, environment: env, ...range }
+      const pageBinding = { ...binding, source, versionId: '' }
+      const decodedCursor = input.cursor?.startsWith(`${retainedPrefix}.`)
+        ? await this.openRetainedRef(retainedPrefix, input.cursor, pageBinding)
+        : undefined
+      const clampedTarget = input.targetAtMillis !== undefined
+        ? Math.max(dayStart, Math.min(dayEnd - 1, Math.trunc(input.targetAtMillis)))
+        : undefined
+      try {
+        const result = await this.transcriptVersions.query(range, wireSource, session, {
+          limit,
+          ...(decodedCursor ? { cursor: String(decodedCursor.cursor), snapshotId: String(decodedCursor.snapshotId) }
+            : clampedTarget !== undefined ? { aroundAt: clampedTarget, beforeCount } : {}),
+        }, signal)
+        if (result !== undefined) {
+          const canonical = await this.retainedTranscriptEnrichment(result.items, range, wireSource, session, signal)
+          const [pageKey, itemKey, speakerKey, playbackKey] = await Promise.all([
+            this.recordingRefKey(retainedPrefix), this.recordingRefKey('arkme-recording-item-v1'),
+            this.recordingRefKey('arkme-recording-speaker-v1'), this.recordingRefKey('arkme-recording-retained-playback-v1'),
+          ])
+          await this.ensureRecordingSession(session, signal)
+          const editable = new Map(canonical?.items.map(item => [retainedTranscriptLocatorKey(item), item]))
+          let focusItemId: string | undefined
+          const items: ArkmeRecordingWorkbenchItem[] = result.items.map(item => {
+            const partial = isPartialRetainedTranscript(item)
+            const playable = item.playable && !partial
+            const original = editable.get(retainedTranscriptLocatorKey({
+              sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAtMillis: item.start_at, endAtMillis: item.end_at,
+            }))
+            let projected: ArkmeRecordingWorkbenchItem
+            if (playable && original?.text === item.text) {
+              projected = { ...this.workbenchItem(date, original, session.userId, itemKey, speakerKey, window), playable: true }
+            } else {
+              const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+              const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
+              const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
+              const textLength = Array.from(item.text).length
+              const retainedPlaybackRef = playable ? this.sealRecordingRefWithKey('arkme-recording-retained-playback-v1', {
+                version: 1, viewerUserId: session.userId, environment: env, sessionId: item.session_id,
+                startAt: item.start_at, endAt: item.end_at, textDigest: createHash('sha256').update(item.text).digest('hex'),
+                locator: { child_id: item.child_id, source: wireSource, ordinal: item.asr_item_index },
+              }, playbackKey) : undefined
+              projected = {
+                ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
+                itemId: playable
+                  ? createHash('sha256').update(`${String(binding.viewerUserId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
+                  : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
+                itemRef: '', transcriptSource: source, sessionKey: '', playable, ...activeTiming,
+                startAtMillis: item.start_at, endAtMillis: item.end_at,
+                speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
+                speakerKey: createHmac('sha256', speakerKey).update(JSON.stringify([binding.viewerUserId, item.session_id, item.speaker.number])).digest('base64url'),
+                speakerLabel, canBindSpeaker: false, isSelf: false, isBackground: false, text: item.text,
+                textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
+              }
+            }
+            if (result.focus_id && item.id === result.focus_id) focusItemId = projected.itemId
+            return projected
+          })
+          if (!focusItemId && clampedTarget !== undefined && items.length > 0) {
+            focusItemId = (items.find(it => it.endAtMillis > clampedTarget) ?? items.at(-1))?.itemId
+          }
+          const viewRef = createHmac('sha256', pageKey).update(JSON.stringify([pageBinding, result.snapshot_id])).digest('base64url')
+          const prevCursor = result.prev_cursor ? this.sealRecordingRefWithKey(retainedPrefix, {
+            ...pageBinding, snapshotId: result.snapshot_id, cursor: result.prev_cursor,
+          }, pageKey) : ''
+          const nextCursor = result.next_cursor ? this.sealRecordingRefWithKey(retainedPrefix, {
+            ...pageBinding, snapshotId: result.snapshot_id, cursor: result.next_cursor,
+          }, pageKey) : ''
+          if (source === 'system' && items.length > 0) {
+            const rangeStart = prevCursor === '' ? dayStart : items[0]!.startAtMillis
+            const rangeEnd = nextCursor === '' ? dayEnd : Math.max(items[0]!.startAtMillis, items.at(-1)!.startAtMillis)
+            this.cache?.writeDayItemsWindow(env, session.userId, dayKey, date, viewRef, items, {
+              range: [rangeStart, rangeEnd],
+              complete: prevCursor === '' && nextCursor === '',
+              retainedSnapshot: true,
+            })
+          }
+          return {
+            dateStamp: date, transcriptSource: source, viewRef, retainedSnapshot: true,
+            ...(window ? { window } : {}),
+            items, ...(focusItemId ? { focusItemId } : {}),
+            prevCursor, nextCursor,
+            hasMoreBefore: prevCursor !== '', hasMoreAfter: nextCursor !== '',
+            ...(result.total_items !== undefined ? { totalItems: result.total_items } : {}),
+          }
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error
+        // Older backends using strict JSON decoding reject unknown around_at with HTTP 400.
+        // Fall through cleanly to the time-slice owner window reader.
+        const fallbackable = !decodedCursor && error instanceof ArkmePluginError
+          && (error.httpStatus === 400 || error.upstreamStatus === 400 || error.upstreamStatus === 404 || error.upstreamStatus === 405)
+        if (!fallbackable) throw error
+      }
+    }
+
+    // 4. Universal time-window fallback (works against any backend version without scanning from morning)
+    let sliceStart: number, sliceEnd: number
+    let targetForFocus: number | undefined
+    let cursorDir: 'before' | 'after' | undefined
+    let cursorFromMs = dayStart
+    let cursorToMs = dayEnd
+    if (input.cursor?.startsWith(`${timePrefix}.`)) {
+      const raw = await this.openRecordingRef(timePrefix, input.cursor)
+      if (raw.environment !== env || raw.date !== date || !Number.isSafeInteger(raw.fromMs) || !Number.isSafeInteger(raw.toMs)) {
+        throw new ArkmePluginError('recording-cursor-invalid', '转写定位分页引用无效', false, 409)
+      }
+      cursorFromMs = Math.max(dayStart, Number(raw.fromMs))
+      cursorToMs = Math.min(dayEnd, Number(raw.toMs))
+      cursorDir = raw.dir === 'before' ? 'before' : 'after'
+      const span = 15 * 60_000
+      if (cursorDir === 'before') {
+        sliceEnd = cursorToMs
+        sliceStart = Math.max(cursorFromMs, cursorToMs - span)
+      } else {
+        sliceStart = cursorFromMs
+        sliceEnd = Math.min(cursorToMs, cursorFromMs + span)
+      }
+    } else {
+      targetForFocus = Math.max(dayStart, Math.min(dayEnd - 1, Math.trunc(input.targetAtMillis ?? dayStart)))
+      sliceStart = Math.max(dayStart, targetForFocus - 5 * 60_000)
+      sliceEnd = Math.min(dayEnd, targetForFocus + 10 * 60_000)
+    }
+
+    let items: ArkmeRecordingWorkbenchItem[] = []
+    let consumedStart = sliceStart
+    let consumedEnd = sliceEnd
+    let succeeded = false
+    let lastError: unknown
+    const maxAttempts = 3
+    let attempts = 0
+    while (attempts < maxAttempts && sliceEnd > sliceStart) {
+      attempts++
+      const queryStart = sliceStart
+      const queryEnd = sliceEnd
+      try {
+        const page = await this.readOwner.completeDay({ startAt: Math.max(0, queryStart), endAt: queryEnd }, wireSource, session, signal, 3)
+        const section = await this.ownerTranscriptSection(page, source, session, signal)
+        const [itemKey, speakerKey] = await Promise.all([
+          this.recordingRefKey('arkme-recording-item-v1'), this.recordingRefKey('arkme-recording-speaker-v1'),
+        ])
+        await this.ensureRecordingSession(session, signal)
+        items = section.items.map(row => this.workbenchItem(date, row, session.userId, itemKey, speakerKey, window))
+        succeeded = true
+        consumedStart = queryStart
+        consumedEnd = queryEnd
+        if (items.length > 0 || (queryStart <= cursorFromMs && queryEnd >= cursorToMs) || attempts >= maxAttempts) break
+        // Expand quietly across silence gaps up to 1 hour ONLY when another query attempt will run.
+        const step = Math.min(3_600_000, (queryEnd - queryStart) * 3)
+        if (cursorDir === 'before') sliceStart = Math.max(cursorFromMs, queryStart - step)
+        else if (cursorDir === 'after') sliceEnd = Math.min(cursorToMs, queryEnd + step)
+        else {
+          sliceStart = Math.max(dayStart, queryStart - step)
+          sliceEnd = Math.min(dayEnd, queryEnd + step)
+        }
+      } catch (error) {
+        lastError = error
+        if (error instanceof ArkmePluginError && error.code === 'recording-location-range-too-dense'
+          && attempts < maxAttempts && queryEnd - queryStart > 60_000) {
+          const nextSpan = Math.max(60_000, Math.floor((queryEnd - queryStart) / 2))
+          if (cursorDir === 'before') {
+            sliceEnd = queryEnd
+            sliceStart = Math.max(cursorFromMs, queryEnd - nextSpan)
+          } else if (cursorDir === 'after') {
+            sliceStart = queryStart
+            sliceEnd = Math.min(cursorToMs, queryStart + nextSpan)
+          } else {
+            const mid = targetForFocus ?? Math.floor((queryStart + queryEnd) / 2)
+            const half = Math.max(30_000, Math.floor(nextSpan / 2))
+            sliceStart = Math.max(dayStart, mid - half)
+            sliceEnd = Math.min(dayEnd, mid + half)
+          }
+          continue
+        }
+        throw error
+      }
+    }
+    if (!succeeded) {
+      throw lastError ?? new ArkmePluginError('recording-seek-failed', '转写片段读取失败，请重试', true, 502)
+    }
+    const focusItemId = targetForFocus !== undefined && items.length > 0
+      ? (items.find(it => it.endAtMillis > targetForFocus!) ?? items.at(-1))?.itemId
+      : undefined
+    const hasMoreBefore = consumedStart > dayStart
+    const hasMoreAfter = consumedEnd < dayEnd
+    // Do not overwrite the day's retained snapshot viewRef with a partial time-slice viewRef.
+    return {
+      dateStamp: date, transcriptSource: source, viewRef: '',
+      ...(window ? { window } : {}),
+      items, ...(focusItemId ? { focusItemId } : {}),
+      prevCursor: hasMoreBefore ? sealTime(dayStart, consumedStart, 'before') : '',
+      nextCursor: hasMoreAfter ? sealTime(consumedEnd, dayEnd, 'after') : '',
+      hasMoreBefore, hasMoreAfter,
+    }
   }
 
   /** Full bodies are fetched only after the user opens sound review. */
@@ -2911,12 +3547,32 @@ export class RecordingService {
     const date = options.window || options.cursor ? dateStamp : this.recordingDayStart(dateStamp).getTime()
     const source = options.source ?? 'system'
     if (options.versionRef && options.cursor && !options.cursor.startsWith('arkme-recording-retained-page-v1.')) throw new ArkmePluginError('recording-cursor-invalid', '转写版本分页引用无效', false, 400)
+    let resultPage: ArkmeRecordingTranscriptPage
     if (!options.cursor || options.cursor.startsWith('arkme-recording-retained-page-v1.')) {
       const retained = await this.readCurrentOrHistoricalTranscriptPage(date, source, session, options)
-      if (retained) return retained.page
+      if (retained) resultPage = retained.page
+      else {
+        const page = await this.readDayPage(date, session, options)
+        resultPage = await this.projectWorkbenchPage(date, source, page, session, options.signal)
+      }
+    } else {
+      const page = await this.readDayPage(date, session, options)
+      resultPage = await this.projectWorkbenchPage(date, source, page, session, options.signal)
     }
-    const page = await this.readDayPage(date, session, options)
-    return await this.projectWorkbenchPage(date, source, page, session, options.signal)
+    if (source === 'system' && !options.versionRef && resultPage.state !== 'error' && resultPage.viewRef) {
+      const dayKey = recordingDayCacheKey(date, resultPage.window ?? options.window)
+      if (!options.cursor) {
+        this.cache?.writeDayPart(this.runtime.config.environment, session.userId, dayKey, date, {
+          dateStamp: date, totalDurationMillis: resultPage.totalDurationMillis, transcript: resultPage,
+        })
+      } else {
+        this.cache?.writeDayItemsWindow(this.runtime.config.environment, session.userId, dayKey, date, resultPage.viewRef, resultPage.items, {
+          extendPrefix: { fromCursor: options.cursor, nextCursor: resultPage.nextCursor },
+          ...(resultPage.retainedSnapshot ? { retainedSnapshot: true } : {}),
+        })
+      }
+    }
+    return resultPage
   }
 
   private retainedTranscriptRange(date: number, window?: ArkmeRecordingWindow): RetainedTranscriptRange {
@@ -3011,7 +3667,9 @@ export class RecordingService {
       }, playbackKey) : undefined
       return {
         ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
-        itemId: createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
+        itemId: !versionId && playable
+          ? createHash('sha256').update(`${String(binding.viewerUserId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
+          : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
         itemRef: '', transcriptSource: source, sessionKey: '', playable,
         ...activeTiming,
         startAtMillis: item.start_at, endAtMillis: item.end_at,
@@ -3195,13 +3853,23 @@ export class RecordingService {
     }
     try {
       const section = await this.recordingProjectionWithSession(dayStart.getTime(), kind, session, signal, window)
-      return section.state === 'empty'
-        ? { state: 'processing', items: section.items, message: '内容仍在生成' }
+      const resolved = section.state === 'empty'
+        ? { state: 'processing' as const, items: section.items, message: '内容仍在生成' }
         : section
+      const date = window ? dateStamp : dayStart.getTime()
+      this.cache?.writeDayPart(this.runtime.config.environment, session.userId, recordingDayCacheKey(date, window), date, {
+        dateStamp: date, [kind]: resolved,
+      })
+      return resolved
     } catch (reason) {
       if (signal?.aborted === true) throw reason
       // The owner accepted the write. A failed immediate read must not invite a duplicate retry.
-      return { state: 'processing', items: [], message: '内容仍在生成' }
+      const fallback = { state: 'processing' as const, items: [], message: '内容仍在生成' }
+      const date = window ? dateStamp : dayStart.getTime()
+      this.cache?.writeDayPart(this.runtime.config.environment, session.userId, recordingDayCacheKey(date, window), date, {
+        dateStamp: date, [kind]: fallback,
+      })
+      return fallback
     }
   }
 
@@ -3278,10 +3946,18 @@ export class RecordingService {
     if (result.accepted !== true || result.summary_id !== input.versionId) throw new ArkmePluginError('recording-analysis-not-accepted', '当前任务尚未接受继续，请刷新状态', true, 409)
     try {
       const section = await this.recordingProjectionWithSession(dateStamp, input.kind, session, signal, window)
-      await current(); return { accountScope, section }
+      await current()
+      this.cache?.writeDayPart(this.runtime.config.environment, session.userId, recordingDayCacheKey(dateStamp, input.window), dateStamp, {
+        dateStamp, [input.kind]: section,
+      })
+      return { accountScope, section }
     } catch (error) {
       await current()
-      return { accountScope, section: { state: 'processing', items: [], message: '原任务已接受继续，正在更新状态' } }
+      const fallback = { state: 'processing' as const, items: [], message: '原任务已接受继续，正在更新状态' }
+      this.cache?.writeDayPart(this.runtime.config.environment, session.userId, recordingDayCacheKey(dateStamp, input.window), dateStamp, {
+        dateStamp, [input.kind]: fallback,
+      })
+      return { accountScope, section: fallback }
     }
   }
 
@@ -3407,6 +4083,14 @@ export class RecordingService {
       value = { dateStamp: date, [part]: await this.recordingProjectionWithSession(date, part, session, signal, window) }
     } else throw new ArkmePluginError('recording-day-part-invalid', '录音读取分区无效', false, 400)
     await this.ensureRecordingSession(session, signal)
+    if (part !== 'transcript') {
+      const hasError = (part === 'coverage' && value.coverage?.state === 'error')
+        || (part === 'summary' && value.summary?.state === 'error')
+        || (part === 'timeline' && value.timeline?.state === 'error')
+      if (!hasError) {
+        this.cache?.writeDayPart(this.runtime.config.environment, session.userId, recordingDayCacheKey(date, window), date, value)
+      }
+    }
     return value
   }
 
