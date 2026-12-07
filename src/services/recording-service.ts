@@ -3653,11 +3653,15 @@ export class RecordingService {
         return { ...this.workbenchItem(date, original, session.userId, itemKey, speakerKey, options.window), playable: true }
       }
       const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+      const isBackground = item.is_background === true
+      const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
       const activeRanges = partial || !item.playable ? item.active_ranges?.map(range => ({ startAtMillis: range.start_at, endAtMillis: range.end_at })) : undefined
       const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
       generationItems.push({
         text: item.text, speakerLabel, startAtMillis: item.start_at, endAtMillis: item.end_at,
-        isSelf: false, speakerIdentityUnknown: true, ...activeTiming,
+        isSelf: false, speakerIdentityUnknown: true,
+        ...(isBackground ? { generationText: `(背景音)${item.text}` } : {}),
+        ...activeTiming,
       })
       const textLength = Array.from(item.text).length
       const retainedPlaybackRef = playable ? this.sealRecordingRefWithKey('arkme-recording-retained-playback-v1', {
@@ -3667,6 +3671,7 @@ export class RecordingService {
       }, playbackKey) : undefined
       return {
         ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
+        ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
         itemId: !versionId && playable
           ? createHash('sha256').update(`${String(binding.viewerUserId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
           : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
@@ -3676,7 +3681,7 @@ export class RecordingService {
         speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
         speakerKey: createHmac('sha256', speakerKey).update(JSON.stringify([binding.viewerUserId, item.session_id, item.speaker.number])).digest('base64url'),
         speakerLabel, canBindSpeaker: false,
-        isSelf: false, isBackground: false, text: item.text,
+        isSelf: false, isBackground, text: item.text,
         textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
       }
     })
@@ -3694,6 +3699,7 @@ export class RecordingService {
       presentationRef: createHmac('sha256', pageKey).update(JSON.stringify(items.map(item => [
         item.itemId, item.speakerKey, item.speakerLabel, item.assignedSpeakerOptionKey,
         item.playable, item.privateViewVersion, item.soundSource, item.containsPlayback,
+        item.isBackground, item.recordingBelongsToViewer,
       ]))).digest('base64url'),
       ...(options.window ? { window: options.window } : {}),
       nextCursor: result.next_cursor ? this.sealRecordingRefWithKey(prefix, {
@@ -3713,9 +3719,31 @@ export class RecordingService {
     const startAt = playable.length ? Math.max(range.start_at, Math.min(...playable.map(item => item.start_at))) : range.start_at
     const endAt = playable.length ? Math.min(range.end_at, Math.max(...playable.map(item => item.end_at))) : range.end_at
     if (endAt <= startAt) return undefined
+    const wanted = new Set(playable.map(item => retainedTranscriptLocatorKey({
+      sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAtMillis: item.start_at, endAtMillis: item.end_at,
+    })))
+    const maxPages = 8
     try {
-      const canonical = await this.readOwner.dayPage({ startAt, endAt }, source, session, undefined, signal, 200)
-      return await this.ownerTranscriptSection(canonical, source === 'primary' ? 'system' : 'doubao', session, signal)
+      let page = await this.readOwner.dayPage({ startAt, endAt }, source, session, undefined, signal, 200)
+      const collected = [...page.items]
+      const consume = (fragments: typeof page.items) => {
+        for (const fragment of fragments) {
+          if (fragment.textEnd !== fragment.textTotal) continue
+          wanted.delete(retainedTranscriptLocatorKey({
+            sessionId: fragment.recordingId, childId: fragment.locator.child_id, asrItemIndex: fragment.locator.ordinal,
+            startAtMillis: fragment.startAt, endAtMillis: fragment.endAt,
+          }))
+        }
+      }
+      consume(page.items)
+      let pagesRead = 1
+      while (page.next && wanted.size > 0 && pagesRead < maxPages) {
+        page = await this.readOwner.dayPage({ startAt, endAt }, source, session, page.next, signal, 200)
+        collected.push(...page.items)
+        consume(page.items)
+        pagesRead++
+      }
+      return await this.ownerTranscriptSection({ ...page, items: collected }, source === 'primary' ? 'system' : 'doubao', session, signal)
     } catch (error) {
       signal?.throwIfAborted()
       if (error instanceof ArkmePluginError && [401, 403].includes(error.httpStatus)) throw error

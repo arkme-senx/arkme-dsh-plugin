@@ -768,4 +768,73 @@ describe('compact timeline focus and reading sync', () => {
     expect(renderer.root.findByProps({ 'aria-label': '24 小时缩略导航' }).props['aria-valuenow']).toBeLessThan(day + 10 * 3600000)
   })
 
+  it('never bridges multi-hour silence or no-recording gaps when aggregating >480 items', () => {
+    const hour = 3_600_000
+    const minute = 60_000
+    const make = (id: string, startOffsetMs: number, durationMs = 5_000, speaker = 's1') => ({
+      itemId: id, itemRef: `${id}-ref`, speakerKey: speaker, speakerLabel: speaker, speakerColorIndex: 1,
+      text: '内容', startAtMillis: day + startOffsetMs, endAtMillis: day + startOffsetMs + durationMs, isBackground: false,
+    })
+    // Reproduces an all-day recording with isolated early ticks (04:50, 06:10),
+    // morning speech (08:35-10:15), a 4h25m no-recording gap (10:15-14:40),
+    // and dense afternoon/evening speech pushing total segments well above 480.
+    const denseItems = [
+      make('early-1', 4 * hour + 50 * minute),
+      make('early-2', 6 * hour + 10 * minute),
+      ...Array.from({ length: 120 }, (_, i) => make(`morning-${i}`, 8 * hour + 35 * minute + i * 45_000)),
+      ...Array.from({ length: 900 }, (_, i) => make(`evening-${i}`, 14 * hour + 40 * minute + i * 35_000, 5_000, `s${i % 4}`)),
+    ] as never[]
+    // Deliberately pass unsorted input to confirm ordering invariance as well.
+    const reversed = [...denseItems].reverse()
+    const aggregated = recordingVisibleTimelineItems(reversed, day, day + 24 * hour, 480)
+    expect(aggregated.length).toBeLessThanOrEqual(480)
+    // Isolated ticks must stay single unmerged items instead of stretching from 04:50 to 08:35.
+    expect(aggregated[0]).toMatchObject({
+      startAtMillis: day + 4 * hour + 50 * minute,
+      endAtMillis: day + 4 * hour + 50 * minute + 5_000,
+      aggregatedCount: 1,
+    })
+    expect(aggregated[1]).toMatchObject({
+      startAtMillis: day + 6 * hour + 10 * minute,
+      endAtMillis: day + 6 * hour + 10 * minute + 5_000,
+      aggregatedCount: 1,
+    })
+    // No aggregated bar may overlap the 04:55-06:05 silence, 06:15-08:30 silence, or 10:20-14:35 no-recording gap.
+    const forbiddenWindows = [
+      [day + 4 * hour + 55 * minute, day + 6 * hour + 5 * minute],
+      [day + 6 * hour + 15 * minute, day + 8 * hour + 30 * minute],
+      [day + 10 * hour + 20 * minute, day + 14 * hour + 35 * minute],
+    ] as const
+    for (const [gapStart, gapEnd] of forbiddenWindows) {
+      expect(aggregated.some(bar => bar.endAtMillis > gapStart && bar.startAtMillis < gapEnd)).toBe(false)
+    }
+  })
+
+  it('keeps overview speech bars non-blocking for coverage tooltips and gives short coverage minWidth symmetry', () => {
+    act(() => {
+      renderer = create(<ArkmeRecordingTimeline
+        items={items}
+        coverage={[{ startAtMillis: day + 9 * 3_600_000, endAtMillis: day + 9 * 3_600_000 + 10_000, sourceLabel: '短录音.wav', status: 'saved' }]}
+        dayStartMillis={day}
+        isPlaying={false}
+        onSelectAtMillis={() => {}}
+        onTogglePlayback={() => {}}
+      />)
+    })
+    const overview = renderer.root.findByProps({ 'aria-label': '24 小时缩略导航' })
+    const speechBars = overview.findAll(node => node.type === 'span' && node.props['aria-hidden'] === true && node.props.style?.height === 6 && node.props.style?.top === 5)
+    expect(speechBars).toHaveLength(items.length)
+    for (const bar of speechBars) {
+      expect(bar.props.style.pointerEvents).toBe('none')
+    }
+    const coverageBar = overview.findByProps({ 'data-recording-coverage': 'saved' })
+    expect(coverageBar.props.style.minWidth).toBe(2)
+    expect(recordingVisibleTimelineItems(items, day, day + 24 * 3_600_000, Number.NaN)).toHaveLength(items.length)
+    expect(recordingVisibleTimelineItems([
+      { ...items[0]!, itemId: 'zero-span', startAtMillis: day + 3_600_000, endAtMillis: day + 3_600_000 },
+      { ...items[0]!, itemId: 'inverted-span', startAtMillis: day + 4_000_000, endAtMillis: day + 3_900_000 },
+      items[0]!,
+    ], day, day + 24 * 3_600_000)).toHaveLength(1)
+  })
+
 })

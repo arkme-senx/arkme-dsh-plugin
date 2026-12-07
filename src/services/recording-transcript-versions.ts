@@ -12,6 +12,8 @@ export interface RetainedTranscriptItem {
   text: string
   speaker: { number: number; name: string }
   playable: boolean
+  is_background?: boolean
+  memory_owner_user_id?: number
   active_ranges?: Array<{ start_at: number; end_at: number }>
   active_ranges_complete?: boolean
 }
@@ -195,7 +197,9 @@ export class RecordingTranscriptVersions {
         || item.transcript_source !== source || !Number.isSafeInteger(item.start_at)
         || !Number.isSafeInteger(item.end_at) || item.end_at <= item.start_at || typeof item.text !== 'string' || !item.text.trim()
         || !item.speaker || !Number.isSafeInteger(item.speaker.number) || typeof item.speaker.name !== 'string'
-        || typeof item.playable !== 'boolean') invalidResponse()
+        || typeof item.playable !== 'boolean'
+        || (item.is_background !== undefined && typeof item.is_background !== 'boolean')
+        || (item.memory_owner_user_id !== undefined && (!Number.isSafeInteger(item.memory_owner_user_id) || item.memory_owner_user_id < 0))) invalidResponse()
       validateActiveRanges(item)
     }
     if (new Set(page.items.map(item => item.id)).size !== page.items.length) invalidResponse()
