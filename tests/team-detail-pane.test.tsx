@@ -515,4 +515,17 @@ describe('TeamDetailPane', () => {
     expect(text(renderer!.root)).not.toContain('团队 A')
     expect(renderer!.root.findByProps({ 'data-team-ref': teamRefB })).toBeDefined()
   })
+
+  it('renders the AI activity dashboard link scoped to the active environment and team handle', async () => {
+    mocks.callArkme.mockResolvedValue(page(teamRefA, '团队 A'))
+    await act(async () => { renderer = create(<TeamDetailPane accountKey="prod:11" teamRef={teamRefA} />); await tick() })
+    const prodLink = renderer!.root.findAllByType('a').find(node => text(node).includes('AI 作战看板'))
+    expect(prodLink?.props.href).toBe('https://app.jiwo.cc/team/ai-activity?team_jotmo_id=team_a')
+    expect(prodLink?.props.target).toBe('_blank')
+    expect(prodLink?.props.rel).toBe('noopener noreferrer')
+
+    await act(async () => { renderer!.update(<TeamDetailPane accountKey="test:11" teamRef={teamRefA} />); await tick() })
+    const testLink = renderer!.root.findAllByType('a').find(node => text(node).includes('AI 作战看板'))
+    expect(testLink?.props.href).toBe('https://jotmo-app.senguo.me/team/ai-activity?team_jotmo_id=team_a')
+  })
 })

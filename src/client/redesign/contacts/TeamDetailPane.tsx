@@ -310,6 +310,20 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
     {externalChatsOpen && <TeamExternalChats teamRef={page.team.teamRef} teamKey={page.team.key} teamName={page.team.name} onClose={()=>setExternalChatsOpen(false)}/>}
     <section className="arkme-team-features" aria-label={tr('团队功能')}>
       <TeamFeatureLinks accountKey={accountKey} teamRef={page.team.teamRef}>
+          <a
+            className="arkme-team-feature"
+            href={`${accountKey.startsWith('prod:') ? 'https://app.jiwo.cc' : 'https://jotmo-app.senguo.me'}/team/ai-activity?team_jotmo_id=${encodeURIComponent(page.team.jotmoId)}`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <span className="arkme-team-feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 12h4l3-7 4 14 3-7h4" />
+              </svg>
+            </span>
+            <span>{tr('AI 作战看板')}</span>
+            <span className="arkme-team-feature-arrow" aria-hidden="true">↗</span>
+          </a>
           <button type="button" className="arkme-team-feature" aria-haspopup="dialog" aria-expanded={!!syncTeam} disabled={codexBusy} onClick={() => { void openCodex() }}>
             <span className="arkme-team-feature-icon" aria-hidden="true">
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
