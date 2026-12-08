@@ -13,7 +13,7 @@ import { ArkmeMediaAccessContext } from '../src/client/media-access.js'
 const api = vi.hoisted(() => ({ call: vi.fn() }))
 vi.mock('../src/client/api.js', () => ({ callArkme: api.call }))
 vi.mock('react-dom', async importOriginal => ({ ...await importOriginal<typeof import('react-dom')>(), createPortal: (children: ReactNode) => children }))
-const block = { kind: 'file' as const, mediaRef: '', fileName: 'a.pdf', mimeType: 'application/pdf', size: 3, sortOrder: 0 }
+const block = { kind: 'file' as const, mediaRef: '', fileName: 'a.bin', mimeType: 'application/octet-stream', size: 3, sortOrder: 0 }
 const original = { localRef: 'arkme-file-v1.00000000-0000-4000-8000-000000000001', reception: { state: 'ready' as const, receivedBytes: 3, totalBytes: 3 }, receive: vi.fn() }
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); vi.clearAllMocks() })
 
@@ -134,7 +134,7 @@ describe('file save UI', () => {
     let view!: ReactTestRenderer
     await act(async () => { view = create(<ArkmeFileActions block={block} original={original} />) })
     await act(async () => { view.root.findByType('button').props.onClick(); await Promise.resolve() })
-    expect(picker).toHaveBeenCalledWith({ suggestedName: 'a.pdf' })
+    expect(picker).toHaveBeenCalledWith({ suggestedName: 'a.bin' })
     expect(fetcher).not.toHaveBeenCalled()
     expect(JSON.stringify(view.toJSON())).not.toContain('保存成功')
     await act(async () => view.unmount())
@@ -473,8 +473,13 @@ describe('client file preview interaction', () => {
     const open = vi.spyOn(ArkmeSdk.prototype, 'openLocalFile').mockResolvedValue({ opened: true, file: { fileRef: original.localRef, fileName: 'large.md', mimeType: 'text/markdown', size: 2 * 1024 * 1024 + 1, fileKind: 4 } })
     let view!: ReactTestRenderer
     try {
-      await act(async () => { view = create(<ArkmeFileViewer block={{ ...block, fileName: 'plain.txt', localFileRef: original.localRef }} openLocalFile onClose={() => {}} />) })
-      expect(view.root.findByType('pre').props.children).toBe('```text\nplain content\n```')
+      await act(async () => { view = create(<ArkmeFileViewer block={{ ...block, fileName: 'plain.txt', mimeType: 'text/plain', localFileRef: original.localRef }} openLocalFile onClose={() => {}} />) })
+      for (let i = 0; i < 80 && !JSON.stringify(view.toJSON()).includes('plain content'); i++) {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+      }
+      const serialized = JSON.stringify(view.toJSON())
+      expect(serialized).toContain('```text')
+      expect(serialized).toContain('plain content')
       expect(view.root.findAllByType(MarkdownText.type)).toHaveLength(0)
       await act(async () => view.update(<ArkmeFileViewer block={{ ...block, fileName: 'large.md', size: 2 * 1024 * 1024 + 1, localFileRef: original.localRef }} openLocalFile onClose={() => {}} />))
       await act(async () => view.root.findAllByType('button').find(button => button.props.children === '打开')!.props.onClick())
@@ -517,9 +522,15 @@ describe('client file preview interaction', () => {
     ['video.mp4', 'application/octet-stream', 12, true],
     ['sound.mp3', 'audio/mpeg', 12, true],
     ['large.md', 'text/markdown', 2 * 1024 * 1024 + 1, false],
-    ['report.pdf', 'application/pdf', 12, false],
-    ['report.docx', 'application/octet-stream', 12, false],
-    ['dump.xml', 'application/xml', 12, false],
+    ['report.pdf', 'application/pdf', 12, true],
+    ['report.docx', 'application/octet-stream', 12, true],
+    ['slides.pptx', 'application/octet-stream', 12, true],
+    ['bundle.zip', 'application/zip', 12, true],
+    ['dump.xml', 'application/xml', 12, true],
+    ['vector.svg', 'image/svg+xml', 12, true],
+    ['audio.flac', 'audio/flac', 12, true],
+    ['legacy.doc', 'application/msword', 12, false],
+    ['archive.rar', 'application/vnd.rar', 12, false],
     ['photo.heic', 'image/heic', 12, false],
   ])('routes cached %s using the existing viewer capability', async (fileName, mimeType, size, preview) => {
     const file = { fileRef: original.localRef, fileName, mimeType, size, fileKind: 4 as const }
@@ -593,7 +604,7 @@ describe('client file preview interaction', () => {
     expect(JSON.stringify(view.toJSON())).toContain('正在接收文件 37%')
     await act(async () => view.unmount())
   })
-  it.each(['window_dump.xml', 'report.pdf', 'report.docx'])('opens received %s with the DSH native opener', async fileName => {
+  it.each(['legacy.doc', 'archive.rar', 'installer.dmg'])('opens received %s with the DSH native opener', async fileName => {
     vi.stubGlobal('document', { body: {}, activeElement: null })
     const receive = vi.spyOn(ArkmeSdk.prototype, 'receiveFile')
     const open = vi.spyOn(ArkmeSdk.prototype, 'openLocalFile').mockResolvedValue({ opened: true, file: { fileRef: original.localRef, fileName, mimeType: 'application/octet-stream', size: 3, fileKind: 4 } })
@@ -610,16 +621,22 @@ describe('client file preview interaction', () => {
     expect(receive).not.toHaveBeenCalled()
     await act(async () => view.unmount())
   })
-  it('opens a received PDF with the system application instead of a blank browser iframe', async () => {
+  it('renders a received PDF inline via validated Blob URL iframe instead of a raw files/local iframe', async () => {
     vi.stubGlobal('document', { body: {}, activeElement: null })
-    vi.spyOn(ArkmeSdk.prototype, 'openLocalFile').mockResolvedValue({ opened: true, file: { fileRef: original.localRef, fileName: 'a.pdf', mimeType: 'application/pdf', size: 3, fileKind: 4 } })
+    const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-pdf-url')
+    const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]))))
     let view!: ReactTestRenderer
-    await act(async () => { view = create(<ArkmeFileViewer block={{ ...block, localFileRef: original.localRef }} onClose={() => {}} />) })
-    expect(view.root.findAllByType('iframe')).toHaveLength(0)
-    expect(view.root.findAllByType('button').some(button => button.props.children === '预览')).toBe(false)
-    expect(view.root.findAllByType('button').some(button => button.props.children === '打开')).toBe(true)
-    expect(JSON.stringify(view.toJSON())).toContain('a.pdf')
+    await act(async () => { view = create(<ArkmeFileViewer block={{ ...block, fileName: 'a.pdf', mimeType: 'application/pdf', localFileRef: original.localRef }} onClose={() => {}} />) })
+    for (let i = 0; i < 80 && view.root.findAllByType('iframe').length === 0; i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+    }
+    const iframes = view.root.findAllByType('iframe')
+    expect(iframes).toHaveLength(1)
+    expect(iframes[0]!.props.src).toBe('blob:mock-pdf-url')
+    expect(createUrl).toHaveBeenCalledOnce()
     await act(async () => view.unmount())
+    expect(revokeUrl).toHaveBeenCalledWith('blob:mock-pdf-url')
   })
   it.each([
     ['image', 'photo.jpg', 'image/jpeg', 'img'],
@@ -642,15 +659,15 @@ describe('client file preview interaction', () => {
     vi.useFakeTimers()
     vi.stubGlobal('document', { body: {}, activeElement: null })
     const receive = vi.spyOn(ArkmeSdk.prototype, 'receiveFile').mockResolvedValue({ state: 'missing', receivedBytes: 0, totalBytes: 3 })
-    const open = vi.spyOn(ArkmeSdk.prototype, 'openLocalFile').mockResolvedValue({ opened: true, file: { fileRef: original.localRef, fileName: 'a.xml', mimeType: 'application/xml', size: 3, fileKind: 4 } })
+    const open = vi.spyOn(ArkmeSdk.prototype, 'openLocalFile').mockResolvedValue({ opened: true, file: { fileRef: original.localRef, fileName: 'a.bin', mimeType: 'application/octet-stream', size: 3, fileKind: 4 } })
     const onClose = vi.fn()
     let view!: ReactTestRenderer
-    await act(async () => { view = create(<ArkmeFileViewer block={{ ...block, fileName: 'a.xml', mimeType: 'application/xml', originalRef: 'arkme-media-v1.document' }} onClose={onClose} />) })
+    await act(async () => { view = create(<ArkmeFileViewer block={{ ...block, fileName: 'a.bin', mimeType: 'application/octet-stream', originalRef: 'arkme-media-v1.document' }} onClose={onClose} />) })
     receive.mockResolvedValue({ state: 'receiving', receivedBytes: 1, totalBytes: 3 })
     await act(async () => { view.root.findAllByType('button').find(button => button.props.children === '打开')!.props.onClick(); await Promise.resolve() })
     expect(receive).toHaveBeenCalledWith('arkme-media-v1.document', true, expect.any(AbortSignal))
     expect(view.root.findByProps({ role: 'progressbar' }).props['aria-valuenow']).toBe(33)
-    receive.mockResolvedValue({ state: 'ready', receivedBytes: 3, totalBytes: 3, file: { fileRef: original.localRef, fileName: 'a.xml', mimeType: 'application/xml', size: 3, fileKind: 4 } })
+    receive.mockResolvedValue({ state: 'ready', receivedBytes: 3, totalBytes: 3, file: { fileRef: original.localRef, fileName: 'a.bin', mimeType: 'application/octet-stream', size: 3, fileKind: 4 } })
     await act(async () => { await vi.advanceTimersByTimeAsync(750); await Promise.resolve() })
     expect(open).toHaveBeenCalledWith(original.localRef, expect.any(AbortSignal))
     expect(onClose).toHaveBeenCalledOnce()
