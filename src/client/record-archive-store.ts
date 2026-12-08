@@ -150,7 +150,6 @@ class RecordArchiveStore {
     }
     const token = Symbol(uid)
     pending.set(uid, { archived, token })
-    this.inflight.get(scope)?.mutations.set(uid, archived)
     this.emit(scope)
     let settled = false
     return confirmed => {
@@ -244,13 +243,7 @@ class RecordArchiveStore {
           else merged.delete(uid)
         }
         const pending = this.pendingByScope.get(scope)
-        if (pending) {
-          for (const [uid, entry] of pending) {
-            if (entry.archived) merged.add(uid)
-            else merged.delete(uid)
-          }
-        }
-        // Only start the 60s throttle window when the snapshot had no concurrent mutations.
+        // Only start the 60s throttle window when the snapshot had no concurrent mutations or pending writes.
         if (flight.mutations.size === 0 && (pending === undefined || pending.size === 0)) {
           this.refreshedAt.set(scope, Date.now())
         }

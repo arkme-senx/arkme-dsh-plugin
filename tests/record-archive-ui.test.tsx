@@ -960,9 +960,16 @@ describe('Single-record archive UI & store', () => {
     recordArchiveStore.reconcileVisible(scope, ['rec-optimistic', 'rec-other'])
     expect(recordArchiveStore.archivedUids(scope).has('rec-optimistic')).toBe(true)
 
+    // Remote snapshot replace during an in-flight optimistic write keeps the optimistic hide active,
+    // without baking the unconfirmed UID into durable marks so rollback still restores cleanly.
+    recordArchiveStore.replace(scope, ['rec-remote'])
+    expect(recordArchiveStore.archivedUids(scope).has('rec-optimistic')).toBe(true)
+    expect(recordArchiveStore.archivedUids(scope).has('rec-remote')).toBe(true)
+
     // Rolling back restores immediate visibility without writing to durable marks.
     settle(false)
     expect(recordArchiveStore.archivedUids(scope).has('rec-optimistic')).toBe(false)
+    expect(recordArchiveStore.archivedUids(scope).has('rec-remote')).toBe(true)
 
     // Confirming persists the archived mark durably.
     const settleConfirm = recordArchiveStore.beginOptimistic(scope, 'rec-confirmed', true)
