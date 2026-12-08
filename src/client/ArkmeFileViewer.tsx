@@ -1,15 +1,15 @@
-// PARITY_SPEC: docs/feature-parity/spreadsheet-inline-preview.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/spreadsheet-inline-preview.md | docs/feature-parity/multi-format-inline-preview.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { ArkmeMediaAccessContext, useArkmeMediaUrl } from './media-access.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { AttachmentPreviewSurface } from './attachment-preview-window.js'
 import { tr, useArkmeLocale } from './locale.js'
-import { useCallback, useContext, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { ArkmeFileIcon } from './ArkmeFileIcon.js'
 import { ArkmeSpreadsheetViewer } from './ArkmeSpreadsheetViewer.js'
 import type { ArkmeContentBlock } from '../types.js'
-import { arkmeBrowserVisualKind, arkmeCanInlineLocalFile, type ArkmeFileReception } from '../file-transfer-contract.js'
+import { arkmeBrowserVisualKind, arkmeCanInlineLocalFile, arkmeMediaKind, type ArkmeFileReception } from '../file-transfer-contract.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeVideoClipboardBridge, copyArkmeVideo } from './video-clipboard.js'
@@ -22,6 +22,53 @@ import {
   SpreadsheetParseError,
   type ParsedSpreadsheet,
 } from './spreadsheet-parser.js'
+import {
+  canInlineRichPreviewFile,
+  classifyRichPreviewFile,
+  parseDocxBuffer,
+  parsePptxBuffer,
+  parseTextCodeBuffer,
+  parseZipArchiveBuffer,
+  RichPreviewError,
+  richPreviewUnsupportedHint,
+  shouldAutoDownloadRichPreview,
+  validatePdfBuffer,
+  validateSvgBuffer,
+  type ParsedDocxDocument,
+  type ParsedPptxDocument,
+  type ParsedTextCodeDocument,
+  type ParsedZipArchive,
+} from './rich-file-preview.js'
+
+const LazyArkmePdfViewer = lazy(() => import('./ArkmePdfViewer.js'))
+const LazyArkmeCodeTextViewer = lazy(() => import('./ArkmeCodeTextViewer.js'))
+const LazyArkmeDocxPptxViewer = lazy(() => import('./ArkmeDocxPptxViewer.js'))
+const LazyArkmeZipViewer = lazy(() => import('./ArkmeZipViewer.js'))
+
+type LoadedRichPreview =
+  | { readonly kind: 'pdf'; readonly bytes: Uint8Array }
+  | { readonly kind: 'text-code'; readonly document: ParsedTextCodeDocument }
+  | { readonly kind: 'docx'; readonly document: ParsedDocxDocument }
+  | { readonly kind: 'pptx'; readonly document: ParsedPptxDocument }
+  | { readonly kind: 'zip'; readonly archive: ParsedZipArchive }
+  | { readonly kind: 'svg'; readonly bytes: Uint8Array }
+
+function SafeSvgPreview({ bytes, alt, style }: { bytes: Uint8Array; alt: string; style: CSSProperties }) {
+  const [blobUrl, setBlobUrl] = useState<string>()
+  useEffect(() => {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Blob === 'undefined') {
+      setBlobUrl(undefined)
+      return
+    }
+    const copy = new Uint8Array(bytes.byteLength)
+    copy.set(bytes)
+    const objectUrl = URL.createObjectURL(new Blob([copy], { type: 'image/svg+xml' }))
+    setBlobUrl(objectUrl)
+    return () => { URL.revokeObjectURL(objectUrl) }
+  }, [bytes])
+  if (!blobUrl) return null
+  return <img src={blobUrl} alt={alt} data-arkme-rich-viewer="svg" style={style} />
+}
 
 const sdk = createArkmeSdk()
 const markdownLabels = { code: { copyLabel: '复制', copiedLabel: '复制成功' }, footnotes: '脚注' }
@@ -60,13 +107,14 @@ export function arkmeFileSize(size: number): string {
   return size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : size >= 1024 ? `${(size / 1024).toFixed(1)} KB` : `${size} B`
 }
 
-function canPreviewTextFile(block: ArkmeContentBlock): boolean {
-  return /\.(md|markdown|txt|log)$/i.test(block.fileName) && block.size <= 2 * 1024 * 1024
+function canPreviewMarkdownFile(block: ArkmeContentBlock): boolean {
+  return /\.(md|markdown)$/i.test(block.fileName) && block.size <= 2 * 1024 * 1024
 }
 
 export function arkmeCanPreviewFile(block: ArkmeContentBlock): boolean {
-  return canPreviewTextFile(block)
+  return canPreviewMarkdownFile(block)
     || canInlineSpreadsheetFile(block.fileName, block.mimeType, block.size)
+    || canInlineRichPreviewFile(block.fileName, block.mimeType, block.size)
     || arkmeCanInlineLocalFile(block.mimeType, block.fileName)
 }
 
@@ -573,7 +621,12 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
   const spreadsheetKind = classifySpreadsheetFile(block.fileName, block.mimeType)
   const inlineSpreadsheet = !forceDownload && canInlineSpreadsheetFile(block.fileName, block.mimeType, block.size)
   const autoDownloadSpreadsheet = inlineSpreadsheet && block.size <= SPREADSHEET_AUTO_DOWNLOAD_MAX_BYTES
-  const original = useArkmeOriginal(block, block.kind === 'image' || autoDownloadSpreadsheet)
+  const richKind = classifyRichPreviewFile(block.fileName, block.mimeType)
+  const inlineRich = !forceDownload && !inlineSpreadsheet && canInlineRichPreviewFile(block.fileName, block.mimeType, block.size)
+  const autoDownloadRich = inlineRich && shouldAutoDownloadRichPreview(block.fileName, block.mimeType, block.size)
+  const autoDownloadInlineDoc = autoDownloadSpreadsheet || autoDownloadRich
+  const richUnsupportedNotice = richPreviewUnsupportedHint(block.fileName, block.mimeType, block.size)
+  const original = useArkmeOriginal(block, block.kind === 'image' || autoDownloadInlineDoc)
   const nativeOpen = useArkmeNativeFileOpen(block, original, onClose)
   const { notice: actionNotice, showNotice: showActionNotice, clearNotice: clearActionNotice } = useArkmeFileActionNotice(standalone ? 2000 : 800)
   const download = useArkmeFileDownload(block, original, standalone ? showActionNotice : undefined)
@@ -582,20 +635,25 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
   const [text, setText] = useState<string>()
   const [spreadsheet, setSpreadsheet] = useState<ParsedSpreadsheet>()
   const [spreadsheetError, setSpreadsheetError] = useState('')
+  const [richPreview, setRichPreview] = useState<LoadedRichPreview>()
+  const [richError, setRichError] = useState('')
   const [error, setError] = useState('')
-  const [openRequested, setOpenRequested] = useState(openLocalFile || autoDownloadSpreadsheet ? 1 : 0)
-  const [largeSpreadsheetConfirmed, setLargeSpreadsheetConfirmed] = useState(false)
+  const [openRequested, setOpenRequested] = useState(openLocalFile || autoDownloadInlineDoc ? 1 : 0)
+  const [largeFileConfirmed, setLargeFileConfirmed] = useState(false)
   const fileIdentity = block.fileAssetUid ?? block.localFileRef ?? block.originalRef ?? block.mediaRef
   const url = mediaUrl(block) ?? (original.localRef === undefined ? undefined : arkmeLocalFileUrl(original.localRef))
-  const textFile = canPreviewTextFile(block)
+  const markdownFile = canPreviewMarkdownFile(block)
   const visualKind = arkmeBrowserVisualKind(block.mimeType, block.fileName)
+  const inlineAudio = (block.mimeType.trim().toLowerCase().startsWith('audio/') || arkmeMediaKind(block.mimeType, block.fileName) === 'audio') && arkmeCanInlineLocalFile(block.mimeType, block.fileName)
   const browserPreview = !forceDownload && arkmeCanPreviewFile(block)
   const receptionNoun = forceDownload && (block.kind === 'image' || block.kind === 'video')
     ? block.kind === 'image' ? '图片' : '视频'
     : '文件'
-  const largeSpreadsheetNeedsConfirm = inlineSpreadsheet && !autoDownloadSpreadsheet && original.localRef === undefined && !largeSpreadsheetConfirmed
-  const showContent = url !== undefined && browserPreview && !largeSpreadsheetNeedsConfirm && (openRequested > 0 || block.kind === 'image' || block.kind === 'video')
+  const largeInlineNeedsConfirm = ((inlineSpreadsheet && !autoDownloadSpreadsheet) || (inlineRich && !autoDownloadRich)) && original.localRef === undefined && !largeFileConfirmed
+  const showContent = url !== undefined && browserPreview && !largeInlineNeedsConfirm && (openRequested > 0 || block.kind === 'image' || block.kind === 'video')
   const showSpreadsheetViewer = showContent && inlineSpreadsheet && spreadsheet !== undefined
+  const showFullChromeRichViewer = showContent && inlineRich && richPreview !== undefined && richPreview.kind !== 'svg'
+  const showFullChromeViewer = showSpreadsheetViewer || showFullChromeRichViewer
   const systemFile = !browserPreview
   const filePanel = block.kind === 'file'
   const receiving = original.reception.state === 'receiving' && original.localRef === undefined
@@ -608,12 +666,14 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
   const previousDisabled = navigation === undefined ? onSelect === undefined || index <= 0 : navigation.previous === undefined
   const nextDisabled = navigation === undefined ? onSelect === undefined || index >= blocks.length - 1 : navigation.next === undefined
   useEffect(() => {
-    setOpenRequested(openLocalFile || autoDownloadSpreadsheet ? 1 : 0)
-    setLargeSpreadsheetConfirmed(false)
+    setOpenRequested(openLocalFile || autoDownloadInlineDoc ? 1 : 0)
+    setLargeFileConfirmed(false)
     setError('')
     setSpreadsheet(undefined)
     setSpreadsheetError('')
-  }, [fileIdentity, openLocalFile, autoDownloadSpreadsheet])
+    setRichPreview(undefined)
+    setRichError('')
+  }, [fileIdentity, openLocalFile, autoDownloadInlineDoc])
   useEffect(() => { clearActionNotice() }, [block.mediaRef, mediaUrl(block), clearActionNotice])
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
@@ -626,7 +686,7 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
   }, [])
   useEffect(() => {
     setText(undefined); setError('')
-    if (url === undefined || !textFile || !showContent) return
+    if (url === undefined || !markdownFile || !showContent) return
     const controller = new AbortController()
     void fetch(url, { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error('文件预览失败')
@@ -634,7 +694,7 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
       if (!controller.signal.aborted) setText(value)
     }).catch(() => { if (!controller.signal.aborted) setError('文件预览失败，请重试或另存为后打开') })
     return () => controller.abort()
-  }, [url, textFile, showContent, openRequested])
+  }, [url, markdownFile, showContent, openRequested])
   useEffect(() => {
     setSpreadsheet(undefined)
     setSpreadsheetError('')
@@ -658,26 +718,87 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
     })
     return () => controller.abort()
   }, [url, inlineSpreadsheet, showContent, openRequested, block.fileName, block.mimeType])
+  useEffect(() => {
+    setRichPreview(undefined)
+    setRichError('')
+    if (url === undefined || !inlineRich || !showContent || richKind === undefined) return
+    const controller = new AbortController()
+    void fetch(url, { signal: controller.signal }).then(async response => {
+      if (!response.ok) throw new Error('文件读取失败，请重试或使用本机应用打开')
+      const buffer = await response.arrayBuffer()
+      controller.signal.throwIfAborted()
+      let loaded: LoadedRichPreview
+      if (richKind === 'pdf') {
+        loaded = { kind: 'pdf', bytes: validatePdfBuffer(buffer) }
+      } else if (richKind === 'text-code') {
+        loaded = { kind: 'text-code', document: parseTextCodeBuffer(buffer, block.fileName, block.mimeType) }
+      } else if (richKind === 'docx') {
+        loaded = { kind: 'docx', document: await parseDocxBuffer(buffer, controller.signal) }
+      } else if (richKind === 'pptx') {
+        loaded = { kind: 'pptx', document: await parsePptxBuffer(buffer, controller.signal) }
+      } else if (richKind === 'zip') {
+        loaded = { kind: 'zip', archive: parseZipArchiveBuffer(buffer) }
+      } else if (richKind === 'svg') {
+        loaded = { kind: 'svg', bytes: validateSvgBuffer(buffer) }
+      } else {
+        throw new RichPreviewError('invalid-format', '暂不支持此格式的内嵌预览')
+      }
+      if (!controller.signal.aborted) setRichPreview(loaded)
+    }).catch(reason => {
+      if (controller.signal.aborted) return
+      if (reason instanceof RichPreviewError) {
+        setRichError(reason.message)
+      } else if (reason instanceof Error && reason.message) {
+        setRichError(reason.message)
+      } else {
+        setRichError('文件预览失败，请重试或使用本机应用打开')
+      }
+    })
+    return () => controller.abort()
+  }, [url, inlineRich, richKind, showContent, openRequested, block.fileName, block.mimeType])
   const preview = () => {
-    if (inlineSpreadsheet && !autoDownloadSpreadsheet) setLargeSpreadsheetConfirmed(true)
-    setOpenRequested(value => browserPreview ? value + 1 : 0); setError(''); setSpreadsheetError('')
+    if ((inlineSpreadsheet && !autoDownloadSpreadsheet) || (inlineRich && !autoDownloadRich)) setLargeFileConfirmed(true)
+    setOpenRequested(value => browserPreview ? value + 1 : 0); setError(''); setSpreadsheetError(''); setRichError('')
     if (original.localRef === undefined) original.receive()
   }
   const contentMaxHeight = filePanel ? 'calc(65vh - 56px)' : '65vh'
-  const fillTextWindow = standalone && showContent && textFile
-  const fillSpreadsheetWindow = showContent && inlineSpreadsheet && spreadsheet !== undefined
-  const fillWindow = fillTextWindow || (standalone && fillSpreadsheetWindow)
+  const fillTextWindow = standalone && showContent && markdownFile
+  const fillRichWindow = showFullChromeViewer
+  const fillWindow = fillTextWindow || (standalone && fillRichWindow)
   const textWindowPanelStyle: CSSProperties = fillWindow ? {
     width: '100%', height: '100%', maxHeight: 'none', minWidth: 0, minHeight: 0,
     boxSizing: 'border-box', padding: 0, borderRadius: 0,
     display: 'flex', flexDirection: 'column',
-  } : fillSpreadsheetWindow ? {
+  } : fillRichWindow ? {
     width: 'min(1120px, 94vw)', height: '86vh', maxHeight: '86vh', minWidth: 0, minHeight: 0,
     boxSizing: 'border-box', padding: 0, overflow: 'hidden',
     display: 'flex', flexDirection: 'column',
   } : {}
   const mediaStyle = { width: '100%', maxHeight: contentMaxHeight, objectFit: 'contain' as const }
-  return createPortal(<div style={{ position: 'fixed', inset: 0, zIndex: 11000, background: standalone ? arkmeTheme.menu : 'rgba(0,0,0,.72)', display: 'grid', placeItems: fillWindow ? 'stretch' : 'center', gridTemplateRows: fillWindow ? 'minmax(0, 1fr)' : undefined, gridTemplateColumns: fillWindow ? 'minmax(0, 1fr)' : undefined, padding: standalone && fillSpreadsheetWindow ? 0 : 24 }} onMouseDown={event => { if (!standalone && event.target === event.currentTarget) onClose() }}>
+  const richShellProps = {
+    fileName: block.fileName,
+    mimeType: block.mimeType,
+    sizeLabel: arkmeFileSize(block.size),
+    standalone,
+    onClose,
+    onOpenNative: nativeOpen.open,
+    openNativeDisabled: openBusy || nativeOpenUnavailable,
+    openNativeBusy: nativeOpen.opening,
+    onSave: () => { void download.save() },
+    saveDisabled: unavailable,
+    saveBusy: download.saving,
+    onOpenFolder: nativeOpen.openFolder,
+    openFolderDisabled: nativeOpen.opening || original.localRef === undefined,
+    statusMessage: download.notice && (!standalone || download.notice !== '保存成功') ? download.notice : undefined,
+    errorMessage: nativeOpen.error || undefined,
+    onNotify: (message: string, kind: 'success' | 'error') => showActionNotice({ message, kind }),
+  }
+  const lazyFallback = (
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: 10, padding: 24, color: arkmeTheme.tertiary, fontSize: 13 }}>
+      <span role="status">{tr('正在加载预览组件…')}</span>
+    </div>
+  )
+  return createPortal(<div style={{ position: 'fixed', inset: 0, zIndex: 11000, background: standalone ? arkmeTheme.menu : 'rgba(0,0,0,.72)', display: 'grid', placeItems: fillWindow ? 'stretch' : 'center', gridTemplateRows: fillWindow ? 'minmax(0, 1fr)' : undefined, gridTemplateColumns: fillWindow ? 'minmax(0, 1fr)' : undefined, padding: standalone && fillRichWindow ? 0 : 24 }} onMouseDown={event => { if (!standalone && event.target === event.currentTarget) onClose() }}>
     <div ref={panel} tabIndex={-1} role="dialog" aria-modal={standalone ? undefined : true} aria-label={tr("文件预览 {v0}", { v0: block.fileName })} style={{ outline: standalone ? 'none' : undefined, position: 'relative', width: showContent ? 'min(860px, 90vw)' : 'min(420px, 90vw)', maxHeight: '80vh', borderRadius: 16, padding: showContent ? '56px 20px 20px' : '48px 40px 32px', color: arkmeTheme.text, background: arkmeTheme.menu, ...textWindowPanelStyle }} onKeyDown={event => {
       if (event.key === 'Escape') {
         const target = event.target as HTMLInputElement | null
@@ -691,14 +812,15 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
         else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
       }
     }}>
-      {!standalone && !showSpreadsheetViewer && <button type="button" aria-label={tr("关闭文件预览")} onClick={onClose} style={{ position: 'absolute', right: 12, top: 12, width: 32, height: 32, padding: 0, display: 'grid', placeItems: 'center', border: 0, borderRadius: 8, background: 'transparent', color: 'var(--dsw-alias-label-secondary, #646b76)', cursor: 'pointer' }}><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="m6 6 12 12M18 6 6 18" /></svg></button>}
+      {!standalone && !showFullChromeViewer && <button type="button" aria-label={tr("关闭文件预览")} onClick={onClose} style={{ position: 'absolute', right: 12, top: 12, width: 32, height: 32, padding: 0, display: 'grid', placeItems: 'center', border: 0, borderRadius: 8, background: 'transparent', color: 'var(--dsw-alias-label-secondary, #646b76)', cursor: 'pointer' }}><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="m6 6 12 12M18 6 6 18" /></svg></button>}
       {!showContent ? <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 16 }}>
         <ArkmeFileIcon fileName={block.fileName} mimeType={block.mimeType} size={64} />
         <div style={{ fontSize: 16, overflowWrap: 'anywhere' }}>{block.fileName}</div>
         <div style={{ fontSize: 14, color: 'var(--dsw-alias-label-tertiary, #9097a1)' }}>{tr("文件大小：")}{arkmeFileSize(block.size)}</div>
         {spreadsheetKind === 'legacy-xls' && <p role="status" style={{ margin: 0, fontSize: 13, color: 'var(--dsw-alias-label-tertiary, #9097a1)' }}>{tr('旧版 .xls 格式暂不支持客户端内嵌预览，请点击「打开」使用本机应用查看或「另存为」')}</p>}
         {(spreadsheetKind === 'xlsx' || spreadsheetKind === 'csv') && block.size > SPREADSHEET_MAX_INPUT_BYTES && <p role="status" style={{ margin: 0, fontSize: 13, color: 'var(--dsw-alias-label-tertiary, #9097a1)' }}>{tr('表格超过 30 MB 安全预览上限，请点击「打开」使用本机应用查看或「另存为」')}</p>}
-        {inlineSpreadsheet && !autoDownloadSpreadsheet && original.localRef === undefined && original.reception.state !== 'receiving' && <p role="status" style={{ margin: 0, fontSize: 13, color: 'var(--dsw-alias-label-tertiary, #9097a1)' }}>{tr('表格体积较大，点击「打开」开始下载并预览')}</p>}
+        {richUnsupportedNotice !== undefined && <p role="status" style={{ margin: 0, fontSize: 13, color: 'var(--dsw-alias-label-tertiary, #9097a1)' }}>{tr(richUnsupportedNotice)}</p>}
+        {((inlineSpreadsheet && !autoDownloadSpreadsheet) || (inlineRich && !autoDownloadRich)) && original.localRef === undefined && original.reception.state !== 'receiving' && <p role="status" style={{ margin: 0, fontSize: 13, color: 'var(--dsw-alias-label-tertiary, #9097a1)' }}>{inlineSpreadsheet ? tr('表格体积较大，点击「打开」开始下载并预览') : tr('文件体积较大，点击「打开」开始下载并预览')}</p>}
         {original.reception.state === 'receiving' && original.localRef === undefined
           ? <FileReceptionProgress reception={original.reception} fileName={block.fileName} noun={receptionNoun} />
           : !filePanel && <button type="button" onClick={systemFile ? nativeOpen.open : preview} disabled={nativeOpen.opening || openUnavailable} style={{ ...primaryActionStyle, cursor: nativeOpen.opening ? 'progress' : 'pointer' }}>
@@ -711,27 +833,12 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
       </div>
         : visualKind === 'image' ? <img ref={previewImage} src={url} alt={block.fileName} style={mediaStyle} />
           : visualKind === 'video' ? <video src={url} controls style={mediaStyle} />
-            : block.mimeType.trim().toLowerCase().startsWith('audio/') && arkmeCanInlineLocalFile(block.mimeType, block.fileName) ? <audio src={url} controls />
+            : inlineAudio ? <audio src={url} controls />
               : inlineSpreadsheet ? (
                 spreadsheet !== undefined
                   ? <ArkmeSpreadsheetViewer
                       workbook={spreadsheet}
-                      fileName={block.fileName}
-                      mimeType={block.mimeType}
-                      sizeLabel={arkmeFileSize(block.size)}
-                      standalone={standalone}
-                      onClose={onClose}
-                      onOpenNative={nativeOpen.open}
-                      openNativeDisabled={openBusy || nativeOpenUnavailable}
-                      openNativeBusy={nativeOpen.opening}
-                      onSave={() => { void download.save() }}
-                      saveDisabled={unavailable}
-                      saveBusy={download.saving}
-                      onOpenFolder={nativeOpen.openFolder}
-                      openFolderDisabled={original.localRef === undefined}
-                      statusMessage={download.notice && (!standalone || download.notice !== '保存成功') ? download.notice : undefined}
-                      errorMessage={nativeOpen.error || undefined}
-                      onNotify={(message, kind) => showActionNotice({ message, kind })}
+                      {...richShellProps}
                     />
                   : spreadsheetError !== ''
                     ? <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 14, padding: '16px 0' }}>
@@ -749,9 +856,38 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
                         <p role="status" style={{ margin: 0, fontSize: 13, color: arkmeTheme.tertiary }}>{tr('正在加载并解析表格…')}</p>
                       </div>
               )
-                : textFile ? <div style={{ maxHeight: fillTextWindow ? undefined : contentMaxHeight, flex: fillTextWindow ? '1 1 0' : undefined, minHeight: fillTextWindow ? 0 : undefined, overflow: 'auto', overflowWrap: 'anywhere' }}>{text === undefined ? !error && <p role="status">{tr("正在加载文件...")}</p> : /\.(md|markdown)$/i.test(block.fileName) ? <MarkdownText text={text} {...markdownLabelProps} /> : <pre style={{ whiteSpace: 'pre-wrap' }}>{text}</pre>}</div>
-                  : null}
-      {filePanel && !showSpreadsheetViewer && <div style={{ marginTop: 16, flexShrink: fillTextWindow ? 0 : undefined }}>
+                : inlineRich ? (
+                  richPreview !== undefined
+                    ? richPreview.kind === 'svg'
+                      ? <SafeSvgPreview bytes={richPreview.bytes} alt={block.fileName} style={mediaStyle} />
+                      : <Suspense fallback={lazyFallback}>
+                          {richPreview.kind === 'pdf'
+                            ? <LazyArkmePdfViewer {...richShellProps} bytes={richPreview.bytes} />
+                            : richPreview.kind === 'text-code'
+                              ? <LazyArkmeCodeTextViewer {...richShellProps} document={richPreview.document} />
+                              : richPreview.kind === 'docx' || richPreview.kind === 'pptx'
+                                ? <LazyArkmeDocxPptxViewer {...richShellProps} document={richPreview.document} />
+                                : <LazyArkmeZipViewer {...richShellProps} archive={richPreview.archive} />}
+                        </Suspense>
+                    : richError !== ''
+                      ? <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 14, padding: '16px 0' }}>
+                          <ArkmeFileIcon fileName={block.fileName} mimeType={block.mimeType} size={56} />
+                          <div style={{ fontSize: 15, fontWeight: 600, overflowWrap: 'anywhere' }}>{block.fileName}</div>
+                          <p role="alert" style={{ margin: 0, fontSize: 13 }}>{richError}</p>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 8 }}>
+                            <button type="button" onClick={preview} style={filePanelActionStyle}>{tr('重试预览')}</button>
+                            {!nativeOpenUnavailable && <button type="button" onClick={nativeOpen.open} disabled={nativeOpen.opening} style={primaryActionStyle}>{nativeOpen.opening ? tr('正在打开…') : tr('本机打开')}</button>}
+                          </div>
+                        </div>
+                      : <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 12, padding: '24px 0' }}>
+                          <ArkmeFileIcon fileName={block.fileName} mimeType={block.mimeType} size={48} />
+                          <div style={{ fontSize: 15, fontWeight: 600, overflowWrap: 'anywhere' }}>{block.fileName}</div>
+                          <p role="status" style={{ margin: 0, fontSize: 13, color: arkmeTheme.tertiary }}>{tr('正在加载并解析文件…')}</p>
+                        </div>
+                )
+                  : markdownFile ? <div style={{ maxHeight: fillTextWindow ? undefined : contentMaxHeight, flex: fillTextWindow ? '1 1 0' : undefined, minHeight: fillTextWindow ? 0 : undefined, overflow: 'auto', overflowWrap: 'anywhere' }}>{text === undefined ? !error && <p role="status">{tr("正在加载文件...")}</p> : <MarkdownText text={text} {...markdownLabelProps} />}</div>
+                    : null}
+      {filePanel && !showFullChromeViewer && <div style={{ marginTop: 16, flexShrink: fillTextWindow ? 0 : undefined }}>
         <div role="group" aria-label={tr("文件操作")} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, ...(fillTextWindow ? { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', maxWidth: 488, marginInline: 'auto' } : {}) }}>
           {!showContent && <button type="button" aria-label={tr("打开文件")} disabled={openBusy || openUnavailable} onClick={systemFile ? nativeOpen.open : preview}
             style={{ ...filePanelActionStyle, opacity: openBusy || openUnavailable ? .5 : 1, cursor: openBusy ? 'progress' : openUnavailable ? 'default' : 'pointer' }}>{tr("打开")}</button>}
@@ -767,8 +903,8 @@ export function ArkmeFileViewer({ block, onClose, blocks = [block], onSelect, op
         {download.notice && (!standalone || download.notice !== '保存成功') && <p role="status">{download.notice}</p>}
       </div>}
       {error && <div><p role="alert">{error}</p><button type="button" onClick={preview} style={filePanelActionStyle}>{tr("重试预览")}</button></div>}
-      <ArkmeFileActionToast notice={actionNotice} style={{ position: 'absolute', left: 74, right: 74, bottom: showSpreadsheetViewer ? 48 : -8 }} />
-      {(!showSpreadsheetViewer || blocks.length > 1) && <div style={{ position: fillWindow ? 'static' : standalone ? 'fixed' : 'absolute', flexShrink: fillWindow ? 0 : undefined, left: 0, right: 0, bottom: standalone ? 0 : -56, color: standalone ? arkmeTheme.text : 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <ArkmeFileActionToast notice={actionNotice} style={{ position: 'absolute', left: 74, right: 74, bottom: showFullChromeViewer ? 48 : -8 }} />
+      {(!showFullChromeViewer || blocks.length > 1) && <div style={{ position: fillWindow ? 'static' : standalone ? 'fixed' : 'absolute', flexShrink: fillWindow ? 0 : undefined, left: 0, right: 0, bottom: standalone ? 0 : -56, color: standalone ? arkmeTheme.text : 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
         {(!standalone || blocks.length > 1) && <><ArkmeFileActionNavButton label={tr("上一个文件")} direction="left" disabled={previousDisabled} onClick={() => { if (!previousDisabled) { if (navigation) navigation.previous?.(); else onSelect?.(blocks[index - 1]!) } }} />
         {standalone ? <span style={{ padding: "0 16px" }}>{index + 1} / {blocks.length}</span> : <span aria-hidden style={fileActionWideGapStyle} />}
         <ArkmeFileActionNavButton label={tr("下一个文件")} direction="right" disabled={nextDisabled} onClick={() => { if (!nextDisabled) { if (navigation) navigation.next?.(); else onSelect?.(blocks[index + 1]!) } }} /></>}
