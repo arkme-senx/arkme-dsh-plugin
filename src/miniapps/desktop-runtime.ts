@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：桌面端单一真相源布局适配器、mp.device.getInfo/getLayout/layout.changed 与宽屏注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：手机端主对话智能调度桌面端 Arko 与 arkme_miniapp_pull 契约)
 // PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面预览实时体验体检探针与深浅色主题切换)
@@ -43,6 +44,8 @@ export type {
 import {
   ARKME_MINIAPP_FORMAT,
   ARKME_MINIAPP_LIMITS,
+  classifyMiniAppViewportSizeClass,
+  MINIAPP_VIEWPORT_BREAKPOINTS,
   type MiniAppDisplayDeclaration,
   type MiniAppManifestV0,
   type MiniAppNotificationRecord,
@@ -800,7 +803,14 @@ function defaultDesktopTimeZone(): string {
   return 'Asia/Shanghai'
 }
 
-function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<string, string>): string {
+export function buildDesktopBridgeScript(
+  sessionId: string,
+  launchParams?: Record<string, string>,
+  display?: MiniAppDisplayDeclaration,
+): string {
+  const layoutMode = display?.layout === 'responsive' ? 'responsive' : 'compact'
+  const isImmersive = display?.immersive === true
+  const initialThemeMode = display?.theme === 'dark' ? 'dark' : 'light'
   return `(function () {
   if (typeof window === 'undefined') return;
   if (window.__ARKME_DESKTOP_MP_INSTALLED__) return;
@@ -808,12 +818,143 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
 
   var SESSION_ID = ${JSON.stringify(sessionId)};
   var LAUNCH_PARAMS = Object.freeze(${JSON.stringify(launchParams ?? {})});
+  var DISPLAY_LAYOUT = ${JSON.stringify(layoutMode)};
+  var DISPLAY_IMMERSIVE = ${isImmersive ? 'true' : 'false'};
+  var currentThemeMode = ${JSON.stringify(initialThemeMode)};
+  var hostSizeMode = DISPLAY_LAYOUT === 'responsive' ? 'wide' : 'compact';
+  var layoutGen = 0;
+  var lastLayoutKey = '';
+  var layoutSyncFrame = 0;
+  var layoutSyncTimer = 0;
+  var layoutObserver = null;
   var MAX_STORAGE_BATCH_KEYS = 20;
   var MAX_STORAGE_BATCH_BYTES = 192 * 1024;
   var DEFAULT_TIMEOUT_MS = 15000;
   var AI_TIMEOUT_MS = 70000;
   var MODAL_TIMEOUT_MS = 120000;
   var MAX_RATE_LIMIT_RETRIES = 2;
+
+  var SIZE_CLASS_BREAKPOINTS = ${JSON.stringify(MINIAPP_VIEWPORT_BREAKPOINTS)};
+  function computeSizeClass(vw) {
+    if (vw >= SIZE_CLASS_BREAKPOINTS.expanded) return 'expanded';
+    if (vw >= SIZE_CLASS_BREAKPOINTS.medium) return 'medium';
+    return 'compact';
+  }
+
+  function readPointerFine() {
+    try {
+      return !!(window.matchMedia && window.matchMedia('(pointer: fine)').matches);
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function readHoverCapable() {
+    try {
+      return !!(window.matchMedia && window.matchMedia('(hover: hover)').matches);
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function readLayoutSnapshot() {
+    var docEl = typeof document !== 'undefined' && document ? document.documentElement : null;
+    var vw = Math.max(0, Math.round((docEl && docEl.clientWidth) || window.innerWidth || 0));
+    var vh = Math.max(0, Math.round((docEl && docEl.clientHeight) || window.innerHeight || 0));
+    var sizeClass = computeSizeClass(vw);
+    return {
+      viewport_width: vw,
+      viewport_height: vh,
+      safe_area: { top: 0, bottom: 0, left: 0, right: 0 },
+      capsule_rect: { x: 0, y: 0, width: 0, height: 0 },
+      orientation: vw > vh ? 'landscape' : 'portrait',
+      immersive: DISPLAY_IMMERSIVE,
+      size_class: sizeClass,
+      host_kind: 'desktop',
+      layout_mode: DISPLAY_LAYOUT,
+      size_mode: hostSizeMode
+    };
+  }
+
+  function readDeviceInfo() {
+    var layout = readLayoutSnapshot();
+    var nav = typeof navigator !== 'undefined' && navigator ? navigator : null;
+    var reduced = false;
+    try { reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (_) {}
+    var tz = 'UTC';
+    try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) {}
+    return {
+      platform: 'desktop-preview',
+      host_kind: 'desktop',
+      os_version: String((nav && nav.platform) || 'desktop'),
+      screen_width: layout.viewport_width,
+      screen_height: layout.viewport_height,
+      dpr: Number(window.devicePixelRatio || 1),
+      language: String((nav && nav.language) || 'zh-CN'),
+      timezone: tz,
+      online: nav && typeof nav.onLine === 'boolean' ? nav.onLine : true,
+      dark_mode: currentThemeMode === 'dark',
+      reduced_motion: reduced,
+      pointer: readPointerFine() ? 'fine' : 'coarse',
+      hover: readHoverCapable(),
+      size_class: layout.size_class
+    };
+  }
+
+  function applyLayoutToDocument(snap) {
+    try {
+      var docEl = typeof document !== 'undefined' && document ? document.documentElement : null;
+      if (!docEl) return;
+      docEl.setAttribute('data-arkme-host', 'desktop');
+      docEl.setAttribute('data-arkme-layout-mode', snap.layout_mode);
+      docEl.setAttribute('data-arkme-size-class', snap.size_class);
+      docEl.setAttribute('data-arkme-size-mode', snap.size_mode);
+      if (docEl.style) {
+        if (snap.viewport_width > 0) docEl.style.setProperty('--arkme-viewport-width', snap.viewport_width + 'px');
+        if (snap.viewport_height > 0) docEl.style.setProperty('--arkme-viewport-height', snap.viewport_height + 'px');
+      }
+    } catch (_) {}
+  }
+
+  function syncLayoutSnapshot(emitEvent) {
+    var snap = readLayoutSnapshot();
+    applyLayoutToDocument(snap);
+    var key = snap.viewport_width + 'x' + snap.viewport_height + '|' + snap.size_class + '|' + snap.size_mode + '|' + snap.orientation;
+    if (key === lastLayoutKey) return snap;
+    var hadPrev = lastLayoutKey !== '';
+    lastLayoutKey = key;
+    layoutGen += 1;
+    notifyParent({
+      __arkme_miniapp_layout_metrics__: true,
+      sessionId: SESSION_ID,
+      instanceId: epoch,
+      viewportWidth: snap.viewport_width,
+      viewportHeight: snap.viewport_height,
+      sizeClass: snap.size_class,
+      sizeMode: snap.size_mode,
+      layoutGen: layoutGen
+    });
+    if (emitEvent && hadPrev) {
+      dispatch({ v: 1, type: 'event', source: 'host', target: 'web', event: 'layout.changed', payload: snap });
+    }
+    return snap;
+  }
+
+  function scheduleLayoutSync(emitEvent) {
+    if (typeof window.requestAnimationFrame === 'function') {
+      if (layoutSyncFrame) return;
+      layoutSyncFrame = window.requestAnimationFrame(function () {
+        layoutSyncFrame = 0;
+        syncLayoutSnapshot(emitEvent !== false);
+      });
+      return;
+    }
+    if (layoutSyncTimer) return;
+    layoutSyncTimer = setTimeout(function () {
+      layoutSyncTimer = 0;
+      syncLayoutSnapshot(emitEvent !== false);
+    }, 16);
+  }
 
   var pending = new Map();
   var listeners = new Map();
@@ -991,8 +1132,16 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
       if (data.reply) dispatch(data.reply);
       return;
     }
+    if (data.__arkme_miniapp_host_meta__ === true) {
+      if (data.sizeMode === 'compact' || data.sizeMode === 'wide' || data.sizeMode === 'maximized') {
+        hostSizeMode = data.sizeMode;
+        scheduleLayoutSync(true);
+      }
+      return;
+    }
     if (data.__arkme_miniapp_audit_cmd__ === 'set_theme') {
       var mode = data.themeMode === 'dark' ? 'dark' : 'light';
+      currentThemeMode = mode;
       var tokens = mode === 'dark' ? ${JSON.stringify(MINIAPP_AUDIT_DARK_THEME)} : ${JSON.stringify(MINIAPP_AUDIT_LIGHT_THEME)};
       try {
         var rootStyle = document.documentElement && document.documentElement.style;
@@ -1158,13 +1307,37 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
     if (envelope && envelope.type === 'request' && (
       method === 'mp.ui.toast' ||
       method === 'mp.ui.setTitle' ||
+      method === 'mp.ui.setOrientation' ||
       method === 'mp.ui.close' ||
       method === 'mp.ui.shareMiniApp' ||
       method === 'mp.ui.saveImage' ||
       method === 'mp.device.haptic' ||
+      method === 'mp.device.getInfo' ||
+      method === 'mp.device.getLayout' ||
       method === 'mp.audio.playSfx'
     )) {
       var params = envelope.params || {};
+      if (method === 'mp.ui.setOrientation') {
+        var rawOrient = typeof params.orientation === 'string' ? params.orientation.trim().toLowerCase() : '';
+        if (rawOrient !== 'portrait' && rawOrient !== 'landscape' && rawOrient !== 'auto') {
+          Promise.resolve().then(function () {
+            dispatch({
+              v: 1, type: 'response', id: envelope.id, source: 'host', target: 'web', method: method,
+              result: { ok: false, data: null, error: { code: 'invalid_request', message: 'orientation 仅支持 portrait、landscape 或 auto' }, meta: {} }
+            });
+          });
+          return;
+        }
+        notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: method, params: { orientation: rawOrient } });
+        notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: true, durationMs: Date.now() - startedAt });
+        Promise.resolve().then(function () {
+          dispatch({
+            v: 1, type: 'response', id: envelope.id, source: 'host', target: 'web', method: method,
+            result: { ok: true, data: { orientation: rawOrient, applied: true }, error: null, meta: {} }
+          });
+        });
+        return;
+      }
       if (method.indexOf('mp.ui.') === 0) {
         notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: method, params: params });
       }
@@ -1173,6 +1346,8 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
         : method === 'mp.ui.close' ? { closed: true }
         : method === 'mp.ui.saveImage' ? { saved: true }
         : method === 'mp.device.haptic' ? { ok: true, supported: false }
+        : method === 'mp.device.getInfo' ? readDeviceInfo()
+        : method === 'mp.device.getLayout' ? syncLayoutSnapshot(false)
         : method === 'mp.audio.playSfx' ? { ok: true, supported: false }
         : { shared: true };
       notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: true, durationMs: Date.now() - startedAt });
@@ -1360,13 +1535,16 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
         stopPullRefresh: function () { return call('mp.ui.stopPullRefresh', {}); },
         toast: function (p) { return call('mp.ui.toast', typeof p === 'string' ? { message: p } : (p || {})); },
         setTitle: function (p) { return call('mp.ui.setTitle', typeof p === 'string' ? { title: p } : (p || {})); },
+        setOrientation: function (p) { return call('mp.ui.setOrientation', typeof p === 'string' ? { orientation: p } : (p || {})); },
         getTheme: function () { return call('mp.ui.getTheme', {}); },
         shareMiniApp: function () { return call('mp.ui.shareMiniApp', {}); },
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
       },
       device: {
-        haptic: function (p) { return call('mp.device.haptic', typeof p === 'string' ? { style: p } : (p || {})); }
+        haptic: function (p) { return call('mp.device.haptic', typeof p === 'string' ? { style: p } : (p || {})); },
+        getInfo: function () { return call('mp.device.getInfo', {}); },
+        getLayout: function () { return call('mp.device.getLayout', {}); }
       },
       audio: {
         playSfx: function (p) { return call('mp.audio.playSfx', typeof p === 'string' ? { preset: p } : (p || {})); }
@@ -1568,18 +1746,67 @@ function buildDesktopBridgeScript(sessionId: string, launchParams?: Record<strin
       }
     };
   }
+
+  // Initialize single-source-of-truth viewport/layout adapter after window.mp is installed.
+  syncLayoutSnapshot(false);
+  var onResize = function () { scheduleLayoutSync(true); };
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', onResize);
+  }
+  if (typeof ResizeObserver === 'function' && typeof document !== 'undefined' && document && document.documentElement) {
+    try {
+      layoutObserver = new ResizeObserver(function () { scheduleLayoutSync(true); });
+      layoutObserver.observe(document.documentElement);
+    } catch (_) {
+      layoutObserver = null;
+    }
+  }
+  if (typeof document !== 'undefined' && document && document.readyState === 'loading' && typeof document.addEventListener === 'function') {
+    document.addEventListener('DOMContentLoaded', function () { scheduleLayoutSync(false); }, { once: true });
+  }
+  function cleanupLayoutAdapter() {
+    if (typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', onResize);
+    }
+    if (layoutSyncFrame && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(layoutSyncFrame);
+      layoutSyncFrame = 0;
+    }
+    if (layoutSyncTimer) {
+      clearTimeout(layoutSyncTimer);
+      layoutSyncTimer = 0;
+    }
+    if (layoutObserver) {
+      try { layoutObserver.disconnect(); } catch (_) {}
+      layoutObserver = null;
+    }
+  }
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', cleanupLayoutAdapter);
+    window.addEventListener('unload', cleanupLayoutAdapter);
+  }
 })();`
 }
 
-function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration, themeMode: 'light' | 'dark' = 'light'): string {
+export function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration, themeMode: 'light' | 'dark' = 'light'): string {
   const themeTokens = themeMode === 'dark' ? MINIAPP_AUDIT_DARK_THEME : MINIAPP_AUDIT_LIGHT_THEME
+  const layoutMode = display?.layout === 'responsive' ? 'responsive' : 'compact'
   const themeStyle = `<style data-arkme-theme="v1">${buildThemeVariablesCss(themeTokens)}${buildDesktopAppShellBaselineCSS(display)}</style>`
   const bridgeTag = `<script src="./__arkme_desktop_mp_bridge__.js"></script>`
   const injection = `${themeStyle}${display?.ui_kit === 'arkme-v1' ? `<style data-arkme-ui="v1">${ARKME_UI_CSS}</style>` : ''}${bridgeTag}<script src="./__arkme_native_ui__.js"></script>`
-  if (/<head\b[^>]*>/i.test(html)) {
-    return html.replace(/<head\b[^>]*>/i, (match) => `${match}${injection}`)
+  let withAttrs = html
+  if (/<html\b[^>]*>/i.test(withAttrs)) {
+    withAttrs = withAttrs.replace(/<html\b([^>]*)>/i, (_match, attrs: string) => {
+      const additions: string[] = []
+      if (!/\bdata-arkme-host=/i.test(attrs)) additions.push('data-arkme-host="desktop"')
+      if (!/\bdata-arkme-layout-mode=/i.test(attrs)) additions.push(`data-arkme-layout-mode="${layoutMode}"`)
+      return additions.length > 0 ? `<html${attrs} ${additions.join(' ')}>` : `<html${attrs}>`
+    })
   }
-  return `${injection}${html}`
+  if (/<head\b[^>]*>/i.test(withAttrs)) {
+    return withAttrs.replace(/<head\b[^>]*>/i, (match) => `${match}${injection}`)
+  }
+  return `${injection}${withAttrs}`
 }
 
 const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set(['event:read', 'event:write', 'event:manage'])
@@ -3011,8 +3238,8 @@ export class ArkmeDesktopMiniAppRuntime {
       bridgeVersion: '1.0.0',
       capabilities: [
         'mp.ui.confirm', 'mp.ui.actionSheet', 'mp.ui.pickDate', 'mp.ui.pickTime', 'mp.ui.pickOption', 'mp.ui.setBackButton', 'mp.ui.stopPullRefresh',
-        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
-        'mp.device.haptic', 'mp.audio.playSfx',
+        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
+        'mp.device.haptic', 'mp.device.getInfo', 'mp.device.getLayout', 'mp.audio.playSfx',
         'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
         'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
@@ -3068,6 +3295,52 @@ export class ArkmeDesktopMiniAppRuntime {
     if (method === 'mp.ui.getTheme') return okReply(DEFAULT_THEME_TOKENS)
     if (method === 'mp.device.haptic' || method === 'mp.audio.playSfx') {
       return okReply({ ok: true, supported: false })
+    }
+    // Non-iframe / direct RPC fallback (live iframe sessions are answered locally by the injected bridge Layout Adapter).
+    if (method === 'mp.device.getInfo') {
+      const responsive = session.display?.layout === 'responsive'
+      const width = responsive ? 1120 : (session.display?.orientation === 'landscape' ? 844 : 390)
+      const height = responsive ? 800 : (session.display?.orientation === 'landscape' ? 430 : 760)
+      return okReply({
+        platform: 'desktop-preview',
+        host_kind: 'desktop',
+        os_version: process.platform,
+        screen_width: width,
+        screen_height: height,
+        dpr: 1,
+        language: 'zh-CN',
+        timezone: defaultDesktopTimeZone(),
+        online: true,
+        dark_mode: session.display?.theme === 'dark',
+        reduced_motion: false,
+        pointer: 'fine',
+        hover: true,
+        size_class: classifyMiniAppViewportSizeClass(width),
+      })
+    }
+    if (method === 'mp.device.getLayout') {
+      const responsive = session.display?.layout === 'responsive'
+      const width = responsive ? 1120 : (session.display?.orientation === 'landscape' ? 844 : 390)
+      const height = responsive ? 800 : (session.display?.orientation === 'landscape' ? 430 : 760)
+      return okReply({
+        viewport_width: width,
+        viewport_height: height,
+        safe_area: { top: 0, bottom: 0, left: 0, right: 0 },
+        capsule_rect: { x: 0, y: 0, width: 0, height: 0 },
+        orientation: width > height ? 'landscape' : 'portrait',
+        immersive: session.display?.immersive === true,
+        size_class: classifyMiniAppViewportSizeClass(width),
+        host_kind: 'desktop',
+        layout_mode: responsive ? 'responsive' : 'compact',
+        size_mode: responsive ? 'wide' : 'compact',
+      })
+    }
+    if (method === 'mp.ui.setOrientation') {
+      const rawOrient = typeof params.orientation === 'string' ? params.orientation.trim().toLowerCase() : ''
+      if (rawOrient !== 'portrait' && rawOrient !== 'landscape' && rawOrient !== 'auto') {
+        return errReply('invalid_request', 'orientation 仅支持 portrait、landscape 或 auto')
+      }
+      return okReply({ orientation: rawOrient, applied: true })
     }
     if (method.startsWith('mp.local.')) {
       const localRes = this.handleLocalStoreMethod(session, method, params)
@@ -3934,7 +4207,7 @@ export class ArkmeDesktopMiniAppRuntime {
       return
     }
     if (relAsset === '__arkme_desktop_mp_bridge__.js') {
-      const js = buildDesktopBridgeScript(sessionId, session.launchParams)
+      const js = buildDesktopBridgeScript(sessionId, session.launchParams, session.display)
       res.writeHead(200, {
         'Content-Type': 'application/javascript; charset=utf-8',
         'Access-Control-Allow-Origin': '*',

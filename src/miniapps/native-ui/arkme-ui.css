@@ -6,6 +6,7 @@
     --arkme-text-sm: .875rem; --arkme-text-body: 1rem; --arkme-text-title: 1.5rem;
     --arkme-danger: #c7353b; --arkme-success: #188452;
   }
+  :where(html, body) { margin: 0; height: 100%; background: var(--arkme-page, #f3f4f6); color: var(--arkme-primary-text, #202124); }
   :where(.arkme-page) { box-sizing: border-box; min-height: 100%; margin: 0; padding: 16px 16px calc(24px + var(--arkme-safe-bottom, env(safe-area-inset-bottom, 0px))); background: var(--arkme-page, #f3f4f6); color: var(--arkme-primary-text, #202124); font: -apple-system-body; overflow-wrap: anywhere; }
   :where(.arkme-page *, .arkme-page *::before, .arkme-page *::after) { box-sizing: border-box; }
   :where(.arkme-stack) { display: flex; flex-direction: column; gap: 16px; }
@@ -33,6 +34,26 @@
   :where(.arkme-error) { color: var(--arkme-danger); padding: 12px; border: 1px solid currentColor; border-radius: 10px; }
   :where(.arkme-skeleton) { min-height: 24px; border-radius: 8px; background: var(--arkme-border, #e2e4e8); opacity: .55; animation: arkme-pulse 1.5s ease-in-out infinite alternate; }
   :where(.arkme-page :focus-visible) { outline: 3px solid var(--arkme-accent, #356ae6); outline-offset: 3px; }
+  /* Responsive wide-screen opt-in primitives (iOS 15.5+ safe: Flexbox/Grid + @media only). */
+  :where(.arkme-container) { width: 100%; max-width: var(--arkme-container-max, 1120px); margin-inline: auto; }
+  :where(.arkme-prose) { width: 100%; max-width: var(--arkme-prose-max, 720px); margin-inline: auto; }
+  :where(.arkme-canvas) { width: 100%; max-width: none; }
+  :where(.arkme-grid) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--arkme-grid-min, 280px)), 1fr)); gap: var(--arkme-space-4, 16px); align-items: start; }
+  :where(.arkme-kpi-grid) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--arkme-kpi-min, 160px)), 1fr)); gap: var(--arkme-space-3, 12px); align-items: stretch; }
+  :where(.arkme-split, .arkme-split-equal) { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--arkme-space-4, 16px); align-items: start; }
+  :where(.arkme-grid > *, .arkme-kpi-grid > *, .arkme-split > *, .arkme-split-equal > *) { min-width: 0; }
+  :where(.arkme-toolbar) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--arkme-space-3, 12px); }
+  @media (min-width: 768px) {
+    :where(.arkme-split) { grid-template-columns: minmax(260px, var(--arkme-split-aside, 320px)) minmax(0, 1fr); gap: var(--arkme-space-6, 24px); }
+    :where(.arkme-split-equal) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--arkme-space-6, 24px); }
+    :where([data-arkme-layout-mode="responsive"] .arkme-page) { padding: 24px 32px calc(32px + var(--arkme-safe-bottom, env(safe-area-inset-bottom, 0px))); }
+    :where([data-arkme-layout-mode="responsive"] .arkme-bottom-bar, .arkme-container .arkme-bottom-bar) { justify-content: flex-end; }
+    :where([data-arkme-layout-mode="responsive"] .arkme-bottom-bar > .arkme-button, .arkme-container .arkme-bottom-bar > .arkme-button) { flex: 0 1 auto; min-width: 120px; }
+  }
+  @media (hover: hover) and (pointer: fine) {
+    :where(.arkme-button:not(:disabled):hover) { filter: brightness(0.95); }
+    :where(.arkme-button-secondary:not(:disabled):hover) { border-color: var(--arkme-accent, #356ae6); }
+  }
   @keyframes arkme-pulse { to { opacity: .25; } }
   @media (prefers-reduced-motion: reduce) { :where(.arkme-skeleton) { animation: none; } :where(.arkme-switch::after) { transition: none; } }
 }
