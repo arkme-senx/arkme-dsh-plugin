@@ -123,7 +123,7 @@ const safeVisualTypesByExtension: Readonly<Record<string, { mimeType: string; ki
 
 const safeImageMimeTypes = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'])
 const safeVideoMimeTypes = new Set(['video/mp4', 'video/x-m4v', 'video/quicktime', 'video/webm', 'video/ogg'])
-const safeAudioMimeTypes = new Set(['audio/mpeg', 'audio/mp4', 'audio/wav', 'audio/ogg'])
+const safeAudioMimeTypes = new Set(['audio/mpeg', 'audio/mp4', 'audio/x-m4a', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/flac', 'audio/x-flac', 'audio/aac', 'audio/opus'])
 
 function fileExtension(fileName: string): string | undefined {
   const match = /\.([A-Za-z0-9]+)$/u.exec(fileName.trim())
@@ -178,8 +178,12 @@ export function arkmeCanInlineLocalFile(mimeType: string, fileName = ''): boolea
   if (arkmeBrowserVisualKind(mimeType, fileName) !== undefined) return true
   const declared = mimeType.trim().toLowerCase()
   const extension = fileExtension(fileName)
+  const audioExtensions = ['mp3', 'm4a', 'wav', 'ogg', 'oga', 'flac', 'aac', 'opus']
+  if (extension !== undefined && audioExtensions.includes(extension)) {
+    return declared === '' || declared === 'application/octet-stream' || safeAudioMimeTypes.has(declared) || declared.startsWith('audio/')
+  }
   if (!safeAudioMimeTypes.has(declared)) return false
-  return extension === undefined || ['mp3', 'm4a', 'wav', 'ogg', 'oga'].includes(extension)
+  return extension === undefined || audioExtensions.includes(extension)
 }
 
 /** Picked audio keeps generic upload metadata; presentation still recognizes it as audio. */
