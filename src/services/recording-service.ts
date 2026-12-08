@@ -3153,6 +3153,8 @@ export class RecordingService {
     const items: import('../types.js').ArkmeRecordingOverviewItem[] = allItems.map((item, index) => {
       const partial = isPartialRetainedTranscript(item)
       const playable = item.playable && !partial
+      const isBackground = item.is_background === true
+      const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
       const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
       const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
       const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
@@ -3163,8 +3165,10 @@ export class RecordingService {
       const count = recordingTextCount(item.text)
       const preview = Array.from(item.text).slice(0, 80).join('')
       textCount += count
-      speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + count
-      if (playable && !seenSpeakerAnchors.has(speakerKeyValue)) {
+      if (!isBackground && recordingBelongsToViewer !== false) {
+        speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + count
+      }
+      if (playable && !isBackground && !seenSpeakerAnchors.has(speakerKeyValue)) {
         seenSpeakerAnchors.add(speakerKeyValue)
         speakerAnchors.push({ index, sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAt: item.start_at, endAt: item.end_at })
       }
@@ -3176,17 +3180,19 @@ export class RecordingService {
       }, playbackKey) : undefined
       cachedWorkbenchItems.push({
         ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
+        ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
         itemId, itemRef: '', transcriptSource: source, sessionKey: '', playable, ...activeTiming,
         startAtMillis: item.start_at, endAtMillis: item.end_at,
         speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
         speakerKey: speakerKeyValue, speakerLabel, canBindSpeaker: false,
-        isSelf: false, isBackground: false, text: item.text,
+        isSelf: false, isBackground, text: item.text,
         textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
       })
       return {
         itemId, itemRef: '', startAtMillis: item.start_at, endAtMillis: item.end_at,
         speakerKey: speakerKeyValue, speakerLabel, speakerColorIndex: Math.abs(item.speaker.number),
-        isBackground: false, recordingBelongsToViewer: true, playable, ...activeTiming,
+        ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
+        isBackground, playable, ...activeTiming,
         textCount: count, textPreview: preview,
       }
     })
@@ -3342,6 +3348,8 @@ export class RecordingService {
               projected = { ...this.workbenchItem(date, original, session.userId, itemKey, speakerKey, window), playable: true }
             } else {
               const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+              const isBackground = item.is_background === true
+              const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
               const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
               const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
               const textLength = Array.from(item.text).length
@@ -3352,6 +3360,7 @@ export class RecordingService {
               }, playbackKey) : undefined
               projected = {
                 ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
+                ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
                 itemId: playable
                   ? createHash('sha256').update(`${String(binding.viewerUserId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
                   : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
@@ -3359,7 +3368,7 @@ export class RecordingService {
                 startAtMillis: item.start_at, endAtMillis: item.end_at,
                 speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
                 speakerKey: createHmac('sha256', speakerKey).update(JSON.stringify([binding.viewerUserId, item.session_id, item.speaker.number])).digest('base64url'),
-                speakerLabel, canBindSpeaker: false, isSelf: false, isBackground: false, text: item.text,
+                speakerLabel, canBindSpeaker: false, isSelf: false, isBackground, text: item.text,
                 textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
               }
             }

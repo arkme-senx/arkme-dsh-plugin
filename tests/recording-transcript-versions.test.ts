@@ -348,6 +348,45 @@ describe('retained transcript Host projection', () => {
       playable: true,
     })
   })
+
+  it('preserves is_background and memory_owner_user_id in overview legacy fallback and seek fallback without polluting speakerTextCounts', async () => {
+    const overviewPath = '/api/v1/audio/transcripts/current/overview'
+    const selfRow = row('ov-self', '本人发言', {
+      session_id: recordingId, child_id: childId, asr_item_index: 0,
+      start_at: startAt, end_at: startAt + 1_000, playable: false, is_background: false, memory_owner_user_id: 42,
+    })
+    const bgRow = row('ov-bg', '外放播客', {
+      session_id: recordingId, child_id: childId, asr_item_index: 1,
+      start_at: startAt + 2_000, end_at: startAt + 3_000, playable: false, is_background: true, memory_owner_user_id: 42,
+    })
+    const otherRow = row('ov-other', '他人导入', {
+      session_id: '123456789012345678901238', child_id: '123456789012345678901239', asr_item_index: 0,
+      start_at: startAt + 4_000, end_at: startAt + 5_000, playable: false, is_background: false, memory_owner_user_id: 0,
+    })
+    const post = vi.fn(async (path: string) => {
+      if (path === overviewPath) throw new ArkmePluginError('arkme-http-error', 'not found', false, 502, { upstreamStatus: 404 })
+      if (path === currentPath) return { snapshot_id: snapshotId, items: [selfRow, bgRow, otherRow], next_cursor: '' }
+      throw new Error(`unexpected route ${path}`)
+    })
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {}, config: { environment: 'test', maxTextLength: 20_000 },
+      requireSession: async () => ({ userId: 42, accessToken: 'secret-access', refreshToken: 'secret-refresh' }),
+      authenticatedAudioPost: post, stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, { media: {} } as RecordingServiceDependencies)
+
+    const overview = await service.recordingDayOverview(date, '', '', undefined, { retainedSnapshot: true, window, source: 'system' })
+    expect(overview.items).toHaveLength(3)
+    expect(overview.items[0]).toMatchObject({ isBackground: false, recordingBelongsToViewer: true })
+    expect(overview.items[1]).toMatchObject({ isBackground: true, recordingBelongsToViewer: true })
+    expect(overview.items[2]).toMatchObject({ isBackground: false, recordingBelongsToViewer: false })
+    expect(overview.metrics?.textCount).toBe(12)
+    expect(Object.values(overview.metrics?.speakerTextCounts ?? {})).toEqual([4])
+
+    const seekPage = await service.recordingTranscriptSeek({ dateStamp: date, targetAtMillis: startAt + 2_500, window, source: 'system' })
+    expect(seekPage.items[0]).toMatchObject({ isBackground: false, recordingBelongsToViewer: true })
+    expect(seekPage.items[1]).toMatchObject({ isBackground: true, recordingBelongsToViewer: true })
+    expect(seekPage.items[2]).toMatchObject({ isBackground: false, recordingBelongsToViewer: false })
+  })
 })
 
 it('routes public SDK and the read-only DSH tool to the same Host owner', async () => {

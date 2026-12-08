@@ -156,6 +156,8 @@ export class RecordingTranscriptVersions {
         || !Number.isSafeInteger(item.end_at) || item.end_at <= item.start_at
         || !item.speaker || !Number.isSafeInteger(item.speaker.number) || typeof item.speaker.name !== 'string'
         || typeof item.playable !== 'boolean'
+        || (item.is_background !== undefined && typeof item.is_background !== 'boolean')
+        || (item.recording_belongs_to_viewer !== undefined && typeof item.recording_belongs_to_viewer !== 'boolean')
         || !Number.isSafeInteger(item.text_count) || item.text_count < 0
         || typeof item.text_preview !== 'string') invalidResponse()
       validateActiveRanges(item)
