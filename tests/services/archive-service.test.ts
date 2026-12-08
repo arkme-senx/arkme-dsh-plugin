@@ -4,7 +4,7 @@ import { ChatService } from '../../src/services/chat-service.js'
 import { RecordService } from '../../src/services/record-service.js'
 import { SourceService } from '../../src/services/source-service.js'
 import type { ProfileService } from '../../src/services/profile-service.js'
-import type { ServiceRuntime } from '../../src/services/service.js'
+import { ArkmePluginError, type ServiceRuntime } from '../../src/services/service.js'
 
 const normal = { entity_type: 1, entity_uid: 'child', owner_available: true, self_status: 1, effective_status: 1, revision: 0, display_archive_at: 0 }
 const inherited = { ...normal, effective_status: 2, display_archive_at: 100, inherited_from: { entity_type: 1, entity_uid: 'parent' }, inherited_from_summary: { title: '父主题', privacy_locked: false } }
@@ -108,7 +108,7 @@ describe('Single-record archive Host owner', () => {
     display_archive_at: archived ? 1700000000000 : 0,
   })
 
-  const recordMarker = (archived: boolean, revision: number, available = true) => ({
+  const recordMarker = (archived: boolean, revision: number, available = true, stateChanged = true) => ({
     entity_type: 2,
     entity_uid: 'rec-1',
     owner_available: available,
@@ -116,14 +116,18 @@ describe('Single-record archive Host owner', () => {
     effective_status: archived ? 2 : 1,
     revision,
     display_archive_at: archived ? 1700000000100 : 0,
+    state_changed: stateChanged,
   })
 
-  async function recordFixture() {
+  async function recordFixture(archiveRevision?: number) {
     const f = await fixture()
-    const verifyTopicRecordPolicy = vi.fn(async ({ topicUid }: { topicUid: string }) => ({ policyTopicUids: [topicUid] }))
     f.service.recordDeps = {
-      resolveTopicRecordTarget: vi.fn(async () => ({ viewerUserId: 42, topicUid: 'child', recordUid: 'rec-1' })),
-      verifyTopicRecordPolicy,
+      resolveTopicRecordTarget: vi.fn(async () => ({
+        viewerUserId: 42,
+        topicUid: 'child',
+        recordUid: 'rec-1',
+        ...(archiveRevision === undefined ? {} : { archiveRevision }),
+      })),
       hydrateArchivedTopicRecords: vi.fn(async ({ rawRecords, sourceRef, topicTitle }) => rawRecords.map(raw => ({
         itemUid: String(raw.record_uid),
         title: '',
@@ -135,15 +139,12 @@ describe('Single-record archive Host owner', () => {
         selfTopic: { topicHierarchyKey: 'child-key', sourceRef, title: topicTitle },
       }))),
     }
-    return { ...f, verifyTopicRecordPolicy }
+    return f
   }
 
-  it('re-checks topic/record policy and reads current revision before archiving record entity_type=2', async () => {
-    const f = await recordFixture()
-    f.post
-      .mockResolvedValueOnce({ items: [topicMarker('child', false)] })
-      .mockResolvedValueOnce({ items: [recordMarker(false, 3)] })
-      .mockResolvedValueOnce(recordMarker(true, 4))
+  it('archives record entity_type=2 in 1 RTT with server-side policy guards and hydrated revision', async () => {
+    const f = await recordFixture(3)
+    f.post.mockResolvedValueOnce(recordMarker(true, 4, true, true))
     const result = await f.service.archiveRecord(f.ref, 'msg-ref')
     expect(result).toEqual({
       alreadyArchived: false,
@@ -156,100 +157,94 @@ describe('Single-record archive Host owner', () => {
         displayArchiveAt: 1700000000100,
       },
     })
-    expect(f.verifyTopicRecordPolicy).toHaveBeenCalledWith(expect.objectContaining({
-      topicUid: 'child',
-      recordUid: 'rec-1',
-      action: 'archive',
-    }))
-    expect(f.post).toHaveBeenNthCalledWith(1, '/api/v1/archives/states/query', {
-      entities: [{ entity_type: 1, entity_uid: 'child' }],
-    }, expect.anything(), undefined, { bypassCache: true, cacheMs: 0, lane: 'interactive-read' })
-    expect(f.post).toHaveBeenNthCalledWith(2, '/api/v1/archives/states/query', {
-      entities: [{ entity_type: 2, entity_uid: 'rec-1' }],
-    }, expect.anything(), undefined, { bypassCache: true, cacheMs: 0, lane: 'interactive-read' })
-    expect(f.post).toHaveBeenNthCalledWith(3, '/api/v1/archives/set', {
+    expect(f.post).toHaveBeenCalledExactlyOnceWith('/api/v1/archives/set', {
       entity_type: 2,
       entity_uid: 'rec-1',
       self_status: 2,
       expected_revision: 3,
+      topic_uid: 'child',
+      reject_privacy_locked: true,
+      reject_archived_topic: true,
+      reject_dsh_agent_input: true,
     }, expect.anything(), undefined, { trackWriteOutcome: true })
     expect(f.directory).toHaveBeenCalledWith(42, 'send_to_self')
   })
 
-  it('rejects archiving inside an archived topic or archived child topic without issuing a write', async () => {
-    const f = await recordFixture()
-    f.post
-      .mockResolvedValueOnce({ items: [topicMarker('child', true)] })
-      .mockResolvedValueOnce({ items: [recordMarker(false, 1)] })
+  it('maps server-side archived-topic guard 40922 to record-archive-unavailable in 1 RTT', async () => {
+    const f = await recordFixture(0)
+    f.post.mockRejectedValueOnce(new ArkmePluginError('arkme-code-40922', 'ARCHIVE_TOPIC_ARCHIVED', false, 200))
     await expect(f.service.archiveRecord(f.ref, 'msg-ref')).rejects.toMatchObject({
       code: 'record-archive-unavailable',
       message: '已归档主题内的快记暂不能单独归档',
     })
-    expect(f.post).toHaveBeenCalledTimes(2)
-
-    const parentMerged = await recordFixture()
-    parentMerged.verifyTopicRecordPolicy.mockResolvedValueOnce({ policyTopicUids: ['parent', 'child-archived'] })
-    parentMerged.post
-      .mockResolvedValueOnce({ items: [topicMarker('child', false), topicMarker('parent', false), topicMarker('child-archived', true)] })
-      .mockResolvedValueOnce({ items: [recordMarker(false, 1)] })
-    await expect(parentMerged.service.archiveRecord(parentMerged.ref, 'msg-ref')).rejects.toMatchObject({
-      code: 'record-archive-unavailable',
-      message: '已归档主题内的快记暂不能单独归档',
-    })
-    expect(parentMerged.post).toHaveBeenCalledTimes(2)
+    expect(f.post).toHaveBeenCalledTimes(1)
   })
 
-  it('returns idempotently without writing when record is already archived', async () => {
-    const f = await recordFixture()
-    f.post
-      .mockResolvedValueOnce({ items: [topicMarker('child', false)] })
-      .mockResolvedValueOnce({ items: [recordMarker(true, 5)] })
+  it('returns alreadyArchived=true in 1 RTT when server reports idempotent state_changed=false', async () => {
+    const f = await recordFixture(0)
+    f.post.mockResolvedValueOnce(recordMarker(true, 5, true, false))
     const result = await f.service.archiveRecord(f.ref, 'msg-ref')
     expect(result.alreadyArchived).toBe(true)
     expect(result.state.archived).toBe(true)
-    expect(f.post).toHaveBeenCalledTimes(2)
+    expect(result.state.revision).toBe(5)
+    expect(f.post).toHaveBeenCalledTimes(1)
   })
 
-  it('rejects unavailable record without issuing a write', async () => {
-    const f = await recordFixture()
-    f.post
-      .mockResolvedValueOnce({ items: [topicMarker('child', false)] })
-      .mockResolvedValueOnce({ items: [recordMarker(false, 0, false)] })
+  it('maps unavailable server error 40001 to record-archive-unavailable in 1 RTT', async () => {
+    const f = await recordFixture(0)
+    f.post.mockRejectedValueOnce(new ArkmePluginError('arkme-code-40001', 'archive target unavailable', false, 200))
     await expect(f.service.archiveRecord(f.ref, 'msg-ref')).rejects.toMatchObject({
       code: 'record-archive-unavailable',
       message: '这条快记暂不能归档',
     })
-    expect(f.post).toHaveBeenCalledTimes(2)
+    expect(f.post).toHaveBeenCalledTimes(1)
   })
 
-  it('maps 40921 / ARCHIVE_REVISION_CONFLICT to record-archive-conflict without silent retry', async () => {
-    const f = await recordFixture()
+  it('self-heals once when timeline archiveRevision is stale (40921) and fails cleanly on repeated conflict', async () => {
+    const f = await recordFixture(0)
     f.post
-      .mockResolvedValueOnce({ items: [topicMarker('child', false)] })
+      .mockRejectedValueOnce(new ArkmePluginError('arkme-code-40921', 'ARCHIVE_REVISION_CONFLICT', false, 200))
+      .mockResolvedValueOnce({ items: [recordMarker(false, 2)] })
+      .mockResolvedValueOnce(recordMarker(true, 3, true, true))
+    const healed = await f.service.archiveRecord(f.ref, 'msg-ref')
+    expect(healed.alreadyArchived).toBe(false)
+    expect(healed.state.revision).toBe(3)
+    expect(f.post).toHaveBeenCalledTimes(3)
+    expect(f.post).toHaveBeenNthCalledWith(2, '/api/v1/archives/states/query', {
+      entities: [{ entity_type: 2, entity_uid: 'rec-1' }],
+    }, expect.anything(), undefined, { bypassCache: true, cacheMs: 0, lane: 'interactive-read' })
+    expect(f.post).toHaveBeenNthCalledWith(3, '/api/v1/archives/set', expect.objectContaining({
+      expected_revision: 2,
+      topic_uid: 'child',
+      reject_archived_topic: true,
+    }), expect.anything(), undefined, { trackWriteOutcome: true })
+
+    const repeatedConflict = await recordFixture(0)
+    repeatedConflict.post
+      .mockRejectedValueOnce(new ArkmePluginError('arkme-code-40921', 'ARCHIVE_REVISION_CONFLICT', false, 200))
       .mockResolvedValueOnce({ items: [recordMarker(false, 2)] })
       .mockRejectedValueOnce(new Error('ARCHIVE_REVISION_CONFLICT (40921)'))
-    await expect(f.service.archiveRecord(f.ref, 'msg-ref')).rejects.toMatchObject({
+    await expect(repeatedConflict.service.archiveRecord(repeatedConflict.ref, 'msg-ref')).rejects.toMatchObject({
       code: 'record-archive-conflict',
       message: '操作未确认，请刷新当前状态后重试',
     })
-    expect(f.post).toHaveBeenCalledTimes(3)
+    expect(repeatedConflict.post).toHaveBeenCalledTimes(3)
   })
 
-  it('unarchives record with captured revision without blocking on topic archive status', async () => {
+  it('unarchives record in 1 RTT with captured revision without blocking on topic archive status', async () => {
     const f = await recordFixture()
-    f.post.mockResolvedValueOnce(recordMarker(false, 5))
+    f.post.mockResolvedValueOnce(recordMarker(false, 5, true, true))
     const state = await f.service.unarchiveRecord(f.ref, 'msg-ref', 4)
     expect(state).toMatchObject({ entityType: 'record', recordUid: 'rec-1', archived: false, revision: 5 })
-    expect(f.verifyTopicRecordPolicy).toHaveBeenCalledWith(expect.objectContaining({
-      topicUid: 'child',
-      recordUid: 'rec-1',
-      action: 'unarchive',
-    }))
     expect(f.post).toHaveBeenCalledExactlyOnceWith('/api/v1/archives/set', {
       entity_type: 2,
       entity_uid: 'rec-1',
       self_status: 1,
       expected_revision: 4,
+      topic_uid: 'child',
+      reject_privacy_locked: true,
+      reject_archived_topic: false,
+      reject_dsh_agent_input: true,
     }, expect.anything(), undefined, { trackWriteOutcome: true })
     expect(f.directory).toHaveBeenCalledWith(42, 'send_to_self')
   })
@@ -402,7 +397,7 @@ describe('Single-record archive real Host auth, live policy, and privacy hydrati
     expect(f.post).not.toHaveBeenCalled()
   })
 
-  it('blocks live privacy-locked topic, privacy-locked record, DSH topic, and private child topic on write replay', async () => {
+  it('maps server-side privacy, DSH, and topic-archived policy rejections in 1 RTT and seals archive_revision into action refs', async () => {
     const f = await realHostFixture()
     const session = await f.runtime.requireSession()
     const hydrated = await f.chat.hydrateArchivedTopicRecords({
@@ -410,51 +405,40 @@ describe('Single-record archive real Host auth, live policy, and privacy hydrati
       sourceRef: f.ref,
       topicUid: 'child',
       topicTitle: 'Child',
-      rawRecords: [{ record_uid: 'rec-real', owner_user_id: 42, text_content: '正文', send_at: 1700000000000, status: 1, content_access_state: 1 }],
+      rawRecords: [{ record_uid: 'rec-real', owner_user_id: 42, text_content: '正文', send_at: 1700000000000, status: 1, content_access_state: 1, archive_revision: 6 }],
     })
     const actionRef = hydrated[0]!.messageActionRef!
+    const target = await f.chat.resolveTopicRecordArchiveTarget(f.ref, actionRef)
+    expect(target).toEqual({ viewerUserId: 42, topicUid: 'child', recordUid: 'rec-real', archiveRevision: 6 })
 
-    // 1) Viewing topic became privacy-locked
-    f.post.mockImplementation(async (path: string) => {
-      if (path === '/api/v1/topics/display/metadata') return { topic_core: { topic_uid: 'child', kind: 1, privacy_state: 2, show_in_home: true } }
-      if (path === '/api/v1/records/detail') return { record_core: { record_uid: 'rec-real', owner_user_id: 42, status: 1, content_access_state: 1 } }
-      throw new Error(`unexpected ${path}`)
-    })
+    // 1) Viewing or primary topic became privacy-locked (40321)
+    f.post.mockRejectedValue(new ArkmePluginError('arkme-code-40321', 'ARCHIVE_TOPIC_PRIVACY_LOCKED', false, 200))
     await expect(f.service.archiveRecord(f.ref, actionRef)).rejects.toMatchObject({ code: 'topic-privacy-locked' })
     await expect(f.service.unarchiveRecord(f.ref, actionRef, 1)).rejects.toMatchObject({ code: 'topic-privacy-locked' })
+    expect(f.post).toHaveBeenCalledWith('/api/v1/archives/set', expect.objectContaining({
+      entity_uid: 'rec-real',
+      expected_revision: 6,
+      topic_uid: 'child',
+      reject_privacy_locked: true,
+      reject_archived_topic: true,
+      reject_dsh_agent_input: true,
+    }), expect.anything(), undefined, { trackWriteOutcome: true })
 
-    // 2) Record became privacy-locked
-    f.post.mockImplementation(async (path: string) => {
-      if (path === '/api/v1/topics/display/metadata') return { topic_core: { topic_uid: 'child', kind: 1, privacy_state: 1, show_in_home: true } }
-      if (path === '/api/v1/records/detail') return { record_core: { record_uid: 'rec-real', owner_user_id: 42, status: 1, content_access_state: 2 } }
-      throw new Error(`unexpected ${path}`)
-    })
+    // 2) Record became privacy-locked (40322)
+    f.post.mockRejectedValue(new ArkmePluginError('arkme-code-40322', 'ARCHIVE_RECORD_PRIVACY_LOCKED', false, 200))
     await expect(f.service.archiveRecord(f.ref, actionRef)).rejects.toMatchObject({ code: 'record-privacy-locked' })
     await expect(f.service.unarchiveRecord(f.ref, actionRef, 1)).rejects.toMatchObject({ code: 'record-privacy-locked' })
 
-    // 3) Viewing topic is DSH system topic (kind=3)
-    f.post.mockImplementation(async (path: string) => {
-      if (path === '/api/v1/topics/display/metadata') return { topic_core: { topic_uid: 'child', kind: 3, privacy_state: 1, show_in_home: false } }
-      if (path === '/api/v1/records/detail') return { record_core: { record_uid: 'rec-real', owner_user_id: 42, status: 1, content_access_state: 1 } }
-      throw new Error(`unexpected ${path}`)
-    })
+    // 3) Viewing or primary topic is non-personal / DSH system topic (40021)
+    f.post.mockRejectedValue(new ArkmePluginError('arkme-code-40021', 'ARCHIVE_TARGET_INVALID', false, 200))
     await expect(f.service.archiveRecord(f.ref, actionRef)).rejects.toMatchObject({ code: 'archive-target-invalid' })
 
-    // 4) Parent merged view: viewing parent topic is public, but record's primary child topic became privacy-locked
-    f.post.mockImplementation(async (path: string, body: Record<string, unknown>) => {
-      if (path === '/api/v1/topics/display/metadata') {
-        const uid = String(body.topic_uid)
-        return { topic_core: { topic_uid: uid, kind: 1, privacy_state: uid === 'secret-child' ? 2 : 1, show_in_home: true } }
-      }
-      if (path === '/api/v1/records/detail') {
-        return {
-          record_core: { record_uid: 'rec-real', owner_user_id: 42, status: 1, content_access_state: 1 },
-          topic_core: { topic_uid: 'secret-child', title: '私密子主题' },
-        }
-      }
-      throw new Error(`unexpected ${path}`)
+    // 4) Topic is archived (40922)
+    f.post.mockRejectedValue(new ArkmePluginError('arkme-code-40922', 'ARCHIVE_TOPIC_ARCHIVED', false, 200))
+    await expect(f.service.archiveRecord(f.ref, actionRef)).rejects.toMatchObject({
+      code: 'record-archive-unavailable',
+      message: '已归档主题内的快记暂不能单独归档',
     })
-    await expect(f.service.archiveRecord(f.ref, actionRef)).rejects.toMatchObject({ code: 'topic-privacy-locked' })
   })
 
   it('filters privacy-locked and DSH records during real archived record hydration', async () => {

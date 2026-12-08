@@ -2288,6 +2288,8 @@ export interface ArkmeTimelineItem {
   selfRole?: ArkmeSelfRoleSnapshot
   /** Original media refs were not fully projected, even when rich-media rendering is disabled. */
   attachmentSnapshotUnavailable?: boolean
+  /** Single-record archive CAS revision hydrated from topic timeline pages for 1-RTT archive writes. */
+  archiveRevision?: number
   /** Even an absent snapshot must not fall back to today's account avatar. */
   avatarSnapshot?: boolean
   /** A historical sender nickname exists; otherwise the display name is only a fallback. */

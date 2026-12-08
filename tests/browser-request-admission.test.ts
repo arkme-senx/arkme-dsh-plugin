@@ -46,3 +46,19 @@ it('holds a slot until the complete response is consumed and never retries a wri
   await expect(run('files.send', undefined, failed)).rejects.toThrow('unknown write outcome')
   expect(failed).toHaveBeenCalledOnce()
 })
+it('admits archive writes in the reserved write lane even while all 4 read/image slots are busy', async () => {
+  browser()
+  const releases: Array<() => void> = [], entered: string[] = []
+  const work = (label: string) => async () => { entered.push(label); await new Promise<void>(r => releases.push(r)); return label }
+  const reads = Array.from({ length: 4 }, (_, i) => run('source.timeline', undefined, work(`read-${i}`)))
+  await vi.waitFor(() => expect(entered).toHaveLength(4))
+  const archiveOp = run('archives.records.archive', undefined, async () => { entered.push('archive-record'); return 'ok' })
+  await expect(archiveOp).resolves.toBe('ok')
+  const unarchiveOp = run('archives.records.unarchive', undefined, async () => { entered.push('unarchive-record'); return 'ok' })
+  await expect(unarchiveOp).resolves.toBe('ok')
+  const topicArchiveOp = run('archives.set', undefined, async () => { entered.push('archive-topic'); return 'ok' })
+  await expect(topicArchiveOp).resolves.toBe('ok')
+  expect(entered).toEqual(['read-0', 'read-1', 'read-2', 'read-3', 'archive-record', 'unarchive-record', 'archive-topic'])
+  releases.forEach(r => r())
+  await Promise.all(reads)
+})

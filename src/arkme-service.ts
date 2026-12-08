@@ -2647,20 +2647,14 @@ recordingAnalysisV1: true,
   async archiveRecord(sourceRef: string, messageActionRef: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveResult> {
     const result = await this.archives.archiveRecord(sourceRef, messageActionRef, signal)
     if (!result.alreadyArchived) {
-      await Promise.all([
-        this.realtime.invalidateRecordProjection(),
-        this.realtime.invalidateTopicDirectoryProjection(),
-      ])
+      await this.realtime.invalidateRecordProjection({ recordUids: [result.state.recordUid] })
     }
     return result
   }
 
   async unarchiveRecord(sourceRef: string, messageActionRef: string, expectedRevision: number, signal?: AbortSignal): Promise<ArkmeRecordArchiveState> {
     const result = await this.archives.unarchiveRecord(sourceRef, messageActionRef, expectedRevision, signal)
-    await Promise.all([
-      this.realtime.invalidateRecordProjection(),
-      this.realtime.invalidateTopicDirectoryProjection(),
-    ])
+    await this.realtime.invalidateRecordProjection({ recordUids: [result.recordUid] })
     return result
   }
 
