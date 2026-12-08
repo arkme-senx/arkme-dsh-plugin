@@ -1,7 +1,19 @@
 import { ArkmeRequestCoordinator } from '../request-coordinator.js'
 
 const key = Symbol.for('arkme.browser-loopback-admission.v1')
-const criticalOperations = new Set(['files.send', 'files.send.tasks', 'source.send-text', 'source.send-rich', 'team.app.send', 'team.app.send.enqueue', 'team.app.send.retry-task', 'team.app.send.tasks'])
+const criticalOperations = new Set([
+  'archives.set',
+  'archives.records.archive',
+  'archives.records.unarchive',
+  'files.send',
+  'files.send.tasks',
+  'source.send-text',
+  'source.send-rich',
+  'team.app.send',
+  'team.app.send.enqueue',
+  'team.app.send.retry-task',
+  'team.app.send.tasks',
+])
 function limit(concurrency: number) {
   return { maxConcurrent: concurrency, maxQueued: 256, ratePerSecond: Number.MAX_SAFE_INTEGER, burst: Number.MAX_SAFE_INTEGER }
 }

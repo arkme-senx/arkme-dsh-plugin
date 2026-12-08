@@ -107,7 +107,7 @@ import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
 import { ensureDshProcessPathHydrated } from './login-shell-path.js'
 import { registerArkmeTools } from './tools/index.js'
 import type { ArkmeToolProfile } from './tools/index.js'
-import { ARKME_DEFAULT_SHARE_WEBSITE, type ArkmeEnvironment } from './types.js'
+import type { ArkmeEnvironment } from './types.js'
 import { createDshGatewayApi, type DshGatewayLike } from './dsh-remote/gateway-api.js'
 import { DshApiProxyAdapter, type DshPublicApiProxyLike } from './dsh-remote/api-proxy-adapter.js'
 import { DshRemoteCommandLedger } from './dsh-remote/command-ledger.js'
@@ -238,7 +238,7 @@ export const Config: Schema<Config> = Schema.object({
   richMediaSendEnabled: Schema.boolean().default(true),
   maxUploadBytes: Schema.number().min(1024).max(1024 * 1024 * 1024).default(100 * 1024 * 1024),
   openclawProfile: Schema.string().default('dev'),
-  shareWebsite: Schema.string().default(ARKME_DEFAULT_SHARE_WEBSITE),
+  shareWebsite: Schema.string().default(''),
   dshRemoteFeatureEnabled: Schema.boolean().default(false),
   dshRemoteRealtimeBaseUrl: Schema.string().default(''),
   dshRemoteSentryDsn: Schema.string().default(''),
@@ -1279,6 +1279,9 @@ export function resolveArkmeConfig(ctx: Context, config: Config): Config {
     openApiBaseUrl: (config.openApiBaseUrl.trim() === ''
       ? config.environment === 'prod' ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me'
       : config.openApiBaseUrl).replace(/\/+$/, ''),
+    shareWebsite: config.shareWebsite.trim() === ''
+      ? config.environment === 'prod' ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me'
+      : config.shareWebsite,
   }
   validateConfig(ctx, resolved)
   return resolved
@@ -1305,6 +1308,7 @@ function validateConfig(ctx: Context, config: Config): void {
       ...(config.memoryCoreBaseUrl ? [config.memoryCoreBaseUrl] : []),
       config.audioBaseUrl,
       config.openApiBaseUrl,
+      config.shareWebsite,
       ...(config.dshRemoteRealtimeBaseUrl.trim() !== '' ? [config.dshRemoteRealtimeBaseUrl] : []),
     ].filter(origin => new URL(origin).hostname.endsWith('.senguo.me'))
     if (testDefaults.length > 0) {

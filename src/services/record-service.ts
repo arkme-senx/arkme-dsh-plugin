@@ -2087,6 +2087,9 @@ export class RecordService {
       displayKind: numberValue(item.display_kind ?? core.display_kind),
       version: numberValue(item.version ?? core.version),
       recordVersion: numberValue(item.record_core === undefined ? item.version : core.version),
+      ...(numberValue(item.archive_revision ?? core.archive_revision) > 0
+        ? { archiveRevision: Math.trunc(numberValue(item.archive_revision ?? core.archive_revision)) }
+        : {}),
       ...(recordManualEditFact(raw) === undefined ? {} : { hasManualEdit: recordManualEditFact(raw) }),
       updateAtMillis: numberValue(item.update_at ?? core.update_at),
       recordDurationMillis: numberValue(item.record_duration_millis ?? core.record_duration_millis),

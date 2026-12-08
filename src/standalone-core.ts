@@ -24,6 +24,7 @@ import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factor
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
 import { createArkmeHostApi, MAX_HOST_API_REQUEST_BYTES } from './host-api.js'
+import { createStandaloneLocalFileOpener } from './standalone-local-file-opener.js'
 import { resolveHostPolicy } from './host-policy.js'
 import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
 import { ArkmeLocalDatabase } from './local-database.js'
@@ -110,6 +111,8 @@ export interface StandaloneCoreOptions {
   pendingSessionStore?: ArkmeSessionStore
   /** Optional directory overriding where standalone-shell assets and chunks are loaded from. */
   assetDirectory?: string
+  /** Optional custom desktop local file/folder opener (primarily for deterministic testing). */
+  openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
 }
 
 export interface StandaloneCoreHandle {
@@ -618,6 +621,7 @@ function createArkmeCoreRuntime(params: {
   fetchImpl: FetchLike
   sessionStore?: ArkmeSessionStore
   pendingSessionStore?: ArkmeSessionStore
+  openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -707,6 +711,9 @@ function createArkmeCoreRuntime(params: {
 
   const config = defaultCoreConfig(environment, stateDirectory, appVersion)
   const service = new ArkmeService(config, sessionStore, localDatabase, fetchImpl, pendingSessionStore)
+  if (!webMode) {
+    service.attachLocalFileOpener(params.openLocalPath ?? createStandaloneLocalFileOpener())
+  }
   serviceRef = service
 
   const teamService = new TeamService(
@@ -1651,6 +1658,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       ...(screenshotEditor ? { screenshotEditor } : {}),
       ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
       ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
+      ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
       fetchImpl,
     })
   }

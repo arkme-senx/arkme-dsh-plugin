@@ -1,9 +1,11 @@
+// PARITY_SPEC: docs/feature-parity/full-data-day-review-v2.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { parseReviewPromptSnapshot, type ReviewPromptSnapshot } from './calendar-day-review-prompts.js'
-/** Calendar review v1: separate from recording-only summaries. Durable owner contract. */
-export const DAY_REVIEW_SOURCES = ['chat', 'location', 'self', 'call', 'audio'] as const
+/** Calendar review v1/v2: separate from recording-only summaries. Durable owner contract. */
+export const DAY_REVIEW_LEGACY_SOURCES = ['chat', 'location', 'self', 'call', 'audio'] as const
+export const DAY_REVIEW_SOURCES = ['chat', 'location', 'self', 'call', 'audio', 'activity'] as const
 export type DayReviewSource = typeof DAY_REVIEW_SOURCES[number]
 export const DAY_REVIEW_LABELS: Record<DayReviewSource, string> = {
-  chat: '对话', location: '位置', self: '发给自己', call: '通话', audio: '录音转写',
+  chat: '对话', location: '位置', self: '发给自己', call: '通话', audio: '录音转写', activity: '操作足迹',
 }
 export interface DayReviewQuery { accountScope: string; bucketDate: string; timezone: string }
 export interface DayReviewEvidence { ref: string; kind: DayReviewSource; label: string }
@@ -16,15 +18,18 @@ export interface DayReviewCoverageDetails {
   historyStatus: 'complete' | 'partial' | 'unknown'; relationStatus: 'complete' | 'partial' | 'unknown'
   visibleCount: number; textCount: number; mediaCount: number; skippedCount: number
 }
-export interface DayReviewPoint { text: string; sourceRefs: string[]; details?: DayReviewDetails }
-export interface DayReviewEvent extends DayReviewPoint { title: string; startAtMillis: number | null; endAtMillis: number | null }
+export interface DayReviewPoint { text: string; sourceRefs: string[]; details?: DayReviewDetails; sectionTitle?: string }
+export interface DayReviewEvent extends DayReviewPoint {
+  title: string; startAtMillis: number | null; endAtMillis: number | null
+  parallelActions?: string[]; importance?: 'high' | 'medium' | 'low'; selfActive?: boolean; badges?: string[]
+}
 export interface DayReviewCoverage {
   kind: DayReviewSource; status: 'complete' | 'partial' | 'unavailable' | 'empty'; count: number; note: string; details?: DayReviewCoverageDetails
 }
 export interface DayReviewResult {
   id: string; snapshotId: string; generatedAtMillis: number; modelName: string; sourceKinds: DayReviewSource[]
   coverage: DayReviewCoverage[]; summary: DayReviewPoint[]; timeline: DayReviewEvent[]; sources: DayReviewEvidence[]
-  promptSnapshot?: ReviewPromptSnapshot
+  promptSnapshot?: ReviewPromptSnapshot; engineVersion?: string; summaryMarkdown?: string
 }
 export interface DayReviewJob {
   id: string; status: 'queued' | 'collecting' | 'organizing' | 'generating' | 'failed'; message: string; failureCode: string; resumable: boolean
@@ -32,6 +37,7 @@ export interface DayReviewJob {
 export interface DayReviewState {
   supported: boolean; job: DayReviewJob | null; result: DayReviewResult | null; freshness: 'changed' | 'unchanged' | 'unknown'; pendingRequestId?: string; resultError?: 'source_revoked' | 'source_changed'
   versions: Array<{ id: string; generatedAtMillis: number }>
+  availableSourceKinds?: DayReviewSource[]
 }
 export const emptyDayReviewState = (): DayReviewState => ({ supported: false, job: null, result: null, freshness: 'unknown', versions: [] })
 
@@ -41,7 +47,7 @@ export const reviewText = (v: unknown, max = 512): string => typeof v === 'strin
 const array = (v: unknown, max: number): unknown[] => Array.isArray(v) && v.length <= max ? v : invalid()
 const number = (v: unknown): number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : invalid()
 export function reviewKinds(v: unknown): DayReviewSource[] {
-  const values = array(v, 5)
+  const values = array(v, DAY_REVIEW_SOURCES.length)
   if (!values.length || new Set(values).size !== values.length || values.some(x => !DAY_REVIEW_SOURCES.includes(x as DayReviewSource))) invalid()
   return DAY_REVIEW_SOURCES.filter(x => values.includes(x))
 }
@@ -85,9 +91,10 @@ export function parseDayReviewResult(value: unknown, q: DayReviewQuery): DayRevi
   const point = (value: unknown): DayReviewPoint => {
     const p = reviewObject(value), sourceRefs = array(p.source_refs, 100).map(x => reviewText(x, 4096))
     if (!sourceRefs.length || new Set(sourceRefs).size !== sourceRefs.length || sourceRefs.some(x => !refs.has(x))) invalid()
-    return { text: reviewText(p.text, 10000), sourceRefs, ...(p.details === undefined ? {} : { details: parseDetails(p.details) }) }
+    const sectionTitle = typeof p.section_title === 'string' && p.section_title.trim() ? reviewText(p.section_title, 120) : undefined
+    return { text: reviewText(p.text, 10000), sourceRefs, ...(sectionTitle ? { sectionTitle } : {}), ...(p.details === undefined ? {} : { details: parseDetails(p.details) }) }
   }
-  const coverage = array(v.coverage, 5).map(x => {
+  const coverage = array(v.coverage, DAY_REVIEW_SOURCES.length).map(x => {
     const item = reviewObject(x), kind = item.kind as DayReviewSource, status = item.status as DayReviewCoverage['status']
     if (!sourceKinds.includes(kind) || !['complete', 'partial', 'unavailable', 'empty'].includes(status)) invalid()
     const count = number(item.count)
@@ -100,10 +107,24 @@ export function parseDayReviewResult(value: unknown, q: DayReviewQuery): DayRevi
     const event = reviewObject(x), startAtMillis = event.start_at === null ? null : number(event.start_at), endAtMillis = event.end_at === null ? null : number(event.end_at)
     if ((startAtMillis === null) !== (endAtMillis === null)) invalid()
     if (startAtMillis !== null && endAtMillis !== null && (endAtMillis < startAtMillis || dateAt(startAtMillis) !== q.bucketDate || dateAt(Math.max(startAtMillis, endAtMillis - 1)) !== q.bucketDate)) invalid()
-    return { ...point(event), title: reviewText(event.title, 200), startAtMillis, endAtMillis }
+    const parallelActions = Array.isArray(event.parallel_actions) ? array(event.parallel_actions, 20).map(s => reviewText(s, 500)) : undefined
+    const importance: 'high' | 'medium' | 'low' | undefined = event.importance === 'high' || event.importance === 'medium' || event.importance === 'low' ? event.importance : undefined
+    const selfActive = typeof event.self_active === 'boolean' ? event.self_active : undefined
+    const badges = Array.isArray(event.badges) ? array(event.badges, 16).map(s => reviewText(s, 64)) : undefined
+    return {
+      ...point(event), title: reviewText(event.title, 200), startAtMillis, endAtMillis,
+      ...(parallelActions?.length ? { parallelActions } : {}),
+      ...(importance ? { importance } : {}),
+      ...(selfActive !== undefined ? { selfActive } : {}),
+      ...(badges?.length ? { badges } : {}),
+    }
   }).sort((a, b) => (a.startAtMillis ?? Infinity) - (b.startAtMillis ?? Infinity))
+  const engineVersion = typeof v.engine_version === 'string' && v.engine_version.trim() ? reviewText(v.engine_version, 64) : undefined
+  const summaryMarkdown = typeof v.summary_markdown === 'string' && v.summary_markdown.trim() ? reviewText(v.summary_markdown, 32000) : undefined
   return { id: reviewText(v.id), snapshotId: reviewText(v.snapshot_id), generatedAtMillis: number(v.generated_at),
     modelName: reviewText(v.model_name, 200), sourceKinds, coverage, sources, summary: array(v.summary, 500).map(point), timeline,
+    ...(engineVersion ? { engineVersion } : {}),
+    ...(summaryMarkdown ? { summaryMarkdown } : {}),
     ...(v.prompt_snapshot === undefined ? {} : { promptSnapshot: parseReviewPromptSnapshot(v.prompt_snapshot) }) }
 }
 export function parseDayReviewState(value: unknown, q: DayReviewQuery): DayReviewState {

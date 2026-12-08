@@ -2834,4 +2834,13 @@ Apple 支付|Apple Pay
 当前账号暂不可用，请检查账号状态后重试|This account is currently unavailable. Please check your account status and try again.
 AI 额度读取失败，请点击刷新重试|Failed to load AI quota. Click Refresh to retry.
 充值入账|Top-up
+操作足迹|Activity footprint
+时间轴范围筛选|Timeline scope filter
+我的主线|My mainline
+全部动态|All activity
+同步并行动作|Parallel actions
+场景|Scene
+角色|Participants
+情绪|Mood
+当天没有属于你的主线事件，可切换到“全部动态”查看旁观记录|No personal mainline events for this day; switch to "All activity" to view bystander records
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

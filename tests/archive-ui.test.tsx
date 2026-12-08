@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ArkmeDataManagementSettings } from '../src/client/ArkmeDataManagementSettings.js'
-import { ArkmeArchiveManagementPanel } from '../src/client/ArkmeArchive.js'
+import { ArkmeArchiveManagementPanel, ArkmeArchiveStatus } from '../src/client/ArkmeArchive.js'
 import { ArkmeSourceBreadcrumb } from '../src/client/ArkmeSourceBreadcrumb.js'
 import type { ArkmeSourceItem } from '../src/types.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
@@ -350,4 +350,29 @@ it('does not mount a status read in a hidden topic picker trigger', async () => 
   await act(async () => { root.render(<ArkmeSourceBreadcrumb userId={42} selectedSource={directorySource}
     trigger="none" sources={[directorySource]} onSelect={vi.fn()} onSelectAggregate={vi.fn()} />) })
   expect(mock.call).not.toHaveBeenCalled()
+})
+
+it('optimistically hides a standalone archived topic on unarchive click and restores it on failure', async () => {
+  const standalone = { ...inherited, selfArchived: true, inheritedFrom: undefined, inheritedFromSummary: undefined }
+  let rejectSet: (reason: Error) => void = () => {}
+  mock.call.mockImplementation(async (operation: string) => {
+    if (operation === 'archives.list') return { items: [standalone], hasMore: false }
+    if (operation === 'archives.set') return await new Promise((_resolve, reject) => { rejectSet = reject })
+    return {}
+  })
+  await act(async () => { root.render(<ArkmeArchiveManagementPanel />) })
+  expect(host.textContent).toContain(standalone.source.displayName)
+  await click('取消归档')
+  expect(host.textContent).not.toContain(standalone.source.displayName)
+  await act(async () => { rejectSet(new Error('network')) })
+  expect(host.textContent).toContain(standalone.source.displayName)
+  expect(host.textContent).toContain('取消归档未完成，请稍后重试')
+})
+
+it('does not re-fetch topic archive state when single-record revision changes', async () => {
+  mock.call.mockResolvedValue([{ ...inherited, sourceRef: directorySource.sourceRef, effectiveArchived: false, selfArchived: false }])
+  await act(async () => { root.render(<ArkmeArchiveStatus source={directorySource} />) })
+  expect(mock.call).toHaveBeenCalledTimes(1)
+  await act(async () => { arkmeUi.recordChanged() })
+  expect(mock.call).toHaveBeenCalledTimes(1)
 })

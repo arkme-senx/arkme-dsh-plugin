@@ -338,13 +338,14 @@ describe('RecordingCacheStore SQLite durability, isolation and time-indexed seek
 })
 
 describe('RecordingService fast overview, unchanged check and instant seek', () => {
-  it('uses single-shot /transcripts/current/overview, skips payload on unchanged, and serves around_at + local SQLite hits without leaking raw ids', async () => {
+  it('uses canonical e5acc9a paginated /transcripts/current/overview + batch metadata, skips payload on unchanged, and serves around_at + local SQLite hits without leaking raw ids', async () => {
     const dir = tempDir()
     const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
     const date = new Date(2026, 10, 18).getTime()
     const startAt = window.dateStamp + 3600_000
     const rawSnapshot = 'current:secret-snapshot-123'
     const rawOverviewHash = 'overview:secret-meta-hash-456'
+    const editRev = 'b'.repeat(64)
     const rawItems = Array.from({ length: 30 }, (_, idx) => ({
       id: `body:42:hash-${idx}`,
       session_id: recordingId,
@@ -355,23 +356,55 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
       end_at: startAt + idx * 60_000 + 20_000,
       text: `测试转写句子 ${idx}`,
       speaker: { number: idx % 2, name: idx % 2 === 0 ? '我' : '同事' },
-      speaker_reference: idx % 2 === 0 ? 'speaker:1111111111111111' : 'speaker:2222222222222222',
-      speaker_user_id: idx % 2 === 0 ? 42 : 0,
-      recording_belongs_to_viewer: true,
+      speaker_identity: {
+        reference: idx % 2 === 0 ? 'speaker:1111111111111111' : 'speaker:2222222222222222',
+        kind: idx % 2 === 0 ? 'user' as const : 'named' as const,
+        label: idx % 2 === 0 ? '我' : '同事',
+        ...(idx % 2 === 0 ? { user_id: 42 } : {}),
+      },
+      speaker_edit: {
+        s: idx * 60_000,
+        e: idx * 60_000 + 20_000,
+        revision: editRev,
+        source_number: idx % 2,
+        assignment_number: idx % 2,
+      },
+      memory_owner_user_id: 42,
       playable: true,
       is_background: false,
       active_ranges: [{ start_at: startAt + idx * 60_000, end_at: startAt + idx * 60_000 + 20_000 }],
       active_ranges_complete: true,
       text_count: 7,
+      text_total_length: Array.from(`测试转写句子 ${idx}`).length,
       text_preview: `测试转写句子 ${idx}`,
     }))
 
     const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
       if (path === '/api/v1/audio/transcripts/current/overview') {
         if (body.known_snapshot_id === rawSnapshot && body.known_overview_hash === rawOverviewHash) {
-          return { snapshot_id: rawSnapshot, overview_hash: rawOverviewHash, unchanged: true, total_items: rawItems.length, text_count: 0, items: [] }
+          return { snapshot_id: rawSnapshot, overview_hash: rawOverviewHash, unchanged: true, total_items: rawItems.length, items: [], next_cursor: '' }
         }
-        return { snapshot_id: rawSnapshot, overview_hash: rawOverviewHash, total_items: rawItems.length, text_count: rawItems.length * 7, items: rawItems }
+        if (body.cursor === 'ov-page-2') {
+          return { snapshot_id: rawSnapshot, overview_hash: rawOverviewHash, total_items: rawItems.length, items: rawItems.slice(20), next_cursor: '' }
+        }
+        return { snapshot_id: rawSnapshot, overview_hash: rawOverviewHash, total_items: rawItems.length, items: rawItems.slice(0, 20), next_cursor: 'ov-page-2' }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') {
+        const uids = (body.recording_uids as string[]) ?? []
+        return {
+          items: uids.map(uid => ({
+            status: 'available',
+            recording_uid: uid,
+            start_at: startAt,
+            revision: 'a'.repeat(64),
+            storage: { bytes: 4096, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+            asr_input: { duration_ms: 40 * 60_000, confirmed_count: 1, pending_count: 0, unknown_count: 0, estimated_count: 0 },
+            coverage: { ready_count: 1, processing_count: 0, failed_count: 0, silent_count: 0, candidate_count: 0 },
+            speakers: [],
+            utterances: [],
+            has_more: false,
+          })),
+        }
       }
       if (path === '/api/v1/audio/transcripts/current/query') {
         if (typeof body.around_at === 'number') {
@@ -394,7 +427,7 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
         startAt, duration: 40 * 60_000,
         items: rawItems.map((it, i) => ({
           text: it.text, start: i * 60_000, end: i * 60_000 + 20_000, ordinal: i,
-          speaker: { reference: it.speaker_reference, label: it.speaker.name, ...(it.speaker_user_id ? { user_id: it.speaker_user_id } : {}) },
+          speaker: { reference: it.speaker_identity.reference, label: it.speaker.name, ...(it.speaker_identity.user_id ? { user_id: it.speaker_identity.user_id } : {}) },
         })),
       }])
       if (owner) return owner
@@ -418,17 +451,22 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
       })
       expect(overview.items).toHaveLength(30)
       expect(overview.metrics?.textCount).toBe(210)
-      // At least the speaker anchor items got real itemRefs for consistency/review.
-      expect(overview.items.some(it => it.itemRef.startsWith('arkme-recording-item-v1.'))).toBe(true)
+      expect(overview.metrics?.archiveBytes).toBe(4096)
+      // Every playable item receives a real sealed itemRef via speaker_edit + batch metadata!
+      expect(overview.items.every(it => it.itemRef.startsWith('arkme-recording-item-v1.'))).toBe(true)
       expect(JSON.stringify(overview)).not.toMatch(/secret-snapshot-123|secret-tok|123456789012345678901234/)
 
-      // Second overview check sends known_snapshot_id and reuses cached overview on unchanged:true.
+      // Second overview check sends known_snapshot_id + known_overview_hash and reuses cached overview with 0 extra metadata calls!
+      const metadataCallsBefore = post.mock.calls.filter(([p]) => p === '/api/v1/audio/recordings/transcript/metadata').length
       const overview2 = await service.recordingDayOverview(date, firstPage.viewRef, firstPage.nextCursor, undefined, {
         window, source: 'system', retainedSnapshot: true,
       })
       expect(overview2.items).toHaveLength(30)
-      expect(post.mock.calls.filter(([p]) => p === '/api/v1/audio/transcripts/current/overview')[1]?.[1]).toMatchObject({
+      expect(post.mock.calls.filter(([p]) => p === '/api/v1/audio/recordings/transcript/metadata').length).toBe(metadataCallsBefore)
+      const overviewCalls = post.mock.calls.filter(([p]) => p === '/api/v1/audio/transcripts/current/overview')
+      expect(overviewCalls.at(-1)?.[1]).toMatchObject({
         known_snapshot_id: rawSnapshot,
+        known_overview_hash: rawOverviewHash,
       })
 
       // Seek directly around utterance #20 via backend around_at.
@@ -741,6 +779,402 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
       })
       expect(third.fromCache).toBeUndefined()
       expect(third.items.some(it => it.text === '重叠边界后的第101句')).toBe(true)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('works cleanly with plain e5acc9a overview responses (no overview_hash) and keeps doubao overview isolated from system SQLite cache', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const startAt = window.dateStamp + 9 * 3600_000
+    const sysSnap = 'current:e5acc9a-sys-snap'
+    const enhSnap = 'current:e5acc9a-enh-snap'
+    const editRev = 'c'.repeat(64)
+
+    const makeOvItem = (source: 'primary' | 'enhanced', label: string) => ({
+      id: `body:42:${source}:0`,
+      session_id: recordingId,
+      child_id: childId,
+      asr_item_index: 0,
+      transcript_source: source,
+      start_at: startAt,
+      end_at: startAt + 15_000,
+      speaker: { number: 0, name: label },
+      speaker_identity: { reference: 'speaker:1111111111111111', kind: 'named' as const, label },
+      speaker_edit: { s: 0, e: 15_000, revision: editRev, source_number: 0, assignment_number: 0 },
+      memory_owner_user_id: 42,
+      playable: true,
+      is_background: false,
+      active_ranges: [{ start_at: startAt, end_at: startAt + 15_000 }],
+      active_ranges_complete: true,
+      text_count: 4,
+      text_total_length: 4,
+      text_preview: source === 'primary' ? '系统转写' : '增强转写',
+    })
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/overview') {
+        const isEnh = body.transcript_source === 'enhanced'
+        return {
+          snapshot_id: isEnh ? enhSnap : sysSnap,
+          next_cursor: '',
+          items: [makeOvItem(isEnh ? 'enhanced' : 'primary', isEnh ? '增强说话人' : '系统说话人')],
+        }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') {
+        return {
+          items: [{
+            status: 'available',
+            recording_uid: recordingId,
+            start_at: startAt,
+            revision: 'a'.repeat(64),
+            storage: { bytes: 2048, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+            asr_input: { duration_ms: 15_000, confirmed_count: 1, pending_count: 0, unknown_count: 0, estimated_count: 0 },
+            coverage: { ready_count: 1, processing_count: 0, failed_count: 0, silent_count: 0, candidate_count: 0 },
+            speakers: [],
+            utterances: [],
+            has_more: false,
+          }],
+        }
+      }
+      if (path === '/api/v1/audio/transcripts/current/query') {
+        const isEnh = body.transcript_source === 'enhanced'
+        return {
+          snapshot_id: isEnh ? enhSnap : sysSnap,
+          next_cursor: 'raw-next',
+          items: [{
+            id: `body:42:${isEnh ? 'enhanced' : 'primary'}:0`,
+            session_id: recordingId,
+            child_id: childId,
+            asr_item_index: 0,
+            transcript_source: isEnh ? 'enhanced' : 'primary',
+            start_at: startAt,
+            end_at: startAt + 15_000,
+            text: isEnh ? '增强转写' : '系统转写',
+            speaker: { number: 0, name: isEnh ? '增强说话人' : '系统说话人' },
+            playable: true,
+            memory_owner_user_id: 42,
+            active_ranges: [{ start_at: startAt, end_at: startAt + 15_000 }],
+            active_ranges_complete: true,
+          }],
+        }
+      }
+      const owner = recordingOwnerResponse(path, body, [{
+        startAt, duration: 20_000,
+        items: [{ text: '系统转写', start: 0, end: 15_000, ordinal: 0 }],
+        enhanced: [{ text: '增强转写', start: 0, end: 15_000, ordinal: 0 }],
+      }])
+      if (owner) return owner
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      const sysPage = await service.recordingTranscriptPage(date, { window, source: 'system' })
+      // Call recordingDayOverview with cursor only (matching legacy caller signature without options).
+      const sysOverview = await service.recordingDayOverview(date, sysPage.viewRef, sysPage.nextCursor)
+      expect(sysOverview.items[0]?.textPreview).toBe('系统转写')
+      expect(sysOverview.items[0]?.itemRef.startsWith('arkme-recording-item-v1.')).toBe(true)
+
+      // Reading doubao overview must NOT overwrite the cached system overview in SQLite!
+      const enhPage = await service.recordingTranscriptPage(date, { window, source: 'doubao' })
+      const enhOverview = await service.recordingDayOverview(date, enhPage.viewRef, enhPage.nextCursor)
+      expect(enhOverview.items[0]?.textPreview).toBe('增强转写')
+
+      const cached = await service.readCachedRecordingDay(date, window, 120)
+      expect(cached?.overview?.items[0]?.textPreview).toBe('系统转写')
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('recovers itemRefs after transient metadata failure without unchanged poisoning, keeps subset metrics partial, and unifies speakerKey across playable and non-playable clipped items (R1 F1-F3)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const startAt = window.dateStamp + 9 * 3600_000
+    const rawSnap = 'current:recovery-snap-1'
+    const rawHash = 'overview:recovery-hash-1'
+    const editRev = 'd'.repeat(64)
+    const clippedSessionId = '123456789012345678901239'
+    let failMetadata = true
+
+    const overviewItems = [
+      {
+        id: 'body:42:playable:0',
+        session_id: recordingId,
+        child_id: childId,
+        asr_item_index: 0,
+        transcript_source: 'primary' as const,
+        start_at: startAt,
+        end_at: startAt + 10_000,
+        speaker: { number: 0, name: '旧名' },
+        speaker_identity: { reference: 'speaker:1111111111111111', kind: 'named' as const, label: '张三' },
+        speaker_edit: { s: 0, e: 10_000, revision: editRev, source_number: 0, assignment_number: 0 },
+        memory_owner_user_id: 42,
+        playable: true,
+        is_background: false,
+        active_ranges: [{ start_at: startAt, end_at: startAt + 10_000 }],
+        active_ranges_complete: true,
+        text_count: 5,
+        text_total_length: 5,
+        text_preview: '可播正常句',
+      },
+      {
+        id: 'body:42:clipped:1',
+        session_id: clippedSessionId,
+        child_id: childId,
+        asr_item_index: 1,
+        transcript_source: 'primary' as const,
+        start_at: startAt + 20_000,
+        end_at: startAt + 30_000,
+        speaker: { number: 3, name: '旧名' },
+        speaker_identity: { reference: 'speaker:1111111111111111', kind: 'named' as const, label: '张三' },
+        // Cross-midnight clipped utterance preserves speaker_identity and omits speaker_edit.
+        memory_owner_user_id: 42,
+        playable: false,
+        is_background: false,
+        active_ranges: [{ start_at: startAt + 20_000, end_at: startAt + 25_000 }],
+        active_ranges_complete: true,
+        text_count: 6,
+        text_total_length: 6,
+        text_preview: '跨日裁剪句',
+      },
+    ]
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/overview') {
+        if (body.known_snapshot_id === rawSnap && body.known_overview_hash === rawHash) {
+          return { snapshot_id: rawSnap, overview_hash: rawHash, unchanged: true, total_items: 2, items: [], next_cursor: '' }
+        }
+        return { snapshot_id: rawSnap, overview_hash: rawHash, total_items: 2, items: overviewItems, next_cursor: '' }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') {
+        if (failMetadata) {
+          throw new ArkmePluginError('arkme-http-error', 'gateway timeout', true, 502, { upstreamStatus: 502 })
+        }
+        return {
+          items: [{
+            status: 'available',
+            recording_uid: recordingId,
+            start_at: startAt,
+            revision: editRev,
+            storage: { bytes: 8192, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+            asr_input: { duration_ms: 10_000, confirmed_count: 1, pending_count: 0, unknown_count: 0, estimated_count: 0 },
+            coverage: { ready_count: 1, processing_count: 0, failed_count: 0, silent_count: 0, candidate_count: 0 },
+            speakers: [],
+            utterances: [],
+            has_more: false,
+          }],
+        }
+      }
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1. Metadata fails transiently -> overview degrades gracefully without itemRef, and does NOT store unchanged fingerprint.
+      const degraded = await service.recordingDayOverview(date, '', '', undefined, { window, source: 'system', retainedSnapshot: true })
+      expect(degraded.items).toHaveLength(2)
+      expect(degraded.items[0]?.itemRef).toBe('')
+      expect(degraded.items[1]?.playable).toBe(false)
+      // F3: Both playable and non-playable clipped items share the exact canonical speakerKey, label, colorIndex, and single speakerTextCounts bucket!
+      expect(degraded.items[0]?.speakerKey).toBe(degraded.items[1]?.speakerKey)
+      expect(degraded.items[0]?.speakerLabel).toBe('张三')
+      expect(degraded.items[1]?.speakerLabel).toBe('张三')
+      expect(degraded.items[0]?.speakerColorIndex).toBe(degraded.items[1]?.speakerColorIndex)
+      expect(Object.values(degraded.metrics?.speakerTextCounts ?? {})).toEqual([11])
+
+      // 2. Metadata recovers -> next SWR check MUST NOT send known_overview_hash, so it self-heals itemRef!
+      failMetadata = false
+      const recovered = await service.recordingDayOverview(date, '', '', undefined, { window, source: 'system', retainedSnapshot: true })
+      const secondOverviewCall = post.mock.calls.filter(([p]) => p === '/api/v1/audio/transcripts/current/overview')[1]?.[1]
+      expect(secondOverviewCall?.known_overview_hash).toBeUndefined()
+      expect(recovered.items[0]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+      expect(recovered.items[0]?.speakerKey).toBe(recovered.items[1]?.speakerKey)
+      // F2: Subset overview metrics must stay 'partial' (never falsely claiming whole-day 'ready').
+      expect(recovered.metrics?.archiveBytes).toBe(8192)
+      expect(recovered.metrics?.archiveState).toBe('partial')
+
+      // 3. Third call now sends known_snapshot_id + known_overview_hash and hits zero-payload unchanged:true!
+      const metadataCallsBefore = post.mock.calls.filter(([p]) => p === '/api/v1/audio/recordings/transcript/metadata').length
+      const cachedHit = await service.recordingDayOverview(date, '', '', undefined, { window, source: 'system', retainedSnapshot: true })
+      expect(cachedHit.items[0]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+      expect(post.mock.calls.filter(([p]) => p === '/api/v1/audio/recordings/transcript/metadata').length).toBe(metadataCallsBefore)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('unifies speakerKey for partitioned playable and clipped items (R2 F1) and prevents degraded overwrites from poisoning SQLite fingerprints (R2 F2)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const startAt = window.dateStamp + 9 * 3600_000
+    const dayKey = recordingDayCacheKey(date, window)
+    const editRev = 'e'.repeat(64)
+    const clippedSessionId = '123456789012345678901239'
+    const partRef = 'speaker:aaaa1111bbbb2222'
+
+    // R2 F2 direct store verification: degraded write must not downgrade existing verified same-viewRef cache,
+    // and degraded write on a new viewRef must clear old fingerprints instead of preserving them.
+    const store = new RecordingCacheStore(dir)
+    try {
+      const completeOv = {
+        viewRef: 'view-a',
+        items: [{
+          itemId: 'i1', itemRef: 'arkme-recording-item-v1.complete', startAtMillis: startAt, endAtMillis: startAt + 1000,
+          speakerKey: 'sk1', speakerLabel: '说话人', speakerColorIndex: 1, isBackground: false, playable: true, textCount: 2, textPreview: '完整',
+        }],
+      }
+      const degradedSameView = {
+        viewRef: 'view-a',
+        items: [{ ...completeOv.items[0]!, itemRef: '' }],
+      }
+      const degradedNewView = {
+        viewRef: 'view-b',
+        items: [{ ...completeOv.items[0]!, itemRef: '' }],
+      }
+      store.writeDayOverview('test', 42, dayKey, date, 'view-a', completeOv, 'current:snap-a', 'overview:hash-a')
+      // Late concurrent degraded write for same viewRef must preserve the verified overview and itemRef.
+      store.writeDayOverview('test', 42, dayKey, date, 'view-a', degradedSameView, '', '', { degraded: true })
+      const kept = store.readOverviewFingerprint('test', 42, dayKey)
+      expect(kept?.rawSnapshotId).toBe('current:snap-a')
+      expect(kept?.overviewHash).toBe('overview:hash-a')
+      expect(kept?.overview.items[0]?.itemRef).toBe('arkme-recording-item-v1.complete')
+
+      // Degraded write on a NEW viewRef must clear fingerprints atomically so unchanged cannot trigger.
+      store.writeDayOverview('test', 42, dayKey, date, 'view-b', degradedNewView, '', '', { degraded: true })
+      const cleared = store.readOverviewFingerprint('test', 42, dayKey)
+      expect(cleared).toBeNull()
+      const hydratedNew = store.readDay('test', 42, dayKey, 10)
+      expect(hydratedNew?.overview?.viewRef).toBe('view-b')
+      expect(hydratedNew?.overview?.items[0]?.itemRef).toBe('')
+    } finally {
+      store.dispose()
+    }
+
+    // R2 F1: Partition speaker has partition_id on playable utterance and omits speaker_edit on clipped utterance,
+    // while both carry the same canonical speaker_identity.reference -> must share speakerKey, color, and bucket!
+    const partDir = tempDir()
+    let metadataCallIndex = 0
+    let releaseFirstMetadata!: () => void
+    const firstMetadataBlocked = new Promise<void>(resolve => { releaseFirstMetadata = resolve })
+    const rawSnap = 'current:part-snap-1'
+    const rawHash = 'overview:part-hash-1'
+    const overviewItems = [
+      {
+        id: 'body:42:part-playable',
+        session_id: recordingId,
+        child_id: childId,
+        asr_item_index: 0,
+        transcript_source: 'primary' as const,
+        start_at: startAt,
+        end_at: startAt + 10_000,
+        speaker: { number: 0, name: '说话人未确认' },
+        speaker_identity: { reference: partRef, kind: 'anonymous' as const, label: '说话人未确认' },
+        speaker_edit: { s: 0, e: 10_000, revision: editRev, source_number: 0, assignment_number: 0, partition_id: 'p-detach-1' },
+        memory_owner_user_id: 42,
+        playable: true,
+        is_background: false,
+        active_ranges: [{ start_at: startAt, end_at: startAt + 10_000 }],
+        active_ranges_complete: true,
+        text_count: 5,
+        text_total_length: 5,
+        text_preview: '分区可播句',
+      },
+      {
+        id: 'body:42:part-clipped',
+        session_id: clippedSessionId,
+        child_id: childId,
+        asr_item_index: 1,
+        transcript_source: 'primary' as const,
+        start_at: startAt + 12_000,
+        end_at: startAt + 20_000,
+        speaker: { number: 2, name: '说话人未确认' },
+        speaker_identity: { reference: partRef, kind: 'anonymous' as const, label: '说话人未确认' },
+        memory_owner_user_id: 42,
+        playable: false,
+        is_background: false,
+        active_ranges: [{ start_at: startAt + 12_000, end_at: startAt + 16_000 }],
+        active_ranges_complete: true,
+        text_count: 4,
+        text_total_length: 4,
+        text_preview: '分区裁剪句',
+      },
+    ]
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/overview') {
+        if (body.known_snapshot_id === rawSnap && body.known_overview_hash === rawHash) {
+          return { snapshot_id: rawSnap, overview_hash: rawHash, unchanged: true, total_items: 2, items: [], next_cursor: '' }
+        }
+        return { snapshot_id: rawSnap, overview_hash: rawHash, total_items: 2, items: overviewItems, next_cursor: '' }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') {
+        const call = metadataCallIndex++
+        if (call === 0) {
+          await firstMetadataBlocked
+          throw new ArkmePluginError('arkme-http-error', 'late failure', true, 502, { upstreamStatus: 502 })
+        }
+        return {
+          items: [{
+            status: 'available',
+            recording_uid: recordingId,
+            start_at: startAt,
+            revision: editRev,
+            storage: { bytes: 1024, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+            asr_input: { duration_ms: 10_000, confirmed_count: 1, pending_count: 0, unknown_count: 0, estimated_count: 0 },
+            coverage: { ready_count: 1, processing_count: 0, failed_count: 0, silent_count: 0, candidate_count: 0 },
+            speakers: [],
+            utterances: [],
+            has_more: false,
+          }],
+        }
+      }
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: partDir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // Launch concurrent request #1 (slow, will fail metadata) and request #2 (fast, succeeds with full itemRef).
+      const slowFail = service.recordingDayOverview(date, '', '', undefined, { window, source: 'system', retainedSnapshot: true })
+      const fastOk = await service.recordingDayOverview(date, '', '', undefined, { window, source: 'system', retainedSnapshot: true })
+      expect(fastOk.items[0]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+      expect(fastOk.items[0]?.speakerKey).toBe(fastOk.items[1]?.speakerKey)
+      expect(fastOk.items[0]?.speakerColorIndex).toBe(fastOk.items[1]?.speakerColorIndex)
+      expect(Object.values(fastOk.metrics?.speakerTextCounts ?? {})).toEqual([9])
+
+      // Release slow failing request after fastOk already persisted verified cache.
+      releaseFirstMetadata()
+      await slowFail
+
+      // Subsequent unchanged:true hit MUST still return the complete itemRef from fastOk (not overwritten by slowFail)!
+      const afterRace = await service.recordingDayOverview(date, '', '', undefined, { window, source: 'system', retainedSnapshot: true })
+      expect(afterRace.items[0]?.itemRef).toBe(fastOk.items[0]?.itemRef)
     } finally {
       service.dispose()
     }

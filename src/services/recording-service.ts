@@ -17,7 +17,8 @@ import { RecordingStrategyService } from './recording-strategy-service.js'
 import { RecordingFileStorageService } from './recording-file-storage-service.js'
 import { recordingStrategy, type RecordingStrategy } from '../recording-strategy-contract.js'
 import { recordingUploadedByViewer } from '../recording-coverage.js'
-import { projectRecordingDailyMetrics, recordingTextCount } from '../recording-daily-metrics.js'
+import { addRecordingStorageMetrics, projectRecordingDailyMetrics, recordingTextCount, type RecordingStorageMetrics } from '../recording-daily-metrics.js'
+import { addRecordingAsrInputMetrics, type RecordingAsrInputMetrics } from '../recording-asr-input-metrics.js'
 import { recordingPlaybackLocator, type RecordingPlaybackLocator } from '../recording-playback-ref.js'
 import { RecordingTranscriptVersions, isPartialRetainedTranscript, type RetainedTranscriptItem, type RetainedTranscriptOverviewItem, type RetainedTranscriptRange } from './recording-transcript-versions.js'
 import { RecordingReadOwner, type RecordingReadView, type RecordingDayReadCursor, type RecordingOwnerFragment, type RecordingOwnerDayPage, type RecordingOwnerFact } from './recording-read-owner.js'
@@ -180,6 +181,7 @@ interface ArkmeRecordingPrivateTranscriptItem extends ArkmeRecordingTranscriptIt
   playbackLocator: RecordingPlaybackLocator
   speakerReference: string
   speakerIdentity: string
+  speakerDisplayIdentity: string
   generationText: string
   event: string
   textStartOffset: number
@@ -2745,7 +2747,12 @@ export class RecordingService {
   private ownerTranscriptItem(item: RecordingOwnerFragment, viewerUserId: number, profiles: Map<number, { displayName: string; avatarRef?: string }>): ArkmeRecordingPrivateTranscriptItem {
     if (item.locator.source === 'comparison') throw new ArkmePluginError('recording-source-invalid', '对比结果不属于正式正文', false, 502)
     const identity = item.speakerEdit?.partitionId ? `partition:${item.speakerEdit.partitionId}` : item.speaker.reference || `unknown:${item.recordingId}:${item.locator.child_id}:${item.locator.source}:${String(item.locator.ordinal)}`
-    const color = createHash('sha256').update(identity).digest().readUInt32BE(0)
+    // Display/grouping identity prefers canonical speaker.reference (which audio already hashes uniquely
+    // per correction partition) so playable utterances with speaker_edit.partition_id and cross-midnight
+    // clipped utterances without speaker_edit share the same speakerKey and color, while itemRef keeps
+    // partition:<id> in speakerIdentity for recommendation/mutation semantics.
+    const displayIdentity = item.speaker.reference || identity
+    const color = createHash('sha256').update(displayIdentity).digest().readUInt32BE(0)
     const profile = item.speaker.userId === undefined ? undefined : profiles.get(item.speaker.userId)
     return {
       ...(item.privateViewVersion === undefined ? {} : {privateViewVersion:item.privateViewVersion}),
@@ -2756,7 +2763,7 @@ export class RecordingService {
       speakerNumber: color, speakerColorIndex: color, speakerLabel: item.speaker.userId === viewerUserId ? profile?.displayName.trim() || item.speaker.label : item.speaker.label,
       ...(profile?.avatarRef === undefined ? {} : { speakerAvatarRef: profile.avatarRef }),
       isSelf: item.speaker.userId === viewerUserId, isBackground: item.isBackground,
-      speakerReference: item.speaker.reference, speakerIdentity: identity,
+      speakerReference: item.speaker.reference, speakerIdentity: identity, speakerDisplayIdentity: displayIdentity,
       readView: { recording_uid: item.recordingId, revision: item.revision, source: item.locator.source === 'primary' ? 'primary' : 'enhanced' },
       sourceSpeakerNumber: item.speakerEdit?.sourceNumber ?? -1, assignmentSpeakerNumber: item.speakerEdit?.assignmentNumber ?? -1,
       formalSpeakerId: item.speakerEdit?.formalSpeakerId ?? '', childAsrItemStartAt: item.speakerEdit?.start ?? 0, childAsrItemEndAt: item.speakerEdit?.end ?? 0,
@@ -3003,100 +3010,251 @@ export class RecordingService {
   ): Promise<import('../types.js').ArkmeRecordingDayOverview> {
     this.assertWorkbenchEnabled()
     this.validateRecordingWindow(options?.window)
-    const source = options?.source ?? 'system'
-    if (source !== 'system' && source !== 'doubao') throw new ArkmePluginError('recording-source-invalid', '转写来源无效', false, 400)
-    const window = options?.window
-    const date = window ? dateStamp : this.recordingDayStart(dateStamp).getTime()
-    const range = this.retainedTranscriptRange(date, window)
     const session = await this.runtime.requireSession()
     const env = this.runtime.config.environment
+    const prefix = 'arkme-recording-retained-page-v1'
+    let source = options?.source ?? 'system'
+    let window = options?.window
+    let expectedSnapshotId: string | undefined
+    if (cursor.startsWith(`${prefix}.`)) {
+      if (cursor.length > 16384 || !viewRef) throw new ArkmePluginError('recording-cursor-invalid', '全天概览引用无效，请刷新后重试', false, 400)
+      const raw = await this.openRecordingRef(prefix, cursor)
+      const cursorSource = raw.source as ArkmeRecordingTranscriptSource
+      const cursorWindow = (raw.window as ArkmeRecordingWindow | undefined) ?? window
+      this.validateRecordingWindow(cursorWindow)
+      if (raw.version !== 1 || raw.viewerUserId !== session.userId || raw.environment !== env
+        || (raw.dateStamp !== undefined && raw.dateStamp !== dateStamp)
+        || !['system', 'doubao'].includes(cursorSource) || raw.versionId !== ''
+        || typeof raw.snapshotId !== 'string' || !raw.snapshotId
+        || (options?.source !== undefined && options.source !== cursorSource)) {
+        throw new ArkmePluginError('recording-cursor-invalid', '全天概览日期或来源不匹配', false, 409)
+      }
+      source = cursorSource
+      window = cursorWindow
+      const checkDate = window ? dateStamp : this.recordingDayStart(dateStamp).getTime()
+      const checkRange = this.retainedTranscriptRange(checkDate, window)
+      if (raw.start_at !== checkRange.start_at || raw.end_at !== checkRange.end_at || raw.tz_offset !== checkRange.tz_offset) {
+        throw new ArkmePluginError('recording-cursor-invalid', '全天概览日期或来源不匹配', false, 409)
+      }
+      expectedSnapshotId = raw.snapshotId
+    }
+    if (source !== 'system' && source !== 'doubao') throw new ArkmePluginError('recording-source-invalid', '转写来源无效', false, 400)
+    const date = window ? dateStamp : this.recordingDayStart(dateStamp).getTime()
+    const range = this.retainedTranscriptRange(date, window)
     const dayKey = recordingDayCacheKey(date, window)
     const wireSource = source === 'system' ? 'primary' : 'enhanced'
-    const prefix = 'arkme-recording-retained-page-v1'
     const pageBinding = { version: 1, viewerUserId: session.userId, environment: env, ...range, source, versionId: '' }
     const [pageKey, itemKey, speakerKey] = await Promise.all([
       this.recordingRefKey(prefix), this.recordingRefKey('arkme-recording-item-v1'), this.recordingRefKey('arkme-recording-speaker-v1'),
     ])
+    if (expectedSnapshotId) {
+      const expectedViewRef = createHmac('sha256', pageKey).update(JSON.stringify([pageBinding, expectedSnapshotId])).digest('base64url')
+      if (viewRef !== expectedViewRef) throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
+    }
 
-    const cachedFp = this.cache?.readOverviewFingerprint(env, session.userId, dayKey)
-    const knownSnapshotId = cachedFp && (!viewRef || cachedFp.viewRef === viewRef) ? cachedFp.rawSnapshotId : undefined
-    const knownOverviewHash = cachedFp && (!viewRef || cachedFp.viewRef === viewRef) && cachedFp.overviewHash ? cachedFp.overviewHash : undefined
-    const direct = await this.transcriptVersions.overview(
+    const cachedFp = source === 'system' ? this.cache?.readOverviewFingerprint(env, session.userId, dayKey) : null
+    const canCheckUnchanged = Boolean(cachedFp && (!viewRef || cachedFp.viewRef === viewRef) && cachedFp.rawSnapshotId && cachedFp.overviewHash)
+    const knownSnapshotId = canCheckUnchanged ? cachedFp!.rawSnapshotId : undefined
+    const knownOverviewHash = canCheckUnchanged ? cachedFp!.overviewHash : undefined
+    const firstOverview = await this.transcriptVersions.overview(
       range, wireSource, session, {
+        ...(expectedSnapshotId ? { snapshotId: expectedSnapshotId } : {}),
         ...(knownSnapshotId ? { knownSnapshotId } : {}),
         ...(knownOverviewHash ? { knownOverviewHash } : {}),
         lane: 'background-read',
       }, signal,
     )
 
-    if (direct !== undefined) {
-      const computedViewRef = createHmac('sha256', pageKey).update(JSON.stringify([pageBinding, direct.snapshot_id])).digest('base64url')
+    if (firstOverview !== undefined) {
+      const computedViewRef = createHmac('sha256', pageKey).update(JSON.stringify([pageBinding, firstOverview.snapshot_id])).digest('base64url')
       if (viewRef && computedViewRef !== viewRef) {
         throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
       }
       await this.ensureRecordingSession(session, signal)
-      if (direct.unchanged === true && cachedFp && cachedFp.viewRef === computedViewRef) {
-        return cachedFp.overview
+      if (firstOverview.unchanged === true) {
+        if (cachedFp && cachedFp.viewRef === computedViewRef) return cachedFp.overview
+        throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
       }
-      const userIds = [...new Set(direct.items.flatMap(item => item.speaker_user_id && item.speaker_user_id > 0 ? [item.speaker_user_id] : []))]
-      const profiles = await this.recordingSpeakerProfiles(userIds, session, signal, false, 'background-read')
+
+      const overviewItems: RetainedTranscriptOverviewItem[] = [...firstOverview.items]
+      const seenIds = new Set(overviewItems.map(item => item.id))
+      let overviewCursor = firstOverview.next_cursor
+      const seenCursors = new Set<string>()
+      while (overviewCursor) {
+        if (seenCursors.has(overviewCursor) || seenCursors.size >= 50) {
+          throw new ArkmePluginError('recording-transcript-history-invalid', '全天概览分页超出上限', true, 502)
+        }
+        seenCursors.add(overviewCursor)
+        const nextPage = await this.transcriptVersions.overview(range, wireSource, session, {
+          snapshotId: firstOverview.snapshot_id, cursor: overviewCursor, lane: 'background-read',
+        }, signal)
+        if (!nextPage) throw new ArkmePluginError('recording-transcript-history-invalid', '转写版本响应无效，请刷新后重试', true, 502)
+        for (const item of nextPage.items) {
+          if (seenIds.has(item.id)) throw new ArkmePluginError('recording-transcript-history-invalid', '全天概览片段重复，请刷新重试', true, 502)
+          seenIds.add(item.id)
+          overviewItems.push(item)
+        }
+        overviewCursor = nextPage.next_cursor
+      }
+
+      const allOverviewSessionIds = new Set<string>()
+      const playableSessionIds = new Set<string>()
+      const speakerUserIds = new Set<number>()
+      for (const item of overviewItems) {
+        allOverviewSessionIds.add(item.session_id)
+        const playable = item.playable && !isPartialRetainedTranscript(item)
+        if (item.speaker_identity) {
+          if (playable && item.speaker_edit) playableSessionIds.add(item.session_id)
+          if (item.speaker_identity.user_id !== undefined && item.speaker_identity.user_id > 0) {
+            speakerUserIds.add(item.speaker_identity.user_id)
+          }
+        }
+      }
+      let metadataFailed = false
+      const readMetadata = async (): Promise<Map<string, import('./recording-read-owner.js').RecordingOwnerTranscriptPage>> => {
+        if (playableSessionIds.size === 0) return new Map()
+        try {
+          return await this.overviewReadOwner.metadataByRecordings([...playableSessionIds], { startAt: range.start_at, endAt: range.end_at }, wireSource, session, signal)
+        } catch (error) {
+          signal?.throwIfAborted()
+          if (error instanceof ArkmePluginError && [401, 403].includes(error.httpStatus)) throw error
+          metadataFailed = true
+          return new Map()
+        }
+      }
+      const [metadataMap, profiles] = await Promise.all([
+        readMetadata(),
+        speakerUserIds.size
+          ? this.recordingSpeakerProfiles([...speakerUserIds], session, signal, false, 'background-read')
+          : Promise.resolve(new Map<number, { displayName: string; avatarRef?: string }>()),
+      ])
       await this.ensureRecordingSession(session, signal)
 
       const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
       let textCount = 0
-      const speakerAnchors: Array<{ index: number; sessionId: string; childId: string; asrItemIndex: number; startAt: number; endAt: number }> = []
-      const seenSpeakerAnchors = new Set<string>()
-      const items: import('../types.js').ArkmeRecordingOverviewItem[] = direct.items.map((item, index) => {
+      const items: import('../types.js').ArkmeRecordingOverviewItem[] = overviewItems.map(item => {
         const partial = isPartialRetainedTranscript(item)
         const playable = item.playable && !partial
+        const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
         const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
         const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
-        const identity = item.speaker_partition_id
-          ? `partition:${item.speaker_partition_id}`
-          : item.speaker_reference || ''
-        const speakerKeyValue = identity
-          ? createHmac('sha256', itemKey).update(`speaker:${identity}`).digest('base64url')
-          : createHmac('sha256', speakerKey).update(JSON.stringify([session.userId, item.session_id, item.speaker.number])).digest('base64url')
-        const speakerColorIndex = identity
-          ? createHash('sha256').update(identity).digest().readUInt32BE(0)
-          : Math.abs(item.speaker.number)
-        const profile = item.speaker_user_id ? profiles.get(item.speaker_user_id) : undefined
-        const speakerLabel = item.speaker_user_id === session.userId
-          ? profile?.displayName.trim() || item.speaker.name || `说话人 ${item.speaker.number}`
-          : item.speaker.name || `说话人 ${item.speaker.number}`
-        const itemId = playable
-          ? createHash('sha256').update(`${String(session.userId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
-          : createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url')
-        const isBackground = item.is_background === true
-        const belongsToViewer = item.recording_belongs_to_viewer !== false
+        const meta = playable && item.speaker_edit ? metadataMap.get(item.session_id) : undefined
         textCount += item.text_count
-        if (!isBackground && belongsToViewer) {
-          speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + item.text_count
+        if (item.speaker_identity) {
+          const hasEditableRef = playable && meta !== undefined && item.speaker_edit !== undefined
+          const fragment: RecordingOwnerFragment = {
+            recordingId: item.session_id,
+            revision: meta?.revision ?? '',
+            locator: { child_id: item.child_id, source: wireSource, ordinal: item.asr_item_index },
+            index: item.asr_item_index,
+            startAt: item.start_at,
+            endAt: item.end_at,
+            text: '',
+            event: '',
+            isBackground: item.is_background === true,
+            ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
+            textStart: 0,
+            textEnd: item.text_total_length,
+            textTotal: item.text_total_length,
+            speaker: {
+              reference: item.speaker_identity.reference ?? '',
+              kind: item.speaker_identity.kind,
+              label: item.speaker_identity.label,
+              ...(item.speaker_identity.user_id !== undefined && item.speaker_identity.user_id > 0 ? { userId: item.speaker_identity.user_id } : {}),
+            },
+            ...(playable && item.speaker_edit ? {
+              speakerEdit: {
+                start: item.speaker_edit.s,
+                end: item.speaker_edit.e,
+                revision: item.speaker_edit.revision,
+                formalSpeakerId: item.speaker_edit.formal_speaker_uid ?? '',
+                sourceNumber: item.speaker_edit.source_number,
+                assignmentNumber: item.speaker_edit.assignment_number,
+                partitionId: item.speaker_edit.partition_id ?? '',
+              },
+            } : {}),
+          }
+          const ownerItem = this.ownerTranscriptItem(fragment, session.userId, profiles)
+          const value = hasEditableRef
+            ? this.workbenchItem(date, ownerItem, session.userId, itemKey, speakerKey, window)
+            : undefined
+          const resolvedSpeakerKey = value
+            ? value.speakerKey
+            : createHmac('sha256', itemKey).update(`speaker:${ownerItem.speakerDisplayIdentity}`).digest('base64url')
+          if (!ownerItem.isBackground && recordingBelongsToViewer !== false) {
+            speakerTextCounts[resolvedSpeakerKey] = (speakerTextCounts[resolvedSpeakerKey] ?? 0) + item.text_count
+          }
+          return {
+            itemId: playable ? ownerItem.itemId : createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url'),
+            itemRef: value ? value.itemRef : '',
+            startAtMillis: ownerItem.startAtMillis,
+            endAtMillis: ownerItem.endAtMillis,
+            speakerKey: resolvedSpeakerKey,
+            speakerLabel: ownerItem.speakerLabel,
+            speakerColorIndex: ownerItem.speakerColorIndex,
+            ...(ownerItem.speakerAvatarRef === undefined ? {} : { speakerAvatarRef: ownerItem.speakerAvatarRef }),
+            ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
+            playable,
+            ...activeTiming,
+            isBackground: ownerItem.isBackground,
+            textCount: item.text_count,
+            textPreview: item.text_preview,
+          }
         }
-        if (playable && !isBackground && !seenSpeakerAnchors.has(speakerKeyValue)) {
-          seenSpeakerAnchors.add(speakerKeyValue)
-          speakerAnchors.push({ index, sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAt: item.start_at, endAt: item.end_at })
+        const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+        const isBackground = item.is_background === true
+        const fallbackSpeakerKey = createHmac('sha256', speakerKey).update(JSON.stringify([session.userId, item.session_id, item.speaker.number])).digest('base64url')
+        if (!isBackground && recordingBelongsToViewer !== false) {
+          speakerTextCounts[fallbackSpeakerKey] = (speakerTextCounts[fallbackSpeakerKey] ?? 0) + item.text_count
         }
         return {
-          itemId, itemRef: '', startAtMillis: item.start_at, endAtMillis: item.end_at,
-          speakerKey: speakerKeyValue, speakerLabel, speakerColorIndex,
-          ...(profile?.avatarRef ? { speakerAvatarRef: profile.avatarRef } : {}),
-          isBackground, recordingBelongsToViewer: belongsToViewer, playable,
-          ...activeTiming, textCount: item.text_count, textPreview: item.text_preview,
+          itemId: createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url'),
+          itemRef: '',
+          startAtMillis: item.start_at,
+          endAtMillis: item.end_at,
+          speakerKey: fallbackSpeakerKey,
+          speakerLabel,
+          speakerColorIndex: Math.abs(item.speaker.number),
+          ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
+          playable,
+          ...activeTiming,
+          isBackground,
+          textCount: item.text_count,
+          textPreview: item.text_preview,
         }
       })
-      const enrichedAnchors = await this.enrichOverviewSpeakerAnchors(date, source, window, speakerAnchors, session, itemKey, speakerKey, signal)
-      for (const [idx, enriched] of enrichedAnchors) {
-        const target = items[idx]
-        if (!target) continue
-        target.itemRef = enriched.itemRef
-        if (enriched.speakerAvatarRef && !target.speakerAvatarRef) target.speakerAvatarRef = enriched.speakerAvatarRef
+
+      // Whole-day storage/input (including zero-transcript, silent, processing, and non-editable recordings)
+      // is authoritatively owned by recordings.day(part='metrics'). Keep unknown_count >= 1 here so subset
+      // metadata from overview sessions never falsely claims archiveState/asrInputState === 'ready'.
+      const missingOverviewMetadataCount = Math.max(0, allOverviewSessionIds.size - metadataMap.size)
+      const unknownCount = Math.max(1, missingOverviewMetadataCount)
+      let metrics: (import('../types.js').ArkmeRecordingDailyMetrics & { speakerTextCounts: Readonly<Record<string, number>> }) | undefined
+      if (metadataMap.size > 0) {
+        const storage: RecordingStorageMetrics = { bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: unknownCount }
+        const asrInput: RecordingAsrInputMetrics = { duration_ms: 0, confirmed_count: 0, pending_count: 0, unknown_count: unknownCount, estimated_count: 0 }
+        for (const page of metadataMap.values()) {
+          addRecordingStorageMetrics(storage, page.storage)
+          addRecordingAsrInputMetrics(asrInput, page.asrInput)
+        }
+        metrics = { ...projectRecordingDailyMetrics(storage, [], asrInput), textCount, speakerTextCounts }
+      } else if (items.length > 0) {
+        metrics = { ...projectRecordingDailyMetrics({ bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: unknownCount }, []), textCount, speakerTextCounts }
       }
       const overview: import('../types.js').ArkmeRecordingDayOverview = {
-        viewRef: computedViewRef, items,
-        metrics: { ...projectRecordingDailyMetrics({ bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: 1 }, []), textCount, speakerTextCounts },
+        viewRef: computedViewRef, items, ...(metrics === undefined ? {} : { metrics }),
       }
-      this.cache?.writeDayOverview(env, session.userId, dayKey, date, computedViewRef, overview, direct.snapshot_id, direct.overview_hash ?? '')
+      // If metadata enrichment failed or was incomplete, cache the overview for instant offline/restart display
+      // without storing unchanged fingerprints so the next online SWR check retries metadata and restores itemRefs.
+      const metadataIncomplete = metadataFailed || metadataMap.size < playableSessionIds.size
+      if (source === 'system') {
+        this.cache?.writeDayOverview(
+          env, session.userId, dayKey, date, computedViewRef, overview,
+          metadataIncomplete ? '' : firstOverview.snapshot_id,
+          metadataIncomplete ? '' : (firstOverview.overview_hash ?? ''),
+          metadataIncomplete ? { degraded: true } : undefined,
+        )
+      }
       return overview
     }
 
@@ -3153,6 +3311,8 @@ export class RecordingService {
     const items: import('../types.js').ArkmeRecordingOverviewItem[] = allItems.map((item, index) => {
       const partial = isPartialRetainedTranscript(item)
       const playable = item.playable && !partial
+      const isBackground = item.is_background === true
+      const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
       const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
       const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
       const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
@@ -3163,8 +3323,10 @@ export class RecordingService {
       const count = recordingTextCount(item.text)
       const preview = Array.from(item.text).slice(0, 80).join('')
       textCount += count
-      speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + count
-      if (playable && !seenSpeakerAnchors.has(speakerKeyValue)) {
+      if (!isBackground && recordingBelongsToViewer !== false) {
+        speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + count
+      }
+      if (playable && !isBackground && recordingBelongsToViewer !== false && !seenSpeakerAnchors.has(speakerKeyValue)) {
         seenSpeakerAnchors.add(speakerKeyValue)
         speakerAnchors.push({ index, sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAt: item.start_at, endAt: item.end_at })
       }
@@ -3176,17 +3338,19 @@ export class RecordingService {
       }, playbackKey) : undefined
       cachedWorkbenchItems.push({
         ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
+        ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
         itemId, itemRef: '', transcriptSource: source, sessionKey: '', playable, ...activeTiming,
         startAtMillis: item.start_at, endAtMillis: item.end_at,
         speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
         speakerKey: speakerKeyValue, speakerLabel, canBindSpeaker: false,
-        isSelf: false, isBackground: false, text: item.text,
+        isSelf: false, isBackground, text: item.text,
         textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
       })
       return {
         itemId, itemRef: '', startAtMillis: item.start_at, endAtMillis: item.end_at,
         speakerKey: speakerKeyValue, speakerLabel, speakerColorIndex: Math.abs(item.speaker.number),
-        isBackground: false, recordingBelongsToViewer: true, playable, ...activeTiming,
+        ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
+        isBackground, playable, ...activeTiming,
         textCount: count, textPreview: preview,
       }
     })
@@ -3199,7 +3363,9 @@ export class RecordingService {
       viewRef: computedViewRef, items,
       metrics: { ...projectRecordingDailyMetrics({ bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: 1 }, []), textCount, speakerTextCounts },
     }
-    this.cache?.writeDayOverview(env, session.userId, dayKey, date, computedViewRef, overview, snapshotId)
+    if (source === 'system') {
+      this.cache?.writeDayOverview(env, session.userId, dayKey, date, computedViewRef, overview, snapshotId)
+    }
     if (source === 'system' && cachedWorkbenchItems.length > 0) {
       this.cache?.writeDayItemsWindow(env, session.userId, dayKey, date, computedViewRef, cachedWorkbenchItems, { complete: true, retainedSnapshot: true })
     }
@@ -3342,6 +3508,8 @@ export class RecordingService {
               projected = { ...this.workbenchItem(date, original, session.userId, itemKey, speakerKey, window), playable: true }
             } else {
               const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+              const isBackground = item.is_background === true
+              const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
               const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
               const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
               const textLength = Array.from(item.text).length
@@ -3352,6 +3520,7 @@ export class RecordingService {
               }, playbackKey) : undefined
               projected = {
                 ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
+                ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
                 itemId: playable
                   ? createHash('sha256').update(`${String(binding.viewerUserId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
                   : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
@@ -3359,7 +3528,7 @@ export class RecordingService {
                 startAtMillis: item.start_at, endAtMillis: item.end_at,
                 speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
                 speakerKey: createHmac('sha256', speakerKey).update(JSON.stringify([binding.viewerUserId, item.session_id, item.speaker.number])).digest('base64url'),
-                speakerLabel, canBindSpeaker: false, isSelf: false, isBackground: false, text: item.text,
+                speakerLabel, canBindSpeaker: false, isSelf: false, isBackground, text: item.text,
                 textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
               }
             }
@@ -3653,11 +3822,15 @@ export class RecordingService {
         return { ...this.workbenchItem(date, original, session.userId, itemKey, speakerKey, options.window), playable: true }
       }
       const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+      const isBackground = item.is_background === true
+      const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
       const activeRanges = partial || !item.playable ? item.active_ranges?.map(range => ({ startAtMillis: range.start_at, endAtMillis: range.end_at })) : undefined
       const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
       generationItems.push({
         text: item.text, speakerLabel, startAtMillis: item.start_at, endAtMillis: item.end_at,
-        isSelf: false, speakerIdentityUnknown: true, ...activeTiming,
+        isSelf: false, speakerIdentityUnknown: true,
+        ...(isBackground ? { generationText: `(背景音)${item.text}` } : {}),
+        ...activeTiming,
       })
       const textLength = Array.from(item.text).length
       const retainedPlaybackRef = playable ? this.sealRecordingRefWithKey('arkme-recording-retained-playback-v1', {
@@ -3667,6 +3840,7 @@ export class RecordingService {
       }, playbackKey) : undefined
       return {
         ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
+        ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
         itemId: !versionId && playable
           ? createHash('sha256').update(`${String(binding.viewerUserId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
           : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
@@ -3676,7 +3850,7 @@ export class RecordingService {
         speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
         speakerKey: createHmac('sha256', speakerKey).update(JSON.stringify([binding.viewerUserId, item.session_id, item.speaker.number])).digest('base64url'),
         speakerLabel, canBindSpeaker: false,
-        isSelf: false, isBackground: false, text: item.text,
+        isSelf: false, isBackground, text: item.text,
         textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
       }
     })
@@ -3694,10 +3868,12 @@ export class RecordingService {
       presentationRef: createHmac('sha256', pageKey).update(JSON.stringify(items.map(item => [
         item.itemId, item.speakerKey, item.speakerLabel, item.assignedSpeakerOptionKey,
         item.playable, item.privateViewVersion, item.soundSource, item.containsPlayback,
+        item.isBackground, item.recordingBelongsToViewer,
       ]))).digest('base64url'),
       ...(options.window ? { window: options.window } : {}),
       nextCursor: result.next_cursor ? this.sealRecordingRefWithKey(prefix, {
-        ...pageBinding, snapshotId: result.snapshot_id, cursor: result.next_cursor,
+        ...pageBinding, dateStamp: date, snapshotId: result.snapshot_id, cursor: result.next_cursor,
+        ...(options.window ? { window: options.window } : {}),
       }, pageKey) : '',
       state: items.length ? 'ready' : canonical?.state === 'ready' ? 'empty' : canonical?.state ?? 'empty',
       message: items.length ? '' : canonical?.state === 'ready' ? '当天暂无转写' : canonical?.message ?? '该版本暂无转写',
@@ -3713,9 +3889,31 @@ export class RecordingService {
     const startAt = playable.length ? Math.max(range.start_at, Math.min(...playable.map(item => item.start_at))) : range.start_at
     const endAt = playable.length ? Math.min(range.end_at, Math.max(...playable.map(item => item.end_at))) : range.end_at
     if (endAt <= startAt) return undefined
+    const wanted = new Set(playable.map(item => retainedTranscriptLocatorKey({
+      sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAtMillis: item.start_at, endAtMillis: item.end_at,
+    })))
+    const maxPages = 8
     try {
-      const canonical = await this.readOwner.dayPage({ startAt, endAt }, source, session, undefined, signal, 200)
-      return await this.ownerTranscriptSection(canonical, source === 'primary' ? 'system' : 'doubao', session, signal)
+      let page = await this.readOwner.dayPage({ startAt, endAt }, source, session, undefined, signal, 200)
+      const collected = [...page.items]
+      const consume = (fragments: typeof page.items) => {
+        for (const fragment of fragments) {
+          if (fragment.textEnd !== fragment.textTotal) continue
+          wanted.delete(retainedTranscriptLocatorKey({
+            sessionId: fragment.recordingId, childId: fragment.locator.child_id, asrItemIndex: fragment.locator.ordinal,
+            startAtMillis: fragment.startAt, endAtMillis: fragment.endAt,
+          }))
+        }
+      }
+      consume(page.items)
+      let pagesRead = 1
+      while (page.next && wanted.size > 0 && pagesRead < maxPages) {
+        page = await this.readOwner.dayPage({ startAt, endAt }, source, session, page.next, signal, 200)
+        collected.push(...page.items)
+        consume(page.items)
+        pagesRead++
+      }
+      return await this.ownerTranscriptSection({ ...page, items: collected }, source === 'primary' ? 'system' : 'doubao', session, signal)
     } catch (error) {
       signal?.throwIfAborted()
       if (error instanceof ArkmePluginError && [401, 403].includes(error.httpStatus)) throw error
@@ -4179,7 +4377,7 @@ export class RecordingService {
       startAtMillis: item.startAtMillis,
       endAtMillis: item.endAtMillis,
       speakerNumber: item.speakerNumber,
-      speakerKey: createHmac('sha256', refKey).update(`speaker:${item.speakerIdentity}`).digest('base64url'),
+      speakerKey: createHmac('sha256', refKey).update(`speaker:${item.speakerDisplayIdentity}`).digest('base64url'),
       ...(item.formalSpeakerId === '' ? {} : { assignedSpeakerOptionKey: this.recordingSpeakerOptionKey(speakerRefKey, viewerUserId, 'speaker', item.speakerReference) }),
       speakerColorIndex: item.speakerColorIndex,
       speakerLabel: item.speakerLabel,

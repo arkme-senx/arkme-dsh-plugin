@@ -1,6 +1,6 @@
-# 桌面端录音板块极速加载、横向时间轴直跳与持久化缓存契约 v4
+# 桌面端录音板块极速加载、横向时间轴直跳与持久化缓存契约 v7
 
-> 最新编辑时间：2026-12-07 03:03 (UTC-08:00)
+> 最新编辑时间：2026-12-07 21:00 (UTC-08:00)
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
@@ -26,7 +26,7 @@
 - **新增 Host RPC（均按 `environment + userId + dayKey(timezone)` 强隔离）**：
   - `recordings.transcript.seek`：支持 `direction: 'around' | 'before' | 'after'`，优先本地 SQLite 游标/命中，其次后端 `around_at` + `prev_cursor`/`next_cursor`，再次时间切片降级。
   - `recordings.cache.read` / `recordings.cache.calendar` / `recordings.cache.surface-state`：只读/读写 SQLite 持久化缓存（LRU 上限：单账号 60 天 / 96 MiB，单日 16 MiB，24 个月日历，WAL + `0o700/0o600` 私有权限）。
-- **单次概览升级**：`recordings.day.overview` 支持 `retainedSnapshot: true`，走单次 `/api/v1/audio/transcripts/current/overview` 并携带 `known_snapshot_id` + `known_overview_hash` 实现 304 式零载荷复用；仅对前 12 位唯一说话人的首条可播片段并发（≤4）补全编辑引用。
+- **单次/分页权威概览升级（对齐 `jotmo-audio` `e5acc9a` + MR #239）**：`recordings.day.overview` 支持 `retainedSnapshot: true` 与 `arkme-recording-retained-page-v1.` 游标，走 `/api/v1/audio/transcripts/current/overview`（2000 条/页、`next_cursor` 分页、`speaker_identity`、`speaker_edit`、`is_background`、`memory_owner_user_id`、`text_count`/`text_total_length`/`text_preview`）并行 `/api/v1/audio/recordings/transcript/metadata`（20 录音/批，无批接口时 2 路降级 `transcript(limit=1)`）与说话人资料，直接为每条可播片段签发真实 `itemRef` 并聚合真实存储/ASR 输入指标；同时在首页附加可选 `known_snapshot_id` + `known_overview_hash` 支持 304 式 `unchanged: true` 零载荷复用（仅限 `source === 'system'`，隔离 `doubao` 增强视图不覆盖 SQLite）；历史 `versionRef` 禁止走 `/current/overview`；404/405/501 老服务端自动降级 `/current/query` 扫描。
 - **核心源码入口**：
   - `src/recording-cache-store.ts`
   - `src/services/recording-service.ts`
@@ -47,6 +47,7 @@
 8. **时间切片降级边界与跨边界重复页**：旧后端无 `around_at` 时，静音扩窗仅在下一轮确会发起请求前推进边界，严禁越过实测 `consumedStart/consumedEnd` 漏跳中间时段；3 次缩窗均触发 `recording-location-range-too-dense` 时须抛出可重试错误而非返回假空页；前端 `loadEdge` 遇到仅包含跨切片边界重复句但 `hasMore && cursorAdvanced` 的页面时必须继续保持 `idle` 允许翻页，不可提前判 `done`。
 9. **直跳窗口刷新失效与同快照元数据刷新**：`useRecordingTranscriptSeek` 作用域须绑定 `recordingRefreshRevision` / `fileRefreshRevision` / `dayRetryRevision` 并监听 `day.transcript.viewRef` 变更，确保导入/删文件或快照刷新后立即清空旧直跳窗口（同时避免中止 `applySpeakerUpdate` 主动触发的重定位）；SQLite 合并同 `viewRef` 片段时须分离“完整正文保留”与“元数据刷新”，让最新 canonical SWR 更新 `speakerLabel`/`speakerKey`/`isBackground`/`itemRef`，仅在未补全的可播兜底条目（`itemRef === '' && playable === true`）到达时保留已有 canonical 元数据。
 10. **并发失败恢复与局部缓存重叠续页**：再次 `seek()` 失败的错误恢复必须基于已将中止边缘归一为 `idle` 的 `pendingState`，禁止展开旧 `previous` 导致边缘永久卡在 `loading`；非完整日 SQLite 局部连续区间续页必须先通过带 `range` 绑定的条目游标消费完区间内全部剩余条目，到达区间边界后再按 `startAtMillis - 1` / `firstStart + 1`（绝不可按 `endAtMillis`）切换时间切片游标，防止多设备/重叠录音下漏掉较早结束的重叠片段。
+11. **权威概览自愈、并发防降级、部分指标与分区身份统一**：当 `metadataByRecordings` 瞬时失败或不完整时，SQLite 仅存离线展示用概览而显式清空 `rawSnapshotId`/`overviewHash`，且同 `viewRef` 下已有完整校验缓存时禁止较晚返回的降级请求覆盖，防止 `unchanged: true` 固化无 `itemRef` 缓存；概览子集录音聚合存储/ASR 指标时必须保持 `unknown_count >= 1`（`partial`/`unavailable`），避免覆盖 `recordings.day(part='metrics')` 的全天权威指标；跨日裁剪/不可播放片段与带 `partition_id` 的可播片段统一使用权威 `speaker.reference` 计算展示 `speakerKey`/`speakerColorIndex`（仅 `itemRef` 内 `speakerIdentity` 保留 `partition:<id>` 供推荐与编辑使用），防止时间轴把同一分区说话人拆成两个图例。
 
 ## 5. 跨端验收检查项
 
