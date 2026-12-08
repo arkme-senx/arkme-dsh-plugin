@@ -3073,7 +3073,7 @@ export class RecordingService {
         if (!isBackground && belongsToViewer) {
           speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + item.text_count
         }
-        if (playable && !isBackground && !seenSpeakerAnchors.has(speakerKeyValue)) {
+        if (playable && !isBackground && belongsToViewer && !seenSpeakerAnchors.has(speakerKeyValue)) {
           seenSpeakerAnchors.add(speakerKeyValue)
           speakerAnchors.push({ index, sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAt: item.start_at, endAt: item.end_at })
         }
@@ -3168,7 +3168,7 @@ export class RecordingService {
       if (!isBackground && recordingBelongsToViewer !== false) {
         speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + count
       }
-      if (playable && !isBackground && !seenSpeakerAnchors.has(speakerKeyValue)) {
+      if (playable && !isBackground && recordingBelongsToViewer !== false && !seenSpeakerAnchors.has(speakerKeyValue)) {
         seenSpeakerAnchors.add(speakerKeyValue)
         speakerAnchors.push({ index, sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAt: item.start_at, endAt: item.end_at })
       }

@@ -386,6 +386,84 @@ describe('retained transcript Host projection', () => {
     expect(seekPage.items[0]).toMatchObject({ isBackground: false, recordingBelongsToViewer: true })
     expect(seekPage.items[1]).toMatchObject({ isBackground: true, recordingBelongsToViewer: true })
     expect(seekPage.items[2]).toMatchObject({ isBackground: false, recordingBelongsToViewer: false })
+
+    // Playable non-self & background rows must never consume speakerAnchors quota in either direct overview or legacy fallback.
+    const otherSessionId = '123456789012345678901238'
+    const otherChildId = '123456789012345678901239'
+    const transcriptQueryPath = '/api/v1/audio/recordings/transcript/query'
+    const queriedSessions: string[] = []
+    let overviewBehavior: 'direct' | 'fallback' | 'bad-bg' | 'bad-owner' = 'direct'
+    const anchorPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === overviewPath) {
+        if (overviewBehavior === 'fallback') throw new ArkmePluginError('arkme-http-error', 'not found', false, 502, { upstreamStatus: 404 })
+        const baseItem = {
+          id: 'dir-other', session_id: otherSessionId, child_id: otherChildId, asr_item_index: 0, transcript_source: 'primary',
+          start_at: startAt, end_at: startAt + 1_000, speaker: { number: 0, name: '我' }, speaker_reference: 'speaker:1111222233334444',
+          recording_belongs_to_viewer: false, playable: true, is_background: false,
+          active_ranges: [{ start_at: startAt, end_at: startAt + 1_000 }], active_ranges_complete: true, text_count: 4, text_preview: '他人导入',
+        }
+        if (overviewBehavior === 'bad-bg') return { snapshot_id: snapshotId, total_items: 1, text_count: 4, items: [{ ...baseItem, is_background: 'yes' }] }
+        if (overviewBehavior === 'bad-owner') return { snapshot_id: snapshotId, total_items: 1, text_count: 4, items: [{ ...baseItem, recording_belongs_to_viewer: 1 }] }
+        return {
+          snapshot_id: snapshotId, total_items: 2, text_count: 8,
+          items: [
+            baseItem,
+            {
+              ...baseItem, id: 'dir-self', session_id: recordingId, child_id: childId,
+              start_at: startAt + 2_000, end_at: startAt + 3_000,
+              active_ranges: [{ start_at: startAt + 2_000, end_at: startAt + 3_000 }],
+              recording_belongs_to_viewer: true, text_preview: '本人录音',
+            },
+          ],
+        }
+      }
+      if (path === currentPath) {
+        return {
+          snapshot_id: snapshotId, next_cursor: '',
+          items: [
+            row('fb-other', '他人可播', { session_id: otherSessionId, child_id: otherChildId, asr_item_index: 0, start_at: startAt, end_at: startAt + 1_000, playable: true, is_background: false, memory_owner_user_id: 0 }),
+            row('fb-bg', '背景可播', { session_id: recordingId, child_id: childId, asr_item_index: 0, start_at: startAt + 1_500, end_at: startAt + 2_000, playable: true, is_background: true, memory_owner_user_id: 42 }),
+            row('fb-self', '本人可播', { session_id: recordingId, child_id: childId, asr_item_index: 1, start_at: startAt + 2_000, end_at: startAt + 3_000, playable: true, is_background: false, memory_owner_user_id: 42 }),
+          ],
+        }
+      }
+      if (path === transcriptQueryPath) {
+        const uid = String(body.recording_uid)
+        queriedSessions.push(uid)
+        return recordingOwnerResponse(path, body, [{
+          id: uid, startAt, duration: 10_000,
+          items: [{
+            text: '本人录音', start: 2_000, end: 3_000,
+            ordinal: overviewBehavior === 'direct' ? 0 : 1,
+            background: false, speaker: { label: '我' },
+          }],
+        }])
+      }
+      throw new Error(`unexpected route ${path}`)
+    })
+    const anchorService = new RecordingService({
+      subscribeAccountScope: () => () => {}, config: { environment: 'test', maxTextLength: 20_000 },
+      requireSession: async () => ({ userId: 42, accessToken: 'secret-access', refreshToken: 'secret-refresh' }),
+      authenticatedAudioPost: anchorPost, stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, { media: {} } as RecordingServiceDependencies)
+
+    const directOv = await anchorService.recordingDayOverview(date, '', '', undefined, { retainedSnapshot: true, window, source: 'system' })
+    expect(queriedSessions).toEqual([recordingId])
+    expect(directOv.items[0]?.itemRef).toBe('')
+    expect(directOv.items[1]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+
+    queriedSessions.length = 0
+    overviewBehavior = 'fallback'
+    const fallbackOv = await anchorService.recordingDayOverview(date, '', '', undefined, { retainedSnapshot: true, window, source: 'system' })
+    expect(queriedSessions).toEqual([recordingId])
+    expect(fallbackOv.items[0]?.itemRef).toBe('')
+    expect(fallbackOv.items[1]?.itemRef).toBe('')
+    expect(fallbackOv.items[2]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+
+    overviewBehavior = 'bad-bg'
+    await expect(anchorService.recordingDayOverview(date, '', '', undefined, { retainedSnapshot: true, window, source: 'system' })).rejects.toMatchObject({ code: 'recording-transcript-history-invalid', httpStatus: 502 })
+    overviewBehavior = 'bad-owner'
+    await expect(anchorService.recordingDayOverview(date, '', '', undefined, { retainedSnapshot: true, window, source: 'system' })).rejects.toMatchObject({ code: 'recording-transcript-history-invalid', httpStatus: 502 })
   })
 })
 
