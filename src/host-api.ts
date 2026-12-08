@@ -2043,6 +2043,7 @@ export async function dispatchArkmeHostOperation(
     case 'recordings.cache.surface-state': return await service.accessRecordingSurfaceState(
       params.state === undefined ? undefined : params.state as import('./types.js').ArkmeRecordingSurfaceState,
       requestSignal,
+      ...(params.expectedAccountKey === undefined ? [] as const : [stringParam(params, 'expectedAccountKey')] as const),
     )
     case 'recordings.transcript.locate': {
       if (params.version !== undefined && (typeof params.version !== 'string' || !params.version.trim())) {

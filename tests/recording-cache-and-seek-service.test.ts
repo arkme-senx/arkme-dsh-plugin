@@ -1179,4 +1179,135 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
       service.dispose()
     }
   })
+
+  it('falls back cleanly when older backend DisallowUnknownFields rejects around_at or known_overview_hash with arkme-code-1001', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const startAt = window.dateStamp + 10 * 3600_000
+    const editRev = 'f'.repeat(64)
+    let aroundAtCalls = 0
+    let overviewCalls = 0
+
+    // Seed SQLite with an overview fingerprint as if a previous pod had MR #239,
+    // then hit a pod running plain e5acc9a (DisallowUnknownFields -> arkme-code-1001).
+    const dayKey = recordingDayCacheKey(date, window)
+    const seed = new RecordingCacheStore(dir)
+    seed.writeDayOverview('test', 42, dayKey, date, 'stale-view', { viewRef: 'stale-view', items: [] }, 'current:old', 'overview:old')
+    seed.dispose()
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/overview') {
+        overviewCalls++
+        if (body.known_snapshot_id !== undefined || body.known_overview_hash !== undefined) {
+          throw new ArkmePluginError('arkme-code-1001', '参数错误', true, 502)
+        }
+        return {
+          snapshot_id: 'current:e5acc9a-pod',
+          next_cursor: '',
+          items: [{
+            id: 'body:42:0', session_id: recordingId, child_id: childId, asr_item_index: 0,
+            transcript_source: 'primary', start_at: startAt, end_at: startAt + 10_000,
+            speaker: { number: 0, name: '我' },
+            speaker_identity: { reference: 'speaker:1111111111111111', kind: 'named', label: '我' },
+            speaker_edit: { s: 0, e: 10_000, revision: editRev, source_number: 0, assignment_number: 0 },
+            memory_owner_user_id: 42, playable: true, is_background: false,
+            active_ranges: [{ start_at: startAt, end_at: startAt + 10_000 }], active_ranges_complete: true,
+            text_count: 4, text_total_length: 4, text_preview: '十点目标',
+          }],
+        }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') {
+        return {
+          items: [{
+            status: 'available', recording_uid: recordingId, start_at: startAt, revision: editRev,
+            storage: { bytes: 512, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+            asr_input: { duration_ms: 10_000, confirmed_count: 1, pending_count: 0, unknown_count: 0, estimated_count: 0 },
+            coverage: { ready_count: 1, processing_count: 0, failed_count: 0, silent_count: 0, candidate_count: 0 },
+            speakers: [], utterances: [], has_more: false,
+          }],
+        }
+      }
+      if (path === '/api/v1/audio/transcripts/current/query' && body.around_at !== undefined) {
+        aroundAtCalls++
+        throw new ArkmePluginError('arkme-code-1001', '参数错误', true, 502)
+      }
+      const owner = recordingOwnerResponse(path, body, [{
+        startAt, duration: 20 * 60_000,
+        items: [
+          { text: '十点零分', start: 0, end: 10_000, ordinal: 0 },
+          { text: '十点十分目标句', start: 10 * 60_000, end: 10 * 60_000 + 10_000, ordinal: 1 },
+        ],
+      }])
+      if (owner) return owner
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1. Overview rejects known_overview_hash with arkme-code-1001 -> retries cleanly without known_* and succeeds!
+      const ov = await service.recordingDayOverview(date, '', '', undefined, { window, source: 'system', retainedSnapshot: true })
+      expect(overviewCalls).toBe(2)
+      expect(ov.items).toHaveLength(1)
+      expect(ov.items[0]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+
+      // 2. Seek rejects around_at with arkme-code-1001 -> falls back to time-slice owner window cleanly!
+      const seek1 = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: startAt + 10 * 60_000 + 1000, window,
+      })
+      expect(aroundAtCalls).toBe(1)
+      expect(seek1.items.some(it => it.text === '十点十分目标句')).toBe(true)
+
+      // 3. Second uncached seek skips redundant around_at probe during negative-capability cooldown!
+      const seek2 = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: startAt + 1_000, window,
+      })
+      expect(aroundAtCalls).toBe(1)
+      expect(seek2.items.some(it => it.text === '十点零分')).toBe(true)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('rejects stale-account surface-state writes when expectedAccountKey does not match active session (F1)', async () => {
+    const dir = tempDir()
+    let activeUserId = 7001
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: activeUserId, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: vi.fn(),
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+    try {
+      const stateA = {
+        selectedDateStamp: new Date(2026, 10, 1).getTime(),
+        selectedDateCivilKey: '2026-11-01',
+        visibleMonthStamp: new Date(2026, 10, 1).getTime(),
+        updatedAtMillis: Date.now(),
+      }
+      const stateB = {
+        selectedDateStamp: new Date(2026, 10, 2).getTime(),
+        selectedDateCivilKey: '2026-11-02',
+        visibleMonthStamp: new Date(2026, 10, 1).getTime(),
+        updatedAtMillis: Date.now(),
+      }
+      expect(await service.accessRecordingSurfaceState(stateA, undefined, 'test:7001')).toEqual(stateA)
+      activeUserId = 8002
+      expect(await service.accessRecordingSurfaceState(stateB, undefined, 'test:8002')).toEqual(stateB)
+
+      // Late unmount flush from Account A (test:7001) after switching to Account B (test:8002) MUST be ignored!
+      expect(await service.accessRecordingSurfaceState(stateA, undefined, 'test:7001')).toBeNull()
+      expect((await service.accessRecordingSurfaceState(undefined, undefined, 'test:8002'))?.selectedDateCivilKey).toBe('2026-11-02')
+    } finally {
+      service.dispose()
+    }
+  })
 })

@@ -177,7 +177,7 @@ const styles: Record<string, CSSProperties> = {
   status: { padding: '42px 16px', textAlign: 'center', color: colors.secondary, fontSize: 13 },
   error: { padding: '12px 14px', borderRadius: 10, background: colors.dangerSoft, color: colors.danger, fontSize: 13 },
   transcriptList: { width: '100%', display: 'flex', flexDirection: 'column', gap: 2, margin: 0, padding: '44px 12px 0', boxSizing: 'border-box', listStyle: 'none' },
-  transcript: { position: 'relative', display: 'grid', gridTemplateColumns: 'fit-content(min(128px, 45%)) minmax(0, 1fr) 24px', columnGap: 4, alignItems: 'start', minWidth: 0, minHeight: 22, padding: 3, boxSizing: 'border-box', borderRadius: 6, contentVisibility: 'auto', containIntrinsicSize: 'auto 34px' },
+  transcript: { position: 'relative', display: 'grid', gridTemplateColumns: 'fit-content(min(128px, 45%)) minmax(0, 1fr) 24px', columnGap: 4, alignItems: 'start', minWidth: 0, minHeight: 22, padding: 3, boxSizing: 'border-box', borderRadius: 6, scrollMarginTop: 48, contentVisibility: 'auto', containIntrinsicSize: 'auto 34px' },
   transcriptContent: { display: 'flow-root', minWidth: 0, minHeight: 22, width: 'fit-content', maxWidth: '100%', justifySelf: 'start', padding: '6px 10px', boxSizing: 'border-box', borderRadius: '4px 12px 12px', background: arkmeTheme.messageOther, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 14, lineHeight: '22px', letterSpacing: '.28px', color: colors.secondary },
   transcriptTime: { display: 'inline-block', marginLeft: 8, marginRight: 1, whiteSpace: 'nowrap', fontSize: 12, lineHeight: '22px', letterSpacing: '.24px', color: colors.tertiary, fontVariantNumeric: 'tabular-nums' },
   transcriptSpeaker: { position: 'relative', maxWidth: '100%', justifySelf: 'start', minHeight: 24, padding: '1px 4px', boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', border: 0, borderRadius: 10, background: 'transparent', color: colors.text, cursor: 'pointer', font: 'inherit' },
@@ -289,7 +289,8 @@ export function recordingMillisUntilNextLocalDay(value: Date): number {
 
 function useRecordingCurrentLocalDay(timeZone?: string): Date {
   const [now, setNow] = useState(Date.now)
-  const today = useMemo(() => recordingCalendarDate(now, timeZone), [now, timeZone])
+  const todayStamp = recordingCalendarDate(now, timeZone).getTime()
+  const today = useMemo(() => new Date(todayStamp), [todayStamp])
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
     const schedule = () => {
@@ -767,13 +768,20 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     (entityAccount ? recordingDayCache.getSurfaceState(entityAccount)?.dayViews : undefined) ?? {},
   )
   const lastSurfaceAccountRef = useRef(entityAccount)
+  const pendingSurfaceSaveRef = useRef<{ account: string; state: ArkmeRecordingSurfaceState }>()
   if (lastSurfaceAccountRef.current !== entityAccount) {
     lastSurfaceAccountRef.current = entityAccount
     userChangedDateRef.current = false
+    hydratedSurfaceAccountRef.current = ''
+    pendingSurfaceSaveRef.current = undefined
     const nextL1 = entityAccount ? recordingDayCache.getSurfaceState(entityAccount) : undefined
     restoredDayViewsRef.current = nextL1?.dayViews ? { ...nextL1.dayViews } : {}
     surfaceHydratedForAccountRef.current = nextL1 ? entityAccount : ''
   }
+  const todayRef = useRef(today)
+  todayRef.current = today
+  const recordingTargetRef = useRef(ui.recordingTarget)
+  recordingTargetRef.current = ui.recordingTarget
   const surfaceSaveTimerRef = useRef<ReturnType<typeof setTimeout>>()
   const [fileRefreshRevision, setFileRefreshRevision] = useState(0)
   const appliedFileBodyRefresh = useRef(0)
@@ -1169,13 +1177,22 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       dayViews: nextViews,
       updatedAtMillis: Date.now(),
     }
+    const liveAuthAccount = () => {
+      const current = arkmeAuthStore.getSnapshot().auth
+      return current?.status === 'authenticated' ? `${current.environment}:${current.userId}` : ''
+    }
     dayCache.setSurfaceState(entityAccount, nextState)
     if (surfaceSaveTimerRef.current !== undefined) clearTimeout(surfaceSaveTimerRef.current)
     const targetAccount = entityAccount
+    pendingSurfaceSaveRef.current = { account: targetAccount, state: nextState }
     surfaceSaveTimerRef.current = setTimeout(() => {
       surfaceSaveTimerRef.current = undefined
-      if (lastSurfaceAccountRef.current !== targetAccount) return
-      void callArkme<ArkmeRecordingSurfaceState | null>('recordings.cache.surface-state', { state: nextState }).catch(() => undefined)
+      if (pendingSurfaceSaveRef.current?.state === nextState) pendingSurfaceSaveRef.current = undefined
+      if (lastSurfaceAccountRef.current !== targetAccount || liveAuthAccount() !== targetAccount) return
+      void callArkme<ArkmeRecordingSurfaceState | null>('recordings.cache.surface-state', {
+        state: nextState,
+        expectedAccountKey: targetAccount,
+      }).catch(() => undefined)
     }, 400)
   }, [entityAccount, tour.sample, notificationWindow, selectedDate, visibleMonth, timeZone, activeTab, summaryVersionId, timelineVersionId, dayCache, dayScope, cacheAccount])
   useEffect(() => {
@@ -1187,32 +1204,59 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       }
     }
   }, [scheduleSurfacePersist])
+  useEffect(() => () => {
+    const pending = pendingSurfaceSaveRef.current
+    pendingSurfaceSaveRef.current = undefined
+    const liveAuth = arkmeAuthStore.getSnapshot().auth
+    const liveAccount = liveAuth?.status === 'authenticated' ? `${liveAuth.environment}:${liveAuth.userId}` : ''
+    if (pending && lastSurfaceAccountRef.current === pending.account && liveAccount === pending.account) {
+      void callArkme<ArkmeRecordingSurfaceState | null>('recordings.cache.surface-state', {
+        state: pending.state,
+        expectedAccountKey: pending.account,
+      }).catch(() => undefined)
+    }
+  }, [])
   useEffect(() => {
-    if (!entityAccount || hydratedSurfaceAccountRef.current === entityAccount) return
-    hydratedSurfaceAccountRef.current = entityAccount
+    const hydrationKey = entityAccount ? `${entityAccount}:${timeZone ?? 'system'}` : ''
+    if (!entityAccount || hydratedSurfaceAccountRef.current === hydrationKey) return
     const l1 = dayCache.getSurfaceState(entityAccount)
-    if (l1?.dayViews) restoredDayViewsRef.current = { ...l1.dayViews }
-    if (l1) surfaceHydratedForAccountRef.current = entityAccount
-    if (l1 && !userChangedDateRef.current && !ui.recordingTarget) {
-      const resolved = resolveSavedRecordingDate(l1, today, timeZone)
-      if (resolved) {
-        setSelectedDate(current => current.getTime() === resolved.selectedDate.getTime() ? current : resolved.selectedDate)
-        setVisibleMonth(current => current.getTime() === resolved.visibleMonth.getTime() ? current : resolved.visibleMonth)
+    if (l1) {
+      hydratedSurfaceAccountRef.current = hydrationKey
+      surfaceHydratedForAccountRef.current = entityAccount
+      if (l1.dayViews) restoredDayViewsRef.current = { ...l1.dayViews, ...restoredDayViewsRef.current }
+      if (!userChangedDateRef.current && !recordingTargetRef.current) {
+        const resolved = resolveSavedRecordingDate(l1, todayRef.current, timeZone)
+        if (resolved) {
+          setSelectedDate(current => current.getTime() === resolved.selectedDate.getTime() ? current : resolved.selectedDate)
+          setVisibleMonth(current => current.getTime() === resolved.visibleMonth.getTime() ? current : resolved.visibleMonth)
+          const restoredView = l1.dayViews?.[recordingCivilKey(resolved.selectedDate)]
+          if (restoredView) {
+            const restoredScope = `${entityAccount}:${resolved.selectedDate.getTime()}:${JSON.stringify(recordingDisplayWindow(resolved.selectedDate, timeZone) ?? null)}`
+            setViewSelection(current => current.scope === restoredScope ? current : {
+              scope: restoredScope,
+              tab: restoredView.tab,
+              summaryVersionId: restoredView.summaryVersionId ?? '',
+              timelineVersionId: restoredView.timelineVersionId ?? '',
+            })
+          }
+        }
       }
+      return
     }
     const controller = new AbortController()
     const targetAccount = entityAccount
-    void callArkme<ArkmeRecordingSurfaceState | null>('recordings.cache.surface-state', {}, controller.signal)
+    void callArkme<ArkmeRecordingSurfaceState | null>('recordings.cache.surface-state', { expectedAccountKey: targetAccount }, controller.signal)
       .then(saved => {
         if (controller.signal.aborted || lastSurfaceAccountRef.current !== targetAccount) return
+        hydratedSurfaceAccountRef.current = hydrationKey
         surfaceHydratedForAccountRef.current = targetAccount
         if (!isValidSurfaceState(saved)) return
         dayCache.setSurfaceState(targetAccount, saved)
         if (saved.dayViews) {
           restoredDayViewsRef.current = { ...saved.dayViews, ...restoredDayViewsRef.current }
         }
-        if (userChangedDateRef.current || ui.recordingTarget) return
-        const resolved = resolveSavedRecordingDate(saved, today, timeZone)
+        if (userChangedDateRef.current || recordingTargetRef.current) return
+        const resolved = resolveSavedRecordingDate(saved, todayRef.current, timeZone)
         if (!resolved) return
         setSelectedDate(current => current.getTime() === resolved.selectedDate.getTime() ? current : resolved.selectedDate)
         setVisibleMonth(current => current.getTime() === resolved.visibleMonth.getTime() ? current : resolved.visibleMonth)
@@ -1229,11 +1273,12 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       })
       .catch(() => {
         if (!controller.signal.aborted && lastSurfaceAccountRef.current === targetAccount) {
+          hydratedSurfaceAccountRef.current = hydrationKey
           surfaceHydratedForAccountRef.current = targetAccount
         }
       })
     return () => { controller.abort() }
-  }, [entityAccount, dayCache, today, timeZone, ui.recordingTarget])
+  }, [entityAccount, dayCache, timeZone])
   const rememberReadingPosition = () => {
     const pane = transcriptRootRef.current
     if (!pane) return
@@ -1310,11 +1355,6 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   }
 
   useEffect(() => {
-    loadModelConfig()
-    return () => { modelConfigAbortRef.current?.abort() }
-  }, [])
-
-  useEffect(() => {
     const target = ui.recordingTarget
     if (target === undefined || !isRecordingLocalDateOnOrAfterMinimum(target.dateStamp)) return
     const targetDate = target.window ? startOfLocalDay(new Date(`${target.window.date}T12:00:00`))
@@ -1384,56 +1424,8 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     return () => { controller.abort() }
   }, [visibleMonth, recordingRefreshRevision, fileRefreshRevision, calendarScope, timeZone, dayCache, cacheAccount, entityAccount])
 
-  useEffect(() => {
-    const controller = new AbortController()
-    void callArkme<ArkmeRecordingDayPartial>('recordings.day', {
-      dateStamp: selectedDate.getTime(), part: 'coverage', ...(dayWindow ? { window: dayWindow } : {}),
-    }, controller.signal).then(value => {
-      if (!controller.signal.aborted && currentDayScope.current === dayScope && value.coverage) publishDayPart({ dateStamp: value.dateStamp, coverage: value.coverage })
-    }).catch(() => {
-      if (!controller.signal.aborted && currentDayScope.current === dayScope && !dayRef.current?.coverage) publishDayPart({ dateStamp: selectedDate.getTime(), coverage: { state: 'error', intervals: [] } })
-    })
-    return () => controller.abort()
-  }, [dayScope, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void callArkme<ArkmeRecordingDayPartial>('recordings.day', {
-      dateStamp: selectedDate.getTime(), part: 'metrics', ...(dayWindow ? { window: dayWindow } : {}),
-    }, controller.signal).then(value => {
-      if (!controller.signal.aborted && currentDayScope.current === dayScope && value.metrics) publishDayPart({ dateStamp: value.dateStamp, metrics: value.metrics })
-    }).catch(() => { /* The first page remains an independent authoritative fallback. */ })
-    return () => controller.abort()
-  }, [dayScope, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision])
-
-  const projectionKind = activeTab === 'summary' || activeTab === 'timeline' ? activeTab : undefined
-  const projectionGenerating = projectionKind ? generatingKinds[projectionKind] : false
-  useEffect(() => {
-    if (!projectionKind || projectionGenerating) return
-    const controller = new AbortController(), kind = projectionKind
-    const request = ++projectionReads.current[kind]
-    const update = (incoming: ArkmeRecordingSection<ArkmeRecordingVersion>) => {
-      const previous = dayRef.current?.[kind]
-      const value = incoming.state === 'error' && previous && previous.state !== 'error' ? previous : incoming
-      if (incoming !== value) setDayRefreshError(incoming.message || '更新失败')
-      publishDayPart({ dateStamp: selectedDate.getTime(), [kind]: value })
-      const select = kind === 'summary' ? setSummaryVersionId : setTimelineVersionId
-      select(current => notificationWindow && current === ui.recordingTarget?.[kind]?.versionId ? current : reconcileRecordingVersionId(current, value.items))
-    }
-    void callArkme<ArkmeRecordingDayPartial>('recordings.day', {
-      dateStamp: selectedDate.getTime(), part: kind, ...(dayWindow ? { window: dayWindow } : {}),
-    }, controller.signal).then(value => {
-      if (controller.signal.aborted || currentDayScope.current !== dayScope || projectionReads.current[kind] !== request) return
-      if (!value[kind]) throw new Error('录音结果读取不完整')
-      update(value[kind])
-    }).catch(error => {
-      if (controller.signal.aborted || currentDayScope.current !== dayScope || projectionReads.current[kind] !== request) return
-      const previous = dayRef.current?.[kind]
-      update(previous?.items.length ? { ...previous, message: errorMessage(error) } : { state: 'error', message: errorMessage(error), items: [] })
-    })
-    return () => controller.abort()
-  }, [dayScope, projectionKind, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision])
-
+  // Dispatch local SQLite day cache hydration + primary transcript BEFORE slower secondary
+  // upstream reads (coverage/metrics/model-config) so Chromium's 6-socket loopback pool never stalls L2 reads.
   useEffect(() => {
     const controller = new AbortController()
     const readRevision = ++dayReadRevision.current
@@ -1507,6 +1499,61 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       .finally(() => { if (!controller.signal.aborted) setDayLoading(false) })
     return () => { controller.abort() }
   }, [dayScope, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision, pages.refresh])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void callArkme<ArkmeRecordingDayPartial>('recordings.day', {
+      dateStamp: selectedDate.getTime(), part: 'coverage', ...(dayWindow ? { window: dayWindow } : {}),
+    }, controller.signal).then(value => {
+      if (!controller.signal.aborted && currentDayScope.current === dayScope && value.coverage) publishDayPart({ dateStamp: value.dateStamp, coverage: value.coverage })
+    }).catch(() => {
+      if (!controller.signal.aborted && currentDayScope.current === dayScope && !dayRef.current?.coverage) publishDayPart({ dateStamp: selectedDate.getTime(), coverage: { state: 'error', intervals: [] } })
+    })
+    return () => controller.abort()
+  }, [dayScope, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void callArkme<ArkmeRecordingDayPartial>('recordings.day', {
+      dateStamp: selectedDate.getTime(), part: 'metrics', ...(dayWindow ? { window: dayWindow } : {}),
+    }, controller.signal).then(value => {
+      if (!controller.signal.aborted && currentDayScope.current === dayScope && value.metrics) publishDayPart({ dateStamp: value.dateStamp, metrics: value.metrics })
+    }).catch(() => { /* The first page remains an independent authoritative fallback. */ })
+    return () => controller.abort()
+  }, [dayScope, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision])
+
+  const projectionKind = activeTab === 'summary' || activeTab === 'timeline' ? activeTab : undefined
+  const projectionGenerating = projectionKind ? generatingKinds[projectionKind] : false
+  useEffect(() => {
+    if (!projectionKind || projectionGenerating) return
+    const controller = new AbortController(), kind = projectionKind
+    const request = ++projectionReads.current[kind]
+    const update = (incoming: ArkmeRecordingSection<ArkmeRecordingVersion>) => {
+      const previous = dayRef.current?.[kind]
+      const value = incoming.state === 'error' && previous && previous.state !== 'error' ? previous : incoming
+      if (incoming !== value) setDayRefreshError(incoming.message || '更新失败')
+      publishDayPart({ dateStamp: selectedDate.getTime(), [kind]: value })
+      const select = kind === 'summary' ? setSummaryVersionId : setTimelineVersionId
+      select(current => notificationWindow && current === ui.recordingTarget?.[kind]?.versionId ? current : reconcileRecordingVersionId(current, value.items))
+    }
+    void callArkme<ArkmeRecordingDayPartial>('recordings.day', {
+      dateStamp: selectedDate.getTime(), part: kind, ...(dayWindow ? { window: dayWindow } : {}),
+    }, controller.signal).then(value => {
+      if (controller.signal.aborted || currentDayScope.current !== dayScope || projectionReads.current[kind] !== request) return
+      if (!value[kind]) throw new Error('录音结果读取不完整')
+      update(value[kind])
+    }).catch(error => {
+      if (controller.signal.aborted || currentDayScope.current !== dayScope || projectionReads.current[kind] !== request) return
+      const previous = dayRef.current?.[kind]
+      update(previous?.items.length ? { ...previous, message: errorMessage(error) } : { state: 'error', message: errorMessage(error), items: [] })
+    })
+    return () => controller.abort()
+  }, [dayScope, projectionKind, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision])
+
+  useEffect(() => {
+    loadModelConfig()
+    return () => { modelConfigAbortRef.current?.abort() }
+  }, [])
 
   const coverageProcessing = day?.coverage?.intervals.some(range => range.status === 'processing') === true
   const dayNeedsRefresh = recordingDayNeedsRefresh(day) || pages.updating
@@ -2093,7 +2140,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     const items = seeked.items
     const focusedItem = items.find(item => item.itemId === seeked.focusItemId)
     return <section aria-label={tr('已跳转的时间片段')} data-recording-seeked-transcript>
-      <div style={{ ...styles.overviewStatus, justifyContent: 'space-between', padding: '8px 14px', borderBottom: `1px solid ${colors.border}` }}>
+      <div data-recording-seek-banner style={{ ...styles.overviewStatus, position: 'sticky', top: 0, zIndex: 2, background: colors.base, justifyContent: 'space-between', padding: '8px 14px', borderBottom: `1px solid ${colors.border}` }}>
         <span role="status">
           {seeking
             ? <><CircleNotch size={12} className="arkme-icon-spin" aria-hidden style={{ marginRight: 6 }} />{tr('正在跳至 {v0}…', { v0: recordingTranscriptTimeLabel(seeked.targetAtMillis) })}</>
@@ -2385,7 +2432,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
         })}</div></div>
       </section>
       <div style={styles.toolbar}>{workbenchEnabled && <>
-        <ArkmeDirectRecordingButton onStart={() => { tour.finish(false); const now = recordingCalendarDate(Date.now(), timeZone); setVisibleMonth(monthStart(now)); setSelectedDate(now) }} />
+        <ArkmeDirectRecordingButton onStart={() => { tour.finish(false); userChangedDateRef.current = true; const now = recordingCalendarDate(Date.now(), timeZone); setVisibleMonth(monthStart(now)); setSelectedDate(now) }} />
         <RecognizedSpeakerEntry style={styles.calendarActionButton}
           accountKey={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : undefined}
           active={active && ui.mode === 'recordings'}

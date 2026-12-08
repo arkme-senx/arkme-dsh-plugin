@@ -437,9 +437,14 @@ export async function callArkme<T>(
     const hostScheduledContinuation = operation === 'private-interaction.directory'
       && typeof params?.cursor === 'string' && params.cursor.length > 0
       && typeof params.expectedVersion === 'string' && /^[a-f0-9]{64}$/.test(params.expectedVersion)
-    // Host priority starts after loopback delivery. Do not let Chromium defer an admitted continuation.
+    // Host priority starts after loopback delivery. Do not let Chromium defer an admitted continuation
+    // or local SQLite recording cache reads / interactive timeline seeks behind slower upstream calls.
+    const highPriorityRecordingRead = operation === 'recordings.cache.read'
+      || operation === 'recordings.cache.calendar'
+      || operation === 'recordings.cache.surface-state'
+      || operation === 'recordings.transcript.seek'
     const fetchPriority = hostScheduledContinuation ? 'high' : background ? 'low'
-      : foregroundTimeline || operation === 'team.app.timeline' || operation === 'team.app.preflight' ? 'high' : undefined
+      : foregroundTimeline || highPriorityRecordingRead || operation === 'team.app.timeline' || operation === 'team.app.preflight' ? 'high' : undefined
     const scope = auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
     const currentScope = () => {
       const current = arkmeAuthStore.getSnapshot().auth
