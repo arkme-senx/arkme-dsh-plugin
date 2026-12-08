@@ -160,26 +160,45 @@ export function recordingVisibleTimelineItems(
   windowEnd: number,
   maxNodes = 480,
 ): ArkmeVisibleTimelineItem[] {
-  const visible = items.filter(item => item.endAtMillis > windowStart && item.startAtMillis < windowEnd)
-  if (visible.length <= maxNodes) return visible.map(item => ({
+  const visible = items
+    .filter(item => item.endAtMillis > item.startAtMillis && item.endAtMillis > windowStart && item.startAtMillis < windowEnd)
+    .toSorted((left, right) => left.startAtMillis - right.startAtMillis || left.endAtMillis - right.endAtMillis)
+  const slots = Number.isFinite(maxNodes) ? Math.max(1, Math.floor(maxNodes)) : 480
+  if (visible.length <= slots) return visible.map(item => ({
     item,
     startAtMillis: item.startAtMillis,
     endAtMillis: item.endAtMillis,
     aggregatedCount: 1,
     isMixedSpeakerAggregate: false,
   }))
-  const bucketSize = Math.ceil(visible.length / maxNodes)
+  const span = Math.max(1, windowEnd - windowStart)
+  const binMillis = span / slots
+  const buckets = new Map<number, RecordingTimelineItem[]>()
+  for (const item of visible) {
+    const clampedStart = Math.max(windowStart, item.startAtMillis)
+    const binIndex = Math.min(slots - 1, Math.max(0, Math.floor((clampedStart - windowStart) / binMillis)))
+    const bucket = buckets.get(binIndex)
+    if (bucket !== undefined) bucket.push(item)
+    else buckets.set(binIndex, [item])
+  }
   const aggregated: ArkmeVisibleTimelineItem[] = []
-  for (let index = 0; index < visible.length; index += bucketSize) {
-    const bucket = visible.slice(index, index + bucketSize)
+  for (const bucket of buckets.values()) {
     const first = bucket[0]
     if (first === undefined) continue
+    let startAtMillis = first.startAtMillis
+    let endAtMillis = first.endAtMillis
+    const speakers = new Set<string>()
+    for (const item of bucket) {
+      if (item.startAtMillis < startAtMillis) startAtMillis = item.startAtMillis
+      if (item.endAtMillis > endAtMillis) endAtMillis = item.endAtMillis
+      speakers.add(recordingTimelineSpeakerIdentity(item))
+    }
     aggregated.push({
       item: first,
-      startAtMillis: Math.min(...bucket.map(item => item.startAtMillis)),
-      endAtMillis: Math.max(...bucket.map(item => item.endAtMillis)),
+      startAtMillis,
+      endAtMillis,
       aggregatedCount: bucket.length,
-      isMixedSpeakerAggregate: new Set(bucket.map(recordingTimelineSpeakerIdentity)).size > 1,
+      isMixedSpeakerAggregate: speakers.size > 1,
     })
   }
   return aggregated
@@ -233,7 +252,7 @@ const styles: Record<string, CSSProperties> = {
   overviewRow: { position: 'relative', minWidth: 0, display: 'grid', gridTemplateColumns: 'minmax(0,1fr)', alignItems: 'start', gap: 0 },
   overviewColumn: { minWidth: 0, display: 'grid', gridTemplateColumns: 'minmax(0,1fr)', gap: 4, paddingBottom: 1, position: 'relative' },
   overview: { position: 'relative', overflow: 'hidden', height: 18, boxSizing: 'border-box', touchAction: 'none', borderRadius: 10, border: `1px solid ${desktop.trackBorder}`, background: desktop.track, cursor: 'pointer' },
-  overviewSegment: { position: 'absolute', top: 5, height: 6, minWidth: 2, borderRadius: 3 },
+  overviewSegment: { position: 'absolute', top: 5, height: 6, minWidth: 2, borderRadius: 3, pointerEvents: 'none' },
   overviewWindow: { position: 'absolute', zIndex: 3, top: 0, bottom: 0, minWidth: 2, boxSizing: 'border-box', border: `1px solid ${desktop.secondary}`, borderRadius: 10, background: 'transparent', pointerEvents: 'none' },
   overviewLabels: { position: 'relative', height: 11, color: desktop.tertiary, fontSize: 10, lineHeight: '11px', fontVariantNumeric: 'tabular-nums', pointerEvents: 'none' },
   overviewLabel: { position: 'absolute', transform: 'translateX(-50%)', whiteSpace: 'nowrap' },
@@ -594,7 +613,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
     const layout = recordingSegmentLayout(range.startAtMillis, range.endAtMillis, from, to)
     const label = `${timeLabel(range.startAtMillis)}–${timeLabel(range.endAtMillis)} · ${range.sourceLabel} · ${coverageStatusLabel[range.status]}`
     return <span key={`${range.startAtMillis}:${range.endAtMillis}:${index}`} data-recording-coverage={range.status}
-      title={label} aria-label={label} style={{ position: 'absolute', top: 0, bottom: 0, left: `${layout.leftPercent}%`, width: `${layout.widthPercent}%`, background: desktop.coverage }}>
+      title={label} aria-label={label} style={{ position: 'absolute', top: 0, bottom: 0, left: `${layout.leftPercent}%`, width: `${layout.widthPercent}%`, minWidth: 2, background: desktop.coverage }}>
       {range.status === 'recording' && range.endAtMillis <= to && <span aria-hidden data-arkme-recording-breath="dot" style={{ ...breathStyle, position: 'absolute', right: 0, top: overview ? 2 : 5, width: 6, height: 6, borderRadius: '50%', background: arkmeTheme.danger }} />}
     </span>
   })
