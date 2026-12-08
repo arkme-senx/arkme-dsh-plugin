@@ -387,34 +387,60 @@ describe('retained transcript Host projection', () => {
     expect(seekPage.items[1]).toMatchObject({ isBackground: true, recordingBelongsToViewer: true })
     expect(seekPage.items[2]).toMatchObject({ isBackground: false, recordingBelongsToViewer: false })
 
-    // Playable non-self & background rows must never consume speakerAnchors quota in either direct overview or legacy fallback.
+    // Direct canonical e5acc9a overview preserves is_background and memory_owner_user_id without polluting
+    // speakerTextCounts, rejects malformed fields, and legacy fallback skips non-self/background speakerAnchors.
     const otherSessionId = '123456789012345678901238'
     const otherChildId = '123456789012345678901239'
+    const metadataPath = '/api/v1/audio/recordings/transcript/metadata'
     const transcriptQueryPath = '/api/v1/audio/recordings/transcript/query'
     const queriedSessions: string[] = []
     let overviewBehavior: 'direct' | 'fallback' | 'bad-bg' | 'bad-owner' = 'direct'
+    const editRev = 'a'.repeat(64)
     const anchorPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
       if (path === overviewPath) {
         if (overviewBehavior === 'fallback') throw new ArkmePluginError('arkme-http-error', 'not found', false, 502, { upstreamStatus: 404 })
         const baseItem = {
           id: 'dir-other', session_id: otherSessionId, child_id: otherChildId, asr_item_index: 0, transcript_source: 'primary',
-          start_at: startAt, end_at: startAt + 1_000, speaker: { number: 0, name: '我' }, speaker_reference: 'speaker:1111222233334444',
-          recording_belongs_to_viewer: false, playable: true, is_background: false,
-          active_ranges: [{ start_at: startAt, end_at: startAt + 1_000 }], active_ranges_complete: true, text_count: 4, text_preview: '他人导入',
+          start_at: startAt, end_at: startAt + 1_000, speaker: { number: 0, name: '我' },
+          speaker_identity: { reference: 'speaker:1111222233334444', kind: 'named', label: '我' },
+          speaker_edit: { s: 0, e: 1_000, revision: editRev, source_number: 0, assignment_number: 0 },
+          memory_owner_user_id: 0, playable: true, is_background: false,
+          active_ranges: [{ start_at: startAt, end_at: startAt + 1_000 }], active_ranges_complete: true,
+          text_count: 4, text_total_length: 4, text_preview: '他人导入',
         }
-        if (overviewBehavior === 'bad-bg') return { snapshot_id: snapshotId, total_items: 1, text_count: 4, items: [{ ...baseItem, is_background: 'yes' }] }
-        if (overviewBehavior === 'bad-owner') return { snapshot_id: snapshotId, total_items: 1, text_count: 4, items: [{ ...baseItem, recording_belongs_to_viewer: 1 }] }
+        if (overviewBehavior === 'bad-bg') return { snapshot_id: snapshotId, next_cursor: '', items: [{ ...baseItem, is_background: 'yes' }] }
+        if (overviewBehavior === 'bad-owner') return { snapshot_id: snapshotId, next_cursor: '', items: [{ ...baseItem, memory_owner_user_id: -1 }] }
         return {
-          snapshot_id: snapshotId, total_items: 2, text_count: 8,
+          snapshot_id: snapshotId, next_cursor: '',
           items: [
             baseItem,
             {
-              ...baseItem, id: 'dir-self', session_id: recordingId, child_id: childId,
+              ...baseItem, id: 'dir-bg', session_id: recordingId, child_id: childId, asr_item_index: 0,
+              start_at: startAt + 1_200, end_at: startAt + 1_800,
+              active_ranges: [{ start_at: startAt + 1_200, end_at: startAt + 1_800 }],
+              speaker_edit: { s: 1_200, e: 1_800, revision: editRev, source_number: 0, assignment_number: 0 },
+              memory_owner_user_id: 42, is_background: true, text_preview: '外放播客',
+            },
+            {
+              ...baseItem, id: 'dir-self', session_id: recordingId, child_id: childId, asr_item_index: 1,
               start_at: startAt + 2_000, end_at: startAt + 3_000,
               active_ranges: [{ start_at: startAt + 2_000, end_at: startAt + 3_000 }],
-              recording_belongs_to_viewer: true, text_preview: '本人录音',
+              speaker_edit: { s: 2_000, e: 3_000, revision: editRev, source_number: 0, assignment_number: 0 },
+              memory_owner_user_id: 42, is_background: false, text_preview: '本人录音',
             },
           ],
+        }
+      }
+      if (path === metadataPath) {
+        const uids = (body.recording_uids as string[]) ?? []
+        return {
+          items: uids.map(uid => ({
+            status: 'available', recording_uid: uid, start_at: startAt, revision: editRev,
+            storage: { bytes: 512, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+            asr_input: { duration_ms: 10_000, confirmed_count: 1, pending_count: 0, unknown_count: 0, estimated_count: 0 },
+            coverage: { ready_count: 1, processing_count: 0, failed_count: 0, silent_count: 0, candidate_count: 0 },
+            speakers: [], utterances: [], has_more: false,
+          })),
         }
       }
       if (path === currentPath) {
@@ -434,7 +460,7 @@ describe('retained transcript Host projection', () => {
           id: uid, startAt, duration: 10_000,
           items: [{
             text: '本人录音', start: 2_000, end: 3_000,
-            ordinal: overviewBehavior === 'direct' ? 0 : 1,
+            ordinal: 1,
             background: false, speaker: { label: '我' },
           }],
         }])
@@ -448,9 +474,12 @@ describe('retained transcript Host projection', () => {
     } as unknown as ServiceRuntime, { media: {} } as RecordingServiceDependencies)
 
     const directOv = await anchorService.recordingDayOverview(date, '', '', undefined, { retainedSnapshot: true, window, source: 'system' })
-    expect(queriedSessions).toEqual([recordingId])
-    expect(directOv.items[0]?.itemRef).toBe('')
-    expect(directOv.items[1]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+    expect(directOv.items[0]).toMatchObject({ isBackground: false, recordingBelongsToViewer: false })
+    expect(directOv.items[1]).toMatchObject({ isBackground: true, recordingBelongsToViewer: true })
+    expect(directOv.items[2]).toMatchObject({ isBackground: false, recordingBelongsToViewer: true })
+    expect(directOv.items[2]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+    expect(directOv.metrics?.textCount).toBe(12)
+    expect(Object.values(directOv.metrics?.speakerTextCounts ?? {})).toEqual([4])
 
     queriedSessions.length = 0
     overviewBehavior = 'fallback'

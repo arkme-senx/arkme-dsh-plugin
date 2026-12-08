@@ -18,6 +18,23 @@ export interface RetainedTranscriptItem {
   active_ranges_complete?: boolean
 }
 
+export interface RetainedTranscriptOverviewSpeakerIdentity {
+  reference?: string
+  user_id?: number
+  label: string
+  kind: 'unknown' | 'named' | 'anonymous' | 'user'
+}
+
+export interface RetainedTranscriptOverviewSpeakerEdit {
+  s: number
+  e: number
+  revision: string
+  formal_speaker_uid?: string
+  source_number: number
+  assignment_number: number
+  partition_id?: string
+}
+
 export interface RetainedTranscriptOverviewItem {
   id: string
   session_id: string
@@ -27,25 +44,25 @@ export interface RetainedTranscriptOverviewItem {
   start_at: number
   end_at: number
   speaker: { number: number; name: string }
-  speaker_reference?: string
-  speaker_partition_id?: string
-  speaker_user_id?: number
-  recording_belongs_to_viewer?: boolean
+  speaker_identity?: RetainedTranscriptOverviewSpeakerIdentity
+  speaker_edit?: RetainedTranscriptOverviewSpeakerEdit
   playable: boolean
   is_background?: boolean
+  memory_owner_user_id?: number
   active_ranges?: Array<{ start_at: number; end_at: number }>
   active_ranges_complete?: boolean
   text_count: number
+  text_total_length: number
   text_preview: string
 }
 
 export interface RetainedTranscriptOverviewPage {
   snapshot_id: string
+  next_cursor: string
+  items: RetainedTranscriptOverviewItem[]
   overview_hash?: string
   unchanged?: boolean
-  total_items: number
-  text_count: number
-  items: RetainedTranscriptOverviewItem[]
+  total_items?: number
 }
 
 export interface RetainedTranscriptRange {
@@ -99,7 +116,11 @@ function validateActiveRanges(item: Pick<RetainedTranscriptItem, 'start_at' | 'e
 
 function unavailable(error: unknown): boolean {
   return error instanceof ArkmePluginError && error.code === 'arkme-http-error'
-    && (error.upstreamStatus === 404 || error.upstreamStatus === 405)
+    && (error.upstreamStatus === 404 || error.upstreamStatus === 405 || error.upstreamStatus === 501)
+}
+
+function viewChanged(error: unknown): boolean {
+  return error instanceof ArkmePluginError && error.upstreamStatus === 409
 }
 
 export class RecordingTranscriptVersions {
@@ -126,42 +147,79 @@ export class RecordingTranscriptVersions {
     range: RetainedTranscriptRange,
     source: 'primary' | 'enhanced',
     session: ArkmeSessionCredentials,
-    options: { knownSnapshotId?: string; knownOverviewHash?: string; lane?: 'interactive-read' | 'background-read' } = {},
+    selection: {
+      cursor?: string
+      snapshotId?: string
+      limit?: number
+      knownSnapshotId?: string
+      knownOverviewHash?: string
+      lane?: 'interactive-read' | 'background-read'
+    } = {},
     signal?: AbortSignal,
   ): Promise<RetainedTranscriptOverviewPage | undefined> {
+    const limit = selection.limit ?? 2000
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) invalidResponse()
     const page = await this.runtime.authenticatedAudioPost<RetainedTranscriptOverviewPage>(
       '/api/v1/audio/transcripts/current/overview', {
-        ...range, transcript_source: source,
-        ...(options.knownSnapshotId ? { known_snapshot_id: options.knownSnapshotId } : {}),
-        ...(options.knownOverviewHash ? { known_overview_hash: options.knownOverviewHash } : {}),
+        ...range, transcript_source: source, limit,
+        ...(selection.cursor ? { cursor: selection.cursor } : {}),
+        ...(!selection.cursor && selection.knownSnapshotId ? { known_snapshot_id: selection.knownSnapshotId } : {}),
+        ...(!selection.cursor && selection.knownOverviewHash ? { known_overview_hash: selection.knownOverviewHash } : {}),
       }, session, signal, {
         bypassCache: true, preserveAudioHttpError: true, cancelWhenUnobserved: true,
-        ...(options.lane ? { lane: options.lane } : {}),
+        ...(selection.lane ? { lane: selection.lane } : {}),
       },
     ).catch(error => {
-      if (unavailable(error)) return undefined
+      if (!selection.cursor && unavailable(error)) return undefined
+      if (viewChanged(error)) throw new ArkmePluginError('recording-view-changed', '转写内容已更新，请刷新后重试', true, 409)
       throw error
     })
     if (page === undefined) return undefined
-    if (!page || !reference(page.snapshot_id) || !Array.isArray(page.items)
+    if (!page || !reference(page.snapshot_id) || !Array.isArray(page.items) || page.items.length > limit
+      || !(page.next_cursor === '' || reference(page.next_cursor))
+      || (selection.cursor && selection.cursor === page.next_cursor)
       || (page.overview_hash !== undefined && page.overview_hash !== '' && !reference(page.overview_hash))
-      || !Number.isSafeInteger(page.total_items) || page.total_items < 0) invalidResponse()
-    if (page.unchanged === true) return page
-    if (!Number.isSafeInteger(page.text_count) || page.text_count < 0) invalidResponse()
+      || (page.total_items !== undefined && (!Number.isSafeInteger(page.total_items) || page.total_items < 0))) invalidResponse()
+    if (selection.snapshotId && selection.snapshotId !== page.snapshot_id) {
+      throw new ArkmePluginError('recording-view-changed', '转写内容已更新，请刷新后重试', true, 409)
+    }
+    if (page.unchanged === true) {
+      if (selection.cursor || page.next_cursor !== '' || page.items.length !== 0) invalidResponse()
+      return page
+    }
+    const objectId = /^(?!0{24}$)[a-f0-9]{24}$/
+    const revisionHex = /^[a-f0-9]{64}$/
+    const speakerRef = /^speaker:[a-f0-9]{16}$/
     for (const item of page.items) {
-      if (!item || !reference(item.id) || !/^(?!0{24}$)[a-f0-9]{24}$/.test(item.session_id)
-        || !/^(?!0{24}$)[a-f0-9]{24}$/.test(item.child_id)
+      if (!item || !reference(item.id) || !objectId.test(item.session_id) || !objectId.test(item.child_id)
         || !Number.isSafeInteger(item.asr_item_index) || item.asr_item_index < 0 || item.asr_item_index > 2_147_483_647
         || item.transcript_source !== source || !Number.isSafeInteger(item.start_at)
         || !Number.isSafeInteger(item.end_at) || item.end_at <= item.start_at
         || !item.speaker || !Number.isSafeInteger(item.speaker.number) || typeof item.speaker.name !== 'string'
         || typeof item.playable !== 'boolean'
         || (item.is_background !== undefined && typeof item.is_background !== 'boolean')
-        || (item.recording_belongs_to_viewer !== undefined && typeof item.recording_belongs_to_viewer !== 'boolean')
+        || (item.memory_owner_user_id !== undefined && (!Number.isSafeInteger(item.memory_owner_user_id) || item.memory_owner_user_id < 0))
         || !Number.isSafeInteger(item.text_count) || item.text_count < 0
-        || typeof item.text_preview !== 'string') invalidResponse()
+        || !Number.isSafeInteger(item.text_total_length) || item.text_total_length < 1
+        || typeof item.text_preview !== 'string' || Array.from(item.text_preview).length > 80) invalidResponse()
+      if (item.speaker_identity !== undefined) {
+        const ident = item.speaker_identity
+        if (!ident || typeof ident !== 'object' || typeof ident.label !== 'string'
+          || !['unknown', 'named', 'anonymous', 'user'].includes(ident.kind)
+          || (ident.reference !== undefined && ident.reference !== '' && !speakerRef.test(ident.reference))
+          || (ident.user_id !== undefined && ident.user_id !== 0 && (!Number.isSafeInteger(ident.user_id) || ident.user_id < 1))) invalidResponse()
+      }
+      if (item.speaker_edit !== undefined) {
+        const edit = item.speaker_edit
+        if (!edit || typeof edit !== 'object' || !Number.isSafeInteger(edit.s) || edit.s < 0
+          || !Number.isSafeInteger(edit.e) || edit.e < edit.s || typeof edit.revision !== 'string' || !revisionHex.test(edit.revision)
+          || !Number.isSafeInteger(edit.source_number) || !Number.isSafeInteger(edit.assignment_number)
+          || (edit.formal_speaker_uid !== undefined && !objectId.test(edit.formal_speaker_uid))
+          || (edit.partition_id !== undefined && typeof edit.partition_id !== 'string')) invalidResponse()
+      }
       validateActiveRanges(item)
     }
+    if (new Set(page.items.map(item => item.id)).size !== page.items.length) invalidResponse()
     return page
   }
 
@@ -181,6 +239,7 @@ export class RecordingTranscriptVersions {
       }, session, signal, { bypassCache: true, preserveAudioHttpError: true, cancelWhenUnobserved: true },
     ).catch(error => {
       if (!selection.cursor && !selection.versionId && unavailable(error)) return undefined
+      if (viewChanged(error)) throw new ArkmePluginError('recording-view-changed', '转写内容已更新，请刷新后重试', true, 409)
       throw error
     })
     if (page === undefined) return undefined

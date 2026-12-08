@@ -48,9 +48,11 @@ export function useRecordingDayOverview(page: ArkmeRecordingTranscriptPage | und
     const controller = new AbortController()
     if (!savedEntry || retry) setResult(undefined)
     const fallbackOverview = () => readRecordingDayOverview(first, cursor => callArkme<ArkmeRecordingTranscriptPage>('recordings.transcript.page', {
-      dateStamp: first.dateStamp, source: first.transcriptSource, cursor, ...(first.window ? { window: first.window } : {}),
+      dateStamp: first.dateStamp, source: first.transcriptSource, cursor,
+      ...(first.versionRef ? { versionRef: first.versionRef } : {}),
+      ...(first.window ? { window: first.window } : {}),
     }, controller.signal, { priority: 'background' }), controller.signal)
-    const shouldCallHostOverview = first.nextCursor !== '' || (first.retainedSnapshot === true && savedEntry !== undefined && !savedEntry.verified)
+    const shouldCallHostOverview = !first.versionRef && (first.nextCursor !== '' || (first.retainedSnapshot === true && savedEntry !== undefined && !savedEntry.verified))
     const pending = shouldCallHostOverview ? callArkme<RecordingDayOverview & { viewRef: string }>('recordings.day.overview', {
       dateStamp: first.dateStamp,
       viewRef: first.viewRef,
