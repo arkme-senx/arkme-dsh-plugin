@@ -152,3 +152,24 @@ it('keeps the last complete same-day overview visible while replacing its revisi
   await act(async () => { pending.resolve({ ...overview(), viewRef: 'new-view', metrics: { ...overview().metrics, textCount: 9 } }) })
   expect(result?.textCount).toBe(9)
 })
+
+it('uses Host recordings.day.overview for retained current snapshots while keeping historical versions paged with versionRef', async () => {
+  calls.read.mockResolvedValueOnce(overview())
+  const retainedFirst = { ...page('a', 'one'), retainedSnapshot: true as const }
+  await act(async () => { renderer = create(<Harness first={retainedFirst} />) })
+  expect(calls.read).toHaveBeenCalledWith('recordings.day.overview', {
+    dateStamp: retainedFirst.dateStamp, viewRef: retainedFirst.viewRef, cursor: retainedFirst.nextCursor,
+  }, expect.any(AbortSignal), { priority: 'background' })
+  expect(result?.textCount).toBe(3)
+
+  calls.read.mockReset()
+  const histPage2 = { ...page('第二页', '', 'hist-v1'), retainedSnapshot: true as const, versionRef: 'hist-ref-1' }
+  calls.read.mockResolvedValueOnce(histPage2)
+  const histFirst = { ...page('第一页', 'hist-cursor', 'hist-v1'), retainedSnapshot: true as const, versionRef: 'hist-ref-1' }
+  await act(async () => { renderer.update(<Harness first={histFirst} />) })
+  expect(calls.read).toHaveBeenCalledWith('recordings.transcript.page', {
+    dateStamp: histFirst.dateStamp, source: histFirst.transcriptSource, cursor: 'hist-cursor', versionRef: 'hist-ref-1',
+  }, expect.any(AbortSignal), { priority: 'background' })
+  expect(calls.read.mock.calls.some(([op]) => op === 'recordings.day.overview')).toBe(false)
+  expect(result?.textCount).toBe(6)
+})

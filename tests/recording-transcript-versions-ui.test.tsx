@@ -76,14 +76,25 @@ it('counts all retained transcript pages while the storage owner reports zero by
   const withPageMetrics = (value: ArkmeRecordingTranscriptPage) => ({
     ...value, dailyMetrics: projectRecordingDailyMetrics({ ...zeroStorage, unknown_count: 1 }, value.items),
   })
-  calls.host.mockImplementation(async (operation: string, { dateStamp, part, cursor }: { dateStamp: number; part?: string; cursor?: string }) => {
+  calls.host.mockImplementation(async (operation: string, { dateStamp, part, cursor, viewRef }: { dateStamp: number; part?: string; cursor?: string; viewRef?: string }) => {
     if (operation === 'recordings.day' && part === 'metrics') return { dateStamp, metrics: projectRecordingDailyMetrics(zeroStorage, []) }
     if (operation === 'recordings.day') return {
       dateStamp, totalDurationMillis: 0, coverage: { state: 'ready', intervals: [] },
       transcript: withPageMetrics(page(dateStamp, '保留 正文', undefined, 'retained-rest')),
       summary: { state: 'empty', items: [], message: '' }, timeline: { state: 'empty', items: [], message: '' },
     }
-    if (operation === 'recordings.transcript.page' && cursor === 'retained-rest') return withPageMetrics(page(dateStamp, '第二页'))
+    if (operation === 'recordings.day.overview' && cursor === 'retained-rest') {
+      const first = item('保留 正文', dateStamp + 1000)
+      const second = item('第二页', dateStamp + 3000)
+      return {
+        viewRef: viewRef ?? 'current-snapshot',
+        items: [
+          { ...first, textCount: 4, textPreview: '保留 正文' },
+          { ...second, textCount: 3, textPreview: '第二页' },
+        ],
+        metrics: { ...projectRecordingDailyMetrics({ ...zeroStorage, unknown_count: 1 }, []), textCount: 7, speakerTextCounts: { [first.speakerKey]: 7 } },
+      }
+    }
     if (operation === 'recordings.transcript.versions') return { supported: true, versions: [], nextCursor: '' }
     if (operation === 'recordings.calendar') return { days: [] }
     return { options: [] }
@@ -94,5 +105,5 @@ it('counts all retained transcript pages while the storage owner reports zero by
   const labels = metrics.findAllByType('span').map(node => node.children.join(''))
   expect(labels).toContain('云端录音存储 0 B（已记录）')
   expect(labels).toContain('转写 7 字')
-  expect(calls.host.mock.calls.filter(([op, params]) => op === 'recordings.transcript.page' && params.cursor === 'retained-rest')).toHaveLength(1)
+  expect(calls.host.mock.calls.filter(([op, params]) => op === 'recordings.day.overview' && params.cursor === 'retained-rest')).toHaveLength(1)
 })

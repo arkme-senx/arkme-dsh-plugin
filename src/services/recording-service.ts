@@ -15,9 +15,10 @@ import { RecordingStrategyService } from './recording-strategy-service.js'
 import { RecordingFileStorageService } from './recording-file-storage-service.js'
 import { recordingStrategy, type RecordingStrategy } from '../recording-strategy-contract.js'
 import { recordingUploadedByViewer } from '../recording-coverage.js'
-import { projectRecordingDailyMetrics, recordingTextCount } from '../recording-daily-metrics.js'
+import { addRecordingStorageMetrics, projectRecordingDailyMetrics, recordingTextCount, type RecordingStorageMetrics } from '../recording-daily-metrics.js'
+import { addRecordingAsrInputMetrics, type RecordingAsrInputMetrics } from '../recording-asr-input-metrics.js'
 import { recordingPlaybackLocator, type RecordingPlaybackLocator } from '../recording-playback-ref.js'
-import { RecordingTranscriptVersions, isPartialRetainedTranscript, type RetainedTranscriptItem, type RetainedTranscriptRange } from './recording-transcript-versions.js'
+import { RecordingTranscriptVersions, isPartialRetainedTranscript, type RetainedTranscriptItem, type RetainedTranscriptOverviewItem, type RetainedTranscriptRange } from './recording-transcript-versions.js'
 import { RecordingReadOwner, type RecordingReadView, type RecordingDayReadCursor, type RecordingOwnerFragment, type RecordingOwnerDayPage, type RecordingOwnerFact } from './recording-read-owner.js'
 import { RECORDING_DELETION_DAYS_LIMIT, RECORDING_DELETION_LIMIT, type RecordingDeletionFile, type RecordingDeletionRequest, type RecordingDeletionSelection } from '../recording-deletion-contract.js'
 import { createMessageCopyLink } from './message-copy-link-create.js'
@@ -2853,6 +2854,9 @@ export class RecordingService {
   }
 
   async recordingDayOverview(dateStamp: number, viewRef: string, cursor: string, signal?: AbortSignal): Promise<import('../types.js').ArkmeRecordingDayOverview> {
+    if (cursor.startsWith('arkme-recording-retained-page-v1.')) {
+      return await this.retainedDayOverview(dateStamp, viewRef, cursor, signal)
+    }
     const { page, profiles, session, itemKey, speakerKey, window } = await this.readDayOverviewSnapshot(dateStamp, viewRef, cursor, signal)
     const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
     let textCount = 0
@@ -2866,6 +2870,239 @@ export class RecordingService {
         recordingBelongsToViewer: value.recordingBelongsToViewer === true, textPreview: item.textPreview, textCount: item.textCount }
     })
     return { viewRef, items, metrics: { ...projectRecordingDailyMetrics(page.storage, [], page.asrInput), textCount, speakerTextCounts } }
+  }
+
+  private async retainedDayOverview(dateStamp: number, viewRef: string, cursor: string, signal?: AbortSignal): Promise<import('../types.js').ArkmeRecordingDayOverview> {
+    this.assertWorkbenchEnabled()
+    if (!cursor || cursor.length > 16384 || !viewRef) throw new ArkmePluginError('recording-cursor-invalid', '全天概览引用无效，请刷新后重试', false, 400)
+    const session = await this.runtime.requireSession()
+    const prefix = 'arkme-recording-retained-page-v1'
+    const raw = await this.openRecordingRef(prefix, cursor)
+    const source = raw.source as ArkmeRecordingTranscriptSource
+    const window = raw.window as ArkmeRecordingWindow | undefined
+    this.validateRecordingWindow(window)
+    if (raw.version !== 1 || raw.viewerUserId !== session.userId || raw.environment !== this.runtime.config.environment
+      || raw.dateStamp !== dateStamp
+      || !['system', 'doubao'].includes(source) || raw.versionId !== ''
+      || typeof raw.snapshotId !== 'string' || !raw.snapshotId) {
+      throw new ArkmePluginError('recording-cursor-invalid', '全天概览日期或来源不匹配', false, 409)
+    }
+    const range = this.retainedTranscriptRange(dateStamp, window)
+    if (raw.start_at !== range.start_at || raw.end_at !== range.end_at || raw.tz_offset !== range.tz_offset) {
+      throw new ArkmePluginError('recording-cursor-invalid', '全天概览日期或来源不匹配', false, 409)
+    }
+    const pageBinding = { version: 1, viewerUserId: session.userId, environment: this.runtime.config.environment, ...range, source, versionId: '' }
+    const pageKey = await this.recordingRefKey(prefix)
+    const expectedViewRef = createHmac('sha256', pageKey).update(JSON.stringify([pageBinding, raw.snapshotId])).digest('base64url')
+    if (viewRef !== expectedViewRef) throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
+
+    const wireSource = source === 'system' ? 'primary' : 'enhanced'
+    const firstOverview = await this.transcriptVersions.overview(range, wireSource, session, { snapshotId: raw.snapshotId }, signal)
+    if (firstOverview === undefined) {
+      // Legacy server without /transcripts/current/overview: fall back seamlessly to paged retained reads.
+      const items: import('../types.js').ArkmeRecordingOverviewItem[] = []
+      const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
+      let textCount = 0
+      let nextCursor = ''
+      let latestMetrics: import('../types.js').ArkmeRecordingDailyMetrics | undefined
+      const seenCursors = new Set<string>()
+      const seenItemIds = new Set<string>()
+      do {
+        const pageResult = await this.readCurrentOrHistoricalTranscriptPage(dateStamp, source, session, {
+          ...(window ? { window } : {}), ...(nextCursor ? { cursor: nextCursor } : {}), signal,
+        })
+        if (!pageResult) throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
+        const page = pageResult.page
+        if (page.viewRef !== viewRef) throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
+        latestMetrics = page.dailyMetrics ?? latestMetrics
+        for (const item of page.items) {
+          if (seenItemIds.has(item.itemId)) throw new ArkmePluginError('recording-transcript-history-invalid', '全天概览片段重复，请刷新重试', true, 502)
+          seenItemIds.add(item.itemId)
+          const count = recordingTextCount(item.text)
+          textCount += count
+          if (!item.isBackground && item.recordingBelongsToViewer !== false) speakerTextCounts[item.speakerKey] = (speakerTextCounts[item.speakerKey] ?? 0) + count
+          items.push({
+            itemId: item.itemId, itemRef: item.itemRef, startAtMillis: item.startAtMillis, endAtMillis: item.endAtMillis,
+            speakerKey: item.speakerKey, speakerLabel: item.speakerLabel, speakerColorIndex: item.speakerColorIndex,
+            ...(item.speakerAvatarRef === undefined ? {} : { speakerAvatarRef: item.speakerAvatarRef }),
+            ...(item.recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer: item.recordingBelongsToViewer }),
+            ...(item.playable === undefined ? {} : { playable: item.playable }),
+            ...(item.activeRanges === undefined ? {} : { activeRanges: item.activeRanges }),
+            ...(item.activeRangesComplete === undefined ? {} : { activeRangesComplete: item.activeRangesComplete }),
+            isBackground: item.isBackground, textCount: count,
+            textPreview: Array.from(item.text).slice(0, 80).join(''),
+          })
+        }
+        nextCursor = page.nextCursor
+        if (nextCursor) {
+          if (seenCursors.has(nextCursor)) throw new ArkmePluginError('recording-transcript-history-invalid', '全天概览分页未前进', true, 502)
+          seenCursors.add(nextCursor)
+        }
+      } while (nextCursor)
+      return { viewRef, items, ...(latestMetrics === undefined ? {} : { metrics: { ...latestMetrics, textCount, speakerTextCounts } }) }
+    }
+
+    const overviewItems: RetainedTranscriptOverviewItem[] = [...firstOverview.items]
+    const seenIds = new Set(overviewItems.map(item => item.id))
+    let overviewCursor = firstOverview.next_cursor
+    const seenCursors = new Set<string>()
+    while (overviewCursor) {
+      if (seenCursors.has(overviewCursor) || seenCursors.size >= 50) {
+        throw new ArkmePluginError('recording-transcript-history-invalid', '全天概览分页超出上限', true, 502)
+      }
+      seenCursors.add(overviewCursor)
+      const nextPage = await this.transcriptVersions.overview(range, wireSource, session, { snapshotId: raw.snapshotId, cursor: overviewCursor }, signal)
+      if (!nextPage) throw new ArkmePluginError('recording-transcript-history-invalid', '转写版本响应无效，请刷新后重试', true, 502)
+      for (const item of nextPage.items) {
+        if (seenIds.has(item.id)) throw new ArkmePluginError('recording-transcript-history-invalid', '全天概览片段重复，请刷新重试', true, 502)
+        seenIds.add(item.id)
+        overviewItems.push(item)
+      }
+      overviewCursor = nextPage.next_cursor
+    }
+
+    const playableSessionIds = new Set<string>()
+    const speakerUserIds = new Set<number>()
+    for (const item of overviewItems) {
+      const playable = item.playable && !isPartialRetainedTranscript(item)
+      if (playable && item.speaker_identity) {
+        if (item.speaker_edit) playableSessionIds.add(item.session_id)
+        if (item.speaker_identity.user_id !== undefined && item.speaker_identity.user_id > 0) {
+          speakerUserIds.add(item.speaker_identity.user_id)
+        }
+      }
+    }
+    const readMetadata = async (): Promise<Map<string, import('./recording-read-owner.js').RecordingOwnerTranscriptPage>> => {
+      if (playableSessionIds.size === 0) return new Map()
+      try {
+        return await this.overviewReadOwner.metadataByRecordings([...playableSessionIds], { startAt: range.start_at, endAt: range.end_at }, wireSource, session, signal)
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (error instanceof ArkmePluginError && [401, 403].includes(error.httpStatus)) throw error
+        return new Map()
+      }
+    }
+    const [metadataMap, profiles, itemKey, speakerKey] = await Promise.all([
+      readMetadata(),
+      speakerUserIds.size
+        ? this.recordingSpeakerProfiles([...speakerUserIds], session, signal, false, 'interactive-read')
+        : Promise.resolve(new Map<number, { displayName: string; avatarRef?: string }>()),
+      this.recordingRefKey('arkme-recording-item-v1'),
+      this.recordingRefKey('arkme-recording-speaker-v1'),
+    ])
+    await this.ensureRecordingSession(session, signal)
+
+    const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
+    let textCount = 0
+    const items: import('../types.js').ArkmeRecordingOverviewItem[] = overviewItems.map(item => {
+      const partial = isPartialRetainedTranscript(item)
+      const playable = item.playable && !partial
+      const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
+      const meta = playable && item.speaker_edit ? metadataMap.get(item.session_id) : undefined
+      textCount += item.text_count
+      if (playable && item.speaker_identity) {
+        const hasEditableRef = meta !== undefined && item.speaker_edit !== undefined
+        const fragment: RecordingOwnerFragment = {
+          recordingId: item.session_id,
+          revision: meta?.revision ?? '',
+          locator: { child_id: item.child_id, source: wireSource, ordinal: item.asr_item_index },
+          index: item.asr_item_index,
+          startAt: item.start_at,
+          endAt: item.end_at,
+          text: '',
+          event: '',
+          isBackground: item.is_background === true,
+          ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
+          textStart: 0,
+          textEnd: item.text_total_length,
+          textTotal: item.text_total_length,
+          speaker: {
+            reference: item.speaker_identity.reference ?? '',
+            kind: item.speaker_identity.kind,
+            label: item.speaker_identity.label,
+            ...(item.speaker_identity.user_id !== undefined && item.speaker_identity.user_id > 0 ? { userId: item.speaker_identity.user_id } : {}),
+          },
+          ...(item.speaker_edit ? {
+            speakerEdit: {
+              start: item.speaker_edit.s,
+              end: item.speaker_edit.e,
+              revision: item.speaker_edit.revision,
+              formalSpeakerId: item.speaker_edit.formal_speaker_uid ?? '',
+              sourceNumber: item.speaker_edit.source_number,
+              assignmentNumber: item.speaker_edit.assignment_number,
+              partitionId: item.speaker_edit.partition_id ?? '',
+            },
+          } : {}),
+        }
+        const ownerItem = this.ownerTranscriptItem(fragment, session.userId, profiles)
+        const value = hasEditableRef
+          ? this.workbenchItem(dateStamp, ownerItem, session.userId, itemKey, speakerKey, window)
+          : undefined
+        const resolvedSpeakerKey = value
+          ? value.speakerKey
+          : createHmac('sha256', itemKey).update(`speaker:${ownerItem.speakerIdentity}`).digest('base64url')
+        if (!ownerItem.isBackground && recordingBelongsToViewer !== false) {
+          speakerTextCounts[resolvedSpeakerKey] = (speakerTextCounts[resolvedSpeakerKey] ?? 0) + item.text_count
+        }
+        return {
+          itemId: ownerItem.itemId,
+          itemRef: value ? value.itemRef : '',
+          startAtMillis: ownerItem.startAtMillis,
+          endAtMillis: ownerItem.endAtMillis,
+          speakerKey: resolvedSpeakerKey,
+          speakerLabel: ownerItem.speakerLabel,
+          speakerColorIndex: ownerItem.speakerColorIndex,
+          ...(ownerItem.speakerAvatarRef === undefined ? {} : { speakerAvatarRef: ownerItem.speakerAvatarRef }),
+          ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
+          playable: true,
+          isBackground: ownerItem.isBackground,
+          textCount: item.text_count,
+          textPreview: item.text_preview,
+        }
+      }
+      const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+      const isBackground = item.is_background === true
+      const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
+      const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
+      const fallbackSpeakerKey = createHmac('sha256', speakerKey).update(JSON.stringify([session.userId, item.session_id, item.speaker.number])).digest('base64url')
+      if (!isBackground && recordingBelongsToViewer !== false) {
+        speakerTextCounts[fallbackSpeakerKey] = (speakerTextCounts[fallbackSpeakerKey] ?? 0) + item.text_count
+      }
+      return {
+        itemId: createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url'),
+        itemRef: '',
+        startAtMillis: item.start_at,
+        endAtMillis: item.end_at,
+        speakerKey: fallbackSpeakerKey,
+        speakerLabel,
+        speakerColorIndex: Math.abs(item.speaker.number),
+        ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
+        playable,
+        ...activeTiming,
+        isBackground,
+        textCount: item.text_count,
+        textPreview: item.text_preview,
+      }
+    })
+
+    // Storage/input for zero-transcript recordings is owned by recordings.day(part='metrics').
+    // Aggregate playable recording metrics here without adding a redundant recordings/query scan,
+    // accounting for any unavailable/failed playable recordings as unknown_count so partial reads never claim 'ready'.
+    const missingMetadataCount = Math.max(0, playableSessionIds.size - metadataMap.size)
+    let metrics: (import('../types.js').ArkmeRecordingDailyMetrics & { speakerTextCounts: Readonly<Record<string, number>> }) | undefined
+    if (metadataMap.size > 0) {
+      const storage: RecordingStorageMetrics = { bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: missingMetadataCount }
+      const asrInput: RecordingAsrInputMetrics = { duration_ms: 0, confirmed_count: 0, pending_count: 0, unknown_count: missingMetadataCount, estimated_count: 0 }
+      for (const page of metadataMap.values()) {
+        addRecordingStorageMetrics(storage, page.storage)
+        addRecordingAsrInputMetrics(asrInput, page.asrInput)
+      }
+      metrics = { ...projectRecordingDailyMetrics(storage, [], asrInput), textCount, speakerTextCounts }
+    } else if (items.length > 0) {
+      const unknownCount = Math.max(1, missingMetadataCount)
+      metrics = { ...projectRecordingDailyMetrics({ bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: unknownCount }, []), textCount, speakerTextCounts }
+    }
+    return { viewRef, items, ...(metrics === undefined ? {} : { metrics }) }
   }
 
   /** Full bodies are fetched only after the user opens sound review. */
@@ -3045,7 +3282,8 @@ export class RecordingService {
       ]))).digest('base64url'),
       ...(options.window ? { window: options.window } : {}),
       nextCursor: result.next_cursor ? this.sealRecordingRefWithKey(prefix, {
-        ...pageBinding, snapshotId: result.snapshot_id, cursor: result.next_cursor,
+        ...pageBinding, dateStamp: date, snapshotId: result.snapshot_id, cursor: result.next_cursor,
+        ...(options.window ? { window: options.window } : {}),
       }, pageKey) : '',
       state: items.length ? 'ready' : canonical?.state === 'ready' ? 'empty' : canonical?.state ?? 'empty',
       message: items.length ? '' : canonical?.state === 'ready' ? '当天暂无转写' : canonical?.message ?? '该版本暂无转写',

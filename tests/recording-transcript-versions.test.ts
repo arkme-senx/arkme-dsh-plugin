@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { RecordingService, type RecordingServiceDependencies } from '../src/services/recording-service.js'
 import { ArkmePluginError, type ServiceRuntime } from '../src/services/service.js'
-import { recordingOwnerResponse, recordingId, childId } from './fixtures/recording-owner.js'
+import { recordingOwnerResponse, recordingId, childId, recordingRevision, speakerReference, emptyCoverage } from './fixtures/recording-owner.js'
 import { recordingZonedWindow } from '../src/recording-time.js'
 import { createArkmeSdk } from '../src/sdk/index.js'
 import { dispatchArkmeHostOperation } from '../src/host-api.js'
 import { recordingTranscriptVersionsTool } from '../src/tools/business/recordings/transcript-versions.js'
+import { readRecordingDayOverview } from '../src/client/recordings/recording-day-overview.js'
 import type { ArkmeService } from '../src/arkme-service.js'
-import type { RetainedTranscriptItem } from '../src/services/recording-transcript-versions.js'
+import type { RetainedTranscriptItem, RetainedTranscriptOverviewItem } from '../src/services/recording-transcript-versions.js'
 
 const date = new Date(2026, 10, 18).getTime()
 const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
@@ -214,7 +215,7 @@ describe('retained transcript Host projection', () => {
       subscribeAccountScope: () => () => {}, config: { environment: 'test', maxTextLength: 20_000 },
       requireSession: async () => ({ userId: 42, accessToken: 'secret-access', refreshToken: 'secret-refresh' }),
       authenticatedAudioPost: post, stateStore: { uniqueCode: async () => 'ref-test-key' },
-    } as unknown as ServiceRuntime, { media: { issueRecordingPlaybackMediaRef: vi.fn() } } as RecordingServiceDependencies)
+    } as unknown as ServiceRuntime, { media: { issueRecordingPlaybackMediaRef: vi.fn(async () => 'opaque-media-ref') } } as RecordingServiceDependencies)
 
     const page = await service.recordingTranscriptPage(date, { window })
     expect(page.items).toHaveLength(2)
@@ -275,7 +276,7 @@ describe('retained transcript Host projection', () => {
       subscribeAccountScope: () => () => {}, config: { environment: 'test', maxTextLength: 20_000 },
       requireSession: async () => ({ userId: 42, accessToken: 'secret-access', refreshToken: 'secret-refresh' }),
       authenticatedAudioPost: post, stateStore: { uniqueCode: async () => 'ref-test-key' },
-    } as unknown as ServiceRuntime, { media: { issueRecordingPlaybackMediaRef: vi.fn() } } as RecordingServiceDependencies)
+    } as unknown as ServiceRuntime, { media: { issueRecordingPlaybackMediaRef: vi.fn(async () => 'opaque-media-ref') } } as RecordingServiceDependencies)
 
     const postDense = vi.fn(async (path: string, body: Record<string, unknown>) => {
       if (path === currentPath) return { snapshot_id: snapshotId, items: currentRows, next_cursor: '' }
@@ -347,6 +348,283 @@ describe('retained transcript Host projection', () => {
       recordingBelongsToViewer: true,
       playable: true,
     })
+  })
+
+  it('serves retained recordingDayOverview via current/overview + metadata with bit-for-bit parity and falls back on 404', async () => {
+    const overviewPath = '/api/v1/audio/transcripts/current/overview'
+    const metadataPath = '/api/v1/audio/recordings/transcript/metadata'
+    const otherRecordingId = '345678901234567890123456'
+    const otherChildId = '456789012345678901234567'
+    const formalSpeakerUid = '567890123456789012345678'
+    const editRev = 'e'.repeat(64)
+    const liveSelfEdit = { s: 0, e: 1000, revision: editRev, source_number: 0, assignment_number: 0, formal_speaker_uid: formalSpeakerUid }
+    const liveBgEdit = { s: 2000, e: 3000, revision: 'f'.repeat(64), source_number: 1, assignment_number: 1 }
+    const otherEdit = { s: 0, e: 1000, revision: 'c'.repeat(64), source_number: 0, assignment_number: 0 }
+
+    const currentItems: RetainedTranscriptItem[] = [
+      row('live-self', '本人正常发言内容', {
+        session_id: recordingId, child_id: childId, asr_item_index: 0,
+        start_at: startAt, end_at: startAt + 1000, playable: true, is_background: false, memory_owner_user_id: 42,
+      }),
+      row('live-bg', '背景媒体播客', {
+        session_id: recordingId, child_id: childId, asr_item_index: 1,
+        start_at: startAt + 2000, end_at: startAt + 3000, playable: true, is_background: true, memory_owner_user_id: 42,
+      }),
+      row('live-other-owner', '他人导入音频', {
+        session_id: otherRecordingId, child_id: otherChildId, asr_item_index: 0,
+        start_at: startAt + 4000, end_at: startAt + 5000, playable: true, is_background: false, memory_owner_user_id: 0,
+      }),
+      row('deleted-owned', '删除后留存正文', {
+        start_at: startAt + 6000, end_at: startAt + 7000, playable: false, is_background: false, memory_owner_user_id: 42,
+      }),
+      {
+        ...row('partial-owned', '被部分覆盖的正文', {
+          start_at: startAt + 8000, end_at: startAt + 9000, playable: false, is_background: false, memory_owner_user_id: 42,
+        }),
+        active_ranges: [{ start_at: startAt + 8000, end_at: startAt + 8300 }, { start_at: startAt + 8700, end_at: startAt + 9000 }],
+      },
+    ]
+
+    const overviewItems: RetainedTranscriptOverviewItem[] = [
+      {
+        ...currentItems[0]!, text_count: 8, text_total_length: 8, text_preview: '本人正常发言内容',
+        speaker_identity: { reference: speakerReference, kind: 'named', label: '我', user_id: 42 },
+        speaker_edit: liveSelfEdit,
+      },
+      {
+        ...currentItems[1]!, text_count: 6, text_total_length: 6, text_preview: '背景媒体播客',
+        speaker_identity: { reference: 'speaker:1111111111111111', kind: 'anonymous', label: '说话人 1' },
+        speaker_edit: liveBgEdit,
+      },
+      {
+        ...currentItems[2]!, text_count: 6, text_total_length: 6, text_preview: '他人导入音频',
+        speaker_identity: { reference: 'speaker:2222222222222222', kind: 'anonymous', label: '说话人 0' },
+        speaker_edit: otherEdit,
+      },
+      { ...currentItems[3]!, text_count: 7, text_total_length: 7, text_preview: '删除后留存正文' },
+      { ...currentItems[4]!, text_count: 8, text_total_length: 8, text_preview: '被部分覆盖的正文' },
+    ]
+    for (const item of overviewItems) delete (item as unknown as Record<string, unknown>).text
+
+    const ownerRecordings = [
+      {
+        id: recordingId, startAt, duration: 10_000, memoryOwnerUserId: 42,
+        storage: { bytes: 1024, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+        items: [
+          { text: '本人正常发言内容', start: 0, end: 1000, ordinal: 0, background: false, edit: liveSelfEdit, speaker: { reference: speakerReference, kind: 'named', label: '我', user_id: 42 } },
+          { text: '背景媒体播客', start: 2000, end: 3000, ordinal: 1, background: true, edit: liveBgEdit, speaker: { reference: 'speaker:1111111111111111', kind: 'anonymous', label: '说话人 1', user_id: 0 } },
+        ],
+      },
+      {
+        id: otherRecordingId, startAt: startAt + 4000, duration: 10_000, memoryOwnerUserId: 0,
+        storage: { bytes: 512, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+        items: [
+          { text: '他人导入音频', start: 0, end: 1000, ordinal: 0, childId: otherChildId, background: false, edit: otherEdit, speaker: { reference: 'speaker:2222222222222222', kind: 'anonymous', label: '说话人 0', user_id: 0 } },
+        ],
+      },
+    ]
+
+    let overviewMode: 'paged' | 'missing' | 'missing-501' | 'code-404' | 'page2-409' | 'stale' | 'bad' = 'paged'
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === currentPath) {
+        return body.cursor === 'p2'
+          ? { snapshot_id: snapshotId, items: currentItems.slice(2), next_cursor: '' }
+          : { snapshot_id: snapshotId, items: currentItems.slice(0, 2), next_cursor: 'p2' }
+      }
+      if (path === overviewPath) {
+        if (overviewMode === 'missing') throw new ArkmePluginError('arkme-http-error', 'not found', false, 502, { upstreamStatus: 404 })
+        if (overviewMode === 'missing-501') throw new ArkmePluginError('arkme-http-error', 'not implemented', false, 502, { upstreamStatus: 501 })
+        if (overviewMode === 'code-404') throw new ArkmePluginError('arkme-code-404', 'account source missing', false, 404, { upstreamStatus: 404 })
+        if (overviewMode === 'stale') return { snapshot_id: 'snapshot:changed', items: [], next_cursor: '' }
+        if (overviewMode === 'bad') return { snapshot_id: snapshotId, items: [{ ...overviewItems[0]!, text_preview: '超'.repeat(81) }], next_cursor: '' }
+        if (body.cursor === 'ov-p2') {
+          if (overviewMode === 'page2-409') throw new ArkmePluginError('arkme-code-409', '转写已更新，请重新读取。（服务错误码 409）', false, 409, { upstreamStatus: 409 })
+          return { snapshot_id: snapshotId, items: overviewItems.slice(3), next_cursor: '' }
+        }
+        return { snapshot_id: snapshotId, items: overviewItems.slice(0, 3), next_cursor: 'ov-p2' }
+      }
+      if (path === metadataPath) {
+        const uids = body.recording_uids as string[]
+        return {
+          items: uids.map(uid => {
+            const rec = ownerRecordings.find(r => r.id === uid)!
+            return {
+              status: 'available', recording_uid: uid, start_at: rec.startAt, revision: recordingRevision,
+              storage: rec.storage, coverage: { ...emptyCoverage, ready_count: 1 },
+              speakers: [], utterances: [], has_more: false,
+            }
+          }),
+        }
+      }
+      const owner = recordingOwnerResponse(path, body, ownerRecordings)
+      if (owner) return owner
+      throw new Error(`unexpected route ${path}`)
+    })
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {}, config: { environment: 'test', maxTextLength: 20_000 },
+      requireSession: async () => ({ userId: 42, accessToken: 'secret-access', refreshToken: 'secret-refresh' }),
+      authenticatedAudioPost: post, stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, { media: { issueRecordingPlaybackMediaRef: vi.fn(async () => 'opaque-media-ref') } } as RecordingServiceDependencies)
+
+    // Load page 1 (which carries sealed nextCursor) and compute legacy paged overview as reference.
+    const page1 = await service.recordingTranscriptPage(date, { window })
+    expect(page1.nextCursor).not.toBe('')
+    const legacyOverview = await readRecordingDayOverview(page1, cursor => service.recordingTranscriptPage(date, { window, cursor }), new AbortController().signal)
+
+    // Now invoke fast Host recordingDayOverview and assert bit-for-bit field parity + zero /recordings/transcript/query calls.
+    post.mockClear()
+    const fastOverview = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)
+    expect(post.mock.calls.filter(([path]) => path === overviewPath)).toHaveLength(2)
+    expect(post.mock.calls.filter(([path]) => path === metadataPath)).toHaveLength(1)
+    expect(post.mock.calls.filter(([path]) => path === '/api/v1/audio/recordings/transcript/query')).toHaveLength(0)
+
+    const normalize = (items: typeof fastOverview.items) => items.map(({ itemRef, ...rest }) => ({ ...rest, hasItemRef: itemRef !== '' }))
+    expect(fastOverview.viewRef).toBe(page1.viewRef)
+    expect(normalize(fastOverview.items)).toEqual(normalize(legacyOverview.items))
+    expect(fastOverview.metrics?.textCount).toBe(legacyOverview.metrics?.textCount)
+    expect(fastOverview.metrics?.speakerTextCounts).toEqual(legacyOverview.metrics?.speakerTextCounts)
+    expect(fastOverview.metrics?.archiveBytes).toBe(1536)
+
+    // Verify fastOverview's sealed itemRef passes real openRecordingItemRef / recordingPlayback end-to-end.
+    await expect(service.recordingPlayback(fastOverview.items[0]!.itemRef)).resolves.toMatchObject({
+      startOffsetMillis: 0, endOffsetMillis: 1000,
+    })
+
+    // 404 & 501 fallback on legacy server without /transcripts/current/overview return identical items & metrics,
+    // while business JSON 404 (arkme-code-404) surfaces directly without silent fallback.
+    overviewMode = 'missing'
+    post.mockClear()
+    const fallbackOverview = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)
+    expect(normalize(fallbackOverview.items)).toEqual(normalize(legacyOverview.items))
+    expect(fallbackOverview.metrics?.textCount).toBe(legacyOverview.metrics?.textCount)
+    expect(fallbackOverview.metrics?.speakerTextCounts).toEqual(legacyOverview.metrics?.speakerTextCounts)
+
+    overviewMode = 'missing-501'
+    const fallback501 = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)
+    expect(normalize(fallback501.items)).toEqual(normalize(legacyOverview.items))
+
+    overviewMode = 'code-404'
+    await expect(service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)).rejects.toMatchObject({ code: 'arkme-code-404', httpStatus: 404 })
+
+    // Page-2 HTTP 409 (arkme-code-409) normalizes cleanly to retryable recording-view-changed.
+    overviewMode = 'page2-409'
+    await expect(service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)).rejects.toMatchObject({ code: 'recording-view-changed', httpStatus: 409, retryable: true })
+
+    // Snapshot mismatch, viewRef mismatch, wrong date, and malformed preview are rejected.
+    overviewMode = 'stale'
+    await expect(service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)).rejects.toMatchObject({ code: 'recording-view-changed', httpStatus: 409 })
+    overviewMode = 'bad'
+    await expect(service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)).rejects.toMatchObject({ code: 'recording-transcript-history-invalid', httpStatus: 502 })
+    overviewMode = 'paged'
+    await expect(service.recordingDayOverview(date, 'wrong-view-ref', page1.nextCursor)).rejects.toMatchObject({ code: 'recording-view-changed', httpStatus: 409 })
+    await expect(service.recordingDayOverview(date + 86_400_000, page1.viewRef, page1.nextCursor)).rejects.toMatchObject({ code: 'recording-cursor-invalid', httpStatus: 409 })
+  })
+
+  it('batches >20 recordings metadata, falls back on metadata 404/unavailable/503, and supports doubao without explicit window', async () => {
+    const overviewPath = '/api/v1/audio/transcripts/current/overview'
+    const metadataPath = '/api/v1/audio/recordings/transcript/metadata'
+    const transcriptQueryPath = '/api/v1/audio/recordings/transcript/query'
+    const editRev = 'e'.repeat(64)
+    const ids = Array.from({ length: 25 }, (_, i) => `${String(i + 1).padStart(24, 'a')}`)
+    const cids = Array.from({ length: 25 }, (_, i) => `${String(i + 1).padStart(24, 'b')}`)
+    const localStart = new Date(date).setHours(0, 0, 0, 0) + 5_000
+    const makeCurrent = (i: number): RetainedTranscriptItem => row(`r-${i}`, `录音${i}`, {
+      session_id: ids[i]!, child_id: cids[i]!, asr_item_index: 0, transcript_source: 'enhanced',
+      start_at: localStart + i * 2_000, end_at: localStart + i * 2_000 + 1_000, playable: true, memory_owner_user_id: 42,
+    })
+    const makeOverview = (i: number): RetainedTranscriptOverviewItem => ({
+      id: `r-${i}`, session_id: ids[i]!, child_id: cids[i]!, asr_item_index: 0, transcript_source: 'enhanced',
+      start_at: localStart + i * 2_000, end_at: localStart + i * 2_000 + 1_000,
+      speaker: { number: 0, name: '我' },
+      speaker_identity: { reference: speakerReference, kind: 'named', label: '我', user_id: 42 },
+      speaker_edit: { s: 0, e: 1000, revision: editRev, source_number: 0, assignment_number: 0 },
+      playable: true, is_background: false, memory_owner_user_id: 42,
+      active_ranges: [{ start_at: localStart + i * 2_000, end_at: localStart + i * 2_000 + 1_000 }],
+      active_ranges_complete: true, text_count: 3, text_total_length: 3, text_preview: `录音${i}`,
+    })
+    const ovItems = ids.map((_, i) => makeOverview(i))
+
+    let metaMode: 'batch' | '404' | 'unavailable-first' | '503' | '401' = 'batch'
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === currentPath) return { snapshot_id: snapshotId, items: [makeCurrent(0)], next_cursor: 'p2' }
+      if (path === overviewPath) return { snapshot_id: snapshotId, items: ovItems, next_cursor: '' }
+      if (path === metadataPath) {
+        if (metaMode === '404') throw new ArkmePluginError('arkme-http-error', 'missing', false, 502, { upstreamStatus: 404 })
+        if (metaMode === '503') throw new ArkmePluginError('arkme-http-error', 'unavailable', true, 503)
+        if (metaMode === '401') throw new ArkmePluginError('auth-expired', 'expired', false, 401)
+        const uids = body.recording_uids as string[]
+        return {
+          items: uids.map(uid => (metaMode === 'unavailable-first' && uid === ids[0]
+            ? { status: 'unavailable' }
+            : {
+              status: 'available', recording_uid: uid, start_at: localStart, revision: recordingRevision,
+              storage: { bytes: 100, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+              coverage: { ...emptyCoverage, ready_count: 1 }, speakers: [], utterances: [], has_more: false,
+            })),
+        }
+      }
+      if (path === transcriptQueryPath) {
+        return {
+          status: 'available', recording_uid: String(body.recording_uid), start_at: localStart, revision: recordingRevision,
+          storage: { bytes: 100, confirmed_count: 1, pending_count: 0, unknown_count: 0 },
+          coverage: { ...emptyCoverage, ready_count: 1 }, speakers: [], utterances: [], has_more: false,
+        }
+      }
+      if (path.endsWith('/recordings/query')) return { items: [], has_more: false }
+      throw new Error(`unexpected route ${path}`)
+    })
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {}, config: { environment: 'test', maxTextLength: 20_000 },
+      requireSession: async () => ({ userId: 42, accessToken: 'secret-access', refreshToken: 'secret-refresh' }),
+      authenticatedAudioPost: post, stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, { media: { issueRecordingPlaybackMediaRef: vi.fn(async () => 'opaque-media-ref') } } as RecordingServiceDependencies)
+
+    const page1 = await service.recordingTranscriptPage(date, { source: 'doubao' })
+    expect(page1.nextCursor).not.toBe('')
+
+    // 1) 25 recordings split into 2 metadata batches (20 + 5) and all 25 receive valid itemRef.
+    post.mockClear()
+    const batched = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)
+    const batchCalls = post.mock.calls.filter(([path]) => path === metadataPath)
+    expect(batchCalls).toHaveLength(2)
+    expect((batchCalls[0]![1] as { recording_uids: string[] }).recording_uids).toHaveLength(20)
+    expect((batchCalls[1]![1] as { recording_uids: string[] }).recording_uids).toHaveLength(5)
+    expect(batched.items).toHaveLength(25)
+    expect(batched.items.every(it => it.itemRef.startsWith('arkme-recording-item-v1.'))).toBe(true)
+
+    // 2) Metadata 404 falls back to 2-lane /recordings/transcript/query (limit: 1).
+    metaMode = '404'
+    post.mockClear()
+    const legacyMeta = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)
+    expect(post.mock.calls.filter(([path]) => path === transcriptQueryPath)).toHaveLength(25)
+    expect(legacyMeta.items.every(it => it.itemRef.startsWith('arkme-recording-item-v1.'))).toBe(true)
+
+    // 3) One recording returning status: 'unavailable' degrades only that recording's itemRef,
+    // marks storage metrics partial (unknownCount === 1, never false 'ready'), and preserves unified speakerKey across recordings.
+    metaMode = 'unavailable-first'
+    const partialAvail = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)
+    expect(partialAvail.items[0]?.itemRef).toBe('')
+    expect(partialAvail.items[1]?.itemRef).toMatch(/^arkme-recording-item-v1\./)
+    expect(partialAvail.items[0]?.speakerKey).toBe(partialAvail.items[1]?.speakerKey)
+    expect(partialAvail.items[0]?.speakerColorIndex).toBe(partialAvail.items[1]?.speakerColorIndex)
+    expect(Object.keys(partialAvail.metrics?.speakerTextCounts ?? {})).toHaveLength(1)
+    expect(partialAvail.metrics?.unknownCount).toBe(1)
+    expect(partialAvail.metrics?.archiveState).toBe('partial')
+
+    // 4) Transient 503 on metadata degrades overview to read-only items without fragmenting speakerKey by session_id,
+    // and reports unavailable metrics with exact missing unknownCount; 401 still surfaces auth failure.
+    metaMode = '503'
+    const degraded = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)
+    expect(degraded.items).toHaveLength(25)
+    expect(degraded.items[0]?.itemRef).toBe('')
+    expect(degraded.items[0]?.recordingBelongsToViewer).toBe(true)
+    expect(new Set(degraded.items.map(it => it.speakerKey)).size).toBe(1)
+    expect(degraded.items[0]?.speakerKey).toBe(batched.items[0]?.speakerKey)
+    expect(degraded.metrics?.unknownCount).toBe(25)
+    expect(degraded.metrics?.archiveState).toBe('unavailable')
+
+    metaMode = '401'
+    await expect(service.recordingDayOverview(date, page1.viewRef, page1.nextCursor)).rejects.toMatchObject({ httpStatus: 401 })
   })
 })
 
