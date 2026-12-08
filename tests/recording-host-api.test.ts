@@ -340,6 +340,9 @@ describe('recording fast-load cache and instant seek host operations', () => {
     await dispatchArkmeHostOperation(service, 'recordings.cache.surface-state', { state: surface }, undefined, undefined, undefined, undefined, controller.signal)
     expect(accessRecordingSurfaceState).toHaveBeenCalledWith(surface, controller.signal)
 
+    await dispatchArkmeHostOperation(service, 'recordings.cache.surface-state', { state: surface, expectedAccountKey: 'test:7001' }, undefined, undefined, undefined, undefined, controller.signal)
+    expect(accessRecordingSurfaceState).toHaveBeenLastCalledWith(surface, controller.signal, 'test:7001')
+
     await dispatchArkmeHostOperation(service, 'recordings.day.overview', {
       dateStamp: 1000, viewRef: 'v1', cursor: 'c1', retainedSnapshot: true, source: 'system',
     }, undefined, undefined, undefined, undefined, controller.signal)
