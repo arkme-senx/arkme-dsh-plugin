@@ -114,7 +114,7 @@ const expectedPublicMethods = [
   'recordingWorkflow', 'recordingSummaryModelConfig', 'setRecordingSummaryModelRoute', 'generateRecordingProjection',
   'recordingHistory', 'recordingPresence', 'reportRecordingPresence', 'resumeRecordingPresence',
   'recordingEntityFeedback', 'undoRecordingEntityFeedback', 'recordingEntities', 'recordingPersonReferences', 'recordingEntityOccurrences',
-  'recordingDay', 'recordingDayOverview', 'recordingDayPart', 'recordingDayReview', 'recordingTranscriptPage', 'recordingTranscriptVersions', 'locateRecordingTranscript', 'searchRecordingDayTranscript', 'recordingDayArrangements', 'recordingPlayback',
+  'recordingDay', 'recordingDayOverview', 'recordingDayPart', 'recordingDayReview', 'recordingTranscriptPage', 'recordingTranscriptSeek', 'readCachedRecordingDay', 'readCachedRecordingCalendar', 'accessRecordingSurfaceState', 'recordingTranscriptVersions', 'locateRecordingTranscript', 'searchRecordingDayTranscript', 'recordingDayArrangements', 'recordingPlayback',
   'speakerDirectorySummary', 'speakerDirectoryList', 'speakerDirectorySeen', 'speakerDirectoryOpen', 'speakerDirectoryAvatars',
   'recordingSpeakerOptions', 'cachedRecordingSpeakerOptions', 'recordingSpeakerPresence', 'recordingSpeakerMembers', 'recordingSpeakerRecommendation', 'assignRecordingSpeaker',
   'previewRecordingSpeakerCorrection', 'recordingSpeakerEvidenceQuery', 'unassignRecordingSpeaker', 'recordingSpeakerCorrectionItems', 'recordingSpeakerCorrectionContext', 'recordingSpeakerCorrectionResult', 'applyRecordingSpeakerCorrection', 'undoRecordingSpeakerCorrection',
