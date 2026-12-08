@@ -315,6 +315,7 @@ export class RecordingService {
   private readonly unsubscribeSpeakerAccount: () => void
   private readonly forwardGateway: RecordingForwardGateway
   private readonly cache?: RecordingCacheStore
+  private aroundAtUnsupported = { env: '', until: 0 }
 
   constructor(
     private readonly runtime: ServiceRuntime,
@@ -2679,9 +2680,13 @@ export class RecordingService {
   async accessRecordingSurfaceState(
     state?: ArkmeRecordingSurfaceState,
     signal?: AbortSignal,
+    expectedAccountKey?: string,
   ): Promise<ArkmeRecordingSurfaceState | null> {
     const session = await this.runtime.requireSession()
     const env = this.runtime.config.environment
+    if (expectedAccountKey !== undefined && expectedAccountKey !== `${env}:${session.userId}`) {
+      return null
+    }
     if (state !== undefined) {
       this.cache?.writeSurfaceState(env, session.userId, state)
       await this.ensureRecordingSession(session, signal)
@@ -3472,7 +3477,9 @@ export class RecordingService {
     }
 
     // 3. Direct backend around_at / bidirectional cursor via /transcripts/current/query
-    if (!input.cursor?.startsWith(`${timePrefix}.`)) {
+    const skipAroundAt = !input.cursor && input.targetAtMillis !== undefined
+      && this.aroundAtUnsupported.env === env && Date.now() < this.aroundAtUnsupported.until
+    if (!input.cursor?.startsWith(`${timePrefix}.`) && !skipAroundAt) {
       const range = this.retainedTranscriptRange(date, window)
       const binding = { version: 1, viewerUserId: session.userId, environment: env, ...range }
       const pageBinding = { ...binding, source, versionId: '' }
@@ -3565,11 +3572,20 @@ export class RecordingService {
         }
       } catch (error) {
         if (signal?.aborted) throw error
-        // Older backends using strict JSON decoding reject unknown around_at with HTTP 400.
-        // Fall through cleanly to the time-slice owner window reader.
-        const fallbackable = !decodedCursor && error instanceof ArkmePluginError
-          && (error.httpStatus === 400 || error.upstreamStatus === 400 || error.upstreamStatus === 404 || error.upstreamStatus === 405)
+        // Older backends using strict JSON DisallowUnknownFields reject unknown around_at with
+        // business code 1001 (arkme-code-1001, httpStatus 502) or HTTP 400/404/405/501.
+        // Fall through cleanly to the time-slice owner window reader and briefly suppress
+        // redundant around_at probes until backend rollout completes.
+        const fallbackable = !decodedCursor && error instanceof ArkmePluginError && (
+          error.code === 'arkme-code-1001'
+          || error.httpStatus === 400
+          || error.upstreamStatus === 400
+          || error.upstreamStatus === 404
+          || error.upstreamStatus === 405
+          || error.upstreamStatus === 501
+        )
         if (!fallbackable) throw error
+        if (clampedTarget !== undefined) this.aroundAtUnsupported = { env, until: Date.now() + 5 * 60_000 }
       }
     }
 

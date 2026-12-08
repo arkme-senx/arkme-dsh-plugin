@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
@@ -333,8 +335,10 @@ describe('recording fast load, durable SQLite cache hydration, and instant timel
     expect(seekCalls[0]![1]).toMatchObject({ direction: 'around', targetAtMillis: eveningFocus.startAtMillis })
     expect(api.call.mock.calls.filter(([op]) => op === 'recordings.transcript.page')).toHaveLength(0)
 
-    // Seeked window renders evening row directly
+    // Seeked window renders evening row directly with a sticky status banner
     expect(renderer.root.findAllByProps({ 'data-recording-seeked-transcript': true })).toHaveLength(1)
+    const seekBanner = renderer.root.findByProps({ 'data-recording-seek-banner': true })
+    expect(seekBanner.props.style).toMatchObject({ position: 'sticky', top: 0 })
     expect(renderer.root.findAllByType(ArkmeRecordingTranscriptRow).map(r => r.props.item.itemId)).toEqual(['evening-1'])
 
     // Load earlier context
@@ -632,5 +636,128 @@ describe('recording fast load, durable SQLite cache hydration, and instant timel
     expect(loadLaterAfterFail).toBeDefined()
     await act(async () => { loadLaterAfterFail!.props.onClick(); await tick() })
     expect(renderer.root.findAllByType(ArkmeRecordingTranscriptRow).map(r => r.props.item.itemId)).toEqual(['r3-e1', 'r3-e2'])
+  })
+
+  it('restores persisted surface-state date when StrictMode aborts the initial in-flight read on the same instance (F2)', async () => {
+    const savedState: ArkmeRecordingSurfaceState = {
+      selectedDateStamp: DAY_NOV_2,
+      selectedDateCivilKey: '2026-11-02',
+      visibleMonthStamp: DAY_NOV_1,
+      dayViews: { '2026-11-02': { tab: 'transcript', summaryVersionId: '', timelineVersionId: '' } },
+      updatedAtMillis: Date.now() - 60_000,
+    }
+    const pendingSurfaceReads: Array<{ signal?: AbortSignal; deferred: PromiseWithResolvers<ArkmeRecordingSurfaceState | null> }> = []
+    const persistedWrites: ArkmeRecordingSurfaceState[] = []
+
+    api.call.mockImplementation(async (op: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+      if (op === 'recordings.cache.surface-state') {
+        if (params.state) {
+          persistedWrites.push(params.state as ArkmeRecordingSurfaceState)
+          return params.state
+        }
+        const deferred = Promise.withResolvers<ArkmeRecordingSurfaceState | null>()
+        pendingSurfaceReads.push({ signal, deferred })
+        return deferred.promise
+      }
+      if (op === 'recordings.cache.calendar') return null
+      if (op === 'recordings.cache.read') return null
+      if (op === 'recordings.calendar') return { fromStamp: DAY_NOV_1, toStamp: DAY_NOV_3 + 86400_000, days: [] }
+      if (op === 'recordings.day' && params.part === 'transcript') return makeDay(Number(params.dateStamp), [])
+      if (op === 'recordings.day' && params.part === 'coverage') return { dateStamp: params.dateStamp, coverage: { state: 'ready', intervals: [] } }
+      if (op === 'recordings.day' && params.part === 'metrics') return { dateStamp: params.dateStamp }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'transcript.local.read') return {}
+      return { options: [] }
+    })
+
+    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          <StrictMode>
+            <ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />
+          </StrictMode>,
+        )
+        await tick()
+      })
+
+      // React 18 ReactDOM StrictMode replays effects on the SAME component instance (preserving refs):
+      // mount #1 launches read #1 -> cleanup aborts read #1 -> mount #2 MUST launch read #2 (not blocked by a latched ref!).
+      expect(pendingSurfaceReads.length).toBeGreaterThanOrEqual(2)
+      expect(pendingSurfaceReads[0]!.signal?.aborted).toBe(true)
+      expect(pendingSurfaceReads.at(-1)!.signal?.aborted).toBe(false)
+      expect(persistedWrites).toHaveLength(0)
+
+      await act(async () => {
+        for (const entry of pendingSurfaceReads) entry.deferred.resolve(savedState)
+        await tick()
+        await tick()
+      })
+
+      const nov2Button = container.querySelector('button[aria-label="11月2日"]')
+      expect(nov2Button?.getAttribute('aria-pressed')).toBe('true')
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
+      ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv
+    }
+  })
+
+  it('drops pending debounced surface-state save on unmount when parent remounts for a new account key (F1)', async () => {
+    const surfaceWrites: Array<{ state: ArkmeRecordingSurfaceState; expectedAccountKey?: string }> = []
+
+    api.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.cache.surface-state') {
+        if (params.state) {
+          surfaceWrites.push({
+            state: params.state as ArkmeRecordingSurfaceState,
+            ...(typeof params.expectedAccountKey === 'string' ? { expectedAccountKey: params.expectedAccountKey } : {}),
+          })
+          return params.state
+        }
+        return null
+      }
+      if (op === 'recordings.cache.calendar') return null
+      if (op === 'recordings.cache.read') return null
+      if (op === 'recordings.calendar') return { fromStamp: DAY_NOV_1, toStamp: DAY_NOV_3 + 86400_000, days: [] }
+      if (op === 'recordings.day' && params.part === 'transcript') return makeDay(Number(params.dateStamp), [])
+      if (op === 'recordings.day' && params.part === 'coverage') return { dateStamp: params.dateStamp, coverage: { state: 'ready', intervals: [] } }
+      if (op === 'recordings.day' && params.part === 'metrics') return { dateStamp: params.dateStamp }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'transcript.local.read') return {}
+      return { options: [] }
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeRecordingSurface key="test:7001" onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await tick()
+      await tick()
+    })
+
+    // User selects 11月1日 under Account A (test:7001), scheduling a 400ms debounced surface-state save.
+    const nov1Button = renderer.root.findByProps({ 'aria-label': '11月1日' })
+    await act(async () => {
+      nov1Button.props.onClick()
+      await tick()
+    })
+    expect(surfaceWrites).toHaveLength(0)
+
+    // Before the 400ms debounce fires, auth switches to Account B (test:8002) and ArkmeSidebar
+    // unmounts Account A's surface via key change. Unmount flush MUST drop Account A's stale pending state!
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 8002 })
+    await act(async () => {
+      renderer.update(<ArkmeRecordingSurface key="test:8002" onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await tick()
+      await tick()
+    })
+
+    expect(surfaceWrites.filter(w => w.state.selectedDateCivilKey === '2026-11-01')).toHaveLength(0)
+    expect(surfaceWrites.filter(w => w.expectedAccountKey === 'test:7001')).toHaveLength(0)
   })
 })

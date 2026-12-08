@@ -2131,8 +2131,8 @@ recordingAnalysisV1: true,
   async readCachedRecordingCalendar(fromStamp: number, toStamp: number, signal?: AbortSignal, timeZone?: string) {
     return await this.recording.readCachedRecordingCalendar(fromStamp, toStamp, signal, timeZone)
   }
-  async accessRecordingSurfaceState(state?: import('./types.js').ArkmeRecordingSurfaceState, signal?: AbortSignal) {
-    return await this.recording.accessRecordingSurfaceState(state, signal)
+  async accessRecordingSurfaceState(state?: import('./types.js').ArkmeRecordingSurfaceState, signal?: AbortSignal, expectedAccountKey?: string) {
+    return await this.recording.accessRecordingSurfaceState(state, signal, expectedAccountKey)
   }
   async recordingDayReview(dateStamp: number, viewRef: string, cursor: string, signal?: AbortSignal): Promise<{ viewRef: string; items: import('./types.js').ArkmeRecordingWorkbenchItem[] }> { return await this.recording.recordingDayReview(dateStamp, viewRef, cursor, signal) }
   async recordingDay(dateStamp: number, signal?: AbortSignal, window?: import('./types.js').ArkmeRecordingWindow): Promise<ArkmeRecordingDay> { return await this.recording.recordingDay(dateStamp, signal, window) }

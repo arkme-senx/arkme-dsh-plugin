@@ -123,6 +123,11 @@ function viewChanged(error: unknown): boolean {
   return error instanceof ArkmePluginError && error.upstreamStatus === 409
 }
 
+function unknownFieldRejected(error: unknown): boolean {
+  return error instanceof ArkmePluginError
+    && (error.code === 'arkme-code-1001' || error.httpStatus === 400 || error.upstreamStatus === 400)
+}
+
 export class RecordingTranscriptVersions {
   constructor(private readonly runtime: ServiceRuntime) {}
 
@@ -159,17 +164,26 @@ export class RecordingTranscriptVersions {
   ): Promise<RetainedTranscriptOverviewPage | undefined> {
     const limit = selection.limit ?? 2000
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) invalidResponse()
-    const page = await this.runtime.authenticatedAudioPost<RetainedTranscriptOverviewPage>(
+    const sentKnownFingerprints = !selection.cursor && Boolean(selection.knownSnapshotId || selection.knownOverviewHash)
+    const postOverview = (includeKnown: boolean) => this.runtime.authenticatedAudioPost<RetainedTranscriptOverviewPage>(
       '/api/v1/audio/transcripts/current/overview', {
         ...range, transcript_source: source, limit,
         ...(selection.cursor ? { cursor: selection.cursor } : {}),
-        ...(!selection.cursor && selection.knownSnapshotId ? { known_snapshot_id: selection.knownSnapshotId } : {}),
-        ...(!selection.cursor && selection.knownOverviewHash ? { known_overview_hash: selection.knownOverviewHash } : {}),
+        ...(includeKnown && selection.knownSnapshotId ? { known_snapshot_id: selection.knownSnapshotId } : {}),
+        ...(includeKnown && selection.knownOverviewHash ? { known_overview_hash: selection.knownOverviewHash } : {}),
       }, session, signal, {
         bypassCache: true, preserveAudioHttpError: true, cancelWhenUnobserved: true,
         ...(selection.lane ? { lane: selection.lane } : {}),
       },
-    ).catch(error => {
+    )
+    const page = await postOverview(sentKnownFingerprints).catch(error => {
+      if (sentKnownFingerprints && unknownFieldRejected(error)) {
+        return postOverview(false).catch(retryError => {
+          if (!selection.cursor && unavailable(retryError)) return undefined
+          if (viewChanged(retryError)) throw new ArkmePluginError('recording-view-changed', '转写内容已更新，请刷新后重试', true, 409)
+          throw retryError
+        })
+      }
       if (!selection.cursor && unavailable(error)) return undefined
       if (viewChanged(error)) throw new ArkmePluginError('recording-view-changed', '转写内容已更新，请刷新后重试', true, 409)
       throw error

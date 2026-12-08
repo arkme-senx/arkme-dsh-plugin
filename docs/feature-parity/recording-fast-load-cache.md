@@ -1,6 +1,6 @@
-# 桌面端录音板块极速加载、横向时间轴直跳与持久化缓存契约 v7
+# 桌面端录音板块极速加载、横向时间轴直跳与持久化缓存契约 v10
 
-> 最新编辑时间：2026-12-07 21:00 (UTC-08:00)
+> 最新编辑时间：2026-12-08 05:35 (UTC-08:00)
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
@@ -48,6 +48,8 @@
 9. **直跳窗口刷新失效与同快照元数据刷新**：`useRecordingTranscriptSeek` 作用域须绑定 `recordingRefreshRevision` / `fileRefreshRevision` / `dayRetryRevision` 并监听 `day.transcript.viewRef` 变更，确保导入/删文件或快照刷新后立即清空旧直跳窗口（同时避免中止 `applySpeakerUpdate` 主动触发的重定位）；SQLite 合并同 `viewRef` 片段时须分离“完整正文保留”与“元数据刷新”，让最新 canonical SWR 更新 `speakerLabel`/`speakerKey`/`isBackground`/`itemRef`，仅在未补全的可播兜底条目（`itemRef === '' && playable === true`）到达时保留已有 canonical 元数据。
 10. **并发失败恢复与局部缓存重叠续页**：再次 `seek()` 失败的错误恢复必须基于已将中止边缘归一为 `idle` 的 `pendingState`，禁止展开旧 `previous` 导致边缘永久卡在 `loading`；非完整日 SQLite 局部连续区间续页必须先通过带 `range` 绑定的条目游标消费完区间内全部剩余条目，到达区间边界后再按 `startAtMillis - 1` / `firstStart + 1`（绝不可按 `endAtMillis`）切换时间切片游标，防止多设备/重叠录音下漏掉较早结束的重叠片段。
 11. **权威概览自愈、并发防降级、部分指标与分区身份统一**：当 `metadataByRecordings` 瞬时失败或不完整时，SQLite 仅存离线展示用概览而显式清空 `rawSnapshotId`/`overviewHash`，且同 `viewRef` 下已有完整校验缓存时禁止较晚返回的降级请求覆盖，防止 `unchanged: true` 固化无 `itemRef` 缓存；概览子集录音聚合存储/ASR 指标时必须保持 `unknown_count >= 1`（`partial`/`unavailable`），避免覆盖 `recordings.day(part='metrics')` 的全天权威指标；跨日裁剪/不可播放片段与带 `partition_id` 的可播片段统一使用权威 `speaker.reference` 计算展示 `speakerKey`/`speakerColorIndex`（仅 `itemRef` 内 `speakerIdentity` 保留 `partition:<id>` 供推荐与编辑使用），防止时间轴把同一分区说话人拆成两个图例。
+12. **老后端严格 JSON 解码返回业务码 1001（非 HTTP 400）**：`jotmo-audio` `decodeAudioOpenAPIOwnerRequest` 开启 `DisallowUnknownFields()`，遇到老版本不支持的新增字段（`around_at`/`before_count` 或 `known_snapshot_id`/`known_overview_hash`）时返回 HTTP 200 + `{ code: 1001, msg: "参数错误" }`（Host 转为 `ArkmePluginError('arkme-code-1001', ..., httpStatus: 502)`）。客户端降级判定必须包含 `error.code === 'arkme-code-1001'`：`overview()` 自动去掉 `known_*` 重试一次，`recordingTranscriptSeek()` 直接切时间切片直跳并设置 5 分钟负能力冷却避免重复撞墙。
+13. **冷启 `surface-state` 竞态中止、卸载账号隔离与回环队头阻塞**：① `useRecordingCurrentLocalDay` 须按 `todayStamp` 原始数值稳定 `Date` 引用，且 `recordings.cache.surface-state` 水合 `useEffect` 严禁在异步请求未结算前抢先锁死 `hydratedSurfaceAccountRef`，否则 StrictMode 或挂载二次渲染触发 `controller.abort()` 会永久跳过跨重启日期恢复；② `ArkmeSidebar` 按账号 `key` 重挂载卸载旧实例时，防抖卸载补写必须校验 `arkmeAuthStore` 实时账号并在 Host `accessRecordingSurfaceState` 校验 `expectedAccountKey`，防止旧账号待写状态污染新账号缓存；③ `recordings.cache.read/calendar/surface-state` 与 `recordings.transcript.seek` 须在客户端标记 `fetchPriority: 'high'` 且先于 `coverage`/`metrics`/`summary-model-config` 发起，避免被 Chromium 127.0.0.1 HTTP/1.1 6 连接池队头阻塞；④ 直跳状态条（`已定位至 … 附近` + `回到当天开头`）须 `position: sticky; top: 0` 并配 `scrollMarginTop: 48`，防止 `scrollIntoView` 后将状态条滚出视口。
 
 ## 5. 跨端验收检查项
 
