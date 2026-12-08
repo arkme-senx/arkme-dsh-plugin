@@ -17,6 +17,7 @@ import type {
   ArkmeUserProfile,
   ArkmeUserProfileSnapshot,
 } from '../types.js'
+import type { DayReviewMonthDayStatus } from '../calendar-day-review.js'
 import { arkmeSelfRoleAvatarFallback } from './self-role-presentation.js'
 import { ArkmeClientError, callArkme } from './api.js'
 import { ArkmeMessageContent } from './ArkmeRichContent.js'
@@ -224,7 +225,7 @@ function sameMonth(left: Date, right: Date): boolean {
 }
 
 export function ArkmeCalendarMonthView({
-  visibleMonth, selectedDate, today, days, loading, error, onVisibleMonthChange, onSelectDate, recordingDates, allowFuture = false,
+  visibleMonth, selectedDate, today, days, loading, error, onVisibleMonthChange, onSelectDate, recordingDates, reviewDays, allowFuture = false,
 }: {
   visibleMonth: Date
   selectedDate: Date
@@ -235,6 +236,7 @@ export function ArkmeCalendarMonthView({
   onVisibleMonthChange(month: Date): void
   onSelectDate(date: Date): void
   recordingDates?: ReadonlySet<string>
+  reviewDays?: ReadonlyMap<string, DayReviewMonthDayStatus> | undefined
   allowFuture?: boolean
 }) {
   useArkmeLocale()
@@ -255,6 +257,7 @@ export function ArkmeCalendarMonthView({
         const key = dateKey(date)
         const disabled = !allowFuture && date > today
         const meta = calendarByDay.get(key)
+        const reviewStatus = reviewDays?.get(key)
         return <ArkmeCalendarCell
           key={key}
           date={date}
@@ -262,6 +265,7 @@ export function ArkmeCalendarMonthView({
           selected={key === dateKey(selectedDate)}
           disabled={disabled}
           hasRecordingIndex={recordingDates?.has(key) === true}
+          {...(reviewStatus === undefined ? {} : { reviewStatus })}
           onClick={() => { if (!disabled) chooseDate(date) }}
         />
       })}
@@ -690,7 +694,7 @@ function RecordRow({ item, avatarRef, onOpen, onSelectSource, onTeamOpened }: { 
 }
 
 export function ArkmeCalendarCell({
-  date, meta, selected, disabled, onClick, today, showCountLabel, unknown, incomplete, hasRecordingIndex,
+  date, meta, selected, disabled, onClick, today, showCountLabel, unknown, incomplete, hasRecordingIndex, reviewStatus,
 }: {
   date: Date
   meta?: ArkmeCalendarBucketDay
@@ -702,6 +706,7 @@ export function ArkmeCalendarCell({
   unknown?: boolean
   incomplete?: boolean | undefined
   hasRecordingIndex?: boolean
+  reviewStatus?: DayReviewMonthDayStatus
 }) {
   const count = meta?.count ?? 0
   const breakdown = meta?.conversationCounts
@@ -711,7 +716,8 @@ export function ArkmeCalendarCell({
   const activityLabels = [hasRecordingIndex || markers?.recording ? tr('录音') : '', markers?.chat ? tr('对话') : '',
     markers?.call ? tr('通话') : '', markers?.arko ? 'Arko' : '', markers?.bot ? 'Bot' : ''].filter(Boolean)
   const activityHint = activityLabels.length ? tr('有{v0}', { v0: activityLabels.join('、') }) : ''
-  const tooltipText = [tooltip || (!breakdown && count > 0 ? tr('{v0} 条记录', { v0: count }) : ''), activityHint].filter(Boolean).join(' · ')
+  const reviewHint = reviewStatus?.running ? tr('日回顾生成中') : reviewStatus?.hasResult ? tr('已有全数据日回顾') : ''
+  const tooltipText = [tooltip || (!breakdown && count > 0 ? tr('{v0} 条记录', { v0: count }) : ''), activityHint, reviewHint].filter(Boolean).join(' · ')
   const buttonRef = useRef<HTMLButtonElement>(null)
   const tooltipId = useId()
   const cellKey = dateKey(date)
@@ -720,11 +726,12 @@ export function ArkmeCalendarCell({
   const showHint = !disabled && !unknown && hintDate === cellKey && tooltipText !== ''
   return <><button ref={buttonRef} data-arkme-feedback={selected ? 'primary' : 'neutral'}
     type="button"
-    aria-label={`${dateKey(date)} ${unknown ? '待加载' : count > 0 ? `${incomplete ? '已知 ' : ''}${String(count)} 条记录` : incomplete ? '暂无已加载记录' : activityHint ? '' : tr("暂无记录")}${activityHint ? ` · ${activityHint}` : ''}`}
+    aria-label={`${dateKey(date)} ${unknown ? '待加载' : count > 0 ? `${incomplete ? '已知 ' : ''}${String(count)} 条记录` : incomplete ? '暂无已加载记录' : activityHint || reviewHint ? '' : tr("暂无记录")}${activityHint ? ` · ${activityHint}` : ''}${reviewHint ? ` · ${reviewHint}` : ''}`}
     aria-describedby={showHint ? tooltipId : undefined}
     data-selected={selected ? 'true' : 'false'}
     data-arkme-hover="button"
     data-calendar-date={dateKey(date)}
+    data-day-review-status={reviewStatus?.status}
     aria-current={today ? 'date' : undefined}
     disabled={disabled}
     style={{
@@ -741,6 +748,10 @@ export function ArkmeCalendarCell({
     onBlur={closeHint}
     onClick={() => { closeHint(); onClick() }}
   >
+    {(reviewStatus?.hasResult || reviewStatus?.running) && <span aria-hidden style={{
+      position: 'absolute', top: 2, right: 4, fontSize: 9, lineHeight: 1, fontWeight: 700,
+      color: selected ? arkmeTheme.onPrimaryAction : reviewStatus.running ? '#d79838' : colors.selected,
+    }}>{reviewStatus.running ? '◌' : '✦'}</span>}
     <span style={styles.dayNumber}>{date.getDate()}</span>
     <span style={{ ...styles.dayCount, ...(count > 0 ? styles.dayCountPopulated : {}), ...(selected ? styles.selectedDayCount : {}) }}>{count > 0 ? `${count}${showCountLabel ? tr("条") : ''}` : ''}</span>
     {(hasRecordingIndex || markers) && <span aria-hidden style={{ position: 'absolute', bottom: 2, left: '50%', transform: 'translateX(-50%)', display: 'flex', gap: 2, height: 4 }}>

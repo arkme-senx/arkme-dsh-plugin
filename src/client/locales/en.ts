@@ -2843,4 +2843,28 @@ AI 额度读取失败，请点击刷新重试|Failed to load AI quota. Click Ref
 角色|Participants
 情绪|Mood
 当天没有属于你的主线事件，可切换到“全部动态”查看旁观记录|No personal mainline events for this day; switch to "All activity" to view bystander records
+全景|Overview
+日回顾全景内容|Day review overview content
+生成设置|Settings
+已自定义|Custom
+切换模型|Switch model
+复制 Markdown|Copy Markdown
+已复制|Copied
+复制失败|Copy failed
+问 Arko|Ask Arko
+转安排|Add to schedule
+昨日回顾|Yesterday's review
+前一天|Previous day
+后一天|Next day
+前一天 (←)|Previous day (←)
+后一天 (→)|Next day (→)
+昨天|Yesterday
+日期快捷切换|Quick date switch
+已有全数据日回顾|Full-data day review ready
+日回顾生成中|Generating day review
+数字：个人记录数 · 圆点：录音、对话等活动 · ✦：已有日回顾|Numbers: personal records · Dots: recordings, chats & activity · ✦: day review ready
+请结合我 {v0} 的全数据日回顾，帮我进一步梳理重点或安排后续跟进：|Based on my full-data day review for {v0}, please help me organize priorities or follow-ups:
+请结合我 {v0} {v1} 的这条经历「{v2}」帮我继续拆解或跟进：|Based on my {v0} {v1} event "{v2}", please help me break down or follow up:
+一键综合录音、通话、快记、对话与跨端操作足迹，生成当天的日总结和时间轴。|Generate a unified daily summary and timeline from recordings, calls, notes, chats, and cross-app activity in one click.
+每条内容都可以打开原始出处，也可以直接追问 Arko 或转为安排。|Every item links back to its original source, and can be sent to Arko or turned into an arrangement.
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

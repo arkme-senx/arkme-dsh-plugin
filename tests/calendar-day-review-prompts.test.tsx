@@ -21,6 +21,14 @@ let view: ReactTestRenderer | undefined, storage: Map<string, string>
 const text = (node: any): string => typeof node === 'string' ? node : Array.isArray(node) ? node.map(text).join('') : node?.children ? text(node.children) : ''
 const content = () => text(view!.toJSON())
 const button = (name: string) => view!.root.findAllByType('button').find(b => text(b.props.children) === name)!
+const openSettings = async () => {
+  const settingsBtn = view!.root.findAllByType('button').find(b => text(b.props.children).startsWith('生成设置'))
+  if (settingsBtn && settingsBtn.props['aria-expanded'] !== true) await act(async () => settingsBtn.props.onClick())
+}
+const openPrompts = async (label = '提示词') => {
+  await openSettings()
+  await act(async () => button(label).props.onClick())
+}
 const input = (name: string) => view!.root.findByProps({ 'aria-label': name })
 const mount = async () => act(async () => { view = create(<ArkmeCalendarDayReview query={q} view="summary" />) })
 const edit = async (name: string, value: string) => act(async () => input(name).props.onChange({ target: { value } }))
@@ -32,18 +40,16 @@ beforeEach(() => {
 afterEach(() => { act(() => view?.unmount()); view = undefined; vi.unstubAllGlobals() })
 describe('calendar prompt editing and actual generation binding', () => {
   it.each(['calendar-review-model-unsupported', 'calendar-review-not-accepted', 'calendar-review-prompt-unsupported', 'calendar-review-unavailable', 'calendar-review-storage'])('unlocks a definitive %s using the actual SDK error envelope', async code => {
-    await mount(); await act(async () => button('提示词').props.onClick())
+    await mount(); await openPrompts()
     await edit('日总结主要提示词', '长'.repeat(20000))
     await act(async () => button('保存配置').props.onClick())
-    await act(async () => button('更新回顾').props.onClick())
     vi.mocked(callArkme).mockRejectedValueOnce(new ArkmeClientError({ code, message: '本次生成未受理', retryable: false }))
-    await act(async () => button('确认并生成').props.onClick())
+    await act(async () => button('更新回顾').props.onClick())
     expect(content()).toContain('本次生成未受理')
     expect(content()).not.toContain('核对提交')
     expect(button('恢复默认').props.disabled).toBe(false)
     await act(async () => button('恢复默认').props.onClick())
     await act(async () => button('更新回顾').props.onClick())
-    await act(async () => button('确认并生成').props.onClick())
     const submissions = vi.mocked(callArkme).mock.calls.filter(c => c[0] === 'calendar.day-review.create')
     expect(submissions).toHaveLength(2)
     expect(submissions[1]![1]!.requestId).not.toBe(submissions[0]![1]!.requestId)
@@ -52,7 +58,7 @@ describe('calendar prompt editing and actual generation binding', () => {
 
   it('loads real defaults lazily, edits both outputs and submits exact saved stages', async () => {
     await mount(); expect(callArkme).toHaveBeenCalledTimes(1)
-    await act(async () => button('提示词').props.onClick())
+    await openPrompts()
     expect(input('日总结主要提示词').props.value).toBe('归纳进展')
     await edit('日总结主要提示词', '关注结论与进展')
     expect(button('更新回顾').props.disabled).toBe(true)
@@ -63,28 +69,27 @@ describe('calendar prompt editing and actual generation binding', () => {
     expect(button('更新回顾').props.disabled).toBe(false)
     expect(content()).toContain('提示词已修改，重新生成后生效')
     await act(async () => button('更新回顾').props.onClick())
-    await act(async () => button('确认并生成').props.onClick())
     const params = vi.mocked(callArkme).mock.calls.find(c => c[0] === 'calendar.day-review.create')![1]
     expect(params).toMatchObject({ promptConfig: { baseVersion: 'calendar-v1', summary: { instruction: '关注结论与进展', chunk: '保留分段证据' }, timeline: { instruction: '按事件发生时间组织', chunk: '保留时间精度和证据' } } })
     expect(params).not.toHaveProperty('constraints')
     expect(content()).toContain('旧结果仍然保留')
   })
   it('restores unsaved drafts across date/remount and isolates accounts', async () => {
-    await mount(); await act(async () => button('提示词').props.onClick()); await edit('日总结主要提示词', '未保存的测试要求')
+    await mount(); await openPrompts(); await edit('日总结主要提示词', '未保存的测试要求')
     await act(async () => view!.update(<ArkmeCalendarDayReview query={{ ...q, bucketDate: '2026-10-14' }} view="summary" />))
-    await act(async () => button('提示词 · 未保存').props.onClick())
+    await openPrompts('提示词 · 未保存')
     expect(input('日总结主要提示词').props.value).toBe('未保存的测试要求')
     await act(async () => button('保存配置').props.onClick())
     act(() => view!.unmount()); await mount()
-    await act(async () => button('提示词 · 自定义').props.onClick())
+    await openPrompts('提示词 · 自定义')
     expect(input('日总结主要提示词').props.value).toBe('未保存的测试要求')
     await act(async () => view!.update(<ArkmeCalendarDayReview query={{ ...q, accountScope: 'prod:8' }} view="summary" />))
-    await act(async () => button('提示词').props.onClick())
+    await openPrompts()
     expect(input('日总结主要提示词').props.value).toBe('归纳进展')
   })
   it('keeps offline text as drafts, does not invent defaults, and blocks unsupported generation', async () => {
     vi.mocked(callArkme).mockImplementation(async op => op === 'calendar.day-review.models' ? modelCatalog : op === 'calendar.day-review.prompts' ? { supported: false, snapshotReuse: false } : state)
-    await mount(); await act(async () => button('提示词').props.onClick())
+    await mount(); await openPrompts()
     expect(input('日总结主要提示词').props.value).toBe('')
     await edit('日总结主要提示词', '后端接通后测试')
     await act(async () => button('保存草稿').props.onClick())
@@ -97,20 +102,19 @@ describe('calendar prompt editing and actual generation binding', () => {
   })
   it('requires explicit adoption when the server defaults version changes', async () => {
     storage.set(reviewPromptStorageKey(q.accountScope), JSON.stringify({ schemaVersion: 1, saved: { ...defaults, baseVersion: 'old' } }))
-    await mount(); await act(async () => button('提示词 · 自定义').props.onClick())
+    await mount(); await openPrompts('提示词 · 自定义')
     expect(button('更新回顾').props.disabled).toBe(true)
     await act(async () => button('保留内容并采用当前规则').props.onClick())
     await act(async () => button('保存配置').props.onClick())
     expect(button('更新回顾').props.disabled).toBe(false)
   })
   it('retries the same exact prompt and evidence selection after an unknown acknowledgement', async () => {
-    await mount(); await act(async () => button('提示词').props.onClick())
+    await mount(); await openPrompts()
     await edit('日总结主要提示词', '新的关注点'); await act(async () => button('保存配置').props.onClick())
     const reuse = view!.root.findByProps({ className: 'day-review-reuse' }).findByType('input')
     await act(async () => reuse.props.onChange({ target: { checked: true } }))
-    await act(async () => button('更新回顾').props.onClick())
     vi.mocked(callArkme).mockRejectedValueOnce(new Error('network'))
-    await act(async () => button('确认并生成').props.onClick())
+    await act(async () => button('更新回顾').props.onClick())
     const first = vi.mocked(callArkme).mock.calls.filter(c => c[0] === 'calendar.day-review.create')[0]![1]
     expect(first).toMatchObject({ reuseResultId: 'r1', sourceKinds: ['audio'] })
     expect(view!.root.findAllByType('fieldset').every(f => f.props.disabled)).toBe(true)
@@ -122,7 +126,7 @@ describe('calendar prompt editing and actual generation binding', () => {
     storage.set(reviewPromptStorageKey(q.accountScope), JSON.stringify({ schemaVersion: 1, saved: {
       baseVersion: '', summary: { instruction: '保留这个关注点', chunk: '', aggregate: '' }, timeline: { instruction: '', chunk: '', aggregate: '' },
     } }))
-    await mount(); await act(async () => button('提示词 · 未保存').props.onClick())
+    await mount(); await openPrompts('提示词 · 未保存')
     expect(input('日总结主要提示词').props.value).toBe('保留这个关注点')
     expect(input('日总结分段整理指令').props.value).toBe('保留分段证据')
     expect(button('更新回顾').props.disabled).toBe(true)
@@ -131,7 +135,7 @@ describe('calendar prompt editing and actual generation binding', () => {
   })
   it('warns when browser persistence fails, rather than claiming a durable save', async () => {
     window.localStorage.setItem = () => { throw new Error('quota') }
-    await mount(); await act(async () => button('提示词').props.onClick()); await edit('日总结主要提示词', '当前页内容')
+    await mount(); await openPrompts(); await edit('日总结主要提示词', '当前页内容')
     await act(async () => button('保存配置').props.onClick())
     expect(content()).toContain('配置仅保留在当前页面')
     expect(input('日总结主要提示词').props.value).toBe('当前页内容')
