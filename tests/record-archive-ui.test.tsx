@@ -950,4 +950,55 @@ describe('Single-record archive UI & store', () => {
     expect(recordsTab.getAttribute('aria-selected')).toBe('true')
     expect(document.activeElement).toBe(recordsTab)
   })
+
+  it('protects in-flight optimistic archive marks from stale timeline reads and rolls back cleanly on failure', () => {
+    const scope = 'test:42'
+    const settle = recordArchiveStore.beginOptimistic(scope, 'rec-optimistic', true)
+    expect(recordArchiveStore.archivedUids(scope).has('rec-optimistic')).toBe(true)
+
+    // Stale server page returning rec-optimistic before the write lands must NOT undo the optimistic hide.
+    recordArchiveStore.reconcileVisible(scope, ['rec-optimistic', 'rec-other'])
+    expect(recordArchiveStore.archivedUids(scope).has('rec-optimistic')).toBe(true)
+
+    // Rolling back restores immediate visibility without writing to durable marks.
+    settle(false)
+    expect(recordArchiveStore.archivedUids(scope).has('rec-optimistic')).toBe(false)
+
+    // Confirming persists the archived mark durably.
+    const settleConfirm = recordArchiveStore.beginOptimistic(scope, 'rec-confirmed', true)
+    expect(recordArchiveStore.archivedUids(scope).has('rec-confirmed')).toBe(true)
+    settleConfirm(true)
+    expect(recordArchiveStore.archivedUids(scope).has('rec-confirmed')).toBe(true)
+  })
+
+  it('optimistically removes a record card on unarchive click and restores it if the server write fails', async () => {
+    let rejectUnarchive: (reason: Error) => void = () => {}
+    mock.call.mockImplementation(async (operation: string) => {
+      if (operation === 'archives.records.page') return recordsPage
+      if (operation === 'archives.records.unarchive') {
+        return await new Promise((_resolve, reject) => { rejectUnarchive = reject })
+      }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(
+        <ArkmeArchivedTopicRecordsView
+          sourceRef="topic-reading"
+          topicTitle="读书笔记"
+          topicHierarchyKey="key-reading"
+          mode="embedded"
+        />,
+      )
+    })
+
+    expect(host.querySelector('[data-arkme-archived-record-id="rec-1"]')).not.toBeNull()
+    await clickButton('取消归档')
+    // Card is gone immediately before RPC completes.
+    expect(host.querySelector('[data-arkme-archived-record-id="rec-1"]')).toBeNull()
+
+    await act(async () => { rejectUnarchive(new Error('network')) })
+    // Card is cleanly rolled back on write failure.
+    expect(host.querySelector('[data-arkme-archived-record-id="rec-1"]')).not.toBeNull()
+  })
 })

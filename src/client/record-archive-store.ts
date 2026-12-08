@@ -59,8 +59,15 @@ interface InflightRecordUidSync {
  * - Authoritative reconciliation from server topic pages & 60s-throttled list reads.
  * - Cross-view change events so archived-records lists and open topics stay in sync.
  */
+interface PendingOptimisticEntry {
+  archived: boolean
+  token: symbol
+}
+
 class RecordArchiveStore {
   private readonly marksByScope = new Map<string, Set<string>>()
+  private readonly pendingByScope = new Map<string, Map<string, PendingOptimisticEntry>>()
+  private readonly effectiveByScope = new Map<string, ReadonlySet<string>>()
   private readonly refreshedAt = new Map<string, number>()
   private readonly inflight = new Map<string, InflightRecordUidSync>()
   private readonly listeners = new Set<() => void>()
@@ -79,7 +86,9 @@ class RecordArchiveStore {
     return () => { this.changeListeners.delete(listener) }
   }
 
-  private emit(): void {
+  private emit(scope?: string): void {
+    if (scope !== undefined) this.effectiveByScope.delete(scope)
+    else this.effectiveByScope.clear()
     this.revision += 1
     for (const listener of this.listeners) listener()
   }
@@ -104,12 +113,77 @@ class RecordArchiveStore {
     if (sameSet(current, next)) return
     this.marksByScope.set(scope, next)
     writeStoredUids(scope, next)
-    this.emit()
+    this.emit(scope)
   }
 
   archivedUids(scope: string | undefined): ReadonlySet<string> {
     if (!scope) return EMPTY_SET
-    return this.ensureScope(scope)
+    const cached = this.effectiveByScope.get(scope)
+    if (cached) return cached
+    const durable = this.ensureScope(scope)
+    const pending = this.pendingByScope.get(scope)
+    if (!pending || pending.size === 0) {
+      this.effectiveByScope.set(scope, durable)
+      return durable
+    }
+    const merged = new Set(durable)
+    for (const [uid, entry] of pending) {
+      if (entry.archived) merged.add(uid)
+      else merged.delete(uid)
+    }
+    this.effectiveByScope.set(scope, merged)
+    return merged
+  }
+
+  /**
+   * Account-scoped optimistic overlay for immediate archive/unarchive UI feedback.
+   * Stale server reads cannot revert an in-flight optimistic write; calling settle(false)
+   * restores the exact durable state cleanly.
+   */
+  beginOptimistic(scope: string | undefined, recordUid: string, archived: boolean): (confirmed: boolean) => void {
+    const uid = recordUid.trim()
+    if (!scope || !uid) return () => {}
+    let pending = this.pendingByScope.get(scope)
+    if (!pending) {
+      pending = new Map()
+      this.pendingByScope.set(scope, pending)
+    }
+    const token = Symbol(uid)
+    pending.set(uid, { archived, token })
+    this.inflight.get(scope)?.mutations.set(uid, archived)
+    this.emit(scope)
+    let settled = false
+    return confirmed => {
+      if (settled) return
+      settled = true
+      const currentPending = this.pendingByScope.get(scope)
+      if (!currentPending || currentPending.get(uid)?.token !== token) return
+      currentPending.delete(uid)
+      if (currentPending.size === 0) this.pendingByScope.delete(scope)
+      if (confirmed) {
+        const durable = this.ensureScope(scope)
+        const next = new Set(durable)
+        if (archived) next.add(uid)
+        else next.delete(uid)
+        const bounded = next.size > LOCAL_MARKS_LIMIT ? new Set([...next].sort().slice(-LOCAL_MARKS_LIMIT)) : next
+        this.marksByScope.set(scope, bounded)
+        writeStoredUids(scope, bounded)
+        this.inflight.get(scope)?.mutations.set(uid, archived)
+      }
+      this.emit(scope)
+    }
+  }
+
+  /** Reconciles server-visible timeline UIDs as unarchived while preserving active optimistic writes. */
+  reconcileVisible(scope: string | undefined, uids: readonly string[]): void {
+    if (!scope || uids.length === 0) return
+    const pending = this.pendingByScope.get(scope)
+    if (!pending || pending.size === 0) {
+      this.mark(scope, uids, false)
+      return
+    }
+    const nonPending = uids.filter(raw => !pending.has(raw.trim()))
+    if (nonPending.length > 0) this.mark(scope, nonPending, false)
   }
 
   mark(scope: string | undefined, uids: readonly string[], archived: boolean): void {
@@ -134,7 +208,7 @@ class RecordArchiveStore {
     const bounded = next.size > LOCAL_MARKS_LIMIT ? new Set([...next].sort().slice(-LOCAL_MARKS_LIMIT)) : next
     this.marksByScope.set(scope, bounded)
     writeStoredUids(scope, bounded)
-    this.emit()
+    this.emit(scope)
   }
 
   replace(scope: string | undefined, uids: readonly string[]): void {
@@ -169,8 +243,15 @@ class RecordArchiveStore {
           if (archived) merged.add(uid)
           else merged.delete(uid)
         }
+        const pending = this.pendingByScope.get(scope)
+        if (pending) {
+          for (const [uid, entry] of pending) {
+            if (entry.archived) merged.add(uid)
+            else merged.delete(uid)
+          }
+        }
         // Only start the 60s throttle window when the snapshot had no concurrent mutations.
-        if (flight.mutations.size === 0) {
+        if (flight.mutations.size === 0 && (pending === undefined || pending.size === 0)) {
           this.refreshedAt.set(scope, Date.now())
         }
         this.applySnapshot(scope, merged)
@@ -188,6 +269,8 @@ class RecordArchiveStore {
     this.inflight.clear()
     this.refreshedAt.clear()
     this.marksByScope.clear()
+    this.pendingByScope.clear()
+    this.effectiveByScope.clear()
     this.changeListeners.clear()
     this.revision = 0
   }

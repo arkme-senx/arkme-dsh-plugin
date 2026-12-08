@@ -779,6 +779,14 @@ export function ArkmeArchivedTopicRecordsView({
       && scopeRef.current === activeScope
       && sourceRefRef.current === activeSourceRef
 
+    // Immediate optimistic UX: remove card and show feedback right away; restore cleanly on failure.
+    const optimisticSeq = writeSeqRef.current + 1
+    writeSeqRef.current = optimisticSeq
+    unarchivedWriteSeqRef.current.set(uid, optimisticSeq)
+    const settleOptimistic = recordArchiveStore.beginOptimistic(activeAccountKey, uid, false)
+    setEntries(previous => previous.filter(item => item.item.itemUid !== uid))
+    pushToast(tr('已取消归档，快记已回到主题'), 'success')
+
     try {
       await callArkme<ArkmeRecordArchiveState>(
         'archives.records.unarchive',
@@ -789,15 +797,12 @@ export function ArkmeArchivedTopicRecordsView({
         },
         controller.signal,
       )
-      if (!isSameSession()) return
-      // Reconcile global state even if a concurrent refresh ran or the panel closed before completion.
-      recordArchiveStore.mark(activeAccountKey, [uid], false)
-      if (isSameView()) {
-        writeSeqRef.current += 1
-        unarchivedWriteSeqRef.current.set(uid, writeSeqRef.current)
-        setEntries(previous => previous.filter(item => item.item.itemUid !== uid))
-        pushToast(tr('已取消归档，快记已回到主题'), 'success')
+      if (!isSameSession()) {
+        settleOptimistic(false)
+        return
       }
+      // Reconcile global state even if a concurrent refresh ran or the panel closed before completion.
+      settleOptimistic(true)
       recordArchiveStore.notifyChanged({
         scope: activeAccountKey,
         sourceRef: activeSourceRef,
@@ -806,9 +811,11 @@ export function ArkmeArchivedTopicRecordsView({
         archived: false,
       })
       selfTopicDirectory(activeUserId, activeEnvironment).invalidate()
-      arkmeUi.recordChanged()
-      arkmeUi.topicDirectoryChanged()
     } catch (caught) {
+      settleOptimistic(false)
+      if (unarchivedWriteSeqRef.current.get(uid) === optimisticSeq) {
+        unarchivedWriteSeqRef.current.delete(uid)
+      }
       if (!isSameView()) return
       if (isArchivedRecordAccessRevoked(caught)) {
         if (isTopicPrivacyLockedError(caught)) {
@@ -820,12 +827,22 @@ export function ArkmeArchivedTopicRecordsView({
         pushToast(tr(recordArchiveErrorMessage(caught, 'unarchive').message), 'error')
         return
       }
+      // Roll back the optimistically removed card to its sorted timeline position.
+      setEntries(previous => {
+        if (previous.some(item => item.item.itemUid === uid)) return previous
+        return [...previous, entry].sort((a, b) => (
+          b.item.sendAtMillis !== a.item.sendAtMillis
+            ? b.item.sendAtMillis - a.item.sendAtMillis
+            : b.item.itemUid.localeCompare(a.item.itemUid)
+        ))
+      })
       const mapped = recordArchiveErrorMessage(caught, 'unarchive')
       pushToast(tr(mapped.message), 'error')
       if (mapped.conflict) {
         void loadPage(true)
       }
     } finally {
+      settleOptimistic(false)
       clearTimeout(timer)
       restoringSetRef.current.delete(uid)
       if (isSameView()) {
