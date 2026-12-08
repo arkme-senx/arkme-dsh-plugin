@@ -179,7 +179,13 @@ export function WorldExternalIndexSettingsRow({
         abort.signal,
       )
       if (abort.signal.aborted || !isSameAccount()) return
-      setAllowExternalIndex(result.allow_external_index !== false)
+      const next = result.allow_external_index !== false
+      setAllowExternalIndex(next)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('arkme-world-external-index-setting-changed', {
+          detail: { scope, allowExternalIndex: next },
+        }))
+      }
     } catch (caught) {
       if (!abort.signal.aborted && isSameAccount()) {
         setError(caught instanceof Error ? caught.message : tr('读取失败'))
@@ -190,7 +196,7 @@ export function WorldExternalIndexSettingsRow({
         if (!abort.signal.aborted && mountedRef.current) setExternalIndexBusy(false)
       }
     }
-  }, [isSameAccount, userId])
+  }, [isSameAccount, scope, userId])
 
   useEffect(() => {
     mountedRef.current = true
@@ -215,7 +221,13 @@ export function WorldExternalIndexSettingsRow({
         abort.signal,
       )
       if (abort.signal.aborted || !isSameAccount()) return
-      setAllowExternalIndex(result.allow_external_index !== false)
+      const next = result.allow_external_index !== false
+      setAllowExternalIndex(next)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('arkme-world-external-index-setting-changed', {
+          detail: { scope, allowExternalIndex: next },
+        }))
+      }
     } catch (caught) {
       if (!abort.signal.aborted && isSameAccount()) {
         setError(caught instanceof Error ? caught.message : tr('保存失败'))

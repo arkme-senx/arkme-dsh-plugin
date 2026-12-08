@@ -828,6 +828,8 @@ export interface ArkmeWorldFeedItem {
   isSelf?: boolean
   /** Owner-only external search/AI indexing policy for this post. */
   externalIndexPolicy?: ArkmeWorldExternalIndexPolicy
+  /** Owner-only current account-level external search/AI indexing default. */
+  accountAllowExternalIndex?: boolean
   /** Opaque, viewer-bound reference for opening this non-self author's card. */
   authorRef?: string
   authorName: string
@@ -867,6 +869,11 @@ export interface ArkmeWorldRecordExternalIndexPolicyRefResult {
   recordRef: string
   policy: ArkmeWorldExternalIndexPolicy
   allow_external_index: boolean
+}
+
+export interface ArkmeWorldRecordExternalIndexPoliciesResult {
+  allow_external_index: boolean
+  policies: Record<string, ArkmeWorldExternalIndexPolicy>
 }
 
 export interface ArkmeWorldShareResult {

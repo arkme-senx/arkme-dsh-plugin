@@ -56,6 +56,8 @@ describe('World public sharing', () => {
   })
   it('rejects a response arriving after an account change and a cross-environment URL', async () => {
     const f = await fixture()
+    f.config.shareWebsite = ''
+    await expect(f.world.shareWorldRecord(f.target, 42)).resolves.toMatchObject({ url: 'https://jotmo-app.senguo.me/p/record-1' })
     f.config.shareWebsite = 'https://app.arkme.ai'
     await expect(f.world.shareWorldRecord(f.target, 42)).rejects.toMatchObject({ code: 'world-share-url-invalid' })
     f.config.shareWebsite = 'https://app-test.arkme.ai'

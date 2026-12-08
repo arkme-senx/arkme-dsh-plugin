@@ -26,6 +26,8 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot).auth
   const account = auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : ''
   const owner = useRef(account)
+  const latestSeedRef = useRef(seed)
+  latestSeedRef.current = seed
   const [attempt, setAttempt] = useState(0)
   const [state, setState] = useState<{ ref: string; item: ArkmeWorldFeedItem; loading: boolean; error?: string }>({ ref: seed.recordRef, item: seed, loading: true })
   useEffect(() => {
@@ -33,7 +35,7 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
     let labelsController: AbortController | undefined
     let active: AbortController | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
-    let currentItem = seed
+    let currentItem = latestSeedRef.current
     let disposed = false
     const revalidate = () => {
       // One current read per open detail, including repeated native focus events.
@@ -42,7 +44,7 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
       active = controller
       labelsController?.abort()
       const fail = (message: string) => {
-        invalidateWorldImages([...seed.imageRefs, ...currentItem.imageRefs])
+        invalidateWorldImages([...latestSeedRef.current.imageRefs, ...currentItem.imageRefs])
         // Reuse the shared authority owner so mounted feed cards also discard
         // withdrawn bodies, comment previews and reaction actors. A transport
         // error alone is not treated as a confirmed revocation.
@@ -56,17 +58,30 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
       }, 15_000)
       void callArkme<ArkmeWorldFeedItem>('world.record.read', { recordRef: seed.recordRef }, controller.signal)
         .then(item => {
-          if (controller.signal.aborted) return
+          if (controller.signal.aborted || disposed) return
+          const latestSeed = latestSeedRef.current
+          currentItem = item
           // Keep the selected capability and composer mounted while refreshing.
-          currentItem = {
-            ...item,
-            recordRef: seed.recordRef,
-            authorName: item.teamAuthor ? item.authorName : seed.authorName,
-            ...(item.externalIndexPolicy === undefined && seed.externalIndexPolicy !== undefined
-              ? { externalIndexPolicy: seed.externalIndexPolicy }
-              : {}),
-          }
-          setState({ ref: seed.recordRef, item: currentItem, loading: false })
+          setState(current => {
+            const previousItem = current.ref === seed.recordRef ? current.item : latestSeed
+            const resolvedPolicy = item.externalIndexPolicy
+              ?? previousItem.externalIndexPolicy
+              ?? latestSeed.externalIndexPolicy
+            const resolvedAccountAllow = item.accountAllowExternalIndex
+              ?? previousItem.accountAllowExternalIndex
+              ?? latestSeed.accountAllowExternalIndex
+            return {
+              ref: seed.recordRef,
+              item: {
+                ...item,
+                recordRef: seed.recordRef,
+                authorName: item.teamAuthor ? item.authorName : latestSeed.authorName,
+                ...(resolvedPolicy === undefined ? {} : { externalIndexPolicy: resolvedPolicy }),
+                ...(resolvedAccountAllow === undefined ? {} : { accountAllowExternalIndex: resolvedAccountAllow }),
+              },
+              loading: false,
+            }
+          })
           if (!item.teamAuthor) {
             const labels = new AbortController(); labelsController = labels
             void callArkme<ArkmeWorldAuthorLabel[]>('world.author-labels', { authorRefs: [item.authorRef ?? item.recordRef] }, labels.signal)
@@ -84,7 +99,7 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
           if (active === controller) { clearTimeout(timer); active = undefined }
         })
     }
-    setState(current => current.ref === seed.recordRef ? { ...current, loading: true } : { ref: seed.recordRef, item: seed, loading: true })
+    setState(current => current.ref === seed.recordRef ? { ...current, loading: true } : { ref: seed.recordRef, item: latestSeedRef.current, loading: true })
     revalidate()
     window.addEventListener('focus', revalidate)
     window.addEventListener('arkme-reaction-policy-changed', revalidate)
@@ -103,9 +118,19 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
   }, [seed.recordRef, seed.memberType])
   useEffect(() => {
     const policy = seed.externalIndexPolicy
-    if (policy === undefined) return
-    setState(current => current.ref === seed.recordRef ? { ...current, item: { ...current.item, externalIndexPolicy: policy } } : current)
-  }, [seed.recordRef, seed.externalIndexPolicy])
+    const accountAllow = seed.accountAllowExternalIndex
+    if (policy === undefined && accountAllow === undefined) return
+    setState(current => current.ref === seed.recordRef
+      ? {
+          ...current,
+          item: {
+            ...current.item,
+            ...(policy === undefined ? {} : { externalIndexPolicy: policy }),
+            ...(accountAllow === undefined ? {} : { accountAllowExternalIndex: accountAllow }),
+          },
+        }
+      : current)
+  }, [seed.recordRef, seed.externalIndexPolicy, seed.accountAllowExternalIndex])
   if (account !== owner.current) return null
   const view = state.ref === seed.recordRef ? state : { item: seed, loading: true, error: undefined }
   const item = { ...view.item, memberType: view.item.teamAuthor ? undefined : view.item.memberType }

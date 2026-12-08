@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { identityShareTarget } from '../src/identity-share-link.js'
-import { collectShareLinks, parseShareLink, previewImageUrl, projectSharePreview, sharePreviewIsOwnMessage } from '../src/share-link-preview.js'
+import { classifyInternalOrShareURL } from '../src/message-preview.js'
+import {
+  RESERVED_TOP_LEVEL_PATH_SEGMENTS,
+  collectShareLinks,
+  isReservedTopLevelPathSegment,
+  parseShareLink,
+  previewImageUrl,
+  projectSharePreview,
+  sharePreviewIsOwnMessage,
+} from '../src/share-link-preview.js'
 
 const url = 'https://jiwo.cc/s/Abcdef1234567890'
 const target = parseShareLink(url)!
@@ -54,6 +63,39 @@ describe('internal share recognition and bounded projection', () => {
     ]) {
       expect(parseShareLink(bad)).toBeUndefined()
     }
+  })
+  it('shares one canonical reserved top-level segment SSOT across share-link and message-preview parsers', () => {
+    const reservedSegments = [
+      'sitemaps', 'sitemap', 'robots', 'explore', 'about', 'terms', 'privacy',
+      'admin', 'system', 'support', 'public', 'assets', 'static', 'console',
+      'openapi', 'audio', 'cli-access', 'miniapp-shortcut', 'speaker-contacts',
+      'team-message', 'unmarked-speakers', 'web-api', 'f', 'c', 't', 'feed',
+      'help', 'llms', 'media', 'article', 'manager', 'membership', 'import',
+      'forward', 'jotmo', 'test', 'docs', 'mcp', 'insights', 'memory', 'office', 'share-call',
+    ]
+    for (const segment of reservedSegments) {
+      expect(RESERVED_TOP_LEVEL_PATH_SEGMENTS.has(segment)).toBe(true)
+      expect(isReservedTopLevelPathSegment(segment)).toBe(true)
+      expect(isReservedTopLevelPathSegment(segment.toUpperCase())).toBe(true)
+      const parsed = parseShareLink(`https://jiwo.cc/${segment}`)
+      if (segment === 'share-call') {
+        expect(parsed?.kind).toBe('call-invite')
+      } else {
+        expect(parsed).toBeUndefined()
+      }
+      expect(parseShareLink(`https://jiwo.cc/${segment}/record/rec-123`)).toBeUndefined()
+      expect(classifyInternalOrShareURL(`https://jiwo.cc/${segment}`)).not.toBe('[个人世界]')
+      expect(classifyInternalOrShareURL(`https://jiwo.cc/${segment}?scene=profile_share`)).not.toBe('[个人名片]')
+      expect(classifyInternalOrShareURL(`https://jiwo.cc/${segment}/record/rec-123`)).not.toBe('[公开快记]')
+    }
+    for (const dotted of ['robots.txt', 'sitemap.xml', 'llms.txt', 'favicon.ico', '.well-known', 'custom.json']) {
+      expect(isReservedTopLevelPathSegment(dotted)).toBe(true)
+      expect(parseShareLink(`https://jiwo.cc/${dotted}`)).toBeUndefined()
+      expect(classifyInternalOrShareURL(`https://jiwo.cc/${dotted}`)).toBeUndefined()
+    }
+    expect(isReservedTopLevelPathSegment('tison')).toBe(false)
+    expect(parseShareLink('https://jiwo.cc/tison')).toMatchObject({ kind: 'world', id: 'tison' })
+    expect(classifyInternalOrShareURL('https://jiwo.cc/tison')).toBe('[个人世界]')
   })
   it('never includes voiceprint binding secret in its preview identifier', () => {
     expect(parseShareLink('https://jiwo.cc/v?p=preview#t=binding')?.id).toBe('preview')

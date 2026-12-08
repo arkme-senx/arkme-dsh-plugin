@@ -112,6 +112,30 @@ describe('plugin environment validation', () => {
       .toThrow(/production environment must explicitly configure every service origin/)
   })
 
+  it('resolves environment-aware default shareWebsite when omitted and rejects test leakage in production', () => {
+    const { shareWebsite: _omitted, ...legacyProd } = productionConfig()
+    const prodFromSchema = ConfigSchema(legacyProd)
+    expect(resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, prodFromSchema).shareWebsite)
+      .toBe('https://jiwo.cc')
+
+    const testFromSchema = ConfigSchema({ environment: 'test' })
+    expect(resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, testFromSchema).shareWebsite)
+      .toBe('https://jotmo-app.senguo.me')
+
+    const explicitProd = { ...productionConfig(), shareWebsite: 'https://app.arkme.ai' }
+    expect(resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, explicitProd).shareWebsite)
+      .toBe('https://app.arkme.ai')
+
+    const explicitTest = ConfigSchema({ environment: 'test', shareWebsite: 'https://app-test.arkme.ai' })
+    expect(resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, explicitTest).shareWebsite)
+      .toBe('https://app-test.arkme.ai')
+
+    expect(() => resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, {
+      ...productionConfig(),
+      shareWebsite: 'https://jotmo-app.senguo.me',
+    })).toThrow(/production environment must explicitly configure every service origin/)
+  })
+
   it('requires an explicit credential-free Realtime origin only when DSH remote is enabled', () => {
     const enabled = { ...productionConfig(), environment: 'test' as const, dshRemoteFeatureEnabled: true }
 
