@@ -343,6 +343,70 @@ export class RecordingReadOwner {
     return pages
   }
 
+  async metadataByRecordings(
+    recordingIds: readonly string[],
+    window: RecordingReadWindow,
+    source: RecordingReadSource,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<Map<string, RecordingOwnerTranscriptPage>> {
+    validateWindow(window)
+    if (!['primary', 'enhanced'].includes(source)) return invalid()
+    const uniqueIds = [...new Set(recordingIds.map(value => id(value)))]
+    const pages = new Map<string, RecordingOwnerTranscriptPage>()
+    if (uniqueIds.length === 0) return pages
+    let batchUnsupported = false
+    for (let offset = 0; offset < uniqueIds.length; offset += 20) {
+      const batch = uniqueIds.slice(offset, offset + 20)
+      let raw: unknown
+      try {
+        raw = await this.read('/api/v1/audio/recordings/transcript/metadata', {
+          recording_uids: batch, source, start_at: window.startAt, end_at: window.endAt,
+        }, session, signal)
+      } catch (error) {
+        if (error instanceof ArkmePluginError && [404, 405, 501].includes(error.upstreamStatus ?? 0)) {
+          batchUnsupported = true
+          break
+        }
+        throw error
+      }
+      const value = record(raw)
+      if (!Array.isArray(value.items) || value.items.length !== batch.length) return invalid()
+      for (let i = 0; i < batch.length; i++) {
+        const uid = batch[i]!, item = record(value.items[i])
+        if (item.status === 'unavailable') continue
+        const page = this.parseTranscript(item, uid, source, window, { limit: 1 })
+        if (page.items.length || page.nextCursor) return invalid()
+        pages.set(uid, page)
+      }
+    }
+    if (!batchUnsupported) return pages
+    pages.clear()
+    const controller = new AbortController()
+    const readSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+    let next = 0
+    const lanes = Array.from({ length: Math.min(2, uniqueIds.length) }, async () => {
+      for (;;) {
+        readSignal.throwIfAborted()
+        const uid = uniqueIds[next++]
+        if (uid === undefined) return
+        try {
+          const page = await this.transcript(uid, source, window, session, { limit: 1 }, readSignal)
+          pages.set(uid, page)
+        } catch (error) {
+          if (error instanceof ArkmePluginError && error.code === 'recording-view-changed') {
+            if ((await this.runtime.requireSession()).userId !== session.userId) throw error
+            continue
+          }
+          throw error
+        }
+      }
+    })
+    try { await Promise.all(lanes) }
+    catch (error) { controller.abort(); await Promise.allSettled(lanes); throw error }
+    return pages
+  }
+
   async dayMetrics(window: RecordingReadWindow, session: ArkmeSessionCredentials, signal?: AbortSignal) {
     return await this.readDayMetrics(window, session, signal, false)
   }

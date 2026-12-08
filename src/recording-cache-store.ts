@@ -771,6 +771,7 @@ export class RecordingCacheStore {
     overview: ArkmeRecordingDayOverview,
     rawSnapshotId = '',
     overviewHash = '',
+    options?: { degraded?: boolean },
   ): void {
     const db = this.database()
     if (!db || !validScope(environment, userId) || !dayKey || !viewRef) return
@@ -781,17 +782,25 @@ export class RecordingCacheStore {
       db.exec('BEGIN IMMEDIATE')
       try {
         const existing = db.prepare(`
-          SELECT view_ref, day_json, cached_ranges_json, prefix_next_cursor, items_complete
+          SELECT view_ref, raw_snapshot_id, overview_hash, day_json, cached_ranges_json, prefix_next_cursor, items_complete
           FROM recording_day_snapshots
           WHERE environment=? AND user_id=? AND day_key=?
         `).get(environment, userId, dayKey) as {
           view_ref?: string
+          raw_snapshot_id?: string
+          overview_hash?: string
           day_json?: string
           cached_ranges_json?: string
           prefix_next_cursor?: string
           items_complete?: number
         } | undefined
         const viewRefChanged = !!(existing?.view_ref && existing.view_ref !== viewRef)
+        // Never let a late degraded overview (e.g. concurrent metadata timeout) downgrade an
+        // already-complete verified overview for the same viewRef or retain stale fingerprints.
+        if (options?.degraded && !viewRefChanged && existing && (existing.raw_snapshot_id || existing.overview_hash)) {
+          db.exec('COMMIT')
+          return
+        }
         if (viewRefChanged) {
           db.prepare('DELETE FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=?').run(environment, userId, dayKey)
         }
@@ -799,6 +808,12 @@ export class RecordingCacheStore {
         const rangesJson = existing?.cached_ranges_json && !viewRefChanged ? existing.cached_ranges_json : '[]'
         const prefixNextCursor = viewRefChanged ? '' : (existing?.prefix_next_cursor ?? '')
         const itemsComplete = viewRefChanged ? 0 : (existing?.items_complete ?? 0)
+        const nextRawSnapshotId = options?.degraded
+          ? ''
+          : (rawSnapshotId || (viewRefChanged ? '' : (existing?.raw_snapshot_id ?? '')))
+        const nextOverviewHash = options?.degraded
+          ? ''
+          : (overviewHash || (viewRefChanged ? '' : (existing?.overview_hash ?? '')))
         const itemsSizeRow = db.prepare(
           'SELECT COALESCE(SUM(bytes), 0) AS total FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=?',
         ).get(environment, userId, dayKey) as { total?: number } | undefined
@@ -815,8 +830,8 @@ export class RecordingCacheStore {
           ON CONFLICT(environment, user_id, day_key) DO UPDATE SET
             date_stamp=excluded.date_stamp,
             view_ref=excluded.view_ref,
-            raw_snapshot_id=CASE WHEN excluded.raw_snapshot_id <> '' THEN excluded.raw_snapshot_id ELSE recording_day_snapshots.raw_snapshot_id END,
-            overview_hash=CASE WHEN excluded.overview_hash <> '' THEN excluded.overview_hash ELSE recording_day_snapshots.overview_hash END,
+            raw_snapshot_id=excluded.raw_snapshot_id,
+            overview_hash=excluded.overview_hash,
             day_json=excluded.day_json,
             overview_json=excluded.overview_json,
             cached_ranges_json=excluded.cached_ranges_json,
@@ -826,7 +841,7 @@ export class RecordingCacheStore {
             updated_at=excluded.updated_at,
             accessed_at=excluded.accessed_at
         `).run(
-          environment, userId, dayKey, dateStamp, viewRef, rawSnapshotId, overviewHash,
+          environment, userId, dayKey, dateStamp, viewRef, nextRawSnapshotId, nextOverviewHash,
           dayJson, overviewJson, rangesJson, prefixNextCursor, itemsComplete, totalBytes, now, now,
         )
         this.evictLocked(db, environment, userId)

@@ -1,12 +1,12 @@
-# 跨端功能契约与避坑索引 v46
+# 跨端功能契约与避坑索引 v49
 
-> 最新编辑时间：2026-12-08 03:59 (UTC-08:00)
+> 最新编辑时间：2026-12-08 04:00 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
-| 桌面端录音板块极速加载、横向时间轴直跳与持久化缓存 | 🟠 已对齐 `jotmo-audio` `origin/master` (`e5acc9a`) 权威 `/overview` 契约与 `#1584` 修正，验证收口中（`feat/c20261206-recording-fast-load`） | v5 | [recording-fast-load-cache.md](./recording-fast-load-cache.md) | `src/recording-cache-store.ts`, `src/services/recording-service.ts`, `src/services/recording-transcript-versions.ts`, `src/client/recordings/recording-day-cache.ts`, `src/client/recordings/useRecordingTranscriptSeek.ts`, `src/client/ArkmeRecordingSurface.tsx` | 2026-12-07 20:39 |
+| 桌面端录音板块极速加载、横向时间轴直跳与持久化缓存 | 🟠 已对齐 `jotmo-audio` `origin/master` (`e5acc9a`) 权威 `/overview` 契约与 `#1584` 修正，R3 `APPROVE` 收敛，已推 `dev`/`pre-release` 待发正式版（`feat/c20261206-recording-fast-load`） | v7 | [recording-fast-load-cache.md](./recording-fast-load-cache.md) | `src/recording-cache-store.ts`, `src/services/recording-service.ts`, `src/services/recording-transcript-versions.ts`, `src/client/recordings/recording-day-cache.ts`, `src/client/recordings/useRecordingTranscriptSeek.ts`, `src/client/ArkmeRecordingSurface.tsx` | 2026-12-08 04:00 |
 | **桌面端日历全数据日总结与时间轴 V2（6 源操作足迹、月历徽标、宽屏全景、一键生成、问 Arko/转安排/复制）** | 🔵 Phase A 体验升级与 `month-status` 接入验证中（`codex/c20261208-day-review-ux-v2`） | v2 | [full-data-day-review-v2.md](full-data-day-review-v2.md) | `src/calendar-day-review.ts`、`src/services/calendar-day-review-service.ts`、`src/tools/business/calendar/day-review.ts`、`src/client/ArkmePersonalDayCalendar.tsx`、`src/client/ArkmeCalendarDayReview.tsx` | 2026-12-08 14:55 |
 | **多格式文件（PDF / 文本代码 / Word / PPT 轻预览 / ZIP / SVG / 音频）客户端内按需懒加载预览** | 🟢 零重依赖分包 + 15 套测试全绿 + `user_id=11` 真数据 + Chromium 6 格式浅深色 E2E + 3 轮 Codex 复审收敛（PR `#1588`） | v1 | [multi-format-inline-preview.md](multi-format-inline-preview.md) | `src/client/ooxml-zip.ts`、`src/client/rich-file-preview.ts`、`src/client/ArkmePdfViewer.tsx`、`src/client/ArkmeCodeTextViewer.tsx`、`src/client/ArkmeDocxPptxViewer.tsx`、`src/client/ArkmeZipViewer.tsx`、`src/client/ArkmeFileViewer.tsx` | 2026-12-08 11:46 |
 | **电子表格（`.xlsx`/`.csv`）客户端内直接预览与本机打开** | 🟢 3 轮评审 + 197 项相关单测 + `user_id=11` 真数据 + Chromium 浅深色/5000×200 虚拟滚动实测全过（PR `#1585`） | v2 | [spreadsheet-inline-preview.md](spreadsheet-inline-preview.md) | `src/client/spreadsheet-parser.ts`、`src/client/ArkmeSpreadsheetViewer.tsx`、`src/client/ArkmeFileViewer.tsx`、`src/standalone-local-file-opener.ts`、`src/standalone-core.ts` | 2026-12-07 22:16 |
