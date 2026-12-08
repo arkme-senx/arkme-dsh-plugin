@@ -104,7 +104,7 @@ function searchScopeParam(params: Record<string, unknown> | undefined): { search
 }
 
 function requestBytesLimit(operation: string, params?: unknown): number {
-  if (operation === 'recordings.transcript.page' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
+  if (operation === 'recordings.transcript.page' || operation === 'recordings.transcript.seek' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
   if (operation === 'team.world' && params && typeof params === 'object' && (params as Record<string, unknown>).action === 'image-upload') return Math.ceil(ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES / 3) * 4 + 64 * 1024
   if (operation === 'dictation.transcribe') return 600 * 1024
   if (operation === 'models.hub.media.execute') return 512 * 1024
@@ -1980,7 +1980,71 @@ export async function dispatchArkmeHostOperation(
       ...(params.timeZone === undefined ? [] as const : [stringParam(params, 'timeZone')] as const),
     )
     case 'recordings.day.review': return await service.recordingDayReview(numberParam(params, 'dateStamp', Number.NaN), stringParam(params, 'viewRef'), stringParam(params, 'cursor'), requestSignal)
-    case 'recordings.day.overview': return await service.recordingDayOverview(numberParam(params, 'dateStamp', Number.NaN), stringParam(params, 'viewRef'), stringParam(params, 'cursor'), requestSignal)
+    case 'recordings.day.overview': {
+      const source = params.source === undefined ? undefined : params.source
+      if (source !== undefined && source !== 'system' && source !== 'doubao') {
+        throw new ArkmePluginError('recording-source-invalid', '转写来源无效', false, 400)
+      }
+      const hasOptions = params.window !== undefined || source !== undefined || params.retainedSnapshot === true
+      return hasOptions
+        ? await service.recordingDayOverview(
+          numberParam(params, 'dateStamp', Number.NaN),
+          stringParam(params, 'viewRef'),
+          stringParam(params, 'cursor'),
+          requestSignal,
+          {
+            ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
+            ...(source === undefined ? {} : { source }),
+            ...(params.retainedSnapshot === true ? { retainedSnapshot: true } : {}),
+          },
+        )
+        : await service.recordingDayOverview(
+          numberParam(params, 'dateStamp', Number.NaN),
+          stringParam(params, 'viewRef'),
+          stringParam(params, 'cursor'),
+          requestSignal,
+        )
+    }
+    case 'recordings.transcript.seek': {
+      const source = params.source ?? 'system'
+      if (source !== 'system' && source !== 'doubao') {
+        throw new ArkmePluginError('recording-source-invalid', '转写来源无效', false, 400)
+      }
+      const direction = params.direction === undefined ? 'around' : params.direction
+      if (direction !== 'around' && direction !== 'before' && direction !== 'after') {
+        throw new ArkmePluginError('recording-seek-input-invalid', '转写定位方向无效', false, 400)
+      }
+      if (params.cursor !== undefined && typeof params.cursor !== 'string') {
+        throw new ArkmePluginError('recording-seek-input-invalid', '转写定位分页参数无效', false, 400)
+      }
+      return await service.recordingTranscriptSeek({
+        dateStamp: numberParam(params, 'dateStamp', Number.NaN),
+        source,
+        direction,
+        ...(params.targetAtMillis === undefined ? {} : { targetAtMillis: numberParam(params, 'targetAtMillis', Number.NaN) }),
+        ...(typeof params.cursor === 'string' && params.cursor ? { cursor: params.cursor } : {}),
+        ...(params.beforeCount === undefined ? {} : { beforeCount: numberParam(params, 'beforeCount', 20) }),
+        ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 80) }),
+        ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
+      }, requestSignal)
+    }
+    case 'recordings.cache.read': return await service.readCachedRecordingDay(
+      numberParam(params, 'dateStamp', Number.NaN),
+      params.window === undefined ? undefined : recordingWindowParam(params.window),
+      params.limit === undefined ? 120 : numberParam(params, 'limit', 120),
+      requestSignal,
+    )
+    case 'recordings.cache.calendar': return await service.readCachedRecordingCalendar(
+      numberParam(params, 'fromStamp', Number.NaN),
+      numberParam(params, 'toStamp', Number.NaN),
+      requestSignal,
+      ...(params.timeZone === undefined ? [] as const : [stringParam(params, 'timeZone')] as const),
+    )
+    case 'recordings.cache.surface-state': return await service.accessRecordingSurfaceState(
+      params.state === undefined ? undefined : params.state as import('./types.js').ArkmeRecordingSurfaceState,
+      requestSignal,
+      ...(params.expectedAccountKey === undefined ? [] as const : [stringParam(params, 'expectedAccountKey')] as const),
+    )
     case 'recordings.transcript.locate': {
       if (params.version !== undefined && (typeof params.version !== 'string' || !params.version.trim())) {
         throw new ArkmePluginError('recording-location-input-invalid', '原句定位参数无效', false, 400)

@@ -296,3 +296,56 @@ describe('unified speaker directory host operations', () => {
     expect(method).toHaveBeenCalledWith(params, controller.signal)
   })
 })
+
+describe('recording fast-load cache and instant seek host operations', () => {
+  it('dispatches recordings.transcript.seek and rejects invalid source, direction, or cursor types', async () => {
+    const recordingTranscriptSeek = vi.fn(async () => ({ items: [], prevCursor: '', nextCursor: '', hasMoreBefore: false, hasMoreAfter: false }))
+    const service = { recordingTranscriptSeek } as unknown as ArkmeService
+    const controller = new AbortController()
+    await dispatchArkmeHostOperation(service, 'recordings.transcript.seek', {
+      dateStamp: 1000, source: 'system', direction: 'around', targetAtMillis: 2500, beforeCount: 15, limit: 60,
+    }, undefined, undefined, undefined, undefined, controller.signal)
+    expect(recordingTranscriptSeek).toHaveBeenCalledWith({
+      dateStamp: 1000, source: 'system', direction: 'around', targetAtMillis: 2500, beforeCount: 15, limit: 60,
+    }, controller.signal)
+    await expect(dispatchArkmeHostOperation(service, 'recordings.transcript.seek', {
+      dateStamp: 1000, source: 'primary',
+    })).rejects.toMatchObject({ code: 'recording-source-invalid' })
+    await expect(dispatchArkmeHostOperation(service, 'recordings.transcript.seek', {
+      dateStamp: 1000, direction: 'sideways',
+    })).rejects.toMatchObject({ code: 'recording-seek-input-invalid' })
+    await expect(dispatchArkmeHostOperation(service, 'recordings.transcript.seek', {
+      dateStamp: 1000, cursor: 123,
+    })).rejects.toMatchObject({ code: 'recording-seek-input-invalid' })
+    expect(recordingTranscriptSeek).toHaveBeenCalledOnce()
+  })
+
+  it('dispatches recordings.cache.{read,calendar,surface-state} and retainedSnapshot overview options', async () => {
+    const readCachedRecordingDay = vi.fn(async () => null)
+    const readCachedRecordingCalendar = vi.fn(async () => null)
+    const accessRecordingSurfaceState = vi.fn(async () => null)
+    const recordingDayOverview = vi.fn(async () => ({ viewRef: 'v1', items: [] }))
+    const service = {
+      readCachedRecordingDay, readCachedRecordingCalendar, accessRecordingSurfaceState, recordingDayOverview,
+    } as unknown as ArkmeService
+    const controller = new AbortController()
+
+    await dispatchArkmeHostOperation(service, 'recordings.cache.read', { dateStamp: 1000, limit: 80 }, undefined, undefined, undefined, undefined, controller.signal)
+    expect(readCachedRecordingDay).toHaveBeenCalledWith(1000, undefined, 80, controller.signal)
+
+    await dispatchArkmeHostOperation(service, 'recordings.cache.calendar', { fromStamp: 1000, toStamp: 2000, timeZone: 'Asia/Shanghai' }, undefined, undefined, undefined, undefined, controller.signal)
+    expect(readCachedRecordingCalendar).toHaveBeenCalledWith(1000, 2000, controller.signal, 'Asia/Shanghai')
+
+    const surface = { selectedDateStamp: 1000, selectedDateCivilKey: '2026-11-03', visibleMonthStamp: 500, updatedAtMillis: 1500 }
+    await dispatchArkmeHostOperation(service, 'recordings.cache.surface-state', { state: surface }, undefined, undefined, undefined, undefined, controller.signal)
+    expect(accessRecordingSurfaceState).toHaveBeenCalledWith(surface, controller.signal)
+
+    await dispatchArkmeHostOperation(service, 'recordings.cache.surface-state', { state: surface, expectedAccountKey: 'test:7001' }, undefined, undefined, undefined, undefined, controller.signal)
+    expect(accessRecordingSurfaceState).toHaveBeenLastCalledWith(surface, controller.signal, 'test:7001')
+
+    await dispatchArkmeHostOperation(service, 'recordings.day.overview', {
+      dateStamp: 1000, viewRef: 'v1', cursor: 'c1', retainedSnapshot: true, source: 'system',
+    }, undefined, undefined, undefined, undefined, controller.signal)
+    expect(recordingDayOverview).toHaveBeenCalledWith(1000, 'v1', 'c1', controller.signal, { retainedSnapshot: true, source: 'system' })
+  })
+})

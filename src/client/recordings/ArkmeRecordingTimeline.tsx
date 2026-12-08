@@ -160,26 +160,45 @@ export function recordingVisibleTimelineItems(
   windowEnd: number,
   maxNodes = 480,
 ): ArkmeVisibleTimelineItem[] {
-  const visible = items.filter(item => item.endAtMillis > windowStart && item.startAtMillis < windowEnd)
-  if (visible.length <= maxNodes) return visible.map(item => ({
+  const visible = items
+    .filter(item => item.endAtMillis > item.startAtMillis && item.endAtMillis > windowStart && item.startAtMillis < windowEnd)
+    .toSorted((left, right) => left.startAtMillis - right.startAtMillis || left.endAtMillis - right.endAtMillis)
+  const slots = Number.isFinite(maxNodes) ? Math.max(1, Math.floor(maxNodes)) : 480
+  if (visible.length <= slots) return visible.map(item => ({
     item,
     startAtMillis: item.startAtMillis,
     endAtMillis: item.endAtMillis,
     aggregatedCount: 1,
     isMixedSpeakerAggregate: false,
   }))
-  const bucketSize = Math.ceil(visible.length / maxNodes)
+  const span = Math.max(1, windowEnd - windowStart)
+  const binMillis = span / slots
+  const buckets = new Map<number, RecordingTimelineItem[]>()
+  for (const item of visible) {
+    const clampedStart = Math.max(windowStart, item.startAtMillis)
+    const binIndex = Math.min(slots - 1, Math.max(0, Math.floor((clampedStart - windowStart) / binMillis)))
+    const bucket = buckets.get(binIndex)
+    if (bucket !== undefined) bucket.push(item)
+    else buckets.set(binIndex, [item])
+  }
   const aggregated: ArkmeVisibleTimelineItem[] = []
-  for (let index = 0; index < visible.length; index += bucketSize) {
-    const bucket = visible.slice(index, index + bucketSize)
+  for (const bucket of buckets.values()) {
     const first = bucket[0]
     if (first === undefined) continue
+    let startAtMillis = first.startAtMillis
+    let endAtMillis = first.endAtMillis
+    const speakers = new Set<string>()
+    for (const item of bucket) {
+      if (item.startAtMillis < startAtMillis) startAtMillis = item.startAtMillis
+      if (item.endAtMillis > endAtMillis) endAtMillis = item.endAtMillis
+      speakers.add(recordingTimelineSpeakerIdentity(item))
+    }
     aggregated.push({
       item: first,
-      startAtMillis: Math.min(...bucket.map(item => item.startAtMillis)),
-      endAtMillis: Math.max(...bucket.map(item => item.endAtMillis)),
+      startAtMillis,
+      endAtMillis,
       aggregatedCount: bucket.length,
-      isMixedSpeakerAggregate: new Set(bucket.map(recordingTimelineSpeakerIdentity)).size > 1,
+      isMixedSpeakerAggregate: speakers.size > 1,
     })
   }
   return aggregated
@@ -233,7 +252,7 @@ const styles: Record<string, CSSProperties> = {
   overviewRow: { position: 'relative', minWidth: 0, display: 'grid', gridTemplateColumns: 'minmax(0,1fr)', alignItems: 'start', gap: 0 },
   overviewColumn: { minWidth: 0, display: 'grid', gridTemplateColumns: 'minmax(0,1fr)', gap: 4, paddingBottom: 1, position: 'relative' },
   overview: { position: 'relative', overflow: 'hidden', height: 18, boxSizing: 'border-box', touchAction: 'none', borderRadius: 10, border: `1px solid ${desktop.trackBorder}`, background: desktop.track, cursor: 'pointer' },
-  overviewSegment: { position: 'absolute', top: 5, height: 6, minWidth: 2, borderRadius: 3 },
+  overviewSegment: { position: 'absolute', top: 5, height: 6, minWidth: 2, borderRadius: 3, pointerEvents: 'none' },
   overviewWindow: { position: 'absolute', zIndex: 3, top: 0, bottom: 0, minWidth: 2, boxSizing: 'border-box', border: `1px solid ${desktop.secondary}`, borderRadius: 10, background: 'transparent', pointerEvents: 'none' },
   overviewLabels: { position: 'relative', height: 11, color: desktop.tertiary, fontSize: 10, lineHeight: '11px', fontVariantNumeric: 'tabular-nums', pointerEvents: 'none' },
   overviewLabel: { position: 'absolute', transform: 'translateX(-50%)', whiteSpace: 'nowrap' },
@@ -441,8 +460,9 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
     }
     return [...speakers.values()].sort((left, right) => right.durationMillis - left.durationMillis)
   }, [items])
+  const speakerAnchorItem = (speaker: { items: RecordingTimelineItem[] }) => speaker.items.find(item => item.itemRef) ?? speaker.items[0]!
   const totalSpeakerDurationMillis = allDaySpeakers.reduce((sum, speaker) => sum + speaker.durationMillis, 0)
-  const consistency = useRecordingConsistency(loading ? [] : allDaySpeakers.map(speaker => speaker.items[0]!.itemRef).filter(Boolean))
+  const consistency = useRecordingConsistency(loading ? [] : allDaySpeakers.map(speaker => speakerAnchorItem(speaker).itemRef).filter(Boolean))
   const consistencyByRef = new Map(consistency.groups.map(group => [group.anchorRef, group]))
   const reviewSpeaker = (event: React.MouseEvent<HTMLButtonElement>, item: RecordingTimelineItem) => {
     event.preventDefault(); event.stopPropagation()
@@ -593,7 +613,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
     const layout = recordingSegmentLayout(range.startAtMillis, range.endAtMillis, from, to)
     const label = `${timeLabel(range.startAtMillis)}–${timeLabel(range.endAtMillis)} · ${range.sourceLabel} · ${coverageStatusLabel[range.status]}`
     return <span key={`${range.startAtMillis}:${range.endAtMillis}:${index}`} data-recording-coverage={range.status}
-      title={label} aria-label={label} style={{ position: 'absolute', top: 0, bottom: 0, left: `${layout.leftPercent}%`, width: `${layout.widthPercent}%`, background: desktop.coverage }}>
+      title={label} aria-label={label} style={{ position: 'absolute', top: 0, bottom: 0, left: `${layout.leftPercent}%`, width: `${layout.widthPercent}%`, minWidth: 2, background: desktop.coverage }}>
       {range.status === 'recording' && range.endAtMillis <= to && <span aria-hidden data-arkme-recording-breath="dot" style={{ ...breathStyle, position: 'absolute', right: 0, top: overview ? 2 : 5, width: 6, height: 6, borderRadius: '50%', background: arkmeTheme.danger }} />}
     </span>
   })
@@ -789,7 +809,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
       <details ref={legendRef} open={legendOpen} style={styles.legend} data-timeline-layer="speakers" onToggle={event => { setLegendOpen(event.currentTarget.open) }}>
       <summary ref={legendSummaryRef} style={styles.legendSummary} aria-label={tr("全天说话人图例")}>
         <span style={styles.legendItems}>
-          {allDaySpeakers.slice(0, visibleSpeakerCount).map(speaker => <button data-arkme-feedback="neutral" type="button" key={speaker.key} title={speaker.label} aria-label={tr("查看 {v0} 声音一致性", { v0: speaker.label })} style={styles.legendItem} onClick={event => { reviewSpeaker(event, speaker.items[0]!) }}>
+          {allDaySpeakers.slice(0, visibleSpeakerCount).map(speaker => <button data-arkme-feedback="neutral" type="button" key={speaker.key} title={speaker.label} aria-label={tr("查看 {v0} 声音一致性", { v0: speaker.label })} style={styles.legendItem} onClick={event => { reviewSpeaker(event, speakerAnchorItem(speaker)) }}>
             {speaker.avatarRef === undefined
               ? <span aria-hidden style={{ ...styles.legendDot, background: recordingSpeakerColor(speaker.colorIndex) }} />
               : <ArkmeUserAvatar avatarRef={speaker.avatarRef} size={12} label={tr("{v0}头像", { v0: speaker.label })} />}
@@ -803,7 +823,8 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
         <span style={styles.legendPanelList}>
           {allDaySpeakers.map(speaker => {
             const percentage = totalSpeakerDurationMillis <= 0 ? 0 : speaker.durationMillis / totalSpeakerDurationMillis * 100
-            const group = consistencyByRef.get(speaker.items[0]!.itemRef)
+            const anchorItem = speakerAnchorItem(speaker)
+            const group = consistencyByRef.get(anchorItem.itemRef)
             return <span key={speaker.key} style={styles.legendPanelItem}>
               <span style={styles.legendPanelPrimary}>
               <span style={styles.legendPanelIdentity}>
@@ -821,7 +842,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
               <span style={styles.legendMetric}>{percentage.toFixed(1)}%</span>
               </span>
               <span style={styles.legendPanelMeta}>
-                <button type="button" aria-label={tr('查看 {v0} 声音一致性', { v0: speaker.label })} style={{ border: 0, padding: '2px 5px', marginRight: 8, borderRadius: 4, background: desktop.hover, color: desktop.text, cursor: 'pointer', font: 'inherit', fontSize: 11 }} onClick={event => reviewSpeaker(event, speaker.items[0]!)}>{tr('一致性')} {tr(recordingConsistencyLabel(group, consistency.error))}{group?.reviewCount != null && group.reviewCount > 0 ? ` · ${tr('{v0} 段待复核', { v0: group.reviewCount })}` : ''}</button>
+                <button type="button" aria-label={tr('查看 {v0} 声音一致性', { v0: speaker.label })} style={{ border: 0, padding: '2px 5px', marginRight: 8, borderRadius: 4, background: desktop.hover, color: desktop.text, cursor: 'pointer', font: 'inherit', fontSize: 11 }} onClick={event => reviewSpeaker(event, anchorItem)}>{tr('一致性')} {tr(recordingConsistencyLabel(group, consistency.error))}{group?.reviewCount != null && group.reviewCount > 0 ? ` · ${tr('{v0} 段待复核', { v0: group.reviewCount })}` : ''}</button>
                 {group && <span style={{ ...styles.legendMetric, marginRight: 8 }}>{tr('已分析 {v0}/{v1}', { v0: group.analyzedCount, v1: group.totalCount })}</span>}
                 <span style={styles.legendMetric}>{tr("占比")} {percentage.toFixed(1)}%</span>
                 <span style={{ ...styles.legendMetric, margin: '0 8px' }}>•</span>
