@@ -321,7 +321,7 @@ export class RecordingService {
     private readonly runtime: ServiceRuntime,
     dependencies: RecordingServiceDependencies,
   ) {
-    if (runtime.config.fileStateDirectory) {
+    if (runtime?.config?.fileStateDirectory) {
       this.cache = new RecordingCacheStore(runtime.config.fileStateDirectory)
     }
     this.readOwner = new RecordingReadOwner(runtime)
