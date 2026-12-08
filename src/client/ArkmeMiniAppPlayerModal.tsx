@@ -1613,8 +1613,22 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
         data-miniapp-dev-preview={devPreviewOpen ? 'open' : 'closed'}
         data-miniapp-theme-mode={previewTheme}
       >
-        <header style={styles.header}>
-          <div style={styles.titleGroup}>
+        <header
+          style={{
+            ...styles.header,
+            ...(geometry.resolvedMode === 'compact'
+              ? {
+                  flexWrap: 'wrap',
+                  rowGap: 6,
+                  columnGap: 6,
+                  height: 'auto',
+                  minHeight: 52,
+                  padding: '8px 12px',
+                }
+              : {}),
+          }}
+        >
+          <div style={{ ...styles.titleGroup, ...(geometry.resolvedMode === 'compact' ? { minWidth: 140 } : {}) }}>
             <div style={styles.titleRow}>
               {backVisible && <button type="button" aria-label={tr('返回')} disabled={nativeModalBusy} style={{ ...styles.actionBtn, minWidth: 44, minHeight: 44 }} onClick={() => postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'nav.back', payload: { source: 'button' } }, activeSessionIdRef.current)}>‹ {tr('返回')}</button>}
               <h3 style={styles.title}>{title}</h3>

@@ -1656,12 +1656,26 @@ async function runHeadlessRuntimeAudit(params: {
               if (window.mp && typeof window.mp.on === 'function') {
                 window.mp.on('layout.changed', function (ev) { window.__ARKME_AUDIT_LAYOUT_EVENTS__.push(ev); });
               }
-              var el = document.querySelector('input:not([type=hidden]):not([disabled]), textarea:not([disabled])');
+              var el = document.querySelector('textarea:not([disabled]), input:not([disabled]):not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=button]):not([type=submit]):not([type=reset]):not([type=range]):not([type=color])');
               window.__ARKME_AUDIT_INPUT_PROBE__ = null;
               if (el) {
-                var val = el.value ? el.value : '__arkme_resize_probe__';
-                if (!el.value) el.value = val;
-                window.__ARKME_AUDIT_INPUT_PROBE__ = { el: el, expected: val };
+                var inputType = String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+                var probeVal =
+                  inputType === 'number' ? '42'
+                  : inputType === 'date' ? '2026-12-09'
+                  : inputType === 'time' ? '09:30'
+                  : inputType === 'datetime-local' ? '2026-12-09T09:30'
+                  : inputType === 'month' ? '2026-12'
+                  : inputType === 'week' ? '2026-W50'
+                  : inputType === 'email' ? 'probe@arkme.test'
+                  : inputType === 'url' ? 'https://arkme.test'
+                  : inputType === 'tel' ? '13800138000'
+                  : '__arkme_resize_probe__';
+                if (!el.value) el.value = probeVal;
+                var actualExpected = el.value;
+                if (actualExpected !== '') {
+                  window.__ARKME_AUDIT_INPUT_PROBE__ = { el: el, expected: actualExpected };
+                }
               }
               return true;
             })()`,
