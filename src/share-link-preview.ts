@@ -44,8 +44,8 @@ const testHosts = new Set(['jotmo-app.senguo.me', 'app-test.arkme.ai'])
  * (union of jotmo-backend reserved Jotmo IDs and jotmo-frontend-web public routes).
  */
 export const RESERVED_TOP_LEVEL_PATH_SEGMENTS: ReadonlySet<string> = new Set([
-  '', '.well-known',
-  'about', 'account', 'admin', 'api', 'app', 'article', 'artifacts', 'assets', 'audio', 'auth', 'auto-sticker',
+  '', '.well-known', '_next', '_proxy',
+  'about', 'account', 'admin', 'api', 'app', 'apple-app-site-association', 'article', 'artifacts', 'assets', 'audio', 'auth', 'auto-sticker',
   'billing', 'c', 'cli-access', 'console',
   'docs', 'download',
   'events', 'explore',
