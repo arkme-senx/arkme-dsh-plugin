@@ -1619,8 +1619,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
             ...(geometry.resolvedMode === 'compact'
               ? {
                   flexWrap: 'wrap',
-                  rowGap: 6,
-                  columnGap: 6,
+                  gap: 6,
                   height: 'auto',
                   minHeight: 52,
                   padding: '8px 12px',
