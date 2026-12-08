@@ -78,8 +78,8 @@ export type { ArkmeArkoAskOptions,ArkmeArkoPendingTurn } from '../arko-turn-cont
 export type { ArkmeArkoAskResult,ArkmeArkoModelCatalog,ArkmeArkoModelOption,ArkmeArkoImageInput,ArkmeArkoHistoryPage,ArkmeArkoHistoryItem,ArkmeArkoRunStatus } from '../types.js'
 export { projectDayReviewRecordingSection } from '../calendar-day-review-projection.js'
 export type { DayReviewDetails, DayReviewCoverageDetails, DayReviewPoint, DayReviewEvent, DayReviewCoverage, DayReviewSource, DayReviewModels } from '../calendar-day-review.js'
-import type { DayReviewQuery, DayReviewCreateInput, DayReviewState, DayReviewResult, DayReviewEvidenceQuery, DayReviewOriginalEvidence } from '../calendar-day-review.js'
-export type { DayReviewQuery, DayReviewCreateInput, DayReviewState, DayReviewResult, DayReviewEvidenceQuery, DayReviewOriginalEvidence } from '../calendar-day-review.js'
+import type { DayReviewQuery, DayReviewMonthQuery, DayReviewMonthDayStatus, DayReviewMonthStatus, DayReviewCreateInput, DayReviewState, DayReviewResult, DayReviewEvidenceQuery, DayReviewOriginalEvidence } from '../calendar-day-review.js'
+export type { DayReviewQuery, DayReviewMonthQuery, DayReviewMonthDayStatus, DayReviewMonthStatus, DayReviewCreateInput, DayReviewState, DayReviewResult, DayReviewEvidenceQuery, DayReviewOriginalEvidence } from '../calendar-day-review.js'
 export type { ReviewPromptSupport, ReviewPromptConfig } from '../calendar-day-review-prompts.js'
 import type { ArkmeArkoHistoryQuery, ArkmeArkoSearchQuery, ArkmeArkoMessagePage, ArkmeArkoSearchPage, ArkmeArkoContextQuery, ArkmeArkoContextWindow, ArkmeArkoExport, ArkmeArkoExportProgress } from '../arko-history-contract.js'
 export type { ArkmeArkoHistoryQuery, ArkmeArkoSearchQuery, ArkmeArkoMessagePage, ArkmeArkoSearchMatch, ArkmeArkoSearchPage, ArkmeArkoContextQuery, ArkmeArkoContextWindow, ArkmeArkoExport, ArkmeArkoExportProgress, ArkmeArkoHistoryPort } from '../arko-history-contract.js'
@@ -3728,6 +3728,7 @@ export class ArkmeSdk {
     if ((await this.capabilities(signal)).features.calendarDayReview !== true) throw new Error('当前 Provider 不支持完整日回顾')
   }
   async dayReviewState(query: DayReviewQuery, signal?: AbortSignal): Promise<DayReviewState> { await this.requireDayReview(signal); return this.call('calendar.day-review.state', { ...query }, signal) }
+  async dayReviewMonthStatus(query: DayReviewMonthQuery, signal?: AbortSignal): Promise<DayReviewMonthStatus> { await this.requireDayReview(signal); return this.call('calendar.day-review.month-status', { ...query }, signal) }
   async createDayReview(input: DayReviewCreateInput, signal?: AbortSignal): Promise<DayReviewState> { return this.confirmDayReview('create', { ...input }, signal) }
   async reconcileDayReview(query: DayReviewQuery, signal?: AbortSignal): Promise<DayReviewState> { return this.confirmDayReview('reconcile', { ...query }, signal) }
   async resumeDayReview(query: DayReviewQuery & { jobId: string }, signal?: AbortSignal): Promise<DayReviewState> { return this.confirmDayReview('resume', { ...query }, signal) }
