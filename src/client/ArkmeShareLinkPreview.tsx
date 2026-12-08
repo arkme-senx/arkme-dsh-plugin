@@ -14,7 +14,7 @@ const stateLabels = { unavailable: '分享内容暂不可用', expired: '分享�
 
 export function sharePreviewInlineLabel(target: ShareLinkTarget, preview?: ShareLinkPreview | null): string {
   const kind = preview?.kind ?? target.kind
-  const label = tr(kind === 'message' ? '快记分享链接' : identityShareTarget(target.url) ? target.kind === 'world' ? '联系人名片' : '群聊名片' : shareLinkLabels[kind])
+  const label = tr(kind === 'message' ? '快记分享链接' : kind === 'world' && !target.id ? '世界' : identityShareTarget(target.url) ? target.kind === 'world' ? '联系人名片' : '群聊名片' : shareLinkLabels[kind])
   if (preview?.state !== 'ready') {
     const stateLabel = preview && stateLabels[preview.state as keyof typeof stateLabels]
     return stateLabel ? `${label} · ${tr(stateLabel)}` : label

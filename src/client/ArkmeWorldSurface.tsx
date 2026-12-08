@@ -34,7 +34,10 @@ import type {
   ArkmeOpenPrivateChatResult,
   ArkmeUploadedAsset,
   ArkmeWorldExtensionPublication,
+  ArkmeWorldExternalIndexPolicy,
+  ArkmeWorldExternalIndexSetting,
   ArkmeWorldPublishResult,
+  ArkmeWorldRecordExternalIndexPolicyRefResult,
   ArkmeWorldFeedItem,
   ArkmeWorldFeedPage,
   ArkmeWorldNotificationTarget,
@@ -1247,7 +1250,62 @@ export function WorldAuthorAvatar({ item }: { item: ArkmeWorldFeedItem }) {
     : <WorldImage imageRef={item.avatarRef} alt={tr('{v0}的头像', { v0: item.authorName })} avatar />}</span>
 }
 
-export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading, interactionsOpen, onOpenInteractions, onInteractionCreated, onToggleVoiceprint, onInviteVoiceprint, onOpenAuthor, onOpenDetail, onOpenStickerPack, selected = false, detail = false, commentsRefreshKey, teamCommentPreview = false, commentPreviewVersion }: {
+function WorldOwnPostMenu({
+  item,
+  accountAllowExternalIndex,
+  busy,
+  onSetPolicy,
+}: {
+  item: ArkmeWorldFeedItem
+  accountAllowExternalIndex?: boolean
+  busy: boolean
+  onSetPolicy(policy: ArkmeWorldExternalIndexPolicy): void
+}) {
+  useArkmeLocale()
+  const [open, setOpen] = useState(false)
+  useEffect(() => { setOpen(false) }, [item.recordRef])
+  const effectiveAccountAllow = accountAllowExternalIndex ?? item.accountAllowExternalIndex ?? true
+  const policy = item.externalIndexPolicy ?? 'inherit'
+  const effectiveIndexable = policy === 'deny'
+    ? false
+    : policy === 'allow'
+      ? true
+      : effectiveAccountAllow
+  const nextPolicy: ArkmeWorldExternalIndexPolicy = effectiveIndexable
+    ? 'deny'
+    : effectiveAccountAllow ? 'inherit' : 'allow'
+  return <ArkmeActionMenu
+    open={open}
+    label={tr('动态更多操作')}
+    align="end"
+    onClose={() => { setOpen(false) }}
+    actions={[{
+      id: effectiveIndexable ? 'deny-external-index' : 'restore-external-index',
+      label: effectiveIndexable ? tr('仅站内可见（不参与外部搜索）') : tr('恢复允许外部搜索'),
+      disabled: busy,
+      onSelect: () => {
+        setOpen(false)
+        onSetPolicy(nextPolicy)
+      },
+    }]}
+    anchor={<button
+      type="button"
+      aria-label={tr('更多动态操作')}
+      title={tr('更多动态操作')}
+      aria-haspopup="menu"
+      aria-expanded={open}
+      disabled={busy}
+      data-arkme-feedback="neutral"
+      data-world-own-post-menu="true"
+      onClick={() => { setOpen(value => !value) }}
+      style={{ display: 'grid', placeItems: 'center', width: 32, height: 32, padding: 0, border: 0, borderRadius: 6, background: 'transparent', color: arkmeTheme.secondary, cursor: busy ? 'default' : 'pointer' }}
+    >
+      {busy ? <SpinnerGap className="arkme-icon-spin" size={16} /> : <DotsThree size={18} />}
+    </button>}
+  />
+}
+
+export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading, interactionsOpen, onOpenInteractions, onInteractionCreated, onToggleVoiceprint, onInviteVoiceprint, onOpenAuthor, onOpenDetail, onOpenStickerPack, accountAllowExternalIndex, externalIndexPolicyBusy = false, onSetExternalIndexPolicy, selected = false, detail = false, commentsRefreshKey, teamCommentPreview = false, commentPreviewVersion }: {
   item: ArkmeWorldFeedItem
   playable: boolean
   voiceprintActive: boolean
@@ -1260,6 +1318,9 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
   onOpenAuthor?(item: ArkmeWorldFeedItem): void
   onOpenDetail?(item: ArkmeWorldFeedItem): void
   onOpenStickerPack?(packId: string, packVersion?: string): void
+  accountAllowExternalIndex?: boolean
+  externalIndexPolicyBusy?: boolean
+  onSetExternalIndexPolicy?(item: ArkmeWorldFeedItem, policy: ArkmeWorldExternalIndexPolicy): void
   selected?: boolean
   detail?: boolean
   commentsRefreshKey?: object | undefined
@@ -1359,6 +1420,12 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
         <ChatCircleDots size={18} weight="light" aria-hidden />
       </button>
       <ArkmeWorldShareActions item={item} />
+      {item.isSelf === true && !item.teamAuthor && onSetExternalIndexPolicy !== undefined && <WorldOwnPostMenu
+        item={item}
+        {...(accountAllowExternalIndex === undefined ? {} : { accountAllowExternalIndex })}
+        busy={externalIndexPolicyBusy}
+        onSetPolicy={policy => { onSetExternalIndexPolicy(item, policy) }}
+      />}
       </ArkmeWorldReactions>
     </footer>
     {!interactionsOpen && (teamCommentPreview || item.extendCount > 0) && <WorldInteractionPreview item={item} onOpen={composeComment} teamPreview={teamCommentPreview} refreshVersion={commentPreviewVersion ?? 0} />}
@@ -1449,7 +1516,7 @@ export function WorldInfiniteScrollTrigger({ scrollRootRef, loading, error, onLo
   </div>
 }
 
-export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, catalogOwnerName, voiceprintPlayableRefs, voiceprintRecordRef, voiceprintLoadingRecordRef, interactionRecordRef, actionMessage, onRefresh, onBackToWorld, onSelectScope, onOpenComposer, onOpenInteractions, onInteractionCreated, onToggleVoiceprint, onInviteVoiceprint, onOpenAuthor, onOpenExtension, onOpenAllExtensions, onOpenStickerPack, onLoadMore, onSelectPublicTab, publicGroupsSlot, publicTab, publicContent }: {
+export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, catalogOwnerName, voiceprintPlayableRefs, voiceprintRecordRef, voiceprintLoadingRecordRef, accountAllowExternalIndex, externalIndexBusyRecordRefs, interactionRecordRef, actionMessage, onRefresh, onBackToWorld, onSelectScope, onOpenComposer, onOpenInteractions, onInteractionCreated, onToggleVoiceprint, onInviteVoiceprint, onOpenAuthor, onOpenExtension, onOpenAllExtensions, onOpenStickerPack, onSetExternalIndexPolicy, onLoadMore, onSelectPublicTab, publicGroupsSlot, publicTab, publicContent }: {
   state: ArkmeWorldViewState
   scope: WorldScope
   onSelectPublicTab?(tab: PublicSocialTab): void
@@ -1462,6 +1529,8 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
   voiceprintPlayableRefs: ReadonlySet<string>
   voiceprintRecordRef: string | undefined
   voiceprintLoadingRecordRef?: string
+  accountAllowExternalIndex?: boolean
+  externalIndexBusyRecordRefs?: ReadonlySet<string>
   interactionRecordRef?: string
   actionMessage?: string
   onRefresh(): void
@@ -1476,6 +1545,7 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
   onOpenExtension(extensionId: string): void
   onOpenAllExtensions?(ownerUserId: number, ownerName: string): void
   onOpenStickerPack?(packId: string, packVersion?: string): void
+  onSetExternalIndexPolicy?(item: ArkmeWorldFeedItem, policy: ArkmeWorldExternalIndexPolicy): void
   onLoadMore?(): void
 }) {
   useArkmeLocale()
@@ -1508,6 +1578,7 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
     onInviteVoiceprint,
     onOpenAuthor,
     onOpenStickerPack,
+    onSetExternalIndexPolicy,
   })
   cardCallbacksRef.current = {
     onOpenInteractions,
@@ -1516,12 +1587,16 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
     onInviteVoiceprint,
     onOpenAuthor,
     onOpenStickerPack,
+    onSetExternalIndexPolicy,
   }
   const openCardInteractions = useCallback((item: ArkmeWorldFeedItem) => { cardCallbacksRef.current.onOpenInteractions(item) }, [])
   const recordCardInteraction = useCallback((recordRef: string) => { cardCallbacksRef.current.onInteractionCreated?.(recordRef) }, [])
   const toggleCardVoiceprint = useCallback((recordRef: string) => { cardCallbacksRef.current.onToggleVoiceprint(recordRef) }, [])
   const inviteCardVoiceprint = useCallback((item: ArkmeWorldFeedItem) => { cardCallbacksRef.current.onInviteVoiceprint?.(item) }, [])
   const openCardAuthor = useCallback((item: ArkmeWorldFeedItem) => { cardCallbacksRef.current.onOpenAuthor?.(item) }, [])
+  const setCardExternalIndexPolicy = useCallback((item: ArkmeWorldFeedItem, policy: ArkmeWorldExternalIndexPolicy) => {
+    cardCallbacksRef.current.onSetExternalIndexPolicy?.(item, policy)
+  }, [])
   const openCardStickerPack = useCallback((packId: string, packVersion?: string) => {
     const normalizedPackId = packId.trim()
     if (normalizedPackId === '') return
@@ -1620,6 +1695,9 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
             onInviteVoiceprint={inviteCardVoiceprint}
             onOpenDetail={openCardDetail}
             onOpenStickerPack={openCardStickerPack}
+            {...(accountAllowExternalIndex === undefined ? {} : { accountAllowExternalIndex })}
+            externalIndexPolicyBusy={externalIndexBusyRecordRefs?.has(item.recordRef) === true}
+            {...(onSetExternalIndexPolicy === undefined ? {} : { onSetExternalIndexPolicy: setCardExternalIndexPolicy })}
             selected={detailItem?.recordRef === item.recordRef}
             {...(onOpenAuthor === undefined ? {} : { onOpenAuthor: openCardAuthor })}
           />)}
@@ -1648,6 +1726,9 @@ export function ArkmeWorldContent({ state, scope, target, catalogOwnerUserId, ca
         onOpenInteractions={() => {}} onInteractionCreated={() => recordCardInteraction(detailItem.recordRef)}
         onToggleVoiceprint={toggleCardVoiceprint} onInviteVoiceprint={inviteCardVoiceprint}
         onOpenStickerPack={openCardStickerPack}
+        {...(accountAllowExternalIndex === undefined ? {} : { accountAllowExternalIndex })}
+        externalIndexPolicyBusy={externalIndexBusyRecordRefs?.has(detailItem.recordRef) === true}
+        {...(onSetExternalIndexPolicy === undefined ? {} : { onSetExternalIndexPolicy: setCardExternalIndexPolicy })}
         {...(onOpenAuthor ? { onOpenAuthor: openCardAuthor } : {})} />} />}
     {localStickerPackTarget !== undefined && <ArkmeStickerDetailModal
       packId={localStickerPackTarget.packId}
@@ -1888,6 +1969,7 @@ function ScopedPublishDialog({ onClose, onPublished, initialTeam, actorName, act
         identity={<TeamWorldPublisherPicker compact state={publisher} actorName={actorName} actorAvatarRef={actorAvatarRef} disabled={disabled}
           onSelect={id => { publisher.select(id); resetMutationId(); setMessage('') }} />} />
       {blocked && <p role="alert" style={{ fontSize: 12, color: arkmeTheme.danger }}>{text.length > 2000 ? tr('世界正文最多 2000 字，请调整发布副本后继续。') : tr('请从发布副本中移除世界暂不支持或不可用的附件；原快记不受影响。')}</p>}
+      <p style={{ margin: '8px 0 0', fontSize: 11, lineHeight: 1.6, color: arkmeTheme.tertiary }}>{tr('公开到世界的内容可被站内外浏览和检索，随时可撤回或在设置中调整。')}</p>
       <div role="status" style={{ marginTop: 8, fontSize: 12, lineHeight: 1.6, color: arkmeTheme.secondary }}>{message}</div>
     </section>
   </div>
@@ -2121,6 +2203,34 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
   const [voiceprintAvailabilityRevision, setVoiceprintAvailabilityRevision] = useState(0)
   const [voiceprintRecordRef, setVoiceprintRecordRef] = useState<string>()
   const [voiceprintLoadingRecordRef, setVoiceprintLoadingRecordRef] = useState<string>()
+  const mountedRef = useRef(true)
+  const [externalIndexBusyRecordRefs, setExternalIndexBusyRecordRefs] = useState<ReadonlySet<string>>(() => new Set())
+  const externalIndexControllersRef = useRef<Map<string, AbortController>>(new Map())
+  const knownExternalIndexPoliciesRef = useRef<Map<string, ArkmeWorldExternalIndexPolicy>>(new Map())
+  const [accountAllowExternalIndex, setAccountAllowExternalIndex] = useState<boolean | undefined>()
+  const externalIndexSettingControllerRef = useRef<AbortController | undefined>(undefined)
+  const externalIndexSettingFetchedRef = useRef(false)
+  useEffect(() => {
+    for (const controller of externalIndexControllersRef.current.values()) controller.abort()
+    externalIndexControllersRef.current.clear()
+    externalIndexSettingControllerRef.current?.abort()
+    externalIndexSettingControllerRef.current = undefined
+    externalIndexSettingFetchedRef.current = false
+    knownExternalIndexPoliciesRef.current.clear()
+    setAccountAllowExternalIndex(undefined)
+    setExternalIndexBusyRecordRefs(current => current.size === 0 ? current : new Set())
+  }, [worldAccountKey])
+  useEffect(() => {
+    if (typeof window === 'undefined' || !worldAccountKey) return
+    const onSettingChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ scope?: string; allowExternalIndex?: boolean }>).detail
+      if (detail?.scope !== worldAccountKey || typeof detail.allowExternalIndex !== 'boolean') return
+      externalIndexSettingFetchedRef.current = true
+      setAccountAllowExternalIndex(detail.allowExternalIndex)
+    }
+    window.addEventListener('arkme-world-external-index-setting-changed', onSettingChanged)
+    return () => { window.removeEventListener('arkme-world-external-index-setting-changed', onSettingChanged) }
+  }, [worldAccountKey])
   const [actionMessage, setActionMessage] = useState<string>()
   const [targetView, setTargetView] = useState<ArkmeWorldViewState>(() => loadingState())
   const loadControllers = useRef<Partial<Record<WorldScope | 'target', AbortController>>>({})
@@ -2201,6 +2311,76 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     return () => window.removeEventListener('arkme-world-sound-started', stop)
   }, [])
 
+  const ensureAccountExternalIndexSetting = useCallback((force = false) => {
+    if (!mountedRef.current) return
+    if (!force && (externalIndexSettingFetchedRef.current || externalIndexSettingControllerRef.current !== undefined)) return
+    const auth = arkmeAuthStore.getSnapshot().auth
+    if (auth?.status !== 'authenticated' || !auth.userId) return
+    const expectedUserId = auth.userId
+    const expectedEnv = auth.environment
+    externalIndexSettingControllerRef.current?.abort()
+    const controller = new AbortController()
+    externalIndexSettingControllerRef.current = controller
+    void callArkme<ArkmeWorldExternalIndexSetting>(
+      'world.external-index-setting.get',
+      { expectedUserId },
+      controller.signal,
+    ).then(result => {
+      if (!mountedRef.current || controller.signal.aborted) return
+      const currentAuth = arkmeAuthStore.getSnapshot().auth
+      if (currentAuth?.status !== 'authenticated' || currentAuth.userId !== expectedUserId || currentAuth.environment !== expectedEnv) return
+      if (typeof result?.allow_external_index === 'boolean') {
+        externalIndexSettingFetchedRef.current = true
+        setAccountAllowExternalIndex(result.allow_external_index)
+      }
+    }).catch(() => {
+      /* Best-effort account setting hydration; degrade gracefully to default true. */
+    }).finally(() => {
+      if (externalIndexSettingControllerRef.current === controller) {
+        externalIndexSettingControllerRef.current = undefined
+      }
+    })
+  }, [])
+
+  const applyKnownExternalIndexPolicies = useCallback((view: ArkmeWorldViewState): ArkmeWorldViewState => {
+    if (knownExternalIndexPoliciesRef.current.size === 0) return view
+    let changed = false
+    const items = view.items.map(item => {
+      if (!item.isSelf || item.teamAuthor) return item
+      const known = knownExternalIndexPoliciesRef.current.get(item.recordRef)
+      if (known === undefined || known === item.externalIndexPolicy) return item
+      changed = true
+      return { ...item, externalIndexPolicy: known }
+    })
+    return changed ? { ...view, items } : view
+  }, [])
+
+  const hydrateExternalIndexItems = useCallback((items: readonly ArkmeWorldFeedItem[]): ArkmeWorldFeedItem[] => {
+    let latestAccountAllow: boolean | undefined
+    let hasOwnPostMissingAccountSetting = false
+    const hydrated = items.map(item => {
+      if (!item.isSelf || item.teamAuthor) return item
+      if (typeof item.accountAllowExternalIndex === 'boolean') {
+        latestAccountAllow = item.accountAllowExternalIndex
+      } else {
+        hasOwnPostMissingAccountSetting = true
+      }
+      if (item.externalIndexPolicy !== undefined) {
+        knownExternalIndexPoliciesRef.current.set(item.recordRef, item.externalIndexPolicy)
+        return item
+      }
+      const known = knownExternalIndexPoliciesRef.current.get(item.recordRef)
+      return known === undefined ? item : { ...item, externalIndexPolicy: known }
+    })
+    if (latestAccountAllow !== undefined) {
+      externalIndexSettingFetchedRef.current = true
+      setAccountAllowExternalIndex(latestAccountAllow)
+    } else if (hasOwnPostMissingAccountSetting) {
+      ensureAccountExternalIndexSetting()
+    }
+    return hydrated
+  }, [ensureAccountExternalIndexSetting])
+
   const load = useCallback((target: WorldScope, position: number | string = 0, preserveItems = false) => {
     loadControllers.current[target]?.abort()
     const controller = new AbortController()
@@ -2217,11 +2397,18 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     void callArkme<ArkmeWorldFeedPage>(operation, { limit: 20, ...(typeof position === 'string' ? { cursor: position } : { offset: position }) }, controller.signal).then(page => {
       if (controller.signal.aborted) return
       setLoaded(current => ({ ...current, [target]: true }))
+      const hydratedPageItems = hydrateExternalIndexItems(page.items)
       setViews(current => {
-        const items = position === 0 ? page.items : appendWorldFeedItems(current[target].items, page.items)
+        const items = position === 0 ? hydratedPageItems : appendWorldFeedItems(current[target].items, hydratedPageItems)
         const hasMore = page.hasMore && (target === 'mine' ? page.nextOffset !== undefined && page.nextOffset > Number(position) : !!page.nextCursor && page.nextCursor !== position)
-        return { ...current, [target]: { status: items.length === 0 ? 'empty' : 'success', items, hasMore, ...(hasMore ? target === 'mine' ? { nextOffset: page.nextOffset } : { nextCursor: page.nextCursor } : {}) } }
+        const siblingScope: WorldScope = target === 'mine' ? 'all' : 'mine'
+        return {
+          ...current,
+          [siblingScope]: applyKnownExternalIndexPolicies(current[siblingScope]),
+          [target]: { status: items.length === 0 ? 'empty' : 'success', items, hasMore, ...(hasMore ? target === 'mine' ? { nextOffset: page.nextOffset } : { nextCursor: page.nextCursor } : {}) },
+        }
       })
+      setTargetView(applyKnownExternalIndexPolicies)
       queueAuthorLabels(target, target, page.items, position === 0)
     }).catch(error => {
       if (controller.signal.aborted) return
@@ -2239,7 +2426,7 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     }).finally(() => {
       if (loadControllers.current[target] === controller) delete loadControllers.current[target]
     })
-  }, [queueAuthorLabels])
+  }, [applyKnownExternalIndexPolicies, hydrateExternalIndexItems, queueAuthorLabels])
 
   const loadUser = useCallback((profile: ArkmeWorldViewTarget, offset = 0, preserveItems = false) => {
     loadControllers.current.target?.abort()
@@ -2256,10 +2443,16 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     void callArkme<ArkmeWorldFeedPage>('world.user', { userId: profile.userId, limit: 20, offset }, controller.signal)
       .then(page => {
         if (controller.signal.aborted) return
+        const hydratedPageItems = hydrateExternalIndexItems(page.items)
         setTargetView(current => {
-          const items = offset === 0 ? page.items : appendWorldFeedItems(current.items, page.items)
+          const items = offset === 0 ? hydratedPageItems : appendWorldFeedItems(current.items, hydratedPageItems)
           const hasMore = page.hasMore && page.nextOffset !== undefined && page.nextOffset > offset
           return { status: items.length === 0 ? 'empty' : 'success', items, hasMore, ...(hasMore ? { nextOffset: page.nextOffset } : {}) }
+        })
+        setViews(current => {
+          const all = applyKnownExternalIndexPolicies(current.all)
+          const mine = applyKnownExternalIndexPolicies(current.mine)
+          return all === current.all && mine === current.mine ? current : { all, mine }
         })
         queueAuthorLabels('target', String(profile.userId), page.items, offset === 0)
       }).finally(() => {
@@ -2274,7 +2467,7 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
             : { status: 'error', items: [], message }
         })
       })
-  }, [queueAuthorLabels])
+  }, [applyKnownExternalIndexPolicies, hydrateExternalIndexItems, queueAuthorLabels])
 
   const loadNotification = useCallback(() => {
     if (!notificationTarget) return
@@ -2284,16 +2477,22 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     setViews(current => ({ ...current, all: loadingState() }))
     void callArkme<ArkmeWorldNotificationTarget>('world.notification-target', { interactionRef: notificationTarget }, controller.signal).then(value => {
       if (controller.signal.aborted) return
-      setViews(current => ({ ...current, all: { status: 'success', items: [value.root], hasMore: false } }))
+      const [hydratedRoot = value.root] = hydrateExternalIndexItems([value.root])
+      setViews(current => ({
+        ...current,
+        mine: applyKnownExternalIndexPolicies(current.mine),
+        all: { status: 'success', items: [hydratedRoot], hasMore: false },
+      }))
+      setTargetView(applyKnownExternalIndexPolicies)
       setLoaded(current => ({ ...current, all: true }))
       setNotificationFocus(value.path.at(-1)?.interactionRef)
-      setInteractionRecordRef(value.root.recordRef)
-      queueAuthorLabels('notification', notificationTarget, [value.root], true)
+      setInteractionRecordRef(hydratedRoot.recordRef)
+      queueAuthorLabels('notification', notificationTarget, [hydratedRoot], true)
     }).catch(error => {
       if (!controller.signal.aborted) setViews(current => ({ ...current, all: { status: 'error', items: [], message: messageOf(error, tr('这条世界动态或评论已不可查看')) } }))
     })
     return () => controller.abort()
-  }, [notificationTarget, queueAuthorLabels])
+  }, [applyKnownExternalIndexPolicies, hydrateExternalIndexItems, notificationTarget, queueAuthorLabels])
   useEffect(loadNotification, [loadNotification])
   useEffect(() => { if (active && !publicTab && !profileGroupView && !notificationTarget && target === undefined && !loaded[scope]) load(scope) }, [load, loaded, scope, target, notificationTarget, publicTab, profileGroupView, active])
   useEffect(() => {
@@ -2303,22 +2502,30 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     loadUser(target)
     return () => { loadControllers.current.target?.abort() }
   }, [loadUser, target?.userId, target !== undefined && 'contactRef' in target ? target.contactRef : undefined, active])
-  useEffect(() => () => {
-    for (const controller of Object.values(loadControllers.current)) controller?.abort()
-    loadControllers.current = {}
-    voiceprintTokenRef.current += 1
-    inviteLoadTokenRef.current += 1
-    voiceprintControllerRef.current?.abort()
-    for (const audio of voiceprintAudioRefsRef.current) {
-      audio.onended = null
-      audio.onerror = null
-      audio.pause()
-      audio.removeAttribute('src')
-      const objectUrl = voiceprintAudioUrlsRef.current.get(audio)
-      if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      for (const controller of Object.values(loadControllers.current)) controller?.abort()
+      loadControllers.current = {}
+      for (const controller of externalIndexControllersRef.current.values()) controller.abort()
+      externalIndexControllersRef.current.clear()
+      externalIndexSettingControllerRef.current?.abort()
+      externalIndexSettingControllerRef.current = undefined
+      voiceprintTokenRef.current += 1
+      inviteLoadTokenRef.current += 1
+      voiceprintControllerRef.current?.abort()
+      for (const audio of voiceprintAudioRefsRef.current) {
+        audio.onended = null
+        audio.onerror = null
+        audio.pause()
+        audio.removeAttribute('src')
+        const objectUrl = voiceprintAudioUrlsRef.current.get(audio)
+        if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl)
+      }
+      voiceprintAudioRefsRef.current.clear()
+      voiceprintAudioUrlsRef.current.clear()
     }
-    voiceprintAudioRefsRef.current.clear()
-    voiceprintAudioUrlsRef.current.clear()
   }, [])
   useEffect(() => {
     if (!feedVisible || state.status !== 'success' || state.items.length === 0) return
@@ -2348,7 +2555,10 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     for (const item of state.items) resolvedVoiceprintRefsRef.current.delete(item.recordRef)
     setVoiceprintAvailabilityRevision(current => current + 1)
     if (notificationTarget) loadNotification()
-    else if (target === undefined) load(scope, 0, true)
+    else if (target === undefined) {
+      if (scope === 'mine') externalIndexSettingFetchedRef.current = false
+      load(scope, 0, true)
+    }
     else loadUser(target, 0, true)
   }
   const selectScope = (next: WorldScope) => {
@@ -2503,6 +2713,74 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     finally { setInviteSending(false) }
   }
 
+  const updateExternalIndexPolicy = async (item: ArkmeWorldFeedItem, policy: ArkmeWorldExternalIndexPolicy) => {
+    const auth = arkmeAuthStore.getSnapshot().auth
+    if (auth?.status !== 'authenticated' || !auth.userId) {
+      setActionMessage(tr('请先登录后操作'))
+      return
+    }
+    if (externalIndexControllersRef.current.has(item.recordRef)) return
+    const expectedUserId = auth.userId
+    const expectedEnv = auth.environment
+    const controller = new AbortController()
+    externalIndexControllersRef.current.set(item.recordRef, controller)
+    setExternalIndexBusyRecordRefs(current => {
+      const next = new Set(current)
+      next.add(item.recordRef)
+      return next
+    })
+    setActionMessage(undefined)
+    try {
+      const result = await callArkme<ArkmeWorldRecordExternalIndexPolicyRefResult>(
+        'world.record.external-index-policy.set',
+        { recordRef: item.recordRef, policy, expectedUserId },
+        controller.signal,
+      )
+      if (!mountedRef.current || controller.signal.aborted) return
+      const currentAuth = arkmeAuthStore.getSnapshot().auth
+      if (currentAuth?.status !== 'authenticated' || currentAuth.userId !== expectedUserId || currentAuth.environment !== expectedEnv) return
+      knownExternalIndexPoliciesRef.current.set(item.recordRef, result.policy)
+      if (result.policy === 'inherit') {
+        externalIndexSettingFetchedRef.current = true
+        setAccountAllowExternalIndex(result.allow_external_index)
+      }
+      const applyPolicy = (view: ArkmeWorldViewState): ArkmeWorldViewState => updateWorldViewItem(
+        view,
+        item.recordRef,
+        current => ({
+          ...current,
+          externalIndexPolicy: result.policy,
+          ...(result.policy === 'inherit' ? { accountAllowExternalIndex: result.allow_external_index } : {}),
+        }),
+      )
+      setViews(current => ({ all: applyPolicy(current.all), mine: applyPolicy(current.mine) }))
+      setTargetView(applyPolicy)
+      setActionMessage(result.policy === 'deny'
+        ? tr('已设为仅站内可见（不参与外部搜索）')
+        : result.allow_external_index
+          ? tr('已恢复允许外部搜索')
+          : tr('已恢复跟随账号设置（当前账号已关闭外部搜索）'))
+    } catch (error) {
+      if (!mountedRef.current || controller.signal.aborted) return
+      const currentAuth = arkmeAuthStore.getSnapshot().auth
+      if (currentAuth?.status === 'authenticated' && currentAuth.userId === expectedUserId && currentAuth.environment === expectedEnv) {
+        setActionMessage(messageOf(error, '外部搜索设置更新失败，请稍后重试'))
+      }
+    } finally {
+      if (externalIndexControllersRef.current.get(item.recordRef) === controller) {
+        externalIndexControllersRef.current.delete(item.recordRef)
+      }
+      if (mountedRef.current) {
+        setExternalIndexBusyRecordRefs(current => {
+          if (!current.has(item.recordRef)) return current
+          const next = new Set(current)
+          next.delete(item.recordRef)
+          return next
+        })
+      }
+    }
+  }
+
   const profileUserId = target?.userId ?? (scope === 'mine' ? currentUserId : undefined)
   return <WorldNotificationFocus.Provider value={notificationTarget ? notificationFocus : undefined}><main style={styles.root} data-arkme-owned="world-surface" aria-label={tr("世界")}>
     {accountScope && profileGroupView ? <PublicSocialDirectory
@@ -2529,10 +2807,13 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
       {...(target?.displayName !== undefined ? { catalogOwnerName: target.displayName } : scope === 'mine' ? { catalogOwnerName: '我' } : {})}
       voiceprintPlayableRefs={playableRefs} voiceprintRecordRef={voiceprintRecordRef}
       {...(voiceprintLoadingRecordRef === undefined ? {} : { voiceprintLoadingRecordRef })}
+      {...(accountAllowExternalIndex === undefined ? {} : { accountAllowExternalIndex })}
+      externalIndexBusyRecordRefs={externalIndexBusyRecordRefs}
       {...(interactionRecordRef === undefined ? {} : { interactionRecordRef })}
       {...(actionMessage === undefined ? {} : { actionMessage })}
       onRefresh={refresh} {...(onBackToWorld === undefined ? {} : { onBackToWorld })} onSelectScope={selectScope} onOpenComposer={() => { setComposerOpen(true) }}
       onOpenInteractions={toggleInteractions} onInteractionCreated={recordInteractionCreated} onToggleVoiceprint={recordRef => { void toggleVoiceprint(recordRef) }}
+      onSetExternalIndexPolicy={(item, policy) => { void updateExternalIndexPolicy(item, policy) }}
       onInviteVoiceprint={item => { void openVoiceprintInvite(item) }} onLoadMore={() => {
         if (target === undefined && scope !== 'mine') { if (state.nextCursor) load(scope, state.nextCursor); return }
         if (state.nextOffset === undefined) return
