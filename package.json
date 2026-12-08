@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.105",
+  "version": "3.0.106",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.105 更新",
-      "summary": "test(miniapps): stub window.addEventListener in unified-audit mock bridge vm context",
-      "publishedAt": "2026-12-08T04:59:33.630Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.105"
+      "title": "Arkme 插件 3.0.106 更新",
+      "summary": "test(day-review): 补齐 ArkmeService 公开契约中的 dayReviewMonthStatus",
+      "publishedAt": "2026-12-08T09:20:06.295Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.106"
     },
     "localHistory": {
       "version": 1
