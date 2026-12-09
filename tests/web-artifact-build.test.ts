@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -159,5 +159,38 @@ describe('web artifact build', () => {
     const archivedLockfile = await readFile(join(extract, 'pnpm-lock.yaml'), 'utf8')
     expect(archivedLockfile).not.toContain('@rolldown/binding-fake')
     expect(archivedLockfile).not.toContain('devDependencies')
+  })
+
+  it('derives deterministic content-based tar mtime so same-size shell hash swaps are never skipped by rsync -a', async () => {
+    const project = await makeTempDir('arkme-web-mtime-src-')
+    const out1 = await makeTempDir('arkme-web-mtime-out1-')
+    const out2 = await makeTempDir('arkme-web-mtime-out2-')
+    const out3 = await makeTempDir('arkme-web-mtime-out3-')
+    const extract1 = await makeTempDir('arkme-web-mtime-ext1-')
+    const extract3 = await makeTempDir('arkme-web-mtime-ext3-')
+
+    await mkdir(join(project, 'lib'), { recursive: true })
+    await writeFile(join(project, 'package.json'), JSON.stringify({ name: '@senguoyun/dsh-arkme', version: '3.0.105' }))
+    await writeFile(join(project, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
+    await writeFile(join(project, 'cordis.patch.yml'), 'plugins: {}\n')
+    await writeFile(join(project, 'lib/standalone-core.js'), 'export function startArkmeStandaloneCore() {}\n')
+    await writeFile(join(project, 'lib/standalone-shell.js'), 'import "./standalone-chunks/app-AAAAAAAA.js";\n')
+
+    const first = await buildWebArtifact({ cwd: project, outputDirectory: out1 })
+    // Touch filesystem mtime without changing content -> archive stays bit-identical.
+    await utimes(join(project, 'lib/standalone-shell.js'), new Date('2025-01-01T00:00:00Z'), new Date('2025-01-01T00:00:00Z'))
+    const second = await buildWebArtifact({ cwd: project, outputDirectory: out2 })
+    expect(second.metadata.sha256).toBe(first.metadata.sha256)
+
+    // Same byte length, swapped 8-char chunk hash -> extracted tar mtime must change!
+    await writeFile(join(project, 'lib/standalone-shell.js'), 'import "./standalone-chunks/app-BBBBBBBB.js";\n')
+    const third = await buildWebArtifact({ cwd: project, outputDirectory: out3 })
+    await execFileAsync('tar', ['-xzf', first.artifactPath, '-C', extract1])
+    await execFileAsync('tar', ['-xzf', third.artifactPath, '-C', extract3])
+
+    const stat1 = await stat(join(extract1, 'lib/standalone-shell.js'))
+    const stat3 = await stat(join(extract3, 'lib/standalone-shell.js'))
+    expect(stat1.size).toBe(stat3.size)
+    expect(stat1.mtimeMs).not.toBe(stat3.mtimeMs)
   })
 })
