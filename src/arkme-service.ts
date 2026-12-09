@@ -2193,6 +2193,7 @@ recordingAnalysisV1: true,
   async retryRecordingTranscription(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.retryRecordingTranscription(sessionRef, signal) }
   /** @internal Built-in loopback UI only. */ async deleteRecordingImportSession(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.deleteRecordingImportSession(sessionRef, signal) }
   async resumeRecordingImports(signal?: AbortSignal): Promise<void> { await this.recording.resumeRecordingImports(signal) }
+  hasActiveRecordingImports(): boolean { return this.recording.hasActiveRecordingImports() }
 
   async refreshProfile(): Promise<ArkmeUserProfileSnapshot> {
     return await this.profile.refreshProfile()

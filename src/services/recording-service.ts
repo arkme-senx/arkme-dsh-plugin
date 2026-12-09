@@ -346,6 +346,10 @@ export class RecordingService {
     )
   }
 
+  hasActiveRecordingImports(): boolean {
+    return this.importRuns.size > 0
+  }
+
   dispose(): void {
     this.stopTaskSync()
     this.importDisposed = true

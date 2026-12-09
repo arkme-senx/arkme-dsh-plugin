@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ArkmeAppUpdateStore, type ArkmeAppUpdateSnapshot } from '../src/client/app-update-store.js'
+import {
+  ArkmeAppUpdateStore,
+  installDesktopRuntimeRefreshBridge,
+  registerDesktopRuntimeRefreshGuardHandler,
+  reportDesktopRuntimePageState,
+  setDesktopRuntimeUnauthenticatedReady,
+  setDesktopRuntimeUnauthenticatedState,
+  type ArkmeAppUpdateSnapshot,
+  type ArkmeRuntimeRefreshGuardHandler
+} from '../src/client/app-update-store.js'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -111,6 +120,76 @@ describe('ArkmeAppUpdateStore', () => {
     expect(store.getSnapshot()).toEqual({ error: '请升级 Arkme 客户端' })
     expect(status).not.toHaveBeenCalled()
     expect(open).not.toHaveBeenCalled()
+    stop()
+  })
+
+  it('keeps sidebar open() working while runtime update is refreshing and enforces fail-closed page-state/refresh guard (R4)', async () => {
+    const openRuntime = vi.fn(async () => true)
+    const reportPageState = vi.fn()
+    let registeredBridgeHandler: ArkmeRuntimeRefreshGuardHandler | undefined
+    vi.stubGlobal('arkmeDesktop', {
+      appUpdateUi: true,
+      appVersion: '1.2.0',
+      update: Object.freeze({
+        status: vi.fn(async () => snapshot('current', { noUpdateAvailable: true })),
+        onChanged: vi.fn(() => vi.fn()),
+        open: vi.fn(async () => true),
+      }),
+      runtimeUpdate: Object.freeze({
+        snapshot: vi.fn(async () => ({
+          schemaVersion: 1 as const,
+          messageId: 'attempt-1:refreshing',
+          kind: 'refreshing' as const,
+          visible: true,
+          activationMode: 'refresh' as const,
+        })),
+        open: openRuntime,
+        onChanged: vi.fn(() => vi.fn()),
+        reportPageState,
+        onRefreshGuard: vi.fn((handler: ArkmeRuntimeRefreshGuardHandler) => {
+          registeredBridgeHandler = handler
+          return () => { registeredBridgeHandler = undefined }
+        }),
+      }),
+    })
+
+    const store = new ArkmeAppUpdateStore()
+    const stop = store.start()
+    await vi.waitFor(() => expect(store.getSnapshot().runtime?.kind).toBe('refreshing'))
+
+    await expect(store.open()).resolves.toBe(true)
+    expect(openRuntime).toHaveBeenCalledWith('attempt-1:refreshing')
+    expect(store.getSnapshot().error).toBe('')
+
+    reportDesktopRuntimePageState({ status: 'error', directRecordingBusy: true, pendingLocalRecordings: false })
+    expect(reportPageState).toHaveBeenCalledWith({
+      status: 'error',
+      directRecordingBusy: true,
+      pendingLocalRecordings: false,
+    })
+
+    // Refresh guard fails closed before workspace mounts or unauthenticated login screen resolves.
+    const teardownBridge = installDesktopRuntimeRefreshBridge()
+    expect(registeredBridgeHandler?.('acquire')).toEqual({ ok: false, reason: 'journal-loading' })
+    // P1-4: Unauthenticated login screen must still fail closed when cross-account IndexedDB has pending recordings or read error!
+    setDesktopRuntimeUnauthenticatedState('pending')
+    expect(registeredBridgeHandler?.('acquire')).toEqual({ ok: false, reason: 'pending-recordings' })
+    setDesktopRuntimeUnauthenticatedState('error')
+    expect(registeredBridgeHandler?.('acquire')).toEqual({ ok: false, reason: 'journal-error' })
+    setDesktopRuntimeUnauthenticatedReady(true)
+    expect(registeredBridgeHandler?.('acquire')).toEqual({ ok: true })
+    expect(registeredBridgeHandler?.('release')).toEqual({ ok: true })
+    const unregisterHandler = registerDesktopRuntimeRefreshGuardHandler(action => (
+      action === 'acquire' ? { ok: false, reason: 'pending-recordings' } : { ok: true }
+    ))
+    expect(registeredBridgeHandler?.('acquire')).toEqual({ ok: false, reason: 'pending-recordings' })
+    unregisterHandler()
+    setDesktopRuntimeUnauthenticatedState('loading')
+    teardownBridge()
+
+    // Legacy clients without reportPageState must not throw.
+    vi.stubGlobal('arkmeDesktop', { appUpdateUi: false })
+    expect(() => reportDesktopRuntimePageState({ status: 'ready', directRecordingBusy: false, pendingLocalRecordings: true })).not.toThrow()
     stop()
   })
 })

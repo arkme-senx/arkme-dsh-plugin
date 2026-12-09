@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v40
+# 跨端功能契约与避坑索引 v41
 
-> 最新编辑时间：2026-12-04 13:56 (UTC+08:00)
+> 最新编辑时间：2026-12-04 16:22 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| Arkme 插件客户端内热刷新支撑（首选端口复用、受控忙碌探针与跨平台原子停机） | 本地单测与类型检查通过，待 macOS/Windows 打包实机验收 | v1 | [runtime-inplace-refresh.md](./runtime-inplace-refresh.md) | `src/standalone-core.ts`, `src/local-recorder/owner.ts`, `src/realtime-dictation-socket.ts`, `src/services/recording-service.ts`, `src/arkme-service.ts`, `src/client/app-update-store.ts`, `src/client/standalone-shell.tsx`, `src/client/recordings/ArkmeDirectRecording.tsx`, `src/client/recordings/direct-recording-store.ts` | 2026-12-04 17:56 |
 | 桌面端探索-事件下线与事件订阅小程序 16 项平台原语对齐 | ✅ 已完成验证，合入 `dev`（`codex/c20261204-remove-explore-events`） | v1 | [miniapp-event-platform-desktop.md](./miniapp-event-platform-desktop.md) | `src/explore-contract.ts`, `src/services/explore-service.ts`, `src/client/explore/ExploreNavigation.tsx`, `src/client/ArkmeAutomaticAiSettings.tsx`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/validator.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-04 13:56 |
 | 录音导入来源时区与历史校正预览 | 本地回归与真账号 Web 候选验收通过，未发版 | v1 | [recording-import-time-zone.md](./recording-import-time-zone.md) | `recording-import-time.ts`, 上传窗口、目录预检、Host gateway/state-store | 2026-12-03 20:10 |
 | 桌面语言、时区与录音上传目录持久保存 | 本地设置实测通过，原生目录定位待实测 | v1 | [desktop-preferences-and-upload-directory.md](./desktop-preferences-and-upload-directory.md) | 通用设置 owner、preload、原生录音 picker | 2026-12-03 10:26 |
