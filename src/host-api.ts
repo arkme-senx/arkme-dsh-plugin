@@ -1,4 +1,7 @@
 import { localRecordingDevice } from './recording-device.js'
+import { RecordingImportContractError } from './recording-import-contract.js'
+import { normalizeRecordingSourceTag } from './recording-origin.js'
+import { MAX_RECORDING_ORIGIN_FILTER_KEYS } from './recording-origin-shared.js'
 import { recordingDeliveryQuery } from './recording-delivery.js'
 import { readPriorityHeader, supportsBackgroundRead } from './read-scheduling.js'
 import { directoryTraceHeader, directoryTraceSignals, groupInteractionTrace, groupInteractionTraceEnabled, isDirectoryTraceId } from './group-interaction-diagnostics.js'
@@ -1107,7 +1110,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if(request.operation==='codex.work-records'&&origin===undefined&&!['tasks','events','marks'].includes(String((request.params?.request as {action?:unknown})?.action)))throw new ArkmePluginError('origin-required','该敏感操作需要受信任来源',false,403)
       if (request.operation === 'recordings.speaker.evidence.query' && params.action === 'build' && origin === undefined) throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       if (request.operation === 'offline-context' && origin === undefined) throw new ArkmePluginError('origin-required','上下文操作需要受信任来源',false,403)
-      if (['recordings.import.strategies.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
+      if (['recordings.import.strategies.register', 'recordings.import.source-tags.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
         throw new ArkmePluginError('origin-required', '录音导入策略登记必须从本机页面发起', false, 403)
       }
       if (['beans.topup.create', 'beans.aiPoints.purchase', 'arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
@@ -1224,6 +1227,8 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.retryable ? 503 : 409)
         : error instanceof ArkmeOutgoingCallError
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.code === 'call-active' ? 409 : 400)
+        : error instanceof RecordingImportContractError
+          ? new ArkmePluginError(error.code, error.message, error.retryable, error.code.endsWith('-conflict') ? 409 : 400)
         : error instanceof DshRemoteError
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.retryable ? 503 : 409)
           : new ArkmePluginError('internal-error', 'Arkme 插件处理失败', true, 500, { cause: error })
@@ -2079,9 +2084,18 @@ export async function dispatchArkmeHostOperation(
         || params.versionRef !== undefined && typeof params.versionRef !== 'string') {
         throw new ArkmePluginError('recording-page-input-invalid', '录音分页参数无效', false, 400)
       }
+      let originKeys: string[] | undefined
+      if (params.originKeys !== undefined) {
+        if (!Array.isArray(params.originKeys) || params.originKeys.length > MAX_RECORDING_ORIGIN_FILTER_KEYS
+          || !params.originKeys.every((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')) {
+          throw new ArkmePluginError('recording-origin-invalid', '录音来源筛选参数无效', false, 400)
+        }
+        originKeys = params.originKeys
+      }
       return await service.recordingTranscriptPage(numberParam(params, 'dateStamp', Number.NaN), {
         source, cursor: stringParam(params, 'cursor'), signal: requestSignal,
         ...(typeof params.versionRef === 'string' && params.versionRef ? { versionRef: params.versionRef } : {}),
+        ...(originKeys && originKeys.length > 0 ? { originKeys } : {}),
         ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
       })
     }
@@ -2170,16 +2184,20 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       requestSignal,
       ...(params.window === undefined ? [] : [params.window as ArkmeRecordingWindow]),
     )
-    case 'recordings.import.file': return await service.importRecordingFile({
-      ...(params.strategy === undefined ? {} : { strategy: recordingStrategy(params.strategy) }),
-      fileRef: stringParam(params, 'fileRef').trim(),
-      ...(params.timeZone === undefined ? {} : { timeZone: stringParam(params, 'timeZone') }),
-      startAtMillis: numberParam(params, 'startAtMillis', Number.NaN),
-      ownership: recordingImportOwnershipParam(params),
-    }, requestSignal)
+    case 'recordings.import.file': {
+      const sourceTag = normalizeRecordingSourceTag(params.sourceTag)
+      return await service.importRecordingFile({
+        ...(params.strategy === undefined ? {} : { strategy: recordingStrategy(params.strategy) }),
+        fileRef: stringParam(params, 'fileRef').trim(),
+        ...(params.timeZone === undefined ? {} : { timeZone: stringParam(params, 'timeZone') }),
+        startAtMillis: numberParam(params, 'startAtMillis', Number.NaN),
+        ownership: recordingImportOwnershipParam(params),
+        ...(sourceTag === undefined ? {} : { sourceTag }),
+      }, requestSignal)
+    }
     case 'offline-context': return await service.offlineContext(params as unknown as OfflineContextRequest,requestSignal)
     case 'recordings.delivery.page': return service.recordingDeliveryPage(recordingDeliveryQuery(params), requestSignal)
-    case 'recordings.device.get': return localRecordingDevice()
+    case 'recordings.device.get': return typeof service.desktopRecordingDevice === 'function' ? await service.desktopRecordingDevice() : await localRecordingDevice({ uploadChannel: 'pc_direct' })
     case 'recordings.snapshot.get': return service.recordingSnapshot(params as unknown as import('./recording-snapshot.js').RecordingSnapshotInput, false, requestSignal)
     case 'recordings.snapshot.save': return service.recordingSnapshot(params as unknown as import('./recording-snapshot.js').RecordingSnapshotInput, true, requestSignal)
     case 'recordings.files.storage': return service.recordingFileStorage({ sessionRefs: params.sessionRefs as string[] }, requestSignal)
@@ -2200,6 +2218,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'recordings.import.tasks.cancel': return await service.cancelRecordingImportTask(stringParam(params, 'taskId'), numberParam(params, 'expectedUserId', Number.NaN))
     case 'recordings.import.tasks.register': return await service.registerRecordingImportTasks(params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal)
     case 'recordings.import.strategies.register': return await service.registerRecordingImportStrategies(
+      params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal,
+    )
+    case 'recordings.import.source-tags.register': return await service.registerRecordingImportSourceTags(
       params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal,
     )
     case 'recordings.import.list': return await service.recordingImportList(requestSignal, params.limit === undefined ? undefined : {

@@ -14,7 +14,7 @@ import { useRecordingTranscriptExport } from './recordings/useRecordingTranscrip
 import { RecordingTranscriptExportButton } from './recordings/RecordingTranscriptExportButton.js'
 import { RecordingDayCache, recordingDayCache, type RecordingCachedTab, type RecordingDayView } from './recordings/recording-day-cache.js'
 import { RecordingPlaybackToggle } from './recordings/RecordingPlaybackToggle.js'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
 import { captureRecordingScrollAnchor, restoreRecordingContextAnchor, restoreRecordingScrollAnchor, type RecordingScrollAnchor } from './recordings/recording-scroll-anchor.js'
 import { RecordingTranscriptSelectionBar } from './recordings/RecordingTranscriptSelectionBar.js'
 import { useTranscriptInteractions, type TranscriptInteractionRow } from './TranscriptInteractions.js'
@@ -80,6 +80,17 @@ import { useLocalRecordingCoverage } from './recordings/recording-coverage.js'
 import { ArkmeRecordingSpeakerEditor, type RecordingSpeakerPopoverAnchor, type RecordingSpeakerUpdateFeedback } from './recordings/ArkmeRecordingSpeakerEditor.js'
 import { recordingDayIsEmpty } from './recordings/recording-day-empty.js'
 import { RecordingTranscriptTimeline } from './recordings/RecordingTranscriptTimeline.js'
+import {
+  RecordingOriginTransitionDivider,
+  SingleOriginHeaderPill,
+  TranscriptOriginBadge,
+  TranscriptOriginPopover,
+  computeOriginPopoverPosition,
+  type TranscriptOriginPopoverTarget,
+} from './recordings/RecordingOriginBadge.js'
+import { RecordingOriginBar } from './recordings/RecordingOriginBar.js'
+import { isOriginTransitionBoundary, type RecordingOriginVisual } from './recordings/recording-origin-presentation.js'
+import { useRecordingOriginFilter } from './recordings/useRecordingOriginFilter.js'
 import { RecordingDayArrangements } from './recordings/RecordingDayArrangements.js'
 import { recordingEmptyIllustration } from './recordings/recording-empty-illustration.js'
 import { recordingSpeakerColor, recordingTranscriptContinuesSpeaker } from './recordings/recording-speaker-presentation.js'
@@ -151,7 +162,7 @@ const styles: Record<string, CSSProperties> = {
   toolbar: { marginTop: 12, display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', alignItems: 'stretch', gap: 8 },
   calendarActionButton: { minHeight: 36, padding: '8px 6px', boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4, flexShrink: 0, whiteSpace: 'nowrap', border: `1px solid ${colors.border}`, borderRadius: 8, background: arkmeTheme.base, color: colors.text, cursor: 'pointer', font: 'inherit', fontSize: 14, fontWeight: 500 },
   content: { minWidth: 0, minHeight: 0, flex: 1, display: 'grid', gridTemplateRows: 'auto auto minmax(0,1fr)', gap: 8, paddingBottom: 12, boxSizing: 'border-box' },
-  dateHeading: { minWidth: 0, color: colors.text, fontSize: 14, fontWeight: 500, lineHeight: '20px', overflowWrap: 'anywhere' },
+  dateHeading: { minWidth: 0, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', color: colors.text, fontSize: 14, fontWeight: 500, lineHeight: '20px', overflowWrap: 'anywhere' },
   dayTimeline: { minWidth: 0, minHeight: 0 },
   overviewNotices: { minWidth: 0 },
   overviewStatus: { display: 'flex', alignItems: 'center', gap: 6, minHeight: 22, color: colors.secondary, fontSize: 12, lineHeight: '18px' },
@@ -376,7 +387,29 @@ export function recordingTranscriptDurationLabel(startAtMillis: number, endAtMil
   return tr("{v0}小时{v1}分", { v0: Math.floor(durationSeconds / 3_600), v1: Math.floor((durationSeconds % 3_600) / 60) })
 }
 
-export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false, isPlaybackActive = isPlaying, playbackLoading = false, onTogglePlayback, searchHighlighted = false, repeatedSpeaker = false, speakerEditing = false, speakerUpdated = false, onEditSpeaker, onSelect, text, selectionControl, onToggleSelection, onContextMenu, readOnly = false, stableLayout = false }: {
+/** Memoized dynamic hover stylesheet keyed strictly on slot count so renders never re-parse CSS. */
+const OriginHoverStyle = memo(function OriginHoverStyle({ slotCount }: { slotCount: number }) {
+  const css = useMemo(() => {
+    if (slotCount <= 1) return ''
+    const rules: string[] = []
+    for (let i = 0; i < slotCount; i++) {
+      const slot = `o${String(i)}`
+      rules.push(`
+        [data-hovered-origin="${slot}"] .arkme-recording-transcript-row[data-origin-slot]:not([data-origin-slot="${slot}"]),
+        [data-hovered-origin="${slot}"] [data-recording-timeline-origin]:not([data-origin-slots~="${slot}"]) {
+          opacity: 0.22 !important;
+        }
+        [data-hovered-origin="${slot}"] [data-recording-timeline-origin][data-origin-slots~="${slot}"] {
+          opacity: 0.9 !important;
+        }
+      `)
+    }
+    return rules.join('')
+  }, [slotCount])
+  return css === '' ? null : <style>{css}</style>
+})
+
+export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false, isPlaybackActive = isPlaying, playbackLoading = false, onTogglePlayback, searchHighlighted = false, repeatedSpeaker = false, speakerEditing = false, speakerUpdated = false, onEditSpeaker, onSelect, text, originSlot, originBadge, selectionControl, onToggleSelection, onContextMenu, readOnly = false, stableLayout = false }: {
   item: ArkmeRecordingWorkbenchItem
   selected: boolean
   isPlaying?: boolean
@@ -392,6 +425,8 @@ export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false,
   onEditSpeaker?(event: MouseEvent<HTMLButtonElement>): void
   onSelect?(): void
   text?: ReactNode
+  originSlot?: string | undefined
+  originBadge?: ReactNode | undefined
   selectionControl?: ReactNode
   onToggleSelection?(): void
   onContextMenu?(event: MouseEvent): void
@@ -414,6 +449,7 @@ export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false,
   return <li
     className="arkme-recording-transcript-row"
     data-recording-transcript-item={item.itemId}
+    data-origin-slot={originSlot}
     data-recording-start={item.startAtMillis}
     data-recording-speaker-self={item.isSelf || undefined}
     data-recording-search-highlight={searchHighlighted || undefined}
@@ -472,7 +508,9 @@ export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false,
     }}>
       {item.soundSource === 'playback' && <span title={tr('用户确认来自手机或电视播放')} style={{ display: 'inline-block', marginRight: 6, padding: '0 4px', borderRadius: 3, fontSize: 11, color: colors.tertiary, border: `1px solid ${colors.border}` }}>{tr('播放内容')}</span>}
       <span>{text ?? item.text}</span>
+      {originBadge && <span style={{ display: 'inline-block', marginLeft: 8, verticalAlign: 'middle' }}>{originBadge}</span>}
       <time style={{ ...styles.transcriptTime,
+        ...(originBadge ? { marginLeft: 0 } : {}),
         ...(isPlaybackActive ? { float: 'right', display: 'inline-flex', alignItems: 'center', gap: 6 } as const : {}) }}>
         <span style={{ position: 'relative', display: 'inline-block' }}>
           <span className="arkme-recording-transcript-timestamp">{recordingTranscriptTimeLabel(item.startAtMillis)}</span>
@@ -918,13 +956,28 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   const speakerMutationRevision = useRef(0)
   const speakerScrollAnchor = useRef<ReturnType<typeof captureRecordingScrollAnchor>>()
   const [speakerFeedback, setSpeakerFeedback] = useState<{ itemId: string; message: string; visible: boolean }>()
-  useEffect(() => { setSpeakerFeedback(undefined); speakerScrollAnchor.current = undefined }, [selectedDate, auth.auth?.environment, auth.auth?.userId])
+  const pendingSpeakerRemovalRef = useRef<{
+    itemId: string
+    scope: 'item' | 'speaker'
+    count: number
+    dayScope: string
+    originFilterKey: string
+    previousPage?: ArkmeRecordingDay['transcript']
+  }>()
+  useEffect(() => {
+    setSpeakerFeedback(undefined)
+    speakerScrollAnchor.current = undefined
+    pendingSpeakerRemovalRef.current = undefined
+  }, [selectedDate, auth.auth?.environment, auth.auth?.userId])
   useEffect(() => {
     if (!speakerFeedback?.visible) return
     const timer = setTimeout(() => { setSpeakerFeedback(current => current ? { ...current, visible: false } : current) }, 4_000)
     return () => { clearTimeout(timer) }
   }, [speakerFeedback])
   useLayoutEffect(() => {
+    // Under active multi-page server origin filtering, defer anchor restoration until the
+    // refreshed serverFilteredPage commits (otherwise consuming it on `day` breaks restoration).
+    if (originSpeakerSyncRef.current.needsServerOriginFilter) return
     const anchor = speakerScrollAnchor.current
     speakerScrollAnchor.current = undefined
     if (!anchor) return
@@ -935,12 +988,20 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     const frame = requestAnimationFrame(() => { if (anchor.pane.scrollTop === scrollTop) anchor.restore() })
     return () => { cancelAnimationFrame(frame) }
   }, [day])
+  const originSpeakerSyncRef = useRef<{
+    needsServerOriginFilter: boolean
+    originFilterKey: string
+    activeOriginKeys: readonly string[] | null
+    serverFilteredPage?: ArkmeRecordingDay['transcript']
+    retryOriginFilter(): void
+  }>({ needsServerOriginFilter: false, originFilterKey: '', activeOriginKeys: null, retryOriginFilter: () => {} })
   const applySpeakerUpdate = (next: ArkmeRecordingDay, removal?: RecordingSpeakerUpdateFeedback) => {
     if (next.dateStamp !== (notificationWindow?.dateStamp ?? selectedDateRef.current)) return
     projectionReads.current.summary++; projectionReads.current.timeline++
     const mutation = ++speakerMutationRevision.current, scope = dayScopeRef.current
     setSpeechRevision(value => value + 1)
     setSpeakerFeedback(undefined)
+    pendingSpeakerRemovalRef.current = undefined
     const anchor = captureRecordingScrollAnchor(transcriptRootRef.current, removal?.itemId ?? editingSpeaker?.item.itemId)
     // A correction response contains the first page. Restore the loaded prefix
     // atomically before publishing it; never collapse a long recording to page 1.
@@ -951,15 +1012,38 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
         observedTranscriptViewRef.current = { scope, viewRef: transcript.viewRef }
       }
       setDay({ ...next, transcript })
-      const activeSeek = seekWindowRef.current.state
+      const activeSeek = seekWindowRef.current?.state
       if (activeSeek && activeSeek.scope === seekScopeRef.current && activeSeek.items.length > 0) {
-        void seekWindowRef.current.seek(activeSeek.targetAtMillis)
+        void seekWindowRef.current?.seek(activeSeek.targetAtMillis)
+      }
+      const originSync = originSpeakerSyncRef.current
+      if (originSync.needsServerOriginFilter) {
+        // Force server-filtered page refresh even when unfiltered page 1's viewRef/presentationRef did not change.
+        originSync.retryOriginFilter()
       }
       if (removal && !removal.warning) {
         const item = transcript.items.find(candidate => candidate.itemId === removal.itemId)
-        if (item && !item.assignedSpeakerOptionKey) setSpeakerFeedback({ itemId: item.itemId, visible: true,
-          message: removal.scope === 'speaker' ? tr('已取消 {v0} 处标记', { v0: removal.count })
-            : tr('已取消标记，恢复为「{v0}」', { v0: item.speakerLabel }) })
+        if (item) {
+          if (!item.assignedSpeakerOptionKey) {
+            setSpeakerFeedback({
+              itemId: item.itemId,
+              visible: true,
+              message: removal.scope === 'speaker' ? tr('已取消 {v0} 处标记', { v0: removal.count })
+                : tr('已取消标记，恢复为「{v0}」', { v0: item.speakerLabel }),
+            })
+          }
+        } else if (originSync.needsServerOriginFilter) {
+          // Item lives past unfiltered page 1: wait for the refreshed serverFilteredPage commit
+          // so we verify removal and display the NEW speakerLabel (never stale pre-refresh text).
+          pendingSpeakerRemovalRef.current = {
+            itemId: removal.itemId,
+            scope: removal.scope,
+            count: removal.count,
+            dayScope: scope,
+            originFilterKey: originSync.originFilterKey,
+            ...(originSync.serverFilteredPage ? { previousPage: originSync.serverFilteredPage } : {}),
+          }
+        }
       }
     }).catch(() => { /* The paging owner retains the valid prefix and retry UI. */ })
   }
@@ -992,6 +1076,8 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   const location = useRecordingTranscriptLocation(`${pageScope}:${transcriptActive}:${retainedCurrent}:${fastTarget?.revision ?? ''}`)
   const located = location.state?.kind === 'ready' ? location.state.value : undefined
   const locating = location.state?.kind === 'loading'
+  const locationActiveRef = useRef(false)
+  locationActiveRef.current = Boolean(located || locating)
   const contextAnchor = useRef<{ location: typeof located; anchor: RecordingScrollAnchor }>()
   const contextSpacer = useRef<HTMLDivElement>(null)
   const contextScrollTop = useRef(0)
@@ -1032,12 +1118,118 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     return () => observer.disconnect()
   }, [located, context.load])
   const dailyQuery = transcriptSearch.trim()
+  const detailSectionRef = useRef<HTMLElement>(null)
+  const [originPopover, setOriginPopover] = useState<TranscriptOriginPopoverTarget>()
+  const openOriginPopover = useCallback((visual: RecordingOriginVisual, anchor: HTMLButtonElement, fileName?: string, itemId?: string) => {
+    setOriginPopover(current => {
+      if (current && current.anchor === anchor) return undefined
+      const { left, top } = computeOriginPopoverPosition(anchor)
+      return {
+        ...(itemId !== undefined ? { itemId } : {}),
+        visual,
+        anchor,
+        left,
+        top,
+        ...(fileName ? { fileName } : {}),
+      }
+    })
+  }, [])
+  const seekWindowRef = useRef<ReturnType<typeof useRecordingTranscriptSeek> | undefined>(undefined)
+  const pages = useRecordingTranscriptPages(day?.transcript, pageScope, transcript => {
+    if (!located && !seekWindowRef.current?.state && day?.transcript.viewRef !== transcript.viewRef) readingAnchor.current = captureRecordingScrollAnchor(transcriptRootRef.current)
+    setDay(current => current?.dateStamp === transcript.dateStamp ? { ...current, transcript } : current)
+  })
+  const {
+    dayOrigins,
+    originDisplayMode,
+    originVisuals,
+    originSlotByKey,
+    activeOriginKeys,
+    originFilterKey,
+    originFilterLoading,
+    activeOriginFilterError,
+    activeOriginRefreshError,
+    awaitingServerOriginFilter,
+    needsServerOriginFilter,
+    serverFilteredPage,
+    filteredPages,
+    handleHoverOriginSlot,
+    handleToggleOrigin,
+    handleSoloOrigin,
+    handleResetOrigins,
+    retryOriginFilter,
+    filterItemsByOrigin,
+  } = useRecordingOriginFilter({
+    active: active && ui.mode === 'recordings',
+    activeTab,
+    day,
+    dayScope,
+    detailSectionRef,
+    onBeforeOriginChange: () => {
+      setOriginPopover(undefined)
+      pendingSpeakerRemovalRef.current = undefined
+      speakerScrollAnchor.current = undefined
+      setTranscriptNavigation(undefined)
+      pendingTimelineActionRef.current = undefined
+      seekWindowRef.current?.clear()
+      if (located) {
+        location.clear()
+        setSelectedSearchHit(undefined)
+      }
+    },
+    onBeforeFilteredPageCommit: () => {
+      if (!speakerScrollAnchor.current) {
+        readingAnchor.current = captureRecordingScrollAnchor(transcriptRootRef.current)
+      }
+    },
+    formatError: errorMessage,
+  })
+  originSpeakerSyncRef.current = {
+    needsServerOriginFilter,
+    originFilterKey,
+    activeOriginKeys,
+    ...(serverFilteredPage ? { serverFilteredPage } : {}),
+    retryOriginFilter,
+  }
+  useLayoutEffect(() => {
+    if (!serverFilteredPage) return
+    const pendingRemoval = pendingSpeakerRemovalRef.current
+    if (pendingRemoval && pendingRemoval.previousPage !== serverFilteredPage) {
+      pendingSpeakerRemovalRef.current = undefined
+      if (pendingRemoval.dayScope === dayScope && pendingRemoval.originFilterKey === originFilterKey) {
+        const refreshedItem = serverFilteredPage.items.find(candidate => candidate.itemId === pendingRemoval.itemId)
+        if (refreshedItem && !refreshedItem.assignedSpeakerOptionKey) {
+          setSpeakerFeedback({
+            itemId: refreshedItem.itemId,
+            visible: true,
+            message: pendingRemoval.scope === 'speaker'
+              ? tr('已取消 {v0} 处标记', { v0: pendingRemoval.count })
+              : tr('已取消标记，恢复为「{v0}」', { v0: refreshedItem.speakerLabel }),
+          })
+        }
+      }
+    }
+    const anchor = speakerScrollAnchor.current
+    if (!anchor) return
+    speakerScrollAnchor.current = undefined
+    anchor.restore()
+    const scrollTop = anchor.pane.scrollTop
+    if (typeof requestAnimationFrame === 'undefined') return
+    const frame = requestAnimationFrame(() => { if (anchor.pane.scrollTop === scrollTop) anchor.restore() })
+    return () => { cancelAnimationFrame(frame) }
+  }, [serverFilteredPage, dayScope, originFilterKey])
+  useEffect(() => {
+    if (activeOriginRefreshError !== null) {
+      speakerScrollAnchor.current = undefined
+    }
+  }, [activeOriginRefreshError])
   const candidates = useRecordingDaySearchCandidates(pageScope, selectedDate.getTime(), dailyQuery,
-    transcriptActive && !!entityAccount && workbenchEnabled && !dayWindow && !retainedCurrent)
+    transcriptActive && !!entityAccount && workbenchEnabled && !dayWindow && !retainedCurrent && activeOriginKeys === null)
   useEffect(() => {
     // Explicit favorite-source navigation still resolves its canonical identity.
     // Retained daily search keeps using the current transcript reader.
     if (!transcriptActive || (retainedCurrent && !fastTarget?.identityHash) || fastTargetDayStamp !== selectedDate.getTime() || !fastTarget || !(fastTarget.segment || fastTarget.identityHash)) return
+    seekWindowRef.current?.clear()
     void location.locate({ dateStamp: fastTargetDayStamp, startAtMillis: fastTarget.startAtMillis, ...(fastTarget.identityHash ? { identityHash: fastTarget.identityHash } : { target: fastTarget.segment! }), ...(dayWindow ? { window: dayWindow } : {}) })
   }, [transcriptActive, fastTarget, fastTargetDayStamp, selectedDate, location.locate, dayWindow, retainedCurrent])
   const seekAnchor = useRef<{ scope: string; anchor: RecordingScrollAnchor }>()
@@ -1051,11 +1243,10 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     source: day?.transcript.transcriptSource ?? 'system',
     window: dayWindow,
     beforePublish: () => {
-      const anchor = captureRecordingScrollAnchor(transcriptRootRef.current, seekWindowRef.current.state?.focusItemId)
+      const anchor = captureRecordingScrollAnchor(transcriptRootRef.current, seekWindowRef.current?.state?.focusItemId)
       if (anchor) seekAnchor.current = { scope: seekScopeRef.current, anchor }
     },
   })
-  const seekWindowRef = useRef(seekWindow)
   seekWindowRef.current = seekWindow
   const observedTranscriptViewRef = useRef<{ scope: string; viewRef: string }>()
   useEffect(() => {
@@ -1063,18 +1254,25 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     const prev = observedTranscriptViewRef.current
     if (nextViewRef !== '') {
       observedTranscriptViewRef.current = { scope: dayScope, viewRef: nextViewRef }
-      const activeSeek = seekWindowRef.current.state
+      const activeSeek = seekWindowRef.current?.state
       const snapshotChanged = prev?.scope === dayScope && prev.viewRef !== '' && prev.viewRef !== nextViewRef
+      const seekMatchesNext = !!(activeSeek && !activeSeek.loading && activeSeek.viewRef === nextViewRef)
       const seekMismatched = !!(activeSeek && !activeSeek.loading && activeSeek.viewRef !== '' && activeSeek.viewRef !== nextViewRef)
-      if (snapshotChanged || seekMismatched) {
+      if ((snapshotChanged && !seekMatchesNext) || seekMismatched) {
         seekWindow.clear()
       }
     } else if (prev?.scope !== dayScope) {
       observedTranscriptViewRef.current = undefined
     }
   }, [dayScope, day?.transcript.viewRef, seekWindow.clear])
-  const seeked = !located && !locating && seekWindow.state !== undefined && seekWindow.state.items.length > 0 ? seekWindow.state : undefined
-  const seeking = !located && !locating && seekWindow.state?.loading === true
+  const seeked = !located && !locating && activeOriginKeys === null && seekWindow.state !== undefined && seekWindow.state.items.length > 0 ? seekWindow.state : undefined
+  const seeking = !located && !locating && activeOriginKeys === null && seekWindow.state?.loading === true
+  const lastSeekInstanceRef = useRef('')
+  const seekInstanceKey = seeked ? `${seeked.scope}:${seeked.targetAtMillis}:${seeked.viewRef}` : ''
+  if (lastSeekInstanceRef.current !== seekInstanceKey) {
+    lastSeekInstanceRef.current = seekInstanceKey
+    seekScrollTop.current = 0
+  }
   useLayoutEffect(() => {
     const pending = seekAnchor.current
     seekAnchor.current = undefined
@@ -1106,27 +1304,68 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     pane.querySelectorAll('[data-recording-seek-edge]').forEach(edge => observer.observe(edge))
     return () => observer.disconnect()
   }, [seeked?.scope, seeked?.viewRef, seeked?.before, seeked?.after, seekWindow.loadEdge])
-  const pages = useRecordingTranscriptPages(day?.transcript, pageScope, transcript => {
-    if (!located && !seekWindowRef.current.state && day?.transcript.viewRef !== transcript.viewRef) readingAnchor.current = captureRecordingScrollAnchor(transcriptRootRef.current)
-    setDay(current => current?.dateStamp === transcript.dateStamp ? { ...current, transcript } : current)
-  })
-  const transcriptExport = useRecordingTranscriptExport(`${pageScope}:${active && ui.mode === 'recordings'}`, pages.through)
+  useEffect(() => { setOriginPopover(undefined) }, [dayScope, activeTab])
+  useEffect(() => {
+    if (!selectionMode || activeOriginKeys === null) return
+    const allowed = new Set(activeOriginKeys)
+    setForwardAttempt(current => {
+      const visible = current.items.filter(item => item.originKey === undefined || allowed.has(item.originKey))
+      return visible.length === current.items.length ? current : createRecordingForwardAttempt(visible)
+    })
+  }, [selectionMode, activeOriginKeys])
+
+  const activePages = serverFilteredPage ? filteredPages : pages
+  const rawTranscriptItems = useMemo(() => day?.transcript.state === 'ready' ? day.transcript.items : [], [day?.transcript])
+  const activeTranscriptSection = useMemo(() => {
+    if (activeOriginKeys === null) return day?.transcript
+    if (serverFilteredPage) return serverFilteredPage
+    if (!day?.transcript) return undefined
+    const items = filterItemsByOrigin(day.transcript.items)
+    return {
+      ...day.transcript,
+      items,
+      state: items.length > 0 ? 'ready' as const : day.transcript.state === 'ready' ? 'empty' as const : day.transcript.state,
+      message: items.length > 0 ? '' : tr('所选设备来源暂无转写'),
+    }
+  }, [activeOriginKeys, day?.transcript, serverFilteredPage, filterItemsByOrigin])
+  const transcriptItems = useMemo(() => activeTranscriptSection?.state === 'ready' ? activeTranscriptSection.items : [], [activeTranscriptSection])
+  const visibleTranscriptItems = seeked ? seeked.items : transcriptItems
+  const speakerEditorItems = useMemo(() => {
+    if ((!serverFilteredPage && !seeked) || visibleTranscriptItems.length === 0) return rawTranscriptItems
+    const seen = new Set(rawTranscriptItems.map(item => item.itemId))
+    const merged = [...rawTranscriptItems]
+    for (const item of visibleTranscriptItems) {
+      if (!seen.has(item.itemId)) {
+        seen.add(item.itemId)
+        merged.push(item)
+      }
+    }
+    return merged
+  }, [rawTranscriptItems, serverFilteredPage, seeked, visibleTranscriptItems])
+  const transcriptExport = useRecordingTranscriptExport(`${pageScope}:${originFilterKey}:${active && ui.mode === 'recordings'}`, activePages.through)
   useEffect(() => {
     const target = transcriptContinuationRef.current
-    if (!active || activeTab !== 'transcript' || seeked || !day?.transcript.nextCursor || pages.loading || pages.updating || pages.error !== '' || !target || typeof IntersectionObserver === 'undefined') return
+    if (!active || activeTab !== 'transcript' || seeked || awaitingServerOriginFilter || originFilterLoading || !activeTranscriptSection?.nextCursor || activePages.loading || activePages.updating || activePages.error !== '' || !target || typeof IntersectionObserver === 'undefined') return
     const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) void pages.next().catch(() => undefined)
+      if (entries.some(entry => entry.isIntersecting)) void activePages.next().catch(() => undefined)
     }, { root: transcriptRootRef.current, rootMargin: '400px' })
     observer.observe(target)
     return () => observer.disconnect()
-  }, [active, activeTab, seeked, day?.transcript.nextCursor, pages.loading, pages.error, pages.updating, pages.next])
-  const playback = useRecordingPlayback(recordingMediaPath, async (last, signal) => {
-    const activeSeek = seekWindowRef.current.state
-    if (activeSeek && activeSeek.scope === seekScopeRef.current && activeSeek.items.length > 0) {
-      return (await seekWindowRef.current.loadEdge('after', true)) ?? activeSeek.items
-    }
-    return (await pages.through(last.startAtMillis, signal))?.items ?? []
-  }, seeked ? seeked.items : day?.transcript.items)
+  }, [active, activeTab, seeked, awaitingServerOriginFilter, originFilterLoading, activeTranscriptSection?.nextCursor, activePages.loading, activePages.error, activePages.updating, activePages.next])
+  const playback = useRecordingPlayback(
+    recordingMediaPath,
+    async (last, signal) => {
+      if (!locationActiveRef.current && originSpeakerSyncRef.current.activeOriginKeys === null) {
+        const activeSeek = seekWindowRef.current?.state
+        if (activeSeek && activeSeek.scope === seekScopeRef.current && activeSeek.items.length > 0) {
+          return (await seekWindowRef.current?.loadEdge('after', true)) ?? activeSeek.items
+        }
+      }
+      if (needsServerOriginFilter && !serverFilteredPage) return []
+      return filterItemsByOrigin((await activePages.through(last.startAtMillis, signal))?.items ?? [])
+    },
+    visibleTranscriptItems,
+  )
   const selectedTimelineMillis = playback.positionAtMillis
   const displayedPane = useRef('')
   useLayoutEffect(() => {
@@ -1140,11 +1379,13 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
         restoreRecordingScrollAnchor(pane, position?.anchor)
       } else if (located) {
         pane.scrollTop = 0; pane.scrollLeft = 0
+      } else if (seeked) {
+        pane.scrollTop = seekScrollTop.current; pane.scrollLeft = 0
       }
     } else if (!seeked) restoreRecordingScrollAnchor(pane, readingAnchor.current)
     displayedPane.current = scope
     readingAnchor.current = undefined
-  }, [pageScope, located, seeked, day?.transcript])
+  }, [pageScope, located, seeked, day?.transcript, serverFilteredPage])
   const contextEndDistance = (pane: HTMLDivElement) =>
     pane.scrollHeight - pane.clientHeight - pane.scrollTop - (contextSpacer.current?.offsetHeight ?? 0)
   const seekEndDistance = (pane: HTMLDivElement) =>
@@ -1371,7 +1612,8 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       tab: target.summary ? 'summary' : target.timeline ? 'timeline' : 'transcript' }))
     setSelectionMode(false)
     setEditingSpeaker(undefined)
-  }, [ui.recordingTarget, timeZone])
+    seekWindow.clear()
+  }, [ui.recordingTarget, timeZone, seekWindow.clear])
 
   const calendarMutationRef = useRef(`${recordingRefreshRevision}:${fileRefreshRevision}`)
   useEffect(() => {
@@ -1556,7 +1798,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   }, [])
 
   const coverageProcessing = day?.coverage?.intervals.some(range => range.status === 'processing') === true
-  const dayNeedsRefresh = recordingDayNeedsRefresh(day) || pages.updating
+  const dayNeedsRefresh = recordingDayNeedsRefresh(day) || pages.updating || filteredPages.updating
   useEffect(() => {
     if (!active || !dayLoaded || (!awaitingCoverageSync && !awaitingAsrInputMetrics && !dayNeedsRefresh && !day?.coverage?.intervals.some(range => range.status === 'processing'))) return
     const controller = new AbortController()
@@ -1570,8 +1812,10 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       try {
         let latest = dayRef.current
         if (!latest) return
+        const prevViewRef = latest.transcript.viewRef
+        const prevPresentationRef = latest.transcript.presentationRef
         const requested = new Set<import('../types.js').ArkmeRecordingDayPart>()
-        if (pages.updating || awaitingCoverageSync || awaitingAsrInputMetrics || latest.transcript.processingCount > 0 || (latest.transcript.captureCoverage?.receiving ?? 0) > 0) requested.add('transcript')
+        if (pages.updating || filteredPages.updating || awaitingCoverageSync || awaitingAsrInputMetrics || latest.transcript.processingCount > 0 || (latest.transcript.captureCoverage?.receiving ?? 0) > 0) requested.add('transcript')
         if (latest.summary.state === 'processing') requested.add('summary')
         if (latest.timeline.state === 'processing') requested.add('timeline')
         if (coverageProcessing || awaitingCoverageSync) requested.add('coverage')
@@ -1593,6 +1837,11 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
               if (controller.signal.aborted || currentDayScope.current !== dayScope || readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) return
               latest = { ...(latest ?? reconciled.day), totalDurationMillis: reconciled.day.totalDurationMillis, transcript: transcript ?? reconciled.day.transcript }
               setDay(current => current ? { ...current, transcript: latest!.transcript, totalDurationMillis: latest!.totalDurationMillis } : latest)
+              // Only force-retry the filtered page when the base transcript refs stayed identical
+              // (when viewRef/presentationRef changed, useRecordingOriginFilter refreshes automatically once).
+              if (filteredPages.updating && latest.transcript.viewRef === prevViewRef && latest.transcript.presentationRef === prevPresentationRef) {
+                retryOriginFilter()
+              }
             } else {
               latest = reconciled.day
               publishDayPart({ dateStamp: result.dateStamp,
@@ -1611,7 +1860,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
         }
         const latestMetrics = (readPartsRef.current?.scope === dayScope ? readPartsRef.current.value.metrics : undefined)
           ?? latest?.metrics ?? latest?.transcript.dailyMetrics
-        if (latest && (pages.updating || failure || awaitingCoverageSync || (latestMetrics?.asrInputPendingCount ?? 0) > 0 || recordingDayNeedsRefresh(latest) || latest.coverage?.intervals.some(range => range.status === 'processing'))) {
+        if (latest && (pages.updating || filteredPages.updating || failure || awaitingCoverageSync || (latestMetrics?.asrInputPendingCount ?? 0) > 0 || recordingDayNeedsRefresh(latest) || latest.coverage?.intervals.some(range => range.status === 'processing'))) {
           timer = setTimeout(() => { void poll() }, attempts < 90 ? failure ? 5000 : 3000 : 15000)
         }
       } catch (error) {
@@ -1621,7 +1870,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     }
     timer = setTimeout(() => { void poll() }, 1_500)
     return () => { controller.abort(); if (timer !== undefined) clearTimeout(timer) }
-  }, [active, dayLoaded, awaitingCoverageSync, awaitingAsrInputMetrics, coverageProcessing, dayNeedsRefresh, selectedDate, auth.auth?.userId, auth.auth?.environment, pages.refresh, pages.updating, recordingRefreshRevision, fileRefreshRevision, dayWindow, dayRetryRevision])
+  }, [active, dayLoaded, awaitingCoverageSync, awaitingAsrInputMetrics, coverageProcessing, dayNeedsRefresh, selectedDate, auth.auth?.userId, auth.auth?.environment, pages.refresh, pages.updating, filteredPages.updating, recordingRefreshRevision, fileRefreshRevision, dayWindow, dayRetryRevision])
 
   const appliedSummaryTarget = useRef<typeof ui.recordingTarget>()
   const [missingSummaryTarget, setMissingSummaryTarget] = useState<typeof ui.recordingTarget>()
@@ -1676,8 +1925,6 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   const monthDates = useMemo(() => monthCalendarCells(visibleMonth), [visibleMonth])
   const selectedSummary = exactTargetActive && ui.recordingTarget?.window && ui.recordingTarget.summary?.versionId && summaryVersionId === ui.recordingTarget.summary.versionId ? exactTargetVersion?.version ?? undefined : summarySection?.items.find(version => version.id === summaryVersionId && version.selectable)
   const selectedTimeline = exactTargetActive && ui.recordingTarget?.window && ui.recordingTarget.timeline?.versionId && timelineVersionId === ui.recordingTarget.timeline.versionId ? exactTargetVersion?.version ?? undefined : timelineSection?.items.find(version => version.id === timelineVersionId && version.selectable)
-  const transcriptItems = useMemo(() => day?.transcript.state === 'ready' ? day.transcript.items : [], [day?.transcript])
-  const visibleTranscriptItems = seeked ? seeked.items : transcriptItems
   const interactionRows: TranscriptInteractionRow[] = useMemo(() => visibleTranscriptItems.map(item => ({ id: item.itemId, text: item.text, speaker: item.speakerLabel, at: item.startAtMillis, playable: !!recordingItemPlaybackRef(item), ...(item.itemRef&&item.privateViewVersion?{viewRef:JSON.stringify({kind:"recording",itemRef:item.itemRef}),sourceVersion:item.privateViewVersion}:{}),...(item.itemRef?{excerptOrigin:{kind:'recording' as const,itemRef:item.itemRef}}:{}) })), [visibleTranscriptItems])
   const transcriptInteraction = useTranscriptInteractions({ scope: `recording:${selectedDate.getTime()}`, rows: interactionRows,
     enabled: transcriptActive && !tour.sample,
@@ -1727,6 +1974,33 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       || entityLocationScope.current.version !== requested.version) return false
     const item = page?.items.find(item => item.searchIdentityHash === target.identityHash && item.searchVersion === target.transcriptVersion && item.transcriptSource === target.transcriptSource && Array.from(item.text).slice(target.start, target.start + target.length).join('') === occurrence.observedText)
     if (!item) return false
+    // Read latest origin state AFTER await so mid-flight origin toggles never produce stale decisions.
+    const latestOrigin = originSpeakerSyncRef.current
+    if (latestOrigin.activeOriginKeys !== null && item.originKey !== undefined && !latestOrigin.activeOriginKeys.includes(item.originKey)) {
+      handleResetOrigins()
+      setExportNotice(tr('已自动恢复全部设备来源以定位原文'))
+    } else if (latestOrigin.activeOriginKeys !== null && latestOrigin.needsServerOriginFilter) {
+      if (latestOrigin.serverFilteredPage) {
+        const filtered = await filteredPages.through(occurrence.startAtMillis).catch(() => undefined)
+        if (dayScopeRef.current !== requestedDay || entityLocationScope.current.scope !== requested.scope
+          || entityLocationScope.current.version !== requested.version) return false
+        const afterFiltered = originSpeakerSyncRef.current
+        if (afterFiltered.activeOriginKeys !== null) {
+          const excludedByOrigin = item.originKey !== undefined && !afterFiltered.activeOriginKeys.includes(item.originKey)
+          const missingFromServerPage = afterFiltered.needsServerOriginFilter
+            && !filtered?.items.some(candidate => candidate.itemId === item.itemId)
+          if (excludedByOrigin || missingFromServerPage) {
+            handleResetOrigins()
+            setExportNotice(tr('已自动恢复全部设备来源以定位原文'))
+          }
+        }
+      } else {
+        // Multi-page server-filtered transcript is not mounted yet (e.g. invoked from Summary tab):
+        // unfiltered `pages.through` already loaded this item, so reset origins for guaranteed location.
+        handleResetOrigins()
+        setExportNotice(tr('已自动恢复全部设备来源以定位原文'))
+      }
+    }
     setEntityFocus({ scope: requested.scope, version: requested.version, key, occurrence })
     setActiveTab('transcript'); setSelectionMode(false)
     seekWindow.clear()
@@ -1741,46 +2015,73 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       if (!target) throw new Error(tr('这段原文暂无可播放的音频'))
       void playback.playItem(target, item.startAtMillis)
     } else {
-      if (source.segment) arkmeUi.showRecordingTarget(source.dateStamp, item.startAtMillis, source.segment)
-      else if (transcriptItems.some(value => value.itemId === item.itemId)) {
+      if (source.segment) {
         seekWindow.clear()
+        arkmeUi.showRecordingTarget(source.dateStamp, item.startAtMillis, source.segment)
+      } else if (transcriptItems.some(value => value.itemId === item.itemId)) {
+        seekWindow.clear()
+        setActiveTab('transcript'); setTranscriptNavigation(previous => ({ dateStamp: source.dateStamp, itemId: item.itemId, sequence: (previous?.sequence ?? 0) + 1 }))
+      } else if (activeOriginKeys !== null && rawTranscriptItems.some(value => value.itemId === item.itemId)) {
+        seekWindow.clear()
+        handleResetOrigins()
+        setExportNotice(tr('已自动恢复全部设备来源以定位原文'))
         setActiveTab('transcript'); setTranscriptNavigation(previous => ({ dateStamp: source.dateStamp, itemId: item.itemId, sequence: (previous?.sequence ?? 0) + 1 }))
       } else throw new Error(tr('当前转写中找不到精确位置，请切换到对应转写版本'))
       setSpeechScope('')
     }
   }
   const searchingDay = dailyQuery !== '' && transcriptActive
-  const transcriptViewRef = day?.transcript.viewRef
+  const transcriptViewRef = activeTranscriptSection?.viewRef
   useEffect(() => {
-    if (!searchingDay || !transcriptViewRef || locating) return
+    if (!searchingDay || !transcriptViewRef || locating || awaitingServerOriginFilter || activeOriginFilterError !== null) return
     const controller = new AbortController()
-    const timer = setTimeout(() => { void pages.through(undefined, controller.signal, true).catch(() => undefined) }, 250)
+    const timer = setTimeout(() => { void activePages.through(undefined, controller.signal, true).catch(() => undefined) }, 250)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [searchingDay, transcriptViewRef, locating, pageScope, pages.through])
+  }, [searchingDay, transcriptViewRef, locating, awaitingServerOriginFilter, activeOriginFilterError, pageScope, originFilterKey, activePages.through])
 
+  const pendingTimelineActionRef = useRef<{
+    time: number
+    kind: 'navigate' | 'select' | 'toggle'
+    select: boolean
+    dayScope: string
+    originFilterKey: string
+  }>()
   const selectTranscriptTime = async (time: number, toggle = false) => {
     try {
       if (toggle && (playback.isPlaying || playback.isLoading)) { playback.pause(); return }
-      const scope = dayScopeRef.current
-      const currentSeekScope = seekScopeRef.current
-      const activeSeek = seekWindowRef.current.state
-      let items: ArkmeRecordingWorkbenchItem[]
-      if (activeSeek && activeSeek.scope === currentSeekScope && activeSeek.items.length > 0
-        && time >= activeSeek.items[0]!.startAtMillis && time < activeSeek.items.at(-1)!.endAtMillis) {
-        items = activeSeek.items
-      } else {
-        const currentDay = dayRef.current?.transcript
-        if (currentDay?.state === 'ready' && (currentDay.nextCursor === '' || (currentDay.items.at(-1)?.endAtMillis ?? 0) > time)) {
-          items = currentDay.items
-        } else {
-          const outcome = await seekWindowRef.current.seek(time)
-          if (dayScopeRef.current !== scope || seekScopeRef.current !== currentSeekScope) return
-          if (outcome.status === 'ready') items = outcome.page.items
-          else if (outcome.status === 'unsupported') items = (await pages.through(time))?.items ?? []
-          else return
-        }
+      if (activeOriginFilterError !== null) return
+      if (awaitingServerOriginFilter) {
+        pendingTimelineActionRef.current = { time, kind: toggle ? 'toggle' : 'select', select: false, dayScope, originFilterKey }
+        if (activeTab !== 'transcript') setActiveTab('transcript')
+        return
       }
-      if (dayScopeRef.current !== scope) return
+      const scope = dayScopeRef.current
+      const startOriginFilterKey = originSpeakerSyncRef.current.originFilterKey
+      let items: ArkmeRecordingWorkbenchItem[]
+      if (originSpeakerSyncRef.current.activeOriginKeys === null) {
+        const currentSeekScope = seekScopeRef.current
+        const activeSeek = seekWindowRef.current?.state
+        if (activeSeek && activeSeek.scope === currentSeekScope && activeSeek.items.length > 0
+          && time >= activeSeek.items[0]!.startAtMillis && time < activeSeek.items.at(-1)!.endAtMillis) {
+          items = activeSeek.items
+        } else {
+          const currentDay = dayRef.current?.transcript
+          if (currentDay?.state === 'ready' && (currentDay.nextCursor === '' || (currentDay.items.at(-1)?.endAtMillis ?? 0) > time)) {
+            items = currentDay.items
+          } else {
+            const outcome = await seekWindowRef.current?.seek(time)
+            if (dayScopeRef.current !== scope || seekScopeRef.current !== currentSeekScope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
+            if (outcome?.status === 'ready') items = outcome.page.items
+            else if (!outcome || outcome.status === 'unsupported') items = (await pages.through(time))?.items ?? []
+            else return
+          }
+        }
+      } else {
+        const complete = await activePages.through(time)
+        if (dayScopeRef.current !== scope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
+        items = filterItemsByOrigin(complete?.items ?? [])
+      }
+      if (dayScopeRef.current !== scope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
       if (toggle) await playback.toggleAt(items, time)
       else await playback.selectAt(items, time)
     } catch { /* The page owner presents the error and preserves the loaded prefix. */ }
@@ -1815,11 +2116,11 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     const controller = new AbortController(); overviewSpeakerController.current = controller
     setOverviewSpeakerLoading(true)
     try {
-      const loaded = dayRef.current?.transcript.items.find(item => item.itemId === target.itemId)
-        ?? seekWindowRef.current.state?.items.find(item => item.itemId === target.itemId)
+      const loaded = dayRef.current?.transcript.items.find(item => item.itemId === target.itemId && item.itemRef !== '')
+        ?? seekWindowRef.current?.state?.items.find(item => item.itemId === target.itemId && item.itemRef !== '')
       const items = loaded ? [loaded] : await loadSpeakerReviewItems(controller.signal)
       if (controller.signal.aborted || scope !== dayScopeRef.current || request !== overviewSpeakerRequest.current || dayRef.current?.transcript.viewRef !== view) return
-      const item = items.find(item => item.itemId === target.itemId)
+      const item = items.find(item => item.itemId === target.itemId && item.itemRef !== '')
       if (item) setEditingSpeaker({ item, anchor, initialBatchUpdate: true, initialReview: review })
       else setExportNotice(tr('片段已更新，请等待全天概览更新后重试'))
     } catch (error) { if (!controller.signal.aborted) setExportNotice(errorMessage(error)) }
@@ -1827,77 +2128,115 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   }
 
   const [transcriptNavigation, setTranscriptNavigation] = useState<{ dateStamp: number; itemId: string; sequence: number }>()
+  useEffect(() => {
+    setTranscriptNavigation(undefined)
+    pendingTimelineActionRef.current = undefined
+    setExportNotice('')
+  }, [dayScope])
   const navigateTranscript = async (value: number, select = false) => {
+    if (activeOriginFilterError !== null) return
+    if (awaitingServerOriginFilter) {
+      pendingTimelineActionRef.current = { time: value, kind: 'navigate', select, dayScope, originFilterKey }
+      if (activeTab !== 'transcript') setActiveTab('transcript')
+      return
+    }
     const currentScope = dayScopeRef.current
+    const startOriginFilterKey = originSpeakerSyncRef.current.originFilterKey
     location.clear()
     setSelectedSearchHit(undefined)
     setActiveTab('transcript')
-    const currentTranscript = dayRef.current?.transcript
-    const dayAlreadyCovers = currentTranscript?.state === 'ready'
-      && (currentTranscript.nextCursor === '' || (currentTranscript.items.at(-1)?.endAtMillis ?? 0) > value)
-    if (dayAlreadyCovers) {
-      if (seekWindowRef.current.state) seekWindowRef.current.clear()
-      const items = currentTranscript.items
-      if (select) await playback.selectAt(items, value)
-      if (dayScopeRef.current !== currentScope) return
-      const item = items.find(candidate => candidate.endAtMillis > value) ?? items.at(-1)
-      if (item) setTranscriptNavigation(previous => ({ dateStamp: selectedDate.getTime(), itemId: item.itemId, sequence: (previous?.sequence ?? 0) + 1 }))
-      return
+    if (originSpeakerSyncRef.current.activeOriginKeys === null) {
+      const currentTranscript = dayRef.current?.transcript
+      const dayAlreadyCovers = currentTranscript?.state === 'ready'
+        && (currentTranscript.nextCursor === '' || (currentTranscript.items.at(-1)?.endAtMillis ?? 0) > value)
+      if (dayAlreadyCovers) {
+        if (seekWindowRef.current?.state) seekWindowRef.current.clear()
+        const items = currentTranscript.items
+        if (select) await playback.selectAt(items, value)
+        if (dayScopeRef.current !== currentScope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
+        const item = items.find(candidate => candidate.endAtMillis > value) ?? items.at(-1)
+        if (item) setTranscriptNavigation(previous => ({ dateStamp: selectedDate.getTime(), itemId: item.itemId, sequence: (previous?.sequence ?? 0) + 1 }))
+        return
+      }
+      const currentSeekScope = seekScopeRef.current
+      const activeSeek = seekWindowRef.current?.state
+      if (activeSeek && activeSeek.scope === currentSeekScope && !activeSeek.loading && activeSeek.items.length > 0
+        && value >= activeSeek.items[0]!.startAtMillis && value < activeSeek.items.at(-1)!.endAtMillis) {
+        if (select) await playback.selectAt(activeSeek.items, value)
+        if (dayScopeRef.current !== currentScope || seekScopeRef.current !== currentSeekScope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
+        const item = activeSeek.items.find(candidate => candidate.endAtMillis > value) ?? activeSeek.items.at(-1)
+        if (item) setTranscriptNavigation(previous => ({ dateStamp: selectedDate.getTime(), itemId: item.itemId, sequence: (previous?.sequence ?? 0) + 1 }))
+        return
+      }
+      const outcome = await seekWindowRef.current?.seek(value)
+      if (dayScopeRef.current !== currentScope || seekScopeRef.current !== currentSeekScope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
+      if (outcome?.status === 'ready') {
+        const items = outcome.page.items
+        if (select) await playback.selectAt(items, value)
+        if (dayScopeRef.current !== currentScope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
+        const focusId = outcome.page.focusItemId ?? (items.find(candidate => candidate.endAtMillis > value) ?? items.at(-1))?.itemId
+        if (focusId) setTranscriptNavigation(previous => ({ dateStamp: selectedDate.getTime(), itemId: focusId, sequence: (previous?.sequence ?? 0) + 1 }))
+        return
+      }
+      if (outcome && (outcome.status === 'aborted' || outcome.status === 'error')) return
     }
-    const currentSeekScope = seekScopeRef.current
-    const activeSeek = seekWindowRef.current.state
-    if (activeSeek && activeSeek.scope === currentSeekScope && !activeSeek.loading && activeSeek.items.length > 0
-      && value >= activeSeek.items[0]!.startAtMillis && value < activeSeek.items.at(-1)!.endAtMillis) {
-      if (select) await playback.selectAt(activeSeek.items, value)
-      if (dayScopeRef.current !== currentScope || seekScopeRef.current !== currentSeekScope) return
-      const item = activeSeek.items.find(candidate => candidate.endAtMillis > value) ?? activeSeek.items.at(-1)
-      if (item) setTranscriptNavigation(previous => ({ dateStamp: selectedDate.getTime(), itemId: item.itemId, sequence: (previous?.sequence ?? 0) + 1 }))
-      return
-    }
-    const outcome = await seekWindowRef.current.seek(value)
-    if (dayScopeRef.current !== currentScope || seekScopeRef.current !== currentSeekScope) return
-    if (outcome.status === 'ready') {
-      const items = outcome.page.items
-      if (select) await playback.selectAt(items, value)
-      if (dayScopeRef.current !== currentScope) return
-      const focusId = outcome.page.focusItemId ?? (items.find(candidate => candidate.endAtMillis > value) ?? items.at(-1))?.itemId
-      if (focusId) setTranscriptNavigation(previous => ({ dateStamp: selectedDate.getTime(), itemId: focusId, sequence: (previous?.sequence ?? 0) + 1 }))
-      return
-    }
-    if (outcome.status === 'aborted' || outcome.status === 'error') return
-    // Graceful fallback when running against an older Host without recordings.transcript.seek.
+    // Graceful fallback when origin filter is active or running against an older Host without recordings.transcript.seek.
     let items: ArkmeRecordingWorkbenchItem[]
-    try { items = (await pages.through(value))?.items ?? [] } catch { return }
-    if (dayScopeRef.current !== currentScope) return
+    try { items = filterItemsByOrigin((await activePages.through(value))?.items ?? []) } catch { return }
+    if (dayScopeRef.current !== currentScope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
     if (select) await playback.selectAt(items, value)
-    if (dayScopeRef.current !== currentScope) return
+    if (dayScopeRef.current !== currentScope || originSpeakerSyncRef.current.originFilterKey !== startOriginFilterKey) return
     const item = items.find(candidate => candidate.endAtMillis > value) ?? items.at(-1)
     if (!item) return
     setTranscriptNavigation(previous => ({ dateStamp: selectedDate.getTime(), itemId: item.itemId, sequence: (previous?.sequence ?? 0) + 1 }))
   }
   useEffect(() => {
+    const pending = pendingTimelineActionRef.current
+    if (!pending) return
+    if (pending.dayScope !== dayScope || pending.originFilterKey !== originFilterKey || activeOriginFilterError !== null) {
+      pendingTimelineActionRef.current = undefined
+      return
+    }
+    if (awaitingServerOriginFilter) return
+    pendingTimelineActionRef.current = undefined
+    if (pending.kind === 'navigate') void navigateTranscript(pending.time, pending.select)
+    else void selectTranscriptTime(pending.time, pending.kind === 'toggle')
+  }, [awaitingServerOriginFilter, serverFilteredPage, activeOriginFilterError, dayScope, originFilterKey])
+  useEffect(() => {
     if (!transcriptNavigation || transcriptNavigation.dateStamp !== selectedDate.getTime() || activeTab !== 'transcript') return
     const row = [...(transcriptRootRef.current?.querySelectorAll<HTMLElement>('[data-recording-transcript-item]') ?? [])].find(row => row.dataset.recordingTranscriptItem === transcriptNavigation.itemId)
-    row?.scrollIntoView({ block: 'start' })
-  }, [transcriptNavigation, activeTab, selectedDate, seeked?.items])
+    if (row) {
+      row.scrollIntoView({ block: 'start' })
+      setTranscriptNavigation(undefined)
+    }
+  }, [transcriptNavigation, activeTab, selectedDate, visibleTranscriptItems])
   const preciseTarget = !searchTarget || retainedCurrent || fastTarget && location.state?.kind === 'unsupported' ? ui.recordingTarget?.segment : undefined
   const preciseTargetDay = ui.recordingTarget !== undefined && (ui.recordingTarget.window ? dateKey(new Date(`${ui.recordingTarget.window.date}T12:00:00`)) : dateKey(timeZone && (ui.recordingTarget.segment || ui.recordingTarget.identityHash) ? recordingCalendarDate(ui.recordingTarget.startAtMillis, timeZone) : new Date(ui.recordingTarget.dateStamp))) === dateKey(selectedDate)
   const [preciseResolution, setPreciseResolution] = useState<{ target: typeof preciseTarget; items: typeof transcriptItems; item?: ArkmeRecordingWorkbenchItem }>()
   useEffect(() => {
     let cancelled = false
     if (!preciseTarget || !preciseTargetDay) { setPreciseResolution(undefined); return }
-    void resolveRecordingSearchTarget(transcriptItems, preciseTarget).then(item => {
+    void resolveRecordingSearchTarget(transcriptItems, preciseTarget).then(async item => {
+      if (cancelled) return
+      if (!item && activeOriginKeys !== null && rawTranscriptItems.length > 0) {
+        const hiddenMatch = await resolveRecordingSearchTarget(rawTranscriptItems, preciseTarget).catch(() => undefined)
+        if (!cancelled && hiddenMatch) {
+          handleResetOrigins()
+          setExportNotice(tr('已自动恢复全部设备来源以定位原文'))
+          return
+        }
+      }
       if (!cancelled) setPreciseResolution({target:preciseTarget,items:transcriptItems,...(item ? {item} : {})})
     }).catch(() => { if (!cancelled) setPreciseResolution({target:preciseTarget,items:transcriptItems}) })
     return () => { cancelled = true }
-  }, [preciseTarget,preciseTargetDay,transcriptItems])
+  }, [preciseTarget, preciseTargetDay, transcriptItems, activeOriginKeys, rawTranscriptItems, handleResetOrigins])
   useEffect(() => {
     if (!preciseTarget || !preciseTargetDay || !day?.transcript.viewRef) return
     void pages.through().catch(() => undefined)
   }, [preciseTarget, preciseTargetDay, day?.transcript.viewRef, pages.through])
   const preciseResolved = preciseResolution?.target === preciseTarget && preciseResolution?.items === transcriptItems
   const preciseItem = preciseTargetDay && preciseResolved ? preciseResolution?.item : undefined
-  const preciseUnavailable = !day?.transcript.nextCursor && !pages.loading && preciseTarget !== undefined && preciseTargetDay && preciseResolved && !dayLoading && day !== undefined && day.dateStamp === selectedDate.getTime() && day.transcript.state !== 'processing' && preciseItem === undefined
+  const preciseUnavailable = !day?.transcript.nextCursor && !pages.loading && !awaitingServerOriginFilter && preciseTarget !== undefined && preciseTargetDay && preciseResolved && !dayLoading && day !== undefined && day.dateStamp === selectedDate.getTime() && day.transcript.state !== 'processing' && preciseItem === undefined
   useEffect(() => {
     if (preciseItem === undefined || activeTab !== 'transcript') return
     const row = [...(transcriptRootRef.current?.querySelectorAll<HTMLElement>('[data-recording-transcript-item]') ?? [])].find(element => element.dataset.recordingTranscriptItem === preciseItem.itemId)
@@ -1909,12 +2248,19 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     () => activeSearchQuery === '' ? [] : findRecordingTranscriptMatches(presentedTranscriptItems, transcriptSearch),
     [activeSearchQuery, transcriptSearch, visibleTranscriptItems, presentedTextDigest],
   )
+  const hiddenOriginMatchCount = useMemo(() => {
+    if (!dailyQuery || activeOriginKeys === null) return 0
+    const allowed = new Set(activeOriginKeys)
+    const hiddenItems = rawTranscriptItems.filter(item => item.originKey !== undefined && !allowed.has(item.originKey))
+    if (hiddenItems.length === 0) return 0
+    return findRecordingTranscriptMatches(hiddenItems, dailyQuery).length
+  }, [dailyQuery, activeOriginKeys, rawTranscriptItems])
   const matchesByItem = useMemo(() => {
     const grouped = new Map<string, Array<(typeof transcriptMatches)[number] & { index: number }>>()
     transcriptMatches.forEach((match, index) => { const items = grouped.get(match.itemId) ?? []; items.push({ ...match, index }); grouped.set(match.itemId, items) })
     return grouped
   }, [transcriptMatches])
-  const daySearchComplete = day?.transcript.nextCursor === '' && transcriptInteraction.ready
+  const daySearchComplete = activeTranscriptSection?.nextCursor === '' && !awaitingServerOriginFilter && activeOriginFilterError === null && transcriptInteraction.ready
   const hits = useMemo(() => recordingTranscriptSearchHits(transcriptItems, transcriptMatches,
     daySearchComplete ? [] : candidates, dailyQuery), [transcriptItems, transcriptMatches, daySearchComplete, candidates, dailyQuery])
   const focusedLocationItem = located?.items.find(item => item.itemId === located.focusItemId)
@@ -2135,6 +2481,16 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     </div>
   }
 
+  const renderOriginBadge = (item: ArkmeRecordingWorkbenchItem, visual: RecordingOriginVisual | undefined) => (
+    originDisplayMode === 'multi' && visual ? <TranscriptOriginBadge
+      itemId={item.itemId}
+      visual={visual}
+      {...(item.originFileName ? { fileName: item.originFileName } : {})}
+      expanded={originPopover?.itemId === item.itemId}
+      onOpenPopover={openOriginPopover}
+    /> : undefined
+  )
+
   const renderSeekedTranscript = () => {
     if (!seeked) return null
     const items = seeked.items
@@ -2157,32 +2513,38 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       <ul style={{ ...styles.transcriptList, paddingTop: 0 }}>{items.map((item, index) => {
         const selected = selectedTimelineMillis !== undefined && selectedTimelineMillis >= item.startAtMillis && selectedTimelineMillis < item.endAtMillis
         const focused = item.itemId === seeked.focusItemId
-        return <ArkmeRecordingTranscriptRow
-          key={item.itemId}
-          item={item}
-          stableLayout
-          repeatedSpeaker={speakerFeedback?.itemId !== item.itemId && recordingTranscriptContinuesSpeaker(items[index - 1], item)}
-          speakerUpdated={speakerFeedback?.itemId === item.itemId && speakerFeedback.visible}
-          speakerEditing={editingSpeaker?.item.itemRef === item.itemRef}
-          readOnly={item.playable !== undefined && !item.itemRef}
-          isPlaying={playback.isPlaying && playback.activeItemRef === recordingItemPlaybackRef(item)}
-          isPlaybackActive={!!recordingItemPlaybackRef(item) && playback.activeItemRef === recordingItemPlaybackRef(item)}
-          playbackLoading={playback.isLoading && playback.activeItemRef === recordingItemPlaybackRef(item)}
-          onTogglePlayback={() => { void playback.toggle(item) }}
-          selected={focused || selected}
-          searchHighlighted={focused || entityItem?.itemId === item.itemId}
-          selectionControl={selectionMode && !!item.itemRef && <input type="checkbox" aria-label={`选择录音片段 ${recordingTranscriptTimeLabel(item.startAtMillis)}`} checked={selectedForwardItems.some(candidate => candidate.itemId === item.itemId)} disabled={item.textEndOffset < item.textTotalLength} title={item.textEndOffset < item.textTotalLength ? '正文读取完整后可选择' : undefined} onClick={event => { event.stopPropagation() }} onChange={() => { toggleTranscriptSelection(item) }} />}
-          {...(selectionMode && item.itemRef ? { onToggleSelection: () => { toggleTranscriptSelection(item) } } : {})}
-          onContextMenu={event => transcriptInteraction.contextMenu(interactionRows[index]!, event)}
-          text={transcriptInteraction.renderText(interactionRows[index]!, value => <RecordingTranscriptText text={value} matches={matchesByItem.get(item.itemId) ?? []} activeIndex={activeMatchIndex} entityRanges={transcriptInteraction.text(interactionRows[index]!) === item.text ? entityUnderlinesByItem.get(item.itemId) ?? [] : []} onEntityClick={openTranscriptEntity} {...(transcriptInteraction.text(interactionRows[index]!) === item.text && entityItem?.itemId === item.itemId && entityTarget ? { entityRange: { ...entityTarget, ...(focusedEntity ? { entityKey: focusedEntity.key, name: focusedEntity.name } : {}) } } : {})} />)}
-          onEditSpeaker={event => openTranscriptSpeaker(item, event)}
-          onSelect={() => {
-            tour.finish(false)
-            if (!recordingItemPlaybackRef(item)) return
-            if (playback.activeItemRef === recordingItemPlaybackRef(item)) { if (!playback.isPlaying && !playback.isLoading) void playback.toggle(item) }
-            else void playback.playItem(item)
-          }}
-        />
+        const visual = item.originKey ? originVisuals.byKey.get(item.originKey) : undefined
+        const showDivider = originDisplayMode === 'multi' && visual !== undefined && isOriginTransitionBoundary(items, index)
+        return <Fragment key={item.itemId}>
+          {showDivider && <RecordingOriginTransitionDivider label={visual.pillLabel} />}
+          <ArkmeRecordingTranscriptRow
+            item={item}
+            originSlot={visual?.slot}
+            originBadge={renderOriginBadge(item, visual)}
+            stableLayout
+            repeatedSpeaker={speakerFeedback?.itemId !== item.itemId && !showDivider && recordingTranscriptContinuesSpeaker(items[index - 1], item)}
+            speakerUpdated={speakerFeedback?.itemId === item.itemId && speakerFeedback.visible}
+            speakerEditing={editingSpeaker?.item.itemRef === item.itemRef}
+            readOnly={item.playable !== undefined && !item.itemRef}
+            isPlaying={playback.isPlaying && playback.activeItemRef === recordingItemPlaybackRef(item)}
+            isPlaybackActive={!!recordingItemPlaybackRef(item) && playback.activeItemRef === recordingItemPlaybackRef(item)}
+            playbackLoading={playback.isLoading && playback.activeItemRef === recordingItemPlaybackRef(item)}
+            onTogglePlayback={() => { void playback.toggle(item) }}
+            selected={focused || selected}
+            searchHighlighted={focused || entityItem?.itemId === item.itemId}
+            selectionControl={selectionMode && !!item.itemRef && <input type="checkbox" aria-label={`选择录音片段 ${recordingTranscriptTimeLabel(item.startAtMillis)}`} checked={selectedForwardItems.some(candidate => candidate.itemId === item.itemId)} disabled={item.textEndOffset < item.textTotalLength} title={item.textEndOffset < item.textTotalLength ? '正文读取完整后可选择' : undefined} onClick={event => { event.stopPropagation() }} onChange={() => { toggleTranscriptSelection(item) }} />}
+            {...(selectionMode && item.itemRef ? { onToggleSelection: () => { toggleTranscriptSelection(item) } } : {})}
+            onContextMenu={event => transcriptInteraction.contextMenu(interactionRows[index]!, event)}
+            text={transcriptInteraction.renderText(interactionRows[index]!, value => <RecordingTranscriptText text={value} matches={matchesByItem.get(item.itemId) ?? []} activeIndex={activeMatchIndex} entityRanges={transcriptInteraction.text(interactionRows[index]!) === item.text ? entityUnderlinesByItem.get(item.itemId) ?? [] : []} onEntityClick={openTranscriptEntity} {...(transcriptInteraction.text(interactionRows[index]!) === item.text && entityItem?.itemId === item.itemId && entityTarget ? { entityRange: { ...entityTarget, ...(focusedEntity ? { entityKey: focusedEntity.key, name: focusedEntity.name } : {}) } } : {})} />)}
+            onEditSpeaker={event => openTranscriptSpeaker(item, event)}
+            onSelect={() => {
+              tour.finish(false)
+              if (!recordingItemPlaybackRef(item)) return
+              if (playback.activeItemRef === recordingItemPlaybackRef(item)) { if (!playback.isPlaying && !playback.isLoading) void playback.toggle(item) }
+              else void playback.playItem(item)
+            }}
+          />
+        </Fragment>
       })}</ul>
       {renderSeekEdge('after')}
       <div ref={seekSpacer} aria-hidden />
@@ -2202,7 +2564,10 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       <ul style={{ ...styles.transcriptList, paddingTop: 0 }}>{items.map((item, index) => {
         const focused = item.itemId === located.focusItemId
         const matches = dailyQuery ? findRecordingTranscriptMatches([item], dailyQuery).map((match, index) => ({ ...match, index })) : []
+        const visual = item.originKey ? originVisuals.byKey.get(item.originKey) : undefined
         return <ArkmeRecordingTranscriptRow key={item.itemId} item={item} selected={focused} searchHighlighted={focused} stableLayout
+          originSlot={visual?.slot}
+          originBadge={renderOriginBadge(item, visual)}
           repeatedSpeaker={recordingTranscriptContinuesSpeaker(items[index - 1], item)}
           isPlaying={playback.isPlaying && playback.activeItemRef === item.itemRef}
           playbackLoading={playback.isLoading && playback.activeItemRef === item.itemRef}
@@ -2218,45 +2583,89 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   }
 
   const renderTranscript = () => {
-    const section = day?.transcript
-    const message = recordingCaptureNotice(section)
+    const section = activeTranscriptSection
+    const message = recordingCaptureNotice(day?.transcript)
     const notice = message === '' ? null : <div role="status" style={styles.status}>{message}</div>
-    if (dayLoading) return <ArkmeRecordingTranscriptLoading reading />
+    if (dayLoading || awaitingServerOriginFilter) return <ArkmeRecordingTranscriptLoading reading />
+    if (activeOriginFilterError !== null) {
+      return <>{notice}<div role="alert" style={{ ...styles.error, margin: '0 12px 8px' }}>
+        <span>{tr('按设备来源筛选失败：{v0}', { v0: activeOriginFilterError })}</span>
+        <button type="button" onClick={retryOriginFilter} style={{ border: 0, padding: 0, marginLeft: 8, background: 'transparent', color: colors.accent, cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>{tr('重试')}</button>
+        <button type="button" onClick={handleResetOrigins} style={{ border: 0, padding: 0, marginLeft: 8, background: 'transparent', color: colors.accent, cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>{tr('显示全部来源')}</button>
+      </div></>
+    }
     if (preciseUnavailable) return <p role="alert">{tr('该转写条目已更新或不可用，请重新搜索')}</p>
-    if (section?.state === 'processing') return <>{notice}<ArkmeRecordingTranscriptLoading /></>
-    if (section === undefined || section.state !== 'ready') return <>{notice}<SectionState section={section} loading={false} /></>
-    return <>{notice}{section.processingCount > 0 && <ArkmeRecordingTranscriptLoading />}<ul style={styles.transcriptList}>{section.items.map((item, index) => {
-      const selected = selectedTimelineMillis !== undefined && selectedTimelineMillis >= item.startAtMillis && selectedTimelineMillis < item.endAtMillis
-      return <ArkmeRecordingTranscriptRow
-        key={item.itemId}
-        item={item}
-        repeatedSpeaker={speakerFeedback?.itemId !== item.itemId && recordingTranscriptContinuesSpeaker(section.items[index - 1], item)}
-        speakerUpdated={speakerFeedback?.itemId === item.itemId && speakerFeedback.visible}
-        speakerEditing={editingSpeaker?.item.itemRef === item.itemRef}
-        readOnly={item.playable !== undefined && !item.itemRef}
-        isPlaying={playback.isPlaying && playback.activeItemRef === recordingItemPlaybackRef(item)}
-        isPlaybackActive={!!recordingItemPlaybackRef(item) && playback.activeItemRef === recordingItemPlaybackRef(item)}
-        playbackLoading={playback.isLoading && playback.activeItemRef === recordingItemPlaybackRef(item)}
-        onTogglePlayback={() => { void playback.toggle(item) }}
-        selected={preciseItem?.itemId === item.itemId || selected}
-        searchHighlighted={preciseItem?.itemId === item.itemId || entityItem?.itemId === item.itemId}
-        selectionControl={selectionMode && !!item.itemRef && <input type="checkbox" aria-label={`选择录音片段 ${recordingTranscriptTimeLabel(item.startAtMillis)}`} checked={selectedForwardItems.some(selected => selected.itemId === item.itemId)} disabled={item.textEndOffset < item.textTotalLength} title={item.textEndOffset < item.textTotalLength ? '正文读取完整后可选择' : undefined} onClick={event => { event.stopPropagation() }} onChange={() => { toggleTranscriptSelection(item) }} />}
-        {...(selectionMode && item.itemRef ? { onToggleSelection: () => { toggleTranscriptSelection(item) } } : {})}
-        onContextMenu={event => transcriptInteraction.contextMenu(interactionRows[index]!, event)}
-        text={transcriptInteraction.renderText(interactionRows[index]!, value => <RecordingTranscriptText text={value} matches={matchesByItem.get(item.itemId) ?? []} activeIndex={activeMatchIndex} entityRanges={transcriptInteraction.text(interactionRows[index]!) === item.text ? entityUnderlinesByItem.get(item.itemId) ?? [] : []} onEntityClick={openTranscriptEntity} {...(transcriptInteraction.text(interactionRows[index]!) === item.text && entityItem?.itemId === item.itemId && entityTarget ? { entityRange: { ...entityTarget, ...(focusedEntity ? { entityKey: focusedEntity.key, name: focusedEntity.name } : {}) } } : {})} />)}
-        onEditSpeaker={event => openTranscriptSpeaker(item, event)}
-        onSelect={() => {
-          tour.finish(false)
-          if (!recordingItemPlaybackRef(item)) return
-          if (playback.activeItemRef === recordingItemPlaybackRef(item)) { if (!playback.isPlaying && !playback.isLoading) void playback.toggle(item) }
-          else void playback.playItem(item)
-        }}
-      />
-    })}</ul>{pages.updating && <div role="status">{tr('录音内容正在更新，稍后自动继续加载')}</div>}{pages.error !== '' && <div role="alert" style={styles.error}>{pages.error}</div>}
+    const refreshErrorBanner = activeOriginRefreshError !== null ? <div role="alert" data-recording-origin-refresh-error style={{ ...styles.error, margin: '0 12px 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
+      <span>{tr('刷新来源筛选结果失败：{v0}', { v0: activeOriginRefreshError })}</span>
+      <button type="button" onClick={retryOriginFilter} style={{ border: 0, padding: 0, background: 'transparent', color: colors.accent, cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>{tr('重试')}</button>
+    </div> : null
+    if (section?.state === 'processing') return <>{notice}{refreshErrorBanner}<ArkmeRecordingTranscriptLoading /></>
+    if (section === undefined || section.state !== 'ready') {
+      if (activeOriginKeys !== null && day?.transcript.state === 'ready') {
+        return <>{notice}{refreshErrorBanner}<div role="status" style={styles.status}>
+          {tr('所选设备来源暂无转写')}
+          <button type="button" onClick={handleResetOrigins} style={{ border: 0, padding: 0, marginLeft: 8, background: 'transparent', color: colors.accent, cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>{tr('显示全部来源')}</button>
+        </div></>
+      }
+      return <>{notice}{refreshErrorBanner}<SectionState section={section} loading={false} /></>
+    }
+    const rawTranscriptPartial = Boolean(day?.transcript.nextCursor)
+    const showHiddenSearchBanner = dailyQuery !== '' && activeOriginKeys !== null && (hiddenOriginMatchCount > 0 || rawTranscriptPartial)
+    return <>{notice}
+      {refreshErrorBanner}
+      {showHiddenSearchBanner && <div role="status" data-recording-origin-hidden-matches style={{ margin: '0 12px 8px', padding: '6px 12px', borderRadius: 8, border: `1px solid ${arkmeTheme.borderSoft}`, background: colors.layer1, fontSize: 12, color: colors.secondary, display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span>{hiddenOriginMatchCount > 0
+          ? (rawTranscriptPartial
+            ? tr('已加载部分中另有 {v0} 条匹配在已隐藏的来源中', { v0: String(hiddenOriginMatchCount) })
+            : tr('另有 {v0} 条匹配在已隐藏的来源中', { v0: String(hiddenOriginMatchCount) }))
+          : tr('其他已隐藏来源中可能包含更多匹配')}</span>
+        <button type="button" onClick={handleResetOrigins} style={{ border: 0, padding: 0, background: 'transparent', color: colors.accent, cursor: 'pointer', font: 'inherit', fontSize: 12, textDecoration: 'underline' }}>{tr('显示全部')}</button>
+      </div>}
+      {section.processingCount > 0 && <ArkmeRecordingTranscriptLoading />}
+      <ul style={styles.transcriptList}>{section.items.map((item, index) => {
+        const selected = selectedTimelineMillis !== undefined && selectedTimelineMillis >= item.startAtMillis && selectedTimelineMillis < item.endAtMillis
+        const visual = item.originKey ? originVisuals.byKey.get(item.originKey) : undefined
+        const showDivider = originDisplayMode === 'multi' && visual !== undefined && isOriginTransitionBoundary(section.items, index)
+        return <Fragment key={item.itemId}>
+          {showDivider && <RecordingOriginTransitionDivider label={visual.pillLabel} />}
+          <ArkmeRecordingTranscriptRow
+            item={item}
+            originSlot={visual?.slot}
+            originBadge={renderOriginBadge(item, visual)}
+            repeatedSpeaker={speakerFeedback?.itemId !== item.itemId && !showDivider && recordingTranscriptContinuesSpeaker(section.items[index - 1], item)}
+            speakerUpdated={speakerFeedback?.itemId === item.itemId && speakerFeedback.visible}
+            speakerEditing={editingSpeaker?.item.itemRef === item.itemRef}
+            readOnly={item.playable !== undefined && !item.itemRef}
+            isPlaying={playback.isPlaying && playback.activeItemRef === recordingItemPlaybackRef(item)}
+            isPlaybackActive={!!recordingItemPlaybackRef(item) && playback.activeItemRef === recordingItemPlaybackRef(item)}
+            playbackLoading={playback.isLoading && playback.activeItemRef === recordingItemPlaybackRef(item)}
+            onTogglePlayback={() => { void playback.toggle(item) }}
+            selected={preciseItem?.itemId === item.itemId || selected}
+            searchHighlighted={preciseItem?.itemId === item.itemId || entityItem?.itemId === item.itemId}
+            selectionControl={selectionMode && !!item.itemRef && <input type="checkbox" aria-label={`选择录音片段 ${recordingTranscriptTimeLabel(item.startAtMillis)}`} checked={selectedForwardItems.some(selected => selected.itemId === item.itemId)} disabled={item.textEndOffset < item.textTotalLength} title={item.textEndOffset < item.textTotalLength ? '正文读取完整后可选择' : undefined} onClick={event => { event.stopPropagation() }} onChange={() => { toggleTranscriptSelection(item) }} />}
+            {...(selectionMode && item.itemRef ? { onToggleSelection: () => { toggleTranscriptSelection(item) } } : {})}
+            onContextMenu={event => transcriptInteraction.contextMenu(interactionRows[index]!, event)}
+            text={transcriptInteraction.renderText(interactionRows[index]!, value => <RecordingTranscriptText text={value} matches={matchesByItem.get(item.itemId) ?? []} activeIndex={activeMatchIndex} entityRanges={transcriptInteraction.text(interactionRows[index]!) === item.text ? entityUnderlinesByItem.get(item.itemId) ?? [] : []} onEntityClick={openTranscriptEntity} {...(transcriptInteraction.text(interactionRows[index]!) === item.text && entityItem?.itemId === item.itemId && entityTarget ? { entityRange: { ...entityTarget, ...(focusedEntity ? { entityKey: focusedEntity.key, name: focusedEntity.name } : {}) } } : {})} />)}
+            onEditSpeaker={event => openTranscriptSpeaker(item, event)}
+            onSelect={() => {
+              tour.finish(false)
+              if (!recordingItemPlaybackRef(item)) return
+              if (playback.activeItemRef === recordingItemPlaybackRef(item)) { if (!playback.isPlaying && !playback.isLoading) void playback.toggle(item) }
+              else void playback.playItem(item)
+            }}
+          />
+        </Fragment>
+      })}</ul>{activePages.updating && <div role="status">{tr('录音内容正在更新，稍后自动继续加载')}</div>}{activePages.error !== '' && activeOriginRefreshError === null && !originFilterLoading && <div role="alert" style={{ ...styles.error, margin: '8px 12px 0' }}>
+        <span>{activePages.error}</span>
+        {section.nextCursor === '' && <button type="button" disabled={activePages.loading} onClick={() => {
+          if (needsServerOriginFilter) retryOriginFilter()
+          else void activePages.refresh(section, undefined, section.retainedSnapshot === true).catch(() => undefined)
+        }} style={{ border: 0, padding: 0, marginLeft: 8, background: 'transparent', color: colors.accent, cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>{tr('重试加载')}</button>}
+      </div>}
       {section.nextCursor !== '' && <><div role="status" aria-live="polite" style={styles.status}>{tr('已加载 {count} 段，至 {time}', { count: section.items.length, time: recordingTranscriptTimeLabel(section.items.at(-1)?.endAtMillis ?? selectedDate.getTime()) })}</div>
-        {pages.loading && <ArkmeRecordingTranscriptLoading reading />}
-        <button ref={transcriptContinuationRef} type="button" disabled={pages.loading} onClick={() => { void (transcriptSearch.trim() === '' ? pages.next() : pages.through()).catch(() => undefined) }} style={{ ...styles.actionButton, width: 'auto', height: 'auto', padding: '8px 12px', whiteSpace: 'nowrap' }}>{pages.loading ? '正在读取…' : pages.error !== '' ? '重试加载' : '加载更多'}</button></>}
-      {transcriptSearch.trim() !== '' && section.nextCursor !== '' && <div role="status" style={styles.status}>{pages.error === '' ? '正在搜索全部转写，当前显示已读取部分的匹配' : '搜索尚未完成，请重试加载后查看完整结果'}</div>}
+        {activePages.loading && <ArkmeRecordingTranscriptLoading reading />}
+        <button ref={transcriptContinuationRef} type="button" disabled={activePages.loading} onClick={() => { void (transcriptSearch.trim() === '' ? activePages.next() : activePages.through()).catch(() => undefined) }} style={{ ...styles.actionButton, width: 'auto', height: 'auto', padding: '8px 12px', whiteSpace: 'nowrap' }}>{activePages.loading ? '正在读取…' : activePages.error !== '' ? '重试加载' : '加载更多'}</button></>}
+      {transcriptSearch.trim() !== '' && section.nextCursor !== '' && <div role="status" style={styles.status}>{activePages.error === '' ? '正在搜索全部转写，当前显示已读取部分的匹配' : '搜索尚未完成，请重试加载后查看完整结果'}</div>}
     </>
   }
 
@@ -2347,8 +2756,10 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     if (typeof document === 'undefined') return
     if (activeTab === 'transcript') {
       if (dayLoading || !day) { setExportNotice('转写内容加载中，请稍后重试'); return }
+      if (activeOriginFilterError !== null) { setExportNotice(tr('按设备来源筛选失败，请重试或恢复全部来源后再导出')); return }
+      if (awaitingServerOriginFilter || originFilterLoading) { setExportNotice(tr('正在筛选设备来源，请稍后重试')); return }
       setExportNotice('')
-      await transcriptExport.run(page => downloadText(page.items.map(item => `${item.speakerLabel} [${timeLabel(item.startAtMillis)}]\n${item.text}`).join('\n\n')))
+      await transcriptExport.run(page => downloadText(filterItemsByOrigin(page.items).map(item => `${item.speakerLabel} [${timeLabel(item.startAtMillis)}]\n${item.text}`).join('\n\n')))
       return
     }
     downloadText(activeTab === 'summary' ? selectedSummary?.content ?? '' : selectedTimeline?.content ?? '')
@@ -2402,10 +2813,39 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       .arkme-recording-transcript-speaker:hover .arkme-recording-transcript-edit,
       .arkme-recording-transcript-speaker:focus-visible .arkme-recording-transcript-edit,
       .arkme-recording-transcript-speaker[aria-expanded="true"] .arkme-recording-transcript-edit { opacity: 1; pointer-events: auto; }
+      .arkme-recording-origin-badge { opacity: 0.72; transition: opacity 120ms ease; }
+      .arkme-recording-transcript-row:hover .arkme-recording-origin-badge,
+      .arkme-recording-transcript-row:focus-within .arkme-recording-origin-badge,
+      .arkme-recording-origin-badge[aria-expanded="true"] { opacity: 1; }
+      .arkme-origin-solo-btn {
+        max-width: 0;
+        margin-left: 0;
+        padding: 0;
+        border: 0 solid ${arkmeTheme.border};
+        overflow: hidden;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 120ms ease, max-width 140ms ease, padding 140ms ease, margin-left 140ms ease;
+      }
+      .arkme-origin-chip-wrap:hover .arkme-origin-solo-btn,
+      .arkme-origin-chip-wrap:focus-within .arkme-origin-solo-btn {
+        max-width: 56px;
+        margin-left: 2px;
+        padding: 0 5px;
+        border-width: 1px;
+        opacity: 1;
+        pointer-events: auto;
+      }
+      .arkme-origin-popover-btn:hover { background: ${colors.hover} !important; }
+      [data-hovered-origin] .arkme-recording-transcript-row[data-origin-slot],
+      [data-hovered-origin] [data-recording-timeline-origin] { transition: opacity 120ms ease; }
       @media (hover: none) {
         .arkme-recording-transcript-speaker[data-recording-speaker-repeated="true"] { opacity: 1; }
+        .arkme-recording-origin-badge { opacity: 1; }
+        .arkme-origin-solo-btn { max-width: 56px; margin-left: 2px; padding: 0 5px; border-width: 1px; opacity: 1; pointer-events: auto; }
       }
     `}</style>
+    <OriginHoverStyle slotCount={originVisuals.list.length} />
     <aside style={{ ...styles.left, ...(layoutMode === 'wide' ? {} : { width: '100%', overflowY: 'auto' }) }} aria-label={tr("录音日历")}>
       <section data-arkme-recording-tour-target="calendar" style={{ ...styles.calendar, ...(layoutMode === 'wide' ? {} : { width: '100%' }) }} aria-label={tr("选择录音日期")} aria-busy={calendarLoading}>
         <div style={{ paddingBottom: 8 }}><ArkmeCalendarMonthHeader visibleMonth={visibleMonth} selectedDate={selectedDate} today={today}
@@ -2449,32 +2889,50 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       {workbenchEnabled && <ArkmeDirectRecordingStatus onShowTasks={() => onOpenRecordingImport(selectedDate.getTime())} />}
       {calendarError !== '' && <div style={styles.error} role="alert">{tr("录音日历更新失败")}：{calendarError} <button type="button" style={{ color: 'inherit', background: 'transparent', border: 0, cursor: 'pointer', textDecoration: 'underline' }} onClick={() => setFileRefreshRevision(value => value + 1)}>{tr("重试更新日历")}</button></div>}{calendarLoading && calendar === undefined && <div style={styles.status}>{tr("正在读取录音…")}</div>}
     </aside>
-    <section style={{ ...styles.content, ...((selectionMode || cleanEmptyDay) ? { gridTemplateRows: 'auto minmax(0,1fr)' } : {}) }} aria-label={tr("录音详情")}>
+    <section ref={detailSectionRef} style={{ ...styles.content, ...((selectionMode || cleanEmptyDay) ? { gridTemplateRows: 'auto minmax(0,1fr)' } : {}) }} aria-label={tr("录音详情")}>
       {transcriptInteraction.host}
       <header style={styles.dateHeading}>
         <time dateTime={selectedDayKey}>
           {new Intl.DateTimeFormat(arkmeIntlLocale(), { year: 'numeric', month: 'long', day: 'numeric' }).format(selectedDate)} · {new Intl.DateTimeFormat(arkmeIntlLocale(), { weekday: 'long' }).format(selectedDate)}
           <ArkmeCalendarLunarDate date={selectedDayKey} />
         </time>
+        {!tour.sample && !dayLoading && originDisplayMode === 'single' && dayOrigins?.[0] && (
+          <SingleOriginHeaderPill
+            origin={dayOrigins[0]}
+            {...(workbenchEnabled ? { onOpenFiles: () => { setActiveTab('files') } } : {})}
+          />
+        )}
       </header>
       {cleanEmptyDay ? <div role="status" aria-label={tr('当天暂无录音')} style={{ display: 'grid', placeContent: 'center', justifyItems: 'center', gap: 10, minHeight: 160, color: colors.tertiary, fontSize: 13 }}>
         <span>{tr('当天暂无录音')}</span>
       </div> : <>
-      {!selectionMode && <div style={styles.dayTimeline} data-recording-day-overview>{workbenchEnabled && <RecordingTranscriptTimeline key={dayScope} transcriptRoot={transcriptRootRef} readingItems={visibleTranscriptItems} followTranscript={active && activeTab === 'transcript' && !tour.sample && !dayLoading} onNavigateAtMillis={navigateTranscript} arrangementEntry={!tour.sample && <RecordingDayArrangements dateStamp={selectedDate.getTime()} timeZone={timeZone} accountScope={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : ''} active={active && ui.mode === 'recordings' && !dayLoading} refreshRevision={`${recordingRefreshRevision}:${fileRefreshRevision}`} />} items={overview.value?.items ?? transcriptItems} coverage={coverage} dailyMetrics={displayedMetrics} metricsLoading={!parts?.metrics && !day?.metrics && dayLoading} textCountLoading={dayLoading || (!!day?.transcript.nextCursor && !overview.value)} coverageState={dayCoverage?.state ?? 'partial'} dayStartMillis={dayWindow?.dateStamp ?? selectedDate.getTime()} {...(dayWindow ? { dayEndMillis: dayWindow.endStamp } : {})} loading={dayLoading || (overview.loading && !overview.value)} emptyState={emptyDay} onEditSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, false) }} onReviewSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, true) }} onImportAudio={() => { tour.finish(false); onOpenRecordingImport(selectedDate.getTime()) }} {...(selectedTimelineMillis === undefined ? {} : { playheadMillis: selectedTimelineMillis })} isPlaying={playback.isPlaying} hasActivePlayback={!!playback.activeItemRef} playbackLoading={playback.isLoading} onSelectAtMillis={value => { tour.finish(false); void navigateTranscript(value, true) }} onTogglePlayback={() => { tour.finish(false); if (playback.activeItemRef || playback.isLoading) void playback.toggle(); else if (visibleTranscriptItems[0] !== undefined) void selectTranscriptTime(selectedTimelineMillis ?? visibleTranscriptItems[0].startAtMillis, true) }} />}{workbenchEnabled && playback.isLoading && <div role="status" style={{ color: colors.secondary, fontSize: 12 }}>{tr("录音加载中…")}</div>}{workbenchEnabled && playback.error !== '' && <div style={styles.error} role="alert">{playback.error}</div>}
+      {!selectionMode && <div style={styles.dayTimeline} data-recording-day-overview>{workbenchEnabled && <RecordingTranscriptTimeline key={dayScope} transcriptRoot={transcriptRootRef} readingItems={visibleTranscriptItems} followTranscript={active && activeTab === 'transcript' && !tour.sample && !dayLoading} onNavigateAtMillis={navigateTranscript} arrangementEntry={!tour.sample && <RecordingDayArrangements dateStamp={selectedDate.getTime()} timeZone={timeZone} accountScope={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : ''} active={active && ui.mode === 'recordings' && !dayLoading} refreshRevision={`${recordingRefreshRevision}:${fileRefreshRevision}`} />} items={overview.value?.items ?? (activeOriginKeys === null ? transcriptItems : rawTranscriptItems)} coverage={coverage} visibleOriginKeys={activeOriginKeys} originSlotByKey={originSlotByKey} originVisualByKey={originVisuals.byKey} dailyMetrics={displayedMetrics} metricsLoading={!parts?.metrics && !day?.metrics && dayLoading} textCountLoading={dayLoading || (!!day?.transcript.nextCursor && !overview.value)} coverageState={dayCoverage?.state ?? 'partial'} dayStartMillis={dayWindow?.dateStamp ?? selectedDate.getTime()} {...(dayWindow ? { dayEndMillis: dayWindow.endStamp } : {})} loading={dayLoading || (overview.loading && !overview.value)} emptyState={emptyDay} onEditSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, false) }} onReviewSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, true) }} onImportAudio={() => { tour.finish(false); onOpenRecordingImport(selectedDate.getTime()) }} {...(selectedTimelineMillis === undefined ? {} : { playheadMillis: selectedTimelineMillis })} isPlaying={playback.isPlaying} hasActivePlayback={!!playback.activeItemRef} playbackLoading={playback.isLoading} onSelectAtMillis={value => { tour.finish(false); void navigateTranscript(value, true) }} onTogglePlayback={() => { tour.finish(false); if (playback.activeItemRef || playback.isLoading) void playback.toggle(); else { const targetMillis = selectedTimelineMillis ?? visibleTranscriptItems[0]?.startAtMillis; if (targetMillis !== undefined) void selectTranscriptTime(targetMillis, true) } }} />}{workbenchEnabled && playback.isLoading && <div role="status" style={{ color: colors.secondary, fontSize: 12 }}>{tr("录音加载中…")}</div>}{workbenchEnabled && playback.error !== '' && <div style={styles.error} role="alert">{playback.error}</div>}
       <div style={styles.overviewNotices} data-recording-overview-notices>
       {!tour.sample && overview.loading && !dayLoading && <div role="status" style={styles.overviewStatus}><CircleNotch size={12} className="arkme-icon-spin" aria-hidden />{tr('正在读取全天时间轴与说话人…')}</div>}
       {!tour.sample && overview.error && <div role="alert" style={styles.error}>{tr('全天概览读取失败：{v0}', { v0: overview.error })} <button type="button" onClick={() => setDayRetryRevision(value => value + 1)}>{tr('重新读取全天概览')}</button></div>}
       {overviewSpeakerLoading && <div role="status" style={styles.overviewStatus}>{tr('正在读取说话人片段…')}</div>}
       </div></div>}
-      {tour.sample ? <RecordingTourSample tab={sampleTab} onTab={setSampleTab} /> : <div style={{ position: 'relative', display: 'flex', minHeight: 0, minWidth: 0 }}><div style={{ ...styles.analysis, flex: 1, minWidth: 0, ...(activeTab === 'transcript' ? { gridTemplateRows: `32px minmax(0,1fr)${selectionMode ? ' minmax(72px, auto)' : ''}` } : {}) }}><nav style={styles.tabs} aria-label={tr("录音内容")}><span style={{ ...styles.tabList, flex: 1, minWidth: 0, overflowX: 'auto' }}>{([['transcript', '转写'], ['summary', '总结'], ['timeline', '时间轴'], ['files', '音频文件']] as const).filter(([id]) => id !== 'files' || workbenchEnabled).map(([id, label]) => <span key={id} style={{ ...styles.tabSlot, width: id === 'files' ? 'auto' : 100, minWidth: 80 }}><button data-arkme-feedback="neutral" type="button" style={{ ...styles.tab, ...(activeTab === id ? styles.tabActive : {}) }} aria-current={activeTab === id ? 'page' : undefined} onClick={() => { setActiveTab(id); setSelectionMode(false); setEditingSpeaker(undefined); setExportNotice('') }}>{id === 'files' ? <FileAudio size={14} aria-hidden /> : <RecordingDesktopIcon name={id} size={14} />}{label}{id === 'files' && audioFileCount?.dateStamp === selectedDate.getTime() && (audioFileCount.count > 0 || audioFileCount.complete) && <span aria-label={tr(audioFileCount.complete ? '共 {v0} 个文件' : '已找到 {v0} 个文件', { v0: String(audioFileCount.count) })} title={tr(audioFileCount.complete ? '共 {v0} 个文件' : '已找到 {v0} 个文件', { v0: String(audioFileCount.count) })} style={{ marginLeft: 2, fontSize: 11, fontWeight: 400, color: colors.tertiary, fontVariantNumeric: 'tabular-nums' }}>{audioFileCount.count}{!audioFileCount.complete && '+'}</span>}{id === 'files' && audioFileCount?.loading && <CircleNotch size={12} className="arkme-icon-spin" aria-label={tr('正在查找音频文件…')} />}{activeTab === id && <span style={styles.tabIndicator} />}</button></span>)}</span>{workbenchEnabled && <RecordingProcessingVersion />}</nav><div style={{ ...styles.analysisBody, ...((located || seeked) ? { gridTemplateRows: 'auto minmax(0,1fr)' } : analysisFooter ? { gridTemplateRows: 'minmax(0,1fr) auto' } : {}) }}>{activeTab === 'transcript' && <div role="group" aria-label={tr('转写操作')}
+      {tour.sample ? <RecordingTourSample tab={sampleTab} onTab={setSampleTab} /> : (() => {
+        const showOriginBar = originDisplayMode === 'multi' && (activeTab === 'transcript' || activeTab === 'files')
+        const analysisGridRows = `${showOriginBar ? '32px auto ' : '32px '}minmax(0,1fr)${activeTab === 'transcript' && selectionMode ? ' minmax(72px, auto)' : ''}`
+        return <div style={{ position: 'relative', display: 'flex', minHeight: 0, minWidth: 0 }}><div style={{ ...styles.analysis, flex: 1, minWidth: 0, gridTemplateRows: analysisGridRows }}><nav style={styles.tabs} aria-label={tr("录音内容")}><span style={{ ...styles.tabList, flex: 1, minWidth: 0, overflowX: 'auto' }}>{([['transcript', '转写'], ['summary', '总结'], ['timeline', '时间轴'], ['files', '音频文件']] as const).filter(([id]) => id !== 'files' || workbenchEnabled).map(([id, label]) => <span key={id} style={{ ...styles.tabSlot, width: id === 'files' ? 'auto' : 100, minWidth: 80 }}><button data-arkme-feedback="neutral" type="button" style={{ ...styles.tab, ...(activeTab === id ? styles.tabActive : {}) }} aria-current={activeTab === id ? 'page' : undefined} onClick={() => { setActiveTab(id); setSelectionMode(false); setEditingSpeaker(undefined); setExportNotice('') }}>{id === 'files' ? <FileAudio size={14} aria-hidden /> : <RecordingDesktopIcon name={id} size={14} />}{label}{id === 'files' && audioFileCount?.dateStamp === selectedDate.getTime() && (audioFileCount.count > 0 || audioFileCount.complete) && <span aria-label={tr(audioFileCount.complete ? '共 {v0} 个文件' : '已找到 {v0} 个文件', { v0: String(audioFileCount.count) })} title={tr(audioFileCount.complete ? '共 {v0} 个文件' : '已找到 {v0} 个文件', { v0: String(audioFileCount.count) })} style={{ marginLeft: 2, fontSize: 11, fontWeight: 400, color: colors.tertiary, fontVariantNumeric: 'tabular-nums' }}>{audioFileCount.count}{!audioFileCount.complete && '+'}</span>}{id === 'files' && audioFileCount?.loading && <CircleNotch size={12} className="arkme-icon-spin" aria-label={tr('正在查找音频文件…')} />}{activeTab === id && <span style={styles.tabIndicator} />}</button></span>)}</span>{workbenchEnabled && <RecordingProcessingVersion />}</nav>{showOriginBar && <RecordingOriginBar
+          key={dayScope}
+          visuals={originVisuals.list}
+          selectedOriginKeys={activeOriginKeys}
+          loading={originFilterLoading}
+          onToggleOrigin={handleToggleOrigin}
+          onSoloOrigin={handleSoloOrigin}
+          onResetAll={handleResetOrigins}
+          onHoverSlot={handleHoverOriginSlot}
+        />}<div style={{ ...styles.analysisBody, ...((located || seeked) ? { gridTemplateRows: 'auto minmax(0,1fr)' } : analysisFooter ? { gridTemplateRows: 'minmax(0,1fr) auto' } : {}) }}>{activeTab === 'transcript' && <div role="group" aria-label={tr('转写操作')}
         style={(located || seeked) ? { ...styles.transcriptToolbar, position: 'relative', top: 'auto', right: 'auto', justifySelf: 'end', margin: '8px 12px 0' } : styles.transcriptToolbar}>
         {showTranscriptVersions && !!transcriptVersions.list?.versions.length && <Tooltip label={tr('历史')} side="bottom" delayMs={200}>
           <button data-arkme-feedback="neutral" type="button" aria-label={tr('查看转写历史')} aria-haspopup="dialog" aria-expanded={historyOpen}
             style={styles.actionButton} onClick={() => { playback.stop(); setHistoryScope(dayScope) }}><ClockCounterClockwise size={18} /></button>
         </Tooltip>}
         <RecordingTranscriptSearch key={selectedDate.getTime()} query={transcriptSearch}
-          pending={searchingDay && !daySearchComplete && !pages.error && !transcriptInteraction.error && !dayError}
-          incomplete={searchingDay && !daySearchComplete && !!(pages.error || transcriptInteraction.error || dayError)}
+          pending={searchingDay && !daySearchComplete && !activePages.error && !transcriptInteraction.error && !dayError}
+          incomplete={searchingDay && !daySearchComplete && !!(activePages.error || transcriptInteraction.error || dayError)}
           position={searchPosition} count={hits.length}
           onChange={value => { location.clearCandidate(); if (value.trim() !== '') seekWindow.clear(); setTranscriptSearch(value); setSelectedSearchHit(undefined) }}
           onFind={() => moveSearch(hits[0])}
@@ -2510,9 +2968,12 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       } : seeked ? event => {
         if (event.deltaY < 0 && event.currentTarget.scrollTop <= 1) void seekWindow.loadEdge('before')
         if (event.deltaY > 0 && seekEndDistance(event.currentTarget) <= 1) void seekWindow.loadEdge('after')
-      } : undefined} style={{ ...styles.pane, ...(activeTab === 'transcript' ? styles.transcriptPane : {}), ...((located || seeked) ? { overflowAnchor: 'none' } : {}) }}>{exportNotice !== '' && <div role="status" style={styles.status}>{exportNotice}</div>}{selectionMode && selectedForwardItems.some(selected => { const row = interactionRows.find(row => row.id === selected.itemId); return row && transcriptInteraction.text(row) !== row.text }) && <div role="status" style={styles.status}>分享链接使用原始转写，不包含个人更正和标记。</div>}{(activeTab === 'summary' || activeTab === 'timeline') && generationErrors[activeTab] !== undefined && <div style={styles.error} role="alert">{generationErrors[activeTab]}</div>}<div hidden={activeTab !== 'files'}><ArkmeRecordingFiles mediaPath={recordingMediaPath}
+      } : undefined} style={{ ...styles.pane, ...(showOriginBar ? { borderTop: 0, borderRadius: 0 } : {}), ...(activeTab === 'transcript' ? { ...styles.transcriptPane, ...(!(located || seeked) ? { paddingTop: 48 } : {}) } : {}), ...((located || seeked) ? { overflowAnchor: 'none' } : {}) }}>{exportNotice !== '' && <div role="status" style={styles.status}>{exportNotice}</div>}{selectionMode && selectedForwardItems.some(selected => { const row = interactionRows.find(row => row.id === selected.itemId); return row && transcriptInteraction.text(row) !== row.text }) && <div role="status" style={styles.status}>分享链接使用原始转写，不包含个人更正和标记。</div>}{(activeTab === 'summary' || activeTab === 'timeline') && activeOriginKeys !== null && <div role="status" style={{ marginBottom: 10, fontSize: 12, color: colors.tertiary }}>{tr('当前内容基于当天全部录音生成')}</div>}{(activeTab === 'summary' || activeTab === 'timeline') && generationErrors[activeTab] !== undefined && <div style={styles.error} role="alert">{generationErrors[activeTab]}</div>}<div hidden={activeTab !== 'files'}><ArkmeRecordingFiles mediaPath={recordingMediaPath}
         accountKey={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : undefined}
         dateStamp={selectedDate.getTime()} dayWindow={dayWindow} active={active && activeTab === 'files'} refreshRevision={recordingRefreshRevision}
+        selectedOriginKeys={activeOriginKeys}
+        originVisualsByKey={originVisuals.byKey}
+        onResetOriginFilter={handleResetOrigins}
         onCountChange={setAudioFileCount}
         onChanged={() => { playback.stop(); setComparison(undefined); setFileRefreshRevision(value => value + 1) }} /></div>{activeTab === 'files' ? null
         : activeTab === 'transcript' && locating ? <div role="status" style={styles.status}>{tr('正在定位原句…')}</div>
@@ -2538,7 +2999,8 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
           }}
           onForward={() => setForwardOpen(true)}
           onExit={() => { setSelectionMode(false); setForwardAttempt(createRecordingForwardAttempt([])) }}
-        />}</div><RecordingEntityPanel key={entities.scope} open={entities.open} {...(currentEntityReveal ? { reveal: currentEntityReveal } : {})} data={entities.data} loading={entities.loading} error={entities.error} paused={entities.paused} starting={entities.starting} startError={entities.startError} onStart={() => { void entities.start() }} compact={entityDrawer} onClose={() => entities.setOpen(false)} onRefresh={entities.refresh} onLocate={locateEntity} /></div>}
+        />}</div><RecordingEntityPanel key={entities.scope} open={entities.open} {...(currentEntityReveal ? { reveal: currentEntityReveal } : {})} data={entities.data} loading={entities.loading} error={entities.error} paused={entities.paused} starting={entities.starting} startError={entities.startError} onStart={() => { void entities.start() }} compact={entityDrawer} onClose={() => entities.setOpen(false)} onRefresh={entities.refresh} onLocate={locateEntity} /></div>
+      })()}
       </>}
     </section>
     {transcriptActive && workbenchEnabled && !tour.sample && speechScope === entities.scope && <RecordingSpeechStatistics
@@ -2546,12 +3008,22 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       refreshRevision={`${recordingRefreshRevision}:${fileRefreshRevision}:${speechRevision}`} onClose={() => setSpeechScope('')} onSource={openSpeechSource} />}
     {historyOpen && transcriptVersions.list && <RecordingTranscriptHistoryDialog key={dayScope} dateStamp={selectedDate.getTime()} window={dayWindow}
       versions={transcriptVersions.list} timeZone={timeZone} onClose={() => setHistoryScope('')}
-      renderItem={item => <ArkmeRecordingTranscriptRow key={item.itemId} item={item} readOnly selected={false} />} />}
+      renderItem={(item, historyVisuals) => {
+        const activeVisuals = historyVisuals && historyVisuals.list.length > 0 ? historyVisuals : originVisuals
+        const visual = item.originKey ? activeVisuals.byKey.get(item.originKey) : undefined
+        return <ArkmeRecordingTranscriptRow key={item.itemId} item={item} readOnly selected={false}
+          originSlot={visual?.slot}
+          originBadge={activeVisuals.list.length > 1 && visual ? <TranscriptOriginBadge
+            visual={visual}
+            readOnly
+            {...(item.originFileName ? { fileName: item.originFileName } : {})}
+          /> : undefined} />
+      }} />}
     {workbenchEnabled && comparison !== undefined && <RecordingTranscriptComparison key={`${String(selectedDate.getTime())}:${String(auth.auth?.userId)}`} dateStamp={selectedDate.getTime()} mediaPath={recordingMediaPath} prepared={comparison} onClose={() => { setComparison(undefined) }} />}
     {workbenchEnabled && forwardOpen && <RecordingTranscriptForward attempt={forwardAttempt} onClose={() => { setForwardOpen(false) }} onComplete={message => { setForwardOpen(false); setSelectionMode(false); setExportNotice(message) }} />}
     {workbenchEnabled && editingSpeaker !== undefined && <ArkmeRecordingSpeakerEditor
       item={editingSpeaker.item}
-      items={visibleTranscriptItems}
+      items={speakerEditorItems}
       loadReviewItems={loadSpeakerReviewItems}
       onPlay={(item, range) => { void playback.playItem(item, item.startAtMillis + (range?.startOffsetMillis ?? 0), range ? item.startAtMillis + range.endOffsetMillis : undefined) }}
       anchor={editingSpeaker.anchor}
@@ -2561,6 +3033,15 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       onClose={() => { setEditingSpeaker(undefined) }}
     />}
     {workbenchEnabled && timelineDetailEvent !== undefined && <RecordingTimelineDetailDialog event={timelineDetailEvent} onClose={() => { setTimelineDetailEvent(undefined) }} />}
+    <TranscriptOriginPopover
+      target={originPopover}
+      isSolo={originPopover !== undefined && activeOriginKeys !== null && activeOriginKeys.length === 1 && activeOriginKeys[0] === originPopover.visual.origin.originKey}
+      onClose={() => { setOriginPopover(undefined) }}
+      onSolo={handleSoloOrigin}
+      onToggleVisibility={handleToggleOrigin}
+      onResetAll={handleResetOrigins}
+      {...(workbenchEnabled ? { onOpenFiles: () => { setActiveTab('files') } } : {})}
+    />
     {modelDialogKind !== undefined && modelConfig.state === 'ready' && <RecordingModelDialog
       key={modelDialogKind}
       kind={modelDialogKind}

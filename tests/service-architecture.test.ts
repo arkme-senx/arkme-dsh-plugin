@@ -31,6 +31,8 @@ const expectedPublicMethods = [
   'executeModelHubMedia', 'queryModelHubMediaJobs', 'cancelModelHubMediaJob',
   'recordingVoiceTriggers', // Included by the latest dev voice-trigger feature.
   'registerRecordingImportStrategies', // Internal native-upload strategy handoff; no SDK method.
+  'registerRecordingImportSourceTags', // Internal native-upload source-tag handoff; no SDK method.
+  'desktopRecordingDevice', // Local desktop capture identity read for recording provenance.
   'dataExport', 'dataExportRangePreview', 'dataExportSaved',
   'attachExportDirectoryPicker', 'dataExportDirectoryPick', 'dataExportDirectoryOpen',
   'composerResources', 'prepareComposerDocument', 'recordRevisionSnapshot', 'searchConversationLocations',

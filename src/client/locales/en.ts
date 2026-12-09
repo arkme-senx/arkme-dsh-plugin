@@ -2867,4 +2867,76 @@ AI 额度读取失败，请点击刷新重试|Failed to load AI quota. Click Ref
 请结合我 {v0} {v1} 的这条经历「{v2}」帮我继续拆解或跟进：|Based on my {v0} {v1} event "{v2}", please help me break down or follow up:
 一键综合录音、通话、快记、对话与跨端操作足迹，生成当天的日总结和时间轴。|Generate a unified daily summary and timeline from recordings, calls, notes, chats, and cross-app activity in one click.
 每条内容都可以打开原始出处，也可以直接追问 Arko 或转为安排。|Every item links back to its original source, and can be sent to Arko or turned into an arrangement.
+充电盒 Wi-Fi 自动同步|Case Wi-Fi auto-sync
+PC 端手动导入|PC manual import
+PC 端麦克风直录|PC direct mic recording
+手机端麦克风直录|Mobile direct mic recording
+手机端手动导入|Mobile manual import
+历史同步通道|Legacy sync channel
+硬件身份已校验|Verified hardware
+客户端上报来源|Client-reported source
+历史记录推断|Inferred from legacy record
+录音来源|Recording source
+来源：{v0} · {v1}|Source: {v0} · {v1}
+备注：{v0}|Note: {v0}
+文件：{v0}|File: {v0}
+包含文件：{v0}{v1}|Includes files: {v0}{v1}
+ 等共 {v0} 个| and {v0} total
+当天录音段数：{v0} 段|{v0} segments today
+硬件|Hardware
+电脑|Computer
+手机|Phone
+PC导入|PC Import
+手机导入|Mobile Import
+手动上传|Manual Upload
+PC 手动上传|PC Manual Upload
+手机手动导入|Mobile Manual Import
+历史|Legacy
+吊坠|Pendant
+吊坠 {v0}|Pendant {v0}
+录音吊坠|Audio Pendant
+吊坠 · {v0}|Pendant · {v0}
+录音硬件|Recording Hardware
+电脑麦克风|Computer Mic
+手机麦克风|Phone Mic
+客户端录音|Client Recording
+当天录音来源：{v0}，点击查看音频文件|Recording source: {v0}. Click to view audio files
+录音来源：{v0}|Recording source: {v0}
+录音来源操作|Recording source actions
+显示全部来源|Show all sources
+仅看此来源|Only this source
+隐藏此来源|Hide this source
+查看音频文件|View audio files
+录音设备来源图例与筛选|Recording source legend and filter
+点击显示或隐藏此来源|Click to show or hide this source
+取消仅看 {v0}|Show all instead of only {v0}
+仅看 {v0}|Only {v0}
+恢复显示全部来源|Restore all sources
+仅看|Only
+还有 {v0} 个录音来源|{v0} more recording sources
+更多录音来源|More recording sources
+已隐藏 {v0} 个来源|{v0} hidden
+按设备来源筛选失败，请稍后重试|Failed to filter by source. Please try again.
+按设备来源筛选失败：{v0}|Failed to filter by source: {v0}
+所选设备来源暂无转写|No transcripts for the selected sources
+另有 {v0} 条匹配在已隐藏的来源中|{v0} more matches in hidden sources
+显示全部|Show all
+切换至 {v0}|Switched to {v0}
+已按设备来源筛选，隐藏了 {v0} 个文件|Filtered by source ({v0} files hidden)
+当前内容基于当天全部录音生成|Generated from all recordings of this day
+来源备注（可选）|Source note (optional)
+已绑定来源备注：{v0}|Source note: {v0}
+筛选中…|Filtering…
+已自动恢复全部设备来源以定位原文|Restored all recording sources to locate transcript
+如：Zoom 会议、飞书录音、外部录音笔（可留空）|e.g. Zoom meeting, Feishu audio, external recorder (optional)
+最多 {v0} 个字符，不能包含控制字符|At most {v0} characters; control characters are not allowed
+按设备来源筛选失败，请重试或恢复全部来源后再导出|Failed to filter by source. Retry or restore all sources before exporting.
+正在筛选设备来源，请稍后重试|Filtering by source. Please try again in a moment.
+（已隐藏）| (hidden)
+（当前已隐藏）| (currently hidden)
+刷新来源筛选结果失败：{v0}|Failed to refresh filtered results: {v0}
+已加载部分中另有 {v0} 条匹配在已隐藏的来源中|{v0} more matches in hidden sources (loaded pages)
+其他已隐藏来源中可能包含更多匹配|More matches may exist in hidden sources
+清除来源备注|Clear source note
+来源备注格式无效，请修改后再导入|Invalid source note format; please edit before importing
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

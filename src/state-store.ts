@@ -27,6 +27,7 @@ import {
   type RecordingImportPhase,
 } from './recording-import-contract.js'
 import { recordingImportFileNameKey } from './recording-import-shared.js'
+import { sanitizeRecordingSourceTagInput } from './recording-origin-shared.js'
 import { securePrivateDirectory, securePrivateFile } from './private-filesystem.js'
 import { ArkmeRecordReeditDraftConflict, parseArkmeRecordReeditMentions, parseArkmeRecordReeditAttachments, parseArkmeRecordReeditCapture } from './record-reedit-contract.js'
 import type { ArkmeRecordReeditSubmission } from './record-reedit-contract.js'
@@ -46,6 +47,7 @@ interface PersistedState {
   recordingToolBatches?: unknown
   recordingImportTasksByAccount?: Record<string, Record<string, import("./recording-import-task-outbox.js").ImportTask>> | undefined
   recordingImportStrategiesByAccount?: unknown
+  recordingImportSourceTagsByAccount?: unknown
 arkoTurnsByUser?: unknown
   dayReviewPending?: unknown
  offlineContextJournal?: unknown
@@ -141,6 +143,8 @@ function normalizedRecordingImportJob(value: unknown): RecordingImportJob | unde
     startAtMillis: source.startAtMillis as number,
     belongUserId: source.belongUserId as number,
     recordingKind,
+    ...(recordingKind === 3 && isValidPersistedSourceTag(source.sourceTag) ? { sourceTag: source.sourceTag.trim() } : {}),
+    ...(source.remoteClient === true ? { remoteClient: true } : {}),
     ...(source.strategy === undefined ? {} : { strategy: source.strategy as RecordingStrategy }),
     sourceHandle: source.sourceHandle as string,
     uploadedBytes: source.uploadedBytes as number,
@@ -264,6 +268,81 @@ function sameRecordReeditCandidate(left: Omit<ArkmeRecordReeditDraft, 'draftRevi
     && left.textContent === right.textContent
     && JSON.stringify(left.mentions) === JSON.stringify(right.mentions)
     && JSON.stringify(left.attachments) === JSON.stringify(right.attachments)
+}
+
+const RECORDING_IMPORT_SOURCE_TAG_LIMIT_PER_ACCOUNT = 256
+
+function isValidPersistedSourceTag(tag: unknown): tag is string {
+  if (typeof tag !== 'string') return false
+  const parsed = sanitizeRecordingSourceTagInput(tag)
+  return parsed.valid && parsed.value !== undefined && parsed.value === tag
+}
+
+function boundRecordingImportSourceTags(
+  entries: Record<string, string>,
+  protectedIds: ReadonlySet<string> = new Set(),
+): Record<string, string> {
+  const keys = Object.keys(entries)
+  if (keys.length <= RECORDING_IMPORT_SOURCE_TAG_LIMIT_PER_ACCOUNT) return entries
+  // UUIDv7 task IDs sort chronologically; evict oldest unprotected entries first.
+  const unprotected = keys.filter(id => !protectedIds.has(id)).sort()
+  const excess = keys.length - RECORDING_IMPORT_SOURCE_TAG_LIMIT_PER_ACCOUNT
+  const drop = new Set(unprotected.slice(0, excess))
+  const next: Record<string, string> = {}
+  for (const key of keys) if (!drop.has(key)) next[key] = entries[key]!
+  return next
+}
+
+function protectedRecordingImportSourceTagIds(
+  jobsByUser: Record<string, Record<string, RecordingImportJob>> | undefined,
+  tasksByAccount: unknown,
+  scope: string,
+  extra?: ReadonlySet<string>,
+): Set<string> {
+  const protectedIds = new Set<string>(extra)
+  const userIdKey = scope.split(':')[1]
+  const userJobs = userIdKey ? jobsByUser?.[userIdKey] : undefined
+  if (userJobs && typeof userJobs === 'object' && !Array.isArray(userJobs)) {
+    for (const job of Object.values(userJobs)) {
+      if (job?.clientTaskId && job.phase !== 'accepted' && job.phase !== 'cancelled') {
+        protectedIds.add(job.clientTaskId)
+      }
+    }
+  }
+  if (tasksByAccount && typeof tasksByAccount === 'object' && !Array.isArray(tasksByAccount)) {
+    const scopeTasks = (tasksByAccount as Record<string, unknown>)[scope]
+    if (scopeTasks && typeof scopeTasks === 'object' && !Array.isArray(scopeTasks)) {
+      for (const [taskId, task] of Object.entries(scopeTasks as Record<string, unknown>)) {
+        const entry = task && typeof task === 'object' && !Array.isArray(task)
+          ? task as { phase?: unknown; accepted?: unknown }
+          : undefined
+        if (entry?.phase !== 'cancelled' && entry?.accepted !== true) protectedIds.add(taskId)
+      }
+    }
+  }
+  return protectedIds
+}
+
+function pruneRecordingImportSourceTagsRoot(
+  raw: unknown,
+  jobsByUser?: Record<string, Record<string, RecordingImportJob>>,
+  tasksByAccount?: unknown,
+): unknown {
+  if (raw === undefined) return undefined
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const nextAccounts: Record<string, Record<string, string>> = {}
+  for (const [scope, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return raw
+    const cleaned: Record<string, string> = {}
+    for (const [taskId, tag] of Object.entries(value as Record<string, unknown>)) {
+      if (!isValidPersistedSourceTag(tag)) return raw
+      if (validRecordingImportTaskId(taskId)) cleaned[taskId] = tag
+    }
+    const protectedIds = protectedRecordingImportSourceTagIds(jobsByUser, tasksByAccount, scope)
+    const bounded = boundRecordingImportSourceTags(cleaned, protectedIds)
+    if (Object.keys(bounded).length > 0) nextAccounts[scope] = bounded
+  }
+  return Object.keys(nextAccounts).length > 0 ? nextAccounts : undefined
 }
 
 function sameRecordReeditDraft(left: ArkmeRecordReeditDraft, right: ArkmeRecordReeditDraft): boolean {
@@ -411,6 +490,11 @@ function parseState(raw: string): PersistedState {
     recordingImportJobsByUser,
     recordingToolBatches: source.recordingToolBatches,
     recordingImportStrategiesByAccount: source.recordingImportStrategiesByAccount,
+    recordingImportSourceTagsByAccount: pruneRecordingImportSourceTagsRoot(
+      source.recordingImportSourceTagsByAccount,
+      recordingImportJobsByUser,
+      source.recordingImportTasksByAccount,
+    ),
     recordingImportTasksByAccount: source.recordingImportTasksByAccount as PersistedState['recordingImportTasksByAccount'],
     dayReviewPending: source.dayReviewPending ?? {},
     teamMemberAdditions: source.teamMemberAdditions,
@@ -926,6 +1010,99 @@ export class ArkmeStateStore {
     if (!tasks.some(task => task.strategy !== undefined)) return await this.read(access)
     let result: Record<string, RecordingStrategy> = {}
     await this.update(state => { result = access(state) }, signal)
+    return result
+  }
+
+  /** Freeze or prune native UI source tags without extending v1 desktop upload headers. */
+  async recordingImportSourceTags(scope: string, tasks: Array<{ taskId: string; sourceTag?: string | null }>, signal?: AbortSignal): Promise<Record<string, string>> {
+    if (!/^(prod|test):[1-9][0-9]*$/.test(scope) || tasks.length > 10_000
+      || new Set(tasks.map(task => task.taskId)).size !== tasks.length
+      || tasks.some(task => !validRecordingImportTaskId(task.taskId)
+        || (task.sourceTag !== undefined && task.sourceTag !== null && !isValidPersistedSourceTag(task.sourceTag)))) {
+      throw new RecordingImportContractError('recording-source-tag-invalid', '录音导入任务或来源备注无效')
+    }
+    const isWrite = tasks.some(task => task.sourceTag !== undefined)
+    const inspect = (state: PersistedState): { result: Record<string, string>; mutates: boolean; nextRoot: Record<string, Record<string, string>> | undefined } => {
+      const root = state.recordingImportSourceTagsByAccount === undefined ? {} : state.recordingImportSourceTagsByAccount
+      if (!root || typeof root !== 'object' || Array.isArray(root)) throw new Error('录音来源备注记录损坏，已保留恢复信息')
+      const accounts = root as Record<string, unknown>
+      const stored = accounts[scope] === undefined ? {} : accounts[scope]
+      if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw new Error('录音来源备注记录损坏，已保留恢复信息')
+      const entries: Record<string, string> = {}
+      let mutates = false
+      for (const [taskId, tag] of Object.entries(stored)) {
+        if (!isValidPersistedSourceTag(tag)) throw new Error('录音来源备注记录损坏，已保留恢复信息')
+        if (validRecordingImportTaskId(taskId)) entries[taskId] = tag
+        else mutates = true
+      }
+      const protectedIds = new Set<string>()
+      for (const task of tasks) {
+        if (task.sourceTag === null) {
+          if (entries[task.taskId] !== undefined) {
+            delete entries[task.taskId]
+            mutates = true
+          }
+        } else if (task.sourceTag !== undefined) {
+          if (entries[task.taskId] !== undefined && entries[task.taskId] !== task.sourceTag) {
+            throw new RecordingImportContractError('recording-import-task-conflict', '此导入任务的来源备注已固定，请保留原备注重试')
+          }
+          if (entries[task.taskId] !== task.sourceTag) {
+            entries[task.taskId] = task.sourceTag
+            mutates = true
+          }
+          protectedIds.add(task.taskId)
+        }
+      }
+      const result = Object.fromEntries(tasks.flatMap(task => entries[task.taskId] === undefined ? [] : [[task.taskId, entries[task.taskId]!]]))
+      if (!isWrite || !mutates) {
+        return { result, mutates: false, nextRoot: undefined }
+      }
+      const currentProtected = protectedRecordingImportSourceTagIds(
+        state.recordingImportJobsByUser,
+        state.recordingImportTasksByAccount,
+        scope,
+        protectedIds,
+      )
+      const trimmedEntries = boundRecordingImportSourceTags(entries, currentProtected)
+      const nextAccounts: Record<string, Record<string, string>> = {}
+      for (const [acctKey, acctVal] of Object.entries(accounts)) {
+        if (acctKey === scope) continue
+        if (acctVal && typeof acctVal === 'object' && !Array.isArray(acctVal)) {
+          const pruned: Record<string, string> = {}
+          for (const [tid, tag] of Object.entries(acctVal as Record<string, unknown>)) {
+            if (isValidPersistedSourceTag(tag) && validRecordingImportTaskId(tid)) pruned[tid] = tag
+          }
+          const otherProtected = protectedRecordingImportSourceTagIds(
+            state.recordingImportJobsByUser,
+            state.recordingImportTasksByAccount,
+            acctKey,
+          )
+          const bounded = boundRecordingImportSourceTags(pruned, otherProtected)
+          if (Object.keys(bounded).length > 0) nextAccounts[acctKey] = bounded
+        }
+      }
+      if (Object.keys(trimmedEntries).length > 0) nextAccounts[scope] = trimmedEntries
+      return {
+        result,
+        mutates: true,
+        nextRoot: Object.keys(nextAccounts).length > 0 ? nextAccounts : undefined,
+      }
+    }
+    if (!isWrite) return await this.read(state => inspect(state).result)
+    // Perform check + conditional write in a single `this.serial` turn: zero TOCTOU and zero
+    // disk writes on no-op cancellations (untagged tasks) or idempotent re-registrations.
+    let result: Record<string, string> = {}
+    await this.serial(async () => {
+      signal?.throwIfAborted()
+      const current = await this.load()
+      signal?.throwIfAborted()
+      const applied = inspect(current)
+      result = applied.result
+      if (!applied.mutates) return
+      const next = structuredClone(current)
+      next.recordingImportSourceTagsByAccount = applied.nextRoot
+      await this.write(next, signal)
+    })
     return result
   }
 
