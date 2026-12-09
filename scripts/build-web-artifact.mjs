@@ -104,7 +104,22 @@ function splitUstarPath(rawName) {
   throw new Error(`archive path cannot be encoded in ustar header: ${rawName}`)
 }
 
-function ustarHeader({ name, mode, size, typeflag }) {
+const DETERMINISTIC_MTIME_BASE_SECONDS = 1_577_836_800 // 2020-01-01T00:00:00Z
+// Span up to 2038-01-19 (signed 32-bit Unix timestamp safe across all OS/FS, ~5.7e8 distinct values).
+const DETERMINISTIC_MTIME_SPAN_SECONDS = 569_646_847
+
+/**
+ * Derive a deterministic tar mtime from file content so identical sources remain bit-reproducible
+ * while same-size content changes (e.g. swapped chunk hashes in lib/standalone-shell.js) almost
+ * certainly get a different mtime and avoid being skipped by `rsync -a` without `--checksum`.
+ * (Defense-in-depth alongside passing `--checksum` in downstream rsync pipelines.)
+ */
+function deterministicContentMtime(fileBytes) {
+  const digest = createHash('sha256').update(fileBytes).digest()
+  return DETERMINISTIC_MTIME_BASE_SECONDS + (digest.readUInt32BE(0) % DETERMINISTIC_MTIME_SPAN_SECONDS)
+}
+
+function ustarHeader({ name, mode, size, typeflag, mtime = DETERMINISTIC_MTIME_BASE_SECONDS }) {
   const header = Buffer.alloc(512, 0)
   const split = splitUstarPath(name)
   writeTarString(header, 0, 100, split.name)
@@ -112,7 +127,7 @@ function ustarHeader({ name, mode, size, typeflag }) {
   writeTarOctal(header, 108, 8, 0)
   writeTarOctal(header, 116, 8, 0)
   writeTarOctal(header, 124, 12, size)
-  writeTarOctal(header, 136, 12, 0)
+  writeTarOctal(header, 136, 12, mtime)
   header.fill(0x20, 148, 156)
   header[156] = typeflag.charCodeAt(0)
   writeTarString(header, 257, 6, 'ustar\0')
@@ -179,11 +194,17 @@ async function writeDeterministicTar(entries, tarPath) {
         await handle.write(ustarHeader({ name: entry.relativePath, mode: entry.mode, size: 0, typeflag: '5' }))
         continue
       }
-      await handle.write(ustarHeader({ name: entry.relativePath, mode: entry.mode, size: entry.size, typeflag: '0' }))
       const fileBytes = await readFile(entry.absolutePath)
       if (fileBytes.length !== entry.size) {
         throw new Error(`archive entry size changed while packing: ${entry.relativePath}`)
       }
+      await handle.write(ustarHeader({
+        name: entry.relativePath,
+        mode: entry.mode,
+        size: entry.size,
+        typeflag: '0',
+        mtime: deterministicContentMtime(fileBytes),
+      }))
       if (fileBytes.length > 0) await handle.write(fileBytes)
       const remainder = fileBytes.length % 512
       if (remainder !== 0) await handle.write(Buffer.alloc(512 - remainder, 0))
