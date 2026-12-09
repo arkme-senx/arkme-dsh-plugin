@@ -973,7 +973,7 @@ export class ArkmeUiController {
     return true
   }
 
-  activateNotificationSource(source: ArkmeSourceItem): void {
+  activateNotificationSource(source: ArkmeSourceItem, options?: { focusComposer?: boolean }): void {
     this.leaveContacts()
     this.rememberSelfSource(source)
     this.lastConversationDestination = { kind: 'source', source }
@@ -998,6 +998,7 @@ export class ArkmeUiController {
       selectedSource: source,
       ...(this.directoryForSource(source)?{teamDirectory:this.directoryForSource(source)!}:{}),
       notificationActivationRevision: ++this.notificationActivationRevision,
+      ...(options?.focusComposer ? { composerFocusRevision: (this.state.composerFocusRevision ?? 0) + 1 } : {}),
     })
   }
 
