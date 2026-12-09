@@ -3110,7 +3110,9 @@ recordingAnalysisV1: true,
     peerUserId: number,
     options: { presentationDisplayName?: string; signal?: AbortSignal } = {},
   ): Promise<ArkmeOpenPrivateChatResult> {
-    return await this.chat.openPrivateChatFromUser(peerUserId, options)
+    const result = await this.chat.openPrivateChatFromUser(peerUserId, options)
+    void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined)
+    return result
   }
 
   async openPrivateChatFromContact(

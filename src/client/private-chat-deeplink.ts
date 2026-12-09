@@ -55,11 +55,11 @@ export interface BindPrivateChatDeepLinksOptions {
 		getSnapshot(): ArkmeUiState
 		subscribe(listener: () => void): () => void
 		focusSendToSelf(focusComposer?: boolean): void
-		selectSource(source: ArkmeSourceItem, focusComposer?: boolean): void
+		activateNotificationSource(source: ArkmeSourceItem, options?: { focusComposer?: boolean }): void
 		chatChanged(): void
 	}
 	chatDirectory: {
-		upsert(source: ArkmeSourceItem): void
+		upsert(source: ArkmeSourceItem, sourceKey?: string, options?: { restoreRemoved?: boolean }): void
 	}
 	openPrivateChat(peerUserId: number, signal: AbortSignal): Promise<ArkmeOpenPrivateChatResult>
 	onError?: (error: unknown, intent: ArkmePrivateChatDeepLinkIntent) => void
@@ -137,8 +137,8 @@ export function bindPrivateChatDeepLinks(options: BindPrivateChatDeepLinksOption
 				inFlight = undefined
 				failedAttempt = undefined
 				clearHashIfMatching(options.location, options.history, currentHash)
-				options.chatDirectory.upsert(result.source)
-				options.ui.selectSource(result.source, true)
+				options.chatDirectory.upsert(result.source, undefined, { restoreRemoved: true })
+				options.ui.activateNotificationSource(result.source, { focusComposer: true })
 				options.ui.chatChanged()
 			})
 			.catch(error => {

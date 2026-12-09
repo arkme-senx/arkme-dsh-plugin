@@ -54,7 +54,7 @@ export interface ArkmeChatDirectorySourceUpdate {
 }
 
 type ArkmeChatDirectoryMutation =
-  | { type: 'upsert'; source: ArkmeSourceItem; sourceKey?: string }
+  | { type: 'upsert'; source: ArkmeSourceItem; sourceKey?: string; restoreRemoved?: boolean }
   | { type: 'read-ack'; sourceRef: string; sourceKey?: string; effectiveReadSequence: number; unreadCount: number; latestSequence?: number }
 
 interface ArkmeChatReadTarget {
@@ -580,6 +580,7 @@ export class ArkmeChatDirectoryStore {
     unreadCount: number; hasUnreadMention: boolean | undefined; latestSequence: number | undefined; readSequence: number | undefined
   }>()
   private readonly sourceKeysByRef = new Map<string, string>()
+  private readonly restoredSourceRevisions = new Map<string, number>()
 
   constructor(options: ArkmeChatDirectoryStoreOptions = {}) {
     this.prepareLoad = options.prepareLoad
@@ -639,6 +640,7 @@ export class ArkmeChatDirectoryStore {
     this.optimisticReadWatermarks.clear()
     this.optimisticUnreadBackups.clear()
     this.sourceKeysByRef.clear()
+    this.restoredSourceRevisions.clear()
     if (this.snapshot.sources.length > 0 || this.snapshot.baselineReady || this.snapshot.isRefreshing || this.snapshot.rootReadError !== undefined || hadLocalMetadata) this.commit([])
   }
 
@@ -750,16 +752,56 @@ export class ArkmeChatDirectoryStore {
         visibilityChanged = visibility.delete(`source:${previous.sourceRef}`) || visibilityChanged
       }
     }
+    const protectedIds = new Set<string>()
+    const restoredPendingRefs = new Set<string>()
+    for (const [id, minRev] of this.restoredSourceRevisions) {
+      if (projection.revision > minRev) this.restoredSourceRevisions.delete(id)
+      else protectedIds.add(id)
+    }
+    const identityByRef = new Map<string, string>(this.sourceKeysByRef)
+    for (const source of this.snapshot.sources) identityByRef.set(source.sourceRef, arkmeSourceIdentityKey(source))
+    for (const incoming of page.items) identityByRef.set(incoming.sourceRef, arkmeSourceIdentityKey(incoming))
+    for (const mutation of this.pendingMutations) {
+      if (mutation.type === 'upsert') {
+        const id = arkmeSourceIdentityKey(mutation.source)
+        identityByRef.set(mutation.source.sourceRef, id)
+        if (mutation.restoreRemoved === true) {
+          protectedIds.add(id)
+          restoredPendingRefs.add(mutation.source.sourceRef)
+        }
+      }
+    }
     for (const item of projection.visibility) {
       const key = `${item.entryKind}:${item.entryRef}`
+      if (item.entryKind === 'source') {
+        const id = identityByRef.get(item.entryRef) ?? item.entryRef
+        if (protectedIds.has(id) && item.hidden) {
+          if (visibility.get(key)?.hidden !== false) visibilityChanged = true
+          visibility.set(key, { entryKind: 'source', entryRef: item.entryRef, hidden: false })
+          continue
+        }
+      }
       if (visibility.get(key)?.hidden !== item.hidden) visibilityChanged = true
       visibility.set(key, item)
+    }
+    for (const ref of restoredPendingRefs) {
+      const key = `source:${ref}`
+      if (visibility.get(key)?.hidden !== false) visibilityChanged = true
+      visibility.set(key, { entryKind: 'source', entryRef: ref, hidden: false })
     }
     const previousProjection = this.projection
     const inheritedBots = previousProjection?.bots ?? this.localBots
     const mergedBots = mergeBotDirectorySnapshots(inheritedBots, projection.bots, projection.removedBotRefs)
-    this.projection = { ...projection, bots: mergedBots, visibility: !visibilityChanged && previousProjection !== undefined
-      ? previousProjection.visibility : [...visibility.values()] }
+    const filteredRemovedSourceKeys = projection.removedSourceKeys && protectedIds.size > 0
+      ? projection.removedSourceKeys.filter(key => !protectedIds.has(key))
+      : projection.removedSourceKeys
+    this.projection = {
+      ...projection,
+      ...(filteredRemovedSourceKeys === undefined ? {} : { removedSourceKeys: filteredRemovedSourceKeys }),
+      bots: mergedBots,
+      visibility: !visibilityChanged && previousProjection !== undefined
+        ? previousProjection.visibility : [...visibility.values()],
+    }
     for (const field of ['botPinnedKeys', 'arkoProfile', 'arkoPreview', 'sendToSelf'] as const) {
       if (previousProjection?.[field] !== undefined && JSON.stringify(previousProjection[field]) === JSON.stringify(projection[field])) Object.assign(this.projection, { [field]: previousProjection[field] })
     }
@@ -768,8 +810,8 @@ export class ArkmeChatDirectoryStore {
     this.localBots = []
     this.localVisibility = []
     const mutations = page.items.map(source => ({ type: 'upsert' as const, source, ...(source.sourceKey === undefined ? {} : { sourceKey: source.sourceKey }) }))
-    const removed = new Set(projection.removedSourceKeys ?? [])
-    const sources = applyDirectoryMutations(this.snapshot.sources.filter(source => !removed.has(arkmeSourceIdentityKey(source))), [...mutations, ...this.pendingMutations.filter(mutation => mutation.type !== 'upsert' || !removed.has(arkmeSourceIdentityKey(mutation.source)))], this.combinedReadWatermarks(), { sourceKeysByRef: this.sourceKeysByRef })
+    const removed = new Set(filteredRemovedSourceKeys ?? [])
+    const sources = applyDirectoryMutations(this.snapshot.sources.filter(source => !removed.has(arkmeSourceIdentityKey(source))), [...mutations, ...this.pendingMutations.filter(mutation => mutation.type !== 'upsert' || mutation.restoreRemoved === true || !removed.has(arkmeSourceIdentityKey(mutation.source)))], this.combinedReadWatermarks(), { sourceKeysByRef: this.sourceKeysByRef })
     const sourceIndexes = new Map<string, number>()
     if (page.items.length > 0) sources.forEach((source, index) => {
       const key = arkmeSourceIdentityKey(source)
@@ -916,18 +958,54 @@ export class ArkmeChatDirectoryStore {
     for (const listener of this.listeners) listener()
   }
 
-  upsert(source: ArkmeSourceItem, sourceKey?: string): void {
-    this.upsertMany([{ source, ...(sourceKey === undefined ? {} : { sourceKey }) }])
+  upsert(source: ArkmeSourceItem, sourceKey?: string, options?: { restoreRemoved?: boolean }): void {
+    this.upsertMany([{ source, ...(sourceKey === undefined ? {} : { sourceKey }) }], options)
   }
 
-  upsertMany(updates: Array<ArkmeSourceItem | ArkmeChatDirectorySourceUpdate>): void {
-    const removed = new Set(this.projection?.removedSourceKeys ?? [])
+  upsertMany(
+    updates: Array<ArkmeSourceItem | ArkmeChatDirectorySourceUpdate>,
+    options?: { restoreRemoved?: boolean },
+  ): void {
+    const restoreRemoved = options?.restoreRemoved === true
+    if (restoreRemoved && updates.length > 0) {
+      const baselineRevision = this.projection?.revision ?? 0
+      const restoredIds = new Set<string>()
+      for (const update of updates) {
+        const normalized = sourceUpdate(update)
+        const id = arkmeSourceIdentityKey(normalized.source)
+        restoredIds.add(id)
+        this.restoredSourceRevisions.set(id, baselineRevision)
+      }
+      if (this.projection?.removedSourceKeys?.length) {
+        const nextRemoved = this.projection.removedSourceKeys.filter(key => !restoredIds.has(key))
+        if (nextRemoved.length !== this.projection.removedSourceKeys.length) {
+          this.projection = { ...this.projection, removedSourceKeys: nextRemoved }
+        }
+      }
+      const currentVisibility = this.projection?.visibility ?? this.localVisibility
+      const visibility = new Map(currentVisibility.map(item => [`${item.entryKind}:${item.entryRef}`, item]))
+      let visibilityChanged = false
+      for (const update of updates) {
+        const entryRef = sourceUpdate(update).source.sourceRef
+        const key = `source:${entryRef}`
+        if (visibility.get(key)?.hidden === true) {
+          visibility.set(key, { entryKind: 'source', entryRef, hidden: false })
+          visibilityChanged = true
+        }
+      }
+      if (visibilityChanged) {
+        if (this.projection === undefined) this.localVisibility = [...visibility.values()]
+        else this.projection = { ...this.projection, visibility: [...visibility.values()] }
+      }
+    }
+    const removed = restoreRemoved ? new Set<string>() : new Set(this.projection?.removedSourceKeys ?? [])
     const mutations = updates.filter(update => !removed.has(arkmeSourceIdentityKey(sourceUpdate(update).source))).map(update => {
       const normalized = sourceUpdate(update)
       return {
         type: 'upsert' as const,
         source: normalized.source,
         ...(normalized.sourceKey === undefined ? {} : { sourceKey: normalized.sourceKey }),
+        ...(restoreRemoved ? { restoreRemoved: true } : {}),
       }
     })
     if (!this.baselineReady) {
@@ -999,6 +1077,11 @@ export class ArkmeChatDirectoryStore {
   }
 
   confirmVisibility(entryKind: 'source' | 'bot', entryRef: string, hidden: boolean): void {
+    if (entryKind === 'source' && hidden) {
+      const matched = this.snapshot.sources.find(source => source.sourceRef === entryRef)
+      const id = matched ? arkmeSourceIdentityKey(matched) : this.sourceKeysByRef.get(entryRef) ?? entryRef
+      this.restoredSourceRevisions.delete(id)
+    }
     const current = this.projection?.visibility ?? this.localVisibility
     const key = `${entryKind}:${entryRef}`
     const visibility = new Map(current.map(item => [`${item.entryKind}:${item.entryRef}`, item]))
@@ -1142,6 +1225,7 @@ export class ArkmeChatDirectoryStore {
     this.optimisticReadWatermarks.clear()
     this.optimisticUnreadBackups.clear()
     this.sourceKeysByRef.clear()
+    this.restoredSourceRevisions.clear()
     if (this.snapshot.sources.length > 0 || this.snapshot.baselineReady || this.snapshot.isRefreshing || this.snapshot.rootReadError !== undefined) this.commit([])
   }
 
