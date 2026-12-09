@@ -768,7 +768,16 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
       if (disp.ui_kit !== undefined && disp.ui_kit !== 'none' && disp.ui_kit !== 'arkme-v1') {
         errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.ui_kit', message: 'display.ui_kit 仅支持 none / arkme-v1' })
       }
-      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection', 'pull_to_refresh'] as const) {
+      if (disp.presentation !== undefined && disp.presentation !== 'fullscreen' && disp.presentation !== 'sheet') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.presentation', message: 'display.presentation 仅支持 fullscreen / sheet' })
+      }
+      if (disp.presentation === 'sheet' && disp.immersive === true) {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.presentation', message: 'display.presentation 为 sheet 时不能同时开启 immersive' })
+      }
+      if (disp.layout !== undefined && disp.layout !== 'compact' && disp.layout !== 'responsive') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.layout', message: 'display.layout 仅支持 compact / responsive' })
+      }
+      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection', 'pull_to_refresh', 'sheet_expandable'] as const) {
         if (disp[boolKey] !== undefined && typeof disp[boolKey] !== 'boolean') {
           errors.push({ severity: 'error', code: 'manifest_display_invalid', path: `manifest.json#display.${boolKey}`, message: `display.${boolKey} 必须为布尔值` })
         }

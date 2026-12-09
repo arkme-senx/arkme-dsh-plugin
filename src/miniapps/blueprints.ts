@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：6 套蓝图默认接入 activity:write + activity_spec + mp.activity.*)
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：看板/账本/AI工具蓝图默认宽屏自适应)
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
@@ -113,8 +114,14 @@ function render(){
 } render();`,
   'ledger-list': `
 let entries=[];const r=await mp.local.get({keys:['ledger']});if(r.items.ledger){entries=JSON.parse(r.items.ledger);if(!Array.isArray(entries))throw new Error('本机存档格式异常，请保留数据后重试');}
-const label=input('条目名称'), amount=input('金额（元）'); amount.type='number';amount.min='0';amount.step='0.01';
-const list=document.createElement('div');area.append(list);
+const split=document.createElement('div');split.className='arkme-split';
+const formPane=document.createElement('section');formPane.className='arkme-card arkme-stack';
+const listPane=document.createElement('section');listPane.className='arkme-stack';
+split.append(formPane,listPane);area.append(split);
+const heading=document.createElement('div');heading.className='arkme-title';heading.textContent='新增收支';formPane.append(heading);
+const label=document.createElement('input');label.className='arkme-input';label.placeholder='条目名称';label.setAttribute('aria-label','条目名称');formPane.append(label);
+const amount=document.createElement('input');amount.className='arkme-input';amount.placeholder='金额（元）';amount.setAttribute('aria-label','金额（元）');amount.type='number';amount.min='0';amount.step='0.01';formPane.append(amount);
+const list=document.createElement('div');list.className='arkme-stack';listPane.append(list);
 async function trackLedger(actionKind, summary, metrics){
   if(!mp||!mp.activity)return;
   try{
@@ -127,8 +134,11 @@ async function trackLedger(actionKind, summary, metrics){
 async function save(next){await mp.local.set({items:{ledger:JSON.stringify(next)}});entries=next;render();}
 function render(){list.replaceChildren();if(!entries.length){const e=document.createElement('p');e.className='arkme-empty';e.textContent='还没有条目，添加第一笔记录';list.append(e);}
 entries.forEach(item=>{const row=document.createElement('div');row.className='arkme-row';const t=document.createElement('span');t.textContent=item.label+' · ¥'+item.amount.toFixed(2);row.append(t);const b=document.createElement('button');b.className='arkme-button arkme-button-secondary';b.textContent='删除';b.onclick=()=>run(async()=>{const r=await ui.confirm({title:'删除条目？',message:item.label,destructive:true});if(r.confirmed){const next=entries.filter(v=>v.id!==item.id);await save(next);await trackLedger('ledger.entry.deleted','删除账目「'+item.label+'」¥'+item.amount.toFixed(2),{amount:item.amount,total_entries:next.length});}});row.append(b);list.append(row);});}
-action('添加条目',async()=>{const n=Number(amount.value);if(!label.value.trim()||!amount.value||!Number.isFinite(n)||n<0)throw new Error('请填写名称和有效金额');const entry={id:String(Date.now())+'-'+Math.random().toString(16).slice(2),label:label.value.trim(),amount:Math.round(n*100)/100};const next=[...entries,entry];await save(next);await trackLedger('ledger.entry.added','新增账目「'+entry.label+'」¥'+entry.amount.toFixed(2),{amount:entry.amount,total_entries:next.length});label.value='';amount.value='';await haptic();});render();`,
+const addBtn=action('添加条目',async()=>{const n=Number(amount.value);if(!label.value.trim()||!amount.value||!Number.isFinite(n)||n<0)throw new Error('请填写名称和有效金额');const entry={id:String(Date.now())+'-'+Math.random().toString(16).slice(2),label:label.value.trim(),amount:Math.round(n*100)/100};const next=[...entries,entry];await save(next);await trackLedger('ledger.entry.added','新增账目「'+entry.label+'」¥'+entry.amount.toFixed(2),{amount:entry.amount,total_entries:next.length});label.value='';amount.value='';await haptic();});formPane.append(addBtn);render();`,
   'insight-dashboard': `
+const bar=document.createElement('div');bar.className='arkme-toolbar';
+const barTitle=document.createElement('div');barTitle.className='arkme-title';barTitle.textContent='统计洞察';bar.append(barTitle);
+area.append(bar);
 const status=text('正在读取你的统计…','arkme-skeleton');
 async function trackInsight(r){
   if(!mp||!mp.activity)return;
@@ -141,13 +151,17 @@ async function trackInsight(r){
     if(aid&&mp.activity.end)await mp.activity.end({activity_id:aid,status:'completed',summary,metrics:{days:r.days,record_count:r.record_count}});
   }catch{}
 }
-async function load(){status.setAttribute('aria-busy','true');try{if(!mp.data||!mp.data.stats||typeof mp.data.stats.summary!=='function')throw new Error('当前宿主尚不支持统计聚合，请在支持此能力的手机端打开');const r=await mp.data.stats.summary({}),metrics=[['记录天数','days','天'],['记录数量','record_count','条'],['累计字数','words_count','字'],['记录时长','record_min','分钟']];if(!r||metrics.some(([,key])=>typeof r[key]!=='number'||!Number.isFinite(r[key])||r[key]<0))throw new Error('统计服务返回格式不完整，请稍后重试');const next=document.createDocumentFragment();metrics.forEach(([label,key,unit])=>{const row=document.createElement('div');row.className='arkme-row';row.textContent=label+' · '+r[key].toLocaleString()+' '+unit;next.append(row);});status.className='arkme-card';status.replaceChildren(next);status.dataset.loaded='true';await trackInsight(r);}catch(e){if(!status.dataset.loaded){status.className='arkme-empty';status.textContent='统计暂时不可用，请重试';}throw e;}finally{status.setAttribute('aria-busy','false');}}
-action('刷新统计',load,true);await load();`,
+async function load(){status.setAttribute('aria-busy','true');try{if(!mp.data||!mp.data.stats||typeof mp.data.stats.summary!=='function')throw new Error('当前宿主尚不支持统计聚合，请在支持此能力的手机端打开');const r=await mp.data.stats.summary({}),metrics=[['记录天数','days','天'],['记录数量','record_count','条'],['累计字数','words_count','字'],['记录时长','record_min','分钟']];if(!r||metrics.some(([,key])=>typeof r[key]!=='number'||!Number.isFinite(r[key])||r[key]<0))throw new Error('统计服务返回格式不完整，请稍后重试');const next=document.createDocumentFragment();metrics.forEach(([label,key,unit])=>{const card=document.createElement('div');card.className='arkme-card';card.textContent=label+' · '+r[key].toLocaleString()+' '+unit;next.append(card);});status.className='arkme-kpi-grid';status.replaceChildren(next);status.dataset.loaded='true';await trackInsight(r);}catch(e){if(!status.dataset.loaded){status.className='arkme-empty';status.textContent='统计暂时不可用，请重试';}throw e;}finally{status.setAttribute('aria-busy','false');}}
+const refreshBtn=action('刷新统计',load,true);bar.append(refreshBtn);await load();`,
   'ai-utility': `
-text('把想法整理成清晰的行动清单','arkme-caption');
-const prompt=document.createElement('textarea');prompt.className='arkme-input';prompt.placeholder='输入你想整理的内容';prompt.setAttribute('aria-label','待整理内容');area.append(prompt);
-const output=text('整理结果会显示在这里','arkme-empty');output.setAttribute('data-selectable','');
-action('整理为行动清单',async()=>{
+const split=document.createElement('div');split.className='arkme-split-equal';
+const inputPane=document.createElement('section');inputPane.className='arkme-card arkme-stack';
+const outputPane=document.createElement('section');outputPane.className='arkme-stack';
+split.append(inputPane,outputPane);area.append(split);
+const tip=document.createElement('div');tip.className='arkme-caption';tip.textContent='把想法整理成清晰的行动清单';inputPane.append(tip);
+const prompt=document.createElement('textarea');prompt.className='arkme-input';prompt.rows=6;prompt.placeholder='输入你想整理的内容';prompt.setAttribute('aria-label','待整理内容');inputPane.append(prompt);
+const output=document.createElement('div');output.className='arkme-empty';output.textContent='整理结果会显示在这里';output.setAttribute('data-selectable','');outputPane.append(output);
+const submitBtn=action('整理为行动清单',async()=>{
   const rawInput=prompt.value.trim();
   if(!rawInput)throw new Error('请先输入内容');
   output.className='arkme-skeleton';output.textContent='正在整理…';
@@ -169,7 +183,7 @@ action('整理为行动清单',async()=>{
     if(aid&&mp&&mp.activity&&mp.activity.end){try{await mp.activity.end({activity_id:aid,status:'failed',summary:'AI 整理任务失败',duration_ms:Math.max(0,Date.now()-startedAt)});}catch{}}
     throw e;
   }
-});`,
+});inputPane.append(submitBtn);`,
   'arcade-game': `
 text('点亮方块','arkme-title');text('点击方块切换自己和相邻格子，让所有方块亮起。','arkme-caption');
 const grid=document.createElement('div');grid.style.cssText='display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:24px';area.append(grid);let board=[1,0,1,0,0,0,1,0,1],steps=0,roundId=null,roundStart=0,roundIndex=0;const score=text('0 步','arkme-caption');
@@ -241,20 +255,26 @@ export function generateMiniAppBlueprintFiles(options: { blueprint: MiniAppBluep
       reason: BLUEPRINT_ACTIVITY_REASONS[kind],
     },
   ]
+  const isResponsiveBlueprint = kind === 'ledger-list' || kind === 'insight-dashboard' || kind === 'ai-utility'
   const manifest = {
     format: 'arkme-miniapp', format_version: kind === 'ai-utility' ? 2 : 1, name: options.name, version: options.version, description: options.description,
     min_bridge_version: '1.0.0', entry: 'index.html', icon: 'icon.png', age_rating: '4+',
-    display: { ui_kit: uiKit, ...(kind === 'arcade-game' ? { immersive: true, disable_bounce: true, disable_selection: true } : {}) },
+    display: {
+      ui_kit: uiKit,
+      ...(isResponsiveBlueprint ? { layout: 'responsive' as const } : {}),
+      ...(kind === 'arcade-game' ? { immersive: true, disable_bounce: true, disable_selection: true } : {}),
+    },
     ...(kind === 'ai-utility' ? { ai: { required_slots: ['text.fast'] } } : {}),
     ...(kind === 'party-room' ? { room: { min_seats: 2, max_seats: 2, allow_spectators: true, allow_open_invite: true } } : {}),
     permissions,
     activity_spec: BLUEPRINT_ACTIVITY_SPECS[kind],
     allowed_external_urls: [],
   }
+  const mainClass = isResponsiveBlueprint ? 'arkme-page arkme-container arkme-stack' : 'arkme-page arkme-stack'
   return {
     'manifest.json': JSON.stringify(manifest, null, 2) + '\n',
     'icon.png': Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'),
-    'index.html': '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">' + (uiKit === 'arkme-v1' ? '<link rel="stylesheet" href="./assets/arkme-ui.css">' : '') + '<link rel="stylesheet" href="./assets/style.css"></head><body><main id="app" class="arkme-page arkme-stack"></main><script src="./assets/arkme-ui.js"></script><script type="module" src="./assets/app.js"></script></body></html>',
+    'index.html': '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">' + (uiKit === 'arkme-v1' ? '<link rel="stylesheet" href="./assets/arkme-ui.css">' : '') + '<link rel="stylesheet" href="./assets/style.css"></head><body><main id="app" class="' + mainClass + '"></main><script src="./assets/arkme-ui.js"></script><script type="module" src="./assets/app.js"></script></body></html>',
     ...(uiKit === 'arkme-v1' ? { 'assets/arkme-ui.css': ARKME_UI_CSS } : {}),
     'assets/arkme-ui.js': ARKME_UI_SCRIPT,
     'assets/style.css': 'pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}button,input,textarea{max-width:100%}\n',

@@ -8,6 +8,8 @@ import type {
   MiniAppActivityEmitResult,
   MiniAppActivityEndInput,
   MiniAppActivityEndResult,
+  MiniAppDeviceInfo,
+  MiniAppDeviceLayoutSnapshot,
 } from './sdk-types.generated.js'
 import {
   ARKME_MINIAPP_LIMITS,
@@ -669,6 +671,11 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       pickOption: (params: Parameters<ArkmeMiniAppSDK['ui']['pickOption']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['pickOption']>>>('mp.ui.pickOption', params),
       setBackButton: (params: Parameters<ArkmeMiniAppSDK['ui']['setBackButton']>[0]) => client.request<Awaited<ReturnType<ArkmeMiniAppSDK['ui']['setBackButton']>>>('mp.ui.setBackButton', params),
       stopPullRefresh: () => client.request<{ stopped: boolean }>('mp.ui.stopPullRefresh', {}),
+      setOrientation: (params: { orientation: 'portrait' | 'landscape' | 'auto' } | 'portrait' | 'landscape' | 'auto') =>
+        client.request<{ orientation: 'portrait' | 'landscape' | 'auto'; applied: boolean }>(
+          'mp.ui.setOrientation',
+          typeof params === 'string' ? { orientation: params } : params,
+        ),
       toast: (params: { message: string }) => uiToast(client, params),
       setTitle: (params: { title: string }) => uiSetTitle(client, params),
       getTheme: () => uiGetTheme(client),
@@ -707,6 +714,15 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       begin: (params: MiniAppActivityBeginInput) => activityBegin(client, params),
       emit: (params: MiniAppActivityEmitInput) => activityEmit(client, params),
       end: (params: MiniAppActivityEndInput) => activityEnd(client, params),
+    },
+    device: {
+      haptic: (params?: { style?: 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning' | 'error' } | string) =>
+        client.request<{ ok?: boolean; supported?: boolean }>(
+          'mp.device.haptic',
+          typeof params === 'string' ? { style: params } : (params ?? {}),
+        ),
+      getLayout: () => client.request<MiniAppDeviceLayoutSnapshot>('mp.device.getLayout', {}),
+      getInfo: () => client.request<MiniAppDeviceInfo>('mp.device.getInfo', {}),
     },
     storage: {
       get: (params: { keys: string[] }) => storageGet(client, params),

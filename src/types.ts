@@ -824,6 +824,12 @@ export interface ArkmeWorldFeedItem {
   /** Account-bound private annotation target; never a public reaction/share capability. */
   localReactionTarget?: import('./reaction-contract.js').ReactionTargetRef
   recordRef: string
+  /** True only for the current authenticated user's own personal World posts. */
+  isSelf?: boolean
+  /** Owner-only external search/AI indexing policy for this post. */
+  externalIndexPolicy?: ArkmeWorldExternalIndexPolicy
+  /** Owner-only current account-level external search/AI indexing default. */
+  accountAllowExternalIndex?: boolean
   /** Opaque, viewer-bound reference for opening this non-self author's card. */
   authorRef?: string
   authorName: string
@@ -845,6 +851,29 @@ export interface ArkmeWorldFeedItem {
   soundExcerpt?: import('./world-sound-contract.js').WorldSoundExcerpt
   soundStatus?: 'pending'|'published'|'rejected'|'withdrawn'
   extensionPublication?: ArkmeWorldExtensionPublication
+}
+
+export type ArkmeWorldExternalIndexPolicy = 'inherit' | 'allow' | 'deny'
+
+export interface ArkmeWorldExternalIndexSetting {
+  allow_external_index: boolean
+}
+
+export interface ArkmeWorldRecordExternalIndexPolicyResult {
+  record_uid: string
+  policy: ArkmeWorldExternalIndexPolicy
+  allow_external_index: boolean
+}
+
+export interface ArkmeWorldRecordExternalIndexPolicyRefResult {
+  recordRef: string
+  policy: ArkmeWorldExternalIndexPolicy
+  allow_external_index: boolean
+}
+
+export interface ArkmeWorldRecordExternalIndexPoliciesResult {
+  allow_external_index: boolean
+  policies: Record<string, ArkmeWorldExternalIndexPolicy>
 }
 
 export interface ArkmeWorldShareResult {
@@ -2288,6 +2317,8 @@ export interface ArkmeTimelineItem {
   selfRole?: ArkmeSelfRoleSnapshot
   /** Original media refs were not fully projected, even when rich-media rendering is disabled. */
   attachmentSnapshotUnavailable?: boolean
+  /** Single-record archive CAS revision hydrated from topic timeline pages for 1-RTT archive writes. */
+  archiveRevision?: number
   /** Even an absent snapshot must not fall back to today's account avatar. */
   avatarSnapshot?: boolean
   /** A historical sender nickname exists; otherwise the display name is only a fallback. */
@@ -3958,6 +3989,49 @@ export interface ArkmeRecordingTranscriptPageOptions {
   signal?: AbortSignal | undefined
 }
 
+export interface ArkmeRecordingTranscriptSeekPage {
+  dateStamp: number
+  transcriptSource: ArkmeRecordingTranscriptSource
+  viewRef: string
+  retainedSnapshot?: true
+  window?: ArkmeRecordingWindow
+  items: ArkmeRecordingWorkbenchItem[]
+  focusItemId?: string
+  prevCursor: string
+  nextCursor: string
+  hasMoreBefore: boolean
+  hasMoreAfter: boolean
+  totalItems?: number
+  fromCache?: boolean
+}
+
+export interface ArkmeRecordingCachedDaySnapshot {
+  day?: ArkmeRecordingDay
+  overview?: ArkmeRecordingDayOverview
+  itemsComplete: boolean
+  totalCachedItems: number
+  cachedAtMillis: number
+}
+
+export interface ArkmeRecordingSurfaceDayViewState {
+  tab: 'transcript' | 'summary' | 'timeline' | 'files'
+  summaryVersionId: string
+  timelineVersionId: string
+  scrollTop?: number
+  anchorItemId?: string
+  anchorTime?: number
+  anchorOffset?: number
+}
+
+export interface ArkmeRecordingSurfaceState {
+  selectedDateStamp: number
+  selectedDateCivilKey: string
+  visibleMonthStamp: number
+  timeZone?: string
+  dayViews?: Record<string, ArkmeRecordingSurfaceDayViewState>
+  updatedAtMillis: number
+}
+
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
   'itemId' | 'itemRef' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
     textPreview?: string
@@ -4784,6 +4858,7 @@ export type ArkmePluginOperation =
   | 'recordings.strategies.preference.set'
   | 'recordings.transcript.versions'
   | 'recordings.transcript.page'
+  | 'recordings.transcript.seek'
   | 'recordings.transcript.locate'
   | 'recordings.transcript.context'
   | 'recordings.transcript.search'
@@ -5093,6 +5168,9 @@ export type ArkmePluginOperation =
   | 'world.record.read'
   | 'world.share'
   | 'world.forward'
+  | 'world.external-index-setting.get'
+  | 'world.external-index-setting.set'
+  | 'world.record.external-index-policy.set'
   | 'world.feed'
   | 'world.mine'
   | 'world.user'
@@ -5434,6 +5512,9 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'recordings.day.review'
   | 'recordings.day.overview'
   | 'recordings.day'
+  | 'recordings.cache.read'
+  | 'recordings.cache.calendar'
+  | 'recordings.cache.surface-state'
   | 'recordings.compare'
   | 'recordings.compare.start'
   | 'recordings.voice-triggers'

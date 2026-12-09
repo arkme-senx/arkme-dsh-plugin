@@ -4282,7 +4282,7 @@ export function ArkmeSurface({
     if ((source.kind === 'topic' || source.kind === 'send_to_self') && page.items.length > 0) {
       const activeAccountKey = arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth)
       if (activeAccountKey !== undefined) {
-        recordArchiveStore.mark(activeAccountKey, page.items.map(item => item.itemUid), false)
+        recordArchiveStore.reconcileVisible(activeAccountKey, page.items.map(item => item.itemUid))
       }
     }
     const cached = conversationCacheRef.current.getTimeline(sourceKey)
@@ -8280,7 +8280,7 @@ export function ArkmeSurface({
 
   const archiveTimelineRecord = useCallback(async (item: ArkmeTimelineItem) => {
     closeMessageMenu()
-    if (!source || source.kind !== 'topic' || archiveReadOnly || activeTopicArchive.state?.effectiveArchived !== false) return
+    if (!source || source.kind !== 'topic' || archiveReadOnly || activeTopicArchive.state?.effectiveArchived === true) return
     const actionRef = arkmeTimelineMessageActionRef(item)
     if (!item.isMe || actionRef === '' || archivingRecordUidsRef.current.has(item.itemUid)) return
     const snapshotAuth = arkmeAuthStore.getSnapshot().auth
@@ -8292,6 +8292,23 @@ export function ArkmeSurface({
     const targetUid = item.itemUid
     archivingRecordUidsRef.current.add(targetUid)
     setArchivingRecordUids(new Set(archivingRecordUidsRef.current))
+
+    // Immediate optimistic UX: trigger archive lift/fade motion, hide across current topic / parent / 全部,
+    // and show confirmation right away while the 1-RTT high-priority write runs in the background.
+    if (activeSourceKeyRef.current === targetConversationKey) {
+      deletionMotionRef.current?.cancel()
+      if (bodyRef.current) {
+        deletionMotionRef.current = captureMessageDeletion(bodyRef.current, candidate => candidate.itemUid === targetUid, 'archive')
+      }
+      setHighlightedTargetUid(current => current === targetUid ? '' : current)
+      if (detailTarget?.itemUid === targetUid) {
+        setDrawer(undefined)
+        setDetailTarget({ itemUid: '' })
+      }
+      showMessageActionStatus(tr('已归档'))
+    }
+    const settleOptimistic = recordArchiveStore.beginOptimistic(accountKey, targetUid, true)
+
     const controller = new AbortController()
     const timer = setTimeout(() => { controller.abort(new Error('timeout')) }, 30_000)
     const sameSession = () => arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) === accountKey
@@ -8302,31 +8319,29 @@ export function ArkmeSurface({
         { sourceRef: targetSource.sourceRef, messageActionRef: actionRef },
         controller.signal,
       )
-      if (!sameSession()) return
-      recordArchiveStore.mark(accountKey, [targetUid], true)
-      if (activeSourceKeyRef.current === targetConversationKey) {
-        deletionMotionRef.current?.cancel()
-        if (bodyRef.current) {
-          deletionMotionRef.current = captureMessageDeletion(bodyRef.current, candidate => candidate.itemUid === targetUid, 'archive')
-        }
-        messageMerge.forget(targetConversationKey, [targetUid])
-        const cached = conversationCacheRef.current.getTimeline(targetConversationKey)
-        if (cached) {
-          conversationCacheRef.current.storeTimeline(targetConversationKey, {
-            ...cached,
-            items: cached.items.filter(candidate => candidate.itemUid !== targetUid),
-          })
-        }
-        setTimelineView(current => current.sourceKey !== targetConversationKey ? current : {
-          ...current,
-          items: current.items.filter(candidate => candidate.itemUid !== targetUid),
+      if (!sameSession()) {
+        settleOptimistic(false)
+        return
+      }
+      settleOptimistic(true)
+      messageMerge.forget(targetConversationKey, [targetUid])
+      let shouldBackfill = false
+      const cached = conversationCacheRef.current.getTimeline(targetConversationKey)
+      if (cached) {
+        const remaining = cached.items.filter(candidate => candidate.itemUid !== targetUid)
+        conversationCacheRef.current.storeTimeline(targetConversationKey, {
+          ...cached,
+          items: remaining,
         })
-        setHighlightedTargetUid(current => current === targetUid ? '' : current)
-        if (detailTarget?.itemUid === targetUid) {
-          setDrawer(undefined)
-          setDetailTarget({ itemUid: '' })
-        }
-        showMessageActionStatus(tr('已归档'))
+        shouldBackfill = cached.hasMore && remaining.length < 15
+      }
+      if (activeSourceKeyRef.current === targetConversationKey) {
+        setTimelineView(current => {
+          if (current.sourceKey !== targetConversationKey) return current
+          const remaining = current.items.filter(candidate => candidate.itemUid !== targetUid)
+          if (current.hasMore && remaining.length < 15) shouldBackfill = true
+          return { ...current, items: remaining }
+        })
       }
       recordArchiveStore.notifyChanged({
         scope: accountKey,
@@ -8344,13 +8359,13 @@ export function ArkmeSurface({
           archived: true,
         })
       }
+      // Mark directory dirty lazily; Host SSE record projection invalidation reconciles other views without a reload storm.
       selfTopicDirectory(snapshotAuth.userId, snapshotAuth.environment).invalidate()
-      arkmeUi.recordChanged()
-      arkmeUi.topicDirectoryChanged()
-      if (activeSourceKeyRef.current === targetConversationKey) {
+      if (shouldBackfill && activeSourceKeyRef.current === targetConversationKey) {
         void loadTimeline(undefined, true, 40, 'refresh').catch(() => undefined)
       }
     } catch (caught) {
+      settleOptimistic(false)
       if (sameSession() && activeSourceKeyRef.current === targetConversationKey) {
         const mapped = recordArchiveErrorMessage(caught, 'archive')
         showMessageActionStatus(tr(mapped.message))
@@ -8359,6 +8374,7 @@ export function ArkmeSurface({
         }
       }
     } finally {
+      settleOptimistic(false)
       clearTimeout(timer)
       if (sameSession()) {
         archivingRecordUidsRef.current.delete(targetUid)
@@ -10894,7 +10910,7 @@ export function ArkmeSurface({
               },
             },
             arkmeCanReportTimelineMessage(source, messageMenuItem) && { id: 'report', label: ARKME_MESSAGE_REPORT_ACTION_LABEL, icon: <ArkmeMessageActionIcon kind="report" />, onSelect: () => openMessageReport(messageMenuItem) },
-            source?.kind === 'topic' && !archiveReadOnly && activeTopicArchive.state?.effectiveArchived === false
+            source?.kind === 'topic' && !archiveReadOnly && activeTopicArchive.state?.effectiveArchived !== true
               && messageMenuItem.isMe && arkmeTimelineMessageActionRef(messageMenuItem) !== ''
               && !sendPlaceholders.has(messageMenuItem.itemUid) && {
                 id: 'archive',

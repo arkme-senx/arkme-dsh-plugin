@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { collectShareLinks, parseShareLink, previewImageUrl, projectSharePreview, sharePreviewIsOwnMessage } from '../src/share-link-preview.js'
+import { identityShareTarget } from '../src/identity-share-link.js'
+import { classifyInternalOrShareURL } from '../src/message-preview.js'
+import {
+  RESERVED_TOP_LEVEL_PATH_SEGMENTS,
+  collectShareLinks,
+  isReservedTopLevelPathSegment,
+  parseShareLink,
+  previewImageUrl,
+  projectSharePreview,
+  sharePreviewIsOwnMessage,
+} from '../src/share-link-preview.js'
 
 const url = 'https://jiwo.cc/s/Abcdef1234567890'
 const target = parseShareLink(url)!
@@ -27,12 +37,66 @@ describe('internal share recognition and bounded projection', () => {
   })
   it.each([
     ['/app/forward/abc?code=x&s=12', 'conversation'], ['/share/chat/forward/abc', 'conversation'],
+    ['/world', 'world'], ['/app/world', 'world'], ['/world?tag=ai', 'world'],
+    ['/p/record-uid', 'public-record'], ['/app/p/record-uid', 'public-record'],
+    ['/p/7%3Aimported-record', 'public-record'],
     ['/shijie/tison', 'world'], ['/app/shijie/tison/record/record-uid', 'public-record'],
+    ['/tison/record/record-uid', 'public-record'],
     ['/share/topic/subject?code=x&s=12', 'topic'], [`/share/call/${'a'.repeat(24)}.${'b'.repeat(64)}`, 'call'],
     ['/share-call?token=x', 'call-invite'], ['/v?p=preview#t=binding', 'voiceprint'],
     ['/app/voiceprint/invite#t=secret', 'voiceprint'], ['/app/auto-sticker/invite?a=b', 'auto-sticker'],
     [`/share/extension/extshare_${'a'.repeat(32)}`, 'extension'],
   ])('classifies %s', (path, kind) => expect(parseShareLink(`https://jiwo.cc${path}`)?.kind).toBe(kind))
+  it('parses permanent /p/{uid}, /world, and legacy world URLs while rejecting invalid encodings and reserved paths', () => {
+    expect(parseShareLink('https://jiwo.cc/p/rec-123')).toMatchObject({ kind: 'public-record', id: 'rec-123', environment: 'prod' })
+    expect(parseShareLink('https://jiwo.cc/p/7%3Aimported-record')).toMatchObject({ kind: 'public-record', id: '7:imported-record' })
+    expect(parseShareLink('https://jiwo.cc/shijie/tison/record/rec-123')).toMatchObject({ kind: 'public-record', id: 'rec-123' })
+    expect(parseShareLink('https://jiwo.cc/tison/record/rec-123')).toMatchObject({ kind: 'public-record', id: 'rec-123' })
+    expect(parseShareLink('https://jiwo.cc/world')).toMatchObject({ kind: 'world', id: '', environment: 'prod' })
+    expect(identityShareTarget('https://jiwo.cc/world')).toBeUndefined()
+    expect(identityShareTarget('https://jiwo.cc/p/rec-123')).toBeUndefined()
+    expect(identityShareTarget('https://jiwo.cc/shijie/tison')).toMatchObject({ kind: 'world', id: 'tison' })
+    for (const bad of [
+      'https://jiwo.cc/p/7%253Aimported', 'https://jiwo.cc/p/7%2Fimported',
+      'https://jiwo.cc/p/rec-123?secret=1', 'https://jiwo.cc/p/rec-123#frag',
+      'https://jiwo.cc/world/record/rec-123', 'https://jiwo.cc/world#frag',
+    ]) {
+      expect(parseShareLink(bad)).toBeUndefined()
+    }
+  })
+  it('shares one canonical reserved top-level segment SSOT across share-link and message-preview parsers', () => {
+    const reservedSegments = [
+      'sitemaps', 'sitemap', 'robots', 'explore', 'about', 'terms', 'privacy',
+      'admin', 'system', 'support', 'public', 'assets', 'static', 'console',
+      'openapi', 'audio', 'cli-access', 'miniapp-shortcut', 'speaker-contacts',
+      'team-message', 'unmarked-speakers', 'web-api', 'f', 'c', 't', 'feed',
+      'help', 'llms', 'media', 'article', 'manager', 'membership', 'import',
+      'forward', 'jotmo', 'test', 'docs', 'mcp', 'insights', 'memory', 'office', 'share-call',
+    ]
+    for (const segment of reservedSegments) {
+      expect(RESERVED_TOP_LEVEL_PATH_SEGMENTS.has(segment)).toBe(true)
+      expect(isReservedTopLevelPathSegment(segment)).toBe(true)
+      expect(isReservedTopLevelPathSegment(segment.toUpperCase())).toBe(true)
+      const parsed = parseShareLink(`https://jiwo.cc/${segment}`)
+      if (segment === 'share-call') {
+        expect(parsed?.kind).toBe('call-invite')
+      } else {
+        expect(parsed).toBeUndefined()
+      }
+      expect(parseShareLink(`https://jiwo.cc/${segment}/record/rec-123`)).toBeUndefined()
+      expect(classifyInternalOrShareURL(`https://jiwo.cc/${segment}`)).not.toBe('[个人世界]')
+      expect(classifyInternalOrShareURL(`https://jiwo.cc/${segment}?scene=profile_share`)).not.toBe('[个人名片]')
+      expect(classifyInternalOrShareURL(`https://jiwo.cc/${segment}/record/rec-123`)).not.toBe('[公开快记]')
+    }
+    for (const dotted of ['robots.txt', 'sitemap.xml', 'llms.txt', 'favicon.ico', '.well-known', 'custom.json']) {
+      expect(isReservedTopLevelPathSegment(dotted)).toBe(true)
+      expect(parseShareLink(`https://jiwo.cc/${dotted}`)).toBeUndefined()
+      expect(classifyInternalOrShareURL(`https://jiwo.cc/${dotted}`)).toBeUndefined()
+    }
+    expect(isReservedTopLevelPathSegment('tison')).toBe(false)
+    expect(parseShareLink('https://jiwo.cc/tison')).toMatchObject({ kind: 'world', id: 'tison' })
+    expect(classifyInternalOrShareURL('https://jiwo.cc/tison')).toBe('[个人世界]')
+  })
   it('never includes voiceprint binding secret in its preview identifier', () => {
     expect(parseShareLink('https://jiwo.cc/v?p=preview#t=binding')?.id).toBe('preview')
     expect(parseShareLink('https://jiwo.cc/v#t=binding')?.id).toBe('')

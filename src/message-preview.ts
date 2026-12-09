@@ -2,6 +2,7 @@ import { arkmeEmojiTokenSafePrefix, arkmeHasKnownEmojiToken } from './arkme-emoj
 import { callRecordConversationPreview } from './call-record-presentation.js'
 import { arkmeMediaKind } from './file-transfer-contract.js'
 import { arkmeArticleImageReference, arkmeMarkdownTree, arkmeRecordTextFormat } from './markdown.js'
+import { isPublicRecordUid, isReservedTopLevelPathSegment } from './share-link-preview.js'
 import { stripStickerWorkshopJobMarkers } from './sticker-pack-contract.js'
 import type { TeamConversation } from './team-app-contract.js'
 import type { ArkmeTimelineItem } from './types.js'
@@ -77,14 +78,6 @@ const ARKME_SHARE_HOSTS = new Set([
   'jotmo.cc', 'www.jotmo.cc', 'app.jotmo.cc',
   'arkme.ai', 'www.arkme.ai', 'app.arkme.ai',
   'jotmo-app.senguo.me', 'app-test.arkme.ai',
-])
-
-const RESERVED_WORLD_PATH_SEGMENTS = new Set([
-  '', '.well-known', 'login', 'signup', 'account', 'settings', 'billing', 'payment',
-  'api', 'app', 'share', 'events', 'download', 'artifacts', 'favicon.ico',
-  'import', 'insights', 'jotmo', 'manager', 'membership', 'memory', 'office',
-  'recording', 'robots.txt', 'sitemap.xml', 'test', 'webhook', 'auth', 'oauth',
-  'voiceprint', 'auto-sticker', 'shijie', 's', 'v', 'i', 'jump', 'forward', 'share-call',
 ])
 
 const SHARE_BOILERPLATE_REGEXES = [
@@ -653,6 +646,15 @@ export function classifyInternalOrShareURL(rawURL: string): string | undefined {
   if (normalizedPath.startsWith('/share/group/')) return '[群聊邀请]'
   if (normalizedPath.startsWith('/share/world/')) return '[个人世界]'
   if (normalizedPath.startsWith('/share/record/')) return '[公开快记]'
+  if (normalizedPath === '/world' && fragment === '') return '[世界]'
+  if (normalizedPath.startsWith('/p/') && parsed.search === '' && fragment === '') {
+    const rawUid = normalizedPath.slice('/p/'.length)
+    if (!rawUid.includes('/') && rawUid !== '') {
+      try {
+        if (isPublicRecordUid(decodeURIComponent(rawUid))) return '[公开快记]'
+      } catch { /* Invalid path encoding is not a public Record identity. */ }
+    }
+  }
   if (normalizedPath === '/jump') return classifyJumpAction(queryValue('type'))
   const directAction = normalizedPath.slice(1).toLowerCase()
   if (directAction === 'openvideowork') return '[视频]'
@@ -673,7 +675,7 @@ export function classifyInternalOrShareURL(rawURL: string): string | undefined {
       ? normalizedPath.slice('/shijie/'.length)
       : normalizedPath.slice(1)
     const parts = trimmed.split('/')
-    if (parts.length === 1 && PROFILE_HANDLE_REGEX.test(parts[0]!) && !RESERVED_WORLD_PATH_SEGMENTS.has(parts[0]!.toLowerCase())) {
+    if (parts.length === 1 && PROFILE_HANDLE_REGEX.test(parts[0]!) && !isReservedTopLevelPathSegment(parts[0]!)) {
       return '[个人名片]'
     }
   }
@@ -684,7 +686,7 @@ export function classifyInternalOrShareURL(rawURL: string): string | undefined {
       : normalizedPath.slice(1)
     const parts = trimmed.split('/')
     const handle = parts[0] ?? ''
-    if (WORLD_HANDLE_REGEX.test(handle) && !RESERVED_WORLD_PATH_SEGMENTS.has(handle.toLowerCase())) {
+    if (WORLD_HANDLE_REGEX.test(handle) && !isReservedTopLevelPathSegment(handle)) {
       if (parts.length === 1) return '[个人世界]'
       if (parts.length === 3 && parts[1] === 'record' && parts[2] !== '') return '[公开快记]'
     }

@@ -167,9 +167,14 @@ export class FileTransfers {
   private photoThumbnailQueue: Promise<void> = Promise.resolve()
   private photoThumbnailDrain: AbortController | undefined
   private uploadQueue: Promise<void> = Promise.resolve()
+  private static readonly MAX_CONCURRENT_RECEPTIONS = 4
+  private static readonly MAX_QUEUED_RECEPTIONS = 16
+  private static readonly RECEIVED_ACCESS_TOUCH_INTERVAL_MS = 60 * 60_000
   private readonly jobs = new Set<Promise<void>>()
   private readonly controllers = new Set<AbortController>()
   private readonly receptions = new Map<string, ArkmeFileReception>()
+  private activeReceptions = 0
+  private readonly receptionWaiters: Array<{ wake: () => void; cancel: () => void }> = []
   private readonly policy: ArkmeFilePolicy
   private recoveryTimer: ReturnType<typeof setTimeout> | undefined
   private recovering: Promise<void> | undefined
@@ -189,6 +194,7 @@ export class FileTransfers {
     ++this.recoveryGeneration; clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined; this.recovering = undefined; this.recoveryUser = undefined
     for (const controller of this.controllers) controller.abort()
     for (const job of this.queuedBodies.splice(0)) { this.scheduled.delete(job.key); this.controllers.delete(job.controller); job.done() }
+    for (const waiter of this.receptionWaiters.splice(0)) waiter.cancel()
     this.receptions.clear()
   }
   dispose(): void { this.closed = true; this.cancelActive() }
@@ -487,7 +493,15 @@ export class FileTransfers {
   async stage(temporaryPath: string, metadata: Metadata, expectedUserId?: number, retention?: 'references'): Promise<ArkmeLocalFile> {
     return await this.stageLocal(temporaryPath, metadata, expectedUserId, retention, false, 'local')
   }
-  private async stageLocal(temporaryPath: string, metadata: Metadata, expectedUserId: number | undefined, retention: 'references' | undefined, longArticle: boolean, origin: 'local' | 'received'): Promise<ArkmeLocalFile> {
+  private async stageLocal(
+    temporaryPath: string,
+    metadata: Metadata,
+    expectedUserId: number | undefined,
+    retention: 'references' | undefined,
+    longArticle: boolean,
+    origin: 'local' | 'received',
+    options?: { precomputedSha256?: string; moveSource?: boolean; originalMediaRef?: string; signal?: AbortSignal },
+  ): Promise<ArkmeLocalFile> {
     const userId = await this.ports.currentUser()
     if (expectedUserId !== undefined && expectedUserId !== userId) throw fail('file-account-changed', '账号已切换，本次文件导入已取消')
     const normalizedMetadata = { ...metadata, mimeType: arkmeNormalizedFileMimeType(metadata.mimeType, metadata.fileName) }
@@ -502,19 +516,51 @@ export class FileTransfers {
       }
       const info = await stat(temporaryPath)
       if (!info.isFile() || info.size !== metadata.size) throw fail('file-size-mismatch', '本地文件不完整')
-      const hash = createHash('sha256')
-      for await (const chunk of createReadStream(temporaryPath)) hash.update(chunk)
+      let sha256 = options?.precomputedSha256
+      if (sha256 === undefined) {
+        const hash = createHash('sha256')
+        for await (const chunk of createReadStream(temporaryPath)) hash.update(chunk)
+        sha256 = hash.digest('hex')
+      }
       const fileKind = arkmePickedFileKind(normalizedMetadata.mimeType, normalizedMetadata.fileName)
       const photoPresentation = fileKind === 1 && origin === 'local' && !longArticle ? await readPhotoPresentation(temporaryPath) : {}
       const videoMetadata = fileKind === 3 && origin === 'local' && !longArticle ? await readVideoDurationSec(temporaryPath) : {}
-      await this.assertUser(userId)
+      await this.assertUser(userId, options?.signal)
+      const now = Date.now()
       const ref = `arkme-file-v1.${randomUUID()}`
-      const file: StoredFile = { ...normalizedMetadata, origin, fileRef: ref, fileKind, ...photoPresentation, ...videoMetadata, sha256: hash.digest('hex'), createdAtMillis: Date.now(), ...(retention ? { retention } : {}), ...(longArticle ? { longArticle: true as const } : {}) }
-      await copyFile(temporaryPath, this.path(userId, ref))
-      await chmod(this.path(userId, ref), 0o600)
-      state.files[ref] = file
-      try { await this.save(userId, state) }
-      catch (error) { delete state.files[ref]; await unlink(this.path(userId, ref)).catch(() => {}); throw error }
+      const file: StoredFile = {
+        ...normalizedMetadata, origin, fileRef: ref, fileKind, ...photoPresentation, ...videoMetadata,
+        sha256, createdAtMillis: now,
+        ...(origin === 'received' ? { lastAccessedAtMillis: now } : {}),
+        ...(retention ? { retention } : {}),
+        ...(longArticle ? { longArticle: true as const } : {}),
+      }
+      const targetPath = this.path(userId, ref)
+      if (options?.moveSource === true) {
+        try { await rename(temporaryPath, targetPath) }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+          await copyFile(temporaryPath, targetPath)
+        }
+      } else {
+        await copyFile(temporaryPath, targetPath)
+      }
+      const previousOriginal = options?.originalMediaRef === undefined ? undefined : state.originals[options.originalMediaRef]
+      try {
+        await chmod(targetPath, 0o600)
+        state.files[ref] = file
+        if (options?.originalMediaRef !== undefined) state.originals[options.originalMediaRef] = ref
+        await this.save(userId, state)
+      }
+      catch (error) {
+        delete state.files[ref]
+        if (options?.originalMediaRef !== undefined) {
+          if (previousOriginal === undefined) delete state.originals[options.originalMediaRef]
+          else state.originals[options.originalMediaRef] = previousOriginal
+        }
+        await unlink(targetPath).catch(() => {})
+        throw error
+      }
       return publicFile(file)
     })
   }
@@ -1338,6 +1384,46 @@ export class FileTransfers {
     }
   }
 
+  private async acquireReceptionSlot(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (this.activeReceptions < FileTransfers.MAX_CONCURRENT_RECEPTIONS) {
+      this.activeReceptions += 1
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        wake: () => {
+          signal.removeEventListener('abort', onAbort)
+          if (signal.aborted) {
+            this.receptionWaiters.shift()?.wake()
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+            return
+          }
+          this.activeReceptions += 1
+          resolve()
+        },
+        cancel: () => {
+          signal.removeEventListener('abort', onAbort)
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        },
+      }
+      const onAbort = () => {
+        const index = this.receptionWaiters.indexOf(waiter)
+        if (index >= 0) this.receptionWaiters.splice(index, 1)
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.receptionWaiters.push(waiter)
+    })
+  }
+
+  private releaseReceptionSlot(): void {
+    this.activeReceptions = Math.max(0, this.activeReceptions - 1)
+    if (this.activeReceptions < FileTransfers.MAX_CONCURRENT_RECEPTIONS) {
+      this.receptionWaiters.shift()?.wake()
+    }
+  }
+
   async reception(mediaRef: string, start = false): Promise<ArkmeFileReception> {
     const userId = await this.ports.currentUser()
     const ordinary=mediaRef.startsWith('arkme-media-v1.')&&mediaRef.length<=100
@@ -1349,7 +1435,9 @@ export class FileTransfers {
     if (localRef) {
       try {
         const { file } = await this.readLocal(localRef)
-        if (state.files[localRef]?.origin === 'received') {
+        const stored = state.files[localRef]
+        if (stored?.origin === 'received'
+          && Date.now() - (stored.lastAccessedAtMillis ?? stored.createdAtMillis) >= FileTransfers.RECEIVED_ACCESS_TOUCH_INTERVAL_MS) {
           await this.exclusive(async () => {
             const latest = await this.state(userId)
             if (latest.files[localRef]?.origin === 'received') {
@@ -1371,39 +1459,63 @@ export class FileTransfers {
     }
     const existing = this.receptions.get(key)
     if (existing?.state === 'receiving' || !start) return clone(existing ?? { state: 'missing', receivedBytes: 0, totalBytes: 0 })
-    if ([...this.receptions.values()].filter(value => value.state === 'receiving').length >= 2) throw fail('file-download-busy', '已有两个文件正在接收，请稍后重试')
+    const inFlightCount = [...this.receptions.values()].filter(value => value.state === 'receiving').length
+    if (inFlightCount >= FileTransfers.MAX_CONCURRENT_RECEPTIONS + FileTransfers.MAX_QUEUED_RECEPTIONS) {
+      throw fail('file-download-busy', '已有较多文件正在接收，请稍后重试')
+    }
     const progress: ArkmeFileReception = { state: 'receiving', receivedBytes: 0, totalBytes: 0 }
     this.receptions.set(key, progress)
     const controller = new AbortController(); this.controllers.add(controller)
     const temporary = join(this.root(userId), `${randomUUID()}.download`)
     const job = (async () => {
+      let slotAcquired = false
       try {
+        await this.acquireReceptionSlot(controller.signal)
+        slotAcquired = true
+        await this.assertUser(userId, controller.signal)
         const { response, descriptor } = await this.ports.fetchMedia(mediaRef, controller.signal)
         if (!response.ok || !response.body) throw fail('file-download-failed', '原文件接收失败')
         const declared = Number(response.headers.get('content-length')) || descriptor.size
         if (declared > this.policy.maxFileBytes) throw fail('file-download-too-large', '原文件超出本地文件大小限制')
         progress.totalBytes = Math.max(0, declared)
+        const hash = createHash('sha256')
+        let bytesSinceUserCheck = 0
+        let lastUserCheckAt = 0
         const handle = await open(temporary, 'wx', 0o600)
         try {
           for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-            await this.assertUser(userId, controller.signal)
+            controller.signal.throwIfAborted()
+            const now = Date.now()
+            if (bytesSinceUserCheck === 0 || bytesSinceUserCheck >= 256 * 1024 || now - lastUserCheckAt >= 200) {
+              await this.assertUser(userId, controller.signal)
+              bytesSinceUserCheck = 0
+              lastUserCheckAt = now
+            }
             progress.receivedBytes += chunk.length
+            bytesSinceUserCheck += chunk.length
             if (progress.receivedBytes > this.policy.maxFileBytes) throw fail('file-download-too-large', '原文件超出本地文件大小限制')
+            hash.update(chunk)
             await handle.write(chunk)
           }
         } finally { await handle.close() }
         if (!progress.receivedBytes || (declared > 0 && progress.receivedBytes !== declared) || (descriptor.size > 0 && progress.receivedBytes !== descriptor.size)) throw fail('file-download-incomplete', '原文件接收不完整，请重试')
         await this.assertUser(userId, controller.signal)
-        const file = await this.stageLocal(temporary, { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes }, userId, undefined, false, 'received')
-        await this.exclusive(async () => {
-          await this.assertUser(userId, controller.signal)
-          const latest = await this.state(userId)
-          latest.originals[mediaRef] = file.fileRef
-          await this.save(userId, latest)
-        })
+        const file = await this.stageLocal(
+          temporary,
+          { fileName: descriptor.fileName, mimeType: descriptor.mimeType, size: progress.receivedBytes },
+          userId,
+          undefined,
+          false,
+          'received',
+          { precomputedSha256: hash.digest('hex'), moveSource: true, originalMediaRef: mediaRef, signal: controller.signal },
+        )
         progress.file = file; progress.state = 'ready'
       } catch (error) { progress.state = 'failed'; progress.error = error instanceof ArkmePluginError ? error.message : '文件接收失败，请重试' }
-      finally { await unlink(temporary).catch(() => {}); this.controllers.delete(controller) }
+      finally {
+        if (slotAcquired) this.releaseReceptionSlot()
+        await unlink(temporary).catch(() => {})
+        this.controllers.delete(controller)
+      }
     })()
     this.jobs.add(job); void job.finally(() => this.jobs.delete(job))
     return clone(progress)
