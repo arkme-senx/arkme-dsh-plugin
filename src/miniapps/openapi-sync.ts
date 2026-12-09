@@ -930,6 +930,14 @@ export interface ArkmeMiniAppSDK {
       /** Cross-domain semantic search; sources determines required read scopes (record -> record:read, recording -> recording:read, chat -> chat:read). */
       search(params: { query: string; sources: Array<'record' | 'recording' | 'chat'>; limit?: number; start_at?: number; end_at?: number; min_score?: number }): Promise<{ items: Array<Record<string, unknown>>; backend?: string }>
     }
+    teamAgent: {
+      /** Read-only Team AI Ops queries (requires team_agent:read, range=all). */
+      query(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Team AI Ops operational mutations such as alert triage, nickname, and device toggle (requires team_agent:write, range=all). */
+      mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** High-sensitivity Team AI governance mutations such as SOP policies, invites, and cost calibration (requires team_agent:manage, range=all). */
+      manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
   }
   room: {
     getContext(): Promise<MiniAppRoomContext>

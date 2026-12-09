@@ -8,7 +8,53 @@ import { sanitizeUntrustedAuditText } from '../miniapps/audit-probe.js'
 
 export type PlayerViewportPreset = '375' | '390' | '430'
 export type MiniAppPlayerSizeMode = 'auto' | 'compact' | 'wide' | 'maximized'
+export type PersistedMiniAppPlayerSizeMode = 'compact' | 'wide' | 'maximized'
 export type MiniAppResolvedShellMode = 'compact' | 'landscape-compact' | 'wide' | 'maximized'
+
+export function miniAppPlayerSizeModeStorageKey(
+  extensionId: string,
+  accountKey?: string,
+): string {
+  const acct = accountKey?.trim() || 'default'
+  return `arkme_miniapp_size_mode:v1:${acct}:${extensionId}`
+}
+
+export function readPersistedMiniAppSizeMode(
+  session: { display?: MiniAppDisplayDeclaration | undefined; extensionId?: string | undefined },
+  accountKey?: string,
+  storage?: Pick<Storage, 'getItem'>,
+): MiniAppPlayerSizeMode {
+  if (session.display?.layout !== 'responsive') return 'auto'
+  const extId = session.extensionId?.trim() ?? ''
+  if (!extId) return 'auto'
+  try {
+    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
+    const raw = store?.getItem(miniAppPlayerSizeModeStorageKey(extId, accountKey))
+    if (raw === 'compact' || raw === 'wide' || raw === 'maximized') {
+      return raw
+    }
+  } catch {
+    // Restricted environments may deny localStorage access.
+  }
+  return 'auto'
+}
+
+export function writePersistedMiniAppSizeMode(
+  session: { display?: MiniAppDisplayDeclaration | undefined; extensionId?: string | undefined },
+  mode: PersistedMiniAppPlayerSizeMode,
+  accountKey?: string,
+  storage?: Pick<Storage, 'setItem'>,
+): void {
+  if (session.display?.layout !== 'responsive') return
+  const extId = session.extensionId?.trim() ?? ''
+  if (!extId) return
+  try {
+    const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
+    store?.setItem(miniAppPlayerSizeModeStorageKey(extId, accountKey), mode)
+  } catch {
+    // Restricted environments may deny localStorage access.
+  }
+}
 
 export const VIEWPORT_PRESET_WIDTH: Record<PlayerViewportPreset, number> = {
   '375': 375,

@@ -465,6 +465,9 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.event.model.mutate': 'mutateEventModel',
   'mp.data.event.process.trigger': 'triggerEventProcess',
   'mp.data.event.process.recalibrate': 'recalibrateEvents',
+  'mp.data.teamAgent.query': 'queryTeamAgent',
+  'mp.data.teamAgent.mutate': 'mutateTeamAgent',
+  'mp.data.teamAgent.manage': 'manageTeamAgent',
   'mp.notification.send': 'sendMiniAppNotification',
   'mp.notification.schedule.upsert': 'upsertMiniAppNotificationRule',
   'mp.notification.schedule.list': 'listMiniAppNotificationRules',
@@ -521,6 +524,9 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.event.model.mutate': 'event:manage',
   'mp.data.event.process.trigger': 'event:manage',
   'mp.data.event.process.recalibrate': 'event:manage',
+  'mp.data.teamAgent.query': 'team_agent:read',
+  'mp.data.teamAgent.mutate': 'team_agent:write',
+  'mp.data.teamAgent.manage': 'team_agent:manage',
   'mp.notification.send': 'notification:send',
   'mp.notification.schedule.upsert': 'notification:send',
   'mp.notification.schedule.list': 'notification:send',
@@ -1714,6 +1720,11 @@ export function buildDesktopBridgeScript(
             trigger: function (p) { return call('mp.data.event.process.trigger', p || {}); },
             recalibrate: function (p) { return call('mp.data.event.process.recalibrate', p || {}); }
           }
+        },
+        teamAgent: {
+          query: function (p) { return call('mp.data.teamAgent.query', p || {}); },
+          mutate: function (p) { return call('mp.data.teamAgent.mutate', p || {}); },
+          manage: function (p) { return call('mp.data.teamAgent.manage', p || {}); }
         }
       },
       room: {
@@ -1810,9 +1821,33 @@ export function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayD
 }
 
 const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set(['event:read', 'event:write', 'event:manage'])
+const DESKTOP_TEAM_AGENT_ALL_ONLY_SCOPES = new Set(['team_agent:read', 'team_agent:write', 'team_agent:manage'])
 
 function isDesktopAllOnlyGrantScope(scope: string): boolean {
-  return scope === 'person:read' || scope === 'notification:send' || scope === 'activity:write' || DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope)
+  return (
+    scope === 'person:read' ||
+    scope === 'notification:send' ||
+    scope === 'activity:write' ||
+    DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope) ||
+    DESKTOP_TEAM_AGENT_ALL_ONLY_SCOPES.has(scope)
+  )
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function validateTeamAgentBridgeParams(method: string, params: Record<string, unknown>): string | undefined {
+  const action = typeof params.action === 'string' ? params.action.trim() : ''
+  if (!action) {
+    return `${method} 需要非空 action 字符串`
+  }
+  if (params.payload !== undefined && !isPlainObject(params.payload)) {
+    return `${method} 的 payload 必须为普通 JSON 对象`
+  }
+  return undefined
 }
 
 function validateEventBridgeParams(method: string, params: Record<string, unknown>): string | undefined {
@@ -3257,6 +3292,7 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.event.settings.getSourceScope', 'mp.data.event.settings.setSourceScope',
         'mp.data.event.model.list', 'mp.data.event.model.mutate',
         'mp.data.event.process.trigger', 'mp.data.event.process.recalibrate',
+        'mp.data.teamAgent.query', 'mp.data.teamAgent.mutate', 'mp.data.teamAgent.manage',
       ].map((method) => ({ method, version: '1.0.0' })),
       extension_id: session.extensionId,
       app_version: session.version,
@@ -3449,6 +3485,16 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
+    if (method.startsWith('mp.data.teamAgent.')) {
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', 'mp.data.teamAgent.* 参数必须为普通 JSON 对象')
+      }
+      const validationError = validateTeamAgentBridgeParams(method, params)
+      if (validationError) {
+        return errReply('invalid_request', validationError)
+      }
+    }
+
     // Enforce unforgeable native confirmation for delete & >5 batch mutations
     const highRisk = highRiskConfirmationInfo(method, params, session.name)
     if (highRisk) {
@@ -3513,7 +3559,12 @@ export class ArkmeDesktopMiniAppRuntime {
     if (operationId) {
       const normalizedParams = method === 'mp.notification.schedule.upsert'
         ? this.withDefaultScheduleTimezone(params)
-        : params
+        : method.startsWith('mp.data.teamAgent.')
+          ? {
+              action: (params.action as string).trim(),
+              ...(params.payload === undefined ? {} : { payload: params.payload }),
+            }
+          : params
       if (!MINIAPP_ID_RE.test(session.extensionId)) {
         if (method.startsWith('mp.notification.')) {
           return this.handleLocalNotificationMethod(session, id, method, normalizedParams)

@@ -110,6 +110,7 @@ export interface ArkmeUiState {
   extensionDetailId?: string
   extensionAuthorFilter?: ArkmeExtensionAuthorFilter
   extensionMarketplaceIntent?: ArkmeMarketplaceNavigationIntent
+  miniAppLaunchRequest?: ArkmeMiniAppLaunchRequest
   arkoPrefillDraft?: ArkmeArkoPrefillDraft
   arkoOriginAnchor?: { revision: number; origin: ArkmeArkoDelegationOrigin }
   locationOpen?: boolean
@@ -155,6 +156,20 @@ export interface ArkmeMarketplaceNavigationIntent {
 export interface ArkmeArkoPrefillDraft {
   revision: number
   text: string
+}
+
+export interface ArkmeMiniAppOpenRequest {
+  extensionId: string
+  launchParams?: Record<string, string>
+  launchSource?: string
+  accountKey?: string
+  shareUrl?: string
+  fallbackWebUrl?: string
+  fallbackLabel?: string
+}
+
+export interface ArkmeMiniAppLaunchRequest extends ArkmeMiniAppOpenRequest {
+  revision: number
 }
 
 export interface ArkmeWorldTarget {
@@ -214,6 +229,7 @@ export class ArkmeUiController {
   private exploreTargetRevision = 0
   private recordingTargetRevision = 0
   private extensionMarketplaceIntentRevision = 0
+  private miniAppLaunchRevision = 0
   private arkoPrefillRevision = 0
   private arkoOriginAnchorRevision = 0
 
@@ -236,6 +252,36 @@ export class ArkmeUiController {
 
   openDshSettings(section?: ArkmeSettingsSection): void {
     this.settingsOpener?.(section)
+  }
+
+  openMiniApp(request: ArkmeMiniAppOpenRequest): void {
+    const extensionId = request.extensionId.trim()
+    if (extensionId === '') throw new TypeError('小程序 ID 不能为空')
+    const launchSource = request.launchSource?.trim()
+    const accountKey = request.accountKey?.trim()
+    const shareUrl = request.shareUrl?.trim()
+    const fallbackWebUrl = request.fallbackWebUrl?.trim()
+    const fallbackLabel = request.fallbackLabel?.trim()
+    this.publish({
+      ...this.state,
+      miniAppLaunchRequest: {
+        revision: ++this.miniAppLaunchRevision,
+        extensionId,
+        ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
+        ...(launchSource ? { launchSource } : {}),
+        ...(accountKey ? { accountKey } : {}),
+        ...(shareUrl ? { shareUrl } : {}),
+        ...(fallbackWebUrl ? { fallbackWebUrl } : {}),
+        ...(fallbackLabel ? { fallbackLabel } : {}),
+      },
+    })
+  }
+
+  dismissMiniAppLaunch(revision?: number): void {
+    if (this.state.miniAppLaunchRequest === undefined) return
+    if (revision !== undefined && this.state.miniAppLaunchRequest.revision !== revision) return
+    const { miniAppLaunchRequest: _launch, ...rest } = this.state
+    this.publish(rest)
   }
 
   focusSendToSelf(focusComposer = false): void {
@@ -270,7 +316,7 @@ export class ArkmeUiController {
         this.lastSelfSource = undefined
         this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
       }
-      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...stateWithoutSelection } = this.state
+      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, ...stateWithoutSelection } = this.state
       const { calendarOpen: _activeCalendar, productMode: _activeProductMode, webLoginDialogOpen: _dialogFromCalendar, ...stateWithoutCalendar } = this.state
       const state = resetSelection ? stateWithoutSelection : stateWithoutCalendar
       const startsClientConversation = state.mode === 'login'
@@ -290,7 +336,7 @@ export class ArkmeUiController {
     this.lastCloudArko = undefined
     this.lastSelfSource = undefined
     this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
-    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, ...rest } = this.state
+    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'login',
@@ -1117,6 +1163,7 @@ export class ArkmeUiController {
       && next.extensionAuthorFilter?.ownerUserId === this.state.extensionAuthorFilter?.ownerUserId
       && next.extensionAuthorFilter?.ownerName === this.state.extensionAuthorFilter?.ownerName
       && next.extensionMarketplaceIntent?.revision === this.state.extensionMarketplaceIntent?.revision
+      && next.miniAppLaunchRequest?.revision === this.state.miniAppLaunchRequest?.revision
       && next.arkoPrefillDraft?.revision === this.state.arkoPrefillDraft?.revision
       && next.webLoginDialogOpen === this.state.webLoginDialogOpen
       && sameWorldTarget(next.worldTarget, this.state.worldTarget)

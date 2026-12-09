@@ -3,7 +3,7 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：未适配 activity:write 只读态与平台能力支持清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面端播放器实时体验体检面板、视口/深浅色切换与一键让 Arko 修复)
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { arkmeTheme } from './arkme-theme.js'
@@ -34,9 +34,11 @@ import type {
 
 import {
   buildResponsiveUpgradePrompt,
+  readPersistedMiniAppSizeMode,
   resolveInitialDevPreviewOpen,
   resolveMiniAppPlayerGeometry,
   VIEWPORT_PRESET_WIDTH,
+  writePersistedMiniAppSizeMode,
   type MiniAppPlayerSizeMode,
   type PlayerViewportPreset,
 } from './miniapp-player-layout.js'
@@ -267,6 +269,7 @@ export interface MiniAppDiagEntry {
 
 export interface ArkmeMiniAppPlayerModalProps {
   session: DesktopMiniAppSessionSummary
+  accountKey?: string
   shareUrl?: string
   onClose: () => void
 }
@@ -298,6 +301,13 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosu
     title: '管理事件识别渠道、模型与校准（高敏）',
     highRisk: true,
     disclosure: '允许此小程序修改事件识别数据渠道、切换或启停事件分析模型以及触发历史校准（操作可能消耗 AI 额度）。',
+  },
+  'team_agent:read': { title: '读取团队 AI 作战看板数据' },
+  'team_agent:write': { title: '处置团队安全告警、修改团队昵称与设备启停' },
+  'team_agent:manage': {
+    title: '管理团队 AI 规范策略、邀请与费用校准（高敏）',
+    highRisk: true,
+    disclosure: '允许此小程序修改团队 AI 规范必选检查项、人工核准状态、费用单价配置或管理团队邀请链接。',
   },
   'notification:send': {
     title: '发送通知',
@@ -346,6 +356,20 @@ function isActivityWriteDefaultEnabled(session: DesktopMiniAppSessionSummary): b
   return true
 }
 
+function isAllOnlyGrantScope(scope: string): boolean {
+  return (
+    scope === 'person:read' ||
+    scope === 'notification:send' ||
+    scope === 'activity:write' ||
+    scope === 'event:read' ||
+    scope === 'event:write' ||
+    scope === 'event:manage' ||
+    scope === 'team_agent:read' ||
+    scope === 'team_agent:write' ||
+    scope === 'team_agent:manage'
+  )
+}
+
 export function buildInitialSelectedGrants(
   session: DesktopMiniAppSessionSummary,
 ): Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> {
@@ -356,9 +380,8 @@ export function buildInitialSelectedGrants(
     const existing = grantedByScope.get(p.scope)
     const isNotification = p.scope === 'notification:send'
     const isActivityWrite = p.scope === 'activity:write'
-    const isAllOnlyEventScope = p.scope === 'event:read' || p.scope === 'event:write' || p.scope === 'event:manage'
     const range: 'created_by_app' | 'topics' | 'all' =
-      isNotification || isActivityWrite || p.scope === 'person:read' || isAllOnlyEventScope
+      isAllOnlyGrantScope(p.scope)
         ? 'all'
         : existing !== undefined
           ? (existing.range === 'all'
@@ -590,7 +613,19 @@ interface PendingConfirmState {
   startedAt: number
 }
 
-export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMiniAppPlayerModalProps) {
+export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose }: ArkmeMiniAppPlayerModalProps) {
+  const authSnapshot = useSyncExternalStore(
+    arkmeAuthStore.subscribe,
+    arkmeAuthStore.getSnapshot,
+    arkmeAuthStore.getSnapshot,
+  )
+  const resolvedAccountKey = useMemo(() => {
+    const explicit = accountKey?.trim()
+    if (explicit) return explicit
+    const auth = authSnapshot.auth
+    if (auth?.status === 'authenticated') return `${auth.environment}:${auth.userId}`
+    return 'default'
+  }, [accountKey, authSnapshot])
   const [activeSession, setActiveSession] = useState<DesktopMiniAppSessionSummary>(session)
   const [title, setTitle] = useState(session.name)
   const [backVisible, setBackVisible] = useState(false)
@@ -602,7 +637,10 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
   const [diagOpen, setDiagOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'audit' | 'diag'>('audit')
   const [devPreviewOpen, setDevPreviewOpen] = useState<boolean>(() => resolveInitialDevPreviewOpen(session.sourceKind))
-  const [sizeMode, setSizeMode] = useState<MiniAppPlayerSizeMode>('auto')
+  const [sizeMode, setSizeMode] = useState<MiniAppPlayerSizeMode>(() =>
+    readPersistedMiniAppSizeMode(session, resolvedAccountKey),
+  )
+  const observedSizeModeScopeRef = useRef<string>(`${session.sessionId}:${resolvedAccountKey}`)
   const [runtimeOrientation, setRuntimeOrientation] = useState<'portrait' | 'landscape' | 'auto' | undefined>(undefined)
   const [measuredViewport, setMeasuredViewport] = useState<{ width: number; height: number } | undefined>(undefined)
   const layoutGenRef = useRef(0)
@@ -677,7 +715,6 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       setHighlightOverflow(false)
       setPreviewTheme(session.display?.theme === 'dark' ? 'dark' : 'light')
       setDevPreviewOpen(resolveInitialDevPreviewOpen(session.sourceKind))
-      setSizeMode('auto')
       setRuntimeOrientation(undefined)
       setMeasuredViewport(undefined)
       measuredViewportRef.current = undefined
@@ -702,6 +739,13 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     }
     setSelectedGrants(buildInitialSelectedGrants(session))
   }, [session])
+
+  useEffect(() => {
+    const nextSizeModeScope = `${session.sessionId}:${resolvedAccountKey}`
+    if (observedSizeModeScopeRef.current === nextSizeModeScope) return
+    observedSizeModeScopeRef.current = nextSizeModeScope
+    setSizeMode(readPersistedMiniAppSizeMode(session, resolvedAccountKey))
+  }, [session, resolvedAccountKey])
 
   useEffect(() => {
     const sid = session.sessionId
@@ -832,10 +876,13 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
     auditReqSeqRef.current += 1
   }, [])
 
-  const applySizeMode = useCallback((nextMode: MiniAppPlayerSizeMode) => {
+  const applySizeMode = useCallback((nextMode: MiniAppPlayerSizeMode, persist = false) => {
     setSizeMode(nextMode)
+    if (persist && (nextMode === 'compact' || nextMode === 'wide' || nextMode === 'maximized')) {
+      writePersistedMiniAppSizeMode(activeSession, nextMode, resolvedAccountKey)
+    }
     invalidateAuditOnLayoutChange()
-  }, [invalidateAuditOnLayoutChange])
+  }, [activeSession, invalidateAuditOnLayoutChange, resolvedAccountKey])
 
   useEffect(() => {
     layoutGenRef.current = 0
@@ -1154,6 +1201,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
       }
     }
 
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
     window.addEventListener('message', onMessage)
     document.addEventListener('keydown', onKeyDown)
     return () => {
@@ -1443,7 +1491,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
           }
           return {
             scope: p.scope,
-            range: p.scope === 'person:read' || p.scope === 'event:read' || p.scope === 'event:write' || p.scope === 'event:manage' || p.scope === 'notification:send' || p.scope === 'activity:write' || selectedRange === 'all' ? 'all' : 'created_by_app',
+            range: isAllOnlyGrantScope(p.scope) || selectedRange === 'all' ? 'all' : 'created_by_app',
           }
         })
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
@@ -1675,9 +1723,9 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 </button>
               ) : (
                 ([
-                  { key: 'compact', label: tr('紧凑') },
-                  { key: 'wide', label: tr('宽屏') },
-                  { key: 'maximized', label: tr('全屏') },
+                  { key: 'wide', label: tr('桌面'), title: tr('桌面宽屏视图') },
+                  { key: 'compact', label: tr('手机'), title: tr('手机紧凑视图') },
+                  { key: 'maximized', label: tr('全屏'), title: tr('全屏视图') },
                 ] as const).map((opt) => {
                   const active = geometry.hostSizeMode === opt.key
                   return (
@@ -1687,7 +1735,8 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                       data-miniapp-size-btn={opt.key}
                       aria-pressed={active}
                       disabled={nativeModalBusy}
-                      onClick={() => applySizeMode(opt.key)}
+                      title={opt.title}
+                      onClick={() => applySizeMode(opt.key, true)}
                       style={{
                         height: 24,
                         padding: '0 8px',
@@ -1807,7 +1856,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const state = selectedGrants[perm.scope] ?? {
                   enabled: true,
-                  range: perm.scope === 'person:read' || perm.scope === 'event:read' || perm.scope === 'event:write' || perm.scope === 'event:manage' || perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
+                  range: isAllOnlyGrantScope(perm.scope) ? 'all' as const : 'created_by_app' as const,
                 }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
                 return (
@@ -1868,7 +1917,7 @@ export function ArkmeMiniAppPlayerModal({ session, shareUrl, onClose }: ArkmeMin
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const state = selectedGrants[perm.scope] ?? {
                   enabled: existingGrant !== undefined || (perm.scope === 'activity:write' && isActivityWriteDefaultEnabled(activeSession)),
-                  range: perm.scope === 'person:read' || perm.scope === 'event:read' || perm.scope === 'event:write' || perm.scope === 'event:manage' || perm.scope === 'notification:send' || perm.scope === 'activity:write' ? 'all' as const : 'created_by_app' as const,
+                  range: isAllOnlyGrantScope(perm.scope) ? 'all' as const : 'created_by_app' as const,
                 }
                 const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
                 return (

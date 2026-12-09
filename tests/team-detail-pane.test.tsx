@@ -13,6 +13,12 @@ vi.mock('../src/client/api.js', () => ({ callArkme: mocks.callArkme }))
 import { TeamChannelSettings } from '../src/client/TeamMessagingPanel.js'
 
 import { TeamDetailPane } from '../src/client/redesign/contacts/TeamDetailPane.js'
+import { ArkmeMiniAppPlayerHost } from '../src/client/ArkmeMiniAppPlayerHost.js'
+import {
+  buildTeamAiActivityWebUrl,
+  resolveTeamAiMiniAppExtensionId,
+  teamAiMiniAppOverrideStorageKey,
+} from '../src/client/team-ai-miniapp-config.js'
 import { arkmeUi } from '../src/client/ui-controller.js'
 
 const teamRefA = 'team-app-team.a'
@@ -416,7 +422,7 @@ describe('TeamDetailPane', () => {
     await act(async()=>{renderer=create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA}/>);await tick()})
     const members=renderer!.root.findByProps({className:'arkme-team-member-list'})
     const features=renderer!.root.findByProps({className:'arkme-team-feature-list'})
-    expect(features.findAllByType('button').map(text)).toEqual(['Codex 同步›','团队消息通道›','团队内部群›','团队的世界›','对外私聊›'])
+    expect(features.findAllByType('button').map(text)).toEqual(['Codex 同步›','团队消息通道›','团队内部群›','团队的世界›','对外私聊›','AI 作战看板›'])
     expect(text(renderer!.root)).not.toContain('查看团队对话')
     expect(text(renderer!.root)).not.toContain('接收外部消息')
     expect(mocks.callArkme.mock.calls.map(call=>call[0])).toEqual(['team.app.members'])
@@ -514,5 +520,141 @@ describe('TeamDetailPane', () => {
     await act(async () => { await tick() })
     expect(text(renderer!.root)).not.toContain('团队 A')
     expect(renderer!.root.findByProps({ 'data-team-ref': teamRefB })).toBeDefined()
+  })
+
+  it('launches Team AI Ops MiniApp with team_jotmo_id and entry=team_detail when extension ID is configured', async () => {
+    const extId = 'mp-abcdef0123456789abcdef0123456789'
+    const store = new Map<string, string>([
+      [teamAiMiniAppOverrideStorageKey('prod'), extId],
+    ])
+    const prevWindow = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, val: string) => { store.set(key, val) },
+      },
+    }
+    try {
+      expect(resolveTeamAiMiniAppExtensionId('prod:42')).toBe(extId)
+      expect(resolveTeamAiMiniAppExtensionId('test:42')).toBe('mp-9b1a68c49db545678eabb51774b086a3')
+
+      const openSpy = vi.spyOn(arkmeUi, 'openMiniApp')
+      mocks.callArkme.mockImplementation(async (operation: string) => operation === 'team.app.members' ? page(teamRefA, '团队 A') : { canManage: false })
+      await act(async () => { renderer = create(<TeamDetailPane accountKey="prod:42" teamRef={teamRefA} />); await tick() })
+
+      await act(async () => { button(renderer!, 'AI 作战看板›').props.onClick(); await tick() })
+      expect(openSpy).toHaveBeenCalledTimes(1)
+      expect(openSpy).toHaveBeenCalledWith({
+        extensionId: extId,
+        accountKey: 'prod:42',
+        launchSource: 'team_detail',
+        launchParams: {
+          team_jotmo_id: 'team_a',
+          entry: 'team_detail',
+        },
+        fallbackWebUrl: 'https://app.jiwo.cc/team/ai-activity?team_jotmo_id=team_a',
+        fallbackLabel: '打开网页版 AI 作战看板',
+      })
+      expect(arkmeUi.getSnapshot().miniAppLaunchRequest).toMatchObject({
+        extensionId: extId,
+        accountKey: 'prod:42',
+        launchParams: { team_jotmo_id: 'team_a', entry: 'team_detail' },
+      })
+      expect(renderer!.root.findAllByProps({ 'data-team-ai-board-fallback': 'true' })).toHaveLength(0)
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window
+      else (globalThis as { window?: unknown }).window = prevWindow
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('shows a graceful web fallback notice for AI 作战看板 when extension ID is not configured', async () => {
+    expect(buildTeamAiActivityWebUrl('prod:42', 'team_a')).toBe('https://app.jiwo.cc/team/ai-activity?team_jotmo_id=team_a')
+    expect(buildTeamAiActivityWebUrl('test:42', 'team_a')).toBe('https://jotmo-app.senguo.me/team/ai-activity?team_jotmo_id=team_a')
+    const openSpy = vi.spyOn(arkmeUi, 'openMiniApp')
+    mocks.callArkme.mockImplementation(async (operation: string) => operation === 'team.app.members' ? page(teamRefA, '团队 A') : { canManage: false })
+    await act(async () => { renderer = create(<TeamDetailPane accountKey="prod:42" teamRef={teamRefA} />); await tick() })
+
+    await act(async () => { button(renderer!, 'AI 作战看板›').props.onClick(); await tick() })
+    expect(openSpy).not.toHaveBeenCalled()
+    const fallback = renderer!.root.findByProps({ 'data-team-ai-board-fallback': 'true' })
+    const link = fallback.findByType('a')
+    expect(link.props.href).toBe('https://app.jiwo.cc/team/ai-activity?team_jotmo_id=team_a')
+    expect(text(link)).toBe('打开网页版 AI 作战看板')
+
+    await act(async () => { button(renderer!, '关闭').props.onClick(); await tick() })
+    expect(renderer!.root.findAllByProps({ 'data-team-ai-board-fallback': 'true' })).toHaveLength(0)
+    vi.restoreAllMocks()
+  })
+
+  it('ArkmeMiniAppPlayerHost opens miniapps.desktop.open and falls back gracefully on miniapp_not_found', async () => {
+    const extId = 'mp-fedcba9876543210fedcba9876543210'
+    mocks.callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'miniapps.desktop.open') {
+        const err = Object.assign(new Error('miniapp_not_found'), { body: { code: 'miniapp_not_found' } })
+        throw err
+      }
+      return {}
+    })
+    await act(async () => { renderer = create(<ArkmeMiniAppPlayerHost />); await tick() })
+    await act(async () => {
+      arkmeUi.openMiniApp({
+        extensionId: extId,
+        accountKey: 'test:42',
+        launchSource: 'team_detail',
+        launchParams: { team_jotmo_id: 'team_a', entry: 'team_detail' },
+        fallbackWebUrl: 'https://jotmo-app.senguo.me/team/ai-activity?team_jotmo_id=team_a',
+        fallbackLabel: '打开网页版 AI 作战看板',
+      })
+      await tick()
+    })
+    expect(mocks.callArkme).toHaveBeenCalledWith(
+      'miniapps.desktop.open',
+      {
+        extensionId: extId,
+        launchSource: 'team_detail',
+        launchParams: { team_jotmo_id: 'team_a', entry: 'team_detail' },
+      },
+      expect.any(AbortSignal),
+    )
+    const errDialog = renderer!.root.findByProps({ 'data-miniapp-launch-error': 'true' })
+    expect(errDialog.props['data-miniapp-launch-error-not-found']).toBe('true')
+    const fallbackLink = renderer!.root.findByProps({ 'data-miniapp-launch-fallback-link': 'true' })
+    expect(fallbackLink.props.href).toBe('https://jotmo-app.senguo.me/team/ai-activity?team_jotmo_id=team_a')
+
+    // Now simulate a successful open -> mounts ArkmeMiniAppPlayerModal
+    mocks.callArkme.mockImplementation(async (operation: string) => {
+      if (operation === 'miniapps.desktop.open') {
+        return {
+          sessionId: 'sess_host_ok_1',
+          sourceKind: 'cloud',
+          extensionId: extId,
+          name: '团队 AI 作战看板',
+          description: '团队 AI 作战看板',
+          version: '1.0.0',
+          entry: 'index.html',
+          previewUrl: 'http://127.0.0.1:19999/miniapp-preview/sess_host_ok_1/index.html',
+          display: { layout: 'responsive', ui_kit: 'arkme-v1' },
+          storageSchemaVersion: 1,
+          grantsConfirmed: true,
+          grantedPermissions: [],
+          permissions: [],
+          launchParams: { team_jotmo_id: 'team_a', entry: 'team_detail' },
+          createdAt: Date.now(),
+        }
+      }
+      return { opened: true, closed: true }
+    })
+    await act(async () => {
+      arkmeUi.openMiniApp({
+        extensionId: extId,
+        accountKey: 'test:42',
+        launchSource: 'team_detail',
+        launchParams: { team_jotmo_id: 'team_a', entry: 'team_detail' },
+      })
+      await tick()
+    })
+    const player = renderer!.root.findByProps({ 'data-miniapp-player': 'desktop' })
+    expect(player.props['data-miniapp-size-mode']).toBe('wide')
   })
 })

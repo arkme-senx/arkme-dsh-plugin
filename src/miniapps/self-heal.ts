@@ -68,6 +68,7 @@ export interface MiniAppSelfHealResult {
 const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>([
   'arrangement:delete',
   'event:manage',
+  'team_agent:manage',
   'ai:complete',
   'ai:multimodal',
   'ai:media_gen',
@@ -99,6 +100,9 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'event:read': '读取您的事件广场、事件流与事件详情记录',
   'event:write': '管理事件订阅、记录反馈、手动记一笔与自定义事件规则',
   'event:manage': '管理事件识别数据渠道、分析模型与重新校准任务（高敏）',
+  'team_agent:read': '读取团队 AI 作战看板数据',
+  'team_agent:write': '处置团队安全告警、修改团队昵称与设备启停',
+  'team_agent:manage': '管理团队 AI 规范策略、邀请与费用校准（高敏）',
   'recording:read': '只读查询已授权范围内的录音与转写',
   'call:read': '只读查询已授权范围内的通话与转写',
   'chat:read': '只读查询已授权范围内的聊天记录与统计',
@@ -275,7 +279,7 @@ export function applyDeterministicManifestFixes(
     }
     const defaultRange = defaultMiniAppGrantRangeForScope(scope)
     if (
-      (scope === 'person:read' || scope === 'event:read' || scope === 'event:write' || scope === 'event:manage' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
+      (scope === 'person:read' || scope === 'event:read' || scope === 'event:write' || scope === 'event:manage' || scope === 'team_agent:read' || scope === 'team_agent:write' || scope === 'team_agent:manage' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
       perm.default_range !== defaultRange
     ) {
       perm.default_range = defaultRange

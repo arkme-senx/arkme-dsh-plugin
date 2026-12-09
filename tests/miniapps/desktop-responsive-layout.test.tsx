@@ -8,10 +8,16 @@ import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import {
+  ArkmeDesktopMiniAppRuntime,
+  MockMiniAppBridge,
+  applyDeterministicManifestFixes,
   auditMiniAppDirectory,
   buildDesktopBridgeScript,
+  extractMiniAppScopesFromCode,
   injectDesktopPreviewHead,
+  validateMiniAppManifest,
   verifyMiniAppDirectory,
+  verifyMiniAppSDKTypesUpToDate,
   type DesktopMiniAppSessionSummary,
   type MiniAppManifestV0,
 } from '../../src/miniapps/index.js'
@@ -20,10 +26,17 @@ import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from '../../src/miniapps/native-ui.gene
 import {
   buildResponsiveUpgradePrompt,
   classifyViewportSizeClass,
+  miniAppPlayerSizeModeStorageKey,
+  readPersistedMiniAppSizeMode,
   resolveInitialDevPreviewOpen,
   resolveMiniAppPlayerGeometry,
+  writePersistedMiniAppSizeMode,
 } from '../../src/client/miniapp-player-layout.js'
-import { ArkmeMiniAppPlayerModal, buildLivePlayerAuditSummary } from '../../src/client/ArkmeMiniAppPlayerModal.js'
+import {
+  ArkmeMiniAppPlayerModal,
+  buildInitialSelectedGrants,
+  buildLivePlayerAuditSummary,
+} from '../../src/client/ArkmeMiniAppPlayerModal.js'
 import { arkmeUi } from '../../src/client/ui-controller.js'
 
 const VALID_128_PNG_HEADER = (() => {
@@ -39,16 +52,21 @@ const VALID_128_PNG_HEADER = (() => {
 })()
 
 const tempDirs: string[] = []
+const activeRuntimes: ArkmeDesktopMiniAppRuntime[] = []
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix))
   tempDirs.push(dir)
   return dir
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeRuntimes.length > 0) {
+    await activeRuntimes.pop()!.close()
+  }
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true })
   }
+  window.localStorage.clear()
   vi.restoreAllMocks()
 })
 
@@ -325,6 +343,12 @@ describe('ArkmeMiniAppPlayerModal adaptive container & zero-reload resize', () =
       expect(compactBtn).not.toBeNull()
       expect(maxBtn).not.toBeNull()
       expect(wideBtn).not.toBeNull()
+      expect(wideBtn?.textContent).toBe('桌面')
+      expect(wideBtn?.title).toBe('桌面宽屏视图')
+      expect(compactBtn?.textContent).toBe('手机')
+      expect(compactBtn?.title).toBe('手机紧凑视图')
+      expect(maxBtn?.textContent).toBe('全屏')
+      expect(maxBtn?.title).toBe('全屏视图')
 
       await act(async () => { compactBtn!.click() })
       expect(modal?.getAttribute('data-miniapp-size-mode')).toBe('compact')
@@ -427,6 +451,85 @@ describe('ArkmeMiniAppPlayerModal adaptive container & zero-reload resize', () =
       expect(showArkoSpy.mock.calls[0]?.[0]).toContain('"layout": "responsive"')
       expect(buildResponsiveUpgradePrompt({ name: '旧版待办' })).toContain('responsive_layout_v1')
       expect(onClose).toHaveBeenCalledTimes(1)
+    } finally {
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  })
+
+  it('persists responsive viewport sizeMode per accountKey + extensionId in localStorage and restores across mounts', async () => {
+    const extA = 'mp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const extB = 'mp-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const sessionA1 = makeSession({ sessionId: 'sess_persist_a1', extensionId: extA })
+    const sessionA2 = makeSession({ sessionId: 'sess_persist_a2', extensionId: extA })
+    const sessionB = makeSession({ sessionId: 'sess_persist_b1', extensionId: extB })
+
+    const keyProdExtA = miniAppPlayerSizeModeStorageKey(extA, 'prod:101')
+    expect(keyProdExtA).toBe(`arkme_miniapp_size_mode:v1:prod:101:${extA}`)
+    expect(miniAppPlayerSizeModeStorageKey(extA)).toBe(`arkme_miniapp_size_mode:v1:default:${extA}`)
+
+    // Safe fallback when storage throws or holds an invalid value
+    const throwingStorage = {
+      getItem: () => { throw new Error('denied') },
+      setItem: () => { throw new Error('denied') },
+    }
+    expect(readPersistedMiniAppSizeMode(sessionA1, 'prod:101', throwingStorage)).toBe('auto')
+    expect(() => writePersistedMiniAppSizeMode(sessionA1, 'compact', 'prod:101', throwingStorage)).not.toThrow()
+    window.localStorage.setItem(keyProdExtA, 'invalid-mode')
+    expect(readPersistedMiniAppSizeMode(sessionA1, 'prod:101')).toBe('auto')
+    window.localStorage.clear()
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    let root = createRoot(host)
+    try {
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={sessionA1} accountKey="prod:101" onClose={() => {}} />)
+      })
+      const modal1 = document.querySelector('[data-miniapp-player="desktop"]')
+      expect(modal1?.getAttribute('data-miniapp-size-mode')).toBe('wide')
+      const iframe1 = document.querySelector('iframe')
+
+      // Click 手机 -> persists compact for prod:101 + extA without reloading iframe
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>('[data-miniapp-size-btn="compact"]')!.click()
+      })
+      expect(modal1?.getAttribute('data-miniapp-size-mode')).toBe('compact')
+      expect(document.querySelector('iframe')).toBe(iframe1)
+      expect(window.localStorage.getItem(keyProdExtA)).toBe('compact')
+
+      await act(async () => { root.unmount() })
+
+      // Reopen same app & account -> restores 手机 (compact)
+      root = createRoot(host)
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={sessionA2} accountKey="prod:101" onClose={() => {}} />)
+      })
+      expect(document.querySelector('[data-miniapp-player="desktop"]')?.getAttribute('data-miniapp-size-mode')).toBe('compact')
+
+      // Click 全屏 -> persists maximized
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>('[data-miniapp-size-btn="maximized"]')!.click()
+      })
+      expect(window.localStorage.getItem(keyProdExtA)).toBe('maximized')
+
+      await act(async () => { root.unmount() })
+
+      // Different account on same app -> defaults to 桌面 (wide)
+      root = createRoot(host)
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={sessionA2} accountKey="prod:202" onClose={() => {}} />)
+      })
+      expect(document.querySelector('[data-miniapp-player="desktop"]')?.getAttribute('data-miniapp-size-mode')).toBe('wide')
+
+      await act(async () => { root.unmount() })
+
+      // Same account on different app -> defaults to 桌面 (wide)
+      root = createRoot(host)
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={sessionB} accountKey="prod:101" onClose={() => {}} />)
+      })
+      expect(document.querySelector('[data-miniapp-player="desktop"]')?.getAttribute('data-miniapp-size-mode')).toBe('wide')
     } finally {
       await act(async () => { root.unmount() })
       host.remove()
@@ -540,4 +643,338 @@ describe('Responsive blueprints & static/headless wide-screen audit', () => {
       expect(wideOverflow?.message).toContain('宽屏')
     }
   }, 30_000)
+})
+
+describe('MiniApp Team Agent Bridge (team_agent:* scopes & mp.data.teamAgent.*)', () => {
+  function writeTeamAgentMiniApp(dir: string): void {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '团队 AI 作战看板',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '官方团队 AI 作战看板与治理小程序',
+      entry: 'index.html',
+      icon: 'icon.png',
+      display: { layout: 'responsive', ui_kit: 'arkme-v1' },
+      permissions: [
+        { scope: 'team_agent:read', required: true, default_range: 'all', reason: '读取团队 AI 作战看板数据' },
+        { scope: 'team_agent:write', required: false, default_range: 'all', reason: '处置告警与调整团队昵称' },
+        { scope: 'team_agent:manage', required: false, default_range: 'all', reason: '管理团队规范与费用校准' },
+      ],
+      allowed_external_urls: [],
+    }))
+    writeFileSync(
+      path.join(dir, 'index.html'),
+      '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Team AI</title></head><body><main id="app">团队 AI 作战看板</main><script type="module" src="./app.js"></script></body></html>',
+    )
+    writeFileSync(
+      path.join(dir, 'app.js'),
+      [
+        'async function boot() {',
+        '  const teams = await window.mp.data.teamAgent.query({ action: "teams/list", payload: {} });',
+        '  await window.mp.data.teamAgent.query({ action: "timeline/overview", payload: { team_jotmo_id: "team_demo" } });',
+        '  await window.mp.data.teamAgent.query({ action: "inputs/list", payload: { team_jotmo_id: "team_demo" } });',
+        '  await window.mp.data.teamAgent.query({ action: "sop/overview", payload: { team_jotmo_id: "team_demo" } });',
+        '  await window.mp.data.teamAgent.query({ action: "usage/overview", payload: { team_jotmo_id: "team_demo" } });',
+        '  await window.mp.data.teamAgent.query({ action: "security/alerts/list", payload: { team_jotmo_id: "team_demo" } });',
+        '  if (false) {',
+        '    await window.mp.data.teamAgent.mutate({ action: "security/alerts/resolve", payload: { alert_id: "a1" } });',
+        '    await window.mp.data.teamAgent.manage({ action: "sop/policy/update", payload: { policy_id: "p1" } });',
+        '  }',
+        '  const el = document.getElementById("app");',
+        '  if (el) el.textContent = "团队数：" + String((teams && teams.teams ? teams.teams.length : 0));',
+        '}',
+        'void boot();',
+      ].join('\n'),
+    )
+    writeFileSync(path.join(dir, 'icon.png'), VALID_128_PNG_HEADER)
+  }
+
+  it('validates team_agent:* scopes as all-only, blocks room/conversation coexistence, extracts static scopes, and keeps SDK types synced', () => {
+    const dir = makeTempDir('arkme-mp-team-agent-valid-')
+    writeTeamAgentMiniApp(dir)
+    const report = verifyMiniAppDirectory(dir)
+    expect(report.ok).toBe(true)
+    expect(report.stats.detectedScopes).toEqual(['team_agent:manage', 'team_agent:read', 'team_agent:write'])
+
+    expect(extractMiniAppScopesFromCode('mp.call("mp.data.teamAgent.query", { action: "teams/list" })')).toEqual(['team_agent:read'])
+    expect(extractMiniAppScopesFromCode('mp.call("mp.data.teamAgent.mutate", { action: "device/toggle" })')).toEqual(['team_agent:write'])
+    expect(extractMiniAppScopesFromCode('mp.call("mp.data.teamAgent.manage", { action: "sop/policy/update" })')).toEqual(['team_agent:manage'])
+
+    // SDK types stay up to date and expose data.teamAgent.*
+    const sdkCheck = verifyMiniAppSDKTypesUpToDate()
+    expect(sdkCheck.ok).toBe(true)
+    expect(sdkCheck.expected).toContain('teamAgent:')
+
+    // Reject non-all default_range
+    const badRange = validateMiniAppManifest({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '团队权限测试',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '校验 team_agent all-only 权限范围',
+      entry: 'index.html',
+      icon: 'icon.png',
+      permissions: [{ scope: 'team_agent:read', required: true, default_range: 'created_by_app', reason: '读取团队数据' }],
+      allowed_external_urls: [],
+    })
+    expect(badRange.errors.some((e) => e.code === 'manifest_permission_range')).toBe(true)
+
+    // Block coexistence with room:* and conversation:*
+    const roomConflict = validateMiniAppManifest({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '房间冲突',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '校验房间隔离',
+      entry: 'index.html',
+      icon: 'icon.png',
+      room: { min_seats: 2, max_seats: 4 },
+      permissions: [
+        { scope: 'room:session', required: true, default_range: 'room', reason: '房间' },
+        { scope: 'team_agent:read', required: true, default_range: 'all', reason: '团队' },
+      ],
+      allowed_external_urls: [],
+    })
+    expect(roomConflict.errors.some((e) => e.code === 'manifest_room_personal_data_conflict')).toBe(true)
+
+    const convConflict = validateMiniAppManifest({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '对话冲突',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '校验对话隔离',
+      entry: 'index.html',
+      icon: 'icon.png',
+      conversation: { supported_kinds: ['group'] },
+      permissions: [
+        { scope: 'conversation:mount', required: true, default_range: 'conversation', reason: '挂载' },
+        { scope: 'team_agent:manage', required: true, default_range: 'all', reason: '管理团队' },
+      ],
+      allowed_external_urls: [],
+    })
+    expect(convConflict.errors.some((e) => e.code === 'manifest_conversation_personal_data_conflict')).toBe(true)
+
+    // Self-heal never auto-adds high-risk team_agent:manage
+    const healDir = makeTempDir('arkme-mp-team-agent-heal-')
+    writeTeamAgentMiniApp(healDir)
+    const manifestPath = path.join(healDir, 'manifest.json')
+    writeFileSync(manifestPath, JSON.stringify({
+      format: 'arkme-miniapp',
+      format_version: 1,
+      name: '自愈测试',
+      version: '1.0.0',
+      min_bridge_version: '1.0.0',
+      description: '高敏 team_agent:manage 不自动补写',
+      entry: 'index.html',
+      icon: 'icon.png',
+      permissions: [],
+      allowed_external_urls: [],
+    }))
+    const beforeHeal = verifyMiniAppDirectory(healDir)
+    expect(beforeHeal.ok).toBe(false)
+    applyDeterministicManifestFixes(manifestPath, beforeHeal)
+    const afterHeal = verifyMiniAppDirectory(healDir)
+    expect(afterHeal.errors.some((e) => e.code === 'undeclared_permission' && e.message.includes('team_agent:manage'))).toBe(true)
+  })
+
+  it('forwards mp.data.teamAgent.{query,mutate,manage} in ArkmeDesktopMiniAppRuntime with scope gating and strict param validation', async () => {
+    const distDir = makeTempDir('arkme-mp-team-agent-rt-')
+    writeTeamAgentMiniApp(distDir)
+    const runtimeInvoke = vi.fn(async (req: Record<string, unknown>) => ({
+      ok: true as const,
+      result: { operation_id: req.operation_id, input: req.input },
+    }))
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke,
+      currentUserId: async () => 18,
+    })
+    activeRuntimes.push(runtime)
+
+    const session = await runtime.openLocal({
+      distDir,
+      extensionId: 'mp-1234567890abcdef1234567890abcdef',
+    })
+    expect(session.grantsConfirmed).toBe(false)
+    expect(session.permissions.every((p) => p.default_range === 'all')).toBe(true)
+
+    // buildInitialSelectedGrants defaults all team_agent:* to range="all"
+    const initialGrants = buildInitialSelectedGrants(session)
+    expect(initialGrants['team_agent:read']).toEqual({ enabled: true, range: 'all' })
+    expect(initialGrants['team_agent:write']).toEqual({ enabled: false, range: 'all' })
+    expect(initialGrants['team_agent:manage']).toEqual({ enabled: false, range: 'all' })
+
+    // Injected bridge shim exposes window.mp.data.teamAgent.{query,mutate,manage}
+    const bridgeJs = buildDesktopBridgeScript(session.sessionId, undefined, session.display)
+    expect(bridgeJs).toContain("call('mp.data.teamAgent.query'")
+    expect(bridgeJs).toContain("call('mp.data.teamAgent.mutate'")
+    expect(bridgeJs).toContain("call('mp.data.teamAgent.manage'")
+
+    // Reject non-all grant range
+    await expect(runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [{ scope: 'team_agent:read', range: 'created_by_app' }],
+    })).rejects.toThrow('range="all"')
+
+    // Unconfirmed session is denied
+    const unconfirmed = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'ta_unconf', source: 'web', target: 'host',
+        method: 'mp.data.teamAgent.query', params: { action: 'teams/list' },
+      },
+    })
+    expect((unconfirmed.reply?.result as { ok: boolean; error?: { code: string } })?.ok).toBe(false)
+    expect((unconfirmed.reply?.result as { error?: { code: string } })?.error?.code).toBe('permission_denied')
+
+    // Grant ONLY team_agent:read -> query succeeds, mutate & manage are blocked by scope gate
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [{ scope: 'team_agent:read', range: 'all' }],
+    })
+    const mutateDenied = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'ta_mut_deny', source: 'web', target: 'host',
+        method: 'mp.data.teamAgent.mutate', params: { action: 'device/toggle', payload: { enabled: false } },
+      },
+    })
+    expect((mutateDenied.reply?.result as { error?: { code: string } })?.error?.code).toBe('permission_denied')
+    const manageDenied = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: {
+        v: 1, type: 'request', id: 'ta_mng_deny', source: 'web', target: 'host',
+        method: 'mp.data.teamAgent.manage', params: { action: 'sop/policy/update', payload: {} },
+      },
+    })
+    expect((manageDenied.reply?.result as { error?: { code: string } })?.error?.code).toBe('permission_denied')
+
+    // Grant all 3 scopes
+    await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'team_agent:read', range: 'all' },
+        { scope: 'team_agent:write', range: 'all' },
+        { scope: 'team_agent:manage', range: 'all' },
+      ],
+    })
+
+    // Capabilities advertises all 3 methods
+    const caps = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'ready', source: 'web', target: 'host' },
+    })
+    const capMethods = ((caps.reply?.params as { capabilities: Array<{ method: string }> }).capabilities).map((c) => c.method)
+    expect(capMethods).toContain('mp.data.teamAgent.query')
+    expect(capMethods).toContain('mp.data.teamAgent.mutate')
+    expect(capMethods).toContain('mp.data.teamAgent.manage')
+
+    // Invalid params fail fast BEFORE runtimeInvoke
+    const invalidCases: Array<[string, unknown]> = [
+      ['mp.data.teamAgent.query', {}],
+      ['mp.data.teamAgent.query', { action: '   ' }],
+      ['mp.data.teamAgent.query', { action: 123 }],
+      ['mp.data.teamAgent.mutate', { action: 'device/toggle', payload: ['not-an-object'] }],
+      ['mp.data.teamAgent.mutate', { action: 'device/toggle', payload: null }],
+      ['mp.data.teamAgent.manage', { action: 'sop/policy/update', payload: 'string-payload' }],
+      ['mp.data.teamAgent.manage', { action: 'sop/policy/update', payload: new Date() }],
+      ['mp.data.teamAgent.query', ['array-params']],
+    ]
+    for (const [idx, [method, params]] of invalidCases.entries()) {
+      const res = await runtime.handleBridgeCall({
+        sessionId: session.sessionId,
+        envelope: {
+          v: 1, type: 'request', id: `ta_inv_${idx}`, source: 'web', target: 'host',
+          method, params: params as Record<string, unknown>,
+        },
+      })
+      expect((res.reply?.result as { ok: boolean })?.ok).toBe(false)
+      expect((res.reply?.result as { error?: { code: string } })?.error?.code).toBe('invalid_request')
+    }
+    expect(runtimeInvoke).not.toHaveBeenCalled()
+
+    // Valid calls map to exact operation_ids and trim action
+    const validCases: Array<[string, Record<string, unknown>, string, Record<string, unknown>]> = [
+      ['mp.data.teamAgent.query', { action: ' teams/list ' }, 'queryTeamAgent', { action: 'teams/list' }],
+      ['mp.data.teamAgent.mutate', { action: 'security/alerts/resolve', payload: { alert_id: 'al_1' } }, 'mutateTeamAgent', { action: 'security/alerts/resolve', payload: { alert_id: 'al_1' } }],
+      ['mp.data.teamAgent.manage', { action: 'sop/policy/update', payload: { required: true } }, 'manageTeamAgent', { action: 'sop/policy/update', payload: { required: true } }],
+    ]
+    for (const [idx, [method, params, expectedOp, expectedInput]] of validCases.entries()) {
+      const res = await runtime.handleBridgeCall({
+        sessionId: session.sessionId,
+        envelope: { v: 1, type: 'request', id: `ta_ok_${idx}`, source: 'web', target: 'host', method, params },
+      })
+      const result = res.reply?.result as { ok: boolean; data?: { operation_id: string; input: Record<string, unknown> } }
+      expect(result?.ok).toBe(true)
+      expect(result?.data?.operation_id).toBe(expectedOp)
+      expect(result?.data?.input).toEqual(expectedInput)
+    }
+    expect(runtimeInvoke).toHaveBeenCalledTimes(3)
+
+    // MockMiniAppBridge enforces all-only grants and validates params
+    const mockBridge = new MockMiniAppBridge({
+      grantedPermissions: [{ scope: 'team_agent:read', range: 'all' }],
+    })
+    expect(mockBridge.receive({
+      v: 1, type: 'request', id: 'mb_1', source: 'web', target: 'host',
+      method: 'mp.data.teamAgent.query', params: { action: 'teams/list' },
+    }).result?.ok).toBe(true)
+    expect(mockBridge.receive({
+      v: 1, type: 'request', id: 'mb_2', source: 'web', target: 'host',
+      method: 'mp.data.teamAgent.mutate', params: { action: 'device/toggle' },
+    }).result?.error?.code).toBe('permission_denied')
+
+    // Audit mock bridge handles teamAgent queries without runtime errors in headless Chrome (or static fallback)
+    const auditReport = await auditMiniAppDirectory(distDir, { settleMs: 250 })
+    expect(auditReport.ok).toBe(true)
+    expect(auditReport.errors).toHaveLength(0)
+  }, 30_000)
+
+  it('renders clear Chinese SCOPE_LABELS and high-risk disclosure for team_agent:* in consent UI', async () => {
+    const session: DesktopMiniAppSessionSummary = {
+      sessionId: 'sess_team_agent_consent_1',
+      sourceKind: 'cloud',
+      extensionId: 'mp-cccccccccccccccccccccccccccccccc',
+      name: '团队 AI 作战看板',
+      description: '团队 AI 作战看板',
+      version: '1.0.0',
+      entry: 'index.html',
+      previewUrl: 'http://127.0.0.1:19999/miniapp-preview/sess_team_agent_consent_1/index.html',
+      display: { layout: 'responsive', ui_kit: 'arkme-v1' },
+      storageSchemaVersion: 1,
+      grantsConfirmed: false,
+      grantedPermissions: [],
+      permissions: [
+        { scope: 'team_agent:read', required: true, default_range: 'all', reason: '读取看板数据' },
+        { scope: 'team_agent:write', required: false, default_range: 'all', reason: '处置告警' },
+        { scope: 'team_agent:manage', required: false, default_range: 'all', reason: '规范与费用配置' },
+      ],
+      createdAt: Date.now(),
+    }
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={session} onClose={() => {}} />)
+      })
+      const consent = document.querySelector('[data-miniapp-consent="true"]')
+      expect(consent?.textContent).toContain('读取团队 AI 作战看板数据')
+      expect(consent?.textContent).toContain('处置团队安全告警、修改团队昵称与设备启停')
+      expect(consent?.textContent).toContain('管理团队 AI 规范策略、邀请与费用校准（高敏）')
+      expect(consent?.textContent).toContain('允许此小程序修改团队 AI 规范必选检查项')
+      expect(document.querySelector('[data-miniapp-range-scope="team_agent:read"]')).toBeNull()
+      expect(document.querySelector('[data-miniapp-range-scope="team_agent:write"]')).toBeNull()
+      expect(document.querySelector('[data-miniapp-range-scope="team_agent:manage"]')).toBeNull()
+    } finally {
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  })
 })

@@ -610,6 +610,27 @@ export function activityEnd(
   return client.request('mp.activity.end', params as unknown as Record<string, unknown>)
 }
 
+export function queryTeamAgent(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.teamAgent.query', params)
+}
+
+export function mutateTeamAgent(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.teamAgent.mutate', params)
+}
+
+export function manageTeamAgent(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.teamAgent.manage', params)
+}
+
 /**
  * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
  */
@@ -753,6 +774,11 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       },
       person: {
         resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }) => client.request('mp.data.person.resolve', params),
+      },
+      teamAgent: {
+        query: (params: { action: string; payload?: Record<string, unknown> }) => queryTeamAgent(client, params),
+        mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateTeamAgent(client, params),
+        manage: (params: { action: string; payload?: Record<string, unknown> }) => manageTeamAgent(client, params),
       },
     },
     room: {

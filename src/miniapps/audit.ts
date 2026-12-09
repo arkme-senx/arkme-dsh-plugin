@@ -1322,6 +1322,82 @@ function buildAuditMockBridgeScript(params: {
       },
       semantic: {
         search: function () { return okCall('mp.data.semantic.search', { items: [] }); }
+      },
+      teamAgent: {
+        query: function (p) {
+          var d = requireScope('mp.data.teamAgent.query', 'team_agent:read');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          var payload = p && p.payload && typeof p.payload === 'object' ? p.payload : {};
+          if (action === 'teams/list') {
+            return okCall('mp.data.teamAgent.query', {
+              teams: [
+                {
+                  team_jotmo_id: 'team_demo',
+                  name: '示例研发团队',
+                  role: 'owner',
+                  member_count: 4,
+                  active_agent_count: 3
+                }
+              ],
+              total: 1
+            });
+          }
+          if (action === 'timeline/overview') {
+            return okCall('mp.data.teamAgent.query', {
+              team_jotmo_id: typeof payload.team_jotmo_id === 'string' && payload.team_jotmo_id ? payload.team_jotmo_id : 'team_demo',
+              summary: { active_members: 3, total_runs: 18, alert_count: 1, estimated_cost_usd: 1.42 },
+              members: [],
+              events: [],
+              items: [],
+              has_more: false
+            });
+          }
+          if (action === 'inputs/list') {
+            return okCall('mp.data.teamAgent.query', { items: [], total: 0, has_more: false, next_cursor: '' });
+          }
+          if (action === 'sop/overview') {
+            return okCall('mp.data.teamAgent.query', {
+              policies: [],
+              checks: [],
+              compliance_rate: 1,
+              summary: { total_checks: 0, passed: 0, failed: 0, pending_review: 0 }
+            });
+          }
+          if (action === 'usage/overview') {
+            return okCall('mp.data.teamAgent.query', {
+              total_tokens: 128000,
+              input_tokens: 96000,
+              output_tokens: 32000,
+              estimated_cost_usd: 1.42,
+              by_member: [],
+              by_model: [],
+              daily: []
+            });
+          }
+          if (action === 'security/alerts/list') {
+            return okCall('mp.data.teamAgent.query', {
+              alerts: [],
+              items: [],
+              total: 0,
+              unresolved_count: 0,
+              has_more: false
+            });
+          }
+          return okCall('mp.data.teamAgent.query', { ok: true, action: action, items: [], total: 0 });
+        },
+        mutate: function (p) {
+          var d = requireScope('mp.data.teamAgent.mutate', 'team_agent:write');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          return okCall('mp.data.teamAgent.mutate', { ok: true, action: action, updated: true });
+        },
+        manage: function (p) {
+          var d = requireScope('mp.data.teamAgent.manage', 'team_agent:manage');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          return okCall('mp.data.teamAgent.manage', { ok: true, action: action, updated: true });
+        }
       }
     }
   };
