@@ -16,11 +16,47 @@ export interface LocalMicrophoneRecording {
 
 export interface MicrophoneJournal {
   list(accountKey: string): Promise<LocalMicrophoneRecording[]>
+  countAll?(): Promise<number>
   create(record: LocalMicrophoneRecording): Promise<void>
   append(id: string, pcm: ArrayBuffer): Promise<void>
   finish(id: string): Promise<void>
   file(id: string, tail?: readonly ArrayBuffer[]): Promise<File>
   remove(id: string): Promise<void>
+}
+
+export async function checkAnyPendingLocalMicrophoneRecordings(): Promise<'none' | 'has-pending' | 'error'> {
+  if (typeof indexedDB === 'undefined') return 'error'
+  let db: IDBDatabase | undefined
+  try {
+    db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('arkme.microphone-recordings.v1', 1)
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains('recordings')) {
+          request.result.createObjectStore('recordings', { keyPath: 'id' }).createIndex('account', 'accountKey')
+        }
+        if (!request.result.objectStoreNames.contains('chunks')) {
+          request.result.createObjectStore('chunks', { keyPath: ['id', 'sequence'] }).createIndex('recording', 'id')
+        }
+      }
+      request.onsuccess = () => { resolve(request.result) }
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB open failed')) }
+      request.onblocked = () => { reject(new Error('IndexedDB blocked')) }
+    })
+    const count = await new Promise<number>((resolve, reject) => {
+      const tx = db!.transaction(['recordings'], 'readonly')
+      let value = 0
+      tx.oncomplete = () => resolve(value)
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read aborted'))
+      tx.onerror = () => { /* onabort owns rejection */ }
+      const request = tx.objectStore('recordings').count()
+      request.onsuccess = () => { value = typeof request.result === 'number' ? request.result : 0 }
+    })
+    return count > 0 ? 'has-pending' : 'none'
+  } catch {
+    return 'error'
+  } finally {
+    try { db?.close() } catch { /* ignore */ }
+  }
 }
 
 export function pcmWaveHeader(bytes: number, sampleRate: number): ArrayBuffer {
@@ -66,6 +102,12 @@ export class IndexedMicrophoneJournal implements MicrophoneJournal {
     return await this.transaction('readonly', (tx, done) => {
       const request = tx.objectStore('recordings').index('account').getAll(accountKey)
       request.onsuccess = () => done((request.result as LocalMicrophoneRecording[]).sort((a, b) => b.startedAt - a.startedAt))
+    })
+  }
+  async countAll(): Promise<number> {
+    return await this.transaction('readonly', (tx, done) => {
+      const request = tx.objectStore('recordings').count()
+      request.onsuccess = () => done(typeof request.result === 'number' ? request.result : 0)
     })
   }
   async create(record: LocalMicrophoneRecording): Promise<void> {

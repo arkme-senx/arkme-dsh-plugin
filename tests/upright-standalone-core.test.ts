@@ -3,9 +3,14 @@ import { createServer, type Server } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { WebSocket } from 'ws'
 import { ArkmeService } from '../src/arkme-service.js'
 import type { ArkmeSessionCredentials, ArkmeSessionStore } from '../src/keychain-store.js'
-import { startArkmeStandaloneCore, type StandaloneCoreHandle } from '../src/standalone-core.js'
+import {
+  parseStandaloneCoreCliArgs,
+  startArkmeStandaloneCore,
+  type StandaloneCoreHandle,
+} from '../src/standalone-core.js'
 import {
   buildWebCookieAad,
   createSignedWebSessionId,
@@ -13,8 +18,8 @@ import {
   encryptWebSessionCookie,
 } from '../src/web-cookie-session-store.js'
 
-function createMemorySessionStore(): ArkmeSessionStore {
-  let stored: ArkmeSessionCredentials | undefined
+function createMemorySessionStore(initial?: ArkmeSessionCredentials): ArkmeSessionStore {
+  let stored: ArkmeSessionCredentials | undefined = initial ? { ...initial } : undefined
   return {
     async read() { return stored },
     async write(creds) { stored = { ...creds } },
@@ -374,6 +379,610 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
       expect(persisted.recordingImportJobsByUser?.['42']?.['job-cold-start-resume']?.clientTaskId).toBeTruthy()
     } finally {
       resumeSpy.mockRestore()
+    }
+  })
+
+  it('parses preferredPort from env/CLI and falls back to ephemeral port on EADDRINUSE while keeping explicit port strict', async () => {
+    expect(parseStandaloneCoreCliArgs([], { ARKME_CORE_PREFERRED_PORT: '43210' })).toMatchObject({ preferredPort: 43210 })
+    expect(parseStandaloneCoreCliArgs(['--preferred-port', '43211'], {})).toMatchObject({ preferredPort: 43211 })
+    expect(parseStandaloneCoreCliArgs(['--preferred-port=43212'], {})).toMatchObject({ preferredPort: 43212 })
+    expect(parseStandaloneCoreCliArgs(['--preferred-port=99999'], {})).toEqual({})
+    expect(() => parseStandaloneCoreCliArgs(['--port', '65536'], {})).toThrow(/Invalid --port/)
+    expect(() => parseStandaloneCoreCliArgs(['--port=65536'], {})).toThrow(/Invalid --port/)
+    expect(() => parseStandaloneCoreCliArgs([], { ARKME_CORE_PORT: '65536' })).toThrow(/Invalid ARKME_CORE_PORT/)
+    expect(() => parseStandaloneCoreCliArgs([], { PORT: 'abc' })).toThrow(/Invalid PORT/)
+
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-preferred-port-'))
+    const holder = createServer((_req, res) => { res.writeHead(200).end('busy') })
+    const occupiedPort = await new Promise<number>((resolve, reject) => {
+      holder.once('error', reject)
+      holder.listen(0, '127.0.0.1', () => {
+        const addr = holder.address()
+        resolve(typeof addr === 'object' && addr ? addr.port : 0)
+      })
+    })
+
+    try {
+      // Explicit port remains strict and fails fast when occupied.
+      await expect(startArkmeStandaloneCore({
+        environment: 'test',
+        port: occupiedPort,
+        dshHome: tmpDir,
+        stateDirectory: join(tmpDir, 'state-strict'),
+        sessionStore: createMemorySessionStore(),
+        pendingSessionStore: createMemorySessionStore(),
+      })).rejects.toMatchObject({ code: 'EADDRINUSE' })
+
+      // Preferred port falls back to an ephemeral port on EADDRINUSE.
+      core = await startArkmeStandaloneCore({
+        environment: 'test',
+        preferredPort: occupiedPort,
+        dshHome: tmpDir,
+        stateDirectory: join(tmpDir, 'state-fallback'),
+        sessionStore: createMemorySessionStore(),
+        pendingSessionStore: createMemorySessionStore(),
+      })
+      expect(core.port).toBeGreaterThan(0)
+      expect(core.port).not.toBe(occupiedPort)
+      await core.close()
+      core = undefined
+    } finally {
+      await new Promise<void>(resolve => { holder.close(() => { resolve() }) })
+    }
+
+    // Once free, preferredPort is reused directly.
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      preferredPort: occupiedPort,
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state-reused'),
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+    })
+    expect(core.port).toBe(occupiedPort)
+  })
+
+  it('exposes authenticated /_arkme-core/busy-status reflecting active realtime dictation and rejects webMode/unauthorized callers', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-busy-status-'))
+    const controlToken = 'busy-control-token-xyz'
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    const unauthRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+      headers: { 'x-arkme-core-control-token': 'wrong-token' },
+    })
+    expect(unauthRes.status).toBe(403)
+
+    const idleRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+      headers: { 'x-arkme-core-control-token': controlToken },
+    })
+    expect(idleRes.status).toBe(200)
+    expect(await idleRes.json()).toEqual({ ok: true, busy: false, reasons: [] })
+
+    // Open a realtime dictation WebSocket session and verify busy-status reports it.
+    const ws = new WebSocket(`ws://127.0.0.1:${String(core.port)}/arkme-self/api/dictation`, {
+      headers: { origin: baseUrl },
+    })
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => { resolve() })
+      ws.once('error', reject)
+    })
+    try {
+      const busyRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(busyRes.status).toBe(200)
+      expect(await busyRes.json()).toEqual({
+        ok: true,
+        busy: true,
+        reasons: ['realtime-dictation'],
+      })
+    } finally {
+      ws.close()
+      await new Promise<void>(resolve => { ws.once('close', () => { resolve() }) })
+    }
+
+    await vi.waitFor(async () => {
+      const afterCloseRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(await afterCloseRes.json()).toEqual({ ok: true, busy: false, reasons: [] })
+    })
+
+    // Web BFF mode must reject desktop control busy-status endpoint.
+    const webCore = await startArkmeStandaloneCore({
+      environment: 'test',
+      webMode: true,
+      cookieSecret: 'test-web-secret-0123456789abcdef',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'web-state'),
+      controlToken,
+    })
+    try {
+      const webRes = await fetch(`${webCore.url.replace(/\/+$/, '')}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(webRes.status).toBe(403)
+      const webShutdownRes = await fetch(`${webCore.url.replace(/\/+$/, '')}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(webShutdownRes.status).toBe(403)
+    } finally {
+      await webCore.close()
+    }
+  })
+
+  it('supports authenticated desktop /_arkme-core/shutdown with atomic onlyIfIdle check and 503 draining latch', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-shutdown-'))
+    const controlToken = 'shutdown-control-token-xyz'
+    let shutdownResolved!: () => void
+    const shutdownCalled = new Promise<void>(resolve => { shutdownResolved = resolve })
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      onShutdownRequest: () => { shutdownResolved() },
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    const unauth = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+      method: 'POST',
+      headers: { 'x-arkme-core-control-token': 'wrong' },
+    })
+    expect(unauth.status).toBe(403)
+
+    // Atomic onlyIfIdle refuses with 409 while dictation WebSocket is active and leaves Core running.
+    const ws = new WebSocket(`ws://127.0.0.1:${String(core.port)}/arkme-self/api/dictation`, {
+      headers: { origin: baseUrl },
+    })
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => { resolve() })
+      ws.once('error', reject)
+    })
+    try {
+      const busyShutdown = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(busyShutdown.status).toBe(409)
+      expect(await busyShutdown.json()).toEqual({
+        ok: false,
+        busy: true,
+        reasons: ['realtime-dictation'],
+      })
+      // Core remains healthy after 409 rejection.
+      const health = await fetch(`${baseUrl}/arkme-standalone/health`)
+      expect(health.status).toBe(200)
+    } finally {
+      ws.close()
+      await new Promise<void>(resolve => { ws.once('close', () => { resolve() }) })
+    }
+
+    await vi.waitFor(async () => {
+      const idle = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      }).then(r => r.json()) as { busy: boolean }
+      expect(idle.busy).toBe(false)
+    })
+
+    // Once idle, onlyIfIdle succeeds atomically and latches shutdown.
+    const ok = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-arkme-core-control-token': controlToken,
+      },
+      body: JSON.stringify({ onlyIfIdle: true }),
+    })
+    expect(ok.status).toBe(200)
+    expect(await ok.json()).toEqual({ ok: true, shuttingDown: true })
+    await shutdownCalled
+
+    // After graceful shutdown completes, the port is closed and released.
+    await expect(fetch(`${baseUrl}/arkme-standalone/health`)).rejects.toThrow()
+    core = undefined
+  })
+
+  it('reports recording-import as busy while a recording upload body is still streaming', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-upload-busy-'))
+    const controlToken = 'upload-busy-token-xyz'
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      sessionStore: createMemorySessionStore({ accessToken: 'acc_1', refreshToken: 'ref_1', userId: 1 }),
+      pendingSessionStore: createMemorySessionStore(),
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    const { request } = await import('node:http')
+    const req = request(`${baseUrl}/arkme-self/api/recording/import`, {
+      method: 'POST',
+      headers: {
+        origin: baseUrl,
+        'content-type': 'audio/wav',
+        'content-length': '64',
+        'x-arkme-file-name': 'stream.wav',
+        'x-arkme-start-at': String(Date.now()),
+        'x-arkme-belong-user': '1',
+      },
+    })
+    const responseDone = new Promise<void>(resolve => {
+      req.on('response', res => { res.resume(); res.once('end', () => resolve()) })
+      req.on('error', () => resolve())
+    })
+    req.write(Buffer.alloc(16))
+
+    await vi.waitFor(async () => {
+      const status = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      }).then(r => r.json()) as { busy: boolean; reasons: string[] }
+      expect(status).toEqual({ ok: true, busy: true, reasons: ['recording-import'] })
+    })
+
+    req.destroy()
+    await responseDone
+
+    await vi.waitFor(async () => {
+      const status = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      }).then(r => r.json()) as { busy: boolean; reasons: string[] }
+      expect(status).toEqual({ ok: true, busy: false, reasons: [] })
+    })
+  })
+
+  it('rejects onlyIfIdle shutdown with 409 active-request while a desktop handler is active and stays healthy (P1-5)', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-p1-5-active-'))
+    const controlToken = 'p1-5-active-token-xyz'
+    let shutdownResolved!: () => void
+    const shutdownCalled = new Promise<void>(resolve => { shutdownResolved = resolve })
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      onShutdownRequest: () => { shutdownResolved() },
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    let enteredHandler!: () => void
+    const handlerEntered = new Promise<void>(resolve => { enteredHandler = resolve })
+    let releaseHandler!: () => void
+    const handlerGate = new Promise<void>(resolve => { releaseHandler = resolve })
+    const originalAuthStatus = ArkmeService.prototype.authStatus
+    const authStatusSpy = vi.spyOn(ArkmeService.prototype, 'authStatus').mockImplementation(async function (this: ArkmeService) {
+      enteredHandler()
+      await handlerGate
+      return await originalAuthStatus.call(this)
+    })
+
+    try {
+      const inFlightApi = fetch(`${baseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: {
+          origin: baseUrl,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ operation: 'auth.status', params: {} }),
+      })
+      await handlerEntered
+
+      const busyStatusRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(busyStatusRes.status).toBe(200)
+      expect(await busyStatusRes.json()).toEqual({ ok: true, busy: true, reasons: ['active-request'] })
+
+      const rejectedShutdown = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(rejectedShutdown.status).toBe(409)
+      expect(await rejectedShutdown.json()).toEqual({
+        ok: false,
+        busy: true,
+        reasons: ['active-request'],
+      })
+
+      // Core must NOT have latched shuttingDown or closed runtime after 409!
+      const healthRes = await fetch(`${baseUrl}/arkme-standalone/health`)
+      expect(healthRes.status).toBe(200)
+
+      releaseHandler()
+      const apiRes = await inFlightApi
+      expect(apiRes.status).toBe(200)
+      expect(authStatusSpy).toHaveBeenCalledTimes(1)
+
+      // Once active handler completes, onlyIfIdle shutdown succeeds cleanly.
+      const acceptedShutdown = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(acceptedShutdown.status).toBe(200)
+      expect(await acceptedShutdown.json()).toEqual({ ok: true, shuttingDown: true })
+      await shutdownCalled
+      core = undefined
+    } finally {
+      releaseHandler()
+      authStatusSpy.mockRestore()
+    }
+  })
+
+  it('deterministically rejects delayed-body /arkme-self/api POST with HTTP 503 once shutdown latches without invoking business handlers (R5)', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-r5-drain-'))
+    const controlToken = 'r5-drain-token-xyz'
+    let shutdownResolved!: () => void
+    const shutdownCalled = new Promise<void>(resolve => { shutdownResolved = resolve })
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      onShutdownRequest: () => { shutdownResolved() },
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    let enteredFirst!: () => void
+    const firstEntered = new Promise<void>(resolve => { enteredFirst = resolve })
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
+    const originalAuthStatus = ArkmeService.prototype.authStatus
+    const authStatusSpy = vi.spyOn(ArkmeService.prototype, 'authStatus').mockImplementation(async function (this: ArkmeService) {
+      enteredFirst()
+      await firstGate
+      return await originalAuthStatus.call(this)
+    })
+
+    try {
+      // Hold one active desktop handler so unconditional shutdown pauses in waitForDesktopHandlersToDrain()
+      // while keeping the server socket open for deterministic 503 verification on the delayed-body request.
+      const firstApi = fetch(`${baseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: {
+          origin: baseUrl,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ operation: 'auth.status', params: {} }),
+      })
+      await firstEntered
+
+      const { request } = await import('node:http')
+      const payload = JSON.stringify({ operation: 'auth.status', params: {} })
+      const delayedReq = request(`${baseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: {
+          origin: baseUrl,
+          expect: '100-continue',
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(payload)),
+        },
+      })
+      const serverEnteredHandler = new Promise<void>((resolve, reject) => {
+        delayedReq.once('continue', () => { resolve() })
+        delayedReq.once('error', reject)
+      })
+      const delayedResponsePromise = new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+        delayedReq.on('response', res => {
+          const chunks: Buffer[] = []
+          res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+          res.on('end', () => resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
+        })
+        delayedReq.on('error', reject)
+      })
+
+      // Wait for HTTP 100-Continue proving Node's server already routed delayedReq past the initial
+      // shuttingDown check (false) into readRequestBody(), then write the first 10 bytes deterministically.
+      await serverEnteredHandler
+      await new Promise<void>((resolve, reject) => {
+        delayedReq.write(payload.slice(0, 10), err => (err ? reject(err) : resolve()))
+      })
+
+      // Trigger unconditional shutdown (app-quit path): latches shuttingDown=true and drains firstApi.
+      const shutdownRes = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: false }),
+      })
+      expect(shutdownRes.status).toBe(200)
+      expect(await shutdownRes.json()).toEqual({ ok: true, shuttingDown: true })
+
+      // Complete delayedReq's body after shutdown latched -> MUST hit the post-readRequestBody
+      // shuttingDown check, return real HTTP 503 JSON, and NEVER dispatch authStatus a second time!
+      delayedReq.end(payload.slice(10))
+      const delayedOutcome = await delayedResponsePromise
+      expect(delayedOutcome.statusCode).toBe(503)
+      expect(JSON.parse(delayedOutcome.body)).toMatchObject({
+        ok: false,
+        error: { code: 'standalone-core-shutting-down' },
+      })
+      expect(authStatusSpy).toHaveBeenCalledTimes(1)
+
+      // Release firstApi so drain finishes cleanly and shutdown completes.
+      releaseFirst()
+      const firstRes = await firstApi
+      expect(firstRes.status).toBe(200)
+      await shutdownCalled
+      expect(authStatusSpy).toHaveBeenCalledTimes(1)
+      core = undefined
+    } finally {
+      releaseFirst()
+      authStatusSpy.mockRestore()
+    }
+  })
+
+  it('rejects onlyIfIdle shutdown with 409 active-request while a proxied DSH response is in flight (P1-5 proxy)', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-p1-5-proxy-'))
+    const controlToken = 'p1-5-proxy-token-xyz'
+    let dshEntered!: () => void
+    const dshRequestArrived = new Promise<void>(resolve => { dshEntered = resolve })
+    let releaseDsh!: () => void
+    const dshGate = new Promise<void>(resolve => { releaseDsh = resolve })
+
+    mockDshServer = createServer((_req, res) => {
+      dshEntered()
+      void dshGate.then(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, data: { desktops: [] } }))
+      })
+    })
+    await new Promise<void>(resolve => { mockDshServer!.listen(0, '127.0.0.1', () => { resolve() }) })
+    const dshAddr = mockDshServer.address() as { port: number }
+    const dshOrigin = `http://127.0.0.1:${String(dshAddr.port)}`
+
+    let shutdownResolved!: () => void
+    const shutdownCalled = new Promise<void>(resolve => { shutdownResolved = resolve })
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      initialDshTarget: { origin: dshOrigin },
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      onShutdownRequest: () => { shutdownResolved() },
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    try {
+      const proxiedRequest = fetch(`${baseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: {
+          origin: baseUrl,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ operation: 'remote.desktops.list', params: {} }),
+      })
+      await dshRequestArrived
+
+      const busyShutdown = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(busyShutdown.status).toBe(409)
+      expect(await busyShutdown.json()).toEqual({
+        ok: false,
+        busy: true,
+        reasons: ['active-request'],
+      })
+
+      // Core stays healthy while proxied request completes.
+      expect((await fetch(`${baseUrl}/arkme-standalone/health`)).status).toBe(200)
+
+      releaseDsh()
+      const proxiedRes = await proxiedRequest
+      expect(proxiedRes.status).toBe(200)
+
+      const idleShutdown = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(idleShutdown.status).toBe(200)
+      expect(await idleShutdown.json()).toEqual({ ok: true, shuttingDown: true })
+      await shutdownCalled
+      core = undefined
+    } finally {
+      releaseDsh()
+    }
+  })
+
+  it('does not block busy-status or onlyIfIdle shutdown on explicit background read polling (ai-letter.unread)', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-bg-read-'))
+    const controlToken = 'bg-read-token-xyz'
+    let shutdownResolved!: () => void
+    const shutdownCalled = new Promise<void>(resolve => { shutdownResolved = resolve })
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      onShutdownRequest: () => { shutdownResolved() },
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    let enteredBg!: () => void
+    const bgEntered = new Promise<void>(resolve => { enteredBg = resolve })
+    let releaseBg!: () => void
+    const bgGate = new Promise<void>(resolve => { releaseBg = resolve })
+    const bgSpy = vi.spyOn(ArkmeService.prototype, 'aiLetterUnread').mockImplementation(async () => {
+      enteredBg()
+      await bgGate
+      return { has_unread: false, unread_count: 0 }
+    })
+
+    try {
+      const bgReq = fetch(`${baseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: {
+          origin: baseUrl,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ operation: 'ai-letter.unread', params: {} }),
+      }).catch(() => undefined)
+      await bgEntered
+
+      const busyRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(busyRes.status).toBe(200)
+      expect(await busyRes.json()).toEqual({ ok: true, busy: false, reasons: [] })
+
+      const shutdownRes = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(shutdownRes.status).toBe(200)
+      expect(await shutdownRes.json()).toEqual({ ok: true, shuttingDown: true })
+      releaseBg()
+      await Promise.all([bgReq, shutdownCalled])
+      core = undefined
+    } finally {
+      releaseBg()
+      bgSpy.mockRestore()
     }
   })
 

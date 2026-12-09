@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/runtime-inplace-refresh.md
 import { ArkmePluginError } from './services/service.js'
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -53,5 +54,6 @@ export class RealtimeDictationSocket {
       })
     })
   }
+  hasActiveSessions(): boolean { return this.server.clients.size > 0 }
   close() { for (const client of this.server.clients) client.terminate(); this.server.close() }
 }
