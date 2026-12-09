@@ -704,9 +704,14 @@ describe('ArkmeUiController', () => {
     controller.openExtensionShare('share-ref', 'author-chat')
     controller.openWebLoginDialog()
 
-    controller.activateNotificationSource(source)
+    controller.activateNotificationSource(source, { focusComposer: true })
 
-    expect(controller.getSnapshot()).toMatchObject({ mode: 'source', selectedSource: source })
+    expect(controller.getSnapshot()).toMatchObject({
+      mode: 'source',
+      selectedSource: source,
+      notificationActivationRevision: 1,
+      composerFocusRevision: 1,
+    })
     expect(controller.getSnapshot()).not.toHaveProperty('extensionShareRef')
     expect(controller.getSnapshot()).not.toHaveProperty('extensionShareAction')
     expect(controller.getSnapshot()).not.toHaveProperty('webLoginDialogOpen')

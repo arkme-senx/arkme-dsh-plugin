@@ -2726,10 +2726,10 @@ export function ArkmeSurface({
     actorName: selfProfile?.displayName || selfProfile?.nickname || '我', actorAvatarRef: selfProfile?.avatarRef,
     onPublished: message => showMessageActionStatus(message) })
   useEffect(() => {
-    if (!ui.composerFocusRevision || ui.mode !== 'source' || !source || !isArkmeSelfWorkspaceSource(source)) return
+    if (!activeConversation || !ui.composerFocusRevision || ui.mode !== 'source' || !source || !(isArkmeSelfWorkspaceSource(source) || source.kind === 'private_chat')) return
     const frame = requestAnimationFrame(() => textareaRef.current?.focus())
     return () => cancelAnimationFrame(frame)
-  }, [ui.composerFocusRevision, ui.mode, source?.sourceRef])
+  }, [activeConversation, ui.composerFocusRevision, ui.mode, source?.sourceRef])
 
   const [messageActionStatus, setMessageActionStatus] = useState('')
   const messageActionStatusTimerRef = useRef<number>()

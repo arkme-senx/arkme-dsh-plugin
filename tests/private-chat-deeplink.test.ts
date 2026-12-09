@@ -88,10 +88,46 @@ describe('private chat web deep link', () => {
 
 		expect(replaceState).toHaveBeenCalledWith(history.state, '', '/?from=board')
 		expect(location.hash).toBe('')
-		expect(upsert).toHaveBeenCalledWith(targetSource)
+		expect(upsert).toHaveBeenCalledWith(targetSource, undefined, { restoreRemoved: true })
 		expect(ui.getSnapshot().mode).toBe('source')
 		expect(ui.getSnapshot().selectedSource).toEqual(targetSource)
+		expect(ui.getSnapshot().notificationActivationRevision).toBe(1)
 		expect(ui.getSnapshot().composerFocusRevision).toBe(1)
+
+		dispose()
+	})
+
+	it('atomically clears competing overlays and bumps notificationActivationRevision on private-chat deep link', async () => {
+		const target = new EventTarget()
+		const { location, history } = createFakeLocationHistory('#/arkme/chat/user/22')
+		const authStore = new ArkmeAuthStore()
+		authStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 11 })
+		const ui = new ArkmeUiController()
+		ui.authChanged(true, true)
+		ui.openExtensionShare('share-ref', 'author-chat')
+		ui.openWebLoginDialog()
+		ui.showCalendar()
+		const upsert = vi.fn()
+		const targetSource = makePrivateSource(22, '神经蛙')
+		const openPrivateChat = vi.fn(async (): Promise<ArkmeOpenPrivateChatResult> => ({ source: targetSource }))
+
+		const dispose = bindPrivateChatDeepLinks({
+			location, history, target, authStore, ui, chatDirectory: { upsert }, openPrivateChat,
+		})
+		await Promise.resolve()
+		await Promise.resolve()
+
+		expect(upsert).toHaveBeenCalledWith(targetSource, undefined, { restoreRemoved: true })
+		expect(ui.getSnapshot()).toMatchObject({
+			mode: 'source',
+			selectedSource: targetSource,
+			notificationActivationRevision: 1,
+			composerFocusRevision: 1,
+		})
+		expect(ui.getSnapshot()).not.toHaveProperty('calendarOpen')
+		expect(ui.getSnapshot()).not.toHaveProperty('extensionShareRef')
+		expect(ui.getSnapshot()).not.toHaveProperty('webLoginDialogOpen')
+		expect(ui.getSnapshot()).not.toHaveProperty('productMode')
 
 		dispose()
 	})
@@ -130,7 +166,7 @@ describe('private chat web deep link', () => {
 
 		expect(secondOpen).toHaveBeenCalledTimes(1)
 		expect(location.hash).toBe('')
-		expect(upsert).toHaveBeenCalledWith(targetSource)
+		expect(upsert).toHaveBeenCalledWith(targetSource, undefined, { restoreRemoved: true })
 		disposeSecond()
 	})
 
@@ -210,7 +246,7 @@ describe('private chat web deep link', () => {
 
 		expect(openPrivateChat).toHaveBeenCalledTimes(3)
 		expect(upsert).toHaveBeenCalledTimes(1)
-		expect(upsert).toHaveBeenCalledWith(makePrivateSource(33))
+		expect(upsert).toHaveBeenCalledWith(makePrivateSource(33), undefined, { restoreRemoved: true })
 		expect(location.hash).toBe('')
 
 		dispose()
@@ -254,7 +290,7 @@ describe('private chat web deep link', () => {
 		await Promise.resolve()
 
 		expect(openPrivateChat).toHaveBeenCalledTimes(2)
-		expect(upsert).toHaveBeenCalledWith(makePrivateSource(44))
+		expect(upsert).toHaveBeenCalledWith(makePrivateSource(44), undefined, { restoreRemoved: true })
 		expect(location.hash).toBe('')
 
 		dispose()
