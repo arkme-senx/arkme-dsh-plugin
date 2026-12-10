@@ -62,6 +62,7 @@ export function isGenericCaptureFileName(fileName: string): boolean {
   return trimmed === '长录音'
     || trimmed.startsWith('长录音 ')
     || trimmed.startsWith('录音 ')
+    || trimmed.startsWith('即我录音-')
     || lower.startsWith('all_day_recording_')
     || lower === 'long recording'
     || lower === 'voice memo'
@@ -107,7 +108,16 @@ export function recordingFileDurationLabel(fallbackMillis: number | null, delive
     : tr('{v0}小时{v1}分', { v0: hours, v1: remMinutes })
 }
 
-export function formatRecordingFileTimeRange(startLabel: string, endLabel: string): string {
-  if (endLabel === '—' || endLabel === startLabel) return startLabel
-  return `${startLabel}–${endLabel}`
+export function formatRecordingFileTimeRange(
+  startLabel: string,
+  endLabel: string,
+  startSecondsLabel?: string,
+  endSecondsLabel?: string,
+): string {
+  if (endLabel === '—') return startLabel
+  if (endLabel !== startLabel) return `${startLabel}–${endLabel}`
+  if (startSecondsLabel && endSecondsLabel && startSecondsLabel !== '—' && endSecondsLabel !== '—') {
+    return startSecondsLabel === endSecondsLabel ? startSecondsLabel : `${startSecondsLabel}–${endSecondsLabel}`
+  }
+  return startLabel
 }

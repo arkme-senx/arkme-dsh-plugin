@@ -77,8 +77,8 @@ const note: CSSProperties = { color: theme.secondary, fontSize: 12, lineHeight: 
 const PAGE_SIZE = 50
 const COMPLETED_SCAN_TTL = 60_000
 
-function instant(value: number | null, showDate = true, timeZone?: string) {
-  return value !== null && value > 0 ? new Date(value).toLocaleString(arkmeIntlLocale(), { ...(showDate ? { month: '2-digit', day: '2-digit' } as const : {}), hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }) : '—'
+function instant(value: number | null, showDate = true, timeZone?: string, includeSeconds = false) {
+  return value !== null && value > 0 ? new Date(value).toLocaleString(arkmeIntlLocale(), { ...(showDate ? { month: '2-digit', day: '2-digit' } as const : {}), hour: '2-digit', minute: '2-digit', ...(includeSeconds ? { second: '2-digit' } as const : {}), hourCycle: 'h23', timeZone }) : '—'
 }
 function size(value: number | null) { return value === null ? '—' : value === 0 ? '0 B' : recordingMegabytesLabel(value) }
 
@@ -370,9 +370,12 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
       {displayedFiles.map(file => {
         const displayName = recordingDisplayName(file)
         const crossDay = file.startAtMillis < from || file.endAtMillis >= to
+        const displayEnd = recordingFileDisplayEnd(file)
         const timeRange = formatRecordingFileTimeRange(
           instant(file.startAtMillis, crossDay, timeZone),
-          instant(recordingFileDisplayEnd(file), crossDay, timeZone),
+          instant(displayEnd, crossDay, timeZone),
+          crossDay ? undefined : instant(file.startAtMillis, false, timeZone, true),
+          crossDay ? undefined : instant(displayEnd, false, timeZone, true),
         )
         const useTimeTitle = recordingFileUsesTimeRangeTitle(file)
         const primaryTitle = useTimeTitle ? timeRange : displayName

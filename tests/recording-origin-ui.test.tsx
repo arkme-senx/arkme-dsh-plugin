@@ -804,7 +804,17 @@ describe('recording origin UI components', () => {
     const longStart = new Date(2026, 10, 18, 15, 49, 0).getTime()
     const longEnd = longStart + 15_899_000 // 4h24m59s -> 20:13
     const bumpStart = new Date(2026, 10, 18, 13, 49, 10).getTime()
+    const desktopStart = new Date(2026, 10, 18, 17, 58, 38).getTime()
     const importStart = new Date(2026, 10, 18, 14, 0, 0).getTime()
+    const desktopOrigin: ArkmeRecordingOriginSummary = {
+      originKey: 'arkme-recording-origin-v1.macbook',
+      originKind: 'desktop_mic',
+      displayName: 'MacBook Pro (3)',
+      uploadChannel: 'pc_direct',
+      provenance: 'client_declared',
+      platform: 'desktop',
+      deviceName: 'MacBook Pro (3)',
+    }
     const historyItems: PublicRecordingImportHistoryItem[] = [
       {
         taskKey: 'pendant-long', sessionRef: 's-long', ownership: 'self', fileName: '',
@@ -823,6 +833,14 @@ describe('recording origin UI components', () => {
         origin: pendantA,
       },
       {
+        taskKey: 'desktop-short', sessionRef: 's-desktop', ownership: 'self', fileName: '即我录音-20261118175838-8ea74316.wav',
+        fileSize: 238_636, parsedSize: 238_636, durationMillis: 7_456,
+        startAtMillis: desktopStart, endAtMillis: desktopStart + 7_456,
+        progress: null, status: 'completed', statusDetail: '已完成',
+        createdAtMillis: desktopStart + 7_456, updatedAtMillis: desktopStart + 7_456,
+        origin: desktopOrigin,
+      },
+      {
         taskKey: 'import-file', sessionRef: 's-import', ownership: 'self', fileName: '产品评审会.m4a',
         fileSize: 1_048_576, parsedSize: 1_048_576, durationMillis: 3_600_000,
         startAtMillis: importStart, endAtMillis: importStart + 3_600_000,
@@ -837,7 +855,7 @@ describe('recording origin UI components', () => {
       if (operation === 'recordings.files.storage') return { items: [] }
       return {}
     })
-    const visuals = buildOriginVisualMap([pendantA, pcImport])
+    const visuals = buildOriginVisualMap([pendantA, desktopOrigin, pcImport])
 
     await act(async () => {
       root.render(<ArkmeRecordingFiles
@@ -859,11 +877,17 @@ describe('recording origin UI components', () => {
     expect(longRow.dataset.recordingFileSubdued).toBeUndefined()
 
     const bumpRow = host.querySelector<HTMLLIElement>('[data-recording-file-key="pendant-bump"]')!
-    expect(bumpRow.textContent).toContain('13:49')
+    expect(bumpRow.textContent).toContain('13:49:10')
     expect(bumpRow.textContent).not.toContain('13:49–13:49')
     expect(bumpRow.textContent).toContain('<1秒')
     expect(bumpRow.textContent).not.toContain('680ms')
     expect(bumpRow.dataset.recordingFileSubdued).toBe('true')
+
+    const desktopRow = host.querySelector<HTMLLIElement>('[data-recording-file-key="desktop-short"]')!
+    expect(desktopRow.textContent).toContain('17:58:38–17:58:45')
+    expect(desktopRow.textContent).not.toContain('即我录音-')
+    expect(desktopRow.textContent).toContain('MacBook Pro (3)')
+    expect(desktopRow.textContent).toContain('7秒')
 
     const importRow = host.querySelector<HTMLLIElement>('[data-recording-file-key="import-file"]')!
     expect(importRow.textContent).toContain('产品评审会.m4a')
