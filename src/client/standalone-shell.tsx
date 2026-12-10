@@ -56,6 +56,14 @@ const LazyArkmeMiniAppWindow = lazy(async () => {
   installArkmeRedesignStyles()
   return { default: ArkmeMiniAppWindow }
 })
+const LazyArkmeQuickArkoWindow = lazy(async () => {
+  const [{ installArkmeRedesignStyles }, { ArkmeQuickArkoWindow }] = await Promise.all([
+    import('./redesign/styles.js'),
+    import('./ArkmeFloatingArkoCompanion.js'),
+  ])
+  installArkmeRedesignStyles()
+  return { default: ArkmeQuickArkoWindow }
+})
 
 const STANDALONE_THEME_STORAGE_KEY = 'dsh:theme'
 const STANDALONE_LOCALE_STORAGE_KEY = 'dsh:locale'
@@ -541,6 +549,11 @@ function mountStandaloneShell(): void {
   }
   if (queryFlagEnabled('arkmeMiniApp')) {
     root.render(<StandaloneChunkErrorBoundary locale={initialLocale}><Suspense fallback={fallback}><LazyArkmeMiniAppWindow /></Suspense></StandaloneChunkErrorBoundary>)
+    bootCleanup?.()
+    return
+  }
+  if (queryFlagEnabled('arkmeQuickArko')) {
+    root.render(<StandaloneChunkErrorBoundary locale={initialLocale}><Suspense fallback={fallback}><LazyArkmeQuickArkoWindow /></Suspense></StandaloneChunkErrorBoundary>)
     bootCleanup?.()
     return
   }

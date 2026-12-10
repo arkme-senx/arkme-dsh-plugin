@@ -991,6 +991,7 @@ export class ArkoService {
         name?: string
       }
       delegatedCreationSource?: import('../creation-context.js').DelegatedCreationSource
+      companionScreenContext?: Record<string, unknown>
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
@@ -1069,6 +1070,7 @@ export class ArkoService {
           ...(delegatedScope ? { dsh_session_id: delegatedScope } : {}),
         })
     const clientContext = this.desktopClientContext()
+    const sanitizedScreenContext = sanitizeDesktopCompanionScreenContext(options.companionScreenContext)
     const body: Record<string, unknown> = {
       model: 2,
       session_id: sessionId,
@@ -1080,8 +1082,13 @@ export class ArkoService {
         reply_to_run_uid: replyToRunUid,
         reply_to_assistant_msg_id: replyToAssistantMsgId,
       } : {}),
-      client_capabilities: ['dsh.arko.v1', ...(attachments.length ? ['dsh.arko.images.v1'] : [])],
+      client_capabilities: [
+        'dsh.arko.v1',
+        ...(sanitizedScreenContext !== undefined ? ['screen_screenshot_share.v1'] : []),
+        ...(attachments.length ? ['dsh.arko.images.v1'] : []),
+      ],
       ...(clientContext === undefined ? {} : { client_context: clientContext }),
+      ...(sanitizedScreenContext === undefined ? {} : { companion_screen_context: sanitizedScreenContext }),
       ...(options.delegatedCreationSource === undefined ? {} : { delegated_creation_source: options.delegatedCreationSource }),
       ...(attachments.length === 0 ? {} : {
         attachments_protocol_version: 1,
@@ -1286,6 +1293,37 @@ export class ArkoService {
       throw new ArkmePluginError('arko-cancel-contract-invalid', 'Arko 取消响应不完整', true, 502)
     }
     return { sessionId, assistantMsgId, runUid: normalizedRunUid, status }
+  }
+
+  async arkoCompanionEligibility(
+    domain: 'desktop' | 'web' = 'desktop',
+    signal?: AbortSignal,
+  ): Promise<{ eligible: boolean; killSwitch: boolean }> {
+    const normalized = domain === 'web' ? 'web' : 'desktop'
+    try {
+      const session = await this.runtime.requireSession()
+      const data = await this.runtime.authenticatedIntelligentGet<Record<string, unknown>>(
+        `/api/v1/companion/live/eligibility?domain=${normalized}`,
+        session,
+        signal,
+        { lane: 'interactive-read', cacheMs: 30_000 },
+      )
+      const killSwitch = booleanValue(data.kill_switch)
+      const eligible = data.eligible !== false && !killSwitch
+      return { eligible, killSwitch }
+    } catch (error) {
+      if (
+        error instanceof ArkmePluginError &&
+        (['auth-http-401', 'auth-http-403', 'arkme-code-1004'].includes(error.code) ||
+          error.httpStatus === 403 ||
+          error.httpStatus === 404 ||
+          error.upstreamStatus === 403 ||
+          error.upstreamStatus === 404)
+      ) {
+        return { eligible: false, killSwitch: false }
+      }
+      return { eligible: true, killSwitch: false }
+    }
   }
 
   async arkoSubmitClientAction(input: {
@@ -1564,4 +1602,124 @@ export class ArkoService {
       ...(run === undefined ? {} : { run }),
     }
   }
+}
+
+const COMPANION_SCREEN_MAX_BYTES = 16 * 1024
+const COMPANION_SENSITIVE_KEY_EXACT_TOKENS = new Set([
+  'password', 'passwd', 'token', 'secret', 'authorization', 'cookie',
+  'apikey', 'privatekey', 'session', 'ticket', 'otp', 'auth', 'credential', 'credentials',
+])
+
+function isSensitiveCompanionKey(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  // Split camelCase / PascalCase boundaries before lowercasing so accessToken, refreshToken,
+  // userPassword, sessionToken, apiKey, privateKey are always caught while authorName/author_name stays intact.
+  const lower = trimmed
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase()
+  if (COMPANION_SENSITIVE_KEY_EXACT_TOKENS.has(lower)) return true
+  const segments = lower.split(/[^a-z0-9]+/).filter(Boolean)
+  if (segments.some(seg => COMPANION_SENSITIVE_KEY_EXACT_TOKENS.has(seg))) return true
+  return lower.includes('api_key') || lower.includes('private_key') || lower.includes('access_token') || lower.includes('refresh_token')
+}
+
+function sanitizeCompanionString(raw: unknown, maxRunes: number): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw
+    .replace(/</g, '＜')
+    .replace(/>/g, '＞')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return undefined
+  const runes = Array.from(cleaned)
+  return runes.length <= maxRunes ? cleaned : runes.slice(0, maxRunes).join('')
+}
+
+/**
+ * Strictly sanitizes desktop/miniapp companion_screen_context to match jotmo-intelligent's
+ * 14-field allowlist (DisallowUnknownFields) and <= 16 KiB UTF-8 serialized ceiling.
+ */
+export function sanitizeDesktopCompanionScreenContext(
+  raw: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, unknown> = {}
+  const strFields: Array<[string, number]> = [
+    ['domain', 32],
+    ['target_id', 128],
+    ['target_name', 80],
+    ['page_id', 128],
+    ['route', 256],
+    ['title', 80],
+    ['render_mode', 32],
+    ['screen_summary', 1400],
+    ['modal_summary', 300],
+    ['semantic_card_hint', 900],
+  ]
+  for (const [key, maxRunes] of strFields) {
+    const val = sanitizeCompanionString(raw[key], maxRunes)
+    if (val !== undefined) out[key] = val
+  }
+  if (raw.is_puzzle === true) out.is_puzzle = true
+  if (Array.isArray(raw.visible_actions)) {
+    const seen = new Set<string>()
+    const actions: string[] = []
+    for (const item of raw.visible_actions) {
+      if (actions.length >= 24) break
+      const clean = sanitizeCompanionString(item, 48)
+      if (!clean || isSensitiveCompanionKey(clean) || seen.has(clean)) continue
+      seen.add(clean)
+      actions.push(clean)
+    }
+    if (actions.length > 0) out.visible_actions = actions
+  }
+  if (raw.state_snapshot && typeof raw.state_snapshot === 'object' && !Array.isArray(raw.state_snapshot)) {
+    const src = raw.state_snapshot as Record<string, unknown>
+    const state: Record<string, string> = {}
+    let count = 0
+    for (const key of Object.keys(src).sort()) {
+      if (count >= 24) break
+      if (isSensitiveCompanionKey(key)) continue
+      const ck = sanitizeCompanionString(key, 64)
+      if (!ck || isSensitiveCompanionKey(ck)) continue
+      const cv = sanitizeCompanionString(src[key], 120)
+      if (!cv) continue
+      state[ck] = cv
+      count++
+    }
+    if (count > 0) out.state_snapshot = state
+  }
+  if (Array.isArray(raw.recent_signals)) {
+    const sigs: string[] = []
+    for (const item of raw.recent_signals) {
+      if (sigs.length >= 8) break
+      const clean = sanitizeCompanionString(item, 160)
+      if (clean) sigs.push(clean)
+    }
+    if (sigs.length > 0) out.recent_signals = sigs
+  }
+  if (Object.keys(out).length === 0) return undefined
+  if (Buffer.byteLength(JSON.stringify(out), 'utf8') > COMPANION_SCREEN_MAX_BYTES) {
+    for (const ratio of [0.6, 0.35, 0.15, 0]) {
+      if (Buffer.byteLength(JSON.stringify(out), 'utf8') <= COMPANION_SCREEN_MAX_BYTES) break
+      for (const field of ['screen_summary', 'semantic_card_hint', 'modal_summary'] as const) {
+        const cur = out[field]
+        if (typeof cur !== 'string') continue
+        const runes = Array.from(cur)
+        const nextLen = Math.floor(runes.length * ratio)
+        if (nextLen <= 0) delete out[field]
+        else out[field] = runes.slice(0, nextLen).join('')
+        if (Buffer.byteLength(JSON.stringify(out), 'utf8') <= COMPANION_SCREEN_MAX_BYTES) break
+      }
+    }
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > COMPANION_SCREEN_MAX_BYTES) {
+      delete out.recent_signals
+      delete out.visible_actions
+      delete out.state_snapshot
+    }
+  }
+  return Object.keys(out).length === 0 ? undefined : out
 }
