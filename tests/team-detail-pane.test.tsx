@@ -30,6 +30,10 @@ import {
   resolveTeamAiMiniAppExtensionId,
   teamAiMiniAppOverrideStorageKey,
 } from '../src/client/team-ai-miniapp-config.js'
+import {
+  resolveTeamIntakeMiniAppExtensionId,
+  teamIntakeMiniAppOverrideStorageKey,
+} from '../src/client/team-intake-miniapp-config.js'
 import { arkmeUi } from '../src/client/ui-controller.js'
 
 const teamRefA = 'team-app-team.a'
@@ -433,7 +437,7 @@ describe('TeamDetailPane', () => {
     await act(async()=>{renderer=create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA}/>);await tick()})
     const members=renderer!.root.findByProps({className:'arkme-team-member-list'})
     const features=renderer!.root.findByProps({className:'arkme-team-feature-list'})
-    expect(features.findAllByType('button').map(text)).toEqual(['Codex 同步›','团队消息通道›','团队内部群›','团队的世界›','对外私聊›','AI 作战看板›'])
+    expect(features.findAllByType('button').map(text)).toEqual(['Codex 同步›','团队消息通道›','团队内部群›','团队的世界›','对外私聊›','AI 作战看板›','团队需求中枢›'])
     expect(text(renderer!.root)).not.toContain('查看团队对话')
     expect(text(renderer!.root)).not.toContain('接收外部消息')
     expect(mocks.callArkme.mock.calls.map(call=>call[0])).toEqual(['team.app.members'])
@@ -674,5 +678,54 @@ describe('TeamDetailPane', () => {
     })
     const player = renderer!.root.findByProps({ 'data-miniapp-player': 'desktop' })
     expect(player.props['data-miniapp-size-mode']).toBe('wide')
+  })
+
+  it('resolves built-in PROD/TEST extension IDs and launches 团队需求中枢 with launchTeamRef + launchParams (respecting localStorage override)', async () => {
+    expect(resolveTeamIntakeMiniAppExtensionId('prod:42')).toBe('mp-fb9007be85ac40ef86feecd18100ba76')
+    expect(resolveTeamIntakeMiniAppExtensionId('test:42')).toBe('mp-8b46f065b50e4e14a32ebd795339e3b9')
+
+    mocks.callArkme.mockImplementation(async (operation: string) => operation === 'team.app.members' ? page(teamRefA, '团队 A') : { canManage: false })
+    await act(async () => { renderer = create(<TeamDetailPane accountKey="prod:42" teamRef={teamRefA} />); await tick() })
+    expect(renderer!.root.findAllByProps({ 'data-team-feature': 'team-intake-hub' })).toHaveLength(1)
+
+    const extId = 'mp-22223333444455556666777788889999'
+    const store = new Map<string, string>([
+      [teamIntakeMiniAppOverrideStorageKey('prod'), extId],
+    ])
+    const prevWindow = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, val: string) => { store.set(key, val) },
+      },
+    }
+    try {
+      expect(resolveTeamIntakeMiniAppExtensionId('prod:42')).toBe(extId)
+      expect(resolveTeamIntakeMiniAppExtensionId('test:42')).toBe('mp-8b46f065b50e4e14a32ebd795339e3b9')
+
+      const openSpy = vi.spyOn(arkmeUi, 'openMiniApp')
+      await act(async () => { renderer!.unmount() })
+      await act(async () => { renderer = create(<TeamDetailPane accountKey="prod:42" teamRef={teamRefA} />); await tick() })
+
+      const intakeBtn = renderer!.root.findByProps({ 'data-team-feature': 'team-intake-hub' })
+      expect(text(intakeBtn)).toBe('团队需求中枢›')
+      await act(async () => { intakeBtn.props.onClick(); await tick() })
+
+      expect(openSpy).toHaveBeenCalledTimes(1)
+      expect(openSpy).toHaveBeenCalledWith({
+        extensionId: extId,
+        accountKey: 'prod:42',
+        launchSource: 'team_detail',
+        launchTeamRef: teamRefA,
+        launchParams: {
+          team_jotmo_id: 'team_a',
+          entry: 'team_detail',
+        },
+      })
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window
+      else (globalThis as { window?: unknown }).window = prevWindow
+      vi.restoreAllMocks()
+    }
   })
 })

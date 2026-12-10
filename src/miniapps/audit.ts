@@ -906,6 +906,13 @@ export function buildAuditMockBridgeScript(params: {
       close: function () { return okCall('mp.ui.close', { closed: true }); },
       shareMiniApp: function () { return okCall('mp.ui.shareMiniApp', { shared: true }); },
       saveImage: function () { return okCall('mp.ui.saveImage', { saved: true }); },
+      openTaskForm: function (p) {
+        var code = p && typeof p.code === 'string' ? p.code : '';
+        if (!/^[A-Za-z0-9_-]{4,64}$/.test(code)) {
+          return errCall('mp.ui.openTaskForm', 'invalid_request', 'Invalid task form code');
+        }
+        return okCall('mp.ui.openTaskForm', { opened: true, code: code, url: 'https://app.jotmo.cc/f/' + code });
+      },
       setBackButton: function (p) { return okCall('mp.ui.setBackButton', { visible: !!(p && p.visible) }); },
       stopPullRefresh: function () { telemetry.pullRefreshStopped = true; return okCall('mp.ui.stopPullRefresh', { stopped: true }); },
       confirm: function () { return okCall('mp.ui.confirm', { confirmed: false }); },
@@ -1476,6 +1483,43 @@ export function buildAuditMockBridgeScript(params: {
           if (d) return d;
           var action = p && typeof p.action === 'string' ? p.action.trim() : '';
           return okCall('mp.data.teamAgent.manage', { ok: true, action: action, updated: true });
+        }
+      },
+      teamIntake: {
+        query: function (p) {
+          var d = requireScope('mp.data.teamIntake.query', 'team_intake:read');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          if (action === 'teams/list') {
+            return okCall('mp.data.teamIntake.query', {
+              teams: [
+                {
+                  team_id: 1,
+                  team_jotmo_id: 'team_demo',
+                  name: '示例研发团队',
+                  role: 'owner'
+                }
+              ],
+              total: 1
+            });
+          }
+          return okCall('mp.data.teamIntake.query', { ok: true, action: action, items: [], total: 0 });
+        },
+        mutate: function (p) {
+          var dRead = requireScope('mp.data.teamIntake.mutate', 'team_intake:read');
+          if (dRead) return dRead;
+          var d = requireScope('mp.data.teamIntake.mutate', 'team_intake:write');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          return okCall('mp.data.teamIntake.mutate', { ok: true, action: action, updated: true });
+        },
+        manage: function (p) {
+          var dRead = requireScope('mp.data.teamIntake.manage', 'team_intake:read');
+          if (dRead) return dRead;
+          var d = requireScope('mp.data.teamIntake.manage', 'team_intake:manage');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          return okCall('mp.data.teamIntake.manage', { ok: true, action: action, updated: true });
         }
       }
     }

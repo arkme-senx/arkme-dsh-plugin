@@ -30,6 +30,7 @@ import {
   buildTeamAiActivityWebUrl,
   resolveTeamAiMiniAppExtensionId,
 } from '../../team-ai-miniapp-config.js'
+import { resolveTeamIntakeMiniAppExtensionId } from '../../team-intake-miniapp-config.js'
 
 interface TeamDetailState {
   status: 'loading' | 'ready' | 'error'
@@ -269,6 +270,22 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
     setAiBoardFallbackUrl(webUrl)
   }
 
+  const teamIntakeExtensionId = resolveTeamIntakeMiniAppExtensionId(accountKey)
+
+  const openTeamIntakeHub = () => {
+    if (!state.page || !teamIntakeExtensionId) return
+    arkmeUi.openMiniApp({
+      extensionId: teamIntakeExtensionId,
+      accountKey,
+      launchSource: 'team_detail',
+      launchTeamRef: state.page.team.teamRef,
+      launchParams: {
+        team_jotmo_id: state.page.team.jotmoId,
+        entry: 'team_detail',
+      },
+    })
+  }
+
   const removeMember = async () => {
     if (!confirmRemoval || removing) return
     const member = confirmRemoval, controller = controllerRef.current
@@ -373,6 +390,17 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
             </span>
             <span>{tr('AI 作战看板')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
           </button>
+          {teamIntakeExtensionId && (
+            <button type="button" className="arkme-team-feature" data-team-feature="team-intake-hub" onClick={openTeamIntakeHub}>
+              <span className="arkme-team-feature-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 7h16M4 12h10M4 17h7" />
+                  <circle cx="18" cy="15" r="3" />
+                </svg>
+              </span>
+              <span>{tr('团队需求中枢')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
+            </button>
+          )}
       </TeamFeatureLinks>
       {aiBoardFallbackUrl && (
         <div className="arkme-team-features-container">

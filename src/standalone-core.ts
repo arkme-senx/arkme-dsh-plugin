@@ -19,7 +19,7 @@ import {
   ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
   resolveExtensionTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
-import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import { ArkmeDesktopMiniAppRuntime, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
@@ -127,6 +127,8 @@ export interface StandaloneCoreOptions {
   onShutdownRequest?: () => void
   /** Optional custom desktop local file/folder opener (primarily for deterministic testing). */
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
+  /** Optional custom desktop external URL opener for trusted MiniApp links (defaults to OS opener). */
+  openExternalUrl?: (url: string) => void | Promise<void>
 }
 
 export interface StandaloneCoreHandle {
@@ -639,6 +641,7 @@ function createArkmeCoreRuntime(params: {
   sessionStore?: ArkmeSessionStore
   pendingSessionStore?: ArkmeSessionStore
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
+  openExternalUrl?: (url: string) => void | Promise<void>
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -1001,6 +1004,8 @@ function createArkmeCoreRuntime(params: {
         runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
         currentUserId: async () => (await sessionStore.read())?.userId,
         webPort: boundPort,
+        environment,
+        openExternalUrl: params.openExternalUrl ?? ((url) => openTrustedTaskFormExternalUrl(url)),
         trustedSigningKeys: resolveExtensionTrustedSigningKeys(environment, ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
         cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
         fetchImpl: fetchImpl as typeof fetch,
@@ -1957,6 +1962,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
       ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
       ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
+      ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
       fetchImpl,
     })
   }

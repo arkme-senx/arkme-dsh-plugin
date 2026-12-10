@@ -69,6 +69,7 @@ const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>([
   'arrangement:delete',
   'event:manage',
   'team_agent:manage',
+  'team_intake:manage',
   'ai:complete',
   'ai:multimodal',
   'ai:media_gen',
@@ -104,6 +105,9 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'team_agent:read': '读取团队 AI 作战看板数据',
   'team_agent:write': '处置团队安全告警、修改团队昵称与设备启停',
   'team_agent:manage': '管理团队 AI 规范策略、邀请与费用校准（高敏）',
+  'team_intake:read': '读取团队需求与知识库',
+  'team_intake:write': '协作处理团队需求',
+  'team_intake:manage': '管理团队需求项目与知识库',
   'recording:read': '只读查询已授权范围内的录音与转写',
   'call:read': '只读查询已授权范围内的通话与转写',
   'chat:read': '只读查询已授权范围内的聊天记录与统计',
@@ -174,6 +178,13 @@ function diagnoseSingleIssue(issue: MiniAppValidationIssue): MiniAppHealAction {
           : issue.message,
       }
     }
+    case 'manifest_team_intake_permission_missing':
+      return {
+        code: issue.code,
+        ...pathField,
+        autoFixable: true,
+        instruction: 'Declare team_intake:read alongside team_intake:write / team_intake:manage (with required=true whenever write/manage is required=true).',
+      }
     case 'manifest_permission_range': {
       const matchedScope = (Object.keys(DEFAULT_PERMISSION_REASONS) as MiniAppPermissionScope[]).find((scope) =>
         issue.message.includes(scope),
@@ -322,6 +333,32 @@ export function applyDeterministicManifestFixes(
     if (added) {
       parsed.permissions = existing
       fixedCodes.push('undeclared_permission')
+    }
+  }
+
+  // Ensure any already-declared (or newly-added) team_intake:write / team_intake:manage has a compatible
+  // team_intake:read companion without ever auto-adding high-risk team_intake:manage itself.
+  const declaredIntakeWriteOrManage = existingPermissions.filter(
+    (p) => p && typeof p === 'object' && (p.scope === 'team_intake:write' || p.scope === 'team_intake:manage'),
+  )
+  if (declaredIntakeWriteOrManage.length > 0) {
+    const needsRequiredRead = declaredIntakeWriteOrManage.some((p) => p.required === true)
+    const existingIntakeRead = existingPermissions.find(
+      (p) => p && typeof p === 'object' && p.scope === 'team_intake:read',
+    )
+    if (!existingIntakeRead) {
+      existingPermissions.push({
+        scope: 'team_intake:read',
+        required: needsRequiredRead,
+        default_range: defaultMiniAppGrantRangeForScope('team_intake:read'),
+        reason: DEFAULT_PERMISSION_REASONS['team_intake:read'],
+      })
+      parsed.permissions = existingPermissions
+      fixedCodes.push('manifest_team_intake_permission_missing')
+    } else if (needsRequiredRead && existingIntakeRead.required !== true) {
+      existingIntakeRead.required = true
+      parsed.permissions = existingPermissions
+      fixedCodes.push('manifest_team_intake_permission_missing')
     }
   }
 
