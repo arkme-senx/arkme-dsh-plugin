@@ -303,6 +303,42 @@ describe('unified member join names', () => {
     }
   })
 
+  it('uses a tighter 30ms profile budget for newer pagination member joins', async () => {
+    vi.useFakeTimers()
+    try {
+      let lookupSignal: AbortSignal | undefined
+      const lookup = vi.fn((_ids: number[], _session: unknown, signal?: AbortSignal) => {
+        lookupSignal = signal
+        return new Promise<Map<number, { displayName: string }>>((_, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })
+      const post = vi.fn(async () => ({ ...response(), newer_cursor: 'next-newer', timeline_items: [{
+        event_id: 'join-7', kind: 'member_join', source: 'group_metadata', occurred_at: 1700000000000,
+        order_tie: 'join-7', content_status: 'available', payload: { user_id: 7, extra_json: {} },
+      }] }))
+      const chat = new ChatService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+        stateStore: { uniqueCode: async () => 'key' } } as never, {} as never, { publicProfileSummariesByUserIds: lookup, prefetchTimelineAvatars: vi.fn() } as never, {} as never)
+      const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+        stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+        { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+        chat as never, {} as never)
+      try {
+        const initPending = service.read('ref')
+        await vi.advanceTimersByTimeAsync(400)
+        const initial = await initPending
+        lookupSignal = undefined
+        const newerPending = service.read('ref', { mode: 'newer', cursor: initial.unified!.newerCursor! })
+        await vi.advanceTimersByTimeAsync(30)
+        const page = await newerPending
+        expect(lookupSignal?.aborted).toBe(true)
+        expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
+      } finally { service.dispose() }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each(['newer', 'older'] as const)('defers human avatars on %s pagination reads for non-delegated chats', async mode => {
     const project = vi.fn(async () => [])
     const post = vi.fn(async () => ({ ...response(), newer_cursor: 'next-newer', older_cursor: 'next-older' }))

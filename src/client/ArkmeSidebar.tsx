@@ -5405,18 +5405,24 @@ export function ArkmeSurface({
 
   const newerContinuationReadyRef = useRef<{ generation: number; windowRevision: number }>()
   const newerSentinelNearRef = useRef(false)
-  const maybePreloadNewerNearBottom = useCallback(() => {
+  const newerScrollTopRef = useRef<{ key: string; scrollTop: number }>()
+  const maybePreloadNewerNearBottom = useCallback((fromContinuation = false) => {
     const root = bodyRef.current
-    if (!newerSentinelNearRef.current || !activeConversation || !authenticated || ui.conversationTarget !== undefined
+    if (!activeConversation || !authenticated || ui.conversationTarget !== undefined
       || root === null || loadingNewer || !newerHasMore || !canLoadNewer
       || newerLoadFailed || timelineStateKey !== conversationKey
       || timelineRequestsRef.current.has('newer')) return
     const clientHeight = root.clientHeight
     if (clientHeight <= 0) return
-    const distanceToBottom = root.scrollHeight - root.scrollTop - clientHeight
-    const threshold = Math.max(clientHeight * 2, 1200)
-    const preload = newerPreloadRef.current
+    const scrollTop = root.scrollTop
+    const previousScroll = newerScrollTopRef.current
+    const scrollingDown = previousScroll?.key === conversationKey && scrollTop > previousScroll.scrollTop
+    newerScrollTopRef.current = { key: conversationKey, scrollTop }
+    const distanceToBottom = root.scrollHeight - scrollTop - clientHeight
+    const threshold = Math.max(clientHeight * 4, 2400)
     if (distanceToBottom > threshold) return
+    if (!fromContinuation && !newerSentinelNearRef.current && !scrollingDown && distanceToBottom > 160) return
+    const preload = newerPreloadRef.current
     if (hasActiveTimelineRefresh()) {
       pendingNewerAfterRefreshRef.current = {
         generation: timelineGenerationRef.current,
@@ -5444,7 +5450,7 @@ export function ArkmeSurface({
       && readyContinuation?.windowRevision === timelineWindowRevisionRef.current
     if (readyContinuation !== undefined) newerContinuationReadyRef.current = undefined
     const frame = canAutoContinue && typeof requestAnimationFrame === 'function'
-      ? requestAnimationFrame(() => maybePreloadNewerRef.current())
+      ? requestAnimationFrame(() => maybePreloadNewerRef.current(true))
       : undefined
     const stop = observeConversationHistory(root, sentinel, near => {
       if (newerPreloadRef.current !== preload || timelineRequestsRef.current.has('newer')) return

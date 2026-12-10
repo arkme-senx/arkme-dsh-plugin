@@ -446,7 +446,10 @@ export class UnifiedChatTimelineService {
           ? { deferBotProfiles: true, deferHumanAvatars }
           : deferHumanAvatars ? { deferHumanAvatars: true } : undefined),
       groups.length ? this.interwoven.projectUnifiedGroups({ groups: groups.map(e => e.payload), prepared_at: data.prepared_at }, source, session, 0, signal).then(page => page.moments) : [],
-      joins.length ? this.chat.projectUnifiedMemberJoins(joins.map(event => ({ ...objectValue(event.payload), join_at: event.occurred_at })), source, session, signal) : [],
+      joins.length ? this.chat.projectUnifiedMemberJoins(
+        joins.map(event => ({ ...objectValue(event.payload), join_at: event.occurred_at })),
+        source, session, signal, mode === 'newer' || mode === 'older' ? 30 : 400,
+      ) : [],
     ]))
     const messageByRelation = new Map(messages.map(item => [item.timelineItemKey, item]))
     const momentById = new Map(moments.map(moment => [moment.momentId, moment]))
