@@ -5,13 +5,11 @@ import type { ArkmeArkoInteraction, ArkmeArkoInteractionTarget } from '../arko-t
 import { callArkme } from './api.js'
 import { arkmeTheme as theme } from './arkme-theme.js'
 import { arkmeUi } from './ui-controller.js'
-import { ArkoChatSuggestionDialog } from './ArkoChatSuggestion.js'
-import { arkmeComposerDraftStore, arkmeSourceComposerDraftKey } from './composer-draft-store.js'
 import { tr } from './locale.js'
 import { recordOwnerId } from '../record-owner-id.js'
 
 export function ArkoInteractionRow({ item, scope }: { item: ArkmeArkoInteraction; scope: string }) {
-  const [target, setTarget] = useState<ArkmeArkoInteractionTarget>(), [error, setError] = useState(''), [busy, setBusy] = useState(false)
+  const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const controller = useRef<AbortController>()
   useEffect(() => () => controller.current?.abort(), [scope, item.interactionKey])
   const open = async () => {
@@ -22,11 +20,8 @@ export function ArkoInteractionRow({ item, scope }: { item: ArkmeArkoInteraction
       const next = await callArkme<ArkmeArkoInteractionTarget>('arko.interaction.open', { interactionRef: item.interactionRef }, request.signal)
       if (request.signal.aborted) return
       if (next.accountScope !== scope) throw new Error(tr('账号已切换'))
-      if (next.thought) setTarget(next)
-      else {
-        arkoInteractionJump.request({ scope, sourceKey: arkmeSourceIdentityKey(next.source), rootUid: next.itemUid, ...(next.replyId ? { replyId: next.replyId } : {}) })
-        arkmeUi.showConversationTarget(next.source, next.itemUid, next.occurredAtMillis, recordOwnerId(next.recordOwnerUserId), undefined, false, true)
-      }
+      arkoInteractionJump.request({ scope, sourceKey: arkmeSourceIdentityKey(next.source), rootUid: next.itemUid, ...(next.replyId ? { replyId: next.replyId } : {}) })
+      arkmeUi.showConversationTarget(next.source, next.itemUid, next.occurredAtMillis, recordOwnerId(next.recordOwnerUserId), undefined, false, true)
     } catch (caught) { if (!request.signal.aborted) setError(caught instanceof Error ? caught.message : tr('暂时无法查看互动')) }
     finally { if (!request.signal.aborted) setBusy(false) }
   }
@@ -38,12 +33,5 @@ export function ArkoInteractionRow({ item, scope }: { item: ArkmeArkoInteraction
       <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'left' }}>{item.summary}</span><span aria-hidden>›</span>
     </button>
     {error && <div role="status" style={{ fontSize: 12, color: theme.tertiary }}>{error}</div>}
-    {target?.thought && <ArkoChatSuggestionDialog thought={target.thought} scopeKey={`${scope}:${item.interactionKey}`} loading={busy} error={error}
-      onRetry={() => { void open() }} onClose={() => setTarget(undefined)} onFill={text => {
-        const userId = Number(scope.split(':')[1]), key = arkmeSourceComposerDraftKey(userId, target.source)
-        const previous = arkmeComposerDraftStore.get(key).text
-        arkmeComposerDraftStore.setText(key, previous.trim() ? `${previous}\n${text}` : text)
-        setTarget(undefined); arkmeUi.selectSource(target.source)
-      }}/>}
   </li>
 }

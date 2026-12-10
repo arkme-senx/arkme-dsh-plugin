@@ -38,7 +38,7 @@ const expectedPublicMethods = [
   'composerResources', 'prepareComposerDocument', 'recordRevisionSnapshot', 'searchConversationLocations',
   'teamOutboundOpen','groupIdentityContext', 'teamPublicCard',
   'worldPublications', 'worldSoundExcerpts', 'worldSuggestions', 'worldSuggestionDraft', 'worldSubscriptions', 'teamWorld', 'listWorldReplies', 'worldReactionArchive', 'worldReactionVersions', 'worldCommentNotifications',
-  'arkoLifecycle', 'arkoChangeLifecycle', 'arkoRecentlyDeleted', 'arkoCompanionEligibility',
+  'arkoLifecycle', 'arkoChangeLifecycle', 'arkoRecentlyDeleted', 'arkoCompanionEligibility', 'arkoTaskSession',
   'loginByPassword',
   'captureSourceMessageAnchor', 'sourceMessageExtensionCapabilities', 'sourceMessageExtensionSummaries',
   'deletedArrangements', 'deletedArrangementDetail', 'restoreArrangement',

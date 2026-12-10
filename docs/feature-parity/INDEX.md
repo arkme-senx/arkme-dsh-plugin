@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v60
+# 跨端功能契约与避坑索引 v61
 
-> 最新编辑时间：2026-12-10 06:42 (UTC-08:00)
+> 最新编辑时间：2026-12-10 08:00 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端对话「Arko有想法」侧边栏详情直达与私密多轮追问对齐** | 🟠 359 条单测 + 构建 + Chromium 5 步真实桌面 Web E2E 通过，已合入 `dev` 待发布（`feat/c20261210-arko-chat-thought-detail`） | v3 | [arko-companion-thought.md](./arko-companion-thought.md) | `src/record-thought-contract.ts`, `src/services/chat-thought-service.ts`, `src/services/thought-realtime-service.ts`, `src/client/ArkoThoughtEntryButton.tsx`, `src/client/RecordThoughts.tsx`, `src/client/ArkmeNoteDetails.tsx`, `src/client/thought-continuations.ts` | 2026-12-10 08:00 |
 | **桌面端（主窗 + 小程序窗 + 全局快捷窗 + 主对话）与 `web.jiwo.cc` 统一 Arko 浮窗、截屏分享、Markdown、自由缩放与附件粘贴** | 🔵 Phase 1.5 体验升级自测中（`feat/c20261210-arko-float-p1-polish`） | v2 | [arko-desktop-floating-companion.md](./arko-desktop-floating-companion.md) | `src/client/ArkmeFloatingArkoCompanion.tsx`, `src/client/ArkmeArkoSurface.tsx`, `src/client/ArkmeArkoThreadPane.tsx`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/client/standalone-shell.tsx`, `src/services/arko-service.ts`, `src/arko-turn-contract.ts` | 2026-12-10 06:42 |
 | 桌面端小程序独立新窗口（全入口统一新窗、无损缩放与旧壳兼容回退） | 🟠 Round 3 评审 0 findings `APPROVE`，213 条单测与真实 Electron 43 多窗口 E2E 通过，合入 `dev` 发布中（`feat/c20261210-miniapp-new-window`） | v2 | [miniapp-desktop-window.md](./miniapp-desktop-window.md) | `src/client/miniapp-window.ts`, `src/client/ArkmeMiniAppWindow.tsx`, `src/client/miniapp-window-root.tsx`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/client/ArkmeMiniAppPlayerHost.tsx`, `src/client/standalone-shell.tsx` | 2026-12-10 03:25 |
 | 桌面端录音来源追溯、Host 加密令牌隔离与多源筛选 | 🟢 四端真机 E2E 与单测验收完成，已 Rebase `origin/dev@2da516e2b`，待 `jotmo-audio` 先行上线后合入 `dev`（`codex/c20261203-audio-source-traceability`） | v2 | [audio-source-traceability.md](./audio-source-traceability.md) | `src/recording-origin.ts`, `src/recording-device.ts`, `src/client/recordings/useRecordingOriginFilter.ts`, `src/client/recordings/recording-origin-presentation.ts` | 2026-12-10 |
@@ -34,6 +35,7 @@
 | 手机端主对话/独立对话智能调度桌面端 Arko（`arkme_miniapp_pull` 团队草稿权限、桌面汇报卡与 `arko_thread` 来源超链接回跳） | 🚧 开发验收中（`feat/c20261202-thread-desktop-team-draft`） | v5 | [arko-desktop-delegation.md](./arko-desktop-delegation.md) | `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/tools/miniapps/index.ts`, `src/client/ArkmeArkoWorkroomUI.tsx`, `src/client/workroom-origin-link.ts`, `src/client/DeepSeekHarnessSurface.tsx`, `src/client/ArkmeArkoSurface.tsx`, `src/client/ArkmeArkoThreadPane.tsx`, `src/client/ui-controller.ts` | 2026-12-02 02:24 |
 | 小程序全维度自动体检引擎、CLI `audit` 与桌面播放器实时体检面板（Phase 3 + 对话协同卡片/成员通知 manifest 校验） | ✅ 待合入 `dev` | v3 | [miniapp-auto-audit.md](./miniapp-auto-audit.md) | `src/miniapps/audit.ts`, `src/miniapps/audit-probe.ts`, `src/miniapps/cdp-browser.ts`, `src/miniapps/validator.ts`, `src/miniapps/types.ts`, `src/miniapps/cli.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-06 21:25 |
 | 桌面端按需下载启动 DeepSeek Harness 与入口门控（市集免 DSH 直入） | 🧪 阶段 2.1 更新门控边界 | v2 | [on-demand-harness-install.md](./on-demand-harness-install.md) | `src/client/ArkmeDshEnginePanel.tsx`, `src/client/desktop-engine-store.ts`, `src/client/screenshot-ask-dsh.ts`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeNotificationCenter.tsx`, `src/client/ArkmeUnifiedMarketPage.tsx`, `src/extensions/cloud-market-client.ts`, `src/standalone-core.ts`, `src/services/sharp-loader.ts` | 2026-12-01 21:23 |
+| Arko 通用任务表单浮窗挂载与小程序 `mp.ui.openTaskForm` 原位打开（`arkoTaskSession` 隔离 RPC、全 3 宿主面挂载与降级兜底） | 🧪 开发自测与评审收敛（`feat/c20261210-arko-dsh-float-task-mount`） | v1 | [arko-universal-task-mount.md](./arko-universal-task-mount.md) | `src/client/{arko-task-link,ArkmeFloatingArkoCompanion,ArkmeMiniAppPlayerModal}.tsx`, `src/services/arko-service.ts`, `src/miniapps/desktop-runtime.ts`, `src/host-api.ts` | 2026-12-10 07:20 |
 
 - 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
 

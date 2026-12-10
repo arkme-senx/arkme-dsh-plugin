@@ -1,4 +1,5 @@
-/** Existing private-record thoughts. Reading never starts an AI generation. */
+// PARITY_SPEC: docs/feature-parity/arko-companion-thought.md
+/** Existing private-record and companion chat thoughts. Reading never starts an AI generation. */
 export interface ArkmeRecordThought {
   replyTargetRef?: string
   id: string
@@ -10,23 +11,9 @@ export interface ArkmeRecordThought {
   visibility?: 'user' | 'members'
   status?: 'generating' | 'ready' | 'failed' | 'invalidated'
   generation?: number
-  display?: ArkmeThoughtDisplay
-}
-
-export interface ArkmeThoughtDisplay {
-  headline: string
-  context?: string
-  flowDirection?: string
-  urgency?: string
-  surface?: string
-  underlying?: string
-  emotion?: string
-  expectation?: string
-  lastAction?: string
-  suggestedNext?: string
-  tone?: string
-  warnings: string[]
-  suggestions: Array<{ style: string; items: string[] }>
+  /** Phase 3 earbud auto-read TTS metadata. */
+  speechMood?: string
+  speechLead?: string
 }
 
 export interface ArkmeRecordThoughts {

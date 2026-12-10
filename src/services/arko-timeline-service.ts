@@ -5,7 +5,6 @@ import { EncryptedReferenceCodec } from '../encrypted-reference.js'
 import { ArkoTimelineCacheStore } from '../arko-timeline-cache-store.js'
 import type { ArkmeArkoInteractionQuery, ArkmeArkoInteractionPage, ArkmeArkoInteractionTarget, ArkmeArkoTimelineCache, ArkmeArkoInteraction } from '../arko-timeline-contract.js'
 import type { ArkmeSourceItem } from '../types.js'
-import { displayView } from './chat-thought-service.js'
 import { ArkmePluginError, objectValue, type ServiceRuntime } from './service.js'
 import type { SourceService } from './source-service.js'
 const invalid = () => new ArkmePluginError('arko-interaction-unavailable', '互动已不可查看，请刷新后重试', false, 404)
@@ -80,7 +79,7 @@ export class ArkoTimelineService {
       const row = objectValue(raw), id = str(row.id, 70), at = row.occurred_at
       if (!idPattern.test(id) || !Number.isSafeInteger(at) || Number(at) <= 0 || !['record','chat'].includes(String(row.kind)) || !str(row.summary, 2000)) throw invalid()
       items.push({ interactionKey: await this.key(scope, id), interactionRef: await this.reference(scope, id), occurredAtMillis: Number(at),
-        sourceName: chatNames.get(str(row.chat_session_uid)) || str(row.source_name, 500) || (row.kind === 'record' ? '发给自己' : '聊天'), kind: row.kind === 'record' ? 'self' : 'chat', summary: str(row.summary, 2000), suggestion: row.kind === 'chat' && (row.scene === 1 || row.scene === 5) })
+        sourceName: chatNames.get(str(row.chat_session_uid)) || str(row.source_name, 500) || (row.kind === 'record' ? '发给自己' : '聊天'), kind: row.kind === 'record' ? 'self' : 'chat', summary: str(row.summary, 2000), suggestion: false })
     }
     const removedKeys: string[] = []
     for (const id of wire.removed_ids) { if (typeof id !== 'string' || !ids?.includes(id)) throw invalid(); removedKeys.push(await this.key(scope, id)) }
@@ -106,10 +105,8 @@ export class ArkoTimelineService {
       source = await this.source.chatSourceFromBundle(bundle, session, undefined, [])
     }
     await this.check(scope)
-    const suggestion = row.kind === 'chat' && (row.scene === 1 || row.scene === 5)
     return { accountScope: scope, source, itemUid: String(row.record_uid), recordOwnerUserId: Number(row.record_owner_user_id), occurredAtMillis: Number(row.occurred_at), interactionKey: await this.key(scope, id),
       ...(id.startsWith('t:') ? { replyId: id.slice(2) } : {}),
-      ...(suggestion ? { thought: { id, recordUid: String(row.record_uid), biz: 1, scene: row.scene as 1 | 5, status: 'ready', content: String(row.content), ...(displayView(row.display) ? { display: displayView(row.display)! } : {}) } } : {}),
     }
   }
 }

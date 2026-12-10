@@ -25,7 +25,7 @@ export class ArkoReplyHistoryRegistry {
     const base = baseKey(source, item.itemUid)
     for (const [key, entry] of this.entries) if (baseKey(entry.source, entry.item.itemUid) === base) this.entries.delete(key)
     for (const thought of thoughts) {
-      if (thought.recordUid !== item.itemUid || thought.status && thought.status !== 'ready' || !thought.content.trim() && !thought.display?.suggestions.length) continue
+      if (thought.recordUid !== item.itemUid || thought.status && thought.status !== 'ready' || !thought.content.trim()) continue
       const key = `${base}:${thought.scene ?? thought.biz}`
       const snapshot = { ...item, ...(item.textContent ? { textContent: item.textContent.slice(0, 180) } : {}) }
       this.entries.set(key, { key, scene: arkoReplyScene(thought, source.kind === 'group_chat', item.isMe), source, item: snapshot, thought })
@@ -64,7 +64,7 @@ export async function readArkoReplyHistory(scope: string, scene: ArkoReplyScene 
       for (const entry of entries) {
         const thought = result.items.find(thought => thought.recordUid === entry.item.itemUid && (!thought.status || thought.status === 'ready')
           && arkoReplyScene(thought, entry.source.kind === 'group_chat', entry.item.isMe) === entry.scene)
-        if (thought && (thought.content.trim() || thought.display?.suggestions.length)) items.push({ ...entry, thought })
+        if (thought && thought.content.trim()) items.push({ ...entry, thought })
         else arkoReplyHistory.remove(scope, entry.key)
       }
     } catch (error) { signal.throwIfAborted(); failedSources++ }

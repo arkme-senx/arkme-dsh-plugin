@@ -297,6 +297,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'arko.pending.acknowledge'
   | 'arko.ask'
   | 'arko.companion.eligibility'
+  | 'arko.task.session'
   | 'arko.run.status'
   | 'arko.cancel'
   | 'app.migration.status'
