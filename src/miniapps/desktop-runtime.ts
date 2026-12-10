@@ -587,7 +587,7 @@ const AVATAR_PROXY_MAX_TOTAL_BYTES = 24 * 1024 * 1024
 const AVATAR_FAILED_CACHE_MAX_ENTRIES = 512
 const AVATAR_FAILURE_COOLDOWN_MS = 60_000
 const AVATAR_FETCH_TIMEOUT_MS = 5_000
-const AVATAR_BATCH_BUDGET_MS = 2_500
+const AVATAR_BATCH_BUDGET_MS = 4_500
 const AVATAR_FETCH_CONCURRENCY = 8
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024
 const AVATAR_MAX_REDIRECTS = 3
@@ -683,10 +683,35 @@ function parseIpv6Hextets(addr: string): number[] | null {
   return [...left, ...new Array<number>(missing).fill(0), ...right]
 }
 
-function isBlockedAvatarIp(address: string): boolean {
+const AVATAR_FAKE_IP_IPV4 = (() => {
+  const bl = new BlockList()
+  // RFC 2544 benchmark block widely used by Clash / Mihomo / Shadowrocket / Surge / Loon / Stash Fake-IP TUN adapters.
+  bl.addSubnet('198.18.0.0', 15, 'ipv4')
+  return bl
+})()
+
+const AVATAR_FAKE_IP_IPV6 = (() => {
+  const bl = new BlockList()
+  // Dual-stack Fake-IP TUN block (strictly excludes fd00::/8 LAN ULA).
+  bl.addSubnet('fc00::', 18, 'ipv6')
+  return bl
+})()
+
+function isFakeIpTunAddress(address: string): boolean {
   const clean = stripHostBracketsAndZone(address)
   const family = isIP(clean)
-  if (family === 4) return AVATAR_BLOCKED_IPV4.check(clean, 'ipv4')
+  if (family === 4) return AVATAR_FAKE_IP_IPV4.check(clean, 'ipv4')
+  if (family === 6) return AVATAR_FAKE_IP_IPV6.check(clean, 'ipv6')
+  return false
+}
+
+function isBlockedAvatarIp(address: string, options?: { allowHttpsFakeIp?: boolean }): boolean {
+  const clean = stripHostBracketsAndZone(address)
+  const family = isIP(clean)
+  if (family === 4) {
+    if (options?.allowHttpsFakeIp && AVATAR_FAKE_IP_IPV4.check(clean, 'ipv4')) return false
+    return AVATAR_BLOCKED_IPV4.check(clean, 'ipv4')
+  }
   if (family === 6) {
     const hextets = parseIpv6Hextets(clean)
     if (!hextets) return true
@@ -700,6 +725,7 @@ function isBlockedAvatarIp(address: string): boolean {
       const embeddedIpv4 = `${hextets[6]! >> 8}.${hextets[6]! & 0xff}.${hextets[7]! >> 8}.${hextets[7]! & 0xff}`
       return AVATAR_BLOCKED_IPV4.check(embeddedIpv4, 'ipv4')
     }
+    if (options?.allowHttpsFakeIp && AVATAR_FAKE_IP_IPV6.check(clean, 'ipv6')) return false
     return AVATAR_BLOCKED_IPV6.check(clean, 'ipv6')
   }
   return true
@@ -739,15 +765,20 @@ async function resolveAndValidateAvatarHost(
   hostname: string,
   signal: AbortSignal,
   customLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>,
+  options?: { protocol?: string },
 ): Promise<LookupAddress[] | null> {
   if (signal.aborted) return null
   const host = stripHostBracketsAndZone(hostname)
   if (host === '') return null
   const ipFamily = isIP(host)
   if (ipFamily !== 0) {
+    // Direct IP literals NEVER qualify for Fake-IP TUN allowance.
     if (isBlockedAvatarIp(host)) return null
     return [{ address: host, family: ipFamily }]
   }
+  // Only HTTPS DNS hostnames (where TLS SNI + system X.509 certificate/hostname validation are strictly enforced)
+  // may connect through local Fake-IP TUN addresses (198.18.0.0/15, fc00::/18).
+  const allowHttpsFakeIp = options?.protocol === 'https:'
   let onAbort: (() => void) | undefined
   const abortPromise = new Promise<null>((resolve) => {
     if (signal.aborted) {
@@ -764,12 +795,21 @@ async function resolveAndValidateAvatarHost(
     const records = await Promise.race([lookupPromise, abortPromise])
     if (!Array.isArray(records) || records.length === 0 || signal.aborted) return null
     const validated: LookupAddress[] = []
+    const seen = new Set<string>()
     for (const rec of records) {
       if (!rec || typeof rec.address !== 'string') return null
       const clean = stripHostBracketsAndZone(rec.address)
       const fam = isIP(clean)
-      if (fam === 0 || isBlockedAvatarIp(clean)) return null
-      validated.push({ address: clean, family: fam })
+      if (fam === 0 || isBlockedAvatarIp(clean, { allowHttpsFakeIp })) return null
+      if (!seen.has(clean)) {
+        seen.add(clean)
+        validated.push({ address: clean, family: fam })
+      }
+    }
+    // When Fake-IP TUN addresses are present alongside IPv6, prefer IPv4 addresses first
+    // so deterministic primary connections and Happy Eyeballs try IPv4 Fake-IP before IPv6.
+    if (allowHttpsFakeIp && validated.length > 1 && validated.some((a) => isFakeIpTunAddress(a.address))) {
+      validated.sort((a, b) => (a.family === 4 ? 0 : 1) - (b.family === 4 ? 0 : 1))
     }
     return validated
   } finally {
@@ -921,6 +961,7 @@ async function fetchAvatarWithPinnedTransport(
             {
               method: 'GET',
               lookup: pinnedLookup,
+              rejectUnauthorized: true,
               signal,
               ...(servername === undefined ? {} : { servername }),
               headers: commonHeaders,
@@ -4841,10 +4882,12 @@ export class ArkmeDesktopMiniAppRuntime {
       let currentUrl = parsedInitial
       for (let hop = 0; hop <= AVATAR_MAX_REDIRECTS; hop += 1) {
         // Always validate DNS resolution unconditionally on initial URL and every redirect hop.
+        // Only enable HTTPS Fake-IP TUN allowance on the pinned TLS-verified default transport.
         const validatedAddresses = await resolveAndValidateAvatarHost(
           currentUrl.hostname,
           controller.signal,
           this.options.avatarDnsLookup,
+          useCustomFetch ? undefined : { protocol: currentUrl.protocol },
         )
         if (!validatedAddresses || validatedAddresses.length === 0 || controller.signal.aborted) {
           return null

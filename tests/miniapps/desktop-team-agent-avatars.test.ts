@@ -727,7 +727,7 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     expect((await fetch(u2Handle)).status).toBe(404)
   })
 
-  it('bounds batch avatar fetches to 2.5s, caches started-and-timed-out URLs for 60s, and leaves unstarted URLs retryable', async () => {
+  it('bounds batch avatar fetches to 4.5s, caches started-and-timed-out URLs for 60s, and leaves unstarted URLs retryable', async () => {
     let secondPass = false
     const seenUrls: string[] = []
     const fetchAvatar = vi.fn(async (url: string, signal?: AbortSignal) => {
@@ -772,8 +772,8 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     const startedAt = Date.now()
     const first = await queryTeamAgent(runtime, sessionId)
     const elapsedMs = Date.now() - startedAt
-    expect(elapsedMs).toBeGreaterThanOrEqual(2_300)
-    expect(elapsedMs).toBeLessThan(4_500)
+    expect(elapsedMs).toBeGreaterThanOrEqual(4_200)
+    expect(elapsedMs).toBeLessThan(6_500)
 
     const firstMembers = first.members as Array<{ member: { user_id: number; avatar_url: string } }>
     expect(firstMembers[0]?.member.avatar_url).toBe(expectedUserAsset(sessionBase, 1, 'https://cdn.example.com/fast.png'))
@@ -796,7 +796,7 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     }
     expect(fetchAvatar.mock.calls.length).toBe(callsAfterFirst + 1)
     expect(fetchAvatar.mock.calls.at(-1)?.[0]).toBe('https://cdn.example.com/queued-9.png')
-  }, 10_000)
+  }, 12_000)
 
   it('scrubs evicted avatars to empty string within a single >128-avatar response so every emitted URL fetches 200', async () => {
     const fetchAvatar = vi.fn(async () => ({ data: VALID_PNG, mimeType: 'image/png' }))
@@ -1132,5 +1132,173 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
     expect(abortHttpCall).toBeDefined()
     expect(abortHttpCall.protocol).toBe('http:')
     expect(abortHttpCall.reqDestroy).toHaveBeenCalled()
+  })
+
+  it('permits Fake-IP TUN (198.18.0.0/15, fc00::/18) exclusively for HTTPS DNS hostnames while keeping literals, plain HTTP, redirects to HTTP, ULA fd00::/8, >fc00::/18, NAT64/IPv4-mapped blocked', async () => {
+    const httpsCalls: Array<{
+      url: URL
+      servername: string | undefined
+      rejectUnauthorized: boolean | undefined
+      primary: { address: string; family: number }
+    }> = []
+
+    const makeMockRequest = (
+      protocol: 'http:' | 'https:',
+      url: URL,
+      options: https.RequestOptions,
+      cb?: (res: http.IncomingMessage) => void,
+    ): http.ClientRequest => {
+      const req = new EventEmitter() as unknown as http.ClientRequest
+      req.destroy = vi.fn(() => req) as unknown as http.ClientRequest['destroy']
+      req.setTimeout = vi.fn(() => req) as unknown as http.ClientRequest['setTimeout']
+      req.end = vi.fn(() => {
+        const lookup = options.lookup as LookupFunction
+        lookup(url.hostname, { all: false }, (_err, address, family) => {
+          if (protocol === 'https:') {
+            httpsCalls.push({
+              url,
+              servername: options.servername,
+              rejectUnauthorized: options.rejectUnauthorized,
+              primary: { address: String(address), family: Number(family) },
+            })
+          }
+          queueMicrotask(() => {
+            const res = new EventEmitter() as unknown as http.IncomingMessage
+            res.complete = true
+            res.destroy = vi.fn(() => res) as unknown as http.IncomingMessage['destroy']
+            if (url.href === 'https://redir-ok.example.com/start') {
+              res.statusCode = 302
+              res.headers = { location: 'https://oss-fakeip-v4.example.com/after-redir.webp' }
+              cb?.(res)
+              res.emit('end')
+              return
+            }
+            if (url.href === 'https://redir-downgrade.example.com/start') {
+              res.statusCode = 302
+              res.headers = { location: 'http://plain-http-fakeip.example.com/downgraded.webp' }
+              cb?.(res)
+              res.emit('end')
+              return
+            }
+            res.statusCode = 200
+            res.headers = { 'content-type': 'image/webp', 'content-length': String(VALID_WEBP.length) }
+            cb?.(res)
+            res.emit('data', VALID_WEBP)
+            res.emit('end')
+          })
+        })
+        return req
+      }) as unknown as http.ClientRequest['end']
+      return req
+    }
+
+    const httpsRequest = vi.fn((url: URL | string, options: https.RequestOptions, cb?: (res: http.IncomingMessage) => void) =>
+      makeMockRequest('https:', typeof url === 'string' ? new URL(url) : url, options, cb),
+    ) as unknown as typeof https.request
+    const httpRequest = vi.fn((url: URL | string, options: http.RequestOptions, cb?: (res: http.IncomingMessage) => void) =>
+      makeMockRequest('http:', typeof url === 'string' ? new URL(url) : url, options, cb),
+    ) as unknown as typeof http.request
+
+    const avatarDnsLookup = vi.fn(async (hostname: string) => {
+      if (hostname === 'oss-fakeip-v4.example.com' || hostname === 'redir-ok.example.com' || hostname === 'redir-downgrade.example.com') {
+        return [{ address: '198.18.0.197', family: 4 }]
+      }
+      if (hostname === 'oss-fakeip-dual.example.com') {
+        return [
+          { address: 'fc00::12', family: 6 },
+          { address: '198.18.0.198', family: 4 },
+        ]
+      }
+      if (hostname === 'oss-fakeip-v6only.example.com') {
+        return [{ address: 'fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff', family: 6 }]
+      }
+      if (hostname === 'ula-fc-high.example.com') {
+        return [{ address: 'fc00:4000::1', family: 6 }]
+      }
+      if (hostname === 'lan-ula.example.com') {
+        return [{ address: 'fd00::1', family: 6 }]
+      }
+      if (hostname === 'v4mapped-fakeip.example.com') {
+        return [{ address: '::ffff:198.18.0.197', family: 6 }]
+      }
+      if (hostname === 'nat64-fakeip.example.com') {
+        return [{ address: '64:ff9b::198.18.0.197', family: 6 }]
+      }
+      if (hostname === 'v4compat-fakeip.example.com') {
+        return [{ address: '::198.18.0.197', family: 6 }]
+      }
+      if (hostname === 'plain-http-fakeip.example.com') {
+        return [{ address: '198.18.0.199', family: 4 }]
+      }
+      return [{ address: '127.0.0.1', family: 4 }]
+    })
+
+    const v4Url = 'https://oss-fakeip-v4.example.com/u11.webp'
+    const dualUrl = 'https://oss-fakeip-dual.example.com/u12.webp'
+    const v6OnlyUrl = 'https://oss-fakeip-v6only.example.com/u18.webp'
+    const redirOkUrl = 'https://redir-ok.example.com/start'
+    const redirDowngradeUrl = 'https://redir-downgrade.example.com/start'
+
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => ({
+        ok: true as const,
+        result: {
+          members: [
+            { member: { user_id: 11, avatar_url: v4Url } },
+            { member: { user_id: 12, avatar_url: dualUrl } },
+            { member: { user_id: 18, avatar_url: v6OnlyUrl } },
+            { member: { user_id: 19, avatar_url: redirOkUrl } },
+            // Strictly rejected: HTTPS IP literals, plain HTTP Fake-IP, HTTPS->HTTP downgrade, >fc00::/18, LAN ULA fd00::/8, IPv4-mapped/NAT64/IPv4-compat
+            { member: { user_id: 13, avatar_url: 'https://198.18.0.197/literal.png' } },
+            { member: { user_id: 14, avatar_url: 'https://[fc00::12]/literal6.png' } },
+            { member: { user_id: 15, avatar_url: 'http://plain-http-fakeip.example.com/plain.png' } },
+            { member: { user_id: 16, avatar_url: 'https://lan-ula.example.com/ula.png' } },
+            { member: { user_id: 17, avatar_url: 'https://v4mapped-fakeip.example.com/mapped.png' } },
+            { member: { user_id: 20, avatar_url: 'https://ula-fc-high.example.com/high.png' } },
+            { member: { user_id: 21, avatar_url: 'https://nat64-fakeip.example.com/nat64.png' } },
+            { member: { user_id: 22, avatar_url: 'https://v4compat-fakeip.example.com/compat.png' } },
+            { member: { user_id: 23, avatar_url: redirDowngradeUrl } },
+          ],
+        },
+      })),
+      currentUserId: async () => 11,
+      webPort: 4173,
+      avatarDnsLookup,
+      avatarPinnedTransport: {
+        httpRequest,
+        httpsRequest,
+      },
+    })
+    activeRuntimes.push(runtime)
+
+    const { sessionId, sessionBase } = await openGrantedTeamAgentSession(runtime)
+    const data = await queryTeamAgent(runtime, sessionId)
+    const members = data.members as Array<{ member: { user_id: number; avatar_url: string } }>
+
+    expect(members[0]?.member.avatar_url).toBe(expectedUserAsset(sessionBase, 11, v4Url))
+    expect(members[1]?.member.avatar_url).toBe(expectedUserAsset(sessionBase, 12, dualUrl))
+    expect(members[2]?.member.avatar_url).toBe(expectedUserAsset(sessionBase, 18, v6OnlyUrl))
+    expect(members[3]?.member.avatar_url).toBe(expectedUserAsset(sessionBase, 19, redirOkUrl))
+    for (let i = 4; i < members.length; i += 1) {
+      expect(members[i]?.member.avatar_url).toBe('')
+    }
+
+    expect(httpRequest).not.toHaveBeenCalled()
+    expect(httpsCalls.every((c) => c.rejectUnauthorized === true)).toBe(true)
+    expect(httpsCalls.find((c) => c.url.href === v4Url)).toMatchObject({
+      servername: 'oss-fakeip-v4.example.com',
+      primary: { address: '198.18.0.197', family: 4 },
+    })
+    // Dual-stack Fake-IP must prioritize IPv4 198.18.0.198 over IPv6 fc00::12
+    expect(httpsCalls.find((c) => c.url.href === dualUrl)).toMatchObject({
+      servername: 'oss-fakeip-dual.example.com',
+      primary: { address: '198.18.0.198', family: 4 },
+    })
+    // Pure IPv6 upper boundary of fc00::/18 succeeds
+    expect(httpsCalls.find((c) => c.url.href === v6OnlyUrl)).toMatchObject({
+      servername: 'oss-fakeip-v6only.example.com',
+      primary: { address: 'fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff', family: 6 },
+    })
   })
 })
