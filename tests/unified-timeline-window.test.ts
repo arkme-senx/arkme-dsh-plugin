@@ -505,5 +505,18 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
       },
     })
     expect(welcomeFallback.ok && arkmeConversationRestoredScrollTop(welcomeFallback.viewport, { currentScrollTop: 0, scrollHeight: 1600, anchorOffset: 492 })).toBe(400)
+
+    // Case 5: local-only latest window with community-welcome as sole visible row stays 'latest' on refresh even if around response has newerHasMore=true.
+    const { readConversationTimelineWindow } = await import('../src/client/conversation-timeline-refresh.js')
+    const latestWelcomeWindow = { ...window([messageEvent('1'), messageEvent('2')]), windowTokens: [] }
+    const aroundWithNewer = page({ ...window([messageEvent('1'), messageEvent('2')]), newerHasMore: true })
+    await expect(readConversationTimelineWindow(
+      { unified: latestWelcomeWindow, items: [], mode: 'latest' },
+      vi.fn().mockResolvedValue(aroundWithNewer),
+      signal(),
+      () => false,
+      () => 'community-welcome:999',
+      (events, nextMode) => resolveRestorableViewportForEvents(welcomeOnlyRoot, welcomeCaptured, events, { nextMode }).ok,
+    )).resolves.toBe(aroundWithNewer)
   })
 })

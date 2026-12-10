@@ -195,8 +195,7 @@ export function resolveRestorableViewportForEvents(
   return { ok: false }
 }
 
-function inferredNextWindowMode(unified: ArkmeUnifiedTimelineWindow | undefined, aroundRequested: boolean): 'latest' | 'around' {
-  if (!aroundRequested) return 'latest'
+function inferredOlderRecoveryMode(unified: ArkmeUnifiedTimelineWindow | undefined): 'latest' | 'around' {
   if (!unified || unified.newerHasMore || !unified.complete || unified.windowTokens.length === 0) return 'around'
   return 'latest'
 }
@@ -280,7 +279,7 @@ export async function recoverLocalOnlyOlderWindow(
   if (readingAnchor && currentWindow?.events.length) {
     const currentAnchor = readingAnchor()
     const returnedEvents = page.unified?.events ?? []
-    const nextMode = inferredNextWindowMode(page.unified, true)
+    const nextMode = inferredOlderRecoveryMode(page.unified)
     const preserved = currentAnchor !== undefined && readingAnchorRestorable(
       returnedEvents,
       currentAnchor,
@@ -304,6 +303,7 @@ export async function refreshUnifiedTimelineWindow(
   followTail: boolean,
   readingAnchor?: () => string | undefined,
   canRestoreViewport?: (events: readonly ArkmeUnifiedTimelineEvent[], nextMode: 'latest' | 'around') => boolean,
+  targetMode: 'latest' | 'around' = 'latest',
 ): Promise<ArkmeTimelinePage> {
   signal.throwIfAborted()
   if (previous.windowTokens.length === 0) {
@@ -332,8 +332,7 @@ export async function refreshUnifiedTimelineWindow(
     const currentAnchor = readingAnchor?.()
     if (currentAnchor) {
       const returnedEvents = page.unified?.events ?? []
-      const nextMode = inferredNextWindowMode(page.unified, !followTail)
-      if (!readingAnchorRestorable(returnedEvents, currentAnchor, requestedAnchor, usedCandidate, nextMode, canRestoreViewport)) {
+      if (!readingAnchorRestorable(returnedEvents, currentAnchor, requestedAnchor, usedCandidate, targetMode, canRestoreViewport)) {
         throw new Error('阅读位置已变化，已保留当前窗口')
       }
     }

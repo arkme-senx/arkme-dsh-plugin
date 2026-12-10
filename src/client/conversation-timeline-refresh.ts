@@ -130,7 +130,7 @@ export async function readConversationTimelineWindow(
     // reconciliation, also when the user changed their reading intent.
   }
   if (snapshot.unified) return await refreshUnifiedTimelineWindow(snapshot.unified, readPage, signal,
-    snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor, canRestoreViewport)
+    snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor, canRestoreViewport, snapshot.mode ?? 'latest')
   const records = snapshot.items.filter(item => item.status === 1 && item.awaitingTimelineProjection !== true)
   const aroundRange = snapshot.mode === 'around' ? snapshot.aroundSequenceRange : undefined
   const sequenced = aroundRange !== undefined || records.length > 0 && records.every(item => (item.sequence ?? 0) > 0)
