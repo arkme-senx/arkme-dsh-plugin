@@ -30,6 +30,13 @@ import { ARKME_EXTENSION_FORMAT, ARKME_EXTENSION_FORMAT_VERSION,
   type MiniAppPlatformCapabilityTier,
   type MiniAppCapabilityUpgradeOverview,
   type MiniAppPendingCapabilityUpgradeSummary,
+  type MiniAppRecentItem,
+  type MiniAppRecentListResult,
+  type MiniAppRecentRemoveResult,
+  type MiniAppRecentTouchResult,
+  type MiniAppTeamItem,
+  type MiniAppTeamListResult,
+  type MiniAppTeamPublishResult,
 } from './types.js'
 export {
   mergeFreshCapabilityCompat,
@@ -866,6 +873,66 @@ export class ExtensionPublishClient {
     return await this.post('/api/v1/extensions/resolve-install', {
       extension_id: extensionId,
       ...(version === undefined || version.trim() === '' ? {} : { version: version.trim() }),
+    }, signal)
+  }
+
+  async listRecentMiniApps(input: {
+    limit?: number
+    team_id?: number
+  } = {}, signal?: AbortSignal): Promise<MiniAppRecentListResult> {
+    return await this.post('/api/v1/miniapps/recent/list', {
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(input.team_id === undefined ? {} : { team_id: input.team_id }),
+    }, signal)
+  }
+
+  async touchRecentMiniApp(input: {
+    extension_id: string
+    source?: string
+    share_ref?: string
+  }, signal?: AbortSignal): Promise<MiniAppRecentTouchResult> {
+    return await this.post('/api/v1/miniapps/recent/touch', {
+      extension_id: input.extension_id,
+      ...(input.source === undefined || input.source.trim() === '' ? {} : { source: input.source.trim() }),
+      ...(input.share_ref === undefined || input.share_ref.trim() === '' ? {} : { share_ref: input.share_ref.trim() }),
+    }, signal)
+  }
+
+  async removeRecentMiniApp(extensionId: string, signal?: AbortSignal): Promise<MiniAppRecentRemoveResult> {
+    return await this.post('/api/v1/miniapps/recent/remove', {
+      extension_id: extensionId,
+    }, signal)
+  }
+
+  async listTeamMiniApps(input: {
+    team_id: number
+    include_public?: boolean
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal): Promise<MiniAppTeamListResult> {
+    return await this.post('/api/v1/miniapps/team/list', {
+      team_id: input.team_id,
+      ...(input.include_public === true ? { include_public: true } : {}),
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(input.cursor === undefined || input.cursor.trim() === '' ? {} : { cursor: input.cursor.trim() }),
+    }, signal)
+  }
+
+  async publishTeamMiniApp(input: {
+    extension_id: string
+    team_id: number
+    version?: string
+    name?: string
+    description?: string
+    age_rating?: string
+  }, signal?: AbortSignal): Promise<MiniAppTeamPublishResult> {
+    return await this.post('/api/v1/miniapps/visibility/publish-team', {
+      extension_id: input.extension_id,
+      team_id: input.team_id,
+      ...(input.version === undefined || input.version.trim() === '' ? {} : { version: input.version.trim() }),
+      ...(input.name === undefined || input.name.trim() === '' ? {} : { name: input.name.trim() }),
+      ...(input.description === undefined || input.description.trim() === '' ? {} : { description: input.description.trim() }),
+      ...(input.age_rating === undefined || input.age_rating.trim() === '' ? {} : { age_rating: input.age_rating.trim() }),
     }, signal)
   }
 

@@ -605,6 +605,9 @@ export function apply(ctx: Context, config: Config): void {
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
     activityLedger: service.activityLedger,
   })
+  ctx.effect(() => service.accountScope.subscribe(() => {
+    miniAppDesktopRuntime.closeSessionsForAccountSwitch(service.accountScope.readyAccountUserId())
+  }), 'dsh-arkme: miniapp desktop runtime account scope')
   registerArkmeMiniAppTools(
     ctx,
     async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),

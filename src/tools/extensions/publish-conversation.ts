@@ -249,7 +249,9 @@ function visibilityLabel(visibility: ArkmeExtensionVisibility): string {
   switch (visibility) {
     case 'private': return '仅自己'
     case 'unlisted': return '通过链接访问'
+    case 'team': return '仅团队可见'
     case 'public': return '公开'
+    case 'system': return '系统内置'
   }
 }
 

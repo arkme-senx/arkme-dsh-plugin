@@ -149,6 +149,7 @@ interface ArkmeCoreRuntime {
   matchUpgrade(pathname: string): UpgradeHandler | undefined
   hasLocalMiniAppSession(sessionId: string): boolean
   hasLocalLatestMiniAppSession(): boolean
+  closeLocalMiniAppSessions(reason?: 'closed' | 'account_switch'): number
   isChatRealtimeRunning(): boolean
   busyStatus(): StandaloneCoreBusyStatus
   close(cleanupStateDir?: boolean): Promise<void>
@@ -177,6 +178,8 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'extensions.share.detail',
   'extensions.share.resolve',
   'extensions.reviews.list',
+  'miniapps.recent.list',
+  'miniapps.team.list',
 ])
 
 const PRE_DELIVERY_CONNECT_ERROR_CODES = new Set([
@@ -921,6 +924,15 @@ function createArkmeCoreRuntime(params: {
     fetchImpl as typeof fetch,
   )
   let ownedStandaloneMiniAppRuntime: ArkmeDesktopMiniAppRuntime | undefined
+  let lastMiniAppAccountUserId: number | undefined = service.accountScope.readyAccountUserId()
+  const stopMiniAppAccountScope = service.accountScope.subscribe(() => {
+    const activeUserId = service.accountScope.readyAccountUserId()
+    ownedStandaloneMiniAppRuntime?.closeSessionsForAccountSwitch(activeUserId)
+    if (activeUserId !== lastMiniAppAccountUserId) {
+      params.miniAppDesktopRuntime?.closeSessionsForAccountSwitch(activeUserId)
+      lastMiniAppAccountUserId = activeUserId
+    }
+  })
   const getStandaloneMiniAppRuntime = (): ArkmeDesktopMiniAppRuntime | undefined => {
     if (webMode) return undefined
     if (params.miniAppDesktopRuntime) return params.miniAppDesktopRuntime
@@ -947,7 +959,10 @@ function createArkmeCoreRuntime(params: {
   }
 
   const hostApiHandler = createArkmeHostApi(service, {
-    ...(!webMode ? { miniAppDesktopRuntime: getStandaloneMiniAppRuntime } : {}),
+    ...(!webMode ? {
+      miniAppDesktopRuntime: getStandaloneMiniAppRuntime,
+      peekMiniAppDesktopRuntime: () => params.miniAppDesktopRuntime ?? ownedStandaloneMiniAppRuntime,
+    } : {}),
     cloudMarketClient: () => cloudMarketClient,
     ...(localRecorder ? { localRecorder } : {}),
     expectedPort: boundPort,
@@ -1048,6 +1063,7 @@ function createArkmeCoreRuntime(params: {
     webSessionStore?.clearBackgroundSession()
     stopRecorderScope()
     stopCodexScope()
+    stopMiniAppAccountScope()
     stopRemoteAccountScope()
     stopCloudRemoteDisconnect()
     resetCloudRemote()
@@ -1088,8 +1104,15 @@ function createArkmeCoreRuntime(params: {
         || (ownedStandaloneMiniAppRuntime?.hasSession(sessionId) ?? false)
     },
     hasLocalLatestMiniAppSession() {
-      return (params.miniAppDesktopRuntime?.getLatestSession() ?? null) !== null
-        || (ownedStandaloneMiniAppRuntime?.getLatestSession() ?? null) !== null
+      const activeUserId = service.accountScope.readyAccountUserId()
+      const ownedOpts = { expectedUserId: activeUserId ?? null }
+      const injectedOpts = activeUserId === undefined ? undefined : { expectedUserId: activeUserId }
+      return (params.miniAppDesktopRuntime?.getLatestSession(injectedOpts) ?? null) !== null
+        || (ownedStandaloneMiniAppRuntime?.getLatestSession(ownedOpts) ?? null) !== null
+    },
+    closeLocalMiniAppSessions(reason: 'closed' | 'account_switch' = 'closed') {
+      return (params.miniAppDesktopRuntime?.closeAllSessions(reason) ?? 0)
+        + (ownedStandaloneMiniAppRuntime?.closeAllSessions(reason) ?? 0)
     },
     isChatRealtimeRunning() {
       return stopChatRealtime !== undefined
@@ -1688,7 +1711,13 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 return
               }
               if (dshTarget === undefined) {
-                if (typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && !parsedOp.startsWith('miniapps.desktop.')) {
+                if (
+                  typeof parsedOp === 'string'
+                  && parsedOp.startsWith('miniapps.')
+                  && !parsedOp.startsWith('miniapps.desktop.')
+                  && !parsedOp.startsWith('miniapps.recent.')
+                  && !parsedOp.startsWith('miniapps.team.')
+                ) {
                   res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
                     ok: false,
                     error: {
@@ -1706,6 +1735,9 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
               } else {
                 if (typeof parsedOp === 'string' && parsedOp === 'miniapps.desktop.open') {
                   standaloneLatestSupersededByDsh = true
+                }
+                if (typeof parsedOp === 'string' && parsedOp === 'miniapps.desktop.close-all' && req.headers.origin !== undefined) {
+                  runtime.closeLocalMiniAppSessions(parsedParams?.reason === 'account_switch' ? 'account_switch' : 'closed')
                 }
                 const extraHeaders = typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && boundPort > 0
                   ? { [FRAME_ANCESTOR_ORIGIN_HEADER]: `http://127.0.0.1:${boundPort}` }

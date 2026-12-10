@@ -980,6 +980,8 @@ export interface ArkmeHostApiOptions {
   teamService?: TeamServicePort
   teamCodex?: TeamCodexService
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime | (() => ArkmeDesktopMiniAppRuntime | undefined)
+  /** Non-instantiating peek for lazy desktop runtime factories (used on auth.logout cleanup). */
+  peekMiniAppDesktopRuntime?: () => ArkmeDesktopMiniAppRuntime | undefined
 }
 
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {
@@ -1110,7 +1112,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if (['recordings.import.strategies.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
         throw new ArkmePluginError('origin-required', '录音导入策略登记必须从本机页面发起', false, 403)
       }
-      if (['beans.topup.create', 'beans.aiPoints.purchase', 'arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
+      if (['beans.topup.create', 'beans.aiPoints.purchase', 'arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'miniapps.desktop.close-all', 'miniapps.recent.touch', 'miniapps.recent.remove', 'miniapps.team.publish', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
         .includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       }
@@ -1179,7 +1181,10 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         ? (typeof options.miniAppDesktopRuntime === 'function'
           ? options.miniAppDesktopRuntime()
           : options.miniAppDesktopRuntime)
-        : undefined
+        : (request.operation === 'auth.logout'
+          ? (options.peekMiniAppDesktopRuntime?.()
+            ?? (typeof options.miniAppDesktopRuntime !== 'function' ? options.miniAppDesktopRuntime : undefined))
+          : undefined)
       if (activeMiniAppDesktopRuntime && isLoopback(req.socket.remoteAddress)) {
         const rawAncestor = req.headers['x-arkme-frame-ancestor-origin']
         const ancestorHeader = Array.isArray(rawAncestor) ? rawAncestor[0] : rawAncestor
@@ -1271,6 +1276,11 @@ export async function dispatchArkmeHostOperation(
 ): Promise<unknown> {
   const marketReader = (): ArkmeExtensionManager | ArkmeCloudMarketClient =>
     extensionManager ?? cloudMarketClient ?? requireExtensionManager(undefined)
+  const resolveMiniAppExpectedUserId = async (): Promise<number | null | undefined> => {
+    if (!miniAppDesktopRuntime) return undefined
+    const uid = await miniAppDesktopRuntime.resolveCurrentUserId()
+    return uid ?? null
+  }
   if (operation.startsWith('device.lock.') && Object.keys(params).length !== 0) throw new ArkmePluginError('invalid-params', '锁定操作不接受验证结果或额外参数', false, 400)
   if (operation === 'explore.settings') return service.exploreSettings(params.module, requestSignal, {part:params.part,expectedAccountScope:params.expectedAccountScope})
   if (operation === 'explore.settings.save') return service.saveExploreSettings(params, requestSignal)
@@ -1381,7 +1391,11 @@ export async function dispatchArkmeHostOperation(
     case 'auth.cancellation.preview': return await service.previewCancellation(numberParam(params, 'expectedUserId', 0))
     case 'auth.cancellation.submit': return await service.submitCancellation(numberParam(params, 'expectedUserId', 0), stringParam(params, 'expectedMode'))
     case 'auth.cancellation.login.resolve': return await service.resolveCancellationLogin(requiredBooleanParam(params, 'continueLogin'))
-    case 'auth.logout': return await service.logout()
+    case 'auth.logout': {
+      const result = await service.logout()
+      miniAppDesktopRuntime?.closeAllSessions('account_switch')
+      return result
+    }
     case 'auth.logout.feedback': return service.logoutFailureFeedback()
     case 'chat.notification.get':
       return await service.conversationNotification(stringParam(params, 'sourceRef'), undefined, requestSignal)
@@ -4115,7 +4129,16 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       )
     }
     case 'miniapps.desktop.latest': {
-      return miniAppDesktopRuntime?.getLatestSession() ?? null
+      if (!miniAppDesktopRuntime) return null
+      const expectedUserId = await resolveMiniAppExpectedUserId()
+      return miniAppDesktopRuntime.getLatestSession(
+        expectedUserId === undefined ? undefined : { expectedUserId },
+      ) ?? null
+    }
+    case 'miniapps.desktop.close-all': {
+      if (!miniAppDesktopRuntime) return { closedCount: 0 }
+      const reason = params.reason === 'account_switch' ? 'account_switch' : 'closed'
+      return { closedCount: miniAppDesktopRuntime.closeAllSessions(reason) }
     }
     case 'miniapps.desktop.grant': {
       if (!miniAppDesktopRuntime) {
@@ -4199,9 +4222,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       const sessionId = stringParam(params, 'sessionId').trim()
       const confirmationToken = stringParam(params, 'confirmationToken').trim()
+      const expectedUserId = await resolveMiniAppExpectedUserId()
       return miniAppDesktopRuntime.declineNotificationPermission({
         sessionId,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
+        ...(expectedUserId === undefined ? {} : { expectedUserId }),
       })
     }
     case 'miniapps.desktop.open': {
@@ -4211,6 +4236,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const extensionId = stringParam(params, 'extensionId').trim()
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
+      const skipRecent = params.skipRecent === true || params.skip_recent === true
       const launchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
         ? params.launchParams as Record<string, unknown>
         : undefined
@@ -4222,6 +4248,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           extensionId,
           ...(shareRef === '' ? {} : { shareRef }),
           ...(launchSource === '' ? {} : { launchSource }),
+          ...(skipRecent ? { skipRecent: true } : {}),
           ...(launchParams === undefined ? {} : { launchParams }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
@@ -4246,10 +4273,12 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       const visitId = stringParam(params, 'visitId').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
+      const expectedUserId = await resolveMiniAppExpectedUserId()
       return miniAppDesktopRuntime.openUsageSession({
         sessionId,
         ...(visitId === '' ? {} : { visitId }),
         ...(launchSource === '' ? {} : { launchSource }),
+        ...(expectedUserId === undefined ? {} : { expectedUserId }),
       })
     }
     case 'miniapps.desktop.close': {
@@ -4264,11 +4293,72 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const rawDuration = typeof params.durationMs === 'number' && Number.isFinite(params.durationMs) && params.durationMs >= 0
         ? Math.round(params.durationMs)
         : undefined
+      const expectedUserId = await resolveMiniAppExpectedUserId()
       return miniAppDesktopRuntime.closeSession({
         sessionId,
         ...(visitId === '' ? {} : { visitId }),
         ...(rawDuration === undefined ? {} : { durationMs: rawDuration }),
+        ...(expectedUserId === undefined ? {} : { expectedUserId }),
       })
+    }
+    case 'miniapps.recent.list': {
+      const limit = params.limit === undefined ? undefined : numberParam(params, 'limit', 20)
+      const rawTeamId = params.teamId ?? params.team_id
+      let teamId: number | undefined
+      if (rawTeamId !== undefined && rawTeamId !== null) {
+        if (typeof rawTeamId !== 'number' || !Number.isSafeInteger(rawTeamId) || rawTeamId <= 0) {
+          throw new ArkmePluginError('miniapp-team-id-invalid', 'teamId 必须为正整数', false, 400)
+        }
+        teamId = rawTeamId
+      }
+      return await marketReader().listRecentMiniApps({
+        ...(limit === undefined ? {} : { limit }),
+        ...(teamId === undefined ? {} : { teamId }),
+      }, requestSignal)
+    }
+    case 'miniapps.recent.touch': {
+      const extensionId = stringParam(params, 'extensionId').trim() || stringParam(params, 'extension_id').trim()
+      const source = stringParam(params, 'source').trim()
+      const shareRef = stringParam(params, 'shareRef').trim() || stringParam(params, 'share_ref').trim()
+      return await marketReader().touchRecentMiniApp({
+        extensionId,
+        ...(source === '' ? {} : { source }),
+        ...(shareRef === '' ? {} : { shareRef }),
+      }, requestSignal)
+    }
+    case 'miniapps.recent.remove': {
+      const extensionId = stringParam(params, 'extensionId').trim() || stringParam(params, 'extension_id').trim()
+      return await marketReader().removeRecentMiniApp(extensionId, requestSignal)
+    }
+    case 'miniapps.team.list': {
+      const rawTeamId = params.teamId ?? params.team_id
+      const teamId = typeof rawTeamId === 'number' && Number.isFinite(rawTeamId) ? Math.trunc(rawTeamId) : 0
+      const includePublic = params.includePublic === true || params.include_public === true
+      const limit = params.limit === undefined ? undefined : numberParam(params, 'limit', 20)
+      const cursor = stringParam(params, 'cursor').trim()
+      return await marketReader().listTeamMiniApps({
+        teamId,
+        ...(includePublic ? { includePublic: true } : {}),
+        ...(limit === undefined ? {} : { limit }),
+        ...(cursor === '' ? {} : { cursor }),
+      }, requestSignal)
+    }
+    case 'miniapps.team.publish': {
+      const extensionId = stringParam(params, 'extensionId').trim() || stringParam(params, 'extension_id').trim()
+      const rawTeamId = params.teamId ?? params.team_id
+      const teamId = typeof rawTeamId === 'number' && Number.isFinite(rawTeamId) ? Math.trunc(rawTeamId) : 0
+      const version = stringParam(params, 'version').trim()
+      const name = stringParam(params, 'name').trim()
+      const description = stringParam(params, 'description').trim()
+      const ageRating = stringParam(params, 'ageRating').trim() || stringParam(params, 'age_rating').trim()
+      return await marketReader().publishTeamMiniApp({
+        extensionId,
+        teamId,
+        ...(version === '' ? {} : { version }),
+        ...(name === '' ? {} : { name }),
+        ...(description === '' ? {} : { description }),
+        ...(ageRating === '' ? {} : { ageRating }),
+      }, requestSignal)
     }
     case 'extensions.metadata.update': return await marketReader().updateMetadata({
       extensionId: stringParam(params, 'extensionId'),

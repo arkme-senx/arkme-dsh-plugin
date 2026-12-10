@@ -6,7 +6,7 @@ export const ARKME_EXTENSION_ICON_MAX_BYTES = 2 * 1024 * 1024
 export const ARKME_EXTENSION_PREVIEW_MAX_BYTES = 5 * 1024 * 1024
 export const ARKME_EXTENSION_PREVIEW_MAX_ITEMS = 20
 
-export type ArkmeExtensionVisibility = 'private' | 'unlisted' | 'public'
+export type ArkmeExtensionVisibility = 'private' | 'unlisted' | 'team' | 'public' | 'system'
 export type ArkmeExtensionEditableVisibility = 'private' | 'public'
 export type ArkmeExtensionChannel = 'stable' | 'beta'
 export type ArkmeNativeCapability =
@@ -49,6 +49,95 @@ export interface MiniAppCapabilityUpgradeOverview {
 export interface MiniAppPendingCapabilityUpgradeSummary {
   pending_app_count: number
   capabilities?: MiniAppCapabilityUpgradeOverview[]
+}
+
+export interface MiniAppSharedAuthorView {
+  author_type: 'person' | 'team' | string
+  display_name: string
+  avatar_ref?: string
+  user_id?: number
+  team_id?: number
+}
+
+export interface MiniAppTeamItem {
+  extension_id: string
+  name: string
+  description: string
+  icon_ref?: string
+  visibility: ArkmeExtensionVisibility
+  status: string
+  publisher_type: 'person' | 'team' | string
+  publisher_team_id: number
+  publisher_team_name?: string
+  latest_version: string
+  latest_draft_version?: string
+  display_layout?: 'compact' | 'responsive' | string
+  created_at: number
+  updated_at: number
+  installers_count: number
+  can_manage_team: boolean
+  can_update_team: boolean
+  platform_capabilities?: MiniAppPlatformCapability[]
+  pending_capability_upgrades?: string[]
+}
+
+export interface MiniAppTeamListResult {
+  team_id: number
+  author?: MiniAppSharedAuthorView
+  author_status?: string
+  can_manage_team: boolean
+  can_update_team: boolean
+  total: number
+  items: MiniAppTeamItem[]
+  has_more: boolean
+  next_cursor?: string
+}
+
+export interface MiniAppTeamPublishResult {
+  extension_id: string
+  version: string
+  visibility: ArkmeExtensionVisibility
+  age_rating?: string
+  publisher_type: 'person' | 'team' | string
+  team_id: number
+  latest_stable_version: string
+  latest_draft_version?: string
+  published: boolean
+  updated_at: number
+}
+
+export interface MiniAppRecentItem {
+  extension_id: string
+  name: string
+  description: string
+  icon_ref?: string
+  visibility: ArkmeExtensionVisibility
+  trust_tier?: string
+  system_slug?: string
+  publisher_type: 'person' | 'team' | string
+  publisher_team_id?: number
+  publisher_team_name?: string
+  author?: MiniAppSharedAuthorView
+  latest_version: string
+  display_layout?: 'compact' | 'responsive' | string
+  last_opened_at: number
+  open_count: number
+  last_source?: string
+  share?: ArkmeExtensionShare
+}
+
+export interface MiniAppRecentListResult {
+  items: MiniAppRecentItem[]
+}
+
+export interface MiniAppRecentTouchResult {
+  extension_id: string
+  last_opened_at: number
+  recorded: boolean
+}
+
+export interface MiniAppRecentRemoveResult {
+  removed: boolean
 }
 
 const KNOWN_MINIAPP_CAPABILITY_TITLES: Readonly<Record<string, string>> = {

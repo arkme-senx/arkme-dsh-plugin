@@ -119,6 +119,17 @@ export interface DesktopMiniAppPullResult {
   }
 }
 
+export type DesktopMiniAppSessionEvictionReason = 'lru' | 'account_switch' | 'closed' | 'shutdown'
+
+export interface DesktopMiniAppSessionEvictedEvent {
+  sessionId: string
+  extensionId: string
+  name: string
+  userId?: number
+  reason: DesktopMiniAppSessionEvictionReason
+  evictedAt: number
+}
+
 export interface DesktopMiniAppSessionSummary {
   sessionId: string
   sourceKind: 'local' | 'cloud'
@@ -418,6 +429,10 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   activityLedger?: DesktopMiniAppActivityReporter
   /** Bounded wait for flushing pending activity ledger events during `close()` (default 1500ms). */
   shutdownFlushTimeoutMs?: number
+  /** Maximum concurrent in-memory desktop MiniApp preview sessions before LRU eviction (default 24, range 1..64). */
+  maxSessions?: number
+  /** Optional lifecycle notification fired whenever a session is evicted (LRU, account switch, close, or shutdown). */
+  onSessionEvicted?: (event: DesktopMiniAppSessionEvictedEvent) => void
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -824,6 +839,7 @@ export function buildDesktopBridgeScript(
   var hostSizeMode = DISPLAY_LAYOUT === 'responsive' ? 'wide' : 'compact';
   var layoutGen = 0;
   var lastLayoutKey = '';
+  var lastNonZeroLayout = null;
   var layoutSyncFrame = 0;
   var layoutSyncTimer = 0;
   var layoutObserver = null;
@@ -877,7 +893,10 @@ export function buildDesktopBridgeScript(
   }
 
   function readDeviceInfo() {
-    var layout = readLayoutSnapshot();
+    var rawLayout = readLayoutSnapshot();
+    var layout = (rawLayout.viewport_width <= 0 || rawLayout.viewport_height <= 0) && lastNonZeroLayout
+      ? lastNonZeroLayout
+      : rawLayout;
     var nav = typeof navigator !== 'undefined' && navigator ? navigator : null;
     var reduced = false;
     try { reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (_) {}
@@ -918,6 +937,10 @@ export function buildDesktopBridgeScript(
 
   function syncLayoutSnapshot(emitEvent) {
     var snap = readLayoutSnapshot();
+    if (snap.viewport_width <= 0 || snap.viewport_height <= 0) {
+      return lastNonZeroLayout || snap;
+    }
+    lastNonZeroLayout = snap;
     applyLayoutToDocument(snap);
     var key = snap.viewport_width + 'x' + snap.viewport_height + '|' + snap.size_class + '|' + snap.size_mode + '|' + snap.orientation;
     if (key === lastLayoutKey) return snap;
@@ -1750,8 +1773,23 @@ export function buildDesktopBridgeScript(
   // Initialize single-source-of-truth viewport/layout adapter after window.mp is installed.
   syncLayoutSnapshot(false);
   var onResize = function () { scheduleLayoutSync(true); };
+  var onHostShortcutKeydown = function (ev) {
+    try {
+      if (!ev || ev.defaultPrevented || ev.isComposing || ev.repeat) return;
+      if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || ev.shiftKey) return;
+      var k = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+      if (k !== 'k') return;
+      ev.preventDefault();
+      notifyParent({
+        __arkme_miniapp_host_shortcut__: true,
+        sessionId: SESSION_ID,
+        shortcut: 'command_palette'
+      });
+    } catch (_) {}
+  };
   if (typeof window.addEventListener === 'function') {
     window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onHostShortcutKeydown, true);
   }
   if (typeof ResizeObserver === 'function' && typeof document !== 'undefined' && document && document.documentElement) {
     try {
@@ -1767,6 +1805,7 @@ export function buildDesktopBridgeScript(
   function cleanupLayoutAdapter() {
     if (typeof window.removeEventListener === 'function') {
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onHostShortcutKeydown, true);
     }
     if (layoutSyncFrame && typeof window.cancelAnimationFrame === 'function') {
       window.cancelAnimationFrame(layoutSyncFrame);
@@ -1959,12 +1998,15 @@ interface PersistedDesktopGrantRecord {
 
 export class ArkmeDesktopMiniAppRuntime {
   private readonly sessions = new Map<string, DesktopMiniAppSessionInternal>()
+  private readonly evictedSessions = new Map<string, DesktopMiniAppSessionEvictedEvent>()
+  private readonly activeWaiters = new Map<string, Set<AbortController>>()
   private readonly pendingConfirmations = new Map<string, PendingConfirmation>()
   private readonly persistedGrants = new Map<string, PersistedDesktopGrantRecord>()
   private readonly grantRevisions = new Map<string, number>()
   private readonly grantMutationQueue = new Map<string, Promise<void>>()
   private persistedGrantsLoaded = false
   private latestSessionId: string | undefined
+  private readonly maxSessions: number
   private readonly cacheDir: string
   private readonly persistGrantsToDisk: boolean
   private readonly fetchImpl: typeof fetch
@@ -1975,6 +2017,9 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly extraFrameAncestors = new Set<string>()
 
   constructor(private readonly options: ArkmeDesktopMiniAppRuntimeOptions) {
+    this.maxSessions = typeof options.maxSessions === 'number' && Number.isFinite(options.maxSessions) && options.maxSessions >= 1
+      ? Math.min(64, Math.max(1, Math.trunc(options.maxSessions)))
+      : 24
     this.persistGrantsToDisk = typeof options.cacheDirectory === 'string' && options.cacheDirectory.trim() !== ''
     this.cacheDir = options.cacheDirectory ?? path.join(os.tmpdir(), 'arkme-miniapp-desktop-preview')
     this.fetchImpl = options.fetchImpl ?? fetch
@@ -1984,6 +2029,132 @@ export class ArkmeDesktopMiniAppRuntime {
   hasSession(sessionId: string): boolean {
     const trimmed = sessionId.trim()
     return trimmed !== '' && this.sessions.has(trimmed)
+  }
+
+  getSessionEviction(sessionId: string): DesktopMiniAppSessionEvictedEvent | undefined {
+    const trimmed = sessionId.trim()
+    return trimmed === '' ? undefined : this.evictedSessions.get(trimmed)
+  }
+
+  async resolveCurrentUserId(): Promise<number | undefined> {
+    return await this.resolveActiveUserId()
+  }
+
+  private async resolveActiveUserId(): Promise<number | undefined> {
+    try {
+      const raw = await this.options.currentUserId()
+      return typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 ? raw : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private matchesSessionOwner(
+    session: DesktopMiniAppSessionInternal,
+    activeUserId: number | undefined,
+  ): boolean {
+    if (session.userId !== undefined) {
+      return activeUserId === session.userId
+    }
+    return activeUserId === undefined
+  }
+
+  private touchSession(sessionId: string): DesktopMiniAppSessionInternal | undefined {
+    const session = this.sessions.get(sessionId)
+    if (!session) return undefined
+    this.sessions.delete(sessionId)
+    this.sessions.set(sessionId, session)
+    return session
+  }
+
+  private recordEviction(event: DesktopMiniAppSessionEvictedEvent): void {
+    this.evictedSessions.delete(event.sessionId)
+    this.evictedSessions.set(event.sessionId, event)
+    while (this.evictedSessions.size > 64) {
+      const oldest = this.evictedSessions.keys().next().value
+      if (oldest === undefined) break
+      this.evictedSessions.delete(oldest)
+    }
+  }
+
+  private evictSession(sessionId: string, reason: DesktopMiniAppSessionEvictionReason): boolean {
+    const session = this.sessions.get(sessionId)
+    if (!session) return false
+    const event: DesktopMiniAppSessionEvictedEvent = {
+      sessionId: session.sessionId,
+      extensionId: session.extensionId,
+      name: session.name,
+      ...(session.userId !== undefined ? { userId: session.userId } : {}),
+      reason,
+      evictedAt: Date.now(),
+    }
+    this.recordEviction(event)
+    this.finalizeOpenActivities(session)
+    for (const visitId of [...session.activeVisits.keys()]) {
+      this.closeSession({ sessionId: session.sessionId, visitId })
+    }
+    session.pendingEarlyCloses.clear()
+    session.localKV.clear()
+    session.localOnlyKV.clear()
+    session.localCollections.clear()
+    session.localNotifications.length = 0
+    session.localNotificationRules.clear()
+    for (const [token, pending] of [...this.pendingConfirmations.entries()]) {
+      if (pending.sessionId === sessionId) {
+        this.pendingConfirmations.delete(token)
+      }
+    }
+    this.sessions.delete(sessionId)
+    if (this.latestSessionId === sessionId) {
+      let newest: string | undefined
+      for (const remainingId of this.sessions.keys()) {
+        newest = remainingId
+      }
+      this.latestSessionId = newest
+    }
+    const waiters = this.activeWaiters.get(sessionId)
+    if (waiters) {
+      this.activeWaiters.delete(sessionId)
+      for (const ctrl of waiters) {
+        try { ctrl.abort(new Error(`miniapp_session_evicted:${reason}`)) } catch { /* ignore */ }
+      }
+    }
+    try {
+      this.options.onSessionEvicted?.(event)
+    } catch {
+      // Listener errors must never destabilize runtime cleanup.
+    }
+    return true
+  }
+
+  /**
+   * Evicts all sessions that do not belong to `activeUserId` (or all sessions when logged out).
+   * Safe to invoke synchronously from `accountScope.subscribe(...)` or `auth.logout`.
+   */
+  closeSessionsForAccountSwitch(activeUserId: number | undefined): number {
+    const normalizedActive = typeof activeUserId === 'number' && Number.isSafeInteger(activeUserId) && activeUserId > 0
+      ? activeUserId
+      : undefined
+    let closed = 0
+    for (const [sessionId, session] of [...this.sessions.entries()]) {
+      const mismatch = normalizedActive === undefined
+        ? true
+        : session.userId !== normalizedActive
+      if (mismatch && this.evictSession(sessionId, 'account_switch')) {
+        closed += 1
+      }
+    }
+    return closed
+  }
+
+  closeAllSessions(reason: DesktopMiniAppSessionEvictionReason = 'closed'): number {
+    let closed = 0
+    for (const sessionId of [...this.sessions.keys()]) {
+      if (this.evictSession(sessionId, reason)) {
+        closed += 1
+      }
+    }
+    return closed
   }
 
   private grantsStorePath(): string {
@@ -2203,13 +2374,7 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   async close(): Promise<void> {
-    for (const session of this.sessions.values()) {
-      this.finalizeOpenActivities(session)
-      for (const visitId of [...session.activeVisits.keys()]) {
-        this.closeSession({ sessionId: session.sessionId, visitId })
-      }
-      session.pendingEarlyCloses.clear()
-    }
+    this.closeAllSessions('shutdown')
     const hasActionFlush = typeof this.options.activityLedger?.flushActivityActions === 'function'
     const hasEventFlush = typeof this.options.activityLedger?.flush === 'function'
     if (hasActionFlush || hasEventFlush) {
@@ -2252,11 +2417,15 @@ export class ArkmeDesktopMiniAppRuntime {
    * Preview preparation (`registerSession`) never emits `miniapp.open` on its own; each
    * real modal mount is keyed by its own `visitId` so delayed closes never clobber a newer mount.
    */
-  openUsageSession(input: { sessionId: string; visitId?: string; launchSource?: string }): { opened: boolean; visitId?: string } {
+  openUsageSession(input: { sessionId: string; visitId?: string; launchSource?: string; expectedUserId?: number | null }): { opened: boolean; visitId?: string } {
     const session = this.sessions.get(input.sessionId)
     if (!session) {
       return { opened: false }
     }
+    if ('expectedUserId' in input && !this.matchesSessionOwner(session, input.expectedUserId ?? undefined)) {
+      return { opened: false }
+    }
+    this.touchSession(session.sessionId)
     const rawVisitId = input.visitId?.trim() ?? ''
     const visitId = (rawVisitId !== '' ? rawVisitId : `${session.sessionId}:v:${randomBytes(6).toString('hex')}`).slice(0, 128)
     if (session.activeVisits.has(visitId) || session.closedVisitIds.has(visitId)) {
@@ -2321,9 +2490,12 @@ export class ArkmeDesktopMiniAppRuntime {
     return { opened: true, visitId }
   }
 
-  closeSession(input: { sessionId: string; visitId?: string; durationMs?: number }): { closed: boolean; durationMs?: number; visitId?: string } {
+  closeSession(input: { sessionId: string; visitId?: string; durationMs?: number; expectedUserId?: number | null }): { closed: boolean; durationMs?: number; visitId?: string } {
     const session = this.sessions.get(input.sessionId)
     if (!session) {
+      return { closed: false }
+    }
+    if ('expectedUserId' in input && !this.matchesSessionOwner(session, input.expectedUserId ?? undefined)) {
       return { closed: false }
     }
     const explicitDurationMs = typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) && input.durationMs >= 0
@@ -2430,10 +2602,14 @@ export class ArkmeDesktopMiniAppRuntime {
     }
   }
 
-  getLatestSession(): DesktopMiniAppSessionSummary | undefined {
+  getLatestSession(options?: { expectedUserId?: number | null }): DesktopMiniAppSessionSummary | undefined {
     if (!this.latestSessionId) return undefined
     const session = this.sessions.get(this.latestSessionId)
-    return session ? this.toSummary(session) : undefined
+    if (!session) return undefined
+    if (options && 'expectedUserId' in options && !this.matchesSessionOwner(session, options.expectedUserId ?? undefined)) {
+      return undefined
+    }
+    return this.toSummary(session)
   }
 
   async openLocal(input: {
@@ -2456,7 +2632,10 @@ export class ArkmeDesktopMiniAppRuntime {
     }
 
     const port = await this.ensureIsolatedServer()
-    const userId = (await this.options.currentUserId()) ?? 0
+    const userId = (await this.resolveActiveUserId()) ?? 0
+    if (userId > 0) {
+      this.closeSessionsForAccountSwitch(userId)
+    }
     const extensionId = input.extensionId?.trim() ?? ''
     const version = input.version?.trim() || (typeof manifest.version === 'string' ? manifest.version : '0.1.0')
     const webSha256 = sha256Hex(readFileSync(entryFullPath))
@@ -2573,6 +2752,7 @@ export class ArkmeDesktopMiniAppRuntime {
       '/api/v1/extensions/resolve-install',
       {
         extension_id: extensionId,
+        skip_recent: true,
         ...(input.version?.trim() ? { version: input.version.trim() } : {}),
       },
       input.signal,
@@ -2681,12 +2861,16 @@ export class ArkmeDesktopMiniAppRuntime {
     shareRef?: string
     launchSource?: string
     launchParams?: Record<string, unknown>
+    skipRecent?: boolean
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
     const extensionId = input.extensionId.trim()
     if (!MINIAPP_ID_RE.test(extensionId)) {
       throw new Error(`无效的小程序 ID：${extensionId}`)
     }
+    const sanitizedLaunchParams = sanitizeLaunchParams(input.launchParams)
+    const resolvedLaunchSource = input.launchSource?.trim()
+      || (sanitizedLaunchParams?.notification_uid ? 'notification' : input.shareRef?.trim() ? 'share' : 'desktop')
 
     interface ResolveInstallPayload {
       extension_id?: string
@@ -2710,6 +2894,8 @@ export class ArkmeDesktopMiniAppRuntime {
         extension_id: extensionId,
         ...(input.version?.trim() ? { version: input.version.trim() } : {}),
         ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
+        ...(input.skipRecent === true ? { skip_recent: true } : {}),
+        ...(resolvedLaunchSource ? { launch_source: resolvedLaunchSource } : {}),
       },
       input.signal,
     )
@@ -2764,12 +2950,15 @@ export class ArkmeDesktopMiniAppRuntime {
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<MiniAppManifestV0>
     const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
     const port = await this.ensureIsolatedServer()
-    const userId = (await this.options.currentUserId()) ?? 0
+    const userId = (await this.resolveActiveUserId()) ?? 0
+    if (userId > 0) {
+      this.closeSessionsForAccountSwitch(userId)
+    }
     const installationId = `dsh-preview-${userId}-${extensionId}`
     const webSha256 = resolved.artifact_sha256!.toLowerCase()
     const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
     const storageSchemaVersion = Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1)
-    const launchParams = sanitizeLaunchParams(input.launchParams)
+    const launchParams = sanitizedLaunchParams
 
     const normalizedPermissions = permissions.map((p) => {
       const scope = String(p.scope ?? '')
@@ -2803,8 +2992,7 @@ export class ArkmeDesktopMiniAppRuntime {
     )
 
     // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
-    const launchSource = input.launchSource?.trim()
-      || (launchParams?.notification_uid ? 'notification' : input.shareRef?.trim() ? 'share' : 'desktop')
+    const launchSource = resolvedLaunchSource
     const platformCapabilities = normalizePlatformCapabilities(resolved.platform_capabilities)
     const pendingCapabilityUpgrades = resolved.pending_capability_upgrades !== undefined
       ? (normalizePendingCapabilityUpgrades(resolved.pending_capability_upgrades) ?? [])
@@ -3007,11 +3195,26 @@ export class ArkmeDesktopMiniAppRuntime {
     if (!initialSession) {
       throw new Error('小程序体验会话不存在或已过期')
     }
+    const preLockUserId = await this.resolveActiveUserId()
+    if (this.sessions.get(input.sessionId) !== initialSession) {
+      throw new Error('小程序体验会话不存在或已过期')
+    }
+    if (!this.matchesSessionOwner(initialSession, preLockUserId)) {
+      throw new Error('当前登录账号与小程序体验会话不匹配，请重新打开')
+    }
     return await this.withInstallationGrantLock(initialSession.installationId, async () => {
       const session = this.sessions.get(input.sessionId)
       if (!session) {
         throw new Error('小程序体验会话不存在或已过期')
       }
+      const activeUserId = await this.resolveActiveUserId()
+      if (this.sessions.get(input.sessionId) !== session) {
+        throw new Error('小程序体验会话不存在或已过期')
+      }
+      if (!this.matchesSessionOwner(session, activeUserId)) {
+        throw new Error('当前登录账号与小程序体验会话不匹配，请重新打开')
+      }
+      this.touchSession(session.sessionId)
       const currentRevision = this.currentGrantRevision(session.installationId)
       const declaredByScope = new Map(session.permissions.map((p) => [p.scope, p]))
       const sanitized: DesktopMiniAppGrantInput[] = []
@@ -3194,8 +3397,12 @@ export class ArkmeDesktopMiniAppRuntime {
   declineNotificationPermission(input: {
     sessionId: string
     confirmationToken?: string
-  }): { granted: false; status: 'denied'; system_push_enabled: boolean } {
+    expectedUserId?: number | null
+  }): { granted: false; status: 'denied'; system_push_enabled: boolean; account_mismatch?: boolean } {
     const session = this.sessions.get(input.sessionId)
+    if (session && 'expectedUserId' in input && !this.matchesSessionOwner(session, input.expectedUserId ?? undefined)) {
+      return { granted: false, status: 'denied', system_push_enabled: true, account_mismatch: true }
+    }
     const token = input.confirmationToken?.trim()
     if (token) {
       const pending = this.pendingConfirmations.get(token)
@@ -3222,6 +3429,21 @@ export class ArkmeDesktopMiniAppRuntime {
   }): Promise<DesktopMiniAppBridgeCallResult> {
     const session = this.sessions.get(input.sessionId)
     if (!session) {
+      const evicted = this.evictedSessions.get(input.sessionId)
+      if (evicted) {
+        return {
+          reply: {
+            v: 1, type: 'response', id: String(input.envelope.id ?? ''), source: 'host', target: 'web',
+            method: String(input.envelope.method ?? ''),
+            result: {
+              ok: false,
+              data: null,
+              error: { code: 'session_evicted', message: '小程序后台会话已回收，请重新打开' },
+              meta: { evicted: true, reason: evicted.reason },
+            },
+          },
+        }
+      }
       return {
         reply: {
           v: 1, type: 'response', id: String(input.envelope.id ?? ''), source: 'host', target: 'web',
@@ -3230,6 +3452,40 @@ export class ArkmeDesktopMiniAppRuntime {
         },
       }
     }
+    const activeUserId = await this.resolveActiveUserId()
+    if (this.sessions.get(input.sessionId) !== session) {
+      const evicted = this.evictedSessions.get(input.sessionId)
+      return {
+        reply: {
+          v: 1, type: 'response', id: String(input.envelope.id ?? ''), source: 'host', target: 'web',
+          method: String(input.envelope.method ?? ''),
+          result: {
+            ok: false,
+            data: null,
+            error: {
+              code: evicted ? 'session_evicted' : 'upstream_unavailable',
+              message: evicted ? '小程序后台会话已回收，请重新打开' : '体验会话已过期',
+            },
+            meta: evicted ? { evicted: true, reason: evicted.reason } : {},
+          },
+        },
+      }
+    }
+    if (!this.matchesSessionOwner(session, activeUserId)) {
+      return {
+        reply: {
+          v: 1, type: 'response', id: String(input.envelope.id ?? ''), source: 'host', target: 'web',
+          method: String(input.envelope.method ?? ''),
+          result: {
+            ok: false,
+            data: null,
+            error: { code: 'account_mismatch', message: '当前登录账号已切换，该小程序会话已失效' },
+            meta: { account_mismatch: true },
+          },
+        },
+      }
+    }
+    this.touchSession(session.sessionId)
 
     const envelope = input.envelope
     const effectiveGrants = session.grantsConfirmed ? session.grantedPermissions : []
@@ -4129,9 +4385,10 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     this.sessions.set(sessionId, session)
     this.latestSessionId = sessionId
-    if (this.sessions.size > 24) {
+    while (this.sessions.size > this.maxSessions) {
       const oldestKey = this.sessions.keys().next().value
-      if (oldestKey) this.sessions.delete(oldestKey)
+      if (!oldestKey || oldestKey === sessionId) break
+      this.evictSession(oldestKey, 'lru')
     }
     return this.toSummary(session)
   }
@@ -4198,6 +4455,17 @@ export class ArkmeDesktopMiniAppRuntime {
     if (!session) {
       res.writeHead(404)
       res.end('Session expired')
+      return
+    }
+    const activeUserId = await this.resolveActiveUserId()
+    if (this.sessions.get(sessionId) !== session) {
+      res.writeHead(404)
+      res.end('Session expired')
+      return
+    }
+    if (!this.matchesSessionOwner(session, activeUserId)) {
+      res.writeHead(404)
+      res.end('Session not available')
       return
     }
 
@@ -4667,33 +4935,117 @@ export class ArkmeDesktopMiniAppRuntime {
     lastKnownSeq: number
     timeoutMs?: number
     signal?: AbortSignal
-  }): Promise<{ changed: boolean; latest_seq: number; collections?: string[]; full_resync_required?: boolean; active?: boolean }> {
+  }): Promise<{
+    changed: boolean
+    latest_seq: number
+    collections?: string[]
+    full_resync_required?: boolean
+    active?: boolean
+    evicted?: boolean
+    evictionReason?: DesktopMiniAppSessionEvictionReason
+  }> {
     const session = this.sessions.get(input.sessionId)
     const safeLastKnownSeq = Number.isFinite(input.lastKnownSeq) && input.lastKnownSeq > 0 ? Math.trunc(input.lastKnownSeq) : 0
-    if (!session || !MINIAPP_ID_RE.test(session.extensionId)) {
+    if (!session) {
+      const evicted = this.evictedSessions.get(input.sessionId)
+      if (evicted) {
+        return {
+          changed: false,
+          latest_seq: safeLastKnownSeq,
+          active: false,
+          evicted: true,
+          evictionReason: evicted.reason,
+        }
+      }
+      return { changed: false, latest_seq: safeLastKnownSeq, active: false }
+    }
+    const activeUserId = await this.resolveActiveUserId()
+    if (this.sessions.get(input.sessionId) !== session) {
+      const evicted = this.evictedSessions.get(input.sessionId)
+      return {
+        changed: false,
+        latest_seq: safeLastKnownSeq,
+        active: false,
+        ...(evicted ? { evicted: true, evictionReason: evicted.reason } : {}),
+      }
+    }
+    if (!this.matchesSessionOwner(session, activeUserId)) {
+      return {
+        changed: false,
+        latest_seq: safeLastKnownSeq,
+        active: false,
+        evicted: true,
+        evictionReason: 'account_switch',
+      }
+    }
+    if (!MINIAPP_ID_RE.test(session.extensionId)) {
       return { changed: false, latest_seq: safeLastKnownSeq, active: false }
     }
     if (!session.grantsConfirmed || !session.grantedPermissions.some((g) => g.scope === 'storage:private')) {
       return { changed: false, latest_seq: safeLastKnownSeq, active: false }
     }
+    this.touchSession(session.sessionId)
     const clampedTimeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
       ? Math.min(25_000, Math.max(1_000, Math.trunc(input.timeoutMs)))
       : undefined
-    const res = await this.options.extensionPost<{
-      changed: boolean
-      latest_seq: number
-      collections?: string[]
-      full_resync_required?: boolean
-    }>(
-      '/api/v1/miniapps/collection/events/wait',
-      {
-        installation_id: session.installationId,
-        extension_id: session.extensionId,
-        last_known_seq: safeLastKnownSeq,
-        ...(clampedTimeoutMs !== undefined ? { timeout_ms: clampedTimeoutMs } : {}),
-      },
-      input.signal,
-    )
-    return { ...res, active: true }
+
+    const evictionController = new AbortController()
+    let waiters = this.activeWaiters.get(session.sessionId)
+    if (!waiters) {
+      waiters = new Set()
+      this.activeWaiters.set(session.sessionId, waiters)
+    }
+    waiters.add(evictionController)
+    const combinedSignal = input.signal
+      ? AbortSignal.any([input.signal, evictionController.signal])
+      : evictionController.signal
+    try {
+      const res = await this.options.extensionPost<{
+        changed: boolean
+        latest_seq: number
+        collections?: string[]
+        full_resync_required?: boolean
+      }>(
+        '/api/v1/miniapps/collection/events/wait',
+        {
+          installation_id: session.installationId,
+          extension_id: session.extensionId,
+          last_known_seq: safeLastKnownSeq,
+          ...(clampedTimeoutMs !== undefined ? { timeout_ms: clampedTimeoutMs } : {}),
+        },
+        combinedSignal,
+      )
+      if (evictionController.signal.aborted || !this.sessions.has(session.sessionId)) {
+        const evicted = this.evictedSessions.get(session.sessionId)
+        return {
+          changed: false,
+          latest_seq: safeLastKnownSeq,
+          active: false,
+          evicted: true,
+          ...(evicted ? { evictionReason: evicted.reason } : {}),
+        }
+      }
+      return { ...res, active: true }
+    } catch (error) {
+      if (evictionController.signal.aborted) {
+        const evicted = this.evictedSessions.get(session.sessionId)
+        return {
+          changed: false,
+          latest_seq: safeLastKnownSeq,
+          active: false,
+          evicted: true,
+          evictionReason: evicted?.reason ?? 'closed',
+        }
+      }
+      throw error
+    } finally {
+      const currentSet = this.activeWaiters.get(session.sessionId)
+      if (currentSet) {
+        currentSet.delete(evictionController)
+        if (currentSet.size === 0) {
+          this.activeWaiters.delete(session.sessionId)
+        }
+      }
+    }
   }
 }

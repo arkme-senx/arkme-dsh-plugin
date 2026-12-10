@@ -23,6 +23,11 @@ import {
   type ArkmeExtensionSource,
   type ArkmeSharedExtensionDetail,
   type MiniAppPendingCapabilityUpgradeSummary,
+  type MiniAppRecentListResult,
+  type MiniAppRecentRemoveResult,
+  type MiniAppRecentTouchResult,
+  type MiniAppTeamListResult,
+  type MiniAppTeamPublishResult,
 } from './types.js'
 import type { ArkmeMyExtensionItem, ArkmeMyExtensionPage } from './owned-types.js'
 
@@ -244,6 +249,80 @@ export class ArkmeCloudMarketClient {
 
   async myList(signal?: AbortSignal): Promise<ArkmeExtensionCatalogPage> {
     return await this.client.myList({ limit: 50 }, signal)
+  }
+
+  async listRecentMiniApps(input: {
+    limit?: number
+    teamId?: number
+  } = {}, signal?: AbortSignal): Promise<MiniAppRecentListResult> {
+    if (input.teamId !== undefined && (!Number.isSafeInteger(input.teamId) || input.teamId <= 0)) {
+      throw new ArkmePluginError('miniapp-team-id-invalid', 'teamId 必须为正整数', false, 400)
+    }
+    const limit = input.limit === undefined ? undefined : Math.min(50, Math.max(1, Math.trunc(input.limit)))
+    return await this.client.listRecentMiniApps({
+      ...(limit === undefined ? {} : { limit }),
+      ...(input.teamId === undefined ? {} : { team_id: input.teamId }),
+    }, signal)
+  }
+
+  async touchRecentMiniApp(input: {
+    extensionId: string
+    source?: string
+    shareRef?: string
+  }, signal?: AbortSignal): Promise<MiniAppRecentTouchResult> {
+    const extensionId = requiredId(input.extensionId, 'extension_id')
+    const shareRef = input.shareRef?.trim() ? requiredShareRef(input.shareRef) : undefined
+    const source = input.source?.trim()
+    return await this.client.touchRecentMiniApp({
+      extension_id: extensionId,
+      ...(source ? { source } : {}),
+      ...(shareRef ? { share_ref: shareRef } : {}),
+    }, signal)
+  }
+
+  async removeRecentMiniApp(extensionId: string, signal?: AbortSignal): Promise<MiniAppRecentRemoveResult> {
+    return await this.client.removeRecentMiniApp(requiredId(extensionId, 'extension_id'), signal)
+  }
+
+  async listTeamMiniApps(input: {
+    teamId: number
+    includePublic?: boolean
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal): Promise<MiniAppTeamListResult> {
+    if (!Number.isSafeInteger(input.teamId) || input.teamId <= 0) {
+      throw new ArkmePluginError('miniapp-team-id-invalid', 'teamId 必须为正整数', false, 400)
+    }
+    const cursor = input.cursor?.trim() ?? ''
+    const limit = input.limit === undefined ? undefined : Math.min(100, Math.max(1, Math.trunc(input.limit)))
+    return await this.client.listTeamMiniApps({
+      team_id: input.teamId,
+      ...(input.includePublic === true ? { include_public: true } : {}),
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === '' ? {} : { cursor }),
+    }, signal)
+  }
+
+  async publishTeamMiniApp(input: {
+    extensionId: string
+    teamId: number
+    version?: string
+    name?: string
+    description?: string
+    ageRating?: string
+  }, signal?: AbortSignal): Promise<MiniAppTeamPublishResult> {
+    const extensionId = requiredId(input.extensionId, 'extension_id')
+    if (!Number.isSafeInteger(input.teamId) || input.teamId <= 0) {
+      throw new ArkmePluginError('miniapp-team-id-invalid', 'teamId 必须为正整数', false, 400)
+    }
+    return await this.client.publishTeamMiniApp({
+      extension_id: extensionId,
+      team_id: input.teamId,
+      ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+      ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+      ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+      ...(input.ageRating?.trim() ? { age_rating: input.ageRating.trim() } : {}),
+    }, signal)
   }
 
   async listOwnedCloud(signal?: AbortSignal): Promise<ArkmeMyExtensionPage> {

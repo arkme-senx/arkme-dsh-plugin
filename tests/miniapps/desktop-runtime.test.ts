@@ -466,8 +466,12 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
         last_known_seq: 4,
         timeout_ms: 25_000,
       }),
-      ac.signal,
+      expect.any(AbortSignal),
     )
+    const forwardedSignal = extensionPost.mock.calls.find(c => c[0] === '/api/v1/miniapps/collection/events/wait')?.[2] as AbortSignal | undefined
+    expect(forwardedSignal?.aborted).toBe(false)
+    ac.abort()
+    expect(forwardedSignal?.aborted).toBe(true)
   })
 
   it('replays buffered data.changed events across injected desktop bridge AND bundled template SDK (MiniAppRuntimeClient) on delayed onHostEvent subscription', async () => {
