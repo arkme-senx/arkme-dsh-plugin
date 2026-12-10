@@ -51,6 +51,7 @@ export interface TeamConversationPreview {
   text: string
   summary?: string
   status: string
+  retryable?: boolean
   hasMedia: boolean
   templateKind?: number
   eventKind?: string
