@@ -7731,6 +7731,7 @@ nextPublic = next
 
   async projectUnifiedMemberJoins(
     payloads: Record<string, unknown>[], source: ArkmeSourceRefPayload, session: ArkmeSessionCredentials, signal?: AbortSignal,
+    profileBudgetMillis = 400, onProfileTimeout?: () => void,
   ): Promise<(ArkmeTimelineMemberJoinEvent | undefined)[]> {
     signal?.throwIfAborted()
     // Only the current page is hydrated. ProfileService owns caching and 50-user batches.
@@ -7749,13 +7750,18 @@ nextPublic = next
     }
     const missingIds = [...new Set(rows.flatMap(row => [row.userId, row.inviter.userId]).filter(id => id > 0 && !names.has(id)))]
     if (missingIds.length) {
-      const budget = AbortSignal.timeout(400)
+      const budget = AbortSignal.timeout(profileBudgetMillis)
       const lookupSignal = signal ? AbortSignal.any([signal, budget]) : budget
-      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, lookupSignal).catch(() => new Map())
+      let lookupFailed = false
+      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, lookupSignal).catch(() => {
+        lookupFailed = true
+        return new Map()
+      })
       for (const [id, profile] of profiles) {
         const name = firstUsableChatMemberName([profile.displayName], id)
         if (name) names.set(id, name)
       }
+      if ((lookupFailed || budget.aborted) && !signal?.aborted && missingIds.some(id => !names.has(id))) onProfileTimeout?.()
     }
     signal?.throwIfAborted()
     const signingKey = await this.runtime.stateStore.uniqueCode()
