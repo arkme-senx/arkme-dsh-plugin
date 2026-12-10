@@ -32,6 +32,7 @@ import {
   type MiniAppPlatformCapability,
 } from '../extensions/types.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
+import { openMiniAppInWindowOrFallback } from './miniapp-window.js'
 import type {
   MusicWorkListPage,
   MusicWorkPublicSort,
@@ -1310,10 +1311,17 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     }
     setMiniAppOpeningId(extensionId)
     try {
-      const session = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', { extensionId })
-      setMiniAppPlayer({ session, ...(shareUrl ? { shareUrl } : {}) })
+      const result = await openMiniAppInWindowOrFallback({
+        extensionId,
+        ...(shareUrl === undefined ? {} : { shareUrl }),
+      })
+      if (result.mode === 'modal' && mountedRef.current) {
+        setMiniAppPlayer({ session: result.session, ...(shareUrl ? { shareUrl } : {}) })
+      }
     } catch (caught) {
-      setActionError(caught instanceof Error ? caught.message : tr('打开小程序失败，请重试'))
+      if (mountedRef.current) {
+        setActionError(caught instanceof Error ? caught.message : tr('打开小程序失败，请重试'))
+      }
     } finally {
       if (mountedRef.current) setMiniAppOpeningId(undefined)
     }
