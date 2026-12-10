@@ -9,8 +9,8 @@
 // Published official Team AI Ops MiniApp ID in TEST (uid=2, audit_status=approved).
 export const TEAM_AI_MINIAPP_TEST_EXTENSION_ID = 'mp-9b1a68c49db545678eabb51774b086a3'
 
-// TODO: fill with published official Team AI Ops MiniApp ID in PROD.
-export const TEAM_AI_MINIAPP_PROD_EXTENSION_ID = ''
+// Published official Team AI Ops MiniApp ID in PROD (team_id=2, visibility=public, audit_status=approved).
+export const TEAM_AI_MINIAPP_PROD_EXTENSION_ID = 'mp-f1e222aeeeed4138ad0c95f732c518c7'
 
 export const TEAM_AI_MINIAPP_EXTENSION_ID_RE = /^mp-[0-9a-f]{32}$/
 
