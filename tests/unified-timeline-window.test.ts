@@ -452,14 +452,58 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
       vi.fn().mockResolvedValue(remoteOlderPage),
       () => false,
       () => 'join-10',
-      events => resolveRestorableViewportForEvents(offscreenRoot, captured, events).ok,
+      (events, nextMode) => resolveRestorableViewportForEvents(offscreenRoot, captured, events, { nextMode }).ok,
     )).rejects.toThrow('阅读位置已变化，已保留当前窗口')
     await expect(recoverLocalOnlyOlderWindow(
       localOlderWindow,
       vi.fn().mockResolvedValue(remoteOlderPage),
       () => false,
       () => 'join-10',
-      events => resolveRestorableViewportForEvents(fakeRoot, captured, events).ok,
+      (events, nextMode) => resolveRestorableViewportForEvents(fakeRoot, captured, events, { nextMode }).ok,
     )).resolves.toEqual({ page: remoteOlderPage, rebuiltAround: true })
+
+    // Case 4: community-welcome disappears when transitioning to 'around' mode.
+    const welcomeCaptured = { scrollTop: 0, stickToBottom: false, anchorId: 'community-welcome:999', anchorOffset: 0 }
+    const welcomeOnlyRoot = {
+      getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
+      querySelectorAll: () => [
+        { dataset: { arkmeConversationRow: 'community-welcome:999' }, getBoundingClientRect: () => ({ top: 100, bottom: 480 }) },
+        { dataset: { arkmeConversationRow: 'message:m-2' }, getBoundingClientRect: () => ({ top: 520, bottom: 580 }) },
+      ] as never,
+    }
+    expect(resolveRestorableViewportForEvents(welcomeOnlyRoot, welcomeCaptured, nextEvents, { nextMode: 'latest' })).toEqual({
+      ok: true,
+      viewport: welcomeCaptured,
+    })
+    expect(resolveRestorableViewportForEvents(welcomeOnlyRoot, welcomeCaptured, nextEvents, { nextMode: 'around' })).toEqual({
+      ok: false,
+    })
+    const remoteAroundWithNewer = page({ ...window([messageEvent('1'), messageEvent('2'), messageEvent('3')]), newerHasMore: true })
+    await expect(recoverLocalOnlyOlderWindow(
+      localOlderWindow,
+      vi.fn().mockResolvedValue(remoteAroundWithNewer),
+      () => false,
+      () => 'community-welcome:999',
+      (events, nextMode) => resolveRestorableViewportForEvents(welcomeOnlyRoot, welcomeCaptured, events, { nextMode }).ok,
+    )).rejects.toThrow('阅读位置已变化，已保留当前窗口')
+
+    const welcomeWithVisibleMsgRoot = {
+      getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
+      querySelectorAll: () => [
+        { dataset: { arkmeConversationRow: 'community-welcome:999' }, getBoundingClientRect: () => ({ top: 100, bottom: 180 }) },
+        { dataset: { arkmeConversationRow: 'message:m-2' }, getBoundingClientRect: () => ({ top: 192, bottom: 252 }) },
+      ] as never,
+    }
+    const welcomeFallback = resolveRestorableViewportForEvents(welcomeWithVisibleMsgRoot, welcomeCaptured, nextEvents, { nextMode: 'around' })
+    expect(welcomeFallback).toEqual({
+      ok: true,
+      viewport: {
+        scrollTop: 0,
+        stickToBottom: false,
+        anchorId: 'message:m-2',
+        anchorOffset: 92,
+      },
+    })
+    expect(welcomeFallback.ok && arkmeConversationRestoredScrollTop(welcomeFallback.viewport, { currentScrollTop: 0, scrollHeight: 1600, anchorOffset: 492 })).toBe(400)
   })
 })

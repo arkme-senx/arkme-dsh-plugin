@@ -4068,10 +4068,11 @@ export function ArkmeSurface({
               const reading = conversationCacheRef.current.getViewport(sourceKey)
               return reading?.stickToBottom === false ? reading.anchorId : undefined
             },
-            events => resolveRestorableViewportForEvents(
+            (events, nextMode) => resolveRestorableViewportForEvents(
               bodyRef.current,
               bodyRef.current !== null ? arkmeConversationViewport(bodyRef.current, 'history') : conversationCacheRef.current.getViewport(sourceKey),
               events,
+              { nextMode },
             ).ok)
       } catch (caught) {
         if (caught instanceof ArkmeClientError && caught.body.code === 'chat-timeline-cache-miss'
@@ -4086,10 +4087,11 @@ export function ArkmeSurface({
             () => bodyRef.current !== null
               ? arkmeConversationViewport(bodyRef.current, 'history').anchorId
               : conversationCacheRef.current.getViewport(sourceKey)?.anchorId,
-            events => resolveRestorableViewportForEvents(
+            (events, nextMode) => resolveRestorableViewportForEvents(
               bodyRef.current,
               bodyRef.current !== null ? arkmeConversationViewport(bodyRef.current, 'history') : conversationCacheRef.current.getViewport(sourceKey),
               events,
+              { nextMode },
             ).ok,
           )
           page = recovered.page
@@ -4271,10 +4273,12 @@ export function ArkmeSurface({
             : body === null ? conversationCacheRef.current.getViewport(sourceKey)
               : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined))
         : undefined
-      const localWindowReplacement = (rebuilt && direction === 'older')
-        || (cached?.unified?.windowTokens.length === 0 && (direction === 'refresh' || direction === 'initial') && !keepingLocalTail)
+      const localWindowReplacement = !keepingLocalTail && (
+        (rebuilt && direction === 'older')
+        || (cached?.unified?.windowTokens.length === 0 && (direction === 'refresh' || direction === 'initial' || intent === 'newer-refresh'))
+      )
       if (localWindowReplacement && shouldRestoreViewport && intent !== 'return-to-latest') {
-        const resolved = resolveRestorableViewportForEvents(body, restoreViewport, unified.events)
+        const resolved = resolveRestorableViewportForEvents(body, restoreViewport, unified.events, { nextMode: mode })
         if (!resolved.ok) throw new Error('阅读位置已变化，已保留当前窗口')
         restoreViewport = resolved.viewport
       }

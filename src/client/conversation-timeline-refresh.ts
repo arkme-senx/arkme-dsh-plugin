@@ -116,7 +116,7 @@ export async function readConversationTimelineWindow(
   signal: AbortSignal,
   followsLatest?: () => boolean,
   readingAnchor?: () => string | undefined,
-  canRestoreViewport?: (events: readonly import('../unified-chat-timeline.js').ArkmeUnifiedTimelineEvent[]) => boolean,
+  canRestoreViewport?: (events: readonly import('../unified-chat-timeline.js').ArkmeUnifiedTimelineEvent[], nextMode: 'latest' | 'around') => boolean,
 ): Promise<ArkmeTimelinePage> {
   // Following the live tail needs one bounded authoritative page. Re-reading
   // every previously visited page makes latency and response bytes grow forever.
