@@ -928,6 +928,7 @@ export class ArkmeSdk {
     if (!turn) throw new Error('待确认 Arko 消息不存在或账号已切换')
     return this.arkoAsk(turn.text,{sessionId:turn.sessionId,clientTurnUid:turn.clientTurnUid,expectedUserId:turn.userId,
       ...(turn.images ? {imageFileRefs:turn.images.map(file=>file.fileRef)} : {}),
+      ...(turn.inputFile ? {inputFileRef:turn.inputFile.fileRef} : {}),
       ...(turn.modelRouteKey ? {modelRouteKey:turn.modelRouteKey} : {}),
       ...(turn.replyToRunUid ? {replyToRunUid:turn.replyToRunUid,replyToAssistantMsgId:turn.replyToAssistantMsgId!} : {})},signal)
   }

@@ -25,6 +25,11 @@ import {
 } from 'react'
 import { CaretDownIcon } from '@phosphor-icons/react/dist/csr/CaretDown'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
+import {
+  DesktopScreenshotConfirmCard,
+  parseDesktopScreenshotActionFromRaw,
+  type DesktopPendingScreenshotAction,
+} from './ArkmeFloatingArkoCompanion.js'
 import { ArkmeConversationBottomControl } from './ArkmeConversationBottomControl.js'
 import { useScrollBottomVisibility } from './use-scroll-bottom-visibility.js'
 import { arkmeConversationAnchorOffset, arkmeConversationViewport } from './conversation-viewport.js'
@@ -953,6 +958,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const messageSelectionScope = profileUserId === undefined ? 'anonymous' : `user:${String(profileUserId)}:session:${String(session?.sessionId ?? 0)}`
   const deletionScope = `${accountKey}:${messageSelectionScope}`
   const [deletionRequest, setDeletionRequest] = useState<{ scope: string; ids: readonly string[]; refs: string[] }>()
+  const [screenshotActions, setScreenshotActions] = useState<Record<string, DesktopPendingScreenshotAction>>({})
+  useEffect(() => { setScreenshotActions({}) }, [accountKey])
   const deletionCandidates = useMemo(() => new Set(visibleMessages.filter(message => message.role !== 'divider'
     // User history can retain its initial queued status after the assistant completes.
     && message.status !== 'sending' && (message.role !== 'assistant' || !isActiveRunStatus(message.runStatus))
@@ -1224,6 +1231,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       if (profileResult.status === 'fulfilled' && profileUserId !== undefined) {
         arkmeArkoProfileStore.setProfile(profileUserId, profileResult.value)
       }
+      setScreenshotActions(prev => {
+        const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
+        return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
+      })
       setActiveRun(current => current?.runUid === activeRun.runUid ? undefined : current)
       setSending(false)
     }
@@ -1237,12 +1248,25 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           }, controller.signal)
           if (controller.signal.aborted) return
           consecutiveFailures = 0
-          if (status.status === 'waiting_tool') {
+          const assistantId = status.surfaceAssistantMsgId || activeRun.assistantMsgId
+          const screenshotAction = parseDesktopScreenshotActionFromRaw(
+            status.clientAction as Record<string, unknown> | undefined,
+            {
+              sessionId: activeRun.sessionId,
+              assistantMsgId: assistantId,
+              runUid: activeRun.runUid,
+            },
+          )
+          if (screenshotAction) {
+            const key = `${String(activeRun.sessionId)}:${String(assistantId)}`
+            setScreenshotActions(prev => prev[key]?.actionUid === screenshotAction.actionUid ? prev : { ...prev, [key]: screenshotAction })
+            setNotice('')
+          } else if (status.status === 'waiting_tool') {
             if (status.clientAction && status.clientAction.kind === 'client.appearance.theme_preview.v1') {
               setNotice(tr('Arko 正在生成桌面外观主题预览…'))
               void handleArkoAppearanceClientAction({
                 sessionId: activeRun.sessionId,
-                assistantMsgId: status.surfaceAssistantMsgId || activeRun.assistantMsgId,
+                assistantMsgId: assistantId,
                 runUid: activeRun.runUid,
                 clientAction: status.clientAction,
               }).then(ok => {
@@ -1477,6 +1501,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         waitSeconds: 1,
         expectedUserId: turn.userId,
         ...(turn.images === undefined ? {} : { imageFileRefs: turn.images.map(file => file.fileRef) }),
+        ...(turn.inputFile === undefined ? {} : { inputFileRef: turn.inputFile.fileRef }),
         ...(turn.modelRouteKey === undefined ? {} : { modelRouteKey: turn.modelRouteKey }),
         ...(turn.replyToRunUid === undefined ? {} : { replyToRunUid: turn.replyToRunUid }),
         ...(turn.replyToAssistantMsgId === undefined ? {} : { replyToAssistantMsgId: turn.replyToAssistantMsgId }),
@@ -1524,6 +1549,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       })
       if (runActive && result.runUid !== undefined) {
         handedOffToPolling = true
+        const inlineShot = parseDesktopScreenshotActionFromRaw(
+          result.run?.clientAction as Record<string, unknown> | undefined,
+          {
+            sessionId: result.sessionId,
+            assistantMsgId: result.assistantMsgId,
+            runUid: result.runUid,
+          },
+        )
+        if (inlineShot) {
+          const key = `${String(result.sessionId)}:${String(result.assistantMsgId)}`
+          setScreenshotActions(prev => ({ ...prev, [key]: inlineShot }))
+        }
         setActiveRun({
           sessionId: result.sessionId,
           assistantMsgId: result.assistantMsgId,
@@ -1804,6 +1841,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         sessionId: activeRun.sessionId,
         assistantMsgId: activeRun.assistantMsgId,
         runUid: activeRun.runUid,
+      })
+      setScreenshotActions(prev => {
+        const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
+        return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
       })
       setNotice('已请求停止当前任务，正在确认最终状态')
     } catch (caught) {
@@ -2552,22 +2593,41 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                     ? `${String(item.sessionId)}:${String(item.messageId)}`
                     : undefined
                   const themePreview = previewKey ? appearanceSnap.previews[previewKey] : undefined
-                  if (!themePreview) return null
-                  return <ArkmeArkoThemePreviewCard
-                    preview={themePreview}
-                    onRetune={prompt => {
-                      if (composerDraftKey) arkmeComposerDraftStore.setRichText(composerDraftKey, prompt, [])
-                      setDestination('cloud')
-                      requestAnimationFrame(() => { textareaRef.current?.focus() })
-                    }}
-                    onOpenSettingsEditor={theme => {
-                      arkmeAppearanceThemeStore.stageCustomizeTheme(theme)
-                      arkmeUi.openDshSettings('arkme-appearance')
-                    }}
-                    onShare={(theme, cardLayout) => {
-                      setShareThemeTarget({ theme, ...(cardLayout ? { cardLayout } : {}) })
-                    }}
-                  />
+                  const pendingShot = previewKey ? screenshotActions[previewKey] : undefined
+                  if (!themePreview && !pendingShot) return null
+                  return <>
+                    {themePreview && <ArkmeArkoThemePreviewCard
+                      preview={themePreview}
+                      onRetune={prompt => {
+                        if (composerDraftKey) arkmeComposerDraftStore.setRichText(composerDraftKey, prompt, [])
+                        setDestination('cloud')
+                        requestAnimationFrame(() => { textareaRef.current?.focus() })
+                      }}
+                      onOpenSettingsEditor={theme => {
+                        arkmeAppearanceThemeStore.stageCustomizeTheme(theme)
+                        arkmeUi.openDshSettings('arkme-appearance')
+                      }}
+                      onShare={(theme, cardLayout) => {
+                        setShareThemeTarget({ theme, ...(cardLayout ? { cardLayout } : {}) })
+                      }}
+                    />}
+                    {pendingShot && previewKey && <div style={{ maxWidth: 440 }}>
+                      <DesktopScreenshotConfirmCard
+                        action={pendingShot}
+                        currentPageId="desktop:arko:main"
+                        currentPageTitle={displayName}
+                        expectedUserId={profileUserId}
+                        onResolved={() => {
+                          setScreenshotActions(prev => {
+                            if (!(previewKey in prev)) return prev
+                            const next = { ...prev }
+                            delete next[previewKey]
+                            return next
+                          })
+                        }}
+                      />
+                    </div>}
+                  </>
                 })()}
               </div>
             </div>
