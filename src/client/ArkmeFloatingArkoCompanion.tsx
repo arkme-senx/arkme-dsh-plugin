@@ -940,10 +940,10 @@ function DesktopScreenshotConfirmCard({
             <button
               type="button"
               disabled={capturing || submitting}
-              onClick={() => void (window.arkmeArkoFloat?.captureWindowPage ? runCapture() : runBrowserTabCapture())}
+              onClick={() => void ((typeof window !== 'undefined' && window.arkmeArkoFloat?.captureWindowPage) ? runCapture() : runBrowserTabCapture())}
               style={{ padding: '5px 10px', borderRadius: 8, border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.secondary, fontSize: 12, cursor: 'pointer' }}
             >
-              {window.arkmeArkoFloat?.captureWindowPage ? tr('重截') : tr('截取当前标签页')}
+              {(typeof window !== 'undefined' && window.arkmeArkoFloat?.captureWindowPage) ? tr('重截') : tr('截取当前标签页')}
             </button>
             <button
               type="button"
@@ -1040,23 +1040,28 @@ export function ArkmeFloatingArkoCompanion({
       const now = Date.now()
       if (!force && now - lastEligibilityCheckRef.current < 60_000) return
       lastEligibilityCheckRef.current = now
-      void callArkme<{ eligible?: boolean; killSwitch?: boolean }>('arko.companion.eligibility', {
-        domain: webMode ? 'web' : 'desktop',
-      })
-        .then(res => {
-          if (!alive) return
-          setEligible(res?.killSwitch !== true && res?.eligible !== false)
-        })
-        .catch(() => {
+      void (async () => {
+        try {
+          const res = await callArkme<{ eligible?: boolean; killSwitch?: boolean }>('arko.companion.eligibility', {
+            domain: webMode ? 'web' : 'desktop',
+          })
+          if (!alive || !res || typeof res !== 'object') return
+          setEligible(res.killSwitch !== true && res.eligible !== false)
+        } catch {
           // keep current eligibility on transient network blip
-        })
+        }
+      })()
     }
     runCheck(true)
     const onFocus = () => runCheck(false)
-    window.addEventListener('focus', onFocus)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onFocus)
+    }
     return () => {
       alive = false
-      window.removeEventListener('focus', onFocus)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onFocus)
+      }
     }
   }, [isAuthenticated, accountKey, webMode])
 
@@ -1064,9 +1069,14 @@ export function ArkmeFloatingArkoCompanion({
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.arkmeArkoFloat : undefined
     if (!bridge) return
-    void bridge.getShortcut?.().then(snap => {
-      if (snap?.accelerator) setShortcutLabel(snap.accelerator)
-    }).catch(() => undefined)
+    void (async () => {
+      try {
+        const snap = await bridge.getShortcut?.()
+        if (snap?.accelerator) setShortcutLabel(snap.accelerator)
+      } catch {
+        // ignore
+      }
+    })()
 
     const cleanups: Array<() => void> = []
     if (surface === 'quick-window' && bridge.onShortcutTrigger) {
@@ -1084,7 +1094,7 @@ export function ArkmeFloatingArkoCompanion({
   }, [surface])
 
   useEffect(() => {
-    if (surface !== 'quick-window') return
+    if (surface !== 'quick-window' || typeof window === 'undefined') return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         void window.arkmeArkoFloat?.hideQuickWindow?.()
@@ -1216,6 +1226,7 @@ export function ArkmeFloatingArkoCompanion({
             <button
               type="button"
               onClick={() => {
+                if (typeof window === 'undefined') return
                 if (window.arkmeArkoFloat?.hideQuickWindow) {
                   void window.arkmeArkoFloat.hideQuickWindow()
                 } else {
@@ -1233,7 +1244,7 @@ export function ArkmeFloatingArkoCompanion({
                 cursor: 'pointer',
               }}
             >
-              {window.arkmeArkoFloat?.hideQuickWindow ? tr('返回主窗口登录') : tr('前往即我登录')}
+              {(typeof window !== 'undefined' && window.arkmeArkoFloat?.hideQuickWindow) ? tr('返回主窗口登录') : tr('前往即我登录')}
             </button>
           </div>
         </div>
@@ -1278,11 +1289,13 @@ export function ArkmeFloatingArkoCompanion({
   const isMiniApp = surface === 'miniapp'
   const posMode: CSSProperties['position'] = isMiniApp ? 'absolute' : 'fixed'
 
+  const viewportWidth = typeof window !== 'undefined' ? (window.innerWidth || 1280) : 1280
+  const viewportHeight = typeof window !== 'undefined' ? (window.innerHeight || 800) : 800
   const orbStyle: CSSProperties = dragPos && !isMiniApp
     ? {
         position: 'fixed',
-        left: Math.max(12, Math.min(window.innerWidth - 58, dragPos.x - 22)),
-        top: Math.max(12, Math.min(window.innerHeight - 58, dragPos.y - 22)),
+        left: Math.max(12, Math.min(viewportWidth - 58, dragPos.x - 22)),
+        top: Math.max(12, Math.min(viewportHeight - 58, dragPos.y - 22)),
         zIndex: 180,
       }
     : {
