@@ -1,6 +1,7 @@
 import { recordingTimeZone } from '../../../recording-import-time.js'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { PreparedRecordingDirectory, RecordingDirectoryInput, RecordingDirectoryResult } from '../../../recording-directory-import.js'
+import { normalizeRecordingSourceTag } from '../../../recording-origin.js'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
 import { withArkmeConfirmationContext } from '../../shared/conversational-confirmation.js'
 import { taggedJSON, TEXT_OUTPUT } from '../../shared/output.js'
@@ -28,10 +29,12 @@ function directoryInput(value: unknown): RecordingDirectoryInput {
     return { relativePath: row.relative_path, startAtMillis: row.start_at_millis }
   })
   startTimes?.sort((left, right) => left.relativePath < right.relativePath ? -1 : left.relativePath > right.relativePath ? 1 : 0)
+  const sourceTag = normalizeRecordingSourceTag(args.source_tag)
   return {
     ...(args.source_time_zone === undefined ? {} : { sourceTimeZone: recordingTimeZone(String(args.source_time_zone)) }),
     ...(args.archive_time_zone === undefined ? {} : { archiveTimeZone: recordingTimeZone(String(args.archive_time_zone)) }),
     directoryPath: args.directory_path, recursive: args.recursive ?? true, ownership: args.ownership ?? 'self',
+    ...(sourceTag === undefined ? {} : { sourceTag }),
     ...(startTimes === undefined || startTimes.length === 0 ? {} : { startTimes }),
   }
 }
@@ -106,6 +109,7 @@ export const recordingImportFolderToolModule = defineArkmeCoreToolModule({
       archive_time_zone: { type: 'string', description: 'IANA timezone for daily archive/workflow; defaults to source_time_zone, or UTC for explicit instants.' },
       recursive: { type: 'boolean', description: 'Include subdirectories; defaults to true.' },
       ownership: { type: 'string', enum: ['self', 'other'], description: 'Recording ownership; defaults to self.' },
+      source_tag: { type: 'string', description: 'Optional short source note for imported recordings (max 40 chars).' },
       start_times: {
         type: 'array', description: 'Actual per-file recording starts when filename time is unknown or needs correction.',
         items: {

@@ -4,6 +4,12 @@ import type { ArkmeHostPolicy } from './host-policy.js'
 import type { ArkmeTeamAvatar } from './team-profile-contract.js'
 import type { RecordOwnerId } from './record-owner-id.js'
 export type { ArkmeLinkMetadata } from './link-metadata.js'
+export type {
+  ArkmeRecordingOriginKind,
+  ArkmeRecordingOriginProvenance,
+  ArkmeRecordingOriginSummary,
+  ArkmeRecordingUploadChannel,
+} from './recording-origin-shared.js'
 
 export type ArkmeEnvironment = 'test' | 'prod'
 
@@ -1823,6 +1829,7 @@ recordingAnalysisV1?: true
     recordingFileImport?: true
     recordingTranscriptPages?: true
     recordingTranscriptVersions?: true
+    recordingOriginTraceability?: true
     relatedRecordings?: true
     /** Optional additive capability so older Providers remain detectable by consumer plugins. */
     worldFeed?: true
@@ -3654,6 +3661,10 @@ export interface ArkmeRecordingWorkbenchItem {
   itemRef: string
   transcriptSource: ArkmeRecordingTranscriptSource
   sessionKey: string
+  /** Opaque account-bound recording device/source identifier. */
+  originKey?: string
+  /** Exact imported filename for manual-import rows (shown on hover). */
+  originFileName?: string
   startAtMillis: number
   endAtMillis: number
   speakerNumber: number
@@ -3979,6 +3990,8 @@ export interface ArkmeRecordingTranscriptPage extends ArkmeRecordingTranscriptSe
   viewRef: string
   /** Empty only when this snapshot has been read completely. */
   nextCursor: string
+  /** Full day recording origin catalog (preserved even when originKeys filters items). */
+  origins?: import('./recording-origin-shared.js').ArkmeRecordingOriginSummary[]
 }
 
 export interface ArkmeRecordingTranscriptPageOptions {
@@ -3986,6 +3999,8 @@ export interface ArkmeRecordingTranscriptPageOptions {
   window?: ArkmeRecordingWindow
   source?: ArkmeRecordingTranscriptSource
   cursor?: string
+  /** Optional opaque originKey filter tokens from a prior transcript page. */
+  originKeys?: readonly string[]
   signal?: AbortSignal | undefined
 }
 
@@ -4033,7 +4048,7 @@ export interface ArkmeRecordingSurfaceState {
 }
 
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
-  'itemId' | 'itemRef' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
+  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
     textPreview?: string
     textCount?: number
   }
@@ -4049,6 +4064,8 @@ export interface ArkmeRecordingCoverageInterval {
   endAtMillis: number
   sourceLabel: string
   status: 'saved' | 'processing' | 'local' | 'submitted' | 'recording'
+  originKey?: string
+  originDisplayName?: string
 }
 
 export interface ArkmeRecordingCoverage {
@@ -5532,6 +5549,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'recordings.generate'
   | 'recordings.import.preflight'
   | 'recordings.import.strategies.register'
+  | 'recordings.import.source-tags.register'
   | 'recordings.import.tasks.register'
   | 'recordings.import.tasks.cancel'
   | 'recordings.import.tasks.fail'

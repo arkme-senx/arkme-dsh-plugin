@@ -1,6 +1,8 @@
 import { recordingBatchOffset } from '../../recording-time.js'
 import { RecordingUtcOffsetChoice } from './RecordingUtcOffsetChoice.js'
 import { RecordingSnapshotDialog } from './RecordingSnapshotDialog.js'
+import { FileOriginChip } from './RecordingOriginBadge.js'
+import type { RecordingOriginVisual } from './recording-origin-presentation.js'
 import type { ArkmeRecordingWindow } from '../../types.js'
 import { useArkmeDisplayTimeZone, useArkmeEffectiveTimeZone } from '../display-time-zone.js'
 import { recordingDisplayName } from './recording-display-name.js'
@@ -16,9 +18,22 @@ import { ArkmeLocalDateTimeInput, parseArkmeLocalDateTime } from '../ArkmeLocalD
 import { arkmeTheme as theme } from '../arkme-theme.js'
 import { withArkmeReadDeadline } from '../read-deadline.js'
 import type { PublicRecordingImportCurrentSnapshot, PublicRecordingImportHistoryPage } from '../../recording-import-shared.js'
-import { recordingAudioDurationLabel } from './recording-audio-duration.js'
 import { recordingImportStartTimeError, recordingImportLocalInputValue } from './ArkmeRecordingImportDialog.js'
-import { recordingFileDisplayEnd, recordingFileExpectedBytes, mergeRecordingFiles, recordingFileDayBounds, recordingFileKey, recordingFileMatchesDay, recordingFileStatusLabel, recordingTaskStatusLabel, type RecordingFile } from './recording-day-files.js'
+import {
+  formatRecordingFileTimeRange,
+  recordingFileDisplayEnd,
+  recordingFileDurationLabel,
+  recordingFileExpectedBytes,
+  recordingFileIsSubdued,
+  recordingFileUsesTimeRangeTitle,
+  mergeRecordingFiles,
+  recordingFileDayBounds,
+  recordingFileKey,
+  recordingFileMatchesDay,
+  recordingFileStatusLabel,
+  recordingTaskStatusLabel,
+  type RecordingFile,
+} from './recording-day-files.js'
 
 export interface RecordingFilesCount {
   dateStamp: number
@@ -34,6 +49,9 @@ interface Props {
   dayWindow?: ArkmeRecordingWindow | undefined
   refreshRevision: number
   active: boolean
+  selectedOriginKeys?: readonly string[] | null
+  originVisualsByKey?: ReadonlyMap<string, RecordingOriginVisual>
+  onResetOriginFilter?(): void
   onChanged(): void
   onCountChange?(value: RecordingFilesCount): void
 }
@@ -59,8 +77,8 @@ const note: CSSProperties = { color: theme.secondary, fontSize: 12, lineHeight: 
 const PAGE_SIZE = 50
 const COMPLETED_SCAN_TTL = 60_000
 
-function instant(value: number | null, showDate = true, timeZone?: string) {
-  return value !== null && value > 0 ? new Date(value).toLocaleString(arkmeIntlLocale(), { ...(showDate ? { month: '2-digit', day: '2-digit' } as const : {}), hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }) : '—'
+function instant(value: number | null, showDate = true, timeZone?: string, includeSeconds = false) {
+  return value !== null && value > 0 ? new Date(value).toLocaleString(arkmeIntlLocale(), { ...(showDate ? { month: '2-digit', day: '2-digit' } as const : {}), hour: '2-digit', minute: '2-digit', ...(includeSeconds ? { second: '2-digit' } as const : {}), hourCycle: 'h23', timeZone }) : '—'
 }
 function size(value: number | null) { return value === null ? '—' : value === 0 ? '0 B' : recordingMegabytesLabel(value) }
 
@@ -69,7 +87,7 @@ export function ArkmeRecordingFiles(props: Props) {
   return props.accountKey ? <RecordingFiles key={props.accountKey} {...props} /> : <p style={note}>{tr('登录后查看音频文件')}</p>
 }
 
-function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, refreshRevision, onChanged, onCountChange }: Props) {
+function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, refreshRevision, selectedOriginKeys = null, originVisualsByKey, onResetOriginFilter, onChanged, onCountChange }: Props) {
   const timeZone = useArkmeDisplayTimeZone()
   const effectiveTimeZone = useArkmeEffectiveTimeZone()
   const [comparison, setComparison] = useState<{sessionRef: string; fileName: string}>()
@@ -249,6 +267,20 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
   const files = useMemo(() => mergeRecordingFiles(history, current)
     .filter(file => recordingFileMatchesDay(file, dateStamp, 'recorded', dayWindow))
     .sort((a, b) => a.startAtMillis - b.startAtMillis || recordingFileKey(a).localeCompare(recordingFileKey(b))), [history, current, dateStamp, dayWindow])
+  const selectedOriginSet = useMemo(() => (
+    selectedOriginKeys && selectedOriginKeys.length > 0 ? new Set(selectedOriginKeys) : null
+  ), [selectedOriginKeys])
+  const displayedFiles = useMemo(() => {
+    if (!selectedOriginSet) return files
+    return files.filter(file => {
+      const originKey = 'origin' in file ? file.origin?.originKey : undefined
+      // Exempt newly uploaded/processing files whose origin hasn't appeared in the day's legend yet.
+      return originKey === undefined
+        || (originVisualsByKey !== undefined && !originVisualsByKey.has(originKey))
+        || selectedOriginSet.has(originKey)
+    })
+  }, [files, selectedOriginSet, originVisualsByKey])
+  const hiddenByOriginCount = files.length - displayedFiles.length
   const openAction = (file: RecordingFile, kind: Action['kind']) => {
     setMenu(undefined)
     setStart(recordingImportLocalInputValue(new Date(file.startAtMillis), effectiveTimeZone))
@@ -330,19 +362,45 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     {notice && <p role="status" style={note}>{notice}</p>}
     {storage.error && <p role="alert" style={note}>{tr('读取录音存储失败，请重试')}<button type="button" style={{ ...button, marginLeft: 8 }} onClick={storage.retry}>{tr('重试读取存储')}</button></p>}
     {currentWarning && <p role="status" style={note}>{currentWarning}{currentReadFailed && <button type="button" style={{ ...button, marginLeft: 8 }} disabled={loading || currentLoading || busy} onClick={() => setRevision(value => value + 1)}>{tr('重试')}</button>}</p>}
+    {hiddenByOriginCount > 0 && <p role="status" style={{ ...note, margin: '4px 0 8px' }}>
+      {tr('已按设备来源筛选，隐藏了 {v0} 个文件', { v0: String(hiddenByOriginCount) })}
+      {onResetOriginFilter && <button type="button" onClick={onResetOriginFilter} style={{ border: 0, padding: 0, marginLeft: 8, background: 'transparent', color: theme.accent, cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>{tr('显示全部来源')}</button>}
+    </p>}
     <ul aria-label={tr('音频文件列表')} style={{ margin: 0, padding: 0, listStyle: 'none' }}>
-      {files.map(file => {
+      {displayedFiles.map(file => {
         const displayName = recordingDisplayName(file)
         const crossDay = file.startAtMillis < from || file.endAtMillis >= to
+        const displayEnd = recordingFileDisplayEnd(file)
+        const timeRange = formatRecordingFileTimeRange(
+          instant(file.startAtMillis, crossDay, timeZone),
+          instant(displayEnd, crossDay, timeZone),
+          crossDay ? undefined : instant(file.startAtMillis, false, timeZone, true),
+          crossDay ? undefined : instant(displayEnd, false, timeZone, true),
+        )
+        const useTimeTitle = recordingFileUsesTimeRangeTitle(file)
+        const primaryTitle = useTimeTitle ? timeRange : displayName
+        const subdued = recordingFileIsSubdued(file)
+        const durationLabel = recordingFileDurationLabel(file.durationMillis, 'delivery' in file ? file.delivery : undefined)
         const attention = ['partial', 'paused', 'cancelled', 'unavailable'].includes(file.status)
         const statusColor = file.status === 'failed' ? theme.danger : attention ? theme.warning : theme.accent
         const statusBackground = file.status === 'failed' ? theme.dangerSoft : attention ? theme.warningSoft : theme.accentSoft
-        return <li key={recordingFileKey(file)} data-recording-file-key={recordingFileKey(file)} style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, padding: '8px 0', borderBottom: `1px solid ${theme.borderSoft}` }}>
+        const fileOrigin = 'origin' in file ? file.origin : undefined
+        const fileOriginVisual = fileOrigin ? originVisualsByKey?.get(fileOrigin.originKey) : undefined
+        const hideRedundantOriginChip = selectedOriginSet !== null
+          && selectedOriginSet.size === 1
+          && fileOrigin !== undefined
+          && selectedOriginSet.has(fileOrigin.originKey)
+        const localSourceTag = !fileOrigin && 'importRef' in file ? file.sourceTag?.trim() || undefined : undefined
+        return <li key={recordingFileKey(file)} data-recording-file-key={recordingFileKey(file)} data-recording-file-subdued={subdued ? 'true' : undefined} style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, padding: '8px 0', borderBottom: `1px solid ${theme.borderSoft}`, opacity: subdued ? 0.65 : 1 }}>
           <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', flexWrap: 'wrap', columnGap: 24, rowGap: 2 }}>
-            <div title={displayName} style={{ flex: '1 1 180px', minWidth: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 14, lineHeight: '22px', color: theme.text }}>{displayName}</div>
+            <div style={{ flex: '1 1 180px', minWidth: 0, maxWidth: '100%', display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span title={useTimeTitle && crossDay ? tr('跨日文件，显示完整录音范围') : primaryTitle} style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 14, fontWeight: useTimeTitle && !subdued ? 500 : 400, fontVariantNumeric: useTimeTitle ? 'tabular-nums' : undefined, lineHeight: '22px', color: subdued ? theme.secondary : theme.text }}>{primaryTitle}</span>
+              {fileOrigin && !hideRedundantOriginChip && <FileOriginChip visual={fileOriginVisual} fallbackOrigin={fileOrigin} />}
+              {localSourceTag && <span data-recording-file-source-tag title={tr('已绑定来源备注：{v0}', { v0: localSourceTag })} style={{ flex: 'none', maxWidth: 140, height: 20, padding: '0 6px', borderRadius: 999, border: `1px solid ${theme.border}`, color: theme.secondary, fontSize: 11, lineHeight: '18px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{localSourceTag}</span>}
+            </div>
             <div style={{ ...note, flex: '0 1 auto', minWidth: 0, maxWidth: '100%', display: 'flex', flexWrap: 'wrap', columnGap: 6 }}>
-              <span title={crossDay ? tr('跨日文件，显示完整录音范围') : undefined}>{instant(file.startAtMillis, crossDay, timeZone)}–{instant(recordingFileDisplayEnd(file), crossDay, timeZone)}</span>
-              <span>· {recordingAudioDurationLabel(file.durationMillis, 'delivery' in file ? file.delivery : undefined)}</span><span>· {size(recordingFileExpectedBytes(file))}</span>{'sessionRef' in file && storage.observations[file.sessionRef] && <span>· <RecordingFileStorageLabel value={storage.observations[file.sessionRef]} /></span>}<span>· {tr(file.ownership === 'self' ? '我的' : '他人')}</span>
+              {!useTimeTitle && <span title={crossDay ? tr('跨日文件，显示完整录音范围') : undefined}>{timeRange}</span>}
+              <span>{useTimeTitle ? durationLabel : `· ${durationLabel}`}</span><span>· {size(recordingFileExpectedBytes(file))}</span>{'sessionRef' in file && storage.observations[file.sessionRef] && <span>· <RecordingFileStorageLabel value={storage.observations[file.sessionRef]} /></span>}<span>· {tr(file.ownership === 'self' ? '我的' : '他人')}</span>
             </div>
           </div>
           {file.status !== 'completed' && <span title={tr(recordingTaskStatusLabel(file))} style={{ flex: 'none', alignSelf: 'flex-start', marginTop: 3, padding: '1px 6px', borderRadius: 5, fontSize: 11, lineHeight: '20px', color: statusColor, background: statusBackground }}>{tr(recordingFileStatusLabel(file))}</span>}

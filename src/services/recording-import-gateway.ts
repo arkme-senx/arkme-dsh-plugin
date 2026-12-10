@@ -1,6 +1,8 @@
 // PARITY_SPEC: docs/feature-parity/recording-import-time-zone.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { recordingTimeZone } from '../recording-import-time.js'
 import { parseRecordingDelivery } from '../recording-delivery.js'
+import { localRecordingDevice, pcImportChannelDevice } from '../recording-device.js'
+import { deriveDesktopDeviceUid, parseRawRecordingOrigin } from '../recording-origin.js'
 import { abortRecordingFileUpload, uploadRecordingFile } from './recording-file-upload.js'
 import { assertRecordingImportBatchActive } from '../recording-import-contract.js'
 import { RECORDING_IMPORT_CONTRACT_VERSION } from '../recording-workflow-contract.js'
@@ -159,6 +161,7 @@ function ownerSession(value: unknown, viewerUserId: number, includeLongRecording
   if (durationMillis === undefined || durationMillis < 0 || explicitEndAtMillis === undefined
     || explicitEndAtMillis < 0) return undefined
   const delivery = parseRecordingDelivery(owner.delivery)
+  const origin = parseRawRecordingOrigin(owner.origin)
   const inferredEndAtMillis = startAtMillis + durationMillis
   if (!Number.isSafeInteger(inferredEndAtMillis)) return undefined
   return {
@@ -175,6 +178,7 @@ function ownerSession(value: unknown, viewerUserId: number, includeLongRecording
     hasFinishedUpload: owner.has_finish_spk === true,
     ...(typeof owner.has_failed_child === 'boolean' ? { hasFailedChildren: owner.has_failed_child } : {}),
     ...(delivery === undefined ? {} : { delivery }),
+    ...(origin === undefined ? {} : { origin }),
   }
 }
 
@@ -535,6 +539,27 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
         if (current) current.createStarted = true
       })
     }
+    let recordingDevice: import('../recording-snapshot.js').RecordingDevice | undefined
+    if (job.recordingKind === 3) {
+      // Manual external file import: declare pc_import channel + optional source_tag only;
+      // never stamp the uploading Host's ComputerName or device_uid onto imported audio.
+      recordingDevice = pcImportChannelDevice(job.sourceTag)
+    } else if (job.recordingKind === 1) {
+      if (job.remoteClient) {
+        // Remote browser direct capture must never inherit the Host server's local machine name/UID.
+        recordingDevice = { platform: 'desktop', upload_channel: 'pc_direct' }
+      } else {
+        const uniqueCode = typeof this.runtime.stateStore?.uniqueCode === 'function'
+          ? await this.runtime.stateStore.uniqueCode()
+          : undefined
+        recordingDevice = await localRecordingDevice({
+          ...(uniqueCode ? { deviceUid: deriveDesktopDeviceUid(uniqueCode) } : {}),
+          uploadChannel: 'pc_direct',
+        })
+      }
+    }
+    // Legacy unspecified recordingKind === 0 omits recording_device so pre-upgrade jobs
+    // neither hit InvalidParam on source_tag nor get misclassified as desktop_mic.
     const data = await this.runtime.authenticatedAudioPost<Record<string, unknown>>(
       job.batch ? '/api/v1/audio/import-batches/new-session' : '/api/v1/audio/new-session',
       {
@@ -543,6 +568,7 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
         ...(job.createRequestUID ? { create_request_uid: job.createRequestUID } : {}),
         ...(job.batch ? { import_batch: { contract_version: RECORDING_IMPORT_CONTRACT_VERSION, batch_id: job.batch.batchId, item_index: job.batch.itemIndex, item_count: job.batch.itemCount, time_zone: job.batch.timeZone, file_sha256: job.sha256, file_size: job.fileSize, ownership: job.belongUserId === job.userId ? 'self' : 'other' } } : {}),
         recording_kind: job.recordingKind,
+        ...(recordingDevice ? { recording_device: recordingDevice } : {}),
         ...(job.strategy === undefined ? {} : { strategy: job.strategy }),
         operate_at: job.createdAtMillis,
         orig_name: job.fileName,

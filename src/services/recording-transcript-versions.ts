@@ -1,4 +1,6 @@
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
+import { parseRawRecordingOrigin, type RawAudioRecordingOrigin } from '../recording-origin.js'
+import { MAX_RECORDING_ORIGIN_KEY_LEN } from '../recording-origin-shared.js'
 import { ArkmePluginError, type ServiceRuntime } from './service.js'
 
 export interface RetainedTranscriptItem {
@@ -63,6 +65,9 @@ export interface RetainedTranscriptOverviewPage {
   overview_hash?: string
   unchanged?: boolean
   total_items?: number
+  origins?: RawAudioRecordingOrigin[]
+  session_origins?: Record<string, string>
+  session_file_names?: Record<string, string>
 }
 
 export interface RetainedTranscriptRange {
@@ -78,6 +83,9 @@ export interface RetainedTranscriptPage {
   prev_cursor?: string
   focus_id?: string
   total_items?: number
+  origins?: RawAudioRecordingOrigin[]
+  session_origins?: Record<string, string>
+  session_file_names?: Record<string, string>
 }
 
 interface RetainedVersionPage {
@@ -111,6 +119,35 @@ function validateActiveRanges(item: Pick<RetainedTranscriptItem, 'start_at' | 'e
     if (!range || !Number.isSafeInteger(range.start_at) || !Number.isSafeInteger(range.end_at)
       || range.start_at < previousEnd || range.end_at <= range.start_at || range.end_at > item.end_at) invalidResponse()
     previousEnd = range.end_at
+  }
+}
+
+function sanitizeOriginRecord(value: unknown, maxUtf8Bytes: number): Record<string, string> | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const out: Record<string, string> = Object.create(null) as Record<string, string>
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v !== 'string') continue
+    const trimmed = v.trim()
+    if (trimmed !== '' && Buffer.byteLength(trimmed, 'utf8') <= maxUtf8Bytes) out[k] = trimmed
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function sanitizeOriginFields<T extends {
+  origins?: RawAudioRecordingOrigin[] | undefined
+  session_origins?: Record<string, string> | undefined
+  session_file_names?: Record<string, string> | undefined
+}>(page: T): T {
+  const origins = Array.isArray(page.origins)
+    ? page.origins.map(parseRawRecordingOrigin).filter((origin): origin is RawAudioRecordingOrigin => origin !== undefined)
+    : undefined
+  const sessionOrigins = sanitizeOriginRecord(page.session_origins, MAX_RECORDING_ORIGIN_KEY_LEN)
+  const sessionFileNames = sanitizeOriginRecord(page.session_file_names, 512)
+  return {
+    ...page,
+    ...(origins && origins.length > 0 ? { origins } : { origins: undefined }),
+    ...(sessionOrigins ? { session_origins: sessionOrigins } : { session_origins: undefined }),
+    ...(sessionFileNames ? { session_file_names: sessionFileNames } : { session_file_names: undefined }),
   }
 }
 
@@ -234,12 +271,12 @@ export class RecordingTranscriptVersions {
       validateActiveRanges(item)
     }
     if (new Set(page.items.map(item => item.id)).size !== page.items.length) invalidResponse()
-    return page
+    return sanitizeOriginFields(page)
   }
 
   async query(
     range: RetainedTranscriptRange, source: 'primary' | 'enhanced', session: ArkmeSessionCredentials,
-    selection: { versionId?: string; cursor?: string; snapshotId?: string; aroundAt?: number; beforeCount?: number; limit?: number },
+    selection: { versionId?: string; cursor?: string; snapshotId?: string; aroundAt?: number; beforeCount?: number; limit?: number; originKeys?: readonly string[] },
     signal?: AbortSignal,
   ): Promise<RetainedTranscriptPage | undefined> {
     const limit = selection.limit ?? 100
@@ -250,6 +287,7 @@ export class RecordingTranscriptVersions {
         ...(selection.cursor ? { cursor: selection.cursor } : {}),
         ...(selection.aroundAt !== undefined ? { around_at: selection.aroundAt } : {}),
         ...(selection.beforeCount !== undefined ? { before_count: selection.beforeCount } : {}),
+        ...(selection.originKeys && selection.originKeys.length > 0 ? { origin_keys: selection.originKeys } : {}),
       }, session, signal, { bypassCache: true, preserveAudioHttpError: true, cancelWhenUnobserved: true },
     ).catch(error => {
       if (!selection.cursor && !selection.versionId && unavailable(error)) return undefined
@@ -278,6 +316,6 @@ export class RecordingTranscriptVersions {
       validateActiveRanges(item)
     }
     if (new Set(page.items.map(item => item.id)).size !== page.items.length) invalidResponse()
-    return page
+    return sanitizeOriginFields(page)
   }
 }
