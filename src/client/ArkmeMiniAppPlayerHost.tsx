@@ -1,11 +1,12 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
-import { callArkme } from './api.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { tr, useArkmeLocale } from './locale.js'
+import { miniAppWindowBridge, openMiniAppInWindowOrFallback } from './miniapp-window.js'
 import { arkmeUi } from './ui-controller.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 
@@ -186,21 +187,27 @@ export function ArkmeMiniAppPlayerHost() {
     setOpenError(undefined)
 
     const { revision, extensionId, launchParams, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel } = launchRequest
-    void callArkme<DesktopMiniAppSessionSummary>(
-      'miniapps.desktop.open',
-      {
-        extensionId,
-        ...(launchSource === undefined ? {} : { launchSource }),
-        ...(launchParams === undefined ? {} : { launchParams }),
-      },
-      controller.signal,
-    ).then((opened) => {
+    const resolvedLaunchAccountKey = accountKey ?? authScope
+    void openMiniAppInWindowOrFallback({
+      extensionId,
+      ...(launchSource === undefined ? {} : { launchSource }),
+      ...(launchParams === undefined ? {} : { launchParams }),
+      ...(resolvedLaunchAccountKey === undefined ? {} : { accountKey: resolvedLaunchAccountKey }),
+      ...(shareUrl === undefined ? {} : { shareUrl }),
+      signal: controller.signal,
+    }).then((result) => {
       if (controller.signal.aborted || abortRef.current !== controller) return
       abortRef.current = null
       setLoading(false)
-      setSession(opened)
-      setActiveAccountKey(accountKey ?? authScope)
-      setActiveShareUrl(shareUrl)
+      if (result.mode === 'modal') {
+        setSession(result.session)
+        setActiveAccountKey(accountKey ?? authScope)
+        setActiveShareUrl(shareUrl)
+      } else {
+        setSession(undefined)
+        setActiveAccountKey(undefined)
+        setActiveShareUrl(undefined)
+      }
       arkmeUi.dismissMiniAppLaunch(revision)
     }).catch((error: unknown) => {
       if (controller.signal.aborted || abortRef.current !== controller) return
@@ -255,12 +262,23 @@ export function ArkmeMiniAppPlayerHost() {
   }
 
   if (loading) {
+    const nonBlockingWindowLaunch = miniAppWindowBridge() !== undefined
     const dialog = (
-      <div style={styles.backdrop}>
+      <div style={nonBlockingWindowLaunch ? {
+        position: 'fixed',
+        zIndex: 130,
+        right: 20,
+        bottom: 20,
+        pointerEvents: 'none',
+      } : styles.backdrop}
+      >
         <section
-          style={styles.card}
-          role="dialog"
-          aria-modal="true"
+          style={{
+            ...styles.card,
+            ...(nonBlockingWindowLaunch ? { width: 320, pointerEvents: 'auto' } : {}),
+          }}
+          role={nonBlockingWindowLaunch ? 'status' : 'dialog'}
+          {...(nonBlockingWindowLaunch ? {} : { 'aria-modal': 'true' as const })}
           aria-label={tr('正在打开小程序')}
           data-miniapp-launch-loading="true"
         >

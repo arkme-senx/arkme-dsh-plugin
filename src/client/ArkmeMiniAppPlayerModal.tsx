@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md (跨端对齐必读：桌面端独立小程序新窗口承载与无损缩放)
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：桌面端宽屏自适应双态容器、原位单会话缩放与实测视口体检)
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
@@ -40,6 +41,7 @@ import {
   resolveMiniAppPlayerGeometry,
   VIEWPORT_PRESET_WIDTH,
   writePersistedMiniAppSizeMode,
+  type MiniAppPlayerShellGeometry,
   type MiniAppPlayerSizeMode,
   type PlayerViewportPreset,
 } from './miniapp-player-layout.js'
@@ -273,6 +275,14 @@ export interface ArkmeMiniAppPlayerModalProps {
   accountKey?: string
   shareUrl?: string
   onClose: () => void
+  presentation?: 'modal' | 'window'
+  onTitleChange?: (title: string) => void
+  onSizeModeChange?: (
+    geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
+    devPreviewOpen: boolean,
+  ) => void
+  onVisitStarted?: (info: { sessionId: string; visitId: string; openedAtMs: number }) => void
+  onPrefillArko?: (prompt: string) => Promise<boolean> | boolean
 }
 
 const PUBLISHED_MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
@@ -658,7 +668,18 @@ interface PendingConfirmState {
   startedAt: number
 }
 
-export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose }: ArkmeMiniAppPlayerModalProps) {
+export function ArkmeMiniAppPlayerModal({
+  session,
+  accountKey,
+  shareUrl,
+  onClose,
+  presentation = 'modal',
+  onTitleChange,
+  onSizeModeChange,
+  onVisitStarted,
+  onPrefillArko,
+}: ArkmeMiniAppPlayerModalProps) {
+  const isWindow = presentation === 'window'
   const authSnapshot = useSyncExternalStore(
     arkmeAuthStore.subscribe,
     arkmeAuthStore.getSnapshot,
@@ -807,11 +828,15 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     setSizeMode(readPersistedMiniAppSizeMode(session, resolvedAccountKey))
   }, [session, resolvedAccountKey])
 
+  const onVisitStartedRef = useRef(onVisitStarted)
+  onVisitStartedRef.current = onVisitStarted
+
   useEffect(() => {
     const sid = session.sessionId
     const visitId = createMiniAppVisitId(sid)
     activeVisitIdRef.current = visitId
     const mountedAt = Date.now()
+    onVisitStartedRef.current?.({ sessionId: sid, visitId, openedAtMs: mountedAt })
     const openPromise = Promise.resolve(
       callArkme('miniapps.desktop.visit-open', { sessionId: sid, visitId }),
     ).catch(() => undefined)
@@ -950,6 +975,27 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     setMeasuredViewport(undefined)
     measuredViewportRef.current = undefined
   }, [reloadSeq])
+
+  const lastWindowLayoutKeyRef = useRef<string | undefined>(undefined)
+
+  useEffect(() => {
+    onTitleChange?.(title)
+  }, [title, onTitleChange])
+
+  useEffect(() => {
+    if (!isWindow || !onSizeModeChange) return
+    const layoutKey = `${activeSession.sessionId}:${geometry.resolvedMode}:${geometry.fallbackViewportWidth}x${geometry.fallbackViewportHeight}:${devPreviewOpen ? 'dev' : 'clean'}`
+    if (lastWindowLayoutKeyRef.current === undefined) {
+      lastWindowLayoutKeyRef.current = layoutKey
+      return
+    }
+    if (lastWindowLayoutKeyRef.current === layoutKey) return
+    const prevSessionPrefix = `${activeSession.sessionId}:`
+    const switchedSession = !lastWindowLayoutKeyRef.current.startsWith(prevSessionPrefix)
+    lastWindowLayoutKeyRef.current = layoutKey
+    if (switchedSession) return
+    onSizeModeChange(geometry, devPreviewOpen)
+  }, [isWindow, onSizeModeChange, activeSession.sessionId, geometry, devPreviewOpen])
 
   useEffect(() => {
     hostSizeModeRef.current = geometry.hostSizeMode
@@ -1255,6 +1301,9 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
       if (event.key === 'Escape') {
         if (pendingConfirm && !confirmBusy) {
           handleRejectConfirmation()
+        } else if (isWindow) {
+          if (settingsOpen) setSettingsOpen(false)
+          else if (diagOpen) setDiagOpen(false)
         } else {
           onClose()
         }
@@ -1269,7 +1318,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
       document.removeEventListener('keydown', onKeyDown)
       if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
     }
-  }, [activeSession.sessionId, confirmBusy, devPreviewOpen, onClose, pendingConfirm, scheduleLiveAudit, shareUrl])
+  }, [activeSession.sessionId, confirmBusy, devPreviewOpen, diagOpen, isWindow, onClose, pendingConfirm, scheduleLiveAudit, settingsOpen, shareUrl])
 
   const hasStoragePrivateGrant = activeSession.grantedPermissions.some((g) => g.scope === 'storage:private')
 
@@ -1925,6 +1974,20 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
   const iframeSrc = `${activeSession.previewUrl}${activeSession.previewUrl.includes('?') ? '&' : '?'}r=${reloadSeq}`
 
   const prefillArkoAndClose = (prompt: string, fallbackToast: string) => {
+    if (onPrefillArko) {
+      void Promise.resolve(onPrefillArko(prompt)).then((handled) => {
+        if (handled) {
+          onClose()
+          return
+        }
+        void navigator.clipboard?.writeText(prompt)
+        showToast(fallbackToast)
+      }).catch(() => {
+        void navigator.clipboard?.writeText(prompt)
+        showToast(fallbackToast)
+      })
+      return
+    }
     const auth = arkmeAuthStore.getSnapshot().auth
     const draftKey = arkmeArkoComposerDraftKey(auth?.status === 'authenticated' ? auth.userId : undefined)
     if (draftKey !== undefined) {
@@ -2092,25 +2155,27 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
       ? tr('横屏小程序')
       : tr('小程序')
 
-  const modal = (
-    <div
-      style={styles.backdrop}
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !pendingConfirm) onClose()
-      }}
-    >
+  const shellSection = (
       <section
-        style={{
+        style={isWindow ? {
+          ...styles.shell,
+          width: '100vw',
+          height: '100vh',
+          borderRadius: 0,
+          border: 0,
+          boxShadow: 'none',
+        } : {
           ...styles.shell,
           width: geometry.widthCss,
           height: geometry.heightCss,
           borderRadius: geometry.borderRadiusPx,
           transition: 'width 160ms ease, height 160ms ease, border-radius 160ms ease',
         }}
-        role="dialog"
-        aria-modal="true"
+        role={isWindow ? 'application' : 'dialog'}
+        {...(isWindow ? {} : { 'aria-modal': 'true' as const })}
         aria-label={tr('小程序桌面体验')}
         data-miniapp-player="desktop"
+        data-miniapp-presentation={isWindow ? 'window' : 'modal'}
         data-miniapp-viewport-preset={viewportPreset}
         data-miniapp-size-mode={geometry.resolvedMode}
         data-miniapp-layout-declared={geometry.isDeclaredResponsive ? 'responsive' : 'compact'}
@@ -2282,11 +2347,13 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
               {copiedNotice ? tr('已复制') : tr('复制链接')}
             </button>
           )}
-          <ArkmeCloseButton
-            type="button"
-            aria-label={tr('关闭小程序体验')}
-            onClick={onClose}
-          />
+          {!isWindow && (
+            <ArkmeCloseButton
+              type="button"
+              aria-label={tr('关闭小程序体验')}
+              onClick={onClose}
+            />
+          )}
         </header>
 
         {needsConsent ? (
@@ -2631,7 +2698,10 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                 </div>
               </div>
             )}
-            <div style={styles.viewportWrap}>
+            <div style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
+              ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
+              : styles.viewportWrap}
+            >
               <iframe
                 ref={iframeRef}
                 key={`${activeSession.sessionId}-${reloadSeq}`}
@@ -2657,6 +2727,12 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                 }}
                 style={{
                   ...styles.iframe,
+                  ...(isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
+                    ? {
+                        width: `min(100%, ${VIEWPORT_PRESET_WIDTH[viewportPreset]}px)`,
+                        boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.08)',
+                      }
+                    : {}),
                   background: previewTheme === 'dark' ? '#111317' : '#FFFFFF',
                 }}
                 sandbox="allow-scripts allow-forms allow-downloads"
@@ -3141,6 +3217,18 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
           </>
         )}
       </section>
+  )
+
+  if (isWindow) return shellSection
+
+  const modal = (
+    <div
+      style={styles.backdrop}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !pendingConfirm) onClose()
+      }}
+    >
+      {shellSection}
     </div>
   )
 
