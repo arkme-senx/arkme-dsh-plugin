@@ -136,6 +136,24 @@ describe('recording snapshot independent outbox', () => {
   it('turns unsupported browser capture into explicit status', async () => {
     expect(await captureRecordingUploadLocation()).toMatchObject({ status: 'unsupported', coordinate_system: 'wgs84' })
   })
+  it('settles permanent server rejections instead of retrying forever while keeping transient and account errors retryable', async () => {
+    const deps = setup()
+    deps.send
+      .mockRejectedValueOnce({ body: { code: 'recording-snapshot-pending', retryable: true } })
+      .mockRejectedValueOnce({ body: { code: 'account-changed', retryable: false } })
+      .mockRejectedValueOnce({ body: { code: 'recording-snapshot-rejected', retryable: false } })
+    const box = new RecordingSnapshotOutbox(deps)
+    box.begin('perm', 'test:1', { platform: 'desktop' }); box.accepted('perm', 'test:1', 'ref-perm')
+    await turn()
+    expect(deps.storage.rows()[0].sent).toBeFalsy()
+    await box.flush()
+    expect(deps.storage.rows()[0].sent).toBeFalsy()
+    await box.flush()
+    expect(deps.storage.rows()[0].sent).toBe(true)
+    const callsAfterSettle = deps.send.mock.calls.length
+    await box.flush()
+    expect(deps.send).toHaveBeenCalledTimes(callsAfterSettle)
+  })
 })
 
 it('bounds a hung browser permission promise independently of geolocation timeout', async () => {

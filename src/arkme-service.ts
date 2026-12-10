@@ -811,6 +811,9 @@ export class ArkmeService {
     return await this.executeTeamApp(action==='retry'?'team.app.send.retry-task':'team.app.send.cancel-task',{conversationRef,taskRef},signal) as TeamSendTask
   }
   async fetchTeamMedia(mediaRef: string, range: string | undefined, signal: AbortSignal) { return await this.teamApp.fetchMedia(mediaRef, range, signal) }
+  async resolveMiniAppTeamGrantRefs(teamRefs: readonly string[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefs(teamRefs, signal) }
+  async resolveMiniAppTeamGrantRefGroups(groups: readonly (readonly string[])[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefGroups(groups, signal) }
+  async projectMiniAppGrantedTeamRefs(input: { grantsByScope: ReadonlyMap<string, readonly number[]>; candidateTeamRefs?: readonly string[] }, signal?: AbortSignal) { return await this.teamApp.projectMiniAppGrantedTeamRefs(input, signal) }
   async worldSuggestions(input: import('./world-suggestions-contract.js').WorldSuggestionsRequest, signal?: AbortSignal) { return this.worldSuggestionsOwner.execute(input, signal) }
   async worldSuggestionDraft(origin: import('./world-publish-source.js').WorldPublishOrigin, signal?: AbortSignal) {
     const session = await this.runtime.requireSession()
@@ -1525,6 +1528,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   async recordingSpeechSource(input: unknown, signal?: AbortSignal) { return this.speechStatistics.source(input, signal) }
   async dayReviewConfirmationAccount(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.confirmationAccount(input, signal) }
   async dayReviewState(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.state(input, signal) }
+  async dayReviewMonthStatus(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.monthStatus(input, signal) }
   async createDayReview(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.create(input, signal) }
   async dayReviewResult(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.result(input, signal) }
   async dayReviewSource(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.source(input, signal) }
@@ -1744,6 +1748,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
           ? { recordingFileImport: true as const } : {}),
         recordingTranscriptPages: true,
         recordingTranscriptVersions: true,
+        recordingOriginTraceability: true,
         authStatus: true,
         passwordLogin: true,
         realtimeDictationV1: true,
@@ -2180,8 +2185,10 @@ recordingAnalysisV1: true,
   /** @internal Built-in loopback UI only. */ async cancelRecordingImportTask(taskId: string, expectedUserId: number) { return this.recording.cancelRecordingImportTask(taskId, expectedUserId) }
   /** @internal Built-in loopback UI only. */ async registerRecordingImportTasks(tasks: unknown, expectedUserId: number, signal?: AbortSignal) { return this.recording.registerRecordingImportTasks(tasks, expectedUserId, signal) }
   /** @internal Built-in loopback UI only. */ async registerRecordingImportStrategies(tasks: unknown, expectedUserId: number, signal?: AbortSignal): Promise<void> { await this.recording.registerRecordingImportStrategies(tasks, expectedUserId, signal) }
+  /** @internal Built-in loopback UI only. */ async registerRecordingImportSourceTags(tasks: unknown, expectedUserId: number, signal?: AbortSignal): Promise<void> { await this.recording.registerRecordingImportSourceTags(tasks, expectedUserId, signal) }
   /** @internal Built-in loopback UI only. */ async recordingImportReceipt(taskId: string, expectedUserId: number): Promise<PublicRecordingImportJob | null> { return await this.recording.recordingImportReceipt(taskId, expectedUserId) }
-  /** @internal Built-in loopback UI only. */ async acceptRecordingImport(sourceHandle: string, metadata: { clientTaskId?: string; timeZone?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind?: 0 | 1 | 3 }, expectedUserId: number): Promise<PublicRecordingImportJob> { return await this.recording.acceptRecordingImport(sourceHandle, metadata, expectedUserId) }
+  /** @internal Built-in loopback UI only. */ async acceptRecordingImport(sourceHandle: string, metadata: { clientTaskId?: string; timeZone?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind?: 0 | 1 | 3; sourceTag?: string; strategy?: string; remoteClient?: boolean }, expectedUserId: number): Promise<PublicRecordingImportJob> { return await this.recording.acceptRecordingImport(sourceHandle, metadata, expectedUserId) }
+  /** @internal Built-in loopback UI only. */ async desktopRecordingDevice(): Promise<import('./recording-snapshot.js').RecordingDevice> { return await this.recording.desktopRecordingDevice() }
   async importRecordingFile(input: RecordingFileImportInput, signal?: AbortSignal): Promise<PublicRecordingImportJob> {
     const result = await this.importRecordingFiles([input], signal)
     const item = result.items[0]
@@ -2216,6 +2223,7 @@ recordingAnalysisV1: true,
   async retryRecordingTranscription(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.retryRecordingTranscription(sessionRef, signal) }
   /** @internal Built-in loopback UI only. */ async deleteRecordingImportSession(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.deleteRecordingImportSession(sessionRef, signal) }
   async resumeRecordingImports(signal?: AbortSignal): Promise<void> { await this.recording.resumeRecordingImports(signal) }
+  hasActiveRecordingImports(): boolean { return this.recording.hasActiveRecordingImports() }
 
   async refreshProfile(): Promise<ArkmeUserProfileSnapshot> {
     return await this.profile.refreshProfile()
@@ -2291,6 +2299,13 @@ recordingAnalysisV1: true,
 
   async arkoConversationsMarkRead(sessionIds: readonly number[], signal?: AbortSignal): Promise<{ sessionIds: number[] }> {
     return await this.arko.arkoConversationsMarkRead(sessionIds, signal)
+  }
+
+  async arkoCompanionEligibility(
+    domain: 'desktop' | 'web' = 'desktop',
+    signal?: AbortSignal,
+  ): Promise<{ eligible: boolean; killSwitch: boolean }> {
+    return await this.arko.arkoCompanionEligibility(domain, signal)
   }
 
   async arkoSubmitClientAction(input: {
@@ -2444,6 +2459,7 @@ recordingAnalysisV1: true,
         name?: string
       }
       delegatedCreationSource?: import('./creation-context.js').DelegatedCreationSource
+      companionScreenContext?: Record<string, unknown>
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {

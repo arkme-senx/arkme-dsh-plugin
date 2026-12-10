@@ -37,6 +37,7 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'arrangement:write',
   'arrangement:delete',
   'storage:private',
+  'storage:team',
   'media:pick',
   'media:camera',
   'media:microphone',
@@ -54,6 +55,9 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'event:read',
   'event:write',
   'event:manage',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
   'recording:read',
   'call:read',
   'chat:read',
@@ -73,6 +77,8 @@ const CONVERSATION_KINDS = new Set<string>(['direct', 'group', 'quick_note'])
 const CONVERSATION_MOUNT_MODES = new Set<string>(['all', 'selected', 'none'])
 const CONVERSATION_WRITE_POLICIES = new Set<string>(['', 'any_member', 'creator_or_group_owner'])
 const CONVERSATION_DELETE_POLICIES = new Set<string>(['', 'any_member', 'creator_only', 'creator_or_group_owner'])
+const TEAM_STORAGE_WRITE_POLICIES = new Set<string>(['', 'admin_only', 'creator_or_admin', 'any_member'])
+const TEAM_STORAGE_DELETE_POLICIES = new Set<string>(['', 'admin_only', 'creator_only', 'creator_or_admin', 'any_member'])
 const CONVERSATION_SEARCH_KIND_RE = /^[a-z][a-z0-9_-]{0,31}$/
 const ACTIVITY_KIND_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const ACTIVITY_METRIC_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/
@@ -383,7 +389,7 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
           severity: 'error',
           code: 'manifest_room_personal_data_conflict',
           path: 'manifest.json#permissions',
-          message: `一期安全策略：多人房间小程序（room:*）禁止与个人业务数据或媒体权限共存（冲突权限: ${forbidden.join(', ')}）`,
+          message: `一期安全策略：多人房间小程序（room:*）禁止与个人业务数据、团队共享存储（storage:team）/ 团队数据或媒体权限共存（冲突权限: ${forbidden.join(', ')}）`,
         })
       }
     }
@@ -404,7 +410,7 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
           severity: 'error',
           code: 'manifest_conversation_personal_data_conflict',
           path: 'manifest.json#permissions',
-          message: `对话协同小程序（conversation:*）禁止与个人敏感数据、房间、媒体、管线或通知权限共存（冲突权限: ${forbidden.join(', ')}）`,
+          message: `对话协同小程序（conversation:*）禁止与个人敏感数据、团队共享存储（storage:team）/ 团队数据、房间、媒体、管线或通知权限共存（冲突权限: ${forbidden.join(', ')}）`,
         })
       }
     }
@@ -432,19 +438,19 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
     if (!conv || typeof conv !== 'object' || Array.isArray(conv)) {
       errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation', message: 'conversation 必须为对象' })
     } else {
+      const supportedKindSet = new Set<string>()
       if (!Array.isArray(conv.supported_kinds) || conv.supported_kinds.length < 1 || conv.supported_kinds.length > 3) {
         errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.supported_kinds', message: 'conversation.supported_kinds 必须声明 1..3 种支持的对话类型（direct/group/quick_note）' })
       } else {
-        const seenKinds = new Set<string>()
         for (let i = 0; i < conv.supported_kinds.length; i++) {
           const rawKind = conv.supported_kinds[i]
           const kind = typeof rawKind === 'string' ? rawKind.trim() : ''
           if (!CONVERSATION_KINDS.has(kind)) {
             errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 仅支持 direct / group / quick_note: ${String(rawKind)}` })
-          } else if (seenKinds.has(kind)) {
+          } else if (supportedKindSet.has(kind)) {
             errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 包含重复项: ${kind}` })
           } else {
-            seenKinds.add(kind)
+            supportedKindSet.add(kind)
           }
         }
       }
@@ -512,6 +518,129 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
                 errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.search_kind`, message: `search_kind 不合法: ${String(col.search_kind)}` })
               }
             }
+            if (col.emit_chat_cards !== undefined && typeof col.emit_chat_cards !== 'boolean') {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.emit_chat_cards`, message: 'emit_chat_cards 必须为布尔值' })
+            } else if (col.emit_chat_cards === true) {
+              if (!declaredScopeSet.has('conversation:state')) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_permission_missing', path: `${colPath}.emit_chat_cards`, message: 'conversation.collections 启用 emit_chat_cards 时必须声明 conversation:state 权限' })
+              }
+              if (!supportedKindSet.has('direct') && !supportedKindSet.has('group')) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.emit_chat_cards`, message: 'conversation.collections 启用 emit_chat_cards 时 supported_kinds 必须包含 direct 或 group' })
+              }
+            }
+            if (col.emit_member_notifications !== undefined && typeof col.emit_member_notifications !== 'boolean') {
+              errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.emit_member_notifications`, message: 'emit_member_notifications 必须为布尔值' })
+            } else if (col.emit_member_notifications === true) {
+              if (!declaredScopeSet.has('conversation:state')) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_permission_missing', path: `${colPath}.emit_member_notifications`, message: 'conversation.collections 启用 emit_member_notifications 时必须声明 conversation:state 权限' })
+              }
+              if (!supportedKindSet.has('direct') && !supportedKindSet.has('group')) {
+                errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.emit_member_notifications`, message: 'conversation.collections 启用 emit_member_notifications 时 supported_kinds 必须包含 direct 或 group' })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (obj.team_storage !== undefined) {
+    if (!declaredScopeSet.has('storage:team')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_team_storage_permission_missing',
+        path: 'manifest.json#team_storage',
+        message: 'manifest.json 配置了 team_storage 块时必须在 permissions 中声明 storage:team',
+      })
+      if (declaredScopeSet.has('conversation:state') || declaredScopeSet.has('conversation:mount')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_conversation_personal_data_conflict',
+          path: 'manifest.json#team_storage',
+          message: 'team_storage 仅限团队共享存储（storage:team），禁止与对话协同权限（conversation:mount / conversation:state）共存',
+        })
+      }
+      if (declaredScopeSet.has('room:session') || declaredScopeSet.has('room:state')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_room_personal_data_conflict',
+          path: 'manifest.json#team_storage',
+          message: 'team_storage 仅限团队共享存储（storage:team），禁止与多人房间权限（room:session / room:state）共存',
+        })
+      }
+    }
+    const ts = obj.team_storage as Record<string, unknown>
+    if (!ts || typeof ts !== 'object' || Array.isArray(ts)) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_team_storage_invalid',
+        path: 'manifest.json#team_storage',
+        message: 'team_storage 必须为对象',
+      })
+    } else if (ts.collections !== undefined) {
+      if (!Array.isArray(ts.collections)) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_team_storage_invalid',
+          path: 'manifest.json#team_storage.collections',
+          message: 'team_storage.collections 必须为数组',
+        })
+      } else {
+        if (ts.collections.length > 16) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_storage_invalid',
+            path: 'manifest.json#team_storage.collections',
+            message: 'team_storage.collections 最多声明 16 个集合',
+          })
+        }
+        const seenNames = new Set<string>()
+        for (let i = 0; i < ts.collections.length; i++) {
+          const rawCol = ts.collections[i]
+          const colPath = `manifest.json#team_storage.collections[${i}]`
+          if (!rawCol || typeof rawCol !== 'object' || Array.isArray(rawCol)) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: colPath,
+              message: 'team_storage 集合配置必须为对象',
+            })
+            continue
+          }
+          const col = rawCol as Record<string, unknown>
+          const colName = typeof col.name === 'string' ? col.name.trim() : ''
+          if (typeof col.name !== 'string' || !COLLECTION_NAME_RE.test(colName)) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: `${colPath}.name`,
+              message: `team_storage.collections 集合名不合法: ${String(col.name)}`,
+            })
+          } else if (seenNames.has(colName)) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: `${colPath}.name`,
+              message: `team_storage.collections 集合名重复: ${colName}`,
+            })
+          } else {
+            seenNames.add(colName)
+          }
+          if (col.write_policy !== undefined && (typeof col.write_policy !== 'string' || !TEAM_STORAGE_WRITE_POLICIES.has(col.write_policy.trim()))) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: `${colPath}.write_policy`,
+              message: `team_storage write_policy 不合法: ${String(col.write_policy)}（可选 admin_only / creator_or_admin / any_member）`,
+            })
+          }
+          if (col.delete_policy !== undefined && (typeof col.delete_policy !== 'string' || !TEAM_STORAGE_DELETE_POLICIES.has(col.delete_policy.trim()))) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: `${colPath}.delete_policy`,
+              message: `team_storage delete_policy 不合法: ${String(col.delete_policy)}（可选 admin_only / creator_only / creator_or_admin / any_member）`,
+            })
           }
         }
       }
@@ -768,7 +897,16 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
       if (disp.ui_kit !== undefined && disp.ui_kit !== 'none' && disp.ui_kit !== 'arkme-v1') {
         errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.ui_kit', message: 'display.ui_kit 仅支持 none / arkme-v1' })
       }
-      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection', 'pull_to_refresh'] as const) {
+      if (disp.presentation !== undefined && disp.presentation !== 'fullscreen' && disp.presentation !== 'sheet') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.presentation', message: 'display.presentation 仅支持 fullscreen / sheet' })
+      }
+      if (disp.presentation === 'sheet' && disp.immersive === true) {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.presentation', message: 'display.presentation 为 sheet 时不能同时开启 immersive' })
+      }
+      if (disp.layout !== undefined && disp.layout !== 'compact' && disp.layout !== 'responsive') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.layout', message: 'display.layout 仅支持 compact / responsive' })
+      }
+      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection', 'pull_to_refresh', 'sheet_expandable'] as const) {
         if (disp[boolKey] !== undefined && typeof disp[boolKey] !== 'boolean') {
           errors.push({ severity: 'error', code: 'manifest_display_invalid', path: `manifest.json#display.${boolKey}`, message: `display.${boolKey} 必须为布尔值` })
         }
@@ -1145,6 +1283,7 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})delete\b|['"]mp\.data\.arrangement\.delete['"]`, 'g'), 'arrangement:delete'],
     [new RegExp(String.raw`\bmp(?:${dot})storage(?:${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\b|['"]mp\.storage\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]`, 'g'), 'storage:private'],
     [new RegExp(String.raw`\bmp(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\b|['"]mp\.collection\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]`, 'g'), 'storage:private'],
+    [new RegExp(String.raw`\bmp(?:${dot})team(?:Collection|(?:${dot})collection)(?:${dot})(?:upsert|delete|query|sync|resync)\b|['"]mp\.team(?:Collection|\.collection)\.(?:upsert|delete|query|sync|resync)['"]`, 'g'), 'storage:team'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:pickImage|pickVideo)\b|['"]mp\.media\.(?:pickImage|pickVideo)['"]`, 'g'), 'media:pick'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:takePhoto|scanCode)\b|['"]mp\.media\.(?:takePhoto|scanCode)['"]`, 'g'), 'media:camera'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})recordAudio\b|['"]mp\.media\.recordAudio['"]`, 'g'), 'media:microphone'],
@@ -1162,13 +1301,16 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:catalog(?:${dot})list|stream(?:${dot})query|detail(?:${dot})get)\b|['"]mp\.data\.event\.(?:catalog\.list|stream\.query|detail\.get)['"]`, 'g'), 'event:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:note(?:${dot})create|record(?:${dot})feedback|subscription(?:${dot})set|rule(?:${dot})(?:draft|confirm|update|delete))\b|['"]mp\.data\.event\.(?:note\.create|record\.feedback|subscription\.set|rule\.(?:draft|confirm|update|delete))['"]`, 'g'), 'event:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:settings(?:${dot})(?:getSourceScope|setSourceScope)|model(?:${dot})(?:list|mutate)|process(?:${dot})(?:trigger|recalibrate))\b|['"]mp\.data\.event\.(?:settings\.(?:getSourceScope|setSourceScope)|model\.(?:list|mutate)|process\.(?:trigger|recalibrate))['"]`, 'g'), 'event:manage'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})query\b|['"]mp\.data\.teamAgent\.query['"]`, 'g'), 'team_agent:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})mutate\b|['"]mp\.data\.teamAgent\.mutate['"]`, 'g'), 'team_agent:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})manage\b|['"]mp\.data\.teamAgent\.manage['"]`, 'g'), 'team_agent:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock)|hostKick|hostLock|realtime(?:${dot})(?:connect|send|disconnect|getStatus))\b|['"]mp\.room\.(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host\.(?:kick|lock)|hostKick|hostLock|realtime\.(?:connect|send|disconnect|getStatus))['"]`, 'g'), 'room:session'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})state(?:${dot})(?:upsert|delete|query|sync)\b|['"]mp\.room\.state\.(?:upsert|delete|query|sync)['"]`, 'g'), 'room:state'],
-    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:getContext|getMountSettings|openMountPicker|listSpaces)\b|['"]mp\.conversation\.(?:getContext|getMountSettings|openMountPicker|listSpaces)['"]`, 'g'), 'conversation:mount'],
-    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync)\b|['"]mp\.conversation\.collection\.(?:upsert|delete|query|sync|resync)['"]`, 'g'), 'conversation:state'],
+    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:getContext|getMountSettings|openMountPicker|pickContext|listSpaces)\b|['"]mp\.conversation\.(?:getContext|getMountSettings|openMountPicker|pickContext|listSpaces)['"]`, 'g'), 'conversation:mount'],
+    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:listMembers|collection(?:${dot})(?:upsert|delete|query|sync|resync))\b|['"]mp\.conversation\.(?:listMembers|collection\.(?:upsert|delete|query|sync|resync))['"]`, 'g'), 'conversation:state'],
     [new RegExp(String.raw`\bmp(?:${dot})notification(?:${dot})(?:send|requestPermission|history|schedule)\b|['"]mp\.notification\.(?:send|requestPermission|history|schedule(?:\.(?:upsert|list|delete))?)['"]`, 'g'), 'notification:send'],
   ]
   for (const [re, scope] of rules) {

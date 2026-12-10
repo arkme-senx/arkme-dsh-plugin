@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/runtime-inplace-refresh.md
 import { getArkmeEffectiveTimeZone } from '../display-time-zone.js'
 import type { RecordingDevice } from '../../recording-snapshot.js'
 import { recordingDeviceSnapshot } from './recording-snapshot-outbox.js'
@@ -8,6 +9,7 @@ import { recordingCoverageContains } from '../../recording-coverage.js'
 import { callArkme, uploadArkmeRecording } from '../api.js'
 import { captureMicrophone, type MicrophoneCapture, type MicrophoneCaptureOptions } from './direct-recording-capture.js'
 import { IndexedMicrophoneJournal, type LocalMicrophoneRecording, type MicrophoneJournal } from './direct-recording-journal.js'
+import { isDesktopRuntimeRefreshFrozen } from '../app-update-store.js'
 
 export interface DirectRecordingAccount { key: string; userId: number; importPath: string }
 export interface DirectRecordingSnapshot {
@@ -28,6 +30,9 @@ export interface DirectRecordingSnapshot {
   acceptedRevision: number
   startedAt: number
   volatile: boolean
+  journalLoading?: boolean
+  journalError?: boolean
+  originHasPending?: boolean
 }
 export interface DirectRecordingDependencies {
   journal: MicrophoneJournal
@@ -38,6 +43,7 @@ export interface DirectRecordingDependencies {
   lock(): Promise<() => void>
   now(): number
   id(): string
+  isRefreshFrozen?(): boolean
   presence?(accountKey: string, fact: { operation: 'start' | 'update' | 'stop'; recordingId: string; startedAt: number; elapsedMillis: number; reason?: string }): Promise<unknown>
 }
 
@@ -79,8 +85,23 @@ export class DirectRecordingStore {
   private session: CaptureSession | undefined
   private emergency = new Map<string, ArrayBuffer[]>()
   private storageReady = false
+  private refreshLocked = false
   readonly getSnapshot = () => this.state
   readonly subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+  acquireRefreshGuard(): { ok: true } | { ok: false; reason: 'recording-busy' | 'pending-recordings' | 'journal-loading' | 'journal-error' } {
+    if (this.state.phase !== 'idle' || this.state.volatile) return { ok: false, reason: 'recording-busy' }
+    if (this.state.journalLoading === true) return { ok: false, reason: 'journal-loading' }
+    if (this.state.journalError === true) return { ok: false, reason: 'journal-error' }
+    if (this.state.pending.length > 0 || this.state.originHasPending === true) return { ok: false, reason: 'pending-recordings' }
+    this.refreshLocked = true
+    return { ok: true }
+  }
+  releaseRefreshGuard(): void {
+    this.refreshLocked = false
+  }
+  isRefreshLocked(): boolean {
+    return this.refreshLocked || this.deps.isRefreshFrozen?.() === true
+  }
   confirmSubmittedCoverage(accountKey: string, intervals: readonly { startAtMillis: number; endAtMillis: number }[]): void {
     if (this.state.accountKey !== accountKey) return
     const previous = this.state.submitted ?? []
@@ -96,7 +117,7 @@ export class DirectRecordingStore {
     const previous = this.session
     this.generation++; this.scope.abort(); this.scope = new AbortController(); this.account = account
     this.session = undefined; this.storageReady = false
-    this.state = { ...initial(), volatile: this.emergency.size > 0, ...(account ? { accountKey: account.key } : {}) }; this.publish({})
+    this.state = { ...initial(), volatile: this.emergency.size > 0, journalLoading: account !== undefined, journalError: false, originHasPending: false, ...(account ? { accountKey: account.key } : {}) }; this.publish({})
     if (previous) void this.finishSession(previous, false)
     if (account) void this.refresh(this.generation)
   }
@@ -106,45 +127,80 @@ export class DirectRecordingStore {
     if (!account) return
     try {
       const pending = await this.deps.journal.list(account.key)
-      if (this.valid(generation)) { this.storageReady = true; this.publish({ pending }) }
-    } catch { if (this.valid(generation)) this.publish({ error: '无法使用本地录音存储，请允许浏览器保存网站数据后重试' }) }
+      const totalCount = typeof this.deps.journal.countAll === 'function'
+        ? await this.deps.journal.countAll()
+        : pending.length
+      if (this.valid(generation)) {
+        this.storageReady = true
+        this.publish({ pending, journalLoading: false, journalError: false, originHasPending: totalCount > 0 })
+      }
+    } catch { if (this.valid(generation)) this.publish({ journalLoading: false, journalError: true, error: '无法使用本地录音存储，请允许浏览器保存网站数据后重试' }) }
   }
   async start(): Promise<void> {
     const account = this.account
-    if (!account || this.state.phase !== 'idle') return
+    if (!account || this.state.phase !== 'idle' || this.isRefreshLocked()) return
     const generation = this.generation; const signal = this.scope.signal
     this.publish({ phase: 'starting', recordingId: undefined, error: '', message: '正在准备麦克风…', elapsedMillis: 0, levels: [] })
     let session: CaptureSession | undefined
     try {
-      if (!this.storageReady) { await this.refresh(generation); if (!this.storageReady) throw new Error('本地保存不可用，未开始录音') }
+      if (!this.storageReady) {
+        await this.refresh(generation)
+        if (!this.storageReady) throw new Error('本地保存不可用，未开始录音')
+      }
+      if (this.isRefreshLocked()) {
+        if (this.valid(generation)) this.publish({ phase: 'idle', recordingId: undefined, message: '', error: '' })
+        return
+      }
       const release = await this.deps.lock()
-      if (!this.valid(generation)) { release(); return }
+      if (!this.valid(generation) || this.isRefreshLocked()) {
+        release()
+        if (this.valid(generation)) this.publish({ phase: 'idle', recordingId: undefined, message: '', error: '' })
+        return
+      }
       session = { generation, account, release, queue: Promise.resolve(), tail: [], writeError: '', queued: 0, bytes: 0 }
       this.session = session
       if (!this.valid(generation) || signal.aborted) return
       const member = await this.deps.membership(account.userId, signal)
-      if (!this.valid(generation) || signal.aborted) return
+      if (!this.valid(generation) || signal.aborted || this.isRefreshLocked()) {
+        if (this.valid(generation) && this.isRefreshLocked()) {
+          this.publish({ phase: 'idle', recordingId: undefined, message: '', error: '' })
+        }
+        return
+      }
       if (member.userId !== account.userId) throw new Error('账号已变化，请重新开始录音')
       const maxMillis = directRecordingLimit(member, this.deps.now())
       this.publish({ maxMillis })
       const device = await this.deps.device?.().catch(() => recordingDeviceSnapshot()) ?? recordingDeviceSnapshot()
-      if (!this.valid(generation) || signal.aborted) return
+      if (!this.valid(generation) || signal.aborted || this.isRefreshLocked()) {
+        if (this.valid(generation) && this.isRefreshLocked()) {
+          this.publish({ phase: 'idle', recordingId: undefined, message: '', error: '' })
+        }
+        return
+      }
       const current = session
       current.capture = await this.deps.capture({
         signal, maxMillis,
         onReady: async sampleRate => {
           if (!this.valid(generation)) throw new Error('账号已切换，未开始录音')
+          if (this.isRefreshLocked()) throw new Error('正在刷新运行环境，未开始录音')
           const startedAt = this.deps.now(); const id = this.deps.id()
           const stamp = new Date(startedAt).toLocaleString('sv-SE').replace(/[^0-9]/g, '')
           const record: LocalMicrophoneRecording = { timeZone: getArkmeEffectiveTimeZone(), recordingDevice: { ...device }, id, accountKey: account.key, userId: account.userId, startedAt, sampleRate, bytes: 0, chunks: 0, finished: false, fileName: `即我录音-${stamp}-${id.slice(0, 8)}.wav` }
           await this.deps.journal.create(record); current.record = record
           if (!this.valid(generation)) throw new Error('账号已切换，未开始录音')
+          if (this.isRefreshLocked()) throw new Error('正在刷新运行环境，未开始录音')
           this.publish({ startedAt, recordingId: id })
         },
         onChunk: (pcm, level) => this.chunk(current, pcm, level),
         onInterrupted: reason => { void this.finishSession(current, false, reason) },
       })
       if (!this.valid(generation) || current.stopping) { await current.capture.stop(); return }
+      if (this.isRefreshLocked()) {
+        const startedCapture = current.capture
+        delete current.capture
+        await startedCapture.stop().catch(() => undefined)
+        throw new Error('正在刷新运行环境，未开始录音')
+      }
       this.publish({ phase: 'recording', message: '正在录音' })
     } catch (error) {
       if (session?.record && !session.bytes) await this.deps.journal.remove(session.record.id).catch(() => undefined)
@@ -283,5 +339,6 @@ export const directRecordingStore = new DirectRecordingStore({
   journal: new IndexedMicrophoneJournal(), capture: captureMicrophone,
   membership: (userId, signal) => callArkme<ArkmeMembership>('membership.current', { expectedUserId: userId }, signal),
   upload: (...args) => uploadArkmeRecording(...args), lock: lockDirectRecording, now: () => Date.now(), id: () => crypto.randomUUID(),
+  isRefreshFrozen: isDesktopRuntimeRefreshFrozen,
   presence: (accountKey, fact) => callArkme('recordings.presence.capture', { accountKey, ...fact }),
 })

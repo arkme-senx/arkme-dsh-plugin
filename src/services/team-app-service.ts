@@ -108,6 +108,7 @@ function projectTeamConversationPreview(
   return {
     text: rawText,
     status,
+    ...(typeof raw.retryable === 'boolean' ? { retryable: raw.retryable } : {}),
     hasMedia: raw.has_media === true,
     templateKind,
     ...(summary !== undefined ? { summary } : {}),
@@ -203,6 +204,200 @@ export class TeamAppService {
     return id
   }
   async worldTeamRef(id: import('../record-owner-id.js').RecordOwnerId, actor: number): Promise<string> { return this.ref('team', { team_id: id }, actor) }
+  private async mapWithControlledConcurrency<T, R>(
+    items: readonly T[],
+    concurrency: number,
+    signal: AbortSignal | undefined,
+    fn: (item: T) => Promise<R>,
+  ): Promise<R[]> {
+    const out: R[] = new Array(items.length)
+    for (let i = 0; i < items.length; i += concurrency) {
+      signal?.throwIfAborted()
+      const slice = items.slice(i, i + concurrency)
+      const chunk = await Promise.all(slice.map((item) => fn(item)))
+      for (let j = 0; j < chunk.length; j++) {
+        out[i + j] = chunk[j]!
+      }
+    }
+    signal?.throwIfAborted()
+    return out
+  }
+  /**
+   * Host-only MiniApp grant helper: resolves multiple groups of opaque viewer-scoped `teamRef`s
+   * against ONE shared `/api/v1/team/list-mine` membership snapshot so batch multi-scope grants
+   * stay consistent even when the cross-grant union exceeds 200 refs. Each group is individually
+   * enforced to contain 1..200 valid team refs. NEVER exposes raw numeric `team_id`s to the renderer.
+   */
+  async resolveMiniAppTeamRefGroups(
+    groups: readonly (readonly string[])[],
+    signal?: AbortSignal,
+  ): Promise<Array<{ teamIds: number[]; validRefsByTeamId: Map<number, string>; teamIdByRef: Map<string, number> }>> {
+    if (!Array.isArray(groups) || groups.length === 0) {
+      throw new ArkmePluginError('miniapp-grant-team-required', '请至少选择 1 个团队', false, 400)
+    }
+    const normalizedGroups: string[][] = []
+    const uniqueRefs: string[] = []
+    const uniqueRefSet = new Set<string>()
+    for (const group of groups) {
+      if (!Array.isArray(group) || group.length === 0) {
+        throw new ArkmePluginError('miniapp-grant-team-required', '请至少选择 1 个团队', false, 400)
+      }
+      if (group.length > 200) {
+        throw new ArkmePluginError('miniapp-grant-team-limit', '单次最多选择 200 个团队', false, 400)
+      }
+      const cleaned: string[] = []
+      for (const rawRef of group) {
+        if (typeof rawRef !== 'string' || rawRef.trim() === '') {
+          throw new ArkmePluginError('miniapp-grant-team-invalid', '团队引用无效，请刷新团队列表后重试', false, 400)
+        }
+        const trimmedRef = rawRef.trim()
+        cleaned.push(trimmedRef)
+        if (!uniqueRefSet.has(trimmedRef)) {
+          uniqueRefSet.add(trimmedRef)
+          uniqueRefs.push(trimmedRef)
+        }
+      }
+      normalizedGroups.push(cleaned)
+    }
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    const actor = session.userId
+    const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/list-mine', {}, session, signal, true))
+    const memberTeamIds = new Set<number>()
+    for (const rawTeam of list(data.teams)) {
+      const id = recordOwnerId(rawTeam.team_id)
+      if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+        memberTeamIds.add(id)
+      }
+    }
+    const decodedIds = await this.mapWithControlledConcurrency(
+      uniqueRefs,
+      12,
+      signal,
+      async (trimmedRef) => {
+        const decoded = await this.open('team', trimmedRef, actor)
+        if (decoded.environment !== this.runtime.config.environment) {
+          throw invalid()
+        }
+        const id = recordOwnerId(decoded.team_id)
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || !memberTeamIds.has(id)) {
+          throw new ArkmePluginError('miniapp-grant-team-forbidden', '所选团队无效或你已不是该团队成员，请刷新团队列表后重试', false, 403)
+        }
+        return id
+      },
+    )
+    const idByUniqueRef = new Map<string, number>()
+    for (let i = 0; i < uniqueRefs.length; i++) {
+      idByUniqueRef.set(uniqueRefs[i]!, decodedIds[i]!)
+    }
+    signal?.throwIfAborted()
+    const current = await this.runtime.accountScopedSession()
+    if (!current || current.userId !== actor || current.refreshToken !== session.refreshToken) {
+      throw new ArkmePluginError('team-account-changed', '登录账号已变化，请重新打开授权页面', false, 409)
+    }
+    return normalizedGroups.map((cleaned) => {
+      const validRefsByTeamId = new Map<number, string>()
+      const teamIdByRef = new Map<string, number>()
+      for (const trimmedRef of cleaned) {
+        const id = idByUniqueRef.get(trimmedRef)!
+        if (!validRefsByTeamId.has(id)) {
+          validRefsByTeamId.set(id, trimmedRef)
+        }
+        teamIdByRef.set(trimmedRef, id)
+      }
+      const teamIds = [...validRefsByTeamId.keys()].sort((a, b) => a - b)
+      if (teamIds.length === 0 || teamIds.length > 200) {
+        throw new ArkmePluginError('miniapp-grant-team-invalid', '有效团队数量必须在 1..200 之间', false, 400)
+      }
+      return { teamIds, validRefsByTeamId, teamIdByRef }
+    })
+  }
+  async resolveMiniAppTeamRefs(
+    teamRefs: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<{ teamIds: number[]; validRefsByTeamId: Map<number, string>; teamIdByRef: Map<string, number> }> {
+    const [resolved] = await this.resolveMiniAppTeamRefGroups([teamRefs], signal)
+    return resolved!
+  }
+  /**
+   * Host-only MiniApp grant helper: reverse-maps stored numeric `allowed_team_ids`
+   * against the current account's `list-mine` teams into opaque `teamRef`s for renderer UI
+   * check-box hydration. NEVER exposes raw numeric `team_id`s to the renderer.
+   */
+  async projectMiniAppGrantedTeamRefs(
+    input: {
+      grantsByScope: ReadonlyMap<string, readonly number[]>
+      candidateTeamRefs?: readonly string[]
+    },
+    signal?: AbortSignal,
+  ): Promise<{ teams: Array<ArkmeTeam & { key: string }>; grantedTeamRefsByScope: Record<string, string[]> }> {
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    const actor = session.userId
+    const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/list-mine', {}, session, signal, true))
+    const rawTeams = list(data.teams)
+    const teams: Array<ArkmeTeam & { key: string }> = []
+    const memberTeamIds = new Set<number>()
+    const teamRefById = new Map<number, string>()
+    const projectedTeams = await this.mapWithControlledConcurrency(
+      rawTeams,
+      12,
+      signal,
+      async (rawTeam) => ({ rawTeam, projected: await this.team(rawTeam, actor) }),
+    )
+    for (const { rawTeam, projected } of projectedTeams) {
+      const id = recordOwnerId(rawTeam.team_id)
+      teams.push(projected)
+      if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+        memberTeamIds.add(id)
+        teamRefById.set(id, projected.teamRef)
+      }
+    }
+    if (Array.isArray(input.candidateTeamRefs) && input.candidateTeamRefs.length > 0) {
+      const candidates = input.candidateTeamRefs
+        .slice(0, 500)
+        .filter((rawRef): rawRef is string => typeof rawRef === 'string' && rawRef.trim() !== '')
+        .map((rawRef) => rawRef.trim())
+      const decodedCandidates = await this.mapWithControlledConcurrency(
+        candidates,
+        12,
+        signal,
+        async (trimmedRef): Promise<{ id: number; ref: string } | undefined> => {
+          try {
+            const decoded = await this.open('team', trimmedRef, actor)
+            if (decoded.environment !== this.runtime.config.environment) return undefined
+            const id = recordOwnerId(decoded.team_id)
+            if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0 && memberTeamIds.has(id)) {
+              return { id, ref: trimmedRef }
+            }
+          } catch {
+            // Ignore stale or unrelated candidate teamRef entries
+          }
+          return undefined
+        },
+      )
+      for (const entry of decodedCandidates) {
+        if (entry) {
+          teamRefById.set(entry.id, entry.ref)
+        }
+      }
+    }
+    signal?.throwIfAborted()
+    const grantedTeamRefsByScope: Record<string, string[]> = {}
+    for (const [scope, ids] of input.grantsByScope.entries()) {
+      const refs: string[] = []
+      const seen = new Set<string>()
+      for (const id of ids) {
+        const ref = teamRefById.get(id)
+        if (ref && !seen.has(ref)) {
+          seen.add(ref)
+          refs.push(ref)
+        }
+      }
+      grantedTeamRefsByScope[scope] = refs
+    }
+    return { teams, grantedTeamRefsByScope }
+  }
   async resolveConversation(ref:string,actor:number):Promise<{conversation_uid:string;side:TeamSide}>{
     const value=await this.open('conversation',ref,actor)
     if(!str(value.conversation_uid)||!['team','external'].includes(str(value.side)))throw invalid()

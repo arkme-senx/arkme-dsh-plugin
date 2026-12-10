@@ -1,5 +1,15 @@
+import type { ArkmeRecordingOriginSummary, ArkmeRecordingUploadChannel } from './recording-origin-shared.js'
+
 /** Immutable facts captured once; absent historical facts remain unknown. */
-export interface RecordingDevice { platform: string; model?: string; name?: string; serial_number?: string }
+export interface RecordingDevice {
+  platform: string
+  model?: string
+  name?: string
+  device_uid?: string
+  upload_channel?: ArkmeRecordingUploadChannel
+  source_tag?: string
+  serial_number?: string
+}
 export interface RecordingUploadLocation {
   status: 'available' | 'denied' | 'disabled' | 'unsupported' | 'timeout' | 'failed' | 'interrupted'
   coordinate_system: 'wgs84'
@@ -12,6 +22,7 @@ export interface RecordingUploadLocation {
 export interface RecordingSnapshot {
   recording_device?: RecordingDevice
   upload_location?: RecordingUploadLocation
+  origin?: ArkmeRecordingOriginSummary
   upload_completed_at?: number
   start_at?: number
   end_at?: number

@@ -282,6 +282,9 @@ export type MiniAppErrorCode =
   | 'not_found'
   | 'notification_daily_limit_exceeded'
   | 'notification_rule_limit_exceeded'
+  | 'team_access_denied'
+  | 'miniapp_team_write_forbidden'
+  | 'miniapp_team_delete_forbidden'
 
 ${renderArrangementInterfacesDTS(snap)}
 
@@ -502,6 +505,7 @@ export interface CollectionDoc {
   ref_arrangement_uid?: string
   payload?: Record<string, unknown>
   vector_hash?: string
+  permissions?: { can_edit: boolean; can_delete: boolean }
   deleted: boolean
   created_at?: number
   updated_at: number
@@ -733,6 +737,36 @@ export interface MiniAppActivityEndResult {
   reason?: string
 }
 
+export interface MiniAppDeviceLayoutSnapshot {
+  viewport_width: number
+  viewport_height: number
+  safe_area: { top: number; bottom: number; left: number; right: number }
+  capsule_rect: { x: number; y: number; width: number; height: number }
+  orientation: 'portrait' | 'landscape'
+  immersive: boolean
+  size_class: 'compact' | 'medium' | 'expanded'
+  host_kind: 'ios' | 'android' | 'desktop' | 'web' | (string & {})
+  layout_mode: 'compact' | 'responsive'
+  size_mode?: 'compact' | 'wide' | 'maximized' | (string & {})
+}
+
+export interface MiniAppDeviceInfo {
+  platform: string
+  host_kind: 'ios' | 'android' | 'desktop' | 'web' | (string & {})
+  os_version: string
+  screen_width: number
+  screen_height: number
+  dpr: number
+  language: string
+  timezone: string
+  online: boolean
+  dark_mode: boolean
+  reduced_motion: boolean
+  pointer: 'fine' | 'coarse'
+  hover: boolean
+  size_class: 'compact' | 'medium' | 'expanded'
+}
+
 export interface ArkmeMiniAppSDK {
   /** Read-only launch parameters injected by host (e.g. notification_uid, notification_route). */
   launchParams?: Readonly<Record<string, string>>
@@ -744,6 +778,7 @@ export interface ArkmeMiniAppSDK {
     pickOption(params: { title?: string; options: Array<{ id: string; label: string }>; value?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
     setBackButton(params: { visible: boolean }): Promise<{ visible: boolean }>
     stopPullRefresh(): Promise<{ stopped: boolean }>
+    setOrientation?(params: { orientation: 'portrait' | 'landscape' | 'auto' } | 'portrait' | 'landscape' | 'auto'): Promise<{ orientation: 'portrait' | 'landscape' | 'auto'; applied: boolean }>
 
     toast(params: { message: string }): Promise<{ shown: boolean }>
     setTitle(params: { title: string }): Promise<{ title: string }>
@@ -777,6 +812,14 @@ export interface ArkmeMiniAppSDK {
     beginMigration(params: { from_schema_version: number; to_schema_version: number }): Promise<{ migration_token: string; from_schema_version: number; to_schema_version: number; expires_at: number }>
     commitMigration(params: { migration_token: string }): Promise<{ stored_schema_version: number; latest_seq: number; doc_count: number; total_bytes: number }>
     abortMigration(params: { migration_token: string }): Promise<{ aborted: boolean }>
+  }
+  /** Team-shared structured collections (requires storage:team, range=selected_teams|all; mutually exclusive with room:* and conversation:*). */
+  teamCollection?: {
+    upsert(params: { team_id: number; items: CollectionUpsertItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
+    delete(params: { team_id: number; items: CollectionDeleteItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
+    query(params: { team_id: number; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }): Promise<{ stored_schema_version: number; latest_seq: number; items: CollectionDoc[]; has_more: boolean; next_cursor?: string }>
+    sync(params: { team_id: number; collection?: string; since_seq: number; limit?: number }): Promise<{ stored_schema_version: number; latest_seq: number; min_available_seq: number; items: CollectionDoc[]; has_more: boolean; full_resync_required: boolean }>
+    resync(params: { team_id: number; collection: string; limit?: number; anchor_seq?: number }): Promise<{ team_id: number; items: CollectionDoc[]; latest_seq: number }>
   }
   pipeline: {
     /** Manage background analysis pipelines declared in manifest.json#pipelines (requires pipeline:run + storage:private). */
@@ -899,6 +942,14 @@ export interface ArkmeMiniAppSDK {
       /** Cross-domain semantic search; sources determines required read scopes (record -> record:read, recording -> recording:read, chat -> chat:read). */
       search(params: { query: string; sources: Array<'record' | 'recording' | 'chat'>; limit?: number; start_at?: number; end_at?: number; min_score?: number }): Promise<{ items: Array<Record<string, unknown>>; backend?: string }>
     }
+    teamAgent: {
+      /** Read-only Team AI Ops queries (requires team_agent:read, range=selected_teams|all). */
+      query(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Team AI Ops operational mutations such as alert triage, nickname, and device toggle (requires team_agent:write, range=selected_teams|all). */
+      mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** High-sensitivity Team AI governance mutations such as SOP policies, invites, and cost calibration (requires team_agent:manage, range=selected_teams|all). */
+      manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
   }
   room: {
     getContext(): Promise<MiniAppRoomContext>
@@ -1003,6 +1054,10 @@ export interface ArkmeMiniAppSDK {
   }
   device?: {
     haptic(params?: { style?: 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning' | 'error' } | string): Promise<{ ok?: boolean; supported?: boolean }>
+    /** Query current viewport geometry, size class, host kind, and layout mode (no permission required). */
+    getLayout?(): Promise<MiniAppDeviceLayoutSnapshot>
+    /** Query current host device capabilities, pointer/hover mode, and size class (no permission required). */
+    getInfo?(): Promise<MiniAppDeviceInfo>
   }
   audio?: {
     playSfx(params?: { preset?: string; volume?: number } | string): Promise<{ ok?: boolean; supported?: boolean }>
@@ -1025,7 +1080,7 @@ export interface ArkmeMiniAppSDK {
     /** End an activity and flush its summary and action chunks (optional activity:write; gracefully returns ok=false when denied/paused). */
     end(params: MiniAppActivityEndInput): Promise<MiniAppActivityEndResult>
   }
-  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'room.realtime' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
+  onEvent(event: 'data.changed' | 'theme.changed' | 'layout.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'room.realtime' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
 }
 
 export type ArkmeMiniAppUI = Pick<ArkmeMiniAppSDK['ui'], 'confirm' | 'actionSheet' | 'pickTime' | 'pickDate' | 'pickOption' | 'setBackButton' | 'stopPullRefresh'> & {

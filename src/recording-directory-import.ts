@@ -7,6 +7,7 @@ import { MAX_RECORDING_IMPORT_BYTES, RecordingImportContractError, sameRecording
   type RecordingDirectorySource, type RecordingDirectoryEntry, type RecordingDirectorySelection,
   type PublicRecordingImportJob } from './recording-import-contract.js'
 import { recordingImportFileNameKey } from './recording-import-shared.js'
+import { MAX_RECORDING_SOURCE_TAG_RUNES, sanitizeRecordingSourceTagInput } from './recording-origin-shared.js'
 import { recordingToolMemberKey, type RecordingToolBatchPlanner, type RecordingToolBatchMember } from './recording-tool-batch.js'
 
 export interface RecordingDirectoryInput {
@@ -15,6 +16,7 @@ export interface RecordingDirectoryInput {
   archiveTimeZone?: string
   recursive: boolean
   ownership: 'self' | 'other'
+  sourceTag?: string
   startTimes?: Array<{ relativePath: string; startAtMillis: number }>
 }
 interface PreparedRecordingDirectoryEntry extends RecordingDirectoryEntry {
@@ -53,7 +55,7 @@ interface DirectoryRecordingOwner {
   recordingStrategies(input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
   recordingImportUserId(): Promise<number>
   recordingDirectorySnapshot(candidates: readonly RecordingDirectoryCandidate[], expectedUserId: number, signal?: AbortSignal): Promise<RecordingDirectorySnapshot>
-  acceptRecordingImport(sourceHandle: string, metadata: Omit<RecordingImportIdentity, 'userId'> & { mimeType: string; recordingKind: 3; timeZone?: string } & Partial<RecordingToolBatchMember>, expectedUserId: number, signal?: AbortSignal): Promise<PublicRecordingImportJob>
+  acceptRecordingImport(sourceHandle: string, metadata: Omit<RecordingImportIdentity, 'userId'> & { mimeType: string; recordingKind: 3; timeZone?: string; sourceTag?: string } & Partial<RecordingToolBatchMember>, expectedUserId: number, signal?: AbortSignal): Promise<PublicRecordingImportJob>
   retryRecordingImport(importRef: string, expectedRevision: number, signal?: AbortSignal): Promise<PublicRecordingImportJob>
   waitRecordingImport(importRef: string, signal?: AbortSignal): Promise<PublicRecordingImportJob>
 }
@@ -77,6 +79,11 @@ function validateInput(input: RecordingDirectoryInput): Map<string, number> {
   }
   if (input.sourceTimeZone !== undefined) recordingTimeZone(input.sourceTimeZone)
   if (input.archiveTimeZone !== undefined) recordingTimeZone(input.archiveTimeZone)
+  if (input.sourceTag !== undefined) {
+    if (typeof input.sourceTag !== 'string' || !sanitizeRecordingSourceTagInput(input.sourceTag).valid) {
+      throw new RecordingImportContractError('recording-source-tag-invalid', `录音来源备注不能包含控制字符且最多 ${String(MAX_RECORDING_SOURCE_TAG_RUNES)} 个字符`)
+    }
+  }
   const times = new Map<string, number>()
   for (const row of input.startTimes ?? []) {
     if (typeof row.relativePath !== 'string' || row.relativePath === '' || times.has(row.relativePath) || !validStart(row.startAtMillis)) {
@@ -107,11 +114,12 @@ export async function prepareRecordingDirectory(
   const snapshot = await owner.recordingDirectorySnapshot(candidates.filter(file => validStart(file.startAtMillis))
     .map(file => ({ fileName: file.fileName, startAtMillis: file.startAtMillis! })), expectedUserId, signal)
   const names = nameCounts(scan)
+  const sourceTag = input.sourceTag?.trim() || undefined
   const preview: RecordingDirectoryPreviewItem[] = []
   for (const file of candidates) {
     try {
       await assertAccount(owner, expectedUserId, signal)
-      preview.push(await previewFile(source, file, file.startAtMillis, input.ownership === 'self' ? expectedUserId : 0, snapshot, names, signal))
+      preview.push(await previewFile(source, file, file.startAtMillis, input.ownership === 'self' ? expectedUserId : 0, snapshot, names, signal, sourceTag))
     } catch (error) {
       if (signal?.aborted || accountStopReason(errorCode(error)) !== undefined) throw error
       preview.push({ relativePath: file.relativePath, outcome: 'invalid', errorCode: errorCode(error) })
@@ -143,7 +151,7 @@ function matchesUploadedRecording(
 
 async function previewFile(
   source: RecordingDirectorySource, file: RecordingDirectoryEntry, startAtMillis: number | undefined,
-  belongUserId: number, snapshot: RecordingDirectorySnapshot, names: Map<string, number>, signal?: AbortSignal,
+  belongUserId: number, snapshot: RecordingDirectorySnapshot, names: Map<string, number>, signal?: AbortSignal, sourceTag?: string,
 ): Promise<RecordingDirectoryPreviewItem> {
   const item = { relativePath: file.relativePath }
   const key = recordingImportFileNameKey(file.fileName)
@@ -152,7 +160,12 @@ async function previewFile(
   if (!Number.isSafeInteger(file.fileSize) || file.fileSize <= 0 || file.fileSize > MAX_RECORDING_IMPORT_BYTES) {
     return { ...item, outcome: 'invalid', errorCode: 'recording-import-size-invalid' }
   }
-  if (snapshot.local.some(value => recordingImportFileNameKey(value.identity.fileName) === key)) return { ...item, outcome: 'pending_resume' }
+  const localMatches = snapshot.local.filter(value => recordingImportFileNameKey(value.identity.fileName) === key)
+  if (localMatches.length > 0) {
+    const requestedTag = sourceTag?.trim() || ''
+    const tagCompatible = localMatches.some(value => (value.identity.sourceTag?.trim() || '') === requestedTag)
+    return { ...item, outcome: tagCompatible ? 'pending_resume' : 'conflict' }
+  }
   if (!snapshot.existingFileNames.some(name => recordingImportFileNameKey(name) === key)) return { ...item, outcome: 'pending_upload' }
   const matches = snapshot.owner.filter(value => recordingImportFileNameKey(value.fileName) === key)
   if (matches.length !== 1 || !matches[0]!.hasFinishedUpload || matches[0]!.startAtMillis !== startAtMillis
@@ -194,8 +207,10 @@ export async function importRecordingDirectory(
   }
   const namedCount = nameCounts(scan)
   const approved = new Map(prepared.preview.map(item => [item.relativePath, item]))
+  const sourceTag = input.sourceTag?.trim() || undefined
   const memberKeys = new Map(scan.files.map(file => [file.relativePath, recordingToolMemberKey([
     'directory', file.sourceSnapshot, file.relativePath, file.fileName, file.fileSize, file.startAtMillis, belongUserId,
+    ...(sourceTag === undefined ? [] : ['sourceTag', sourceTag]),
   ])]))
   const strategy = scan.files.some(file => approved.get(file.relativePath)?.outcome === 'pending_upload')
     ? recordingStrategy((await owner.recordingStrategies({ action: 'preference', expectedUserId: prepared.expectedUserId }, signal) as { strategy: string }).strategy) : undefined
@@ -206,7 +221,7 @@ export async function importRecordingDirectory(
       .map(file => ({ fileName: file.fileName, startAtMillis: file.startAtMillis! })), prepared.expectedUserId, signal)
     for (const file of scan.files) {
       if (!['pending_upload', 'pending_resume'].includes(approved.get(file.relativePath)?.outcome ?? '')) continue
-      approved.set(file.relativePath, await previewFile(source, file, file.startAtMillis, belongUserId, snapshot, namedCount, signal))
+      approved.set(file.relativePath, await previewFile(source, file, file.startAtMillis, belongUserId, snapshot, namedCount, signal, sourceTag))
     }
     const plan = await planner(prepared.expectedUserId, scan.files.map(file => ({ key: memberKeys.get(file.relativePath)!,
       isNew: approved.get(file.relativePath)?.outcome === 'pending_upload', ...(strategy ? { strategy } : {}) })), signal, prepared.archiveTimeZone)
@@ -240,7 +255,7 @@ export async function importRecordingDirectory(
           result.stopped = 'owner_unavailable'
           break
         }
-        const current = await previewFile(source, file, file.startAtMillis, belongUserId, beforeCopy, namedCount, signal)
+        const current = await previewFile(source, file, file.startAtMillis, belongUserId, beforeCopy, namedCount, signal, sourceTag)
         await assertAccount(owner, prepared.expectedUserId, signal)
         if (current.outcome !== 'pending_upload' && current.outcome !== 'pending_resume') {
           item = { ...current, outcome: current.outcome }
@@ -262,7 +277,7 @@ export async function importRecordingDirectory(
           }
           const existingNames = new Set(snapshot.existingFileNames.map(recordingImportFileNameKey))
           const local = snapshot.local.filter(value => recordingImportFileNameKey(value.identity.fileName) === key)
-          const exact = local.find(value => sameRecordingImportIdentity(value.identity, { ...metadata, userId: prepared.expectedUserId, ...(value.identity.strategy ? { strategy: value.identity.strategy } : {}) }))
+          const exact = local.find(value => sameRecordingImportIdentity(value.identity, { ...metadata, userId: prepared.expectedUserId, ...(value.identity.strategy ? { strategy: value.identity.strategy } : {}), ...(sourceTag === undefined ? {} : { sourceTag }) }))
           if (local.length > 0) {
             if (exact === undefined) item = { ...item, outcome: 'conflict', message: '同名本地任务与该录音不一致' }
             else if (exact.task.phase === 'failed' && exact.task.retryable && exact.task.errorCode !== 'recording_storage_exhausted') {
@@ -279,8 +294,13 @@ export async function importRecordingDirectory(
             item = { ...item, outcome: uploaded ? 'matched_uploaded' : 'conflict',
               message: uploaded ? '已有元数据匹配且上传已收尾的录音' : '已有同名录音，但无法确认与该文件匹配且上传完成' }
           } else {
-            admitted = await owner.acceptRecordingImport(sourceHandle, { ...metadata, recordingKind: 3, timeZone: members[memberKeys.get(file.relativePath)!]?.batch.timeZone ?? prepared.archiveTimeZone!, strategy: members[memberKeys.get(file.relativePath)!] ? recordingStrategy(members[memberKeys.get(file.relativePath)!]!.strategy) : recordingStrategy(strategy),
-              ...members[memberKeys.get(file.relativePath)!] }, prepared.expectedUserId, signal)
+            admitted = await owner.acceptRecordingImport(sourceHandle, {
+              ...metadata, recordingKind: 3,
+              timeZone: members[memberKeys.get(file.relativePath)!]?.batch.timeZone ?? prepared.archiveTimeZone!,
+              ...(sourceTag === undefined ? {} : { sourceTag }),
+              strategy: members[memberKeys.get(file.relativePath)!] ? recordingStrategy(members[memberKeys.get(file.relativePath)!]!.strategy) : recordingStrategy(strategy),
+              ...members[memberKeys.get(file.relativePath)!],
+            }, prepared.expectedUserId, signal)
             sourceHandle = undefined // The existing coordinator owns the admitted copy.
           }
           if (admitted !== undefined) {

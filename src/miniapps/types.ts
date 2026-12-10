@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：display.layout 宽屏自适应声明、布局快照与跨端契约)
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：notification:send 强制可选、SDK 协议与防骚扰配额红线)
 export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
 export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
@@ -55,6 +56,7 @@ export type MiniAppPermissionScope =
   | 'arrangement:write'
   | 'arrangement:delete'
   | 'storage:private'
+  | 'storage:team'
   | 'media:pick'
   | 'media:camera'
   | 'media:microphone'
@@ -72,6 +74,9 @@ export type MiniAppPermissionScope =
   | 'event:read'
   | 'event:write'
   | 'event:manage'
+  | 'team_agent:read'
+  | 'team_agent:write'
+  | 'team_agent:manage'
   | 'recording:read'
   | 'call:read'
   | 'chat:read'
@@ -87,10 +92,24 @@ export type MiniAppPermissionRange =
   | 'topics'
   | 'all'
   | 'selected_chats'
+  | 'selected_teams'
   | 'direct_only'
   | 'group_only'
   | 'room'
   | 'conversation'
+
+export type MiniAppTeamStorageWritePolicy = 'admin_only' | 'creator_or_admin' | 'any_member'
+export type MiniAppTeamStorageDeletePolicy = 'admin_only' | 'creator_only' | 'creator_or_admin' | 'any_member'
+
+export interface MiniAppTeamStorageCollectionDecl {
+  name: string
+  write_policy?: MiniAppTeamStorageWritePolicy
+  delete_policy?: MiniAppTeamStorageDeletePolicy
+}
+
+export interface MiniAppTeamStorageDecl {
+  collections?: MiniAppTeamStorageCollectionDecl[]
+}
 
 export type MiniAppConversationKind = 'direct' | 'group' | 'quick_note'
 export type MiniAppConversationMountMode = 'all' | 'selected' | 'none'
@@ -103,6 +122,8 @@ export interface MiniAppConversationCollectionDecl {
   creator_owned_fields?: string[]
   searchable?: boolean
   search_kind?: string
+  emit_chat_cards?: boolean
+  emit_member_notifications?: boolean
 }
 
 export interface MiniAppConversationDecl {
@@ -138,6 +159,18 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'activity:write',
 ])
 
+const TEAM_SCOPES = new Set<MiniAppPermissionScope>([
+  'storage:team',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
+])
+
+const TEAM_RANGES = new Set<MiniAppPermissionRange>([
+  'selected_teams',
+  'all',
+])
+
 const CHAT_READ_RANGES = new Set<MiniAppPermissionRange>([
   'selected_chats',
   'direct_only',
@@ -161,6 +194,9 @@ export function isValidMiniAppGrantRangeForScope(scope: MiniAppPermissionScope, 
   if (scope === 'chat:read') {
     return CHAT_READ_RANGES.has(range as MiniAppPermissionRange)
   }
+  if (TEAM_SCOPES.has(scope)) {
+    return TEAM_RANGES.has(range as MiniAppPermissionRange)
+  }
   if (scope === 'ai:complete') {
     return range === 'all' || range === 'created_by_app'
   }
@@ -174,6 +210,7 @@ export function defaultMiniAppGrantRangeForScope(scope: MiniAppPermissionScope):
   if (scope === 'room:session' || scope === 'room:state') return 'room'
   if (scope === 'conversation:mount' || scope === 'conversation:state') return 'conversation'
   if (scope === 'chat:read') return 'selected_chats'
+  if (TEAM_SCOPES.has(scope)) return 'selected_teams'
   if (scope === 'ai:complete' || ALL_ONLY_SCOPES.has(scope)) return 'all'
   return 'created_by_app'
 }
@@ -190,6 +227,20 @@ export interface MiniAppPageDeclaration {
   title: string
 }
 
+export type MiniAppDisplayLayout = 'compact' | 'responsive'
+export type MiniAppViewportSizeClass = 'compact' | 'medium' | 'expanded'
+
+export const MINIAPP_VIEWPORT_BREAKPOINTS = {
+  medium: 640,
+  expanded: 1024,
+} as const
+
+export function classifyMiniAppViewportSizeClass(widthPx: number): MiniAppViewportSizeClass {
+  if (widthPx >= MINIAPP_VIEWPORT_BREAKPOINTS.expanded) return 'expanded'
+  if (widthPx >= MINIAPP_VIEWPORT_BREAKPOINTS.medium) return 'medium'
+  return 'compact'
+}
+
 export interface MiniAppDisplayDeclaration {
   ui_kit?: 'arkme-v1' | 'none'
   pull_to_refresh?: boolean
@@ -202,6 +253,9 @@ export interface MiniAppDisplayDeclaration {
   allow_zoom?: boolean
   horizontal_scroll?: boolean
   allow_selection?: boolean
+  presentation?: 'fullscreen' | 'sheet'
+  sheet_expandable?: boolean
+  layout?: MiniAppDisplayLayout
 }
 
 export const ARKME_MINIAPP_AI_SLOTS = [
@@ -339,6 +393,7 @@ export interface MiniAppManifestV0 {
   storage?: {
     schema_version: number
   }
+  team_storage?: MiniAppTeamStorageDecl
   room?: MiniAppRoomDecl
   conversation?: MiniAppConversationDecl
   permissions: MiniAppPermissionDeclaration[]
@@ -347,6 +402,8 @@ export interface MiniAppManifestV0 {
   pipelines?: MiniAppPipelineDeclaration[]
   allowed_external_urls: []
 }
+
+export type MiniAppManifest = MiniAppManifestV0
 
 export type MiniAppBridgeErrorCode =
   | 'duplicate_request'
@@ -387,6 +444,9 @@ export type MiniAppBridgeErrorCode =
   | 'conversation_write_forbidden'
   | 'conversation_delete_forbidden'
   | 'conversation_not_found'
+  | 'team_access_denied'
+  | 'miniapp_team_write_forbidden'
+  | 'miniapp_team_delete_forbidden'
   | 'not_authority'
   | 'not_seated'
 

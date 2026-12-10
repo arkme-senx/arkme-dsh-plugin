@@ -350,6 +350,9 @@ export class LocalRecorderOwner {
       accepted = true; await this.guard(account); return job
     } finally { if (!accepted) await unlink(temporary).catch(() => undefined) }
   }
+  hasActiveWork(): boolean {
+    return this.discovering || this.jobs.size > 0 || this.busyPorts.size > 0 || this.preparing.size > 0 || this.importing.size > 0
+  }
   async dispose() {
     this.closed = true
     this.cancelActive()

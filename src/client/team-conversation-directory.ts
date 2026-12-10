@@ -7,6 +7,7 @@ import { subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges } from './tea
 import type { TeamChannel, TeamConversation, TeamPage, TeamSide, TeamConversationReadState } from '../team-app-contract.js'
 import { teamDirectoryPreferences, teamEntryHidden, teamEntryPinned, type TeamDirectoryPreferences } from './team-directory-preferences.js'
 import { openedTeamConversations, mergeOpenedTeamConversation } from './team-opened-conversations.js'
+import { TeamPreviewRetryScheduler } from './team-preview-retry.js'
 
 type Snapshot = { workspaceSupported?:boolean; workspaceFolders:TeamWorkspaceFolder[]; foldersError?:string; items: TeamConversation[]; hasMore: boolean; loading: boolean; hasLoaded: boolean; error?: string }
 const empty: Snapshot = Object.freeze({ workspaceFolders:[], items: [], hasMore: false, loading: false, hasLoaded: false })
@@ -81,6 +82,7 @@ export function startTeamDirectory(key: string): () => void {
   let pendingMore = false
   let folderRequest: AbortController | undefined
   let foldersReady: Promise<void> | undefined
+  const previewRetry = new TeamPreviewRetryScheduler()
   pendingReads.clear(); readStateFrontiers.clear()
   account = key; openedTeamConversations.activate(key); snapshot = { ...empty, items: itemsNow() }; emit()
   const stopOpened = openedTeamConversations.subscribe(changed => {
@@ -100,6 +102,7 @@ export function startTeamDirectory(key: string): () => void {
       return
     }
     running = more ? 'more' : 'refresh'
+    if (!readStateOnly) previewRetry.cancel()
     const token = revision
     const priority = background ? { background: true } : {}
     const transport = background ? { priority: 'background' as const } : undefined
@@ -196,6 +199,9 @@ export function startTeamDirectory(key: string): () => void {
     if (accessLost) ++revision
     const items = itemsNow()
     snapshot = { ...(snapshot.workspaceSupported===undefined?{}:{workspaceSupported:snapshot.workspaceSupported}),workspaceFolders:snapshot.workspaceFolders,...(snapshot.foldersError?{foldersError:snapshot.foldersError}:{}),items, hasMore: [...pages.values()].some(p => p.hasMore), loading: false, hasLoaded: true, ...(failure ? { error: failure } : {}) }; emit()
+    if (!readStateOnly && !failure && !accessLost && !pendingRefresh && !pendingMore) {
+      previewRetry.reconcile(items, () => { void refresh(false, false, true) })
+    }
     if (!readStateOnly && preferencesCurrent()) {
       // Publish conversation rows first, then sync preferences once the folder scope is known.
       void (async () => {
@@ -276,7 +282,7 @@ export function startTeamDirectory(key: string): () => void {
   window.addEventListener('online', focus)
   void refresh(false, false, true)
   return () => {
-    controller.abort(); folderRequest?.abort(); stop(); stopOpened(); stopWorkspace(); clearInterval(timer); window.removeEventListener('focus', focus); window.removeEventListener('online', focus)
+    controller.abort(); folderRequest?.abort(); previewRetry.reset(); stop(); stopOpened(); stopWorkspace(); clearInterval(timer); window.removeEventListener('focus', focus); window.removeEventListener('online', focus)
     if (request === refresh) { pendingReads.clear(); readStateFrontiers.clear(); account = ''; request = undefined; discard = undefined; snapshot = empty; openedTeamConversations.reset(key); emit() }
   }
 }

@@ -10,6 +10,7 @@ import { MagnifyingGlassPlus } from '@phosphor-icons/react/dist/icons/Magnifying
 import type { RecordingReadingRange } from './useRecordingReadingPosition.js'
 import type { ArkmeRecordingCoverageInterval, ArkmeRecordingDailyMetrics } from '../../types.js'
 import type { RecordingTimelineItem } from './recording-day-overview.js'
+import { localizeFallbackOriginDisplayName, type RecordingOriginVisual } from './recording-origin-presentation.js'
 import { recordingTextCount } from '../../recording-daily-metrics.js'
 import { RecordingPlaybackToggle } from './RecordingPlaybackToggle.js'
 import { RecordingDailyMetrics } from './RecordingDailyMetrics.js'
@@ -148,6 +149,7 @@ export interface ArkmeVisibleTimelineItem {
   endAtMillis: number
   aggregatedCount: number
   isMixedSpeakerAggregate: boolean
+  originKeys: readonly string[]
 }
 
 export function recordingTimelineSpeakerIdentity(item: RecordingTimelineItem): string {
@@ -170,6 +172,7 @@ export function recordingVisibleTimelineItems(
     endAtMillis: item.endAtMillis,
     aggregatedCount: 1,
     isMixedSpeakerAggregate: false,
+    originKeys: item.originKey ? [item.originKey] : [],
   }))
   const span = Math.max(1, windowEnd - windowStart)
   const binMillis = span / slots
@@ -193,12 +196,14 @@ export function recordingVisibleTimelineItems(
       if (item.endAtMillis > endAtMillis) endAtMillis = item.endAtMillis
       speakers.add(recordingTimelineSpeakerIdentity(item))
     }
+    const originKeys = [...new Set(bucket.map(item => item.originKey).filter((key): key is string => Boolean(key)))]
     aggregated.push({
       item: first,
       startAtMillis,
       endAtMillis,
       aggregatedCount: bucket.length,
       isMixedSpeakerAggregate: speakers.size > 1,
+      originKeys,
     })
   }
   return aggregated
@@ -294,7 +299,7 @@ const styles: Record<string, CSSProperties> = {
   loadingControl: { width: 200, height: 16, alignSelf: 'center', borderRadius: 8, background: desktop.hover },
 }
 
-export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverageState = 'ready', dailyMetrics, metricsLoading, textCountLoading = false, arrangementEntry, dayStartMillis, dayEndMillis, playheadMillis, readingRange, onNavigateAtMillis, isPlaying, hasActivePlayback = false, playbackLoading = false, loading = false, emptyState, onEditSpeaker, onReviewSpeaker, onImportAudio, onSelectAtMillis, onTogglePlayback }: {
+export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverageState = 'ready', dailyMetrics, metricsLoading, textCountLoading = false, arrangementEntry, dayStartMillis, dayEndMillis, playheadMillis, readingRange, onNavigateAtMillis, isPlaying, hasActivePlayback = false, playbackLoading = false, loading = false, emptyState, visibleOriginKeys = null, originSlotByKey, originVisualByKey, onEditSpeaker, onReviewSpeaker, onImportAudio, onSelectAtMillis, onTogglePlayback }: {
   items: RecordingTimelineItem[]
   coverage?: readonly ArkmeRecordingCoverageInterval[]
   coverageState?: 'ready' | 'partial' | 'error'
@@ -312,6 +317,9 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
   playbackLoading?: boolean
   loading?: boolean
   emptyState?: boolean
+  visibleOriginKeys?: readonly string[] | null
+  originSlotByKey?: ReadonlyMap<string, string>
+  originVisualByKey?: ReadonlyMap<string, RecordingOriginVisual>
   onEditSpeaker?(item: RecordingTimelineItem, anchor: { left: number; right: number; top: number; bottom: number }): void
   onReviewSpeaker?(item: RecordingTimelineItem, anchor: { left: number; right: number; top: number; bottom: number }): void
   onImportAudio?(): void
@@ -384,7 +392,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
     document.addEventListener('pointerdown', closeOutside)
     return () => document.removeEventListener('pointerdown', closeOutside)
   }, [detailOpen])
-  const dragRef = useRef<{ x: number; start: number; moved: boolean; item?: RecordingTimelineItem }>()
+  const dragRef = useRef<{ x: number; start: number; moved: boolean; segment?: ArkmeVisibleTimelineItem }>()
   const overviewDragRef = useRef(false)
   const overviewTargetRef = useRef<number>()
   const wheelDeltaRef = useRef(0)
@@ -421,13 +429,24 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
   }, [readingAtMillis, bounds.start, bounds.end])
 
   const windowEnd = Math.min(bounds.end, windowStart + visibleMillis)
+  const computeSlots = (originKeys: readonly string[]): string | undefined => {
+    if (!originSlotByKey || originKeys.length === 0) return undefined
+    const slots = [...new Set(originKeys.map(key => originSlotByKey.get(key)).filter((slot): slot is string => Boolean(slot)))]
+    return slots.length > 0 ? slots.join(' ') : undefined
+  }
   const visibleItems = useMemo(
-    () => recordingVisibleTimelineItems(speechItems, windowStart, windowEnd),
-    [speechItems, windowEnd, windowStart],
+    () => recordingVisibleTimelineItems(speechItems, windowStart, windowEnd).map(item => ({
+      ...item,
+      originSlots: computeSlots(item.originKeys),
+    })),
+    [speechItems, windowEnd, windowStart, originSlotByKey],
   )
   const overviewItems = useMemo(
-    () => recordingVisibleTimelineItems(speechItems, bounds.start, bounds.end),
-    [bounds.end, bounds.start, speechItems],
+    () => recordingVisibleTimelineItems(speechItems, bounds.start, bounds.end).map(item => ({
+      ...item,
+      originSlots: computeSlots(item.originKeys),
+    })),
+    [bounds.end, bounds.start, speechItems, originSlotByKey],
   )
   const allDaySpeakers = useMemo(() => {
     const speakers = new Map<string, { key: string; label: string; colorIndex: number; avatarRef?: string; durationMillis: number; items: RecordingTimelineItem[]; mergedSegments: Array<{ startAtMillis: number; endAtMillis: number }> }>()
@@ -520,9 +539,30 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
     else { setFocusWindowStart(nextStart); setFocusZoomIndex(nextIndex) }
   }
 
-  const seekFromPointer = (clientX: number, element: HTMLDivElement, item?: RecordingTimelineItem) => {
+  const visibleOriginSet = useMemo(() => (
+    visibleOriginKeys && visibleOriginKeys.length > 0 ? new Set(visibleOriginKeys) : null
+  ), [visibleOriginKeys])
+  const isOriginDimmed = (originKey?: string) => (
+    visibleOriginSet !== null && originKey !== undefined && !visibleOriginSet.has(originKey)
+  )
+  const isBucketOriginDimmed = (originKeys: readonly string[]) => (
+    visibleOriginSet !== null && originKeys.length > 0 && originKeys.every(key => !visibleOriginSet.has(key))
+  )
+
+  const seekFromPointer = (clientX: number, element: HTMLDivElement, segment?: ArkmeVisibleTimelineItem) => {
+    if (segment !== undefined && isBucketOriginDimmed(segment.originKeys)) return
+    const item = segment?.aggregatedCount === 1 ? segment.item : undefined
     const rect = element.getBoundingClientRect()
     const seekAtMillis = recordingTimelineSeekMillis((clientX - rect.left) / Math.max(1, rect.width), windowStart, windowEnd)
+    if (visibleOriginSet !== null && item === undefined) {
+      const hasVisibleAtTime = items.some(candidate => (
+        !isOriginDimmed(candidate.originKey) && seekAtMillis >= candidate.startAtMillis && seekAtMillis < candidate.endAtMillis
+      ))
+      const hasOnlyHiddenAtTime = !hasVisibleAtTime && items.some(candidate => (
+        isOriginDimmed(candidate.originKey) && seekAtMillis >= candidate.startAtMillis && seekAtMillis < candidate.endAtMillis
+      ))
+      if (hasOnlyHiddenAtTime) return
+    }
     // A short segment's minimum visual width can extend beyond its actual time interval.
     onSelectAtMillis(item !== undefined && (seekAtMillis < item.startAtMillis || seekAtMillis >= item.endAtMillis)
       ? Math.max(windowStart, item.startAtMillis) : seekAtMillis)
@@ -534,7 +574,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
     const segmentIndex = (event.target as HTMLElement | undefined)?.dataset?.recordingSegmentIndex
     const segment = segmentIndex === undefined ? undefined : visibleItems[Number(segmentIndex)]
     dragRef.current = { x: event.clientX, start: windowStart, moved: false,
-      ...(segment?.aggregatedCount === 1 ? { item: segment.item } : {}),
+      ...(segment ? { segment } : {}),
     }
   }
 
@@ -552,7 +592,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current
     dragRef.current = undefined
-    if (drag !== undefined && !drag.moved) seekFromPointer(event.clientX, event.currentTarget, drag.item)
+    if (drag !== undefined && !drag.moved) seekFromPointer(event.clientX, event.currentTarget, drag.segment)
   }
 
   const handleWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
@@ -570,7 +610,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
   const overviewPlayheadVisible = playheadMillis !== undefined && playheadMillis >= bounds.start && playheadMillis < bounds.end
   const playheadVisible = playheadMillis !== undefined && playheadMillis >= windowStart && playheadMillis <= windowEnd
   const canPlayAtSelection = hasActivePlayback || playheadMillis !== undefined && items.some(item => (
-    item.playable !== false && playheadMillis >= item.startAtMillis && playheadMillis < item.endAtMillis
+    item.playable !== false && !isOriginDimmed(item.originKey) && playheadMillis >= item.startAtMillis && playheadMillis < item.endAtMillis
   ))
   const playheadPercent = playheadVisible ? (playheadMillis - windowStart) / Math.max(1, windowEnd - windowStart) * 100 : 0
   const renderPlayheadControl = (percent: number, detail = false) => {
@@ -611,9 +651,16 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
   }
   const renderCoverage = (from: number, to: number, overview: boolean) => coverage.filter(range => range.endAtMillis > from && range.startAtMillis < to).map((range, index) => {
     const layout = recordingSegmentLayout(range.startAtMillis, range.endAtMillis, from, to)
-    const label = `${timeLabel(range.startAtMillis)}–${timeLabel(range.endAtMillis)} · ${range.sourceLabel} · ${coverageStatusLabel[range.status]}`
+    const originLabel = (range.originKey ? originVisualByKey?.get(range.originKey)?.pillLabel : undefined)
+      ?? localizeFallbackOriginDisplayName(range.originDisplayName)
+    const originPart = originLabel && originLabel !== range.sourceLabel ? ` · ${originLabel}` : ''
+    const label = `${timeLabel(range.startAtMillis)}–${timeLabel(range.endAtMillis)} · ${range.sourceLabel}${originPart} · ${coverageStatusLabel[range.status]}`
+    const slot = range.originKey ? originSlotByKey?.get(range.originKey) : undefined
+    const dimmed = isOriginDimmed(range.originKey)
     return <span key={`${range.startAtMillis}:${range.endAtMillis}:${index}`} data-recording-coverage={range.status}
-      title={label} aria-label={label} style={{ position: 'absolute', top: 0, bottom: 0, left: `${layout.leftPercent}%`, width: `${layout.widthPercent}%`, minWidth: 2, background: desktop.coverage }}>
+      data-recording-timeline-origin={slot ? '' : undefined}
+      data-origin-slots={slot}
+      title={label} aria-label={label} style={{ position: 'absolute', top: 0, bottom: 0, left: `${layout.leftPercent}%`, width: `${layout.widthPercent}%`, minWidth: 2, background: desktop.coverage, ...(dimmed ? { opacity: 0.18 } : {}) }}>
       {range.status === 'recording' && range.endAtMillis <= to && <span aria-hidden data-arkme-recording-breath="dot" style={{ ...breathStyle, position: 'absolute', right: 0, top: overview ? 2 : 5, width: 6, height: 6, borderRadius: '50%', background: arkmeTheme.danger }} />}
     </span>
   })
@@ -675,12 +722,18 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
           {renderCoverage(bounds.start, bounds.end, true)}
           {overviewItems.map(item => {
             const layout = recordingSegmentLayout(item.startAtMillis, item.endAtMillis, bounds.start, bounds.end)
-            return <span key={`overview:${item.item.itemId}:${String(item.startAtMillis)}`} aria-hidden style={{
-              ...styles.overviewSegment,
-              left: `${String(layout.leftPercent)}%`,
-              width: `${String(layout.widthPercent)}%`,
-              background: desktop.timelineBlue,
-            }} />
+            const slots = item.originSlots
+            const dimmed = isBucketOriginDimmed(item.originKeys)
+            return <span key={`overview:${item.item.itemId}:${String(item.startAtMillis)}`} aria-hidden
+              data-recording-timeline-origin={slots ? '' : undefined}
+              data-origin-slots={slots}
+              style={{
+                ...styles.overviewSegment,
+                left: `${String(layout.leftPercent)}%`,
+                width: `${String(layout.widthPercent)}%`,
+                background: desktop.timelineBlue,
+                ...(dimmed ? { opacity: 0.18 } : {}),
+              }} />
           })}
           {readingRange !== undefined && readingRange.startAtMillis < bounds.end && readingRange.endAtMillis > bounds.start && <span
             data-recording-reading-at={readingRange.startAtMillis} aria-label={`正在阅读 ${timeLabel(readingRange.startAtMillis)}`}
@@ -752,9 +805,13 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
             {renderCoverage(windowStart, windowEnd, false)}
             {visibleItems.map((item, index) => {
               const layout = recordingSegmentLayout(item.startAtMillis, item.endAtMillis, windowStart, windowEnd)
+              const slots = item.originSlots
+              const dimmed = isBucketOriginDimmed(item.originKeys)
               return <button data-arkme-feedback="neutral"
                 key={`${item.item.itemId}:${String(item.startAtMillis)}`}
                 data-recording-segment-index={index}
+                data-recording-timeline-origin={slots ? '' : undefined}
+                data-origin-slots={slots}
                 type="button"
                 style={{
                   ...styles.segment, top: 4, bottom: 4,
@@ -763,15 +820,17 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
                   background: item.isMixedSpeakerAggregate
                     ? desktop.secondary
                     : item.item.isBackground ? desktop.tertiary : recordingSpeakerColor(item.item.speakerColorIndex),
+                  ...(dimmed ? { opacity: 0.18, cursor: 'default' } : {}),
                 }}
                 aria-label={item.isMixedSpeakerAggregate
-                  ? `多个说话人，选择聚合的 ${String(item.aggregatedCount)} 个片段中的第一段`
-                  : `${item.item.speakerLabel}，选择该片段${item.aggregatedCount > 1 ? `，聚合 ${String(item.aggregatedCount)} 个片段` : ''}`}
+                  ? `多个说话人，选择聚合的 ${String(item.aggregatedCount)} 个片段中的第一段${dimmed ? tr('（已隐藏）') : ''}`
+                  : `${item.item.speakerLabel}，选择该片段${item.aggregatedCount > 1 ? `，聚合 ${String(item.aggregatedCount)} 个片段` : ''}${dimmed ? tr('（已隐藏）') : ''}`}
                 title={item.isMixedSpeakerAggregate
-                  ? `多个说话人 · 聚合 ${String(item.aggregatedCount)} 个片段`
-                  : `${item.item.speakerLabel} · ${(item.item.textPreview ?? item.item.text ?? '').slice(0, 80)}`}
+                  ? `多个说话人 · 聚合 ${String(item.aggregatedCount)} 个片段${dimmed ? tr('（当前已隐藏）') : ''}`
+                  : `${item.item.speakerLabel} · ${(item.item.textPreview ?? item.item.text ?? '').slice(0, 80)}${dimmed ? tr('（当前已隐藏）') : ''}`}
                 onClick={event => {
                   event.stopPropagation()
+                  if (dimmed) return
                   // Pointer selection/panning belongs to the rail; keyboard activation has no coordinate.
                   if (event.detail === 0) onSelectAtMillis(item.item.startAtMillis)
                 }}

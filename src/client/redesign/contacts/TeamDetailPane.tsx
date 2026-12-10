@@ -26,6 +26,10 @@ import { ArkmeUserAvatar } from '../../ArkmeAvatar.js'
 import { TeamCodexSyncDialog } from './TeamCodexSyncDialog.js'
 import { TeamMemberCodexEntry } from './TeamMemberCodexEntry.js'
 import { arkmeUi } from '../../ui-controller.js'
+import {
+  buildTeamAiActivityWebUrl,
+  resolveTeamAiMiniAppExtensionId,
+} from '../../team-ai-miniapp-config.js'
 
 interface TeamDetailState {
   status: 'loading' | 'ready' | 'error'
@@ -67,6 +71,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
   const [memberAdditionRef, setMemberAdditionRef] = useState<string>()
   const [externalChatsOpen,setExternalChatsOpen]=useState(false)
+  const [aiBoardFallbackUrl, setAiBoardFallbackUrl] = useState<string>()
   const [codexBusy, setCodexBusy] = useState(false)
   const navigationRef = useRef<AbortController>()
   useEffect(() => () => navigationRef.current?.abort(), [])
@@ -180,7 +185,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
   }, [accountKey, teamRef, hydrateAvatars])
 
   useEffect(() => {
-    setConfirmRemoval(undefined); setConfirmLeave(false); setRemoving('')
+    setConfirmRemoval(undefined); setConfirmLeave(false); setRemoving(''); setAiBoardFallbackUrl(undefined)
     void load()
     return () => {
       generationRef.current += 1
@@ -241,6 +246,28 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
   useEffect(() => {
     if (initialView === 'activity' && state.page) void openCodex()
   }, [initialView, !!state.page])
+
+  const openAiBoard = () => {
+    if (!state.page) return
+    const webUrl = buildTeamAiActivityWebUrl(accountKey, state.page.team.jotmoId)
+    const extensionId = resolveTeamAiMiniAppExtensionId(accountKey)
+    if (extensionId) {
+      setAiBoardFallbackUrl(undefined)
+      arkmeUi.openMiniApp({
+        extensionId,
+        accountKey,
+        launchSource: 'team_detail',
+        launchParams: {
+          team_jotmo_id: state.page.team.jotmoId,
+          entry: 'team_detail',
+        },
+        fallbackWebUrl: webUrl,
+        fallbackLabel: tr('打开网页版 AI 作战看板'),
+      })
+      return
+    }
+    setAiBoardFallbackUrl(webUrl)
+  }
 
   const removeMember = async () => {
     if (!confirmRemoval || removing) return
@@ -338,7 +365,24 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
             <span className="arkme-team-feature-icon" aria-hidden="true"><ChatCircle size={22}/></span>
             <span>{tr('对外私聊')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
           </button>
+          <button type="button" className="arkme-team-feature" data-team-feature="ai-board" onClick={openAiBoard}>
+            <span className="arkme-team-feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 12h4l3-7 4 14 3-7h4" />
+              </svg>
+            </span>
+            <span>{tr('AI 作战看板')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
+          </button>
       </TeamFeatureLinks>
+      {aiBoardFallbackUrl && (
+        <div className="arkme-team-features-container">
+          <p className="arkme-team-feature-status" role="status" data-team-ai-board-fallback="true">
+            {tr('AI 作战看板小程序暂未就绪，可先在浏览器打开网页版：')}{' '}
+            <a href={aiBoardFallbackUrl} target="_blank" rel="noopener noreferrer">{tr('打开网页版 AI 作战看板')}</a>{' '}
+            <button type="button" onClick={() => setAiBoardFallbackUrl(undefined)}>{tr('关闭')}</button>
+          </p>
+        </div>
+      )}
     </section>
     <section className="arkme-team-members" aria-label={tr("{v0}的成员", { v0: page.team.name })}>
       <div className="arkme-team-members-container">

@@ -572,6 +572,7 @@ export class JotmoMiniAppOpenAPIClient {
   async publishDirectory(options: {
     distDir: string
     extensionId?: string
+    visibility?: 'private' | 'team'
     channel?: MiniAppPublishChannel
     derivedFrom?: MiniAppDerivedFromInput
     changelog?: string
@@ -590,7 +591,13 @@ export class JotmoMiniAppOpenAPIClient {
       }
     }
     const packed = packMiniAppDirectoryToZip(absDist)
-    const channel: MiniAppPublishChannel = options.channel ?? 'stable'
+    const channel: MiniAppPublishChannel = options.channel ?? (options.visibility === 'team' ? 'draft' : 'stable')
+    if (options.visibility === 'team' && channel !== 'draft') {
+      throw new Error('团队可见小程序（--visibility team）通过 OpenAPI CLI 更新时仅支持 --channel draft（需同时传入 --id mp-...）')
+    }
+    if (channel === 'draft' && !options.extensionId) {
+      throw new Error('发布预览草稿（channel="draft"）必须指定已存在的 --id mp-...')
+    }
     const derivedKey = options.derivedFrom
       ? `${options.derivedFrom.parent_extension_id}@${options.derivedFrom.parent_version}`
       : 'root'
@@ -709,7 +716,7 @@ export class JotmoMiniAppOpenAPIClient {
     return {
       ok,
       ...receipt,
-      visibility: created.visibility ?? 'private',
+      visibility: created.visibility ?? options.visibility ?? 'private',
       channel: created.channel ?? channel,
       artifact_size: packed.artifactSize,
       artifact_sha256: packed.artifactSha256,

@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：Arko 本机小程序通知权限与 SDK 规范)
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：桌面端宽屏自适应布局与 Arko 生成约束)
 import { ARKME_MINIAPP_LIMITS } from './types.js'
 
 /**
@@ -36,9 +37,13 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
        - Wide boards / mind-maps / spreadsheets needing root horizontal scroll: set \`"horizontal_scroll": true\`.
        - Readers / note viewers needing whole-page text selection: set \`"allow_selection": true\` (or mark specific elements with \`data-selectable\` / CSS \`user-select: text\`).
        - Blueprint / map / image viewers needing full-page pinch-zoom: set \`"allow_zoom": true\`.
-   - **Mobile Native-App Quality Guidelines (Recommended for consumer polish)**:
+   - **Mobile + Desktop Adaptive Quality Guidelines (Recommended for consumer polish)**:
      - Let the native shell own the top title (\`mp.ui.setTitle\`); NEVER draw a duplicate web navbar right below the host bar.
-     - Design 100% responsive portrait layouts (\`375px\`–\`430px\`), no horizontal overflow, tap targets ≥ \`44×44px\`, input \`font-size >= 16px\`, safe-area bottom padding (\`env(safe-area-inset-bottom)\`), and lock background scroll while bottom sheets/modals are open.
+     - **Desktop Wide-Screen Adaptation (\`manifest.display.layout\`)**:
+       - For dashboards, ledgers, archives, AI workbenches, notes, or multi-panel tools that benefit from desktop screen space, declare \`"layout": "responsive"\` inside \`manifest.display\` (omit or set \`"compact"\` for mobile-first cards, habit trackers, or portrait mini-games).
+       - Design mobile-first (\`375px\`–\`430px\` zero overflow) and progressively expand at \`>= 768px\` / \`>= 1024px\` using standard CSS Grid/Flexbox or optional \`arkme-v1\` primitives (\`.arkme-container\`, \`.arkme-prose\`, \`.arkme-canvas\`, \`.arkme-kpi-grid\`, \`.arkme-grid\`, \`.arkme-split\`, \`.arkme-split-equal\`, \`.arkme-toolbar\`). Avoid \`@container\`, \`:has()\`, and \`@scope\` for iOS 15.5+ compatibility; gate desktop hover styles with \`@media (hover: hover) and (pointer: fine)\`.
+       - Read live viewport & host state via \`await mp.device?.getLayout?.()\` / \`await mp.device?.getInfo?.()\` and subscribe to \`mp.onEvent('layout.changed', ...)\` (or CSS \`[data-arkme-host="desktop"]\` / \`[data-arkme-size-class="compact"|"medium"|"expanded"]\`); never reload the page or destroy form state on resize.
+     - Keep tap targets ≥ \`44×44px\`, input \`font-size >= 16px\`, safe-area bottom padding (\`env(safe-area-inset-bottom)\`), and lock background scroll while bottom sheets/modals are open.
      - Use \`window.mp?.device?.haptic?.({ style: 'light' | 'medium' | 'success' | 'error' })\` and optional \`window.mp?.audio?.playSfx?.({ preset })\` (Tier 0, no permissions required; desktop preview safely no-ops) with optional chaining for tactile native feedback on check-ins, toggles, and confirmations; prefer optimistic UI updates + skeleton/empty states.
      - NEVER place developer/debug actions (e.g., "测试通知", "手动同步规则", raw debug panels) prominently on the home screen; keep syncing automatic and tuck diagnostics into a secondary settings sheet if needed.
      - For offline-first local-only saves (single-player games, drafts), \`window.mp?.local?.{get,set,remove,listKeys,getMeta,clear}\` provides zero-permission 2 MiB host persistence on mobile (ephemeral in desktop preview); for multi-device synced data use \`mp.storage.*\` or \`mp.collection.*\`.
@@ -61,6 +66,7 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - iOS WebView uses \`nonPersistent\` storage; NEVER rely on \`localStorage\` or cookies.
    - For lightweight app settings/KV, use \`mp.storage.get\` / \`set\` / \`remove\` / \`listKeys\` (≤ ${ARKME_MINIAPP_LIMITS.maxStorageValueBytes / 1024} KiB per value, ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchKeys} keys and ≤ ${ARKME_MINIAPP_LIMITS.maxStorageBatchPayloadBytes / 1024} KiB per batch, ≤ 1 MiB / 500 keys total).
    - For structured multi-device synced datasets (ledgers, habits, book lists, workout logs, single-player game saves), use \`mp.collection.upsert\` / \`delete\` / \`query\` / \`sync\` / \`resync\` (reuses \`storage:private\`, up to 10,000 docs / 20 MiB per app, 32 KiB per doc). Always pass \`expected_version\` (\`0\` for create-only) and per-item \`idempotency_key\`, and call \`mp.collection.resync({ collection })\` when \`sync\` returns \`full_resync_required: true\`.
+   - For team-shared structured collections (\`storage:team\`, supports \`default_range: "selected_teams" | "all"\`, coexists with \`team_agent:*\`, mutually exclusive with \`room:*\` / \`conversation:*\`), declare optional \`team_storage: { collections: [{ name, write_policy?, delete_policy? }] }\` (≤ 16 collections) in \`manifest.json\` and call \`mp.teamCollection.{upsert,delete,query,sync,resync}\` with a positive \`team_id\`.
    - Always handle \`storage_schema_outdated\` and \`version_conflict\` cleanly.
 7. **Zero-Payload Share & Image Card Export**:
    - \`mp.ui.shareMiniApp()\` takes NO arguments; never attempt to pass custom text or URLs.
@@ -108,7 +114,7 @@ You are building an offline HTML5 MiniApp for the **即我 (Arkme)** iOS platfor
    - Arkme Desktop has a built-in sandboxed MiniApp Player with real \`window.mp\` bridge, permission consent UI, high-risk confirmation modal, and live API diagnostic drawer.
    - **NEVER** start an ad-hoc Node/Python/Vite HTTP server (\`http.createServer\`, \`127.0.0.1:xxxxx\`, \`vite preview\`) or export fake \`data.json\` snapshots when the user asks to preview or experience a MiniApp on Desktop.
    - Instead, ALWAYS call \`arkme_miniapp_preview\` (with \`dist_dir\` or \`extension_id\`) or \`arkme_miniapp_publish\`, and instruct the user directly:
-     **「已准备好桌面端实时体验，请打开即我桌面端「市集 → 我的」，点击顶部「立即体验」快捷条或该小程序卡片上的「体验」按钮，即可在内置手机沙箱中确认权限、运行真实数据并展开底部「接口诊断」面板排查任何接口问题。」**
+     **「已准备好桌面端实时体验，请打开即我桌面端「市集 → 我的」，点击顶部「立即体验」快捷条或该小程序卡片上的「体验」按钮，即可在内置沙箱中自适应宽屏或切换紧凑/宽屏/全屏视图运行真实数据，并按需展开开发预览与接口诊断。」**
 
 ## Verification & Self-Heal Loop
 When modifying or customizing an existing cloud MiniApp (especially multi-file or large MiniApps delegated from mobile Arko), ALWAYS call \`arkme_miniapp_pull\` first to download and verify the signed bundle into \`.arkme-miniapps/<extension_id>\` without polluting unrelated workspace repos.

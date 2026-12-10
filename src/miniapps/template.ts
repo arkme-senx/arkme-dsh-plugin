@@ -546,6 +546,8 @@ const ALL_ONLY_SCOPES = new Set([
   'ai:embed', 'ai:multimodal', 'ai:media_gen',
   'pipeline:run', 'notification:send', 'activity:write',
 ])
+const TEAM_SCOPES = new Set(['storage:team', 'team_agent:read', 'team_agent:write', 'team_agent:manage'])
+const TEAM_RANGES = new Set(['selected_teams', 'all'])
 const CHAT_RANGES = new Set(['selected_chats', 'direct_only', 'group_only', 'all'])
 const STD_RANGES = new Set(['created_by_app', 'topics', 'all'])
 const ROOM_COEXIST_SCOPES = new Set(['room:session', 'room:state', 'storage:private', 'ai:complete', 'activity:write'])
@@ -639,7 +641,9 @@ function extractForbiddenActivityMetricKeys(callArgs) {
 
 function validGrantRangeForScope(scope, range) {
   if (scope === 'room:session' || scope === 'room:state') return range === 'room'
+  if (scope === 'conversation:mount' || scope === 'conversation:state') return range === 'conversation'
   if (scope === 'chat:read') return CHAT_RANGES.has(range)
+  if (TEAM_SCOPES.has(scope)) return TEAM_RANGES.has(range)
   if (scope === 'ai:complete') return range === 'all' || range === 'created_by_app'
   if (ALL_ONLY_SCOPES.has(scope)) return range === 'all'
   return STD_RANGES.has(range)
@@ -736,6 +740,7 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})delete\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.delete['"]\`, 'g'), 'arrangement:delete'],
   [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
   [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})team(?:Collection|(?:\${dot})collection)(?:\${dot})(?:upsert|delete|query|sync|resync)\\\\b|['"]mp\\\\.team(?:Collection|\\\\.collection)\\\\.(?:upsert|delete|query|sync|resync)['"]\`, 'g'), 'storage:team'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:pickImage|pickVideo)\\\\b|['"]mp\\\\.media\\\\.(?:pickImage|pickVideo)['"]\`, 'g'), 'media:pick'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:takePhoto|scanCode)\\\\b|['"]mp\\\\.media\\\\.(?:takePhoto|scanCode)['"]\`, 'g'), 'media:camera'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})recordAudio\\\\b|['"]mp\\\\.media\\\\.recordAudio['"]\`, 'g'), 'media:microphone'],
@@ -753,6 +758,9 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})event(?:\${dot})(?:catalog(?:\${dot})list|stream(?:\${dot})query|detail(?:\${dot})get)\\\\b|['"]mp\\\\.data\\\\.event\\\\.(?:catalog\\\\.list|stream\\\\.query|detail\\\\.get)['"]\`, 'g'), 'event:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})event(?:\${dot})(?:note(?:\${dot})create|record(?:\${dot})feedback|subscription(?:\${dot})set|rule(?:\${dot})(?:draft|confirm|update|delete))\\\\b|['"]mp\\\\.data\\\\.event\\\\.(?:note\\\\.create|record\\\\.feedback|subscription\\\\.set|rule\\\\.(?:draft|confirm|update|delete))['"]\`, 'g'), 'event:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})event(?:\${dot})(?:settings(?:\${dot})(?:getSourceScope|setSourceScope)|model(?:\${dot})(?:list|mutate)|process(?:\${dot})(?:trigger|recalibrate))\\\\b|['"]mp\\\\.data\\\\.event\\\\.(?:settings\\\\.(?:getSourceScope|setSourceScope)|model\\\\.(?:list|mutate)|process\\\\.(?:trigger|recalibrate))['"]\`, 'g'), 'event:manage'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamAgent(?:\${dot})query\\\\b|['"]mp\\\\.data\\\\.teamAgent\\\\.query['"]\`, 'g'), 'team_agent:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamAgent(?:\${dot})mutate\\\\b|['"]mp\\\\.data\\\\.teamAgent\\\\.mutate['"]\`, 'g'), 'team_agent:write'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamAgent(?:\${dot})manage\\\\b|['"]mp\\\\.data\\\\.teamAgent\\\\.manage['"]\`, 'g'), 'team_agent:manage'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})recording(?:\${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\\\\b|['"]mp\\\\.data\\\\.recording\\\\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]\`, 'g'), 'recording:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})call(?:\${dot})(?:query|batchGet|transcript)\\\\b|['"]mp\\\\.data\\\\.call\\\\.(?:query|batchGet|transcript)['"]\`, 'g'), 'call:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})chat(?:\${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\\\\b|['"]mp\\\\.data\\\\.chat\\\\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]\`, 'g'), 'chat:read'],

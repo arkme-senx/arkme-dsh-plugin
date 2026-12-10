@@ -2,6 +2,7 @@ import { parseRecordingAsrInputMetrics, addRecordingAsrInputMetrics, type Record
 import type { ArkmeRecordingCoverage } from '../types.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import { addRecordingStorageMetrics, parseRecordingStorageMetrics, projectRecordingDailyMetrics, recordingTextCount, type RecordingStorageMetrics } from '../recording-daily-metrics.js'
+import { MAX_RECORDING_ORIGIN_FILES, parseRawRecordingOrigin, type ArkmeRecordingOriginKind, type RawAudioRecordingOrigin } from '../recording-origin.js'
 import { recordingPlaybackLocator, type RecordingPlaybackLocator } from '../recording-playback-ref.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, type ServiceRuntime } from './service.js'
 
@@ -16,6 +17,8 @@ export interface RecordingOwnerFact {
   memoryOwnerUserId?: number
   recording_uid: string; start_at: number; end_at: number; duration_ms: number; owner_version: number
   capture_state: '' | 'receiving' | 'complete' | 'interrupted'
+  origin?: RawAudioRecordingOrigin
+  fileName?: string
 }
 export interface RecordingOwnerSpeaker { reference: string; userId?: number; label: string; kind: string }
 export interface RecordingSpeakerEdit {
@@ -28,6 +31,8 @@ export interface RecordingOwnerFragment {
   containsPlayback?: boolean
   searchVersion?: string
   recordingBelongsToViewer?: boolean
+  origin?: RawAudioRecordingOrigin
+  fileName?: string
   recordingId: string
   revision: string
   locator: RecordingPlaybackLocator
@@ -48,8 +53,11 @@ export interface RecordingOwnerTranscriptPage {
   recordingId: string; revision: string; startAt: number
   items: RecordingOwnerFragment[]; nextCursor: string; coverage: RecordingOwnerCoverage
 }
+interface RecordingCursorFact extends Omit<RecordingOwnerFact, 'origin'> {
+  originKey?: string
+}
 interface RecordingDayPosition {
-  fact: RecordingOwnerFact
+  fact: RecordingCursorFact
   revision: string
   cursor: string
   skip: number
@@ -61,6 +69,9 @@ interface RecordingDayPosition {
  * before exposing it. It contains coordinates/revisions, never transcript text. */
 export interface RecordingDayReadCursor extends RecordingReadWindow {
   source: RecordingReadSource
+  originKeys?: string[]
+  origins?: RawAudioRecordingOrigin[]
+  originLookup?: RawAudioRecordingOrigin[]
   positions: RecordingDayPosition[]
 }
 export interface RecordingOwnerDayPage {
@@ -71,6 +82,7 @@ export interface RecordingOwnerDayPage {
   totalDurationMillis: number
   coverage: RecordingOwnerCoverage
   captureCoverage?: { receiving: number; interrupted: number }
+  origins?: RawAudioRecordingOrigin[]
   next?: RecordingDayReadCursor
 }
 export interface RecordingOwnerDayOverview extends Omit<RecordingOwnerDayPage, 'items' | 'next'> {
@@ -142,12 +154,93 @@ function compare(a: RecordingOwnerFragment, b: RecordingOwnerFragment): number {
 function validateWindow(window: RecordingReadWindow): void {
   integer(window.startAt); integer(window.endAt, window.startAt + 1)
 }
+const ORIGIN_KIND_ORDER: Readonly<Record<ArkmeRecordingOriginKind, number>> = {
+  pendant: 0,
+  legacy_hardware: 1,
+  mobile_mic: 2,
+  desktop_mic: 3,
+  manual_import: 4,
+  legacy_unknown: 5,
+}
+
+function buildRawOriginCatalog(facts: readonly RecordingOwnerFact[]): RawAudioRecordingOrigin[] | undefined {
+  const byKey = new Map<string, { origin: RawAudioRecordingOrigin; files: Set<string>; count: number; firstSeen: number }>()
+  for (const fact of facts) {
+    if (!fact.origin) continue
+    let entry = byKey.get(fact.origin.origin_key)
+    if (!entry) {
+      const originCopy: RawAudioRecordingOrigin = { ...fact.origin }
+      // Match backend catalog aggregation: manual_import never attributes uploading host hardware.
+      if (originCopy.origin_kind === 'manual_import') {
+        delete originCopy.device_name
+        delete originCopy.device_model
+      }
+      entry = { origin: originCopy, files: new Set(fact.origin.file_names ?? []), count: 0, firstSeen: fact.start_at }
+      byKey.set(fact.origin.origin_key, entry)
+    } else {
+      if (fact.start_at > 0 && (entry.firstSeen === 0 || fact.start_at < entry.firstSeen)) {
+        entry.firstSeen = fact.start_at
+      }
+      if (entry.origin.origin_kind === 'manual_import'
+        && fact.origin.upload_channel
+        && entry.origin.upload_channel !== fact.origin.upload_channel) {
+        // Match backend recordingorigin/catalog.go:59-68: mixing channels under one source_tag
+        // normalizes upload_channel to "unknown" and clears platform.
+        entry.origin.upload_channel = 'unknown'
+        delete entry.origin.platform
+      }
+    }
+    entry.count++
+    if (fact.origin.origin_kind === 'manual_import' && fact.fileName) entry.files.add(fact.fileName)
+  }
+  if (byKey.size === 0) return undefined
+  return [...byKey.values()]
+    .sort((a, b) =>
+      (ORIGIN_KIND_ORDER[a.origin.origin_kind] ?? 99) - (ORIGIN_KIND_ORDER[b.origin.origin_kind] ?? 99)
+      || a.firstSeen - b.firstSeen
+      || a.origin.origin_key.localeCompare(b.origin.origin_key),
+    )
+    .map(({ origin, files, count }): RawAudioRecordingOrigin => ({
+      ...origin,
+      session_count: count,
+      ...(files.size > 0 ? { file_names: [...files].sort().slice(0, MAX_RECORDING_ORIGIN_FILES) } : {}),
+    }))
+}
+
 function locationRangeTooDense(): never {
   throw new ArkmePluginError('recording-location-range-too-dense', '该时段转写过多，请在当天转写中继续查找', true, 422)
 }
 
 /** Authenticated, cancellable consumption of Audio's semantic read contract.
  * No OSS path, speaker-number inference, or full-day fallback belongs here. */
+function toCursorFact(fact: RecordingOwnerFact): RecordingCursorFact {
+  const { origin, ...rest } = fact
+  return {
+    ...rest,
+    ...(origin === undefined ? {} : { originKey: origin.origin_key }),
+  }
+}
+
+function originMapFromCatalog(origins: readonly RawAudioRecordingOrigin[] | undefined): Map<string, RawAudioRecordingOrigin> {
+  const map = new Map<string, RawAudioRecordingOrigin>()
+  if (!origins) return map
+  for (const origin of origins) map.set(origin.origin_key, origin)
+  return map
+}
+
+function overviewFactIdentity(fact: Pick<RecordingOwnerFact, 'recording_uid' | 'start_at' | 'end_at' | 'duration_ms' | 'owner_version' | 'capture_state' | 'uploaderUserId' | 'memoryOwnerUserId'>) {
+  return [
+    fact.recording_uid,
+    fact.start_at,
+    fact.end_at,
+    fact.duration_ms,
+    fact.owner_version,
+    fact.capture_state,
+    fact.uploaderUserId ?? null,
+    fact.memoryOwnerUserId ?? null,
+  ]
+}
+
 export class RecordingReadOwner {
   private metadataBatch = false
   constructor(private readonly runtime: Pick<ServiceRuntime, 'authenticatedAudioPost' | 'requireSession'>, private readonly lane: 'interactive-read' | 'background-read' = 'interactive-read') {}
@@ -167,23 +260,38 @@ export class RecordingReadOwner {
     return result
   }
 
-  async recordings(window: RecordingReadWindow, session: ArkmeSessionCredentials, signal?: AbortSignal, maxRecordings = Infinity): Promise<RecordingOwnerFact[]> {
+  async recordings(window: RecordingReadWindow, session: ArkmeSessionCredentials, signal?: AbortSignal, maxRecordings = Infinity, originKeys?: readonly string[]): Promise<RecordingOwnerFact[]> {
     validateWindow(window)
     const facts: RecordingOwnerFact[] = []
     const seen = new Set<string>(), cursors = new Set<string>()
     let cursor = '', metadataBatch = true
-    let remainingPages = Number.isFinite(maxRecordings) ? 2 : Infinity
+    let remainingPages = Number.isFinite(maxRecordings) ? Math.max(2, Math.ceil(maxRecordings / 50)) : Infinity
     do {
       if (remainingPages-- <= 0) return locationRangeTooDense()
       const row = record(await this.read('/api/v1/audio/recordings/query', {
-        start_at: window.startAt, end_at: window.endAt, order: 'asc', limit: 50, ...(cursor === '' ? {} : { page_cursor: cursor }),
+        start_at: window.startAt, end_at: window.endAt, order: 'asc', limit: 50,
+        ...(cursor === '' ? {} : { page_cursor: cursor }),
+        ...(originKeys?.length ? { origin_keys: originKeys } : {}),
       }, session, signal))
       metadataBatch &&= row.transcript_metadata_batch === true
       if (!Array.isArray(row.items) || row.items.length > 50) return invalid()
       for (const value of row.items) {
         const item = record(value)
         if (item.status !== 'available') return invalid()
-        const fact = { ...(item.uploader_user_id === undefined ? {} : { uploaderUserId: integer(item.uploader_user_id, 1) }), ...(item.memory_owner_user_id === undefined ? {} : { memoryOwnerUserId: integer(item.memory_owner_user_id) }), recording_uid: id(item.recording_uid), start_at: integer(item.start_at), end_at: integer(item.end_at ?? 0), duration_ms: integer(item.duration_ms ?? 0), owner_version: integer(item.owner_version, 1), capture_state: captureState(item.capture_state) }
+        const rawOrigin = parseRawRecordingOrigin(item.origin)
+        const fileName = typeof item.name === 'string' && item.name.trim() !== '' ? item.name.trim() : undefined
+        const fact: RecordingOwnerFact = {
+          ...(item.uploader_user_id === undefined ? {} : { uploaderUserId: integer(item.uploader_user_id, 1) }),
+          ...(item.memory_owner_user_id === undefined ? {} : { memoryOwnerUserId: integer(item.memory_owner_user_id) }),
+          recording_uid: id(item.recording_uid),
+          start_at: integer(item.start_at),
+          end_at: integer(item.end_at ?? 0),
+          duration_ms: integer(item.duration_ms ?? 0),
+          owner_version: integer(item.owner_version, 1),
+          capture_state: captureState(item.capture_state),
+          ...(rawOrigin === undefined ? {} : { origin: rawOrigin }),
+          ...(fileName === undefined ? {} : { fileName }),
+        }
         if (seen.has(fact.recording_uid)) return invalid()
         seen.add(fact.recording_uid); facts.push(fact)
       }
@@ -240,7 +348,12 @@ export class RecordingReadOwner {
   }
 
   /** Physical coverage is independent of transcript paging: silence and gaps remain visible. */
-  async physicalCoverage(window: RecordingReadWindow, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<ArkmeRecordingCoverage> {
+  async physicalCoverage(
+    window: RecordingReadWindow,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    projectOrigin?: (raw: RawAudioRecordingOrigin) => { originKey: string; originDisplayName: string },
+  ): Promise<ArkmeRecordingCoverage> {
     validateWindow(window)
     const intervals: ArkmeRecordingCoverage['intervals'] = []
     const cursors = new Set<string>()
@@ -259,7 +372,15 @@ export class RecordingReadOwner {
         if (integer(item.memory_owner_user_id) !== session.userId) continue
         const start = integer(item.clipped_start_at), end = integer(item.clipped_end_at, start + 1)
         if (start < window.startAt || end > window.endAt || typeof item.processing !== 'boolean') return invalid()
-        intervals.push({ startAtMillis: start, endAtMillis: end, sourceLabel: text(item.source_label) || '已同步录音', status: item.processing ? 'processing' : 'saved' })
+        const rawOrigin = parseRawRecordingOrigin(item.origin)
+        const projectedOrigin = rawOrigin && projectOrigin ? projectOrigin(rawOrigin) : undefined
+        intervals.push({
+          startAtMillis: start,
+          endAtMillis: end,
+          sourceLabel: text(item.source_label) || '已同步录音',
+          status: item.processing ? 'processing' : 'saved',
+          ...(projectedOrigin ?? {}),
+        })
       }
       cursor = page.next_cursor === undefined ? '' : text(page.next_cursor)
       if (page.has_more !== (cursor !== '') || cursor !== '' && cursors.has(cursor)) return invalid()
@@ -447,15 +568,41 @@ export class RecordingReadOwner {
     return projectRecordingDailyMetrics(storage, [], input)
   }
 
-  async dayPage(window: RecordingReadWindow, source: RecordingReadSource, session: ArkmeSessionCredentials, continuation?: RecordingDayReadCursor, signal?: AbortSignal, maxRecordings = Infinity): Promise<RecordingOwnerDayPage> {
+  async dayPage(window: RecordingReadWindow, source: RecordingReadSource, session: ArkmeSessionCredentials, continuation?: RecordingDayReadCursor, signal?: AbortSignal, maxRecordings = Infinity, originKeys?: readonly string[], includeOriginCatalog = true): Promise<RecordingOwnerDayPage> {
     validateWindow(window)
-    if (continuation !== undefined && (continuation.startAt !== window.startAt || continuation.endAt !== window.endAt || continuation.source !== source)) return stale()
-    const state: RecordingDayReadCursor = continuation === undefined
-      ? { ...window, source, positions: (await this.recordings(window, session, signal, maxRecordings)).map(fact => ({ fact, revision: '', cursor: '', skip: 0, limit: 1, done: false })) }
-      : structuredClone(continuation)
+    const normalizedFilter = originKeys?.length ? [...new Set(originKeys)].sort() : undefined
+    if (continuation !== undefined) {
+      const continuationFilter = continuation.originKeys?.length ? [...new Set(continuation.originKeys)].sort() : undefined
+      if (continuation.startAt !== window.startAt || continuation.endAt !== window.endAt || continuation.source !== source
+        || JSON.stringify(continuationFilter ?? []) !== JSON.stringify(normalizedFilter ?? [])) return stale()
+    }
+    let state: RecordingDayReadCursor
+    let originByKey: Map<string, RawAudioRecordingOrigin>
+    if (continuation === undefined) {
+      const pushedOriginKeys = !includeOriginCatalog && normalizedFilter?.length ? normalizedFilter : undefined
+      const allFacts = await this.recordings(window, session, signal, maxRecordings, pushedOriginKeys)
+      const origins = includeOriginCatalog ? buildRawOriginCatalog(allFacts) : undefined
+      const filterSet = normalizedFilter ? new Set(normalizedFilter) : undefined
+      const selectedFacts = filterSet
+        ? allFacts.filter(fact => fact.origin !== undefined && filterSet.has(fact.origin.origin_key))
+        : allFacts
+      const originLookup = origins ?? buildRawOriginCatalog(selectedFacts)
+      originByKey = originMapFromCatalog(originLookup)
+      state = {
+        ...window,
+        source,
+        ...(normalizedFilter ? { originKeys: normalizedFilter } : {}),
+        ...(origins ? { origins } : {}),
+        ...(!origins && originLookup && originLookup.length > 0 ? { originLookup } : {}),
+        positions: selectedFacts.map(fact => ({ fact: toCursorFact(fact), revision: '', cursor: '', skip: 0, limit: 1, done: false })),
+      }
+    } else {
+      state = structuredClone(continuation)
+      originByKey = originMapFromCatalog(state.origins ?? state.originLookup)
+    }
     if (this.metadataBatch) {
       const metadata = await this.batchMetadata(state.positions, window, source, session, signal)
-      if (metadata) return await this.dayPageWithMetadata(state, window, source, session, metadata, signal)
+      if (metadata) return await this.dayPageWithMetadata(state, window, source, session, metadata, originByKey, signal)
     }
     const pages = new Map<string, RecordingOwnerTranscriptPage>()
     const total = emptyCoverage()
@@ -510,7 +657,13 @@ export class RecordingReadOwner {
       if (selected === undefined || fragment === undefined) break
       const length = fragment.textEnd - fragment.textStart
       if (characters + length > 20_000) break
-      items.push({ ...fragment, recordingBelongsToViewer: selected.fact.memoryOwnerUserId === session.userId }); characters += length
+      const resolvedOrigin = selected.fact.originKey ? originByKey.get(selected.fact.originKey) : undefined
+      items.push({
+        ...fragment,
+        recordingBelongsToViewer: selected.fact.memoryOwnerUserId === session.userId,
+        ...(resolvedOrigin === undefined ? {} : { origin: resolvedOrigin }),
+        ...(selected.fact.fileName === undefined ? {} : { fileName: selected.fact.fileName }),
+      }); characters += length
       const { text: _text, ...last } = fragment
       selected.last = last; selected.skip++
     }
@@ -525,13 +678,14 @@ export class RecordingReadOwner {
         receiving: captures.filter(position => position.fact.capture_state === 'receiving').length,
         interrupted: captures.filter(position => position.fact.capture_state === 'interrupted').length,
       } }),
+      ...(state.origins?.length ? { origins: state.origins } : {}),
       views: state.positions.map(position => ({ recording_uid: position.fact.recording_uid, revision: position.revision, source })),
       totalDurationMillis: state.positions.reduce((sum, position) => sum + Math.max(0, Math.min(window.endAt, position.fact.end_at) - Math.max(window.startAt, position.fact.start_at)), 0),
       ...(state.positions.every(position => position.done) ? {} : { next: state }),
     }
   }
 
-  private async dayPageWithMetadata(state: RecordingDayReadCursor, window: RecordingReadWindow, source: RecordingReadSource, session: ArkmeSessionCredentials, metadata: Map<string, RecordingOwnerTranscriptPage>, signal?: AbortSignal): Promise<RecordingOwnerDayPage> {
+  private async dayPageWithMetadata(state: RecordingDayReadCursor, window: RecordingReadWindow, source: RecordingReadSource, session: ArkmeSessionCredentials, metadata: Map<string, RecordingOwnerTranscriptPage>, originByKey: ReadonlyMap<string, RawAudioRecordingOrigin>, signal?: AbortSignal): Promise<RecordingOwnerDayPage> {
     const storage: RecordingStorageMetrics = { bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: 0 }
     const asrInput: RecordingAsrInputMetrics = { duration_ms: 0, confirmed_count: 0, pending_count: 0, unknown_count: 0, estimated_count: 0 }
     const total = emptyCoverage(), pages = new Map<string, RecordingOwnerTranscriptPage>()
@@ -579,7 +733,13 @@ export class RecordingReadOwner {
       if (!selected || !fragment) break
       const length = fragment.textEnd - fragment.textStart
       if (characters + length > 20_000) break
-      items.push({ ...fragment, recordingBelongsToViewer: selected.fact.memoryOwnerUserId === session.userId }); characters += length
+      const resolvedOrigin = selected.fact.originKey ? originByKey.get(selected.fact.originKey) : undefined
+      items.push({
+        ...fragment,
+        recordingBelongsToViewer: selected.fact.memoryOwnerUserId === session.userId,
+        ...(resolvedOrigin === undefined ? {} : { origin: resolvedOrigin }),
+        ...(selected.fact.fileName === undefined ? {} : { fileName: selected.fact.fileName }),
+      }); characters += length
       const { text: _text, ...last } = fragment
       selected.last = last; selected.skip++
     }
@@ -595,6 +755,7 @@ export class RecordingReadOwner {
       views: state.positions.map(position => ({ recording_uid: position.fact.recording_uid, revision: position.revision, source })),
       totalDurationMillis: state.positions.reduce((sum, position) => sum + Math.max(0, Math.min(window.endAt, position.fact.end_at) - Math.max(window.startAt, position.fact.start_at)), 0),
       ...(captures.length ? { captureCoverage: { receiving: captures.filter(position => position.fact.capture_state === 'receiving').length, interrupted: captures.filter(position => position.fact.capture_state === 'interrupted').length } } : {}),
+      ...(state.origins?.length ? { origins: state.origins } : {}),
       ...(state.positions.every(position => position.done) ? {} : { next: state }),
     }
   }
@@ -620,9 +781,11 @@ export class RecordingReadOwner {
       try { await Promise.all(lanes) }
       catch (error) { controller.abort(); await Promise.allSettled(lanes); throw error }
     }
+    const originByKey = originMapFromCatalog(snapshot.origins)
     await parallel(async position => {
       let cursor = '', first = true, previous: Omit<RecordingOwnerFragment, 'text'> | undefined
       const cursors = new Set<string>()
+      const resolvedOrigin = position.fact.originKey ? originByKey.get(position.fact.originKey) : undefined
       do {
         const page = await this.transcript(position.fact.recording_uid, source, window, session, { cursor, limit: 100, revision: position.revision }, readSignal)
         if (first) {
@@ -638,6 +801,8 @@ export class RecordingReadOwner {
           const key = `${item.recordingId}:${item.index}`, existing = items.get(key)
           items.set(key, { ...metadata, textStart: existing?.textStart ?? metadata.textStart,
             recordingBelongsToViewer: position.fact.memoryOwnerUserId === session.userId,
+            ...(resolvedOrigin === undefined ? {} : { origin: resolvedOrigin }),
+            ...(position.fact.fileName === undefined ? {} : { fileName: position.fact.fileName }),
             textCount: (existing?.textCount ?? 0) + recordingTextCount(body),
             textPreview: Array.from((existing?.textPreview ?? '') + body).slice(0, 80).join('') })
           previous = metadata
@@ -650,8 +815,10 @@ export class RecordingReadOwner {
     })
     // Detect additions, removals, ownership and range changes, then validate every
     // recording revision again to reject a mix produced by concurrent ASR/edits.
+    // Deliberately exclude non-transcript origin metadata so renaming/display updates never churn day overviews.
     const facts = await this.recordings(window, session, readSignal)
-    const identities = (values: RecordingOwnerFact[]) => JSON.stringify(values.toSorted((a,b) => a.recording_uid.localeCompare(b.recording_uid)))
+    const identities = (values: ReadonlyArray<Pick<RecordingOwnerFact, 'recording_uid' | 'start_at' | 'end_at' | 'duration_ms' | 'owner_version' | 'capture_state' | 'uploaderUserId' | 'memoryOwnerUserId'>>) =>
+      JSON.stringify(values.toSorted((a, b) => a.recording_uid.localeCompare(b.recording_uid)).map(overviewFactIdentity))
     if (identities(facts) !== identities(snapshot.positions.map(position => position.fact))) return stale()
     const metadata = this.metadataBatch ? await this.batchMetadata(snapshot.positions, window, source, session, readSignal) : undefined
     if (!metadata) await parallel(async position => {
@@ -678,7 +845,13 @@ export class RecordingReadOwner {
   async completeSelectedRecordings(selection: RecordingReadWindow, source: RecordingReadSource, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<RecordingOwnerDayPage> {
     const facts = await this.recordings(selection, session, signal)
     const window = { startAt: 0, endAt: Number.MAX_SAFE_INTEGER }
-    const cursor: RecordingDayReadCursor = { ...window, source, positions: facts.map(fact => ({ fact, revision: '', cursor: '', skip: 0, limit: 1, done: false })) }
+    const origins = buildRawOriginCatalog(facts)
+    const cursor: RecordingDayReadCursor = {
+      ...window,
+      source,
+      positions: facts.map(fact => ({ fact: toCursorFact(fact), revision: '', cursor: '', skip: 0, limit: 1, done: false })),
+      ...(origins && origins.length > 0 ? { origins } : {}),
+    }
     return this.completeWindow(window, source, session, signal, cursor)
   }
 

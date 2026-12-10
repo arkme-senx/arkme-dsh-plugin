@@ -6,11 +6,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, open, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { recordingImportFileKind, type PublicRecordingImportJob, type RecordingFileImportInput } from './recording-import-contract.js'
+import { recordingImportFileKind, sameRecordingImportIdentity, type PublicRecordingImportJob, type RecordingFileImportInput } from './recording-import-contract.js'
 import { isRecordingInstantOnOrAfterUnixEpoch } from './recording-time.js'
 import type { FileTransfers } from './services/file-transfers.js'
 import type { RecordingService } from './services/recording-service.js'
 import { ArkmePluginError } from './services/service.js'
+import { normalizeRecordingSourceTag } from './recording-origin.js'
 import { recordingToolMemberKey, type RecordingToolBatchMember, type RecordingToolBatchPlanner } from './recording-tool-batch.js'
 import { recordingImportFileNameKey } from './recording-import-shared.js'
 import { LocalRecordingImportSource } from './recording-import-probe.js'
@@ -33,6 +34,8 @@ export async function importStagedRecording(
   if (input.ownership !== 'self' && input.ownership !== 'other') {
     throw new ArkmePluginError('recording-import-owner-invalid', '录音数据归属无效', false)
   }
+  const validatedSourceTag = normalizeRecordingSourceTag(input.sourceTag)
+  if (validatedSourceTag !== undefined) input = { ...input, sourceTag: validatedSourceTag }
   const expectedUserId = await recording.recordingImportUserId()
   if (expectedAccount !== undefined && expectedUserId !== expectedAccount) throw new ArkmePluginError('recording-import-account-mismatch', '账号已切换，导入已停止', false, 409)
   const { path, file } = await files.readLocal(input.fileRef)
@@ -72,6 +75,7 @@ export async function importStagedRecording(
       timeZone: recordingTimeZone(member?.batch.timeZone ?? input.timeZone ?? 'UTC'),
       belongUserId: input.ownership === 'self' ? expectedUserId : 0,
       recordingKind: 3,
+      ...(input.sourceTag === undefined ? {} : { sourceTag: input.sourceTag }),
       ...(input.strategy === undefined ? {} : { strategy: input.strategy }),
       ...member,
     }, expectedUserId, signal)
@@ -120,10 +124,12 @@ export async function importStagedRecordingBatch(
     const local = await files.readLocal(input.fileRef), { file } = local
     locals.push(local)
     recordingImportFileKind({ fileName: file.fileName, mimeType: file.mimeType, fileSize: file.size, durationMillis: 1 })
+    const sourceTag = normalizeRecordingSourceTag(input.sourceTag)
     candidates.push({ key: recordingToolMemberKey(['staged', input.fileRef, file.fileName, file.size, input.startAtMillis, input.ownership,
       // An omitted/default strategy is the original import identity. Explicit
       // alternate strategies must never resolve a receipt from that identity.
-      ...(strategy === recordingStrategy(undefined) ? [] : [strategy])]), isNew: true, ...(input.strategy === undefined ? {} : { strategy }) })
+      ...(strategy === recordingStrategy(undefined) ? [] : [strategy]),
+      ...(sourceTag === undefined ? [] : ['sourceTag', sourceTag])]), isNew: true, ...(input.strategy === undefined ? {} : { strategy }) })
   }
   const snapshot = await recording.recordingDirectorySnapshot(inputs.map((row, i) => ({ fileName: locals[i]!.file.fileName,
     startAtMillis: row.startAtMillis })), userId, signal)
@@ -137,10 +143,19 @@ export async function importStagedRecordingBatch(
       const hash = createHash('sha256')
       for await (const chunk of createReadStream(path, { signal })) hash.update(chunk)
       const sha256 = hash.digest('hex')
-      const match = local.find(row => row.identity.fileName === file.fileName && row.identity.sha256 === sha256
-        && row.identity.fileSize === file.size && row.identity.startAtMillis === input.startAtMillis
-        && row.identity.belongUserId === (input.ownership === 'self' ? userId : 0)
-        && (input.strategy === undefined || recordingStrategy(row.identity.strategy) === recordingStrategy(input.strategy)))
+      const sourceTag = input.sourceTag?.trim() || undefined
+      const match = local.find(row => sameRecordingImportIdentity(row.identity, {
+        userId,
+        fileName: file.fileName,
+        sha256,
+        fileSize: file.size,
+        startAtMillis: input.startAtMillis,
+        belongUserId: input.ownership === 'self' ? userId : 0,
+        ...(sourceTag === undefined ? {} : { sourceTag }),
+        ...(input.strategy === undefined
+          ? (row.identity.strategy === undefined ? {} : { strategy: row.identity.strategy })
+          : { strategy: recordingStrategy(input.strategy) }),
+      }))
       existing.set(i, match ? { fileRef: input.fileRef, job: match.task }
         : { fileRef: input.fileRef, errorCode: 'recording-import-file-name-conflict' })
     } else if (snapshot.existingFileNames.some(name => recordingImportFileNameKey(name) === key)) {

@@ -1,8 +1,17 @@
 import { timelineRowChunks, type TimelineRowChunk } from './timeline-row-chunks.js'
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 
 const CHUNK_SIZE = 40
 const MAX_MOUNTED_ROWS = 200
+
+function sameArrayItems<T>(left: readonly T[] | undefined, right: readonly T[] | undefined): boolean {
+  if (left === right) return true
+  if (!left || !right || left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) {
+    if (!Object.is(left[index], right[index])) return false
+  }
+  return true
+}
 
 /** Variable-height chunks share one observer. Off-screen media/reaction subtrees are unmounted. */
 export const WindowedTimelineRows = memo(function WindowedTimelineRows({ children, renderRow, rowIds, scrollport, anchorId }: {
@@ -25,13 +34,41 @@ export const WindowedTimelineRows = memo(function WindowedTimelineRows({ childre
   const target = targetKey ? chunks.findIndex(chunk => chunk.rowIds.includes(targetKey)) : -1
   const [visible, setVisible] = useState<Set<string>>(() => new Set())
   const elements = useRef(new Map<string, HTMLLIElement>())
+  const observed = useRef(new Map<string, HTMLLIElement>())
   const heights = useRef(new Map<string, number>())
+  const observerRef = useRef<IntersectionObserver | null>(null)
+  const candidatesRef = useRef(new Set<string>())
+  const scheduleUpdateRef = useRef<() => void>(() => {})
+
+  const registerChunk = useCallback((id: string, element: HTMLLIElement | null) => {
+    const previous = elements.current.get(id)
+    if (element) {
+      if (previous && previous !== element) {
+        observerRef.current?.unobserve?.(previous)
+        if (observed.current.get(id) === previous) observed.current.delete(id)
+      }
+      elements.current.set(id, element)
+      if (observerRef.current && observed.current.get(id) !== element) {
+        observerRef.current.observe(element)
+        observed.current.set(id, element)
+      }
+    } else {
+      if (previous) observerRef.current?.unobserve?.(previous)
+      elements.current.delete(id)
+      observed.current.delete(id)
+      candidatesRef.current.delete(id)
+    }
+  }, [])
+
+  const measureChunk = useCallback((id: string, height: number) => {
+    heights.current.set(id, height)
+  }, [])
+
   useEffect(() => {
-    const ids = new Set(chunkIdentity.split('\0'))
-    for (const key of heights.current.keys()) if (!ids.has(key)) heights.current.delete(key)
     const root = scrollport.current
     if (!root || typeof IntersectionObserver === 'undefined') return
-    const candidates = new Set<string>()
+    const candidates = candidatesRef.current
+    candidates.clear()
     let frame = 0
     const update = () => {
       cancelAnimationFrame(frame)
@@ -52,6 +89,7 @@ export const WindowedTimelineRows = memo(function WindowedTimelineRows({ childre
         setVisible(previous => previous.size === ordered.length && ordered.every(id => previous.has(id)) ? previous : new Set(ordered))
       })
     }
+    scheduleUpdateRef.current = update
     const observer = new IntersectionObserver(entries => {
       for (const entry of entries) {
         const id = (entry.target as HTMLElement).dataset.arkmeTimelineChunk!
@@ -59,12 +97,37 @@ export const WindowedTimelineRows = memo(function WindowedTimelineRows({ childre
       }
       update()
     }, { root, rootMargin: '800px 0px' })
-    for (const element of elements.current.values()) observer.observe(element)
+    observerRef.current = observer
+    observed.current.clear()
+    for (const [id, element] of elements.current.entries()) {
+      observer.observe(element)
+      observed.current.set(id, element)
+    }
     const ownerDocument = root.ownerDocument
     ownerDocument?.addEventListener('selectionchange', update)
-    return () => { observer.disconnect(); cancelAnimationFrame(frame); ownerDocument?.removeEventListener('selectionchange', update) }
-  }, [chunkIdentity, scrollport])
+    return () => {
+      observer.disconnect()
+      if (observerRef.current === observer) observerRef.current = null
+      observed.current.clear()
+      candidates.clear()
+      scheduleUpdateRef.current = () => {}
+      cancelAnimationFrame(frame)
+      ownerDocument?.removeEventListener('selectionchange', update)
+    }
+  }, [scrollport])
+
   useEffect(() => {
+    const ids = new Set(chunkIdentity ? chunkIdentity.split('\0') : [])
+    for (const key of heights.current.keys()) if (!ids.has(key)) heights.current.delete(key)
+    let pruned = false
+    for (const key of candidatesRef.current) {
+      if (!ids.has(key)) { candidatesRef.current.delete(key); pruned = true }
+    }
+    if (pruned) scheduleUpdateRef.current()
+  }, [chunkIdentity])
+
+  useEffect(() => {
+    if (visible.size === 0) return
     // A scrollbar jump can land in an estimated block before it is mounted.
     // Capture the real row anchor after layout, even if the user stops scrolling.
     const frame = requestAnimationFrame(() => scrollport.current?.dispatchEvent?.(new Event('scroll')))
@@ -73,27 +136,51 @@ export const WindowedTimelineRows = memo(function WindowedTimelineRows({ childre
 
   // Keep the explicit restore target mounted until the observer catches up.
   const forced = chunks[target >= 0 ? target : chunks.length - 1]?.id
+  const totalCount = children?.length ?? rowIds.length
   return <>{chunks.map(chunk => <TimelineChunk key={chunk.id} id={chunk.id}
-    mounted={(children?.length ?? rowIds.length) <= 3 * CHUNK_SIZE || visible.has(chunk.id) || chunk.id === forced}
+    mounted={totalCount <= 3 * CHUNK_SIZE || visible.has(chunk.id) || chunk.id === forced}
     estimate={heights.current.get(chunk.id) ?? chunk.rowIds.length * 100}
-    register={element => { if (element) elements.current.set(chunk.id, element); else elements.current.delete(chunk.id) }}
-    measured={height => heights.current.set(chunk.id, height)}
-    children={children} renderRow={renderRow} start={chunk.start} end={chunk.end} />)}</>
+    register={registerChunk}
+    measured={measureChunk}
+    chunkRows={renderRow ? rowIds.slice(chunk.start, chunk.end) : undefined}
+    chunkChildren={children ? children.slice(chunk.start, chunk.end) : undefined}
+    renderRow={renderRow} start={chunk.start} end={chunk.end} />)}</>
 })
 
-function TimelineChunk({ id, mounted, estimate, register, measured, children, renderRow, start, end }: {
-  id: string; mounted: boolean; estimate: number; register(element: HTMLLIElement | null): void
-  measured(height: number): void; children: ReactNode[] | undefined
+interface TimelineChunkProps {
+  id: string; mounted: boolean; estimate: number; register(id: string, element: HTMLLIElement | null): void
+  measured(id: string, height: number): void
+  chunkRows: readonly { id: string; renderKey?: string }[] | undefined
+  chunkChildren: ReactNode[] | undefined
   renderRow: ((index: number) => ReactNode) | undefined; start: number; end: number
+}
+
+const TimelineRowSlot = memo(function TimelineRowSlot({ index, renderRow }: {
+  index: number; row: { id: string; renderKey?: string }; renderRow: (index: number) => ReactNode
 }) {
+  return <>{renderRow(index)}</>
+}, (previous, next) => previous.index === next.index
+  && previous.renderRow === next.renderRow
+  && Object.is(previous.row, next.row))
+
+const TimelineChunk = memo(function TimelineChunk({ id, mounted, estimate, register, measured, chunkRows, chunkChildren, renderRow, start, end }: TimelineChunkProps) {
   const rows = useMemo(() => {
     if (!mounted) return undefined
-    return renderRow ? Array.from({ length: end - start }, (_, index) => renderRow(start + index))
-      : children?.slice(start, end)
-  }, [mounted, renderRow, children, start, end])
+    if (renderRow) {
+      return Array.from({ length: end - start }, (_, index) => {
+        const row = chunkRows?.[index] ?? { id: String(start + index) }
+        return <TimelineRowSlot key={row.renderKey ?? row.id} index={start + index} row={row} renderRow={renderRow} />
+      })
+    }
+    return chunkChildren
+  }, [mounted, renderRow, chunkRows, chunkChildren, start, end])
   const element = useRef<HTMLLIElement | null>(null)
   const height = useRef(estimate)
   const measureRef = useRef(measured); measureRef.current = measured
+  const setNode = useCallback((node: HTMLLIElement | null) => {
+    element.current = node
+    register(id, node)
+  }, [id, register])
   useLayoutEffect(() => {
     const node = element.current
     if (!mounted || !node) return
@@ -101,15 +188,24 @@ function TimelineChunk({ id, mounted, estimate, register, measured, children, re
       const value = node.getBoundingClientRect().height
       // A mounted chunk has no fixed height. Retain its measured spacer size
       // without scheduling an extra React commit for every media resize.
-      if (value > 0) { height.current = value; measureRef.current(value) }
+      if (value > 0) { height.current = value; measureRef.current(id, value) }
     }
     measure()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(measure); observer.observe(node)
     return () => observer.disconnect()
-  }, [mounted])
-  return <li ref={node => { element.current = node; register(node) }} data-arkme-timeline-chunk={id}
+  }, [id, mounted])
+  return <li ref={setNode} data-arkme-timeline-chunk={id}
     aria-hidden={!mounted || undefined} style={{ listStyle: 'none', flex: 'none', ...(mounted ? {} : { height: height.current }) }}>
     {mounted && <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column' }}>{rows}</ul>}
   </li>
-}
+}, (previous, next) => previous.id === next.id
+  && previous.mounted === next.mounted
+  && previous.start === next.start
+  && previous.end === next.end
+  && previous.renderRow === next.renderRow
+  && previous.register === next.register
+  && previous.measured === next.measured
+  && (next.mounted
+    ? (next.renderRow ? sameArrayItems(previous.chunkRows, next.chunkRows) : sameArrayItems(previous.chunkChildren, next.chunkChildren))
+    : previous.estimate === next.estimate))

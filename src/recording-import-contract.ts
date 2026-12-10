@@ -40,6 +40,7 @@ export interface RecordingFileImportInput {
   fileRef: string
   startAtMillis: number
   ownership: 'self' | 'other'
+  sourceTag?: string
 }
 
 export interface RecordingDirectoryCandidate { fileName: string; startAtMillis: number }
@@ -52,7 +53,7 @@ export interface RecordingDirectoryUploadedSession {
   belongUserId: number
   hasFinishedUpload: boolean
 }
-export type RecordingImportIdentity = Pick<RecordingImportJob, 'userId' | 'fileName' | 'fileSize' | 'sha256' | 'startAtMillis' | 'belongUserId' | 'strategy'>
+export type RecordingImportIdentity = Pick<RecordingImportJob, 'userId' | 'fileName' | 'fileSize' | 'sha256' | 'startAtMillis' | 'belongUserId' | 'strategy' | 'sourceTag'>
 export interface RecordingDirectorySnapshot {
   local: Array<{ identity: RecordingImportIdentity; task: PublicRecordingImportJob }>
   existingFileNames: string[]
@@ -78,6 +79,7 @@ export interface RecordingDirectorySource extends RecordingImportSource {
 export interface RecordingImportOwnerSession {
   hasFailedChildren?: boolean
   delivery?: import('./recording-delivery.js').RecordingDelivery
+  origin?: import('./recording-origin.js').RawAudioRecordingOrigin
   sessionId: string
   ownership: 'self' | 'other'
   fileName: string
@@ -181,6 +183,8 @@ export interface RecordingImportJob {
   belongUserId: number
   strategy?: RecordingStrategy
   recordingKind: RecordingImportRecordingKind
+  sourceTag?: string
+  remoteClient?: boolean
   sourceHandle: string
   uploadedBytes: number
   createdAtMillis: number
@@ -230,6 +234,7 @@ export function sameRecordingImportIdentity(
     && left.startAtMillis === right.startAtMillis
     && left.belongUserId === right.belongUserId
     && recordingStrategy(left.strategy) === recordingStrategy(right.strategy)
+    && (left.sourceTag ?? '') === (right.sourceTag ?? '')
 }
 
 export class RecordingImportContractError extends Error {
@@ -354,6 +359,7 @@ export function toPublicRecordingImportJob(
     durationMillis: job.durationMillis,
     startAtMillis: job.startAtMillis,
     endAtMillis: job.startAtMillis + job.durationMillis,
+    ...(job.sourceTag === undefined ? {} : { sourceTag: job.sourceTag }),
     progress,
     status,
     statusDetail,

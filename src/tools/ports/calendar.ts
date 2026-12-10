@@ -6,6 +6,7 @@ import type {
 
 export interface ArkmeCalendarToolPort {
   dayReviewState(input: unknown, signal?: AbortSignal): Promise<import('../../calendar-day-review.js').DayReviewState>
+  dayReviewMonthStatus(input: unknown, signal?: AbortSignal): Promise<import('../../calendar-day-review.js').DayReviewMonthStatus>
   createDayReview(input: unknown, signal?: AbortSignal): Promise<import('../../calendar-day-review.js').DayReviewState>
   reconcileDayReview(input: unknown, signal?: AbortSignal): Promise<import('../../calendar-day-review.js').DayReviewState>
   resumeDayReview(input: unknown, signal?: AbortSignal): Promise<import('../../calendar-day-review.js').DayReviewState>

@@ -3,7 +3,21 @@ import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import { DirectRecordingStore, directRecordingLimit, type DirectRecordingDependencies } from '../src/client/recordings/direct-recording-store.js'
 import { microphoneWorkletSource, type MicrophoneCaptureOptions } from '../src/client/recordings/direct-recording-capture.js'
-import { pcmWaveHeader, type LocalMicrophoneRecording, type MicrophoneJournal } from '../src/client/recordings/direct-recording-journal.js'
+import {
+  IndexedMicrophoneJournal,
+  checkAnyPendingLocalMicrophoneRecordings,
+  pcmWaveHeader,
+  type LocalMicrophoneRecording,
+  type MicrophoneJournal,
+} from '../src/client/recordings/direct-recording-journal.js'
+import {
+  installDesktopRuntimeRefreshBridge,
+  isDesktopRuntimeRefreshFrozen,
+  registerDesktopRuntimeRefreshGuardHandler,
+  setDesktopRuntimeUnauthenticatedState,
+  type ArkmeRuntimeRefreshGuardHandler,
+  type ArkmeRuntimeUpdateSnapshot,
+} from '../src/client/app-update-store.js'
 import type { ArkmeMembership } from '../src/types.js'
 import { probeRecordingImportSource } from '../src/recording-import-probe.js'
 
@@ -243,6 +257,381 @@ describe('direct microphone recording lifecycle', () => {
     expect(h.journal.records.size).toBe(0); expect(h.upload).not.toHaveBeenCalled(); expect(h.store.getSnapshot().error).toContain('录音过短')
     h.capture.mockRejectedValueOnce(new Error('麦克风权限未获允许')); await h.store.start()
     expect(h.store.getSnapshot().phase).toBe('idle'); expect(h.store.getSnapshot().error).toContain('权限')
+  })
+  it('enforces fail-closed refresh guard on journal error and freezes new recordings while refresh lock is held (R4)', async () => {
+    const h = await setup()
+    // 1. Acquire lock while idle -> freezes start() until released.
+    expect(h.store.acquireRefreshGuard()).toEqual({ ok: true })
+    expect(h.store.isRefreshLocked()).toBe(true)
+    await h.store.start()
+    expect(h.capture).not.toHaveBeenCalled()
+    expect(h.store.getSnapshot().phase).toBe('idle')
+
+    h.store.releaseRefreshGuard()
+    expect(h.store.isRefreshLocked()).toBe(false)
+    await h.store.start()
+    expect(h.capture).toHaveBeenCalledOnce()
+    // Active recording rejects refresh guard.
+    expect(h.store.acquireRefreshGuard()).toEqual({ ok: false, reason: 'recording-busy' })
+    await h.store.stop()
+
+    // 2. IndexedDB list() error sets journalError=true and fails closed.
+    const broken = new DirectRecordingStore({
+      ...h.deps,
+      journal: { ...h.journal, list: async () => { throw new Error('IndexedDB denied') } } as never,
+    })
+    broken.configure(account)
+    await flush()
+    expect(broken.getSnapshot().journalError).toBe(true)
+    expect(broken.acquireRefreshGuard()).toEqual({ ok: false, reason: 'journal-error' })
+
+    // 3. Cross-account pending recordings in the same Origin fail closed even when current account has 0 pending (P1-4).
+    const crossAccount = new DirectRecordingStore({
+      ...h.deps,
+      journal: {
+        ...h.journal,
+        list: async () => [],
+        countAll: async () => 1,
+      } as never,
+    })
+    crossAccount.configure(account)
+    await flush()
+    expect(crossAccount.getSnapshot().pending).toEqual([])
+    expect(crossAccount.getSnapshot().originHasPending).toBe(true)
+    expect(crossAccount.acquireRefreshGuard()).toEqual({ ok: false, reason: 'pending-recordings' })
+  })
+
+  it('preserves login-to-workspace refresh freeze across journal loading (F3) and inherits refreshing state on new documents (F2)', async () => {
+    let bridgeGuard!: ArkmeRuntimeRefreshGuardHandler
+    let emitRuntimeChanged!: (state: ArkmeRuntimeUpdateSnapshot | null) => void
+    let runtimeSnapshot: ArkmeRuntimeUpdateSnapshot | null = null
+    vi.stubGlobal('arkmeDesktop', {
+      runtimeUpdate: {
+        snapshot: vi.fn(async () => runtimeSnapshot),
+        onChanged: vi.fn((listener: typeof emitRuntimeChanged) => { emitRuntimeChanged = listener; return vi.fn() }),
+        open: vi.fn(async () => true),
+        onRefreshGuard: vi.fn((handler: ArkmeRuntimeRefreshGuardHandler) => { bridgeGuard = handler; return vi.fn() }),
+      },
+    })
+    const teardownBridge = installDesktopRuntimeRefreshBridge()
+    try {
+      // F3: Acquire lock on login screen -> workspace mounts while journal is loading -> handoff fails with journal-loading
+      // -> journal finishes loading -> store MUST remain frozen until explicit release!
+      setDesktopRuntimeUnauthenticatedState('ready')
+      expect(bridgeGuard('acquire')).toEqual({ ok: true })
+      expect(isDesktopRuntimeRefreshFrozen()).toBe(true)
+
+      let resolveList!: (items: LocalMicrophoneRecording[]) => void
+      const lockSpy = vi.fn(async () => vi.fn())
+      const captureSpy = vi.fn(async () => ({ stop: vi.fn(async () => undefined) }))
+      const store = new DirectRecordingStore({
+        journal: {
+          list: () => new Promise(resolve => { resolveList = resolve }),
+          countAll: async () => 0,
+          create: vi.fn(async () => undefined),
+          append: vi.fn(async () => undefined),
+          finish: vi.fn(async () => undefined),
+          remove: vi.fn(async () => undefined),
+          file: vi.fn(),
+        },
+        capture: captureSpy,
+        membership: vi.fn(async () => member()),
+        upload: vi.fn(async () => ({ id: 'job' })) as never,
+        lock: lockSpy,
+        now: () => 1790000000000,
+        id: () => 'rec-f3',
+        isRefreshFrozen: isDesktopRuntimeRefreshFrozen,
+      })
+
+      // Workspace mounts: configure sets journalLoading=true, then registers handler.
+      store.configure(account)
+      expect(store.getSnapshot().journalLoading).toBe(true)
+      const unregister = registerDesktopRuntimeRefreshGuardHandler(action => (
+        action === 'acquire' ? store.acquireRefreshGuard() : (store.releaseRefreshGuard(), { ok: true })
+      ))
+
+      // Journal finishes loading -> page is ready, yet recording MUST still be blocked!
+      resolveList([])
+      await flush()
+      expect(store.getSnapshot().journalLoading).toBe(false)
+      expect(store.isRefreshLocked()).toBe(true)
+      await store.start()
+      expect(lockSpy).not.toHaveBeenCalled()
+      expect(captureSpy).not.toHaveBeenCalled()
+      expect(store.getSnapshot().phase).toBe('idle')
+
+      // Explicit release unlocks recording cleanly.
+      expect(bridgeGuard('release')).toEqual({ ok: true })
+      expect(isDesktopRuntimeRefreshFrozen()).toBe(false)
+      expect(store.isRefreshLocked()).toBe(false)
+      await store.start()
+      expect(lockSpy).toHaveBeenCalledOnce()
+      expect(captureSpy).toHaveBeenCalledOnce()
+      unregister()
+    } finally {
+      teardownBridge()
+      vi.unstubAllGlobals()
+    }
+
+    // F2: Newly booted document inheriting runtimeUpdate.snapshot().kind === 'refreshing' freezes start() immediately!
+    runtimeSnapshot = { schemaVersion: 1, messageId: 'm:refreshing', kind: 'refreshing', visible: true, activationMode: 'refresh' }
+    vi.stubGlobal('arkmeDesktop', {
+      runtimeUpdate: {
+        snapshot: vi.fn(async () => runtimeSnapshot),
+        onChanged: vi.fn((listener: typeof emitRuntimeChanged) => { emitRuntimeChanged = listener; return vi.fn() }),
+        open: vi.fn(async () => true),
+        onRefreshGuard: vi.fn((handler: ArkmeRuntimeRefreshGuardHandler) => { bridgeGuard = handler; return vi.fn() }),
+      },
+    })
+    const teardownReloaded = installDesktopRuntimeRefreshBridge()
+    try {
+      await flush()
+      expect(isDesktopRuntimeRefreshFrozen()).toBe(true)
+      const h = await setup()
+      const lockedStore = new DirectRecordingStore({ ...h.deps, isRefreshFrozen: isDesktopRuntimeRefreshFrozen })
+      lockedStore.configure(account)
+      await flush()
+      await lockedStore.start()
+      expect(h.capture).not.toHaveBeenCalled()
+      expect(lockedStore.getSnapshot().phase).toBe('idle')
+
+      emitRuntimeChanged(null)
+      expect(isDesktopRuntimeRefreshFrozen()).toBe(false)
+    } finally {
+      teardownReloaded()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('exercises real IndexedMicrophoneJournal and checkAnyPendingLocalMicrophoneRecordings against a stateful IndexedDB stub (cross-account + errors)', async () => {
+    const createStatefulIndexedDbStub = () => {
+      const stores = new Map<string, { keyPath: string | string[]; indexes: Map<string, string>; rows: Map<string, Record<string, unknown>> }>()
+      let failOpen = false
+      let failTx = false
+      let dbCreated = false
+
+      const makeKey = (keyPath: string | string[], row: Record<string, unknown>): string => (
+        Array.isArray(keyPath) ? keyPath.map(k => String(row[k])).join(':') : String(row[keyPath])
+      )
+
+      const makeDb = () => ({
+        objectStoreNames: { contains: (name: string) => stores.has(name) },
+        createObjectStore: (name: string, opts: { keyPath: string | string[] }) => {
+          const store = { keyPath: opts.keyPath, indexes: new Map<string, string>(), rows: new Map<string, Record<string, unknown>>() }
+          stores.set(name, store)
+          return { createIndex: (idxName: string, field: string) => { store.indexes.set(idxName, field) } }
+        },
+        close: vi.fn(),
+        transaction: (storeNames: string | string[], mode: IDBTransactionMode = 'readonly') => {
+          const allowedStores = new Set(Array.isArray(storeNames) ? storeNames : [storeNames])
+          let pendingOps = 0
+          let completed = false
+          let aborted = false
+          const maybeComplete = () => {
+            if (completed || aborted || pendingOps > 0) return
+            completed = true
+            tx.oncomplete?.()
+          }
+          const tx: {
+            error?: Error
+            oncomplete?: () => void
+            onabort?: () => void
+            onerror?: () => void
+            abort: () => void
+            objectStore: (name: string) => unknown
+          } = {
+            abort: () => {
+              if (aborted || completed) return
+              aborted = true
+              tx.error = tx.error ?? new Error('aborted')
+              queueMicrotask(() => { tx.onabort?.() })
+            },
+            objectStore: (name: string) => {
+              if (!allowedStores.has(name)) throw new Error(`ObjectStore ${name} outside transaction scope`)
+              const store = stores.get(name)
+              if (!store) throw new Error(`Missing objectStore ${name}`)
+              const assertWritable = () => {
+                if (mode !== 'readwrite') throw new Error(`Transaction mode ${mode} is read-only`)
+              }
+              const scheduleOp = (exec: () => unknown) => {
+                const req: { result?: unknown; error?: Error; onsuccess?: () => void; onerror?: () => void } = {}
+                pendingOps += 1
+                queueMicrotask(() => {
+                  pendingOps -= 1
+                  if (aborted) return
+                  if (failTx) {
+                    aborted = true
+                    req.error = new Error('IDB transaction failed')
+                    tx.error = req.error
+                    req.onerror?.()
+                    tx.onerror?.()
+                    tx.onabort?.()
+                    return
+                  }
+                  req.result = exec()
+                  req.onsuccess?.()
+                  queueMicrotask(maybeComplete)
+                })
+                return req
+              }
+              return {
+                add: (row: Record<string, unknown>) => {
+                  assertWritable()
+                  return scheduleOp(() => { store.rows.set(makeKey(store.keyPath, row), { ...row }); return undefined })
+                },
+                put: (row: Record<string, unknown>) => {
+                  assertWritable()
+                  return scheduleOp(() => { store.rows.set(makeKey(store.keyPath, row), { ...row }); return undefined })
+                },
+                get: (key: string) => scheduleOp(() => store.rows.get(String(key))),
+                delete: (key: string) => {
+                  assertWritable()
+                  return scheduleOp(() => { store.rows.delete(String(key)); return undefined })
+                },
+                count: () => scheduleOp(() => store.rows.size),
+                index: (idxName: string) => {
+                  const field = store.indexes.get(idxName)
+                  if (!field) throw new Error(`Missing index ${idxName}`)
+                  return {
+                    getAll: (key: unknown) => scheduleOp(() => [...store.rows.values()].filter(r => r[field] === key)),
+                    openCursor: (key: unknown) => {
+                      const matching = [...store.rows.entries()].filter(([, r]) => r[field] === key)
+                      let cursorIdx = 0
+                      const req: { result?: unknown; onsuccess?: () => void } = {}
+                      const step = () => {
+                        pendingOps += 1
+                        queueMicrotask(() => {
+                          pendingOps -= 1
+                          if (aborted) return
+                          if (cursorIdx >= matching.length) {
+                            req.result = null
+                            req.onsuccess?.()
+                            queueMicrotask(maybeComplete)
+                            return
+                          }
+                          const [rowKey] = matching[cursorIdx++]!
+                          req.result = {
+                            delete: () => { assertWritable(); store.rows.delete(rowKey) },
+                            continue: () => { step() },
+                          }
+                          req.onsuccess?.()
+                          queueMicrotask(maybeComplete)
+                        })
+                      }
+                      step()
+                      return req
+                    },
+                  }
+                },
+              }
+            },
+          }
+          queueMicrotask(maybeComplete)
+          return tx
+        },
+      })
+
+      const openedDbs: Array<ReturnType<typeof makeDb>> = []
+      vi.stubGlobal('indexedDB', {
+        open: (dbName: string, version: number) => {
+          expect(dbName).toBe('arkme.microphone-recordings.v1')
+          expect(version).toBe(1)
+          const req: { result?: ReturnType<typeof makeDb>; error?: Error; onupgradeneeded?: () => void; onsuccess?: () => void; onerror?: () => void } = {}
+          queueMicrotask(() => {
+            if (failOpen) {
+              req.error = new Error('IDB open failed')
+              req.onerror?.()
+              return
+            }
+            const db = makeDb()
+            openedDbs.push(db)
+            req.result = db
+            if (!dbCreated) {
+              dbCreated = true
+              req.onupgradeneeded?.()
+            }
+            req.onsuccess?.()
+          })
+          return req
+        },
+      })
+      return {
+        setFailOpen: (v: boolean) => { failOpen = v },
+        setFailTx: (v: boolean) => { failTx = v },
+        openedDbs,
+      }
+    }
+
+    const idb = createStatefulIndexedDbStub()
+    try {
+      const journal = new IndexedMicrophoneJournal()
+      // Empty database: countAll=0 and checkAnyPendingLocalMicrophoneRecordings='none'.
+      expect(await journal.countAll()).toBe(0)
+      expect(await checkAnyPendingLocalMicrophoneRecordings()).toBe('none')
+
+      // Write a real pending recording + PCM chunk under Account A (prod:101).
+      const recordA: LocalMicrophoneRecording = {
+        id: 'rec-account-a',
+        accountKey: 'prod:101',
+        userId: 101,
+        startedAt: 1790000000000,
+        sampleRate: 16000,
+        bytes: 0,
+        chunks: 0,
+        finished: false,
+        fileName: 'account-a.wav',
+      }
+      await journal.create(recordA)
+      await journal.append(recordA.id, new ArrayBuffer(32000))
+      await journal.finish(recordA.id)
+      const exported = await journal.file(recordA.id)
+      expect(exported.size).toBe(32044)
+      expect(await journal.list('prod:101')).toHaveLength(1)
+      expect(await journal.list('prod:202')).toHaveLength(0)
+      expect(await journal.countAll()).toBe(1)
+      expect(await checkAnyPendingLocalMicrophoneRecordings()).toBe('has-pending')
+
+      // Real DirectRecordingStore wired to real IndexedMicrophoneJournal on Account B (prod:202):
+      // current account pending is empty, yet cross-account originHasPending blocks refresh!
+      const storeB = new DirectRecordingStore({
+        journal,
+        capture: vi.fn(),
+        membership: vi.fn(async () => member()),
+        upload: vi.fn() as never,
+        lock: vi.fn(async () => vi.fn()),
+        now: () => 1790000000000,
+        id: () => 'rec-b',
+      })
+      storeB.configure({ key: 'prod:202', userId: 202, importPath: '/test/import' })
+      await flush()
+      expect(storeB.getSnapshot().pending).toEqual([])
+      expect(storeB.getSnapshot().originHasPending).toBe(true)
+      expect(storeB.acquireRefreshGuard()).toEqual({ ok: false, reason: 'pending-recordings' })
+
+      // Clearing Account A's recording unblocks Account B and unauthenticated check!
+      await journal.remove('rec-account-a')
+      expect(await journal.countAll()).toBe(0)
+      expect(await checkAnyPendingLocalMicrophoneRecordings()).toBe('none')
+      storeB.configure(undefined)
+      storeB.configure({ key: 'prod:202', userId: 202, importPath: '/test/import' })
+      await flush()
+      expect(storeB.getSnapshot().originHasPending).toBe(false)
+      expect(storeB.acquireRefreshGuard()).toEqual({ ok: true })
+      storeB.releaseRefreshGuard()
+
+      // Transaction error fails closed.
+      idb.setFailTx(true)
+      await expect(journal.countAll()).rejects.toThrow('IDB transaction failed')
+      expect(await checkAnyPendingLocalMicrophoneRecordings()).toBe('error')
+      idb.setFailTx(false)
+
+      // Open failure fails closed.
+      idb.setFailOpen(true)
+      expect(await checkAnyPendingLocalMicrophoneRecordings()).toBe('error')
+      expect(idb.openedDbs.some(db => db.close.mock.calls.length > 0)).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

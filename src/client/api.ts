@@ -34,6 +34,8 @@ export interface RecordingImportUploadOptions {
   strategy?: import('../recording-strategy-contract.js').RecordingStrategy
   /** Manual microphone capture is 1; ordinary file/directory import defaults to 3. */
   recordingKind?: 1 | 3
+  /** Optional short source note for manually imported audio (max 40 chars). */
+  sourceTag?: string
 }
 
 function recordingImportMime(file: File): string {
@@ -78,6 +80,7 @@ export async function uploadArkmeRecording(
     if (options.strategy) request.setRequestHeader('X-Arkme-Recording-Strategy', options.strategy)
     if (options.clientTaskId) request.setRequestHeader('X-Arkme-Import-Task', options.clientTaskId)
     if (options.batch || options.timeZone) request.setRequestHeader('X-Arkme-Import-Batch', encodeURIComponent(JSON.stringify(options.batch ?? { kind: 'archive-time-zone-v1', timeZone: options.timeZone })))
+    if (options.sourceTag) request.setRequestHeader('X-Arkme-Source-Tag', encodeURIComponent(options.sourceTag))
     request.upload.onprogress = event => {
       options.onProgress?.({
         uploadedBytes: Math.max(0, Math.min(file.size, Math.trunc(event.loaded))),
@@ -216,6 +219,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'recordings.workflow'
   | 'recordings.import.preflight'
   | 'recordings.import.strategies.register'
+  | 'recordings.import.source-tags.register'
   | 'recordings.import.tasks.register'
   | 'recordings.import.tasks.cancel'
   | 'recordings.import.tasks.fail'
@@ -292,6 +296,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'arko.pending.prepare'
   | 'arko.pending.acknowledge'
   | 'arko.ask'
+  | 'arko.companion.eligibility'
   | 'arko.run.status'
   | 'arko.cancel'
   | 'app.migration.status'
@@ -365,6 +370,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'miniapps.desktop.close'
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
+  | 'miniapps.desktop.grant-teams'
   | 'miniapps.desktop.bridge'
   | 'miniapps.desktop.wait-changes'
   | 'miniapps.desktop.notification-decline'

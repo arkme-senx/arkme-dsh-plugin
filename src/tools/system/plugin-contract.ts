@@ -45,7 +45,7 @@ export function consumerPluginContract(capabilities: ArkmeProviderCapabilities):
     } : {}),
     availableMethods: [
       'beansWallet', 'beansLedger', 'beansTopupProducts', 'createBeansTopupOrder', 'beansTopupOrderStatus', 'beansAiPointsProducts', 'purchaseAiPointsWithBeans', 'beansSpendOrderStatus',
-      'dayReviewState', 'createDayReview', 'reconcileDayReview', 'resumeDayReview', 'dayReviewResult', 'dayReviewModels', 'dayReviewPrompts', 'dayReviewEvidence',
+      'dayReviewState', 'dayReviewMonthStatus', 'createDayReview', 'reconcileDayReview', 'resumeDayReview', 'dayReviewResult', 'dayReviewModels', 'dayReviewPrompts', 'dayReviewEvidence',
       'capabilities', 'state', 'authStatus', 'profile', 'readImage', 'imageDataUrl', 'listSources', 'readSource', 'sendText', 'callHistory', 'callDetail', 'retryCallSummary', 'snapshot', 'search', 'createText', 'outbox', 'retry', 'subscribe',
     ],
     limits: capabilities.limits,
