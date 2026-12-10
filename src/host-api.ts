@@ -2200,6 +2200,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'recordings.device.get': return typeof service.desktopRecordingDevice === 'function' ? await service.desktopRecordingDevice() : await localRecordingDevice({ uploadChannel: 'pc_direct' })
     case 'recordings.snapshot.get': return service.recordingSnapshot(params as unknown as import('./recording-snapshot.js').RecordingSnapshotInput, false, requestSignal)
     case 'recordings.snapshot.save': return service.recordingSnapshot(params as unknown as import('./recording-snapshot.js').RecordingSnapshotInput, true, requestSignal)
+    case 'recordings.wear-sessions.list': return service.deviceWearSessions(params as unknown as import('./recording-snapshot.js').DeviceWearSessionsInput, requestSignal)
     case 'recordings.files.storage': return service.recordingFileStorage({ sessionRefs: params.sessionRefs as string[] }, requestSignal)
     case 'recordings.ai-deletion.settings': {
       if (params.enabled !== undefined && typeof params.enabled !== 'boolean' || params.enabled !== undefined && typeof params.timeZone !== 'string') {

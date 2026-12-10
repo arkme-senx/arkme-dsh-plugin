@@ -5471,6 +5471,7 @@ export type ArkmePluginOperation =
   | 'recordings.device.get'
   | 'recordings.snapshot.get'
   | 'recordings.snapshot.save'
+  | 'recordings.wear-sessions.list'
   | 'recordings.files.storage'
   | 'recordings.delivery.page'
   | 'recordings.import.file'

@@ -223,6 +223,68 @@ function listValue(value: unknown): unknown[] {
   return Array.isArray(value) ? value : []
 }
 
+const VALID_CAPTURE_END_STATUSES = new Set<import('../recording-snapshot.js').RecordingCaptureEndStatus>([
+  'segment_continue',
+  'docked',
+  'low_battery',
+  'storage_full',
+  'paused',
+  'ended',
+])
+
+function optionalBatteryPct(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  const rounded = Math.round(value)
+  return rounded >= 0 && rounded <= 100 ? rounded : undefined
+}
+
+function optionalNonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+function parseDeviceWearSession(raw: unknown): import('../recording-snapshot.js').DeviceWearSession | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  const recorderId = typeof obj.recorder_id === 'string' ? obj.recorder_id.trim() : ''
+  const startAt = optionalNonNegativeNumber(obj.start_at)
+  const endAt = optionalNonNegativeNumber(obj.end_at)
+  const durationMs = optionalNonNegativeNumber(obj.duration_ms)
+  const segmentCount = typeof obj.segment_count === 'number' && Number.isFinite(obj.segment_count) && obj.segment_count >= 1
+    ? Math.trunc(obj.segment_count)
+    : undefined
+  const audioBytes = optionalNonNegativeNumber(obj.audio_bytes)
+  if (!recorderId || startAt === undefined || endAt === undefined || durationMs === undefined || segmentCount === undefined || audioBytes === undefined) {
+    return undefined
+  }
+  const sessionIds = Array.isArray(obj.session_ids)
+    ? obj.session_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+    : []
+  const firmwareVersion = typeof obj.firmware_version === 'string' && obj.firmware_version.trim() !== ''
+    ? obj.firmware_version.trim()
+    : undefined
+  const endStatus = typeof obj.end_status === 'string'
+    && VALID_CAPTURE_END_STATUSES.has(obj.end_status as import('../recording-snapshot.js').RecordingCaptureEndStatus)
+    ? (obj.end_status as import('../recording-snapshot.js').RecordingCaptureEndStatus)
+    : undefined
+  const startBatteryPct = optionalBatteryPct(obj.start_battery_pct)
+  const endBatteryPct = optionalBatteryPct(obj.end_battery_pct)
+  const remainingStorageBytes = optionalNonNegativeNumber(obj.remaining_storage_bytes)
+  return {
+    recorder_id: recorderId,
+    ...(firmwareVersion ? { firmware_version: firmwareVersion } : {}),
+    start_at: startAt,
+    end_at: endAt,
+    duration_ms: durationMs,
+    segment_count: segmentCount,
+    audio_bytes: audioBytes,
+    ...(startBatteryPct !== undefined ? { start_battery_pct: startBatteryPct } : {}),
+    ...(endBatteryPct !== undefined ? { end_battery_pct: endBatteryPct } : {}),
+    ...(remainingStorageBytes !== undefined ? { remaining_storage_bytes: remainingStorageBytes } : {}),
+    ...(endStatus ? { end_status: endStatus } : {}),
+    session_ids: sessionIds,
+  }
+}
+
 function positiveUserId(value: unknown): number | undefined {
   const numeric = numberValue(value)
   const userId = Math.trunc(numeric)
@@ -338,6 +400,8 @@ function sanitizeRecordingDevicePayload(
     if (sourceTag) out.source_tag = sourceTag
     const serialNumber = cleanRecordingDeviceString(value.serial_number, 64)
     if (serialNumber) out.serial_number = serialNumber
+    const firmwareVersion = cleanRecordingDeviceString(value.firmware_version, 64)
+    if (firmwareVersion) out.firmware_version = firmwareVersion
   }
   return Object.keys(out).length > 0 ? out as unknown as import('../recording-snapshot.js').RecordingDevice : undefined
 }
@@ -545,6 +609,46 @@ export class RecordingService {
       ...(sanitizedDevice === undefined ? {} : { recording_device: sanitizedDevice }),
       ...(origin === undefined ? {} : { origin }),
     } as import('../recording-snapshot.js').RecordingSnapshot
+  }
+
+  async deviceWearSessions(
+    input: import('../recording-snapshot.js').DeviceWearSessionsInput,
+    signal?: AbortSignal,
+  ): Promise<import('../recording-snapshot.js').DeviceWearSessionsResponse> {
+    signal?.throwIfAborted()
+    this.assertWorkbenchEnabled()
+    const session = await this.runtime.requireSession()
+    if (input.accountKey !== `${this.runtime.config.environment}:${session.userId}`) {
+      throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
+    }
+    const body: Record<string, unknown> = {}
+    if (typeof input.recorderId === 'string' && input.recorderId.trim()) {
+      body.recorder_id = input.recorderId.trim()
+    }
+    if (typeof input.days === 'number' && Number.isFinite(input.days) && input.days > 0) {
+      body.days = Math.min(30, Math.trunc(input.days))
+    }
+    if (typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0) {
+      body.limit = Math.min(50, Math.trunc(input.limit))
+    }
+    const raw = await this.runtime.authenticatedAudioPost(
+      '/api/v1/audio/device-wear-sessions',
+      body,
+      session,
+      signal,
+      { bypassCache: true },
+    )
+    if ((await this.runtime.requireSession()).userId !== session.userId) {
+      throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
+    }
+    const obj = objectValue(raw)
+    const days = typeof obj.days === 'number' && Number.isFinite(obj.days) ? obj.days : (input.days ?? 14)
+    const sessions = Array.isArray(obj.sessions)
+      ? obj.sessions
+        .map(parseDeviceWearSession)
+        .filter((item): item is import('../recording-snapshot.js').DeviceWearSession => item !== undefined)
+      : []
+    return { days, sessions }
   }
 
   async recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal): Promise<import('../recording-file-storage.js').RecordingFileStoragePage> {

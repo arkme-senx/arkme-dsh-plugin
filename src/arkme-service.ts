@@ -2084,6 +2084,7 @@ recordingAnalysisV1: true,
   recordingStrategies(input: Record<string, unknown>, signal?: AbortSignal) { return this.recording.recordingStrategies(input, signal) }
   recordingDeliveryPage(input: import('./recording-delivery.js').RecordingDeliveryQuery, signal?: AbortSignal) { return this.recording.recordingDeliveryPage(input, signal) }
   recordingSnapshot(input: import('./recording-snapshot.js').RecordingSnapshotInput, save: boolean, signal?: AbortSignal) { return this.recording.recordingSnapshot(input, save, signal) }
+  deviceWearSessions(input: import('./recording-snapshot.js').DeviceWearSessionsInput, signal?: AbortSignal) { return this.recording.deviceWearSessions(input, signal) }
 
   recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal) { return this.recording.recordingFileStorage(input, signal) }
   /** @internal Built-in loopback settings only. */

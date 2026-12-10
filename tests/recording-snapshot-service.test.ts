@@ -115,7 +115,7 @@ it('strips internal device_uid from inbound recording_device before forwarding s
 
 it('enforces strict plain-object field whitelist on inbound/outbound recording_device and blocks host-owned browser device writes even without upload_location', async () => {
   const f = fixture()
-  // 1. Inbound whitelist strips unknown keys, non-string fields, serial_number, source_tag, and non-client upload_channel.
+  // 1. Inbound whitelist strips unknown keys, non-string fields, serial_number, firmware_version, source_tag, and non-client upload_channel.
   f.post.mockResolvedValueOnce({
     status: 'uploaded',
     recording_device: {
@@ -123,6 +123,7 @@ it('enforces strict plain-object field whitelist on inbound/outbound recording_d
       name: 'Studio Mac',
       upload_channel: 'pc_direct',
       serial_number: '2658DB36AE426580',
+      firmware_version: '2.5.1',
       device_uid: 'secret-uid',
       hardware_uid: 'internal-leaked-hw',
       case_serial: 'secret-case',
@@ -136,6 +137,7 @@ it('enforces strict plain-object field whitelist on inbound/outbound recording_d
       name: 'Studio Mac',
       upload_channel: 'case_wifi' as any,
       serial_number: 'SPOOFED123456789',
+      firmware_version: '9.9.9-spoofed',
       source_tag: 'spoofed-tag',
       extra_internal: 'drop-me',
     } as any,
@@ -150,12 +152,13 @@ it('enforces strict plain-object field whitelist on inbound/outbound recording_d
     undefined,
     { bypassCache: true },
   )
-  // Outbound whitelist preserves serial_number while stripping device_uid and unknown internal keys.
+  // Outbound whitelist preserves serial_number and firmware_version while stripping device_uid and unknown internal keys.
   expect(res.recording_device).toEqual({
     platform: 'desktop',
     name: 'Studio Mac',
     upload_channel: 'pc_direct',
     serial_number: '2658DB36AE426580',
+    firmware_version: '2.5.1',
   })
 
   // 2. Host-owned job (recordingKind=1 or 3) unconditionally suppresses inbound browser recording_device
@@ -174,4 +177,60 @@ it('enforces strict plain-object field whitelist on inbound/outbound recording_d
     undefined,
     { bypassCache: true },
   )
+})
+it('queries device wear sessions through Audio with clamped bounds and account-scope guard', async () => {
+  const f = fixture()
+  f.post.mockResolvedValueOnce({
+    days: 14,
+    sessions: [{
+      recorder_id: '2658DB36AE426580',
+      firmware_version: '2.5.1',
+      start_at: 1_765_321_416_000,
+      end_at: 1_765_358_952_000,
+      duration_ms: 37_536_000,
+      segment_count: 21,
+      audio_bytes: 48_000_000,
+      start_battery_pct: 94,
+      end_battery_pct: 20,
+      remaining_storage_bytes: 207_826_944,
+      end_status: 'docked',
+      session_ids: ['507f1f77bcf86cd799439011'],
+    }],
+  } as any)
+  const result = await f.service.deviceWearSessions({ accountKey: 'test:42', recorderId: ' 2658DB36AE426580 ', days: 99, limit: 100 })
+  expect(f.post).toHaveBeenCalledWith(
+    '/api/v1/audio/device-wear-sessions',
+    { recorder_id: '2658DB36AE426580', days: 30, limit: 50 },
+    { userId: 42 },
+    undefined,
+    { bypassCache: true },
+  )
+  expect(result.sessions).toHaveLength(1)
+  expect(result.sessions[0]?.end_status).toBe('docked')
+  f.post.mockResolvedValueOnce({
+    days: 14,
+    sessions: [
+      null,
+      { recorder_id: 'BAD_MISSING_BOUNDS' },
+      {
+        recorder_id: '2658DB36AE426580',
+        start_at: 1_765_321_416_000,
+        end_at: 1_765_325_016_000,
+        duration_ms: 3_600_000,
+        segment_count: 2,
+        audio_bytes: 1_024,
+        start_battery_pct: 999,
+        end_status: 'unknown_future_enum',
+        session_ids: ['s1', 123],
+      },
+    ],
+  } as any)
+  const sanitized = await f.service.deviceWearSessions({ accountKey: 'test:42' })
+  expect(sanitized.sessions).toHaveLength(1)
+  expect(sanitized.sessions[0]?.start_battery_pct).toBeUndefined()
+  expect(sanitized.sessions[0]?.end_status).toBeUndefined()
+  expect(sanitized.sessions[0]?.session_ids).toEqual(['s1'])
+  await expect(f.service.deviceWearSessions({ accountKey: 'test:99' })).rejects.toThrow('账号已切换')
+  f.post.mockImplementationOnce(async () => { f.changeAccount(); return { days: 14, sessions: [] } as any })
+  await expect(f.service.deviceWearSessions({ accountKey: 'test:42' })).rejects.toThrow('账号已切换')
 })

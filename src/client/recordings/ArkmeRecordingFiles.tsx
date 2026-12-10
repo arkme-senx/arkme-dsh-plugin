@@ -3,6 +3,7 @@ import { RecordingUtcOffsetChoice } from './RecordingUtcOffsetChoice.js'
 import { RecordingSnapshotDialog } from './RecordingSnapshotDialog.js'
 import { FileOriginChip } from './RecordingOriginBadge.js'
 import type { RecordingOriginVisual } from './recording-origin-presentation.js'
+import { DeviceWearSessionsDialog } from './DeviceWearSessionsDialog.js'
 import type { ArkmeRecordingWindow } from '../../types.js'
 import { useArkmeDisplayTimeZone, useArkmeEffectiveTimeZone } from '../display-time-zone.js'
 import { recordingDisplayName } from './recording-display-name.js'
@@ -108,6 +109,8 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
   const [ownership, setOwnership] = useState<'self' | 'other'>('self')
   const snapshotTrigger = useRef<HTMLButtonElement>()
   const [snapshotFile, setSnapshotFile] = useState<RecordingFile>()
+  const wearHistoryTrigger = useRef<HTMLButtonElement>(null)
+  const [showingWearHistory, setShowingWearHistory] = useState(false)
   const [menu, setMenu] = useState<{ file: RecordingFile; anchor: HTMLButtonElement; left: number; top: number }>()
   const comparisonSession = menu && 'sessionRef' in menu.file ? menu.file.sessionRef : undefined
   const comparisonAvailability = useRecordingComparisonAvailability(dateStamp, active && !!comparisonSession, refreshRevision, comparisonSession)
@@ -359,6 +362,16 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
   useEffect(() => { onCountChange?.({ dateStamp, count: files.length, complete, loading: active && (loading || currentLoading) }) }, [dateStamp, files.length, complete, active, loading, currentLoading, onCountChange])
 
   return <section ref={section} aria-label={tr('音频文件')} style={{ minWidth: 0, fontSize: 13 }}>
+    <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+      <button
+        ref={wearHistoryTrigger}
+        type="button"
+        style={button}
+        onClick={() => setShowingWearHistory(true)}
+      >
+        {tr('佩戴与续航记录')}
+      </button>
+    </div>
     {notice && <p role="status" style={note}>{notice}</p>}
     {storage.error && <p role="alert" style={note}>{tr('读取录音存储失败，请重试')}<button type="button" style={{ ...button, marginLeft: 8 }} onClick={storage.retry}>{tr('重试读取存储')}</button></p>}
     {currentWarning && <p role="status" style={note}>{currentWarning}{currentReadFailed && <button type="button" style={{ ...button, marginLeft: 8 }} disabled={loading || currentLoading || busy} onClick={() => setRevision(value => value + 1)}>{tr('重试')}</button>}</p>}
@@ -440,6 +453,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}><button type="button" style={button} disabled={busy} onClick={() => setAction(undefined)}>{tr('取消')}</button><button type="button" style={{ ...button, color: action.kind === 'delete' ? theme.danger : theme.text }} disabled={busy} onClick={() => { void mutate() }}>{tr(busy ? '处理中…' : action.kind === 'delete' ? '确认删除' : '保存')}</button></div>
     </dialog>}
     {active && snapshotFile && accountKey && <RecordingSnapshotDialog file={snapshotFile} accountKey={accountKey} onClose={() => { setSnapshotFile(undefined); snapshotTrigger.current?.focus() }} />}
+    {active && showingWearHistory && accountKey && <DeviceWearSessionsDialog accountKey={accountKey} onClose={() => { setShowingWearHistory(false); wearHistoryTrigger.current?.focus() }} />}
     {active && comparison && <RecordingStrategyComparison {...comparison} mediaPath={mediaPath ?? '/arkme-self/api/media'} onClose={() => setComparison(undefined)} />}
   </section>
 }

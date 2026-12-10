@@ -2946,4 +2946,26 @@ PC 手动上传|PC Manual Upload
 <1秒|<1s
 {v0}小时|{v0}h
 {v0}小时{v1}分|{v0}h {v1}m
+音频大小|Audio Size
+录制电量|Recording Battery
+可录音空间（录制结束时）|Recording Space (at end)
+结束方式|Ended By
+所属连续佩戴|Continuous Wear
+第 {index}/{count} 段|Segment {index} of {count}
+共 {duration}|Total {duration}
+连续分段保存|Continuous auto-segment
+放回充电盒结束|Ended in charging case
+低电量自动结束|Stopped on low battery
+存储空间已满结束|Stopped when storage full
+已暂停|Paused
+已结束|Ended
+佩戴与续航记录|Wear & Battery History
+近 14 天|Last 14 days
+近 14 天 · 全部录音硬件|Last 14 days · All recorders
+关闭佩戴与续航记录|Close wear & battery history
+读取佩戴与续航记录失败|Failed to load wear & battery history
+暂无佩戴与续航记录|No wear & battery history yet
+录音上传完成后，将按每次离盒佩戴自动汇总时长、电量与存储情况。|Once uploaded, recordings are grouped by each off-dock wear cycle to summarize duration, battery, and storage.
+共 {count} 段录音|{count} recordings
+吊坠 {sn}|Pendant {sn}
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
