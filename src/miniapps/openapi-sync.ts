@@ -282,6 +282,9 @@ export type MiniAppErrorCode =
   | 'not_found'
   | 'notification_daily_limit_exceeded'
   | 'notification_rule_limit_exceeded'
+  | 'team_access_denied'
+  | 'miniapp_team_write_forbidden'
+  | 'miniapp_team_delete_forbidden'
 
 ${renderArrangementInterfacesDTS(snap)}
 
@@ -502,6 +505,7 @@ export interface CollectionDoc {
   ref_arrangement_uid?: string
   payload?: Record<string, unknown>
   vector_hash?: string
+  permissions?: { can_edit: boolean; can_delete: boolean }
   deleted: boolean
   created_at?: number
   updated_at: number
@@ -809,6 +813,14 @@ export interface ArkmeMiniAppSDK {
     commitMigration(params: { migration_token: string }): Promise<{ stored_schema_version: number; latest_seq: number; doc_count: number; total_bytes: number }>
     abortMigration(params: { migration_token: string }): Promise<{ aborted: boolean }>
   }
+  /** Team-shared structured collections (requires storage:team, range=selected_teams|all; mutually exclusive with room:* and conversation:*). */
+  teamCollection?: {
+    upsert(params: { team_id: number; items: CollectionUpsertItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
+    delete(params: { team_id: number; items: CollectionDeleteItem[]; client_schema_version?: number }): Promise<CollectionWriteResult>
+    query(params: { team_id: number; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }): Promise<{ stored_schema_version: number; latest_seq: number; items: CollectionDoc[]; has_more: boolean; next_cursor?: string }>
+    sync(params: { team_id: number; collection?: string; since_seq: number; limit?: number }): Promise<{ stored_schema_version: number; latest_seq: number; min_available_seq: number; items: CollectionDoc[]; has_more: boolean; full_resync_required: boolean }>
+    resync(params: { team_id: number; collection: string; limit?: number; anchor_seq?: number }): Promise<{ team_id: number; items: CollectionDoc[]; latest_seq: number }>
+  }
   pipeline: {
     /** Manage background analysis pipelines declared in manifest.json#pipelines (requires pipeline:run + storage:private). */
     list(): Promise<{ pipelines: PipelineSummary[] }>
@@ -931,11 +943,11 @@ export interface ArkmeMiniAppSDK {
       search(params: { query: string; sources: Array<'record' | 'recording' | 'chat'>; limit?: number; start_at?: number; end_at?: number; min_score?: number }): Promise<{ items: Array<Record<string, unknown>>; backend?: string }>
     }
     teamAgent: {
-      /** Read-only Team AI Ops queries (requires team_agent:read, range=all). */
+      /** Read-only Team AI Ops queries (requires team_agent:read, range=selected_teams|all). */
       query(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
-      /** Team AI Ops operational mutations such as alert triage, nickname, and device toggle (requires team_agent:write, range=all). */
+      /** Team AI Ops operational mutations such as alert triage, nickname, and device toggle (requires team_agent:write, range=selected_teams|all). */
       mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
-      /** High-sensitivity Team AI governance mutations such as SOP policies, invites, and cost calibration (requires team_agent:manage, range=all). */
+      /** High-sensitivity Team AI governance mutations such as SOP policies, invites, and cost calibration (requires team_agent:manage, range=selected_teams|all). */
       manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
     }
   }

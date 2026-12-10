@@ -973,7 +973,11 @@ describe('MiniApp Team Agent Bridge (team_agent:* scopes & mp.data.teamAgent.*)'
       expect(consent?.textContent).toContain('处置团队安全告警、修改团队昵称与设备启停')
       expect(consent?.textContent).toContain('管理团队 AI 规范策略、邀请与费用校准（高敏）')
       expect(consent?.textContent).toContain('允许此小程序修改团队 AI 规范必选检查项')
-      expect(document.querySelector('[data-miniapp-range-scope="team_agent:read"]')).toBeNull()
+      const readRangeSelect = document.querySelector('[data-miniapp-range-scope="team_agent:read"]') as HTMLSelectElement | null
+      expect(readRangeSelect).not.toBeNull()
+      expect(readRangeSelect?.value).toBe('all')
+      expect([...(readRangeSelect?.options ?? [])].map((o) => o.value)).toEqual(['selected_teams', 'all'])
+      // Optional disabled team_agent scopes stay collapsed until checked
       expect(document.querySelector('[data-miniapp-range-scope="team_agent:write"]')).toBeNull()
       expect(document.querySelector('[data-miniapp-range-scope="team_agent:manage"]')).toBeNull()
     } finally {

@@ -37,6 +37,7 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'arrangement:write',
   'arrangement:delete',
   'storage:private',
+  'storage:team',
   'media:pick',
   'media:camera',
   'media:microphone',
@@ -76,6 +77,8 @@ const CONVERSATION_KINDS = new Set<string>(['direct', 'group', 'quick_note'])
 const CONVERSATION_MOUNT_MODES = new Set<string>(['all', 'selected', 'none'])
 const CONVERSATION_WRITE_POLICIES = new Set<string>(['', 'any_member', 'creator_or_group_owner'])
 const CONVERSATION_DELETE_POLICIES = new Set<string>(['', 'any_member', 'creator_only', 'creator_or_group_owner'])
+const TEAM_STORAGE_WRITE_POLICIES = new Set<string>(['', 'admin_only', 'creator_or_admin', 'any_member'])
+const TEAM_STORAGE_DELETE_POLICIES = new Set<string>(['', 'admin_only', 'creator_only', 'creator_or_admin', 'any_member'])
 const CONVERSATION_SEARCH_KIND_RE = /^[a-z][a-z0-9_-]{0,31}$/
 const ACTIVITY_KIND_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const ACTIVITY_METRIC_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/
@@ -386,7 +389,7 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
           severity: 'error',
           code: 'manifest_room_personal_data_conflict',
           path: 'manifest.json#permissions',
-          message: `一期安全策略：多人房间小程序（room:*）禁止与个人业务数据或媒体权限共存（冲突权限: ${forbidden.join(', ')}）`,
+          message: `一期安全策略：多人房间小程序（room:*）禁止与个人业务数据、团队共享存储（storage:team）/ 团队数据或媒体权限共存（冲突权限: ${forbidden.join(', ')}）`,
         })
       }
     }
@@ -407,7 +410,7 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
           severity: 'error',
           code: 'manifest_conversation_personal_data_conflict',
           path: 'manifest.json#permissions',
-          message: `对话协同小程序（conversation:*）禁止与个人敏感数据、房间、媒体、管线或通知权限共存（冲突权限: ${forbidden.join(', ')}）`,
+          message: `对话协同小程序（conversation:*）禁止与个人敏感数据、团队共享存储（storage:team）/ 团队数据、房间、媒体、管线或通知权限共存（冲突权限: ${forbidden.join(', ')}）`,
         })
       }
     }
@@ -515,6 +518,109 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
                 errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `${colPath}.search_kind`, message: `search_kind 不合法: ${String(col.search_kind)}` })
               }
             }
+          }
+        }
+      }
+    }
+  }
+
+  if (obj.team_storage !== undefined) {
+    if (!declaredScopeSet.has('storage:team')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_team_storage_permission_missing',
+        path: 'manifest.json#team_storage',
+        message: 'manifest.json 配置了 team_storage 块时必须在 permissions 中声明 storage:team',
+      })
+      if (declaredScopeSet.has('conversation:state') || declaredScopeSet.has('conversation:mount')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_conversation_personal_data_conflict',
+          path: 'manifest.json#team_storage',
+          message: 'team_storage 仅限团队共享存储（storage:team），禁止与对话协同权限（conversation:mount / conversation:state）共存',
+        })
+      }
+      if (declaredScopeSet.has('room:session') || declaredScopeSet.has('room:state')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_room_personal_data_conflict',
+          path: 'manifest.json#team_storage',
+          message: 'team_storage 仅限团队共享存储（storage:team），禁止与多人房间权限（room:session / room:state）共存',
+        })
+      }
+    }
+    const ts = obj.team_storage as Record<string, unknown>
+    if (!ts || typeof ts !== 'object' || Array.isArray(ts)) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_team_storage_invalid',
+        path: 'manifest.json#team_storage',
+        message: 'team_storage 必须为对象',
+      })
+    } else if (ts.collections !== undefined) {
+      if (!Array.isArray(ts.collections)) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_team_storage_invalid',
+          path: 'manifest.json#team_storage.collections',
+          message: 'team_storage.collections 必须为数组',
+        })
+      } else {
+        if (ts.collections.length > 16) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_storage_invalid',
+            path: 'manifest.json#team_storage.collections',
+            message: 'team_storage.collections 最多声明 16 个集合',
+          })
+        }
+        const seenNames = new Set<string>()
+        for (let i = 0; i < ts.collections.length; i++) {
+          const rawCol = ts.collections[i]
+          const colPath = `manifest.json#team_storage.collections[${i}]`
+          if (!rawCol || typeof rawCol !== 'object' || Array.isArray(rawCol)) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: colPath,
+              message: 'team_storage 集合配置必须为对象',
+            })
+            continue
+          }
+          const col = rawCol as Record<string, unknown>
+          const colName = typeof col.name === 'string' ? col.name.trim() : ''
+          if (typeof col.name !== 'string' || !COLLECTION_NAME_RE.test(colName)) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: `${colPath}.name`,
+              message: `team_storage.collections 集合名不合法: ${String(col.name)}`,
+            })
+          } else if (seenNames.has(colName)) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: `${colPath}.name`,
+              message: `team_storage.collections 集合名重复: ${colName}`,
+            })
+          } else {
+            seenNames.add(colName)
+          }
+          if (col.write_policy !== undefined && (typeof col.write_policy !== 'string' || !TEAM_STORAGE_WRITE_POLICIES.has(col.write_policy.trim()))) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: `${colPath}.write_policy`,
+              message: `team_storage write_policy 不合法: ${String(col.write_policy)}（可选 admin_only / creator_or_admin / any_member）`,
+            })
+          }
+          if (col.delete_policy !== undefined && (typeof col.delete_policy !== 'string' || !TEAM_STORAGE_DELETE_POLICIES.has(col.delete_policy.trim()))) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_team_storage_invalid',
+              path: `${colPath}.delete_policy`,
+              message: `team_storage delete_policy 不合法: ${String(col.delete_policy)}（可选 admin_only / creator_only / creator_or_admin / any_member）`,
+            })
           }
         }
       }
@@ -1157,6 +1263,7 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})arrangement(?:${dot})delete\b|['"]mp\.data\.arrangement\.delete['"]`, 'g'), 'arrangement:delete'],
     [new RegExp(String.raw`\bmp(?:${dot})storage(?:${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\b|['"]mp\.storage\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]`, 'g'), 'storage:private'],
     [new RegExp(String.raw`\bmp(?:${dot})collection(?:${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\b|['"]mp\.collection\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]`, 'g'), 'storage:private'],
+    [new RegExp(String.raw`\bmp(?:${dot})team(?:Collection|(?:${dot})collection)(?:${dot})(?:upsert|delete|query|sync|resync)\b|['"]mp\.team(?:Collection|\.collection)\.(?:upsert|delete|query|sync|resync)['"]`, 'g'), 'storage:team'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:pickImage|pickVideo)\b|['"]mp\.media\.(?:pickImage|pickVideo)['"]`, 'g'), 'media:pick'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})(?:takePhoto|scanCode)\b|['"]mp\.media\.(?:takePhoto|scanCode)['"]`, 'g'), 'media:camera'],
     [new RegExp(String.raw`\bmp(?:${dot})media(?:${dot})recordAudio\b|['"]mp\.media\.recordAudio['"]`, 'g'), 'media:microphone'],

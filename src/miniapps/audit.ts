@@ -445,7 +445,7 @@ function runExtendedStaticAudit(params: {
       upgradePrompt: `请为「${manifest?.name ?? '该小程序'}」接入 activity_semantic_v1：在 manifest.json 添加可选权限 activity:write (required: false, default_range: "all") 与 activity_spec (mode: "semantic")，并在关键用户动作处上报不含敏感信息的语义事件与数值指标。`,
     }),
   })
-  const isInteractiveApp = declaredScopes.has('storage:private') || declaredScopes.has('room:session') || declaredScopes.has('conversation:state') || /<button\b|<canvas\b/i.test(combinedHtml)
+  const isInteractiveApp = declaredScopes.has('storage:private') || declaredScopes.has('storage:team') || declaredScopes.has('room:session') || declaredScopes.has('conversation:state') || /<button\b|<canvas\b/i.test(combinedHtml)
   if (!hasSemanticActivity && manifest?.activity_spec?.mode !== 'lifecycle_only' && isInteractiveApp) {
     issues.push({
       severity: 'info',
@@ -1135,6 +1135,44 @@ function buildAuditMockBridgeScript(params: {
           var col = String((p && p.collection) || DEFAULT_CONV_COL);
           return okCall('mp.conversation.collection.resync', { items: convStore[col] || [], latest_seq: 1 });
         }
+      }
+    },
+    teamCollection: {
+      query: function (p) {
+        var denied = requireScope('mp.teamCollection.query', 'storage:team'); if (denied) return denied;
+        return okCall('mp.teamCollection.query', { team_id: (p && p.team_id) || 1, stored_schema_version: 1, latest_seq: 0, items: [], has_more: false });
+      },
+      upsert: function (p) {
+        var denied = requireScope('mp.teamCollection.upsert', 'storage:team'); if (denied) return denied;
+        var items = (p && Array.isArray(p.items)) ? p.items : [];
+        return okCall('mp.teamCollection.upsert', {
+          team_id: (p && p.team_id) || 1,
+          stored_schema_version: 1,
+          latest_seq: 1,
+          doc_count: items.length,
+          total_bytes: 0,
+          results: items.map(function (it) { return { collection: it.collection, doc_id: it.doc_id, status: 'applied', version: 1, seq: 1 }; })
+        });
+      },
+      delete: function (p) {
+        var denied = requireScope('mp.teamCollection.delete', 'storage:team'); if (denied) return denied;
+        var items = (p && Array.isArray(p.items)) ? p.items : [];
+        return okCall('mp.teamCollection.delete', {
+          team_id: (p && p.team_id) || 1,
+          stored_schema_version: 1,
+          latest_seq: 1,
+          doc_count: 0,
+          total_bytes: 0,
+          results: items.map(function (it) { return { collection: it.collection, doc_id: it.doc_id, status: 'applied', version: 1, seq: 1 }; })
+        });
+      },
+      sync: function (p) {
+        var denied = requireScope('mp.teamCollection.sync', 'storage:team'); if (denied) return denied;
+        return okCall('mp.teamCollection.sync', { team_id: (p && p.team_id) || 1, stored_schema_version: 1, latest_seq: 0, min_available_seq: 1, items: [], has_more: false, full_resync_required: false });
+      },
+      resync: function (p) {
+        var denied = requireScope('mp.teamCollection.resync', 'storage:team'); if (denied) return denied;
+        return okCall('mp.teamCollection.resync', { team_id: (p && p.team_id) || 1, items: [], latest_seq: 0 });
       }
     },
     room: {

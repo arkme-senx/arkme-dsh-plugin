@@ -85,8 +85,14 @@ export type DesktopMiniAppRuntimeInvoke = (
 
 export interface DesktopMiniAppGrantInput {
   scope: string
-  range: 'created_by_app' | 'all' | 'topics' | 'room'
+  range: 'created_by_app' | 'all' | 'topics' | 'room' | 'selected_teams'
   allowed_topic_uids?: string[]
+  /** Internal host-only numeric team IDs (stripped at host-api before returning to renderer). */
+  allowed_team_ids?: number[]
+  /** Opaque viewer-scoped teamRefs projected by host-api for renderer UI (never sent upstream). */
+  allowedTeamRefs?: string[]
+  /** Count of granted teams projected by host-api when range === 'selected_teams'. */
+  allowedTeamCount?: number
 }
 
 export interface DesktopMiniAppConfirmationPrompt {
@@ -507,6 +513,10 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.collection.beginMigration': 'storage:private',
   'mp.collection.commitMigration': 'storage:private',
   'mp.collection.abortMigration': 'storage:private',
+  'mp.teamCollection.upsert': 'storage:team',
+  'mp.teamCollection.delete': 'storage:team',
+  'mp.teamCollection.query': 'storage:team',
+  'mp.teamCollection.sync': 'storage:team',
   'mp.media.pickImage': 'media:pick',
   'mp.media.pickVideo': 'media:pick',
   'mp.media.takePhoto': 'media:camera',
@@ -2178,6 +2188,72 @@ export function buildDesktopBridgeScript(
           return runPass(0, initialAnchor);
         }
       },
+      teamCollection: {
+        upsert: function (p) { return call('mp.teamCollection.upsert', p || {}); },
+        delete: function (p) { return call('mp.teamCollection.delete', p || {}); },
+        query: function (p) { return call('mp.teamCollection.query', p || {}); },
+        sync: function (p) { return call('mp.teamCollection.sync', p || {}); },
+        resync: function (p) {
+          var opts = p || {};
+          var teamId = typeof opts.team_id === 'number' && Number.isSafeInteger(opts.team_id) && opts.team_id > 0 ? opts.team_id : 0;
+          var col = typeof opts.collection === 'string' ? opts.collection.trim() : '';
+          if (!teamId) {
+            return Promise.reject({ code: 'invalid_request', message: 'team_id is required for mp.teamCollection.resync()' });
+          }
+          if (!col) {
+            return Promise.reject({ code: 'invalid_request', message: 'collection is required for mp.teamCollection.resync()' });
+          }
+          var limit = opts.limit || 100;
+          var initialAnchor = typeof opts.anchor_seq === 'number' ? opts.anchor_seq : null;
+          function runPass(attempt, explicitAnchor) {
+            var byId = Object.create(null);
+            var initPromise = explicitAnchor !== null
+              ? Promise.resolve({ latest_seq: explicitAnchor })
+              : call('mp.teamCollection.sync', { team_id: teamId, collection: col, since_seq: 0, limit: 1 });
+            return initPromise.then(function (headRes) {
+              var anchor = (headRes && typeof headRes.latest_seq === 'number') ? headRes.latest_seq : 0;
+              function pullQuery(cursor) {
+                var q = { team_id: teamId, collection: col, limit: limit };
+                if (cursor) q.cursor = cursor;
+                return call('mp.teamCollection.query', q).then(function (qRes) {
+                  var items = (qRes && Array.isArray(qRes.items)) ? qRes.items : [];
+                  for (var i = 0; i < items.length; i++) byId[items[i].doc_id] = items[i];
+                  if (qRes && qRes.has_more && qRes.next_cursor) return pullQuery(qRes.next_cursor);
+                  return anchor;
+                });
+              }
+              function catchUp(sinceSeq) {
+                return call('mp.teamCollection.sync', { team_id: teamId, collection: col, since_seq: sinceSeq, limit: limit }).then(function (sRes) {
+                  var latestAfterSync = (sRes && typeof sRes.latest_seq === 'number') ? sRes.latest_seq : null;
+                  if (
+                    (sRes && sRes.full_resync_required) ||
+                    (latestAfterSync !== null && (latestAfterSync < anchor || latestAfterSync < sinceSeq))
+                  ) {
+                    if (attempt < 2) {
+                      return runPass(attempt + 1, latestAfterSync);
+                    }
+                    return Promise.reject({ code: 'full_resync_required', message: 'team collection reset during resync; please retry' });
+                  }
+                  var items = (sRes && Array.isArray(sRes.items)) ? sRes.items : [];
+                  var nextSince = sinceSeq;
+                  for (var i = 0; i < items.length; i++) {
+                    var doc = items[i];
+                    if (doc.deleted) delete byId[doc.doc_id]; else byId[doc.doc_id] = doc;
+                    if (typeof doc.seq === 'number' && doc.seq > nextSince) nextSince = doc.seq;
+                  }
+                  if (sRes && sRes.has_more && nextSince > sinceSeq) return catchUp(nextSince);
+                  var finalSeq = (sRes && typeof sRes.latest_seq === 'number') ? sRes.latest_seq : nextSince;
+                  var list = [];
+                  for (var k in byId) if (Object.prototype.hasOwnProperty.call(byId, k)) list.push(byId[k]);
+                  return { team_id: teamId, items: list, latest_seq: finalSeq };
+                });
+              }
+              return pullQuery('').then(function (a) { return catchUp(a); });
+            });
+          }
+          return runPass(0, initialAnchor);
+        }
+      },
       ai: { complete: function (p) { return call('mp.ai.complete', p || {}); } },
       notification: {
         getPermissionStatus: function () { return call('mp.notification.getPermissionStatus', {}); },
@@ -2356,16 +2432,72 @@ export function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayD
 }
 
 const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set(['event:read', 'event:write', 'event:manage'])
-const DESKTOP_TEAM_AGENT_ALL_ONLY_SCOPES = new Set(['team_agent:read', 'team_agent:write', 'team_agent:manage'])
+const DESKTOP_TEAM_RANGE_SCOPES = new Set(['storage:team', 'team_agent:read', 'team_agent:write', 'team_agent:manage'])
 
 function isDesktopAllOnlyGrantScope(scope: string): boolean {
   return (
     scope === 'person:read' ||
     scope === 'notification:send' ||
     scope === 'activity:write' ||
-    DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope) ||
-    DESKTOP_TEAM_AGENT_ALL_ONLY_SCOPES.has(scope)
+    DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope)
   )
+}
+
+function isDesktopTeamRangeGrantScope(scope: string): boolean {
+  return DESKTOP_TEAM_RANGE_SCOPES.has(scope)
+}
+
+function sanitizeAllowedTeamIds(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 200) return undefined
+  const seen = new Set<number>()
+  for (const item of raw) {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) return undefined
+    seen.add(item)
+  }
+  return [...seen].sort((a, b) => a - b)
+}
+
+function cloneWireGrant(g: DesktopMiniAppGrantInput): DesktopMiniAppGrantInput {
+  return {
+    scope: g.scope,
+    range: g.range,
+    ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
+    ...(g.allowed_team_ids ? { allowed_team_ids: [...g.allowed_team_ids] } : {}),
+  }
+}
+
+function extractStrictPositiveTeamId(payload: Record<string, unknown> | undefined): number | undefined {
+  if (!payload) return undefined
+  for (const key of Object.keys(payload)) {
+    if (key !== 'team_id' && key.trim().toLowerCase() === 'team_id') {
+      return undefined
+    }
+  }
+  const raw = payload.team_id
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) return undefined
+  return raw
+}
+
+interface LocalTeamCollectionDoc {
+  collection: string
+  doc_id: string
+  team_id: number
+  version: number
+  seq: number
+  sort_key?: string | undefined
+  tags?: string[] | undefined
+  summary?: string | undefined
+  payload?: Record<string, unknown> | undefined
+  permissions: { can_edit: boolean; can_delete: boolean }
+  deleted: boolean
+  created_at: number
+  updated_at: number
+}
+
+interface LocalTeamCollectionBucket {
+  docs: Map<string, LocalTeamCollectionDoc>
+  seq: number
+  idempotency: Map<string, Record<string, unknown>>
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -2531,6 +2663,7 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly sessions = new Map<string, DesktopMiniAppSessionInternal>()
   private readonly pendingConfirmations = new Map<string, PendingConfirmation>()
   private readonly persistedGrants = new Map<string, PersistedDesktopGrantRecord>()
+  private readonly localTeamCollections = new Map<string, LocalTeamCollectionBucket>()
   private readonly grantRevisions = new Map<string, number>()
   private readonly grantMutationQueue = new Map<string, Promise<void>>()
   private persistedGrantsLoaded = false
@@ -2558,6 +2691,24 @@ export class ArkmeDesktopMiniAppRuntime {
   hasSession(sessionId: string): boolean {
     const trimmed = sessionId.trim()
     return trimmed !== '' && this.sessions.has(trimmed)
+  }
+
+  /**
+   * Host-only helper returning numeric `allowed_team_ids` per scope for an active session.
+   * Callers (such as `host-api.ts`) MUST reverse-map these via `TeamAppService` into opaque
+   * viewer-scoped `teamRef`s and NEVER expose raw numeric IDs to the renderer layer.
+   */
+  getSessionGrantedTeamIds(sessionId: string): Map<string, number[]> {
+    const out = new Map<string, number[]>()
+    const session = this.sessions.get(sessionId.trim())
+    if (!session) return out
+    const source = this.authoritativeGrantsForSession(session)
+    for (const grant of source) {
+      if (grant.range === 'selected_teams' && Array.isArray(grant.allowed_team_ids) && grant.allowed_team_ids.length > 0) {
+        out.set(grant.scope, [...grant.allowed_team_ids])
+      }
+    }
+    return out
   }
 
   private grantsStorePath(): string {
@@ -2591,15 +2742,20 @@ export class ArkmeDesktopMiniAppRuntime {
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue
           const g = item as Record<string, unknown>
           const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
-          const range = g.range === 'all' || g.range === 'topics' || g.range === 'created_by_app' || g.range === 'room' ? g.range : undefined
+          const range = g.range === 'all' || g.range === 'topics' || g.range === 'created_by_app' || g.range === 'room' || g.range === 'selected_teams'
+            ? g.range
+            : undefined
           if (!scope || !range) continue
           const allowedTopics = Array.isArray(g.allowed_topic_uids)
             ? g.allowed_topic_uids.filter((t): t is string => typeof t === 'string' && t.trim() !== '').map((t) => t.trim())
             : undefined
+          const allowedTeamIds = range === 'selected_teams' ? sanitizeAllowedTeamIds(g.allowed_team_ids) : undefined
+          if (range === 'selected_teams' && !allowedTeamIds) continue
           grants.push({
             scope,
             range,
             ...(range === 'topics' && allowedTopics && allowedTopics.length > 0 ? { allowed_topic_uids: allowedTopics } : {}),
+            ...(range === 'selected_teams' && allowedTeamIds ? { allowed_team_ids: allowedTeamIds } : {}),
           })
         }
         const declaredScopes = Array.isArray(rec.declaredScopes)
@@ -2704,9 +2860,25 @@ export class ArkmeDesktopMiniAppRuntime {
     for (const g of saved.grants) {
       if (!declaredScopes.has(g.scope) || seen.has(g.scope)) continue
       if (isDesktopAllOnlyGrantScope(g.scope)) {
-        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) continue
+        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
         seen.add(g.scope)
         restored.push({ scope: g.scope, range: 'all' })
+        continue
+      }
+      if (isDesktopTeamRangeGrantScope(g.scope)) {
+        if (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) continue
+        if (g.range === 'all') {
+          if (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0) continue
+          seen.add(g.scope)
+          restored.push({ scope: g.scope, range: 'all' })
+          continue
+        }
+        if (g.range === 'selected_teams') {
+          const teamIds = sanitizeAllowedTeamIds(g.allowed_team_ids)
+          if (!teamIds) continue
+          seen.add(g.scope)
+          restored.push({ scope: g.scope, range: 'selected_teams', allowed_team_ids: teamIds })
+        }
         continue
       }
       if (g.scope === 'room:session' || g.scope === 'room:state') {
@@ -2714,6 +2886,7 @@ export class ArkmeDesktopMiniAppRuntime {
         restored.push({ scope: g.scope, range: 'room' })
         continue
       }
+      if (g.range === 'selected_teams' || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
       const range = g.range === 'all'
         ? 'all'
         : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0
@@ -2785,6 +2958,7 @@ export class ArkmeDesktopMiniAppRuntime {
       session.pendingEarlyCloses.clear()
       this.clearSessionAvatarCaches(session)
     }
+    this.localTeamCollections.clear()
     const hasActionFlush = typeof this.options.activityLedger?.flushActivityActions === 'function'
     const hasEventFlush = typeof this.options.activityLedger?.flush === 'function'
     if (hasActionFlush || hasEventFlush) {
@@ -3045,13 +3219,20 @@ export class ArkmeDesktopMiniAppRuntime {
       const isNotification = scope === 'notification:send'
       const isActivityWrite = scope === 'activity:write'
       const isAllOnly = isDesktopAllOnlyGrantScope(scope)
+      const isTeamScope = isDesktopTeamRangeGrantScope(scope)
       const fallbackRange =
         isAllOnly
           ? 'all'
-          : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
+          : isTeamScope
+            ? 'selected_teams'
+            : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
-        default_range: isAllOnly ? 'all' : String(p.default_range ?? fallbackRange),
+        default_range: isAllOnly
+          ? 'all'
+          : isTeamScope
+            ? (p.default_range === 'all' ? 'all' : 'selected_teams')
+            : String(p.default_range ?? fallbackRange),
         reason: String(p.reason ?? ''),
         required: isNotification || isActivityWrite ? false : p.required !== false,
       }
@@ -3351,13 +3532,20 @@ export class ArkmeDesktopMiniAppRuntime {
       const isNotification = scope === 'notification:send'
       const isActivityWrite = scope === 'activity:write'
       const isAllOnly = isDesktopAllOnlyGrantScope(scope)
+      const isTeamScope = isDesktopTeamRangeGrantScope(scope)
       const fallbackRange =
         isAllOnly
           ? 'all'
-          : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
+          : isTeamScope
+            ? 'selected_teams'
+            : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
-        default_range: isAllOnly ? 'all' : String(p.default_range ?? fallbackRange),
+        default_range: isAllOnly
+          ? 'all'
+          : isTeamScope
+            ? (p.default_range === 'all' ? 'all' : 'selected_teams')
+            : String(p.default_range ?? fallbackRange),
         reason: String(p.reason ?? ''),
         required: isNotification || isActivityWrite ? false : p.required !== false,
       }
@@ -3449,9 +3637,25 @@ export class ArkmeDesktopMiniAppRuntime {
     for (const g of source) {
       if (!declaredScopes.has(g.scope) || seen.has(g.scope)) continue
       if (isDesktopAllOnlyGrantScope(g.scope)) {
-        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) continue
+        if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
         seen.add(g.scope)
         out.push({ scope: g.scope, range: 'all' })
+        continue
+      }
+      if (isDesktopTeamRangeGrantScope(g.scope)) {
+        if (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) continue
+        if (g.range === 'all') {
+          if (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0) continue
+          seen.add(g.scope)
+          out.push({ scope: g.scope, range: 'all' })
+          continue
+        }
+        if (g.range === 'selected_teams') {
+          const teamIds = sanitizeAllowedTeamIds(g.allowed_team_ids)
+          if (!teamIds) continue
+          seen.add(g.scope)
+          out.push({ scope: g.scope, range: 'selected_teams', allowed_team_ids: teamIds })
+        }
         continue
       }
       if (g.scope === 'room:session' || g.scope === 'room:state') {
@@ -3459,6 +3663,7 @@ export class ArkmeDesktopMiniAppRuntime {
         out.push({ scope: g.scope, range: 'room' })
         continue
       }
+      if (g.range === 'selected_teams' || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
       const range = g.range === 'all'
         ? 'all'
         : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0
@@ -3507,11 +3712,7 @@ export class ArkmeDesktopMiniAppRuntime {
       const declared = new Set(sibling.permissions.map((p) => p.scope))
       const filtered = authoritative
         .filter((g) => declared.has(g.scope))
-        .map((g) => ({
-          scope: g.scope,
-          range: g.range,
-          ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
-        }))
+        .map((g) => cloneWireGrant(g))
       // Always propagate authoritative grants & revocations immediately across all sibling sessions
       // (regardless of version or manifest divergence) so revoking `activity:write` stops recording everywhere.
       sibling.grantedPermissions = filtered
@@ -3574,7 +3775,12 @@ export class ArkmeDesktopMiniAppRuntime {
   async confirmGrants(input: {
     sessionId: string
     grants?: DesktopMiniAppGrantInput[]
-    toggle?: { scope: string; enabled: boolean }
+    toggle?: {
+      scope: string
+      enabled: boolean
+      range?: DesktopMiniAppGrantInput['range']
+      allowed_team_ids?: number[]
+    }
     expectedGrantRevision?: number
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
@@ -3590,6 +3796,14 @@ export class ArkmeDesktopMiniAppRuntime {
       const currentRevision = this.currentGrantRevision(session.installationId)
       const declaredByScope = new Map(session.permissions.map((p) => [p.scope, p]))
       const sanitized: DesktopMiniAppGrantInput[] = []
+
+      if (
+        typeof input.expectedGrantRevision === 'number' &&
+        Number.isFinite(input.expectedGrantRevision) &&
+        input.expectedGrantRevision !== currentRevision
+      ) {
+        throw new Error('权限已在其他窗口更新，请刷新后重试')
+      }
 
       if (input.toggle) {
         if (MINIAPP_ID_RE.test(session.extensionId)) {
@@ -3622,21 +3836,37 @@ export class ArkmeDesktopMiniAppRuntime {
           if (!isTarget) {
             // Never auto-grant missing non-target permissions or drop existing ranges during single-scope toggle.
             if (existing !== undefined) {
-              sanitized.push({
-                scope: existing.scope,
-                range: existing.range,
-                ...(existing.allowed_topic_uids ? { allowed_topic_uids: [...existing.allowed_topic_uids] } : {}),
-              })
+              sanitized.push(cloneWireGrant(existing))
             }
             continue
           }
           if (!input.toggle.enabled) continue
+          if (isDesktopTeamRangeGrantScope(p.scope)) {
+            if (input.toggle.range === 'all') {
+              sanitized.push({ scope: p.scope, range: 'all' })
+              continue
+            }
+            if (input.toggle.range === 'selected_teams') {
+              const teamIds = sanitizeAllowedTeamIds(input.toggle.allowed_team_ids)
+              if (!teamIds) {
+                throw new Error(`${p.scope} 使用 range="selected_teams" 时必须提供 1..200 个合法正整数 allowed_team_ids`)
+              }
+              sanitized.push({ scope: p.scope, range: 'selected_teams', allowed_team_ids: teamIds })
+              continue
+            }
+            if (existing !== undefined) {
+              sanitized.push(cloneWireGrant(existing))
+              continue
+            }
+            if (p.default_range === 'all') {
+              sanitized.push({ scope: p.scope, range: 'all' })
+            } else {
+              throw new Error(`开启 ${p.scope} 权限前请先选择授权团队`)
+            }
+            continue
+          }
           if (existing !== undefined) {
-            sanitized.push({
-              scope: existing.scope,
-              range: existing.range,
-              ...(existing.allowed_topic_uids ? { allowed_topic_uids: [...existing.allowed_topic_uids] } : {}),
-            })
+            sanitized.push(cloneWireGrant(existing))
             continue
           }
           const range: 'created_by_app' | 'all' | 'room' =
@@ -3646,13 +3876,6 @@ export class ArkmeDesktopMiniAppRuntime {
           sanitized.push({ scope: p.scope, range })
         }
       } else {
-        if (
-          typeof input.expectedGrantRevision === 'number' &&
-          Number.isFinite(input.expectedGrantRevision) &&
-          input.expectedGrantRevision !== currentRevision
-        ) {
-          throw new Error('权限已在其他窗口更新，请刷新后重试')
-        }
         const rawList = Array.isArray(input.grants) ? input.grants : []
         const seen = new Set<string>()
         for (const g of rawList) {
@@ -3663,15 +3886,43 @@ export class ArkmeDesktopMiniAppRuntime {
           if (seen.has(scope)) continue
           seen.add(scope)
           if (isDesktopAllOnlyGrantScope(scope)) {
-            if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0)) {
+            if (
+              g.range !== 'all' ||
+              (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) ||
+              (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)
+            ) {
               throw new Error(`${scope} 权限仅支持 range="all"`)
             }
             sanitized.push({ scope, range: 'all' })
             continue
           }
+          if (isDesktopTeamRangeGrantScope(scope)) {
+            if (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) {
+              throw new Error(`${scope} 权限不支持 allowed_topic_uids`)
+            }
+            if (g.range === 'all') {
+              if (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0) {
+                throw new Error(`${scope} 使用 range="all" 时不可附带 allowed_team_ids`)
+              }
+              sanitized.push({ scope, range: 'all' })
+              continue
+            }
+            if (g.range === 'selected_teams') {
+              const teamIds = sanitizeAllowedTeamIds(g.allowed_team_ids)
+              if (!teamIds) {
+                throw new Error(`${scope} 使用 range="selected_teams" 时必须提供 1..200 个合法正整数 allowed_team_ids`)
+              }
+              sanitized.push({ scope, range: 'selected_teams', allowed_team_ids: teamIds })
+              continue
+            }
+            throw new Error(`${scope} 权限仅支持 range="selected_teams" 或 range="all"`)
+          }
           if (scope === 'room:session' || scope === 'room:state') {
             sanitized.push({ scope, range: 'room' })
             continue
+          }
+          if (g.range === 'selected_teams' || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) {
+            throw new Error(`${scope} 权限不支持 selected_teams / allowed_team_ids`)
           }
           const range = g.range === 'all' ? 'all' : g.range === 'topics' && Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0 ? 'topics' : 'created_by_app'
           sanitized.push({
@@ -3698,11 +3949,7 @@ export class ArkmeDesktopMiniAppRuntime {
       }
 
       session.grantsConfirmed = true
-      session.grantedPermissions = sanitized.map((g) => ({
-        scope: g.scope,
-        range: g.range,
-        ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
-      }))
+      session.grantedPermissions = sanitized.map((g) => cloneWireGrant(g))
       if (sanitized.some((g) => g.scope === 'notification:send')) {
         session.notificationPromptDismissedInSession = false
       }
@@ -3737,11 +3984,7 @@ export class ArkmeDesktopMiniAppRuntime {
           extensionId: session.extensionId,
           version: session.version,
           webSha256: session.webSha256.toLowerCase(),
-          grants: sanitized.map((g) => ({
-            scope: g.scope,
-            range: g.range,
-            ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
-          })),
+          grants: sanitized.map((g) => cloneWireGrant(g)),
           declaredScopes: cumulativeDeclaredScopes,
           ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
           updatedAt: Date.now(),
@@ -3818,6 +4061,7 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
         'mp.collection.upsert', 'mp.collection.delete', 'mp.collection.query', 'mp.collection.sync', 'mp.collection.beginMigration', 'mp.collection.commitMigration', 'mp.collection.abortMigration',
+        'mp.teamCollection.upsert', 'mp.teamCollection.delete', 'mp.teamCollection.query', 'mp.teamCollection.sync',
         'mp.ai.complete',
         'mp.notification.getPermissionStatus', 'mp.notification.requestPermission',
         'mp.notification.send', 'mp.notification.schedule.upsert', 'mp.notification.schedule.list', 'mp.notification.schedule.delete', 'mp.notification.history',
@@ -3837,7 +4081,7 @@ export class ArkmeDesktopMiniAppRuntime {
       extension_id: session.extensionId,
       app_version: session.version,
       granted_permissions: effectiveGrants.map((g) => g.scope),
-      grants: effectiveGrants,
+      grants: effectiveGrants.map((g) => cloneWireGrant(g)),
       theme: DEFAULT_THEME_TOKENS,
     }
 
@@ -4005,13 +4249,24 @@ export class ArkmeDesktopMiniAppRuntime {
 
     // Enforce explicit user-confirmed grant before any privileged capability executes
     const requiredScope = METHOD_TO_REQUIRED_SCOPE[method]
+    let matchedGrant: DesktopMiniAppGrantInput | undefined
     if (requiredScope) {
-      const matchedGrant = session.grantedPermissions.find((g) => g.scope === requiredScope)
+      matchedGrant = session.grantedPermissions.find((g) => g.scope === requiredScope)
       if (!session.grantsConfirmed || !matchedGrant) {
         return errReply('permission_denied', `用户未授予 ${requiredScope} 权限`)
       }
       if (isDesktopAllOnlyGrantScope(requiredScope) && matchedGrant.range !== 'all') {
         return errReply('permission_denied', `${requiredScope} 仅支持 range="all" 授权范围`)
+      }
+      if (isDesktopTeamRangeGrantScope(requiredScope)) {
+        const validTeamRange = matchedGrant.range === 'all' || (
+          matchedGrant.range === 'selected_teams' &&
+          Array.isArray(matchedGrant.allowed_team_ids) &&
+          matchedGrant.allowed_team_ids.length > 0
+        )
+        if (!validTeamRange) {
+          return errReply('permission_denied', `${requiredScope} 权限授权范围无效`)
+        }
       }
     }
 
@@ -4032,6 +4287,39 @@ export class ArkmeDesktopMiniAppRuntime {
       const validationError = validateTeamAgentBridgeParams(method, params)
       if (validationError) {
         return errReply('invalid_request', validationError)
+      }
+      if (matchedGrant?.range === 'selected_teams') {
+        const action = (params.action as string).trim()
+        if (action === 'invites/accept') {
+          return errReply('permission_denied', '指定团队授权模式下不支持 invites/accept')
+        }
+        if (action !== 'teams/list') {
+          const teamId = extractStrictPositiveTeamId(
+            isPlainObject(params.payload) ? params.payload : undefined,
+          )
+          if (!teamId || !matchedGrant.allowed_team_ids?.includes(teamId)) {
+            return errReply('permission_denied', '当前团队未在已授权团队范围内')
+          }
+        }
+      }
+    }
+
+    if (method.startsWith('mp.teamCollection.')) {
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', 'mp.teamCollection.* 参数必须为普通 JSON 对象')
+      }
+      const teamId = extractStrictPositiveTeamId(params)
+      if (!teamId) {
+        return errReply('invalid_request', 'mp.teamCollection.* 需要合法正整数 team_id')
+      }
+      if (matchedGrant?.range === 'selected_teams' && !matchedGrant.allowed_team_ids?.includes(teamId)) {
+        return errReply('permission_denied', '当前团队未在 storage:team 已授权团队范围内')
+      }
+      try {
+        return okReply(await this.handleTeamCollectionMethod(session, method, teamId, params, input.signal))
+      } catch (error) {
+        const mapped = this.mapTeamCollectionError(error)
+        return errReply(mapped.code, mapped.message)
       }
     }
 
@@ -5824,6 +6112,363 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
     throw new Error(`本地未上架预览不支持 ${method}`)
+  }
+
+  private mapTeamCollectionError(error: unknown): { code: string; message: string } {
+    const message = error instanceof Error ? error.message : String(error)
+    if (error && typeof error === 'object') {
+      const maybeData = (error as { data?: unknown }).data
+      const dataErrorCode = maybeData && typeof maybeData === 'object' && !Array.isArray(maybeData)
+        ? String((maybeData as { error_code?: unknown }).error_code ?? '').trim()
+        : ''
+      if (dataErrorCode !== '') {
+        return { code: dataErrorCode, message }
+      }
+      const errCode = typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code.trim()
+        : ''
+      if (
+        errCode === 'invalid_request' ||
+        errCode === 'permission_denied' ||
+        errCode === 'team_access_denied' ||
+        errCode === 'miniapp_team_write_forbidden' ||
+        errCode === 'miniapp_team_delete_forbidden' ||
+        errCode === 'version_conflict' ||
+        errCode === 'quota_exceeded'
+      ) {
+        return { code: errCode, message }
+      }
+    }
+    return { code: 'upstream_unavailable', message }
+  }
+
+  private getOrCreateLocalTeamCollectionBucket(
+    session: DesktopMiniAppSessionInternal,
+    teamId: number,
+  ): LocalTeamCollectionBucket {
+    const extKey = session.extensionId !== '' ? session.extensionId : session.rootDir
+    const bucketKey = `${extKey}\0${teamId}`
+    let bucket = this.localTeamCollections.get(bucketKey)
+    if (!bucket) {
+      bucket = { docs: new Map(), seq: 0, idempotency: new Map() }
+      this.localTeamCollections.set(bucketKey, bucket)
+    }
+    return bucket
+  }
+
+  private async handleTeamCollectionMethod(
+    session: DesktopMiniAppSessionInternal,
+    method: string,
+    teamId: number,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const actionMap: Record<string, { action: string; path: string; isWrite: boolean }> = {
+      'mp.teamCollection.upsert': { action: 'upsert', path: '/api/v1/miniapps/team-collection/upsert', isWrite: true },
+      'mp.teamCollection.delete': { action: 'delete', path: '/api/v1/miniapps/team-collection/delete', isWrite: true },
+      'mp.teamCollection.query': { action: 'query', path: '/api/v1/miniapps/team-collection/query', isWrite: false },
+      'mp.teamCollection.sync': { action: 'sync', path: '/api/v1/miniapps/team-collection/sync', isWrite: false },
+    }
+    const spec = actionMap[method]
+    if (!spec) {
+      throw Object.assign(new Error(`不支持的 teamCollection 方法: ${method}`), { code: 'invalid_request' })
+    }
+    if (MINIAPP_ID_RE.test(session.extensionId)) {
+      const payload: Record<string, unknown> = {
+        ...params,
+        team_id: teamId,
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+      }
+      if (spec.isWrite && typeof payload.client_schema_version !== 'number') {
+        payload.client_schema_version = session.storageSchemaVersion
+      }
+      return await this.options.extensionPost(
+        spec.path,
+        payload,
+        signal,
+        { headers: { 'X-Arkme-MiniApp-Bridge': '1' } },
+      )
+    }
+
+    // Unpublished local directory preview -> ephemeral in-memory team collection store isolated by (extensionId, team_id)
+    const LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS = 50
+    const LOCAL_TEAM_COLLECTION_MAX_DOC_PAYLOAD_BYTES = 64 * 1024
+    const LOCAL_TEAM_COLLECTION_MAX_ACTIVE_DOCS = 2000
+    const LOCAL_TEAM_COLLECTION_MAX_BUCKET_BYTES = 10 * 1024 * 1024
+    const LOCAL_TEAM_COLLECTION_MAX_IDEMPOTENCY = 2048
+    const bucket = this.getOrCreateLocalTeamCollectionBucket(session, teamId)
+    const recordIdempotency = (idemKey: string, value: Record<string, unknown>): void => {
+      if (!idemKey) return
+      if (bucket.idempotency.has(idemKey)) {
+        bucket.idempotency.delete(idemKey)
+      } else {
+        while (bucket.idempotency.size >= LOCAL_TEAM_COLLECTION_MAX_IDEMPOTENCY) {
+          const oldestKey = bucket.idempotency.keys().next().value
+          if (oldestKey === undefined) break
+          bucket.idempotency.delete(oldestKey)
+        }
+      }
+      bucket.idempotency.set(idemKey, value)
+    }
+    const calcBucketUsage = (): { activeDocs: number; totalBytes: number } => {
+      let activeDocs = 0
+      let totalBytes = 0
+      for (const d of bucket.docs.values()) {
+        if (!d.deleted) {
+          activeDocs += 1
+          if (d.payload) totalBytes += Buffer.byteLength(JSON.stringify(d.payload), 'utf8')
+        }
+      }
+      return { activeDocs, totalBytes }
+    }
+
+    if (method === 'mp.teamCollection.upsert') {
+      if (!Array.isArray(params.items) || params.items.length === 0) {
+        throw Object.assign(new Error('mp.teamCollection.upsert 需要非空 items 数组'), { code: 'invalid_request' })
+      }
+      if (params.items.length > LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS) {
+        throw Object.assign(new Error(`mp.teamCollection.upsert 单次最多写入 ${LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS} 条文档`), { code: 'invalid_request' })
+      }
+      const items = params.items as Array<Record<string, unknown>>
+      const results: Array<Record<string, unknown>> = []
+      const now = Date.now()
+      let { activeDocs, totalBytes } = calcBucketUsage()
+      for (const item of items) {
+        const col = String(item.collection ?? '').trim()
+        const docId = String(item.doc_id ?? '').trim()
+        if (!col || !docId) {
+          results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'invalid_request' })
+          continue
+        }
+        const idemKey = typeof item.idempotency_key === 'string' && item.idempotency_key.trim() !== ''
+          ? `upsert\0${col}\0${docId}\0${item.idempotency_key.trim()}`
+          : ''
+        if (idemKey) {
+          const replay = bucket.idempotency.get(idemKey)
+          if (replay) {
+            results.push({ ...replay, idempotent_replay: true })
+            continue
+          }
+        }
+        const key = `${col}\0${docId}`
+        const existing = bucket.docs.get(key)
+        const curVer = existing?.version ?? 0
+        const isActive = Boolean(existing && !existing.deleted)
+        const expVer = typeof item.expected_version === 'number' ? item.expected_version : undefined
+        if (expVer !== undefined) {
+          if ((expVer === 0 && isActive) || (expVer > 0 && (!isActive || curVer !== expVer))) {
+            results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'version_changed', current_version: curVer })
+            continue
+          }
+        }
+        const payloadObj = isPlainObject(item.payload) ? item.payload : {}
+        const payloadBytes = Buffer.byteLength(JSON.stringify(payloadObj), 'utf8')
+        if (payloadBytes > LOCAL_TEAM_COLLECTION_MAX_DOC_PAYLOAD_BYTES) {
+          throw Object.assign(
+            new Error(`团队集合文档 ${col}/${docId} payload 超过 64 KiB 上限（${payloadBytes} bytes）`),
+            { code: 'quota_exceeded' },
+          )
+        }
+        const prevBytes = isActive && existing?.payload
+          ? Buffer.byteLength(JSON.stringify(existing.payload), 'utf8')
+          : 0
+        const nextActiveDocs = isActive ? activeDocs : activeDocs + 1
+        const nextTotalBytes = totalBytes - prevBytes + payloadBytes
+        if (nextActiveDocs > LOCAL_TEAM_COLLECTION_MAX_ACTIVE_DOCS) {
+          throw Object.assign(
+            new Error(`团队集合活跃文档数超过 ${LOCAL_TEAM_COLLECTION_MAX_ACTIVE_DOCS} 条上限`),
+            { code: 'quota_exceeded' },
+          )
+        }
+        if (nextTotalBytes > LOCAL_TEAM_COLLECTION_MAX_BUCKET_BYTES) {
+          throw Object.assign(
+            new Error('团队集合存储容量超过 10 MiB 上限'),
+            { code: 'quota_exceeded' },
+          )
+        }
+        bucket.seq += 1
+        const nextVer = curVer + 1
+        const doc: LocalTeamCollectionDoc = {
+          collection: col,
+          doc_id: docId,
+          team_id: teamId,
+          version: nextVer,
+          seq: bucket.seq,
+          sort_key: typeof item.sort_key === 'string' ? item.sort_key : undefined,
+          tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+          summary: typeof item.summary === 'string' ? item.summary : undefined,
+          payload: payloadObj,
+          permissions: { can_edit: true, can_delete: true },
+          deleted: false,
+          created_at: existing?.created_at ?? now,
+          updated_at: now,
+        }
+        bucket.docs.set(key, doc)
+        activeDocs = nextActiveDocs
+        totalBytes = nextTotalBytes
+        const itemRes = { collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: bucket.seq }
+        recordIdempotency(idemKey, itemRes)
+        results.push(itemRes)
+      }
+      return {
+        team_id: teamId,
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: bucket.seq,
+        doc_count: activeDocs,
+        total_bytes: totalBytes,
+        results,
+      }
+    }
+
+    if (method === 'mp.teamCollection.delete') {
+      if (!Array.isArray(params.items) || params.items.length === 0) {
+        throw Object.assign(new Error('mp.teamCollection.delete 需要非空 items 数组'), { code: 'invalid_request' })
+      }
+      if (params.items.length > LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS) {
+        throw Object.assign(new Error(`mp.teamCollection.delete 单次最多删除 ${LOCAL_TEAM_COLLECTION_MAX_BATCH_ITEMS} 条文档`), { code: 'invalid_request' })
+      }
+      const items = params.items as Array<Record<string, unknown>>
+      const results: Array<Record<string, unknown>> = []
+      const now = Date.now()
+      for (const item of items) {
+        const col = String(item.collection ?? '').trim()
+        const docId = String(item.doc_id ?? '').trim()
+        if (!col || !docId) {
+          results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'invalid_request' })
+          continue
+        }
+        const idemKey = typeof item.idempotency_key === 'string' && item.idempotency_key.trim() !== ''
+          ? `delete\0${col}\0${docId}\0${item.idempotency_key.trim()}`
+          : ''
+        if (idemKey) {
+          const replay = bucket.idempotency.get(idemKey)
+          if (replay) {
+            results.push({ ...replay, idempotent_replay: true })
+            continue
+          }
+        }
+        const key = `${col}\0${docId}`
+        const existing = bucket.docs.get(key)
+        const curVer = existing?.version ?? 0
+        const expVer = typeof item.expected_version === 'number' ? item.expected_version : undefined
+        if (!existing || existing.deleted) {
+          if (expVer !== undefined && expVer > 0 && curVer !== expVer) {
+            results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'version_changed', current_version: curVer })
+            continue
+          }
+          // Match server behavior (miniapp_collection_memory.go): deleting a non-existent/already-deleted
+          // doc succeeds idempotently WITHOUT writing to the idempotency cache.
+          const itemRes = { collection: col, doc_id: docId, status: 'applied', version: curVer, seq: existing?.seq ?? 0 }
+          results.push(itemRes)
+          continue
+        }
+        if (expVer !== undefined && expVer > 0 && curVer !== expVer) {
+          results.push({ collection: col, doc_id: docId, status: 'rejected', reason: 'version_changed', current_version: curVer })
+          continue
+        }
+        bucket.seq += 1
+        const nextVer = curVer + 1
+        bucket.docs.set(key, {
+          ...existing,
+          version: nextVer,
+          seq: bucket.seq,
+          payload: undefined,
+          deleted: true,
+          updated_at: now,
+        })
+        const itemRes = { collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: bucket.seq }
+        recordIdempotency(idemKey, itemRes)
+        results.push(itemRes)
+      }
+      const usageAfterDelete = calcBucketUsage()
+      return {
+        team_id: teamId,
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: bucket.seq,
+        doc_count: usageAfterDelete.activeDocs,
+        total_bytes: usageAfterDelete.totalBytes,
+        results,
+      }
+    }
+
+    if (method === 'mp.teamCollection.query') {
+      const col = String(params.collection ?? '').trim()
+      if (!col) {
+        throw Object.assign(new Error('mp.teamCollection.query 需要非空 collection'), { code: 'invalid_request' })
+      }
+      const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(Math.trunc(params.limit), 100) : 50
+      const offset = typeof params.cursor === 'string' && /^\d+$/.test(params.cursor.trim())
+        ? Number.parseInt(params.cursor.trim(), 10)
+        : 0
+      const desc = String(params.order ?? '').toLowerCase() === 'desc'
+      const sortStart = typeof params.sort_start === 'string' && params.sort_start !== '' ? params.sort_start : undefined
+      const sortEnd = typeof params.sort_end === 'string' && params.sort_end !== '' ? params.sort_end : undefined
+      const filterTags = Array.isArray(params.tags)
+        ? params.tags.filter((t): t is string => typeof t === 'string' && t.trim() !== '').map((t) => t.trim())
+        : []
+      const list = [...bucket.docs.values()]
+        .filter((d) => {
+          if (d.collection !== col || d.deleted) return false
+          const sk = d.sort_key ?? ''
+          if (sortStart !== undefined && sk < sortStart) return false
+          if (sortEnd !== undefined && sk > sortEnd) return false
+          if (filterTags.length > 0) {
+            const docTags = d.tags ?? []
+            if (!filterTags.every((t) => docTags.includes(t))) return false
+          }
+          return true
+        })
+        .sort((a, b) => {
+          const ka = a.sort_key ?? ''
+          const kb = b.sort_key ?? ''
+          const cmp = ka !== kb ? (ka < kb ? -1 : 1) : (a.doc_id < b.doc_id ? -1 : a.doc_id > b.doc_id ? 1 : 0)
+          return desc ? -cmp : cmp
+        })
+      const page = list.slice(offset, offset + limit)
+      const hasMore = offset + page.length < list.length
+      return {
+        team_id: teamId,
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: bucket.seq,
+        items: page,
+        has_more: hasMore,
+        ...(hasMore ? { next_cursor: String(offset + page.length) } : {}),
+      }
+    }
+
+    if (method === 'mp.teamCollection.sync') {
+      const col = typeof params.collection === 'string' ? params.collection.trim() : ''
+      const sinceSeq = typeof params.since_seq === 'number' && Number.isFinite(params.since_seq)
+        ? Math.max(0, Math.trunc(params.since_seq))
+        : 0
+      const limit = typeof params.limit === 'number' && params.limit > 0 ? Math.min(Math.trunc(params.limit), 100) : 100
+      if (sinceSeq > bucket.seq) {
+        return {
+          team_id: teamId,
+          stored_schema_version: session.storageSchemaVersion,
+          latest_seq: bucket.seq,
+          min_available_seq: 1,
+          items: [],
+          has_more: false,
+          full_resync_required: true,
+        }
+      }
+      const list = [...bucket.docs.values()]
+        .filter((d) => (!col || d.collection === col) && d.seq > sinceSeq)
+        .sort((a, b) => a.seq - b.seq)
+      return {
+        team_id: teamId,
+        stored_schema_version: session.storageSchemaVersion,
+        latest_seq: bucket.seq,
+        min_available_seq: 1,
+        items: list.slice(0, limit),
+        has_more: list.length > limit,
+        full_resync_required: false,
+      }
+    }
+
+    throw Object.assign(new Error(`本地未上架预览不支持 ${method}`), { code: 'invalid_request' })
   }
 
   /**

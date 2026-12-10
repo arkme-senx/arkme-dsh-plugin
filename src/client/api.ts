@@ -365,6 +365,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'miniapps.desktop.close'
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
+  | 'miniapps.desktop.grant-teams'
   | 'miniapps.desktop.bridge'
   | 'miniapps.desktop.wait-changes'
   | 'miniapps.desktop.notification-decline'

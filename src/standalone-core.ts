@@ -926,13 +926,21 @@ function createArkmeCoreRuntime(params: {
     if (params.miniAppDesktopRuntime) return params.miniAppDesktopRuntime
     if (ownedStandaloneMiniAppRuntime === undefined) {
       ownedStandaloneMiniAppRuntime = new ArkmeDesktopMiniAppRuntime({
-        extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
+        extensionPost: async <T>(
+          path: string,
+          body: Record<string, unknown>,
+          signal?: AbortSignal,
+          reqOpts?: { headers?: Record<string, string> },
+        ) => await service.extensionPost<T>(
           path,
           body,
           signal,
-          path === '/api/v1/miniapps/collection/events/wait'
-            ? { lane: 'background-read', requestTimeoutMs: 35_000 }
-            : {},
+          {
+            ...(path === '/api/v1/miniapps/collection/events/wait'
+              ? { lane: 'background-read', requestTimeoutMs: 35_000 }
+              : {}),
+            ...(reqOpts?.headers ? { extraHeaders: reqOpts.headers } : {}),
+          },
         ),
         runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
         currentUserId: async () => (await sessionStore.read())?.userId,

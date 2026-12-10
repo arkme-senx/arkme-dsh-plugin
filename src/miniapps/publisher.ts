@@ -70,12 +70,13 @@ export interface MiniAppDerivedFromInput {
 }
 
 export type MiniAppPublishChannel = 'stable' | 'draft'
+export type MiniAppVisibility = 'private' | 'team' | 'unlisted' | 'public'
 
 export interface MiniAppPrivatePublishResult {
   publish_session_id: string
   extension_id: string
   version: string
-  visibility: 'private' | 'unlisted' | 'public'
+  visibility: MiniAppVisibility
   channel: MiniAppPublishChannel
   artifact_sha256: string
   manifest_sha256: string
@@ -134,7 +135,7 @@ export class MiniAppPublishRejectedError extends Error {
 export interface MiniAppPublishPublicResult {
   extension_id: string
   version: string
-  visibility: 'private' | 'unlisted' | 'public'
+  visibility: MiniAppVisibility
   latest_stable_version?: string
   latest_draft_version?: string
   published: boolean
@@ -147,7 +148,7 @@ export interface MiniAppPublishPublicResult {
 
 export interface MiniAppUnpublishResult {
   extension_id: string
-  visibility: 'private' | 'unlisted' | 'public'
+  visibility: MiniAppVisibility
   status?: string
   updated_at?: number
 }
@@ -156,7 +157,7 @@ export interface MiniAppDetailResult {
   extension_id: string
   name: string
   description?: string
-  visibility: 'private' | 'unlisted' | 'public'
+  visibility: MiniAppVisibility
   status?: string
   latest_version?: string
   latest_draft_version?: string
@@ -180,7 +181,12 @@ export interface MiniAppDetailResult {
   pending_capability_upgrades?: string[]
 }
 
-export type MiniAppAuthedPost = <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<T>
+export type MiniAppAuthedPost = <T>(
+  path: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+  options?: { headers?: Record<string, string> },
+) => Promise<T>
 
 /**
  * Produces the canonical OpenSpec §4.1 `manifest.json` object packaged inside the
@@ -203,6 +209,7 @@ export function buildServerContractManifest(manifest: MiniAppManifestV0): Record
     ...(manifest.display ? { display: manifest.display } : {}),
     ...(manifest.room ? { room: manifest.room } : {}),
     ...(manifest.conversation ? { conversation: manifest.conversation } : {}),
+    ...(manifest.team_storage ? { team_storage: manifest.team_storage } : {}),
     storage: {
       schema_version: manifest.storage?.schema_version ?? 1,
     },
@@ -470,7 +477,7 @@ export class MiniAppPublishClient {
   async publishDirectory(options: {
     distDir: string
     extensionId?: string
-    visibility?: 'private' | 'unlisted' | 'public'
+    visibility?: MiniAppVisibility
     channel?: MiniAppPublishChannel
     derivedFrom?: MiniAppDerivedFromInput
     originContext?: MiniAppOriginContextInput
