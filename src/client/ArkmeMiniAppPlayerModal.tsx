@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeFloatingArkoCompanion, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
+import { ArkmeMiniAppWindowHeader } from './ArkmeMiniAppWindowHeader.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -46,6 +47,7 @@ import {
   type MiniAppPlayerSizeMode,
   type PlayerViewportPreset,
 } from './miniapp-player-layout.js'
+import type { MiniAppWindowCommand, MiniAppWindowResolvedChrome } from './miniapp-window.js'
 export type { MiniAppPlayerSizeMode, PlayerViewportPreset } from './miniapp-player-layout.js'
 
 export interface PlayerRuntimeAuditEvent {
@@ -277,6 +279,9 @@ export interface ArkmeMiniAppPlayerModalProps {
   shareUrl?: string
   onClose: () => void
   presentation?: 'modal' | 'window'
+  windowChrome?: MiniAppWindowResolvedChrome | undefined
+  windowFullScreen?: boolean | undefined
+  windowCommand?: { seq: number; command: MiniAppWindowCommand } | undefined
   onTitleChange?: (title: string) => void
   onSizeModeChange?: (
     geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
@@ -720,6 +725,9 @@ export function ArkmeMiniAppPlayerModal({
   shareUrl,
   onClose,
   presentation = 'modal',
+  windowChrome,
+  windowFullScreen,
+  windowCommand,
   onTitleChange,
   onSizeModeChange,
   onVisitStarted,
@@ -774,6 +782,12 @@ export function ArkmeMiniAppPlayerModal({
   const auditEventSeqRef = useRef(0)
   const [diagEntries, setDiagEntries] = useState<MiniAppDiagEntry[]>([])
   const [copiedNotice, setCopiedNotice] = useState(false)
+  const [windowMenuOpen, setWindowMenuOpen] = useState(false)
+  const [shellWidthPx, setShellWidthPx] = useState(0)
+  const [iframeReadyState, setIframeReadyState] = useState(false)
+  const shellRef = useRef<HTMLElement | null>(null)
+  const lastHandledCommandSeqRef = useRef(0)
+  const lastWindowCmdRef = useRef<{ source: 'keydown' | 'command'; command: MiniAppWindowCommand; at: number } | null>(null)
   const [grantBusy, setGrantBusy] = useState(false)
   const [grantError, setGrantError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -800,6 +814,7 @@ export function ArkmeMiniAppPlayerModal({
   const pendingTaskMountReplyRef = useRef<Map<number, { reply: Record<string, unknown>; envelopeId: string; method: string; callSessionId: string; startedAt: number }>>(new Map())
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
+  const copiedTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
   const activeSessionIdRef = useRef<string>(session.sessionId)
   const activeVisitIdRef = useRef<string>('')
@@ -853,6 +868,7 @@ export function ArkmeMiniAppPlayerModal({
       setGrantError('')
       setGrantBusy(false)
       setSettingsOpen(false)
+      setWindowMenuOpen(false)
       rulesRequestSeqRef.current += 1
       rulesAbortRef.current?.abort()
       rulesAbortRef.current = null
@@ -868,6 +884,7 @@ export function ArkmeMiniAppPlayerModal({
       manuallyEditedTeamScopesRef.current = new Set()
       setSettingsTeamDirty(false)
       iframeReadyRef.current = false
+      setIframeReadyState(false)
       pendingCollectionNoticeRef.current = null
       lastKnownCollectionSeqRef.current = 0
       observedCollectionSessionIdRef.current = session.sessionId
@@ -913,6 +930,7 @@ export function ArkmeMiniAppPlayerModal({
     const controller = new AbortController()
     bridgeAbortRef.current = controller
     iframeReadyRef.current = false
+    setIframeReadyState(false)
     setPendingConfirm(undefined)
     pendingConfirmRef.current = undefined
     setConfirmBusy(false)
@@ -1074,6 +1092,32 @@ export function ArkmeMiniAppPlayerModal({
       }
     }
   }, [viewportPreset, sizeMode, devPreviewOpen, highlightOverflow, activeSession.sessionId, activeSession.grantsConfirmed, activeSession.permissions.length, reloadSeq, scheduleLiveAudit])
+
+  useEffect(() => {
+    if (!isWindow || typeof window === 'undefined') return
+    const updateWidth = () => {
+      const rectWidth = shellRef.current?.getBoundingClientRect?.().width ?? 0
+      const measured = rectWidth > 0 ? Math.round(rectWidth) : (typeof window.innerWidth === 'number' && window.innerWidth > 0 ? Math.round(window.innerWidth) : 0)
+      setShellWidthPx((prev) => (prev === measured ? prev : measured))
+    }
+    updateWidth()
+    window.addEventListener('resize', updateWidth)
+    let ro: ResizeObserver | undefined
+    if (typeof ResizeObserver === 'function' && shellRef.current) {
+      ro = new ResizeObserver(updateWidth)
+      ro.observe(shellRef.current)
+    }
+    return () => {
+      window.removeEventListener('resize', updateWidth)
+      ro?.disconnect()
+    }
+  }, [isWindow])
+
+  useEffect(() => {
+    if (pendingConfirm !== undefined) {
+      setWindowMenuOpen(false)
+    }
+  }, [pendingConfirm])
 
   useEffect(() => {
     postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.hostModalBusy', payload: { busy: pendingConfirm !== undefined || settingsOpen } })
@@ -1250,6 +1294,7 @@ export function ArkmeMiniAppPlayerModal({
         }
         if (envelope.type === 'ready' && bridgeGenRef.current === callGen && activeSessionIdRef.current === callSessionId) {
           iframeReadyRef.current = true
+          setIframeReadyState(true)
           flushPendingCollectionNotice(callSessionId)
         }
       }
@@ -1429,6 +1474,10 @@ export function ArkmeMiniAppPlayerModal({
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (isWindow && windowMenuOpen) {
+          setWindowMenuOpen(false)
+          return
+        }
         if (pendingConfirm && !confirmBusy) {
           handleRejectConfirmation()
         } else if (isWindow) {
@@ -1436,6 +1485,68 @@ export function ArkmeMiniAppPlayerModal({
           else if (diagOpen) setDiagOpen(false)
         } else {
           onClose()
+        }
+        return
+      }
+      if (!isWindow) return
+      const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '')
+      const primaryMod = isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey)
+      const lowerKey = event.key.toLowerCase()
+      const currentNeedsConsent = !activeSession.grantsConfirmed && activeSession.permissions.length > 0
+
+      const claimCommandOnce = (cmd: MiniAppWindowCommand): boolean => {
+        const now = Date.now()
+        const prev = lastWindowCmdRef.current
+        // Only suppress duplicate delivery of the same keystroke across keydown vs main-process command channels;
+        // never throttle rapid consecutive presses from the same source.
+        if (prev && prev.command === cmd && prev.source !== 'keydown' && now - prev.at < 80) return false
+        lastWindowCmdRef.current = { source: 'keydown', command: cmd, at: now }
+        return true
+      }
+
+      if (primaryMod && !event.shiftKey && !event.altKey && lowerKey === 'r') {
+        event.preventDefault()
+        if (!currentNeedsConsent && !settingsOpen && !nativeModalBusy && !pendingConfirm && claimCommandOnce('reload')) {
+          iframeReadyRef.current = false
+          setIframeReadyState(false)
+          setPendingConfirm(undefined)
+          pendingConfirmRef.current = undefined
+          setConfirmBusy(false)
+          setWindowMenuOpen(false)
+          setReloadSeq((n) => n + 1)
+        }
+        return
+      }
+      if (primaryMod && !event.shiftKey && !event.altKey && event.key === ',') {
+        event.preventDefault()
+        if (!currentNeedsConsent && !nativeModalBusy && claimCommandOnce('toggle-settings')) {
+          setWindowMenuOpen(false)
+          setSettingsOpen((open) => !open)
+        }
+        return
+      }
+      if (primaryMod && event.shiftKey && !event.altKey && lowerKey === 'm') {
+        event.preventDefault()
+        if (!currentNeedsConsent && !settingsOpen && !nativeModalBusy && !pendingConfirm && claimCommandOnce('toggle-size-mode')) {
+          setWindowMenuOpen(false)
+          if (!geometry.isDeclaredResponsive && !devPreviewOpen && !geometry.isTryingWideOnCompact) {
+            applySizeMode('wide')
+          } else {
+            applySizeMode(geometry.hostSizeMode === 'compact' ? 'wide' : 'compact', true)
+          }
+        }
+        return
+      }
+      const isDevPreviewShortcut = isMac
+        ? (event.metaKey && event.altKey && !event.ctrlKey && lowerKey === 'i')
+        : (event.ctrlKey && event.shiftKey && !event.metaKey && lowerKey === 'i')
+      if (isDevPreviewShortcut) {
+        event.preventDefault()
+        if (!currentNeedsConsent && !nativeModalBusy && claimCommandOnce('toggle-dev-preview')) {
+          setWindowMenuOpen(false)
+          const next = !devPreviewOpen
+          setDevPreviewOpen(next)
+          if (next) scheduleLiveAudit(180)
         }
       }
     }
@@ -1447,8 +1558,49 @@ export function ArkmeMiniAppPlayerModal({
       window.removeEventListener('message', onMessage)
       document.removeEventListener('keydown', onKeyDown)
       if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
+      if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
     }
-  }, [activeSession.sessionId, confirmBusy, devPreviewOpen, diagOpen, isWindow, onClose, pendingConfirm, scheduleLiveAudit, settingsOpen, shareUrl])
+  }, [activeSession.grantsConfirmed, activeSession.permissions.length, activeSession.sessionId, applySizeMode, confirmBusy, devPreviewOpen, diagOpen, geometry.hostSizeMode, geometry.isDeclaredResponsive, geometry.isTryingWideOnCompact, isWindow, nativeModalBusy, onClose, pendingConfirm, scheduleLiveAudit, settingsOpen, shareUrl, windowMenuOpen])
+
+  useEffect(() => {
+    if (!isWindow || !windowCommand) return
+    if (windowCommand.seq <= lastHandledCommandSeqRef.current) return
+    lastHandledCommandSeqRef.current = windowCommand.seq
+    const currentNeedsConsent = !activeSession.grantsConfirmed && activeSession.permissions.length > 0
+    if (currentNeedsConsent) return
+    const now = Date.now()
+    const prev = lastWindowCmdRef.current
+    if (prev && prev.command === windowCommand.command && prev.source !== 'command' && now - prev.at < 80) return
+    lastWindowCmdRef.current = { source: 'command', command: windowCommand.command, at: now }
+    if (windowCommand.command === 'reload') {
+      if (settingsOpen || nativeModalBusy || pendingConfirmRef.current) return
+      iframeReadyRef.current = false
+      setIframeReadyState(false)
+      setPendingConfirm(undefined)
+      pendingConfirmRef.current = undefined
+      setConfirmBusy(false)
+      setWindowMenuOpen(false)
+      setReloadSeq((n) => n + 1)
+    } else if (windowCommand.command === 'toggle-settings') {
+      if (nativeModalBusy) return
+      setWindowMenuOpen(false)
+      setSettingsOpen((open) => !open)
+    } else if (windowCommand.command === 'toggle-size-mode') {
+      if (settingsOpen || nativeModalBusy || pendingConfirmRef.current) return
+      setWindowMenuOpen(false)
+      if (!geometry.isDeclaredResponsive && !devPreviewOpen && !geometry.isTryingWideOnCompact) {
+        applySizeMode('wide')
+      } else {
+        applySizeMode(geometry.hostSizeMode === 'compact' ? 'wide' : 'compact', true)
+      }
+    } else if (windowCommand.command === 'toggle-dev-preview') {
+      if (nativeModalBusy) return
+      setWindowMenuOpen(false)
+      const next = !devPreviewOpen
+      setDevPreviewOpen(next)
+      if (next) scheduleLiveAudit(180)
+    }
+  }, [activeSession.grantsConfirmed, activeSession.permissions.length, applySizeMode, devPreviewOpen, geometry.hostSizeMode, geometry.isDeclaredResponsive, geometry.isTryingWideOnCompact, isWindow, nativeModalBusy, scheduleLiveAudit, settingsOpen, windowCommand])
 
   const hasStoragePrivateGrant = activeSession.grantedPermissions.some((g) => g.scope === 'storage:private')
 
@@ -2346,8 +2498,46 @@ export function ArkmeMiniAppPlayerModal({
       ? tr('横屏小程序')
       : tr('小程序')
 
+  const pullToRefreshAvailable =
+    activeSession.display?.pull_to_refresh === true
+    && activeSession.display?.immersive !== true
+    && activeSession.display?.orientation !== 'landscape'
+
+  const handleReloadMiniApp = () => {
+    if (nativeModalBusy || pendingConfirm) return
+    iframeReadyRef.current = false
+    setIframeReadyState(false)
+    setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
+    setConfirmBusy(false)
+    setReloadSeq((n) => n + 1)
+  }
+
+  const handlePullRefreshAction = () => {
+    if (nativeModalBusy || pullRefreshing || !iframeReadyRef.current) return
+    setPullRefreshing(true)
+    postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.pullRefresh', payload: {} })
+  }
+
+  const handleCopyShareUrl = () => {
+    if (!shareUrl) return
+    if (!navigator.clipboard?.writeText) {
+      showToast(tr('复制链接失败，请手动复制'))
+      return
+    }
+    void navigator.clipboard.writeText(shareUrl).then(() => {
+      setCopiedNotice(true)
+      showToast(tr('已复制分享链接'))
+      if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = window.setTimeout(() => setCopiedNotice(false), 1800)
+    }).catch(() => {
+      showToast(tr('复制链接失败，请手动复制'))
+    })
+  }
+
   const shellSection = (
       <section
+        ref={shellRef}
         style={isWindow ? {
           ...styles.shell,
           width: '100vw',
@@ -2373,6 +2563,42 @@ export function ArkmeMiniAppPlayerModal({
         data-miniapp-dev-preview={devPreviewOpen ? 'open' : 'closed'}
         data-miniapp-theme-mode={previewTheme}
       >
+        {isWindow ? (
+          <ArkmeMiniAppWindowHeader
+            chrome={windowChrome}
+            isFullScreen={windowFullScreen}
+            containerWidthPx={shellWidthPx}
+            title={title}
+            scopeBadgeLabel={scopeBadgeLabel}
+            version={activeSession.version}
+            sourceKind={activeSession.sourceKind}
+            geometry={geometry}
+            needsConsent={needsConsent}
+            backVisible={backVisible}
+            nativeModalBusy={nativeModalBusy}
+            hasPendingConfirm={Boolean(pendingConfirm)}
+            settingsOpen={settingsOpen}
+            devPreviewOpen={devPreviewOpen}
+            pullToRefreshAvailable={pullToRefreshAvailable}
+            pullRefreshing={pullRefreshing}
+            iframeReady={iframeReadyState}
+            shareUrl={shareUrl}
+            copiedNotice={copiedNotice}
+            menuOpen={windowMenuOpen}
+            onMenuOpenChange={setWindowMenuOpen}
+            onBack={() => postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'nav.back', payload: { source: 'button' } }, activeSessionIdRef.current)}
+            onSelectSizeMode={(mode, persist) => applySizeMode(mode, persist)}
+            onReload={handleReloadMiniApp}
+            onPullRefresh={handlePullRefreshAction}
+            onToggleSettings={() => { if (!nativeModalBusy) setSettingsOpen((open) => !open) }}
+            onToggleDevPreview={() => {
+              const next = !devPreviewOpen
+              setDevPreviewOpen(next)
+              if (next) scheduleLiveAudit(180)
+            }}
+            onCopyShareUrl={handleCopyShareUrl}
+          />
+        ) : (
         <header
           style={{
             ...styles.header,
@@ -2504,21 +2730,13 @@ export function ArkmeMiniAppPlayerModal({
               {settingsOpen ? tr('返回') : tr('权限设置')}
             </button>
           )}
-          {!needsConsent && activeSession.display?.pull_to_refresh === true && activeSession.display?.immersive !== true && activeSession.display?.orientation !== 'landscape' && <button type="button" style={styles.actionBtn} disabled={nativeModalBusy || pullRefreshing || !iframeReadyRef.current} onClick={() => {
-            setPullRefreshing(true)
-            postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.pullRefresh', payload: {} })
-          }}>{pullRefreshing ? tr('刷新中…') : tr('模拟下拉刷新')}</button>}
+          {!needsConsent && pullToRefreshAvailable && <button type="button" style={styles.actionBtn} disabled={nativeModalBusy || pullRefreshing || !iframeReadyRef.current} onClick={handlePullRefreshAction}>{pullRefreshing ? tr('刷新中…') : tr('模拟下拉刷新')}</button>}
           {!needsConsent && (
             <button
               type="button"
               style={styles.actionBtn}
-              onClick={() => {
-                iframeReadyRef.current = false
-                setPendingConfirm(undefined)
-                pendingConfirmRef.current = undefined
-                setConfirmBusy(false)
-                setReloadSeq((n) => n + 1)
-              }}
+              disabled={nativeModalBusy || Boolean(pendingConfirm)}
+              onClick={handleReloadMiniApp}
               title={tr('重新加载小程序')}
             >
               {tr('刷新')}
@@ -2528,24 +2746,18 @@ export function ArkmeMiniAppPlayerModal({
             <button
               type="button"
               style={styles.actionBtn}
-              onClick={() => {
-                void navigator.clipboard?.writeText(shareUrl).then(() => {
-                  setCopiedNotice(true)
-                  window.setTimeout(() => setCopiedNotice(false), 1800)
-                })
-              }}
+              onClick={handleCopyShareUrl}
             >
               {copiedNotice ? tr('已复制') : tr('复制链接')}
             </button>
           )}
-          {!isWindow && (
-            <ArkmeCloseButton
-              type="button"
-              aria-label={tr('关闭小程序体验')}
-              onClick={onClose}
-            />
-          )}
+          <ArkmeCloseButton
+            type="button"
+            aria-label={tr('关闭小程序体验')}
+            onClick={onClose}
+          />
         </header>
+        )}
 
         {needsConsent ? (
           <>
@@ -2982,7 +3194,19 @@ export function ArkmeMiniAppPlayerModal({
                     gap: 12,
                   }}
                 >
-                  <div style={{ fontSize: 14, fontWeight: 650, color: arkmeTheme.text }}>{tr('权限与通知设置')}</div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ fontSize: 14, fontWeight: 650, color: arkmeTheme.text }}>{tr('权限与通知设置')}</div>
+                    {isWindow && (
+                      <button
+                        type="button"
+                        data-miniapp-settings-done="true"
+                        style={styles.actionBtn}
+                        onClick={() => setSettingsOpen(false)}
+                      >
+                        {tr('完成')}
+                      </button>
+                    )}
+                  </div>
                   {grantError !== '' && (
                     <div role="alert" style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(229,72,77,0.1)', color: arkmeTheme.danger, fontSize: 12 }}>
                       {grantError}

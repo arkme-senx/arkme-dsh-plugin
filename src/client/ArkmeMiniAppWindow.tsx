@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme as theme } from './arkme-theme.js'
@@ -8,6 +8,8 @@ import {
   computeMiniAppWindowBoundsFromGeometry,
   miniAppAccountKey,
   miniAppWindowBridge,
+  WINDOW_NATIVE_HEADER_HEIGHT_PX,
+  type MiniAppWindowCommand,
   type MiniAppWindowTarget,
 } from './miniapp-window.js'
 import type { MiniAppPlayerShellGeometry } from './miniapp-player-layout.js'
@@ -22,6 +24,9 @@ export function ArkmeMiniAppWindow() {
   targetRef.current = target
   const [error, setError] = useState('')
   const [invalidated, setInvalidated] = useState(false)
+  const [isFullScreen, setIsFullScreen] = useState(false)
+  const [windowCommand, setWindowCommand] = useState<{ seq: number; command: MiniAppWindowCommand }>()
+  const commandSeqRef = useRef(0)
 
   useEffect(() => {
     if (!bridge) {
@@ -43,7 +48,21 @@ export function ArkmeMiniAppWindow() {
       contextGen += 1
       setInvalidated(false)
       setError('')
+      if (typeof nextTarget.resolvedChrome?.isFullScreen === 'boolean') {
+        setIsFullScreen(nextTarget.resolvedChrome.isFullScreen)
+      }
       setTarget(nextTarget)
+    })
+    const stopChromeState = bridge.onChromeState?.((state) => {
+      if (!alive || !state) return
+      if (typeof state.isFullScreen === 'boolean') {
+        setIsFullScreen(state.isFullScreen)
+      }
+    })
+    const stopCommand = bridge.onCommand?.((command) => {
+      if (!alive) return
+      commandSeqRef.current += 1
+      setWindowCommand({ seq: commandSeqRef.current, command })
     })
 
     const bootGen = contextGen
@@ -57,6 +76,9 @@ export function ArkmeMiniAppWindow() {
       if (!alive || contextGen !== bootGen) return
       if (!valid || miniAppAccountKey() !== context.accountKey) {
         throw new Error(tr('账号已切换，请关闭后重新打开小程序'))
+      }
+      if (typeof context.resolvedChrome?.isFullScreen === 'boolean') {
+        setIsFullScreen(context.resolvedChrome.isFullScreen)
       }
       setTarget(context)
     })().catch((caught) => {
@@ -96,6 +118,8 @@ export function ArkmeMiniAppWindow() {
       alive = false
       stopInvalidated()
       stopContextChanged()
+      stopChromeState?.()
+      stopCommand?.()
       clearInterval(timer)
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -139,7 +163,8 @@ export function ArkmeMiniAppWindow() {
     geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
     devPreviewOpen: boolean,
   ) => {
-    void bridge?.setBounds(computeMiniAppWindowBoundsFromGeometry(geometry, devPreviewOpen)).catch(() => undefined)
+    const headerHeightPx = targetRef.current?.resolvedChrome?.heightPx ?? WINDOW_NATIVE_HEADER_HEIGHT_PX
+    void bridge?.setBounds(computeMiniAppWindowBoundsFromGeometry(geometry, devPreviewOpen, headerHeightPx)).catch(() => undefined)
   }, [bridge])
 
   const handleVisitStarted = useCallback((info: { sessionId: string; visitId: string; openedAtMs: number }) => {
@@ -171,6 +196,17 @@ export function ArkmeMiniAppWindow() {
           color: theme.text,
         }}
       >
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 36,
+            WebkitAppRegion: 'drag',
+          } as CSSProperties}
+        />
         <div role={error ? 'alert' : 'status'} style={{ fontSize: 14, textAlign: 'center' }}>
           {error || tr('正在加载小程序…')}
         </div>
@@ -188,7 +224,8 @@ export function ArkmeMiniAppWindow() {
               font: 'inherit',
               fontSize: 13,
               cursor: 'pointer',
-            }}
+              WebkitAppRegion: 'no-drag',
+            } as CSSProperties}
           >
             {tr('关闭')}
           </button>
@@ -200,6 +237,9 @@ export function ArkmeMiniAppWindow() {
   return (
     <ArkmeMiniAppPlayerModal
       presentation="window"
+      windowChrome={target.resolvedChrome}
+      windowFullScreen={isFullScreen}
+      windowCommand={windowCommand}
       session={target.session}
       accountKey={target.accountKey}
       {...(target.shareUrl === undefined ? {} : { shareUrl: target.shareUrl })}
