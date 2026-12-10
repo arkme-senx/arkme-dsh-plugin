@@ -680,13 +680,13 @@ describe('TeamDetailPane', () => {
     expect(player.props['data-miniapp-size-mode']).toBe('wide')
   })
 
-  it('hides 团队需求中枢 when extension ID is unconfigured and launches MiniApp with launchTeamRef + launchParams when configured', async () => {
-    expect(resolveTeamIntakeMiniAppExtensionId('prod:42')).toBeUndefined()
+  it('resolves built-in PROD/TEST extension IDs and launches 团队需求中枢 with launchTeamRef + launchParams (respecting localStorage override)', async () => {
+    expect(resolveTeamIntakeMiniAppExtensionId('prod:42')).toBe('mp-fb9007be85ac40ef86feecd18100ba76')
     expect(resolveTeamIntakeMiniAppExtensionId('test:42')).toBe('mp-8b46f065b50e4e14a32ebd795339e3b9')
 
     mocks.callArkme.mockImplementation(async (operation: string) => operation === 'team.app.members' ? page(teamRefA, '团队 A') : { canManage: false })
     await act(async () => { renderer = create(<TeamDetailPane accountKey="prod:42" teamRef={teamRefA} />); await tick() })
-    expect(renderer!.root.findAllByProps({ 'data-team-feature': 'team-intake-hub' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-team-feature': 'team-intake-hub' })).toHaveLength(1)
 
     const extId = 'mp-22223333444455556666777788889999'
     const store = new Map<string, string>([
