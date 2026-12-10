@@ -11,28 +11,40 @@ function hasPreloadProgress(
   return Array.isArray(previous) && next.some((value, index) => value > (previous[index] ?? 0))
 }
 
+const PRELOAD_NO_GROWTH_RECOVERY_MS = 3_000
+
 export class ConversationHistoryPreload {
   private readonly requested = new Set<string>()
   private lastHeight: number | undefined
   private lastProgress: ConversationHistoryPreloadProgress | undefined
   private noGrowth = 0
+  private blockedAt: number | undefined
 
   leaveThreshold(): void {
     this.requested.clear()
     this.lastHeight = undefined
     this.lastProgress = undefined
     this.noGrowth = 0
+    this.blockedAt = undefined
   }
 
-  shouldRequest(cursor: string, scrollHeight: number, progress?: ConversationHistoryPreloadProgress): boolean {
+  shouldRequest(cursor: string, scrollHeight: number, progress?: ConversationHistoryPreloadProgress, nowMillis = Date.now()): boolean {
+    if (this.blockedAt !== undefined && nowMillis - this.blockedAt >= PRELOAD_NO_GROWTH_RECOVERY_MS) {
+      this.noGrowth = 0
+      this.blockedAt = undefined
+    }
     if (this.requested.has(cursor) || this.requested.size >= MAX_ACTIVE_TIMELINE_TOKENS) return false
     // Filtered or overlapping pages may advance the cursor without extending the view.
     // Short or virtualized lists can load real rows without increasing scrollHeight.
     const grew = this.lastHeight === undefined || scrollHeight > this.lastHeight
       || hasPreloadProgress(this.lastProgress, progress)
     const noGrowth = grew ? 0 : this.noGrowth + 1
-    if (noGrowth >= 2) return false
+    if (noGrowth >= 2) {
+      this.blockedAt ??= nowMillis
+      return false
+    }
     this.noGrowth = noGrowth
+    this.blockedAt = undefined
     this.lastHeight = scrollHeight
     this.lastProgress = Array.isArray(progress) ? [...progress] : progress
     this.requested.add(cursor)

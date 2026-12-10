@@ -4139,6 +4139,7 @@ export function ArkmeSurface({
         && pendingNewerAfterRefreshRef.current?.windowRevision === windowRevision) {
         const pending = pendingNewerAfterRefreshRef.current
         pendingNewerAfterRefreshRef.current = undefined
+        newerPreloadRef.current.leaveThreshold()
         if (pending.manual) pendingManualNewerRef.current = { generation, windowRevision }
         setNewerResumeRevision(value => value + 1)
       }
@@ -7563,7 +7564,42 @@ export function ArkmeSurface({
       communityWelcome, authenticatedAccountKey, source?.sourceRef, source?.sourceKey, source?.kind, source?.displayName, timelineMode],
   )
   const cachedWindowSyncFailed = conversationWindowRequested() && error === '' && timelineError !== '' && liveDisplayRows.length > 0
-  const displayRows = liveDisplayRows
+  const displayRowsCacheRef = useRef<{ scope: string; entries: Map<string, { row: (typeof liveDisplayRows)[number]; neighborSig: string }> }>({ scope: '', entries: new Map() })
+  const displayRows = useMemo(() => {
+    const scope = `${authenticatedAccountKey}:${conversationKey}:${displayTimeZone ?? ''}`
+    const previousEntries = displayRowsCacheRef.current.scope === scope ? displayRowsCacheRef.current.entries : new Map<string, { row: (typeof liveDisplayRows)[number]; neighborSig: string }>()
+    const nextEntries = new Map<string, { row: (typeof liveDisplayRows)[number]; neighborSig: string }>()
+    const shallowRowEqual = (left: Record<string, unknown>, right: Record<string, unknown>): boolean => {
+      const leftKeys = Object.keys(left)
+      const rightKeys = Object.keys(right)
+      if (leftKeys.length !== rightKeys.length) return false
+      for (const key of leftKeys) if (!Object.is(left[key], right[key])) return false
+      return true
+    }
+    const stabilized = liveDisplayRows.map((row, index) => {
+      const previous = index === 0 ? undefined : liveDisplayRows[index - 1]
+      const next = liveDisplayRows[index + 1]
+      const startsDay = previous === undefined || dayKey(previous.occurredAtMillis) !== dayKey(row.occurredAtMillis)
+      const prevIsMemberJoin = previous?.kind === 'member-join'
+      const nextGapState = next === undefined ? 'end'
+        : row.kind === 'message' ? (isSameDayConversationNotice(next, row.item.sendAtMillis) ? 'notice' : 'other')
+        : row.kind === 'notice' ? (isSameDayConversationNotice(next, row.occurredAtMillis) ? 'notice' : 'other')
+        : 'na'
+      const neighborSig = `${startsDay ? 1 : 0}:${prevIsMemberJoin ? 1 : 0}:${nextGapState}`
+      const cached = previousEntries.get(row.id)
+      const chosen = cached && cached.neighborSig === neighborSig
+        && shallowRowEqual(cached.row as unknown as Record<string, unknown>, row as unknown as Record<string, unknown>)
+        ? cached.row : row
+      nextEntries.set(row.id, { row: chosen, neighborSig })
+      return chosen
+    })
+    displayRowsCacheRef.current = { scope, entries: nextEntries }
+    return stabilized
+  }, [liveDisplayRows, authenticatedAccountKey, conversationKey, displayTimeZone])
+  const displayRowsRef = useRef(displayRows)
+  displayRowsRef.current = displayRows
+  const displayItemsRef = useRef(displayItems)
+  displayItemsRef.current = displayItems
   const hasPaintableEntry = displayRows.some(row => row.kind === 'message' && row.item.status === 1)
   useEffect(() => {
     const trace = entryTraceRef.current
@@ -9309,9 +9345,10 @@ export function ArkmeSurface({
   }, [messageMenu?.recoveryTaskRef, messageMenuTask, closeMessageMenu])
   const timelineReeditJobs = reeditSubmissions.jobs
   const renderMessageRow = useCallback((index: number) => {
-    const row = displayRows[index]
+    const rows = displayRowsRef.current
+    const row = rows[index]
     if (source === undefined || row === undefined) return null
-                const previous = index === 0 ? undefined : displayRows[index - 1]
+                const previous = index === 0 ? undefined : rows[index - 1]
                 const startsDay = previous === undefined
                   || dayKey(previous.occurredAtMillis) !== dayKey(row.occurredAtMillis)
                 if (row.kind === 'community-welcome') return <Fragment key={row.id}>
@@ -9355,7 +9392,7 @@ export function ArkmeSurface({
                 />
                 if (row.kind === 'offline-context') return <Fragment key={row.id}>
                   {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                  <li data-arkme-conversation-row={row.id} data-offline-context-ref={row.entryRef} style={{ listStyle: 'none' }}><OfflineContextConnected entryRef={row.entryRef} revision={row.revision} title={row.title} source={source} relinkOptions={offlineRelinkOptions(displayItems)} onChanged={() => { void loadTimeline(undefined, true, 40, 'refresh').catch(() => {}) }} /></li>
+                  <li data-arkme-conversation-row={row.id} data-offline-context-ref={row.entryRef} style={{ listStyle: 'none' }}><OfflineContextConnected entryRef={row.entryRef} revision={row.revision} title={row.title} source={source} relinkOptions={offlineRelinkOptions(displayItemsRef.current)} onChanged={() => { void loadTimeline(undefined, true, 40, 'refresh').catch(() => {}) }} /></li>
                 </Fragment>
                 if (row.kind === 'world-public') return <Fragment key={row.id}>
                   {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
@@ -9371,7 +9408,7 @@ export function ArkmeSurface({
                   const presentation = { isMe: row.recall.own, senderName: sender,
                     ...(memberRef ? { memberRef } : {}), ...(avatarRef ? { avatarRef } : {}) }
                   const memberTarget = messageMemberTarget(presentation, member)
-                  const next = displayRows[index + 1]
+                  const next = rows[index + 1]
                   return <Fragment key={row.id}>
                     {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
                     <li data-arkme-conversation-row={row.id} style={{ ...styles.row, ...(row.recall.own ? styles.rowMe : styles.rowOther) }}>
@@ -9469,7 +9506,7 @@ export function ArkmeSurface({
                   </span> : personalMessageAvatar
                 const selectionAnchor = arkmeMessageSelectionAnchor(item)
                 const isHighlighted = highlightedTargetUid === row.id || recordReeditHighlightUid === item.itemUid
-                const next = displayRows[index + 1]
+                const next = rows[index + 1]
                 const messageBottomGap = !next || isSameDayConversationNotice(next, item.sendAtMillis) ? 0 : isSharedRecordingCard ? 42 : 18
                 return <Fragment key={conversationMessageRenderKey(item)}>
                   {startsDay && <li style={styles.date}><ArkmeConversationDate at={item.sendAtMillis} /></li>}
@@ -9758,7 +9795,7 @@ export function ArkmeSurface({
                     </div>
                   </li>
                 </Fragment>
-  }, [offlineMessageLinks, displayRows, personalExtensionParents, source, selfSources, selfProfile, conversationBootstrap, selfConversationMember, conversationMemberByRef, resolveReactionActor,
+  }, [offlineMessageLinks, personalExtensionParents, source, selfSources, selfProfile, conversationBootstrap, selfConversationMember, conversationMemberByRef, resolveReactionActor,
     activeSelectMode, archiveReadOnly, authenticatedAccountKey, composerDraftKey, composerFilesDisabled,
     timelineReediting, conversationKey, conversationOverlayKey, timelineFileTasksByItem, retryingFileTasks, sendPlaceholders,
     highlightedTargetUid, mentionOpensMemberProfile, messageActionBusy, recordReeditHighlightUid,
@@ -10409,6 +10446,10 @@ export function ArkmeSurface({
 
             </ul>}</ArkmeAttachmentNavigationProvider>
             <div ref={newerSentinelRef} style={styles.sentinel} />
+            {newerHasMore && loadingNewer && !newerLoadFailed && <div role="status" aria-live="polite" data-arkme-newer-loading
+              style={{ minHeight: 28, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, color: arkmeTheme.secondary }}>
+              {tr('正在加载更新消息…')}
+            </div>}
             {newerHasMore && newerLoadFailed && <div role="status" data-arkme-newer-load-error style={styles.notice}>
               {tr('暂时无法加载后续消息')}
               <button type="button" disabled={loadingNewer} onClick={() => { void loadNewerHistory(true) }}>

@@ -439,11 +439,12 @@ export class UnifiedChatTimelineService {
     const native = events.filter(event => event.source === 'messages' && event.kind !== 'message_recalled' && event.content_status === 'available')
     const groups = events.filter(event => event.source === 'interwoven' && event.content_status === 'available')
     const joins = events.filter(event => event.source === 'group_metadata' && event.kind === 'member_join' && event.content_status === 'available')
+    const deferHumanAvatars = !source.groupDelegation && (firstPaint && (mode === 'initial' || mode === 'around') || mode === 'newer' || mode === 'older')
     const [messages, moments, joinPresentations] = await measureConversationReadPhase('network-projection', () => Promise.all([
       this.chat.projectChatTimelineItems(native.map(event => event.payload), source, session, signal,
         deferBotProfiles && !source.groupDelegation
-          ? { deferBotProfiles: true, deferHumanAvatars: firstPaint && (mode === 'initial' || mode === 'around') }
-          : firstPaint && !source.groupDelegation && (mode === 'initial' || mode === 'around') ? { deferHumanAvatars: true } : undefined),
+          ? { deferBotProfiles: true, deferHumanAvatars }
+          : deferHumanAvatars ? { deferHumanAvatars: true } : undefined),
       groups.length ? this.interwoven.projectUnifiedGroups({ groups: groups.map(e => e.payload), prepared_at: data.prepared_at }, source, session, 0, signal).then(page => page.moments) : [],
       joins.length ? this.chat.projectUnifiedMemberJoins(joins.map(event => ({ ...objectValue(event.payload), join_at: event.occurred_at })), source, session, signal) : [],
     ]))

@@ -233,3 +233,71 @@ it('records deferred media heights without an extra React commit for measurement
     expect(commit.mock.calls.length).toBe(before)
   } finally { await act(async () => root.unmount()); vi.restoreAllMocks(); vi.unstubAllGlobals() }
 })
+
+it('only re-renders changed and appended rows and incrementally observes new chunks without recreating IntersectionObserver', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  let observerInstances = 0
+  let notify!: IntersectionObserverCallback
+  const observe = vi.fn()
+  const unobserve = vi.fn()
+  const disconnect = vi.fn()
+  vi.stubGlobal('IntersectionObserver', class {
+    observe = observe
+    unobserve = unobserve
+    disconnect = disconnect
+    constructor(callback: IntersectionObserverCallback) {
+      observerInstances += 1
+      notify = callback
+    }
+  })
+  vi.stubGlobal('ResizeObserver', class { observe() {}; disconnect() {} })
+
+  const baseRows = Array.from({ length: 160 }, (_, index) => ({ id: `row-${index}` }))
+  let currentRows = baseRows
+  const renderRow = vi.fn((index: number) => <li key={currentRows[index]!.id} data-row={currentRows[index]!.id}>{currentRows[index]!.id}</li>)
+
+  function Fixture({ rows }: { rows: { id: string }[] }) {
+    const body = useRef<HTMLDivElement>(null)
+    currentRows = rows
+    return <div ref={body}><ul><WindowedTimelineRows rowIds={rows} scrollport={body} renderRow={renderRow} /></ul></div>
+  }
+
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
+  try {
+    await act(async () => root.render(<Fixture rows={baseRows} />))
+    const chunks = [...host.querySelectorAll('[data-arkme-timeline-chunk]')]
+    await act(async () => {
+      notify(chunks.map(target => ({ target, isIntersecting: true }) as IntersectionObserverEntry), {} as IntersectionObserver)
+      await vi.advanceTimersByTimeAsync(20)
+    })
+    expect(observerInstances).toBe(1)
+    expect(observe).toHaveBeenCalledTimes(4)
+    expect(disconnect).not.toHaveBeenCalled()
+
+    renderRow.mockClear()
+    observe.mockClear()
+
+    // Append 1 new message crossing the 40-row chunk boundary while keeping old row references stable.
+    // Simulate only the previous last row (gap change) and the appended row having new references.
+    const nextRows = [
+      ...baseRows.slice(0, 159),
+      { ...baseRows[159]! },
+      { id: 'row-160' },
+    ]
+    await act(async () => root.render(<Fixture rows={nextRows} />))
+    expect(observerInstances).toBe(1)
+    expect(disconnect).not.toHaveBeenCalled()
+    expect(observe).toHaveBeenCalledTimes(1)
+    expect(renderRow.mock.calls.flat()).toEqual([159, 160])
+
+    // Mutate a single historical row (e.g. recall/re-edit) -> only that row re-renders.
+    renderRow.mockClear()
+    const editedRows = nextRows.map((row, index) => index === 12 ? { ...row } : row)
+    await act(async () => root.render(<Fixture rows={editedRows} />))
+    expect(renderRow.mock.calls.flat()).toEqual([12])
+  } finally {
+    await act(async () => root.unmount())
+    host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers()
+  }
+})

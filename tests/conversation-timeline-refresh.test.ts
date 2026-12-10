@@ -209,6 +209,16 @@ describe('cache-first adjacent pages', () => {
     expect(localSignal?.aborted).toBe(true)
     expect(remote).toHaveBeenCalledOnce()
   })
+  it('starts network faster for newer pages when local cache lookup stalls', async () => {
+    let localSignal: AbortSignal | undefined
+    const local = vi.fn((signal: AbortSignal) => { localSignal = signal; return new Promise<ArkmeTimelinePage>(() => {}) })
+    const remote = vi.fn().mockResolvedValue(older)
+    const started = performance.now()
+    await expect(readConversationAdjacentPage(local, remote, new AbortController().signal, false, 'requested', 'newer')).resolves.toBe(older)
+    expect(localSignal?.aborted).toBe(true)
+    expect(remote).toHaveBeenCalledOnce()
+    expect(performance.now() - started).toBeLessThan(110)
+  })
   it('does not let a cached terminal newer page hide a subsequently advanced message head', async () => {
     const remote = vi.fn().mockResolvedValue(page([record(10)]))
     await expect(readConversationAdjacentPage(vi.fn().mockResolvedValue(older), remote,
