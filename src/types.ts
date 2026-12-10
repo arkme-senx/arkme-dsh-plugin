@@ -4743,6 +4743,7 @@ export type ArkmeChatClientEvent = {
   sourceKey?: string
   timelineItemKey?: string
   clear?: boolean
+  thoughtReplyRootUid?: string
   stream?: import('./record-thought-contract.js').ArkmeThoughtStreamUpdate
 } | {
   type: 'recall-policy-changed'
