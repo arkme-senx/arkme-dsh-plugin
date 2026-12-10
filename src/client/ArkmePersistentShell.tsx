@@ -519,6 +519,7 @@ export function ArkmePersistentSidebar({
         onStateChange={(state, refreshed, acknowledgedProfiles) => { arkmeContactsTab.cacheDirectoryState(state, refreshed, acknowledgedProfiles) }}
         onSelectionChange={selection => { arkmeContactsTab.activateAccount(contactsAccountKey); arkmeContactsTab.select(selection) }}
         onExpandedChange={(section, expanded) => { arkmeContactsTab.setSectionExpanded(section, expanded) }}
+        onTeamsChanged={() => { arkmeContactsTab.invalidateDirectoryCache() }}
         onOpenGroup={() => undefined}
         onOpenBot={() => undefined}
       />
