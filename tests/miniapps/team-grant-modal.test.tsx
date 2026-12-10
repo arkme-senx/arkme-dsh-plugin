@@ -214,4 +214,245 @@ describe('ArkmeMiniAppPlayerModal team grant UI (selected_teams & storage:team)'
       host.remove()
     }
   })
+
+  it('renders team_intake:{read,write,manage} labels, disclosures, selected_teams pickers, read-dependency sync, and opens trusted task form URLs via window.open', async () => {
+    expect(isTeamRangeGrantScope('team_intake:read')).toBe(true)
+    expect(isTeamRangeGrantScope('team_intake:write')).toBe(true)
+    expect(isTeamRangeGrantScope('team_intake:manage')).toBe(true)
+
+    const intakeSession = makeTeamSession({
+      sessionId: 'sess_intake_modal_1',
+      name: '团队需求中枢',
+      permissions: [
+        { scope: 'team_intake:read', required: false, default_range: 'selected_teams', reason: '读取已授权团队需求与知识库' },
+        { scope: 'team_intake:write', required: false, default_range: 'selected_teams', reason: '协作流转团队需求' },
+        { scope: 'team_intake:manage', required: false, default_range: 'selected_teams', reason: '管理团队需求项目与表单绑定' },
+      ],
+    })
+
+    let bridgeReplyMode: 'renderer_fallback' | 'host_opened' = 'renderer_fallback'
+    mocks.callArkme.mockImplementation(async (op: string, params?: Record<string, unknown>) => {
+      if (op === 'team.app.teams') return SAMPLE_TEAMS
+      if (op === 'miniapps.desktop.grant') {
+        return {
+          ...intakeSession,
+          grantsConfirmed: true,
+          grantRevision: 1,
+          grantedPermissions: (params?.grants as DesktopMiniAppSessionSummary['grantedPermissions']) ?? [],
+        }
+      }
+      if (op === 'miniapps.desktop.bridge') {
+        const reqId = String((params?.envelope as { id?: string } | undefined)?.id ?? 'f1')
+        return {
+          reply: {
+            v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method: 'mp.ui.openTaskForm',
+            result: { ok: true, data: { opened: true, code: 'form_01', url: 'https://jotmo-app.senguo.me/f/form_01' }, error: null, meta: {} },
+          },
+          ...(bridgeReplyMode === 'renderer_fallback' ? { openUrl: 'https://jotmo-app.senguo.me/f/form_01' } : {}),
+        }
+      }
+      return { opened: true }
+    })
+
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => ({} as Window))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={intakeSession} onClose={() => {}} />)
+      })
+      await act(async () => {
+        await Promise.resolve()
+      })
+
+      const consent = document.querySelector('[data-miniapp-consent="true"]')
+      expect(consent?.textContent).toContain('读取团队需求与知识库')
+      expect(consent?.textContent).toContain('读取已授权团队的需求池、项目列表、知识库、采集规范与检索自测结果')
+      expect(consent?.textContent).toContain('协作处理团队需求')
+      expect(consent?.textContent).toContain('在已授权团队中确认、更新、流转和合并需求池条目')
+      expect(consent?.textContent).toContain('管理团队需求项目与知识库')
+      expect(consent?.textContent).toContain('Arko 收集表单绑定与连接器令牌（仅团队管理员可操作）')
+
+      // Checking optional team_intake:write automatically enables team_intake:read
+      const writeToggle = document.querySelector('[data-miniapp-optional-scope="team_intake:write"]') as HTMLInputElement
+      const readToggle = document.querySelector('[data-miniapp-optional-scope="team_intake:read"]') as HTMLInputElement
+      expect(readToggle.checked).toBe(false)
+      await act(async () => { writeToggle.click() })
+      expect(writeToggle.checked).toBe(true)
+      expect(readToggle.checked).toBe(true)
+
+      // Unchecking team_intake:read automatically disables team_intake:write
+      await act(async () => { readToggle.click() })
+      expect(readToggle.checked).toBe(false)
+      expect(writeToggle.checked).toBe(false)
+
+      // Re-enable write (which re-enables read), select Alpha team, then test F5 subset invariant:
+      // checking Beta on write unions Beta into read; unchecking Beta on read removes Beta from write.
+      await act(async () => { writeToggle.click() })
+      const alphaReadCb = document.querySelector(
+        `[data-miniapp-team-checkbox="team_intake:read:${SAMPLE_TEAMS[0]!.teamRef}"]`,
+      ) as HTMLInputElement
+      expect(alphaReadCb).not.toBeNull()
+      await act(async () => { alphaReadCb.click() })
+
+      const betaWriteCb = document.querySelector(
+        `[data-miniapp-team-checkbox="team_intake:write:${SAMPLE_TEAMS[1]!.teamRef}"]`,
+      ) as HTMLInputElement
+      const betaReadCb = document.querySelector(
+        `[data-miniapp-team-checkbox="team_intake:read:${SAMPLE_TEAMS[1]!.teamRef}"]`,
+      ) as HTMLInputElement
+      await act(async () => { betaWriteCb.click() })
+      expect(betaWriteCb.checked).toBe(true)
+      expect(betaReadCb.checked).toBe(true)
+
+      await act(async () => { betaReadCb.click() })
+      expect(betaReadCb.checked).toBe(false)
+      expect(betaWriteCb.checked).toBe(false)
+
+      const approveBtn = document.querySelector('[data-miniapp-consent-approve="true"]') as HTMLButtonElement
+      expect(approveBtn.disabled).toBe(false)
+      await act(async () => { approveBtn.click() })
+
+      const grantCall = mocks.callArkme.mock.calls.find(([op]) => op === 'miniapps.desktop.grant')
+      const submittedPayload = grantCall?.[1] as { grants: Array<Record<string, unknown>> }
+      expect(submittedPayload.grants).toEqual([
+        { scope: 'team_intake:read', range: 'selected_teams', allowedTeamRefs: [SAMPLE_TEAMS[0]!.teamRef] },
+        { scope: 'team_intake:write', range: 'selected_teams', allowedTeamRefs: [SAMPLE_TEAMS[0]!.teamRef] },
+      ])
+
+      const iframe = document.querySelector('iframe') as HTMLIFrameElement
+      const postedReplies: Array<Record<string, unknown>> = []
+      const postMsgSpy = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((data: unknown) => {
+        if (data && typeof data === 'object' && (data as { __arkme_miniapp_bridge_res__?: boolean }).__arkme_miniapp_bridge_res__) {
+          postedReplies.push((data as { reply: Record<string, unknown> }).reply)
+        }
+      })
+
+      const dispatchOpenForm = async (id: string) => {
+        await act(async () => {
+          window.dispatchEvent(new MessageEvent('message', {
+            source: iframe.contentWindow,
+            data: {
+              __arkme_miniapp_bridge_req__: true,
+              sessionId: intakeSession.sessionId,
+              envelope: {
+                v: 1, type: 'request', id, source: 'web', target: 'host',
+                method: 'mp.ui.openTaskForm',
+                params: { code: 'form_01' },
+              },
+            },
+          }))
+          await Promise.resolve()
+          await Promise.resolve()
+        })
+      }
+
+      // Case 1: renderer fallback window.open succeeds -> posts ok reply
+      await dispatchOpenForm('f_ok')
+      expect(openSpy).toHaveBeenCalledWith('https://jotmo-app.senguo.me/f/form_01', '_blank', 'noopener,noreferrer')
+      expect(postedReplies.at(-1)?.result).toMatchObject({ ok: true, data: { opened: true, code: 'form_01' } })
+
+      // Case 2 (F4): renderer fallback window.open returns null (popup blocked) -> posts popup_blocked error instead of opened:true
+      openSpy.mockReturnValueOnce(null)
+      await dispatchOpenForm('f_blocked')
+      expect(postedReplies.at(-1)?.result).toMatchObject({
+        ok: false,
+        data: null,
+        error: { code: 'popup_blocked', message: '浏览器拦截了弹窗，请允许弹窗或复制链接打开' },
+        meta: { url: 'https://jotmo-app.senguo.me/f/form_01' },
+      })
+
+      // Case 3 (F1): host already opened URL directly (openUrl omitted) -> skips window.open and posts ok reply
+      const openCallsBeforeHost = openSpy.mock.calls.length
+      bridgeReplyMode = 'host_opened'
+      await dispatchOpenForm('f_host')
+      expect(openSpy.mock.calls.length).toBe(openCallsBeforeHost)
+      expect(postedReplies.at(-1)?.result).toMatchObject({ ok: true, data: { opened: true, code: 'form_01' } })
+
+      postMsgSpy.mockRestore()
+    } finally {
+      openSpy.mockRestore()
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  })
+
+  it('clamps peer-propagated team_intake:write/manage to team_intake:read when storage:team adds another team', async () => {
+    const mixedSession = makeTeamSession({
+      sessionId: 'sess_intake_peer_clamp_1',
+      name: '团队需求中枢（含团队存储）',
+      permissions: [
+        { scope: 'storage:team', required: true, default_range: 'selected_teams', reason: '保存团队视图配置' },
+        { scope: 'team_intake:read', required: true, default_range: 'selected_teams', reason: '读取已授权团队需求' },
+        { scope: 'team_intake:write', required: true, default_range: 'selected_teams', reason: '协作流转已授权团队需求' },
+        { scope: 'team_intake:manage', required: false, default_range: 'selected_teams', reason: '管理团队需求项目' },
+      ],
+    })
+
+    mocks.callArkme.mockImplementation(async (op: string, params?: Record<string, unknown>) => {
+      if (op === 'team.app.teams') return SAMPLE_TEAMS
+      if (op === 'miniapps.desktop.grant') {
+        return {
+          ...mixedSession,
+          grantsConfirmed: true,
+          grantRevision: 1,
+          grantedPermissions: (params?.grants as DesktopMiniAppSessionSummary['grantedPermissions']) ?? [],
+        }
+      }
+      return { opened: true }
+    })
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => {
+        root.render(<ArkmeMiniAppPlayerModal session={mixedSession} onClose={() => {}} />)
+      })
+      await act(async () => {
+        await Promise.resolve()
+      })
+
+      // Step 1: Manually edit team_intake:read to [Alpha] (propagates [Alpha] to storage:team & team_intake:write)
+      const alphaReadCb = document.querySelector(
+        `[data-miniapp-team-checkbox="team_intake:read:${SAMPLE_TEAMS[0]!.teamRef}"]`,
+      ) as HTMLInputElement
+      await act(async () => { alphaReadCb.click() })
+
+      // Step 2: Check Beta on storage:team -> storage:team becomes [Alpha, Beta],
+      // but unedited team_intake:write MUST remain clamped to [Alpha] (subset of team_intake:read).
+      const betaStorageCb = document.querySelector(
+        `[data-miniapp-team-checkbox="storage:team:${SAMPLE_TEAMS[1]!.teamRef}"]`,
+      ) as HTMLInputElement
+      await act(async () => { betaStorageCb.click() })
+
+      const betaWriteCb = document.querySelector(
+        `[data-miniapp-team-checkbox="team_intake:write:${SAMPLE_TEAMS[1]!.teamRef}"]`,
+      ) as HTMLInputElement
+      const alphaWriteCb = document.querySelector(
+        `[data-miniapp-team-checkbox="team_intake:write:${SAMPLE_TEAMS[0]!.teamRef}"]`,
+      ) as HTMLInputElement
+      expect(betaStorageCb.checked).toBe(true)
+      expect(alphaWriteCb.checked).toBe(true)
+      expect(betaWriteCb.checked).toBe(false)
+
+      // Step 3: Approve succeeds cleanly and submits write=[Alpha] subset of read=[Alpha], storage=[Alpha, Beta]
+      const approveBtn = document.querySelector('[data-miniapp-consent-approve="true"]') as HTMLButtonElement
+      expect(approveBtn.disabled).toBe(false)
+      await act(async () => { approveBtn.click() })
+
+      const grantCall = mocks.callArkme.mock.calls.find(([op]) => op === 'miniapps.desktop.grant')
+      expect(grantCall).toBeDefined()
+      const submittedPayload = grantCall?.[1] as { grants: Array<Record<string, unknown>> }
+      expect(submittedPayload.grants).toEqual([
+        { scope: 'storage:team', range: 'selected_teams', allowedTeamRefs: [SAMPLE_TEAMS[0]!.teamRef, SAMPLE_TEAMS[1]!.teamRef] },
+        { scope: 'team_intake:read', range: 'selected_teams', allowedTeamRefs: [SAMPLE_TEAMS[0]!.teamRef] },
+        { scope: 'team_intake:write', range: 'selected_teams', allowedTeamRefs: [SAMPLE_TEAMS[0]!.teamRef] },
+      ])
+    } finally {
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  })
 })

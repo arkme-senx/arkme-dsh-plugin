@@ -15,6 +15,7 @@ export { buildDesktopAppShellBaselineCSS }
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序通知桥接、原生按需授权与 launchParams 注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：resolve-install 透传平台能力支持与待升级列表)
 // PARITY_SPEC: docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：桌面端事件平台 16 项原语、event:* 权限隔离与原生确认门禁)
+import { execFile } from 'node:child_process'
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
 import type { LookupAddress } from 'node:dns'
 import { lookup as dnsLookup } from 'node:dns/promises'
@@ -61,6 +62,48 @@ import type { MiniAppAuthedPost } from './publisher.js'
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 const SESSION_ID_RE = /^[a-f0-9]{24,64}$/
 const SHA256_RE = /^[a-f0-9]{64}$/
+export const MINIAPP_TASK_FORM_CODE_RE = /^[A-Za-z0-9_-]{4,64}$/
+export const MINIAPP_TASK_FORM_PROD_ORIGIN = 'https://app.jotmo.cc'
+export const MINIAPP_TASK_FORM_TEST_ORIGIN = 'https://jotmo-app.senguo.me'
+export const MINIAPP_TRUSTED_TASK_FORM_URL_RE = /^https:\/\/(?:app\.jotmo\.cc|jotmo-app\.senguo\.me)\/f\/[A-Za-z0-9_-]{4,64}$/
+const TASK_FORM_OPEN_RATE_LIMIT_MAX = 5
+const TASK_FORM_OPEN_RATE_WINDOW_MS = 60_000
+
+export function resolveMiniAppTaskFormUrl(code: unknown, environment: 'prod' | 'test' = 'prod'): string | null {
+  if (typeof code !== 'string' || !MINIAPP_TASK_FORM_CODE_RE.test(code)) return null
+  const origin = environment === 'test' ? MINIAPP_TASK_FORM_TEST_ORIGIN : MINIAPP_TASK_FORM_PROD_ORIGIN
+  return `${origin}/f/${code}`
+}
+
+export function openTrustedTaskFormExternalUrl(
+  url: string,
+  options?: {
+    platform?: NodeJS.Platform
+    execCommand?: (file: string, args: readonly string[]) => Promise<void>
+  },
+): Promise<void> {
+  if (!MINIAPP_TRUSTED_TASK_FORM_URL_RE.test(url)) {
+    return Promise.reject(new Error('拒绝打开非受信任的收集表单 URL'))
+  }
+  const platform = options?.platform ?? process.platform
+  const cmd = platform === 'darwin'
+    ? { file: '/usr/bin/open', args: [url] as const }
+    : platform === 'win32'
+      ? { file: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', url] as const }
+      : { file: 'xdg-open', args: [url] as const }
+  if (options?.execCommand) {
+    return options.execCommand(cmd.file, cmd.args)
+  }
+  return new Promise<void>((resolve, reject) => {
+    execFile(cmd.file, [...cmd.args], { timeout: 10_000, windowsHide: true, maxBuffer: 64 * 1024 }, (error) => {
+      if (error !== null) {
+        reject(error)
+        return
+      }
+      resolve()
+    })
+  })
+}
 const MAX_ZIP_FILES = ARKME_MINIAPP_LIMITS.maxExtractedFiles
 const MAX_ZIP_EXTRACTED_BYTES = ARKME_MINIAPP_LIMITS.maxExtractedBytes
 const BATCH_CONFIRM_THRESHOLD = 5
@@ -111,6 +154,8 @@ export interface DesktopMiniAppBridgeCallResult {
   confirmation?: DesktopMiniAppConfirmationPrompt
   reply?: Record<string, unknown>
   session?: DesktopMiniAppSessionSummary
+  /** Host-validated trusted URL (e.g. mp.ui.openTaskForm) for renderer window.open when host did not open it directly. */
+  openUrl?: string
 }
 
 export interface DesktopMiniAppPullResult {
@@ -311,6 +356,7 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   proxiedAvatarHandles: Map<string, string>
   failedAvatarAt: Map<string, number>
   inFlightAvatars: Map<string, Promise<{ data: Buffer; mimeType: string } | null>>
+  taskFormOpenTimestamps: number[]
 }
 
 export interface DesktopMiniAppActivityReporter {
@@ -438,6 +484,10 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
     httpRequest?: typeof http.request
     httpsRequest?: typeof https.request
   }
+  /** Active Jotmo environment (`prod` -> `https://app.jotmo.cc`, `test` -> `https://jotmo-app.senguo.me`). */
+  environment?: 'prod' | 'test'
+  /** Optional host callback to open a validated trusted external URL (e.g. Electron shell / tests). */
+  openExternalUrl?: (url: string) => void | Promise<void>
   /** Optional Personal Activity Ledger reporter for automatic miniapp.open / miniapp.close events. */
   activityLedger?: DesktopMiniAppActivityReporter
   /** Bounded wait for flushing pending activity ledger events during `close()` (default 1500ms). */
@@ -492,6 +542,9 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.teamAgent.query': 'queryTeamAgent',
   'mp.data.teamAgent.mutate': 'mutateTeamAgent',
   'mp.data.teamAgent.manage': 'manageTeamAgent',
+  'mp.data.teamIntake.query': 'queryTeamIntake',
+  'mp.data.teamIntake.mutate': 'mutateTeamIntake',
+  'mp.data.teamIntake.manage': 'manageTeamIntake',
   'mp.notification.send': 'sendMiniAppNotification',
   'mp.notification.schedule.upsert': 'upsertMiniAppNotificationRule',
   'mp.notification.schedule.list': 'listMiniAppNotificationRules',
@@ -555,6 +608,9 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.teamAgent.query': 'team_agent:read',
   'mp.data.teamAgent.mutate': 'team_agent:write',
   'mp.data.teamAgent.manage': 'team_agent:manage',
+  'mp.data.teamIntake.query': 'team_intake:read',
+  'mp.data.teamIntake.mutate': 'team_intake:write',
+  'mp.data.teamIntake.manage': 'team_intake:manage',
   'mp.notification.send': 'notification:send',
   'mp.notification.schedule.upsert': 'notification:send',
   'mp.notification.schedule.list': 'notification:send',
@@ -2150,6 +2206,7 @@ export function buildDesktopBridgeScript(
         getTheme: function () { return call('mp.ui.getTheme', {}); },
         shareMiniApp: function () { return call('mp.ui.shareMiniApp', {}); },
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
+        openTaskForm: function (p) { return call('mp.ui.openTaskForm', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
       },
       device: {
@@ -2396,6 +2453,11 @@ export function buildDesktopBridgeScript(
           query: function (p) { return call('mp.data.teamAgent.query', p || {}); },
           mutate: function (p) { return call('mp.data.teamAgent.mutate', p || {}); },
           manage: function (p) { return call('mp.data.teamAgent.manage', p || {}); }
+        },
+        teamIntake: {
+          query: function (p) { return call('mp.data.teamIntake.query', p || {}); },
+          mutate: function (p) { return call('mp.data.teamIntake.mutate', p || {}); },
+          manage: function (p) { return call('mp.data.teamIntake.manage', p || {}); }
         }
       },
       room: {
@@ -2492,7 +2554,15 @@ export function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayD
 }
 
 const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set(['event:read', 'event:write', 'event:manage'])
-const DESKTOP_TEAM_RANGE_SCOPES = new Set(['storage:team', 'team_agent:read', 'team_agent:write', 'team_agent:manage'])
+const DESKTOP_TEAM_RANGE_SCOPES = new Set([
+  'storage:team',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
+  'team_intake:read',
+  'team_intake:write',
+  'team_intake:manage',
+])
 
 function isDesktopAllOnlyGrantScope(scope: string): boolean {
   return (
@@ -2524,6 +2594,21 @@ function cloneWireGrant(g: DesktopMiniAppGrantInput): DesktopMiniAppGrantInput {
     ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
     ...(g.allowed_team_ids ? { allowed_team_ids: [...g.allowed_team_ids] } : {}),
   }
+}
+
+function teamIntakeGrantExceedsRead(
+  grant: DesktopMiniAppGrantInput,
+  readGrant: DesktopMiniAppGrantInput | undefined,
+): boolean {
+  if (grant.scope !== 'team_intake:write' && grant.scope !== 'team_intake:manage') return false
+  if (!readGrant) return true
+  if (readGrant.range === 'all') return false
+  if (readGrant.range !== 'selected_teams') return true
+  if (grant.range === 'all') return true
+  if (grant.range !== 'selected_teams') return true
+  const readSet = new Set(readGrant.allowed_team_ids ?? [])
+  const targetIds = grant.allowed_team_ids ?? []
+  return targetIds.length === 0 || targetIds.some((id) => !readSet.has(id))
 }
 
 function extractStrictPositiveTeamId(payload: Record<string, unknown> | undefined): number | undefined {
@@ -2958,6 +3043,15 @@ export class ArkmeDesktopMiniAppRuntime {
         range,
         ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
       })
+    }
+    // Fail-closed: team_intake:write / team_intake:manage require team_intake:read and must not exceed read's team set.
+    const restoredIntakeRead = restored.find((g) => g.scope === 'team_intake:read')
+    for (let i = restored.length - 1; i >= 0; i -= 1) {
+      const candidate = restored[i]!
+      if (teamIntakeGrantExceedsRead(candidate, restoredIntakeRead)) {
+        seen.delete(candidate.scope)
+        restored.splice(i, 1)
+      }
     }
     const allRequiredSatisfied = normalizedPermissions.every((p) => !p.required || seen.has(p.scope))
     const exactPackageMatch = saved.version === version && saved.webSha256 === webSha256.toLowerCase()
@@ -3736,7 +3830,8 @@ export class ArkmeDesktopMiniAppRuntime {
         ...(range === 'topics' && g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
       })
     }
-    return out
+    const authIntakeRead = out.find((g) => g.scope === 'team_intake:read')
+    return out.filter((g) => !teamIntakeGrantExceedsRead(g, authIntakeRead))
   }
 
   private syncSiblingSessionGrants(
@@ -3993,6 +4088,17 @@ export class ArkmeDesktopMiniAppRuntime {
         }
       }
 
+      const sanitizedIntakeRead = sanitized.find((g) => g.scope === 'team_intake:read')
+      if (
+        (sanitized.some((g) => g.scope === 'team_intake:write' || g.scope === 'team_intake:manage')) &&
+        !sanitizedIntakeRead
+      ) {
+        throw new Error('授予 team_intake:write 或 team_intake:manage 权限前必须同时授予 team_intake:read')
+      }
+      if (sanitized.some((g) => teamIntakeGrantExceedsRead(g, sanitizedIntakeRead))) {
+        throw new Error('team_intake_scope_exceeds_read: team_intake:write / team_intake:manage 授权团队范围不可超出 team_intake:read')
+      }
+
       if (MINIAPP_ID_RE.test(session.extensionId)) {
         await this.options.extensionPost(
           '/api/v1/miniapps/grants/upsert',
@@ -4116,7 +4222,7 @@ export class ArkmeDesktopMiniAppRuntime {
       bridgeVersion: '1.0.0',
       capabilities: [
         'mp.ui.confirm', 'mp.ui.actionSheet', 'mp.ui.pickDate', 'mp.ui.pickTime', 'mp.ui.pickOption', 'mp.ui.setBackButton', 'mp.ui.stopPullRefresh',
-        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.close',
+        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.openTaskForm', 'mp.ui.close',
         'mp.device.haptic', 'mp.device.getInfo', 'mp.device.getLayout', 'mp.audio.playSfx',
         'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
@@ -4137,6 +4243,7 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.event.model.list', 'mp.data.event.model.mutate',
         'mp.data.event.process.trigger', 'mp.data.event.process.recalibrate',
         'mp.data.teamAgent.query', 'mp.data.teamAgent.mutate', 'mp.data.teamAgent.manage',
+        'mp.data.teamIntake.query', 'mp.data.teamIntake.mutate', 'mp.data.teamIntake.manage',
       ].map((method) => ({ method, version: '1.0.0' })),
       extension_id: session.extensionId,
       app_version: session.version,
@@ -4221,6 +4328,40 @@ export class ArkmeDesktopMiniAppRuntime {
         return errReply('invalid_request', 'orientation 仅支持 portrait、landscape 或 auto')
       }
       return okReply({ orientation: rawOrient, applied: true })
+    }
+    if (method === 'mp.ui.openTaskForm') {
+      if (!session.grantsConfirmed && session.permissions.length > 0) {
+        return errReply('permission_denied', '请先完成小程序权限确认后再打开收集表单')
+      }
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', 'mp.ui.openTaskForm 参数必须为普通 JSON 对象')
+      }
+      const env: 'prod' | 'test' = this.options.environment === 'test' ? 'test' : 'prod'
+      const url = resolveMiniAppTaskFormUrl(params.code, env)
+      if (!url) {
+        return errReply('invalid_request', '表单 code 格式无效（仅允许 4..64 位字母、数字、下划线或连字符）')
+      }
+      const now = Date.now()
+      session.taskFormOpenTimestamps = session.taskFormOpenTimestamps.filter((ts) => now - ts < TASK_FORM_OPEN_RATE_WINDOW_MS)
+      if (session.taskFormOpenTimestamps.length >= TASK_FORM_OPEN_RATE_LIMIT_MAX) {
+        const oldest = session.taskFormOpenTimestamps[0] ?? now
+        const retryAfterMs = Math.max(1, TASK_FORM_OPEN_RATE_WINDOW_MS - (now - oldest))
+        return errReply('rate_limited', '打开收集表单过于频繁，请稍后再试', { retry_after_ms: retryAfterMs })
+      }
+      session.taskFormOpenTimestamps.push(now)
+      const code = params.code as string
+      if (typeof this.options.openExternalUrl === 'function') {
+        try {
+          await this.options.openExternalUrl(url)
+        } catch (error) {
+          return errReply('handler_error', error instanceof Error ? error.message : '打开收集表单失败')
+        }
+        return okReply({ opened: true, code, url })
+      }
+      return {
+        ...okReply({ opened: true, code, url }),
+        openUrl: url,
+      }
     }
     if (method.startsWith('mp.local.')) {
       const localRes = this.handleLocalStoreMethod(session, method, params)
@@ -4364,6 +4505,41 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
+    if (method.startsWith('mp.data.teamIntake.')) {
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', 'mp.data.teamIntake.* 参数必须为普通 JSON 对象')
+      }
+      const validationError = validateTeamAgentBridgeParams(method, params)
+      if (validationError) {
+        return errReply('invalid_request', validationError)
+      }
+      let readGrant: DesktopMiniAppGrantInput | undefined
+      if (method === 'mp.data.teamIntake.mutate' || method === 'mp.data.teamIntake.manage') {
+        readGrant = session.grantedPermissions.find((g) => g.scope === 'team_intake:read')
+        const validReadRange = readGrant !== undefined && (
+          readGrant.range === 'all' ||
+          (readGrant.range === 'selected_teams' && Array.isArray(readGrant.allowed_team_ids) && readGrant.allowed_team_ids.length > 0)
+        )
+        if (!validReadRange) {
+          return errReply('permission_denied', `${requiredScope} 需要同时授予有效的 team_intake:read 权限`)
+        }
+      }
+      const action = (params.action as string).trim()
+      const checkSelected = matchedGrant?.range === 'selected_teams' || readGrant?.range === 'selected_teams'
+      if (checkSelected) {
+        if (!(method === 'mp.data.teamIntake.query' && action === 'teams/list')) {
+          const teamId = extractStrictPositiveTeamId(
+            isPlainObject(params.payload) ? params.payload : undefined,
+          )
+          const allowedByPrimary = matchedGrant?.range !== 'selected_teams' || Boolean(teamId && matchedGrant.allowed_team_ids?.includes(teamId))
+          const allowedByRead = readGrant?.range !== 'selected_teams' || Boolean(teamId && readGrant.allowed_team_ids?.includes(teamId))
+          if (!teamId || !allowedByPrimary || !allowedByRead) {
+            return errReply('permission_denied', '当前团队未在已授权团队范围内')
+          }
+        }
+      }
+    }
+
     if (method.startsWith('mp.teamCollection.')) {
       if (!isPlainObject(envelope.params)) {
         return errReply('invalid_request', 'mp.teamCollection.* 参数必须为普通 JSON 对象')
@@ -4447,7 +4623,7 @@ export class ArkmeDesktopMiniAppRuntime {
     if (operationId) {
       const normalizedParams = method === 'mp.notification.schedule.upsert'
         ? this.withDefaultScheduleTimezone(params)
-        : method.startsWith('mp.data.teamAgent.')
+        : method.startsWith('mp.data.teamAgent.') || method.startsWith('mp.data.teamIntake.')
           ? {
               action: (params.action as string).trim(),
               ...(params.payload === undefined ? {} : { payload: params.payload }),
@@ -4475,7 +4651,7 @@ export class ArkmeDesktopMiniAppRuntime {
         input.signal,
       )
       if (invokeRes.ok) {
-        if (method === 'mp.data.teamAgent.query') {
+        if (method === 'mp.data.teamAgent.query' || method === 'mp.data.teamIntake.query') {
           const proxiedResult = await this.proxyTeamAgentResponseAvatars(session, invokeRes.result, input.signal)
           return okReply(proxiedResult)
         }
@@ -5048,7 +5224,7 @@ export class ArkmeDesktopMiniAppRuntime {
     isolatedPort: number,
     input: Omit<
       DesktopMiniAppSessionInternal,
-      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars'
+      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars' | 'taskFormOpenTimestamps'
     >,
   ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
@@ -5076,6 +5252,7 @@ export class ArkmeDesktopMiniAppRuntime {
       proxiedAvatarHandles: new Map(),
       failedAvatarAt: new Map(),
       inFlightAvatars: new Map(),
+      taskFormOpenTimestamps: [],
     }
     this.sessions.set(sessionId, session)
     this.latestSessionId = sessionId

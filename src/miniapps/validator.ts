@@ -58,6 +58,9 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'team_agent:read',
   'team_agent:write',
   'team_agent:manage',
+  'team_intake:read',
+  'team_intake:write',
+  'team_intake:manage',
   'recording:read',
   'call:read',
   'chat:read',
@@ -339,6 +342,7 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
     errors.push({ severity: 'error', code: 'manifest_permissions', path: 'manifest.json', message: 'permissions 必须为长度 ≤ 24 的数组' })
   } else {
     const seen = declaredScopes
+    const requiredByScope = new Map<string, boolean>()
     for (let i = 0; i < obj.permissions.length; i++) {
       const p = obj.permissions[i] as Record<string, unknown> | undefined
       if (!p || typeof p !== 'object') {
@@ -352,6 +356,9 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
         errors.push({ severity: 'error', code: 'manifest_permission_duplicate', path: `manifest.json#permissions[${i}]`, message: `重复声明权限: ${p.scope as string}` })
       } else {
         declaredScopes.add(p.scope as string)
+        if (typeof p.required === 'boolean') {
+          requiredByScope.set(p.scope as string, p.required)
+        }
       }
       if (typeof p.required !== 'boolean') {
         errors.push({ severity: 'error', code: 'manifest_permission_required', path: `manifest.json#permissions[${i}]`, message: 'required 必须为布尔值' })
@@ -371,6 +378,25 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
       if (typeof p.reason !== 'string' || p.reason.trim().length < 4 || p.reason.length > 80) {
         errors.push({ severity: 'error', code: 'manifest_permission_reason', path: `manifest.json#permissions[${i}]`, message: 'reason 必须为 4..80 字符用途说明' })
       }
+    }
+
+    if ((seen.has('team_intake:write') || seen.has('team_intake:manage')) && !seen.has('team_intake:read')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_team_intake_permission_missing',
+        path: 'manifest.json#permissions',
+        message: '声明 team_intake:write 或 team_intake:manage 权限时必须同时声明 team_intake:read',
+      })
+    } else if (
+      (requiredByScope.get('team_intake:write') === true || requiredByScope.get('team_intake:manage') === true) &&
+      requiredByScope.get('team_intake:read') !== true
+    ) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_team_intake_permission_missing',
+        path: 'manifest.json#permissions',
+        message: '当 team_intake:write 或 team_intake:manage 声明为必需（required: true）时，team_intake:read 也必须声明为必需（required: true）',
+      })
     }
 
     const hasRoomScope = [...seen].some((s) => ROOM_SCOPES.has(s))
@@ -1304,6 +1330,9 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})query\b|['"]mp\.data\.teamAgent\.query['"]`, 'g'), 'team_agent:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})mutate\b|['"]mp\.data\.teamAgent\.mutate['"]`, 'g'), 'team_agent:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})manage\b|['"]mp\.data\.teamAgent\.manage['"]`, 'g'), 'team_agent:manage'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})query\b|['"]mp\.data\.teamIntake\.query['"]`, 'g'), 'team_intake:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})mutate\b|['"]mp\.data\.teamIntake\.mutate['"]`, 'g'), 'team_intake:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})manage\b|['"]mp\.data\.teamIntake\.manage['"]`, 'g'), 'team_intake:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],

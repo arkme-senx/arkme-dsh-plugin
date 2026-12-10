@@ -287,6 +287,7 @@ export interface ArkmeMiniAppPlayerModalProps {
 }
 
 const PUBLISHED_MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
+const TRUSTED_TASK_FORM_URL_RE = /^https:\/\/(?:app\.jotmo\.cc|jotmo-app\.senguo\.me)\/f\/[A-Za-z0-9_-]{4,64}$/
 const COLLECTION_WAIT_TIMEOUT_MS = 20_000
 
 let desktopMiniAppVisitSeq = 0
@@ -324,6 +325,19 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosu
     title: '管理团队 AI 规范策略、邀请与费用校准（高敏）',
     highRisk: true,
     disclosure: '允许此小程序修改团队 AI 规范必选检查项、人工核准状态、费用单价配置或管理团队邀请链接。',
+  },
+  'team_intake:read': {
+    title: '读取团队需求与知识库',
+    disclosure: '读取已授权团队的需求池、项目列表、知识库、采集规范与检索自测结果，仅限已加入团队且按成员角色实时鉴权。',
+  },
+  'team_intake:write': {
+    title: '协作处理团队需求',
+    disclosure: '在已授权团队中确认、更新、流转和合并需求池条目，严格按成员身份实时鉴权。',
+  },
+  'team_intake:manage': {
+    title: '管理团队需求项目与知识库',
+    highRisk: true,
+    disclosure: '管理已授权团队的需求项目、知识库文档、常驻采集规范、Arko 收集表单绑定与连接器令牌（仅团队管理员可操作）。',
   },
   'notification:send': {
     title: '发送通知',
@@ -383,12 +397,43 @@ function isAllOnlyGrantScope(scope: string): boolean {
   )
 }
 
+function clampTeamIntakeDependentsToRead(
+  grants: Record<string, SelectedGrantEntry>,
+): Record<string, SelectedGrantEntry> {
+  const readEntry = grants['team_intake:read']
+  if (!readEntry || readEntry.range !== 'selected_teams') return grants
+  const readRefs = readEntry.allowedTeamRefs ?? []
+  const readSet = new Set(readRefs)
+  let changed = false
+  const next: Record<string, SelectedGrantEntry> = { ...grants }
+  for (const depScope of ['team_intake:write', 'team_intake:manage'] as const) {
+    const dep = next[depScope]
+    if (!dep) continue
+    if (dep.range === 'all') {
+      next[depScope] = { ...dep, range: 'selected_teams', allowedTeamRefs: [...readRefs] }
+      changed = true
+      continue
+    }
+    if (dep.range === 'selected_teams' && Array.isArray(dep.allowedTeamRefs)) {
+      const clamped = dep.allowedTeamRefs.filter((ref) => readSet.has(ref))
+      if (clamped.length !== dep.allowedTeamRefs.length) {
+        next[depScope] = { ...dep, allowedTeamRefs: clamped }
+        changed = true
+      }
+    }
+  }
+  return changed ? next : grants
+}
+
 export function isTeamRangeGrantScope(scope: string): boolean {
   return (
     scope === 'storage:team' ||
     scope === 'team_agent:read' ||
     scope === 'team_agent:write' ||
-    scope === 'team_agent:manage'
+    scope === 'team_agent:manage' ||
+    scope === 'team_intake:read' ||
+    scope === 'team_intake:write' ||
+    scope === 'team_intake:manage'
   )
 }
 
@@ -1127,6 +1172,39 @@ export function ArkmeMiniAppPlayerModal({
         const result = res.reply.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
         const ok = result?.ok !== false
         const err = result?.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : undefined
+        if (ok && typeof res.openUrl === 'string') {
+          if (!TRUSTED_TASK_FORM_URL_RE.test(res.openUrl)) {
+            const msg = '拒绝打开非受信任的收集表单链接'
+            pushDiag({ method, ok: false, code: 'invalid_request', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'invalid_request', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          }
+          const openedWin = typeof window !== 'undefined' && typeof window.open === 'function'
+            ? window.open(res.openUrl, '_blank', 'noopener,noreferrer')
+            : null
+          if (!openedWin) {
+            const msg = '浏览器拦截了弹窗，请允许弹窗或复制链接打开'
+            pushDiag({ method, ok: false, code: 'popup_blocked', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'popup_blocked', message: msg }, meta: { url: res.openUrl } },
+            }, callSessionId)
+            return
+          }
+        }
         pushDiag({
           method,
           ok,
@@ -1636,26 +1714,44 @@ export function ArkmeMiniAppPlayerModal({
       if (nextRange === 'selected_teams') {
         const existingRefs = current.allowedTeamRefs ?? []
         let inheritedRefs = existingRefs
+        const readEntry = (scope === 'team_intake:write' || scope === 'team_intake:manage') ? prev['team_intake:read'] : undefined
         if (inheritedRefs.length === 0) {
-          for (const otherPerm of activeSession.permissions) {
-            if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === scope) continue
-            const otherRefs = prev[otherPerm.scope]?.allowedTeamRefs
-            if (Array.isArray(otherRefs) && otherRefs.length > 0) {
-              inheritedRefs = [...otherRefs]
-              break
+          if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs) && readEntry.allowedTeamRefs.length > 0) {
+            inheritedRefs = [...readEntry.allowedTeamRefs]
+          } else {
+            for (const otherPerm of activeSession.permissions) {
+              if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === scope) continue
+              const otherRefs = prev[otherPerm.scope]?.allowedTeamRefs
+              if (Array.isArray(otherRefs) && otherRefs.length > 0) {
+                inheritedRefs = [...otherRefs]
+                break
+              }
             }
           }
         }
-        return {
+        if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs)) {
+          const readSet = new Set(readEntry.allowedTeamRefs)
+          inheritedRefs = inheritedRefs.filter((ref) => readSet.has(ref))
+        }
+        const next: Record<string, SelectedGrantEntry> = {
           ...prev,
           [scope]: { ...current, range: 'selected_teams', allowedTeamRefs: inheritedRefs },
         }
+        return clampTeamIntakeDependentsToRead(next)
       }
       const { allowedTeamRefs: _omit, ...rest } = current
-      return {
+      const next: Record<string, SelectedGrantEntry> = {
         ...prev,
         [scope]: { ...rest, range: 'all' },
       }
+      if (scope === 'team_intake:write' || scope === 'team_intake:manage') {
+        const readEntry = next['team_intake:read']
+        if (readEntry && readEntry.range === 'selected_teams') {
+          const { allowedTeamRefs: _omitRead, ...readRest } = readEntry
+          next['team_intake:read'] = { ...readRest, enabled: true, range: 'all' }
+        }
+      }
+      return clampTeamIntakeDependentsToRead(next)
     })
   }
 
@@ -1684,7 +1780,19 @@ export function ArkmeMiniAppPlayerModal({
           next[otherPerm.scope] = { ...other, allowedTeamRefs: [...nextRefs] }
         }
       }
-      return next
+      // Invariant: explicit check on team_intake:write / team_intake:manage unions into team_intake:read;
+      // afterwards clamp all team_intake dependents to stay a subset of team_intake:read (preventing peer propagation
+      // from storage:team / team_agent:* from expanding write/manage past a manually narrowed team_intake:read).
+      if (checked && (scope === 'team_intake:write' || scope === 'team_intake:manage')) {
+        const readEntry = next['team_intake:read']
+        if (readEntry && readEntry.range === 'selected_teams') {
+          const readRefs = readEntry.allowedTeamRefs ?? []
+          if (!readRefs.includes(teamRef)) {
+            next['team_intake:read'] = { ...readEntry, allowedTeamRefs: [...readRefs, teamRef] }
+          }
+        }
+      }
+      return clampTeamIntakeDependentsToRead(next)
     })
   }
 
@@ -1696,15 +1804,24 @@ export function ArkmeMiniAppPlayerModal({
       const targetRange = state?.range ?? (activeSession.permissions.find((p) => p.scope === scope)?.default_range === 'all' ? 'all' : 'selected_teams')
       if (targetRange === 'selected_teams') {
         let refs = state?.allowedTeamRefs ?? []
+        const readEntry = (scope === 'team_intake:write' || scope === 'team_intake:manage') ? selectedGrants['team_intake:read'] : undefined
         if (refs.length === 0) {
-          for (const otherPerm of activeSession.permissions) {
-            if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === scope) continue
-            const otherRefs = selectedGrants[otherPerm.scope]?.allowedTeamRefs
-            if (Array.isArray(otherRefs) && otherRefs.length > 0) {
-              refs = [...otherRefs]
-              break
+          if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs) && readEntry.allowedTeamRefs.length > 0) {
+            refs = [...readEntry.allowedTeamRefs]
+          } else {
+            for (const otherPerm of activeSession.permissions) {
+              if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === scope) continue
+              const otherRefs = selectedGrants[otherPerm.scope]?.allowedTeamRefs
+              if (Array.isArray(otherRefs) && otherRefs.length > 0) {
+                refs = [...otherRefs]
+                break
+              }
             }
           }
+        }
+        if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs)) {
+          const readSet = new Set(readEntry.allowedTeamRefs)
+          refs = refs.filter((ref) => readSet.has(ref))
         }
         if (refs.length === 0) {
           // Expand inline team picker in settings so the user can choose at least one team before persisting.
@@ -1884,6 +2001,28 @@ export function ArkmeMiniAppPlayerModal({
             range: isAllOnlyGrantScope(p.scope) || selectedRange === 'all' ? 'all' : 'created_by_app',
           }
         })
+      const submittedIntakeRead = grants.find((g) => g.scope === 'team_intake:read')
+      if (
+        grants.some((g) => g.scope === 'team_intake:write' || g.scope === 'team_intake:manage') &&
+        !submittedIntakeRead
+      ) {
+        setGrantError(tr('授予团队需求协作或管理权限前，必须同时授予「读取团队需求与知识库」权限'))
+        setGrantBusy(false)
+        return
+      }
+      if (submittedIntakeRead?.range === 'selected_teams') {
+        const readRefSet = new Set(submittedIntakeRead.allowedTeamRefs ?? [])
+        const exceedsRead = grants.some((g) => {
+          if (g.scope !== 'team_intake:write' && g.scope !== 'team_intake:manage') return false
+          if (g.range === 'all') return true
+          return (g.allowedTeamRefs ?? []).some((ref) => !readRefSet.has(ref))
+        })
+        if (exceedsRead) {
+          setGrantError(tr('team_intake_scope_exceeds_read：团队需求协作或管理授权团队不可超出「读取团队需求与知识库」已选团队'))
+          setGrantBusy(false)
+          return
+        }
+      }
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
         sessionId: callSessionId,
         grants,
@@ -2492,19 +2631,57 @@ export function ArkmeMiniAppPlayerModal({
                             setSelectedGrants((prev) => {
                               let nextEntry: SelectedGrantEntry = { ...state, enabled: checked }
                               if (checked && isTeamScope && nextEntry.range === 'selected_teams' && (nextEntry.allowedTeamRefs?.length ?? 0) === 0) {
-                                for (const otherPerm of activeSession.permissions) {
-                                  if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === perm.scope) continue
-                                  const otherRefs = prev[otherPerm.scope]?.allowedTeamRefs
-                                  if (Array.isArray(otherRefs) && otherRefs.length > 0) {
-                                    nextEntry = { ...nextEntry, allowedTeamRefs: [...otherRefs] }
-                                    break
+                                const readEntry = (perm.scope === 'team_intake:write' || perm.scope === 'team_intake:manage')
+                                  ? prev['team_intake:read']
+                                  : undefined
+                                if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs) && readEntry.allowedTeamRefs.length > 0) {
+                                  nextEntry = { ...nextEntry, allowedTeamRefs: [...readEntry.allowedTeamRefs] }
+                                } else {
+                                  for (const otherPerm of activeSession.permissions) {
+                                    if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === perm.scope) continue
+                                    const otherRefs = prev[otherPerm.scope]?.allowedTeamRefs
+                                    if (Array.isArray(otherRefs) && otherRefs.length > 0) {
+                                      nextEntry = { ...nextEntry, allowedTeamRefs: [...otherRefs] }
+                                      break
+                                    }
                                   }
                                 }
                               }
-                              return {
+                              const next: Record<string, SelectedGrantEntry> = {
                                 ...prev,
                                 [perm.scope]: nextEntry,
                               }
+                              if (checked && (perm.scope === 'team_intake:write' || perm.scope === 'team_intake:manage')) {
+                                const readPerm = activeSession.permissions.find((p) => p.scope === 'team_intake:read')
+                                if (readPerm) {
+                                  const readPrev = next['team_intake:read']
+                                  if (!readPrev || !readPrev.enabled) {
+                                    const readRange: SelectedGrantRange = readPrev?.range ?? (readPerm.default_range === 'all' ? 'all' : 'selected_teams')
+                                    next['team_intake:read'] = {
+                                      enabled: true,
+                                      range: readRange,
+                                      ...(readRange === 'selected_teams'
+                                        ? {
+                                            allowedTeamRefs:
+                                              (readPrev?.allowedTeamRefs?.length ?? 0) > 0
+                                                ? [...(readPrev?.allowedTeamRefs ?? [])]
+                                                : [...(nextEntry.allowedTeamRefs ?? [])],
+                                          }
+                                        : {}),
+                                    }
+                                  }
+                                }
+                              }
+                              if (!checked && perm.scope === 'team_intake:read') {
+                                for (const depScope of ['team_intake:write', 'team_intake:manage'] as const) {
+                                  const depPerm = activeSession.permissions.find((p) => p.scope === depScope)
+                                  const depState = next[depScope]
+                                  if (depPerm && !depPerm.required && depState?.enabled) {
+                                    next[depScope] = { ...depState, enabled: false }
+                                  }
+                                }
+                              }
+                              return clampTeamIntakeDependentsToRead(next)
                             })
                           }}
                         />

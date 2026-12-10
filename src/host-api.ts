@@ -82,12 +82,25 @@ import type {
   DesktopMiniAppSessionSummary,
 } from './miniapps/desktop-runtime.js'
 
+function isSensitiveTeamIdLaunchParamKey(key: string): boolean {
+  return key.trim().toLowerCase() === 'team_id'
+}
+
 function sanitizeMiniAppSessionForRenderer(
   summary: DesktopMiniAppSessionSummary,
   allowedTeamRefsByScope?: ReadonlyMap<string, readonly string[]>,
 ): DesktopMiniAppSessionSummary {
+  let sanitizedLaunchParams: Record<string, string> | undefined
+  if (summary.launchParams) {
+    const entries = Object.entries(summary.launchParams).filter(([key]) => !isSensitiveTeamIdLaunchParamKey(key))
+    if (entries.length > 0) {
+      sanitizedLaunchParams = Object.fromEntries(entries)
+    }
+  }
+  const { launchParams: _rawLaunchParams, ...restSummary } = summary
   return {
-    ...summary,
+    ...restSummary,
+    ...(sanitizedLaunchParams === undefined ? {} : { launchParams: sanitizedLaunchParams }),
     grantedPermissions: summary.grantedPermissions.map((grant) => {
       const sanitized: DesktopMiniAppGrantInput = {
         scope: grant.scope,
@@ -2671,7 +2684,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         || params.imageFileRefs.some(ref => typeof ref !== 'string'))) {
         throw new ArkmePluginError('arko-image-invalid', '图片附件参数无效', false)
       }
+      if (params.inputFileRef !== undefined && typeof params.inputFileRef !== 'string') {
+        throw new ArkmePluginError('arko-file-invalid', '文件附件参数无效', false)
+      }
       const imageFileRefs = stringListParam(params, 'imageFileRefs')
+      const inputFileRef = stringParam(params, 'inputFileRef').trim()
       const expectedUserId = optionalPositiveIntegerParam(params, 'expectedUserId')
       const sessionId = optionalPositiveIntegerParam(params, 'sessionId')
       const clientTurnUid = stringParam(params, 'clientTurnUid')
@@ -2684,6 +2701,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       return await service.arkoAsk(stringParam(params, 'text'), {
         waitMillis: arkoWaitMillisParam(params),
         ...(imageFileRefs.length === 0 ? {} : { imageFileRefs }),
+        ...(inputFileRef === '' ? {} : { inputFileRef }),
         ...(expectedUserId === undefined ? {} : { expectedUserId }),
         ...(sessionId === undefined ? {} : { sessionId }),
         ...(clientTurnUid === '' ? {} : { clientTurnUid }),
@@ -4428,9 +4446,37 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const extensionId = stringParam(params, 'extensionId').trim()
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
-      const launchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
+      const launchTeamRef = stringParam(params, 'launchTeamRef').trim()
+      const rawLaunchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
         ? params.launchParams as Record<string, unknown>
         : undefined
+      let launchParams: Record<string, unknown> | undefined
+      if (rawLaunchParams !== undefined) {
+        const filtered: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(rawLaunchParams)) {
+          if (isSensitiveTeamIdLaunchParamKey(key)) continue
+          filtered[key] = value
+        }
+        if (Object.keys(filtered).length > 0) launchParams = filtered
+      }
+      if (launchTeamRef !== '') {
+        if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
+          console.warn('[arkme-host-api] miniapps.desktop.open: resolveMiniAppTeamGrantRefs unavailable; omitting team_id for launchTeamRef')
+        } else {
+          try {
+            const resolvedTeam = await service.resolveMiniAppTeamGrantRefs([launchTeamRef], requestSignal)
+            const resolvedTeamId = resolvedTeam.teamIds[0]
+            if (typeof resolvedTeamId === 'number' && Number.isSafeInteger(resolvedTeamId) && resolvedTeamId > 0) {
+              launchParams = { ...(launchParams ?? {}), team_id: String(resolvedTeamId) }
+            }
+          } catch (err) {
+            console.warn(
+              '[arkme-host-api] miniapps.desktop.open: failed to resolve launchTeamRef; omitting team_id:',
+              err instanceof Error ? err.message : String(err),
+            )
+          }
+        }
+      }
       if (extensionId === '') {
         throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID', false, 400)
       }

@@ -688,7 +688,10 @@ export class ArkmeStateStore {
 
   async arkoFileRefs(userId: number): Promise<string[]> {
     return this.read(state => Object.values(this.arkoTurns(state, userId))
-      .flatMap(value => value.turn.images?.map(file => file.fileRef) ?? []))
+      .flatMap(value => [
+        ...(value.turn.images?.map(file => file.fileRef) ?? []),
+        ...(value.turn.inputFile ? [value.turn.inputFile.fileRef] : []),
+      ]))
   }
 
   async teamMemberAddition(scope: string, teamId: string, change?: {put: import('./team-member-add-contract.js').TeamMemberAdditionAttempt} | {ack: string}) {

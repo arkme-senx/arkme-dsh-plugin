@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { isAllowedArkoInputFileMime, isValidArkoPendingTurn, sameArkoTurnIntent } from '../src/arko-turn-contract.js'
 import { sanitizeDesktopCompanionScreenContext } from '../src/services/arko-service.js'
 import {
   buildDesktopCompanionScreenContext,
@@ -6,6 +7,7 @@ import {
   extractChatTargetsFromSourcePage,
   generateScreenshotUuid,
   parseDesktopScreenshotAction,
+  parseDesktopScreenshotActionFromRaw,
   waitForFileSendDelivery,
 } from '../src/client/ArkmeFloatingArkoCompanion.js'
 
@@ -67,33 +69,54 @@ describe('desktop & miniapp floating Arko companion', () => {
     expect(webCtx.route).toBe('/desktop/source')
   })
 
-  it('parses client.screen.screenshot_share.v1 action and builds Camellia-exact client_result', () => {
+  it('parses real backend snake_case kind=client.screen.screenshot_share.v1 action and builds Camellia-exact client_result', () => {
     const action = parseDesktopScreenshotAction({
       sessionId: 101,
       assistantMsgId: 202,
       runUid: 'run-abc',
       run: {
         runUid: 'run-abc',
-        status: 'waiting_client_action',
+        status: 'waiting_tool',
         clientAction: {
-          actionUid: 'act-1',
-          toolCallId: 'tc-1',
-          toolName: 'propose_screen_screenshot_share',
-          clientActionKind: 'client.screen.screenshot_share.v1',
+          kind: 'client.screen.screenshot_share.v1',
+          action_uid: 'act-1',
+          tool_call_id: 'tc-1',
+          tool_name: 'propose_screen_screenshot_share',
+          expires_at: 1733840000000,
           policy: {
             schema: 'arkme.screen_screenshot_share.v1',
             delivery_mode: 'chat',
             chat_session_uid: 'chat-a',
             target_name: '项目群',
-            target_type: 'group',
+            target_type: 'group_chat',
           },
         },
       } as never,
     })
 
     expect(action).toBeDefined()
+    expect(action?.actionUid).toBe('act-1')
+    expect(action?.toolCallId).toBe('tc-1')
     expect(action?.policy.delivery_mode).toBe('chat')
     expect(action?.policy.chat_session_uid).toBe('chat-a')
+
+    // Also verify parseDesktopScreenshotActionFromRaw (used by arko.run.status poller)
+    const fromRaw = parseDesktopScreenshotActionFromRaw(
+      {
+        kind: 'client.screen.screenshot_share.v1',
+        action_uid: 'act-save',
+        tool_call_id: 'tc-save',
+        tool_name: 'propose_screen_screenshot_share',
+        policy: {
+          schema: 'arkme.screen_screenshot_share.v1',
+          delivery_mode: 'system_share',
+          preferred_channel: 'photos',
+        },
+      },
+      { sessionId: 101, assistantMsgId: 203, runUid: 'run-save' },
+    )
+    expect(fromRaw?.policy.delivery_mode).toBe('system_share')
+    expect(fromRaw?.policy.preferred_channel).toBe('photos')
 
     // Copy to clipboard when policy originally requested chat -> user_switched_channel=true
     const copyResult = buildDesktopScreenshotClientResult(action!.policy, {
@@ -107,7 +130,7 @@ describe('desktop & miniapp floating Arko companion', () => {
       user_switched_channel: true,
     })
 
-    // Sending to a different chat -> user_retargeted=true
+    // Sending to a different chat -> user_retargeted=true & target_type normalized to Camellia enum group_chat/private_chat
     const sentResult = buildDesktopScreenshotClientResult(action!.policy, {
       status: 'sent',
       chatSessionUid: 'chat-b',
@@ -122,13 +145,25 @@ describe('desktop & miniapp floating Arko companion', () => {
       delivery_mode: 'chat',
       chat_session_uid: 'chat-b',
       target_name: '研发群',
-      target_type: 'group',
+      target_type: 'group_chat',
       record_uid: 'rec-1',
       page_title: '今日天气',
       has_caption: false,
       user_retargeted: true,
       user_switched_channel: false,
     })
+
+    const privateSent = buildDesktopScreenshotClientResult(action!.policy, {
+      status: 'sent',
+      chatSessionUid: 'chat-a',
+      targetName: '王五',
+      targetType: 'private',
+      recordUid: 'rec-2',
+      hasCaption: true,
+      pageTitle: 'AI 作战看板',
+    })
+    expect(privateSent.target_type).toBe('private_chat')
+    expect(privateSent.user_retargeted).toBe(false)
   })
 
   it('safely falls back when string policy is JSON null, array, number, or malformed', () => {
@@ -206,5 +241,50 @@ describe('desktop & miniapp floating Arko companion', () => {
       },
     })
     expect(uncertain).toEqual({ ok: false, state: 'uncertain', error: 'offline' })
+  })
+
+  it('validates inputFile pending turns (allowed MIME, mutual exclusion with images, empty text, and intent identity)', () => {
+    const validFile = {
+      fileRef: 'arkme-file-v1.11111111-1111-4111-8111-111111111111',
+      fileName: 'report.pdf',
+      mimeType: 'application/pdf',
+      size: 2048,
+      fileKind: 4 as const,
+      sha256: 'a'.repeat(64),
+      createdAtMillis: 1700000000000,
+    }
+    const baseTurn = {
+      userId: 11,
+      sessionId: 101,
+      clientTurnUid: '22222222-2222-4222-8222-222222222222',
+      text: '',
+      inputFile: validFile,
+      createdAtMillis: 1700000000000,
+      localUserMessageId: 'u-1',
+      localAssistantMessageId: 'a-1',
+    }
+    expect(isAllowedArkoInputFileMime('application/pdf')).toBe(true)
+    expect(isAllowedArkoInputFileMime('application/x-msdownload')).toBe(false)
+    expect(isValidArkoPendingTurn(baseTurn, 11)).toBe(true)
+
+    // Reject disallowed executable MIME
+    expect(isValidArkoPendingTurn({ ...baseTurn, inputFile: { ...validFile, mimeType: 'application/x-sh' } }, 11)).toBe(false)
+    // Reject simultaneous images + inputFile
+    expect(isValidArkoPendingTurn({
+      ...baseTurn,
+      images: [{
+        ...validFile,
+        fileRef: 'arkme-file-v1.33333333-3333-4333-8333-333333333333',
+        fileName: 'shot.png',
+        mimeType: 'image/png',
+        fileKind: 1 as const,
+      }],
+    }, 11)).toBe(false)
+    // sameArkoTurnIntent differentiates inputFileRef
+    expect(sameArkoTurnIntent(baseTurn, { ...baseTurn })).toBe(true)
+    expect(sameArkoTurnIntent(baseTurn, {
+      ...baseTurn,
+      inputFile: { ...validFile, fileRef: 'arkme-file-v1.44444444-4444-4444-8444-444444444444' },
+    })).toBe(false)
   })
 })

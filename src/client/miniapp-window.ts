@@ -240,6 +240,7 @@ export type OpenMiniAppExperienceResult =
 export async function openMiniAppInWindowOrFallback(input: {
   extensionId: string
   launchSource?: string
+  launchTeamRef?: string
   launchParams?: Record<string, unknown>
   accountKey?: string
   shareUrl?: string
@@ -248,6 +249,7 @@ export async function openMiniAppInWindowOrFallback(input: {
   const openParams = {
     extensionId: input.extensionId,
     ...(input.launchSource === undefined ? {} : { launchSource: input.launchSource }),
+    ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
   }
   const invokeOpen = () => (

@@ -77,6 +77,9 @@ export type MiniAppPermissionScope =
   | 'team_agent:read'
   | 'team_agent:write'
   | 'team_agent:manage'
+  | 'team_intake:read'
+  | 'team_intake:write'
+  | 'team_intake:manage'
   | 'recording:read'
   | 'call:read'
   | 'chat:read'
@@ -164,6 +167,9 @@ const TEAM_SCOPES = new Set<MiniAppPermissionScope>([
   'team_agent:read',
   'team_agent:write',
   'team_agent:manage',
+  'team_intake:read',
+  'team_intake:write',
+  'team_intake:manage',
 ])
 
 const TEAM_RANGES = new Set<MiniAppPermissionRange>([
@@ -447,6 +453,7 @@ export type MiniAppBridgeErrorCode =
   | 'team_access_denied'
   | 'miniapp_team_write_forbidden'
   | 'miniapp_team_delete_forbidden'
+  | 'popup_blocked'
   | 'not_authority'
   | 'not_seated'
 

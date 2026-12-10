@@ -186,11 +186,12 @@ export function ArkmeMiniAppPlayerHost() {
     setLoading(true)
     setOpenError(undefined)
 
-    const { revision, extensionId, launchParams, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel } = launchRequest
+    const { revision, extensionId, launchParams, launchTeamRef, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel } = launchRequest
     const resolvedLaunchAccountKey = accountKey ?? authScope
     void openMiniAppInWindowOrFallback({
       extensionId,
       ...(launchSource === undefined ? {} : { launchSource }),
+      ...(launchTeamRef === undefined ? {} : { launchTeamRef }),
       ...(launchParams === undefined ? {} : { launchParams }),
       ...(resolvedLaunchAccountKey === undefined ? {} : { accountKey: resolvedLaunchAccountKey }),
       ...(shareUrl === undefined ? {} : { shareUrl }),
