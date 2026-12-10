@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.116",
+  "version": "3.0.117",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.116 更新",
-      "summary": "feat(miniapps): 桌面端独立小程序窗口 36px 单层融合顶栏与全功能溢出菜单",
-      "publishedAt": "2026-12-10T19:06:26.312Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.116"
+      "title": "Arkme 插件 3.0.117 更新",
+      "summary": "feat(arko): release desktop & web-DOM long-page screenshots",
+      "publishedAt": "2026-12-10T19:58:48.260Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.117"
     },
     "localHistory": {
       "version": 1
