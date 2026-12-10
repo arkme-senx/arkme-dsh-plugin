@@ -81,6 +81,7 @@ import { ArkmeRecordingSpeakerEditor, type RecordingSpeakerPopoverAnchor, type R
 import { recordingDayIsEmpty } from './recordings/recording-day-empty.js'
 import { RecordingTranscriptTimeline } from './recordings/RecordingTranscriptTimeline.js'
 import {
+  OriginKindIcon,
   RecordingOriginTransitionDivider,
   SingleOriginHeaderPill,
   TranscriptOriginBadge,
@@ -89,7 +90,13 @@ import {
   type TranscriptOriginPopoverTarget,
 } from './recordings/RecordingOriginBadge.js'
 import { RecordingOriginBar } from './recordings/RecordingOriginBar.js'
-import { isOriginTransitionBoundary, type RecordingOriginVisual } from './recordings/recording-origin-presentation.js'
+import {
+  isOriginTransitionBoundary,
+  readOriginIndicatorsPreference,
+  shouldShowInlineOriginBadges,
+  writeOriginIndicatorsPreference,
+  type RecordingOriginVisual,
+} from './recordings/recording-origin-presentation.js'
 import { useRecordingOriginFilter } from './recordings/useRecordingOriginFilter.js'
 import { RecordingDayArrangements } from './recordings/RecordingDayArrangements.js'
 import { recordingEmptyIllustration } from './recordings/recording-empty-illustration.js'
@@ -1191,6 +1198,26 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     ...(serverFilteredPage ? { serverFilteredPage } : {}),
     retryOriginFilter,
   }
+  const [showOriginIndicators, setShowOriginIndicators] = useState<boolean>(() => readOriginIndicatorsPreference())
+  const setOriginIndicatorsVisible = useCallback((visible: boolean) => {
+    setShowOriginIndicators(visible)
+    writeOriginIndicatorsPreference(visible)
+    if (!visible) {
+      handleHoverOriginSlot(null)
+      setOriginPopover(undefined)
+      if (activeOriginKeys !== null) handleResetOrigins()
+    }
+  }, [activeOriginKeys, handleHoverOriginSlot, handleResetOrigins])
+  useEffect(() => {
+    if (!showOriginIndicators && activeOriginKeys !== null) {
+      handleResetOrigins()
+    }
+  }, [showOriginIndicators, activeOriginKeys, handleResetOrigins])
+  const showInlineOriginMarkers = shouldShowInlineOriginBadges({
+    indicatorsVisible: showOriginIndicators,
+    totalOriginCount: originVisuals.list.length,
+    selectedOriginKeys: activeOriginKeys,
+  })
   useLayoutEffect(() => {
     if (!serverFilteredPage) return
     const pendingRemoval = pendingSpeakerRemovalRef.current
@@ -2482,7 +2509,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   }
 
   const renderOriginBadge = (item: ArkmeRecordingWorkbenchItem, visual: RecordingOriginVisual | undefined) => (
-    originDisplayMode === 'multi' && visual ? <TranscriptOriginBadge
+    showInlineOriginMarkers && visual ? <TranscriptOriginBadge
       itemId={item.itemId}
       visual={visual}
       {...(item.originFileName ? { fileName: item.originFileName } : {})}
@@ -2514,7 +2541,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
         const selected = selectedTimelineMillis !== undefined && selectedTimelineMillis >= item.startAtMillis && selectedTimelineMillis < item.endAtMillis
         const focused = item.itemId === seeked.focusItemId
         const visual = item.originKey ? originVisuals.byKey.get(item.originKey) : undefined
-        const showDivider = originDisplayMode === 'multi' && visual !== undefined && isOriginTransitionBoundary(items, index)
+        const showDivider = showInlineOriginMarkers && visual !== undefined && isOriginTransitionBoundary(items, index)
         return <Fragment key={item.itemId}>
           {showDivider && <RecordingOriginTransitionDivider label={visual.pillLabel} />}
           <ArkmeRecordingTranscriptRow
@@ -2625,7 +2652,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       <ul style={styles.transcriptList}>{section.items.map((item, index) => {
         const selected = selectedTimelineMillis !== undefined && selectedTimelineMillis >= item.startAtMillis && selectedTimelineMillis < item.endAtMillis
         const visual = item.originKey ? originVisuals.byKey.get(item.originKey) : undefined
-        const showDivider = originDisplayMode === 'multi' && visual !== undefined && isOriginTransitionBoundary(section.items, index)
+        const showDivider = showInlineOriginMarkers && visual !== undefined && isOriginTransitionBoundary(section.items, index)
         return <Fragment key={item.itemId}>
           {showDivider && <RecordingOriginTransitionDivider label={visual.pillLabel} />}
           <ArkmeRecordingTranscriptRow
@@ -2896,7 +2923,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
           {new Intl.DateTimeFormat(arkmeIntlLocale(), { year: 'numeric', month: 'long', day: 'numeric' }).format(selectedDate)} · {new Intl.DateTimeFormat(arkmeIntlLocale(), { weekday: 'long' }).format(selectedDate)}
           <ArkmeCalendarLunarDate date={selectedDayKey} />
         </time>
-        {!tour.sample && !dayLoading && originDisplayMode === 'single' && dayOrigins?.[0] && (
+        {!tour.sample && !dayLoading && showOriginIndicators && originDisplayMode === 'single' && dayOrigins?.[0] && (
           <SingleOriginHeaderPill
             origin={dayOrigins[0]}
             {...(workbenchEnabled ? { onOpenFiles: () => { setActiveTab('files') } } : {})}
@@ -2906,16 +2933,45 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       {cleanEmptyDay ? <div role="status" aria-label={tr('当天暂无录音')} style={{ display: 'grid', placeContent: 'center', justifyItems: 'center', gap: 10, minHeight: 160, color: colors.tertiary, fontSize: 13 }}>
         <span>{tr('当天暂无录音')}</span>
       </div> : <>
-      {!selectionMode && <div style={styles.dayTimeline} data-recording-day-overview>{workbenchEnabled && <RecordingTranscriptTimeline key={dayScope} transcriptRoot={transcriptRootRef} readingItems={visibleTranscriptItems} followTranscript={active && activeTab === 'transcript' && !tour.sample && !dayLoading} onNavigateAtMillis={navigateTranscript} arrangementEntry={!tour.sample && <RecordingDayArrangements dateStamp={selectedDate.getTime()} timeZone={timeZone} accountScope={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : ''} active={active && ui.mode === 'recordings' && !dayLoading} refreshRevision={`${recordingRefreshRevision}:${fileRefreshRevision}`} />} items={overview.value?.items ?? (activeOriginKeys === null ? transcriptItems : rawTranscriptItems)} coverage={coverage} visibleOriginKeys={activeOriginKeys} originSlotByKey={originSlotByKey} originVisualByKey={originVisuals.byKey} dailyMetrics={displayedMetrics} metricsLoading={!parts?.metrics && !day?.metrics && dayLoading} textCountLoading={dayLoading || (!!day?.transcript.nextCursor && !overview.value)} coverageState={dayCoverage?.state ?? 'partial'} dayStartMillis={dayWindow?.dateStamp ?? selectedDate.getTime()} {...(dayWindow ? { dayEndMillis: dayWindow.endStamp } : {})} loading={dayLoading || (overview.loading && !overview.value)} emptyState={emptyDay} onEditSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, false) }} onReviewSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, true) }} onImportAudio={() => { tour.finish(false); onOpenRecordingImport(selectedDate.getTime()) }} {...(selectedTimelineMillis === undefined ? {} : { playheadMillis: selectedTimelineMillis })} isPlaying={playback.isPlaying} hasActivePlayback={!!playback.activeItemRef} playbackLoading={playback.isLoading} onSelectAtMillis={value => { tour.finish(false); void navigateTranscript(value, true) }} onTogglePlayback={() => { tour.finish(false); if (playback.activeItemRef || playback.isLoading) void playback.toggle(); else { const targetMillis = selectedTimelineMillis ?? visibleTranscriptItems[0]?.startAtMillis; if (targetMillis !== undefined) void selectTranscriptTime(targetMillis, true) } }} />}{workbenchEnabled && playback.isLoading && <div role="status" style={{ color: colors.secondary, fontSize: 12 }}>{tr("录音加载中…")}</div>}{workbenchEnabled && playback.error !== '' && <div style={styles.error} role="alert">{playback.error}</div>}
+      {!selectionMode && <div style={styles.dayTimeline} data-recording-day-overview>{workbenchEnabled && <RecordingTranscriptTimeline key={dayScope} transcriptRoot={transcriptRootRef} readingItems={visibleTranscriptItems} followTranscript={active && activeTab === 'transcript' && !tour.sample && !dayLoading} onNavigateAtMillis={navigateTranscript} arrangementEntry={!tour.sample && <RecordingDayArrangements dateStamp={selectedDate.getTime()} timeZone={timeZone} accountScope={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : ''} active={active && ui.mode === 'recordings' && !dayLoading} refreshRevision={`${recordingRefreshRevision}:${fileRefreshRevision}`} />} items={overview.value?.items ?? (activeOriginKeys === null ? transcriptItems : rawTranscriptItems)} coverage={coverage} visibleOriginKeys={showOriginIndicators ? activeOriginKeys : null} {...(showOriginIndicators ? { originSlotByKey, originVisualByKey: originVisuals.byKey } : {})} dailyMetrics={displayedMetrics} metricsLoading={!parts?.metrics && !day?.metrics && dayLoading} textCountLoading={dayLoading || (!!day?.transcript.nextCursor && !overview.value)} coverageState={dayCoverage?.state ?? 'partial'} dayStartMillis={dayWindow?.dateStamp ?? selectedDate.getTime()} {...(dayWindow ? { dayEndMillis: dayWindow.endStamp } : {})} loading={dayLoading || (overview.loading && !overview.value)} emptyState={emptyDay} onEditSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, false) }} onReviewSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, true) }} onImportAudio={() => { tour.finish(false); onOpenRecordingImport(selectedDate.getTime()) }} {...(selectedTimelineMillis === undefined ? {} : { playheadMillis: selectedTimelineMillis })} isPlaying={playback.isPlaying} hasActivePlayback={!!playback.activeItemRef} playbackLoading={playback.isLoading} onSelectAtMillis={value => { tour.finish(false); void navigateTranscript(value, true) }} onTogglePlayback={() => { tour.finish(false); if (playback.activeItemRef || playback.isLoading) void playback.toggle(); else { const targetMillis = selectedTimelineMillis ?? visibleTranscriptItems[0]?.startAtMillis; if (targetMillis !== undefined) void selectTranscriptTime(targetMillis, true) } }} />}{workbenchEnabled && playback.isLoading && <div role="status" style={{ color: colors.secondary, fontSize: 12 }}>{tr("录音加载中…")}</div>}{workbenchEnabled && playback.error !== '' && <div style={styles.error} role="alert">{playback.error}</div>}
       <div style={styles.overviewNotices} data-recording-overview-notices>
       {!tour.sample && overview.loading && !dayLoading && <div role="status" style={styles.overviewStatus}><CircleNotch size={12} className="arkme-icon-spin" aria-hidden />{tr('正在读取全天时间轴与说话人…')}</div>}
       {!tour.sample && overview.error && <div role="alert" style={styles.error}>{tr('全天概览读取失败：{v0}', { v0: overview.error })} <button type="button" onClick={() => setDayRetryRevision(value => value + 1)}>{tr('重新读取全天概览')}</button></div>}
       {overviewSpeakerLoading && <div role="status" style={styles.overviewStatus}>{tr('正在读取说话人片段…')}</div>}
       </div></div>}
       {tour.sample ? <RecordingTourSample tab={sampleTab} onTab={setSampleTab} /> : (() => {
-        const showOriginBar = originDisplayMode === 'multi' && (activeTab === 'transcript' || activeTab === 'files')
+        const showOriginBar = showOriginIndicators && originDisplayMode === 'multi' && (activeTab === 'transcript' || activeTab === 'files')
         const analysisGridRows = `${showOriginBar ? '32px auto ' : '32px '}minmax(0,1fr)${activeTab === 'transcript' && selectionMode ? ' minmax(72px, auto)' : ''}`
-        return <div style={{ position: 'relative', display: 'flex', minHeight: 0, minWidth: 0 }}><div style={{ ...styles.analysis, flex: 1, minWidth: 0, gridTemplateRows: analysisGridRows }}><nav style={styles.tabs} aria-label={tr("录音内容")}><span style={{ ...styles.tabList, flex: 1, minWidth: 0, overflowX: 'auto' }}>{([['transcript', '转写'], ['summary', '总结'], ['timeline', '时间轴'], ['files', '音频文件']] as const).filter(([id]) => id !== 'files' || workbenchEnabled).map(([id, label]) => <span key={id} style={{ ...styles.tabSlot, width: id === 'files' ? 'auto' : 100, minWidth: 80 }}><button data-arkme-feedback="neutral" type="button" style={{ ...styles.tab, ...(activeTab === id ? styles.tabActive : {}) }} aria-current={activeTab === id ? 'page' : undefined} onClick={() => { setActiveTab(id); setSelectionMode(false); setEditingSpeaker(undefined); setExportNotice('') }}>{id === 'files' ? <FileAudio size={14} aria-hidden /> : <RecordingDesktopIcon name={id} size={14} />}{label}{id === 'files' && audioFileCount?.dateStamp === selectedDate.getTime() && (audioFileCount.count > 0 || audioFileCount.complete) && <span aria-label={tr(audioFileCount.complete ? '共 {v0} 个文件' : '已找到 {v0} 个文件', { v0: String(audioFileCount.count) })} title={tr(audioFileCount.complete ? '共 {v0} 个文件' : '已找到 {v0} 个文件', { v0: String(audioFileCount.count) })} style={{ marginLeft: 2, fontSize: 11, fontWeight: 400, color: colors.tertiary, fontVariantNumeric: 'tabular-nums' }}>{audioFileCount.count}{!audioFileCount.complete && '+'}</span>}{id === 'files' && audioFileCount?.loading && <CircleNotch size={12} className="arkme-icon-spin" aria-label={tr('正在查找音频文件…')} />}{activeTab === id && <span style={styles.tabIndicator} />}</button></span>)}</span>{workbenchEnabled && <RecordingProcessingVersion />}</nav>{showOriginBar && <RecordingOriginBar
+        return <div style={{ position: 'relative', display: 'flex', minHeight: 0, minWidth: 0 }}><div style={{ ...styles.analysis, flex: 1, minWidth: 0, gridTemplateRows: analysisGridRows }}><nav style={styles.tabs} aria-label={tr("录音内容")}><span style={{ ...styles.tabList, flex: 1, minWidth: 0, overflowX: 'auto' }}>{([['transcript', '转写'], ['summary', '总结'], ['timeline', '时间轴'], ['files', '音频文件']] as const).filter(([id]) => id !== 'files' || workbenchEnabled).map(([id, label]) => <span key={id} style={{ ...styles.tabSlot, width: id === 'files' ? 'auto' : 100, minWidth: 80 }}><button data-arkme-feedback="neutral" type="button" style={{ ...styles.tab, ...(activeTab === id ? styles.tabActive : {}) }} aria-current={activeTab === id ? 'page' : undefined} onClick={() => { setActiveTab(id); setSelectionMode(false); setEditingSpeaker(undefined); setExportNotice('') }}>{id === 'files' ? <FileAudio size={14} aria-hidden /> : <RecordingDesktopIcon name={id} size={14} />}{label}{id === 'files' && audioFileCount?.dateStamp === selectedDate.getTime() && (audioFileCount.count > 0 || audioFileCount.complete) && <span aria-label={tr(audioFileCount.complete ? '共 {v0} 个文件' : '已找到 {v0} 个文件', { v0: String(audioFileCount.count) })} title={tr(audioFileCount.complete ? '共 {v0} 个文件' : '已找到 {v0} 个文件', { v0: String(audioFileCount.count) })} style={{ marginLeft: 2, fontSize: 11, fontWeight: 400, color: colors.tertiary, fontVariantNumeric: 'tabular-nums' }}>{audioFileCount.count}{!audioFileCount.complete && '+'}</span>}{id === 'files' && audioFileCount?.loading && <CircleNotch size={12} className="arkme-icon-spin" aria-label={tr('正在查找音频文件…')} />}{activeTab === id && <span style={styles.tabIndicator} />}</button></span>)}</span>{(dayOrigins?.length ?? 0) > 0 && (activeTab === 'transcript' || activeTab === 'files') && <Tooltip label={tr(showOriginIndicators ? '隐藏来源标识' : '显示来源标识')} side="bottom" delayMs={200}>
+          <button
+            data-arkme-feedback="neutral"
+            type="button"
+            data-recording-origin-visibility-toggle
+            aria-label={tr(showOriginIndicators ? '隐藏来源标识' : '显示来源标识')}
+            aria-pressed={showOriginIndicators}
+            onClick={() => { setOriginIndicatorsVisible(!showOriginIndicators) }}
+            style={{
+              flexShrink: 0,
+              marginInlineStart: 8,
+              height: 24,
+              padding: '0 7px',
+              borderRadius: 6,
+              border: `1px solid ${showOriginIndicators ? colors.border : 'transparent'}`,
+              background: showOriginIndicators ? colors.subtle : 'transparent',
+              color: showOriginIndicators ? colors.text : colors.tertiary,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              font: 'inherit',
+              fontSize: 11,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <OriginKindIcon kind={dayOrigins?.[0]?.originKind ?? 'pendant'} size={11} />
+            <span>{tr('来源')}</span>
+          </button>
+        </Tooltip>}{workbenchEnabled && <RecordingProcessingVersion />}</nav>{showOriginBar && <RecordingOriginBar
           key={dayScope}
           visuals={originVisuals.list}
           selectedOriginKeys={activeOriginKeys}
@@ -2924,6 +2980,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
           onSoloOrigin={handleSoloOrigin}
           onResetAll={handleResetOrigins}
           onHoverSlot={handleHoverOriginSlot}
+          onHideIndicators={() => { setOriginIndicatorsVisible(false) }}
         />}<div style={{ ...styles.analysisBody, ...((located || seeked) ? { gridTemplateRows: 'auto minmax(0,1fr)' } : analysisFooter ? { gridTemplateRows: 'minmax(0,1fr) auto' } : {}) }}>{activeTab === 'transcript' && <div role="group" aria-label={tr('转写操作')}
         style={(located || seeked) ? { ...styles.transcriptToolbar, position: 'relative', top: 'auto', right: 'auto', justifySelf: 'end', margin: '8px 12px 0' } : styles.transcriptToolbar}>
         {showTranscriptVersions && !!transcriptVersions.list?.versions.length && <Tooltip label={tr('历史')} side="bottom" delayMs={200}>
@@ -3013,7 +3070,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
         const visual = item.originKey ? activeVisuals.byKey.get(item.originKey) : undefined
         return <ArkmeRecordingTranscriptRow key={item.itemId} item={item} readOnly selected={false}
           originSlot={visual?.slot}
-          originBadge={activeVisuals.list.length > 1 && visual ? <TranscriptOriginBadge
+          originBadge={showOriginIndicators && activeVisuals.list.length > 1 && visual ? <TranscriptOriginBadge
             visual={visual}
             readOnly
             {...(item.originFileName ? { fileName: item.originFileName } : {})}

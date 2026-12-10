@@ -12,7 +12,18 @@ import {
   type TranscriptOriginPopoverTarget,
 } from '../src/client/recordings/RecordingOriginBadge.js'
 import { RecordingOriginBar } from '../src/client/recordings/RecordingOriginBar.js'
-import { buildOriginVisualMap, localizeFallbackOriginDisplayName, localizedOriginDisplayName, recordingOriginsEqual, soloOriginVisibility, toggleOriginVisibility } from '../src/client/recordings/recording-origin-presentation.js'
+import {
+  RECORDING_ORIGIN_INDICATORS_STORAGE_KEY,
+  buildOriginVisualMap,
+  localizeFallbackOriginDisplayName,
+  localizedOriginDisplayName,
+  readOriginIndicatorsPreference,
+  recordingOriginsEqual,
+  shouldShowInlineOriginBadges,
+  soloOriginVisibility,
+  toggleOriginVisibility,
+  writeOriginIndicatorsPreference,
+} from '../src/client/recordings/recording-origin-presentation.js'
 import { connectArkmeLocale } from '../src/client/locale.js'
 import { useState } from 'react'
 
@@ -269,6 +280,25 @@ describe('recording origin UI components', () => {
     })
     const visuals = buildOriginVisualMap([pendantSingle, pcImport])
     const onReset = vi.fn()
+    // Multi-source (unfiltered): every row displays its origin chip.
+    await act(async () => {
+      root.render(<ArkmeRecordingFiles
+        accountKey="test:42"
+        dateStamp={day}
+        refreshRevision={0}
+        active
+        selectedOriginKeys={null}
+        originVisualsByKey={visuals.byKey}
+        onResetOriginFilter={onReset}
+        onChanged={() => {}}
+      />)
+    })
+    const allRows = host.querySelectorAll('[data-recording-file-key]')
+    expect(allRows).toHaveLength(3)
+    expect(allRows[0]?.textContent).toContain('吊坠 · F8')
+    expect(allRows[1]?.textContent).toContain('PC 手动上传')
+
+    // Single-source filter: pendantSingle (selected, redundant chip hidden) + brand_new_processing.wav (exempt because its origin isn't in the legend yet); Hidden: pcImport!
     await act(async () => {
       root.render(<ArkmeRecordingFiles
         accountKey="test:42"
@@ -282,11 +312,11 @@ describe('recording origin UI components', () => {
       />)
     })
 
-    // Visible: pendantSingle (selected) + brand_new_processing.wav (exempt because its origin isn't in the legend yet); Hidden: pcImport!
     const rows = host.querySelectorAll('[data-recording-file-key]')
     expect(rows).toHaveLength(2)
-    expect(rows[0]?.textContent).toContain('吊坠 · F8')
+    expect(rows[0]?.querySelector('[data-recording-file-origin]')).toBeNull()
     expect(rows[1]?.textContent).toContain('brand_new_processing.wav')
+    expect(rows[1]?.querySelector('[data-recording-file-origin]')).not.toBeNull()
     expect(host.textContent).toContain('已按设备来源筛选，隐藏了 1 个文件')
   })
 
@@ -734,5 +764,126 @@ describe('recording origin UI components', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('auto-hides inline origin badges when filtered to a single origin and persists global hide preference', async () => {
+    expect(shouldShowInlineOriginBadges({ indicatorsVisible: true, totalOriginCount: 3, selectedOriginKeys: null })).toBe(true)
+    expect(shouldShowInlineOriginBadges({ indicatorsVisible: true, totalOriginCount: 3, selectedOriginKeys: ['a', 'b'] })).toBe(true)
+    expect(shouldShowInlineOriginBadges({ indicatorsVisible: true, totalOriginCount: 3, selectedOriginKeys: ['a'] })).toBe(false)
+    expect(shouldShowInlineOriginBadges({ indicatorsVisible: false, totalOriginCount: 3, selectedOriginKeys: null })).toBe(false)
+    expect(shouldShowInlineOriginBadges({ indicatorsVisible: true, totalOriginCount: 1, selectedOriginKeys: null })).toBe(false)
+
+    window.localStorage.removeItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY)
+    expect(readOriginIndicatorsPreference()).toBe(true)
+    writeOriginIndicatorsPreference(false)
+    expect(readOriginIndicatorsPreference()).toBe(false)
+    writeOriginIndicatorsPreference(true)
+    expect(readOriginIndicatorsPreference()).toBe(true)
+
+    const visuals = buildOriginVisualMap([pendantA, pcImport])
+    const onHideIndicators = vi.fn()
+    await act(async () => {
+      root.render(<RecordingOriginBar
+        visuals={visuals.list}
+        selectedOriginKeys={null}
+        onToggleOrigin={() => {}}
+        onSoloOrigin={() => {}}
+        onResetAll={() => {}}
+        onHoverSlot={() => {}}
+        onHideIndicators={onHideIndicators}
+      />)
+    })
+    const hideBtn = host.querySelector<HTMLButtonElement>('[data-recording-origin-hide-all]')!
+    expect(hideBtn.textContent).toBe('隐藏来源')
+    await act(async () => { hideBtn.click() })
+    expect(onHideIndicators).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders scannable time-range titles for hardware captures, subdues <1s bumps, and hides redundant file origin chip when filtered to 1 origin', async () => {
+    const day = new Date(2026, 10, 18).getTime()
+    const longStart = new Date(2026, 10, 18, 15, 49, 0).getTime()
+    const longEnd = longStart + 15_899_000 // 4h24m59s -> 20:13
+    const bumpStart = new Date(2026, 10, 18, 13, 49, 10).getTime()
+    const importStart = new Date(2026, 10, 18, 14, 0, 0).getTime()
+    const historyItems: PublicRecordingImportHistoryItem[] = [
+      {
+        taskKey: 'pendant-long', sessionRef: 's-long', ownership: 'self', fileName: '',
+        fileSize: 5_242_880, parsedSize: 5_242_880, durationMillis: 15_899_000,
+        startAtMillis: longStart, endAtMillis: longEnd,
+        progress: null, status: 'completed', statusDetail: '已完成',
+        createdAtMillis: longEnd, updatedAtMillis: longEnd,
+        origin: pendantA,
+      },
+      {
+        taskKey: 'pendant-bump', sessionRef: 's-bump', ownership: 'self', fileName: '',
+        fileSize: 2_560, parsedSize: 2_560, durationMillis: 680,
+        startAtMillis: bumpStart, endAtMillis: bumpStart + 680,
+        progress: null, status: 'completed', statusDetail: '已完成',
+        createdAtMillis: bumpStart + 680, updatedAtMillis: bumpStart + 680,
+        origin: pendantA,
+      },
+      {
+        taskKey: 'import-file', sessionRef: 's-import', ownership: 'self', fileName: '产品评审会.m4a',
+        fileSize: 1_048_576, parsedSize: 1_048_576, durationMillis: 3_600_000,
+        startAtMillis: importStart, endAtMillis: importStart + 3_600_000,
+        progress: null, status: 'completed', statusDetail: '已完成',
+        createdAtMillis: importStart, updatedAtMillis: importStart,
+        origin: pcImport,
+      },
+    ]
+    mock.call.mockImplementation(async (operation: string) => {
+      if (operation === 'recordings.import.list') return { items: [], owner: { state: 'available', hasMore: false, nextOffset: 0 } }
+      if (operation === 'recordings.import.history') return { items: historyItems, hasMore: false, offset: 0 }
+      if (operation === 'recordings.files.storage') return { items: [] }
+      return {}
+    })
+    const visuals = buildOriginVisualMap([pendantA, pcImport])
+
+    await act(async () => {
+      root.render(<ArkmeRecordingFiles
+        accountKey="test:42"
+        dateStamp={day}
+        refreshRevision={0}
+        active
+        selectedOriginKeys={null}
+        originVisualsByKey={visuals.byKey}
+        onChanged={() => {}}
+      />)
+    })
+
+    const longRow = host.querySelector<HTMLLIElement>('[data-recording-file-key="pendant-long"]')!
+    expect(longRow.textContent).toContain('15:49–20:13')
+    expect(longRow.textContent).toContain('4小时24分')
+    expect(longRow.textContent).not.toContain('录音 2026/')
+    expect(longRow.querySelector('[data-recording-file-origin]')).not.toBeNull()
+    expect(longRow.dataset.recordingFileSubdued).toBeUndefined()
+
+    const bumpRow = host.querySelector<HTMLLIElement>('[data-recording-file-key="pendant-bump"]')!
+    expect(bumpRow.textContent).toContain('13:49')
+    expect(bumpRow.textContent).not.toContain('13:49–13:49')
+    expect(bumpRow.textContent).toContain('<1秒')
+    expect(bumpRow.textContent).not.toContain('680ms')
+    expect(bumpRow.dataset.recordingFileSubdued).toBe('true')
+
+    const importRow = host.querySelector<HTMLLIElement>('[data-recording-file-key="import-file"]')!
+    expect(importRow.textContent).toContain('产品评审会.m4a')
+    expect(importRow.textContent).toContain('14:00–15:00')
+    expect(importRow.textContent).toContain('1小时')
+    expect(importRow.querySelector('[data-recording-file-origin]')).not.toBeNull()
+
+    // Filtering down to a single origin hides redundant per-row origin chip on matching rows.
+    await act(async () => {
+      root.render(<ArkmeRecordingFiles
+        accountKey="test:42"
+        dateStamp={day}
+        refreshRevision={0}
+        active
+        selectedOriginKeys={[pendantA.originKey]}
+        originVisualsByKey={visuals.byKey}
+        onChanged={() => {}}
+      />)
+    })
+    const filteredLongRow = host.querySelector<HTMLLIElement>('[data-recording-file-key="pendant-long"]')!
+    expect(filteredLongRow.querySelector('[data-recording-file-origin]')).toBeNull()
   })
 })

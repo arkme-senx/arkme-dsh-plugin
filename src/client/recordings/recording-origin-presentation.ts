@@ -47,6 +47,46 @@ export function resolveOriginDisplayMode(
   return origins.length === 1 ? 'single' : 'multi'
 }
 
+export const RECORDING_ORIGIN_INDICATORS_STORAGE_KEY = 'arkme:recording-origin-indicators'
+
+export function readOriginIndicatorsPreference(): boolean {
+  try {
+    return typeof window !== 'undefined'
+      && window.localStorage.getItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY) === '0'
+      ? false
+      : true
+  } catch {
+    return true
+  }
+}
+
+export function writeOriginIndicatorsPreference(visible: boolean): void {
+  try {
+    if (typeof window === 'undefined') return
+    if (visible) window.localStorage.removeItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY)
+    else window.localStorage.setItem(RECORDING_ORIGIN_INDICATORS_STORAGE_KEY, '0')
+  } catch {
+    // Ignore storage access failures in restricted browsing contexts.
+  }
+}
+
+/**
+ * Inline per-bubble origin badges and transition dividers only convey information when
+ * at least 2 distinct origins are simultaneously visible in the active view.
+ * Manually filtering a multi-source day down to 1 source hides redundant per-line markers.
+ */
+export function shouldShowInlineOriginBadges(params: {
+  indicatorsVisible: boolean
+  totalOriginCount: number
+  selectedOriginKeys: readonly string[] | null
+}): boolean {
+  if (!params.indicatorsVisible) return false
+  const effectiveCount = params.selectedOriginKeys === null
+    ? params.totalOriginCount
+    : params.selectedOriginKeys.length
+  return effectiveCount >= 2
+}
+
 export function originUploadChannelLabel(channel: ArkmeRecordingUploadChannel): string {
   switch (channel) {
     case 'case_wifi': return tr('充电盒 Wi-Fi 自动同步')

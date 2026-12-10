@@ -10,7 +10,11 @@
 - **[DO NOT]** 视觉符号与说话人实心圆点正交：来源微图标统一线性描边（`fill="none"`），`manual_import` 与 `legacy_unknown` 使用中性色，多源切换不得出现全空白页（反空白规则：取消最后一个可见来源自动复位为全部可见）。
 
 ## 2. 关键交互口径与边界条件
-- **单源 vs 多源展示**：单源日期仅在日期栏右侧展示安静胶囊 `SingleOriginHeaderPill`（零行内噪声）；多源日期展示 `RecordingOriginBar` 图例筛选条（内联最多 5 项 + 溢出菜单、支持单选/仅看/复位）与行内 `TranscriptOriginBadge`（共享单实例浮层）。
+- **单源 vs 多源展示与视觉降噪**：
+  - 单源日期仅在日期栏右侧展示安静胶囊 `SingleOriginHeaderPill`（零行内噪声）；多源日期展示 `RecordingOriginBar` 图例筛选条（内联最多 5 项 + 溢出菜单、支持单选/仅看/复位）与行内 `TranscriptOriginBadge`（共享单实例浮层）。
+  - **有效单源自动隐藏行内标记**（`shouldShowInlineOriginBadges`）：无论自然单源还是用户手动点击隐藏其它来源后只剩 1 个来源，转写气泡内 `[09]` 徽标与切换分割线自动隐藏，文件列表亦自动隐藏匹配该单一来源的重复行内芯片。
+  - **一键隐藏全部来源标识**：页签栏右侧与 `RecordingOriginBar` 均提供持久化的「来源标识显示/隐藏」开关（`arkme:recording-origin-indicators`）；关闭时隐藏顶部来源条、单源胶囊、所有行内徽标与分割线，并**自动复位已激活的来源筛选**，防止隐形过滤遮蔽录音。
+- **音频文件列表信息架构**：硬件采集与直录无自定义文件名时以起止时间段为主标题（同分钟不重复 `HH:mm–HH:mm`）配来源芯片与可读时长（`4小时24分` / `<1秒`），`<1秒` 误触片段按时间顺序保留并弱化视觉权重；外部导入保留原始文件名；不呈现底层分片/段数。
 - **跨天与定位保护**：`useRecordingOriginFilter` 在 `dayScope` 变化时立即重置旧筛选防止 `Day 1 -> Day 2 -> Day 1` 复活；实体定位 `locateEntity` 在 `await filteredPages.through(...)` 返回后重读 `originSpeakerSyncRef.current`，仅在仍处于排除或服务端分页缺失时复位来源筛选并提示。
 - **国际化口径**：`localizedOriginDisplayName` 仅对无 `hasCustomAlias` 的后端默认文案（`吊坠 {v0}`、`录音吊坠`、`录音硬件`、`电脑麦克风`、`手机麦克风`、`PC 手动上传`、`手机手动导入`、`手动上传`、`客户端录音`）走 `tr()` 翻译，用户自定义别名与 `sourceTag` 原样保留。
 

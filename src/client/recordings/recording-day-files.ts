@@ -1,5 +1,7 @@
 import type { ArkmeRecordingWindow } from '../../types.js'
+import type { RecordingDelivery } from '../../recording-delivery.js'
 import type { PublicRecordingImportCurrentItem, PublicRecordingImportHistoryItem, RecordingImportDisplayStatus } from '../../recording-import-shared.js'
+import { tr } from '../locale.js'
 
 export type RecordingFile = PublicRecordingImportCurrentItem | PublicRecordingImportHistoryItem
 export type RecordingFileDateBasis = 'recorded' | 'uploaded' | 'all'
@@ -52,3 +54,60 @@ export const recordingFileDisplayEnd = (file: RecordingFile): number | null =>
   'delivery' in file && file.delivery ? file.delivery.displayEndAt : file.endAtMillis
 export const recordingFileExpectedBytes = (file: RecordingFile): number | null =>
   'delivery' in file && file.delivery ? file.delivery.expectedBytes : file.fileSize > 0 ? file.fileSize : null
+
+export function isGenericCaptureFileName(fileName: string): boolean {
+  const trimmed = fileName.trim()
+  if (trimmed === '') return true
+  const lower = trimmed.toLowerCase()
+  return trimmed === '长录音'
+    || trimmed.startsWith('长录音 ')
+    || trimmed.startsWith('录音 ')
+    || lower.startsWith('all_day_recording_')
+    || lower === 'long recording'
+    || lower === 'voice memo'
+}
+
+const CAPTURE_ORIGIN_KINDS = new Set(['pendant', 'legacy_hardware', 'mobile_mic', 'desktop_mic'])
+
+export function recordingFileUsesTimeRangeTitle(file: RecordingFile): boolean {
+  if (!('origin' in file) || !file.origin) return false
+  if (!CAPTURE_ORIGIN_KINDS.has(file.origin.originKind)) return false
+  return isGenericCaptureFileName(file.fileName)
+}
+
+export function recordingFileEffectiveDurationMillis(
+  fallbackMillis: number | null,
+  delivery?: RecordingDelivery,
+): number | null {
+  return delivery ? (delivery.durationFinal ? delivery.audioDurationMs : null) : fallbackMillis
+}
+
+export function recordingFileIsSubdued(file: RecordingFile): boolean {
+  const ms = recordingFileEffectiveDurationMillis(file.durationMillis, 'delivery' in file ? file.delivery : undefined)
+  return ms !== null && ms < 1000
+}
+
+export function recordingFileDurationLabel(fallbackMillis: number | null, delivery?: RecordingDelivery): string {
+  const value = recordingFileEffectiveDurationMillis(fallbackMillis, delivery)
+  if (value === null) return '—'
+  if (value <= 0) return tr('{v0}秒', { v0: 0 })
+  if (value < 1000) return tr('<1秒')
+  const seconds = Math.floor(value / 1000)
+  if (seconds < 60) return tr('{v0}秒', { v0: seconds })
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) {
+    return seconds % 60 === 0
+      ? tr('{v0}分钟', { v0: minutes })
+      : tr('{v0}分{v1}秒', { v0: minutes, v1: seconds % 60 })
+  }
+  const hours = Math.floor(minutes / 60)
+  const remMinutes = minutes % 60
+  return remMinutes === 0
+    ? tr('{v0}小时', { v0: hours })
+    : tr('{v0}小时{v1}分', { v0: hours, v1: remMinutes })
+}
+
+export function formatRecordingFileTimeRange(startLabel: string, endLabel: string): string {
+  if (endLabel === '—' || endLabel === startLabel) return startLabel
+  return `${startLabel}–${endLabel}`
+}

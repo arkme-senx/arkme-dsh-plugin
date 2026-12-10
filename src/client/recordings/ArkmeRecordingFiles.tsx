@@ -18,9 +18,22 @@ import { ArkmeLocalDateTimeInput, parseArkmeLocalDateTime } from '../ArkmeLocalD
 import { arkmeTheme as theme } from '../arkme-theme.js'
 import { withArkmeReadDeadline } from '../read-deadline.js'
 import type { PublicRecordingImportCurrentSnapshot, PublicRecordingImportHistoryPage } from '../../recording-import-shared.js'
-import { recordingAudioDurationLabel } from './recording-audio-duration.js'
 import { recordingImportStartTimeError, recordingImportLocalInputValue } from './ArkmeRecordingImportDialog.js'
-import { recordingFileDisplayEnd, recordingFileExpectedBytes, mergeRecordingFiles, recordingFileDayBounds, recordingFileKey, recordingFileMatchesDay, recordingFileStatusLabel, recordingTaskStatusLabel, type RecordingFile } from './recording-day-files.js'
+import {
+  formatRecordingFileTimeRange,
+  recordingFileDisplayEnd,
+  recordingFileDurationLabel,
+  recordingFileExpectedBytes,
+  recordingFileIsSubdued,
+  recordingFileUsesTimeRangeTitle,
+  mergeRecordingFiles,
+  recordingFileDayBounds,
+  recordingFileKey,
+  recordingFileMatchesDay,
+  recordingFileStatusLabel,
+  recordingTaskStatusLabel,
+  type RecordingFile,
+} from './recording-day-files.js'
 
 export interface RecordingFilesCount {
   dateStamp: number
@@ -357,22 +370,34 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
       {displayedFiles.map(file => {
         const displayName = recordingDisplayName(file)
         const crossDay = file.startAtMillis < from || file.endAtMillis >= to
+        const timeRange = formatRecordingFileTimeRange(
+          instant(file.startAtMillis, crossDay, timeZone),
+          instant(recordingFileDisplayEnd(file), crossDay, timeZone),
+        )
+        const useTimeTitle = recordingFileUsesTimeRangeTitle(file)
+        const primaryTitle = useTimeTitle ? timeRange : displayName
+        const subdued = recordingFileIsSubdued(file)
+        const durationLabel = recordingFileDurationLabel(file.durationMillis, 'delivery' in file ? file.delivery : undefined)
         const attention = ['partial', 'paused', 'cancelled', 'unavailable'].includes(file.status)
         const statusColor = file.status === 'failed' ? theme.danger : attention ? theme.warning : theme.accent
         const statusBackground = file.status === 'failed' ? theme.dangerSoft : attention ? theme.warningSoft : theme.accentSoft
         const fileOrigin = 'origin' in file ? file.origin : undefined
         const fileOriginVisual = fileOrigin ? originVisualsByKey?.get(fileOrigin.originKey) : undefined
+        const hideRedundantOriginChip = selectedOriginSet !== null
+          && selectedOriginSet.size === 1
+          && fileOrigin !== undefined
+          && selectedOriginSet.has(fileOrigin.originKey)
         const localSourceTag = !fileOrigin && 'importRef' in file ? file.sourceTag?.trim() || undefined : undefined
-        return <li key={recordingFileKey(file)} data-recording-file-key={recordingFileKey(file)} style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, padding: '8px 0', borderBottom: `1px solid ${theme.borderSoft}` }}>
+        return <li key={recordingFileKey(file)} data-recording-file-key={recordingFileKey(file)} data-recording-file-subdued={subdued ? 'true' : undefined} style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, padding: '8px 0', borderBottom: `1px solid ${theme.borderSoft}`, opacity: subdued ? 0.65 : 1 }}>
           <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', flexWrap: 'wrap', columnGap: 24, rowGap: 2 }}>
             <div style={{ flex: '1 1 180px', minWidth: 0, maxWidth: '100%', display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span title={displayName} style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 14, lineHeight: '22px', color: theme.text }}>{displayName}</span>
-              {fileOrigin && <FileOriginChip visual={fileOriginVisual} fallbackOrigin={fileOrigin} />}
+              <span title={useTimeTitle && crossDay ? tr('跨日文件，显示完整录音范围') : primaryTitle} style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 14, fontWeight: useTimeTitle && !subdued ? 500 : 400, fontVariantNumeric: useTimeTitle ? 'tabular-nums' : undefined, lineHeight: '22px', color: subdued ? theme.secondary : theme.text }}>{primaryTitle}</span>
+              {fileOrigin && !hideRedundantOriginChip && <FileOriginChip visual={fileOriginVisual} fallbackOrigin={fileOrigin} />}
               {localSourceTag && <span data-recording-file-source-tag title={tr('已绑定来源备注：{v0}', { v0: localSourceTag })} style={{ flex: 'none', maxWidth: 140, height: 20, padding: '0 6px', borderRadius: 999, border: `1px solid ${theme.border}`, color: theme.secondary, fontSize: 11, lineHeight: '18px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{localSourceTag}</span>}
             </div>
             <div style={{ ...note, flex: '0 1 auto', minWidth: 0, maxWidth: '100%', display: 'flex', flexWrap: 'wrap', columnGap: 6 }}>
-              <span title={crossDay ? tr('跨日文件，显示完整录音范围') : undefined}>{instant(file.startAtMillis, crossDay, timeZone)}–{instant(recordingFileDisplayEnd(file), crossDay, timeZone)}</span>
-              <span>· {recordingAudioDurationLabel(file.durationMillis, 'delivery' in file ? file.delivery : undefined)}</span><span>· {size(recordingFileExpectedBytes(file))}</span>{'sessionRef' in file && storage.observations[file.sessionRef] && <span>· <RecordingFileStorageLabel value={storage.observations[file.sessionRef]} /></span>}<span>· {tr(file.ownership === 'self' ? '我的' : '他人')}</span>
+              {!useTimeTitle && <span title={crossDay ? tr('跨日文件，显示完整录音范围') : undefined}>{timeRange}</span>}
+              <span>{useTimeTitle ? durationLabel : `· ${durationLabel}`}</span><span>· {size(recordingFileExpectedBytes(file))}</span>{'sessionRef' in file && storage.observations[file.sessionRef] && <span>· <RecordingFileStorageLabel value={storage.observations[file.sessionRef]} /></span>}<span>· {tr(file.ownership === 'self' ? '我的' : '他人')}</span>
             </div>
           </div>
           {file.status !== 'completed' && <span title={tr(recordingTaskStatusLabel(file))} style={{ flex: 'none', alignSelf: 'flex-start', marginTop: 3, padding: '1px 6px', borderRadius: 5, fontSize: 11, lineHeight: '20px', color: statusColor, background: statusBackground }}>{tr(recordingFileStatusLabel(file))}</span>}

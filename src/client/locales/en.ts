@@ -2939,4 +2939,11 @@ PC 手动上传|PC Manual Upload
 其他已隐藏来源中可能包含更多匹配|More matches may exist in hidden sources
 清除来源备注|Clear source note
 来源备注格式无效，请修改后再导入|Invalid source note format; please edit before importing
+隐藏来源标识|Hide source indicators
+显示来源标识|Show source indicators
+隐藏来源|Hide sources
+隐藏页面中的录音来源标识|Hide recording source indicators on this page
+<1秒|<1s
+{v0}小时|{v0}h
+{v0}小时{v1}分|{v0}h {v1}m
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

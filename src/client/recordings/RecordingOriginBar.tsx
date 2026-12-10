@@ -15,6 +15,7 @@ export const RecordingOriginBar = memo(function RecordingOriginBar({
   onSoloOrigin,
   onResetAll,
   onHoverSlot,
+  onHideIndicators,
 }: {
   visuals: readonly RecordingOriginVisual[]
   selectedOriginKeys: readonly string[] | null
@@ -23,6 +24,7 @@ export const RecordingOriginBar = memo(function RecordingOriginBar({
   onSoloOrigin(originKey: string): void
   onResetAll(): void
   onHoverSlot(slot: string | null): void
+  onHideIndicators?(): void
 }) {
   const [overflowPopover, setOverflowPopover] = useState<{ left: number; top: number }>()
   const overflowRef = useRef<HTMLDivElement>(null)
@@ -318,6 +320,22 @@ export const RecordingOriginBar = memo(function RecordingOriginBar({
           }}
         >{tr('显示全部')}</button>
       </span>}
+      {onHideIndicators && <button
+        type="button"
+        data-recording-origin-hide-all
+        title={tr('隐藏页面中的录音来源标识')}
+        onClick={onHideIndicators}
+        style={{
+          border: 0,
+          padding: 0,
+          background: 'transparent',
+          color: arkmeTheme.tertiary,
+          font: 'inherit',
+          fontSize: 11,
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+        }}
+      >{tr('隐藏来源')}</button>}
     </div>
   </div>
 })
