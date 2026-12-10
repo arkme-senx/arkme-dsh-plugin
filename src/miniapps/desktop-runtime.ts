@@ -16,8 +16,12 @@ export { buildDesktopAppShellBaselineCSS }
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：resolve-install 透传平台能力支持与待升级列表)
 // PARITY_SPEC: docs/feature-parity/miniapp-event-platform-desktop.md (跨端对齐必读：桌面端事件平台 16 项原语、event:* 权限隔离与原生确认门禁)
 import { createHash, createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
+import type { LookupAddress } from 'node:dns'
+import { lookup as dnsLookup } from 'node:dns/promises'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import https from 'node:https'
+import { BlockList, isIP, type LookupFunction } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { inflateRawSync } from 'node:zlib'
@@ -296,6 +300,11 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   localNotifications: MiniAppNotificationRecord[]
   localNotificationRules: Map<string, MiniAppNotificationRule>
   notificationPromptDismissedInSession: boolean
+  proxiedAvatars: Map<string, { data: Buffer; mimeType: string }>
+  proxiedAvatarBytes: number
+  proxiedAvatarHandles: Map<string, string>
+  failedAvatarAt: Map<string, number>
+  inFlightAvatars: Map<string, Promise<{ data: Buffer; mimeType: string } | null>>
 }
 
 export interface DesktopMiniAppActivityReporter {
@@ -414,6 +423,15 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   trustedSigningKeys?: string | Readonly<Record<string, string>>
   cacheDirectory?: string
   fetchImpl?: typeof fetch
+  /** Optional custom avatar fetcher for proxying remote avatars into isolated loopback `_media/avatar_*` assets (defaults to an SSRF-safe built-in fetcher). */
+  fetchAvatar?: (url: string, signal?: AbortSignal) => Promise<{ data: Buffer; mimeType: string } | null>
+  /** Optional custom DNS resolver for avatar SSRF checks (defaults to `dns.lookup(hostname, { all: true, verbatim: true })`). */
+  avatarDnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
+  /** Optional HTTP/HTTPS request factory override for testing DNS-pinned avatar transport (defaults to `node:http` / `node:https`). */
+  avatarPinnedTransport?: {
+    httpRequest?: typeof http.request
+    httpsRequest?: typeof https.request
+  }
   /** Optional Personal Activity Ledger reporter for automatic miniapp.open / miniapp.close events. */
   activityLedger?: DesktopMiniAppActivityReporter
   /** Bounded wait for flushing pending activity ledger events during `close()` (default 1500ms). */
@@ -562,6 +580,482 @@ function isLoopback(address: string | undefined): boolean {
 
 function sha256Hex(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex')
+}
+
+const AVATAR_PROXY_MAX_ENTRIES = 128
+const AVATAR_PROXY_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+const AVATAR_FAILED_CACHE_MAX_ENTRIES = 512
+const AVATAR_FAILURE_COOLDOWN_MS = 60_000
+const AVATAR_FETCH_TIMEOUT_MS = 5_000
+const AVATAR_BATCH_BUDGET_MS = 2_500
+const AVATAR_FETCH_CONCURRENCY = 8
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024
+const AVATAR_MAX_REDIRECTS = 3
+const PROXIED_AVATAR_PATH_RE = /^_media\/(avatar_[A-Za-z0-9_-]{1,64})$/
+const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);/i
+
+const SAFE_RASTER_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+])
+
+const AVATAR_BLOCKED_IPV4 = (() => {
+  const bl = new BlockList()
+  for (const [network, prefix] of [
+    ['0.0.0.0', 8],
+    ['10.0.0.0', 8],
+    ['100.64.0.0', 10],
+    ['127.0.0.0', 8],
+    ['169.254.0.0', 16],
+    ['172.16.0.0', 12],
+    ['192.0.0.0', 24],
+    ['192.0.2.0', 24],
+    ['192.88.99.0', 24],
+    ['192.168.0.0', 16],
+    ['198.18.0.0', 15],
+    ['198.51.100.0', 24],
+    ['203.0.113.0', 24],
+    ['224.0.0.0', 4],
+    ['240.0.0.0', 4],
+  ] as const) {
+    bl.addSubnet(network, prefix, 'ipv4')
+  }
+  return bl
+})()
+
+const AVATAR_BLOCKED_IPV6 = (() => {
+  const bl = new BlockList()
+  for (const [network, prefix] of [
+    ['::', 96],
+    ['::ffff:0:0:0', 96],
+    ['64:ff9b:1::', 48],
+    ['100::', 64],
+    ['2001::', 32],
+    ['2001:db8::', 32],
+    ['2002::', 16],
+    ['fc00::', 7],
+    ['fe80::', 10],
+    ['ff00::', 8],
+  ] as const) {
+    bl.addSubnet(network, prefix, 'ipv6')
+  }
+  return bl
+})()
+
+function stripHostBracketsAndZone(hostname: string): string {
+  const unbracketed = hostname.startsWith('[') && hostname.endsWith(']')
+    ? hostname.slice(1, -1)
+    : hostname
+  const zoneIdx = unbracketed.indexOf('%')
+  const withoutZone = zoneIdx >= 0 ? unbracketed.slice(0, zoneIdx) : unbracketed
+  return withoutZone.toLowerCase().replace(/\.+$/, '')
+}
+
+function parseIpv6Hextets(addr: string): number[] | null {
+  const lower = addr.toLowerCase()
+  const parts = lower.split('::')
+  if (parts.length > 2) return null
+  const parseSide = (side: string): number[] | null => {
+    if (side === '') return []
+    const tokens = side.split(':')
+    const out: number[] = []
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1 || isIP(tok) !== 4) return null
+        const octets = tok.split('.').map(Number)
+        out.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+        out.push(Number.parseInt(tok, 16))
+      }
+    }
+    return out
+  }
+  const left = parseSide(parts[0] ?? '')
+  const right = parts.length === 2 ? parseSide(parts[1] ?? '') : []
+  if (!left || !right) return null
+  if (parts.length === 1) return left.length === 8 ? left : null
+  const missing = 8 - left.length - right.length
+  if (missing < 1) return null
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function isBlockedAvatarIp(address: string): boolean {
+  const clean = stripHostBracketsAndZone(address)
+  const family = isIP(clean)
+  if (family === 4) return AVATAR_BLOCKED_IPV4.check(clean, 'ipv4')
+  if (family === 6) {
+    const hextets = parseIpv6Hextets(clean)
+    if (!hextets) return true
+    const isIpv4Mapped =
+      hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 &&
+      hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0xffff
+    const isWellKnownNat64 =
+      hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets[2] === 0 &&
+      hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0
+    if (isIpv4Mapped || isWellKnownNat64) {
+      const embeddedIpv4 = `${hextets[6]! >> 8}.${hextets[6]! & 0xff}.${hextets[7]! >> 8}.${hextets[7]! & 0xff}`
+      return AVATAR_BLOCKED_IPV4.check(embeddedIpv4, 'ipv4')
+    }
+    return AVATAR_BLOCKED_IPV6.check(clean, 'ipv6')
+  }
+  return true
+}
+
+function parseSafeRemoteAvatarUrl(rawUrl: string): URL | null {
+  const trimmed = rawUrl.trim()
+  if (trimmed === '' || trimmed.length > 4_096) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+  if (parsed.username !== '' || parsed.password !== '') return null
+  const host = stripHostBracketsAndZone(parsed.hostname)
+  if (host === '') return null
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return null
+  }
+  const family = isIP(host)
+  if (family === 4 || family === 6) {
+    if (isBlockedAvatarIp(host)) return null
+  } else if (host.includes(':')) {
+    return null
+  }
+  return parsed
+}
+
+async function resolveAndValidateAvatarHost(
+  hostname: string,
+  signal: AbortSignal,
+  customLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>,
+): Promise<LookupAddress[] | null> {
+  if (signal.aborted) return null
+  const host = stripHostBracketsAndZone(hostname)
+  if (host === '') return null
+  const ipFamily = isIP(host)
+  if (ipFamily !== 0) {
+    if (isBlockedAvatarIp(host)) return null
+    return [{ address: host, family: ipFamily }]
+  }
+  let onAbort: (() => void) | undefined
+  const abortPromise = new Promise<null>((resolve) => {
+    if (signal.aborted) {
+      resolve(null)
+      return
+    }
+    onAbort = () => resolve(null)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  const lookupPromise = Promise.resolve()
+    .then(() => (customLookup ? customLookup(host) : dnsLookup(host, { all: true, verbatim: true })))
+    .catch(() => null)
+  try {
+    const records = await Promise.race([lookupPromise, abortPromise])
+    if (!Array.isArray(records) || records.length === 0 || signal.aborted) return null
+    const validated: LookupAddress[] = []
+    for (const rec of records) {
+      if (!rec || typeof rec.address !== 'string') return null
+      const clean = stripHostBracketsAndZone(rec.address)
+      const fam = isIP(clean)
+      if (fam === 0 || isBlockedAvatarIp(clean)) return null
+      validated.push({ address: clean, family: fam })
+    }
+    return validated
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+interface PinnedAvatarHttpResult {
+  status: number
+  contentType: string
+  location: string
+  body: Buffer | null
+}
+
+async function fetchAvatarWithPinnedTransport(
+  url: URL,
+  addresses: readonly LookupAddress[],
+  signal: AbortSignal,
+  transport?: {
+    httpRequest?: typeof http.request
+    httpsRequest?: typeof https.request
+  },
+): Promise<PinnedAvatarHttpResult | null> {
+  const primary = addresses[0]
+  if (!primary || signal.aborted) return null
+  const pinnedLookup: LookupFunction = (_requestedHost, lookupOptions, callback) => {
+    if (lookupOptions.all === true) {
+      callback(null, addresses.map((a) => ({ address: a.address, family: a.family })))
+    } else {
+      callback(null, primary.address, primary.family)
+    }
+  }
+  const hostWithoutBrackets = stripHostBracketsAndZone(url.hostname)
+  const servername = url.protocol === 'https:' && isIP(hostWithoutBrackets) === 0 ? hostWithoutBrackets : undefined
+  const doHttpsRequest = transport?.httpsRequest ?? https.request
+  const doHttpRequest = transport?.httpRequest ?? http.request
+
+  return await new Promise<PinnedAvatarHttpResult | null>((resolve) => {
+    let settled = false
+    let req: http.ClientRequest | undefined
+    let activeResponse: IncomingMessage | undefined
+
+    const onAbort = (): void => {
+      activeResponse?.destroy()
+      req?.destroy(new Error('avatar_fetch_aborted'))
+      finish(null)
+    }
+
+    const finish = (value: PinnedAvatarHttpResult | null): void => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', onAbort)
+      resolve(value)
+    }
+
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    const onResponse = (response: IncomingMessage): void => {
+      activeResponse = response
+      if (settled) {
+        response.destroy()
+        return
+      }
+      const status = response.statusCode ?? 0
+      const rawCt = response.headers['content-type']
+      const contentType = Array.isArray(rawCt) ? (rawCt[0] ?? '') : (rawCt ?? '')
+      const rawLoc = response.headers.location
+      const location = (Array.isArray(rawLoc) ? (rawLoc[0] ?? '') : (rawLoc ?? '')).trim()
+
+      if (status >= 300 && status < 400) {
+        response.destroy()
+        finish({ status, contentType, location, body: null })
+        return
+      }
+      if (status < 200 || status >= 300) {
+        response.destroy()
+        finish(null)
+        return
+      }
+      if (!isAllowedAvatarDeclaredContentType(contentType)) {
+        response.destroy()
+        finish(null)
+        return
+      }
+      const rawLen = response.headers['content-length']
+      const lenStr = (Array.isArray(rawLen) ? (rawLen[0] ?? '') : (rawLen ?? '')).trim()
+      if (lenStr !== '') {
+        const parsedLen = Number(lenStr)
+        if (Number.isFinite(parsedLen) && parsedLen > AVATAR_MAX_BYTES) {
+          response.destroy()
+          req?.destroy()
+          finish(null)
+          return
+        }
+      }
+
+      const chunks: Buffer[] = []
+      let total = 0
+      response.on('data', (chunk: Buffer | string) => {
+        if (settled) return
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        total += buf.byteLength
+        if (total > AVATAR_MAX_BYTES) {
+          response.destroy()
+          req?.destroy()
+          finish(null)
+          return
+        }
+        chunks.push(buf)
+      })
+      response.once('end', () => {
+        if (settled) return
+        if (!response.complete || total === 0) {
+          finish(null)
+          return
+        }
+        finish({
+          status,
+          contentType,
+          location,
+          body: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total),
+        })
+      })
+      response.once('close', () => {
+        if (settled) return
+        if (response.complete && total > 0) {
+          finish({
+            status,
+            contentType,
+            location,
+            body: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total),
+          })
+        } else {
+          finish(null)
+        }
+      })
+      response.once('aborted', () => finish(null))
+      response.once('error', () => finish(null))
+    }
+
+    const commonHeaders = {
+      Accept: 'image/png, image/jpeg, image/webp, image/gif',
+      'Accept-Encoding': 'identity',
+    }
+    try {
+      req = url.protocol === 'https:'
+        ? doHttpsRequest(
+            url,
+            {
+              method: 'GET',
+              lookup: pinnedLookup,
+              signal,
+              ...(servername === undefined ? {} : { servername }),
+              headers: commonHeaders,
+            },
+            onResponse,
+          )
+        : doHttpRequest(
+            url,
+            {
+              method: 'GET',
+              lookup: pinnedLookup,
+              signal,
+              headers: commonHeaders,
+            },
+            onResponse,
+          )
+      req.setTimeout?.(AVATAR_FETCH_TIMEOUT_MS, () => {
+        activeResponse?.destroy()
+        req?.destroy(new Error('avatar_fetch_timeout'))
+        finish(null)
+      })
+      req.once('error', () => finish(null))
+      req.end()
+    } catch {
+      finish(null)
+    }
+  })
+}
+
+function normalizeMimeHeader(raw: string | undefined): string {
+  if (!raw) return ''
+  const semi = raw.indexOf(';')
+  const base = (semi >= 0 ? raw.slice(0, semi) : raw).trim().toLowerCase()
+  return base === 'image/jpg' ? 'image/jpeg' : base
+}
+
+function isAllowedAvatarDeclaredContentType(raw: string | undefined): boolean {
+  const mime = normalizeMimeHeader(raw)
+  if (mime === '') return true
+  if (SAFE_RASTER_IMAGE_MIMES.has(mime)) return true
+  return mime === 'application/octet-stream' || mime === 'binary/octet-stream'
+}
+
+function detectSafeRasterImageMime(data: Buffer): 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' | null {
+  if (
+    data.length >= 8 &&
+    data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 &&
+    data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
+  ) {
+    return 'image/png'
+  }
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (
+    data.length >= 6 &&
+    data[0] === 0x47 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x38 &&
+    (data[4] === 0x37 || data[4] === 0x39) && data[5] === 0x61
+  ) {
+    return 'image/gif'
+  }
+  if (
+    data.length >= 12 &&
+    data[0] === 0x52 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x46 &&
+    data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50
+  ) {
+    return 'image/webp'
+  }
+  return null
+}
+
+function normalizeValidatedAvatarPayload(
+  payload: { data: Buffer; mimeType: string } | null | undefined,
+): { data: Buffer; mimeType: string } | null {
+  if (!payload || !Buffer.isBuffer(payload.data)) return null
+  if (payload.data.length === 0 || payload.data.length > AVATAR_MAX_BYTES) return null
+  if (!isAllowedAvatarDeclaredContentType(payload.mimeType)) return null
+  const sniffed = detectSafeRasterImageMime(payload.data)
+  if (!sniffed) return null
+  return { data: payload.data, mimeType: sniffed }
+}
+
+async function readBoundedResponseBody(response: Response, maxBytes: number): Promise<Buffer | null> {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const arrBuf = await response.arrayBuffer()
+    if (arrBuf.byteLength === 0 || arrBuf.byteLength > maxBytes) return null
+    return Buffer.from(arrBuf)
+  }
+  const reader = response.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return null
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } catch {
+    await reader.cancel().catch(() => {})
+    return null
+  }
+  if (total === 0) return null
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total)
+}
+
+function isTraversableJsonObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  if (proto === Object.prototype || proto === null) return true
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value)
+  ) {
+    return false
+  }
+  return true
+}
+
+function computeTeamAgentAvatarToken(record: Record<string, unknown>, rawUrl: string): string {
+  const urlHash = sha256Hex(Buffer.from(rawUrl, 'utf8'))
+  const userId = record.user_id
+  if (typeof userId === 'number' && Number.isSafeInteger(userId) && userId > 0) {
+    return `ta_u${userId}_${urlHash.slice(0, 12)}`
+  }
+  return `ta_h${urlHash.slice(0, 16)}`
 }
 
 function sanitizeRelativeEntryPath(rawPath: string): string {
@@ -2008,6 +2502,10 @@ export class ArkmeDesktopMiniAppRuntime {
   private serverInitPromise: Promise<number> | undefined
   private isolatedPort = 0
   private readonly extraFrameAncestors = new Set<string>()
+  private readonly inFlightAvatarControls = new WeakMap<
+    Promise<{ data: Buffer; mimeType: string } | null>,
+    { controller: AbortController; waiters: number; settled: boolean }
+  >()
 
   constructor(private readonly options: ArkmeDesktopMiniAppRuntimeOptions) {
     this.persistGrantsToDisk = typeof options.cacheDirectory === 'string' && options.cacheDirectory.trim() !== ''
@@ -2244,6 +2742,7 @@ export class ArkmeDesktopMiniAppRuntime {
         this.closeSession({ sessionId: session.sessionId, visitId })
       }
       session.pendingEarlyCloses.clear()
+      this.clearSessionAvatarCaches(session)
     }
     const hasActionFlush = typeof this.options.activityLedger?.flushActivityActions === 'function'
     const hasEventFlush = typeof this.options.activityLedger?.flush === 'function'
@@ -3586,7 +4085,13 @@ export class ArkmeDesktopMiniAppRuntime {
         },
         input.signal,
       )
-      if (invokeRes.ok) return okReply(invokeRes.result)
+      if (invokeRes.ok) {
+        if (method === 'mp.data.teamAgent.query') {
+          const proxiedResult = await this.proxyTeamAgentResponseAvatars(session, invokeRes.result, input.signal)
+          return okReply(proxiedResult)
+        }
+        return okReply(invokeRes.result)
+      }
       return errReply(
         invokeRes.code,
         invokeRes.message,
@@ -4154,7 +4659,7 @@ export class ArkmeDesktopMiniAppRuntime {
     isolatedPort: number,
     input: Omit<
       DesktopMiniAppSessionInternal,
-      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession'
+      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars'
     >,
   ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
@@ -4177,12 +4682,21 @@ export class ArkmeDesktopMiniAppRuntime {
       localNotifications: [],
       localNotificationRules: new Map(),
       notificationPromptDismissedInSession: false,
+      proxiedAvatars: new Map(),
+      proxiedAvatarBytes: 0,
+      proxiedAvatarHandles: new Map(),
+      failedAvatarAt: new Map(),
+      inFlightAvatars: new Map(),
     }
     this.sessions.set(sessionId, session)
     this.latestSessionId = sessionId
     if (this.sessions.size > 24) {
       const oldestKey = this.sessions.keys().next().value
-      if (oldestKey) this.sessions.delete(oldestKey)
+      if (oldestKey) {
+        const oldestSession = this.sessions.get(oldestKey)
+        if (oldestSession) this.clearSessionAvatarCaches(oldestSession)
+        this.sessions.delete(oldestKey)
+      }
     }
     return this.toSummary(session)
   }
@@ -4211,6 +4725,539 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(s.launchParams ? { launchParams: s.launchParams } : {}),
       createdAt: s.createdAt,
     }
+  }
+
+  private sessionBaseUrl(session: DesktopMiniAppSessionInternal): string {
+    return `http://127.0.0.1:${this.isolatedPort}/miniapp-preview/${session.sessionId}/`
+  }
+
+  private clearSessionAvatarCaches(session: DesktopMiniAppSessionInternal): void {
+    for (const promise of session.inFlightAvatars.values()) {
+      const ctrl = this.inFlightAvatarControls.get(promise)
+      if (ctrl && !ctrl.settled) {
+        ctrl.controller.abort(new Error('session_closed'))
+      }
+    }
+    session.proxiedAvatars.clear()
+    session.proxiedAvatarBytes = 0
+    session.proxiedAvatarHandles.clear()
+    session.failedAvatarAt.clear()
+    session.inFlightAvatars.clear()
+  }
+
+  private recordFailedAvatar(session: DesktopMiniAppSessionInternal, rawUrl: string, now: number): void {
+    for (const [url, ts] of session.failedAvatarAt.entries()) {
+      if (now - ts >= AVATAR_FAILURE_COOLDOWN_MS) {
+        session.failedAvatarAt.delete(url)
+      }
+    }
+    if (session.failedAvatarAt.has(rawUrl)) {
+      session.failedAvatarAt.delete(rawUrl)
+    } else if (session.failedAvatarAt.size >= AVATAR_FAILED_CACHE_MAX_ENTRIES) {
+      const oldest = session.failedAvatarAt.keys().next().value
+      if (oldest !== undefined) session.failedAvatarAt.delete(oldest)
+    }
+    session.failedAvatarAt.set(rawUrl, now)
+  }
+
+  private registerProxiedAvatar(
+    session: DesktopMiniAppSessionInternal,
+    token: string,
+    rawUrl: string,
+    sessionBase: string,
+    payload: { data: Buffer; mimeType: string },
+  ): string {
+    const assetKey = `avatar_${token}`
+    const handleUrl = `${sessionBase}_media/${assetKey}`
+    const cacheKey = `${token}|${rawUrl}`
+    const newSize = payload.data.length
+
+    const existing = session.proxiedAvatars.get(assetKey)
+    if (existing !== undefined) {
+      session.proxiedAvatars.delete(assetKey)
+      session.proxiedAvatarBytes = Math.max(0, session.proxiedAvatarBytes - existing.data.length)
+    }
+
+    while (
+      session.proxiedAvatars.size > 0 &&
+      (session.proxiedAvatars.size >= AVATAR_PROXY_MAX_ENTRIES ||
+        session.proxiedAvatarBytes + newSize > AVATAR_PROXY_MAX_TOTAL_BYTES)
+    ) {
+      const evictedKey = session.proxiedAvatars.keys().next().value
+      if (evictedKey === undefined) break
+      const evictedEntry = session.proxiedAvatars.get(evictedKey)
+      session.proxiedAvatars.delete(evictedKey)
+      if (evictedEntry !== undefined) {
+        session.proxiedAvatarBytes = Math.max(0, session.proxiedAvatarBytes - evictedEntry.data.length)
+      }
+      const evictedSuffix = `/_media/${evictedKey}`
+      for (const [hKey, hVal] of session.proxiedAvatarHandles.entries()) {
+        if (hVal.endsWith(evictedSuffix)) {
+          session.proxiedAvatarHandles.delete(hKey)
+        }
+      }
+    }
+
+    session.proxiedAvatars.set(assetKey, payload)
+    session.proxiedAvatarBytes += newSize
+
+    for (const [hKey, hVal] of session.proxiedAvatarHandles.entries()) {
+      if (hVal === handleUrl && hKey !== cacheKey) {
+        session.proxiedAvatarHandles.delete(hKey)
+      }
+    }
+    session.proxiedAvatarHandles.set(cacheKey, handleUrl)
+    session.failedAvatarAt.delete(rawUrl)
+    return handleUrl
+  }
+
+  private async defaultFetchAvatar(
+    rawUrl: string,
+    signal?: AbortSignal,
+  ): Promise<{ data: Buffer; mimeType: string } | null> {
+    const parsedInitial = parseSafeRemoteAvatarUrl(rawUrl)
+    if (!parsedInitial) return null
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      controller.abort(new Error('avatar_fetch_timeout'))
+    }, AVATAR_FETCH_TIMEOUT_MS)
+    timer.unref?.()
+
+    const onExternalAbort = (): void => {
+      controller.abort(signal?.reason)
+    }
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timer)
+        return null
+      }
+      signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+
+    const useCustomFetch = this.options.fetchImpl !== undefined && this.options.fetchImpl !== globalThis.fetch
+
+    try {
+      let currentUrl = parsedInitial
+      for (let hop = 0; hop <= AVATAR_MAX_REDIRECTS; hop += 1) {
+        // Always validate DNS resolution unconditionally on initial URL and every redirect hop.
+        const validatedAddresses = await resolveAndValidateAvatarHost(
+          currentUrl.hostname,
+          controller.signal,
+          this.options.avatarDnsLookup,
+        )
+        if (!validatedAddresses || validatedAddresses.length === 0 || controller.signal.aborted) {
+          return null
+        }
+
+        if (useCustomFetch) {
+          const response = await this.fetchImpl(currentUrl.href, {
+            method: 'GET',
+            redirect: 'manual',
+            headers: {
+              Accept: 'image/png, image/jpeg, image/webp, image/gif',
+            },
+            signal: controller.signal,
+          })
+
+          if (response.status >= 300 && response.status < 400) {
+            await response.body?.cancel().catch(() => {})
+            if (hop >= AVATAR_MAX_REDIRECTS) return null
+            const location = response.headers.get('location')?.trim() ?? ''
+            if (location === '') return null
+            let nextUrl: URL
+            try {
+              nextUrl = new URL(location, currentUrl)
+            } catch {
+              return null
+            }
+            const safeNext = parseSafeRemoteAvatarUrl(nextUrl.href)
+            if (!safeNext) return null
+            currentUrl = safeNext
+            continue
+          }
+
+          if (response.status < 200 || response.status >= 300) {
+            await response.body?.cancel().catch(() => {})
+            return null
+          }
+
+          const contentType = response.headers.get('content-type') ?? ''
+          if (!isAllowedAvatarDeclaredContentType(contentType)) {
+            await response.body?.cancel().catch(() => {})
+            return null
+          }
+
+          const rawContentLength = response.headers.get('content-length')?.trim() ?? ''
+          if (rawContentLength !== '') {
+            const parsedLen = Number(rawContentLength)
+            if (Number.isFinite(parsedLen) && parsedLen > AVATAR_MAX_BYTES) {
+              await response.body?.cancel().catch(() => {})
+              return null
+            }
+          }
+
+          const data = await readBoundedResponseBody(response, AVATAR_MAX_BYTES)
+          if (!data || data.length === 0) return null
+          return normalizeValidatedAvatarPayload({ data, mimeType: contentType })
+        }
+
+        // Production default transport pins the socket to the already-validated DNS records to eliminate DNS rebinding TOCTOU.
+        const pinnedRes = await fetchAvatarWithPinnedTransport(
+          currentUrl,
+          validatedAddresses,
+          controller.signal,
+          this.options.avatarPinnedTransport,
+        )
+        if (!pinnedRes) return null
+        if (pinnedRes.status >= 300 && pinnedRes.status < 400) {
+          if (hop >= AVATAR_MAX_REDIRECTS || pinnedRes.location === '') return null
+          let nextUrl: URL
+          try {
+            nextUrl = new URL(pinnedRes.location, currentUrl)
+          } catch {
+            return null
+          }
+          const safeNext = parseSafeRemoteAvatarUrl(nextUrl.href)
+          if (!safeNext) return null
+          currentUrl = safeNext
+          continue
+        }
+        if (!pinnedRes.body || pinnedRes.body.length === 0) return null
+        return normalizeValidatedAvatarPayload({ data: pinnedRes.body, mimeType: pinnedRes.contentType })
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+    }
+  }
+
+  private async fetchSingleAvatar(
+    rawUrl: string,
+    signal?: AbortSignal,
+  ): Promise<{ data: Buffer; mimeType: string } | null> {
+    if (this.options.fetchAvatar) {
+      return await this.options.fetchAvatar(rawUrl, signal)
+    }
+    return await this.defaultFetchAvatar(rawUrl, signal)
+  }
+
+  private async fetchAvatarDeduplicated(
+    session: DesktopMiniAppSessionInternal,
+    rawUrl: string,
+    batchSignal: AbortSignal,
+  ): Promise<{ data: Buffer; mimeType: string } | null> {
+    if (batchSignal.aborted) return null
+
+    let shared = session.inFlightAvatars.get(rawUrl)
+    let state = shared ? this.inFlightAvatarControls.get(shared) : undefined
+    if (!shared || !state) {
+      const fetchController = new AbortController()
+      const newState = { controller: fetchController, waiters: 0, settled: false }
+      const promise = Promise.resolve()
+        .then(() => this.fetchSingleAvatar(rawUrl, fetchController.signal))
+        .then((res) => normalizeValidatedAvatarPayload(res), () => null)
+        .finally(() => {
+          newState.settled = true
+          if (session.inFlightAvatars.get(rawUrl) === promise) {
+            session.inFlightAvatars.delete(rawUrl)
+          }
+        })
+      this.inFlightAvatarControls.set(promise, newState)
+      session.inFlightAvatars.set(rawUrl, promise)
+      shared = promise
+      state = newState
+    }
+
+    state.waiters += 1
+    let onBatchAbort: (() => void) | undefined
+    const batchAbortPromise = new Promise<null>((resolve) => {
+      if (batchSignal.aborted) {
+        resolve(null)
+        return
+      }
+      onBatchAbort = () => resolve(null)
+      batchSignal.addEventListener('abort', onBatchAbort, { once: true })
+    })
+
+    try {
+      return await Promise.race([shared, batchAbortPromise])
+    } finally {
+      if (onBatchAbort) batchSignal.removeEventListener('abort', onBatchAbort)
+      state.waiters = Math.max(0, state.waiters - 1)
+      if (state.waiters === 0 && !state.settled && batchSignal.aborted) {
+        state.controller.abort(batchSignal.reason)
+        if (session.inFlightAvatars.get(rawUrl) === shared) {
+          session.inFlightAvatars.delete(rawUrl)
+        }
+      }
+    }
+  }
+
+  private async proxyTeamAgentResponseAvatars(
+    session: DesktopMiniAppSessionInternal,
+    result: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    if (result === null || typeof result !== 'object') return result
+
+    const canServeProxied = this.isolatedPort > 0
+    const sessionBase = canServeProxied ? this.sessionBaseUrl(session) : ''
+
+    interface AvatarCandidate {
+      cacheKey: string
+      token: string
+      rawUrl: string
+    }
+
+    const candidates = new Map<string, AvatarCandidate>()
+    let foundAnyAvatarField = false
+
+    // Iterative explicit-stack collection avoids stack overflow and never stops early at an arbitrary depth.
+    {
+      const walkSeen = new WeakSet<object>()
+      const stack: unknown[] = [result]
+      while (stack.length > 0) {
+        const node = stack.pop()
+        if (node === null || typeof node !== 'object') continue
+        if (walkSeen.has(node)) continue
+        walkSeen.add(node)
+        if (Array.isArray(node)) {
+          for (let i = node.length - 1; i >= 0; i -= 1) {
+            const item = node[i]
+            if (item !== null && typeof item === 'object') stack.push(item)
+          }
+          continue
+        }
+        if (!isTraversableJsonObject(node)) continue
+        const rawAvatar = node.avatar_url
+        if (typeof rawAvatar === 'string') {
+          foundAnyAvatarField = true
+          const trimmed = rawAvatar.trim()
+          if (
+            trimmed !== '' &&
+            !(sessionBase !== '' && trimmed.startsWith(sessionBase)) &&
+            !SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)
+          ) {
+            const token = computeTeamAgentAvatarToken(node, trimmed)
+            const cacheKey = `${token}|${trimmed}`
+            if (!candidates.has(cacheKey)) {
+              candidates.set(cacheKey, { cacheKey, token, rawUrl: trimmed })
+            }
+          }
+        }
+        const values = Object.values(node)
+        for (let i = values.length - 1; i >= 0; i -= 1) {
+          const val = values[i]
+          if (val !== null && typeof val === 'object') stack.push(val)
+        }
+      }
+    }
+
+    if (!foundAnyAvatarField) return result
+
+    const resolvedHandles = new Map<string, string>()
+
+    const resolveRewrittenAvatarUrl = (record: Record<string, unknown>, rawVal: string): string => {
+      const trimmed = rawVal.trim()
+      if (trimmed === '') return ''
+      if (sessionBase !== '' && trimmed.startsWith(sessionBase)) {
+        const rel = trimmed.slice(sessionBase.length)
+        const match = PROXIED_AVATAR_PATH_RE.exec(rel)
+        if (match && !session.proxiedAvatars.has(match[1]!)) return ''
+        return trimmed
+      }
+      if (SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)) return trimmed
+      const token = computeTeamAgentAvatarToken(record, trimmed)
+      const cacheKey = `${token}|${trimmed}`
+      const handle = resolvedHandles.get(cacheKey)
+      if (!handle) return ''
+      const assetKey = `avatar_${token}`
+      if (session.proxiedAvatarHandles.get(cacheKey) !== handle || !session.proxiedAvatars.has(assetKey)) {
+        return ''
+      }
+      return handle
+    }
+
+    // Iterative explicit-stack rewrite preserves DAG-shared references, handles Object.create(null), and never leaks deep avatar_url strings.
+    const rewriteTree = (root: unknown): unknown => {
+      if (root === null || typeof root !== 'object') return root
+      const memo = new WeakMap<object, unknown>()
+      const makeShell = (obj: object): unknown => {
+        if (memo.has(obj)) return memo.get(obj)
+        if (Array.isArray(obj)) {
+          const out: unknown[] = new Array(obj.length)
+          memo.set(obj, out)
+          return out
+        }
+        if (isTraversableJsonObject(obj)) {
+          const out: Record<string, unknown> = Object.getPrototypeOf(obj) === null ? Object.create(null) : {}
+          memo.set(obj, out)
+          return out
+        }
+        return obj
+      }
+
+      const rootOut = makeShell(root)
+      if (rootOut === root) return root
+      const visited = new WeakSet<object>()
+      const stack: Array<{ src: object; dst: unknown }> = [{ src: root, dst: rootOut }]
+      while (stack.length > 0) {
+        const frame = stack.pop()!
+        if (visited.has(frame.src)) continue
+        visited.add(frame.src)
+        if (Array.isArray(frame.src)) {
+          const dstArr = frame.dst as unknown[]
+          for (let i = 0; i < frame.src.length; i += 1) {
+            const item = frame.src[i]
+            if (item !== null && typeof item === 'object') {
+              const childOut = makeShell(item)
+              dstArr[i] = childOut
+              if (childOut !== item && !visited.has(item)) {
+                stack.push({ src: item, dst: childOut })
+              }
+            } else {
+              dstArr[i] = item
+            }
+          }
+        } else {
+          const srcRec = frame.src as Record<string, unknown>
+          const dstRec = frame.dst as Record<string, unknown>
+          for (const [k, v] of Object.entries(srcRec)) {
+            if (k === 'avatar_url' && typeof v === 'string') {
+              dstRec[k] = resolveRewrittenAvatarUrl(srcRec, v)
+            } else if (v !== null && typeof v === 'object') {
+              const childOut = makeShell(v)
+              dstRec[k] = childOut
+              if (childOut !== v && !visited.has(v)) {
+                stack.push({ src: v, dst: childOut })
+              }
+            } else {
+              dstRec[k] = v
+            }
+          }
+        }
+      }
+      return rootOut
+    }
+
+    if (canServeProxied && candidates.size > 0) {
+      const now = Date.now()
+      const uncachedByUrl = new Map<string, AvatarCandidate[]>()
+
+      for (const candidate of candidates.values()) {
+        const assetKey = `avatar_${candidate.token}`
+        const expectedHandle = `${sessionBase}_media/${assetKey}`
+        const cachedHandle = session.proxiedAvatarHandles.get(candidate.cacheKey)
+        const cachedBlob = session.proxiedAvatars.get(assetKey)
+        if (cachedHandle === expectedHandle && cachedBlob !== undefined) {
+          // Refresh LRU recency on hit
+          session.proxiedAvatars.delete(assetKey)
+          session.proxiedAvatars.set(assetKey, cachedBlob)
+          resolvedHandles.set(candidate.cacheKey, cachedHandle)
+          continue
+        }
+        if (cachedHandle !== undefined) {
+          session.proxiedAvatarHandles.delete(candidate.cacheKey)
+        }
+
+        const failedAt = session.failedAvatarAt.get(candidate.rawUrl)
+        if (failedAt !== undefined) {
+          if (now - failedAt < AVATAR_FAILURE_COOLDOWN_MS) {
+            continue
+          }
+          session.failedAvatarAt.delete(candidate.rawUrl)
+        }
+
+        if (!parseSafeRemoteAvatarUrl(candidate.rawUrl)) {
+          this.recordFailedAvatar(session, candidate.rawUrl, now)
+          continue
+        }
+
+        const existingGroup = uncachedByUrl.get(candidate.rawUrl)
+        if (existingGroup) {
+          existingGroup.push(candidate)
+        } else {
+          uncachedByUrl.set(candidate.rawUrl, [candidate])
+        }
+      }
+
+      const fetchGroups = [...uncachedByUrl.entries()]
+      if (fetchGroups.length > 0 && !signal?.aborted) {
+        const batchController = new AbortController()
+        let batchTimedOut = false
+        let resolveBudget: (() => void) | undefined
+        const budgetDonePromise = new Promise<void>((resolve) => {
+          resolveBudget = resolve
+        })
+        const batchTimer = setTimeout(() => {
+          batchTimedOut = true
+          batchController.abort(new Error('avatar_batch_budget_exceeded'))
+          resolveBudget?.()
+        }, AVATAR_BATCH_BUDGET_MS)
+        batchTimer.unref?.()
+
+        const onParentAbort = (): void => {
+          batchController.abort(signal?.reason)
+          resolveBudget?.()
+        }
+        if (signal) {
+          signal.addEventListener('abort', onParentAbort, { once: true })
+        }
+
+        const startedUrls = new Set<string>()
+        const succeededUrls = new Set<string>()
+        let nextIdx = 0
+        let batchFinished = false
+
+        const runWorker = async (): Promise<void> => {
+          while (!batchFinished && !batchController.signal.aborted) {
+            const idx = nextIdx
+            nextIdx += 1
+            if (idx >= fetchGroups.length) return
+            const [rawUrl, group] = fetchGroups[idx]!
+            startedUrls.add(rawUrl)
+            const validated = await this.fetchAvatarDeduplicated(session, rawUrl, batchController.signal)
+            if (batchFinished) return
+            if (validated) {
+              succeededUrls.add(rawUrl)
+              for (const item of group) {
+                const handleUrl = this.registerProxiedAvatar(session, item.token, item.rawUrl, sessionBase, validated)
+                resolvedHandles.set(item.cacheKey, handleUrl)
+              }
+            } else if (!signal?.aborted) {
+              this.recordFailedAvatar(session, rawUrl, Date.now())
+            }
+          }
+        }
+
+        const workerCount = Math.min(AVATAR_FETCH_CONCURRENCY, fetchGroups.length)
+        const workersPromise = Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+        workersPromise.catch(() => {})
+
+        try {
+          await Promise.race([workersPromise, budgetDonePromise])
+        } finally {
+          batchFinished = true
+          clearTimeout(batchTimer)
+          if (signal) signal.removeEventListener('abort', onParentAbort)
+        }
+
+        if (batchTimedOut && !signal?.aborted) {
+          const failTs = Date.now()
+          for (const rawUrl of startedUrls) {
+            if (!succeededUrls.has(rawUrl)) {
+              this.recordFailedAvatar(session, rawUrl, failTs)
+            }
+          }
+        }
+      }
+    }
+
+    return rewriteTree(result)
   }
 
   /**
@@ -4266,6 +5313,33 @@ export class ArkmeDesktopMiniAppRuntime {
         'X-Content-Type-Options': 'nosniff',
       })
       res.end(req.method === 'HEAD' ? undefined : js)
+      return
+    }
+    const proxiedAvatarMatch = PROXIED_AVATAR_PATH_RE.exec(relAsset)
+    if (proxiedAvatarMatch) {
+      const avatarKey = proxiedAvatarMatch[1]!
+      const entry = session.proxiedAvatars.get(avatarKey)
+      if (!entry) {
+        res.writeHead(404, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        })
+        res.end(req.method === 'HEAD' ? undefined : 'Not Found')
+        return
+      }
+      // Refresh LRU recency on hit
+      session.proxiedAvatars.delete(avatarKey)
+      session.proxiedAvatars.set(avatarKey, entry)
+      res.writeHead(200, {
+        'Content-Type': entry.mimeType,
+        'Content-Length': String(entry.data.length),
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      })
+      res.end(req.method === 'HEAD' ? undefined : entry.data)
       return
     }
 

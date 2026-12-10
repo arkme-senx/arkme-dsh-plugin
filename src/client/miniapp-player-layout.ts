@@ -66,8 +66,8 @@ export const DESKTOP_PLAYER_COMPACT_WIDTH_PX = 420
 export const DESKTOP_PLAYER_COMPACT_HEIGHT_PX = 820
 export const DESKTOP_PLAYER_LANDSCAPE_WIDTH_PX = 844
 export const DESKTOP_PLAYER_LANDSCAPE_HEIGHT_PX = 540
-export const DESKTOP_PLAYER_WIDE_WIDTH_PX = 1120
-export const DESKTOP_PLAYER_WIDE_HEIGHT_PX = 860
+export const DESKTOP_PLAYER_WIDE_WIDTH_PX = 1380
+export const DESKTOP_PLAYER_WIDE_HEIGHT_PX = 900
 
 export interface MiniAppPlayerGeometryInput {
   display?: MiniAppDisplayDeclaration | undefined

@@ -87,6 +87,10 @@ describe('Desktop MiniApp adaptive layout policy', () => {
     })
     expect(responsiveAuto.resolvedMode).toBe('wide')
     expect(responsiveAuto.hostSizeMode).toBe('wide')
+    expect(responsiveAuto.widthCss).toBe('min(1380px, calc(100vw - 48px))')
+    expect(responsiveAuto.heightCss).toBe('min(900px, calc(100vh - 48px))')
+    expect(responsiveAuto.fallbackViewportWidth).toBe(1380)
+    expect(responsiveAuto.fallbackViewportHeight).toBe(900)
     expect(responsiveAuto.isDeclaredResponsive).toBe(true)
     expect(responsiveAuto.isTryingWideOnCompact).toBe(false)
 
