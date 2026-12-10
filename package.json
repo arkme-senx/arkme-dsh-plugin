@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.108",
+  "version": "3.0.109",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.108 更新",
-      "summary": "release(miniapps): Team AI Ops MiniApp desktop wide layout, Fake-IP/OSS avatar proxy & latest dev",
-      "publishedAt": "2026-12-10T10:11:11.276Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.108"
+      "title": "Arkme 插件 3.0.109 更新",
+      "summary": "test(service-architecture): 补齐小程序团队授权门面方法登记并重触发发版",
+      "publishedAt": "2026-12-10T12:26:11.704Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.109"
     },
     "localHistory": {
       "version": 1
