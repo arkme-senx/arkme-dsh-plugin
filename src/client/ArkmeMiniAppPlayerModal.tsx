@@ -794,6 +794,10 @@ export function ArkmeMiniAppPlayerModal({
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState>()
   const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
   const [confirmBusy, setConfirmBusy] = useState(false)
+  const [pendingTaskMount, setPendingTaskMount] = useState<{ shareCode: string; nonce: number; fallbackUrl?: string } | undefined>(undefined)
+  const floatingArkoEligibleRef = useRef<boolean>(false)
+  const taskMountNonceRef = useRef<number>(0)
+  const pendingTaskMountReplyRef = useRef<Map<number, { reply: Record<string, unknown>; envelopeId: string; method: string; callSessionId: string; startedAt: number }>>(new Map())
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
@@ -1137,6 +1141,9 @@ export function ArkmeMiniAppPlayerModal({
           ...(callVisitId ? { visitId: callVisitId } : {}),
           envelope,
           ...(confirmationToken ? { confirmationToken } : {}),
+          ...(floatingArkoEligibleRef.current && pendingConfirmRef.current === undefined
+            ? { preferInHostTaskForm: true }
+            : {}),
         },
         signal,
       )
@@ -1172,7 +1179,29 @@ export function ArkmeMiniAppPlayerModal({
         const result = res.reply.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
         const ok = result?.ok !== false
         const err = result?.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : undefined
-        if (ok && typeof res.openUrl === 'string') {
+        if (
+          ok &&
+          typeof res.mountTaskFormCode === 'string' &&
+          /^[A-Za-z0-9_-]{6,32}$/.test(res.mountTaskFormCode.trim()) &&
+          floatingArkoEligibleRef.current &&
+          pendingConfirmRef.current === undefined
+        ) {
+          taskMountNonceRef.current += 1
+          const nonce = taskMountNonceRef.current
+          pendingTaskMountReplyRef.current.set(nonce, {
+            reply: res.reply as unknown as Record<string, unknown>,
+            envelopeId: typeof envelope.id === 'string' ? envelope.id : '',
+            method,
+            callSessionId,
+            startedAt,
+          })
+          setPendingTaskMount({
+            shareCode: res.mountTaskFormCode.trim(),
+            nonce,
+            ...(typeof res.openUrl === 'string' ? { fallbackUrl: res.openUrl } : {}),
+          })
+          return
+        } else if (ok && typeof res.openUrl === 'string') {
           if (!TRUSTED_TASK_FORM_URL_RE.test(res.openUrl)) {
             const msg = '拒绝打开非受信任的收集表单链接'
             pushDiag({ method, ok: false, code: 'invalid_request', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
@@ -3419,6 +3448,39 @@ export function ArkmeMiniAppPlayerModal({
         <ArkmeFloatingArkoCompanion
           surface="miniapp"
           suppressed={Boolean(pendingConfirm)}
+          pendingTaskMount={pendingTaskMount}
+          onEligibilityChange={(nextEligible) => {
+            floatingArkoEligibleRef.current = nextEligible
+          }}
+          onTaskMountResult={(nonce, mountOk, fallbackUrl, errorMessage) => {
+            const pending = pendingTaskMountReplyRef.current.get(nonce)
+            if (!pending) return
+            pendingTaskMountReplyRef.current.delete(nonce)
+            if (mountOk) {
+              pushDiag({ method: pending.method, ok: true, durationMs: Math.max(0, Date.now() - pending.startedAt) })
+              postReplyToIframe(pending.reply, pending.callSessionId)
+              return
+            }
+            if (fallbackUrl && TRUSTED_TASK_FORM_URL_RE.test(fallbackUrl) && typeof window !== 'undefined' && typeof window.open === 'function') {
+              const openedWin = window.open(fallbackUrl, '_blank', 'noopener,noreferrer')
+              if (openedWin) {
+                pushDiag({ method: pending.method, ok: true, durationMs: Math.max(0, Date.now() - pending.startedAt) })
+                postReplyToIframe(pending.reply, pending.callSessionId)
+                return
+              }
+            }
+            const msg = errorMessage || '浮窗挂载失败且外部窗口被拦截，请允许弹窗后重试'
+            pushDiag({ method: pending.method, ok: false, code: 'mount_failed', message: msg, durationMs: Math.max(0, Date.now() - pending.startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: pending.envelopeId,
+              source: 'host',
+              target: 'web',
+              method: pending.method,
+              result: { ok: false, data: null, error: { code: 'mount_failed', message: msg }, meta: {} },
+            }, pending.callSessionId)
+          }}
           contextMeta={{
             mode: 'miniapp',
             targetId: activeSession.extensionId,
