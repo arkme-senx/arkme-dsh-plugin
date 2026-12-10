@@ -210,14 +210,27 @@ describe('cache-first adjacent pages', () => {
     expect(remote).toHaveBeenCalledOnce()
   })
   it('starts network faster for newer pages when local cache lookup stalls', async () => {
-    let localSignal: AbortSignal | undefined
-    const local = vi.fn((signal: AbortSignal) => { localSignal = signal; return new Promise<ArkmeTimelinePage>(() => {}) })
-    const remote = vi.fn().mockResolvedValue(older)
-    const started = performance.now()
-    await expect(readConversationAdjacentPage(local, remote, new AbortController().signal, false, 'requested', 'newer')).resolves.toBe(older)
-    expect(localSignal?.aborted).toBe(true)
-    expect(remote).toHaveBeenCalledOnce()
-    expect(performance.now() - started).toBeLessThan(110)
+    vi.useFakeTimers()
+    try {
+      let localSignal: AbortSignal | undefined
+      const local = vi.fn((signal: AbortSignal) => {
+        localSignal = signal
+        return new Promise<ArkmeTimelinePage>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })
+      const remote = vi.fn().mockResolvedValue(older)
+      const pending = readConversationAdjacentPage(local, remote, new AbortController().signal, false, 'requested', 'newer')
+      await vi.advanceTimersByTimeAsync(34)
+      expect(localSignal?.aborted).toBe(false)
+      expect(remote).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      await expect(pending).resolves.toBe(older)
+      expect(localSignal?.aborted).toBe(true)
+      expect(remote).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
   })
   it('does not let a cached terminal newer page hide a subsequently advanced message head', async () => {
     const remote = vi.fn().mockResolvedValue(page([record(10)]))

@@ -7335,6 +7335,7 @@ export function ArkmeSurface({
     }
   }, [fileAdmissionScope, fileTasks.tasks, items, hideSyncWindow, liveTextSends, visibleFileAdmissions])
 
+  const sendPlaceholdersRef = useRef(new Map<string, 'admission' | 'confirmed'>())
   const { canonicalDisplayItems, sendPlaceholders } = useMemo(() => {
     const remoteIds = new Set(items.map(item => item.itemUid))
     const hasSend = conversationSendIndex(items)
@@ -7372,10 +7373,15 @@ export function ArkmeSurface({
         // Sync projections are wire items and do not carry local photo presentation.
         return [committed === item ? item : bindSentFileTaskLocals(committed, fileTasks.tasks)]
       }) : displayItems
-    return { canonicalDisplayItems: source ? recordMutations.projectWindow(visible, source, selfSources).sort(compareTimelineMessages) : visible, sendPlaceholders }
+    const previousPlaceholders = sendPlaceholdersRef.current
+    const stablePlaceholders = previousPlaceholders.size === sendPlaceholders.size
+      && [...sendPlaceholders.entries()].every(([key, value]) => previousPlaceholders.get(key) === value)
+      ? previousPlaceholders : (sendPlaceholdersRef.current = sendPlaceholders)
+    return { canonicalDisplayItems: source ? recordMutations.projectWindow(visible, source, selfSources).sort(compareTimelineMessages) : visible, sendPlaceholders: stablePlaceholders }
   }, [items, hideSyncWindow, syncChanges, visibleFileTasks, fileTasks.tasks, fileTasks.activeTaskKeys, fileAdmissionScope, liveTextSends, timelineMode, recordMutations, recordMutationSnapshot, source, selfSources, extensionSendTasks])
+  const reeditItemsRef = useRef(new Set<ArkmeTimelineItem>())
   const { displayItems, reeditItems } = useMemo(() => {
-    const reeditItems = new Set<ArkmeTimelineItem>()
+    const nextReeditItems = new Set<ArkmeTimelineItem>()
     // Apply local edits last so same-version sync bodies cannot overwrite the preview.
     const archivedUids = source !== undefined && isArkmeSelfWorkspaceSource(source) && authenticatedAccountKey !== undefined
       ? recordArchiveStore.archivedUids(authenticatedAccountKey)
@@ -7385,10 +7391,14 @@ export function ArkmeSurface({
       : canonicalDisplayItems
     const projected = filtered.map(item => {
       const edited = projectRecordReedit(item, reeditSubmissions.jobs)
-      if (edited !== item) reeditItems.add(edited)
+      if (edited !== item) nextReeditItems.add(edited)
       return edited
     })
-    return { displayItems: projected, reeditItems }
+    const previousReedits = reeditItemsRef.current
+    const stableReedits = previousReedits.size === nextReeditItems.size
+      && [...nextReeditItems].every(item => previousReedits.has(item))
+      ? previousReedits : (reeditItemsRef.current = nextReeditItems)
+    return { displayItems: projected, reeditItems: stableReedits }
   }, [canonicalDisplayItems, reeditSubmissions.jobs, source, authenticatedAccountKey, recordArchiveRevision])
   const waitingDeliveryKey = useMemo(() => {
     const waiting = new Set([...sendPlaceholders].filter(([, kind]) => kind === 'confirmed').map(([uid]) => uid))
@@ -7576,6 +7586,7 @@ export function ArkmeSurface({
       for (const key of leftKeys) if (!Object.is(left[key], right[key])) return false
       return true
     }
+    let cachedOfflineRelinkSig: string | undefined
     const stabilized = liveDisplayRows.map((row, index) => {
       const previous = index === 0 ? undefined : liveDisplayRows[index - 1]
       const next = liveDisplayRows[index + 1]
@@ -7585,7 +7596,10 @@ export function ArkmeSurface({
         : row.kind === 'message' ? (isSameDayConversationNotice(next, row.item.sendAtMillis) ? 'notice' : 'other')
         : row.kind === 'notice' ? (isSameDayConversationNotice(next, row.occurredAtMillis) ? 'notice' : 'other')
         : 'na'
-      const neighborSig = `${startsDay ? 1 : 0}:${prevIsMemberJoin ? 1 : 0}:${nextGapState}`
+      const relinkSig = row.kind === 'offline-context'
+        ? (cachedOfflineRelinkSig ??= offlineRelinkOptions(displayItems).map(option => `${option.messageRef}:${option.label}`).join('\0'))
+        : ''
+      const neighborSig = `${startsDay ? 1 : 0}:${prevIsMemberJoin ? 1 : 0}:${nextGapState}:${relinkSig}`
       const cached = previousEntries.get(row.id)
       const chosen = cached && cached.neighborSig === neighborSig
         && shallowRowEqual(cached.row as unknown as Record<string, unknown>, row as unknown as Record<string, unknown>)
@@ -7595,7 +7609,7 @@ export function ArkmeSurface({
     })
     displayRowsCacheRef.current = { scope, entries: nextEntries }
     return stabilized
-  }, [liveDisplayRows, authenticatedAccountKey, conversationKey, displayTimeZone])
+  }, [liveDisplayRows, displayItems, authenticatedAccountKey, conversationKey, displayTimeZone])
   const displayRowsRef = useRef(displayRows)
   displayRowsRef.current = displayRows
   const displayItemsRef = useRef(displayItems)
