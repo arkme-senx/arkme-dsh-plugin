@@ -4235,11 +4235,15 @@ export function ArkmeSurface({
       if (changed || intent === 'return-to-latest') {
         const body = bodyRef.current
         const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
-        pendingViewportRestoreRef.current = { sourceKey, followLatest,
-          viewport: intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
-            : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
-              : body === null ? conversationCacheRef.current.getViewport(sourceKey)
-                : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined) }
+        // Appending a newer history page below the viewport preserves existing row positions;
+        // avoid rewriting scrollTop with an anchor restore while the user is scrolling downward.
+        if (!(direction === 'newer' && intent === 'history' && (hadCachedTimeline || restoredLocalTimeline))) {
+          pendingViewportRestoreRef.current = { sourceKey, followLatest,
+            viewport: intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
+              : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
+                : body === null ? conversationCacheRef.current.getViewport(sourceKey)
+                  : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined) }
+        }
         if (historyTiming) {
           const previous = new Set(cached?.unified?.events.map(event => event.eventId))
           const rows = new Set(unified.events.flatMap(event =>
@@ -5360,7 +5364,10 @@ export function ArkmeSurface({
     try {
       if (newerCursor !== undefined) await loadTimeline(newerCursor, true, 40, 'history')
       else await loadTimeline(undefined, true, 40, 'newer-refresh')
-      if (current()) setNewerLoadFailure(undefined)
+      if (current()) {
+        newerContinuationReadyRef.current = { generation, windowRevision }
+        setNewerLoadFailure(undefined)
+      }
     } catch {
       if (current()) setNewerLoadFailure({ generation, windowRevision })
     } finally {
@@ -5393,6 +5400,35 @@ export function ArkmeSurface({
     }
   }, [conversationKey, knownLatestSequence, newerHasMore])
 
+  const newerContinuationReadyRef = useRef<{ generation: number; windowRevision: number }>()
+  const newerSentinelNearRef = useRef(false)
+  const maybePreloadNewerNearBottom = useCallback(() => {
+    const root = bodyRef.current
+    if (!newerSentinelNearRef.current || !activeConversation || !authenticated || ui.conversationTarget !== undefined
+      || root === null || loadingNewer || !newerHasMore || !canLoadNewer
+      || newerLoadFailed || timelineStateKey !== conversationKey
+      || timelineRequestsRef.current.has('newer')) return
+    const clientHeight = root.clientHeight
+    if (clientHeight <= 0) return
+    const distanceToBottom = root.scrollHeight - root.scrollTop - clientHeight
+    const threshold = Math.max(clientHeight * 2, 1200)
+    const preload = newerPreloadRef.current
+    if (distanceToBottom > threshold) return
+    if (hasActiveTimelineRefresh()) {
+      pendingNewerAfterRefreshRef.current = {
+        generation: timelineGenerationRef.current,
+        windowRevision: timelineWindowRevisionRef.current,
+        manual: pendingNewerAfterRefreshRef.current?.manual === true,
+      }
+      return
+    }
+    const cursorKey = JSON.stringify([newerCursor ?? 'refresh-local-tail', knownLatestSequence])
+    if (preload.shouldRequest(cursorKey, root.scrollHeight, newerProgressRef.current)) void loadNewerHistory(false)
+  }, [activeConversation, authenticated, ui.conversationTarget, loadingNewer, newerHasMore, canLoadNewer,
+    newerLoadFailed, timelineStateKey, conversationKey, newerCursor, knownLatestSequence, loadNewerHistory])
+  const maybePreloadNewerRef = useRef(maybePreloadNewerNearBottom)
+  maybePreloadNewerRef.current = maybePreloadNewerNearBottom
+
   useEffect(() => {
     const root = bodyRef.current; const sentinel = newerSentinelRef.current
     if (!activeConversation || !authenticated || ui.conversationTarget !== undefined
@@ -5400,8 +5436,15 @@ export function ArkmeSurface({
       || newerLoadFailed || timelineStateKey !== conversationKey) return
     const preload = newerPreloadRef.current
     const cursorKey = JSON.stringify([newerCursor ?? 'refresh-local-tail', knownLatestSequence])
-    return observeConversationHistory(root, sentinel, near => {
+    const canAutoContinue = newerContinuationReadyRef.current?.generation === timelineGenerationRef.current
+      && newerContinuationReadyRef.current?.windowRevision === timelineWindowRevisionRef.current
+    if (canAutoContinue) newerContinuationReadyRef.current = undefined
+    const frame = canAutoContinue && typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(() => maybePreloadNewerRef.current())
+      : undefined
+    const stop = observeConversationHistory(root, sentinel, near => {
       if (newerPreloadRef.current !== preload || timelineRequestsRef.current.has('newer')) return
+      newerSentinelNearRef.current = near
       if (!near) {
         pendingNewerAfterRefreshRef.current = undefined
         preload.leaveThreshold()
@@ -5417,6 +5460,10 @@ export function ArkmeSurface({
       }
       if (preload.shouldRequest(cursorKey, root.scrollHeight, newerProgressRef.current)) void loadNewerHistory(false)
     }, 'bottom')
+    return () => {
+      if (frame !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame)
+      stop()
+    }
   }, [activeConversation, authenticated, conversationKey, timelineStateKey, loadNewerHistory,
     loadingNewer, newerCursor, canLoadNewer, newerHasMore, newerLoadFailed, knownLatestSequence, newerResumeRevision, ui.conversationTarget])
 
@@ -8996,6 +9043,7 @@ export function ArkmeSurface({
   }, [activeConversation, timelineStateKey, conversationKey, displayRows, interwovenWindow.prelude, displayTimeZone])
   const updateScrollAffordances = useConversationScrollFrame(`${authenticatedAccountKey}:${conversationKey}:${activeConversation}`, () => {
     bottomVisibility.measure()
+    maybePreloadNewerRef.current()
   })
   const readLoadedTail = !!unifiedWindow?.complete && !newerHasMore && !newerTailMissing && !!unifiedWindow.windowTokens.length && !timelineCache?.stale
     && unifiedWindow.sources.find(status => status.source === 'messages')?.status === 'ready'
@@ -10460,15 +10508,22 @@ export function ArkmeSurface({
 
             </ul>}</ArkmeAttachmentNavigationProvider>
             <div ref={newerSentinelRef} style={styles.sentinel} />
-            {newerHasMore && loadingNewer && !newerLoadFailed && <div role="status" aria-live="polite" data-arkme-newer-loading
-              style={{ minHeight: 28, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, color: arkmeTheme.secondary }}>
-              {tr('正在加载更新消息…')}
-            </div>}
-            {newerHasMore && newerLoadFailed && <div role="status" data-arkme-newer-load-error style={styles.notice}>
-              {tr('暂时无法加载后续消息')}
-              <button type="button" disabled={loadingNewer} onClick={() => { void loadNewerHistory(true) }}>
-                {loadingNewer ? tr('正在重试…') : tr('重试加载')}
-              </button>
+            {newerHasMore && <div role={newerLoadFailed ? 'alert' : 'status'} aria-live="polite"
+              data-arkme-newer-status={newerLoadFailed ? 'error' : loadingNewer ? 'loading' : 'idle'}
+              data-arkme-newer-loading={loadingNewer && !newerLoadFailed || undefined}
+              data-arkme-newer-load-error={newerLoadFailed || undefined}
+              style={{ minHeight: 36, padding: '6px 0 14px', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
+                fontSize: 11, color: newerLoadFailed ? arkmeTheme.danger : arkmeTheme.secondary }}>
+              {newerLoadFailed ? <>{tr('暂时无法加载后续消息')}
+                <button type="button" disabled={loadingNewer} onClick={() => { void loadNewerHistory(true) }}
+                  style={{ border: 0, padding: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>
+                  {loadingNewer ? tr('正在重试…') : tr('重试加载')}
+                </button></>
+                : loadingNewer ? tr('正在加载更新消息…')
+                : canLoadNewer ? <button type="button" onClick={() => { void loadNewerHistory(true) }}
+                  style={{ border: 0, padding: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit' }}>
+                  {tr('继续加载更新消息')}
+                </button> : null}
             </div>}
             <div ref={endAccessoryRef} data-arkme-conversation-end-accessory aria-hidden={activeSelectMode !== undefined || undefined}
               style={{ flexShrink: 0, visibility: activeSelectMode === undefined ? 'visible' : 'hidden', ...(displayRows.length === 0 ? { marginTop: 'auto' } : {}) }}>
