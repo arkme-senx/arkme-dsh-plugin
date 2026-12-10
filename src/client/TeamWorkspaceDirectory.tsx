@@ -65,7 +65,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     if(controller.current){if(!more)refreshPending.current=true;return}
     const previous=latest.current
     if(more&&(!previous?.hasMore||!previous.complete))return
-    const request=new AbortController();controller.current=request;refreshPending.current=false;previewRetry.current?.cancel();setLoading(true);setError('')
+    const request=new AbortController();controller.current=request;refreshPending.current=false;if(!more)previewRetry.current?.cancel();setLoading(true);setError('')
     try {
       const next=await callArkme<TeamWorkspacePage>('team.app.workspace',{expectedAccountKey:accountKey,teamRef,...(more?{cursor:previous!.nextCursor}:{})},request.signal)
       if(request.signal.aborted)return

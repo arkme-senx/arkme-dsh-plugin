@@ -108,7 +108,7 @@ function projectTeamConversationPreview(
   return {
     text: rawText,
     status,
-    ...(raw.retryable === true ? { retryable: true } : {}),
+    ...(typeof raw.retryable === 'boolean' ? { retryable: raw.retryable } : {}),
     hasMedia: raw.has_media === true,
     templateKind,
     ...(summary !== undefined ? { summary } : {}),
