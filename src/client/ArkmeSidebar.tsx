@@ -4078,6 +4078,10 @@ export function ArkmeSurface({
             conversationCacheRef.current.getTimeline(sourceKey)?.unified,
             recoveryCursor => readTimelinePage(recoveryCursor, 'cloud'),
             error => error instanceof ArkmeClientError && error.body.code === 'arkme-code-2001',
+            () => {
+              const reading = conversationCacheRef.current.getViewport(sourceKey)
+              return reading?.stickToBottom === false ? reading.anchorId : undefined
+            },
           )
           page = recovered.page
           rebuiltAround = recovered.rebuiltAround
@@ -4165,6 +4169,10 @@ export function ArkmeSurface({
     if ((direction === 'refresh' || intent === 'newer-refresh') && timelineCommitRevisionRef.current !== startCommitRevision) {
       if (intent === 'newer-refresh') newerPreloadRef.current.leaveThreshold()
       timelineRefreshScheduler.request()
+      return
+    }
+    if (rebuilt && direction === 'older' && timelineCommitRevisionRef.current !== startCommitRevision) {
+      olderLoadRef.current.preload.leaveThreshold()
       return
     }
     if (!sourceIsChat && recordMutationReadEpoch !== recordMutations.readEpoch) { timelineRefreshScheduler.request(); return }
