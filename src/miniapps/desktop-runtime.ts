@@ -1090,8 +1090,68 @@ function isTraversableJsonObject(value: unknown): value is Record<string, unknow
   return true
 }
 
+const CLOUD_PRESIGNED_MARKER_PARAMS: ReadonlySet<string> = new Set([
+  'x-oss-signature',
+  'ossaccesskeyid',
+  'x-amz-signature',
+  'q-signature',
+])
+
+const VOLATILE_PRESIGNED_AVATAR_QUERY_PARAMS: ReadonlySet<string> = new Set([
+  'x-oss-signature',
+  'x-oss-date',
+  'x-oss-expires',
+  'x-oss-credential',
+  'x-oss-security-token',
+  'x-oss-signature-version',
+  'x-oss-additional-headers',
+  'ossaccesskeyid',
+  'expires',
+  'signature',
+  'security-token',
+  'x-amz-signature',
+  'x-amz-date',
+  'x-amz-expires',
+  'x-amz-credential',
+  'x-amz-security-token',
+  'x-amz-algorithm',
+  'x-amz-signedheaders',
+  'q-sign-algorithm',
+  'q-ak',
+  'q-sign-time',
+  'q-key-time',
+  'q-header-list',
+  'q-url-param-list',
+  'q-signature',
+])
+
+function stableAvatarCacheIdentity(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return rawUrl
+    }
+    const entries = [...parsed.searchParams.entries()]
+    if (entries.length === 0) return rawUrl
+    // Require an explicit cloud presigned marker so generic `?signature=...` / `?expires=...` on arbitrary CDNs stay distinct.
+    if (!entries.some(([k]) => CLOUD_PRESIGNED_MARKER_PARAMS.has(k.toLowerCase()))) {
+      return rawUrl
+    }
+    const kept = entries
+      .filter(([k]) => !VOLATILE_PRESIGNED_AVATAR_QUERY_PARAMS.has(k.toLowerCase()))
+      .sort((a, b) => (a[0] !== b[0] ? (a[0] < b[0] ? -1 : 1) : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)))
+    const clean = new URL(parsed.origin + parsed.pathname)
+    for (const [k, v] of kept) {
+      clean.searchParams.append(k, v)
+    }
+    return clean.href
+  } catch {
+    return rawUrl
+  }
+}
+
 function computeTeamAgentAvatarToken(record: Record<string, unknown>, rawUrl: string): string {
-  const urlHash = sha256Hex(Buffer.from(rawUrl, 'utf8'))
+  const urlHash = sha256Hex(Buffer.from(stableAvatarCacheIdentity(rawUrl), 'utf8'))
   const userId = record.user_id
   if (typeof userId === 'number' && Number.isSafeInteger(userId) && userId > 0) {
     return `ta_u${userId}_${urlHash.slice(0, 12)}`
@@ -4995,7 +5055,8 @@ export class ArkmeDesktopMiniAppRuntime {
   ): Promise<{ data: Buffer; mimeType: string } | null> {
     if (batchSignal.aborted) return null
 
-    let shared = session.inFlightAvatars.get(rawUrl)
+    const dedupKey = stableAvatarCacheIdentity(rawUrl)
+    let shared = session.inFlightAvatars.get(dedupKey)
     let state = shared ? this.inFlightAvatarControls.get(shared) : undefined
     if (!shared || !state) {
       const fetchController = new AbortController()
@@ -5005,12 +5066,12 @@ export class ArkmeDesktopMiniAppRuntime {
         .then((res) => normalizeValidatedAvatarPayload(res), () => null)
         .finally(() => {
           newState.settled = true
-          if (session.inFlightAvatars.get(rawUrl) === promise) {
-            session.inFlightAvatars.delete(rawUrl)
+          if (session.inFlightAvatars.get(dedupKey) === promise) {
+            session.inFlightAvatars.delete(dedupKey)
           }
         })
       this.inFlightAvatarControls.set(promise, newState)
-      session.inFlightAvatars.set(rawUrl, promise)
+      session.inFlightAvatars.set(dedupKey, promise)
       shared = promise
       state = newState
     }
@@ -5033,8 +5094,8 @@ export class ArkmeDesktopMiniAppRuntime {
       state.waiters = Math.max(0, state.waiters - 1)
       if (state.waiters === 0 && !state.settled && batchSignal.aborted) {
         state.controller.abort(batchSignal.reason)
-        if (session.inFlightAvatars.get(rawUrl) === shared) {
-          session.inFlightAvatars.delete(rawUrl)
+        if (session.inFlightAvatars.get(dedupKey) === shared) {
+          session.inFlightAvatars.delete(dedupKey)
         }
       }
     }
@@ -5052,6 +5113,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
     interface AvatarCandidate {
       cacheKey: string
+      stableUrl: string
       token: string
       rawUrl: string
     }
@@ -5085,10 +5147,11 @@ export class ArkmeDesktopMiniAppRuntime {
             !(sessionBase !== '' && trimmed.startsWith(sessionBase)) &&
             !SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)
           ) {
+            const stableUrl = stableAvatarCacheIdentity(trimmed)
             const token = computeTeamAgentAvatarToken(node, trimmed)
-            const cacheKey = `${token}|${trimmed}`
+            const cacheKey = `${token}|${stableUrl}`
             if (!candidates.has(cacheKey)) {
-              candidates.set(cacheKey, { cacheKey, token, rawUrl: trimmed })
+              candidates.set(cacheKey, { cacheKey, stableUrl, token, rawUrl: trimmed })
             }
           }
         }
@@ -5115,7 +5178,7 @@ export class ArkmeDesktopMiniAppRuntime {
       }
       if (SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)) return trimmed
       const token = computeTeamAgentAvatarToken(record, trimmed)
-      const cacheKey = `${token}|${trimmed}`
+      const cacheKey = `${token}|${stableAvatarCacheIdentity(trimmed)}`
       const handle = resolvedHandles.get(cacheKey)
       if (!handle) return ''
       const assetKey = `avatar_${token}`
@@ -5207,24 +5270,24 @@ export class ArkmeDesktopMiniAppRuntime {
           session.proxiedAvatarHandles.delete(candidate.cacheKey)
         }
 
-        const failedAt = session.failedAvatarAt.get(candidate.rawUrl)
+        const failedAt = session.failedAvatarAt.get(candidate.stableUrl)
         if (failedAt !== undefined) {
           if (now - failedAt < AVATAR_FAILURE_COOLDOWN_MS) {
             continue
           }
-          session.failedAvatarAt.delete(candidate.rawUrl)
+          session.failedAvatarAt.delete(candidate.stableUrl)
         }
 
         if (!parseSafeRemoteAvatarUrl(candidate.rawUrl)) {
-          this.recordFailedAvatar(session, candidate.rawUrl, now)
+          this.recordFailedAvatar(session, candidate.stableUrl, now)
           continue
         }
 
-        const existingGroup = uncachedByUrl.get(candidate.rawUrl)
+        const existingGroup = uncachedByUrl.get(candidate.stableUrl)
         if (existingGroup) {
           existingGroup.push(candidate)
         } else {
-          uncachedByUrl.set(candidate.rawUrl, [candidate])
+          uncachedByUrl.set(candidate.stableUrl, [candidate])
         }
       }
 
@@ -5261,18 +5324,19 @@ export class ArkmeDesktopMiniAppRuntime {
             const idx = nextIdx
             nextIdx += 1
             if (idx >= fetchGroups.length) return
-            const [rawUrl, group] = fetchGroups[idx]!
-            startedUrls.add(rawUrl)
-            const validated = await this.fetchAvatarDeduplicated(session, rawUrl, batchController.signal)
+            const [stableUrl, group] = fetchGroups[idx]!
+            const fetchUrl = group[0]!.rawUrl
+            startedUrls.add(stableUrl)
+            const validated = await this.fetchAvatarDeduplicated(session, fetchUrl, batchController.signal)
             if (batchFinished) return
             if (validated) {
-              succeededUrls.add(rawUrl)
+              succeededUrls.add(stableUrl)
               for (const item of group) {
-                const handleUrl = this.registerProxiedAvatar(session, item.token, item.rawUrl, sessionBase, validated)
+                const handleUrl = this.registerProxiedAvatar(session, item.token, item.stableUrl, sessionBase, validated)
                 resolvedHandles.set(item.cacheKey, handleUrl)
               }
             } else if (!signal?.aborted) {
-              this.recordFailedAvatar(session, rawUrl, Date.now())
+              this.recordFailedAvatar(session, stableUrl, Date.now())
             }
           }
         }
