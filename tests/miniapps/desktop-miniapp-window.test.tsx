@@ -31,7 +31,9 @@ import {
   openMiniAppInWindowOrFallback,
   openPreloadedMiniAppSessionInWindowOrFallback,
   type MiniAppWindowBridge,
+  type MiniAppWindowChromeState,
   type MiniAppWindowClosedPayload,
+  type MiniAppWindowCommand,
   type MiniAppWindowPrefillArkoPayload,
   type MiniAppWindowTarget,
 } from '../../src/client/miniapp-window.js'
@@ -59,6 +61,8 @@ function createFakeBridge() {
   const invalidatedListeners = new Set<() => void>()
   const prefillListeners = new Set<(payload: MiniAppWindowPrefillArkoPayload) => void>()
   const closedListeners = new Set<(payload: MiniAppWindowClosedPayload) => void>()
+  const chromeStateListeners = new Set<(state: MiniAppWindowChromeState) => void>()
+  const commandListeners = new Set<(command: MiniAppWindowCommand) => void>()
   let currentContext: MiniAppWindowTarget | null = null
   let isActive = true
 
@@ -93,6 +97,14 @@ function createFakeBridge() {
       closedListeners.add(listener)
       return () => { closedListeners.delete(listener) }
     },
+    onChromeState: (listener) => {
+      chromeStateListeners.add(listener)
+      return () => { chromeStateListeners.delete(listener) }
+    },
+    onCommand: (listener) => {
+      commandListeners.add(listener)
+      return () => { commandListeners.delete(listener) }
+    },
   }
 
   return {
@@ -112,6 +124,12 @@ function createFakeBridge() {
     },
     emitClosed: (payload: MiniAppWindowClosedPayload) => {
       for (const listener of closedListeners) listener(payload)
+    },
+    emitChromeState: (state: MiniAppWindowChromeState) => {
+      for (const listener of chromeStateListeners) listener(state)
+    },
+    emitCommand: (command: MiniAppWindowCommand) => {
+      for (const listener of commandListeners) listener(command)
     },
   }
 }
@@ -226,6 +244,7 @@ describe('Desktop MiniApp independent window contract', () => {
       accountKey: 'prod:11',
       sessionId: 'sess-new',
       shareUrl: 'https://jotmo.cc/share/abc',
+      preferredChrome: 'unified-v1',
     }))
 
     ;(fake.bridge.open as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('设备已锁定，请解锁后再打开小程序'))
@@ -520,5 +539,297 @@ describe('Desktop MiniApp independent window contract', () => {
     expect(fake.bridge.close).toHaveBeenCalled()
 
     await act(async () => { root.unmount() })
+  })
+
+  it('renders 36px unified macOS chrome with zero-loss overflow menu, fullscreen inset sync, settings separation, and iframe command forwarding', async () => {
+    mockAuthenticatedUser(11, 'prod')
+    vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue(arkmeAuthStore.getSnapshot())
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const session = makeSession({
+      sessionId: 'sess-unified-1',
+      name: '团队作战看板超长标题用于测试截断与完整展示',
+      version: '2.3.4',
+      sourceKind: 'cloud',
+      display: { layout: 'responsive', pull_to_refresh: true },
+    })
+    const fake = createFakeBridge()
+    fake.setContext({
+      accountKey: 'prod:11',
+      windowKey: `cloud:prod:11:${session.extensionId}:`,
+      sessionId: session.sessionId,
+      extensionId: session.extensionId,
+      title: session.name,
+      shareUrl: 'https://jotmo.cc/share/unified',
+      session,
+      resolvedChrome: {
+        mode: 'unified-mac',
+        heightPx: 36,
+        trafficLightInsetPx: 76,
+        isFullScreen: false,
+      },
+    })
+    ;(globalThis as { arkmeMiniApp?: MiniAppWindowBridge }).arkmeMiniApp = fake.bridge
+    apiMocks.callArkme.mockResolvedValue({ opened: true })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(<ArkmeMiniAppWindow />)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+
+    const header = container.querySelector<HTMLElement>('[data-miniapp-window-header="true"]')
+    expect(header).not.toBeNull()
+    expect(header?.getAttribute('data-miniapp-chrome-mode')).toBe('unified-mac')
+    expect(header?.getAttribute('data-drag-active')).toBe('true')
+    expect(header?.style.height).toBe('36px')
+    expect(header?.style.paddingLeft).toBe('76px')
+
+    // Entering macOS native fullscreen collapses left traffic-light inset to 10px
+    await act(async () => {
+      fake.emitChromeState({ isFullScreen: true })
+    })
+    expect(header?.style.paddingLeft).toBe('10px')
+    await act(async () => {
+      fake.emitChromeState({ isFullScreen: false })
+    })
+    expect(header?.style.paddingLeft).toBe('76px')
+
+    // Open overflow menu: drag disables while open, and all info + actions are present
+    const menuTrigger = container.querySelector<HTMLButtonElement>('[data-miniapp-more-menu-trigger="true"]')
+    expect(menuTrigger).not.toBeNull()
+    await act(async () => {
+      menuTrigger!.click()
+    })
+    expect(header?.getAttribute('data-drag-active')).toBe('false')
+    const menu = container.querySelector<HTMLElement>('[data-miniapp-more-menu="true"]')
+    expect(menu).not.toBeNull()
+    expect(menu?.textContent).toContain('团队作战看板超长标题用于测试截断与完整展示')
+    expect(menu?.textContent).toContain('宽屏小程序')
+    expect(menu?.textContent).toContain('v2.3.4')
+    expect(menu?.textContent).toContain('独立源云端体验')
+    expect(menu?.querySelector('[data-miniapp-menu-size-btn="maximized"]')).not.toBeNull()
+    expect(menu?.querySelector('[data-miniapp-menu-pull-refresh="true"]')).not.toBeNull()
+    expect(menu?.querySelector('[data-miniapp-dev-preview-toggle="true"]')).not.toBeNull()
+
+    // Escape closes overflow menu without closing the OS window
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    })
+    expect(container.querySelector('[data-miniapp-more-menu="true"]')).toBeNull()
+    expect(header?.getAttribute('data-drag-active')).toBe('true')
+    expect(fake.bridge.close).not.toHaveBeenCalled()
+
+    // Window blur (e.g. clicking inside the cross-origin sandboxed iframe) also dismisses the overflow menu
+    await act(async () => { menuTrigger!.click() })
+    expect(container.querySelector('[data-miniapp-more-menu="true"]')).not.toBeNull()
+    await act(async () => {
+      window.dispatchEvent(new Event('blur'))
+    })
+    expect(container.querySelector('[data-miniapp-more-menu="true"]')).toBeNull()
+    expect(header?.getAttribute('data-drag-active')).toBe('true')
+
+    // Copy share link via overflow menu
+    await act(async () => { menuTrigger!.click() })
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-miniapp-menu-copy-link="true"]')!.click()
+    })
+    expect(writeText).toHaveBeenCalledWith('https://jotmo.cc/share/unified')
+
+    // Main-process command 'toggle-settings' opens settings panel and renders explicit "返回小程序" control
+    await act(async () => {
+      fake.emitCommand('toggle-settings')
+    })
+    expect(container.querySelector('[data-miniapp-settings-panel="true"]')).not.toBeNull()
+    expect(header?.getAttribute('data-drag-active')).toBe('false')
+    expect(header?.textContent).toContain('返回小程序')
+    expect(container.querySelector('[data-miniapp-settings-done="true"]')).not.toBeNull()
+
+    // Clicking "返回小程序" exits settings cleanly
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-miniapp-settings-toggle="true"]')!.click()
+    })
+    expect(container.querySelector('[data-miniapp-settings-panel="true"]')).toBeNull()
+
+    // Lossless resize via main-process command 'toggle-size-mode' keeps exact iframe DOM node
+    const iframeBefore = container.querySelector('iframe')
+    await act(async () => {
+      fake.emitCommand('toggle-size-mode')
+    })
+    expect(container.querySelector('iframe')).toBe(iframeBefore)
+    expect(fake.bridge.setBounds).toHaveBeenCalledWith(expect.objectContaining({
+      maximized: false,
+      width: expect.any(Number),
+    }))
+
+    // Main-process command 'reload' reloads iframe cleanly (increments r= query param)
+    const srcBeforeReload = iframeBefore?.getAttribute('src')
+    await act(async () => {
+      fake.emitCommand('reload')
+    })
+    const iframeAfterReload = container.querySelector('iframe')
+    expect(iframeAfterReload?.getAttribute('src')).not.toBe(srcBeforeReload)
+
+    await act(async () => { root.unmount() })
+  })
+
+  it('gracefully degrades to 34px non-wrapping compact native bar on old Electron shells and supports Windows titleBarOverlay inset', async () => {
+    mockAuthenticatedUser(11, 'prod')
+    vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue(arkmeAuthStore.getSnapshot())
+    const session = makeSession({
+      sessionId: 'sess-compat-1',
+      sourceKind: 'local',
+      display: { layout: 'compact' },
+    })
+    const fake = createFakeBridge()
+    // Old Electron shell returns target WITHOUT resolvedChrome
+    fake.setContext({
+      accountKey: 'prod:11',
+      windowKey: `local:prod:11:${session.extensionId}`,
+      sessionId: session.sessionId,
+      extensionId: session.extensionId,
+      title: session.name,
+      session,
+    })
+    ;(globalThis as { arkmeMiniApp?: MiniAppWindowBridge }).arkmeMiniApp = fake.bridge
+    apiMocks.callArkme.mockResolvedValue({ opened: true })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(<ArkmeMiniAppWindow />)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+
+    const header = container.querySelector<HTMLElement>('[data-miniapp-window-header="true"]')
+    expect(header?.getAttribute('data-miniapp-chrome-mode')).toBe('native')
+    expect(header?.getAttribute('data-drag-active')).toBe('false')
+    expect(header?.style.height).toBe('34px')
+    expect(header?.style.flexWrap).toBe('nowrap')
+    expect(container.querySelector('[data-miniapp-dev-badge="true"]')?.textContent).toBe('DEV')
+
+    // Switch context to Windows unified chrome -> right padding uses env(titlebar-area-width)
+    await act(async () => {
+      fake.emitContextChanged({
+        accountKey: 'prod:11',
+        windowKey: `local:prod:11:${session.extensionId}`,
+        sessionId: 'sess-compat-win',
+        extensionId: session.extensionId,
+        title: session.name,
+        session: { ...session, sessionId: 'sess-compat-win' },
+        resolvedChrome: {
+          mode: 'unified-win',
+          heightPx: 36,
+          windowControlsOverlay: true,
+        },
+      })
+    })
+    expect(header?.getAttribute('data-miniapp-chrome-mode')).toBe('unified-win')
+    expect(header?.getAttribute('data-drag-active')).toBe('true')
+    expect(header?.style.height).toBe('36px')
+
+    await act(async () => { root.unmount() })
+  })
+
+  it('handles renderer keyboard shortcuts with settings/consent guards and collapses narrow responsive headers to a single flip button', async () => {
+    mockAuthenticatedUser(11, 'prod')
+    vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue(arkmeAuthStore.getSnapshot())
+    const originalInnerWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 420 })
+    try {
+      const unconfirmedSession = makeSession({
+        sessionId: 'sess-consent-1',
+        grantsConfirmed: false,
+        permissions: [{ scope: 'storage:private', required: true, reason: '保存数据' }],
+        display: { layout: 'responsive' },
+      })
+      const fake = createFakeBridge()
+      fake.setContext({
+        accountKey: 'prod:11',
+        windowKey: `cloud:prod:11:${unconfirmedSession.extensionId}:`,
+        sessionId: unconfirmedSession.sessionId,
+        extensionId: unconfirmedSession.extensionId,
+        title: unconfirmedSession.name,
+        shareUrl: 'https://jotmo.cc/share/consent-still-ok',
+        session: unconfirmedSession,
+        resolvedChrome: { mode: 'unified-mac', heightPx: 36, trafficLightInsetPx: 76, isFullScreen: false },
+      })
+      ;(globalThis as { arkmeMiniApp?: MiniAppWindowBridge }).arkmeMiniApp = fake.bridge
+      apiMocks.callArkme.mockResolvedValue({ opened: true })
+
+      const container = document.createElement('div')
+      document.body.appendChild(container)
+      const root = createRoot(container)
+      await act(async () => {
+        root.render(<ArkmeMiniAppWindow />)
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+
+      // During consent: commands & shortcuts are rejected, yet shareUrl remains accessible in overflow menu
+      await act(async () => { fake.emitCommand('toggle-settings') })
+      expect(container.querySelector('[data-miniapp-settings-panel="true"]')).toBeNull()
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-miniapp-more-menu-trigger="true"]')!.click()
+      })
+      expect(container.querySelector('[data-miniapp-menu-copy-link="true"]')).not.toBeNull()
+      expect(container.querySelector('[data-miniapp-menu-reload="true"]')).toBeNull()
+
+      // Switch to confirmed responsive session at narrow width (420px < 520px):
+      // single flip button replaces 2-segment toggle and top reload button is tucked into overflow menu
+      const confirmedSession = makeSession({
+        sessionId: 'sess-narrow-resp',
+        grantsConfirmed: true,
+        permissions: [],
+        display: { layout: 'responsive' },
+      })
+      await act(async () => {
+        fake.emitContextChanged({
+          accountKey: 'prod:11',
+          windowKey: `cloud:prod:11:${confirmedSession.extensionId}:`,
+          sessionId: confirmedSession.sessionId,
+          extensionId: confirmedSession.extensionId,
+          title: confirmedSession.name,
+          session: confirmedSession,
+          resolvedChrome: { mode: 'unified-mac', heightPx: 36, trafficLightInsetPx: 76, isFullScreen: false },
+        })
+      })
+      const header = container.querySelector<HTMLElement>('[data-miniapp-window-header="true"]')
+      expect(header?.getAttribute('data-miniapp-header-density')).toBe('narrow')
+      expect(header?.querySelectorAll('[data-miniapp-size-btn]').length).toBe(1)
+      expect(header?.querySelector('[data-miniapp-refresh-btn="true"]')).toBeNull()
+
+      // Document keyboard shortcut Ctrl/Cmd+, opens settings; Cmd/Ctrl+R is ignored while settingsOpen is true
+      const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '')
+      const modInit = isMac ? { metaKey: true } : { ctrlKey: true }
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ...modInit }))
+      })
+      expect(container.querySelector('[data-miniapp-settings-panel="true"]')).not.toBeNull()
+      const srcDuringSettings = container.querySelector('iframe')?.getAttribute('src')
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ...modInit }))
+      })
+      expect(container.querySelector('iframe')?.getAttribute('src')).toBe(srcDuringSettings)
+
+      // Immediate second press from the same source closes settings without artificial throttle, then Cmd/Ctrl+R reloads iframe
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ...modInit }))
+      })
+      expect(container.querySelector('[data-miniapp-settings-panel="true"]')).toBeNull()
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ...modInit }))
+      })
+      expect(container.querySelector('iframe')?.getAttribute('src')).not.toBe(srcDuringSettings)
+
+      await act(async () => { root.unmount() })
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth })
+    }
   })
 })

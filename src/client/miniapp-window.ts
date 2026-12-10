@@ -13,12 +13,43 @@ import {
 } from './miniapp-player-layout.js'
 import { arkmeUi } from './ui-controller.js'
 
-const WINDOW_HEADER_CHROME_HEIGHT_PX = 56
+export const WINDOW_UNIFIED_HEADER_HEIGHT_PX = 36
+export const WINDOW_NATIVE_HEADER_HEIGHT_PX = 34
 const WINDOW_DEV_PREVIEW_CHROME_EXTRA_HEIGHT_PX = 76
 const MAX_INLINE_PARAMS_KEY_LEN = 160
 const LAUNCH_PARAM_KEY_RE = /^[a-zA-Z0-9_.-]+$/
 
+export function clampMiniAppHeaderHeightPx(
+  heightPx: number | undefined,
+  fallbackPx = WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+): number {
+  if (typeof heightPx === 'number' && Number.isFinite(heightPx) && heightPx >= 24 && heightPx <= 120) {
+    return Math.round(heightPx)
+  }
+  return fallbackPx
+}
+
 const inFlightOpenByWindowKey = new Map<string, Promise<unknown>>()
+
+export type MiniAppWindowPreferredChrome = 'unified-v1'
+
+export interface MiniAppWindowResolvedChrome {
+  mode: 'unified-mac' | 'unified-win' | 'native'
+  heightPx: number
+  trafficLightInsetPx?: number
+  windowControlsOverlay?: boolean
+  isFullScreen?: boolean
+}
+
+export interface MiniAppWindowChromeState {
+  isFullScreen: boolean
+}
+
+export type MiniAppWindowCommand =
+  | 'reload'
+  | 'toggle-settings'
+  | 'toggle-size-mode'
+  | 'toggle-dev-preview'
 
 export interface MiniAppWindowBoundsRequest {
   width?: number
@@ -35,6 +66,8 @@ export interface MiniAppWindowTarget {
   session: DesktopMiniAppSessionSummary
   shareUrl?: string
   initialBounds?: MiniAppWindowBoundsRequest
+  preferredChrome?: MiniAppWindowPreferredChrome
+  resolvedChrome?: MiniAppWindowResolvedChrome
 }
 
 export interface MiniAppWindowClosedPayload {
@@ -66,6 +99,8 @@ export interface MiniAppWindowBridge {
   onInvalidated(listener: () => void): () => void
   onPrefillArko(listener: (payload: MiniAppWindowPrefillArkoPayload) => void): () => void
   onClosed(listener: (payload: MiniAppWindowClosedPayload) => void): () => void
+  onChromeState?(listener: (state: MiniAppWindowChromeState) => void): () => void
+  onCommand?(listener: (command: MiniAppWindowCommand) => void): () => void
 }
 
 export class MiniAppWindowOpenError extends Error {
@@ -168,11 +203,13 @@ export function buildMiniAppWindowKey(
 export function computeMiniAppWindowBoundsFromGeometry(
   geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
   devPreviewOpen: boolean,
+  headerChromeHeightPx = WINDOW_UNIFIED_HEADER_HEIGHT_PX,
 ): MiniAppWindowBoundsRequest {
   if (geometry.resolvedMode === 'maximized') {
     return { maximized: true }
   }
-  const extraHeight = WINDOW_HEADER_CHROME_HEIGHT_PX
+  const safeHeaderPx = clampMiniAppHeaderHeightPx(headerChromeHeightPx, WINDOW_UNIFIED_HEADER_HEIGHT_PX)
+  const extraHeight = safeHeaderPx
     + (devPreviewOpen ? WINDOW_DEV_PREVIEW_CHROME_EXTRA_HEIGHT_PX : 0)
   return {
     width: Math.max(380, Math.round(geometry.fallbackViewportWidth + 16)),
@@ -345,6 +382,7 @@ export async function openMiniAppInWindowOrFallback(input: {
         session,
         ...(input.shareUrl === undefined ? {} : { shareUrl: input.shareUrl }),
         initialBounds: computeInitialMiniAppWindowBounds(session, acct),
+        preferredChrome: 'unified-v1',
       })
       if (!opened) {
         throw new Error('无法打开小程序新窗口，请稍后重试')
@@ -403,6 +441,7 @@ export async function openPreloadedMiniAppSessionInWindowOrFallback(
         session,
         ...(options?.shareUrl === undefined ? {} : { shareUrl: options.shareUrl }),
         initialBounds: computeInitialMiniAppWindowBounds(session, acct),
+        preferredChrome: 'unified-v1',
       })
       if (!opened) {
         throw new Error('无法打开小程序新窗口，请稍后重试')
