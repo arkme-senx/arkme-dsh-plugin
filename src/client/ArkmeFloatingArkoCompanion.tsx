@@ -11,6 +11,7 @@ import {
 } from 'react'
 import { callArkme } from './api.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { extractDesktopTaskFormLinks, isValidDesktopTaskShareCode, type DesktopExtractedTaskFormLink, type DesktopTaskFormLinkExtraction } from './arko-task-link.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { tr, useArkmeLocale } from './locale.js'
@@ -100,6 +101,104 @@ interface FloatingChatTurn {
   errorMessage?: string | undefined
   pendingScreenshot?: DesktopPendingScreenshotAction | undefined
   screenshotResolved?: string | undefined
+}
+
+interface DesktopTaskMeta {
+  share_code: string
+  owner_type?: string
+  context_mounted?: boolean
+  title: string
+  goal_brief?: string
+  audience_policy?: string
+}
+
+interface DesktopTaskProgressItem {
+  objective_id: string
+  label: string
+  kind: string
+  required: boolean
+  status: string
+}
+
+interface DesktopTaskConfirmationCard {
+  confirm_hash: string
+  title?: string
+  items: Array<{
+    objective_id: string
+    label: string
+    display_value?: string
+    value?: { text?: string; number?: number; selected_options?: string[]; image_urls?: string[]; committed?: boolean }
+    private_to_owner?: boolean
+  }>
+}
+
+interface DesktopTaskSessionState {
+  definition: {
+    definition_uid: string
+    version: number
+    owner_type?: string
+    share_code?: string
+    context_mounted?: boolean
+    title: string
+    goal_brief?: string
+    disable_memory_save?: boolean
+  }
+  instance: {
+    instance_uid: string
+    version: number
+    status: string
+    respondent_mode: 'host_user' | 'host_isolated' | 'guest'
+  }
+  progress: DesktopTaskProgressItem[]
+  privacy_bar: {
+    respondent_mode: 'host_user' | 'host_isolated' | 'guest'
+    can_toggle_isolation: boolean
+    label: string
+  }
+  messages?: Array<{ message_id?: string; role: 'user' | 'assistant'; content: string }> | undefined
+  pending_confirmation?: DesktopTaskConfirmationCard | undefined
+  resumed?: boolean | undefined
+}
+
+interface DesktopTaskSubmitResponse {
+  instance: DesktopTaskSessionState['instance']
+  progress: DesktopTaskProgressItem[]
+  submission_uid?: string
+  verdict?: string
+  reason?: string
+  summary_card?: { headline?: string }
+}
+
+interface DesktopPendingTaskLinkPreview {
+  links: DesktopExtractedTaskFormLink[]
+  selectedCode: string
+  hasExtraText: boolean
+  rawDraft: string
+  meta: DesktopTaskMeta | null
+  loadingMeta: boolean
+  metaError?: string | undefined
+}
+
+function formatDesktopTaskFieldValue(val?: { text?: string; number?: number; selected_options?: string[]; image_urls?: string[]; committed?: boolean }): string {
+  if (!val) return ''
+  const parts: string[] = []
+  if (val.text && val.text.trim()) parts.push(val.text.trim())
+  if (typeof val.number === 'number' && Number.isFinite(val.number)) parts.push(String(val.number))
+  if (Array.isArray(val.selected_options) && val.selected_options.length > 0) parts.push(val.selected_options.join('、'))
+  if (Array.isArray(val.image_urls) && val.image_urls.length > 0) parts.push(`[图片×${val.image_urls.length}]`)
+  if (typeof val.committed === 'boolean') parts.push(val.committed ? '已同意' : '未同意')
+  return parts.join(' | ')
+}
+
+function countDesktopRequiredProgress(progress: DesktopTaskProgressItem[]): { filled: number; total: number; ready: boolean } {
+  let filled = 0
+  let total = 0
+  for (const item of progress || []) {
+    if (!item.required) continue
+    total += 1
+    if (item.status === 'DRAFT' || item.status === 'PASSED' || item.status === 'AUTO_PASSED') filled += 1
+  }
+  return { filled, total, ready: filled >= total }
 }
 
 interface DirectoryChatTarget {
@@ -982,12 +1081,21 @@ export interface ArkmeFloatingArkoCompanionProps {
     summary?: string
     stateSnapshot?: Record<string, string>
   }
+  /** Host-triggered task/form mount request (e.g. miniapp mp.ui.openTaskForm). */
+  pendingTaskMount?: { shareCode: string; nonce: number; fallbackUrl?: string } | undefined
+  /** Reports live mount eligibility (auth + server eligible + unsuppressed) back to host shells. */
+  onEligibilityChange?: ((eligible: boolean) => void) | undefined
+  /** Callback reporting async outcome of a host-initiated `pendingTaskMount` so the host can reply/fallback accurately. */
+  onTaskMountResult?: ((nonce: number, ok: boolean, fallbackUrl?: string, errorMessage?: string) => void) | undefined
 }
 
 export function ArkmeFloatingArkoCompanion({
   surface,
   suppressed = false,
   contextMeta,
+  pendingTaskMount,
+  onEligibilityChange,
+  onTaskMountResult,
 }: ArkmeFloatingArkoCompanionProps) {
   useArkmeLocale()
   const authSnap = useSyncExternalStore(
@@ -1013,24 +1121,71 @@ export function ArkmeFloatingArkoCompanion({
   const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null)
   const [shortcutLabel, setShortcutLabel] = useState<string>('')
 
+  // Isolated Task / Form Mount state
+  const [taskPhase, setTaskPhase] = useState<'unmounted' | 'loading' | 'mounted' | 'exiting' | 'error'>('unmounted')
+  const [taskState, setTaskState] = useState<DesktopTaskSessionState | null>(null)
+  const [taskTurns, setTaskTurns] = useState<FloatingChatTurn[]>([])
+  const [taskSending, setTaskSending] = useState(false)
+  const [taskError, setTaskError] = useState<string | null>(null)
+  const [taskExpanded, setTaskExpanded] = useState(false)
+  const [taskTogglingPrivacy, setTaskTogglingPrivacy] = useState(false)
+  const [taskPreparingConfirm, setTaskPreparingConfirm] = useState(false)
+  const [taskSubmitting, setTaskSubmitting] = useState(false)
+  const [taskSaveToMemory, setTaskSaveToMemory] = useState(false)
+  const [taskSubmitResult, setTaskSubmitResult] = useState<DesktopTaskSubmitResponse | null>(null)
+  const [pendingLinkPreview, setPendingLinkPreview] = useState<DesktopPendingTaskLinkPreview | null>(null)
+  const [taskNotice, setTaskNotice] = useState<string | null>(null)
+
   const accountKeyRef = useRef(accountKey)
   const sendingRef = useRef(false)
   const turnSeqRef = useRef(0)
+  const mountEpochRef = useRef(0)
+  const previewSeqRef = useRef(0)
+  const taskSendingRef = useRef(false)
+  const lastHandledMountNonceRef = useRef(0)
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastEligibilityCheckRef = useRef(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const endRef = useRef<HTMLDivElement | null>(null)
   const pointerRef = useRef<{ id: number; x: number; y: number; moved: boolean } | null>(null)
 
-  // Immediately clear turns on account change or logout
+  // Immediately clear turns & task mount on account change or logout
   useEffect(() => {
     if (accountKeyRef.current !== accountKey) {
       accountKeyRef.current = accountKey
       sendingRef.current = false
+      mountEpochRef.current += 1
+      previewSeqRef.current += 1
+      taskSendingRef.current = false
       setTurns([])
       setSending(false)
+      setTaskPhase('unmounted')
+      setTaskState(null)
+      setTaskTurns([])
+      setTaskSending(false)
+      setTaskError(null)
+      setTaskExpanded(false)
+      setTaskTogglingPrivacy(false)
+      setTaskPreparingConfirm(false)
+      setTaskSubmitting(false)
+      setTaskSubmitResult(null)
+      setPendingLinkPreview(null)
       if (surface !== 'quick-window') setPanelOpen(false)
     }
   }, [accountKey, surface])
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current)
+        noticeTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    onEligibilityChange?.(isAuthenticated && eligible && !suppressed)
+  }, [eligible, isAuthenticated, onEligibilityChange, suppressed])
 
   // Check server eligibility / kill switch on mount, account change, and window focus (60s throttle)
   useEffect(() => {
@@ -1109,7 +1264,410 @@ export function ArkmeFloatingArkoCompanion({
     if (panelOpen) {
       endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
     }
-  }, [turns, panelOpen])
+  }, [turns, taskTurns, taskState?.pending_confirmation, taskSubmitResult, panelOpen])
+
+  const showDesktopTaskNotice = useCallback((msg: string) => {
+    setTaskNotice(msg)
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = setTimeout(() => {
+      setTaskNotice(null)
+      noticeTimerRef.current = null
+    }, 3200)
+  }, [])
+
+  const loadDesktopPreviewMeta = useCallback(async (code: string, seq: number) => {
+    try {
+      const meta = await callArkme<DesktopTaskMeta>('arko.task.session', {
+        action: 'meta',
+        shareCode: code,
+        ...(userId ? { expectedUserId: userId } : {}),
+      })
+      if (previewSeqRef.current !== seq) return
+      setPendingLinkPreview(prev => prev && prev.selectedCode === code ? { ...prev, meta, loadingMeta: false, metaError: undefined } : prev)
+    } catch (error) {
+      if (previewSeqRef.current !== seq) return
+      setPendingLinkPreview(prev => prev && prev.selectedCode === code ? {
+        ...prev,
+        meta: null,
+        loadingMeta: false,
+        metaError: error instanceof Error ? error.message : tr('未找到该表单或已暂停访问'),
+      } : prev)
+    }
+  }, [userId])
+
+  const openDesktopLinkPreview = useCallback((extracted: DesktopTaskFormLinkExtraction, rawDraft: string) => {
+    if (extracted.links.length === 0) return
+    const first = extracted.links[0]!.code
+    const seq = ++previewSeqRef.current
+    setPendingLinkPreview({
+      links: extracted.links,
+      selectedCode: first,
+      hasExtraText: extracted.hasExtraText,
+      rawDraft,
+      meta: null,
+      loadingMeta: true,
+    })
+    void loadDesktopPreviewMeta(first, seq)
+  }, [loadDesktopPreviewMeta])
+
+  const mountDesktopTaskByCode = useCallback(async (
+    code: string,
+    forceRestart = false,
+    hostMount?: { nonce: number; fallbackUrl?: string },
+  ) => {
+    const trimmed = code.trim()
+    if (!isValidDesktopTaskShareCode(trimmed) || !isAuthenticated) {
+      if (hostMount) onTaskMountResult?.(hostMount.nonce, false, hostMount.fallbackUrl, '当前无法在浮窗中加载该表单')
+      return
+    }
+    const owner = accountKeyRef.current
+    const prev = taskState
+    const prevShouldDefer = Boolean(
+      prev &&
+      (prev.instance.status === 'COLLECTING' || prev.instance.status === 'AWAITING_CONFIRM') &&
+      (forceRestart || (prev.definition.share_code || '').trim() !== trimmed),
+    )
+
+    const epoch = ++mountEpochRef.current
+    taskSendingRef.current = false
+    setTaskSending(false)
+    setTaskTogglingPrivacy(false)
+    setTaskPreparingConfirm(false)
+    setTaskSubmitting(false)
+    setTaskPhase('loading')
+    setTaskError(null)
+    setTaskSubmitResult(null)
+    setTaskExpanded(false)
+    setPendingLinkPreview(null)
+    setPanelOpen(true)
+    setUserHidden(false)
+
+    try {
+      let state = await callArkme<DesktopTaskSessionState>('arko.task.session', {
+        action: 'startByCode',
+        shareCode: trimmed,
+        ...(forceRestart ? { forceRestart: true } : {}),
+        ...(userId ? { expectedUserId: userId } : {}),
+      })
+      if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) {
+        if (hostMount) onTaskMountResult?.(hostMount.nonce, false, hostMount.fallbackUrl, '挂载已取消')
+        return
+      }
+      if (state.resumed && (!state.messages || state.messages.length === 0)) {
+        const detailed = await callArkme<DesktopTaskSessionState>('arko.task.session', {
+          action: 'detail',
+          instanceUid: state.instance.instance_uid,
+          includeMessages: true,
+          ...(userId ? { expectedUserId: userId } : {}),
+        }).catch(() => state)
+        if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) {
+          if (hostMount) onTaskMountResult?.(hostMount.nonce, false, hostMount.fallbackUrl, '挂载已取消')
+          return
+        }
+        state = { ...detailed, messages: detailed.messages && detailed.messages.length > 0 ? detailed.messages : state.messages }
+      }
+      if (prevShouldDefer && prev && prev.instance.instance_uid !== state.instance.instance_uid) {
+        void (async () => {
+          try {
+            await callArkme('arko.task.session', {
+              action: 'defer',
+              instanceUid: prev.instance.instance_uid,
+              expectedVersion: prev.instance.version,
+              ...(userId ? { expectedUserId: userId } : {}),
+            })
+          } catch {
+            try {
+              const latestPrev = await callArkme<DesktopTaskSessionState>('arko.task.session', {
+                action: 'detail',
+                instanceUid: prev.instance.instance_uid,
+                includeMessages: false,
+                ...(userId ? { expectedUserId: userId } : {}),
+              })
+              if (latestPrev.instance.status === 'COLLECTING' || latestPrev.instance.status === 'AWAITING_CONFIRM') {
+                await callArkme('arko.task.session', {
+                  action: 'defer',
+                  instanceUid: latestPrev.instance.instance_uid,
+                  expectedVersion: latestPrev.instance.version,
+                  ...(userId ? { expectedUserId: userId } : {}),
+                })
+              }
+            } catch {
+              showDesktopTaskNotice(tr('上一份表单草稿暂存未确认，可稍后通过原链接继续'))
+            }
+          }
+        })()
+      }
+      setTaskState(state)
+      setTaskTurns((state.messages || []).map((m, idx) => ({
+        id: m.message_id || `dt-${idx}-${m.role}`,
+        role: m.role,
+        content: m.content,
+        status: 'completed',
+      })))
+      setTaskSaveToMemory(!state.definition.disable_memory_save && state.privacy_bar.respondent_mode !== 'host_isolated')
+      setTaskPhase('mounted')
+      setDraft('')
+      if (hostMount) onTaskMountResult?.(hostMount.nonce, true, hostMount.fallbackUrl)
+      setTimeout(() => inputRef.current?.focus(), 40)
+    } catch (error) {
+      if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) {
+        if (hostMount) onTaskMountResult?.(hostMount.nonce, false, hostMount.fallbackUrl, '挂载已取消')
+        return
+      }
+      const errMsg = error instanceof Error ? error.message : tr('加载任务表单失败，请稍后重试')
+      setTaskPhase('error')
+      setTaskError(errMsg)
+      if (hostMount) onTaskMountResult?.(hostMount.nonce, false, hostMount.fallbackUrl, errMsg)
+    }
+  }, [isAuthenticated, onTaskMountResult, showDesktopTaskNotice, taskState, userId])
+
+  // Host-initiated mount (e.g. miniapp mp.ui.openTaskForm)
+  useEffect(() => {
+    if (!pendingTaskMount?.shareCode || pendingTaskMount.nonce === lastHandledMountNonceRef.current) return
+    lastHandledMountNonceRef.current = pendingTaskMount.nonce
+    if (
+      !isAuthenticated ||
+      suppressed ||
+      !eligible ||
+      taskPhase === 'exiting' ||
+      !isValidDesktopTaskShareCode(pendingTaskMount.shareCode)
+    ) {
+      onTaskMountResult?.(pendingTaskMount.nonce, false, pendingTaskMount.fallbackUrl, '当前浮窗不可挂载')
+      return
+    }
+    void mountDesktopTaskByCode(pendingTaskMount.shareCode, false, {
+      nonce: pendingTaskMount.nonce,
+      ...(pendingTaskMount.fallbackUrl ? { fallbackUrl: pendingTaskMount.fallbackUrl } : {}),
+    })
+  }, [eligible, isAuthenticated, mountDesktopTaskByCode, onTaskMountResult, pendingTaskMount, suppressed, taskPhase])
+
+  const handleExitDesktopTask = useCallback(async () => {
+    const cur = taskState
+    const isActiveDraft = Boolean(cur && (cur.instance.status === 'COLLECTING' || cur.instance.status === 'AWAITING_CONFIRM'))
+    const exitEpoch = ++mountEpochRef.current
+    const exitOwner = accountKeyRef.current
+    setTaskPhase('exiting')
+    previewSeqRef.current += 1
+    setPendingLinkPreview(null)
+    taskSendingRef.current = false
+    setTaskSending(false)
+    setTaskTogglingPrivacy(false)
+    setTaskPreparingConfirm(false)
+    setTaskSubmitting(false)
+
+    let deferSucceeded = true
+    if (isActiveDraft && cur) {
+      try {
+        await callArkme('arko.task.session', {
+          action: 'defer',
+          instanceUid: cur.instance.instance_uid,
+          expectedVersion: cur.instance.version,
+          ...(userId ? { expectedUserId: userId } : {}),
+        })
+      } catch {
+        try {
+          const latest = await callArkme<DesktopTaskSessionState>('arko.task.session', {
+            action: 'detail',
+            instanceUid: cur.instance.instance_uid,
+            includeMessages: false,
+            ...(userId ? { expectedUserId: userId } : {}),
+          })
+          if (latest.instance.status === 'COLLECTING' || latest.instance.status === 'AWAITING_CONFIRM') {
+            await callArkme('arko.task.session', {
+              action: 'defer',
+              instanceUid: latest.instance.instance_uid,
+              expectedVersion: latest.instance.version,
+              ...(userId ? { expectedUserId: userId } : {}),
+            })
+          }
+        } catch {
+          deferSucceeded = false
+        }
+      }
+    }
+
+    if (mountEpochRef.current !== exitEpoch || accountKeyRef.current !== exitOwner) return
+
+    setTaskState(null)
+    setTaskTurns([])
+    setTaskError(null)
+    setTaskExpanded(false)
+    setTaskSubmitResult(null)
+    setTaskPhase('unmounted')
+    showDesktopTaskNotice(
+      isActiveDraft
+        ? deferSucceeded
+          ? tr('已暂存草稿，恢复普通 Arko 对话')
+          : tr('已返回普通 Arko 对话（草稿同步稍有延迟，可通过原链接恢复）')
+        : tr('已退出表单模式，恢复普通 Arko 对话'),
+    )
+  }, [showDesktopTaskNotice, taskState, userId])
+
+  const handleSendDesktopTaskTurn = useCallback(async (overrideText?: string) => {
+    if (!taskState || taskPhase !== 'mounted') return
+    if (
+      taskSubmitResult ||
+      ['COMPLETED', 'PENDING_REVIEW', 'REJECTED', 'ABORTED', 'EXPIRED'].includes(taskState.instance.status)
+    ) {
+      return
+    }
+    const content = (overrideText ?? draft).trim()
+    if (!content || taskSendingRef.current) return
+
+    const extracted = extractDesktopTaskFormLinks(content)
+    const currentCode = (taskState.definition.share_code || '').trim()
+    if (extracted.links.length > 0 && extracted.links.some(l => l.code !== currentCode)) {
+      openDesktopLinkPreview(extracted, content)
+      return
+    }
+
+    const epoch = mountEpochRef.current
+    const owner = accountKeyRef.current
+    const seq = ++turnSeqRef.current
+    const uId = `dtu-${Date.now()}-${seq}`
+    const aId = `dta-${Date.now()}-${seq}`
+    setDraft('')
+    setTaskError(null)
+    taskSendingRef.current = true
+    setTaskSending(true)
+    setTaskTurns(prev => [
+      ...prev,
+      { id: uId, role: 'user', content, status: 'completed' },
+      { id: aId, role: 'assistant', content: '', status: 'streaming' },
+    ])
+
+    try {
+      const res = await callArkme<{ text?: string; status?: string; errorMessage?: string }>('arko.task.session', {
+        action: 'message',
+        instanceUid: taskState.instance.instance_uid,
+        text: content,
+        waitMillis: 55_000,
+        ...(userId ? { expectedUserId: userId } : {}),
+      })
+      if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) return
+      const needRecoverMessages = res.status === 'stream_timeout' || (res.status !== 'failed' && !(res.text || '').trim())
+      const refreshed = await callArkme<DesktopTaskSessionState>('arko.task.session', {
+        action: 'detail',
+        instanceUid: taskState.instance.instance_uid,
+        includeMessages: needRecoverMessages,
+        ...(userId ? { expectedUserId: userId } : {}),
+      }).catch(() => null)
+      if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) return
+      if (refreshed) {
+        setTaskState(prev => prev ? { ...refreshed, messages: refreshed.messages?.length ? refreshed.messages : prev.messages } : refreshed)
+      }
+      let resolvedText = (res.text || '').trim()
+      if (!resolvedText && needRecoverMessages && refreshed?.messages?.length) {
+        const lastMsg = refreshed.messages[refreshed.messages.length - 1]
+        if (lastMsg && lastMsg.role === 'assistant' && lastMsg.content.trim()) {
+          resolvedText = lastMsg.content.trim()
+        }
+      }
+      const turnFailed = res.status === 'failed' || !resolvedText
+      setTaskTurns(prev => prev.map(item => item.id === aId ? {
+        ...item,
+        content: resolvedText || item.content,
+        status: turnFailed ? 'failed' : 'completed',
+        errorMessage: turnFailed
+          ? (res.errorMessage || tr('回复生成超时或中断，请稍后重试'))
+          : res.errorMessage,
+      } : item))
+    } catch (error) {
+      if (mountEpochRef.current !== epoch || accountKeyRef.current !== owner) return
+      setTaskTurns(prev => prev.map(item => item.id === aId ? {
+        ...item,
+        status: 'failed',
+        errorMessage: error instanceof Error ? error.message : tr('发送失败，请稍后重试'),
+      } : item))
+    } finally {
+      if (mountEpochRef.current === epoch) {
+        taskSendingRef.current = false
+        setTaskSending(false)
+      }
+    }
+  }, [draft, openDesktopLinkPreview, taskPhase, taskState, taskSubmitResult, userId])
+
+  const handleToggleDesktopPrivacy = useCallback(async () => {
+    if (!taskState || taskTogglingPrivacy) return
+    const epoch = mountEpochRef.current
+    const nextIsolate = taskState.privacy_bar.respondent_mode !== 'host_isolated'
+    setTaskTogglingPrivacy(true)
+    try {
+      const updated = await callArkme<DesktopTaskSessionState>('arko.task.session', {
+        action: 'privacyIsolate',
+        instanceUid: taskState.instance.instance_uid,
+        expectedVersion: taskState.instance.version,
+        isolate: nextIsolate,
+        ...(userId ? { expectedUserId: userId } : {}),
+      })
+      if (mountEpochRef.current !== epoch) return
+      setTaskState(prev => prev ? { ...updated, messages: prev.messages } : updated)
+      if (nextIsolate) setTaskSaveToMemory(false)
+    } catch (error) {
+      if (mountEpochRef.current === epoch) {
+        setTaskError(error instanceof Error ? error.message : tr('切换隐私模式失败'))
+      }
+    } finally {
+      if (mountEpochRef.current === epoch) setTaskTogglingPrivacy(false)
+    }
+  }, [taskState, taskTogglingPrivacy, userId])
+
+  const handlePrepareDesktopConfirm = useCallback(async () => {
+    if (!taskState || taskPreparingConfirm) return
+    const epoch = mountEpochRef.current
+    setTaskPreparingConfirm(true)
+    setTaskError(null)
+    try {
+      const res = await callArkme<{ state?: DesktopTaskSessionState; confirmation_card?: DesktopTaskConfirmationCard }>('arko.task.session', {
+        action: 'confirmPrepare',
+        instanceUid: taskState.instance.instance_uid,
+        expectedVersion: taskState.instance.version,
+        ...(userId ? { expectedUserId: userId } : {}),
+      })
+      if (mountEpochRef.current !== epoch) return
+      const nextState = res.state || taskState
+      const card = res.confirmation_card || nextState.pending_confirmation
+      setTaskState(prev => ({
+        ...nextState,
+        messages: prev?.messages,
+        pending_confirmation: card,
+      }))
+      setTaskSaveToMemory(!nextState.definition.disable_memory_save && nextState.privacy_bar.respondent_mode !== 'host_isolated')
+    } catch (error) {
+      if (mountEpochRef.current === epoch) {
+        setTaskError(error instanceof Error ? error.message : tr('生成确认卡失败，请先补齐必填信息'))
+      }
+    } finally {
+      if (mountEpochRef.current === epoch) setTaskPreparingConfirm(false)
+    }
+  }, [taskPreparingConfirm, taskState, userId])
+
+  const handleSubmitDesktopConfirm = useCallback(async () => {
+    if (!taskState?.pending_confirmation || taskSubmitting) return
+    const epoch = mountEpochRef.current
+    const allowMem = !taskState.definition.disable_memory_save && taskState.privacy_bar.respondent_mode !== 'host_isolated' && taskSaveToMemory
+    setTaskSubmitting(true)
+    setTaskError(null)
+    try {
+      const res = await callArkme<DesktopTaskSubmitResponse>('arko.task.session', {
+        action: 'confirmSubmit',
+        instanceUid: taskState.instance.instance_uid,
+        expectedVersion: taskState.instance.version,
+        confirmHash: taskState.pending_confirmation.confirm_hash,
+        saveToMemory: allowMem,
+        ...(userId ? { expectedUserId: userId } : {}),
+      })
+      if (mountEpochRef.current !== epoch) return
+      setTaskSubmitResult(res)
+      setTaskState(prev => prev ? { ...prev, instance: res.instance, progress: res.progress, pending_confirmation: undefined } : prev)
+    } catch (error) {
+      if (mountEpochRef.current === epoch) {
+        setTaskError(error instanceof Error ? error.message : tr('提交失败，请重试'))
+      }
+    } finally {
+      if (mountEpochRef.current === epoch) setTaskSubmitting(false)
+    }
+  }, [taskSaveToMemory, taskState, taskSubmitting, userId])
 
   const screenContext = useMemo(
     () => buildDesktopCompanionScreenContext({
@@ -1141,9 +1699,21 @@ export function ArkmeFloatingArkoCompanion({
     ]
   }, [contextMeta?.targetName, contextMeta?.title, surface])
 
-  const handleSend = useCallback(async (overrideText?: string) => {
+  const handleSend = useCallback(async (overrideText?: string, opts?: { skipLinkDetection?: boolean }) => {
+    if (taskPhase === 'loading' || taskPhase === 'exiting') return
+    if (taskPhase === 'mounted') {
+      await handleSendDesktopTaskTurn(overrideText)
+      return
+    }
     const content = (overrideText ?? draft).trim()
     if (!content || sendingRef.current || !isAuthenticated) return
+    if (!opts?.skipLinkDetection) {
+      const extracted = extractDesktopTaskFormLinks(content)
+      if (extracted.links.length > 0) {
+        openDesktopLinkPreview(extracted, content)
+        return
+      }
+    }
     const turnOwner = accountKeyRef.current
     const seq = ++turnSeqRef.current
     const userTurnId = `u-${Date.now()}-${seq}`
@@ -1186,7 +1756,7 @@ export function ArkmeFloatingArkoCompanion({
         setSending(false)
       }
     }
-  }, [draft, isAuthenticated, screenContext, userId])
+  }, [draft, handleSendDesktopTaskTurn, isAuthenticated, openDesktopLinkPreview, screenContext, taskPhase, userId])
 
   if (!isAuthenticated) {
     if (surface === 'quick-window') {
@@ -1446,17 +2016,32 @@ export function ArkmeFloatingArkoCompanion({
                 ✦
               </div>
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 13, fontWeight: 600, color: arkmeTheme.text }}>
-                  {isQuickWindow ? tr('Arko 随身快捷窗') : 'Arko'}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, color: arkmeTheme.text }}>
+                  <span>{isQuickWindow ? tr('Arko 随身快捷窗') : 'Arko'}</span>
+                  {taskPhase === 'mounted' && taskState && (
+                    <span style={{
+                      padding: '1px 6px',
+                      borderRadius: 999,
+                      background: taskState.definition.owner_type === 'team' || taskState.definition.context_mounted ? '#d1fae5' : '#e0e7ff',
+                      color: taskState.definition.owner_type === 'team' || taskState.definition.context_mounted ? '#065f46' : '#3730a3',
+                      fontSize: 10,
+                      fontWeight: 600,
+                      whiteSpace: 'nowrap',
+                    }}>
+                      {taskState.definition.owner_type === 'team' || taskState.definition.context_mounted ? tr('已载规范') : tr('表单模式')}
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontSize: 11, color: arkmeTheme.caption, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 190 }}>
-                  {sending
-                    ? tr('正在回复…')
-                    : isMiniApp
-                      ? tr(`当前小程序：${contextMeta?.targetName || contextMeta?.title || ''}`)
-                      : shortcutLabel
-                        ? `${tr('主对话同步')} · ${shortcutLabel}`
-                        : tr('与 Arko 主对话实时同步')}
+                  {taskPhase === 'mounted' && taskState
+                    ? (taskSending ? tr('按规范思考中…') : taskState.definition.title)
+                    : sending
+                      ? tr('正在回复…')
+                      : isMiniApp
+                        ? tr(`当前小程序：${contextMeta?.targetName || contextMeta?.title || ''}`)
+                        : shortcutLabel
+                          ? `${tr('主对话同步')} · ${shortcutLabel}`
+                          : tr('与 Arko 主对话实时同步')}
                 </div>
               </div>
             </div>
@@ -1501,7 +2086,127 @@ export function ArkmeFloatingArkoCompanion({
           </header>
 
           <div style={{ flex: 1, overflowY: 'auto', padding: '12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {turns.length === 0 ? (
+            {taskNotice && (
+              <div style={{ padding: '6px 10px', borderRadius: 8, background: arkmeTheme.layer2, color: arkmeTheme.secondary, fontSize: 11, textAlign: 'center' }}>
+                {taskNotice}
+              </div>
+            )}
+
+            {taskPhase === 'loading' ? (
+              <div style={{ marginTop: 20, textAlign: 'center', fontSize: 12, color: arkmeTheme.secondary }}>
+                {tr('正在加载任务规范与上下文…')}
+              </div>
+            ) : taskPhase === 'error' ? (
+              <div style={{ padding: 10, borderRadius: 10, background: 'rgba(239,68,68,0.1)', color: arkmeTheme.danger, fontSize: 12 }}>
+                <div>{taskError || tr('加载失败')}</div>
+                <button
+                  type="button"
+                  onClick={() => { setTaskPhase('unmounted'); setTaskError(null) }}
+                  style={{ marginTop: 8, padding: '4px 10px', borderRadius: 8, border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text, fontSize: 11, cursor: 'pointer' }}
+                >
+                  {tr('返回普通 Arko 对话')}
+                </button>
+              </div>
+            ) : taskPhase === 'mounted' && taskState ? (
+              <>
+                <div style={{ alignSelf: 'flex-start', maxWidth: '94%' }}>
+                  <div style={{ padding: '8px 11px', borderRadius: '12px 12px 12px 4px', background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.28)', color: arkmeTheme.text, fontSize: 12, lineHeight: 1.5 }}>
+                    {tr(`已加载「${taskState.definition.title}」${taskState.definition.goal_brief ? `（${taskState.definition.goal_brief}）` : ''}。直接说明内容即可，我会按规范引导补齐并在提交前整理确认卡。`)}
+                  </div>
+                </div>
+                {taskTurns.map(turn => (
+                  <div key={turn.id} style={{ alignSelf: turn.role === 'user' ? 'flex-end' : 'flex-start', maxWidth: turn.role === 'user' ? '84%' : '94%' }}>
+                    <div style={{
+                      padding: '8px 11px',
+                      borderRadius: turn.role === 'user' ? '12px 12px 4px 12px' : '12px 12px 12px 4px',
+                      background: turn.role === 'user' ? arkmeTheme.accent : arkmeTheme.layer2,
+                      color: turn.role === 'user' ? '#ffffff' : arkmeTheme.text,
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                    }}>
+                      {turn.content || (turn.status === 'streaming' ? tr('按规范思考中…') : turn.errorMessage || '')}
+                    </div>
+                    {turn.errorMessage && turn.content && (
+                      <div style={{ marginTop: 4, fontSize: 11, color: arkmeTheme.danger }}>{turn.errorMessage}</div>
+                    )}
+                  </div>
+                ))}
+                {taskError && (
+                  <div style={{ padding: '6px 10px', borderRadius: 8, background: 'rgba(239,68,68,0.1)', color: arkmeTheme.danger, fontSize: 11 }}>
+                    {taskError}
+                  </div>
+                )}
+                {taskState.pending_confirmation && !taskSubmitResult && (
+                  <div style={{ padding: 10, borderRadius: 12, border: '1px solid rgba(16,185,129,0.35)', background: arkmeTheme.base }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: '#059669' }}>{tr('请核对即将提交的内容')}</div>
+                    <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      {(taskState.pending_confirmation.items || []).map(item => (
+                        <div key={item.objective_id} style={{ padding: '5px 8px', borderRadius: 8, background: arkmeTheme.layer2 }}>
+                          <div style={{ fontSize: 11, fontWeight: 600, color: arkmeTheme.secondary }}>{item.label}</div>
+                          <div style={{ fontSize: 12, color: arkmeTheme.text, whiteSpace: 'pre-wrap' }}>
+                            {item.display_value || formatDesktopTaskFieldValue(item.value) || tr('（未填写）')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {!taskState.definition.disable_memory_save && taskState.privacy_bar.respondent_mode !== 'host_isolated' && (
+                      <label style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: arkmeTheme.secondary, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={taskSaveToMemory} onChange={e => setTaskSaveToMemory(e.target.checked)} />
+                        <span>{tr('将常用非敏感信息沉淀至我的即我记忆')}</span>
+                      </label>
+                    )}
+                    <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        disabled={taskSubmitting}
+                        onClick={() => void handleSubmitDesktopConfirm()}
+                        style={{ flex: 1, padding: '6px 10px', borderRadius: 8, border: 'none', background: '#059669', color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+                      >
+                        {taskSubmitting ? tr('提交中…') : tr('确认并提交')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={taskSubmitting}
+                        onClick={() => setTaskState(prev => prev ? { ...prev, pending_confirmation: undefined } : prev)}
+                        style={{ padding: '6px 10px', borderRadius: 8, border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.layer2, color: arkmeTheme.text, fontSize: 12, cursor: 'pointer' }}
+                      >
+                        {tr('继续修改')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {taskSubmitResult && (
+                  <div style={{ padding: 10, borderRadius: 12, border: '1px solid rgba(16,185,129,0.35)', background: 'rgba(16,185,129,0.08)' }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: '#059669' }}>
+                      {taskSubmitResult.instance.status === 'PENDING_REVIEW' ? tr('已提交 · 等待审核') : tr('✓ 提交成功')}
+                    </div>
+                    <div style={{ marginTop: 4, fontSize: 12, color: arkmeTheme.text }}>
+                      {taskSubmitResult.summary_card?.headline || tr(`已完成「${taskState.definition.title}」提交。`)}
+                    </div>
+                    <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        onClick={() => void handleExitDesktopTask()}
+                        style={{ flex: 1, padding: '6px 10px', borderRadius: 8, border: 'none', background: arkmeTheme.accent, color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+                      >
+                        {tr('完成并返回正常 Arko')}
+                      </button>
+                      {taskState.definition.share_code && (
+                        <button
+                          type="button"
+                          onClick={() => void mountDesktopTaskByCode(taskState.definition.share_code!, true)}
+                          style={{ padding: '6px 10px', borderRadius: 8, border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text, fontSize: 12, cursor: 'pointer' }}
+                        >
+                          {tr('再填一份')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : turns.length === 0 ? (
               <div>
                 <div style={{ fontSize: 13, fontWeight: 600, color: arkmeTheme.text, marginBottom: 4 }}>
                   {isMiniApp
@@ -1572,8 +2277,136 @@ export function ArkmeFloatingArkoCompanion({
             <div ref={endRef} />
           </div>
 
+          {pendingLinkPreview && (
+            <div style={{ margin: '0 10px 6px', padding: '9px 10px', borderRadius: 12, border: '1px solid rgba(79,70,229,0.3)', background: arkmeTheme.layer2 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 999, background: pendingLinkPreview.meta?.owner_type === 'team' || pendingLinkPreview.meta?.context_mounted ? '#059669' : '#4f46e5', color: '#fff' }}>
+                  {pendingLinkPreview.meta?.owner_type === 'team' || pendingLinkPreview.meta?.context_mounted ? tr('团队需求规范') : tr('Arko 对话表单')}
+                </span>
+                <button type="button" onClick={() => { previewSeqRef.current += 1; setPendingLinkPreview(null) }} style={{ border: 'none', background: 'transparent', color: arkmeTheme.caption, cursor: 'pointer' }}>×</button>
+              </div>
+              {pendingLinkPreview.links.length > 1 && (
+                <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                  {pendingLinkPreview.links.map(l => (
+                    <button
+                      key={l.code}
+                      type="button"
+                      onClick={() => {
+                        const seq = ++previewSeqRef.current
+                        setPendingLinkPreview(prev => prev ? { ...prev, selectedCode: l.code, loadingMeta: true, metaError: undefined } : prev)
+                        void loadDesktopPreviewMeta(l.code, seq)
+                      }}
+                      style={{ padding: '2px 6px', borderRadius: 6, border: l.code === pendingLinkPreview.selectedCode ? '1px solid #4f46e5' : `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text, fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}
+                    >
+                      /f/{l.code}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div style={{ marginTop: 5, fontSize: 12, color: arkmeTheme.text }}>
+                {pendingLinkPreview.loadingMeta
+                  ? tr('正在核验表单规范信息…')
+                  : pendingLinkPreview.metaError
+                    ? <span style={{ color: arkmeTheme.danger }}>{pendingLinkPreview.metaError}</span>
+                    : (
+                      <>
+                        <div style={{ fontWeight: 600 }}>{pendingLinkPreview.meta?.title}</div>
+                        {pendingLinkPreview.meta?.goal_brief && <div style={{ fontSize: 11, color: arkmeTheme.secondary, marginTop: 2 }}>{pendingLinkPreview.meta.goal_brief}</div>}
+                      </>
+                    )}
+              </div>
+              <div style={{ marginTop: 7, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  disabled={pendingLinkPreview.loadingMeta || Boolean(pendingLinkPreview.metaError) || taskPhase === 'loading' || taskPhase === 'exiting'}
+                  onClick={() => {
+                    const code = pendingLinkPreview.selectedCode
+                    setPendingLinkPreview(null)
+                    void mountDesktopTaskByCode(code)
+                  }}
+                  style={{ padding: '5px 10px', borderRadius: 8, border: 'none', background: '#4f46e5', color: '#fff', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}
+                >
+                  {taskPhase === 'mounted' ? tr('暂存当前并加载') : tr('加载并开始填写')}
+                </button>
+                {taskPhase === 'unmounted' && pendingLinkPreview.hasExtraText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const raw = pendingLinkPreview.rawDraft
+                      setPendingLinkPreview(null)
+                      void handleSend(raw, { skipLinkDetection: true })
+                    }}
+                    style={{ padding: '5px 9px', borderRadius: 8, border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text, fontSize: 11, cursor: 'pointer' }}
+                  >
+                    {tr('仅按普通消息发送')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {(taskPhase === 'mounted' || taskPhase === 'exiting') && taskState && (() => {
+            const prog = countDesktopRequiredProgress(taskState.progress)
+            const isIso = taskState.privacy_bar.respondent_mode === 'host_isolated'
+            const isTerm = ['COMPLETED', 'PENDING_REVIEW', 'REJECTED', 'ABORTED', 'EXPIRED'].includes(taskState.instance.status)
+            const isExiting = taskPhase === 'exiting'
+            return (
+              <div style={{ borderTop: '1px solid rgba(16,185,129,0.25)', background: 'rgba(16,185,129,0.08)', padding: '7px 10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <button
+                    type="button"
+                    disabled={isExiting}
+                    onClick={() => setTaskExpanded(v => !v)}
+                    style={{ flex: 1, minWidth: 0, border: 'none', background: 'transparent', padding: 0, textAlign: 'left', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5, color: arkmeTheme.text }}
+                  >
+                    <span style={{ fontSize: 11, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{taskState.definition.title}</span>
+                    {prog.total > 0 && <span style={{ fontSize: 10, padding: '1px 5px', borderRadius: 999, background: prog.ready ? '#d1fae5' : arkmeTheme.layer2, color: prog.ready ? '#065f46' : arkmeTheme.secondary }}>{prog.filled}/{prog.total}</span>}
+                    <span style={{ fontSize: 10, color: arkmeTheme.caption }}>{taskExpanded ? '▾' : '▸'}</span>
+                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                    {!isTerm && taskState.privacy_bar.can_toggle_isolation && (
+                      <button type="button" disabled={taskTogglingPrivacy || isExiting} onClick={() => void handleToggleDesktopPrivacy()} style={{ padding: '2px 6px', borderRadius: 6, border: `1px solid ${arkmeTheme.borderSoft}`, background: isIso ? '#fef3c7' : arkmeTheme.base, color: isIso ? '#92400e' : arkmeTheme.secondary, fontSize: 10, cursor: 'pointer' }}>
+                        {isIso ? tr('已隔离') : tr('隐私隔离')}
+                      </button>
+                    )}
+                    {!isTerm && prog.ready && !taskState.pending_confirmation && (
+                      <button type="button" disabled={taskPreparingConfirm || isExiting} onClick={() => void handlePrepareDesktopConfirm()} style={{ padding: '2px 7px', borderRadius: 6, border: 'none', background: '#059669', color: '#fff', fontSize: 10, fontWeight: 600, cursor: 'pointer' }}>
+                        {taskPreparingConfirm ? tr('整理中…') : tr('核对提交')}
+                      </button>
+                    )}
+                    <button type="button" disabled={isExiting} onClick={() => void handleExitDesktopTask()} style={{ padding: '2px 7px', borderRadius: 6, border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text, fontSize: 10, fontWeight: 600, cursor: isExiting ? 'wait' : 'pointer' }}>
+                      {isExiting ? tr('暂存中…') : isTerm ? tr('返回聊天') : tr('退出并保存')}
+                    </button>
+                  </div>
+                </div>
+                {taskExpanded && (
+                  <div style={{ marginTop: 6, paddingTop: 6, borderTop: `1px dashed ${arkmeTheme.borderSoft}`, display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 110, overflowY: 'auto' }}>
+                    {taskState.progress.map(item => {
+                      const done = item.status === 'DRAFT' || item.status === 'PASSED' || item.status === 'AUTO_PASSED'
+                      return (
+                        <div key={item.objective_id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: done ? '#059669' : arkmeTheme.secondary }}>
+                          <span>{done ? '✓' : '○'} {item.label}{item.required ? ' *' : ''}</span>
+                          <span>{done ? tr('已采集') : tr('待补充')}</span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+
+          {(() => {
+            const isDesktopTaskTerminal = Boolean(
+              taskPhase === 'mounted' && (
+                taskSubmitResult ||
+                (taskState && ['COMPLETED', 'PENDING_REVIEW', 'REJECTED', 'ABORTED', 'EXPIRED'].includes(taskState.instance.status))
+              ),
+            )
+            const composerDisabled = taskPhase === 'loading' || taskPhase === 'exiting' || isDesktopTaskTerminal
+            return (
           <form
-            onSubmit={e => { e.preventDefault(); void handleSend() }}
+            onSubmit={e => { e.preventDefault(); if (!composerDisabled) void handleSend() }}
             style={{
               padding: '10px 12px',
               borderTop: `1px solid ${arkmeTheme.borderSoft}`,
@@ -1586,8 +2419,36 @@ export function ArkmeFloatingArkoCompanion({
               ref={inputRef}
               type="text"
               value={draft}
+              disabled={composerDisabled}
               onChange={e => setDraft(e.target.value)}
-              placeholder={isQuickWindow ? tr('问 Arko 任何事，回车即发，Esc 隐藏…') : tr('问 Arko，或说“帮我截图”…')}
+              onPaste={e => {
+                if (composerDisabled) return
+                const pasted = e.clipboardData?.getData('text') || ''
+                const inputEl = e.currentTarget
+                const start = inputEl.selectionStart ?? draft.length
+                const end = inputEl.selectionEnd ?? draft.length
+                const combined = `${draft.slice(0, start)}${pasted}${draft.slice(end)}`
+                const extracted = extractDesktopTaskFormLinks(combined)
+                if (extracted.links.length > 0) {
+                  const curCode = (taskState?.definition.share_code || '').trim()
+                  if (taskPhase !== 'mounted' || extracted.links.some(l => l.code !== curCode)) {
+                    openDesktopLinkPreview(extracted, combined)
+                  }
+                }
+              }}
+              placeholder={
+                taskPhase === 'loading'
+                  ? tr('正在加载表单规范…')
+                  : taskPhase === 'exiting'
+                    ? tr('正在暂存草稿并恢复普通对话…')
+                    : isDesktopTaskTerminal
+                      ? tr('该表单已结束，点击上方「返回聊天」或「再填一份」')
+                      : taskPhase === 'mounted' && taskState
+                        ? tr(`正在填写「${taskState.definition.title}」，直接说明内容…`)
+                        : isQuickWindow
+                          ? tr('问 Arko 任何事，或粘贴表单链接，Esc 隐藏…')
+                          : tr('问 Arko，或粘贴表单/规范链接加载…')
+              }
               style={{
                 flex: 1,
                 padding: '8px 10px',
@@ -1597,11 +2458,12 @@ export function ArkmeFloatingArkoCompanion({
                 color: arkmeTheme.text,
                 fontSize: 13,
                 outline: 'none',
+                opacity: composerDisabled ? 0.65 : 1,
               }}
             />
             <button
               type="submit"
-              disabled={sending || !draft.trim()}
+              disabled={composerDisabled || sending || taskSending || !draft.trim()}
               style={{
                 padding: '8px 14px',
                 borderRadius: 10,
@@ -1610,13 +2472,15 @@ export function ArkmeFloatingArkoCompanion({
                 color: '#ffffff',
                 fontSize: 12,
                 fontWeight: 600,
-                cursor: sending || !draft.trim() ? 'not-allowed' : 'pointer',
-                opacity: sending || !draft.trim() ? 0.5 : 1,
+                cursor: composerDisabled || sending || taskSending || !draft.trim() ? 'not-allowed' : 'pointer',
+                opacity: composerDisabled || sending || taskSending || !draft.trim() ? 0.5 : 1,
               }}
             >
-              {sending ? tr('中…') : tr('发送')}
+              {sending || taskSending ? tr('中…') : tr('发送')}
             </button>
           </form>
+            )
+          })()}
         </section>
       )}
     </div>

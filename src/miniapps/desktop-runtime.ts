@@ -156,6 +156,8 @@ export interface DesktopMiniAppBridgeCallResult {
   session?: DesktopMiniAppSessionSummary
   /** Host-validated trusted URL (e.g. mp.ui.openTaskForm) for renderer window.open when host did not open it directly. */
   openUrl?: string
+  /** Validated share code when host prefers mounting the task form inside the miniapp host's Arko floating window. */
+  mountTaskFormCode?: string
 }
 
 export interface DesktopMiniAppPullResult {
@@ -4202,6 +4204,7 @@ export class ArkmeDesktopMiniAppRuntime {
     visitId?: string
     envelope: Record<string, unknown>
     confirmationToken?: string
+    preferInHostTaskForm?: boolean
     signal?: AbortSignal
   }): Promise<DesktopMiniAppBridgeCallResult> {
     const session = this.sessions.get(input.sessionId)
@@ -4350,6 +4353,14 @@ export class ArkmeDesktopMiniAppRuntime {
       }
       session.taskFormOpenTimestamps.push(now)
       const code = params.code as string
+      const supportsInHostShareCode = /^[A-Za-z0-9_-]{6,32}$/.test(code)
+      if (input.preferInHostTaskForm === true && supportsInHostShareCode) {
+        return {
+          ...okReply({ opened: true, mode: 'in_host_float', code, url }),
+          openUrl: url,
+          mountTaskFormCode: code,
+        }
+      }
       if (typeof this.options.openExternalUrl === 'function') {
         try {
           await this.options.openExternalUrl(url)

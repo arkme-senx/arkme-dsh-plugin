@@ -2308,6 +2308,13 @@ recordingAnalysisV1: true,
     return await this.arko.arkoCompanionEligibility(domain, signal)
   }
 
+  async arkoTaskSession(
+    input: Parameters<ArkoService['arkoTaskSession']>[0],
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return await this.arko.arkoTaskSession(input, signal)
+  }
+
   async arkoSubmitClientAction(input: {
     sessionId: number
     assistantMsgId: number

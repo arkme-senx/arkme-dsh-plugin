@@ -1161,7 +1161,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       }
       if (['data.export', 'data.export.saved', 'data.export.directory.pick', 'data.export.directory.open'].includes(request.operation) && origin === undefined) throw new ArkmePluginError('origin-required', '导出必须从当前页面确认后发起', false, 403)
-      if (['arko.ask', 'arko.pending.prepare', 'arko.pending.acknowledge'].includes(request.operation) && origin === undefined) {
+      if (['arko.ask', 'arko.pending.prepare', 'arko.pending.acknowledge', 'arko.task.session'].includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', 'Arko 输入必须由当前 DSH 页面发起', false, 403)
       }
       if (['calendar.day-recap', 'calendar.day-review.create', 'calendar.day-review.resume', 'calendar.day-review.reconcile', 'recordings.speech-statistics.create', 'chat.word-frequency.create'].includes(request.operation) && origin === undefined) {
@@ -2709,6 +2709,59 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'arko.companion.eligibility': {
       const rawDomain = stringParam(params, 'domain')
       return await service.arkoCompanionEligibility(rawDomain === 'web' ? 'web' : 'desktop', requestSignal)
+    }
+    case 'arko.task.session': {
+      const action = stringParam(params, 'action').trim()
+      const allowedActions = [
+        'meta', 'startByCode', 'detail', 'message', 'consent', 'privacyIsolate',
+        'defer', 'confirmPrepare', 'confirmSubmit', 'myList', 'mySubmission',
+      ] as const
+      if (!(allowedActions as readonly string[]).includes(action)) {
+        throw new ArkmePluginError('invalid-task-action', '不支持的任务会话动作', false, 400)
+      }
+      const shareCode = stringParam(params, 'shareCode').trim()
+      const instanceUid = stringParam(params, 'instanceUid').trim()
+      const submissionUid = stringParam(params, 'submissionUid').trim()
+      const objectiveId = stringParam(params, 'objectiveId').trim()
+      const expectedVersion = optionalNumberParam(params, 'expectedVersion')
+      const expectedUserId = optionalNumberParam(params, 'expectedUserId')
+      const rawRespMode = stringParam(params, 'respondentMode').trim()
+      const respondentMode = rawRespMode === 'host_isolated' ? 'host_isolated' : rawRespMode === 'host_user' ? 'host_user' : undefined
+      const text = typeof params.text === 'string' ? params.text : undefined
+      const confirmHash = stringParam(params, 'confirmHash').trim()
+      const tab = stringParam(params, 'tab').trim()
+      const beforeCreatedAt = optionalNumberParam(params, 'beforeCreatedAt')
+      const beforeInstanceUid = stringParam(params, 'beforeInstanceUid').trim()
+      const rawLimit = optionalNumberParam(params, 'limit')
+      const limit = rawLimit !== undefined && Number.isFinite(rawLimit)
+        ? Math.min(50, Math.max(1, Math.trunc(rawLimit)))
+        : undefined
+      const rawWaitMillis = optionalNumberParam(params, 'waitMillis')
+      const waitMillis = rawWaitMillis !== undefined && Number.isSafeInteger(Math.trunc(rawWaitMillis))
+        ? Math.min(55_000, Math.max(1_000, Math.trunc(rawWaitMillis)))
+        : undefined
+      return await service.arkoTaskSession({
+        action: action as (typeof allowedActions)[number],
+        ...(shareCode ? { shareCode } : {}),
+        ...(instanceUid ? { instanceUid } : {}),
+        ...(submissionUid ? { submissionUid } : {}),
+        ...(objectiveId ? { objectiveId } : {}),
+        ...(typeof params.committed === 'boolean' ? { committed: params.committed } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        ...(expectedUserId !== undefined ? { expectedUserId } : {}),
+        ...(respondentMode ? { respondentMode } : {}),
+        ...(params.forceRestart === true ? { forceRestart: true } : {}),
+        ...(typeof params.includeMessages === 'boolean' ? { includeMessages: params.includeMessages } : {}),
+        ...(typeof params.isolate === 'boolean' ? { isolate: params.isolate } : {}),
+        ...(text !== undefined ? { text } : {}),
+        ...(confirmHash ? { confirmHash } : {}),
+        ...(typeof params.saveToMemory === 'boolean' ? { saveToMemory: params.saveToMemory } : {}),
+        ...(tab ? { tab } : {}),
+        ...(beforeCreatedAt !== undefined ? { beforeCreatedAt } : {}),
+        ...(beforeInstanceUid ? { beforeInstanceUid } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(waitMillis !== undefined ? { waitMillis } : {}),
+      }, requestSignal)
     }
     case 'arko.run.status': return await service.arkoRunStatus(
       numberParam(params, 'sessionId', 0),
@@ -4399,6 +4452,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(visitId === '' ? {} : { visitId }),
         envelope,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
+        ...(params.preferInHostTaskForm === true ? { preferInHostTaskForm: true } : {}),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
       return bridgeResult.session
