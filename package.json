@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.107",
+  "version": "3.0.108",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.107 更新",
-      "summary": "fix(recordings): guard optional runtime.config in RecordingService constructor",
-      "publishedAt": "2026-12-08T15:02:20.774Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.107"
+      "title": "Arkme 插件 3.0.108 更新",
+      "summary": "release(miniapps): Team AI Ops MiniApp desktop wide layout, Fake-IP/OSS avatar proxy & latest dev",
+      "publishedAt": "2026-12-10T10:11:11.276Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.108"
     },
     "localHistory": {
       "version": 1
