@@ -7752,12 +7752,16 @@ nextPublic = next
     if (missingIds.length) {
       const budget = AbortSignal.timeout(profileBudgetMillis)
       const lookupSignal = signal ? AbortSignal.any([signal, budget]) : budget
-      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, lookupSignal).catch(() => new Map())
+      let lookupFailed = false
+      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, lookupSignal).catch(() => {
+        lookupFailed = true
+        return new Map()
+      })
       for (const [id, profile] of profiles) {
         const name = firstUsableChatMemberName([profile.displayName], id)
         if (name) names.set(id, name)
       }
-      if (budget.aborted && !signal?.aborted && missingIds.some(id => !names.has(id))) onProfileTimeout?.()
+      if ((lookupFailed || budget.aborted) && !signal?.aborted && missingIds.some(id => !names.has(id))) onProfileTimeout?.()
     }
     signal?.throwIfAborted()
     const signingKey = await this.runtime.stateStore.uniqueCode()
