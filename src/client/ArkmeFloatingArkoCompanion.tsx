@@ -13,7 +13,7 @@ import {
 } from 'react'
 import { ARKO_IMAGE_DRAFT_LIMIT, ARKO_IMAGE_DRAFT_MAX_BYTES, ARKO_IMAGE_MIME_TYPES } from '../arko-image-contract.js'
 import { ARKO_INPUT_FILE_MAX_BYTES, isAllowedArkoInputFileMime } from '../arko-turn-contract.js'
-import { createArkmeSdk } from '../sdk/index.js'
+import { ArkmeClientError, createArkmeSdk } from '../sdk/index.js'
 import type { ArkmeArkoAskResult, ArkmeArkoRunStatus } from '../types.js'
 import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
 import { callArkme } from './api.js'
@@ -125,10 +125,153 @@ interface FloatingChatTurn {
   role: 'user' | 'assistant'
   content: string
   status: 'streaming' | 'completed' | 'failed' | 'waiting_action'
+  errorTitle?: string | undefined
   errorMessage?: string | undefined
+  suggestModelSettings?: boolean | undefined
+  suggestOpenMainChat?: boolean | undefined
+  draftRestored?: boolean | undefined
+  retryPayload?: {
+    text: string
+    attachments: FloatingAttachmentItem[]
+  } | undefined
   attachments?: FloatingTurnAttachmentBadge[] | undefined
   pendingScreenshot?: DesktopPendingScreenshotAction | undefined
   screenshotResolved?: string | undefined
+}
+
+export interface FloatingTurnErrorDisplay {
+  title: string
+  message: string
+  suggestModelSettings: boolean
+  canRetry: boolean
+  suggestOpenMainChat: boolean
+}
+
+const MODEL_SETTINGS_ERROR_CODES = new Set([
+  'arko-images-unavailable',
+  'arko-image-continuation-unavailable',
+  'arko-model-route-invalid',
+  'arkme-code-1102',
+  'arkme-code-1202',
+  'arkme-code-1206',
+  'image_input_unsupported',
+  'model_image_unsupported',
+  'model_capability_unsupported',
+  'user_model_incompatible',
+])
+
+// Errors thrown AFTER the server may have already accepted and persisted the user turn
+// (e.g. SSE stream dropped mid-reply). Never attach a raw arko.ask retryPayload or restore
+// the composer for these codes, to avoid duplicating already-persisted user messages.
+const POST_ACCEPTANCE_UNCERTAIN_ERROR_CODES = new Set([
+  'arko-stream-network-error',
+  'arko-stream-empty',
+  'arko-stream-cancelled',
+])
+
+export function isComposerMatchingSnapshot(
+  currentDraft: string,
+  currentAttachments: ReadonlyArray<{ fileRef?: string | undefined }>,
+  sentText: string,
+  sentAttachments: ReadonlyArray<{ fileRef?: string | undefined }>,
+): boolean {
+  if (currentDraft.trim() !== sentText.trim()) return false
+  if (currentAttachments.length !== sentAttachments.length) return false
+  const normalizeRefs = (items: ReadonlyArray<{ fileRef?: string | undefined }>) =>
+    items.map(item => String(item.fileRef ?? '')).sort()
+  const currentRefs = normalizeRefs(currentAttachments)
+  const sentRefs = normalizeRefs(sentAttachments)
+  return currentRefs.every((ref, idx) => ref === sentRefs[idx])
+}
+
+export function shouldRestoreComposerAfterFailedSend(params: {
+  clearedComposer: boolean
+  currentDraft: string
+  currentAttachmentsCount: number
+  sentText: string
+  sentAttachmentsCount: number
+}): boolean {
+  return (
+    params.clearedComposer
+    && params.currentDraft.trim() === ''
+    && params.currentAttachmentsCount === 0
+    && (params.sentText !== '' || params.sentAttachmentsCount > 0)
+  )
+}
+
+export function shouldRevokeAttachmentPreviewUrl(
+  previewUrl: string | undefined,
+  turns: ReadonlyArray<{ attachments?: ReadonlyArray<{ previewUrl?: string | undefined }> | undefined }>,
+): boolean {
+  if (!previewUrl) return false
+  return !turns.some(t => t.attachments?.some(a => a.previewUrl === previewUrl))
+}
+
+export function clearStaleRetryPayloads<T extends { retryPayload?: unknown; draftRestored?: boolean | undefined }>(
+  turns: ReadonlyArray<T>,
+): T[] {
+  let changed = false
+  const next = turns.map(turn => {
+    if (turn.retryPayload === undefined && !turn.draftRestored) return turn
+    changed = true
+    return { ...turn, retryPayload: undefined, draftRestored: undefined }
+  })
+  return changed ? next : [...turns]
+}
+
+export function formatFloatingArkoError(
+  error: unknown,
+  options: { hasImages?: boolean } = {},
+): FloatingTurnErrorDisplay {
+  const hasImages = options.hasImages === true
+  let code = ''
+  let rawMessage = ''
+  if (error instanceof ArkmeClientError) {
+    code = String(error.body?.code || '').trim()
+    rawMessage = String(error.body?.message || error.message || '').trim()
+  } else if (error && typeof error === 'object') {
+    const rec = error as { code?: unknown; message?: unknown; body?: { code?: unknown; message?: unknown } }
+    code = String(rec.body?.code ?? rec.code ?? '').trim()
+    rawMessage = String(rec.body?.message ?? rec.message ?? '').trim()
+  } else if (typeof error === 'string') {
+    rawMessage = error.trim()
+  }
+
+  const isPostAcceptanceUncertain = POST_ACCEPTANCE_UNCERTAIN_ERROR_CODES.has(code)
+  const canRetry = code !== 'arko-account-changed' && !isPostAcceptanceUncertain
+  const isBareInvalidParam = rawMessage === '参数错误' || (code === 'arkme-code-1001' && (rawMessage === '' || rawMessage === '参数错误'))
+
+  if (isBareInvalidParam) {
+    return hasImages
+      ? {
+          title: '图片未能发送成功',
+          message: '图片发送未通过校验（可能是当前模型暂不支持识图，或图片格式/大小超出限制）。请检查模型设置或更换图片后重试。',
+          suggestModelSettings: true,
+          canRetry,
+          suggestOpenMainChat: false,
+        }
+      : {
+          title: '发送未成功',
+          message: '请求参数校验未通过，请刷新页面后重试。',
+          suggestModelSettings: false,
+          canRetry,
+          suggestOpenMainChat: false,
+        }
+  }
+
+  const baseMessage = rawMessage || (hasImages ? '图片发送失败，请稍后重试' : '发送失败，请稍后重试')
+  const message = isPostAcceptanceUncertain
+    ? `${baseMessage}（消息可能已发送到主对话，请前往「完整对话 ↗」确认，避免重复发送）`
+    : baseMessage
+  const mentionsModelCapability = /不支持图片|不支持识图|暂不支持识图|图片能力|切换.*模型|模型暂不满足|模型暂不可用|重新选择.*模型|does not support images?|image input (?:is )?not supported|vision (?:is )?not supported|unsupported model|model (?:is )?unavailable/i.test(message)
+  const suggestModelSettings = MODEL_SETTINGS_ERROR_CODES.has(code) || mentionsModelCapability
+  const title = suggestModelSettings && hasImages
+    ? '当前模型暂不支持识图'
+    : hasImages
+      ? '图片未能发送成功'
+      : '发送未成功'
+
+  return { title, message, suggestModelSettings, canRetry, suggestOpenMainChat: isPostAcceptanceUncertain }
 }
 
 const ARKO_FILE_EXT_MIME_MAP: Record<string, string> = {
@@ -1348,6 +1491,8 @@ export function ArkmeFloatingArkoCompanion({
   const drawerRef = useRef<HTMLElement | null>(null)
   const attachmentsRef = useRef<FloatingAttachmentItem[]>(attachments)
   attachmentsRef.current = attachments
+  const draftRef = useRef(draft)
+  draftRef.current = draft
   const turnsRef = useRef<FloatingChatTurn[]>(turns)
   turnsRef.current = turns
   const activeRunAbortRef = useRef<AbortController | null>(null)
@@ -1367,7 +1512,11 @@ export function ArkmeFloatingArkoCompanion({
     const current = attachmentsRef.current
     if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
       current.forEach(item => {
-        if (item.previewUrl && !preservedUrls?.has(item.previewUrl)) {
+        if (
+          item.previewUrl
+          && !preservedUrls?.has(item.previewUrl)
+          && shouldRevokeAttachmentPreviewUrl(item.previewUrl, turnsRef.current)
+        ) {
           URL.revokeObjectURL(item.previewUrl)
         }
       })
@@ -2064,7 +2213,11 @@ export function ArkmeFloatingArkoCompanion({
     }
 
     if (urlsToRevoke.length > 0 && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      urlsToRevoke.forEach(u => URL.revokeObjectURL(u))
+      urlsToRevoke.forEach(u => {
+        if (shouldRevokeAttachmentPreviewUrl(u, turnsRef.current)) {
+          URL.revokeObjectURL(u)
+        }
+      })
     }
     attachmentsRef.current = nextList
     setAttachments(nextList)
@@ -2102,7 +2255,12 @@ export function ArkmeFloatingArkoCompanion({
   const removeAttachment = useCallback((id: string) => {
     const prev = attachmentsRef.current
     const target = prev.find(p => p.id === id)
-    if (target?.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    if (
+      target?.previewUrl
+      && typeof URL !== 'undefined'
+      && typeof URL.revokeObjectURL === 'function'
+      && shouldRevokeAttachmentPreviewUrl(target.previewUrl, turnsRef.current)
+    ) {
       URL.revokeObjectURL(target.previewUrl)
     }
     const next = prev.filter(p => p.id !== id)
@@ -2156,7 +2314,7 @@ export function ArkmeFloatingArkoCompanion({
     }
   }, [addAttachmentFiles])
 
-  const handleSend = useCallback(async (overrideText?: string, opts?: { skipLinkDetection?: boolean }) => {
+  const handleSend = useCallback(async (overrideText?: string, opts?: { skipLinkDetection?: boolean; retryAttachments?: FloatingAttachmentItem[] }) => {
     if (taskPhase === 'loading' || taskPhase === 'exiting') return
     if (taskPhase === 'mounted') {
       await handleSendDesktopTaskTurn(overrideText)
@@ -2164,9 +2322,10 @@ export function ArkmeFloatingArkoCompanion({
     }
     const content = (overrideText ?? draft).trim()
     const useOverride = overrideText !== undefined
-    const currentAttachments = attachmentsRef.current
-    const readyImages = useOverride ? [] : currentAttachments.filter(a => a.kind === 'image' && a.state === 'ready' && a.fileRef)
-    const readyFile = useOverride ? undefined : currentAttachments.find(a => a.kind === 'file' && a.state === 'ready' && a.fileRef)
+    const isRetryInvocation = opts?.retryAttachments !== undefined
+    const currentAttachments = isRetryInvocation ? opts!.retryAttachments! : attachmentsRef.current
+    const readyImages = (useOverride && !isRetryInvocation) ? [] : currentAttachments.filter(a => a.kind === 'image' && a.state === 'ready' && a.fileRef)
+    const readyFile = (useOverride && !isRetryInvocation) ? undefined : currentAttachments.find(a => a.kind === 'file' && a.state === 'ready' && a.fileRef)
     const hasPreparing = !useOverride && currentAttachments.some(a => a.state === 'preparing')
     const hasFailed = !useOverride && currentAttachments.some(a => a.state === 'failed')
     if (hasPreparing) {
@@ -2190,6 +2349,10 @@ export function ArkmeFloatingArkoCompanion({
     const userTurnId = `u-${Date.now()}-${seq}`
     const assistantTurnId = `a-${Date.now()}-${seq}`
 
+    const sentAttachmentsSnapshot: FloatingAttachmentItem[] = [
+      ...readyImages,
+      ...(readyFile ? [readyFile] : []),
+    ]
     const turnBadges: FloatingTurnAttachmentBadge[] = [
       ...readyImages.map(img => ({ kind: 'image' as const, fileName: img.fileName, size: img.size, previewUrl: img.previewUrl })),
       ...(readyFile ? [{ kind: 'file' as const, fileName: readyFile.fileName, size: readyFile.size }] : []),
@@ -2198,7 +2361,15 @@ export function ArkmeFloatingArkoCompanion({
     const imageFileRefs = readyImages.map(img => img.fileRef!)
     const inputFileRef = readyFile?.fileRef
 
-    if (!useOverride) {
+    const sameAsComposer = isComposerMatchingSnapshot(
+      draftRef.current,
+      attachmentsRef.current,
+      content,
+      sentAttachmentsSnapshot,
+    )
+    const clearedComposer = !useOverride || (isRetryInvocation && sameAsComposer)
+    if (clearedComposer) {
+      draftRef.current = ''
       setDraft('')
       clearAttachments(preservedUrls)
     }
@@ -2207,7 +2378,7 @@ export function ArkmeFloatingArkoCompanion({
     sendingRef.current = true
     setSending(true)
     setTurns(prev => [
-      ...prev,
+      ...clearStaleRetryPayloads(prev),
       {
         id: userTurnId,
         role: 'user',
@@ -2247,6 +2418,7 @@ export function ArkmeFloatingArkoCompanion({
           ? 'failed'
           : 'completed'
       let finalError = result.errorMessage
+      let finalErrorCode = String(result.run?.errorCode || '').trim()
 
       const rawRunStatus = (result.run?.status ?? result.status ?? '').trim().toLowerCase()
       const needsRunStatusReconcile =
@@ -2302,7 +2474,8 @@ export function ArkmeFloatingArkoCompanion({
               settled = true
               if (st === 'failed') {
                 finalStatus = 'failed'
-                finalError = finalError || tr('Arko 执行失败，请重试')
+                if (runStatus.errorCode) finalErrorCode = String(runStatus.errorCode).trim()
+                finalError = finalError || tr('Arko 执行失败，请前往完整对话查看或重试')
               } else {
                 finalStatus = 'completed'
               }
@@ -2338,11 +2511,24 @@ export function ArkmeFloatingArkoCompanion({
 
       if (accountKeyRef.current !== turnOwner) return
       if (controller.signal.aborted) { finalizeAborted(); return }
+      // Post-acceptance run failure: the user message is already persisted in the main Arko
+      // conversation, so avoid attaching a raw arko.ask retryPayload (which would duplicate the
+      // user turn) and instead guide the user to open full chat (and switch models if needed).
+      const failedDisplay = finalStatus === 'failed'
+        ? formatFloatingArkoError(
+            { code: finalErrorCode, message: finalError || 'Arko 执行失败，请前往完整对话查看或重试' },
+            { hasImages: imageFileRefs.length > 0 },
+          )
+        : undefined
       setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
         ...item,
         content: finalText || (pendingScreenshot ? tr('已为你准备好当前窗口截图确认卡：') : item.content),
         status: pendingScreenshot ? 'waiting_action' : finalStatus,
-        errorMessage: finalError,
+        errorTitle: failedDisplay ? tr(failedDisplay.title) : undefined,
+        errorMessage: failedDisplay ? tr(failedDisplay.message) : finalError,
+        suggestModelSettings: failedDisplay?.suggestModelSettings,
+        suggestOpenMainChat: Boolean(failedDisplay),
+        retryPayload: undefined,
         pendingScreenshot,
       } : item))
     } catch (error) {
@@ -2351,10 +2537,37 @@ export function ArkmeFloatingArkoCompanion({
         finalizeAborted()
         return
       }
+      const formatted = formatFloatingArkoError(error, { hasImages: imageFileRefs.length > 0 })
+      let restored = false
+      if (
+        !formatted.suggestOpenMainChat
+        && shouldRestoreComposerAfterFailedSend({
+          clearedComposer,
+          currentDraft: draftRef.current,
+          currentAttachmentsCount: attachmentsRef.current.length,
+          sentText: content,
+          sentAttachmentsCount: sentAttachmentsSnapshot.length,
+        })
+      ) {
+        if (content !== '') {
+          draftRef.current = content
+          setDraft(content)
+        }
+        if (sentAttachmentsSnapshot.length > 0) {
+          attachmentsRef.current = sentAttachmentsSnapshot
+          setAttachments(sentAttachmentsSnapshot)
+        }
+        restored = true
+      }
       setTurns(prev => prev.map(item => item.id === assistantTurnId ? {
         ...item,
         status: 'failed',
-        errorMessage: error instanceof Error ? error.message : tr('发送失败，请稍后重试'),
+        errorTitle: tr(formatted.title),
+        errorMessage: tr(formatted.message),
+        suggestModelSettings: formatted.suggestModelSettings,
+        suggestOpenMainChat: formatted.suggestOpenMainChat,
+        draftRestored: restored,
+        retryPayload: formatted.canRetry ? { text: content, attachments: sentAttachmentsSnapshot } : undefined,
       } : item))
     } finally {
       if (activeRunAbortRef.current === controller) {
@@ -3038,7 +3251,7 @@ export function ArkmeFloatingArkoCompanion({
                       ))}
                     </div>
                   )}
-                  {(turn.content || turn.status === 'streaming' || turn.errorMessage) && (
+                  {(turn.content || turn.status === 'streaming') && (
                     <div style={{
                       padding: '8px 11px',
                       borderRadius: turn.role === 'user' ? '12px 12px 4px 12px' : '12px 12px 12px 4px',
@@ -3051,12 +3264,116 @@ export function ArkmeFloatingArkoCompanion({
                       {turn.role === 'assistant'
                         ? (turn.content
                             ? <ArkmeMarkdownBody text={turn.content} highlightMentions={false} textStyle={{ fontSize: 13, lineHeight: 1.62 }} />
-                            : (turn.status === 'streaming' ? tr('Arko 正在思考…') : turn.errorMessage || ''))
+                            : tr('Arko 正在思考…'))
                         : <span style={{ whiteSpace: 'pre-wrap' }}>{turn.content}</span>}
                     </div>
                   )}
-                  {turn.errorMessage && turn.content && (
-                    <div style={{ marginTop: 4, fontSize: 11, color: arkmeTheme.danger }}>{turn.errorMessage}</div>
+                  {turn.role === 'assistant' && turn.status === 'failed' && turn.errorMessage && (
+                    <div
+                      role="alert"
+                      data-arko-float-error-bubble="true"
+                      style={{
+                        marginTop: turn.content ? 6 : 0,
+                        padding: '9px 11px',
+                        borderRadius: '12px 12px 12px 4px',
+                        background: 'rgba(239,68,68,0.08)',
+                        border: '1px solid rgba(239,68,68,0.28)',
+                        color: arkmeTheme.text,
+                        fontSize: 12.5,
+                        lineHeight: 1.55,
+                        wordBreak: 'break-word',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 600, color: arkmeTheme.danger, fontSize: 12 }}>
+                        <span aria-hidden="true">⚠️</span>
+                        <span>{turn.errorTitle || tr('发送未成功')}</span>
+                      </div>
+                      <div style={{ color: arkmeTheme.text }}>{turn.errorMessage}</div>
+                      {turn.draftRestored && (
+                        <div style={{ fontSize: 11, color: arkmeTheme.secondary }}>
+                          {tr('已为你保留输入的文字和附件，可直接调整后重试。')}
+                        </div>
+                      )}
+                      {((turn.suggestModelSettings && !isQuickWindow) || turn.retryPayload || turn.suggestOpenMainChat) && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
+                          {turn.suggestModelSettings && !isQuickWindow && (
+                            <button
+                              type="button"
+                              onClick={() => { arkmeUi.openDshSettings('arkme-models') }}
+                              style={{
+                                padding: '4px 9px',
+                                borderRadius: 7,
+                                border: `1px solid ${arkmeTheme.borderSoft}`,
+                                background: arkmeTheme.base,
+                                color: arkmeTheme.text,
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {tr('去切换模型')}
+                            </button>
+                          )}
+                          {turn.retryPayload && (
+                            <button
+                              type="button"
+                              disabled={sending}
+                              onClick={() => {
+                                if (!turn.retryPayload) return
+                                void handleSend(turn.retryPayload.text, {
+                                  skipLinkDetection: true,
+                                  retryAttachments: turn.retryPayload.attachments,
+                                })
+                              }}
+                              style={{
+                                padding: '4px 9px',
+                                borderRadius: 7,
+                                border: 'none',
+                                background: arkmeTheme.accent,
+                                color: '#ffffff',
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                cursor: sending ? 'not-allowed' : 'pointer',
+                                opacity: sending ? 0.6 : 1,
+                              }}
+                            >
+                              {tr('重试')}
+                            </button>
+                          )}
+                          {turn.suggestOpenMainChat && !turn.retryPayload && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isQuickWindow && window.arkmeArkoFloat?.openMainArko) {
+                                  void window.arkmeArkoFloat.openMainArko()
+                                } else {
+                                  setPanelOpen(false)
+                                  arkmeUi.showArkoHome()
+                                }
+                              }}
+                              style={{
+                                padding: '4px 9px',
+                                borderRadius: 7,
+                                border: `1px solid ${arkmeTheme.borderSoft}`,
+                                background: arkmeTheme.base,
+                                color: arkmeTheme.text,
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {tr('前往完整对话 ↗')}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {turn.errorMessage && turn.status !== 'failed' && (
+                    <div style={{ marginTop: 4, fontSize: 11, color: arkmeTheme.secondary }}>{turn.errorMessage}</div>
                   )}
                   {turn.pendingScreenshot && !turn.screenshotResolved && (
                     <DesktopScreenshotConfirmCard
@@ -3367,7 +3684,10 @@ export function ArkmeFloatingArkoCompanion({
                 rows={1}
                 value={draft}
                 disabled={composerDisabled}
-                onChange={e => setDraft(e.target.value)}
+                onChange={e => {
+                  draftRef.current = e.target.value
+                  setDraft(e.target.value)
+                }}
                 onPaste={handleComposerPaste}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
