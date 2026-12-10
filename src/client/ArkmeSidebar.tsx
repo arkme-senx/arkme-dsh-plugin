@@ -339,6 +339,7 @@ import { arkmeAuthStore } from './auth-store.js'
 import { betaCommunityWelcomeStore, welcomeDraft, welcomeMatchesSource } from './beta-community-welcome.js'
 import { ArkmeBetaCommunityWelcome } from './ArkmeBetaCommunityWelcome.js'
 import { arkmeConversationMembers } from './conversation-members-store.js'
+import { arkmeGroupMemberPresence } from './group-member-presence-store.js'
 import { useConversationMembers } from './use-conversation-members.js'
 import { usePersonalNoteDetail } from './use-personal-note-detail.js'
 import { useRelatedRecordingSharing } from './use-related-recording-sharing.js'
@@ -6691,6 +6692,7 @@ export function ArkmeSurface({
   }, [])
   const applyGroupMembershipChange = useCallback((targetSource: ArkmeSourceIdentityFacts) => {
     arkmeConversationMembers.clear(authenticatedAccountKey, targetSource)
+    arkmeGroupMemberPresence.clear(authenticatedAccountKey, targetSource)
     const selectedSource = arkmeUi.getSnapshot().selectedSource
     if (selectedSource !== undefined
       && arkmeSourceIdentityKey(selectedSource) === arkmeSourceIdentityKey(targetSource)) {
@@ -11163,6 +11165,7 @@ export function ArkmeSurface({
           onRemoved={result => {
             setMemberRemovalTarget(undefined)
             arkmeConversationMembers.remove(authenticatedAccountKey, source, result.memberRef)
+            arkmeGroupMemberPresence.removeMember(authenticatedAccountKey, source, result.memberRef)
             showMessageActionStatus(result.joinRestricted ? '已移出群聊，并禁止再次加入' : '已移出群聊')
           }}
         />}

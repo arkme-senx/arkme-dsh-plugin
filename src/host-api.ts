@@ -3275,6 +3275,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       return await service.sourceMembersPresentation(stringParam(params, 'sourceRef'), params.memberRefs as string[],
         requestSignal === undefined ? {} : { signal: requestSignal })
     }
+    case 'source.members.presence': {
+      if (!Array.isArray(params.memberRefs) || params.memberRefs.some(value => typeof value !== 'string')) throw new ArkmePluginError('member-presence-invalid', '成员引用必须为字符串列表', false, 400)
+      return await service.sourceMembersPresence(stringParam(params, 'sourceRef'), params.memberRefs as string[],
+        requestSignal === undefined ? {} : { signal: requestSignal })
+    }
     case 'source.members': return await service.listSourceMembers(
       stringParam(params, 'sourceRef'),
       { activeOnly: params.activeOnly !== false, ...(requestSignal === undefined ? {} : { signal: requestSignal }) },

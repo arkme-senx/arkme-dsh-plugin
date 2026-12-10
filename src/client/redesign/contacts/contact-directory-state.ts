@@ -73,6 +73,7 @@ export type ContactDirectoryAction =
     accountKey: string
     generation: number
     mode: ContactDirectoryLoadMode
+    silent?: boolean
   }
   | {
     type: 'load-success'
@@ -231,7 +232,7 @@ export function contactDirectoryReducer(
       if (state.accountKey !== action.accountKey
         || current.accountKey !== action.accountKey
         || action.generation <= current.generation) return state
-      if (action.mode === 'count') {
+      if (action.mode === 'count' || (action.silent === true && (current.status === 'ready' || current.status === 'empty'))) {
         return updateSection(state, action.section, { ...current, generation: action.generation })
       }
       return updateSection(state, action.section, {

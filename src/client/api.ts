@@ -148,6 +148,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'conversation.viewport.write'
   | 'emoji.recent.record'
   | 'topic.candidates'
+  | 'source.members.presence'
   | 'provider.instance'
   | 'link.metadata'
   | 'share.preview'

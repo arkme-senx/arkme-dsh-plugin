@@ -12,6 +12,7 @@ import type { ConversationDirectoryVisibilityService } from './conversation-dire
 import { ArkmePluginError, objectValue, type ServiceRuntime } from './service.js'
 import type { ArkmeChatPolicyUpdatedHint, ArkmeConversationListPreferenceUpdatedHint } from '../chat-realtime.js'
 import { conversationListPreferenceRefKey } from './conversation-list-preference-service.js'
+import { mergeArkmeSourcePresence, stripArkmeSourceTransientPresence } from '../presence.js'
 
 type DirectoryHint = ArkmeChatPolicyUpdatedHint | ArkmeConversationListPreferenceUpdatedHint
 type PendingDirectoryChange = { entityKind: 1 | 2; entityUid: string; revision: number; policyUpdatedAtMillis: number }
@@ -396,6 +397,15 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   if (!incoming.avatarRef && previous.avatarRef !== undefined) merged.avatarRef = previous.avatarRef
   if (!incoming.avatarRefs?.length && previous.avatarRefs !== undefined) merged.avatarRefs = previous.avatarRefs
   if (!incoming.groupAvatar?.slots.length && previous.groupAvatar !== undefined) merged.groupAvatar = previous.groupAvatar
+  const mergedPresence = mergeArkmeSourcePresence(previous, incoming)
+  if (mergedPresence.counterpartPresence === undefined) {
+    delete merged.counterpartPresence
+    delete merged.presenceObservedAtMillis
+  } else {
+    merged.counterpartPresence = mergedPresence.counterpartPresence
+    if (mergedPresence.presenceObservedAtMillis === undefined) delete merged.presenceObservedAtMillis
+    else merged.presenceObservedAtMillis = mergedPresence.presenceObservedAtMillis
+  }
   const policyProjected = retainNewerArkmeChatPolicy(previous, merged)
   if (authoritativePreviewReplacement) {
     return policyProjected.privacyLocked === true
@@ -522,11 +532,14 @@ export class ConversationDirectoryService {
           }
         }
         const items = await this.recoverLocalPreviews(
-          visible.map(item => item.privacyLocked === true
-            ? stripPrivacyLockedChatPreview(item)
-            : item.previewClearedUnverified === true
-              ? stripUnverifiedClearedChatPreview(item)
-              : item),
+          visible.map(rawItem => {
+            const item = stripArkmeSourceTransientPresence(rawItem)
+            return item.privacyLocked === true
+              ? stripPrivacyLockedChatPreview(item)
+              : item.previewClearedUnverified === true
+                ? stripUnverifiedClearedChatPreview(item)
+                : item
+          }),
           this.controller.signal,
         )
         if (generation !== this.generation) return
@@ -929,8 +942,8 @@ export class ConversationDirectoryService {
       return false
     }
     const queued = this.diskPending.get(userId)
-    const rows = new Map((queued?.items ?? []).map(item => [keyOf(item), item]))
-    for (const item of page.items) rows.set(keyOf(item), item)
+    const rows = new Map((queued?.items ?? []).map(item => [keyOf(item), stripArkmeSourceTransientPresence(item)]))
+    for (const item of page.items) rows.set(keyOf(item), stripArkmeSourceTransientPresence(item))
     for (const key of this.sourceRemovals.keys()) rows.delete(key)
     const hidden = new Map((queued?.projection?.visibility ?? []).map(item => [`${item.entryKind}:${item.entryRef}`, item]))
     for (const item of page.projection!.visibility) hidden.set(`${item.entryKind}:${item.entryRef}`, item)
@@ -1296,7 +1309,7 @@ export class ConversationDirectoryService {
               session,
               strippedBase,
               [],
-              { previewSnapshot: true },
+              { previewSnapshot: true, presenceAuthoritative: true },
             )
             : projectAuthoritativeDetailSnapshot(strippedBase, normalizedDetail, userId)
           if (generation !== this.generation) return
