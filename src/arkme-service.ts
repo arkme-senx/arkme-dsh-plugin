@@ -2453,6 +2453,7 @@ recordingAnalysisV1: true,
       replyToRunUid?: string
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
+      inputFileRef?: string
       expectedUserId?: number
       delegated?: {
         scope?: string
