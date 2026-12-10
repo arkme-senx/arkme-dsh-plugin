@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v60
+# 跨端功能契约与避坑索引 v61
 
-> 最新编辑时间：2026-12-10 06:42 (UTC-08:00)
+> 最新编辑时间：2026-12-10 08:00 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端对话「Arko有想法」侧边栏详情直达与私密多轮追问对齐** | 🟠 359 条单测 + 构建 + Chromium 5 步真实桌面 Web E2E 通过，已合入 `dev` 待发布（`feat/c20261210-arko-chat-thought-detail`） | v3 | [arko-companion-thought.md](./arko-companion-thought.md) | `src/record-thought-contract.ts`, `src/services/chat-thought-service.ts`, `src/services/thought-realtime-service.ts`, `src/client/ArkoThoughtEntryButton.tsx`, `src/client/RecordThoughts.tsx`, `src/client/ArkmeNoteDetails.tsx`, `src/client/thought-continuations.ts` | 2026-12-10 08:00 |
 | **桌面端（主窗 + 小程序窗 + 全局快捷窗 + 主对话）与 `web.jiwo.cc` 统一 Arko 浮窗、截屏分享、Markdown、自由缩放与附件粘贴** | 🔵 Phase 1.5 体验升级自测中（`feat/c20261210-arko-float-p1-polish`） | v2 | [arko-desktop-floating-companion.md](./arko-desktop-floating-companion.md) | `src/client/ArkmeFloatingArkoCompanion.tsx`, `src/client/ArkmeArkoSurface.tsx`, `src/client/ArkmeArkoThreadPane.tsx`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/client/standalone-shell.tsx`, `src/services/arko-service.ts`, `src/arko-turn-contract.ts` | 2026-12-10 06:42 |
 | 桌面端小程序独立新窗口（全入口统一新窗、无损缩放与旧壳兼容回退） | 🟠 Round 3 评审 0 findings `APPROVE`，213 条单测与真实 Electron 43 多窗口 E2E 通过，合入 `dev` 发布中（`feat/c20261210-miniapp-new-window`） | v2 | [miniapp-desktop-window.md](./miniapp-desktop-window.md) | `src/client/miniapp-window.ts`, `src/client/ArkmeMiniAppWindow.tsx`, `src/client/miniapp-window-root.tsx`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/client/ArkmeMiniAppPlayerHost.tsx`, `src/client/standalone-shell.tsx` | 2026-12-10 03:25 |
 | 桌面端录音来源追溯、Host 加密令牌隔离与多源筛选 | 🟢 四端真机 E2E 与单测验收完成，已 Rebase `origin/dev@2da516e2b`，待 `jotmo-audio` 先行上线后合入 `dev`（`codex/c20261203-audio-source-traceability`） | v2 | [audio-source-traceability.md](./audio-source-traceability.md) | `src/recording-origin.ts`, `src/recording-device.ts`, `src/client/recordings/useRecordingOriginFilter.ts`, `src/client/recordings/recording-origin-presentation.ts` | 2026-12-10 |

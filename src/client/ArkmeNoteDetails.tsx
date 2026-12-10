@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/canonical-entity-hub.md, docs/feature-parity/arko-companion-thought.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { formatArkmeDate, formatArkmeTime } from './display-time-zone.js'
 import type { RecordEntitiesPayload, RecordEntityMentionItem } from '../explore-contract.js'
 import { arkmeUi } from './ui-controller.js'
@@ -228,8 +228,28 @@ interface DetailSelfRoleSelection {
 }
 
 type DetailReplyTarget = { kind: 'extension'; item: ArkmeTimelineItem } | { kind: 'thought'; thought: ArkmeRecordThought }
+type DetailComposerDraftMode = 'public' | 'private'
+type DetailComposerDraftSlot = {
+  text: string
+  mentions: ArkmeComposerMention[]
+  emojis: ArkmeComposerEmoji[]
+  markdown: ArkmeMarkdownDraft | undefined
+  attachments: ArkmeComposerAttachment[]
+}
+const emptyComposerDraftSlot = (): DetailComposerDraftSlot => ({
+  text: '', mentions: [], emojis: [], markdown: undefined, attachments: [],
+})
 
-function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, conversationMembers, messageActionRef, parentRecordUid, targetKey, selfRoleSelection, parentItem, rootRecordUid, extensionLevel, currentSelfProfile, onError, messageCreationBlocked, messageCreationRestriction, replyTarget, replyFocusRevision, onCancelReply, onQueued }: {
+function isChatPrivateThoughtReplyTarget(
+  sourceKind: ArkmeSourceKind | undefined,
+  replyTarget: DetailReplyTarget | undefined,
+): boolean {
+  if (sourceKind !== 'private_chat' && sourceKind !== 'group_chat') return false
+  return (replyTarget?.kind === 'thought' && replyTarget.thought.visibility !== 'members')
+    || (replyTarget?.kind === 'extension' && replyTarget.item.privateThoughtReply === true)
+}
+
+function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, conversationMembers, messageActionRef, parentRecordUid, targetKey, selfRoleSelection, parentItem, rootRecordUid, extensionLevel, currentSelfProfile, onError, messageCreationBlocked, messageCreationRestriction, replyTarget, replyFocusRevision, privateContinuationPending = false, onCancelReply, onQueued }: {
   sourceRef: string
   sourceIdentityKey?: string | undefined
   sourceKind?: ArkmeSourceKind | undefined
@@ -247,10 +267,13 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
   messageCreationRestriction: string
   replyTarget?: DetailReplyTarget | undefined
   replyFocusRevision: number
+  privateContinuationPending?: boolean
   onCancelReply(): void
   onQueued(): void
 }) {
   useArkmeLocale()
+  const isChatPrivateThoughtReply = isChatPrivateThoughtReplyTarget(sourceKind, replyTarget)
+  const draftMode: DetailComposerDraftMode = isChatPrivateThoughtReply ? 'private' : 'public'
   const [text, setText] = useState('')
   const [mentions, setMentions] = useState<ArkmeComposerMention[]>([])
   const [emojis, setEmojis] = useState<ArkmeComposerEmoji[]>([])
@@ -264,7 +287,7 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
     return () => controller.abort()
   }, [sourceRef])
   const [attachments, setAttachments] = useState<ArkmeComposerAttachment[]>([])
-  const preparing = arkmeAttachmentsPending(attachments)
+  const preparing = isChatPrivateThoughtReply ? false : arkmeAttachmentsPending(attachments)
   const [draftPreview, setDraftPreview] = useState<ArkmeComposerAttachment>()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const preparationQueue = useRef<AttachmentPreparationQueue>()
@@ -274,20 +297,26 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
   const textRef = useRef(text)
   const mentionsRef = useRef<readonly ArkmeComposerMention[]>(mentions)
   const emojisRef = useRef<readonly ArkmeComposerEmoji[]>(emojis)
+  const publicDraftRef = useRef<DetailComposerDraftSlot>(emptyComposerDraftSlot())
+  const privateDraftRef = useRef<DetailComposerDraftSlot>(emptyComposerDraftSlot())
+  const draftScopeRef = useRef<{ targetKey: string; mode: DetailComposerDraftMode }>({ targetKey, mode: draftMode })
   const [mentionTrigger, setMentionTrigger] = useState<ReturnType<typeof arkmeComposerMentionTrigger>>()
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot).auth
   const accountKey = auth?.status === 'authenticated' ? `${auth.environment}:${String(auth.userId)}` : undefined
-  const mentionBots = useMentionBots(accountKey, sourceKind, sourceRef, sourceIdentityKey ?? sourceRef, true, mentionTrigger !== undefined)
-  const mentionsEnabled = detailExtensionMentionsEnabled(sourceKind)
+  const mentionsEnabled = !isChatPrivateThoughtReply && detailExtensionMentionsEnabled(sourceKind)
+  const mentionBots = useMentionBots(accountKey, sourceKind, sourceRef, sourceIdentityKey ?? sourceRef, true, mentionsEnabled && mentionTrigger !== undefined)
   const activeConversationMembers = conversationMembers ?? EMPTY_DETAIL_CONVERSATION_MEMBERS
   attachmentsRef.current = attachments
   textRef.current = text
   mentionsRef.current = mentions
   emojisRef.current = emojis
-  useEffect(() => {
+  useLayoutEffect(() => {
     generationRef.current += 1
     preparationQueue.current?.dispose(); preparationQueue.current = undefined
-    attachmentsRef.current = []
+    publicDraftRef.current = emptyComposerDraftSlot()
+    privateDraftRef.current = emptyComposerDraftSlot()
+    draftScopeRef.current = { targetKey, mode: draftMode }
+    attachmentsRef.current = []; textRef.current = ''; mentionsRef.current = []; emojisRef.current = []; markdownRef.current = undefined
     setText(''); setMentions([]); setEmojis([]); setMarkdown(undefined)
     setMentionTrigger(undefined)
     setAttachments([])
@@ -295,13 +324,56 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
     return () => {
       generationRef.current += 1
       preparationQueue.current?.dispose(); preparationQueue.current = undefined
-      const pending = attachmentsRef.current
+      const pending = [...new Set([...attachmentsRef.current, ...publicDraftRef.current.attachments])]
       attachmentsRef.current = []
+      publicDraftRef.current = emptyComposerDraftSlot()
+      privateDraftRef.current = emptyComposerDraftSlot()
       removeDetailExtensionAttachmentsAfter(pending)
     }
   }, [targetKey])
-  useEffect(() => { setMentionTrigger(undefined) }, [accountKey, sourceKind, sourceRef])
-  const mentionTeams=useGroupTeamMentions(accountKey??'',sourceKind==='group_chat'?sourceRef:undefined,mentionTrigger!==undefined)
+  useLayoutEffect(() => {
+    if (draftScopeRef.current.targetKey !== targetKey) {
+      draftScopeRef.current = { targetKey, mode: draftMode }
+      return
+    }
+    const previousMode = draftScopeRef.current.mode
+    if (previousMode === draftMode) return
+    // Always preserve publicDraftRef.current.attachments (maintained continuously by
+    // AttachmentPreparationQueue) so concurrent staging updates are never overwritten.
+    if (previousMode === 'public') {
+      publicDraftRef.current = {
+        text: textRef.current,
+        mentions: [...mentionsRef.current],
+        emojis: [...emojisRef.current],
+        markdown: markdownRef.current,
+        attachments: [...publicDraftRef.current.attachments],
+      }
+    } else {
+      privateDraftRef.current = {
+        text: textRef.current,
+        mentions: [],
+        emojis: [...emojisRef.current],
+        markdown: markdownRef.current,
+        attachments: [],
+      }
+    }
+    const incoming = draftMode === 'public' ? publicDraftRef.current : privateDraftRef.current
+    draftScopeRef.current = { targetKey, mode: draftMode }
+    textRef.current = incoming.text
+    mentionsRef.current = draftMode === 'public' ? incoming.mentions : []
+    emojisRef.current = incoming.emojis
+    markdownRef.current = incoming.markdown
+    attachmentsRef.current = draftMode === 'public' ? incoming.attachments : []
+    setText(incoming.text)
+    setMentions(draftMode === 'public' ? [...incoming.mentions] : [])
+    setEmojis([...incoming.emojis])
+    setMarkdown(incoming.markdown)
+    setAttachments(draftMode === 'public' ? [...incoming.attachments] : [])
+    setMentionTrigger(undefined)
+    setDraftPreview(undefined)
+  }, [draftMode, targetKey])
+  useEffect(() => { setMentionTrigger(undefined) }, [accountKey, sourceKind, sourceRef, mentionsEnabled])
+  const mentionTeams=useGroupTeamMentions(accountKey??'',sourceKind==='group_chat'?sourceRef:undefined,mentionsEnabled && mentionTrigger!==undefined)
   const mentionCandidates = useMemo((): ArkmeMentionCandidate[] => {
     if (!mentionsEnabled || mentionTrigger === undefined) return []
     if (sourceKind === 'group_chat') {
@@ -383,15 +455,19 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
     return deletion.caretIndex
   }, [])
   const selectFiles = async (files: FileList | readonly File[] | null) => {
-    if (messageCreationBlocked || !files?.length) return
+    if (messageCreationBlocked || isChatPrivateThoughtReply || !files?.length) return
     const picked = Array.from(files)
     if (fileInputRef.current) fileInputRef.current.value = ''
     if (!preparationQueue.current) {
       const sdk = createArkmeSdk(), generation = generationRef.current
       const selectedAccount = accountKey
       preparationQueue.current = new AttachmentPreparationQueue({
-        get: () => attachmentsRef.current,
-        update: change => { const next = [...change(attachmentsRef.current)]; attachmentsRef.current = next; setAttachments(next) },
+        get: () => publicDraftRef.current.attachments,
+        update: change => {
+          const next = [...change(publicDraftRef.current.attachments)]
+          publicDraftRef.current = { ...publicDraftRef.current, attachments: next }
+          if (draftScopeRef.current.mode === 'public') { attachmentsRef.current = next; setAttachments(next) }
+        },
         current: () => { const current = arkmeAuthStore.getSnapshot().auth; return generationRef.current === generation && current?.status === 'authenticated' && `${current.environment}:${current.userId}` === selectedAccount },
         policy: signal => sdk.fileCapabilities(signal),
         stage: (file, signal) => sdk.stageFile(file, { signal, ...(auth?.status === 'authenticated' ? { expectedUserId: auth.userId } : {}) }),
@@ -403,9 +479,12 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
   }
 
   const send = () => {
+    if (draftScopeRef.current.mode !== draftMode) return
     if (replyTarget?.kind === 'thought' && !replyTarget.thought.replyTargetRef) { onError(tr('暂时无法回复 Arko，输入内容会保留')); return }
-    const pendingAttachments = attachmentsRef.current
-    const serializedDraft = serializeArkmeComposerDraft({ text: textRef.current, mentions: mentionsRef.current,
+    if (isChatPrivateThoughtReply && privateContinuationPending) { onError(tr('Arko 正在回复，请稍候…')); return }
+    const pendingAttachments = isChatPrivateThoughtReply ? [] : attachmentsRef.current
+    const activeMentions = isChatPrivateThoughtReply ? [] : mentionsRef.current
+    const serializedDraft = serializeArkmeComposerDraft({ text: textRef.current, mentions: activeMentions,
       emojis: emojisRef.current, attachments: pendingAttachments, ...(markdownRef.current === undefined ? {} : { markdown: markdownRef.current }) })
     const normalizedText = serializedDraft.textFormat === 'markdown' ? serializedDraft.text : serializedDraft.text.trim()
     const fileRefs = pendingAttachments.flatMap(attachment => attachment.localFile === undefined ? [] : [attachment.localFile.fileRef])
@@ -413,7 +492,7 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
     if (!accountKey) { onError('请先登录'); return }
     if (parentRecordUid !== undefined && parentItem.itemUid !== parentRecordUid) { onError('延展目标已变化，请重新选择'); return }
     const recordUid = crypto.randomUUID(), relationUid = crypto.randomUUID()
-    const role = selfRoleSelection?.selectedRole
+    const role = isChatPrivateThoughtReply ? undefined : selfRoleSelection?.selectedRole
     try {
       detailExtensionSends.enqueue({
         accountKey, sourceKey: sourceIdentityKey ?? sourceRef, sourceRef, sourceKind, rootRecordUid,
@@ -421,12 +500,15 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
         ...(replyTarget?.kind === 'extension' && replyTarget.item.privateThoughtReplyRef ? { privateThoughtReplyRef: replyTarget.item.privateThoughtReplyRef } : {}),
         parent: parentItem, messageActionRef, recordUid, relationUid, textContent: serializedDraft.text,
         textFormat: serializedDraft.textFormat,
-        teamMentions:serializedDraft.mentions.flatMap(m=>m.teamMentionRef?[{teamMentionRef:m.teamMentionRef,startIndex:m.startIndex,length:m.length}]:[]),humanMentions: detailHumanMentionInputs(serializedDraft.mentions), botMentions: detailBotMentionInputs(serializedDraft.mentions), fileRefs,
+        teamMentions: isChatPrivateThoughtReply ? [] : serializedDraft.mentions.flatMap(m=>m.teamMentionRef?[{teamMentionRef:m.teamMentionRef,startIndex:m.startIndex,length:m.length}]:[]),
+        humanMentions: isChatPrivateThoughtReply ? [] : detailHumanMentionInputs(serializedDraft.mentions),
+        botMentions: isChatPrivateThoughtReply ? [] : detailBotMentionInputs(serializedDraft.mentions),
+        fileRefs,
         ...(role && selfRoleSelection ? { role: { userId: selfRoleSelection.userId, roleId: role.roleId } } : {}),
         extension: { recordUid, parentRecordUid: parentRecordUid ?? rootRecordUid, level: extensionLevel,
           ...(replyTarget?.kind === 'thought' ? { thoughtReply: { thoughtId:replyTarget.thought.id, recordUid:rootRecordUid,
             generation:replyTarget.thought.generation ?? 1, visibility:replyTarget.thought.visibility ?? 'user', content:replyTarget.thought.content } } : {}),
-          ...((sourceKind === 'private_chat' || sourceKind === 'group_chat') && ((replyTarget?.kind === 'thought' && replyTarget.thought.visibility !== 'members') || replyTarget?.kind === 'extension' && replyTarget.item.privateThoughtReply === true) ? { privateThoughtReply: true } : {}),
+          ...(isChatPrivateThoughtReply ? { privateThoughtReply: true } : {}),
           sourceKind: 'record_extension', senderIsMe: true,
           senderDisplayName: currentSelfProfile?.displayName || currentSelfProfile?.nickname || '我',
           ...(currentSelfProfile?.avatarRef === undefined ? {} : { senderAvatarUrl: currentSelfProfile.avatarRef }),
@@ -438,29 +520,47 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
         },
       })
       // Ownership transfers to the queue before this draft is released. A double click sees an empty draft.
-      attachmentsRef.current = []; textRef.current = ''; mentionsRef.current = []; emojisRef.current = []; markdownRef.current = undefined
-      for (const attachment of pendingAttachments) releaseArkmeComposerAttachment(attachment)
-      setText(''); setMentions([]); setEmojis([]); setMarkdown(undefined); setMentionTrigger(undefined)
-      setAttachments([]); setDraftPreview(undefined)
+      if (isChatPrivateThoughtReply) {
+        privateDraftRef.current = emptyComposerDraftSlot()
+        textRef.current = ''; mentionsRef.current = []; emojisRef.current = []; markdownRef.current = undefined
+        setText(''); setMentions([]); setEmojis([]); setMarkdown(undefined); setMentionTrigger(undefined)
+      } else {
+        publicDraftRef.current = emptyComposerDraftSlot()
+        attachmentsRef.current = []; textRef.current = ''; mentionsRef.current = []; emojisRef.current = []; markdownRef.current = undefined
+        for (const attachment of pendingAttachments) releaseArkmeComposerAttachment(attachment)
+        setText(''); setMentions([]); setEmojis([]); setMarkdown(undefined); setMentionTrigger(undefined)
+        setAttachments([]); setDraftPreview(undefined)
+      }
       onQueued()
       focusComposerAt(0)
     } catch (error) { onError(error instanceof Error ? error.message : '延展发送失败，内容已保留') }
   }
   const disabled = messageCreationBlocked
+  const attachmentDisabled = disabled || isChatPrivateThoughtReply
   const thoughtReplyUnavailable = replyTarget?.kind === 'thought' && !replyTarget.thought.replyTargetRef
+  const thoughtReplyBlockedByPending = isChatPrivateThoughtReply && privateContinuationPending
   const replyName = replyTarget?.kind === 'thought' ? 'Arko' : replyTarget?.item.senderName
+  const replyTargetLabel = isChatPrivateThoughtReply && replyTarget?.kind === 'thought'
+    ? tr('回复 Arko · 仅你可见')
+    : `${tr('回复')} ${replyName}`
+  const composerPlaceholder = isChatPrivateThoughtReply
+    ? tr('回复 Arko（仅你可见）…')
+    : replyTarget ? `${tr('回复')} ${replyName}…` : tr("延展此快记...")
+  const composerAriaLabel = isChatPrivateThoughtReply
+    ? tr('回复 Arko · 仅你可见')
+    : replyTarget ? `${tr('回复')} ${replyName}` : tr("延展此快记")
   const replyText = replyTarget?.kind === 'thought' ? replyTarget.thought.content : replyTarget?.item.textContent || replyTarget?.item.title || ''
-  const canSend = (markdown?.source ?? text).trim() !== '' || attachments.length > 0
+  const canSend = (markdown?.source ?? text).trim() !== '' || (!isChatPrivateThoughtReply && attachments.length > 0)
   return <div style={styles.extensionComposer}
-    onDragOver={event => { if (!disabled && Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' } }}
-    onDrop={event => { if (!disabled && event.dataTransfer.files.length > 0) { event.preventDefault(); void selectFiles(event.dataTransfer.files) } }}>
+    onDragOver={event => { if (!attachmentDisabled && Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' } }}
+    onDrop={event => { if (!attachmentDisabled && event.dataTransfer.files.length > 0) { event.preventDefault(); void selectFiles(event.dataTransfer.files) } }}>
     {messageCreationBlocked && <div role="status">{messageCreationRestriction}</div>}
-    <input ref={fileInputRef} type="file" multiple hidden disabled={disabled} data-arkme-detail-extension-file-input="true"
+    <input ref={fileInputRef} type="file" multiple hidden disabled={attachmentDisabled} data-arkme-detail-extension-file-input="true"
       onChange={event => selectFiles(event.currentTarget.files)} />
-    {attachments.length > 0 && <div style={styles.extensionAttachmentPreview}><ArkmeAttachmentStrip
+    {!isChatPrivateThoughtReply && attachments.length > 0 && <div style={styles.extensionAttachmentPreview}><ArkmeAttachmentStrip
         attachments={attachments}
         disabled={disabled}
-        onMove={(from, to) => { setAttachments(current => { const next = [...current]; const [item] = next.splice(from, 1); if (item !== undefined) next.splice(to, 0, item); attachmentsRef.current = next; return next }) }}
+        onMove={(from, to) => { setAttachments(current => { const next = [...current]; const [item] = next.splice(from, 1); if (item !== undefined) next.splice(to, 0, item); attachmentsRef.current = next; publicDraftRef.current = { ...publicDraftRef.current, attachments: next }; return next }) }}
         onRemove={attachment => {
           const fileRef = attachment.localFile?.fileRef
           releaseArkmeComposerAttachment(attachment)
@@ -468,19 +568,21 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
           setAttachments(current => {
             const next = current.filter(item => item !== attachment)
             attachmentsRef.current = next
+            publicDraftRef.current = { ...publicDraftRef.current, attachments: next }
             return next
           })
           if (fileRef !== undefined) void createArkmeSdk().removeLocalFile(fileRef).catch(caught => { onError(caught instanceof Error ? caught.message : '附件移除失败') })
         }}
         onPreview={attachment => { setDraftPreview(attachment) }}
       /></div>}
-    <ArkmeDetailExtensionInput attachmentDisabled={disabled} onAttach={() => fileInputRef.current?.click()} before={<>
-      {replyTarget && <div data-arkme-detail-reply-target={replyTarget.kind} style={{ marginBottom: 6 }}>
-        <ArkmeComposerTargetPreview mode="extension" quote label={`${tr('回复')} ${replyName}`} text={replyText}
+    <ArkmeDetailExtensionInput attachmentDisabled={attachmentDisabled} onAttach={() => { if (!attachmentDisabled) fileInputRef.current?.click() }} before={<>
+      {replyTarget && <div data-arkme-detail-reply-target={replyTarget.kind} data-arkme-detail-reply-private={isChatPrivateThoughtReply ? 'true' : undefined} style={{ marginBottom: 6 }}>
+        <ArkmeComposerTargetPreview mode="extension" quote label={replyTargetLabel} text={replyText}
           closeLabel={tr('取消回复')} onClose={onCancelReply}/>
         {thoughtReplyUnavailable && <div role="status" data-arkme-thought-reply-unavailable style={{ padding: '4px 8px', color: arkmeTheme.tertiary, fontSize: 12 }}>{tr('暂时无法回复 Arko，输入内容会保留')}</div>}
+        {!thoughtReplyUnavailable && thoughtReplyBlockedByPending && <div role="status" data-arkme-thought-reply-pending style={{ padding: '4px 8px', color: arkmeTheme.tertiary, fontSize: 12 }}>{tr('Arko 正在回复，请稍候…')}</div>}
       </div>}
-      {mentionTrigger !== undefined && <ArkmeMentionSuggestions session={mentionSession}
+      {mentionsEnabled && mentionTrigger !== undefined && <ArkmeMentionSuggestions session={mentionSession}
         style={styles.mentionSuggestions!}
         loading={mentionBots.loading || (!mentionBots.ready && !mentionBots.error)}
         error={mentionBots.error} onRetry={mentionBots.retry} onSelect={insertMentionCandidate}
@@ -489,17 +591,17 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
           text: styles.mentionSuggestionText!, name: styles.mentionSuggestionName!, secondary: styles.mentionSuggestionSecondary! }}
       />}
     </>}>
-        <ArkmeRichComposerInput ref={inputRef} style={styles.extensionInput!} ariaLabel={replyTarget ? `${tr('回复')} ${replyName}` : tr("延展此快记")} placeholder={replyTarget ? `${tr('回复')} ${replyName}…` : tr("延展此快记...")} value={text} disabled={disabled}
+        <ArkmeRichComposerInput ref={inputRef} style={styles.extensionInput!} ariaLabel={composerAriaLabel} placeholder={composerPlaceholder} value={text} disabled={disabled}
           mentions={mentions} emojis={emojis} maxLength={20000} markdownEnabled={markdownEnabled} markdown={markdown}
           onTextChange={updateText} onMarkdownChange={(value, nextText, nextMentions, nextEmojis) => {
             if (disabled) return
             if (nextText !== undefined) setText(nextText)
-            setMentions([...(nextMentions ?? value.mentions)])
+            setMentions(isChatPrivateThoughtReply ? [] : [...(nextMentions ?? value.mentions)])
             setEmojis([...(nextEmojis ?? [])])
             setMarkdown(value)
           }}
           onSelectionChange={updateMentionTrigger}
-          onPaste={event => { const files = clipboardFiles(event.clipboardData); if (files.length > 0) { event.preventDefault(); void selectFiles(files) } }}
+          onPaste={event => { const files = clipboardFiles(event.clipboardData); if (files.length > 0) { event.preventDefault(); if (!attachmentDisabled) void selectFiles(files) } }}
           onKeyDown={event => {
             if (mentionTrigger !== undefined && !event.nativeEvent.isComposing) {
               if (event.key === 'Escape') {
@@ -534,10 +636,10 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
             }
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault()
-              if (canSend) void send()
+              if (canSend && !thoughtReplyUnavailable && !thoughtReplyBlockedByPending) void send()
             }
           }} />
-        {selfRoleSelection !== undefined && <ArkmeSelfRolePicker
+        {!isChatPrivateThoughtReply && selfRoleSelection !== undefined && <ArkmeSelfRolePicker
           accountKey={selfRoleSelection.accountKey}
           userId={selfRoleSelection.userId}
           selectedRole={selfRoleSelection.selectedRole}
@@ -547,8 +649,8 @@ function DetailExtensionComposer({ sourceRef, sourceIdentityKey, sourceKind, con
         />}
         <ArkmeComposerSendButton
           ariaLabel={tr("发送延展")}
-          disabled={disabled || thoughtReplyUnavailable || preparing || !canSend}
-          shortcutHint={attachmentPreparationHint(attachments) ?? tr("Enter发送 / Shift+Enter换行")}
+          disabled={disabled || thoughtReplyUnavailable || thoughtReplyBlockedByPending || preparing || !canSend}
+          shortcutHint={isChatPrivateThoughtReply ? tr("Enter发送 / Shift+Enter换行") : (attachmentPreparationHint(attachments) ?? tr("Enter发送 / Shift+Enter换行"))}
           onClick={() => { void send() }}
         />
     </ArkmeDetailExtensionInput>
@@ -698,12 +800,13 @@ function DetailExtensionParent({ parent, onOpen }: {
 function DetailExtensionContext({
   rootItem,
   state, optimistic, selectedRecordUid, sourceRef, sourceIdentityKey, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, onRetry, onSelect,
-  personalSource, currentSelfProfile, sourceKind, conversationMembers, sendTasks, onReplyThought, selectedThoughtId, canReply,
+  personalSource, currentSelfProfile, sourceKind, conversationMembers, sendTasks, continuations, onReplyThought, selectedThoughtId, canReply,
 }: {
   state: ArkmeDetailExtensionLoadState
   rootItem: ArkmeTimelineItem
   optimistic: readonly ArkmeMessageCopyLinkExtensionItem[]
   sendTasks: readonly DetailExtensionSend[]
+  continuations: ReturnType<typeof useThoughtContinuations>
   selectedRecordUid?: string | undefined
   sourceRef?: string | undefined
   sourceIdentityKey?: string | undefined
@@ -723,7 +826,6 @@ function DetailExtensionContext({
 }) {
   const quoteThreads = useMessageQuoteThreads()
   const thoughtReplies = useRecordThoughtReplySummary(rootItem)
-  const continuations = useThoughtContinuations(sourceRef, rootItem.messageActionRef, sendTasks, rootItem.itemUid, sourceIdentityKey)
   const context = state.kind === 'success' ? state.context : undefined
   const byUid = new Map<string, ArkmeMessageCopyLinkExtensionItem>()
   for (const item of optimistic) byUid.set(item.recordUid, item)
@@ -733,15 +835,30 @@ function DetailExtensionContext({
       ? { ...item, selfRole: pending.selfRole } : item)
   }
   const extensions = [...byUid.values()]
-  const repliesByHuman = new Map<string, typeof continuations.items>()
+  // P0 privacy isolation: separate private (`user`) and public (`members`) continuations
+  // by visibility and order each turn chronologically ascending (API returns newest-first).
+  const privateRepliesByHuman = new Map<string, typeof continuations.items>()
+  const publicRepliesByHuman = new Map<string, typeof continuations.items>()
+  const compareContinuationOrder = (left: typeof continuations.items[number], right: typeof continuations.items[number]) =>
+    left.createdAtMillis - right.createdAtMillis || (left.generation ?? 0) - (right.generation ?? 0) || left.id.localeCompare(right.id)
   for (const reply of continuations.items) {
-    const rows = repliesByHuman.get(reply.replyRecordUid) ?? []
-    rows.push(reply); repliesByHuman.set(reply.replyRecordUid, rows)
+    if (reply.recordUid !== rootItem.itemUid) continue
+    const bucket = reply.visibility === 'user' ? privateRepliesByHuman : publicRepliesByHuman
+    const rows = bucket.get(reply.replyRecordUid) ?? []
+    rows.push(reply); bucket.set(reply.replyRecordUid, rows)
   }
+  for (const rows of privateRepliesByHuman.values()) rows.sort(compareContinuationOrder)
+  for (const rows of publicRepliesByHuman.values()) rows.sort(compareContinuationOrder)
+  const repliesForExtension = (extension: ArkmeMessageCopyLinkExtensionItem) =>
+    (personalSource || extension.privateThoughtReply === true ? privateRepliesByHuman : publicRepliesByHuman).get(extension.recordUid) ?? []
   const pendingReplies = new Set(continuations.pendingReplyRecordUids)
-  const pendingCount = continuations.supported ? extensions.filter(row => pendingReplies.has(row.recordUid) && !repliesByHuman.has(row.recordUid)).length : 0
-  const hasInlineStatus = pendingCount > 0 || continuations.items.some(row => row.status !== 'ready')
-  const extensionCount = Math.max(context?.extensionCount ?? 0, extensions.length) + thoughtReplies.count + continuations.items.length + pendingCount
+  const pendingCount = continuations.supported ? extensions.filter(row => pendingReplies.has(row.recordUid) && repliesForExtension(row).length === 0).length : 0
+  const matchedContinuations = extensions.flatMap(row => repliesForExtension(row))
+  const hasInlineStatus = pendingCount > 0 || matchedContinuations.some(row => row.status !== 'ready')
+  const continuationCount = extensions.length > 0
+    ? matchedContinuations.length
+    : continuations.items.filter(reply => reply.recordUid === rootItem.itemUid && (!personalSource || reply.visibility === 'user')).length
+  const extensionCount = Math.max(context?.extensionCount ?? 0, extensions.length) + thoughtReplies.count + continuationCount + pendingCount
   const contextError = state.kind === 'error' ? state.message : state.kind === 'success' ? state.pageError : undefined
   if (extensionCount === 0 && !thoughtReplies.hasContent && !contextError) return null
   return <section style={styles.extensionContext} aria-label={tr("快记延展列表")}>
@@ -757,21 +874,25 @@ function DetailExtensionContext({
         && (extension.title.trim() !== '' || extension.textContent.trim() !== '' || (extension.contentBlocks?.length ?? 0) > 0)
       const selected = extension.recordUid === selectedRecordUid
       const pendingSend = sendTasks.some(task => task.recordUid === extension.recordUid && task.state !== 'sent')
+      // In chat, private follow-up turns are read-only human rows; multi-turn replies to Arko
+      // must target an Arko thought or ready Arko continuation so `thought_reply_ref` triggers Arko.
+      const rowCanReply = canReply && !extension.privateThoughtReply
       return <Fragment key={extension.recordUid}><div style={{
         ...styles.extensionContextRow,
         ...(selected ? styles.extensionContextRowSelected : {}),
         ...(nested ? { marginLeft: 30 } : {}),
+        cursor: rowCanReply && !pendingSend ? 'pointer' : 'default',
       }}
-        role={canReply ? 'button' : undefined} tabIndex={pendingSend || !canReply ? -1 : 0} aria-pressed={selected}
-        aria-label={canReply ? `${tr('回复')} ${author.name}` : undefined}
+        role={rowCanReply ? 'button' : undefined} tabIndex={pendingSend || !rowCanReply ? -1 : 0} aria-pressed={rowCanReply ? selected : undefined}
+        aria-label={rowCanReply ? `${tr('回复')} ${author.name}` : undefined}
         data-arkme-note-extension-item={extension.recordUid}
         data-arkme-detail-scroll-anchor={`human:${extension.recordUid}`}
-        onClick={event => { if (canReply && !pendingSend && detailReplyClickAllowed(event)) onSelect(extension) }}
-        onKeyDown={event => { if (canReply && !pendingSend) activateDetailReplyKey(event, () => onSelect(extension)) }}>
+        onClick={event => { if (rowCanReply && !pendingSend && detailReplyClickAllowed(event)) onSelect(extension) }}
+        onKeyDown={event => { if (rowCanReply && !pendingSend) activateDetailReplyKey(event, () => onSelect(extension)) }}>
         <TeamRepresentationAvatar value={extension.representation}><DetailExtensionAvatar author={author} size={nested ? 28 : 32} /></TeamRepresentationAvatar>
         <div style={styles.extensionContextBody}>
           <div style={styles.extensionContextHead}>
-            <span style={styles.extensionContextName}>{author.name}{extension.privateThoughtReply && <span style={{ fontSize:11, fontWeight:400, color:arkmeTheme.tertiary, marginLeft:8 }}>{tr('仅自己可见')}</span>}</span>
+            <span style={styles.extensionContextName}>{author.name}{extension.privateThoughtReply && <span style={{ fontSize:11, fontWeight:400, color:arkmeTheme.tertiary, marginLeft:8 }}>{tr('仅你可见')}</span>}</span>
             <span style={styles.extensionContextTime}>{[dateLabel(extension.sendAtMillis), timeLabel(extension.sendAtMillis)].filter(Boolean).join(' ')}</span>
           </div>
           {(() => {
@@ -804,7 +925,7 @@ function DetailExtensionContext({
         </div>
       </div>
       {(() => {
-        const replies: ArkmeRecordThought[] = [...(repliesByHuman.get(extension.recordUid) ?? [])]
+        const replies: ArkmeRecordThought[] = [...repliesForExtension(extension)]
         if (!replies.length && continuations.supported && pendingReplies.has(extension.recordUid)) replies.push({
           id: `pending:${extension.recordUid}`, recordUid: rootItem.itemUid, biz: 2, status: 'generating', content: '',
           visibility: extension.privateThoughtReply ? 'user' : personalSource ? 'user' : 'members',
@@ -951,6 +1072,26 @@ export function ArkmeTimelineDetailDrawer({
     return () => { clearTimeout(expiry); observer.disconnect(); if(frame!==undefined) cancelAnimationFrame(frame); body.removeEventListener('wheel',cancel); body.removeEventListener('touchmove',cancel) }
   }, [interactionJump, accountKey, item.itemUid, sourceIdentityKey, normalizedSourceRef, historyOpen, relatedView])
   const quickNoteDetailsSupported = item.quickNoteDetailsSupported !== false
+  const continuations = useThoughtContinuations(
+    !conversationDetail && quickNoteDetailsSupported && normalizedSourceRef !== '' ? normalizedSourceRef : undefined,
+    !conversationDetail && quickNoteDetailsSupported && messageActionRef !== '' ? messageActionRef : undefined,
+    extensionSendTasks,
+    item.itemUid,
+    sourceIdentityKey,
+  )
+  const privateTurnUids = useMemo(() => {
+    const ids = new Set<string>()
+    for (const ext of optimisticExtensions) if (ext.privateThoughtReply) ids.add(ext.recordUid)
+    for (const task of extensionSendTasks) if (task.extension.privateThoughtReply || task.result?.privateThoughtReply) ids.add(task.result?.recordUid ?? task.recordUid)
+    if (extensionState.kind === 'success') for (const ext of extensionState.context.extensions) if (ext.privateThoughtReply) ids.add(ext.recordUid)
+    return ids
+  }, [optimisticExtensions, extensionSendTasks, extensionState])
+  const privateContinuationPending = (sourceKind === 'private_chat' || sourceKind === 'group_chat') && (
+    extensionSendTasks.some(task => (task.extension.privateThoughtReply === true || task.result?.privateThoughtReply === true) && !!task.thoughtReplyRef && (task.state === 'sending' || task.state === 'checking'))
+    || continuations.items.some(reply => reply.recordUid === item.itemUid && reply.visibility === 'user' && reply.status === 'generating')
+    || (continuations.supported && continuations.pendingReplyRecordUids.some(uid => privateTurnUids.has(uid)
+      && !continuations.items.some(reply => reply.recordUid === item.itemUid && reply.visibility === 'user' && reply.replyRecordUid === uid && reply.status !== 'generating')))
+  )
   const extensionParent = extensionState.kind === 'success'
     ? extensionState.context.extensionParent ?? item.extensionParent : item.extensionParent
   const loadRelated = useCallback(() => {
@@ -1189,6 +1330,7 @@ export function ArkmeTimelineDetailDrawer({
     targetKey={replyScopeKey}
     replyTarget={replyTarget}
     replyFocusRevision={replyFocusRevision}
+    privateContinuationPending={privateContinuationPending}
     onCancelReply={() => selectReply(undefined)}
     onQueued={() => selectReply(undefined)}
     onError={message => { onToast?.(message) }}
@@ -1310,6 +1452,7 @@ export function ArkmeTimelineDetailDrawer({
       state={extensionState}
       optimistic={[...optimisticExtensions, ...extensionSendTasks.map(task => task.result?.extension ?? task.extension)]}
       sendTasks={extensionSendTasks}
+      continuations={continuations}
       personalSource={personalSource}
       sourceKind={sourceKind}
       conversationMembers={conversationMembers}

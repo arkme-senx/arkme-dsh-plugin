@@ -1,25 +1,10 @@
-import type { ArkmeRecordThought, ArkmeRecordThoughts, ArkmeThoughtDisplay } from '../record-thought-contract.js'
+// PARITY_SPEC: docs/feature-parity/arko-companion-thought.md
+import type { ArkmeRecordThought, ArkmeRecordThoughts } from '../record-thought-contract.js'
 import { ArkmePluginError, objectValue, type ServiceRuntime } from './service.js'
 
 type Target = { kind: 'owned' | 'chat'; viewerUserId: number; recordUid: string; chatSessionUid?: string; relationUid?: string; chatAccessRef?: string }
 type Resolve = (sourceRef: string, actionRef: string) => Promise<Target>
 const text = (value: unknown, max = 16_384): string => typeof value === 'string' ? value.slice(0, max).trim() : ''
-const texts = (value: unknown, max: number): string[] => Array.isArray(value) ? value.slice(0, max).map(item => text(item)).filter(Boolean) : []
-
-export function displayView(raw: unknown): ArkmeThoughtDisplay | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const display = objectValue(raw), meaning = objectValue(display.unified_meaning), context = objectValue(meaning.context_understanding)
-  const intent = objectValue(meaning.their_intent), position = objectValue(meaning.my_position), risk = objectValue(meaning.risk_factors)
-  const analysis = objectValue(display.analysis)
-  const values = { context: text(context.summary) || text(analysis.context), flowDirection: text(context.flow_direction, 100), urgency: text(context.urgency, 100),
-    surface: text(intent.surface), underlying: text(intent.underlying), emotion: text(objectValue(intent.emotion).primary, 200),
-    expectation: text(intent.expectation), lastAction: text(position.last_action), suggestedNext: text(position.suggested_next) || text(analysis.suggest_action), tone: text(analysis.tone) }
-  return { headline: text(display.headline), ...Object.fromEntries(Object.entries(values).filter(([, value]) => value)),
-    warnings: texts(risk.warnings, 3), suggestions: (Array.isArray(display.suggestions) ? display.suggestions : []).slice(0, 5).flatMap(raw => {
-      const group = objectValue(raw), items = texts(group.items, 3)
-      return items.length ? [{ style: text(group.style_title, 200), items }] : []
-    }) }
-}
 
 /** Signed message references bind both the viewer and the conversation. The owner API revalidates current visibility/version. */
 export async function readChatThoughts(runtime: ServiceRuntime, expectedScope: string, sourceRef: string, input: unknown, resolve: Resolve, signal?: AbortSignal): Promise<ArkmeRecordThoughts> {
@@ -41,18 +26,30 @@ export async function readChatThoughts(runtime: ServiceRuntime, expectedScope: s
   signal?.throwIfAborted()
   if (`${runtime.config.environment}:${(await runtime.requireSession()).userId}` !== scope) throw changed()
   if (!Array.isArray(result.items)) throw new ArkmePluginError('chat-thought-response-invalid', '想法暂时无法读取，请稍后重试', true)
-  const items = new Map<string, ArkmeRecordThought>()
+  const latest = new Map<string, { generation: number; item?: ArkmeRecordThought }>()
   for (const raw of result.items) {
     const row = objectValue(raw), recordUid = relations.get(text(row.rel_uid, 256)), scene = row.scene, status = row.status, generation = row.generation
     if (row.chat_session_uid !== chatSessionUid || !recordUid || ![1, 2, 3, 4, 5].includes(scene as number)
       || ![1, 2, 3, 4].includes(status as number) || !Number.isSafeInteger(generation) || (generation as number) < 1
       || row.visibility !== (scene === 2 ? 2 : 1)) continue
-    const id = `${recordUid}:${String(scene)}`, previous = items.get(id)
-    if (previous && previous.generation! >= (generation as number)) continue
-    const display = displayView(row.display)
-    items.set(id, { id, recordUid, biz: (scene as number) <= 3 ? 2 : 1, scene: scene as 1 | 2 | 3 | 4 | 5,
+    const id = `${recordUid}:${String(scene)}`, previous = latest.get(id)
+    if (previous && previous.generation >= (generation as number)) continue
+    const content = text(row.content, 131_072)
+    // Zero-noise & legacy retirement guard: automatic companion thoughts (scene 4/5) suppress
+    // legacy structured display cards, non-ready generating/failed, and empty ready rows while
+    // advancing latest generation so stale generations can never resurrect.
+    if (scene === 4 || scene === 5) {
+      if ((row.display !== undefined && row.display !== null) || status === 1 || status === 3 || (status === 2 && !content)) {
+        latest.set(id, { generation: generation as number })
+        continue
+      }
+    }
+    const speechMood = text(row.speech_mood, 64), speechLead = text(row.speech_lead, 200)
+    latest.set(id, { generation: generation as number, item: { id, recordUid, biz: (scene as number) <= 3 ? 2 : 1, scene: scene as 1 | 2 | 3 | 4 | 5,
       visibility: scene === 2 ? 'members' : 'user', status: (['generating', 'ready', 'failed', 'invalidated'] as const)[(status as number) - 1]!,
-      ...(typeof row.reply_target_ref === 'string' && row.reply_target_ref.length <= 4096 && row.reply_target_ref ? { replyTargetRef: row.reply_target_ref } : {}), generation: generation as number, content: text(row.content, 131_072), ...(display ? { display } : {}) })
+      ...(typeof row.reply_target_ref === 'string' && row.reply_target_ref.length <= 4096 && row.reply_target_ref ? { replyTargetRef: row.reply_target_ref } : {}),
+      generation: generation as number, content: status === 4 ? '' : content,
+      ...(speechMood ? { speechMood } : {}), ...(speechLead ? { speechLead } : {}) } })
   }
-  return { accountScope: scope, items: [...items.values()] }
+  return { accountScope: scope, items: [...latest.values()].flatMap(entry => entry.item ? [entry.item] : []) }
 }

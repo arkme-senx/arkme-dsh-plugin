@@ -45,3 +45,14 @@ it('maps explicit revocation to stable keys and does not turn malformed pages or
  mode='bad';await expect(service.arkoInteractions()).rejects.toMatchObject({code:'arko-interaction-unavailable'})
  await expect(service.arkoInteractions({limit:21})).rejects.toThrow();await expect(service.arkoInteractions({},AbortSignal.abort())).rejects.toThrow()
 })
+it('routes chat scene 5 companion thought interactions directly to message details without suggestion modal payload',async()=>{
+ const chatWire={id:'c:000000000000000000000002',kind:'chat',chat_session_uid:'chat-1',record_uid:'chat-rec',record_owner_user_id:7,occurred_at:2000,summary:'伴随思考',scene:5,content:'完整伴随想法'}
+ const {service}=await setup(async(_body,path)=>path.endsWith('/display-snapshots')
+  ? response({items:[{session:{chat_session_uid:'chat-1'}}]})
+  : response({items:[path.endsWith('/details')?chatWire:{...chatWire,content:undefined}],has_more:false,removed_ids:[]}))
+ ;(service as unknown as {source:{chatSourceFromBundle:()=>Promise<unknown>}}).source.chatSourceFromBundle=vi.fn(async()=>({sourceRef:'opaque-chat',kind:'private_chat',displayName:'好友'}))
+ const page=await service.arkoInteractions()
+ expect(page.items[0]?.suggestion).toBe(false)
+ const target=await service.arkoInteractionOpen(page.items[0]!.interactionRef)
+ expect(target.itemUid).toBe('chat-rec');expect(target.source.kind).toBe('private_chat');expect(target.thought).toBeUndefined()
+})

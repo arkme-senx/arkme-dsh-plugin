@@ -43,3 +43,10 @@ it('does not turn an invalid response into a confirmed empty result', async () =
   f.post.mockResolvedValue({} as never)
   await expect(readRecordThoughts(f.runtime, 'production:42', ['note'])).rejects.toThrow('暂时无法读取')
 })
+it('forwards optional Phase 3 TTS speech metadata when present', async () => {
+  const f = fixture()
+  f.post.mockResolvedValue({ thought_ls: [{ id: 'a', record_uid: 'note', content: '想法', biz: 1, speech_mood: 'gentle', speech_lead: '刚看到你写的' }] })
+  expect((await readRecordThoughts(f.runtime, 'production:42', ['note'])).items).toEqual([
+    { id: 'a', recordUid: 'note', content: '想法', biz: 1, speechMood: 'gentle', speechLead: '刚看到你写的' },
+  ])
+})

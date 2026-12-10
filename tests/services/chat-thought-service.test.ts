@@ -26,15 +26,34 @@ it('resolves signed references and returns separate public and user-only documen
 })
 it('retains current lifecycle status and only the newest generation for each scene', async () => {
   const f = fixture(); f.rows.splice(0, f.rows.length,
-    ...[2, 1].map(generation => ({ chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: generation === 2 ? 4 : 2, generation, content: '旧建议' })))
+    ...[2, 1].map(generation => ({ chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: generation === 2 ? 4 : 2, generation, content: '旧想法' })))
   expect((await readChatThoughts(f.runtime, scope, 'source', ['signed'], f.resolve)).items).toMatchObject([{ status: 'invalidated', generation: 2 }])
 })
-it('projects the full structured analysis and bounded suggestion groups without private owner fields', async () => {
-  const f = fixture(); f.rows.splice(0, f.rows.length, { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 1,
-    display: { headline: '等待确认', internal_secret: 'secret', unified_meaning: { context_understanding: { summary: '讨论计划' }, their_intent: { underlying: '可能希望得到确认', emotion: { primary: '期待' } }, risk_factors: { warnings: ['先核实时间'] } }, suggestions: [{ style_title: '自然', items: ['收到，我确认一下。', '好的，稍后回复你。'] }] } })
+it('drops legacy display cards, zero-noise non-ready states, and prevents stale generation resurrection on scene 4/5', async () => {
+  const f = fixture(); f.rows.splice(0, f.rows.length,
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 1, content: '旧版建议', display: { headline: '等待确认', suggestions: [{ style_title: '自然', items: ['收到'] }] } },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 2, content: '直接想法正文', reply_target_ref: 'signed-reply-ref', speech_mood: 'warm_empathy', speech_lead: '刚才那句' },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 4, visibility: 1, status: 2, generation: 1, content: '过时的群聊想法' },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 4, visibility: 1, status: 1, generation: 2, content: '' },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 1, visibility: 1, status: 1, generation: 1, content: '' },
+  )
   const result = await readChatThoughts(f.runtime, scope, 'source', ['signed'], f.resolve)
-  expect(result.items[0]?.display).toMatchObject({ context: '讨论计划', underlying: '可能希望得到确认', emotion: '期待', warnings: ['先核实时间'], suggestions: [{ style: '自然', items: ['收到，我确认一下。', '好的，稍后回复你。'] }] })
-  expect(JSON.stringify(result)).not.toContain('secret')
+  expect(result.items).toEqual([
+    { id: 'record:5', recordUid: 'record', biz: 1, scene: 5, visibility: 'user', status: 'ready', generation: 2, content: '直接想法正文', replyTargetRef: 'signed-reply-ref', speechMood: 'warm_empathy', speechLead: '刚才那句' },
+    { id: 'record:1', recordUid: 'record', biz: 2, scene: 1, visibility: 'user', status: 'generating', generation: 1, content: '' },
+  ])
+  // Reverse order: newer failed generation arrives before stale ready generation; stale row must not resurrect.
+  f.rows.splice(0, f.rows.length,
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 3, generation: 3, content: '' },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 2, content: '旧代正文' },
+  )
+  expect((await readChatThoughts(f.runtime, scope, 'source', ['signed'], f.resolve)).items).toEqual([])
+  // Newer legacy display row also advances latest generation so an older ready row cannot resurrect.
+  f.rows.splice(0, f.rows.length,
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 4, content: '旧版卡片', display: { headline: '旧建议' } },
+    { chat_session_uid: 'chat', rel_uid: 'rel', scene: 5, visibility: 1, status: 2, generation: 3, content: '更早的纯文本' },
+  )
+  expect((await readChatThoughts(f.runtime, scope, 'source', ['signed'], f.resolve)).items).toEqual([])
 })
 it('rejects account switches, invalid input and references from another viewer before reading', async () => {
   const f = fixture()
