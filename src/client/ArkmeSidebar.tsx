@@ -77,7 +77,7 @@ import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import { ConversationViewportPersistence } from './conversation-viewport-persistence.js'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
 import { mergeUnifiedTimelineWindow, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
-import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS, recoverLocalOnlyOlderWindow, resolveViewportRestoreAnchor, unifiedTimelineEventAnchorId } from './unified-timeline-window.js'
+import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS, recoverLocalOnlyOlderWindow, resolveRestorableViewportForEvents } from './unified-timeline-window.js'
 import { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 export { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 import { ArkmeSendTaskStatus } from './ArkmeSendTaskStatus.js'
@@ -4067,7 +4067,12 @@ export function ArkmeSurface({
             () => {
               const reading = conversationCacheRef.current.getViewport(sourceKey)
               return reading?.stickToBottom === false ? reading.anchorId : undefined
-            })
+            },
+            events => resolveRestorableViewportForEvents(
+              bodyRef.current,
+              bodyRef.current !== null ? arkmeConversationViewport(bodyRef.current, 'history') : conversationCacheRef.current.getViewport(sourceKey),
+              events,
+            ).ok)
       } catch (caught) {
         if (caught instanceof ArkmeClientError && caught.body.code === 'chat-timeline-cache-miss'
           && sourceIsChat && cursor?.unified?.mode === 'older' && cursor.unified.cacheOnly === true) {
@@ -4078,16 +4083,14 @@ export function ArkmeSurface({
             conversationCacheRef.current.getTimeline(sourceKey)?.unified,
             recoveryCursor => readTimelinePage(recoveryCursor, 'cloud'),
             error => error instanceof ArkmeClientError && error.body.code === 'arkme-code-2001',
-            () => {
-              if (bodyRef.current !== null) {
-                const visible = arkmeConversationViewport(bodyRef.current, 'history').anchorId
-                if (visible !== undefined) return visible
-              }
-              const reading = conversationCacheRef.current.getViewport(sourceKey)
-              if (reading?.anchorId !== undefined) return reading.anchorId
-              const latestEvent = conversationCacheRef.current.getTimeline(sourceKey)?.unified?.events.at(-1)
-              return latestEvent ? unifiedTimelineEventAnchorId(latestEvent) : undefined
-            },
+            () => bodyRef.current !== null
+              ? arkmeConversationViewport(bodyRef.current, 'history').anchorId
+              : conversationCacheRef.current.getViewport(sourceKey)?.anchorId,
+            events => resolveRestorableViewportForEvents(
+              bodyRef.current,
+              bodyRef.current !== null ? arkmeConversationViewport(bodyRef.current, 'history') : conversationCacheRef.current.getViewport(sourceKey),
+              events,
+            ).ok,
           )
           page = recovered.page
           rebuiltAround = recovered.rebuiltAround
@@ -4258,21 +4261,31 @@ export function ArkmeSurface({
         ...(cached?.aiPolishSettings ? { aiPolishSettings: cached.aiPolishSettings } : {}),
       }
       const changed = !arkmeConversationTimelineContentEqual(cached, snapshot)
+      const body = bodyRef.current
+      const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
+      const shouldRestoreViewport = (changed || intent === 'return-to-latest')
+        && !(direction === 'newer' && intent === 'history' && (hadCachedTimeline || restoredLocalTimeline))
+      let restoreViewport = shouldRestoreViewport
+        ? (intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
+          : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
+            : body === null ? conversationCacheRef.current.getViewport(sourceKey)
+              : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined))
+        : undefined
+      const localWindowReplacement = (rebuilt && direction === 'older')
+        || (cached?.unified?.windowTokens.length === 0 && (direction === 'refresh' || direction === 'initial') && !keepingLocalTail)
+      if (localWindowReplacement && shouldRestoreViewport && intent !== 'return-to-latest') {
+        const resolved = resolveRestorableViewportForEvents(body, restoreViewport, unified.events)
+        if (!resolved.ok) throw new Error('阅读位置已变化，已保留当前窗口')
+        restoreViewport = resolved.viewport
+      }
       timelineCommitRevisionRef.current += 1
       conversationCacheRef.current.storeTimeline(sourceKey, snapshot)
       appliedTimelineInvalidationsRef.current.set(sourceKey, Math.max(appliedTimelineInvalidationsRef.current.get(sourceKey) ?? 0, invalidationRevision))
       if (changed || intent === 'return-to-latest') {
-        const body = bodyRef.current
-        const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
         // Appending a newer history page below the viewport preserves existing row positions;
         // avoid rewriting scrollTop with an anchor restore while the user is scrolling downward.
-        if (!(direction === 'newer' && intent === 'history' && (hadCachedTimeline || restoredLocalTimeline))) {
-          const capturedViewport = intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
-            : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
-              : body === null ? conversationCacheRef.current.getViewport(sourceKey)
-                : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined)
-          pendingViewportRestoreRef.current = { sourceKey, followLatest,
-            viewport: resolveViewportRestoreAnchor(body, capturedViewport, unified.events) }
+        if (shouldRestoreViewport) {
+          pendingViewportRestoreRef.current = { sourceKey, followLatest, viewport: restoreViewport }
         } else if (pendingViewportRestoreRef.current?.sourceKey === sourceKey && pendingViewportRestoreRef.current.followLatest) {
           pendingViewportRestoreRef.current = undefined
         }

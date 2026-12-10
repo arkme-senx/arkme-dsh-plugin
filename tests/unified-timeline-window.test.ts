@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ArkmeClientError } from '../src/client/api.js'
 import { arkmeConversationRestoredScrollTop } from '../src/client/conversation-memory-cache.js'
-import { localOnlyOlderRecoveryCursor, localOnlyOlderRecoveryCursors, recoverLocalOnlyOlderWindow, refreshUnifiedTimelineWindow, resolveViewportRestoreAnchor } from '../src/client/unified-timeline-window.js'
+import { localOnlyOlderRecoveryCursor, localOnlyOlderRecoveryCursors, recoverLocalOnlyOlderWindow, refreshUnifiedTimelineWindow, resolveRestorableViewportForEvents } from '../src/client/unified-timeline-window.js'
 import { reconcileUnifiedTimeline } from '../src/unified-timeline-reconcile.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
 import type { ArkmeTimelinePage } from '../src/types.js'
@@ -182,7 +182,7 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
       .rejects.toThrow('阅读位置已变化，已保留当前窗口')
   })
 
-  it('skips unlocatable messages without recordOwnerUserId when selecting a fallback anchor', async () => {
+  it('skips unlocatable messages without recordOwnerUserId when selecting a fallback anchor and requires a restorable viewport when the pending row disappears', async () => {
     const events: ArkmeUnifiedTimelineEvent[] = [
       messageEvent('1'),
       messageEvent('pending', null),
@@ -192,8 +192,28 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
     const returned = page(window([events[0]!, events[2]!]))
     const read = vi.fn().mockResolvedValue(returned)
 
-    const result = await refreshUnifiedTimelineWindow(previous, read, signal(), false, () => 'message:m-pending')
+    // Without a visible surviving row in the viewport, dropping message:m-pending must be rejected.
+    await expect(refreshUnifiedTimelineWindow(previous, read, signal(), false, () => 'message:m-pending'))
+      .rejects.toThrow('阅读位置已变化，已保留当前窗口')
     expect(read).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } })
+
+    // When the viewport proves message:m-2 is visibly mounted in the DOM, admission and restore succeed together.
+    const fakeRoot = {
+      getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
+      querySelectorAll: () => [
+        { dataset: { arkmeConversationRow: 'message:m-pending' }, getBoundingClientRect: () => ({ top: 100, bottom: 140 }) },
+        { dataset: { arkmeConversationRow: 'message:m-2' }, getBoundingClientRect: () => ({ top: 150, bottom: 210 }) },
+      ] as never,
+    }
+    const captured = { scrollTop: 300, stickToBottom: false, anchorId: 'message:m-pending', anchorOffset: 0 }
+    const result = await refreshUnifiedTimelineWindow(
+      previous,
+      vi.fn().mockResolvedValue(returned),
+      signal(),
+      false,
+      () => 'message:m-pending',
+      nextEvents => resolveRestorableViewportForEvents(fakeRoot, captured, nextEvents).ok,
+    )
     expect(result).toBe(returned)
   })
 
@@ -381,26 +401,65 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
       .rejects.toThrow('offline')
   })
 
-  it('re-anchors viewport restoration onto a visible surviving row with exact pixel offset when the original non-message row disappears', () => {
+  it('unifies viewport restore admission: accepts visible surviving row with exact pixel offset, rejects invisible/unrenderable anchors and null root', async () => {
     const nextEvents: ArkmeUnifiedTimelineEvent[] = [messageEvent('2'), messageEvent('3')]
-    const rows = [
+    const visibleRows = [
       { dataset: { arkmeConversationRow: 'join-10' }, getBoundingClientRect: () => ({ top: 100, bottom: 140 }) },
       { dataset: { arkmeConversationRow: 'message:m-2' }, getBoundingClientRect: () => ({ top: 148, bottom: 208 }) },
     ]
     const fakeRoot = {
       getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
-      querySelectorAll: () => rows as never,
+      querySelectorAll: () => visibleRows as never,
     }
     const captured = { scrollTop: 320, stickToBottom: false, anchorId: 'join-10', anchorOffset: 0 }
-    const resolved = resolveViewportRestoreAnchor(fakeRoot, captured, nextEvents)
+    const resolved = resolveRestorableViewportForEvents(fakeRoot, captured, nextEvents)
     expect(resolved).toEqual({
-      scrollTop: 320,
-      stickToBottom: false,
-      anchorId: 'message:m-2',
-      anchorOffset: 48,
+      ok: true,
+      viewport: {
+        scrollTop: 320,
+        stickToBottom: false,
+        anchorId: 'message:m-2',
+        anchorOffset: 48,
+      },
     })
     // In the new window, extra history pushed message:m-2 down by +500px (current offset = 548).
     // Restored scrollTop must shift by +500px (320 + (548 - 48) = 820), not stay at stale 320.
-    expect(arkmeConversationRestoredScrollTop(resolved, { currentScrollTop: 320, scrollHeight: 1800, anchorOffset: 548 })).toBe(820)
+    expect(resolved.ok && arkmeConversationRestoredScrollTop(resolved.viewport, { currentScrollTop: 320, scrollHeight: 1800, anchorOffset: 548 })).toBe(820)
+
+    // Case 1: no visible row in the DOM exists in nextEvents (message:m-2 is off-screen below viewport).
+    const offscreenRoot = {
+      getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
+      querySelectorAll: () => [
+        { dataset: { arkmeConversationRow: 'join-10' }, getBoundingClientRect: () => ({ top: 100, bottom: 480 }) },
+        { dataset: { arkmeConversationRow: 'message:m-2' }, getBoundingClientRect: () => ({ top: 520, bottom: 580 }) },
+      ] as never,
+    }
+    expect(resolveRestorableViewportForEvents(offscreenRoot, captured, nextEvents)).toEqual({ ok: false })
+    expect(resolveRestorableViewportForEvents(null, captured, nextEvents)).toEqual({ ok: false })
+
+    // Case 2: returned event exists by ID but is unrenderable (unavailable message / hidden notice).
+    const unrenderableEvents: ArkmeUnifiedTimelineEvent[] = [
+      { ...messageEvent('2'), contentStatus: 'unavailable' },
+      { eventId: 'join-10', kind: 'notice', source: 'group_metadata', text: 'hidden', hidden: true, orderTie: '1', occurredAtMillis: 1, contentStatus: 'available' },
+    ]
+    expect(resolveRestorableViewportForEvents(fakeRoot, captured, unrenderableEvents)).toEqual({ ok: false })
+
+    // Case 3: older recovery also uses the unified admission check (rejects off-screen, accepts visible surviving row).
+    const localOlderWindow = { ...window([joinEvent('join-10'), messageEvent('2'), messageEvent('3')]), windowTokens: [] }
+    const remoteOlderPage = page(window([messageEvent('1'), messageEvent('2'), messageEvent('3')]))
+    await expect(recoverLocalOnlyOlderWindow(
+      localOlderWindow,
+      vi.fn().mockResolvedValue(remoteOlderPage),
+      () => false,
+      () => 'join-10',
+      events => resolveRestorableViewportForEvents(offscreenRoot, captured, events).ok,
+    )).rejects.toThrow('阅读位置已变化，已保留当前窗口')
+    await expect(recoverLocalOnlyOlderWindow(
+      localOlderWindow,
+      vi.fn().mockResolvedValue(remoteOlderPage),
+      () => false,
+      () => 'join-10',
+      events => resolveRestorableViewportForEvents(fakeRoot, captured, events).ok,
+    )).resolves.toEqual({ page: remoteOlderPage, rebuiltAround: true })
   })
 })

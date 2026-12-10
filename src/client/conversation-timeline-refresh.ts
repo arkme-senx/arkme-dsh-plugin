@@ -116,6 +116,7 @@ export async function readConversationTimelineWindow(
   signal: AbortSignal,
   followsLatest?: () => boolean,
   readingAnchor?: () => string | undefined,
+  canRestoreViewport?: (events: readonly import('../unified-chat-timeline.js').ArkmeUnifiedTimelineEvent[]) => boolean,
 ): Promise<ArkmeTimelinePage> {
   // Following the live tail needs one bounded authoritative page. Re-reading
   // every previously visited page makes latency and response bytes grow forever.
@@ -129,7 +130,7 @@ export async function readConversationTimelineWindow(
     // reconciliation, also when the user changed their reading intent.
   }
   if (snapshot.unified) return await refreshUnifiedTimelineWindow(snapshot.unified, readPage, signal,
-    snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor)
+    snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor, canRestoreViewport)
   const records = snapshot.items.filter(item => item.status === 1 && item.awaitingTimelineProjection !== true)
   const aroundRange = snapshot.mode === 'around' ? snapshot.aroundSequenceRange : undefined
   const sequenced = aroundRange !== undefined || records.length > 0 && records.every(item => (item.sequence ?? 0) > 0)

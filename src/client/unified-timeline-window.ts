@@ -16,8 +16,19 @@ type AroundCandidate = {
   readonly exact: boolean
 }
 
+export type ResolvedViewportRestore =
+  | { readonly ok: true; readonly viewport: ArkmeConversationViewportSnapshot | undefined }
+  | { readonly ok: false }
+
+export function isRenderableTimelineEvent(event: ArkmeUnifiedTimelineEvent): boolean {
+  return event.kind === 'message'
+    ? event.contentStatus !== 'unavailable'
+    : event.kind !== 'notice' || !event.hidden
+}
+
 function isLocatableMessage(event: ArkmeUnifiedTimelineEvent): event is LocatableMessageEvent {
   return event.kind === 'message'
+    && event.contentStatus !== 'unavailable'
     && typeof event.item.itemUid === 'string' && event.item.itemUid.trim().length > 0
     && recordOwnerId(event.item.recordOwnerUserId) !== 0
 }
@@ -56,6 +67,7 @@ export function matchesUnifiedTimelineAnchor(event: ArkmeUnifiedTimelineEvent, i
 }
 
 function matchesLocatableMessage(event: ArkmeUnifiedTimelineEvent, anchor: LocatableMessageEvent): boolean {
+  if (!isRenderableTimelineEvent(event)) return false
   if (event.eventId === anchor.eventId) return true
   if (event.kind !== 'message') return false
   if (anchor.item.timelineItemKey !== undefined && event.item.timelineItemKey !== undefined) {
@@ -138,65 +150,64 @@ function collectAroundCandidates(
   return { candidates, matchedEvent: undefined }
 }
 
-function readingPositionPreserved(
-  previousEvents: readonly ArkmeUnifiedTimelineEvent[],
-  returnedEvents: readonly ArkmeUnifiedTimelineEvent[],
-  currentAnchor: string,
-  requestedAnchor: string | undefined,
-  usedCandidate: AroundCandidate | undefined,
-  allowUnchangedWelcomeFallback: boolean,
-): boolean {
-  if (returnedEvents.some(event => matchesUnifiedTimelineAnchor(event, currentAnchor))) return true
-  if (allowUnchangedWelcomeFallback && currentAnchor === requestedAnchor && currentAnchor.startsWith('community-welcome:')
-    && usedCandidate !== undefined && !usedCandidate.exact && usedCandidate.message !== undefined
-    && returnedEvents.some(event => matchesLocatableMessage(event, usedCandidate.message!))) {
-    return true
-  }
-  const currentIndex = previousEvents.findIndex(event => matchesUnifiedTimelineAnchor(event, currentAnchor))
-  if (currentIndex >= 0) {
-    const currentEvent = previousEvents[currentIndex]!
-    if (!isLocatableMessage(currentEvent)) {
-      const nearest = collectNearbyLocatableMessages(previousEvents, currentIndex, 1)[0]
-      if (nearest !== undefined && returnedEvents.some(event => matchesLocatableMessage(event, nearest))) {
-        return true
-      }
-    }
-  }
-  return false
-}
-
 /**
- * When a replaced window drops the previously anchored non-message/local row,
- * re-anchor viewport restoration onto a currently visible DOM row that exists
- * in the incoming events so pixel offset restoration remains exact.
+ * Unified admission and viewport-restoration descriptor for window replacement.
+ * Returns `{ ok: true, viewport }` only when the incoming events can actually
+ * render the original anchor or a currently visible surviving DOM row with its
+ * exact pixel offset; otherwise returns `{ ok: false }` so callers keep the
+ * current window instead of falling back to a stale scrollTop.
  */
-export function resolveViewportRestoreAnchor(
+export function resolveRestorableViewportForEvents(
   root: Pick<HTMLDivElement, 'getBoundingClientRect' | 'querySelectorAll'> | null,
   viewport: ArkmeConversationViewportSnapshot | undefined,
   nextEvents: readonly ArkmeUnifiedTimelineEvent[],
-): ArkmeConversationViewportSnapshot | undefined {
-  if (!viewport || viewport.stickToBottom || !viewport.anchorId || viewport.anchorId.startsWith('community-welcome:')) {
-    return viewport
+): ResolvedViewportRestore {
+  if (!viewport || viewport.stickToBottom) return { ok: true, viewport }
+  if (!viewport.anchorId) return { ok: false }
+  const renderable = nextEvents.filter(isRenderableTimelineEvent)
+  if (renderable.some(event => matchesUnifiedTimelineAnchor(event, viewport.anchorId!))) {
+    return { ok: true, viewport }
   }
-  if (nextEvents.some(event => matchesUnifiedTimelineAnchor(event, viewport.anchorId!))) {
-    return viewport
+  if (viewport.anchorId.startsWith('community-welcome:')) {
+    if (renderable.some(isLocatableMessage)) return { ok: true, viewport }
   }
-  if (root === null) return viewport
+  if (root === null) return { ok: false }
   const rootRect = root.getBoundingClientRect()
   for (const row of root.querySelectorAll<HTMLElement>('[data-arkme-conversation-row]')) {
     const rowId = row.dataset.arkmeConversationRow
     if (!rowId) continue
     const rowRect = row.getBoundingClientRect()
     if (rowRect.bottom <= rootRect.top || rowRect.top >= rootRect.bottom) continue
-    if (nextEvents.some(event => matchesUnifiedTimelineAnchor(event, rowId))) {
+    if (renderable.some(event => matchesUnifiedTimelineAnchor(event, rowId))) {
       return {
-        ...viewport,
-        anchorId: rowId,
-        anchorOffset: rowRect.top - rootRect.top,
+        ok: true,
+        viewport: {
+          ...viewport,
+          anchorId: rowId,
+          anchorOffset: rowRect.top - rootRect.top,
+        },
       }
     }
   }
-  return viewport
+  return { ok: false }
+}
+
+function readingAnchorRestorable(
+  returnedEvents: readonly ArkmeUnifiedTimelineEvent[],
+  currentAnchor: string,
+  requestedAnchor: string | undefined,
+  usedCandidate: AroundCandidate | undefined,
+  allowUnchangedWelcomeFallback: boolean,
+  canRestoreViewport?: (events: readonly ArkmeUnifiedTimelineEvent[]) => boolean,
+): boolean {
+  const renderable = returnedEvents.filter(isRenderableTimelineEvent)
+  if (renderable.some(event => matchesUnifiedTimelineAnchor(event, currentAnchor))) return true
+  if (allowUnchangedWelcomeFallback && currentAnchor === requestedAnchor && currentAnchor.startsWith('community-welcome:')
+    && usedCandidate !== undefined && !usedCandidate.exact && usedCandidate.message !== undefined
+    && renderable.some(event => matchesLocatableMessage(event, usedCandidate.message!))) {
+    return true
+  }
+  return canRestoreViewport ? canRestoreViewport(renderable) : false
 }
 
 /** Build ordered remote around cursors from the oldest locatable events when a local-only older page misses cache. */
@@ -239,6 +250,7 @@ export async function recoverLocalOnlyOlderWindow(
   readCloud: (cursor: ArkmeTimelineCursor) => Promise<ArkmeTimelinePage>,
   isMissingAnchorError: (error: unknown) => boolean,
   readingAnchor?: () => string | undefined,
+  canRestoreViewport?: (events: readonly ArkmeUnifiedTimelineEvent[]) => boolean,
 ): Promise<{ page: ArkmeTimelinePage; rebuiltAround: boolean }> {
   const candidates = localOnlyOlderRecoveryCursors(currentWindow, MAX_AROUND_RECOVERY_ATTEMPTS)
   if (candidates.length === 0) {
@@ -259,13 +271,13 @@ export async function recoverLocalOnlyOlderWindow(
   if (readingAnchor && currentWindow?.events.length) {
     const currentAnchor = readingAnchor()
     const returnedEvents = page.unified?.events ?? []
-    const preserved = currentAnchor !== undefined && readingPositionPreserved(
-      currentWindow.events,
+    const preserved = currentAnchor !== undefined && readingAnchorRestorable(
       returnedEvents,
       currentAnchor,
       currentAnchor,
       undefined,
       false,
+      canRestoreViewport,
     )
     if (!preserved) {
       throw new Error('阅读位置已变化，已保留当前窗口')
@@ -281,6 +293,7 @@ export async function refreshUnifiedTimelineWindow(
   signal: AbortSignal,
   followTail: boolean,
   readingAnchor?: () => string | undefined,
+  canRestoreViewport?: (events: readonly ArkmeUnifiedTimelineEvent[]) => boolean,
 ): Promise<ArkmeTimelinePage> {
   signal.throwIfAborted()
   if (previous.windowTokens.length === 0) {
@@ -309,7 +322,7 @@ export async function refreshUnifiedTimelineWindow(
     const currentAnchor = readingAnchor?.()
     if (currentAnchor) {
       const returnedEvents = page.unified?.events ?? []
-      if (!readingPositionPreserved(previous.events, returnedEvents, currentAnchor, requestedAnchor, usedCandidate, !followTail)) {
+      if (!readingAnchorRestorable(returnedEvents, currentAnchor, requestedAnchor, usedCandidate, !followTail, canRestoreViewport)) {
         throw new Error('阅读位置已变化，已保留当前窗口')
       }
     }
