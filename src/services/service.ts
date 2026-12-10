@@ -215,6 +215,8 @@ export interface ArkmeRemoteRequestOptions {
   chatMessageActionsV2?: boolean
   /** Inspect structured owner errors at a feature compatibility boundary. */
   preserveAudioHttpError?: boolean
+  /** Optional extra headers (e.g. `X-Arkme-MiniApp-Bridge: 1`), never overriding Authorization/Content-Type. */
+  extraHeaders?: Readonly<Record<string, string>>
   /** Reserved for realtime message projection; only exact read routes are eligible. */
   traffic?: 'message-sync'
   lane?: ArkmeRequestLane
@@ -853,7 +855,7 @@ export class ServiceRuntime {
         const send = () => measureReaction('upstream-http', { route: path }, () => this.postDirect<T>(
           baseUrl, path, body, bearer, successCodes, coordinatedSignal, preferDataError,
           preserveHttpError, preserveForbiddenError, requestTimeoutMs, options.chatAccessRef,options.stringIdFields, options.chatMessageActionsV2,
-          undefined, options.service,
+          undefined, options.service, options.extraHeaders,
         ))
         try {
           if (!historyTransport) return await send()
@@ -895,6 +897,7 @@ export class ServiceRuntime {
     chatMessageActionsV2 = false,
     responseOverride?: Response,
     service?: ArkmeRequestService,
+    extraHeaders?: Readonly<Record<string, string>>,
   ): Promise<T> {
     const controller = new AbortController()
     const abort = (): void => controller.abort(signal.reason)
@@ -914,6 +917,7 @@ export class ServiceRuntime {
       const response = responseOverride ?? await this.fetchImpl(joinUrl(baseUrl, path), {
         method: 'POST',
         headers: {
+          ...(extraHeaders ?? {}),
           ...(chatAccessRef ? { 'X-Chat-Access-Ref': chatAccessRef } : {}),
           ...(chatMessageActionsV2 ? { 'X-Arkme-Message-Actions': '2' } : {}),
           ...(baseUrl === this.config.chatBaseUrl && (path === '/api/v1/chats/messages/copy-link/resolve' || ['/api/v1/chats/recording-favorites/save', '/api/v1/chats/recording-favorites/detail'].includes(path))

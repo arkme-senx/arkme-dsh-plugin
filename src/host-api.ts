@@ -76,7 +76,37 @@ import { parseArkmeRecordReeditAttachments } from './record-reedit-contract.js'
 import type { ManagedOpenApiMcpController } from './openapi-mcp/controller.js'
 import type { TeamServicePort } from './services/team-service.js'
 import type { TeamCodexService } from './team-codex-service.js'
-import type { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import type {
+  ArkmeDesktopMiniAppRuntime,
+  DesktopMiniAppGrantInput,
+  DesktopMiniAppSessionSummary,
+} from './miniapps/desktop-runtime.js'
+
+function sanitizeMiniAppSessionForRenderer(
+  summary: DesktopMiniAppSessionSummary,
+  allowedTeamRefsByScope?: ReadonlyMap<string, readonly string[]>,
+): DesktopMiniAppSessionSummary {
+  return {
+    ...summary,
+    grantedPermissions: summary.grantedPermissions.map((grant) => {
+      const sanitized: DesktopMiniAppGrantInput = {
+        scope: grant.scope,
+        range: grant.range,
+        ...(Array.isArray(grant.allowed_topic_uids) ? { allowed_topic_uids: [...grant.allowed_topic_uids] } : {}),
+      }
+      if (grant.range === 'selected_teams') {
+        const mappedRefs = allowedTeamRefsByScope?.get(grant.scope)
+        if (mappedRefs && mappedRefs.length > 0) {
+          sanitized.allowedTeamRefs = [...mappedRefs]
+          sanitized.allowedTeamCount = mappedRefs.length
+        } else if (Array.isArray(grant.allowed_team_ids) && grant.allowed_team_ids.length > 0) {
+          sanitized.allowedTeamCount = grant.allowed_team_ids.length
+        }
+      }
+      return sanitized
+    }),
+  }
+}
 
 const MAX_STANDARD_REQUEST_BYTES = 128 * 1024
 const MAX_MESSAGE_ACTION_REF_CHARS = 1024 * 1024
@@ -4137,7 +4167,31 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       )
     }
     case 'miniapps.desktop.latest': {
-      return miniAppDesktopRuntime?.getLatestSession() ?? null
+      const latest = miniAppDesktopRuntime?.getLatestSession()
+      return latest ? sanitizeMiniAppSessionForRenderer(latest) : null
+    }
+    case 'miniapps.desktop.grant-teams': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      if (typeof service.projectMiniAppGrantedTeamRefs !== 'function') {
+        throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权映射能力暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        throw new ArkmePluginError('miniapp-grant-session-required', '请指定有效的小程序会话 ID', false, 400)
+      }
+      const candidateTeamRefs = Array.isArray(params.teamRefs)
+        ? params.teamRefs.filter((r): r is string => typeof r === 'string' && r.trim() !== '').map((r) => r.trim())
+        : undefined
+      const grantsByScope = miniAppDesktopRuntime.getSessionGrantedTeamIds(sessionId)
+      return await service.projectMiniAppGrantedTeamRefs(
+        {
+          grantsByScope,
+          ...(candidateTeamRefs && candidateTeamRefs.length > 0 ? { candidateTeamRefs } : {}),
+        },
+        requestSignal,
+      )
     }
     case 'miniapps.desktop.grant': {
       if (!miniAppDesktopRuntime) {
@@ -4148,26 +4202,156 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const rawToggle = params.toggle && typeof params.toggle === 'object' && !Array.isArray(params.toggle)
         ? params.toggle as Record<string, unknown>
         : undefined
-      const toggle = rawToggle && typeof rawToggle.scope === 'string' && typeof rawToggle.enabled === 'boolean'
-        ? { scope: rawToggle.scope.trim(), enabled: rawToggle.enabled }
-        : undefined
       const expectedGrantRevision = typeof params.expectedGrantRevision === 'number' && Number.isFinite(params.expectedGrantRevision)
         ? Math.trunc(params.expectedGrantRevision)
         : undefined
-      const grants = rawGrants
-        .filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object')
-        .map((g) => ({
-          scope: typeof g.scope === 'string' ? g.scope : '',
-          range: (g.range === 'all' ? 'all' : g.range === 'topics' ? 'topics' : 'created_by_app') as 'created_by_app' | 'all' | 'topics',
-          ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
-        }))
+      const resolvedTeamRefsByScope = new Map<string, string[]>()
+      let toggle: {
+        scope: string
+        enabled: boolean
+        range?: DesktopMiniAppGrantInput['range']
+        allowed_team_ids?: number[]
+      } | undefined
+      if (rawToggle && typeof rawToggle.scope === 'string' && typeof rawToggle.enabled === 'boolean') {
+        if (rawToggle.allowed_team_ids !== undefined || rawToggle.allowedTeamIds !== undefined) {
+          throw new ArkmePluginError('miniapp-grant-failed', '禁止直接提交裸数字 team_id，请通过团队引用授权', false, 400)
+        }
+        const scope = rawToggle.scope.trim()
+        const rawToggleRange = typeof rawToggle.range === 'string' ? rawToggle.range.trim() : ''
+        if (rawToggle.enabled && rawToggleRange === 'selected_teams') {
+          const rawRefs = Array.isArray(rawToggle.allowedTeamRefs)
+            ? rawToggle.allowedTeamRefs.filter((r): r is string => typeof r === 'string' && r.trim() !== '').map((r) => r.trim())
+            : []
+          if (rawRefs.length === 0 || rawRefs.length > 200) {
+            throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要选择 1..200 个有效团队', false, 400)
+          }
+          if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
+            throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权校验能力暂不可用', true, 503)
+          }
+          const resolved = await service.resolveMiniAppTeamGrantRefs(rawRefs, requestSignal)
+          toggle = { scope, enabled: true, range: 'selected_teams', allowed_team_ids: resolved.teamIds }
+          resolvedTeamRefsByScope.set(
+            scope,
+            resolved.teamIds.map((id) => resolved.validRefsByTeamId.get(id)!).filter(Boolean),
+          )
+        } else if (rawToggle.enabled && rawToggleRange === 'all') {
+          toggle = { scope, enabled: true, range: 'all' }
+        } else {
+          toggle = { scope, enabled: rawToggle.enabled }
+        }
+      }
+      let grants: DesktopMiniAppGrantInput[] = []
+      if (!toggle) {
+        const rawGrantObjects = rawGrants.filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object' && !Array.isArray(g))
+        for (const g of rawGrantObjects) {
+          if (g.allowed_team_ids !== undefined || g.allowedTeamIds !== undefined) {
+            throw new ArkmePluginError('miniapp-grant-failed', '禁止直接提交裸数字 team_id，请通过团队引用授权', false, 400)
+          }
+        }
+        // Align deduplication with desktop-runtime (first occurrence per scope wins) before resolving team refs.
+        const seenGrantScopes = new Set<string>()
+        const grantObjects: Record<string, unknown>[] = []
+        for (const g of rawGrantObjects) {
+          const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+          if (scope !== '') {
+            if (seenGrantScopes.has(scope)) continue
+            seenGrantScopes.add(scope)
+          }
+          grantObjects.push(g)
+        }
+        // Resolve all selected_teams grant groups against ONE shared list-mine snapshot.
+        const selectedTeamGrantEntries: Array<{ index: number; refs: string[] }> = []
+        const selectedTeamEntryPosByIndex = new Map<number, number>()
+        const uniqueAllTeamRefs = new Set<string>()
+        for (let i = 0; i < grantObjects.length; i++) {
+          const g = grantObjects[i]!
+          if (g.range !== 'selected_teams') continue
+          if (!Array.isArray(g.allowedTeamRefs) || g.allowedTeamRefs.length === 0 || g.allowedTeamRefs.length > 200) {
+            throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要至少选择 1 个有效团队（最多 200 个）', false, 400)
+          }
+          const refs: string[] = []
+          for (const item of g.allowedTeamRefs) {
+            if (typeof item !== 'string' || item.trim() === '') {
+              throw new ArkmePluginError('miniapp-grant-failed', '团队引用格式无效，请刷新团队列表后重试', false, 400)
+            }
+            const trimmed = item.trim()
+            refs.push(trimmed)
+            uniqueAllTeamRefs.add(trimmed)
+          }
+          selectedTeamEntryPosByIndex.set(i, selectedTeamGrantEntries.length)
+          selectedTeamGrantEntries.push({ index: i, refs })
+        }
+        let resolvedGroups: Array<{ teamIds: number[]; validRefsByTeamId: Map<number, string>; teamIdByRef: Map<string, number> }> | undefined
+        if (selectedTeamGrantEntries.length > 0) {
+          if (typeof service.resolveMiniAppTeamGrantRefGroups === 'function') {
+            resolvedGroups = await service.resolveMiniAppTeamGrantRefGroups(
+              selectedTeamGrantEntries.map((entry) => entry.refs),
+              requestSignal,
+            )
+          } else if (typeof service.resolveMiniAppTeamGrantRefs === 'function' && uniqueAllTeamRefs.size <= 200) {
+            const batchResolved = await service.resolveMiniAppTeamGrantRefs([...uniqueAllTeamRefs], requestSignal)
+            resolvedGroups = selectedTeamGrantEntries.map((entry) => {
+              const validRefsByTeamId = new Map<number, string>()
+              const teamIdByRef = new Map<string, number>()
+              for (const ref of entry.refs) {
+                const id = batchResolved.teamIdByRef.get(ref)
+                if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+                  if (!validRefsByTeamId.has(id)) validRefsByTeamId.set(id, ref)
+                  teamIdByRef.set(ref, id)
+                }
+              }
+              const teamIds = [...validRefsByTeamId.keys()].sort((a, b) => a - b)
+              return { teamIds, validRefsByTeamId, teamIdByRef }
+            })
+          } else {
+            throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权校验能力暂不可用', true, 503)
+          }
+        }
+        grants = []
+        for (let i = 0; i < grantObjects.length; i++) {
+          const g = grantObjects[i]!
+          const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+          if (g.range === 'selected_teams') {
+            const entryPos = selectedTeamEntryPosByIndex.get(i)
+            const resolved = entryPos !== undefined ? resolvedGroups?.[entryPos] : undefined
+            const resolvedIds = resolved?.teamIds ?? []
+            const orderedRefs = resolved
+              ? resolvedIds.map((id) => resolved.validRefsByTeamId.get(id)!).filter(Boolean)
+              : []
+            if (resolvedIds.length === 0 || resolvedIds.length > 200) {
+              throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要至少选择 1 个有效团队（最多 200 个）', false, 400)
+            }
+            resolvedTeamRefsByScope.set(scope, orderedRefs)
+            grants.push({
+              scope,
+              range: 'selected_teams',
+              allowed_team_ids: resolvedIds,
+            })
+            continue
+          }
+          const range: DesktopMiniAppGrantInput['range'] =
+            g.range === 'all'
+              ? 'all'
+              : g.range === 'topics'
+                ? 'topics'
+                : g.range === 'room'
+                  ? 'room'
+                  : 'created_by_app'
+          grants.push({
+            scope,
+            range,
+            ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+          })
+        }
+      }
       try {
-        return await miniAppDesktopRuntime.confirmGrants({
+        const updated = await miniAppDesktopRuntime.confirmGrants({
           sessionId,
           ...(toggle ? { toggle } : { grants }),
           ...(expectedGrantRevision === undefined ? {} : { expectedGrantRevision }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
+        return sanitizeMiniAppSessionForRenderer(updated, resolvedTeamRefsByScope)
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
         const message = error instanceof Error ? error.message : '小程序权限授权失败'
@@ -4189,13 +4373,16 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const visitId = stringParam(params, 'visitId').trim()
       const envelope = params.envelope && typeof params.envelope === 'object' ? params.envelope as Record<string, unknown> : {}
       const confirmationToken = stringParam(params, 'confirmationToken').trim()
-      return await miniAppDesktopRuntime.handleBridgeCall({
+      const bridgeResult = await miniAppDesktopRuntime.handleBridgeCall({
         sessionId,
         ...(visitId === '' ? {} : { visitId }),
         envelope,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
+      return bridgeResult.session
+        ? { ...bridgeResult, session: sanitizeMiniAppSessionForRenderer(bridgeResult.session) }
+        : bridgeResult
     }
     case 'miniapps.desktop.wait-changes': {
       if (!miniAppDesktopRuntime) {
@@ -4240,13 +4427,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID', false, 400)
       }
       try {
-        return await miniAppDesktopRuntime.openCloud({
+        const opened = await miniAppDesktopRuntime.openCloud({
           extensionId,
           ...(shareRef === '' ? {} : { shareRef }),
           ...(launchSource === '' ? {} : { launchSource }),
           ...(launchParams === undefined ? {} : { launchParams }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
+        return sanitizeMiniAppSessionForRenderer(opened)
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
         throw new ArkmePluginError(

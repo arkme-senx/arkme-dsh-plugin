@@ -29,9 +29,16 @@ npx @senguoyun/jotmo-miniapp init ./my-miniapp --template zero-build --name "咖
 # 本地静态体检与自动修复 manifest（4 MiB / 12 MiB / 零外网 / 22 项权限对齐）
 npx @senguoyun/jotmo-miniapp verify ./my-miniapp --fix
 
-# 打包为 Contract v4 离线 ZIP 或一键私有发布
+# 打包为 Contract v4 离线 ZIP 或一键私有/团队草稿发布
 npx @senguoyun/jotmo-miniapp publish ./my-miniapp --fix
+# 更新已有团队内部小程序（visibility=team）的预览草稿：
+npx @senguoyun/jotmo-miniapp publish ./my-miniapp --id mp-<32hex> --visibility team --channel draft --fix
 ```
+
+### 团队共享存储与按团队授权（`storage:team` & `selected_teams`）
+
+- 团队协作类小程序可在 `manifest.json#permissions` 中声明 `storage:team` 与 `team_agent:{read,write,manage}`，使用 `default_range: "selected_teams"`（按团队勾选最小授权）或 `"all"`；
+- 可选配置 `manifest.json#team_storage.collections`（最多 16 个集合，支持 `write_policy: "admin_only" | "creator_or_admin" | "any_member"` 与 `delete_policy: "admin_only" | "creator_only" | "creator_or_admin" | "any_member"`），并通过 `window.mp.teamCollection.{upsert,delete,query,sync,resync}` 按 `team_id` 读写团队共享集合（`storage:team` 与 `room:*` / `conversation:state` 严格互斥）。
 
 ### 4. 在即我真机体验并自主决定公开上架
 
