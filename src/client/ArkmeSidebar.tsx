@@ -4243,6 +4243,8 @@ export function ArkmeSurface({
               : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
                 : body === null ? conversationCacheRef.current.getViewport(sourceKey)
                   : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined) }
+        } else if (pendingViewportRestoreRef.current?.sourceKey === sourceKey && pendingViewportRestoreRef.current.followLatest) {
+          pendingViewportRestoreRef.current = undefined
         }
         if (historyTiming) {
           const previous = new Set(cached?.unified?.events.map(event => event.eventId))
@@ -5358,6 +5360,7 @@ export function ArkmeSurface({
     }
     pendingNewerAfterRefreshRef.current = undefined
     pendingManualNewerRef.current = undefined
+    if (manual) newerPreloadRef.current.leaveThreshold()
     const current = () => generation === timelineGenerationRef.current
       && windowRevision === timelineWindowRevisionRef.current
     setLoadingNewer(true)
@@ -5436,9 +5439,10 @@ export function ArkmeSurface({
       || newerLoadFailed || timelineStateKey !== conversationKey) return
     const preload = newerPreloadRef.current
     const cursorKey = JSON.stringify([newerCursor ?? 'refresh-local-tail', knownLatestSequence])
-    const canAutoContinue = newerContinuationReadyRef.current?.generation === timelineGenerationRef.current
-      && newerContinuationReadyRef.current?.windowRevision === timelineWindowRevisionRef.current
-    if (canAutoContinue) newerContinuationReadyRef.current = undefined
+    const readyContinuation = newerContinuationReadyRef.current
+    const canAutoContinue = readyContinuation?.generation === timelineGenerationRef.current
+      && readyContinuation?.windowRevision === timelineWindowRevisionRef.current
+    if (readyContinuation !== undefined) newerContinuationReadyRef.current = undefined
     const frame = canAutoContinue && typeof requestAnimationFrame === 'function'
       ? requestAnimationFrame(() => maybePreloadNewerRef.current())
       : undefined
@@ -10508,7 +10512,8 @@ export function ArkmeSurface({
 
             </ul>}</ArkmeAttachmentNavigationProvider>
             <div ref={newerSentinelRef} style={styles.sentinel} />
-            {newerHasMore && <div role={newerLoadFailed ? 'alert' : 'status'} aria-live="polite"
+            {newerHasMore && (newerLoadFailed || loadingNewer || canLoadNewer) && <div role={newerLoadFailed ? 'alert' : 'status'}
+              aria-live={newerLoadFailed ? undefined : 'polite'}
               data-arkme-newer-status={newerLoadFailed ? 'error' : loadingNewer ? 'loading' : 'idle'}
               data-arkme-newer-loading={loadingNewer && !newerLoadFailed || undefined}
               data-arkme-newer-load-error={newerLoadFailed || undefined}
