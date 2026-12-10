@@ -135,7 +135,7 @@ describe('ArkoService', () => {
     await service.arkoAsk('', { sessionId: 88, modelRouteKey: 'deepseek/flash', imageFileRefs: refs, clientTurnUid: '11111111-1111-4111-8111-111111111111', expectedUserId: 10001 })
     expect(upload).toHaveBeenCalledWith(refs, undefined)
     expect(calls.mock.calls.find(([path]) => path.endsWith('/new-msg-v3'))?.[1]).toMatchObject({
-      content: '', client_turn_uid: '11111111-1111-4111-8111-111111111111', attachments_protocol_version: 1, client_capabilities: ['dsh.arko.v1', 'dsh.arko.images.v1', 'appearance_theme.v1'],
+      content: '', client_turn_uid: '11111111-1111-4111-8111-111111111111', attachments_protocol_version: 1, client_capabilities: ['dsh.arko.v1', 'screen_screenshot_share.v1', 'dsh.arko.images.v1', 'appearance_theme.v1'],
       model_route_key: 'deepseek/flash',
       attachments: [{ type: 'image', file_asset_uid: 'asset-0' }, { type: 'image', file_asset_uid: 'asset-1' }],
     })
