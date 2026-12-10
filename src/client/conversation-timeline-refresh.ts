@@ -5,6 +5,7 @@ import { isArkmeTransientReadFailure } from './read-retry.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
 
 const INITIAL_CACHE_BUDGET_MS = 120
+const NEWER_CACHE_BUDGET_MS = 35
 
 export function conversationEntryTracingEnabled(): boolean {
   try { return localStorage.getItem('arkme:conversation-entry-timing') === '1' }
@@ -76,7 +77,8 @@ export async function readConversationAdjacentPage(
     return page
   }
   try {
-    const page = await readInitialConversationCache(readLocal, signal, false)
+    const page = await readInitialConversationCache(readLocal, signal, false,
+      direction === 'newer' ? NEWER_CACHE_BUDGET_MS : INITIAL_CACHE_BUDGET_MS)
     signal.throwIfAborted()
     const window = page?.unified
     const hasMore = direction === 'older' ? window?.olderHasMore : window?.newerHasMore

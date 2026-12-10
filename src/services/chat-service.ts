@@ -7749,7 +7749,9 @@ nextPublic = next
     }
     const missingIds = [...new Set(rows.flatMap(row => [row.userId, row.inviter.userId]).filter(id => id > 0 && !names.has(id)))]
     if (missingIds.length) {
-      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, signal).catch(() => new Map())
+      const budget = AbortSignal.timeout(400)
+      const lookupSignal = signal ? AbortSignal.any([signal, budget]) : budget
+      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, lookupSignal).catch(() => new Map())
       for (const [id, profile] of profiles) {
         const name = firstUsableChatMemberName([profile.displayName], id)
         if (name) names.set(id, name)

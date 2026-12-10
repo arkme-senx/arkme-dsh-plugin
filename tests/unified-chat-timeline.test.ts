@@ -280,6 +280,44 @@ describe('unified member join names', () => {
     const { service } = setup([{ user_id: 7, extra_json: {} }], lookup)
     await expect(service.read('ref', {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
   })
+
+  it('falls back to default member name when join profile lookup exceeds the 400ms budget', async () => {
+    vi.useFakeTimers()
+    try {
+      let lookupSignal: AbortSignal | undefined
+      const lookup = vi.fn((_ids: number[], _session: unknown, signal?: AbortSignal) => {
+        lookupSignal = signal
+        return new Promise<Map<number, { displayName: string }>>((_, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })
+      const { service } = setup([{ user_id: 7, extra_json: {} }], lookup)
+      const pending = service.read('ref')
+      await vi.advanceTimersByTimeAsync(400)
+      const page = await pending
+      expect(lookupSignal?.aborted).toBe(true)
+      expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
+      service.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['newer', 'older'] as const)('defers human avatars on %s pagination reads for non-delegated chats', async mode => {
+    const project = vi.fn(async () => [])
+    const post = vi.fn(async () => ({ ...response(), newer_cursor: 'next-newer', older_cursor: 'next-older' }))
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+      stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+      { projectChatTimelineItems: project } as never, {} as never)
+    try {
+      const initial = await service.read('ref')
+      const cursor = mode === 'newer' ? initial.unified!.newerCursor! : initial.unified!.olderCursor!
+      project.mockClear()
+      await service.read('ref', { mode, cursor })
+      expect(project.mock.calls[0]?.[4]).toEqual({ deferHumanAvatars: true })
+    } finally { service.dispose() }
+  })
 })
 
 describe('sealed system event navigation', () => {
