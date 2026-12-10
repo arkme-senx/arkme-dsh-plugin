@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.114",
+  "version": "3.0.115",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.114 更新",
-      "summary": "feat(presence): 桌面端对话列表、联系人列表与群聊成员列表对齐 iOS 在线状态显示",
-      "publishedAt": "2026-12-10T16:46:36.330Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.114"
+      "title": "Arkme 插件 3.0.115 更新",
+      "summary": "release: merge dev to master (Arko floating error card, draft preservation & post-acceptance retry guard)",
+      "publishedAt": "2026-12-10T18:41:32.366Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.115"
     },
     "localHistory": {
       "version": 1
