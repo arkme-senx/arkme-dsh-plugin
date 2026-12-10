@@ -43,6 +43,7 @@ import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './se
 import { arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
 import { projectArkmeChatAttention, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
+import { cloneArkmeCounterpartPresence, mergeArkmeSourcePresence, parseArkmeCounterpartPresence } from '../presence.js'
 import {
   ARKME_PROTECTED_MESSAGE_PREVIEW,
   arkmeChatConversationPreview,
@@ -379,6 +380,7 @@ function safeFailureMessage(error: unknown): string {
 function cloneSourceItem(value: ArkmeSourceItem): ArkmeSourceItem {
   return {
     ...value,
+    ...(value.counterpartPresence === undefined ? {} : { counterpartPresence: cloneArkmeCounterpartPresence(value.counterpartPresence) ?? null }),
     ...(value.avatarRefs === undefined ? {} : { avatarRefs: [...value.avatarRefs] }),
     ...(value.groupAvatar === undefined ? {} : {
       groupAvatar: {
@@ -492,8 +494,19 @@ export class SourceService {
   }
 
   private storeChatSourceByKey(cacheKey: string, source: ArkmeSourceItem): void {
-    const projected = retainNewerArkmeChatPolicy(this.chatSourceCache.get(cacheKey), source)
-    this.chatSourceCache.set(cacheKey, cloneSourceItem(this.projectChatSourceAttention(projected)))
+    const existing = this.chatSourceCache.get(cacheKey)
+    const projected = retainNewerArkmeChatPolicy(existing, source)
+    const presence = mergeArkmeSourcePresence(existing, projected)
+    const merged: ArkmeSourceItem = { ...projected }
+    if (presence.counterpartPresence === undefined) {
+      delete merged.counterpartPresence
+      delete merged.presenceObservedAtMillis
+    } else {
+      merged.counterpartPresence = presence.counterpartPresence
+      if (presence.presenceObservedAtMillis === undefined) delete merged.presenceObservedAtMillis
+      else merged.presenceObservedAtMillis = presence.presenceObservedAtMillis
+    }
+    this.chatSourceCache.set(cacheKey, cloneSourceItem(this.projectChatSourceAttention(merged)))
   }
 
   /**
@@ -1933,6 +1946,7 @@ export class SourceService {
     if (capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
       throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
     }
+    const presenceObservedAtMillis = Date.now()
     const items: ArkmeSourceItem[] = []
     const chatSessionUidByIndex = new Map<number, string>()
     const privateUserIdByIndex = new Map<number, number>()
@@ -1980,6 +1994,15 @@ export class SourceService {
             : backendMentionState === true || latestPreviewMentionsViewer
       const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
       const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
+      const counterpartUserId = numberValue(counterpart.user_id)
+      const directPresenceEligible = sessionKind === 1
+        && listValue(bundle.bot_participants).length === 0
+        && Number.isSafeInteger(counterpartUserId)
+        && counterpartUserId > 0
+        && counterpartUserId !== session.userId
+      const parsedCounterpartPresence = directPresenceEligible
+        ? parseArkmeCounterpartPresence(bundle.counterpart_presence) ?? null
+        : null
       const baseItem: ArkmeSourceItem = {
         sourceRef: await this.sealSourceRef(
           session.userId,
@@ -1997,6 +2020,8 @@ export class SourceService {
         sourceKey: await this.chatDirectorySourceKey(session.userId, uid),
         kind,
         directMessageAdmissionApplicable: sessionKind === 1 && numberValue(counterpart.user_id) > 0,
+        counterpartPresence: parsedCounterpartPresence,
+        presenceObservedAtMillis,
         ...groupOwnerProjection(kind, bundle, session.userId),
         displayName,
         ...(kind === 'private_chat' && privateNickname !== '' ? { privateNickname } : {}),
@@ -2521,7 +2546,7 @@ export class SourceService {
     session: ArkmeSessionCredentials,
     cached: ArkmeSourceItem | undefined,
     timelineItems: ArkmeTimelineItem[],
-    options: { previewSnapshot?: boolean; previewUpdatedAtMillis?: number } = {},
+    options: { previewSnapshot?: boolean; previewUpdatedAtMillis?: number; presenceAuthoritative?: boolean } = {},
   ): Promise<ArkmeSourceItem> {
     const chatSession = objectValue(bundle.session)
     const counterpart = objectValue(bundle.private_counterpart)
@@ -2628,6 +2653,17 @@ export class SourceService {
           : backendMentionState === true || latestMentionsViewer
     const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
     const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
+    const directPresenceEligible = sessionKind === 1
+      && listValue(bundle.bot_participants).length === 0
+      && Number.isSafeInteger(peerUserId)
+      && peerUserId > 0
+      && peerUserId !== session.userId
+    const bundlePresence = directPresenceEligible ? parseArkmeCounterpartPresence(bundle.counterpart_presence) : undefined
+    const presencePatch: Pick<ArkmeSourceItem, 'counterpartPresence' | 'presenceObservedAtMillis'> = options.presenceAuthoritative === true
+      ? { counterpartPresence: bundlePresence ?? null, presenceObservedAtMillis: Date.now() }
+      : bundlePresence !== undefined
+        ? { counterpartPresence: bundlePresence, presenceObservedAtMillis: Date.now() }
+        : {}
     const baseItem: ArkmeSourceItem = {
       sourceRef: await this.sealSourceRef(
         session.userId,
@@ -2645,6 +2681,7 @@ export class SourceService {
       sourceKey: await this.chatDirectorySourceKey(session.userId, uid),
       kind,
       directMessageAdmissionApplicable: sessionKind === 1 && numberValue(counterpart.user_id) > 0,
+      ...presencePatch,
       ...groupOwnerProjection(kind, bundle, session.userId),
       displayName,
       ...(kind === 'private_chat' && privateNickname !== '' ? { privateNickname } : {}),

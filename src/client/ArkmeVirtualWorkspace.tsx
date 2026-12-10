@@ -32,6 +32,8 @@ import { directorySearchLayout } from './directory-search-layout.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
 import { retainedTopicSelection } from './retained-topic-selection.js'
 import { ArkmePinnedCorner } from './ArkmePinnedCorner.js'
+import { ArkmePresenceDot } from './ArkmePresenceDot.js'
+import { effectiveArkmeCounterpartPresence } from '../presence.js'
 import { useHarnessActivity } from './use-harness-activity.js'
 import { useCodexEntryAvailability } from './redesign/contacts/use-codex-entry-availability.js'
 import { CodexActivityLabel } from './redesign/contacts/CodexActivityPreview.js'
@@ -2250,6 +2252,12 @@ export function ArkmeNavigation({
             {row.pinned && <ArkmePinnedCorner />}
             <span style={styles.sourceAvatarWrap}>
               <ArkmeDirectorySourceAvatar source={source} size={38} />
+              {source.kind === 'private_chat' && source.directMessageAdmissionApplicable !== false && (
+                <ArkmePresenceDot
+                  presence={effectiveArkmeCounterpartPresence(source.counterpartPresence, source.presenceObservedAtMillis)}
+                  ringColor={colors.panel}
+                />
+              )}
               {unreadPlacement === 'avatar' && <span style={styles.mentionUnread}>{unreadText}</span>}
               {unreadPlacement === 'dot' && <span style={styles.mutedUnreadDot} />}
             </span>

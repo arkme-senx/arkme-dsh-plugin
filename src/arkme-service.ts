@@ -2952,6 +2952,9 @@ recordingAnalysisV1: true,
   async sourceMembersPresentation(sourceRef: string, memberRefs: readonly string[], options: { signal?: AbortSignal } = {}) {
     return await this.chat.sourceMembersPresentation(sourceRef, memberRefs, options)
   }
+  async sourceMembersPresence(sourceRef: string, memberRefs: readonly string[], options: { signal?: AbortSignal } = {}) {
+    return await this.chat.sourceMembersPresence(sourceRef, memberRefs, options)
+  }
 
   async listSourceMembers(
     sourceRef: string,

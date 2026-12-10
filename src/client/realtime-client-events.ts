@@ -15,6 +15,8 @@ import { invalidateTeamMessages,invalidateTeamWorkspace } from './team-messaging
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { arkmeConversationMembers } from './conversation-members-store.js'
+import { arkmeGroupMemberPresence } from './group-member-presence-store.js'
+import { ARKME_PRESENCE_REFRESH_INTERVAL_MS } from '../presence.js'
 import { useEffect, useRef } from 'react'
 import { publishMemberEventHint } from './member-event-hints.js'
 import { arkmeMemberEvents } from './member-event-cache.js'
@@ -113,6 +115,7 @@ export function useArkmeRealtimeClientEvents(
       arkmeCalendarMonths.activateAccount(undefined)
       privateChatActions.activateAccount(undefined)
       arkmeConversationMembers.activateAccount(undefined)
+      arkmeGroupMemberPresence.activateAccount(undefined)
       arkmeMemberEvents.activateAccount(undefined)
       arkmeChatDirectory.activateAccount(undefined)
       arkmeChatTimelineDelta.activateAccount(undefined)
@@ -129,6 +132,7 @@ export function useArkmeRealtimeClientEvents(
     arkmeCalendarMonths.activateAccount(authenticatedAccountScope)
     privateChatActions.activateAccount(authenticatedAccountScope)
     arkmeConversationMembers.activateAccount(authenticatedAccountScope)
+    arkmeGroupMemberPresence.activateAccount(authenticatedAccountScope)
     arkmeMemberEvents.activateAccount(authenticatedAccountScope)
     arkmeChatDirectory.activateAccount(authenticatedAccountScope)
     arkmeChatTimelineDelta.activateAccount(authenticatedAccountScope)
@@ -165,8 +169,10 @@ export function useArkmeRealtimeClientEvents(
     }
     let events: ReturnType<typeof connectArkmeRealtime> | undefined
     const updateForeground = () => {
-      arkmeConversationMembers.setForeground(typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      arkmeMessageReadReceipts.setForeground(typeof document === 'undefined' || document.visibilityState !== 'hidden')
+      const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
+      arkmeConversationMembers.setForeground(visible)
+      arkmeGroupMemberPresence.setForeground(visible)
+      arkmeMessageReadReceipts.setForeground(visible)
     }
     const reconcileReceipts = () => { arkmeMessageReadReceipts.reconcile() }
     const browserDocument = typeof document === 'undefined' ? undefined : document
@@ -187,6 +193,7 @@ export function useArkmeRealtimeClientEvents(
       if (ownsMessagePreparing) arkmeMessagePreparing.reset()
       reconcileReceipts()
       arkmeConversationMembers.refreshActive()
+      arkmeGroupMemberPresence.refreshActive()
       invalidateDirectMessageAdmission()
       // The first generation already checks the instance before any directory read.
       // Joining it avoids treating its initial check as a later invalidation.
@@ -211,6 +218,7 @@ export function useArkmeRealtimeClientEvents(
           }
           observedRevision = undefined
           arkmeConversationMembers.reset()
+          arkmeGroupMemberPresence.reset()
           try {
             await recoverArkmeProviderInstanceDirectory({
               accountScope: authenticatedAccountScope,
@@ -552,18 +560,42 @@ export function useArkmeRealtimeClientEvents(
         if (joinedPreReconnectRead && !stopped) recoverDirectory()
       })
       arkmeConversationMembers.refreshActive()
+      arkmeGroupMemberPresence.refreshActive()
       reconcileReceipts()
     }
     browserWindow?.addEventListener('online', handleOnline)
     const handleWindowFocus = () => {
       if (ownsMessagePreparing) recoverDirectory()
       arkmeConversationMembers.refreshActive()
+      arkmeGroupMemberPresence.refreshActive()
       reconcileReceipts()
       arkmeUi.chatChanged()
     }
     browserWindow?.addEventListener('focus', handleWindowFocus)
+    // Keep foreground conversation-list presence fresh and prune stale (>60s) dots on offline/failure.
+    const presenceRefreshTimer = ownsMessagePreparing
+      ? setInterval(() => {
+          if (stopped) return
+          if (browserDocument?.visibilityState === 'hidden') return
+          if (browserWindow?.navigator?.onLine === false) {
+            arkmeChatDirectory.pruneExpiredPresence()
+            return
+          }
+          void refreshUnread(true).catch(() => {
+            if (!stopped) arkmeChatDirectory.pruneExpiredPresence()
+          })
+        }, ARKME_PRESENCE_REFRESH_INTERVAL_MS)
+      : undefined
+    const presencePruneTimer = ownsMessagePreparing
+      ? setInterval(() => {
+          if (stopped) return
+          arkmeChatDirectory.pruneExpiredPresence()
+        }, 15_000)
+      : undefined
     return () => {
       stopped = true
+      if (presenceRefreshTimer !== undefined) clearInterval(presenceRefreshTimer)
+      if (presencePruneTimer !== undefined) clearInterval(presencePruneTimer)
       recoveryController?.abort()
       if (ownsMessagePreparing) arkmeMessagePreparing.reset()
       disconnectEvents()

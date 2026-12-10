@@ -17,6 +17,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { CommonGroupDatabase } from './common-group-database.js'
+import { stripArkmeSourceTransientPresence } from './presence.js'
 import type { BotDisplayCacheEntry } from './chat-sender-display.js'
 import type { ArkmeStateStore } from './state-store.js'
 import type {
@@ -537,7 +538,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     if (meta === undefined) return undefined
     const rows = this.database.prepare('SELECT payload, visibility FROM conversation_directory WHERE user_id=?').all(userId) as unknown as Array<{ payload: string; visibility: string | null }>
     const projection = JSON.parse(meta.payload) as ArkmeDirectoryProjection
-    return { directory: 'root', items: rows.map(row => JSON.parse(row.payload) as ArkmeSourceItem), hasMore: projection.phase !== 'complete',
+    return { directory: 'root', items: rows.map(row => stripArkmeSourceTransientPresence(JSON.parse(row.payload) as ArkmeSourceItem)), hasMore: projection.phase !== 'complete',
       projection: { ...projection, phase: 'cached', visibility: rows.flatMap(row => row.visibility === null ? [] : [JSON.parse(row.visibility)]).concat(projection.visibility.filter(item => item.entryKind === 'bot')) } }
   }
 
@@ -550,7 +551,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         ON CONFLICT(user_id, identity) DO UPDATE SET payload=excluded.payload,
           visibility=COALESCE(excluded.visibility, conversation_directory.visibility)
         WHERE conversation_directory.payload != excluded.payload OR (excluded.visibility IS NOT NULL AND excluded.visibility IS NOT conversation_directory.visibility)`)
-      for (const source of page.items.filter(source => !page.projection!.removedSourceKeys?.includes(source.sourceKey ?? source.sourceRef))) upsert.run(userId, source.sourceKey ?? source.sourceRef, JSON.stringify(source), visibility.has(source.sourceRef) ? JSON.stringify(visibility.get(source.sourceRef)) : null)
+      for (const source of page.items.filter(source => !page.projection!.removedSourceKeys?.includes(source.sourceKey ?? source.sourceRef))) upsert.run(userId, source.sourceKey ?? source.sourceRef, JSON.stringify(stripArkmeSourceTransientPresence(source)), visibility.has(source.sourceRef) ? JSON.stringify(visibility.get(source.sourceRef)) : null)
       for (const item of page.projection!.visibility.filter(item => item.entryKind === 'source')) {
         this.database.prepare("UPDATE conversation_directory SET visibility=? WHERE user_id=? AND json_extract(payload, '$.sourceRef')=? AND visibility IS NOT ?").run(JSON.stringify(item), userId, item.entryRef, JSON.stringify(item))
       }

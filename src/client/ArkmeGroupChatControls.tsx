@@ -11,6 +11,8 @@ import { ConversationSettingSwitch } from './ConversationSettingSwitch.js'
 import { copyIdentityShareLink } from './IdentityCopyLinkButton.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeRightPanelHeader } from './ArkmeRightPanelHeader.js'
+import { ArkmePresenceDot } from './ArkmePresenceDot.js'
+import { useGroupMemberPresence } from './group-member-presence-store.js'
 import {
   memo, useCallback, useEffect, useRef, useState,
   type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject,
@@ -31,6 +33,7 @@ import { MapPin } from '@phosphor-icons/react/dist/icons/MapPin'
 import qrcode from 'qrcode-generator'
 import type {
   ArkmeConversationMemberItem,
+  ArkmeCounterpartPresence,
   ArkmeGroupActionTarget,
   ArkmeGroupAiPolishModelsResult,
   ArkmeGroupAiPolishMutationResult,
@@ -364,8 +367,9 @@ function Avatar({ imageRef, size = 32, lazy = false }: { imageRef: string | unde
   </span>
 }
 
-export const GroupMemberRow = memo(function GroupMemberRow({ member, onMemberOpen, onMemberContextMenu, onMemberHover }: {
+export const GroupMemberRow = memo(function GroupMemberRow({ member, presence, onMemberOpen, onMemberContextMenu, onMemberHover }: {
   member: ArkmeConversationMemberItem
+  presence?: ArkmeCounterpartPresence | undefined
   onMemberOpen: (member: ArkmeConversationMemberItem) => void
   onMemberContextMenu: (member: ArkmeConversationMemberItem, rect: DOMRect) => void
   onMemberHover?: ((member: ArkmeConversationMemberItem, anchor: HTMLElement, side: 'left') => void) | undefined
@@ -391,7 +395,10 @@ export const GroupMemberRow = memo(function GroupMemberRow({ member, onMemberOpe
       onMemberContextMenu(member, (avatar ?? event.currentTarget).getBoundingClientRect())
     }}
   >
-    <span data-arkme-member-avatar="true"><Avatar imageRef={member.avatarRef} lazy /></span>
+    <span data-arkme-member-avatar="true" style={{ position: 'relative', display: 'inline-flex', flex: 'none' }}>
+      <Avatar imageRef={member.avatarRef} lazy />
+      {!member.isSelf && member.status === 'active' && <ArkmePresenceDot presence={presence} ringColor={colors.panel} />}
+    </span>
     <span style={styles.memberMain}>
       <span style={styles.memberNameLine}>
         <span style={styles.memberName}>{member.displayName}{member.isSelf ? tr('（我）') : ''}</span>
@@ -454,6 +461,7 @@ export function GroupMembersDrawer(props: {
   const panelRef = useRef<HTMLElement>(null)
   const resize = useResizableNoteDetail(panelRef, 'arkme:group-members-width:v1', '调整群成员宽度', 262)
   const snapshot = useConversationMembers(props.accountScope, props.source, props.open)
+  const memberPresence = useGroupMemberPresence(props.accountScope, props.source, snapshot.items, props.open)
   const bots = useGroupBots(props.accountScope, props.source.sourceRef, props.open)
   const teams=useGroupTeamMentions(props.accountScope??'',props.source.sourceRef,props.open)
   const loading = snapshot.refreshing
@@ -485,6 +493,7 @@ export function GroupMembersDrawer(props: {
       >{snapshot.error}{tr("，点击重试")}</button>}
       {snapshot.ready && !loading && snapshot.error === undefined && items.length === 0 && bots.ready && bots.items.length === 0 && (teams.ready||teams.unavailable) && teams.items.length===0 ? <div style={styles.empty}>{tr("暂无群成员")}</div> : null}
       {items.map(member => <GroupMemberRow key={member.memberRef} member={member}
+        presence={!member.isSelf && member.status === 'active' ? memberPresence.get(member.memberRef) : undefined}
         onMemberOpen={props.onMemberOpen} onMemberContextMenu={props.onMemberContextMenu} onMemberHover={props.onMemberHover} />)}
       {bots.items.map(bot => <GroupBotRow key={bot.directoryKey || bot.botRef} bot={bot}
         onBotOpen={props.onBotOpen} onBotContextMenu={props.onBotContextMenu} onBotHover={props.onBotHover} />)}

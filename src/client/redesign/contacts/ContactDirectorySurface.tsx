@@ -1,6 +1,12 @@
 import { subscribeTeamMessageChanges, invalidateTeamMessages } from '../../team-messaging-events.js'
 import { TeamDirectoryActions } from './TeamDirectoryActions.js'
 import { tr, useArkmeLocale } from '../../locale.js'
+import {
+  ARKME_PRESENCE_REFRESH_INTERVAL_MS,
+  ARKME_PRESENCE_TTL_MS,
+  isArkmePresenceDotVisible,
+  isArkmePresenceEntryFresh,
+} from '../../../presence.js'
 import { useCallback, useEffect, useReducer, useRef, useState, type ReactNode, type Ref } from 'react'
 import type { ArkmeBotSummary, ArkmeDirectoryItem, ArkmeDirectoryPage, ArkmeDirectorySectionKind } from '../../../types.js'
 import { callArkme } from '../../api.js'
@@ -183,6 +189,34 @@ export function directoryStateForAccount(
   return state.accountKey === accountKey ? state : createContactDirectoryState(accountKey)
 }
 
+function maxContactPresenceObservedAt(state: ContactDirectoryState | undefined): number {
+  if (state === undefined) return 0
+  let latest = 0
+  for (const item of state.sections.contacts.items) {
+    if (item.kind === 'contact' && item.presenceObservedAtMillis !== undefined && item.presenceObservedAtMillis > latest) {
+      latest = item.presenceObservedAtMillis
+    }
+  }
+  return latest
+}
+
+function earliestActiveContactPresenceObservedAt(state: ContactDirectoryState, nowMillis: number): number | undefined {
+  let earliest: number | undefined
+  for (const item of state.sections.contacts.items) {
+    if (
+      item.kind === 'contact'
+      && item.presenceObservedAtMillis !== undefined
+      && isArkmePresenceDotVisible(item.counterpartPresence)
+      && isArkmePresenceEntryFresh(item.presenceObservedAtMillis, nowMillis)
+    ) {
+      if (earliest === undefined || item.presenceObservedAtMillis < earliest) {
+        earliest = item.presenceObservedAtMillis
+      }
+    }
+  }
+  return earliest
+}
+
 export function ContactDirectorySurface({
   active = true,
   accountKey,
@@ -216,6 +250,7 @@ export function ContactDirectorySurface({
     },
   )
   const [search, setSearch] = useState({ accountKey, value: '', expanded: {} as Partial<Record<ArkmeDirectorySectionKind, boolean>> })
+  const [presenceExpiryTick, setPresenceExpiryTick] = useState(0)
   const searchValue = search.accountKey === accountKey ? search.value : ''
   const query = normalizeDirectorySearch(searchValue)
   const directoryRef = useRef<HTMLElement>(null)
@@ -225,6 +260,9 @@ export function ContactDirectorySurface({
   const controllersRef = useRef<Partial<Record<ArkmeDirectorySectionKind, AbortController>>>({})
   const generationsRef = useRef<Partial<Record<ArkmeDirectorySectionKind, number>>>({})
   const contactsAddedRevisionRef = useRef(contactsAddedRevision)
+  const contactsLoadedAtRef = useRef(
+    initialState?.accountKey === accountKey ? maxContactPresenceObservedAt(initialState) : 0,
+  )
   const wasActiveRef = useRef(active)
   const preserveContactsSelectionRef = useRef(false)
   const contactProfilesRef = useRef(contactProfiles)
@@ -257,6 +295,7 @@ export function ContactDirectorySurface({
     generationsRef.current = {}
     pageCursorsRef.current = {}
     staleRestartsRef.current = {}
+    contactsLoadedAtRef.current = 0
     preserveContactsSelectionRef.current = false
     setSearch({ accountKey, value: '', expanded: {} })
     const hadSelection = stateRef.current.selection.kind !== 'none'
@@ -272,6 +311,7 @@ export function ContactDirectorySurface({
     section: ArkmeDirectorySectionKind,
     mode: ContactDirectoryLoadMode,
     force = false,
+    silent = false,
   ) => {
     const snapshot = stateRef.current.sections[section]
     const profilesAtStart = contactProfilesRef.current
@@ -286,7 +326,7 @@ export function ContactDirectorySurface({
     if (mode === 'append' && snapshot.nextCursor !== undefined) cursors.add(snapshot.nextCursor)
     const generation = Math.max(snapshot.generation, generationsRef.current[section] ?? 0) + 1
     generationsRef.current[section] = generation
-    commit({ type: 'load-start', section, accountKey, generation, mode })
+    commit({ type: 'load-start', section, accountKey, generation, mode, ...(silent ? { silent: true } : {}) })
     const options: ContactDirectoryLoadOptions = {
       limit: mode === 'count' ? 0 : 50,
       ...(mode === 'count' ? { countOnly: true } : {}),
@@ -318,6 +358,10 @@ export function ContactDirectorySurface({
         }))
         : undefined
       const next = commit(action, acknowledgedProfiles)
+      if (section === 'contacts' && mode === 'replace' && page.section === 'contacts' && page.cursorStale !== true) {
+        const observed = maxContactPresenceObservedAt(next)
+        contactsLoadedAtRef.current = observed > 0 ? observed : Date.now()
+      }
       if (section === 'contacts' && mode !== 'count' && page.cursorStale !== true && !page.hasMore) preserveContactsSelectionRef.current = false
       if (before.selection.kind !== 'none' && next.selection.kind === 'none') {
         onSelectionChangeRef.current({ kind: 'none' })
@@ -326,7 +370,7 @@ export function ContactDirectorySurface({
       }
     }).catch(error => {
       if (controller.signal.aborted) return
-      if (mode === 'count') return
+      if (mode === 'count' || silent) return
       commit({ type: 'load-error', section, accountKey, generation, message: errorMessage(error, section) })
     })
   }, [active, accountKey, commit])
@@ -359,20 +403,58 @@ export function ContactDirectorySurface({
     if (!active) return
     // Transport retries belong to Host. A new foreground/network event is a new
     // read intent, not an unbounded UI retry loop after Host exhausted its budget.
-    const recover = () => {
+    const refreshContactsIfStale = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      for (const section of CONTACT_DIRECTORY_SECTION_ORDER) {
-        const current = stateRef.current.sections[section]
-        if (current.status === 'error' || (current.status === 'ready' && current.warning !== undefined)) load(section, 'replace', true)
+      const contacts = stateRef.current.sections.contacts
+      if (
+        contacts.expanded
+        && contacts.status === 'ready'
+        && contacts.warning === undefined
+        && (contactsLoadedAtRef.current === 0 || Date.now() - contactsLoadedAtRef.current >= ARKME_PRESENCE_REFRESH_INTERVAL_MS)
+      ) {
+        load('contacts', 'replace', true, true)
       }
     }
-    if (typeof window !== 'undefined') window.addEventListener('online', recover)
+    const recover = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      let reloadedContacts = false
+      for (const section of CONTACT_DIRECTORY_SECTION_ORDER) {
+        const current = stateRef.current.sections[section]
+        if (current.status === 'error' || (current.status === 'ready' && current.warning !== undefined)) {
+          load(section, 'replace', true)
+          if (section === 'contacts') reloadedContacts = true
+        }
+      }
+      if (!reloadedContacts) refreshContactsIfStale()
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', recover)
+      window.addEventListener('focus', recover)
+    }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', recover)
+    const periodicTimer = setInterval(() => {
+      if (query !== '') return
+      refreshContactsIfStale()
+    }, ARKME_PRESENCE_REFRESH_INTERVAL_MS)
     return () => {
-      if (typeof window !== 'undefined') window.removeEventListener('online', recover)
+      clearInterval(periodicTimer)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', recover)
+        window.removeEventListener('focus', recover)
+      }
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', recover)
     }
-  }, [active, load])
+  }, [active, load, query])
+
+  useEffect(() => {
+    if (!active || !state.sections.contacts.expanded) return
+    const nowMillis = Date.now()
+    const earliest = earliestActiveContactPresenceObservedAt(state, nowMillis)
+    if (earliest === undefined) return
+    const delayMs = Math.max(200, earliest + ARKME_PRESENCE_TTL_MS - nowMillis + 250)
+    const timer = setTimeout(() => { setPresenceExpiryTick(value => value + 1) }, delayMs)
+    return () => { clearTimeout(timer) }
+  }, [active, state, presenceExpiryTick])
 
   useEffect(() => {
     const resumingDirectory = active && !wasActiveRef.current

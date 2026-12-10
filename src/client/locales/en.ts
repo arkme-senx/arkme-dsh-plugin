@@ -2946,4 +2946,8 @@ PC 手动上传|PC Manual Upload
 <1秒|<1s
 {v0}小时|{v0}h
 {v0}小时{v1}分|{v0}h {v1}m
+在线|Online
+今日活跃|Alerts on
+可收通知|Alerts on
+今日活跃 · 可收通知|Active today · Alerts on
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

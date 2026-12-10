@@ -6,6 +6,12 @@ import type { ArkmeChatPinProjection, ArkmeSourceItem, ArkmeSourceList } from '.
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { reconcileArkmeProviderInstance } from './provider-instance-runtime.js'
 import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
+import {
+  isArkmePresenceDotVisible,
+  isArkmePresenceEntryFresh,
+  mergeArkmeSourcePresence,
+  sameArkmeCounterpartPresence,
+} from '../presence.js'
 import { arkmeBadgeUnreadCount, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { ArkmeClientError, callArkme } from './api.js'
 import { arkmeChatSourceIdentityKey, arkmeSourceIdentityKey } from './source-identity.js'
@@ -166,7 +172,8 @@ function retainRealtimeSourceMetadata(
 ): ArkmeSourceItem {
   if (existing === undefined) return source
   const avatarRef = source.avatarRef?.trim()
-  return {
+  const mergedPresence = mergeArkmeSourcePresence(existing, source)
+  const next: ArkmeSourceItem = {
     ...source,
     ...(source.kind === 'group_chat' && source.accessKind !== 'team_delegation' && source.viewerIsGroupOwner === undefined
       && existing.viewerIsGroupOwner !== undefined ? { viewerIsGroupOwner: existing.viewerIsGroupOwner } : {}),
@@ -189,6 +196,15 @@ function retainRealtimeSourceMetadata(
       ? { groupAvatar: existing.groupAvatar }
       : {}),
   }
+  if (mergedPresence.counterpartPresence === undefined) {
+    delete next.counterpartPresence
+    delete next.presenceObservedAtMillis
+  } else {
+    next.counterpartPresence = mergedPresence.counterpartPresence
+    if (mergedPresence.presenceObservedAtMillis === undefined) delete next.presenceObservedAtMillis
+    else next.presenceObservedAtMillis = mergedPresence.presenceObservedAtMillis
+  }
+  return next
 }
 
 function mergeSourceProjection(
@@ -364,7 +380,10 @@ function directorySourceIdentity(source: ArkmeSourceItem): string {
   return normalizedSourceKey(source.sourceKey) ?? source.sourceRef
 }
 
-type DirectorySourceScalarField = Exclude<keyof ArkmeSourceItem, 'avatarRefs' | 'groupAvatar' | 'privateInteraction'>
+type DirectorySourceScalarField = Exclude<
+  keyof ArkmeSourceItem,
+  'avatarRefs' | 'groupAvatar' | 'privateInteraction' | 'counterpartPresence' | 'presenceObservedAtMillis'
+>
 
 const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> = {
   canonicalChatSourceKey:true,
@@ -442,6 +461,7 @@ function sameDirectorySourcePresentation(left: ArkmeSourceItem, right: ArkmeSour
   }
   return sameOrderedAvatarRefs(left.avatarRefs, right.avatarRefs)
     && sameGroupAvatarPresentation(left.groupAvatar, right.groupAvatar)
+    && sameArkmeCounterpartPresence(left.counterpartPresence, right.counterpartPresence)
 }
 
 function reconcileDirectorySources(
@@ -451,11 +471,26 @@ function reconcileDirectorySources(
   const currentByIdentity = new Map(current.map(source => [directorySourceIdentity(source), source]))
   const reconciled = incoming.map(source => {
     const previous = currentByIdentity.get(directorySourceIdentity(source))
-    const projected = retainNewerArkmeChatPolicy(previous, source)
-    return previous !== undefined
-      && sameDirectorySourcePresentation(previous, projected)
-      ? previous
-      : projected
+    const withPresence = previous === undefined ? source : (() => {
+      const mergedPresence = mergeArkmeSourcePresence(previous, source)
+      if (mergedPresence.counterpartPresence === undefined) return source
+      return {
+        ...source,
+        counterpartPresence: mergedPresence.counterpartPresence,
+        ...(mergedPresence.presenceObservedAtMillis === undefined ? {} : { presenceObservedAtMillis: mergedPresence.presenceObservedAtMillis }),
+      }
+    })()
+    const projected = retainNewerArkmeChatPolicy(previous, withPresence)
+    if (previous !== undefined && sameDirectorySourcePresentation(previous, projected)) {
+      if (
+        projected.presenceObservedAtMillis !== undefined
+        && projected.presenceObservedAtMillis > (previous.presenceObservedAtMillis ?? 0)
+      ) {
+        return { ...previous, presenceObservedAtMillis: projected.presenceObservedAtMillis }
+      }
+      return previous
+    }
+    return projected
   })
   return reconciled.length === current.length && reconciled.every((source, index) => source === current[index])
     ? current
@@ -845,6 +880,24 @@ export class ArkmeChatDirectoryStore {
         await new Promise<void>(resolve => { setTimeout(resolve, delay) })
       }
     }
+  }
+
+  /** Prune transient counterpartPresence entries whose authoritative observation has exceeded TTL. */
+  pruneExpiredPresence(): void {
+    const nowMillis = this.now()
+    let changed = false
+    const next = this.snapshot.sources.map(source => {
+      if (
+        source.presenceObservedAtMillis === undefined
+        || !isArkmePresenceDotVisible(source.counterpartPresence)
+        || isArkmePresenceEntryFresh(source.presenceObservedAtMillis, nowMillis)
+      ) {
+        return source
+      }
+      changed = true
+      return { ...source, counterpartPresence: null }
+    })
+    if (changed) this.commit(next)
   }
 
   /** Retain visible rows while preventing older reads from satisfying a new owner invalidation. */

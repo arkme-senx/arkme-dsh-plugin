@@ -1,8 +1,10 @@
 import {ArkmeTeamAvatar} from '../../ArkmeTeamAvatar.js'
 import { tr } from '../../locale.js'
+import { arkmePresenceContactLabel, effectiveArkmeCounterpartPresence } from '../../../presence.js'
 import type { ArkmeBotSummary, ArkmeDirectoryItem } from '../../../types.js'
 import { groupContactDirectoryItems } from '../../../contact-directory-presentation.js'
 import { ArkmeDefaultAvatarFrame, ArkmeSourceAvatar, ArkmeUserAvatar } from '../../ArkmeAvatar.js'
+import { ArkmePresenceDot } from '../../ArkmePresenceDot.js'
 import type { ArkmeDirectorySelection } from './contact-directory-state.js'
 import { UnmarkedSpeakerTokenAvatar } from './UnmarkedSpeakerVisuals.js'
 import { ManualSpeakerAvatar } from './ManualSpeakerAvatar.js'
@@ -54,6 +56,10 @@ function rowContent(item: ArkmeDirectoryItem) {
   const subtitle = itemSubtitle(item)
   const title = itemTitle(item)
   const avatarRef = 'avatarRef' in item ? item.avatarRef : undefined
+  const visiblePresence = item.kind === 'contact'
+    ? effectiveArkmeCounterpartPresence(item.counterpartPresence, item.presenceObservedAtMillis)
+    : undefined
+  const presenceLabel = arkmePresenceContactLabel(visiblePresence, tr)
   return <>
     {item.kind === 'group'
       ? <span className="arkme-contact-directory-avatar" role="img" aria-label={tr("{v0}的群聊头像", { v0: item.displayName })}>
@@ -79,18 +85,25 @@ function rowContent(item: ArkmeDirectoryItem) {
           ? <span className="arkme-contact-directory-avatar is-team" role="img" aria-label={tr("{v0}的团队头像", { v0: item.displayName })}>
               <ArkmeTeamAvatar avatar={item.avatar} name={item.displayName} size={38}/>
             </span>
-          : <span className="arkme-contact-directory-avatar">
-              <ArkmeUserAvatar
-                {...(avatarRef === undefined ? {} : { avatarRef })}
-                {...(!('avatarFallback' in item) || item.avatarFallback === undefined ? {} : { fallback: item.avatarFallback })}
-                size={38}
-                label={tr("{v0}的头像", { v0: item.displayName })}
-              />
+          : <span className="arkme-contact-directory-avatar-wrap">
+              <span className="arkme-contact-directory-avatar">
+                <ArkmeUserAvatar
+                  {...(avatarRef === undefined ? {} : { avatarRef })}
+                  {...(!('avatarFallback' in item) || item.avatarFallback === undefined ? {} : { fallback: item.avatarFallback })}
+                  size={38}
+                  label={tr("{v0}的头像", { v0: item.displayName })}
+                />
+              </span>
+              <ArkmePresenceDot presence={visiblePresence} ringColor="var(--dsw-alias-bg-base, #fff)" />
             </span>}
     <span className="arkme-contact-directory-row-copy">
       <strong>{title}</strong>
       {subtitle !== '' && <small>{subtitle}</small>}
     </span>
+    {presenceLabel !== undefined && <span
+      className={`arkme-contact-directory-presence${presenceLabel.tone === 'online' ? ' is-online' : ''}`}
+      data-arkme-contact-presence-label={visiblePresence?.tier}
+    >{presenceLabel.text}</span>}
   </>
 }
 

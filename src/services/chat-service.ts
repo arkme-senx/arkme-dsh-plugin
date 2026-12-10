@@ -44,6 +44,12 @@ import { patchChatPolicy, readChatPolicy } from './chat-policy.js'
 import { readTopicMetadata } from './topic-metadata.js'
 import { readTopicRecordPage } from './topic-record-page.js'
 import { invalidatesMemberSnapshot } from '../member-directory.js'
+import {
+  ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS,
+  ARKME_PRESENCE_BATCH_CHUNK_SIZE,
+  isArkmePresenceDisplayModeActive,
+  parseArkmeCounterpartPresence,
+} from '../presence.js'
 import { arkmeBotDirectoryKey } from '../bot-directory-key.js'
 import { arkmeRecordTextFormat, arkmeMarkdownHashTagRanges, arkmeMarkdownPlainText, arkmeMarkdownTextRanges } from '../markdown.js'
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -77,6 +83,7 @@ import type {
   ArkmeFavoriteStickerManageAction,
   ArkmeGroupAiPolishNotice,
   ArkmeGroupAiPolishSnapshot,
+  ArkmeGroupMemberPresenceBatch,
   ArkmeGroupJoinRestrictionMutationResult,
   ArkmeGroupJoinRestrictionPage,
   ArkmeGroupSelfNickname,
@@ -2025,6 +2032,117 @@ export class ChatService {
     }
     if (!options.signal?.aborted && cacheEpoch === (this.runtime.memberCacheEpoch?.() ?? 0)) await this.runtime.stateStore.mergeConversationMembers?.(session.userId, await this.memberCacheScope(source), result).catch(() => undefined)
     return result
+  }
+
+  /**
+   * Ephemeral group-member online/reachability lookup via POST /api/v1/chats/presence/batch-get.
+   * Accepts opaque memberRefs only, enforces session+group binding, chunks at <=100 sequentially,
+   * short-circuits on display_mode=off, and never writes to SQLite member caches.
+   */
+  async sourceMembersPresence(
+    sourceRef: string,
+    memberRefs: readonly string[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ArkmeGroupMemberPresenceBatch> {
+    options.signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    const source = await this.requireReadReceiptChatSource(sourceRef, session.userId)
+    if (!Array.isArray(memberRefs) || memberRefs.length < 1 || memberRefs.length > ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS) {
+      throw new ArkmePluginError(
+        'member-presence-invalid',
+        `每次需要 1 至 ${String(ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS)} 个成员引用`,
+        false,
+        400,
+      )
+    }
+    if (source.kind !== 'group_chat' || source.groupDelegation) {
+      return { displayMode: 'full', items: {}, failedMemberRefs: [] }
+    }
+    const uniqueRefs: string[] = []
+    const seenRefs = new Set<string>()
+    for (const ref of memberRefs) {
+      if (typeof ref !== 'string' || ref.trim() === '') {
+        throw new ArkmePluginError('member-presence-invalid', '成员引用必须为非空字符串', false, 400)
+      }
+      if (!seenRefs.has(ref)) {
+        seenRefs.add(ref)
+        uniqueRefs.push(ref)
+      }
+    }
+    const signingKey = await this.runtime.stateStore.uniqueCode()
+    const refsByUserId = new Map<number, string[]>()
+    const orderedUserIds: number[] = []
+    for (const ref of uniqueRefs) {
+      options.signal?.throwIfAborted()
+      const opened = await this.openChatMemberRef(ref, session.userId, source.ownerRef, signingKey)
+      const targetUserId = opened.targetUserId
+      if (typeof targetUserId !== 'number' || !Number.isSafeInteger(targetUserId) || targetUserId <= 0) continue
+      if (targetUserId === session.userId) continue
+      const existing = refsByUserId.get(targetUserId)
+      if (existing === undefined) {
+        refsByUserId.set(targetUserId, [ref])
+        orderedUserIds.push(targetUserId)
+      } else {
+        existing.push(ref)
+      }
+    }
+    if (orderedUserIds.length === 0) {
+      return { displayMode: 'full', items: {}, failedMemberRefs: [] }
+    }
+    const items: ArkmeGroupMemberPresenceBatch['items'] = {}
+    const failedMemberRefs: string[] = []
+    let resolvedDisplayMode = 'full'
+    let succeededChunks = 0
+    let firstError: unknown
+    for (let offset = 0; offset < orderedUserIds.length; offset += ARKME_PRESENCE_BATCH_CHUNK_SIZE) {
+      options.signal?.throwIfAborted()
+      const chunkUserIds = orderedUserIds.slice(offset, offset + ARKME_PRESENCE_BATCH_CHUNK_SIZE)
+      const chunkMemberRefs = chunkUserIds.flatMap(uid => refsByUserId.get(uid) ?? [])
+      try {
+        const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+          '/api/v1/chats/presence/batch-get',
+          { user_ids: chunkUserIds, chat_session_uid: source.ownerRef },
+          session,
+          options.signal,
+          {
+            lane: 'background-read',
+            key: `members:presence:${source.ownerRef}:${String(offset)}`,
+            failureCooldownMs: 2_000,
+            bypassCache: true,
+            bypassInFlight: true,
+          },
+        )
+        options.signal?.throwIfAborted()
+        succeededChunks += 1
+        const displayMode = stringValue(data.display_mode).trim() || 'full'
+        resolvedDisplayMode = displayMode
+        if (!isArkmePresenceDisplayModeActive(displayMode)) {
+          return { displayMode, items: {}, failedMemberRefs: [] }
+        }
+        for (const rawItem of listValue(data.items)) {
+          const entry = objectValue(rawItem)
+          const uid = recordOwnerId(entry.user_id)
+          if (typeof uid !== 'number') continue
+          const parsed = parseArkmeCounterpartPresence(entry)
+          if (parsed === undefined) continue
+          for (const ref of refsByUserId.get(uid) ?? []) {
+            items[ref] = parsed
+          }
+        }
+      } catch (error) {
+        if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error
+        if (
+          invalidatesMemberSnapshot(error)
+          || (error instanceof ArkmePluginError && (error.upstreamStatus === 401 || error.upstreamStatus === 403 || error.code === 'auth-required'))
+        ) {
+          throw error
+        }
+        if (firstError === undefined) firstError = error
+        failedMemberRefs.push(...chunkMemberRefs)
+      }
+    }
+    if (succeededChunks === 0 && firstError !== undefined) throw firstError
+    return { displayMode: resolvedDisplayMode, items, failedMemberRefs }
   }
 
   private async memberRead(session: ArkmeSessionCredentials, source: ArkmeSourceRefPayload, path: string, body: Record<string, unknown>, signal?: AbortSignal, cacheMs?: number): Promise<Record<string, unknown>> {
@@ -8153,6 +8271,7 @@ nextPublic = next
     memberRef: string,
     expectedViewerUserId: number,
     expectedChatSessionUid: string,
+    signingKey?: string,
   ): Promise<ArkmeChatMemberRefPayload> {
     const parts = memberRef.trim().split('.')
     if (parts.length !== 3 || parts[0] !== CHAT_MEMBER_REF_PREFIX) {
@@ -8160,7 +8279,7 @@ nextPublic = next
     }
     const encoded = parts[1] ?? ''
     const supplied = Buffer.from(parts[2] ?? '', 'base64url')
-    const expected = createHmac('sha256', await this.runtime.stateStore.uniqueCode()).update(encoded).digest()
+    const expected = createHmac('sha256', signingKey ?? await this.runtime.stateStore.uniqueCode()).update(encoded).digest()
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       throw new ArkmePluginError('chat-member-ref-invalid', '聊天成员引用无效', false)
     }

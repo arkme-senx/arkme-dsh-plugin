@@ -189,7 +189,7 @@ export type ArkmeDirectoryItem =
   | { kind: 'unmarked-speaker'; candidateRef: string; /** Stable read-only identity, not a mutation credential. */ identityKey?: string; speakerToken?: string; displayName: string; subtitle: string; appearanceDays?: number; latestAtMillis?: number }
   | { kind: 'manual-speaker'; speakerKey: string; speakerRef: string; displayName: string }
   | { kind: 'team'; teamRef: string; displayName: string; publicId: string; role: ArkmeTeamRole; avatar?: ArkmeTeamAvatar }
-  | { kind: 'contact'; contactRef: string; displayName: string; nickname: string; remark: string; accountName?: string; avatarRef?: string; avatarFallback?: ArkmeGroupAvatarFallback; letter: string }
+  | { kind: 'contact'; contactRef: string; displayName: string; nickname: string; remark: string; accountName?: string; avatarRef?: string; avatarFallback?: ArkmeGroupAvatarFallback; letter: string; counterpartPresence?: ArkmeCounterpartPresence | null; presenceObservedAtMillis?: number }
 
 export interface ArkmeDirectoryPage {
   section: ArkmeDirectorySectionKind
@@ -2005,6 +2005,20 @@ export interface ArkmeGroupAvatarPresentation {
   slots: ArkmeGroupAvatarSlot[]
 }
 
+export type ArkmePresenceTier = 'online' | 'push_reachable' | 'uncertain'
+export type ArkmePresenceActivityBucket = 'now' | 'today' | 'recent_3d' | 'recent_15d' | 'none'
+
+export interface ArkmeCounterpartPresence {
+  tier: ArkmePresenceTier
+  activityBucket: ArkmePresenceActivityBucket
+}
+
+export interface ArkmeGroupMemberPresenceBatch {
+  displayMode: string
+  items: Record<string, ArkmeCounterpartPresence>
+  failedMemberRefs: string[]
+}
+
 export interface ArkmeSourceItem {
   accessKind?:'personal_membership'|'team_delegation'
   teamWorkspace?:{ref:string;jotmoId:string}
@@ -2027,6 +2041,10 @@ export interface ArkmeSourceItem {
   peerUserId?: number
   /** Private-chat counterpart membership from Chat; never the viewer's membership. */
   peerMemberType?: 'free' | 'vip' | 'svip' | 'unknown'
+  /** Ephemeral counterpart online/reachability status from authoritative Chat reads. Never persisted to SQLite. */
+  counterpartPresence?: ArkmeCounterpartPresence | null
+  /** Wall-clock timestamp when counterpartPresence was authoritatively observed from backend. */
+  presenceObservedAtMillis?: number
   /** Opaque reference to this topic's parent when both topic labels are available in the same response. */
   parentSourceRef?: string
   /** Opaque topic identity for reconciling hierarchy across paginated directory responses. */
@@ -5498,6 +5516,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'topic.candidates'
   | 'source.record-delete'
   | 'source.record-topic.assign'
+  | 'source.members.presence'
   | 'provider.instance'
   | 'link.metadata'
   | 'share.preview'
