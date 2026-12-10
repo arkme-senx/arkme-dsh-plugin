@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { refreshUnifiedTimelineWindow } from '../src/client/unified-timeline-window.js'
+import { localOnlyOlderRecoveryCursor, recoverLocalOnlyOlderWindow, refreshUnifiedTimelineWindow } from '../src/client/unified-timeline-window.js'
 import { reconcileUnifiedTimeline } from '../src/unified-timeline-reconcile.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
 import type { ArkmeTimelinePage } from '../src/types.js'
@@ -119,4 +119,145 @@ it('reopens a local-only window around the actual reading anchor and rejects mov
   read.mockImplementationOnce(async()=>{anchor='message:70';return page(window(messages.slice(0,20)))})
   await expect(readConversationTimelineWindow({unified:previous,items:[],mode:'latest'},read,signal(),()=>false,()=>anchor)).rejects.toThrow('已保留当前窗口')
   expect(previous.events).toHaveLength(80)
+})
+
+describe('local-only window recovery for non-message anchors and cacheOnly older fallback', () => {
+  const messageEvent = (id: string, ownerId: number | null = 2): ArkmeUnifiedTimelineEvent => ({
+    eventId: `m-${id}`,
+    kind: 'message',
+    source: 'messages',
+    contentStatus: 'available',
+    orderTie: id,
+    occurredAtMillis: Number(id) || 1,
+    item: {
+      itemUid: id,
+      ...(ownerId !== null ? { recordOwnerUserId: ownerId } : {}),
+      timelineItemKey: `key:${id}`,
+    } as never,
+  })
+  const joinEvent = (id: string, systemRef?: string): ArkmeUnifiedTimelineEvent => ({
+    eventId: id,
+    kind: 'member-join',
+    source: 'group_metadata',
+    contentStatus: 'available',
+    orderTie: id,
+    occurredAtMillis: 10,
+    ...(systemRef ? { systemRef } : {}),
+    item: { eventId: id, action: 'join', occurredAtMillis: 10, invitees: [] },
+  })
+
+  it('falls back to the nearest locatable message when the reading anchor is a non-message event', async () => {
+    const events: ArkmeUnifiedTimelineEvent[] = [
+      messageEvent('1'),
+      joinEvent('join-10'),
+      messageEvent('2'),
+      messageEvent('3'),
+    ]
+    const previous = { ...window(events), windowTokens: [] }
+    const returned = page(window(events))
+    const read = vi.fn().mockResolvedValue(returned)
+
+    const result = await refreshUnifiedTimelineWindow(previous, read, signal(), false, () => 'join-10')
+    expect(read).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } })
+    expect(result).toBe(returned)
+  })
+
+  it('falls back to the midpoint message when the reading anchor is absent from events and accepts unchanged anchor when fallback message is present', async () => {
+    const events: ArkmeUnifiedTimelineEvent[] = [
+      messageEvent('1'),
+      messageEvent('2'),
+      messageEvent('3'),
+    ]
+    const previous = { ...window(events), windowTokens: [] }
+    const returned = page(window(events))
+    const read = vi.fn().mockResolvedValue(returned)
+
+    const result = await refreshUnifiedTimelineWindow(previous, read, signal(), false, () => 'community-welcome:999')
+    expect(read).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } })
+    expect(result).toBe(returned)
+  })
+
+  it('skips unlocatable messages without recordOwnerUserId when selecting a fallback anchor', async () => {
+    const events: ArkmeUnifiedTimelineEvent[] = [
+      messageEvent('1'),
+      messageEvent('pending', null),
+      messageEvent('2'),
+    ]
+    const previous = { ...window(events), windowTokens: [] }
+    const returned = page(window([events[0]!, events[2]!]))
+    const read = vi.fn().mockResolvedValue(returned)
+
+    const result = await refreshUnifiedTimelineWindow(previous, read, signal(), false, () => 'message:m-pending')
+    expect(read).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } })
+    expect(result).toBe(returned)
+  })
+
+  it('still rejects when the user scrolls far away to another non-message anchor outside the returned window', async () => {
+    const events: ArkmeUnifiedTimelineEvent[] = [
+      messageEvent('1'),
+      joinEvent('join-1'),
+      messageEvent('2'),
+      messageEvent('70'),
+      joinEvent('join-70'),
+      messageEvent('71'),
+    ]
+    const previous = { ...window(events), windowTokens: [] }
+    let anchor = 'join-1'
+    const read = vi.fn(async () => {
+      anchor = 'join-70'
+      return page(window(events.slice(0, 3)))
+    })
+
+    await expect(refreshUnifiedTimelineWindow(previous, read, signal(), false, () => anchor))
+      .rejects.toThrow('阅读位置已变化，已保留当前窗口')
+  })
+
+  it('uses systemRef when no locatable message exists and throws when no around anchor is available', async () => {
+    const withSystemRef = { ...window([joinEvent('join-only', 'sealed-sys')]), windowTokens: [] }
+    const read = vi.fn().mockResolvedValue(page(window([joinEvent('join-only', 'sealed-sys')])))
+    await refreshUnifiedTimelineWindow(withSystemRef, read, signal(), false, () => 'join-only')
+    expect(read).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', systemRef: 'sealed-sys' } })
+
+    const unlocatable = { ...window([joinEvent('join-no-ref')]), windowTokens: [] }
+    await expect(refreshUnifiedTimelineWindow(unlocatable, vi.fn(), signal(), false, () => 'join-no-ref'))
+      .rejects.toThrow('已保留当前阅读位置，暂时无法恢复线上窗口')
+  })
+
+  it('builds a remote around recovery cursor from the oldest locatable event for cacheOnly older miss', () => {
+    expect(localOnlyOlderRecoveryCursor(undefined)).toBeUndefined()
+    expect(localOnlyOlderRecoveryCursor({ ...window([]), windowTokens: [] })).toBeUndefined()
+    expect(localOnlyOlderRecoveryCursor({
+      ...window([joinEvent('join-0'), messageEvent('pending', null), messageEvent('10'), messageEvent('20')]),
+      windowTokens: [],
+    })).toEqual({ unified: { mode: 'around', itemUid: '10', recordOwnerUserId: 2 } })
+    expect(localOnlyOlderRecoveryCursor({
+      ...window([joinEvent('join-0', 'sys-oldest')]),
+      windowTokens: [],
+    })).toEqual({ unified: { mode: 'around', systemRef: 'sys-oldest' } })
+  })
+
+  it('recovers a remote window on cacheOnly older miss and falls back to initial if the oldest message was deleted', async () => {
+    const current = { ...window([messageEvent('10'), messageEvent('20')]), windowTokens: [] }
+    const remoteAround = page(window([messageEvent('5'), messageEvent('10'), messageEvent('20')]))
+    const readAround = vi.fn().mockResolvedValue(remoteAround)
+    const recovered = await recoverLocalOnlyOlderWindow(current, readAround, () => false)
+    expect(readAround).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: '10', recordOwnerUserId: 2 } })
+    expect(recovered).toEqual({ page: remoteAround, rebuiltAround: true })
+
+    const remoteInitial = page(window([messageEvent('20')]))
+    const missingError = Object.assign(new Error('not found'), { code: 'arkme-code-2001' })
+    const readFallback = vi.fn()
+      .mockRejectedValueOnce(missingError)
+      .mockResolvedValueOnce(remoteInitial)
+    const fallbackRecovered = await recoverLocalOnlyOlderWindow(current, readFallback, err => err === missingError)
+    expect(readFallback.mock.calls).toEqual([
+      [{ unified: { mode: 'around', itemUid: '10', recordOwnerUserId: 2 } }],
+      [undefined],
+    ])
+    expect(fallbackRecovered).toEqual({ page: remoteInitial, rebuiltAround: false })
+
+    const networkError = new Error('offline')
+    await expect(recoverLocalOnlyOlderWindow(current, vi.fn().mockRejectedValue(networkError), () => false))
+      .rejects.toThrow('offline')
+  })
 })

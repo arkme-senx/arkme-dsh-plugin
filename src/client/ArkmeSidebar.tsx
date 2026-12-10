@@ -77,7 +77,7 @@ import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import { ConversationViewportPersistence } from './conversation-viewport-persistence.js'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
 import { mergeUnifiedTimelineWindow, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
-import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS } from './unified-timeline-window.js'
+import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS, recoverLocalOnlyOlderWindow } from './unified-timeline-window.js'
 import { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 export { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 import { ArkmeSendTaskStatus } from './ArkmeSendTaskStatus.js'
@@ -4069,20 +4069,35 @@ export function ArkmeSurface({
               return reading?.stickToBottom === false ? reading.anchorId : undefined
             })
       } catch (caught) {
-        if (!(caught instanceof ArkmeClientError) || caught.body.code !== 'chat-timeline-window-invalid') throw caught
-        const reading = conversationCacheRef.current.getViewport(sourceKey)
-        if (refreshWindow?.unified && reading?.anchorId && !reading.stickToBottom) {
-          const event = refreshWindow.unified.events.find(event => `message:${event.eventId}` === reading.anchorId)
-          const anchor = conversationViewportAroundCursor(reading) ? reading
-            : event?.kind === 'message' && event.item.recordOwnerUserId !== undefined
-            ? { ...reading, messageAnchor: { itemUid: event.item.itemUid, recordOwnerUserId: event.item.recordOwnerUserId } } : undefined
-          if (!anchor) {
-            throw new Error('阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位')
+        if (caught instanceof ArkmeClientError && caught.body.code === 'chat-timeline-cache-miss'
+          && sourceIsChat && cursor?.unified?.mode === 'older' && cursor.unified.cacheOnly === true) {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            throw new Error(tr('本机没有已保存的更早消息，联网后重试'))
           }
-          page = await readConversationTimelineEntry(anchor, readPage, controller.signal)
-          rebuiltAround = true
-        } else page = await readPage()
-        rebuilt = true
+          const recovered = await recoverLocalOnlyOlderWindow(
+            conversationCacheRef.current.getTimeline(sourceKey)?.unified,
+            recoveryCursor => readTimelinePage(recoveryCursor, 'cloud'),
+            error => error instanceof ArkmeClientError && error.body.code === 'arkme-code-2001',
+          )
+          page = recovered.page
+          rebuiltAround = recovered.rebuiltAround
+          rebuilt = true
+        } else {
+          if (!(caught instanceof ArkmeClientError) || caught.body.code !== 'chat-timeline-window-invalid') throw caught
+          const reading = conversationCacheRef.current.getViewport(sourceKey)
+          if (refreshWindow?.unified && reading?.anchorId && !reading.stickToBottom) {
+            const event = refreshWindow.unified.events.find(event => `message:${event.eventId}` === reading.anchorId)
+            const anchor = conversationViewportAroundCursor(reading) ? reading
+              : event?.kind === 'message' && event.item.recordOwnerUserId !== undefined
+              ? { ...reading, messageAnchor: { itemUid: event.item.itemUid, recordOwnerUserId: event.item.recordOwnerUserId } } : undefined
+            if (!anchor) {
+              throw new Error('阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位')
+            }
+            page = await readConversationTimelineEntry(anchor, readPage, controller.signal)
+            rebuiltAround = true
+          } else page = await readPage()
+          rebuilt = true
+        }
       }
       // Mounted reaction rows load their own state without delaying the message body.
     } catch (caught) {
