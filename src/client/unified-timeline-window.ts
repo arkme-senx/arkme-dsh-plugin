@@ -2,6 +2,7 @@ import { recordOwnerId } from '../record-owner-id.js'
 import type { ArkmeTimelineCursor, ArkmeTimelinePage } from '../types.js'
 import { mergeUnifiedTimelineWindow, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
 import { ArkmeClientError } from './api.js'
+import type { ArkmeConversationViewportSnapshot } from './conversation-memory-cache.js'
 
 export const MAX_ACTIVE_TIMELINE_EVENTS = 2000
 export const MAX_ACTIVE_TIMELINE_TOKENS = 500
@@ -38,11 +39,17 @@ function eventAroundQuery(event: ArkmeUnifiedTimelineEvent): NonNullable<ArkmeTi
   return undefined
 }
 
-function matchesTimelineAnchor(event: ArkmeUnifiedTimelineEvent, id: string): boolean {
+export function unifiedTimelineEventAnchorId(event: ArkmeUnifiedTimelineEvent): string {
+  if (event.kind === 'message') return `message:${event.eventId}`
+  if (event.kind === 'moment') return `moment:${event.item.momentId}`
+  if (event.kind === 'notice' && event.recall) return `message:${event.eventId}`
+  return event.eventId
+}
+
+export function matchesUnifiedTimelineAnchor(event: ArkmeUnifiedTimelineEvent, id: string): boolean {
   if (id === event.eventId || id === `message:${event.eventId}`) return true
   if (event.kind === 'message') {
-    return (event.item.timelineItemKey !== undefined && id === `message:${event.item.timelineItemKey}`)
-      || id === `message:${event.item.itemUid}`
+    return event.item.timelineItemKey !== undefined && id === `message:${event.item.timelineItemKey}`
   }
   if (event.kind === 'moment') return id === `moment:${event.item.momentId}`
   return false
@@ -92,7 +99,7 @@ function collectAroundCandidates(
   }
 
   if (anchorId !== undefined) {
-    const index = events.findIndex(event => matchesTimelineAnchor(event, anchorId))
+    const index = events.findIndex(event => matchesUnifiedTimelineAnchor(event, anchorId))
     if (index >= 0) {
       const matchedEvent = events[index]!
       const direct = eventAroundQuery(matchedEvent)
@@ -114,8 +121,13 @@ function collectAroundCandidates(
 
   const locatable = events.filter(isLocatableMessage)
   if (locatable.length > 0) {
-    const mid = Math.floor(locatable.length / 2)
-    const order = [mid, mid + 1, mid - 1].filter(idx => idx >= 0 && idx < locatable.length)
+    // A synthetic welcome banner is rendered above the first timeline event.
+    const order = anchorId?.startsWith('community-welcome:')
+      ? [0, 1, 2].filter(idx => idx < locatable.length)
+      : (() => {
+        const mid = Math.floor(locatable.length / 2)
+        return [mid, mid + 1, mid - 1].filter(idx => idx >= 0 && idx < locatable.length)
+      })()
     for (const idx of order) {
       const msg = locatable[idx]!
       const query = eventAroundQuery(msg)
@@ -132,26 +144,59 @@ function readingPositionPreserved(
   currentAnchor: string,
   requestedAnchor: string | undefined,
   usedCandidate: AroundCandidate | undefined,
-  allowUnchangedFallback: boolean,
+  allowUnchangedWelcomeFallback: boolean,
 ): boolean {
-  if (returnedEvents.some(event => matchesTimelineAnchor(event, currentAnchor))) return true
-  if (allowUnchangedFallback && currentAnchor === requestedAnchor && usedCandidate !== undefined && !usedCandidate.exact
-    && usedCandidate.message !== undefined && returnedEvents.some(event => matchesLocatableMessage(event, usedCandidate.message!))) {
+  if (returnedEvents.some(event => matchesUnifiedTimelineAnchor(event, currentAnchor))) return true
+  if (allowUnchangedWelcomeFallback && currentAnchor === requestedAnchor && currentAnchor.startsWith('community-welcome:')
+    && usedCandidate !== undefined && !usedCandidate.exact && usedCandidate.message !== undefined
+    && returnedEvents.some(event => matchesLocatableMessage(event, usedCandidate.message!))) {
     return true
   }
-  if (currentAnchor !== requestedAnchor) {
-    const currentIndex = previousEvents.findIndex(event => matchesTimelineAnchor(event, currentAnchor))
-    if (currentIndex >= 0) {
-      const currentEvent = previousEvents[currentIndex]!
-      if (!isLocatableMessage(currentEvent)) {
-        const nearest = collectNearbyLocatableMessages(previousEvents, currentIndex, 1)[0]
-        if (nearest !== undefined && returnedEvents.some(event => matchesLocatableMessage(event, nearest))) {
-          return true
-        }
+  const currentIndex = previousEvents.findIndex(event => matchesUnifiedTimelineAnchor(event, currentAnchor))
+  if (currentIndex >= 0) {
+    const currentEvent = previousEvents[currentIndex]!
+    if (!isLocatableMessage(currentEvent)) {
+      const nearest = collectNearbyLocatableMessages(previousEvents, currentIndex, 1)[0]
+      if (nearest !== undefined && returnedEvents.some(event => matchesLocatableMessage(event, nearest))) {
+        return true
       }
     }
   }
   return false
+}
+
+/**
+ * When a replaced window drops the previously anchored non-message/local row,
+ * re-anchor viewport restoration onto a currently visible DOM row that exists
+ * in the incoming events so pixel offset restoration remains exact.
+ */
+export function resolveViewportRestoreAnchor(
+  root: Pick<HTMLDivElement, 'getBoundingClientRect' | 'querySelectorAll'> | null,
+  viewport: ArkmeConversationViewportSnapshot | undefined,
+  nextEvents: readonly ArkmeUnifiedTimelineEvent[],
+): ArkmeConversationViewportSnapshot | undefined {
+  if (!viewport || viewport.stickToBottom || !viewport.anchorId || viewport.anchorId.startsWith('community-welcome:')) {
+    return viewport
+  }
+  if (nextEvents.some(event => matchesUnifiedTimelineAnchor(event, viewport.anchorId!))) {
+    return viewport
+  }
+  if (root === null) return viewport
+  const rootRect = root.getBoundingClientRect()
+  for (const row of root.querySelectorAll<HTMLElement>('[data-arkme-conversation-row]')) {
+    const rowId = row.dataset.arkmeConversationRow
+    if (!rowId) continue
+    const rowRect = row.getBoundingClientRect()
+    if (rowRect.bottom <= rootRect.top || rowRect.top >= rootRect.bottom) continue
+    if (nextEvents.some(event => matchesUnifiedTimelineAnchor(event, rowId))) {
+      return {
+        ...viewport,
+        anchorId: rowId,
+        anchorOffset: rowRect.top - rootRect.top,
+      }
+    }
+  }
+  return viewport
 }
 
 /** Build ordered remote around cursors from the oldest locatable events when a local-only older page misses cache. */
@@ -211,14 +256,14 @@ export async function recoverLocalOnlyOlderWindow(
   if (!page) {
     throw new Error('已保留当前阅读位置，暂时无法加载更早消息，请重试')
   }
-  const currentAnchor = readingAnchor?.()
-  if (currentAnchor) {
+  if (readingAnchor && currentWindow?.events.length) {
+    const currentAnchor = readingAnchor()
     const returnedEvents = page.unified?.events ?? []
-    const preserved = readingPositionPreserved(
-      currentWindow?.events ?? [],
+    const preserved = currentAnchor !== undefined && readingPositionPreserved(
+      currentWindow.events,
       returnedEvents,
       currentAnchor,
-      undefined,
+      currentAnchor,
       undefined,
       false,
     )
