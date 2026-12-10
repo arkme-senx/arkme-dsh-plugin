@@ -35,14 +35,14 @@ function page(
 }
 
 describe('contact directory state', () => {
-  it('starts with the fixed section order, only contacts expanded, and all sections loadable', () => {
+  it('starts with the fixed section order, teams and contacts expanded, and all sections loadable', () => {
     const state = createContactDirectoryState('account-a')
 
     expect(CONTACT_DIRECTORY_SECTION_ORDER).toEqual([
       'groups', 'bots', 'teams', 'manual-speakers', 'contacts',
     ])
     expect(CONTACT_DIRECTORY_SECTION_ORDER.map(section => state.sections[section].expanded))
-      .toEqual([false, false, false, false, true])
+      .toEqual([false, false, true, false, true])
     expect(CONTACT_DIRECTORY_SECTION_ORDER.map(section => state.sections[section].status))
       .toEqual(['idle', 'idle', 'idle', 'idle', 'idle'])
     expect(CONTACT_DIRECTORY_SECTION_ORDER.filter(section => sectionNeedsInitialLoad(state.sections[section])))
@@ -241,7 +241,7 @@ describe('contact directory state', () => {
     }))).toEqual([
       { section: 'groups', accountKey: 'account-b', status: 'idle', items: [], generation: 0, expanded: false },
       { section: 'bots', accountKey: 'account-b', status: 'idle', items: [], generation: 0, expanded: false },
-      { section: 'teams', accountKey: 'account-b', status: 'idle', items: [], generation: 0, expanded: false },
+      { section: 'teams', accountKey: 'account-b', status: 'idle', items: [], generation: 0, expanded: true },
       { section: 'manual-speakers', accountKey: 'account-b', status: 'idle', items: [], generation: 0, expanded: false },
       { section: 'contacts', accountKey: 'account-b', status: 'idle', items: [], generation: 0, expanded: true },
     ])

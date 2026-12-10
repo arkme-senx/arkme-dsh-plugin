@@ -9,6 +9,7 @@ import {
   DirectoryItemRow,
   directoryStateForAccount,
 } from '../src/client/redesign/contacts/ContactDirectorySurface.js'
+import { invalidateTeamMessages } from '../src/client/team-messaging-events.js'
 import { CollapsibleDirectorySection } from '../src/client/redesign/contacts/CollapsibleDirectorySection.js'
 import {
   CONTACT_DIRECTORY_SECTION_ORDER,
@@ -605,4 +606,302 @@ it('pauses automatic contact pagination while hidden and resumes without replaci
   expect(JSON.stringify(view.toJSON())).toContain('Alice')
   expect(JSON.stringify(view.toJSON())).toContain('张三')
   await act(async () => { view.unmount() })
+})
+
+describe('flattened team directory experience', () => {
+  it('shows teams expanded by default with direct 1-click create and join buttons when 0 teams exist', async () => {
+    const loadPage = vi.fn(async (section: ArkmeDirectorySectionKind): Promise<ArkmeDirectoryPage> => ({
+      section, items: [], total: 0, hasMore: false,
+    }))
+    let renderer!: ReactTestRenderer
+    await act(async () => {
+      renderer = create(<ContactDirectorySurface
+        accountKey="empty-team-account"
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    const teamsSection = renderer.root.findByProps({ 'data-directory-section': 'teams' })
+    expect(teamsSection.findByProps({ className: 'arkme-contact-directory-section-header' }).props['aria-expanded']).toBe(true)
+    expect(teamsSection.findByProps({ 'data-team-empty-actions': 'true' })).toBeDefined()
+    const createBtn = teamsSection.findByProps({ 'data-team-quick-action': 'create' })
+    const joinBtn = teamsSection.findByProps({ 'data-team-quick-action': 'join' })
+    expect(createBtn).toBeDefined()
+    expect(joinBtn).toBeDefined()
+    // 1-click opens TeamMembershipForm in create mode without going through the dropdown menu
+    await act(async () => { createBtn.props.onClick() })
+    expect(JSON.stringify(renderer.toJSON())).toContain('创建团队后，可以邀请成员共同使用团队功能。')
+    // Switching accounts closes the modal and resets state cleanly
+    await act(async () => {
+      renderer.update(<ContactDirectorySurface
+        accountKey="other-account"
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('创建团队后，可以邀请成员共同使用团队功能。')
+    await act(async () => { renderer.unmount() })
+  })
+
+  it('directly displays single-team row for 1-click detail opening alongside inline quick actions', async () => {
+    const onSelectionChange = vi.fn()
+    const teamItem: ArkmeDirectoryItem = {
+      kind: 'team', teamRef: 'team_v1_single', displayName: '唯一团队', publicId: 'only_team', role: 'owner',
+    }
+    const loadPage = vi.fn(async (section: ArkmeDirectorySectionKind): Promise<ArkmeDirectoryPage> => ({
+      section,
+      items: section === 'teams' ? [teamItem] : [],
+      total: section === 'teams' ? 1 : 0,
+      hasMore: false,
+    }))
+    let renderer!: ReactTestRenderer
+    await act(async () => {
+      renderer = create(<ContactDirectorySurface
+        accountKey="single-team-account"
+        onSelectionChange={onSelectionChange}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    const teamsSection = renderer.root.findByProps({ 'data-directory-section': 'teams' })
+    const teamRow = teamsSection.findByProps({ 'data-directory-row-ref': 'team_v1_single' })
+    await act(async () => { teamRow.props.onClick() })
+    expect(onSelectionChange).toHaveBeenCalledWith({ kind: 'team', teamRef: 'team_v1_single' })
+    // Inline create/join buttons remain immediately accessible without opening a dropdown
+    const joinBtn = teamsSection.findByProps({ 'data-team-quick-action': 'join' })
+    await act(async () => { joinBtn.props.onClick() })
+    expect(JSON.stringify(renderer.toJSON())).toContain('填写团队即我号，申请加入已有团队。')
+    // Existing 团队操作 menu button stays preserved
+    expect(teamsSection.findByProps({ 'aria-label': '团队操作' })).toBeDefined()
+    await act(async () => { renderer.unmount() })
+  })
+
+  it('caps inline team preview at 5 items with expand/collapse toggle and reveals selected overflow team', async () => {
+    const sevenTeams: ArkmeDirectoryItem[] = Array.from({ length: 7 }, (_, i) => ({
+      kind: 'team' as const,
+      teamRef: `team_v1_${i + 1}`,
+      displayName: `团队 ${i + 1}`,
+      publicId: `team_${i + 1}`,
+      role: 'member' as const,
+    }))
+    const loadPage = vi.fn(async (section: ArkmeDirectorySectionKind): Promise<ArkmeDirectoryPage> => ({
+      section,
+      items: section === 'teams' ? sevenTeams : [],
+      total: section === 'teams' ? 7 : 0,
+      hasMore: false,
+    }))
+    let renderer!: ReactTestRenderer
+    await act(async () => {
+      renderer = create(<ContactDirectorySurface
+        accountKey="many-teams-account"
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    const teamsSection = () => renderer.root.findByProps({ 'data-directory-section': 'teams' })
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(5)
+    const expandBtn = teamsSection().findByProps({ 'data-team-overflow-toggle': 'expand' })
+    expect(expandBtn.children.join('')).toBe('展开全部 7 个团队')
+    await act(async () => { expandBtn.props.onClick() })
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(7)
+    const collapseBtn = teamsSection().findByProps({ 'data-team-overflow-toggle': 'collapse' })
+    await act(async () => { collapseBtn.props.onClick() })
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(5)
+    // Selecting team #7 automatically reveals all teams
+    await act(async () => {
+      renderer.update(<ContactDirectorySurface
+        accountKey="many-teams-account"
+        selection={{ kind: 'team', teamRef: 'team_v1_7' }}
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+    })
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(7)
+    // Clicking collapse while team #7 is selected immediately collapses back to 5 without inverting state
+    await act(async () => { teamsSection().findByProps({ 'data-team-overflow-toggle': 'collapse' }).props.onClick() })
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(5)
+    expect(teamsSection().findByProps({ 'data-team-overflow-toggle': 'expand' })).toBeDefined()
+    // Selecting a different overflow team (#6) reveals it again and clears the old collapse marker
+    await act(async () => {
+      renderer.update(<ContactDirectorySurface
+        accountKey="many-teams-account"
+        selection={{ kind: 'team', teamRef: 'team_v1_6' }}
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+    })
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(7)
+    // Re-selecting team #7 after switching away keeps all teams visible instead of re-collapsing
+    await act(async () => {
+      renderer.update(<ContactDirectorySurface
+        accountKey="many-teams-account"
+        selection={{ kind: 'team', teamRef: 'team_v1_7' }}
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+    })
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(7)
+    // Switching account resets overflow expansion back to preview cap
+    await act(async () => {
+      renderer.update(<ContactDirectorySurface
+        accountKey="another-many-teams-account"
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(5)
+    await act(async () => { renderer.unmount() })
+  })
+
+  it('suppresses team load-more sentinel while truncated at 5 items and appends immediately upon expanding', async () => {
+    const firstFive: ArkmeDirectoryItem[] = Array.from({ length: 5 }, (_, i) => ({
+      kind: 'team' as const, teamRef: `team_p1_${i + 1}`, displayName: `团队 ${i + 1}`, publicId: `t_${i + 1}`, role: 'member' as const,
+    }))
+    const nextTwo: ArkmeDirectoryItem[] = Array.from({ length: 2 }, (_, i) => ({
+      kind: 'team' as const, teamRef: `team_p2_${i + 6}`, displayName: `团队 ${i + 6}`, publicId: `t_${i + 6}`, role: 'member' as const,
+    }))
+    const loadPage = vi.fn(async (section: ArkmeDirectorySectionKind, options: { cursor?: string }): Promise<ArkmeDirectoryPage> => {
+      if (section !== 'teams') return { section, items: [], total: 0, hasMore: false }
+      if (!options.cursor) return { section, items: firstFive, total: 7, hasMore: true, nextCursor: 'teams-p2' }
+      return { section, items: nextTwo, total: 7, hasMore: false }
+    })
+    let renderer!: ReactTestRenderer
+    await act(async () => {
+      renderer = create(<ContactDirectorySurface
+        accountKey="paged-teams-account"
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    const teamsSection = () => renderer.root.findByProps({ 'data-directory-section': 'teams' })
+    expect(teamsSection().findAllByProps({ 'data-directory-page-sentinel': 'teams' })).toHaveLength(0)
+    expect(loadPage.mock.calls.filter(([s]) => s === 'teams')).toHaveLength(1)
+    await act(async () => {
+      teamsSection().findByProps({ 'data-team-overflow-toggle': 'expand' }).props.onClick()
+      await Promise.resolve()
+    })
+    expect(loadPage.mock.calls.filter(([s]) => s === 'teams')).toHaveLength(2)
+    expect(loadPage.mock.calls.find(([s, o]) => s === 'teams' && o.cursor === 'teams-p2')).toBeDefined()
+    expect(teamsSection().findAllByProps({ 'data-directory-row-kind': 'team' })).toHaveLength(7)
+    await act(async () => { renderer.unmount() })
+  })
+
+  it('invalidates cache, expands collapsed teams section on team mutation, and avoids persisting search-only expansion', async () => {
+    const onTeamsChanged = vi.fn()
+    const onExpandedChange = vi.fn()
+    const loadPage = vi.fn(async (section: ArkmeDirectorySectionKind): Promise<ArkmeDirectoryPage> => ({
+      section, items: [], total: 0, hasMore: false,
+    }))
+    let renderer!: ReactTestRenderer
+    await act(async () => {
+      renderer = create(<ContactDirectorySurface
+        accountKey="mutation-account"
+        onSelectionChange={() => undefined}
+        onExpandedChange={onExpandedChange}
+        onTeamsChanged={onTeamsChanged}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    const teamsHeader = () => renderer.root.findByProps({ 'data-directory-section': 'teams' }).findByProps({ className: 'arkme-contact-directory-section-header' })
+    // Collapse teams manually first
+    await act(async () => { teamsHeader().props.onClick() })
+    expect(teamsHeader().props['aria-expanded']).toBe(false)
+    onExpandedChange.mockClear()
+
+    // Trigger TeamDirectoryActions.onChanged while not searching -> expands teams + invalidates cache + reloads
+    const teamActions = renderer.root.findByProps({ className: 'arkme-team-directory-actions' }).parent!
+    await act(async () => { teamActions.props.onChanged(); await Promise.resolve() })
+    expect(onTeamsChanged).toHaveBeenCalledTimes(1)
+    expect(onExpandedChange).toHaveBeenCalledWith('teams', true)
+    expect(teamsHeader().props['aria-expanded']).toBe(true)
+
+    // Collapse again, enter search query, trigger onChanged -> must NOT call persistent onExpandedChange
+    await act(async () => { teamsHeader().props.onClick() })
+    onExpandedChange.mockClear()
+    const searchInput = renderer.root.findByProps({ 'aria-label': '搜索联系人' })
+    await act(async () => { searchInput.props.onChange({ currentTarget: { value: 'abc' } }) })
+    await act(async () => { teamActions.props.onChanged(); await Promise.resolve() })
+    expect(onExpandedChange).not.toHaveBeenCalled()
+    await act(async () => { renderer.unmount() })
+  })
+
+  it('reloads both contacts and teams when a team mutation and contact addition overlap while inactive', async () => {
+    const loadPage = vi.fn(async (section: ArkmeDirectorySectionKind): Promise<ArkmeDirectoryPage> => ({
+      section, items: [], total: 0, hasMore: false,
+    }))
+    let renderer!: ReactTestRenderer
+    await act(async () => {
+      renderer = create(<ContactDirectorySurface
+        active
+        cacheFresh
+        accountKey="overlap-account"
+        contactsAddedRevision={0}
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    // Hide directory panel
+    await act(async () => {
+      renderer.update(<ContactDirectorySurface
+        active={false}
+        cacheFresh
+        accountKey="overlap-account"
+        contactsAddedRevision={0}
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+    })
+    loadPage.mockClear()
+    // Fire team mutation while inactive, then resume with contactsAddedRevision bumped
+    invalidateTeamMessages('overlap-account', false, { kind: 'team.directory.changed' })
+    expect(loadPage).not.toHaveBeenCalled()
+    await act(async () => {
+      renderer.update(<ContactDirectorySurface
+        active
+        cacheFresh
+        accountKey="overlap-account"
+        contactsAddedRevision={1}
+        onSelectionChange={() => undefined}
+        onOpenGroup={() => undefined}
+        onOpenBot={() => undefined}
+        loadPage={loadPage}
+      />)
+      await Promise.resolve()
+    })
+    const refreshedSections = loadPage.mock.calls.map(([section]) => section)
+    expect(refreshedSections).toContain('contacts')
+    expect(refreshedSections).toContain('teams')
+    await act(async () => { renderer.unmount() })
+  })
 })

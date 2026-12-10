@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/contacts-team-flatten.md
 import type { ArkmeDirectorySelection } from './contact-directory-state.js'
 import type { ContactDirectoryState } from './contact-directory-state.js'
 import { applyContactProfileUpdates, type ContactProfileUpdates } from './contact-directory-state.js'
@@ -18,7 +19,7 @@ export interface ContactsDirectoryCache {
 export type ContactsTabExpandedSections = Record<ArkmeDirectorySectionKind, boolean>
 
 const defaultExpandedSections = (): ContactsTabExpandedSections => ({
-  groups: false, bots: false, 'unmarked-speakers': false, 'manual-speakers': false, teams: false, contacts: true,
+  groups: false, bots: false, 'unmarked-speakers': false, 'manual-speakers': false, teams: true, contacts: true,
 })
 
 function sameSelection(left: ArkmeDirectorySelection, right: ArkmeDirectorySelection): boolean {

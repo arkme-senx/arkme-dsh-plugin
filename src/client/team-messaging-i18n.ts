@@ -317,6 +317,10 @@ const english: Record<string,string> = {
   "团队需求中枢": "Team Intake Hub",
   "打开网页版 AI 作战看板": "Open AI Ops Web Board",
   "AI 作战看板小程序暂未就绪，可先在浏览器打开网页版：": "The AI Ops Board MiniApp is not ready yet. Open the web version instead:",
+  "暂无团队，可立即创建或加入": "No teams yet. Create or join one to get started.",
+  "团队快捷操作": "Team quick actions",
+  "展开全部 {v0} 个团队": "Show all {v0} teams",
+  "收起部分团队": "Show fewer teams",
 }
 
 // Only application-owned Team copy enters this function, never user messages.
