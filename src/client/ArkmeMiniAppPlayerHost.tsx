@@ -185,12 +185,13 @@ export function ArkmeMiniAppPlayerHost() {
     setLoading(true)
     setOpenError(undefined)
 
-    const { revision, extensionId, launchParams, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel } = launchRequest
+    const { revision, extensionId, launchParams, launchTeamRef, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel } = launchRequest
     void callArkme<DesktopMiniAppSessionSummary>(
       'miniapps.desktop.open',
       {
         extensionId,
         ...(launchSource === undefined ? {} : { launchSource }),
+        ...(launchTeamRef === undefined ? {} : { launchTeamRef }),
         ...(launchParams === undefined ? {} : { launchParams }),
       },
       controller.signal,

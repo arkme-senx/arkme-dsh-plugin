@@ -103,7 +103,7 @@ import type { DynamicCordisRunnerLike } from './extensions/types.js'
 import { ArkmeStateStore } from './state-store.js'
 import { registerArkmeExtensionTools } from './tools/extensions/index.js'
 import { registerArkmeMiniAppTools } from './tools/miniapps/index.js'
-import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import { ArkmeDesktopMiniAppRuntime, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
 import { ensureDshProcessPathHydrated } from './login-shell-path.js'
 import { registerArkmeTools } from './tools/index.js'
 import type { ArkmeToolProfile } from './tools/index.js'
@@ -609,6 +609,8 @@ export function apply(ctx: Context, config: Config): void {
     runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
     currentUserId: async () => (await sessionStore.read())?.userId,
     webPort,
+    environment: config.environment,
+    openExternalUrl: (url) => openTrustedTaskFormExternalUrl(url),
     trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
     activityLedger: service.activityLedger,

@@ -311,6 +311,13 @@ export class MockMiniAppBridge {
       // Strictly zero custom payload: always shares fixed card only.
       return this.ok(id, method, { shared: true, extension_id: this.extensionId, card: `#miniapp:${this.extensionId}` })
     }
+    if (method === 'mp.ui.openTaskForm') {
+      const code = typeof params.code === 'string' ? params.code : ''
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(code)) {
+        return this.err(id, method, 'invalid_request', '表单 code 格式无效（仅允许 4..64 位字母、数字、下划线或连字符）')
+      }
+      return this.ok(id, method, { opened: true, code, url: `https://app.jotmo.cc/f/${code}` })
+    }
 
     if (method.startsWith('mp.storage.')) {
       return this.handleStorage(id, method, params)
@@ -326,6 +333,9 @@ export class MockMiniAppBridge {
     }
     if (method.startsWith('mp.data.teamAgent.')) {
       return this.handleTeamAgent(id, method, params)
+    }
+    if (method.startsWith('mp.data.teamIntake.')) {
+      return this.handleTeamIntake(id, method, params)
     }
     if (method.startsWith('mp.notification.')) {
       return this.handleNotification(id, method, params)
@@ -803,6 +813,63 @@ export class MockMiniAppBridge {
       if (action === 'sop/overview') return this.ok(id, method, { policies: [], checks: [], compliance_rate: 1 })
       if (action === 'usage/overview') return this.ok(id, method, { total_tokens: 0, estimated_cost_usd: 0, by_member: [], by_model: [], daily: [] })
       if (action === 'security/alerts/list') return this.ok(id, method, { alerts: [], items: [], total: 0, unresolved_count: 0, has_more: false })
+      return this.ok(id, method, { ok: true, action, items: [], total: 0 })
+    }
+    return this.ok(id, method, { ok: true, action, updated: true })
+  }
+
+  private handleTeamIntake(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    const scopeMap: Record<string, MiniAppPermissionScope> = {
+      'mp.data.teamIntake.query': 'team_intake:read',
+      'mp.data.teamIntake.mutate': 'team_intake:write',
+      'mp.data.teamIntake.manage': 'team_intake:manage',
+    }
+    const requiredScope = scopeMap[method]
+    if (!requiredScope) {
+      return this.err(id, method, 'method_not_found', `Unknown teamIntake method: ${method}`)
+    }
+    const range = this.granted.get(requiredScope)
+    const allowedTeamIds = this.grantedTeamIds.get(requiredScope)
+    const validTeamRange = range === 'all' || (range === 'selected_teams' && Array.isArray(allowedTeamIds) && allowedTeamIds.length > 0)
+    if (!this.granted.has(requiredScope) || !validTeamRange) {
+      return this.err(id, method, 'permission_denied', `Missing ${requiredScope} (range=selected_teams|all)`)
+    }
+    const readRange = this.granted.get('team_intake:read')
+    const readAllowedTeamIds = this.grantedTeamIds.get('team_intake:read')
+    if (method === 'mp.data.teamIntake.mutate' || method === 'mp.data.teamIntake.manage') {
+      const validReadRange = readRange === 'all' || (readRange === 'selected_teams' && Array.isArray(readAllowedTeamIds) && readAllowedTeamIds.length > 0)
+      if (!this.granted.has('team_intake:read') || !validReadRange) {
+        return this.err(id, method, 'permission_denied', `${requiredScope} requires team_intake:read`)
+      }
+    }
+    const action = typeof params.action === 'string' ? params.action.trim() : ''
+    if (!action) {
+      return this.err(id, method, 'invalid_request', `${method} 需要非空 action 字符串`)
+    }
+    if (params.payload !== undefined) {
+      if (params.payload === null || typeof params.payload !== 'object' || Array.isArray(params.payload)) {
+        return this.err(id, method, 'invalid_request', `${method} 的 payload 必须为普通 JSON 对象`)
+      }
+      const proto = Object.getPrototypeOf(params.payload)
+      if (proto !== Object.prototype && proto !== null) {
+        return this.err(id, method, 'invalid_request', `${method} 的 payload 必须为普通 JSON 对象`)
+      }
+    }
+    if (range === 'selected_teams' || ((method === 'mp.data.teamIntake.mutate' || method === 'mp.data.teamIntake.manage') && readRange === 'selected_teams')) {
+      if (!(method === 'mp.data.teamIntake.query' && action === 'teams/list')) {
+        const payloadObj = params.payload as Record<string, unknown> | undefined
+        const teamId = typeof payloadObj?.team_id === 'number' && Number.isSafeInteger(payloadObj.team_id) && payloadObj.team_id > 0
+          ? payloadObj.team_id
+          : 0
+        const allowedPrimary = range !== 'selected_teams' || Boolean(teamId && allowedTeamIds?.includes(teamId))
+        const allowedRead = (method === 'mp.data.teamIntake.query') || readRange !== 'selected_teams' || Boolean(teamId && readAllowedTeamIds?.includes(teamId))
+        if (!teamId || !allowedPrimary || !allowedRead) {
+          return this.err(id, method, 'permission_denied', '当前团队未在已授权团队范围内')
+        }
+      }
+    }
+    if (method === 'mp.data.teamIntake.query') {
+      if (action === 'teams/list') return this.ok(id, method, { teams: [], total: 0 })
       return this.ok(id, method, { ok: true, action, items: [], total: 0 })
     }
     return this.ok(id, method, { ok: true, action, updated: true })

@@ -161,6 +161,7 @@ export interface ArkmeArkoPrefillDraft {
 export interface ArkmeMiniAppOpenRequest {
   extensionId: string
   launchParams?: Record<string, string>
+  launchTeamRef?: string
   launchSource?: string
   accountKey?: string
   shareUrl?: string
@@ -257,6 +258,7 @@ export class ArkmeUiController {
   openMiniApp(request: ArkmeMiniAppOpenRequest): void {
     const extensionId = request.extensionId.trim()
     if (extensionId === '') throw new TypeError('小程序 ID 不能为空')
+    const launchTeamRef = request.launchTeamRef?.trim()
     const launchSource = request.launchSource?.trim()
     const accountKey = request.accountKey?.trim()
     const shareUrl = request.shareUrl?.trim()
@@ -268,6 +270,7 @@ export class ArkmeUiController {
         revision: ++this.miniAppLaunchRevision,
         extensionId,
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
+        ...(launchTeamRef ? { launchTeamRef } : {}),
         ...(launchSource ? { launchSource } : {}),
         ...(accountKey ? { accountKey } : {}),
         ...(shareUrl ? { shareUrl } : {}),
