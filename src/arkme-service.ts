@@ -2301,6 +2301,13 @@ recordingAnalysisV1: true,
     return await this.arko.arkoConversationsMarkRead(sessionIds, signal)
   }
 
+  async arkoCompanionEligibility(
+    domain: 'desktop' | 'web' = 'desktop',
+    signal?: AbortSignal,
+  ): Promise<{ eligible: boolean; killSwitch: boolean }> {
+    return await this.arko.arkoCompanionEligibility(domain, signal)
+  }
+
   async arkoSubmitClientAction(input: {
     sessionId: number
     assistantMsgId: number
@@ -2452,6 +2459,7 @@ recordingAnalysisV1: true,
         name?: string
       }
       delegatedCreationSource?: import('./creation-context.js').DelegatedCreationSource
+      companionScreenContext?: Record<string, unknown>
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {

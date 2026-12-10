@@ -1,0 +1,463 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
+import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
+import { callArkme } from './api.js'
+import { arkmeAuthStore } from './auth-store.js'
+import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
+import { conversationWindowRequested } from './conversation-window.js'
+import { longArticleWindowRequested } from './long-article-window.js'
+import {
+  readPersistedMiniAppSizeMode,
+  resolveInitialDevPreviewOpen,
+  resolveMiniAppPlayerGeometry,
+  type MiniAppPlayerShellGeometry,
+} from './miniapp-player-layout.js'
+import { arkmeUi } from './ui-controller.js'
+
+const WINDOW_HEADER_CHROME_HEIGHT_PX = 56
+const WINDOW_DEV_PREVIEW_CHROME_EXTRA_HEIGHT_PX = 76
+const MAX_INLINE_PARAMS_KEY_LEN = 160
+const LAUNCH_PARAM_KEY_RE = /^[a-zA-Z0-9_.-]+$/
+
+const inFlightOpenByWindowKey = new Map<string, Promise<unknown>>()
+
+export interface MiniAppWindowBoundsRequest {
+  width?: number
+  height?: number
+  maximized?: boolean
+}
+
+export interface MiniAppWindowTarget {
+  accountKey: string
+  windowKey: string
+  sessionId: string
+  extensionId: string
+  title: string
+  session: DesktopMiniAppSessionSummary
+  shareUrl?: string
+  initialBounds?: MiniAppWindowBoundsRequest
+}
+
+export interface MiniAppWindowClosedPayload {
+  accountKey: string
+  windowKey: string
+  sessionId: string
+  visitId?: string
+  openedAtMs?: number
+}
+
+export interface MiniAppWindowPrefillArkoPayload {
+  accountKey: string
+  prompt: string
+}
+
+export interface MiniAppWindowBridge {
+  version: 1
+  account(account: string | null): Promise<boolean>
+  focusExisting(accountKey: string, windowKey: string, expectedSessionId?: string): Promise<boolean>
+  open(target: MiniAppWindowTarget): Promise<boolean>
+  context(): Promise<MiniAppWindowTarget | null>
+  active(): Promise<boolean>
+  visitStarted(info: { sessionId: string; visitId: string; openedAtMs: number }): Promise<boolean>
+  setTitle(title: string): Promise<boolean>
+  setBounds(bounds: MiniAppWindowBoundsRequest): Promise<boolean>
+  prefillArko(prompt: string): Promise<boolean>
+  close(): Promise<void>
+  onContextChanged(listener: (target: MiniAppWindowTarget) => void): () => void
+  onInvalidated(listener: () => void): () => void
+  onPrefillArko(listener: (payload: MiniAppWindowPrefillArkoPayload) => void): () => void
+  onClosed(listener: (payload: MiniAppWindowClosedPayload) => void): () => void
+}
+
+export class MiniAppWindowOpenError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'MiniAppWindowOpenError'
+  }
+}
+
+export function miniAppWindowBridge(): MiniAppWindowBridge | undefined {
+  const bridge = (globalThis as typeof globalThis & { arkmeMiniApp?: MiniAppWindowBridge }).arkmeMiniApp
+  if (!bridge || bridge.version !== 1) return undefined
+  return bridge
+}
+
+export function miniAppWindowRequested(): boolean {
+  return typeof location !== 'undefined' && new URLSearchParams(location.search).get('arkmeMiniApp') === '1'
+}
+
+export function miniAppAccountKey(): string | null {
+  const auth = arkmeAuthStore.getSnapshot().auth
+  return auth?.status === 'authenticated' && auth.userId !== undefined
+    ? `${auth.environment}:${auth.userId}`
+    : null
+}
+
+function deterministicStringCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function fnv1aHex64(input: string): string {
+  // Two independent 32-bit FNV-1a lanes yield a deterministic 16-hex-char fingerprint
+  // with zero Node crypto dependencies in browser bundles.
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i)
+    h1 ^= ch
+    h1 = Math.imul(h1, 0x01000193) >>> 0
+    h2 ^= ch ^ ((i + 1) & 0xff)
+    h2 = Math.imul(h2, 0x01000193) >>> 0
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`
+}
+
+function stableSerializeRecord(record: Record<string, string>): string {
+  const entries = Object.entries(record).sort(([a], [b]) => deterministicStringCompare(a, b))
+  return `{${entries.map(([key, val]) => `${JSON.stringify(key)}:${JSON.stringify(val)}`).join(',')}}`
+}
+
+/**
+ * Exact 1-to-1 mirror of `sanitizeLaunchParams` in `src/miniapps/desktop-runtime.ts`
+ * so pre-check `focusExisting` keys and post-open `session.launchParams` keys always match.
+ */
+export function normalizeMiniAppLaunchParams(
+  raw?: Record<string, unknown>,
+): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, string> = {}
+  let count = 0
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= 16) break
+    const key = k.trim()
+    if (!key || key.length > 64 || !LAUNCH_PARAM_KEY_RE.test(key)) continue
+    if (typeof v !== 'string') continue
+    const val = v.trim()
+    if (!val || val.length > 256) continue
+    out[key] = val
+    count += 1
+  }
+  return count > 0 ? out : undefined
+}
+
+export function canonicalMiniAppLaunchParamsKey(launchParams?: Record<string, unknown>): string {
+  const normalized = normalizeMiniAppLaunchParams(launchParams)
+  if (!normalized) return ''
+  const serialized = stableSerializeRecord(normalized)
+  if (serialized === '{}') return ''
+  if (serialized.length <= MAX_INLINE_PARAMS_KEY_LEN) return serialized
+  return `${serialized.slice(0, MAX_INLINE_PARAMS_KEY_LEN - 17)}#${fnv1aHex64(serialized)}`
+}
+
+export function buildMiniAppWindowKey(
+  accountKey: string,
+  input: {
+    sourceKind?: 'local' | 'cloud'
+    extensionId: string
+    launchParams?: Record<string, unknown>
+  },
+): string {
+  const acct = accountKey.trim() || 'default'
+  const ext = input.extensionId.trim()
+  if (input.sourceKind === 'local') {
+    return `local:${acct}:${ext}`.slice(0, 512)
+  }
+  const paramsKey = canonicalMiniAppLaunchParamsKey(input.launchParams)
+  return `cloud:${acct}:${ext}:${paramsKey}`.slice(0, 512)
+}
+
+export function computeMiniAppWindowBoundsFromGeometry(
+  geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
+  devPreviewOpen: boolean,
+): MiniAppWindowBoundsRequest {
+  if (geometry.resolvedMode === 'maximized') {
+    return { maximized: true }
+  }
+  const extraHeight = WINDOW_HEADER_CHROME_HEIGHT_PX
+    + (devPreviewOpen ? WINDOW_DEV_PREVIEW_CHROME_EXTRA_HEIGHT_PX : 0)
+  return {
+    width: Math.max(380, Math.round(geometry.fallbackViewportWidth + 16)),
+    height: Math.max(520, Math.round(geometry.fallbackViewportHeight + extraHeight)),
+    maximized: false,
+  }
+}
+
+export function computeInitialMiniAppWindowBounds(
+  session: DesktopMiniAppSessionSummary,
+  accountKey?: string,
+): MiniAppWindowBoundsRequest {
+  const sizeMode = readPersistedMiniAppSizeMode(session, accountKey)
+  const devPreviewOpen = resolveInitialDevPreviewOpen(session.sourceKind)
+  const geometry = resolveMiniAppPlayerGeometry({
+    display: session.display,
+    sizeMode,
+    devPreviewOpen,
+    viewportPreset: '390',
+  })
+  return computeMiniAppWindowBoundsFromGeometry(geometry, devPreviewOpen)
+}
+
+function isDetachedChildWindow(): boolean {
+  return miniAppWindowRequested() || longArticleWindowRequested() || conversationWindowRequested()
+}
+
+function assertAccountMatchesMainHost(acct: string): void {
+  if (isDetachedChildWindow()) return
+  const current = miniAppAccountKey()
+  if (current === null || current !== acct) {
+    throw new MiniAppWindowOpenError('账号已切换或已退出，请重新登录后打开小程序')
+  }
+}
+
+async function runSerializedByWindowKey<T>(
+  windowKey: string,
+  signal: AbortSignal | undefined,
+  taskFn: () => Promise<T>,
+): Promise<T> {
+  while (true) {
+    const prior = inFlightOpenByWindowKey.get(windowKey)
+    if (!prior) break
+    await prior.catch(() => undefined)
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+  }
+  const task = taskFn()
+  inFlightOpenByWindowKey.set(windowKey, task)
+  try {
+    return await task
+  } finally {
+    if (inFlightOpenByWindowKey.get(windowKey) === task) {
+      inFlightOpenByWindowKey.delete(windowKey)
+    }
+  }
+}
+
+export type OpenMiniAppExperienceResult =
+  | { mode: 'window'; reused: true }
+  | { mode: 'window'; reused: false; session: DesktopMiniAppSessionSummary }
+  | { mode: 'modal'; reused: false; session: DesktopMiniAppSessionSummary }
+
+export async function openMiniAppInWindowOrFallback(input: {
+  extensionId: string
+  launchSource?: string
+  launchTeamRef?: string
+  launchParams?: Record<string, unknown>
+  accountKey?: string
+  shareUrl?: string
+  signal?: AbortSignal
+}): Promise<OpenMiniAppExperienceResult> {
+  const openParams = {
+    extensionId: input.extensionId,
+    ...(input.launchSource === undefined ? {} : { launchSource: input.launchSource }),
+    ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
+    ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
+  }
+  const invokeOpen = () => (
+    input.signal === undefined
+      ? callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', openParams)
+      : callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', openParams, input.signal)
+  )
+
+  if (input.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+
+  const bridge = miniAppWindowBridge()
+  if (!bridge) {
+    const session = await invokeOpen()
+    return { mode: 'modal', reused: false, session }
+  }
+
+  const acct = input.accountKey?.trim() || miniAppAccountKey()
+  if (!acct) {
+    throw new MiniAppWindowOpenError('请先登录后再打开小程序')
+  }
+  assertAccountMatchesMainHost(acct)
+
+  const initialWindowKey = buildMiniAppWindowKey(acct, {
+    sourceKind: 'cloud',
+    extensionId: input.extensionId,
+    ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
+  })
+
+  return await runSerializedByWindowKey(initialWindowKey, input.signal, async () => {
+    assertAccountMatchesMainHost(acct)
+    if (!isDetachedChildWindow()) {
+      const synced = await bridge.account(acct).catch(() => false)
+      if (!synced) {
+        throw new MiniAppWindowOpenError('无法同步桌面窗口账号状态，请重试')
+      }
+    }
+
+    if (input.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    const focused = await bridge.focusExisting(acct, initialWindowKey).catch(() => false)
+    if (focused) {
+      return { mode: 'window', reused: true }
+    }
+
+    if (input.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    const session = await invokeOpen()
+
+    if (input.signal?.aborted) {
+      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    if (!isDetachedChildWindow() && miniAppAccountKey() !== acct) {
+      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      throw new MiniAppWindowOpenError('账号已切换或已退出，请重新登录后打开小程序')
+    }
+
+    const finalWindowKey = buildMiniAppWindowKey(acct, {
+      sourceKind: session.sourceKind,
+      extensionId: session.extensionId,
+      ...((session.launchParams ?? input.launchParams) === undefined
+        ? {}
+        : { launchParams: session.launchParams ?? input.launchParams }),
+    })
+
+    if (finalWindowKey !== initialWindowKey) {
+      const focusedByFinal = await bridge.focusExisting(acct, finalWindowKey).catch(() => false)
+      if (focusedByFinal) {
+        void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+        return { mode: 'window', reused: true }
+      }
+    }
+
+    if (input.signal?.aborted) {
+      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    try {
+      const opened = await bridge.open({
+        accountKey: acct,
+        windowKey: finalWindowKey,
+        sessionId: session.sessionId,
+        extensionId: session.extensionId,
+        title: session.name,
+        session,
+        ...(input.shareUrl === undefined ? {} : { shareUrl: input.shareUrl }),
+        initialBounds: computeInitialMiniAppWindowBounds(session, acct),
+      })
+      if (!opened) {
+        throw new Error('无法打开小程序新窗口，请稍后重试')
+      }
+    } catch (error) {
+      void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
+      const msg = error instanceof Error && error.message.trim() !== ''
+        ? error.message
+        : '无法打开小程序新窗口，请稍后重试'
+      throw new MiniAppWindowOpenError(msg, { cause: error })
+    }
+
+    return { mode: 'window', reused: false, session }
+  })
+}
+
+export async function openPreloadedMiniAppSessionInWindowOrFallback(
+  session: DesktopMiniAppSessionSummary,
+  options?: { accountKey?: string; shareUrl?: string },
+): Promise<{ mode: 'window' | 'modal'; reused?: boolean; session: DesktopMiniAppSessionSummary }> {
+  const bridge = miniAppWindowBridge()
+  if (!bridge) {
+    return { mode: 'modal', session }
+  }
+  const acct = options?.accountKey?.trim() || miniAppAccountKey()
+  if (!acct) {
+    throw new MiniAppWindowOpenError('请先登录后再打开小程序')
+  }
+  assertAccountMatchesMainHost(acct)
+
+  const windowKey = buildMiniAppWindowKey(acct, {
+    sourceKind: session.sourceKind,
+    extensionId: session.extensionId,
+    ...(session.launchParams === undefined ? {} : { launchParams: session.launchParams }),
+  })
+
+  return await runSerializedByWindowKey(windowKey, undefined, async () => {
+    assertAccountMatchesMainHost(acct)
+    if (!isDetachedChildWindow()) {
+      const synced = await bridge.account(acct).catch(() => false)
+      if (!synced) {
+        throw new MiniAppWindowOpenError('无法同步桌面窗口账号状态，请重试')
+      }
+    }
+    const focused = await bridge.focusExisting(acct, windowKey, session.sessionId).catch(() => false)
+    if (focused) {
+      return { mode: 'window', reused: true, session }
+    }
+    try {
+      const opened = await bridge.open({
+        accountKey: acct,
+        windowKey,
+        sessionId: session.sessionId,
+        extensionId: session.extensionId,
+        title: session.name,
+        session,
+        ...(options?.shareUrl === undefined ? {} : { shareUrl: options.shareUrl }),
+        initialBounds: computeInitialMiniAppWindowBounds(session, acct),
+      })
+      if (!opened) {
+        throw new Error('无法打开小程序新窗口，请稍后重试')
+      }
+    } catch (error) {
+      const msg = error instanceof Error && error.message.trim() !== ''
+        ? error.message
+        : '无法打开小程序新窗口，请稍后重试'
+      throw new MiniAppWindowOpenError(msg, { cause: error })
+    }
+    return { mode: 'window', reused: false, session }
+  })
+}
+
+export function bindMiniAppWindowMainHost(): () => void {
+  const bridge = miniAppWindowBridge()
+  if (!bridge) return () => {}
+
+  const syncAccount = () => {
+    void bridge.account(miniAppAccountKey()).catch(() => undefined)
+  }
+  syncAccount()
+  const stopAuth = arkmeAuthStore.subscribe(syncAccount)
+
+  const stopPrefill = bridge.onPrefillArko((payload) => {
+    if (!payload || typeof payload.prompt !== 'string' || !payload.prompt.trim()) return
+    const currentAccount = miniAppAccountKey()
+    if (!currentAccount || payload.accountKey !== currentAccount) return
+    const auth = arkmeAuthStore.getSnapshot().auth
+    const draftKey = arkmeArkoComposerDraftKey(auth?.status === 'authenticated' ? auth.userId : undefined)
+    if (draftKey !== undefined) {
+      arkmeComposerDraftStore.setRichText(draftKey, payload.prompt, [])
+    }
+    arkmeUi.showArkoWithPrefill(payload.prompt)
+  })
+
+  const stopClosed = bridge.onClosed((payload) => {
+    if (!payload || typeof payload.sessionId !== 'string' || !payload.sessionId.trim()) return
+    const currentAccount = miniAppAccountKey()
+    if (currentAccount === null || (payload.accountKey && payload.accountKey !== currentAccount)) {
+      return
+    }
+    const durationMs = typeof payload.openedAtMs === 'number' && Number.isFinite(payload.openedAtMs)
+      ? Math.max(0, Date.now() - payload.openedAtMs)
+      : undefined
+    void callArkme('miniapps.desktop.close', {
+      sessionId: payload.sessionId,
+      ...(payload.visitId === undefined ? {} : { visitId: payload.visitId }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+    }).catch(() => undefined)
+  })
+
+  return () => {
+    stopAuth()
+    stopPrefill()
+    stopClosed()
+  }
+}

@@ -38,7 +38,7 @@ const expectedPublicMethods = [
   'composerResources', 'prepareComposerDocument', 'recordRevisionSnapshot', 'searchConversationLocations',
   'teamOutboundOpen','groupIdentityContext', 'teamPublicCard',
   'worldPublications', 'worldSoundExcerpts', 'worldSuggestions', 'worldSuggestionDraft', 'worldSubscriptions', 'teamWorld', 'listWorldReplies', 'worldReactionArchive', 'worldReactionVersions', 'worldCommentNotifications',
-  'arkoLifecycle', 'arkoChangeLifecycle', 'arkoRecentlyDeleted',
+  'arkoLifecycle', 'arkoChangeLifecycle', 'arkoRecentlyDeleted', 'arkoCompanionEligibility',
   'loginByPassword',
   'captureSourceMessageAnchor', 'sourceMessageExtensionCapabilities', 'sourceMessageExtensionSummaries',
   'deletedArrangements', 'deletedArrangementDetail', 'restoreArrangement',
@@ -77,6 +77,7 @@ const expectedPublicMethods = [
   'dayReviewConfirmationAccount', 'dayReviewState', 'dayReviewMonthStatus', 'createDayReview', 'dayReviewResult', 'dayReviewSource', 'dayReviewModels', 'dayReviewPrompts', 'dayReviewEvidence', 'reconcileDayReview', 'resumeDayReview',
   'recordingSpeakerConsistency', 'recordingSpeakerEvidence', 'speakerDirectorySimilar', 'speakerDirectoryVoiceSamples',
   'executeTeamApp', 'fetchTeamMedia', 'personalRecordDetail', // composition retains the existing byte-delivery seam
+  'resolveMiniAppTeamGrantRefs', 'resolveMiniAppTeamGrantRefGroups', 'projectMiniAppGrantedTeamRefs', // Team-scoped miniapp grant resolution & projection.
   'teamSnapshotCapabilities','freezeTeamMetadata','readTeamMessageSnapshot','editTeamMessage','readTeamEditReceipt','freezeTeamEditMetadata',
   'teamHistory','readTeamHistoryExportChunk',
   'listTeamConversations','readTeamExtensions','readTeamMessages','readTeamMentionCandidates','sendTeamMessage','teamMessageTasks','updateTeamSend',
