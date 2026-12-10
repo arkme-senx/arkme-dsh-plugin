@@ -2678,6 +2678,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const replyToAssistantMsgId = optionalPositiveIntegerParam(params, 'replyToAssistantMsgId')
       const replyToRunUid = stringParam(params, 'replyToRunUid')
       const modelRouteKey = stringParam(params, 'modelRouteKey')
+      const companionScreenContext = params.companionScreenContext && typeof params.companionScreenContext === 'object' && !Array.isArray(params.companionScreenContext)
+        ? params.companionScreenContext as Record<string, unknown>
+        : undefined
       return await service.arkoAsk(stringParam(params, 'text'), {
         waitMillis: arkoWaitMillisParam(params),
         ...(imageFileRefs.length === 0 ? {} : { imageFileRefs }),
@@ -2687,7 +2690,12 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(modelRouteKey === '' ? {} : { modelRouteKey }),
         ...(replyToRunUid === '' ? {} : { replyToRunUid }),
         ...(replyToAssistantMsgId === undefined ? {} : { replyToAssistantMsgId }),
+        ...(companionScreenContext === undefined ? {} : { companionScreenContext }),
       })
+    }
+    case 'arko.companion.eligibility': {
+      const rawDomain = stringParam(params, 'domain')
+      return await service.arkoCompanionEligibility(rawDomain === 'web' ? 'web' : 'desktop', requestSignal)
     }
     case 'arko.run.status': return await service.arkoRunStatus(
       numberParam(params, 'sessionId', 0),
