@@ -333,10 +333,31 @@ describe('unified member join names', () => {
         const page = await newerPending
         expect(lookupSignal?.aborted).toBe(true)
         expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
+        expect(page.cache).toMatchObject({ persistence: 'deferred', stale: true })
       } finally { service.dispose() }
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('preserves real member join names on newer pagination when profiles resolve within the 30ms budget', async () => {
+    const lookup = vi.fn(async () => new Map([[7, { displayName: '缓存命中成员' }]]))
+    const post = vi.fn(async () => ({ ...response(), newer_cursor: 'next-newer', timeline_items: [{
+      event_id: 'join-7', kind: 'member_join', source: 'group_metadata', occurred_at: 1700000000000,
+      order_tie: 'join-7', content_status: 'available', payload: { user_id: 7, extra_json: {} },
+    }] }))
+    const chat = new ChatService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+      stateStore: { uniqueCode: async () => 'key' } } as never, {} as never, { publicProfileSummariesByUserIds: lookup, prefetchTimelineAvatars: vi.fn() } as never, {} as never)
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+      stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+      chat as never, {} as never)
+    try {
+      const initial = await service.read('ref')
+      const page = await service.read('ref', { mode: 'newer', cursor: initial.unified!.newerCursor! })
+      expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '缓存命中成员' }] } })
+      expect(page.cache?.stale).toBe(false)
+    } finally { service.dispose() }
   })
 
   it.each(['newer', 'older'] as const)('defers human avatars on %s pagination reads for non-delegated chats', async mode => {

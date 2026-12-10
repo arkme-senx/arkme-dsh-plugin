@@ -5408,16 +5408,17 @@ export function ArkmeSurface({
   const newerScrollTopRef = useRef<{ key: string; scrollTop: number }>()
   const maybePreloadNewerNearBottom = useCallback((fromContinuation = false) => {
     const root = bodyRef.current
-    if (!activeConversation || !authenticated || ui.conversationTarget !== undefined
-      || root === null || loadingNewer || !newerHasMore || !canLoadNewer
-      || newerLoadFailed || timelineStateKey !== conversationKey
-      || timelineRequestsRef.current.has('newer')) return
+    if (root === null) return
     const clientHeight = root.clientHeight
     if (clientHeight <= 0) return
     const scrollTop = root.scrollTop
     const previousScroll = newerScrollTopRef.current
     const scrollingDown = previousScroll?.key === conversationKey && scrollTop > previousScroll.scrollTop
-    newerScrollTopRef.current = { key: conversationKey, scrollTop }
+    if (timelineStateKey === conversationKey) newerScrollTopRef.current = { key: conversationKey, scrollTop }
+    if (!activeConversation || !authenticated || ui.conversationTarget !== undefined
+      || loadingNewer || !newerHasMore || !canLoadNewer
+      || newerLoadFailed || timelineStateKey !== conversationKey
+      || timelineRequestsRef.current.has('newer')) return
     const distanceToBottom = root.scrollHeight - scrollTop - clientHeight
     const threshold = Math.max(clientHeight * 4, 2400)
     if (distanceToBottom > threshold) return

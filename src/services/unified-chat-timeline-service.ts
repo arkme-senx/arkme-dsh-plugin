@@ -352,6 +352,7 @@ export class UnifiedChatTimelineService {
     const confirmsAccess = mode === 'initial' || mode === 'refresh'
     const ticketPromise = cache && (durable || confirmsAccess) ? this.callStorage<number>(cache, { kind: 'reserve' }).catch(() => undefined) : undefined
     await assertCurrent()
+    let joinProfileTimedOut = false
     const readPage = async (pageQuery: ArkmeUnifiedTimelineQuery): Promise<ArkmeTimelinePage> => {
     const mode = pageQuery.mode ?? 'initial'
     // A continuation belongs to the wire protocol that issued it. Published v2
@@ -448,7 +449,7 @@ export class UnifiedChatTimelineService {
       groups.length ? this.interwoven.projectUnifiedGroups({ groups: groups.map(e => e.payload), prepared_at: data.prepared_at }, source, session, 0, signal).then(page => page.moments) : [],
       joins.length ? this.chat.projectUnifiedMemberJoins(
         joins.map(event => ({ ...objectValue(event.payload), join_at: event.occurred_at })),
-        source, session, signal, mode === 'newer' || mode === 'older' ? 30 : 400,
+        source, session, signal, mode === 'newer' ? 30 : 400, () => { joinProfileTimedOut = true },
       ) : [],
     ]))
     const messageByRelation = new Map(messages.map(item => [item.timelineItemKey, item]))
@@ -573,8 +574,9 @@ export class UnifiedChatTimelineService {
     let result = query.reconcile ? await reconcileUnifiedTimeline(query, readPage, signal) : await readPage(query)
     const ticket = await ticketPromise
     await assertCurrent()
+    const persistPage = durable && !joinProfileTimedOut
     let committed = false, restored = false
-    if (durable && ticket !== undefined) {
+    if (persistPage && ticket !== undefined) {
       let persisted: ArkmeTimelinePage | { restoredAccess: true; page: ArkmeTimelinePage | undefined } | false | undefined
       try { persisted = await measureConversationReadPhase('cache-commit', () => this.callStorage<typeof persisted>(cache!, { kind: 'write', scope, request: requestKey, page: result, readBack: true,
         options: { ticket, confirmAccess: confirmsAccess, latest: (mode === 'initial' || query.reconcile === true && !!query.newerCursor) && !result.unified!.newerHasMore,
@@ -599,7 +601,7 @@ export class UnifiedChatTimelineService {
         : this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')
       if (settled) await settled
     }
-    return { ...result, cache: { origin: 'network', persistence: !durable ? 'deferred' : committed ? 'committed' : 'unavailable',
-      ...(committed ? { revision: result.cache?.revision ?? ticket! } : {}), stale: state.refreshRevision !== refreshRevision || result.cache?.stale === true || !result.unified!.complete } }
+    return { ...result, cache: { origin: 'network', persistence: !persistPage ? 'deferred' : committed ? 'committed' : 'unavailable',
+      ...(committed ? { revision: result.cache?.revision ?? ticket! } : {}), stale: joinProfileTimedOut || state.refreshRevision !== refreshRevision || result.cache?.stale === true || !result.unified!.complete } }
   }
 }
