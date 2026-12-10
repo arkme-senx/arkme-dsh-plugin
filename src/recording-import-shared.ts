@@ -86,6 +86,7 @@ export interface PublicRecordingImportJob {
   statusDetail: string
   createdAtMillis: number
   updatedAtMillis: number
+  sourceTag?: string
   errorCode?: string
   errorMessage?: string
   retryable?: boolean
@@ -96,6 +97,7 @@ export interface PublicRecordingImportOwnerTask {
   taskKey: string
   sessionRef: string
   delivery?: import('./recording-delivery.js').RecordingDelivery
+  origin?: import('./recording-origin-shared.js').ArkmeRecordingOriginSummary
   ownership: 'self' | 'other'
   fileName: string
   fileSize: number
@@ -128,6 +130,7 @@ export interface PublicRecordingImportHistoryItem {
   taskKey: string
   sessionRef: string
   delivery?: import('./recording-delivery.js').RecordingDelivery
+  origin?: import('./recording-origin-shared.js').ArkmeRecordingOriginSummary
   ownership: 'self' | 'other'
   fileName: string
   fileSize: number

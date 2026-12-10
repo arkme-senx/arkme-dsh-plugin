@@ -753,6 +753,12 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       getMeta: () => storageGetMeta(client),
       commitMigration: (params: { from_version: number; to_version: number }) => storageCommitMigration(client, params),
     },
+    teamCollection: {
+      upsert: (params: { team_id: number; items: Array<Record<string, unknown>>; client_schema_version?: number }) => client.request('mp.teamCollection.upsert', params),
+      delete: (params: { team_id: number; items: Array<Record<string, unknown>>; client_schema_version?: number }) => client.request('mp.teamCollection.delete', params),
+      query: (params: { team_id: number; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.teamCollection.query', params),
+      sync: (params: { team_id: number; collection?: string; since_seq: number; limit?: number }) => client.request('mp.teamCollection.sync', params),
+    },
     data: {
       arrangement: {
         query: (params?: Parameters<typeof queryArrangements>[1]) => queryArrangements(client, params),

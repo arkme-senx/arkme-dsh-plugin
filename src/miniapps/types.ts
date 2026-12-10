@@ -56,6 +56,7 @@ export type MiniAppPermissionScope =
   | 'arrangement:write'
   | 'arrangement:delete'
   | 'storage:private'
+  | 'storage:team'
   | 'media:pick'
   | 'media:camera'
   | 'media:microphone'
@@ -91,10 +92,24 @@ export type MiniAppPermissionRange =
   | 'topics'
   | 'all'
   | 'selected_chats'
+  | 'selected_teams'
   | 'direct_only'
   | 'group_only'
   | 'room'
   | 'conversation'
+
+export type MiniAppTeamStorageWritePolicy = 'admin_only' | 'creator_or_admin' | 'any_member'
+export type MiniAppTeamStorageDeletePolicy = 'admin_only' | 'creator_only' | 'creator_or_admin' | 'any_member'
+
+export interface MiniAppTeamStorageCollectionDecl {
+  name: string
+  write_policy?: MiniAppTeamStorageWritePolicy
+  delete_policy?: MiniAppTeamStorageDeletePolicy
+}
+
+export interface MiniAppTeamStorageDecl {
+  collections?: MiniAppTeamStorageCollectionDecl[]
+}
 
 export type MiniAppConversationKind = 'direct' | 'group' | 'quick_note'
 export type MiniAppConversationMountMode = 'all' | 'selected' | 'none'
@@ -136,15 +151,24 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'event:read',
   'event:write',
   'event:manage',
-  'team_agent:read',
-  'team_agent:write',
-  'team_agent:manage',
   'ai:embed',
   'ai:multimodal',
   'ai:media_gen',
   'pipeline:run',
   'notification:send',
   'activity:write',
+])
+
+const TEAM_SCOPES = new Set<MiniAppPermissionScope>([
+  'storage:team',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
+])
+
+const TEAM_RANGES = new Set<MiniAppPermissionRange>([
+  'selected_teams',
+  'all',
 ])
 
 const CHAT_READ_RANGES = new Set<MiniAppPermissionRange>([
@@ -170,6 +194,9 @@ export function isValidMiniAppGrantRangeForScope(scope: MiniAppPermissionScope, 
   if (scope === 'chat:read') {
     return CHAT_READ_RANGES.has(range as MiniAppPermissionRange)
   }
+  if (TEAM_SCOPES.has(scope)) {
+    return TEAM_RANGES.has(range as MiniAppPermissionRange)
+  }
   if (scope === 'ai:complete') {
     return range === 'all' || range === 'created_by_app'
   }
@@ -183,6 +210,7 @@ export function defaultMiniAppGrantRangeForScope(scope: MiniAppPermissionScope):
   if (scope === 'room:session' || scope === 'room:state') return 'room'
   if (scope === 'conversation:mount' || scope === 'conversation:state') return 'conversation'
   if (scope === 'chat:read') return 'selected_chats'
+  if (TEAM_SCOPES.has(scope)) return 'selected_teams'
   if (scope === 'ai:complete' || ALL_ONLY_SCOPES.has(scope)) return 'all'
   return 'created_by_app'
 }
@@ -365,6 +393,7 @@ export interface MiniAppManifestV0 {
   storage?: {
     schema_version: number
   }
+  team_storage?: MiniAppTeamStorageDecl
   room?: MiniAppRoomDecl
   conversation?: MiniAppConversationDecl
   permissions: MiniAppPermissionDeclaration[]
@@ -373,6 +402,8 @@ export interface MiniAppManifestV0 {
   pipelines?: MiniAppPipelineDeclaration[]
   allowed_external_urls: []
 }
+
+export type MiniAppManifest = MiniAppManifestV0
 
 export type MiniAppBridgeErrorCode =
   | 'duplicate_request'
@@ -413,6 +444,9 @@ export type MiniAppBridgeErrorCode =
   | 'conversation_write_forbidden'
   | 'conversation_delete_forbidden'
   | 'conversation_not_found'
+  | 'team_access_denied'
+  | 'miniapp_team_write_forbidden'
+  | 'miniapp_team_delete_forbidden'
   | 'not_authority'
   | 'not_seated'
 

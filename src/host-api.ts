@@ -1,4 +1,7 @@
 import { localRecordingDevice } from './recording-device.js'
+import { RecordingImportContractError } from './recording-import-contract.js'
+import { normalizeRecordingSourceTag } from './recording-origin.js'
+import { MAX_RECORDING_ORIGIN_FILTER_KEYS } from './recording-origin-shared.js'
 import { recordingDeliveryQuery } from './recording-delivery.js'
 import { readPriorityHeader, supportsBackgroundRead } from './read-scheduling.js'
 import { directoryTraceHeader, directoryTraceSignals, groupInteractionTrace, groupInteractionTraceEnabled, isDirectoryTraceId } from './group-interaction-diagnostics.js'
@@ -73,7 +76,37 @@ import { parseArkmeRecordReeditAttachments } from './record-reedit-contract.js'
 import type { ManagedOpenApiMcpController } from './openapi-mcp/controller.js'
 import type { TeamServicePort } from './services/team-service.js'
 import type { TeamCodexService } from './team-codex-service.js'
-import type { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import type {
+  ArkmeDesktopMiniAppRuntime,
+  DesktopMiniAppGrantInput,
+  DesktopMiniAppSessionSummary,
+} from './miniapps/desktop-runtime.js'
+
+function sanitizeMiniAppSessionForRenderer(
+  summary: DesktopMiniAppSessionSummary,
+  allowedTeamRefsByScope?: ReadonlyMap<string, readonly string[]>,
+): DesktopMiniAppSessionSummary {
+  return {
+    ...summary,
+    grantedPermissions: summary.grantedPermissions.map((grant) => {
+      const sanitized: DesktopMiniAppGrantInput = {
+        scope: grant.scope,
+        range: grant.range,
+        ...(Array.isArray(grant.allowed_topic_uids) ? { allowed_topic_uids: [...grant.allowed_topic_uids] } : {}),
+      }
+      if (grant.range === 'selected_teams') {
+        const mappedRefs = allowedTeamRefsByScope?.get(grant.scope)
+        if (mappedRefs && mappedRefs.length > 0) {
+          sanitized.allowedTeamRefs = [...mappedRefs]
+          sanitized.allowedTeamCount = mappedRefs.length
+        } else if (Array.isArray(grant.allowed_team_ids) && grant.allowed_team_ids.length > 0) {
+          sanitized.allowedTeamCount = grant.allowed_team_ids.length
+        }
+      }
+      return sanitized
+    }),
+  }
+}
 
 const MAX_STANDARD_REQUEST_BYTES = 128 * 1024
 const MAX_MESSAGE_ACTION_REF_CHARS = 1024 * 1024
@@ -1107,7 +1140,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if(request.operation==='codex.work-records'&&origin===undefined&&!['tasks','events','marks'].includes(String((request.params?.request as {action?:unknown})?.action)))throw new ArkmePluginError('origin-required','该敏感操作需要受信任来源',false,403)
       if (request.operation === 'recordings.speaker.evidence.query' && params.action === 'build' && origin === undefined) throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       if (request.operation === 'offline-context' && origin === undefined) throw new ArkmePluginError('origin-required','上下文操作需要受信任来源',false,403)
-      if (['recordings.import.strategies.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
+      if (['recordings.import.strategies.register', 'recordings.import.source-tags.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
         throw new ArkmePluginError('origin-required', '录音导入策略登记必须从本机页面发起', false, 403)
       }
       if (['beans.topup.create', 'beans.aiPoints.purchase', 'arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
@@ -1224,6 +1257,8 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.retryable ? 503 : 409)
         : error instanceof ArkmeOutgoingCallError
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.code === 'call-active' ? 409 : 400)
+        : error instanceof RecordingImportContractError
+          ? new ArkmePluginError(error.code, error.message, error.retryable, error.code.endsWith('-conflict') ? 409 : 400)
         : error instanceof DshRemoteError
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.retryable ? 503 : 409)
           : new ArkmePluginError('internal-error', 'Arkme 插件处理失败', true, 500, { cause: error })
@@ -2079,9 +2114,18 @@ export async function dispatchArkmeHostOperation(
         || params.versionRef !== undefined && typeof params.versionRef !== 'string') {
         throw new ArkmePluginError('recording-page-input-invalid', '录音分页参数无效', false, 400)
       }
+      let originKeys: string[] | undefined
+      if (params.originKeys !== undefined) {
+        if (!Array.isArray(params.originKeys) || params.originKeys.length > MAX_RECORDING_ORIGIN_FILTER_KEYS
+          || !params.originKeys.every((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')) {
+          throw new ArkmePluginError('recording-origin-invalid', '录音来源筛选参数无效', false, 400)
+        }
+        originKeys = params.originKeys
+      }
       return await service.recordingTranscriptPage(numberParam(params, 'dateStamp', Number.NaN), {
         source, cursor: stringParam(params, 'cursor'), signal: requestSignal,
         ...(typeof params.versionRef === 'string' && params.versionRef ? { versionRef: params.versionRef } : {}),
+        ...(originKeys && originKeys.length > 0 ? { originKeys } : {}),
         ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
       })
     }
@@ -2170,16 +2214,20 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       requestSignal,
       ...(params.window === undefined ? [] : [params.window as ArkmeRecordingWindow]),
     )
-    case 'recordings.import.file': return await service.importRecordingFile({
-      ...(params.strategy === undefined ? {} : { strategy: recordingStrategy(params.strategy) }),
-      fileRef: stringParam(params, 'fileRef').trim(),
-      ...(params.timeZone === undefined ? {} : { timeZone: stringParam(params, 'timeZone') }),
-      startAtMillis: numberParam(params, 'startAtMillis', Number.NaN),
-      ownership: recordingImportOwnershipParam(params),
-    }, requestSignal)
+    case 'recordings.import.file': {
+      const sourceTag = normalizeRecordingSourceTag(params.sourceTag)
+      return await service.importRecordingFile({
+        ...(params.strategy === undefined ? {} : { strategy: recordingStrategy(params.strategy) }),
+        fileRef: stringParam(params, 'fileRef').trim(),
+        ...(params.timeZone === undefined ? {} : { timeZone: stringParam(params, 'timeZone') }),
+        startAtMillis: numberParam(params, 'startAtMillis', Number.NaN),
+        ownership: recordingImportOwnershipParam(params),
+        ...(sourceTag === undefined ? {} : { sourceTag }),
+      }, requestSignal)
+    }
     case 'offline-context': return await service.offlineContext(params as unknown as OfflineContextRequest,requestSignal)
     case 'recordings.delivery.page': return service.recordingDeliveryPage(recordingDeliveryQuery(params), requestSignal)
-    case 'recordings.device.get': return localRecordingDevice()
+    case 'recordings.device.get': return typeof service.desktopRecordingDevice === 'function' ? await service.desktopRecordingDevice() : await localRecordingDevice({ uploadChannel: 'pc_direct' })
     case 'recordings.snapshot.get': return service.recordingSnapshot(params as unknown as import('./recording-snapshot.js').RecordingSnapshotInput, false, requestSignal)
     case 'recordings.snapshot.save': return service.recordingSnapshot(params as unknown as import('./recording-snapshot.js').RecordingSnapshotInput, true, requestSignal)
     case 'recordings.files.storage': return service.recordingFileStorage({ sessionRefs: params.sessionRefs as string[] }, requestSignal)
@@ -2200,6 +2248,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'recordings.import.tasks.cancel': return await service.cancelRecordingImportTask(stringParam(params, 'taskId'), numberParam(params, 'expectedUserId', Number.NaN))
     case 'recordings.import.tasks.register': return await service.registerRecordingImportTasks(params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal)
     case 'recordings.import.strategies.register': return await service.registerRecordingImportStrategies(
+      params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal,
+    )
+    case 'recordings.import.source-tags.register': return await service.registerRecordingImportSourceTags(
       params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal,
     )
     case 'recordings.import.list': return await service.recordingImportList(requestSignal, params.limit === undefined ? undefined : {
@@ -4116,7 +4167,31 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       )
     }
     case 'miniapps.desktop.latest': {
-      return miniAppDesktopRuntime?.getLatestSession() ?? null
+      const latest = miniAppDesktopRuntime?.getLatestSession()
+      return latest ? sanitizeMiniAppSessionForRenderer(latest) : null
+    }
+    case 'miniapps.desktop.grant-teams': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      if (typeof service.projectMiniAppGrantedTeamRefs !== 'function') {
+        throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权映射能力暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        throw new ArkmePluginError('miniapp-grant-session-required', '请指定有效的小程序会话 ID', false, 400)
+      }
+      const candidateTeamRefs = Array.isArray(params.teamRefs)
+        ? params.teamRefs.filter((r): r is string => typeof r === 'string' && r.trim() !== '').map((r) => r.trim())
+        : undefined
+      const grantsByScope = miniAppDesktopRuntime.getSessionGrantedTeamIds(sessionId)
+      return await service.projectMiniAppGrantedTeamRefs(
+        {
+          grantsByScope,
+          ...(candidateTeamRefs && candidateTeamRefs.length > 0 ? { candidateTeamRefs } : {}),
+        },
+        requestSignal,
+      )
     }
     case 'miniapps.desktop.grant': {
       if (!miniAppDesktopRuntime) {
@@ -4127,26 +4202,156 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const rawToggle = params.toggle && typeof params.toggle === 'object' && !Array.isArray(params.toggle)
         ? params.toggle as Record<string, unknown>
         : undefined
-      const toggle = rawToggle && typeof rawToggle.scope === 'string' && typeof rawToggle.enabled === 'boolean'
-        ? { scope: rawToggle.scope.trim(), enabled: rawToggle.enabled }
-        : undefined
       const expectedGrantRevision = typeof params.expectedGrantRevision === 'number' && Number.isFinite(params.expectedGrantRevision)
         ? Math.trunc(params.expectedGrantRevision)
         : undefined
-      const grants = rawGrants
-        .filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object')
-        .map((g) => ({
-          scope: typeof g.scope === 'string' ? g.scope : '',
-          range: (g.range === 'all' ? 'all' : g.range === 'topics' ? 'topics' : 'created_by_app') as 'created_by_app' | 'all' | 'topics',
-          ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
-        }))
+      const resolvedTeamRefsByScope = new Map<string, string[]>()
+      let toggle: {
+        scope: string
+        enabled: boolean
+        range?: DesktopMiniAppGrantInput['range']
+        allowed_team_ids?: number[]
+      } | undefined
+      if (rawToggle && typeof rawToggle.scope === 'string' && typeof rawToggle.enabled === 'boolean') {
+        if (rawToggle.allowed_team_ids !== undefined || rawToggle.allowedTeamIds !== undefined) {
+          throw new ArkmePluginError('miniapp-grant-failed', '禁止直接提交裸数字 team_id，请通过团队引用授权', false, 400)
+        }
+        const scope = rawToggle.scope.trim()
+        const rawToggleRange = typeof rawToggle.range === 'string' ? rawToggle.range.trim() : ''
+        if (rawToggle.enabled && rawToggleRange === 'selected_teams') {
+          const rawRefs = Array.isArray(rawToggle.allowedTeamRefs)
+            ? rawToggle.allowedTeamRefs.filter((r): r is string => typeof r === 'string' && r.trim() !== '').map((r) => r.trim())
+            : []
+          if (rawRefs.length === 0 || rawRefs.length > 200) {
+            throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要选择 1..200 个有效团队', false, 400)
+          }
+          if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
+            throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权校验能力暂不可用', true, 503)
+          }
+          const resolved = await service.resolveMiniAppTeamGrantRefs(rawRefs, requestSignal)
+          toggle = { scope, enabled: true, range: 'selected_teams', allowed_team_ids: resolved.teamIds }
+          resolvedTeamRefsByScope.set(
+            scope,
+            resolved.teamIds.map((id) => resolved.validRefsByTeamId.get(id)!).filter(Boolean),
+          )
+        } else if (rawToggle.enabled && rawToggleRange === 'all') {
+          toggle = { scope, enabled: true, range: 'all' }
+        } else {
+          toggle = { scope, enabled: rawToggle.enabled }
+        }
+      }
+      let grants: DesktopMiniAppGrantInput[] = []
+      if (!toggle) {
+        const rawGrantObjects = rawGrants.filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object' && !Array.isArray(g))
+        for (const g of rawGrantObjects) {
+          if (g.allowed_team_ids !== undefined || g.allowedTeamIds !== undefined) {
+            throw new ArkmePluginError('miniapp-grant-failed', '禁止直接提交裸数字 team_id，请通过团队引用授权', false, 400)
+          }
+        }
+        // Align deduplication with desktop-runtime (first occurrence per scope wins) before resolving team refs.
+        const seenGrantScopes = new Set<string>()
+        const grantObjects: Record<string, unknown>[] = []
+        for (const g of rawGrantObjects) {
+          const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+          if (scope !== '') {
+            if (seenGrantScopes.has(scope)) continue
+            seenGrantScopes.add(scope)
+          }
+          grantObjects.push(g)
+        }
+        // Resolve all selected_teams grant groups against ONE shared list-mine snapshot.
+        const selectedTeamGrantEntries: Array<{ index: number; refs: string[] }> = []
+        const selectedTeamEntryPosByIndex = new Map<number, number>()
+        const uniqueAllTeamRefs = new Set<string>()
+        for (let i = 0; i < grantObjects.length; i++) {
+          const g = grantObjects[i]!
+          if (g.range !== 'selected_teams') continue
+          if (!Array.isArray(g.allowedTeamRefs) || g.allowedTeamRefs.length === 0 || g.allowedTeamRefs.length > 200) {
+            throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要至少选择 1 个有效团队（最多 200 个）', false, 400)
+          }
+          const refs: string[] = []
+          for (const item of g.allowedTeamRefs) {
+            if (typeof item !== 'string' || item.trim() === '') {
+              throw new ArkmePluginError('miniapp-grant-failed', '团队引用格式无效，请刷新团队列表后重试', false, 400)
+            }
+            const trimmed = item.trim()
+            refs.push(trimmed)
+            uniqueAllTeamRefs.add(trimmed)
+          }
+          selectedTeamEntryPosByIndex.set(i, selectedTeamGrantEntries.length)
+          selectedTeamGrantEntries.push({ index: i, refs })
+        }
+        let resolvedGroups: Array<{ teamIds: number[]; validRefsByTeamId: Map<number, string>; teamIdByRef: Map<string, number> }> | undefined
+        if (selectedTeamGrantEntries.length > 0) {
+          if (typeof service.resolveMiniAppTeamGrantRefGroups === 'function') {
+            resolvedGroups = await service.resolveMiniAppTeamGrantRefGroups(
+              selectedTeamGrantEntries.map((entry) => entry.refs),
+              requestSignal,
+            )
+          } else if (typeof service.resolveMiniAppTeamGrantRefs === 'function' && uniqueAllTeamRefs.size <= 200) {
+            const batchResolved = await service.resolveMiniAppTeamGrantRefs([...uniqueAllTeamRefs], requestSignal)
+            resolvedGroups = selectedTeamGrantEntries.map((entry) => {
+              const validRefsByTeamId = new Map<number, string>()
+              const teamIdByRef = new Map<string, number>()
+              for (const ref of entry.refs) {
+                const id = batchResolved.teamIdByRef.get(ref)
+                if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+                  if (!validRefsByTeamId.has(id)) validRefsByTeamId.set(id, ref)
+                  teamIdByRef.set(ref, id)
+                }
+              }
+              const teamIds = [...validRefsByTeamId.keys()].sort((a, b) => a - b)
+              return { teamIds, validRefsByTeamId, teamIdByRef }
+            })
+          } else {
+            throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权校验能力暂不可用', true, 503)
+          }
+        }
+        grants = []
+        for (let i = 0; i < grantObjects.length; i++) {
+          const g = grantObjects[i]!
+          const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+          if (g.range === 'selected_teams') {
+            const entryPos = selectedTeamEntryPosByIndex.get(i)
+            const resolved = entryPos !== undefined ? resolvedGroups?.[entryPos] : undefined
+            const resolvedIds = resolved?.teamIds ?? []
+            const orderedRefs = resolved
+              ? resolvedIds.map((id) => resolved.validRefsByTeamId.get(id)!).filter(Boolean)
+              : []
+            if (resolvedIds.length === 0 || resolvedIds.length > 200) {
+              throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要至少选择 1 个有效团队（最多 200 个）', false, 400)
+            }
+            resolvedTeamRefsByScope.set(scope, orderedRefs)
+            grants.push({
+              scope,
+              range: 'selected_teams',
+              allowed_team_ids: resolvedIds,
+            })
+            continue
+          }
+          const range: DesktopMiniAppGrantInput['range'] =
+            g.range === 'all'
+              ? 'all'
+              : g.range === 'topics'
+                ? 'topics'
+                : g.range === 'room'
+                  ? 'room'
+                  : 'created_by_app'
+          grants.push({
+            scope,
+            range,
+            ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+          })
+        }
+      }
       try {
-        return await miniAppDesktopRuntime.confirmGrants({
+        const updated = await miniAppDesktopRuntime.confirmGrants({
           sessionId,
           ...(toggle ? { toggle } : { grants }),
           ...(expectedGrantRevision === undefined ? {} : { expectedGrantRevision }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
+        return sanitizeMiniAppSessionForRenderer(updated, resolvedTeamRefsByScope)
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
         const message = error instanceof Error ? error.message : '小程序权限授权失败'
@@ -4168,13 +4373,16 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const visitId = stringParam(params, 'visitId').trim()
       const envelope = params.envelope && typeof params.envelope === 'object' ? params.envelope as Record<string, unknown> : {}
       const confirmationToken = stringParam(params, 'confirmationToken').trim()
-      return await miniAppDesktopRuntime.handleBridgeCall({
+      const bridgeResult = await miniAppDesktopRuntime.handleBridgeCall({
         sessionId,
         ...(visitId === '' ? {} : { visitId }),
         envelope,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
+      return bridgeResult.session
+        ? { ...bridgeResult, session: sanitizeMiniAppSessionForRenderer(bridgeResult.session) }
+        : bridgeResult
     }
     case 'miniapps.desktop.wait-changes': {
       if (!miniAppDesktopRuntime) {
@@ -4219,13 +4427,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID', false, 400)
       }
       try {
-        return await miniAppDesktopRuntime.openCloud({
+        const opened = await miniAppDesktopRuntime.openCloud({
           extensionId,
           ...(shareRef === '' ? {} : { shareRef }),
           ...(launchSource === '' ? {} : { launchSource }),
           ...(launchParams === undefined ? {} : { launchParams }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
+        return sanitizeMiniAppSessionForRenderer(opened)
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
         throw new ArkmePluginError(

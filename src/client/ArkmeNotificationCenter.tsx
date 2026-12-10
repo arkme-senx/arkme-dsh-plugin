@@ -24,6 +24,7 @@ import {
 } from '../miniapp-notification-contract.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
+import { MiniAppWindowOpenError, openMiniAppInWindowOrFallback } from './miniapp-window.js'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type {
   ArkmeArrangementReminderEvent,
@@ -587,15 +588,19 @@ function NotificationConversation({ data, preview, headerAction }: { data: Retur
           return
         }
         try {
-          const session = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', {
+          const result = await openMiniAppInWindowOrFallback({
             extensionId: notice.extensionId,
             launchParams: {
               notification_uid: notice.notificationUid,
               ...(notice.route ? { notification_route: notice.route } : {}),
             },
+            ...(scope === undefined ? {} : { accountKey: scope }),
           })
-          if (accountScope() === scope) setMiniAppSession(session)
+          if (result.mode === 'modal' && accountScope() === scope) setMiniAppSession(result.session)
         } catch (caught) {
+          if (caught instanceof MiniAppWindowOpenError) {
+            throw caught
+          }
           const msg = caught instanceof Error ? caught.message : String(caught)
           if (msg.includes('dsh-engine-not-ready') || msg.includes('本机电脑引擎')) {
             setPendingMiniAppItem(item)

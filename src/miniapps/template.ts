@@ -543,10 +543,11 @@ const MAX_EXTRACTED_BYTES = 12 * 1024 * 1024
 const ALL_ONLY_SCOPES = new Set([
   'recording:read', 'call:read', 'person:read',
   'event:read', 'event:write', 'event:manage',
-  'team_agent:read', 'team_agent:write', 'team_agent:manage',
   'ai:embed', 'ai:multimodal', 'ai:media_gen',
   'pipeline:run', 'notification:send', 'activity:write',
 ])
+const TEAM_SCOPES = new Set(['storage:team', 'team_agent:read', 'team_agent:write', 'team_agent:manage'])
+const TEAM_RANGES = new Set(['selected_teams', 'all'])
 const CHAT_RANGES = new Set(['selected_chats', 'direct_only', 'group_only', 'all'])
 const STD_RANGES = new Set(['created_by_app', 'topics', 'all'])
 const ROOM_COEXIST_SCOPES = new Set(['room:session', 'room:state', 'storage:private', 'ai:complete', 'activity:write'])
@@ -640,7 +641,9 @@ function extractForbiddenActivityMetricKeys(callArgs) {
 
 function validGrantRangeForScope(scope, range) {
   if (scope === 'room:session' || scope === 'room:state') return range === 'room'
+  if (scope === 'conversation:mount' || scope === 'conversation:state') return range === 'conversation'
   if (scope === 'chat:read') return CHAT_RANGES.has(range)
+  if (TEAM_SCOPES.has(scope)) return TEAM_RANGES.has(range)
   if (scope === 'ai:complete') return range === 'all' || range === 'created_by_app'
   if (ALL_ONLY_SCOPES.has(scope)) return range === 'all'
   return STD_RANGES.has(range)
@@ -737,6 +740,7 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})delete\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.delete['"]\`, 'g'), 'arrangement:delete'],
   [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
   [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})team(?:Collection|(?:\${dot})collection)(?:\${dot})(?:upsert|delete|query|sync|resync)\\\\b|['"]mp\\\\.team(?:Collection|\\\\.collection)\\\\.(?:upsert|delete|query|sync|resync)['"]\`, 'g'), 'storage:team'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:pickImage|pickVideo)\\\\b|['"]mp\\\\.media\\\\.(?:pickImage|pickVideo)['"]\`, 'g'), 'media:pick'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:takePhoto|scanCode)\\\\b|['"]mp\\\\.media\\\\.(?:takePhoto|scanCode)['"]\`, 'g'), 'media:camera'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})recordAudio\\\\b|['"]mp\\\\.media\\\\.recordAudio['"]\`, 'g'), 'media:microphone'],

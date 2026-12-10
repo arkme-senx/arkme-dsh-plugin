@@ -13,6 +13,8 @@ describe('independent recording day reads', () => {
     const owner = {
       validateRecordingWindow: vi.fn(), recordingDayStart: () => new Date(2026, 10, 3),
       runtime: { requireSession: async () => ({ userId: 42 }) }, ensureRecordingSession: vi.fn(),
+      recordingOriginRefKey: vi.fn(async () => Buffer.alloc(32, 1)),
+      recordingOriginBinding: vi.fn((userId: number) => ({ viewerUserId: userId, environment: 'production' })),
       recordingTranscriptPageWithSession: calls.transcript, recordingProjectionWithSession: calls.projection,
       readOwner: { physicalCoverage: calls.coverage, dayMetrics: calls.metrics },
     }

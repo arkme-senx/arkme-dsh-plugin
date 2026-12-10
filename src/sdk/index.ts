@@ -47,7 +47,15 @@ import type { RecordingFileImportInput, PublicRecordingImportJob } from '../reco
 export type { RecordingFileImportInput, PublicRecordingImportJob } from '../recording-import-contract.js'
 import { isRecordingInstantOnOrAfterUnixEpoch, isRecordingLocalDateOnOrAfterMinimum } from '../recording-time.js'
 import type { ArkmeRecordingTranscriptPage, ArkmeRecordingTranscriptPageOptions } from '../types.js'
-export type { ArkmeRecordingTranscriptPage, ArkmeRecordingTranscriptPageOptions, ArkmeRecordingWorkbenchItem } from '../types.js'
+export type {
+  ArkmeRecordingOriginKind,
+  ArkmeRecordingOriginProvenance,
+  ArkmeRecordingOriginSummary,
+  ArkmeRecordingTranscriptPage,
+  ArkmeRecordingTranscriptPageOptions,
+  ArkmeRecordingUploadChannel,
+  ArkmeRecordingWorkbenchItem,
+} from '../types.js'
 export { appendRecordingTranscriptPage, readCompleteRecordingTranscript } from '../recording-transcript-page.js'
 import { connectRealtimeDictation, type RealtimeDictationOptions } from '../realtime-dictation-client.js'
 import type { RealtimeDictationRequest, RealtimeDictationSnapshot, RealtimeDictationHandle } from '../realtime-dictation-contract.js'
@@ -3226,10 +3234,13 @@ export class ArkmeSdk {
       || !['self', 'other'].includes(input.ownership)) throw new TypeError('Invalid recording import input')
     const timeZone = input.timeZone === undefined ? undefined : recordingTimeZone(input.timeZone)
     await this.requireRecordingFileImport(signal)
-    if (input.strategy !== undefined && (await this.capabilities(signal)).features.recordingStrategiesV1 !== true) throw new Error('当前 Provider 不支持选择录音策略')
+    const { features } = await this.capabilities(signal)
+    if (input.strategy !== undefined && features.recordingStrategiesV1 !== true) throw new Error('当前 Provider 不支持选择录音策略')
+    if (input.sourceTag !== undefined && features.recordingOriginTraceability !== true) throw new Error('当前 Provider 不支持录音来源备注')
     return this.call('recordings.import.file', {
       ...(input.strategy === undefined ? {} : { strategy: input.strategy }),
       ...(timeZone === undefined ? {} : { timeZone }),
+      ...(input.sourceTag === undefined ? {} : { sourceTag: input.sourceTag }),
       fileRef: input.fileRef, startAtMillis: input.startAtMillis, ownership: input.ownership,
     }, signal)
   }
@@ -3288,10 +3299,14 @@ export class ArkmeSdk {
     const { features } = await this.capabilities(options.signal)
     if (features.recordingTranscriptPages !== true) throw new Error('当前 Provider 不支持录音分页读取')
     if (options.versionRef && features.recordingTranscriptVersions !== true) throw new Error('当前 Provider 不支持转写历史版本')
+    if (options.originKeys && options.originKeys.length > 0 && features.recordingOriginTraceability !== true) {
+      throw new Error('当前 Provider 不支持按录音设备来源筛选')
+    }
     return await this.call<ArkmeRecordingTranscriptPage>('recordings.transcript.page', {
       dateStamp, ...(options.window === undefined ? {} : {window: options.window}), ...(options.source === undefined ? {} : { source: options.source }),
       ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
       ...(options.versionRef ? { versionRef: options.versionRef } : {}),
+      ...(options.originKeys && options.originKeys.length > 0 ? { originKeys: options.originKeys } : {}),
     }, options.signal)
   }
 

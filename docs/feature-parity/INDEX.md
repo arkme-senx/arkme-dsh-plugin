@@ -1,11 +1,13 @@
-# 跨端功能契约与避坑索引 v56
+# 跨端功能契约与避坑索引 v58
 
-> 最新编辑时间：2026-12-10 02:01 (UTC-08:00)
+> 最新编辑时间：2026-12-10 03:25 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| 桌面端小程序独立新窗口（全入口统一新窗、无损缩放与旧壳兼容回退） | 🟠 Round 3 评审 0 findings `APPROVE`，213 条单测与真实 Electron 43 多窗口 E2E 通过，合入 `dev` 发布中（`feat/c20261210-miniapp-new-window`） | v2 | [miniapp-desktop-window.md](./miniapp-desktop-window.md) | `src/client/miniapp-window.ts`, `src/client/ArkmeMiniAppWindow.tsx`, `src/client/miniapp-window-root.tsx`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/client/ArkmeMiniAppPlayerHost.tsx`, `src/client/standalone-shell.tsx` | 2026-12-10 03:25 |
+| 桌面端录音来源追溯、Host 加密令牌隔离与多源筛选 | 🟢 四端真机 E2E 与单测验收完成，已 Rebase `origin/dev@2da516e2b`，待 `jotmo-audio` 先行上线后合入 `dev`（`codex/c20261203-audio-source-traceability`） | v2 | [audio-source-traceability.md](./audio-source-traceability.md) | `src/recording-origin.ts`, `src/recording-device.ts`, `src/client/recordings/useRecordingOriginFilter.ts`, `src/client/recordings/recording-origin-presentation.ts` | 2026-12-10 |
 | Arkme 插件客户端内热刷新支撑（首选端口复用、受控忙碌探针与跨平台原子停机） | 本地单测、类型检查与真实 Electron 热刷新 E2E 通过，待 macOS/Windows 打包实机验收 | v1 | [runtime-inplace-refresh.md](./runtime-inplace-refresh.md) | `src/standalone-core.ts`, `src/local-recorder/owner.ts`, `src/realtime-dictation-socket.ts`, `src/services/recording-service.ts`, `src/arkme-service.ts`, `src/client/app-update-store.ts`, `src/client/standalone-shell.tsx`, `src/client/recordings/ArkmeDirectRecording.tsx`, `src/client/recordings/direct-recording-store.ts` | 2026-12-09 20:30 |
 | 桌面端小程序自适应宽屏布局（`display.layout="responsive"`、双模式容器、单 iframe 无损缩放、UI Kit 响应式原语与宽屏自动体检） | 🔵 本地实现与验证中（`codex/c20261209-miniapp-desktop-responsive`） | v1 | [miniapp-desktop-responsive.md](./miniapp-desktop-responsive.md) | `src/miniapps/types.ts`, `src/miniapps/validator.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/miniapp-player-layout.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/miniapps/audit.ts`, `src/miniapps/blueprints.ts` | 2026-12-09 03:00 |
 | 桌面端录音板块极速加载、横向时间轴直跳与持久化缓存 | 🟠 已对齐 `jotmo-audio` `origin/master` (`e5acc9a`) 权威 `/overview` 契约与 `#1584` 修正，完成双环境真数据端到端验收与 R1–R2 评审收敛（`arkme-code-1001` 回退、冷启 `surface-state` 中止竞态、卸载账号隔离、回环高优队列与吸顶直跳条）（`feat/c20261206-recording-fast-load`） | v10 | [recording-fast-load-cache.md](./recording-fast-load-cache.md) | `src/recording-cache-store.ts`, `src/services/recording-service.ts`, `src/services/recording-transcript-versions.ts`, `src/client/recordings/recording-day-cache.ts`, `src/client/recordings/useRecordingTranscriptSeek.ts`, `src/client/ArkmeRecordingSurface.tsx` | 2026-12-08 05:38 |

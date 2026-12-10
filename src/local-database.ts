@@ -1124,6 +1124,10 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     return await this.operationalState.recordingImportStrategies(...args)
   }
 
+  async recordingImportSourceTags(...args: Parameters<ArkmeStateStore['recordingImportSourceTags']>) {
+    return await this.operationalState.recordingImportSourceTags(...args)
+  }
+
   async planRecordingToolBatch(...args: Parameters<ArkmeStateStore['planRecordingToolBatch']>) {
     return await this.operationalState.planRecordingToolBatch(...args)
   }

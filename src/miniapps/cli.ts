@@ -298,7 +298,7 @@ const HELP_TEXT = `@senguoyun/jotmo-miniapp — 即我小程序外部 Agent 开�
   jotmo-miniapp whoami [--base-url https://openapi.jotmo.cc] [--json]
   jotmo-miniapp contract [--base-url https://openapi.jotmo.cc] [--json]
   jotmo-miniapp list [--scope mine|public] [--query <关键词>] [--json]
-  jotmo-miniapp publish <distDir> [--id mp-...] [--channel stable|draft] [--from mp-...@1.0.0] [--changelog <说明>] [--summary <摘要>] [--fix] [--json]
+  jotmo-miniapp publish <distDir> [--id mp-...] [--visibility private|team] [--channel stable|draft] [--from mp-...@1.0.0] [--changelog <说明>] [--summary <摘要>] [--fix] [--json]
   jotmo-miniapp skill print
   jotmo-miniapp skill install [--target all|claude|cursor|codex|agents|antigravity] [--dir <path>] [--json]
 
@@ -605,9 +605,21 @@ export async function runCli(argv: string[], io: CliIO = {
       if (extId && !MINIAPP_ID_RE.test(extId)) {
         throw new Error(`--id 格式无效（应为 mp-<32位小写十六进制>）：${extId}`)
       }
-      const rawChannel = (stringFlag(flags, 'channel') || 'stable') as MiniAppPublishChannel
+      const rawVisibility = stringFlag(flags, 'visibility')
+      let visibility: 'private' | 'team' | undefined
+      if (rawVisibility) {
+        if (rawVisibility !== 'private' && rawVisibility !== 'team') {
+          throw new Error(`--visibility 仅支持 private 或 team，收到：${rawVisibility}`)
+        }
+        visibility = rawVisibility
+      }
+      const explicitChannel = stringFlag(flags, 'channel')
+      const rawChannel = (explicitChannel || (visibility === 'team' ? 'draft' : 'stable')) as MiniAppPublishChannel
       if (rawChannel !== 'stable' && rawChannel !== 'draft') {
         throw new Error(`--channel 仅支持 stable 或 draft，收到：${rawChannel}`)
+      }
+      if (visibility === 'team' && rawChannel !== 'draft') {
+        throw new Error('--visibility team 通过 OpenAPI CLI 更新时仅支持 --channel draft（并需指定 --id mp-...）')
       }
       let derivedFrom: { parent_extension_id: string; parent_version: string } | undefined
       const fromFlag = stringFlag(flags, 'from')
@@ -624,6 +636,7 @@ export async function runCli(argv: string[], io: CliIO = {
       const res = await client.publishDirectory({
         distDir: path.resolve(io.cwd(), dirArg),
         ...(extId ? { extensionId: extId } : {}),
+        ...(visibility ? { visibility } : {}),
         channel: rawChannel,
         ...(derivedFrom ? { derivedFrom } : {}),
         ...(stringFlag(flags, 'changelog') ? { changelog: stringFlag(flags, 'changelog')! } : {}),

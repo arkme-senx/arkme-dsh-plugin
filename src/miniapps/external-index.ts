@@ -18,6 +18,7 @@ export {
   type MiniAppArrangementItem,
   type MiniAppBridgeErrorCode,
   type MiniAppDisplayDeclaration,
+  type MiniAppManifest,
   type MiniAppManifestV0,
   type MiniAppPermissionDeclaration,
   type MiniAppPermissionRange,
@@ -26,6 +27,10 @@ export {
   type MiniAppPipelineStepDeclaration,
   type MiniAppPipelineStepKind,
   type MiniAppPipelineTriggerDeclaration,
+  type MiniAppTeamStorageCollectionDecl,
+  type MiniAppTeamStorageDecl,
+  type MiniAppTeamStorageDeletePolicy,
+  type MiniAppTeamStorageWritePolicy,
   type MiniAppThemeTokensV1,
 } from './types.js'
 
@@ -48,6 +53,7 @@ export {
   type MiniAppDerivedFromInput,
   type MiniAppPackedArtifact,
   type MiniAppPublishChannel,
+  type MiniAppVisibility,
 } from './publisher.js'
 
 export { applyDeterministicManifestFixes, applyMobileViewportFixes } from './self-heal.js'

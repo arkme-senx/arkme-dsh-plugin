@@ -83,6 +83,7 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'arrangement:write': '创建或修改您的个人安排',
   'arrangement:delete': '删除您确认移除的安排',
   'storage:private': '保存小程序的本地视图与偏好设置',
+  'storage:team': '在授权团队内读写共享集合数据',
   'media:pick': '从系统相册选择图片或短视频用于界面展示',
   'media:camera': '使用原生相机拍照或扫码',
   'media:microphone': '使用原生录音面板录制音频',
@@ -279,7 +280,7 @@ export function applyDeterministicManifestFixes(
     }
     const defaultRange = defaultMiniAppGrantRangeForScope(scope)
     if (
-      (scope === 'person:read' || scope === 'event:read' || scope === 'event:write' || scope === 'event:manage' || scope === 'team_agent:read' || scope === 'team_agent:write' || scope === 'team_agent:manage' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
+      (scope === 'person:read' || scope === 'event:read' || scope === 'event:write' || scope === 'event:manage' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
       perm.default_range !== defaultRange
     ) {
       perm.default_range = defaultRange

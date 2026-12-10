@@ -40,6 +40,7 @@ import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from './workspace
 import { callArkme } from './api.js'
 import { bindConversationWindows } from './conversation-window-sync.js'
 import { bindLongArticleWindowAccount } from './long-article-window.js'
+import { bindMiniAppWindowMainHost } from './miniapp-window.js'
 import type { ArkmeOpenPrivateChatResult, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
 
 const EMPTY_SESSIONS_STATE = Object.freeze({
@@ -130,6 +131,7 @@ export default function StandaloneAuthenticatedWorkspace({
     const stopScreenshotAsk = webMode ? () => undefined : bindScreenshotAskDsh()
     const stopConversationWindows = webMode ? () => undefined : bindConversationWindows()
     const stopLongArticle = webMode ? () => undefined : bindLongArticleWindowAccount()
+    const stopMiniAppWindows = webMode ? () => undefined : bindMiniAppWindowMainHost()
     const stopAttachmentPreview = bindAttachmentPreviewAccount()
 
     let disposed = false
@@ -186,6 +188,7 @@ export default function StandaloneAuthenticatedWorkspace({
       resolving?.controller.abort()
       stopActivation()
       stopAttachmentPreview()
+      stopMiniAppWindows()
       stopLongArticle()
       stopConversationWindows()
       stopScreenshotAsk()
