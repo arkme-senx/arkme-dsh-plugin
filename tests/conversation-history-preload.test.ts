@@ -54,6 +54,8 @@ it('continues loading short or virtualized conversations when row progress advan
   expect(preload.shouldRequest('c3', 600, [10, 3])).toBe(true)
   expect(preload.shouldRequest('c4', 600, [11, 3])).toBe(true)
   // Still stops runaway empty/filtered pages when neither height nor progress advances.
-  expect(preload.shouldRequest('c5', 600, [11, 3])).toBe(true)
-  expect(preload.shouldRequest('c6', 600, [11, 3])).toBe(false)
+  expect(preload.shouldRequest('c5', 600, [11, 3], 1_000)).toBe(true)
+  expect(preload.shouldRequest('c6', 600, [11, 3], 1_000)).toBe(false)
+  // Recovers after the cooldown window instead of staying permanently stuck at the edge.
+  expect(preload.shouldRequest('c6', 600, [11, 3], 4_500)).toBe(true)
 })

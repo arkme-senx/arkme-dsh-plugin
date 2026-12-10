@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, useEffect, useRef } from 'react'
+import { act, useCallback, useEffect, useMemo, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { arkmeConversationTargetAnchor, arkmeConversationTargetRow } from '../src/client/conversation-viewport.js'
@@ -232,4 +232,95 @@ it('records deferred media heights without an extra React commit for measurement
     }
     expect(commit.mock.calls.length).toBe(before)
   } finally { await act(async () => root.unmount()); vi.restoreAllMocks(); vi.unstubAllGlobals() }
+})
+
+it('only re-renders changed and appended rows and incrementally observes new chunks without recreating IntersectionObserver', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  let observerInstances = 0
+  let notify!: IntersectionObserverCallback
+  const observe = vi.fn()
+  const unobserve = vi.fn()
+  const disconnect = vi.fn()
+  vi.stubGlobal('IntersectionObserver', class {
+    observe = observe
+    unobserve = unobserve
+    disconnect = disconnect
+    constructor(callback: IntersectionObserverCallback) {
+      observerInstances += 1
+      notify = callback
+    }
+  })
+  vi.stubGlobal('ResizeObserver', class { observe() {}; disconnect() {} })
+
+  const baseRows = Array.from({ length: 160 }, (_, index) => ({ id: `row-${index}` }))
+  const renderCalls: number[] = []
+  let latestRenderRow: ((index: number) => JSX.Element) | undefined
+
+  function Fixture({ rows, placeholderUid }: { rows: { id: string }[]; placeholderUid?: string }) {
+    const body = useRef<HTMLDivElement>(null)
+    const rowsRef = useRef(rows)
+    rowsRef.current = rows
+    const placeholdersRef = useRef(new Map<string, 'admission' | 'confirmed'>())
+    const sendPlaceholders = useMemo(() => {
+      const next = new Map<string, 'admission' | 'confirmed'>()
+      if (placeholderUid) next.set(placeholderUid, 'confirmed')
+      const prev = placeholdersRef.current
+      return prev.size === next.size && [...next.entries()].every(([k, v]) => prev.get(k) === v)
+        ? prev : (placeholdersRef.current = next)
+    }, [rows, placeholderUid])
+    const renderRow = useCallback((index: number) => {
+      renderCalls.push(index)
+      const row = rowsRef.current[index]!
+      return <li key={row.id} data-row={row.id} data-placeholder={sendPlaceholders.get(row.id) ?? ''}>{row.id}</li>
+    }, [sendPlaceholders])
+    latestRenderRow = renderRow
+    return <div ref={body}><ul><WindowedTimelineRows rowIds={rows} scrollport={body} renderRow={renderRow} /></ul></div>
+  }
+
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
+  try {
+    await act(async () => root.render(<Fixture rows={baseRows} />))
+    const chunks = [...host.querySelectorAll('[data-arkme-timeline-chunk]')]
+    await act(async () => {
+      notify(chunks.map(target => ({ target, isIntersecting: true }) as IntersectionObserverEntry), {} as IntersectionObserver)
+      await vi.advanceTimersByTimeAsync(20)
+    })
+    expect(observerInstances).toBe(1)
+    expect(observe).toHaveBeenCalledTimes(4)
+    expect(disconnect).not.toHaveBeenCalled()
+
+    const initialRenderRow = latestRenderRow
+    renderCalls.length = 0
+    observe.mockClear()
+
+    // Append 1 new message crossing the 40-row chunk boundary while keeping old row references stable.
+    // Simulate only the previous last row (gap change) and the appended row having new references.
+    const nextRows = [
+      ...baseRows.slice(0, 159),
+      { ...baseRows[159]! },
+      { id: 'row-160' },
+    ]
+    await act(async () => root.render(<Fixture rows={nextRows} />))
+    expect(latestRenderRow).toBe(initialRenderRow)
+    expect(observerInstances).toBe(1)
+    expect(disconnect).not.toHaveBeenCalled()
+    expect(observe).toHaveBeenCalledTimes(1)
+    expect(renderCalls).toEqual([159, 160])
+
+    // Mutate a single historical row (e.g. recall/re-edit) -> only that row re-renders.
+    renderCalls.length = 0
+    const editedRows = nextRows.map((row, index) => index === 12 ? { ...row } : row)
+    await act(async () => root.render(<Fixture rows={editedRows} />))
+    expect(renderCalls).toEqual([12])
+
+    // Changing placeholder map contents updates renderRow identity and reflects the new state.
+    renderCalls.length = 0
+    await act(async () => root.render(<Fixture rows={editedRows} placeholderUid="row-160" />))
+    expect(latestRenderRow).not.toBe(initialRenderRow)
+    expect(host.querySelector('[data-row="row-160"]')?.getAttribute('data-placeholder')).toBe('confirmed')
+  } finally {
+    await act(async () => root.unmount())
+    host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers()
+  }
 })
