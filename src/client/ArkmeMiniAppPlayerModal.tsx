@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
+import { ArkmeFloatingArkoCompanion, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -628,6 +629,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
   }, [accountKey, authSnapshot])
   const [activeSession, setActiveSession] = useState<DesktopMiniAppSessionSummary>(session)
   const [title, setTitle] = useState(session.name)
+  const [companionStateSnapshot, setCompanionStateSnapshot] = useState<Record<string, string>>({})
   const [backVisible, setBackVisible] = useState(false)
   const [pullRefreshing, setPullRefreshing] = useState(false)
   const [nativeModalBusy, setNativeModalBusy] = useState(false)
@@ -700,6 +702,8 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     toastTimerRef.current = window.setTimeout(() => { setToast('') }, 2400)
   }
 
+  useEffect(() => trackDesktopMiniAppOverlayMount(), [])
+
   useEffect(() => {
     const switchedSession = observedCollectionSessionIdRef.current !== session.sessionId
     activeSessionIdRef.current = session.sessionId
@@ -707,6 +711,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     setTitle(session.name)
     setBackVisible(false)
     if (switchedSession) {
+      setCompanionStateSnapshot({})
       setDiagEntries([])
       setLiveAuditSnapshot(undefined)
       setWhiteScreenConfirmed(false)
@@ -1080,6 +1085,24 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
           setPullRefreshing(false)
         } else if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
           setTitle(params.title.trim())
+        } else if (method === 'mp.companion.setState' && params.state && typeof params.state === 'object' && !Array.isArray(params.state)) {
+          const nextState: Record<string, string> = {}
+          let count = 0
+          for (const [k, v] of Object.entries(params.state as Record<string, unknown>)) {
+            if (count >= 24) break
+            const cleanKey = k.trim().slice(0, 64)
+            if (!cleanKey) continue
+            const lowerKey = cleanKey.toLowerCase()
+            if (/(password|passwd|token|secret|cookie|authorization|otp|credential)/i.test(lowerKey)) continue
+            if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+              const cleanVal = String(v).trim().slice(0, 120)
+              if (cleanVal) {
+                nextState[cleanKey] = cleanVal
+                count += 1
+              }
+            }
+          }
+          setCompanionStateSnapshot(nextState)
         } else if (method === 'mp.ui.setOrientation' && (params.orientation === 'portrait' || params.orientation === 'landscape' || params.orientation === 'auto')) {
           setRuntimeOrientation(params.orientation)
         } else if (method === 'mp.ui.toast' && typeof params.message === 'string') {
@@ -2625,6 +2648,20 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
             </footer>}
           </>
         )}
+        <ArkmeFloatingArkoCompanion
+          surface="miniapp"
+          suppressed={Boolean(pendingConfirm)}
+          contextMeta={{
+            mode: 'miniapp',
+            targetId: activeSession.extensionId,
+            targetName: title || activeSession.name,
+            title: title || activeSession.name,
+            summary: activeSession.description
+              ? `桌面端即我小程序「${title || activeSession.name}」：${activeSession.description}`
+              : `桌面端即我小程序「${title || activeSession.name}」`,
+            stateSnapshot: companionStateSnapshot,
+          }}
+        />
       </section>
     </div>
   )

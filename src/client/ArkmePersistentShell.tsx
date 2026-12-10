@@ -16,6 +16,7 @@ import type {} from './slots-contract.js'
 import type { ArkmeAuthSnapshot, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
 import { ArkmeOutgoingCallHost } from './ArkmeOutgoingCallHost.js'
 import { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
+import { ArkmeFloatingArkoCompanion, useDesktopMiniAppOverlayOpen } from './ArkmeFloatingArkoCompanion.js'
 import { ArkmeHomeTour } from './ArkmeHomeTour.js'
 import { startArkmeDirectoryBadge } from './directory-badge-runtime.js'
 import { ArkmeProductNavigation } from './ArkmeProductNavigation.js'
@@ -200,9 +201,26 @@ export function ArkmePersistentClientRuntime() {
     arkmeUi.authChanged(true, true)
   }, [auth, ui.mode])
 
+  const miniAppOverlayOpen = useDesktopMiniAppOverlayOpen()
+
   return <>
     <ArkmeOutgoingCallHost />
     <ArkmeMiniAppPlayerHost />
+    <ArkmeFloatingArkoCompanion
+      surface="main"
+      suppressed={
+        ui.mode === 'arko'
+        || ui.mode === 'arko-home'
+        || ui.mode === 'login'
+        || ui.webLoginDialogOpen === true
+        || ui.miniAppLaunchRequest !== undefined
+        || miniAppOverlayOpen
+      }
+      contextMeta={{
+        mode: ui.mode,
+        title: ui.mode,
+      }}
+    />
     <IdentityShareHost />
     {avatarScopeKey && <TeamMessagingMount key={avatarScopeKey} accountKey={avatarScopeKey} active={auth?.status === 'authenticated'} />}
     {avatarScopeKey && <TeamOutboundMount key={`outbound:${avatarScopeKey}`} accountKey={avatarScopeKey} active={auth?.status === 'authenticated'} />}

@@ -2002,6 +2002,25 @@ export class ServiceRuntime {
     })
   }
 
+  async authenticatedIntelligentGet<T>(
+    path: string,
+    initialSession?: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    options: ArkmeRemoteRequestOptions = {},
+  ): Promise<T> {
+    let session = initialSession ?? await this.requireSession()
+    const requestOptions = () => this.authenticatedRequestOptions(session, 'intelligent', 'interactive-read', options)
+    try {
+      return await this.get<T>(this.config.intelligentBaseUrl, path, session.accessToken, [200], signal, requestOptions(), true)
+    } catch (error) {
+      if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403', 'invalid_access_token'].includes(error.code)) {
+        throw error
+      }
+      session = await this.refreshAccessToken(session)
+      return await this.get<T>(this.config.intelligentBaseUrl, path, session.accessToken, [200], signal, requestOptions(), true)
+    }
+  }
+
   async authenticatedIntelligentPost<T>(
     path: string,
     body: Record<string, unknown>,
