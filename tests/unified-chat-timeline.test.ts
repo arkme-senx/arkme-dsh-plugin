@@ -280,6 +280,143 @@ describe('unified member join names', () => {
     const { service } = setup([{ user_id: 7, extra_json: {} }], lookup)
     await expect(service.read('ref', {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
   })
+
+  it('falls back to default member name when join profile lookup exceeds the 400ms budget', async () => {
+    vi.useFakeTimers()
+    try {
+      let lookupSignal: AbortSignal | undefined
+      const lookup = vi.fn((_ids: number[], _session: unknown, signal?: AbortSignal) => {
+        lookupSignal = signal
+        return new Promise<Map<number, { displayName: string }>>((_, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })
+      const { service } = setup([{ user_id: 7, extra_json: {} }], lookup)
+      const pending = service.read('ref')
+      await vi.advanceTimersByTimeAsync(400)
+      const page = await pending
+      expect(lookupSignal?.aborted).toBe(true)
+      expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
+      service.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('uses a tighter 30ms profile budget for newer pagination member joins', async () => {
+    vi.useFakeTimers()
+    try {
+      let lookupSignal: AbortSignal | undefined
+      const lookup = vi.fn((_ids: number[], _session: unknown, signal?: AbortSignal) => {
+        lookupSignal = signal
+        return new Promise<Map<number, { displayName: string }>>((_, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })
+      const post = vi.fn(async () => ({ ...response(), newer_cursor: 'next-newer', timeline_items: [{
+        event_id: 'join-7', kind: 'member_join', source: 'group_metadata', occurred_at: 1700000000000,
+        order_tie: 'join-7', content_status: 'available', payload: { user_id: 7, extra_json: {} },
+      }] }))
+      const chat = new ChatService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+        stateStore: { uniqueCode: async () => 'key' } } as never, {} as never, { publicProfileSummariesByUserIds: lookup, prefetchTimelineAvatars: vi.fn() } as never, {} as never)
+      const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+        stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+        { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+        chat as never, {} as never)
+      try {
+        const initPending = service.read('ref')
+        await vi.advanceTimersByTimeAsync(400)
+        const initial = await initPending
+        lookupSignal = undefined
+        const newerPending = service.read('ref', { mode: 'newer', cursor: initial.unified!.newerCursor! })
+        await vi.advanceTimersByTimeAsync(30)
+        const page = await newerPending
+        expect(lookupSignal?.aborted).toBe(true)
+        expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
+        expect(page.cache).toMatchObject({ persistence: 'deferred', stale: true })
+      } finally { service.dispose() }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves real member join names on newer pagination when profiles resolve within the 30ms budget', async () => {
+    const lookup = vi.fn(async () => new Map([[7, { displayName: '缓存命中成员' }]]))
+    const post = vi.fn(async () => ({ ...response(), newer_cursor: 'next-newer', timeline_items: [{
+      event_id: 'join-7', kind: 'member_join', source: 'group_metadata', occurred_at: 1700000000000,
+      order_tie: 'join-7', content_status: 'available', payload: { user_id: 7, extra_json: {} },
+    }] }))
+    const chat = new ChatService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+      stateStore: { uniqueCode: async () => 'key' } } as never, {} as never, { publicProfileSummariesByUserIds: lookup, prefetchTimelineAvatars: vi.fn() } as never, {} as never)
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+      stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+      chat as never, {} as never)
+    try {
+      const initial = await service.read('ref')
+      const page = await service.read('ref', { mode: 'newer', cursor: initial.unified!.newerCursor! })
+      expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '缓存命中成员' }] } })
+      expect(page.cache?.stale).toBe(false)
+    } finally { service.dispose() }
+  })
+
+  it('defers caching on fast profile lookup failure during newer pagination and keeps 400ms budget for older', async () => {
+    vi.useFakeTimers()
+    try {
+      const lookup = vi.fn().mockRejectedValueOnce(new Error('fast network error'))
+        .mockImplementationOnce((_ids: number[], _session: unknown, signal?: AbortSignal) => new Promise<Map<number, { displayName: string }>>((resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+          setTimeout(() => resolve(new Map([[7, { displayName: '历史成员' }]])), 50)
+        }))
+      const post = vi.fn(async () => ({ ...response(), newer_cursor: 'next-newer', older_cursor: 'next-older', timeline_items: [{
+        event_id: 'join-7', kind: 'member_join', source: 'group_metadata', occurred_at: 1700000000000,
+        order_tie: 'join-7', content_status: 'available', payload: { user_id: 7, extra_json: {} },
+      }] }))
+      const chat = new ChatService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+        stateStore: { uniqueCode: async () => 'key' } } as never, {} as never, { publicProfileSummariesByUserIds: lookup, prefetchTimelineAvatars: vi.fn() } as never, {} as never)
+      const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+        stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+        { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+        chat as never, {} as never)
+      try {
+        const init = await service.read('ref', { mode: 'initial' })
+        // Reset mock for explicit newer fast-fail + older 50ms test
+        lookup.mockReset()
+        lookup.mockRejectedValueOnce(new Error('fast network error'))
+        lookup.mockImplementationOnce((_ids: number[], _session: unknown, signal?: AbortSignal) => new Promise<Map<number, { displayName: string }>>((resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+          setTimeout(() => resolve(new Map([[7, { displayName: '历史成员' }]])), 50)
+        }))
+        const newerPage = await service.read('ref', { mode: 'newer', cursor: init.unified!.newerCursor! })
+        expect(newerPage.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
+        expect(newerPage.cache).toMatchObject({ persistence: 'deferred', stale: true })
+
+        const olderPending = service.read('ref', { mode: 'older', cursor: init.unified!.olderCursor! })
+        await vi.advanceTimersByTimeAsync(50)
+        const olderPage = await olderPending
+        expect(olderPage.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '历史成员' }] } })
+        expect(olderPage.cache?.stale).toBe(false)
+      } finally { service.dispose() }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['newer', 'older'] as const)('defers human avatars on %s pagination reads for non-delegated chats', async mode => {
+    const project = vi.fn(async () => [])
+    const post = vi.fn(async () => ({ ...response(), newer_cursor: 'next-newer', older_cursor: 'next-older' }))
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' },
+      stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+      { projectChatTimelineItems: project } as never, {} as never)
+    try {
+      const initial = await service.read('ref')
+      const cursor = mode === 'newer' ? initial.unified!.newerCursor! : initial.unified!.olderCursor!
+      project.mockClear()
+      await service.read('ref', { mode, cursor })
+      expect(project.mock.calls[0]?.[4]).toEqual({ deferHumanAvatars: true })
+    } finally { service.dispose() }
+  })
 })
 
 describe('sealed system event navigation', () => {

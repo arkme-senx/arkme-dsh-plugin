@@ -23,7 +23,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import type { ArkmeSourceItem, ArkmeSourceList } from '../types.js'
+import type { ArkmeOpenPrivateChatResult, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
 import './composer-draft-auth-binding.js'
 import './private-chat-actions-auth-binding.js'
 import { callArkme } from './api.js'
@@ -35,6 +35,7 @@ import {
   ArkmePersistentDetails, ArkmePersistentSidebar, ArkmePersistentWorkspace,
 } from './ArkmePersistentShell.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
+import { arkmeAuthStore } from './auth-store.js'
 import { arkmeAppUpdateStore } from './app-update-store.js'
 import {
   arkmeDesktopNotifications,
@@ -48,6 +49,8 @@ import { arkmeUi } from './ui-controller.js'
 import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from './workspace-crash-diagnostics.js'
 import type { ComponentProps } from 'react'
 import { observeExtensionShareDeepLinks } from './extension-share-deeplink.js'
+import { bindPrivateChatDeepLinks, emitPrivateChatDeepLinkError } from './private-chat-deeplink.js'
+import { ArkmePrivateChatDeepLinkFeedback } from './ArkmePrivateChatDeepLinkFeedback.js'
 import { deepSeekHarnessEmbedRequested, openEmbeddedDshSession } from './DeepSeekHarnessSurface.js'
 import { installArkmeRedesignStyles } from './redesign/styles.js'
 import { installHarnessConversationLayoutLoader } from './harness-conversation-layout.js'
@@ -167,6 +170,17 @@ export function apply(ctx: ClientContext): void {
 			window,
 			intent => { arkmeUi.openExtensionShare(intent.shareRef, intent.action) },
 		), 'dsh-arkme: extension share deep links')
+		ctx.effect(() => bindPrivateChatDeepLinks({
+			location: window.location,
+			history: window.history,
+			target: window,
+			authStore: arkmeAuthStore,
+			ui: arkmeUi,
+			chatDirectory: arkmeChatDirectory,
+			openPrivateChat: (peerUserId, signal) =>
+				callArkme<ArkmeOpenPrivateChatResult>('chat.private.open', { peerUserId }, signal),
+			onError: error => { emitPrivateChatDeepLinkError(error) },
+		}), 'dsh-arkme: private chat deep links')
 	}
 
   ctx.effect(() => ctx.locale.register(ARKME_LOGIN_LOCALE_NAMESPACE, {
@@ -192,7 +206,7 @@ export function apply(ctx: ClientContext): void {
     const host = document.createElement('div')
     document.body.append(host)
     const root = createRoot(host)
-    root.render(<><ArkmeLogoutFailureToast /><ArkmeWorkBuddyFeedback /></>)
+    root.render(<><ArkmeLogoutFailureToast /><ArkmeWorkBuddyFeedback /><ArkmePrivateChatDeepLinkFeedback /></>)
     return () => { root.unmount(); host.remove() }
   }, 'dsh-arkme: application feedback')
   ctx.effect(() => bindScreenshotAskDsh(), 'dsh-arkme: screenshot ask DSH')
@@ -390,6 +404,7 @@ export {
   deepSeekHarnessEmbedUrl,
 } from './DeepSeekHarnessSurface.js'
 export { ArkmeOutgoingCallHost, outgoingCallModalLayout } from './ArkmeOutgoingCallHost.js'
+export { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
 export { ArkmePrivateCallMenu } from './ArkmePrivateCallMenu.js'
 export { ArkmeStartupAuthGate } from './ArkmeStartupAuthGate.js'
 export { ArkmeWebLoginOverlay } from './ArkmeWebLoginOverlay.js'
@@ -420,6 +435,10 @@ export {
 	extensionShareRefFromHash,
 	observeExtensionShareDeepLinks,
 } from './extension-share-deeplink.js'
+export {
+	bindPrivateChatDeepLinks,
+	privateChatIntentFromHash,
+} from './private-chat-deeplink.js'
 export {
   ArkmeExtensionReviewComposerDialog,
   ArkmeExtensionReviews,

@@ -10,6 +10,12 @@ import { ArkmeLogoutFailureToast } from './ArkmeLogoutFailureToast.js'
 import { ArkmeStartupAuthGate, startupAuthGateEnabled } from './ArkmeStartupAuthGate.js'
 import { StandaloneChunkErrorBoundary } from './StandaloneChunkErrorBoundary.js'
 import { installArkmeShellExtensionsBridge } from './arkme-shell-slots.js'
+import {
+  installDesktopRuntimeRefreshBridge,
+  reportDesktopRuntimePageState,
+  setDesktopRuntimeUnauthenticatedState,
+} from './app-update-store.js'
+import { checkAnyPendingLocalMicrophoneRecordings } from './recordings/direct-recording-journal.js'
 import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
 import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { DesktopHarnessReadinessCommit } from './desktop-harness-readiness.js'
@@ -395,6 +401,46 @@ export function StandaloneApp({
 
   const authResolvedUnauthenticated = gateEnabled && !authenticated && authState.auth !== undefined
   useEffect(() => {
+    if (webMode) return
+    if (!authResolvedUnauthenticated) {
+      setDesktopRuntimeUnauthenticatedState('loading')
+      return
+    }
+    let cancelled = false
+    setDesktopRuntimeUnauthenticatedState('loading')
+    reportDesktopRuntimePageState({
+      status: 'loading',
+      directRecordingBusy: false,
+      pendingLocalRecordings: false,
+    })
+    void checkAnyPendingLocalMicrophoneRecordings().then(outcome => {
+      if (cancelled) return
+      if (outcome === 'none') {
+        setDesktopRuntimeUnauthenticatedState('ready')
+        reportDesktopRuntimePageState({
+          status: 'ready',
+          directRecordingBusy: false,
+          pendingLocalRecordings: false,
+        })
+      } else if (outcome === 'has-pending') {
+        setDesktopRuntimeUnauthenticatedState('pending')
+        reportDesktopRuntimePageState({
+          status: 'ready',
+          directRecordingBusy: false,
+          pendingLocalRecordings: true,
+        })
+      } else {
+        setDesktopRuntimeUnauthenticatedState('error')
+        reportDesktopRuntimePageState({
+          status: 'error',
+          directRecordingBusy: false,
+          pendingLocalRecordings: false,
+        })
+      }
+    })
+    return () => { cancelled = true }
+  }, [webMode, authResolvedUnauthenticated])
+  useEffect(() => {
     if (!webMode || !authResolvedUnauthenticated || isSaveDataEnabled()) return
     const timer = window.setTimeout(() => {
       void loadAuthenticatedWorkspace().catch(() => undefined)
@@ -485,6 +531,12 @@ function mountStandaloneShell(): void {
     bootCleanup?.()
     return
   }
+  installDesktopRuntimeRefreshBridge()
+  reportDesktopRuntimePageState({
+    status: 'loading',
+    directRecordingBusy: false,
+    pendingLocalRecordings: false,
+  })
   root.render(
     <StandaloneChunkErrorBoundary locale={initialLocale}>
       <StandaloneApp preferences={preferences} localePort={localePort} />

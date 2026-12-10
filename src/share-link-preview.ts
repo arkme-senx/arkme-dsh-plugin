@@ -38,7 +38,38 @@ export const shareLinkLabels: Record<ShareLinkKind, string> = {
 }
 const productionHosts = new Set(['jiwo.cc', 'www.jiwo.cc', 'app.jiwo.cc', 'app.jotmo.cc', 'app.arkme.ai'])
 const testHosts = new Set(['jotmo-app.senguo.me', 'app-test.arkme.ai'])
-const reserved = new Set(['login', 'signup', 'account', 'settings', 'billing', 'payment', 'api', 'app', 'share', 'events', 'download', 'artifacts', 'recording', 'webhook', 'auth', 'oauth', 'voiceprint', 'auto-sticker', 'shijie'])
+
+/**
+ * Canonical SSOT for reserved top-level path segments across Arkme/Jotmo web routes
+ * (union of jotmo-backend reserved Jotmo IDs and jotmo-frontend-web public routes).
+ */
+export const RESERVED_TOP_LEVEL_PATH_SEGMENTS: ReadonlySet<string> = new Set([
+  '', '.well-known', '_next', '_proxy',
+  'about', 'account', 'admin', 'api', 'app', 'apple-app-site-association', 'article', 'artifacts', 'assets', 'audio', 'auth', 'auto-sticker',
+  'billing', 'c', 'cli-access', 'console',
+  'docs', 'download',
+  'events', 'explore',
+  'f', 'favicon.ico', 'feed', 'forward',
+  'help',
+  'i', 'import', 'insights',
+  'jotmo', 'jump',
+  'llms', 'llms-full.txt', 'llms.txt', 'login',
+  'manager', 'mcp', 'media', 'membership', 'memory', 'miniapp-shortcut',
+  'oauth', 'office', 'openapi',
+  'p', 'payment', 'privacy', 'public',
+  'recording', 'robots', 'robots.txt',
+  's', 'settings', 'share', 'share-call', 'shijie', 'signup', 'sitemap', 'sitemap.xml', 'sitemaps',
+  'speaker-contacts', 'static', 'support', 'system',
+  't', 'team-message', 'terms', 'test',
+  'unmarked-speakers',
+  'v', 'voiceprint',
+  'web-api', 'webhook', 'world',
+])
+
+export function isReservedTopLevelPathSegment(segment: string): boolean {
+  const normalized = segment.trim().toLowerCase()
+  return normalized === '' || normalized.includes('.') || RESERVED_TOP_LEVEL_PATH_SEGMENTS.has(normalized)
+}
 
 /** Legacy/imported Record identities can contain namespace separators such as ':'. */
 export function isPublicRecordUid(value: string): boolean {
@@ -74,8 +105,17 @@ export function parseShareLink(raw: string): ShareLinkTarget | undefined {
   // Binding credential in the fragment deliberately never enters preview requests.
   if (path === '/v' || path === '/voiceprint/invite') return target('voiceprint', (url.searchParams.get('p') ?? '').slice(0, 2048))
   if (path === '/auto-sticker/invite') return target('auto-sticker', '')
+  if (path === '/world' && !url.hash) return target('world', '')
+  match = /^\/p\/([^/]{1,384})$/u.exec(path)
+  if (match && !url.search && !url.hash) {
+    try {
+      const recordUid = decodeURIComponent(match[1]!)
+      if (isPublicRecordUid(recordUid)) return target('public-record', recordUid)
+    } catch { /* Invalid path encoding is not a public Record identity. */ }
+    return undefined
+  }
   match = /^\/(?:shijie\/)?([A-Za-z][A-Za-z0-9_-]{4,31})(?:\/record\/([^/]{1,384}))?$/u.exec(path)
-  if (match && !reserved.has(match[1]!.toLowerCase()) && !url.search && !url.hash) {
+  if (match && !isReservedTopLevelPathSegment(match[1]!) && !url.search && !url.hash) {
     if (!match[2]) return target('world', match[1]!)
     try {
       const recordUid = decodeURIComponent(match[2])

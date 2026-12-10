@@ -190,6 +190,11 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
   private lastChannelSequence = 0
   private lastHeartbeatDiagnosticAt = 0
   private lifecycleGeneration = 0
+  private readonly recentPublishAt: number[] = []
+  private publishCooldownUntil = 0
+  private readonly publishQuotaPerWindow: number
+  private readonly publishQuotaWindowMillis: number
+  private readonly fragmentBackpressureRetryBaseMillis: number
 
   constructor(
     private readonly createSocket: DshRemoteSocketFactory,
@@ -198,12 +203,18 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
       livenessTimeoutMillis?: number
       now?: () => number
       onDiagnostic?: (event: string, fields: Record<string, unknown>) => void
+      publishQuotaPerWindow?: number
+      publishQuotaWindowMillis?: number
+      fragmentBackpressureRetryBaseMillis?: number
     } = {},
   ) {
     if (options.livenessTimeoutMillis !== undefined && (!Number.isSafeInteger(options.livenessTimeoutMillis) || options.livenessTimeoutMillis < 1_000)) throw new TypeError('Invalid liveness timeout')
     if (!Number.isSafeInteger(requestTimeoutMillis) || requestTimeoutMillis < 1_000 || requestTimeoutMillis > 60_000) {
       throw new TypeError('Realtime request timeout must be between 1000 and 60000 milliseconds')
     }
+    this.publishQuotaPerWindow = Math.max(1, options.publishQuotaPerWindow ?? 44)
+    this.publishQuotaWindowMillis = Math.max(10, options.publishQuotaWindowMillis ?? 1_100)
+    this.fragmentBackpressureRetryBaseMillis = Math.max(10, options.fragmentBackpressureRetryBaseMillis ?? 250)
   }
 
   async connect(input: { profileRef: string; clientRef: string; signal: AbortSignal }): Promise<void> {
@@ -470,12 +481,42 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
       target: input.target, commandId: input.commandId, direction: input.direction,
       payload: input.payload, senderRole,
     })
-    const publish = () => this.request({
-      type: 'channel.publish', namespace: 'dsh_remote', channel_ref: channelRef(input.target),
-      ...wireTarget(input.direction !== 'request' && this.serviceLeaseGeneration > 0
-        ? { ...input.target, hostLeaseGeneration: this.serviceLeaseGeneration } : input.target), direction: input.direction,
-      command_id: input.commandId, payload: input.payload,
-    }, 'channel.published', input.signal)
+    const publishOnce = async (): Promise<ServerFrame> => {
+      await this.reservePublishSlot(input.signal)
+      return await this.request({
+        type: 'channel.publish', namespace: 'dsh_remote', channel_ref: channelRef(input.target),
+        ...wireTarget(input.direction !== 'request' && this.serviceLeaseGeneration > 0
+          ? { ...input.target, hostLeaseGeneration: this.serviceLeaseGeneration } : input.target), direction: input.direction,
+        command_id: input.commandId, payload: input.payload,
+      }, 'channel.published', input.signal)
+    }
+    const isFragment = input.payload.protocol === 'dsh.remote-fragment' && input.payload.kind === 'fragment'
+    const publish = async (): Promise<ServerFrame> => {
+      const maxRetries = isFragment ? 6 : 0
+      let attempt = 0
+      while (true) {
+        const connGen = this.connectionGeneration
+        try { return await publishOnce() }
+        catch (error) {
+          const retryableBackpressure = isFragment
+            && attempt < maxRetries
+            && !input.signal.aborted
+            && connGen > 0
+            && this.connectionGeneration === connGen
+            && this.socket !== undefined
+            && error instanceof DshRemoteError
+            && error.retryable
+            && error.details.timeout !== true
+            && (error.code === 'REMOTE_TRANSPORT_FAILED' || String(error.code) === 'BACKPRESSURE')
+          if (!retryableBackpressure) throw error
+          attempt += 1
+          const backoff = Math.min(1_000, this.fragmentBackpressureRetryBaseMillis * attempt)
+          const target = this.currentMillis() + backoff
+          if (target > this.publishCooldownUntil) this.publishCooldownUntil = target
+          await this.sleepWithAbort(backoff, input.signal)
+        }
+      }
+    }
     const generation = this.serviceLeaseGeneration
     let frame: ServerFrame
     try { frame = await publish() }
@@ -544,7 +585,7 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
       const timer = setTimeout(() => {
         this.waiters.delete(requestId)
         cleanup()
-        reject(new DshRemoteError('REMOTE_TRANSPORT_FAILED', `Realtime ${expectedType} 响应超时`, true))
+        reject(new DshRemoteError('REMOTE_TRANSPORT_FAILED', `Realtime ${expectedType} 响应超时`, true, { timeout: true }))
       }, this.requestTimeoutMillis)
       timer.unref()
       signal.addEventListener('abort', onAbort, { once: true })
@@ -666,7 +707,43 @@ export class ArkmeRemoteRealtimeTransport implements DshRemoteRealtimeTransport 
     this.lastChannelEventAt = undefined
     this.lastChannelSequence = 0
     this.lastHeartbeatDiagnosticAt = 0
+    this.recentPublishAt.length = 0
+    this.publishCooldownUntil = 0
     if (!expected) for (const listener of this.disconnectListeners) listener(error)
+  }
+
+  private currentMillis(): number {
+    return this.options.now ? this.options.now() : Date.now()
+  }
+
+  private async reservePublishSlot(signal: AbortSignal): Promise<void> {
+    while (true) {
+      signal.throwIfAborted()
+      const now = this.currentMillis()
+      if (this.publishCooldownUntil > now) {
+        await this.sleepWithAbort(Math.max(10, this.publishCooldownUntil - now), signal)
+        continue
+      }
+      while (this.recentPublishAt.length > 0 && now - this.recentPublishAt[0]! >= this.publishQuotaWindowMillis) {
+        this.recentPublishAt.shift()
+      }
+      if (this.recentPublishAt.length < this.publishQuotaPerWindow) {
+        this.recentPublishAt.push(now)
+        return
+      }
+      const waitMs = Math.max(10, (this.recentPublishAt[0]! + this.publishQuotaWindowMillis) - now)
+      await this.sleepWithAbort(waitMs, signal)
+    }
+  }
+
+  private sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    return new Promise((resolve, reject) => {
+      const onAbort = () => { clearTimeout(timer); reject(signal.reason) }
+      const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+      timer.unref()
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
   }
 
   private send(frame: Record<string, unknown>): void {

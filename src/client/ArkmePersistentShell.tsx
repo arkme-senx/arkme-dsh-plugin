@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from './slots-contract.js'
 import type { ArkmeAuthSnapshot, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
 import { ArkmeOutgoingCallHost } from './ArkmeOutgoingCallHost.js'
+import { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
 import { ArkmeHomeTour } from './ArkmeHomeTour.js'
 import { startArkmeDirectoryBadge } from './directory-badge-runtime.js'
 import { ArkmeProductNavigation } from './ArkmeProductNavigation.js'
@@ -201,6 +202,7 @@ export function ArkmePersistentClientRuntime() {
 
   return <>
     <ArkmeOutgoingCallHost />
+    <ArkmeMiniAppPlayerHost />
     <IdentityShareHost />
     {avatarScopeKey && <TeamMessagingMount key={avatarScopeKey} accountKey={avatarScopeKey} active={auth?.status === 'authenticated'} />}
     {avatarScopeKey && <TeamOutboundMount key={`outbound:${avatarScopeKey}`} accountKey={avatarScopeKey} active={auth?.status === 'authenticated'} />}

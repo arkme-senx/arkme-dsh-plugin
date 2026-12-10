@@ -25,14 +25,15 @@ export interface ArchiveRecordDependencies {
     viewerUserId: number
     topicUid: string
     recordUid: string
+    archiveRevision?: number
   }>
-  verifyTopicRecordPolicy(input: {
+  verifyTopicRecordPolicy?: (input: {
     session: ArkmeSessionCredentials
     topicUid: string
     recordUid: string
     action: 'archive' | 'unarchive'
     signal?: AbortSignal
-  }): Promise<{ policyTopicUids: string[] }>
+  }) => Promise<{ policyTopicUids: string[] }>
   hydrateArchivedTopicRecords(input: {
     session: ArkmeSessionCredentials
     sourceRef: string
@@ -50,6 +51,36 @@ function isArchiveRevisionConflict(error: unknown): boolean {
   }
   if (error instanceof Error && /ARCHIVE_REVISION_CONFLICT|40921/u.test(error.message)) return true
   return false
+}
+
+function mapRecordArchiveServerError(error: unknown, action: 'archive' | 'unarchive'): unknown {
+  const code = error instanceof ArkmePluginError ? error.code : ''
+  const message = error instanceof Error ? error.message : ''
+  if (isArchiveRevisionConflict(error)) {
+    return new ArkmePluginError('record-archive-conflict', '操作未确认，请刷新当前状态后重试', false, 409, { cause: error })
+  }
+  if (code === 'arkme-code-40922' || code === 'ARCHIVE_TOPIC_ARCHIVED' || /ARCHIVE_TOPIC_ARCHIVED|40922/u.test(message)) {
+    return new ArkmePluginError('record-archive-unavailable', '已归档主题内的快记暂不能单独归档', false, 409, { cause: error })
+  }
+  if (code === 'arkme-code-40321' || code === 'ARCHIVE_TOPIC_PRIVACY_LOCKED' || /ARCHIVE_TOPIC_PRIVACY_LOCKED|40321/u.test(message)) {
+    return new ArkmePluginError('topic-privacy-locked', '隐私锁主题不能在 Arkme 插件中操作', false, 403, { cause: error })
+  }
+  if (code === 'arkme-code-40322' || code === 'ARCHIVE_RECORD_PRIVACY_LOCKED' || /ARCHIVE_RECORD_PRIVACY_LOCKED|40322/u.test(message)) {
+    return new ArkmePluginError('record-privacy-locked', '隐私锁快记不能在 Arkme 插件中操作', false, 403, { cause: error })
+  }
+  if (code === 'arkme-code-40021' || code === 'ARCHIVE_TARGET_INVALID' || /ARCHIVE_TARGET_INVALID|40021/u.test(message)) {
+    return new ArkmePluginError('archive-target-invalid', '仅支持个人主题内的快记归档', false, 400, { cause: error })
+  }
+  if (code === 'arkme-code-40001' && /archive target unavailable/iu.test(message)) {
+    return new ArkmePluginError(
+      'record-archive-unavailable',
+      action === 'archive' ? '这条快记暂不能归档' : '这条快记暂不能取消归档',
+      false,
+      409,
+      { cause: error },
+    )
+  }
+  return error
 }
 
 /** One Host owner for UI, Tools and SDK. Raw topic identities stay here. */
@@ -147,7 +178,7 @@ export class ArchiveService {
     })
   }
 
-  /** Reads the current marker and archives one personal-topic record after live policy verification. */
+  /** Archives one personal-topic record in 1 RTT using server-side policy guards and hydrated CAS revision. */
   async archiveRecord(sourceRef: string, messageActionRef: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveResult> {
     if (!sourceRef.trim() || !messageActionRef.trim()) throw invalid()
     const deps = this.requireRecordDeps()
@@ -158,34 +189,36 @@ export class ArchiveService {
     }
     await this.assertSession(session)
     signal?.throwIfAborted()
-    const policy = await deps.verifyTopicRecordPolicy({
-      session,
-      topicUid: target.topicUid,
-      recordUid: target.recordUid,
-      action: 'archive',
-      ...(signal === undefined ? {} : { signal }),
-    })
-    const policyTopicUids = [...new Set([target.topicUid, ...policy.policyTopicUids].map(uid => uid.trim()).filter(Boolean))]
-    if (policyTopicUids.length === 0) throw invalid()
-    const [topicStates, current] = await Promise.all([
-      this.queryTopicArchiveStates(session, policyTopicUids, signal),
-      this.queryRecordState(session, target.recordUid, signal),
-    ])
-    if (topicStates.some(state => !state.ownerAvailable || state.effectiveArchived)) {
-      throw new ArkmePluginError('record-archive-unavailable', '已归档主题内的快记暂不能单独归档', false, 409)
+    const initialExpectedRevision = target.archiveRevision !== undefined
+      && Number.isSafeInteger(target.archiveRevision)
+      && target.archiveRevision >= 0
+      ? target.archiveRevision
+      : 0
+    try {
+      const updated = await this.setRecordArchive(session, target.topicUid, target.recordUid, true, initialExpectedRevision, signal)
+      return { state: updated.state, alreadyArchived: !updated.stateChanged }
+    } catch (error) {
+      if (!isArchiveRevisionConflict(error)) throw error
+      // Timeline page may hold an older revision when another device archived and unarchived this record.
+      // Read the latest record marker once and retry once if it is still eligible and unarchived.
+      await this.assertSession(session)
+      const current = await this.queryRecordState(session, target.recordUid, signal)
+      if (!current.ownerAvailable) {
+        throw new ArkmePluginError('record-archive-unavailable', '这条快记暂不能归档', false, 409)
+      }
+      if (current.archived) {
+        return { state: current, alreadyArchived: true }
+      }
+      if (current.revision === initialExpectedRevision) {
+        throw error
+      }
+      await this.assertSession(session)
+      const retried = await this.setRecordArchive(session, target.topicUid, target.recordUid, true, current.revision, signal)
+      return { state: retried.state, alreadyArchived: !retried.stateChanged }
     }
-    if (!current.ownerAvailable) {
-      throw new ArkmePluginError('record-archive-unavailable', '这条快记暂不能归档', false, 409)
-    }
-    if (current.archived) {
-      return { state: current, alreadyArchived: true }
-    }
-    await this.assertSession(session)
-    const updated = await this.setRecordArchive(session, target.recordUid, true, current.revision, signal)
-    return { state: updated, alreadyArchived: false }
   }
 
-  /** Unarchives one archived record using the CAS revision captured from its page. */
+  /** Unarchives one archived record in 1 RTT using the CAS revision captured from its page. */
   async unarchiveRecord(sourceRef: string, messageActionRef: string, expectedRevision: number, signal?: AbortSignal): Promise<ArkmeRecordArchiveState> {
     if (!sourceRef.trim() || !messageActionRef.trim() || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw invalid()
     const deps = this.requireRecordDeps()
@@ -196,15 +229,8 @@ export class ArchiveService {
     }
     await this.assertSession(session)
     signal?.throwIfAborted()
-    await deps.verifyTopicRecordPolicy({
-      session,
-      topicUid: target.topicUid,
-      recordUid: target.recordUid,
-      action: 'unarchive',
-      ...(signal === undefined ? {} : { signal }),
-    })
-    await this.assertSession(session)
-    return await this.setRecordArchive(session, target.recordUid, false, expectedRevision, signal)
+    const updated = await this.setRecordArchive(session, target.topicUid, target.recordUid, false, expectedRevision, signal)
+    return updated.state
   }
 
   /** Lists personal topics holding archived single records, newest archive first. */
@@ -378,22 +404,6 @@ export class ArchiveService {
     }, signal)
   }
 
-  private async queryTopicArchiveStates(
-    session: ArkmeSessionCredentials,
-    topicUids: readonly string[],
-    signal?: AbortSignal,
-  ): Promise<ArkmeArchiveState[]> {
-    const data = await this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/archives/states/query', {
-      entities: topicUids.map(uid => ({ entity_type: 1, entity_uid: uid })),
-    }, session, signal, { bypassCache: true, cacheMs: 0, lane: 'interactive-read' })
-    if (!Array.isArray(data.items) || data.items.length !== topicUids.length) throw invalid()
-    const byUID = new Map(data.items.map(value => { const raw = objectValue(value); return [raw.entity_uid, raw] }))
-    if (byUID.size !== topicUids.length) throw invalid()
-    const states = await Promise.all(topicUids.map(async uid => await this.state(session, byUID.get(uid), '')))
-    await this.assertSession(session)
-    return states
-  }
-
   private async queryRecordState(session: ArkmeSessionCredentials, recordUid: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveState> {
     const data = await this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/archives/states/query', {
       entities: [{ entity_type: RECORD_ENTITY_TYPE, entity_uid: recordUid }],
@@ -407,11 +417,12 @@ export class ArchiveService {
 
   private async setRecordArchive(
     session: ArkmeSessionCredentials,
+    topicUid: string,
     recordUid: string,
     archived: boolean,
     expectedRevision: number,
     signal?: AbortSignal,
-  ): Promise<ArkmeRecordArchiveState> {
+  ): Promise<{ state: ArkmeRecordArchiveState; stateChanged: boolean }> {
     return this.runtime.withOwnerReadInvalidation('archives', async () => {
       try {
         const data = await this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/archives/set', {
@@ -419,16 +430,17 @@ export class ArchiveService {
           entity_uid: recordUid,
           self_status: archived ? 2 : 1,
           expected_revision: expectedRevision,
+          topic_uid: topicUid,
+          reject_privacy_locked: true,
+          reject_archived_topic: archived,
+          reject_dsh_agent_input: true,
         }, session, signal, { trackWriteOutcome: true })
         const state = this.recordState(data)
         if (state.recordUid !== recordUid || state.archived !== archived) throw invalid()
         await this.assertSession(session)
-        return state
+        return { state, stateChanged: data.state_changed !== false }
       } catch (error) {
-        if (isArchiveRevisionConflict(error)) {
-          throw new ArkmePluginError('record-archive-conflict', '操作未确认，请刷新当前状态后重试', false, 409, { cause: error })
-        }
-        throw error
+        throw mapRecordArchiveServerError(error, archived ? 'archive' : 'unarchive')
       } finally {
         this.sources.invalidateSourceListCache(session.userId, 'send_to_self')
       }

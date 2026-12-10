@@ -138,7 +138,7 @@ export function useArkmeOriginal(block: ArkmeContentBlock | undefined, autoRecei
         const value = await sdk.receiveFile(block.originalRef!, start, controller.signal)
         if (!active) return
         publishReception(identity, value)
-        if (value.state === 'receiving') timer = setTimeout(() => { void poll(false) }, 750)
+        if (value.state === 'receiving') timer = setTimeout(() => { void poll(false) }, 250)
       } catch (error) {
         if (active && !controller.signal.aborted) publishReception(identity, { state: 'failed', receivedBytes: 0, totalBytes: block?.size ?? 0, error: error instanceof Error ? error.message : '文件接收失败' })
       }

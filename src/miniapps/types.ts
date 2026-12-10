@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：display.layout 宽屏自适应声明、布局快照与跨端契约)
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：notification:send 强制可选、SDK 协议与防骚扰配额红线)
 export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
 export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
@@ -72,6 +73,9 @@ export type MiniAppPermissionScope =
   | 'event:read'
   | 'event:write'
   | 'event:manage'
+  | 'team_agent:read'
+  | 'team_agent:write'
+  | 'team_agent:manage'
   | 'recording:read'
   | 'call:read'
   | 'chat:read'
@@ -132,6 +136,9 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'event:read',
   'event:write',
   'event:manage',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
   'ai:embed',
   'ai:multimodal',
   'ai:media_gen',
@@ -192,6 +199,20 @@ export interface MiniAppPageDeclaration {
   title: string
 }
 
+export type MiniAppDisplayLayout = 'compact' | 'responsive'
+export type MiniAppViewportSizeClass = 'compact' | 'medium' | 'expanded'
+
+export const MINIAPP_VIEWPORT_BREAKPOINTS = {
+  medium: 640,
+  expanded: 1024,
+} as const
+
+export function classifyMiniAppViewportSizeClass(widthPx: number): MiniAppViewportSizeClass {
+  if (widthPx >= MINIAPP_VIEWPORT_BREAKPOINTS.expanded) return 'expanded'
+  if (widthPx >= MINIAPP_VIEWPORT_BREAKPOINTS.medium) return 'medium'
+  return 'compact'
+}
+
 export interface MiniAppDisplayDeclaration {
   ui_kit?: 'arkme-v1' | 'none'
   pull_to_refresh?: boolean
@@ -204,6 +225,9 @@ export interface MiniAppDisplayDeclaration {
   allow_zoom?: boolean
   horizontal_scroll?: boolean
   allow_selection?: boolean
+  presentation?: 'fullscreen' | 'sheet'
+  sheet_expandable?: boolean
+  layout?: MiniAppDisplayLayout
 }
 
 export const ARKME_MINIAPP_AI_SLOTS = [

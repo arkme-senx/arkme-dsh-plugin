@@ -9,7 +9,7 @@ vi.mock('../src/client/api.js', async original => ({ ...await original<object>()
 vi.mock('../src/client/clipboard-text.js', () => ({ copyText: (...args: unknown[]) => mock.copy(...args) }))
 vi.mock('../src/client/local-snapshot-forward.js', () => ({ openLocalSnapshotForward: (...args: unknown[]) => mock.forward(...args) }))
 const item: ArkmeWorldFeedItem = { recordRef: 'world-ref', authorName: '作者', headline: '', textContent: '内容', imageRefs: [], imageCount: 0, videoCount: 0, voiceCount: 0, tags: [], extendCount: 0, templateKind: 0, createdAtMillis: 1, publishedAtMillis: 1 }
-const share: ArkmeWorldShareResult = { url: 'https://app-test.arkme.ai/shijie/author_7/record/record-1', title: '公开动态', previewText: '公开正文' }
+const share: ArkmeWorldShareResult = { url: 'https://app-test.arkme.ai/p/record-1', title: '公开动态', previewText: '公开正文' }
 let ui: ReactTestRenderer | undefined
 beforeEach(() => { vi.clearAllMocks(); arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 }); mock.call.mockResolvedValue(share); mock.copy.mockResolvedValue(undefined); mock.forward.mockResolvedValue({ completed: false }) })
 afterEach(async () => { await act(async () => { ui?.unmount() }); ui = undefined })

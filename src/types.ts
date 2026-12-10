@@ -824,6 +824,12 @@ export interface ArkmeWorldFeedItem {
   /** Account-bound private annotation target; never a public reaction/share capability. */
   localReactionTarget?: import('./reaction-contract.js').ReactionTargetRef
   recordRef: string
+  /** True only for the current authenticated user's own personal World posts. */
+  isSelf?: boolean
+  /** Owner-only external search/AI indexing policy for this post. */
+  externalIndexPolicy?: ArkmeWorldExternalIndexPolicy
+  /** Owner-only current account-level external search/AI indexing default. */
+  accountAllowExternalIndex?: boolean
   /** Opaque, viewer-bound reference for opening this non-self author's card. */
   authorRef?: string
   authorName: string
@@ -845,6 +851,29 @@ export interface ArkmeWorldFeedItem {
   soundExcerpt?: import('./world-sound-contract.js').WorldSoundExcerpt
   soundStatus?: 'pending'|'published'|'rejected'|'withdrawn'
   extensionPublication?: ArkmeWorldExtensionPublication
+}
+
+export type ArkmeWorldExternalIndexPolicy = 'inherit' | 'allow' | 'deny'
+
+export interface ArkmeWorldExternalIndexSetting {
+  allow_external_index: boolean
+}
+
+export interface ArkmeWorldRecordExternalIndexPolicyResult {
+  record_uid: string
+  policy: ArkmeWorldExternalIndexPolicy
+  allow_external_index: boolean
+}
+
+export interface ArkmeWorldRecordExternalIndexPolicyRefResult {
+  recordRef: string
+  policy: ArkmeWorldExternalIndexPolicy
+  allow_external_index: boolean
+}
+
+export interface ArkmeWorldRecordExternalIndexPoliciesResult {
+  allow_external_index: boolean
+  policies: Record<string, ArkmeWorldExternalIndexPolicy>
 }
 
 export interface ArkmeWorldShareResult {
@@ -2288,6 +2317,8 @@ export interface ArkmeTimelineItem {
   selfRole?: ArkmeSelfRoleSnapshot
   /** Original media refs were not fully projected, even when rich-media rendering is disabled. */
   attachmentSnapshotUnavailable?: boolean
+  /** Single-record archive CAS revision hydrated from topic timeline pages for 1-RTT archive writes. */
+  archiveRevision?: number
   /** Even an absent snapshot must not fall back to today's account avatar. */
   avatarSnapshot?: boolean
   /** A historical sender nickname exists; otherwise the display name is only a fallback. */
@@ -5138,6 +5169,9 @@ export type ArkmePluginOperation =
   | 'world.record.read'
   | 'world.share'
   | 'world.forward'
+  | 'world.external-index-setting.get'
+  | 'world.external-index-setting.set'
+  | 'world.record.external-index-policy.set'
   | 'world.feed'
   | 'world.mine'
   | 'world.user'

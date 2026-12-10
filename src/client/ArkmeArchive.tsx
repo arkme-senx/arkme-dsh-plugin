@@ -16,7 +16,7 @@ const NOOP_SUBSCRIBE = () => () => {}
 
 function readArchiveUiRevision(): string {
   const ui = arkmeUi.getSnapshot()
-  return `${ui.authRevision}:${ui.recordRevision}:${ui.topicDirectoryRevision}`
+  return `${ui.authRevision}:${ui.topicDirectoryRevision}`
 }
 
 function readEmptyRevision(): string {
@@ -179,6 +179,7 @@ export function ArkmeArchiveManagementPanel({
   const mutation = useArchiveMutation()
   const [tab, setTab] = useState<'topics' | 'records'>(initialTab)
   const [items, setItems] = useState<ArkmeArchiveEntry[]>([])
+  const [pendingUnarchiveKeys, setPendingUnarchiveKeys] = useState<ReadonlySet<string>>(new Set())
   const [cursor, setCursor] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -197,7 +198,7 @@ export function ArkmeArchiveManagementPanel({
     } catch { if (!controller.signal.aborted) setError('加载失败，请重试') }
     finally { if (!controller.signal.aborted) setBusy(false) }
   }, [])
-  useEffect(() => { setItems([]); setCursor(undefined); setError('') }, [scope])
+  useEffect(() => { setItems([]); setPendingUnarchiveKeys(new Set()); setCursor(undefined); setError('') }, [scope])
   useEffect(() => {
     if (tab !== 'topics') return
     if (userId !== undefined) void load()
@@ -234,6 +235,32 @@ export function ArkmeArchiveManagementPanel({
     }
   }, [selectTab, tab])
   const open = (item: ArkmeArchiveEntry) => { arkmeUi.selectSource(item.source); closeSettings?.() }
+  const unarchiveTopic = useCallback(async (item: ArkmeArchiveEntry) => {
+    const key = item.source.topicHierarchyKey
+    const optimisticRemove = item.inheritedFromSummary === undefined
+    if (optimisticRemove) {
+      setPendingUnarchiveKeys(previous => {
+        const next = new Set(previous)
+        next.add(key)
+        return next
+      })
+    }
+    const accepted = await mutation.set(item)
+    if (optimisticRemove) {
+      if (accepted) {
+        setItems(previous => previous.filter(candidate => candidate.source.topicHierarchyKey !== key))
+      }
+      setPendingUnarchiveKeys(previous => {
+        if (!previous.has(key)) return previous
+        const next = new Set(previous)
+        next.delete(key)
+        return next
+      })
+    }
+  }, [mutation])
+  const visibleItems = pendingUnarchiveKeys.size === 0
+    ? items
+    : items.filter(item => !pendingUnarchiveKeys.has(item.source.topicHierarchyKey))
   return <section className="arkme-archive-group" aria-label={tr('已归档')} data-arkme-archive-management>
         <div className="arkme-archive-segmented" role="tablist" aria-label={tr('已归档分类')} data-arkme-archive-tabs>
           <button
@@ -276,9 +303,9 @@ export function ArkmeArchiveManagementPanel({
           {userId === undefined && <p className="arkme-archive-feedback">{tr('请先登录')}</p>}
           {error !== '' && <div className="arkme-archive-feedback" role="alert">{tr(error)} <button type="button" className="arkme-archive-action" onClick={refresh}>{tr('重试')}</button></div>}
           {mutation.error !== '' && <div className="arkme-archive-feedback" role="alert">{tr(mutation.error)}</div>}
-          {!busy && error === '' && userId !== undefined && items.length === 0 && <div className="arkme-archive-empty" role="img" aria-label={tr('暂无已归档主题')}><Archive size={64} weight="thin" aria-hidden /></div>}
+          {!busy && error === '' && userId !== undefined && visibleItems.length === 0 && <div className="arkme-archive-empty" role="img" aria-label={tr('暂无已归档主题')}><Archive size={64} weight="thin" aria-hidden /></div>}
           <ul className="arkme-archive-list">
-            {items.map(item => <li key={item.source.topicHierarchyKey} className="arkme-archive-row">
+            {visibleItems.map(item => <li key={item.source.topicHierarchyKey} className="arkme-archive-row">
               <button type="button" className="arkme-archive-topic" disabled={item.privacyLocked} aria-label={`打开主题：${item.privacyLocked ? '隐私主题' : item.source.displayName}`} onClick={() => { open(item) }}>
                 {item.privacyLocked ? <LockSimple size={18} aria-hidden /> : <Archive size={18} aria-hidden />}
                 <span className="arkme-archive-title-group">
@@ -286,7 +313,7 @@ export function ArkmeArchiveManagementPanel({
                   {item.inheritedFromSummary !== undefined && <span className="arkme-archive-inherited">{item.selfArchived ? '也随' : '随'}「{item.inheritedFromSummary.privacyLocked ? '隐私主题' : item.inheritedFromSummary.title}」一起归档</span>}
                 </span>
               </button>
-              {item.selfArchived && <button type="button" className="arkme-archive-action" disabled={mutation.isBusy(item.sourceRef)} onClick={() => { void mutation.set(item) }}>{tr('取消归档')}</button>}
+              {item.selfArchived && <button type="button" className="arkme-archive-action" disabled={mutation.isBusy(item.sourceRef)} aria-busy={mutation.isBusy(item.sourceRef) || undefined} onClick={() => { void unarchiveTopic(item) }}>{mutation.isBusy(item.sourceRef) && <CircleNotch size={13} aria-hidden style={{ marginRight: 4, verticalAlign: '-2px' }} />}{tr('取消归档')}</button>}
             </li>)}
           </ul>
           {busy && <div className="arkme-archive-loading" role="status" aria-label={tr('加载中')}><CircleNotch size={18} aria-hidden /></div>}

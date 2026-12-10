@@ -88,7 +88,7 @@ export function WorldPublishIdentityDialog({
           <ArkmeCloseButton type="button" aria-label={tr('关闭发布窗口')} disabled={busy} style={close} onClick={onClose} />
         </header>
         <p style={{ margin: '12px 0 16px', color: c.secondary, fontSize: 12, lineHeight: 1.7 }}>
-          {tr('将完整原消息公开到所选身份的世界。')}
+          {tr('将完整原消息公开到所选身份的世界。公开到世界的内容可被站内外浏览和检索，随时可撤回或在设置中调整。')}
         </p>
         <fieldset disabled={busy || pending} style={{ margin: 0, padding: 0, border: 0 }} aria-label={tr('发布身份')}>
           <label style={row}>

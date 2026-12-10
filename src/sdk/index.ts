@@ -3981,7 +3981,7 @@ export class ArkmeSdk {
     const traceId = operation === 'private-interaction.directory' && isDirectoryTraceId(transport?.directoryTraceId)
       ? transport.directoryTraceId : undefined
     if (traceId) groupInteractionTrace('directory-fetch-start', { traceId })
-    const priority = transport?.priority ?? (['files.send', 'source.send-text', 'source.send-rich'].includes(operation) ? 'high'
+    const priority = transport?.priority ?? (['archives.set', 'archives.records.archive', 'archives.records.unarchive', 'files.send', 'source.send-text', 'source.send-rich'].includes(operation) ? 'high'
       : ['source.message-preparing.report', 'source.message-preparing.cancel'].includes(operation) ? 'low' : undefined)
     const trace = transport?.historyTrace
     const route = trace ? `${this.route}?historyTrace=${encodeURIComponent(trace.id)}` : this.route

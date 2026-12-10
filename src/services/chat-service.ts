@@ -227,6 +227,7 @@ interface ArkmeMessageActionRefPayload {
   voiceCount: number
   fileCount: number
   fileNames: string[]
+  archiveRevision?: number
 }
 
 interface ArkmeSentMessageActionInput {
@@ -4107,7 +4108,7 @@ nextPublic = next
       : { ...identity, kind: 'chat', chatSessionUid: reference.chatSessionUid, relationUid: reference.relationUid, recordOwnerUserId: reference.recordOwnerUserId, ...(source.groupDelegation ? {chatAccessRef: source.groupDelegation.accessRef,audienceKey:await this.source.sourceScopeKey(source)} : {}) }
   }
 
-  async resolveTopicRecordArchiveTarget(sourceRef: string, messageActionRef: string): Promise<{ viewerUserId: number; topicUid: string; recordUid: string }> {
+  async resolveTopicRecordArchiveTarget(sourceRef: string, messageActionRef: string): Promise<{ viewerUserId: number; topicUid: string; recordUid: string; archiveRevision?: number }> {
     const session = await this.runtime.requireSession()
     const source = await this.source.openSourceRef(sourceRef.trim(), session.userId)
     if (source.kind !== 'topic') {
@@ -4117,7 +4118,12 @@ nextPublic = next
     if (reference.sourceKind !== 'record' || reference.recordOwnerUserId !== session.userId || !reference.recordUid) {
       throw new ArkmePluginError('record-archive-unavailable', '这条快记暂不能归档', false, 403)
     }
-    return { viewerUserId: session.userId, topicUid: source.ownerRef, recordUid: reference.recordUid }
+    return {
+      viewerUserId: session.userId,
+      topicUid: source.ownerRef,
+      recordUid: reference.recordUid,
+      ...(reference.archiveRevision === undefined ? {} : { archiveRevision: reference.archiveRevision }),
+    }
   }
 
   /** Re-checks live topic/record privacy, ownership, and personal-topic eligibility before archive writes. */
@@ -7725,6 +7731,7 @@ nextPublic = next
 
   async projectUnifiedMemberJoins(
     payloads: Record<string, unknown>[], source: ArkmeSourceRefPayload, session: ArkmeSessionCredentials, signal?: AbortSignal,
+    profileBudgetMillis = 400, onProfileTimeout?: () => void,
   ): Promise<(ArkmeTimelineMemberJoinEvent | undefined)[]> {
     signal?.throwIfAborted()
     // Only the current page is hydrated. ProfileService owns caching and 50-user batches.
@@ -7743,11 +7750,18 @@ nextPublic = next
     }
     const missingIds = [...new Set(rows.flatMap(row => [row.userId, row.inviter.userId]).filter(id => id > 0 && !names.has(id)))]
     if (missingIds.length) {
-      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, signal).catch(() => new Map())
+      const budget = AbortSignal.timeout(profileBudgetMillis)
+      const lookupSignal = signal ? AbortSignal.any([signal, budget]) : budget
+      let lookupFailed = false
+      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, lookupSignal).catch(() => {
+        lookupFailed = true
+        return new Map()
+      })
       for (const [id, profile] of profiles) {
         const name = firstUsableChatMemberName([profile.displayName], id)
         if (name) names.set(id, name)
       }
+      if ((lookupFailed || budget.aborted) && !signal?.aborted && missingIds.some(id => !names.has(id))) onProfileTimeout?.()
     }
     signal?.throwIfAborted()
     const signingKey = await this.runtime.stateStore.uniqueCode()
@@ -8243,12 +8257,16 @@ nextPublic = next
     displayKind: number
     sourceSequence?: number
     contentBlocks?: ArkmeTimelineItem['contentBlocks']
+    archiveRevision?: number
   }): ArkmeMessageActionRefPayload {
     const contentBlocks = input.contentBlocks ?? []
     const fileNames = contentBlocks
       .filter(block => block.kind === 'file' && block.fileName.trim() !== '')
       .slice(0, 5)
       .map(block => block.fileName.trim().slice(0, 256))
+    const archiveRevision = typeof input.archiveRevision === 'number' && Number.isSafeInteger(input.archiveRevision) && input.archiveRevision >= 0
+      ? input.archiveRevision
+      : undefined
     return {
       version: 1,
       sourceKind: input.sourceKind,
@@ -8272,6 +8290,7 @@ nextPublic = next
       voiceCount: contentBlocks.filter(block => block.kind === 'audio').length,
       fileCount: contentBlocks.filter(block => block.kind === 'file').length,
       fileNames,
+      ...(archiveRevision === undefined ? {} : { archiveRevision }),
     }
   }
 
@@ -8386,6 +8405,7 @@ nextPublic = next
         templateKind: item.templateKind ?? 1,
         displayKind: item.displayKind ?? 0,
         contentBlocks: item.contentBlocks,
+        ...(item.archiveRevision === undefined ? {} : { archiveRevision: item.archiveRevision }),
       }), signingKey),
     }
   }
@@ -8466,6 +8486,9 @@ nextPublic = next
       voiceCount: Math.max(0, Math.trunc(numberValue(parsed.voiceCount))),
       fileCount: Math.max(0, Math.trunc(numberValue(parsed.fileCount))),
       fileNames,
+      ...(typeof parsed.archiveRevision === 'number' && Number.isSafeInteger(parsed.archiveRevision) && parsed.archiveRevision >= 0
+        ? { archiveRevision: parsed.archiveRevision }
+        : {}),
     }
     const matchesChatSource = result.sourceKind === 'chat_relation'
       && (source.kind === 'private_chat' || source.kind === 'group_chat')

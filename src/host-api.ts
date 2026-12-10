@@ -2861,6 +2861,34 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'world.publications': return await service.worldPublications(params as unknown as import('./world-publication-contract.js').WorldPublicationRequest, requestSignal)
     case 'world.record.read': return await service.readWorldRecord(stringParam(params, 'recordRef'), requestSignal)
     case 'world.share': return await service.shareWorldRecord(stringParam(params, 'recordRef'), numberParam(params, 'expectedUserId', 0), requestSignal)
+    case 'world.external-index-setting.get': {
+      const expectedUserId = numberParam(params, 'expectedUserId', 0)
+      return await service.worldExternalIndexSetting(expectedUserId > 0 ? expectedUserId : undefined, requestSignal)
+    }
+    case 'world.external-index-setting.set': {
+      if (typeof params.allowExternalIndex !== 'boolean') {
+        throw new ArkmePluginError('world-external-index-setting-invalid', '外部检索设置参数无效', false, 400)
+      }
+      const expectedUserId = numberParam(params, 'expectedUserId', 0)
+      return await service.setWorldExternalIndexSetting(
+        params.allowExternalIndex,
+        expectedUserId > 0 ? expectedUserId : undefined,
+        requestSignal,
+      )
+    }
+    case 'world.record.external-index-policy.set': {
+      const policy = stringParam(params, 'policy').trim()
+      if (policy !== 'inherit' && policy !== 'allow' && policy !== 'deny') {
+        throw new ArkmePluginError('world-external-index-policy-invalid', '外部检索策略无效，请重试', false, 400)
+      }
+      const expectedUserId = numberParam(params, 'expectedUserId', 0)
+      return await service.setWorldRecordExternalIndexPolicy(
+        stringParam(params, 'recordRef'),
+        policy,
+        expectedUserId > 0 ? expectedUserId : undefined,
+        requestSignal,
+      )
+    }
     case 'world.forward': return await service.forwardWorldRecord(stringParam(params, 'recordRef'), numberParam(params, 'expectedUserId', 0), {
       targetSourceRef: stringParam(params, 'targetSourceRef'), recordUid: stringParam(params, 'recordUid'), commentText: stringParam(params, 'commentText'),
       ...(requestSignal === undefined ? {} : { signal: requestSignal }),

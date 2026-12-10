@@ -54,6 +54,9 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'event:read',
   'event:write',
   'event:manage',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
   'recording:read',
   'call:read',
   'chat:read',
@@ -788,7 +791,16 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
       if (disp.ui_kit !== undefined && disp.ui_kit !== 'none' && disp.ui_kit !== 'arkme-v1') {
         errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.ui_kit', message: 'display.ui_kit 仅支持 none / arkme-v1' })
       }
-      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection', 'pull_to_refresh'] as const) {
+      if (disp.presentation !== undefined && disp.presentation !== 'fullscreen' && disp.presentation !== 'sheet') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.presentation', message: 'display.presentation 仅支持 fullscreen / sheet' })
+      }
+      if (disp.presentation === 'sheet' && disp.immersive === true) {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.presentation', message: 'display.presentation 为 sheet 时不能同时开启 immersive' })
+      }
+      if (disp.layout !== undefined && disp.layout !== 'compact' && disp.layout !== 'responsive') {
+        errors.push({ severity: 'error', code: 'manifest_display_invalid', path: 'manifest.json#display.layout', message: 'display.layout 仅支持 compact / responsive' })
+      }
+      for (const boolKey of ['immersive', 'disable_bounce', 'disable_selection', 'allow_zoom', 'horizontal_scroll', 'allow_selection', 'pull_to_refresh', 'sheet_expandable'] as const) {
         if (disp[boolKey] !== undefined && typeof disp[boolKey] !== 'boolean') {
           errors.push({ severity: 'error', code: 'manifest_display_invalid', path: `manifest.json#display.${boolKey}`, message: `display.${boolKey} 必须为布尔值` })
         }
@@ -1182,6 +1194,9 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:catalog(?:${dot})list|stream(?:${dot})query|detail(?:${dot})get)\b|['"]mp\.data\.event\.(?:catalog\.list|stream\.query|detail\.get)['"]`, 'g'), 'event:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:note(?:${dot})create|record(?:${dot})feedback|subscription(?:${dot})set|rule(?:${dot})(?:draft|confirm|update|delete))\b|['"]mp\.data\.event\.(?:note\.create|record\.feedback|subscription\.set|rule\.(?:draft|confirm|update|delete))['"]`, 'g'), 'event:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})event(?:${dot})(?:settings(?:${dot})(?:getSourceScope|setSourceScope)|model(?:${dot})(?:list|mutate)|process(?:${dot})(?:trigger|recalibrate))\b|['"]mp\.data\.event\.(?:settings\.(?:getSourceScope|setSourceScope)|model\.(?:list|mutate)|process\.(?:trigger|recalibrate))['"]`, 'g'), 'event:manage'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})query\b|['"]mp\.data\.teamAgent\.query['"]`, 'g'), 'team_agent:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})mutate\b|['"]mp\.data\.teamAgent\.mutate['"]`, 'g'), 'team_agent:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})manage\b|['"]mp\.data\.teamAgent\.manage['"]`, 'g'), 'team_agent:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],

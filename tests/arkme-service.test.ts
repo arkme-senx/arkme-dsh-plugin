@@ -5703,6 +5703,90 @@ describe('ArkmeService', () => {
     expect(requests[1]?.body).not.toHaveProperty('extra')
   })
 
+  it('restores a previously dismissed private chat when opening by peer user id', async () => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    const state = new MemoryStateStore()
+    state.profile = {
+      userId: 10001,
+      displayName: 'Owner',
+      nickname: 'Owner',
+      avatarRef: '',
+      arkmeId: 'owner-id',
+      accountType: 1,
+      createdAt: 1,
+      bindings: { apple: false, wechat: false, google: false },
+      contact: {},
+    }
+    const restoreCalls: Array<{ url: string; body: Record<string, unknown> }> = []
+    const service = new ArkmeService(config, sessions, state, async (input, init) => {
+      const url = String(input)
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (url === 'https://auth.test/api/v1/auth/get-user-profiles') {
+        return json({ code: 200, data: { profiles: [{ user_id: 2001, nickname: 'Member', avatar: '' }] } })
+      }
+      if (url === 'https://chat.test/api/v1/chats/create-private') {
+        return json({ code: 200, data: {
+          session: {
+            chat_session_uid: 'private-hidden-1',
+            session_kind: 1,
+            title: 'Member',
+            last_active_at: 1700000000000,
+            last_seq: 3,
+          },
+          unread_snapshot: { unread_count: 0, session_last_seq: 3 },
+        } })
+      }
+      if (url === 'https://chat.test/api/v1/conversation-list/preferences/query') {
+        restoreCalls.push({ url, body })
+        return json({ code: 200, data: {
+          items: [{
+            entity_kind: 1,
+            entity_uid: 'private-hidden-1',
+            visibility_state: 2,
+            dismissed_through_seq: 3,
+            dismissed_through_activity_at: 1700000000000,
+            revision: 4,
+            updated_at: 1700000000001,
+          }],
+        } })
+      }
+      if (url === 'https://chat.test/api/v1/conversation-list/preferences/set') {
+        restoreCalls.push({ url, body })
+        return json({ code: 200, data: {
+          items: [{
+            outcome: 1,
+            entity_kind: 1,
+            entity_uid: 'private-hidden-1',
+            visibility_state: 1,
+            dismissed_through_seq: 0,
+            dismissed_through_activity_at: 0,
+            revision: 5,
+            updated_at: 1700000000002,
+          }],
+        } })
+      }
+      throw new Error(`unexpected URL ${url}`)
+    })
+
+    const result = await service.openPrivateChatFromUser(2001, { presentationDisplayName: 'Member' })
+    expect(result.source.kind).toBe('private_chat')
+    await vi.waitFor(() => {
+      expect(restoreCalls.map(call => call.url)).toEqual([
+        'https://chat.test/api/v1/conversation-list/preferences/query',
+        'https://chat.test/api/v1/conversation-list/preferences/set',
+      ])
+    })
+    expect(restoreCalls[1]?.body).toMatchObject({
+      items: [expect.objectContaining({
+        entity_kind: 1,
+        entity_uid: 'private-hidden-1',
+        target_visibility_state: 1,
+        expected_revision: 4,
+      })],
+    })
+  })
+
   it('opens a private chat from a searched registered contact without adding the contact', async () => {
     const sessions = new MemorySessionStore()
     sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }

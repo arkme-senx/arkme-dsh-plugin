@@ -113,6 +113,16 @@ export class DshRemoteSessionOwnershipStore implements DshRemoteSessionOwnership
     return owned
   }
 
+  async ownedRefs(accountId: string): Promise<string[]> {
+    const normalized = normalizeIdentifier(accountId, 'Arkme 账号')
+    let refs: string[] = []
+    await this.serial(async () => {
+      const state = await this.load()
+      refs = Object.keys(state.sessions).filter(ref => state.sessions[ref]?.ownerAccountId === normalized)
+    })
+    return refs
+  }
+
   async ownerAccountId(sessionRefValue: string): Promise<string | undefined> {
     const sessionRef = normalizeIdentifier(sessionRefValue, 'DSH Session 引用')
     let owner: string | undefined

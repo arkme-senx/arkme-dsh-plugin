@@ -313,6 +313,9 @@ const english: Record<string,string> = {
   "返回团队对话": "Back to team conversations",
   "重置链接": "Reset link",
   "{v0} 条待处理": "{v0} pending",
+  "AI 作战看板": "AI Ops Board",
+  "打开网页版 AI 作战看板": "Open AI Ops Web Board",
+  "AI 作战看板小程序暂未就绪，可先在浏览器打开网页版：": "The AI Ops Board MiniApp is not ready yet. Open the web version instead:",
 }
 
 // Only application-owned Team copy enters this function, never user messages.

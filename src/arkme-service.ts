@@ -442,6 +442,9 @@ import type {
   ArkmeWechatMessagePage,
   ArkmeWechatMoneyFlowPage,
   ArkmeWechatPhonePage,
+  ArkmeWorldExternalIndexPolicy,
+  ArkmeWorldExternalIndexSetting,
+  ArkmeWorldRecordExternalIndexPolicyRefResult,
   ArkmeWorldFeedPage,
   ArkmeWorldAuthorLabel,
   ArkmeWorldVoiceprintAvailability,
@@ -2214,6 +2217,7 @@ recordingAnalysisV1: true,
   async retryRecordingTranscription(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.retryRecordingTranscription(sessionRef, signal) }
   /** @internal Built-in loopback UI only. */ async deleteRecordingImportSession(sessionRef: string, signal?: AbortSignal): Promise<void> { await this.recording.deleteRecordingImportSession(sessionRef, signal) }
   async resumeRecordingImports(signal?: AbortSignal): Promise<void> { await this.recording.resumeRecordingImports(signal) }
+  hasActiveRecordingImports(): boolean { return this.recording.hasActiveRecordingImports() }
 
   async refreshProfile(): Promise<ArkmeUserProfileSnapshot> {
     return await this.profile.refreshProfile()
@@ -2648,20 +2652,14 @@ recordingAnalysisV1: true,
   async archiveRecord(sourceRef: string, messageActionRef: string, signal?: AbortSignal): Promise<ArkmeRecordArchiveResult> {
     const result = await this.archives.archiveRecord(sourceRef, messageActionRef, signal)
     if (!result.alreadyArchived) {
-      await Promise.all([
-        this.realtime.invalidateRecordProjection(),
-        this.realtime.invalidateTopicDirectoryProjection(),
-      ])
+      await this.realtime.invalidateRecordProjection({ recordUids: [result.state.recordUid] })
     }
     return result
   }
 
   async unarchiveRecord(sourceRef: string, messageActionRef: string, expectedRevision: number, signal?: AbortSignal): Promise<ArkmeRecordArchiveState> {
     const result = await this.archives.unarchiveRecord(sourceRef, messageActionRef, expectedRevision, signal)
-    await Promise.all([
-      this.realtime.invalidateRecordProjection(),
-      this.realtime.invalidateTopicDirectoryProjection(),
-    ])
+    await this.realtime.invalidateRecordProjection({ recordUids: [result.recordUid] })
     return result
   }
 
@@ -3113,7 +3111,9 @@ recordingAnalysisV1: true,
     peerUserId: number,
     options: { presentationDisplayName?: string; signal?: AbortSignal } = {},
   ): Promise<ArkmeOpenPrivateChatResult> {
-    return await this.chat.openPrivateChatFromUser(peerUserId, options)
+    const result = await this.chat.openPrivateChatFromUser(peerUserId, options)
+    void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined)
+    return result
   }
 
   async openPrivateChatFromContact(
@@ -3145,6 +3145,29 @@ recordingAnalysisV1: true,
 
   async readWorldRecord(recordRef: string, signal?: AbortSignal) { return await this.world.readWorldRecord(recordRef, signal) }
   async shareWorldRecord(recordRef: string, expectedUserId: number, signal?: AbortSignal) { return this.world.shareWorldRecord(recordRef, expectedUserId, signal) }
+  async worldExternalIndexSetting(expectedUserId?: number, signal?: AbortSignal): Promise<ArkmeWorldExternalIndexSetting> {
+    return await this.world.getExternalIndexSetting({
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+      ...(signal === undefined ? {} : { signal }),
+    })
+  }
+  async setWorldExternalIndexSetting(allow: boolean, expectedUserId?: number, signal?: AbortSignal): Promise<ArkmeWorldExternalIndexSetting> {
+    return await this.world.setExternalIndexSetting(allow, {
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+      ...(signal === undefined ? {} : { signal }),
+    })
+  }
+  async setWorldRecordExternalIndexPolicy(
+    recordRef: string,
+    policy: ArkmeWorldExternalIndexPolicy,
+    expectedUserId?: number,
+    signal?: AbortSignal,
+  ): Promise<ArkmeWorldRecordExternalIndexPolicyRefResult> {
+    return await this.world.setWorldRecordExternalIndexPolicy(recordRef, policy, {
+      ...(expectedUserId === undefined ? {} : { expectedUserId }),
+      ...(signal === undefined ? {} : { signal }),
+    })
+  }
   async forwardWorldRecord(recordRef: string, expectedUserId: number, options: { targetSourceRef: string; recordUid: string; commentText: string; signal?: AbortSignal }) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(options.recordUid)) throw new ArkmePluginError('record-uid-invalid', '转发标识无效，请重新选择', false)
     const share = await this.world.shareWorldRecord(recordRef, expectedUserId, options.signal)

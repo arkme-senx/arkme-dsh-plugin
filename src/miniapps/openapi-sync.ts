@@ -733,6 +733,36 @@ export interface MiniAppActivityEndResult {
   reason?: string
 }
 
+export interface MiniAppDeviceLayoutSnapshot {
+  viewport_width: number
+  viewport_height: number
+  safe_area: { top: number; bottom: number; left: number; right: number }
+  capsule_rect: { x: number; y: number; width: number; height: number }
+  orientation: 'portrait' | 'landscape'
+  immersive: boolean
+  size_class: 'compact' | 'medium' | 'expanded'
+  host_kind: 'ios' | 'android' | 'desktop' | 'web' | (string & {})
+  layout_mode: 'compact' | 'responsive'
+  size_mode?: 'compact' | 'wide' | 'maximized' | (string & {})
+}
+
+export interface MiniAppDeviceInfo {
+  platform: string
+  host_kind: 'ios' | 'android' | 'desktop' | 'web' | (string & {})
+  os_version: string
+  screen_width: number
+  screen_height: number
+  dpr: number
+  language: string
+  timezone: string
+  online: boolean
+  dark_mode: boolean
+  reduced_motion: boolean
+  pointer: 'fine' | 'coarse'
+  hover: boolean
+  size_class: 'compact' | 'medium' | 'expanded'
+}
+
 export interface ArkmeMiniAppSDK {
   /** Read-only launch parameters injected by host (e.g. notification_uid, notification_route). */
   launchParams?: Readonly<Record<string, string>>
@@ -744,6 +774,7 @@ export interface ArkmeMiniAppSDK {
     pickOption(params: { title?: string; options: Array<{ id: string; label: string }>; value?: string }): Promise<{ cancelled: true } | { cancelled: false; value: string }>
     setBackButton(params: { visible: boolean }): Promise<{ visible: boolean }>
     stopPullRefresh(): Promise<{ stopped: boolean }>
+    setOrientation?(params: { orientation: 'portrait' | 'landscape' | 'auto' } | 'portrait' | 'landscape' | 'auto'): Promise<{ orientation: 'portrait' | 'landscape' | 'auto'; applied: boolean }>
 
     toast(params: { message: string }): Promise<{ shown: boolean }>
     setTitle(params: { title: string }): Promise<{ title: string }>
@@ -899,6 +930,14 @@ export interface ArkmeMiniAppSDK {
       /** Cross-domain semantic search; sources determines required read scopes (record -> record:read, recording -> recording:read, chat -> chat:read). */
       search(params: { query: string; sources: Array<'record' | 'recording' | 'chat'>; limit?: number; start_at?: number; end_at?: number; min_score?: number }): Promise<{ items: Array<Record<string, unknown>>; backend?: string }>
     }
+    teamAgent: {
+      /** Read-only Team AI Ops queries (requires team_agent:read, range=all). */
+      query(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Team AI Ops operational mutations such as alert triage, nickname, and device toggle (requires team_agent:write, range=all). */
+      mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** High-sensitivity Team AI governance mutations such as SOP policies, invites, and cost calibration (requires team_agent:manage, range=all). */
+      manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
   }
   room: {
     getContext(): Promise<MiniAppRoomContext>
@@ -1003,6 +1042,10 @@ export interface ArkmeMiniAppSDK {
   }
   device?: {
     haptic(params?: { style?: 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning' | 'error' } | string): Promise<{ ok?: boolean; supported?: boolean }>
+    /** Query current viewport geometry, size class, host kind, and layout mode (no permission required). */
+    getLayout?(): Promise<MiniAppDeviceLayoutSnapshot>
+    /** Query current host device capabilities, pointer/hover mode, and size class (no permission required). */
+    getInfo?(): Promise<MiniAppDeviceInfo>
   }
   audio?: {
     playSfx(params?: { preset?: string; volume?: number } | string): Promise<{ ok?: boolean; supported?: boolean }>
@@ -1025,7 +1068,7 @@ export interface ArkmeMiniAppSDK {
     /** End an activity and flush its summary and action chunks (optional activity:write; gracefully returns ok=false when denied/paused). */
     end(params: MiniAppActivityEndInput): Promise<MiniAppActivityEndResult>
   }
-  onEvent(event: 'data.changed' | 'theme.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'room.realtime' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
+  onEvent(event: 'data.changed' | 'theme.changed' | 'layout.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'room.realtime' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
 }
 
 export type ArkmeMiniAppUI = Pick<ArkmeMiniAppSDK['ui'], 'confirm' | 'actionSheet' | 'pickTime' | 'pickDate' | 'pickOption' | 'setBackButton' | 'stopPullRefresh'> & {

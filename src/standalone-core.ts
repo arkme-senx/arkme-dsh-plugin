@@ -31,6 +31,7 @@ import { ArkmeLocalDatabase } from './local-database.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { createOutgoingCallAssetHandler } from './outgoing-call-assets.js'
+import { supportsBackgroundRead } from './read-scheduling.js'
 import { RealtimeDictationSocket } from './realtime-dictation-socket.js'
 import { ArkmeRealtimeEvents } from './realtime-events.js'
 import { createArkmeRecordingImportHandler, scavengeRecordingImportTemporaryFiles } from './recording-import-routes.js'
@@ -76,11 +77,20 @@ export interface DshEngineProxyTarget {
   cookieHeader?: string
 }
 
+export type StandaloneCoreBusyReason = 'recording-sync' | 'recording-import' | 'realtime-dictation' | 'active-request'
+
+export interface StandaloneCoreBusyStatus {
+  readonly busy: boolean
+  readonly reasons: readonly StandaloneCoreBusyReason[]
+}
+
 export interface StandaloneCoreOptions {
   /** Existing account-scoped owner for desktop integration previews. Never shared by Web SIDs. */
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime
   environment?: 'prod' | 'test'
   port?: number
+  /** Preferred loopback port for in-place desktop refreshes; falls back to an ephemeral port on conflict. */
+  preferredPort?: number
   host?: string
   dshHome?: string
   stateDirectory?: string
@@ -113,6 +123,8 @@ export interface StandaloneCoreOptions {
   pendingSessionStore?: ArkmeSessionStore
   /** Optional directory overriding where standalone-shell assets and chunks are loaded from. */
   assetDirectory?: string
+  /** Optional hook invoked after an authenticated desktop `/_arkme-core/shutdown` request completes `close()`. */
+  onShutdownRequest?: () => void
   /** Optional custom desktop local file/folder opener (primarily for deterministic testing). */
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
 }
@@ -140,6 +152,7 @@ interface ArkmeCoreRuntime {
   hasLocalMiniAppSession(sessionId: string): boolean
   hasLocalLatestMiniAppSession(): boolean
   isChatRealtimeRunning(): boolean
+  busyStatus(): StandaloneCoreBusyStatus
   close(cleanupStateDir?: boolean): Promise<void>
 }
 
@@ -1046,10 +1059,20 @@ function createArkmeCoreRuntime(params: {
     { kind: 'exact', path: `${routePath}/extension-icon`, handler: createArkmeExtensionIconReadHandler({ expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}), manager: () => cloudMarketClient }) },
     { kind: 'exact', path: `${routePath}/extension-preview`, handler: createArkmeExtensionPreviewReadHandler({ expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}), manager: () => cloudMarketClient }) },
   ]
+  let activeRecordingUploadRequests = 0
   if (localRecorder) {
+    const rawRecordingImportHandler = createArkmeRecordingImportHandler(service, { expectedPort: boundPort, allowNonLoopback: false, temporaryDirectory: join(stateDirectory, 'recording-imports') })
+    const trackedRecordingImportHandler: HttpHandler = async (req, res) => {
+      activeRecordingUploadRequests += 1
+      try {
+        await rawRecordingImportHandler(req, res)
+      } finally {
+        activeRecordingUploadRequests = Math.max(0, activeRecordingUploadRequests - 1)
+      }
+    }
     routes.push(
       { kind: 'exact', path: `${routePath}/recording/local-audio`, handler: createLocalRecorderMediaHandler(localRecorder, boundPort) },
-      { kind: 'exact', path: `${routePath}/recording/import`, handler: createArkmeRecordingImportHandler(service, { expectedPort: boundPort, allowNonLoopback: false, temporaryDirectory: join(stateDirectory, 'recording-imports') }) },
+      { kind: 'exact', path: `${routePath}/recording/import`, handler: trackedRecordingImportHandler },
     )
   }
   if (screenshotEditor) {
@@ -1135,6 +1158,13 @@ function createArkmeCoreRuntime(params: {
     isChatRealtimeRunning() {
       return stopChatRealtime !== undefined
     },
+    busyStatus(): StandaloneCoreBusyStatus {
+      const reasons: StandaloneCoreBusyReason[] = []
+      if (localRecorder?.hasActiveWork()) reasons.push('recording-sync')
+      if (activeRecordingUploadRequests > 0 || service.hasActiveRecordingImports()) reasons.push('recording-import')
+      if (dictationSocket?.hasActiveSessions()) reasons.push('realtime-dictation')
+      return { busy: reasons.length > 0, reasons }
+    },
     close,
   }
 }
@@ -1168,6 +1198,70 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   const startedAtMillis = Date.now()
   let server: Server | undefined
   let boundPort = 0
+  let shuttingDown = false
+  let activeDesktopHandlers = 0
+  const desktopDrainWaiters = new Set<() => void>()
+
+  const respondShuttingDown = (res: ServerResponse): void => {
+    if (res.headersSent || res.writableEnded || res.destroyed) return
+    res.writeHead(503, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'close',
+    })
+    res.end(JSON.stringify({
+      ok: false,
+      error: { code: 'standalone-core-shutting-down', message: '本地核心服务正在更新，请稍候', retryable: true },
+    }))
+  }
+
+  const runTrackedDesktopHandler = async <T>(fn: () => Promise<T>): Promise<T> => {
+    activeDesktopHandlers += 1
+    try {
+      return await fn()
+    } finally {
+      activeDesktopHandlers = Math.max(0, activeDesktopHandlers - 1)
+      if (activeDesktopHandlers === 0) {
+        for (const notify of desktopDrainWaiters) notify()
+        desktopDrainWaiters.clear()
+      }
+    }
+  }
+
+  const trackProxiedDesktopResponse = (res: ServerResponse): void => {
+    activeDesktopHandlers += 1
+    let settled = false
+    const release = () => {
+      if (settled) return
+      settled = true
+      res.off('finish', release)
+      res.off('close', release)
+      activeDesktopHandlers = Math.max(0, activeDesktopHandlers - 1)
+      if (activeDesktopHandlers === 0) {
+        for (const notify of desktopDrainWaiters) notify()
+        desktopDrainWaiters.clear()
+      }
+    }
+    res.once('finish', release)
+    res.once('close', release)
+  }
+
+  const waitForDesktopHandlersToDrain = (timeoutMs = 1_500): Promise<boolean> => {
+    if (activeDesktopHandlers === 0) return Promise.resolve(true)
+    return new Promise<boolean>(resolve => {
+      let settled = false
+      const finish = (drained: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        desktopDrainWaiters.delete(onDrained)
+        resolve(drained)
+      }
+      const onDrained = () => { finish(true) }
+      const timer = setTimeout(() => { finish(activeDesktopHandlers === 0) }, Math.max(1, timeoutMs))
+      desktopDrainWaiters.add(onDrained)
+    })
+  }
 
   const shellJsRaw = options.assetDirectory
     ? readOptionalFileFromDir(options.assetDirectory, 'standalone-shell.js')
@@ -1352,10 +1446,60 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     return true
   }
 
+  const currentDesktopBusyStatus = (): StandaloneCoreBusyStatus => {
+    const status = desktopRuntime?.busyStatus() ?? { busy: false, reasons: [] }
+    if (status.busy || status.reasons.length > 0) return status
+    if (activeDesktopHandlers > 0) return { busy: true, reasons: ['active-request'] }
+    return { busy: false, reasons: [] }
+  }
+
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       const parsedUrl = parseRequestUrl(req.url)
       const pathname = parsedUrl.pathname
+
+      if (pathname === '/_arkme-core/shutdown' && req.method === 'POST') {
+        if (webMode || req.headers['x-arkme-core-control-token'] !== controlToken) {
+          res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
+          return
+        }
+        let onlyIfIdle = false
+        try {
+          const rawBody = (await readRequestBody(req, 16 * 1024)).toString('utf8').trim()
+          if (rawBody !== '') {
+            const parsed = JSON.parse(rawBody) as { onlyIfIdle?: unknown } | null
+            onlyIfIdle = parsed?.onlyIfIdle === true
+          }
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
+          return
+        }
+        if (!shuttingDown && onlyIfIdle) {
+          const status = currentDesktopBusyStatus()
+          if (status.busy || status.reasons.length > 0) {
+            res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+            res.end(JSON.stringify({ ok: false, busy: true, reasons: [...status.reasons] }))
+            return
+          }
+        }
+        shuttingDown = true
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          Connection: 'close',
+        })
+        res.end(JSON.stringify({ ok: true, shuttingDown: true }), () => {
+          void close().finally(() => {
+            options.onShutdownRequest?.()
+          })
+        })
+        return
+      }
+
+      if (shuttingDown) {
+        respondShuttingDown(res)
+        return
+      }
 
       if (pathname === '/_arkme-core/engine-target' && req.method === 'POST') {
         if (webMode || req.headers['x-arkme-core-control-token'] !== controlToken) {
@@ -1383,6 +1527,17 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
         } catch {
           res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
         }
+        return
+      }
+
+      if (pathname === '/_arkme-core/busy-status' && req.method === 'GET') {
+        if (webMode || req.headers['x-arkme-core-control-token'] !== controlToken) {
+          res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
+          return
+        }
+        const status = currentDesktopBusyStatus()
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify({ ok: true, ...status }))
         return
       }
 
@@ -1535,25 +1690,41 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
         if (!webMode && pathname === routePath && req.method === 'POST') {
           try {
             const rawBody = await readRequestBody(req)
+            if (shuttingDown) {
+              respondShuttingDown(res)
+              return
+            }
             let parsedOp: unknown
+            let parsedParams: Record<string, unknown> | undefined
             let parsedSessionId = ''
             try {
               const parsedBody = JSON.parse(rawBody.toString('utf8')) as {
                 operation?: unknown
-                params?: { sessionId?: unknown }
+                params?: unknown
               }
               parsedOp = parsedBody.operation
-              if (typeof parsedBody.params?.sessionId === 'string') {
-                parsedSessionId = parsedBody.params.sessionId.trim()
+              if (parsedBody.params !== null && typeof parsedBody.params === 'object' && !Array.isArray(parsedBody.params)) {
+                parsedParams = parsedBody.params as Record<string, unknown>
+                if (typeof parsedParams.sessionId === 'string') {
+                  parsedSessionId = parsedParams.sessionId.trim()
+                }
               }
             } catch { /* fall through */ }
+            const isBackgroundRead = typeof parsedOp === 'string' && supportsBackgroundRead(parsedOp, parsedParams)
+            const invokeLocalReplay = () => isBackgroundRead
+              ? replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)
+              : runTrackedDesktopHandler(() => replayBodyToLocalHandler(runtime, req, res, rawBody, pathname))
             if (typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.desktop.')) {
               const pinnedToStandalone = options.miniAppDesktopRuntime !== undefined
                 || (parsedSessionId !== '' && runtime.hasLocalMiniAppSession(parsedSessionId))
                 || (parsedOp === 'miniapps.desktop.latest' && !standaloneLatestSupersededByDsh && runtime.hasLocalLatestMiniAppSession())
               if (pinnedToStandalone) {
+                if (shuttingDown) {
+                  respondShuttingDown(res)
+                  return
+                }
                 if (parsedOp === 'miniapps.desktop.open') standaloneLatestSupersededByDsh = false
-                if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
+                if (await invokeLocalReplay()) return
               }
             }
             if (shouldForwardOperationToDsh(parsedOp)) {
@@ -1577,6 +1748,10 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                   return
                 }
               }
+              if (shuttingDown) {
+                respondShuttingDown(res)
+                return
+              }
               if (dshTarget === undefined) {
                 if (typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && !parsedOp.startsWith('miniapps.desktop.')) {
                   res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
@@ -1592,7 +1767,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 if (typeof parsedOp === 'string' && parsedOp === 'miniapps.desktop.open') {
                   standaloneLatestSupersededByDsh = false
                 }
-                if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) return
+                if (await invokeLocalReplay()) return
               } else {
                 if (typeof parsedOp === 'string' && parsedOp === 'miniapps.desktop.open') {
                   standaloneLatestSupersededByDsh = true
@@ -1600,9 +1775,10 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 const extraHeaders = typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && boundPort > 0
                   ? { [FRAME_ANCESTOR_ORIGIN_HEADER]: `http://127.0.0.1:${boundPort}` }
                   : undefined
+                trackProxiedDesktopResponse(res)
                 proxyHttpRequest(req, res, dshTarget, rawBody, error => {
-                  if (!canFallbackOperationToCloud(parsedOp, error)) return false
-                  void replayBodyToLocalHandler(runtime, req, res, rawBody, pathname).catch(fallbackError => {
+                  if (shuttingDown || !canFallbackOperationToCloud(parsedOp, error)) return false
+                  void invokeLocalReplay().catch(fallbackError => {
                     if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
                         ok: false,
@@ -1618,8 +1794,14 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 }, extraHeaders)
                 return
               }
-            } else if (await replayBodyToLocalHandler(runtime, req, res, rawBody, pathname)) {
-              return
+            } else {
+              if (shuttingDown) {
+                respondShuttingDown(res)
+                return
+              }
+              if (await invokeLocalReplay()) {
+                return
+              }
             }
           } catch (error) {
             if (!res.headersSent && !res.writableEnded && !res.destroyed) {
@@ -1641,8 +1823,17 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
 
         const matched = runtime.matchRoute(pathname)
         if (matched) {
+          if (shuttingDown) {
+            respondShuttingDown(res)
+            return
+          }
           try {
-            await matched(req, res)
+            const matchedMethod = (req.method ?? 'GET').toUpperCase()
+            if (!webMode && matchedMethod !== 'GET' && matchedMethod !== 'HEAD') {
+              await runTrackedDesktopHandler(() => Promise.resolve(matched(req, res)))
+            } else {
+              await matched(req, res)
+            }
           } catch (error) {
             if (!res.headersSent && !res.writableEnded && !res.destroyed) {
               res.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({
@@ -1655,6 +1846,11 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
         }
 
         if (!webMode && dshTarget !== undefined) {
+          if (shuttingDown) {
+            respondShuttingDown(res)
+            return
+          }
+          trackProxiedDesktopResponse(res)
           proxyHttpRequest(req, res, dshTarget)
           return
         }
@@ -1696,15 +1892,44 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     void handleHttpRequest(req, res)
   })
 
-  await new Promise<void>((resolve, reject) => {
-    server!.once('error', reject)
-    server!.listen(options.port ?? 0, host, () => {
-      server!.off('error', reject)
+  const listenOnPort = (targetPort: number): Promise<number> => new Promise<number>((resolve, reject) => {
+    const onError = (error: NodeJS.ErrnoException) => {
+      server!.off('listening', onListening)
+      reject(error)
+    }
+    const onListening = () => {
+      server!.off('error', onError)
       const addr = server!.address()
-      boundPort = typeof addr === 'object' && addr ? addr.port : 0
-      resolve()
-    })
+      resolve(typeof addr === 'object' && addr ? addr.port : 0)
+    }
+    server!.once('error', onError)
+    server!.once('listening', onListening)
+    server!.listen(targetPort, host)
   })
+
+  if (options.port !== undefined) {
+    boundPort = await listenOnPort(options.port)
+  } else if (
+    options.preferredPort !== undefined
+    && Number.isSafeInteger(options.preferredPort)
+    && options.preferredPort > 0
+    && options.preferredPort <= 65_535
+  ) {
+    try {
+      boundPort = await listenOnPort(options.preferredPort)
+    } catch (error) {
+      const code = error !== null && typeof error === 'object' && 'code' in error
+        ? (error as NodeJS.ErrnoException).code
+        : undefined
+      if (code === 'EADDRINUSE' || code === 'EACCES') {
+        boundPort = await listenOnPort(0)
+      } else {
+        throw error
+      }
+    }
+  } else {
+    boundPort = await listenOnPort(0)
+  }
 
   if (!webMode) {
     desktopRuntime = createArkmeCoreRuntime({
@@ -1734,6 +1959,11 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   webSweepTimer?.unref()
 
   server.on('upgrade', (req, socket, head) => {
+    if (shuttingDown) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+      socket.destroy()
+      return
+    }
     const pathname = parseRequestUrl(req.url).pathname
     if (webMode) {
       if (pathname !== `${routePath}/events`) {
@@ -1799,19 +2029,28 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     socket.destroy()
   })
 
-  let closed = false
-  const close = async (): Promise<void> => {
-    if (closed) return
-    closed = true
-    if (webSweepTimer) clearInterval(webSweepTimer)
-    if (desktopRuntime) {
-      await desktopRuntime.close().catch(() => undefined)
-      desktopRuntime = undefined
-    }
-    const entries = [...webRuntimes.values()]
-    webRuntimes.clear()
-    await Promise.all(entries.map(entry => entry.runtime.close().catch(() => undefined)))
-    await new Promise<void>(resolve => { server!.close(() => { resolve() }) })
+  let closePromise: Promise<void> | undefined
+  const close = (): Promise<void> => {
+    shuttingDown = true
+    if (closePromise) return closePromise
+    closePromise = (async () => {
+      if (webSweepTimer) clearInterval(webSweepTimer)
+      if (!webMode) {
+        await waitForDesktopHandlersToDrain(1_500)
+      }
+      if (desktopRuntime) {
+        await desktopRuntime.close().catch(() => undefined)
+        desktopRuntime = undefined
+      }
+      const entries = [...webRuntimes.values()]
+      webRuntimes.clear()
+      await Promise.all(entries.map(entry => entry.runtime.close().catch(() => undefined)))
+      await new Promise<void>(resolve => {
+        server!.close(() => { resolve() })
+        server!.closeAllConnections?.()
+      })
+    })()
+    return closePromise
   }
 
   return {
@@ -1829,6 +2068,18 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   }
 }
 
+function parseExplicitPort(raw: string, source: string): number {
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${source}: ${raw}`)
+  }
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > 65_535) {
+    throw new Error(`Invalid ${source}: ${raw}`)
+  }
+  return parsed
+}
+
 export function parseStandaloneCoreCliArgs(
   argv: readonly string[],
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -1840,9 +2091,16 @@ export function parseStandaloneCoreCliArgs(
     result.secureCookies = true
   }
   if (env.ARKME_CORE_HOST?.trim()) result.host = env.ARKME_CORE_HOST.trim()
-  const rawPortEnv = env.ARKME_CORE_PORT?.trim() || env.PORT?.trim()
-  const portEnv = rawPortEnv ? Number(rawPortEnv) : 0
-  if (Number.isSafeInteger(portEnv) && portEnv > 0) result.port = portEnv
+  if (env.ARKME_CORE_PORT !== undefined && env.ARKME_CORE_PORT.trim() !== '') {
+    result.port = parseExplicitPort(env.ARKME_CORE_PORT, 'ARKME_CORE_PORT')
+  } else if (env.PORT !== undefined && env.PORT.trim() !== '') {
+    result.port = parseExplicitPort(env.PORT, 'PORT')
+  }
+  const rawPreferredPortEnv = env.ARKME_CORE_PREFERRED_PORT?.trim()
+  const preferredPortEnv = rawPreferredPortEnv && /^\d+$/.test(rawPreferredPortEnv) ? Number(rawPreferredPortEnv) : 0
+  if (Number.isSafeInteger(preferredPortEnv) && preferredPortEnv > 0 && preferredPortEnv <= 65_535) {
+    result.preferredPort = preferredPortEnv
+  }
   if (env.ARKME_CORE_ENV === 'prod' || env.ARKME_CORE_ENV === 'test') {
     result.environment = env.ARKME_CORE_ENV
   }
@@ -1856,12 +2114,20 @@ export function parseStandaloneCoreCliArgs(
       result.webMode = true
     } else if (arg === '--secure-cookies') {
       result.secureCookies = true
-    } else if (arg === '--port' && argv[i + 1]) {
-      const parsed = Number(argv[++i])
-      if (Number.isSafeInteger(parsed) && parsed > 0) result.port = parsed
+    } else if (arg === '--port') {
+      const next = argv[++i]
+      if (next === undefined) throw new Error('Invalid --port: missing value')
+      result.port = parseExplicitPort(next, '--port')
     } else if (arg?.startsWith('--port=')) {
-      const parsed = Number(arg.slice('--port='.length))
-      if (Number.isSafeInteger(parsed) && parsed > 0) result.port = parsed
+      result.port = parseExplicitPort(arg.slice('--port='.length), '--port')
+    } else if (arg === '--preferred-port' && argv[i + 1]) {
+      const raw = argv[++i]!.trim()
+      const parsed = /^\d+$/.test(raw) ? Number(raw) : 0
+      if (Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 65_535) result.preferredPort = parsed
+    } else if (arg?.startsWith('--preferred-port=')) {
+      const raw = arg.slice('--preferred-port='.length).trim()
+      const parsed = /^\d+$/.test(raw) ? Number(raw) : 0
+      if (Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 65_535) result.preferredPort = parsed
     } else if (arg === '--host' && argv[i + 1]) {
       result.host = argv[++i]!.trim()
     } else if (arg?.startsWith('--host=')) {
@@ -1917,8 +2183,11 @@ if (isEntrypoint) {
   if (cliOptions.webMode && !process.env.ARKME_WEB_COOKIE_SECRET?.trim()) {
     process.stderr.write('[arkme-web] 未配置 ARKME_WEB_COOKIE_SECRET，本次使用随机临时密钥（重启后浏览器需重新登录）。\n')
   }
-  startArkmeStandaloneCore(cliOptions).then(handle => {
-    process.stdout.write(`ARKME_STANDALONE_CORE_READY ${JSON.stringify({ url: handle.url, port: handle.port, pid: process.pid, webMode: handle.webMode })}\n`)
+  startArkmeStandaloneCore({
+    ...cliOptions,
+    onShutdownRequest: () => { process.exit(0) },
+  }).then(handle => {
+    process.stdout.write(`ARKME_STANDALONE_CORE_READY ${JSON.stringify({ url: handle.url, port: handle.port, pid: process.pid, webMode: handle.webMode, inPlaceRefresh: !handle.webMode })}\n`)
     const shutdown = () => {
       void handle.close().finally(() => { process.exit(0) })
     }

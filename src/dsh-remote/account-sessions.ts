@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/dsh-cloud-images.md
+import { readCloudImage } from './cloud-images.js'
 import type { HistorySyncEvent } from '../local-history-cloud-repair.js'
 import { LocalHistoryCoverage, type LocalAliasReader } from './local-history-coverage.js'
 import { DshSessionChannelClient } from './session-channel.js'
@@ -646,6 +648,14 @@ export class DshAccountSessions {
     const canonicalRuntime = ref(params.runtimeRef)
     const sessionRef = typeof params.sessionRef === 'string' ? ref(params.sessionRef) : undefined
     let body = object(params.body)
+    if (body.mode === 'call' && body.endpoint === 'session/attachment' && sessionRef !== undefined) {
+      const input = object(object(object(body.payload).args).request)
+      if (input.sessionId === sessionRef && typeof input.attachmentId === 'string') {
+        const value = await readCloudImage(this.options.request, { runtime: canonicalRuntime, session: sessionRef }, input.attachmentId, signal)
+          .catch(error => { signal.throwIfAborted(); return undefined })
+        if (value) return { ok: true, value }
+      }
+    }
     const cache = this.options.historyCache
     const stream = `${account}:${canonicalRuntime}:${String(body.streamRef)}`
     const previous = this.nativeStreams.get(stream)

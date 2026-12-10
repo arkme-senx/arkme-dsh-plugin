@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：统一小程序全维度自动体检引擎、8 大体检域与分级门禁)
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：桌面端宽屏自适应布局与 1080×760/动态缩放体检)
 import { randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import http from 'node:http'
@@ -18,6 +19,7 @@ import { launchHeadlessBrowser, type LaunchedHeadlessBrowser } from './cdp-brows
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
 import {
   ARKME_MINIAPP_AI_SLOTS,
+  MINIAPP_VIEWPORT_BREAKPOINTS,
   type MiniAppManifestV0,
   type MiniAppPermissionScope,
 } from './types.js'
@@ -139,6 +141,11 @@ const DEFAULT_AUDIT_VIEWPORTS: MiniAppAuditViewportSpec[] = [
   { name: '375x667', width: 375, height: 667, theme: 'dark' },
   { name: '390x844', width: 390, height: 844, theme: 'light' },
   { name: '390x844', width: 390, height: 844, theme: 'dark' },
+]
+
+const DESKTOP_RESPONSIVE_AUDIT_VIEWPORTS: MiniAppAuditViewportSpec[] = [
+  { name: '1080x760', width: 1080, height: 760, theme: 'light' },
+  { name: '1080x760', width: 1080, height: 760, theme: 'dark' },
 ]
 
 const ALL_DOMAINS: MiniAppAuditDomain[] = [
@@ -399,6 +406,19 @@ function runExtendedStaticAudit(params: {
     })
   }
 
+  const isResponsiveLayout = manifest?.display?.layout === 'responsive'
+  capabilityHints.push({
+    capabilityId: 'responsive_layout_v1',
+    title: '桌面端宽屏自适应布局（responsive_layout_v1）',
+    status: isResponsiveLayout ? 'supported' : 'unadapted',
+    reason: isResponsiveLayout
+      ? '已声明 display.layout="responsive"，桌面端默认自动展开宽屏视图并参与 1080×760 与窄宽缩放体检'
+      : '尚未声明 display.layout="responsive"，桌面端默认以紧凑竖屏打开（看板/账本/整理/工具类应用可选升级宽屏自适应）',
+    ...(isResponsiveLayout ? {} : {
+      upgradePrompt: `请为「${manifest?.name ?? '该小程序'}」升级桌面端宽屏自适应：在 manifest.json 的 display 中声明 "layout": "responsive"，在宽屏（≥ 768px）下使用 .arkme-container / .arkme-kpi-grid / .arkme-split 等多栏布局，并确保 375/390 窄屏与 1080 宽屏间动态缩放无横向溢出、不丢状态。`,
+    }),
+  })
+
   // 3. Domain: activity (Personal Activity Ledger SDK)
   const callsActivityBegin = /\bmp(?:\?\.|\.)activity(?:\?\.|\.)begin\b/.test(combinedJs)
   const callsActivityEnd = /\bmp(?:\?\.|\.)activity(?:\?\.|\.)end\b/.test(combinedJs)
@@ -608,6 +628,7 @@ function runExtendedStaticAudit(params: {
 export function buildAuditMockBridgeScript(params: {
   manifest?: MiniAppManifestV0
   themeMode: 'light' | 'dark'
+  hostKind?: 'mobile' | 'desktop'
 }): string {
   const manifest = params.manifest
   const declaredScopes = (manifest?.permissions ?? []).map((p) => p.scope)
@@ -616,6 +637,9 @@ export function buildAuditMockBridgeScript(params: {
     ...(manifest?.activity_spec?.actions ?? []).map((a) => a.kind),
   ]
   const theme = params.themeMode === 'dark' ? MINIAPP_AUDIT_DARK_THEME : MINIAPP_AUDIT_LIGHT_THEME
+  const hostKind = params.hostKind ?? 'mobile'
+  const layoutMode = manifest?.display?.layout === 'responsive' ? 'responsive' : 'compact'
+  const isImmersive = manifest?.display?.immersive === true
   const hasConv = declaredScopes.includes('conversation:mount') || declaredScopes.includes('conversation:state')
   const convCollections = Object.keys(manifest?.conversation?.collections ?? {})
   const defaultConvCol = convCollections[0] ?? 'items'
@@ -624,11 +648,64 @@ export function buildAuditMockBridgeScript(params: {
   var DECLARED_SCOPES = ${JSON.stringify(declaredScopes)};
   var DECLARED_ACTIVITY_KINDS = ${JSON.stringify(declaredActivityKinds)};
   var THEME = ${JSON.stringify(theme)};
+  var HOST_KIND = ${JSON.stringify(hostKind)};
+  var LAYOUT_MODE = ${JSON.stringify(layoutMode)};
+  var DISPLAY_IMMERSIVE = ${JSON.stringify(isImmersive)};
   var HAS_CONVERSATION = ${JSON.stringify(hasConv)};
   var DEFAULT_CONV_COL = ${JSON.stringify(defaultConvCol)};
   var ALLOW_SPECTATORS = ${JSON.stringify(manifest?.room?.allow_spectators !== false)};
   var IS_REALTIME_ROOM = ${JSON.stringify(manifest?.room?.realtime === true)};
   var FORBIDDEN_METRIC_TERMS = ['password','passwd','pwd','token','secret','authorization','cookie','apikey','privatekey'];
+
+  var AUDIT_SIZE_BREAKPOINTS = ${JSON.stringify(MINIAPP_VIEWPORT_BREAKPOINTS)};
+  function computeAuditSizeClass(w) {
+    if (w >= AUDIT_SIZE_BREAKPOINTS.expanded) return 'expanded';
+    if (w >= AUDIT_SIZE_BREAKPOINTS.medium) return 'medium';
+    return 'compact';
+  }
+  function readAuditLayout() {
+    var docEl = document.documentElement;
+    var vw = Math.max(0, Math.round((docEl && docEl.clientWidth) || window.innerWidth || 0));
+    var vh = Math.max(0, Math.round((docEl && docEl.clientHeight) || window.innerHeight || 0));
+    var sc = computeAuditSizeClass(vw);
+    var effectiveHost = vw >= 768 ? 'desktop' : HOST_KIND;
+    return {
+      viewport_width: vw,
+      viewport_height: vh,
+      safe_area: { top: 0, bottom: 0, left: 0, right: 0 },
+      capsule_rect: { x: 0, y: 0, width: 0, height: 0 },
+      orientation: vw > vh ? 'landscape' : 'portrait',
+      immersive: DISPLAY_IMMERSIVE,
+      size_class: sc,
+      host_kind: effectiveHost,
+      layout_mode: LAYOUT_MODE,
+      size_mode: vw >= 768 ? 'wide' : 'compact'
+    };
+  }
+  var lastAuditLayoutKey = '';
+  function syncAuditLayout(emitResize) {
+    var snap = readAuditLayout();
+    try {
+      var docEl = document.documentElement;
+      if (docEl) {
+        docEl.setAttribute('data-arkme-host', snap.host_kind);
+        docEl.setAttribute('data-arkme-layout-mode', snap.layout_mode);
+        docEl.setAttribute('data-arkme-size-class', snap.size_class);
+        docEl.setAttribute('data-arkme-size-mode', snap.size_mode);
+        if (docEl.style) {
+          if (snap.viewport_width > 0) docEl.style.setProperty('--arkme-viewport-width', snap.viewport_width + 'px');
+          if (snap.viewport_height > 0) docEl.style.setProperty('--arkme-viewport-height', snap.viewport_height + 'px');
+        }
+      }
+    } catch (_) {}
+    var key = snap.viewport_width + 'x' + snap.viewport_height + '|' + snap.size_class;
+    if (key !== lastAuditLayoutKey) {
+      var hadPrev = lastAuditLayoutKey !== '';
+      lastAuditLayoutKey = key;
+      if (emitResize && hadPrev) emitEvent('layout.changed', snap);
+    }
+    return snap;
+  }
 
   var telemetry = {
     bridgeCalls: [],
@@ -774,8 +851,17 @@ export function buildAuditMockBridgeScript(params: {
     return Promise.resolve(data);
   }
 
+  var localStore = Object.create(null);
+  window.addEventListener('resize', function () { syncAuditLayout(true); });
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { syncAuditLayout(false); }, { once: true });
+  } else {
+    syncAuditLayout(false);
+  }
+
   window.__ARKME_AUDIT_RUNTIME__ = {
     getTelemetry: function () { return telemetry; },
+    getLayout: function () { return syncAuditLayout(false); },
     dispatchPullRefresh: function () {
       telemetry.pullRefreshDispatched = true;
       emitEvent('ui.pullRefresh', {});
@@ -799,6 +885,7 @@ export function buildAuditMockBridgeScript(params: {
         if (idx >= 0) eventListeners[event].splice(idx, 1);
       };
     },
+    onEvent: function (event, fn) { return window.mp.on(event, fn); },
     off: function (event, fn) {
       var list = eventListeners[event];
       if (!list) return;
@@ -812,6 +899,10 @@ export function buildAuditMockBridgeScript(params: {
     ui: {
       toast: function (p) { return okCall('mp.ui.toast', { shown: true, message: p && p.message ? String(p.message) : '' }); },
       setTitle: function (p) { return okCall('mp.ui.setTitle', { title: p && p.title ? String(p.title) : '' }); },
+      setOrientation: function (p) {
+        var o = typeof p === 'string' ? p : (p && p.orientation ? String(p.orientation) : 'auto');
+        return okCall('mp.ui.setOrientation', { orientation: o, applied: true });
+      },
       close: function () { return okCall('mp.ui.close', { closed: true }); },
       shareMiniApp: function () { return okCall('mp.ui.shareMiniApp', { shared: true }); },
       saveImage: function () { return okCall('mp.ui.saveImage', { saved: true }); },
@@ -823,7 +914,52 @@ export function buildAuditMockBridgeScript(params: {
       pickTime: function () { return okCall('mp.ui.pickTime', { cancelled: true }); },
       pickOption: function () { return okCall('mp.ui.pickOption', { cancelled: true }); }
     },
-    device: { haptic: function () { return okCall('mp.device.haptic', { ok: true, supported: false }); } },
+    device: {
+      haptic: function () { return okCall('mp.device.haptic', { ok: true, supported: false }); },
+      getLayout: function () { return okCall('mp.device.getLayout', syncAuditLayout(false)); },
+      getInfo: function () {
+        var snap = syncAuditLayout(false);
+        return okCall('mp.device.getInfo', {
+          platform: 'audit-headless',
+          host_kind: snap.host_kind,
+          os_version: 'audit',
+          screen_width: snap.viewport_width,
+          screen_height: snap.viewport_height,
+          dpr: Number(window.devicePixelRatio || 2),
+          language: 'zh-CN',
+          timezone: 'Asia/Shanghai',
+          online: true,
+          dark_mode: THEME.mode === 'dark',
+          reduced_motion: false,
+          pointer: snap.host_kind === 'desktop' ? 'fine' : 'coarse',
+          hover: snap.host_kind === 'desktop',
+          size_class: snap.size_class
+        });
+      }
+    },
+    local: {
+      get: function (p) {
+        var keys = typeof p === 'string' ? [p] : (Array.isArray(p) ? p : (Array.isArray(p && p.keys) ? p.keys : []));
+        var items = {};
+        for (var i = 0; i < keys.length; i++) {
+          items[keys[i]] = Object.prototype.hasOwnProperty.call(localStore, keys[i]) ? localStore[keys[i]] : null;
+        }
+        return okCall('mp.local.get', { items: items });
+      },
+      set: function (p, val) {
+        var items = typeof p === 'string' ? (function () { var o = {}; o[p] = String(val || ''); return o; })() : ((p && p.items && typeof p.items === 'object') ? p.items : {});
+        Object.keys(items).forEach(function (k) { localStore[k] = String(items[k]); });
+        return okCall('mp.local.set', { key_count: Object.keys(localStore).length, bytes_used: 0, max_bytes: 2097152, max_keys: 500 });
+      },
+      remove: function (p) {
+        var keys = typeof p === 'string' ? [p] : (Array.isArray(p) ? p : (Array.isArray(p && p.keys) ? p.keys : []));
+        keys.forEach(function (k) { delete localStore[k]; });
+        return okCall('mp.local.remove', { key_count: Object.keys(localStore).length, bytes_used: 0 });
+      },
+      listKeys: function () { return okCall('mp.local.listKeys', { keys: Object.keys(localStore), key_count: Object.keys(localStore).length, bytes_used: 0 }); },
+      getMeta: function () { return okCall('mp.local.getMeta', { key_count: Object.keys(localStore).length, bytes_used: 0, max_bytes: 2097152, max_keys: 500 }); },
+      clear: function () { localStore = Object.create(null); return okCall('mp.local.clear', { cleared: true, key_count: 0, bytes_used: 0 }); }
+    },
     audio: { playSfx: function () { return okCall('mp.audio.playSfx', { ok: true, supported: false }); } },
     storage: {
       get: function (p) {
@@ -1138,7 +1274,10 @@ export function buildAuditMockBridgeScript(params: {
         create: function () { var d = requireScope('mp.data.record.create', 'record:write'); return d || okCall('mp.data.record.create', { ok: true }); }
       },
       stats: {
-        summary: function () { var d = requireScope('mp.data.stats.summary', 'record:read'); return d || okCall('mp.data.stats.summary', { total: 0 }); },
+        summary: function () {
+          var d = requireScope('mp.data.stats.summary', 'record:read');
+          return d || okCall('mp.data.stats.summary', { total: 48, days: 12, record_count: 48, words_count: 15200, record_min: 180 });
+        },
         activeTime: function () { var d = requireScope('mp.data.stats.activeTime', 'record:read'); return d || okCall('mp.data.stats.activeTime', { buckets: [] }); },
         longRecords: function () { var d = requireScope('mp.data.stats.longRecords', 'record:read'); return d || okCall('mp.data.stats.longRecords', { items: [] }); },
         keywords: function () { var d = requireScope('mp.data.stats.keywords', 'record:read'); return d || okCall('mp.data.stats.keywords', { items: [] }); }
@@ -1224,6 +1363,82 @@ export function buildAuditMockBridgeScript(params: {
       },
       semantic: {
         search: function () { return okCall('mp.data.semantic.search', { items: [] }); }
+      },
+      teamAgent: {
+        query: function (p) {
+          var d = requireScope('mp.data.teamAgent.query', 'team_agent:read');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          var payload = p && p.payload && typeof p.payload === 'object' ? p.payload : {};
+          if (action === 'teams/list') {
+            return okCall('mp.data.teamAgent.query', {
+              teams: [
+                {
+                  team_jotmo_id: 'team_demo',
+                  name: '示例研发团队',
+                  role: 'owner',
+                  member_count: 4,
+                  active_agent_count: 3
+                }
+              ],
+              total: 1
+            });
+          }
+          if (action === 'timeline/overview') {
+            return okCall('mp.data.teamAgent.query', {
+              team_jotmo_id: typeof payload.team_jotmo_id === 'string' && payload.team_jotmo_id ? payload.team_jotmo_id : 'team_demo',
+              summary: { active_members: 3, total_runs: 18, alert_count: 1, estimated_cost_usd: 1.42 },
+              members: [],
+              events: [],
+              items: [],
+              has_more: false
+            });
+          }
+          if (action === 'inputs/list') {
+            return okCall('mp.data.teamAgent.query', { items: [], total: 0, has_more: false, next_cursor: '' });
+          }
+          if (action === 'sop/overview') {
+            return okCall('mp.data.teamAgent.query', {
+              policies: [],
+              checks: [],
+              compliance_rate: 1,
+              summary: { total_checks: 0, passed: 0, failed: 0, pending_review: 0 }
+            });
+          }
+          if (action === 'usage/overview') {
+            return okCall('mp.data.teamAgent.query', {
+              total_tokens: 128000,
+              input_tokens: 96000,
+              output_tokens: 32000,
+              estimated_cost_usd: 1.42,
+              by_member: [],
+              by_model: [],
+              daily: []
+            });
+          }
+          if (action === 'security/alerts/list') {
+            return okCall('mp.data.teamAgent.query', {
+              alerts: [],
+              items: [],
+              total: 0,
+              unresolved_count: 0,
+              has_more: false
+            });
+          }
+          return okCall('mp.data.teamAgent.query', { ok: true, action: action, items: [], total: 0 });
+        },
+        mutate: function (p) {
+          var d = requireScope('mp.data.teamAgent.mutate', 'team_agent:write');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          return okCall('mp.data.teamAgent.mutate', { ok: true, action: action, updated: true });
+        },
+        manage: function (p) {
+          var d = requireScope('mp.data.teamAgent.manage', 'team_agent:manage');
+          if (d) return d;
+          var action = p && typeof p.action === 'string' ? p.action.trim() : '';
+          return okCall('mp.data.teamAgent.manage', { ok: true, action: action, updated: true });
+        }
       }
     }
   };
@@ -1273,10 +1488,12 @@ async function startEphemeralAuditServer(distDir: string, manifest?: MiniAppMani
       return
     }
     const themeMode = reqUrl.searchParams.get('__audit_theme') === 'dark' ? 'dark' : 'light'
+    const hostKind = reqUrl.searchParams.get('__audit_host') === 'desktop' ? 'desktop' : 'mobile'
+    const layoutMode = manifest?.display?.layout === 'responsive' ? 'responsive' : 'compact'
 
     if (relPath === '__audit_mp_bridge__.js') {
       res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' })
-      res.end(buildAuditMockBridgeScript({ ...(manifest ? { manifest } : {}), themeMode }))
+      res.end(buildAuditMockBridgeScript({ ...(manifest ? { manifest } : {}), themeMode, hostKind }))
       return
     }
     if (relPath === '__audit_native_ui__.js') {
@@ -1319,10 +1536,18 @@ async function startEphemeralAuditServer(distDir: string, manifest?: MiniAppMani
       const themeObj = themeMode === 'dark' ? MINIAPP_AUDIT_DARK_THEME : MINIAPP_AUDIT_LIGHT_THEME
       const themeStyle = `<style data-arkme-theme="v1">${buildThemeVariablesCss(themeObj)}${buildDesktopAppShellBaselineCSS(manifest?.display)}</style>`
       const uiKitStyle = manifest?.display?.ui_kit === 'arkme-v1' ? `<style data-arkme-ui="v1">${ARKME_UI_CSS}</style>` : ''
-      const injection = `${themeStyle}${uiKitStyle}<script src="./__audit_mp_bridge__.js?__audit_theme=${themeMode}"></script><script src="./__audit_native_ui__.js"></script>`
-      const injectedHtml = /<head\b[^>]*>/i.test(rawHtml)
-        ? rawHtml.replace(/<head\b[^>]*>/i, (m) => `${m}${injection}`)
-        : `${injection}${rawHtml}`
+      const injection = `${themeStyle}${uiKitStyle}<script src="./__audit_mp_bridge__.js?__audit_theme=${themeMode}&amp;__audit_host=${hostKind}"></script><script src="./__audit_native_ui__.js"></script>`
+      const withHtmlAttrs = /<html\b[^>]*>/i.test(rawHtml)
+        ? rawHtml.replace(/<html\b([^>]*)>/i, (_m, attrs: string) => {
+            const extra: string[] = []
+            if (!/\bdata-arkme-host\s*=/i.test(attrs)) extra.push(`data-arkme-host="${hostKind}"`)
+            if (!/\bdata-arkme-layout-mode\s*=/i.test(attrs)) extra.push(`data-arkme-layout-mode="${layoutMode}"`)
+            return extra.length > 0 ? `<html${attrs} ${extra.join(' ')}>` : `<html${attrs}>`
+          })
+        : rawHtml
+      const injectedHtml = /<head\b[^>]*>/i.test(withHtmlAttrs)
+        ? withHtmlAttrs.replace(/<head\b[^>]*>/i, (m) => `${m}${injection}`)
+        : `${injection}${withHtmlAttrs}`
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': csp,
@@ -1361,8 +1586,28 @@ async function runHeadlessRuntimeAudit(params: {
   issues: MiniAppAuditIssue[]
 }> {
   const { distDir, manifest, options } = params
+  const isResponsiveLayout = manifest?.display?.layout === 'responsive'
+  const buildUnverifiedResponsiveIssues = (): MiniAppAuditIssue[] =>
+    isResponsiveLayout
+      ? [
+          {
+            severity: 'info',
+            domain: 'ux_baseline',
+            code: 'responsive_wide_runtime_unverified',
+            source: 'runtime',
+            message: '已声明 display.layout="responsive"，但本次跳过无头浏览器运行时体检，尚未校验 1080×760 宽屏布局与 390↔1080 动态缩放无损性',
+            suggestion: '在可用无头 Chrome 环境下取消 --static-only 重新运行自动体检，验证宽屏与窄宽无损切换',
+          },
+        ]
+      : []
+
   if (options?.staticOnly) {
-    return { status: 'skipped', skippedReason: '已指定 --static-only，仅执行静态体检', passes: [], issues: [] }
+    return {
+      status: 'skipped',
+      skippedReason: '已指定 --static-only，仅执行静态体检',
+      passes: [],
+      issues: buildUnverifiedResponsiveIssues(),
+    }
   }
 
   let browser: LaunchedHeadlessBrowser
@@ -1373,13 +1618,18 @@ async function runHeadlessRuntimeAudit(params: {
     const reason = msg === 'NO_HEADLESS_BROWSER'
       ? '未检测到本机 Chrome/Chromium 或 Playwright 浏览器，已自动降级为全量 8 域静态体检（可选安装 Chrome 或运行 npx playwright install chromium 启用真浏览器双视口体检）'
       : `无头浏览器启动失败，已自动降级为静态体检：${msg}`
-    return { status: 'skipped', skippedReason: reason, passes: [], issues: [] }
+    return { status: 'skipped', skippedReason: reason, passes: [], issues: buildUnverifiedResponsiveIssues() }
   }
 
   const server = await startEphemeralAuditServer(distDir, manifest)
   const passes: MiniAppAuditRuntimePass[] = []
   const issues: MiniAppAuditIssue[] = []
-  const viewports = options?.viewports && options.viewports.length > 0 ? options.viewports : DEFAULT_AUDIT_VIEWPORTS
+  const viewports = options?.viewports && options.viewports.length > 0
+    ? options.viewports
+    : isResponsiveLayout
+      ? [...DEFAULT_AUDIT_VIEWPORTS, ...DESKTOP_RESPONSIVE_AUDIT_VIEWPORTS]
+      : DEFAULT_AUDIT_VIEWPORTS
+  const resizeProbeIssues: MiniAppAuditIssue[] = []
   const settleMs = Math.max(150, Math.min(5_000, options?.settleMs ?? 500))
   const whiteScreenConfirmMs = Math.max(settleMs, Math.min(8_000, options?.whiteScreenConfirmMs ?? 2_500))
   const domEvaluatorSource = buildLiveDomAuditEvaluatorSource()
@@ -1400,11 +1650,12 @@ async function runHeadlessRuntimeAudit(params: {
         await page.cdp.send('Page.enable')
         await page.cdp.send('Runtime.enable')
         await page.cdp.send('Network.enable')
+        const isWidePass = vp.width >= 768
         await page.cdp.send('Emulation.setDeviceMetricsOverride', {
           width: vp.width,
           height: vp.height,
           deviceScaleFactor: 2,
-          mobile: true,
+          mobile: !isWidePass,
         })
         await page.cdp.send('Emulation.setEmulatedMedia', {
           features: [{ name: 'prefers-color-scheme', value: vp.theme }],
@@ -1439,7 +1690,7 @@ async function runHeadlessRuntimeAudit(params: {
           setTimeout(() => { off(); resolve() }, 6_000)
         })
 
-        const targetUrl = `${server.baseUrl}${entryPage}?__audit_theme=${vp.theme}`
+        const targetUrl = `${server.baseUrl}${entryPage}?__audit_theme=${vp.theme}&__audit_host=${isWidePass ? 'desktop' : 'mobile'}`
         await page.cdp.send('Page.navigate', { url: targetUrl })
         await loadPromise
         const loadedAt = Date.now()
@@ -1510,6 +1761,136 @@ async function runHeadlessRuntimeAudit(params: {
           blockedExternalRequests,
           telemetry: mergedTelemetry,
         })
+
+        // Stateful live-resize probe (390 -> 1080 -> 390) on responsive apps:
+        // verifies zero reload, preserved input state, layout.changed emission, and zero overflow across resize.
+        if (isResponsiveLayout && vp.name === '390x844' && vp.theme === 'light' && !value.snapshot.whiteScreen) {
+          const initialErrorCount = mergedTelemetry.pageErrors.length + mergedTelemetry.unhandledRejections.length
+          await page.cdp.send('Runtime.evaluate', {
+            expression: `(() => {
+              window.__ARKME_AUDIT_RESIZE_SENTINEL__ = 'alive_v1';
+              window.__ARKME_AUDIT_LAYOUT_EVENTS__ = [];
+              if (window.mp && typeof window.mp.on === 'function') {
+                window.mp.on('layout.changed', function (ev) { window.__ARKME_AUDIT_LAYOUT_EVENTS__.push(ev); });
+              }
+              var el = document.querySelector('textarea:not([disabled]), input:not([disabled]):not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=button]):not([type=submit]):not([type=reset]):not([type=range]):not([type=color])');
+              window.__ARKME_AUDIT_INPUT_PROBE__ = null;
+              if (el) {
+                var inputType = String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+                var probeVal =
+                  inputType === 'number' ? '42'
+                  : inputType === 'date' ? '2026-12-09'
+                  : inputType === 'time' ? '09:30'
+                  : inputType === 'datetime-local' ? '2026-12-09T09:30'
+                  : inputType === 'month' ? '2026-12'
+                  : inputType === 'week' ? '2026-W50'
+                  : inputType === 'email' ? 'probe@arkme.test'
+                  : inputType === 'url' ? 'https://arkme.test'
+                  : inputType === 'tel' ? '13800138000'
+                  : '__arkme_resize_probe__';
+                if (!el.value) el.value = probeVal;
+                var actualExpected = el.value;
+                if (actualExpected !== '') {
+                  window.__ARKME_AUDIT_INPUT_PROBE__ = { el: el, expected: actualExpected };
+                }
+              }
+              return true;
+            })()`,
+            returnByValue: true,
+          })
+
+          const resizeSteps: Array<{ label: string; width: number; height: number; mobile: boolean; expectedSizeClass: string }> = [
+            { label: '390->1080', width: 1080, height: 760, mobile: false, expectedSizeClass: 'expanded' },
+            { label: '1080->390', width: 390, height: 844, mobile: true, expectedSizeClass: 'compact' },
+          ]
+          for (const step of resizeSteps) {
+            await page.cdp.send('Emulation.setDeviceMetricsOverride', {
+              width: step.width,
+              height: step.height,
+              deviceScaleFactor: 2,
+              mobile: step.mobile,
+            })
+            await new Promise((r) => setTimeout(r, 180))
+            const checkRes = await page.cdp.send<{
+              result?: {
+                value?: {
+                  sentinelAlive: boolean
+                  inputPreserved: boolean
+                  sizeClass: string
+                  overflowPx: number
+                  errorCount: number
+                }
+              }
+            }>('Runtime.evaluate', {
+              expression: `(() => {
+                var docEl = document.documentElement;
+                var overflowPx = docEl ? Math.max(0, Math.round(docEl.scrollWidth - docEl.clientWidth)) : 0;
+                var probe = window.__ARKME_AUDIT_INPUT_PROBE__;
+                var inputPreserved = !probe || (document.contains(probe.el) && probe.el.value === probe.expected);
+                var t = window.__ARKME_AUDIT_RUNTIME__ ? window.__ARKME_AUDIT_RUNTIME__.getTelemetry() : { pageErrors: [], unhandledRejections: [] };
+                return {
+                  sentinelAlive: window.__ARKME_AUDIT_RESIZE_SENTINEL__ === 'alive_v1',
+                  inputPreserved: inputPreserved,
+                  sizeClass: (docEl && docEl.getAttribute('data-arkme-size-class')) || '',
+                  overflowPx: overflowPx,
+                  errorCount: (t.pageErrors ? t.pageErrors.length : 0) + (t.unhandledRejections ? t.unhandledRejections.length : 0)
+                };
+              })()`,
+              returnByValue: true,
+            })
+            const rVal = checkRes.result?.value
+            if (!rVal) continue
+            if (!rVal.sentinelAlive) {
+              resizeProbeIssues.push({
+                severity: 'warning',
+                domain: 'runtime_stability',
+                code: 'runtime_responsive_resize_reloaded',
+                source: 'runtime',
+                viewport: step.label,
+                theme: vp.theme,
+                message: `窄宽动态切换（${step.label}）期间页面发生整页刷新，导致运行态状态丢失`,
+                suggestion: '监听 layout.changed 或 CSS 媒体查询自适应排版，切勿在 resize 时调用 location.reload()',
+              })
+              break
+            }
+            if (!rVal.inputPreserved) {
+              resizeProbeIssues.push({
+                severity: 'warning',
+                domain: 'ux_baseline',
+                code: 'runtime_responsive_resize_state_lost',
+                source: 'runtime',
+                viewport: step.label,
+                theme: vp.theme,
+                message: `窄宽动态切换（${step.label}）后输入框内容丢失或被重建`,
+                suggestion: '避免在窗口尺寸变化时整棵卸载重建表单 DOM，保持组件树复用',
+              })
+            }
+            if (manifest?.display?.horizontal_scroll !== true && rVal.overflowPx > 1) {
+              resizeProbeIssues.push({
+                severity: 'warning',
+                domain: 'ux_baseline',
+                code: 'runtime_horizontal_overflow',
+                source: 'runtime',
+                viewport: step.label,
+                theme: vp.theme,
+                message: `在动态缩放（${step.label}）后检测到文档横向溢出 +${rVal.overflowPx}px`,
+                suggestion: '确保多栏/网格容器使用 minmax(min(100%, ...), 1fr) 与 min-width: 0，避免切换宽度后遗留固定像素宽',
+              })
+            }
+            if (rVal.errorCount > initialErrorCount) {
+              resizeProbeIssues.push({
+                severity: 'warning',
+                domain: 'runtime_stability',
+                code: 'runtime_responsive_resize_error',
+                source: 'runtime',
+                viewport: step.label,
+                theme: vp.theme,
+                message: `窄宽动态切换（${step.label}）触发了新的运行时异常`,
+                suggestion: '检查 resize / layout.changed 回调中的 DOM 与状态访问判空',
+              })
+            }
+          }
+        }
       } catch (passErr) {
         abortedPasses.push({
           viewport: vp.name,
@@ -1545,6 +1926,10 @@ async function runHeadlessRuntimeAudit(params: {
       theme: aborted.theme,
       message: `视口 ${aborted.viewport}/${aborted.theme} 运行时采样中断（已保留其余视口结果）：${aborted.reason}`,
     }, `runtime_pass_aborted:${aborted.viewport}:${aborted.theme}`)
+  }
+
+  for (const rIssue of resizeProbeIssues) {
+    pushUnique(rIssue, `${rIssue.code}:${rIssue.viewport ?? ''}`)
   }
 
   for (const pass of passes) {
@@ -1616,6 +2001,7 @@ async function runHeadlessRuntimeAudit(params: {
       if (snapshot.horizontalOverflowPx > 1 || snapshot.overflowNodes.length > 0) {
         const topNode = snapshot.overflowNodes[0]
         const px = Math.max(snapshot.horizontalOverflowPx, topNode?.overflowPx ?? 0)
+        const vpLabel = pass.width >= 768 ? '宽屏' : '竖屏'
         pushUnique({
           severity: 'warning',
           domain: 'ux_baseline',
@@ -1625,8 +2011,8 @@ async function runHeadlessRuntimeAudit(params: {
           theme: pass.theme,
           ...(topNode ? { selector: topNode.selector } : {}),
           message: topNode
-            ? `在 ${pass.viewport} 竖屏检测到横向溢出 +${px}px（罪魁祸首节点：${topNode.selector}，宽 ${topNode.width}px）`
-            : `在 ${pass.viewport} 竖屏检测到文档横向溢出 +${px}px（scrollWidth=${snapshot.documentScrollWidth} > ${snapshot.documentClientWidth}）`,
+            ? `在 ${pass.viewport} ${vpLabel}检测到横向溢出 +${px}px（罪魁祸首节点：${topNode.selector}，宽 ${topNode.width}px）`
+            : `在 ${pass.viewport} ${vpLabel}检测到文档横向溢出 +${px}px（scrollWidth=${snapshot.documentScrollWidth} > ${snapshot.documentClientWidth}）`,
           suggestion: '检查固定宽元素、长文本未换行或缺少 min-width: 0 / max-width: 100%，局部横滚列表请放入独立 overflow-x: auto 容器',
         }, `runtime_horizontal_overflow:${pass.viewport}:${topNode?.selector ?? 'doc'}`)
       }
@@ -1839,7 +2225,7 @@ export function formatMiniAppAuditRepairPrompt(params: {
     lines.push(`${idx + 1}. ${prefix} [${sanitizeUntrustedAuditText(issue.code, 48)}]${loc ? ` (${loc})` : ''} ${safeMsg}${safeSug ? ` → 建议：${safeSug}` : ''}`)
   })
   lines.push('<<<END_UNTRUSTED_MINIAPP_AUDIT_DATA>>>')
-  lines.push('修复后请重新运行自动体检，确认零 error 且竖屏 375/390 浅色/深色模式下无横向溢出与对比度问题。')
+  lines.push('修复后请重新运行自动体检，确认零 error 且 375/390 窄屏及宽屏（如声明 responsive）浅色/深色模式下无横向溢出与对比度问题。')
   return lines.join('\n')
 }
 

@@ -1475,3 +1475,94 @@ it('[Clients R4-002] honors previewClearedUnverified in receiveHostPage/applyHos
   expect(afterRecover?.latestPreviewState).toBe('has_preview')
   expect(afterRecover?.previewClearedUnverified).toBeUndefined()
 })
+
+it('restores a previously removed or hidden source when upserted with restoreRemoved both before and after baseline', () => {
+  const store = new ArkmeChatDirectoryStore()
+  const hiddenSource = {
+    sourceRef: 'ref-hidden-dm',
+    sourceKey: 'chat:hidden-dm',
+    kind: 'private_chat' as const,
+    displayName: '被删除过的同事',
+    peerUserId: 22,
+    activeAtMillis: 1000,
+    unreadCount: 0,
+  }
+  const baseProjection = {
+    revision: 1,
+    phase: 'complete' as const,
+    bots: [],
+    visibility: [{ entryKind: 'source' as const, entryRef: hiddenSource.sourceRef, hidden: true }],
+    removedSourceKeys: [hiddenSource.sourceKey],
+  }
+
+  // Case 1: baseline already ready with source marked removed + hidden.
+  store.applyHostPage({
+    directory: 'root',
+    items: [],
+    hasMore: false,
+    projection: baseProjection,
+  })
+  expect(store.getSnapshot().sources).toHaveLength(0)
+
+  // Ordinary upsert stays suppressed while removed.
+  store.upsert(hiddenSource)
+  expect(store.getSnapshot().sources).toHaveLength(0)
+
+  // Explicit restoreRemoved clears removedSourceKeys & hidden visibility and inserts the row.
+  store.upsert(hiddenSource, undefined, { restoreRemoved: true })
+  expect(store.getSnapshot().sources).toHaveLength(1)
+  expect(store.getSnapshot().sources[0]?.sourceRef).toBe(hiddenSource.sourceRef)
+  expect(store.getSnapshot().projection?.removedSourceKeys).toEqual([])
+  expect(store.getSnapshot().projection?.visibility).toEqual([
+    { entryKind: 'source', entryRef: hiddenSource.sourceRef, hidden: false },
+  ])
+
+  // An in-flight host page with the SAME revision (including rotated sourceRef) MUST NOT re-hide it.
+  const rotatedHidden = { ...hiddenSource, sourceRef: 'ref-hidden-dm-v2' }
+  store.applyHostPage({
+    directory: 'root',
+    items: [rotatedHidden],
+    hasMore: false,
+    projection: {
+      ...baseProjection,
+      revision: 1,
+      visibility: [{ entryKind: 'source' as const, entryRef: rotatedHidden.sourceRef, hidden: true }],
+      removedSourceKeys: [hiddenSource.sourceKey],
+    },
+  })
+  expect(store.getSnapshot().sources).toHaveLength(1)
+  expect(store.getSnapshot().projection?.removedSourceKeys).toEqual([])
+  expect(store.getSnapshot().projection?.visibility).toEqual([
+    { entryKind: 'source', entryRef: rotatedHidden.sourceRef, hidden: false },
+  ])
+
+  // Once server advances to a strictly newer revision, an explicit server removal is honored again.
+  store.applyHostPage({
+    directory: 'root',
+    items: [],
+    hasMore: false,
+    projection: {
+      ...baseProjection,
+      revision: 2,
+      visibility: [{ entryKind: 'source' as const, entryRef: rotatedHidden.sourceRef, hidden: true }],
+      removedSourceKeys: [hiddenSource.sourceKey],
+    },
+  })
+  expect(store.getSnapshot().sources).toHaveLength(0)
+
+  // Case 2: restoreRemoved upsert queued BEFORE baselineReady survives an in-flight stale host page.
+  const coldStore = new ArkmeChatDirectoryStore()
+  coldStore.upsert(hiddenSource, undefined, { restoreRemoved: true })
+  coldStore.applyHostPage({
+    directory: 'root',
+    items: [],
+    hasMore: false,
+    projection: baseProjection,
+  })
+  expect(coldStore.getSnapshot().sources).toHaveLength(1)
+  expect(coldStore.getSnapshot().sources[0]?.sourceRef).toBe(hiddenSource.sourceRef)
+  expect(coldStore.getSnapshot().projection?.removedSourceKeys).toEqual([])
+  expect(coldStore.getSnapshot().projection?.visibility).toEqual([
+    { entryKind: 'source', entryRef: hiddenSource.sourceRef, hidden: false },
+  ])
+})

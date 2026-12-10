@@ -18,6 +18,7 @@ import { arkmeAppUpdateStore } from './app-update-store.js'
 import { renderArkmeShellSlot } from './arkme-shell-slots.js'
 import { bindAttachmentPreviewAccount } from './attachment-preview-auth-binding.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
+import { arkmeAuthStore } from './auth-store.js'
 import { connectDesktopBranding, type DesktopBrandingBridge } from './desktop-branding.js'
 import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import {
@@ -27,6 +28,8 @@ import {
 } from './desktop-notification-runtime.js'
 import { openEmbeddedDshSession } from './DeepSeekHarnessSurface.js'
 import { observeExtensionShareDeepLinks } from './extension-share-deeplink.js'
+import { bindPrivateChatDeepLinks, emitPrivateChatDeepLinkError } from './private-chat-deeplink.js'
+import { ArkmePrivateChatDeepLinkFeedback } from './ArkmePrivateChatDeepLinkFeedback.js'
 import { installModalInteractions } from './modal-interactions.js'
 import { arkmeNotificationActivation, type ArkmeNotificationActivationSnapshot } from './notification-activation-store.js'
 import { installArkmeRedesignStyles } from './redesign/styles.js'
@@ -37,7 +40,7 @@ import { WorkspaceCrashDiagnostics, WorkspaceNavigationTrace } from './workspace
 import { callArkme } from './api.js'
 import { bindConversationWindows } from './conversation-window-sync.js'
 import { bindLongArticleWindowAccount } from './long-article-window.js'
-import type { ArkmeSourceItem, ArkmeSourceList } from '../types.js'
+import type { ArkmeOpenPrivateChatResult, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
 
 const EMPTY_SESSIONS_STATE = Object.freeze({
   phase: 'ready',
@@ -111,6 +114,17 @@ export default function StandaloneAuthenticatedWorkspace({
       window,
       intent => { arkmeUi.openExtensionShare(intent.shareRef, intent.action) },
     )
+    const stopPrivateChatDeepLinks = bindPrivateChatDeepLinks({
+      location: window.location,
+      history: window.history,
+      target: window,
+      authStore: arkmeAuthStore,
+      ui: arkmeUi,
+      chatDirectory: arkmeChatDirectory,
+      openPrivateChat: (peerUserId, signal) =>
+        callArkme<ArkmeOpenPrivateChatResult>('chat.private.open', { peerUserId }, signal),
+      onError: error => { emitPrivateChatDeepLinkError(error) },
+    })
     const stopUpdate = webMode ? () => undefined : arkmeAppUpdateStore.start()
     const stopMigration = !webMode && localMigrationDesktop() ? appMigrationStore.start() : () => undefined
     const stopScreenshotAsk = webMode ? () => undefined : bindScreenshotAskDsh()
@@ -177,6 +191,7 @@ export default function StandaloneAuthenticatedWorkspace({
       stopScreenshotAsk()
       stopMigration()
       stopUpdate()
+      stopPrivateChatDeepLinks()
       stopDeepLinks()
       stopModal()
       stopBranding()
@@ -242,5 +257,6 @@ export default function StandaloneAuthenticatedWorkspace({
     <ArkmeSocialBindingDialog />
     {!webMode && <AppMigrationDialog />}
     <ArkmeWorkBuddyFeedback />
+    <ArkmePrivateChatDeepLinkFeedback />
   </>
 }

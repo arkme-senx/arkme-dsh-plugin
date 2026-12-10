@@ -6,6 +6,11 @@ import { Microphone } from '@phosphor-icons/react/dist/icons/Microphone'
 import { arkmeTheme as theme } from '../arkme-theme.js'
 import { arkmeUi } from '../ui-controller.js'
 import { directRecordingStore as store, type DirectRecordingAccount } from './direct-recording-store.js'
+import {
+  installDesktopRuntimeRefreshBridge,
+  registerDesktopRuntimeRefreshGuardHandler,
+  reportDesktopRuntimePageState,
+} from '../app-update-store.js'
 import { useRecordingBreathStyle } from './recording-breath.js'
 
 const owners = new Map<symbol, DirectRecordingAccount>()
@@ -30,14 +35,50 @@ export function useDirectRecordingOwner(accountKey: string | undefined, userId: 
     return () => { owners.delete(owner); store.configure([...owners.values()].at(-1)) }
   }, [accountKey, userId, importPath, enabled])
   useEffect(() => {
-    const changed = () => {
+    installDesktopRuntimeRefreshBridge()
+    const unregisterGuard = registerDesktopRuntimeRefreshGuardHandler(action => {
+      if (action === 'acquire') {
+        if (typeof store.acquireRefreshGuard === 'function') return store.acquireRefreshGuard()
+        const snap = store.getSnapshot()
+        if (snap.phase !== 'idle' || snap.volatile) return { ok: false, reason: 'recording-busy' }
+        if (snap.journalLoading === true) return { ok: false, reason: 'journal-loading' }
+        if (snap.journalError === true) return { ok: false, reason: 'journal-error' }
+        if (snap.pending.length > 0 || snap.originHasPending === true) return { ok: false, reason: 'pending-recordings' }
+        return { ok: true }
+      }
+      store.releaseRefreshGuard?.()
+      return { ok: true }
+    })
+    const reportCurrent = () => {
       const snapshot = store.getSnapshot()
+      reportDesktopRuntimePageState({
+        status: snapshot.journalError ? 'error' : snapshot.journalLoading ? 'loading' : 'ready',
+        directRecordingBusy: snapshot.phase !== 'idle' || snapshot.volatile,
+        pendingLocalRecordings: snapshot.pending.length > 0 || snapshot.originHasPending === true,
+      })
+      return snapshot
+    }
+    const changed = () => {
+      const snapshot = reportCurrent()
       setPhase(previous => previous === snapshot.phase ? previous : snapshot.phase)
       setVolatile(snapshot.volatile)
       if (snapshot.acceptedRevision > revision.current) accepted.current()
       revision.current = snapshot.acceptedRevision
     }
-    changed(); return store.subscribe(changed)
+    changed()
+    const unsubscribe = store.subscribe(changed)
+    return () => {
+      unsubscribe()
+      unregisterGuard()
+      store.releaseRefreshGuard?.()
+      // Fail closed on owner unmount until either the next workspace owner or
+      // the login screen cross-account IndexedDB check completes.
+      reportDesktopRuntimePageState({
+        status: 'loading',
+        directRecordingBusy: false,
+        pendingLocalRecordings: false,
+      })
+    }
   }, [])
   useEffect(() => {
     if (phase === 'idle' && !volatile) return
