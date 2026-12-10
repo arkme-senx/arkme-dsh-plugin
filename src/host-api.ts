@@ -2671,7 +2671,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         || params.imageFileRefs.some(ref => typeof ref !== 'string'))) {
         throw new ArkmePluginError('arko-image-invalid', '图片附件参数无效', false)
       }
+      if (params.inputFileRef !== undefined && typeof params.inputFileRef !== 'string') {
+        throw new ArkmePluginError('arko-file-invalid', '文件附件参数无效', false)
+      }
       const imageFileRefs = stringListParam(params, 'imageFileRefs')
+      const inputFileRef = stringParam(params, 'inputFileRef').trim()
       const expectedUserId = optionalPositiveIntegerParam(params, 'expectedUserId')
       const sessionId = optionalPositiveIntegerParam(params, 'sessionId')
       const clientTurnUid = stringParam(params, 'clientTurnUid')
@@ -2684,6 +2688,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       return await service.arkoAsk(stringParam(params, 'text'), {
         waitMillis: arkoWaitMillisParam(params),
         ...(imageFileRefs.length === 0 ? {} : { imageFileRefs }),
+        ...(inputFileRef === '' ? {} : { inputFileRef }),
         ...(expectedUserId === undefined ? {} : { expectedUserId }),
         ...(sessionId === undefined ? {} : { sessionId }),
         ...(clientTurnUid === '' ? {} : { clientTurnUid }),

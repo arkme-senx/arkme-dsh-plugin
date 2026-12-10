@@ -8,7 +8,13 @@ import { GeneratedArtifacts } from '../generated-artifacts.js'
 import { consumeArkoExport } from '../arko-history-export.js'
 import type { ArkmeArkoHistoryQuery, ArkmeArkoSearchQuery, ArkmeArkoMessagePage, ArkmeArkoSearchPage, ArkmeArkoContextQuery, ArkmeArkoContextWindow, ArkmeArkoExport, ArkmeArkoExportProgress } from '../arko-history-contract.js'
 import { randomUUID } from 'node:crypto'
-import { isValidArkoPendingTurn, type ArkmeArkoPendingTurn, type ArkmeArkoStoredTurn } from '../arko-turn-contract.js'
+import {
+  ARKO_INPUT_FILE_MAX_BYTES,
+  isAllowedArkoInputFileMime,
+  isValidArkoPendingTurn,
+  type ArkmeArkoPendingTurn,
+  type ArkmeArkoStoredTurn,
+} from '../arko-turn-contract.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
   ArkmeArkoAskResult,
@@ -985,6 +991,7 @@ export class ArkoService {
       replyToRunUid?: string
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
+      inputFileRef?: string
       expectedUserId?: number
       delegated?: {
         scope?: string
@@ -1005,6 +1012,7 @@ export class ArkoService {
       const turn=previous.turn
       if (turn.text!==text || (options.sessionId!==undefined && turn.sessionId!==options.sessionId)
         || JSON.stringify(turn.images?.map(file=>file.fileRef) ?? [])!==JSON.stringify(options.imageFileRefs ?? [])
+        || (turn.inputFile?.fileRef ?? '')!==(options.inputFileRef?.trim() ?? '')
         || turn.replyToRunUid!==(options.replyToRunUid?.trim() || undefined)
         || turn.replyToAssistantMsgId!==options.replyToAssistantMsgId
         || (options.modelRouteKey!==undefined && turn.modelRouteKey!==options.modelRouteKey)) {
@@ -1034,8 +1042,14 @@ export class ArkoService {
       throw new ArkmePluginError('arko-model-route-invalid', '请选择有效的 Arko 模型', false)
     }
     const imageFileRefs = options.imageFileRefs ?? []
+    const inputFileRef = options.inputFileRef?.trim() ?? ''
+    if (imageFileRefs.length > 0 && inputFileRef !== '') {
+      throw new ArkmePluginError('arko-attachment-conflict', '单条消息不能同时附加图片组和文件，请分开发送', false, 400)
+    }
     let attachments: ArkmeUploadedAsset[] = []
     let files: ArkmeLocalFile[] = previous?.turn.images ?? []
+    let inputFile: ArkmeLocalFile | undefined = previous?.turn.inputFile
+    let uploadedInputFile: ArkmeUploadedAsset | undefined
     if (imageFileRefs.length > 0) {
       if (hasContinuationRun && !(await this.arkoRunStatus(sessionId,replyToRunUid,options.signal)).imageInputSupported) {
         throw new ArkmePluginError('arko-image-continuation-unavailable','当前任务使用的模型不支持图片，图片已保留',false)
@@ -1061,6 +1075,33 @@ export class ArkoService {
       attachments = await this.images.upload(imageFileRefs, options.signal)
       if (attachments.length !== imageFileRefs.length) throw new ArkmePluginError('arko-image-upload-incomplete', '图片上传未完成，请重试', true)
       if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('arko-account-changed', '账号已切换，本次发送已取消', false)
+    } else if (inputFileRef !== '') {
+      if (!/^arkme-file-v1\.[0-9a-f-]{36}$/.test(inputFileRef)) {
+        throw new ArkmePluginError('arko-file-invalid', '请选择有效的文件附件', false, 400)
+      }
+      if (this.images === undefined) {
+        throw new ArkmePluginError('arko-files-unavailable', '当前环境暂不支持文件附件上传', false)
+      }
+      inputFile = (await this.images.read(inputFileRef)).file
+      if (!isAllowedArkoInputFileMime(inputFile.mimeType)) {
+        throw new ArkmePluginError('arko-file-invalid', '暂不支持该文件类型（支持 PDF/Word/Excel/PPT/TXT/MD/CSV/JSON/ZIP/音视频）', false, 400)
+      }
+      if (inputFile.size <= 0 || inputFile.size > ARKO_INPUT_FILE_MAX_BYTES) {
+        throw new ArkmePluginError('arko-file-invalid', '文件为空或超过 100 MiB 限制', false, 400)
+      }
+      const turn = previous?.turn ?? this.newPendingTurn(session.userId, sessionId, clientTurnUid, text, [], modelRouteKey, replyToRunUid, replyToAssistantMsgId, inputFile)
+      if (this.images.withReferences === undefined) {
+        throw new ArkmePluginError('arko-recovery-unavailable', '当前插件缺少可靠文件恢复能力，请更新插件', false)
+      }
+      await this.images.withReferences([inputFileRef], session.userId, () => this.runtime.stateStore.prepareArkoTurn(session.userId, turn))
+      const uploadedList = await this.images.upload([inputFileRef], options.signal)
+      uploadedInputFile = uploadedList[0]
+      if (!uploadedInputFile?.fileAssetUid) {
+        throw new ArkmePluginError('arko-file-upload-incomplete', '文件上传未完成，请重试', true)
+      }
+      if ((await this.runtime.requireSession()).userId !== session.userId) {
+        throw new ArkmePluginError('arko-account-changed', '账号已切换，本次发送已取消', false)
+      }
     }
     const delegatedScope = options.delegated?.scope?.trim()
     const extra = options.delegated === undefined
@@ -1084,8 +1125,9 @@ export class ArkoService {
       } : {}),
       client_capabilities: [
         'dsh.arko.v1',
-        ...(sanitizedScreenContext !== undefined ? ['screen_screenshot_share.v1'] : []),
+        ...(options.delegated === undefined ? ['screen_screenshot_share.v1'] : []),
         ...(attachments.length ? ['dsh.arko.images.v1'] : []),
+        ...(uploadedInputFile ? ['dsh.arko.input-attachment.v1'] : []),
       ],
       ...(clientContext === undefined ? {} : { client_context: clientContext }),
       ...(sanitizedScreenContext === undefined ? {} : { companion_screen_context: sanitizedScreenContext }),
@@ -1095,15 +1137,21 @@ export class ArkoService {
         attachments: attachments.map(asset => ({ type: 'image', file_asset_uid: asset.fileAssetUid,
           file_name: asset.fileName, mime_type: asset.mimeType, size: asset.size })),
       }),
+      ...(uploadedInputFile === undefined ? {} : {
+        input_attachment: {
+          type: 'file',
+          file_asset_uid: uploadedInputFile.fileAssetUid,
+        },
+      }),
     }
     if (modelRouteKey !== '') body.model_route_key = modelRouteKey
-    const turn=previous?.turn ?? this.newPendingTurn(session.userId,sessionId,clientTurnUid,text,files,modelRouteKey,replyToRunUid,replyToAssistantMsgId)
+    const turn=previous?.turn ?? this.newPendingTurn(session.userId,sessionId,clientTurnUid,text,files,modelRouteKey,replyToRunUid,replyToAssistantMsgId,inputFile)
     await this.runtime.stateStore.prepareArkoTurn(session.userId,turn,body)
     return this.postArkoTurn(session,{turn,request:body},options.waitMillis,options.signal)
   }
 
-  private newPendingTurn(userId:number,sessionId:number,clientTurnUid:string,text:string,images:ArkmeLocalFile[],modelRouteKey:string,replyToRunUid:string,replyToAssistantMsgId?:number):ArkmeArkoPendingTurn {
-    return {userId,sessionId,clientTurnUid,text,...(images.length?{images}:{}),createdAtMillis:Date.now(),localUserMessageId:randomUUID(),localAssistantMessageId:randomUUID(),
+  private newPendingTurn(userId:number,sessionId:number,clientTurnUid:string,text:string,images:ArkmeLocalFile[],modelRouteKey:string,replyToRunUid:string,replyToAssistantMsgId?:number,inputFile?:ArkmeLocalFile):ArkmeArkoPendingTurn {
+    return {userId,sessionId,clientTurnUid,text,...(images.length?{images}:{}),...(inputFile?{inputFile}:{}),createdAtMillis:Date.now(),localUserMessageId:randomUUID(),localAssistantMessageId:randomUUID(),
       ...(replyToRunUid ? {replyToRunUid,replyToAssistantMsgId:replyToAssistantMsgId!} : modelRouteKey ? {modelRouteKey} : {})}
   }
   async arkoPendingTurns(expectedUserId?:number):Promise<ArkmeArkoPendingTurn[]> {
@@ -1114,9 +1162,9 @@ export class ArkoService {
   async arkoPrepareTurn(turn:ArkmeArkoPendingTurn):Promise<void> {
     const session=await this.runtime.requireSession()
     if (!isValidArkoPendingTurn(turn,session.userId)) throw new ArkmePluginError('arko-turn-invalid','Arko 待确认消息无效',false)
-    const refs=turn.images?.map(file=>file.fileRef) ?? []
+    const refs=[...(turn.images?.map(file=>file.fileRef) ?? []), ...(turn.inputFile ? [turn.inputFile.fileRef] : [])]
     if (refs.length) {
-      if (!this.images?.withReferences) throw new ArkmePluginError('arko-recovery-unavailable','可靠图片恢复能力不可用',false)
+      if (!this.images?.withReferences) throw new ArkmePluginError('arko-recovery-unavailable','可靠附件恢复能力不可用',false)
       await this.images.withReferences(refs,session.userId,()=>this.runtime.stateStore.prepareArkoTurn(session.userId,turn))
     } else await this.runtime.stateStore.prepareArkoTurn(session.userId,turn)
   }
@@ -1136,7 +1184,11 @@ export class ArkoService {
     const body: Record<string, unknown> = { ...rawBody, client_capabilities: clientCapabilities }
     if ((await this.runtime.requireSession()).userId!==stored.turn.userId) throw new ArkmePluginError('arko-account-changed','账号已切换，本次发送已取消',false)
     const accepted = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
-      Array.isArray(body.attachments) && body.attachments.length ? '/api/v1/qa/new-msg-v3' : '/api/v1/qa/new-msg-v2',
+      body.input_attachment !== undefined
+        ? '/api/v1/qa/new-msg-v4'
+        : Array.isArray(body.attachments) && body.attachments.length
+          ? '/api/v1/qa/new-msg-v3'
+          : '/api/v1/qa/new-msg-v2',
       body,
       session,
       signal,
