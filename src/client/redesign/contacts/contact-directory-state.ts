@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/contacts-team-flatten.md
 import type {
   ArkmeDirectoryItem,
   ArkmeDirectoryContactProfile,
@@ -103,7 +104,7 @@ function createSection(
     total: 0,
     hasMore: false,
     nextCursor: undefined,
-    expanded: section === 'contacts',
+    expanded: section === 'contacts' || section === 'teams',
     generation: 0,
     accountKey,
     warning: undefined,

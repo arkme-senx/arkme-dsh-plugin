@@ -1,5 +1,7 @@
+// PARITY_SPEC: docs/feature-parity/contacts-team-flatten.md
 import { subscribeTeamMessageChanges, invalidateTeamMessages } from '../../team-messaging-events.js'
-import { TeamDirectoryActions } from './TeamDirectoryActions.js'
+import { TeamDirectoryActions, TeamDirectoryQuickActions, type TeamDirectoryActionMode } from './TeamDirectoryActions.js'
+import { teamText } from '../../team-messaging-i18n.js'
 import { tr, useArkmeLocale } from '../../locale.js'
 import {
   ARKME_PRESENCE_REFRESH_INTERVAL_MS,
@@ -53,6 +55,8 @@ export type ContactDirectoryPageLoader = (
   signal: AbortSignal,
 ) => Promise<ArkmeDirectoryPage>
 
+export const TEAM_INLINE_PREVIEW_LIMIT = 5
+
 export interface ContactDirectorySurfaceProps {
   active?: boolean
   accountKey: string
@@ -65,6 +69,7 @@ export interface ContactDirectorySurfaceProps {
   expandedSections?: Readonly<Record<ArkmeDirectorySectionKind, boolean>>
   onSelectionChange(selection: ArkmeDirectorySelection): void
   onExpandedChange?(section: ArkmeDirectorySectionKind, expanded: boolean): void
+  onTeamsChanged?(): void
   onOpenGroup(sourceRef: string): void
   onOpenBot(bot: ArkmeBotSummary): void
   onStateChange?(state: ContactDirectoryState, refreshed: boolean, acknowledgedProfiles?: ContactProfileUpdates): void
@@ -97,6 +102,10 @@ export function ContactDirectoryContent({
   searchStatus,
   searching = false,
   teamActions,
+  onTeamQuickAction,
+  teamsExpandedAll = false,
+  teamsCollapsedForRef,
+  onToggleTeamsExpandedAll,
   onToggle,
   onRetry,
   onLoadMore,
@@ -111,6 +120,10 @@ export function ContactDirectoryContent({
   searchStatus?: string | undefined
   searching?: boolean
   teamActions?: ReactNode
+  onTeamQuickAction?(mode: 'create' | 'join'): void
+  teamsExpandedAll?: boolean
+  teamsCollapsedForRef?: string | undefined
+  onToggleTeamsExpandedAll?(currentlyTruncated: boolean): void
   onToggle(section: ArkmeDirectorySectionKind): void
   onRetry(section: ArkmeDirectorySectionKind): void
   onLoadMore(section: ArkmeDirectorySectionKind): void
@@ -122,10 +135,22 @@ export function ContactDirectoryContent({
     {CONTACT_DIRECTORY_SECTION_ORDER.map(sectionKind => {
       const section = state.sections[sectionKind]
       const labels = SECTION_LABELS[sectionKind]
+      const isTeams = sectionKind === 'teams'
+      const selectedTeamRef = state.selection.kind === 'team' ? state.selection.teamRef : undefined
+      const hasSelectedTeamBeyondPreview = isTeams && selectedTeamRef !== undefined
+        && teamsCollapsedForRef !== selectedTeamRef
+        && section.items.findIndex(item => item.kind === 'team' && item.teamRef === selectedTeamRef) >= TEAM_INLINE_PREVIEW_LIMIT
+      const showAllTeams = !isTeams || searching || teamsExpandedAll || hasSelectedTeamBeyondPreview
+      const hasOverflowTeams = isTeams && !searching && (section.items.length > TEAM_INLINE_PREVIEW_LIMIT || (section.items.length >= TEAM_INLINE_PREVIEW_LIMIT && section.hasMore))
+      const teamsTruncated = isTeams && !showAllTeams && hasOverflowTeams
+      const visibleItems = teamsTruncated ? section.items.slice(0, TEAM_INLINE_PREVIEW_LIMIT) : section.items
+      const teamTotal = Math.max(section.total, section.items.length)
       return <CollapsibleDirectorySection
         key={sectionKind}
         active={active}
-        {...(sectionKind === 'teams' && teamActions ? { actions: teamActions } : {})}
+        {...(isTeams && teamActions ? { actions: teamActions } : {})}
+        {...(isTeams && !searching && onTeamQuickAction ? { emptyContent: <TeamDirectoryQuickActions variant="empty" onAction={onTeamQuickAction} /> } : {})}
+        {...(teamsTruncated ? { suppressLoadMoreSentinel: true } : {})}
         section={section}
         label={labels.label}
         emptyLabel={searching ? '未找到匹配的项目' : labels.empty}
@@ -142,20 +167,29 @@ export function ContactDirectoryContent({
               onOpenGroup={onOpenGroup}
               onOpenBot={onOpenBot}
             />
-          : <div className="arkme-contact-directory-list" role="list">
-              {section.items.map(item => <DirectoryItemRow
-                key={item.kind === 'group' ? item.sourceRef
-                  : item.kind === 'bot' ? item.bot.botRef
-                    : item.kind === 'unmarked-speaker' ? item.candidateRef
-                      : item.kind === 'manual-speaker' ? item.speakerKey
-                      : item.kind === 'team' ? item.teamRef : item.contactRef}
-                item={item}
-                selected={itemIsSelected(item, state.selection)}
-                onSelect={onSelect}
-                onOpenGroup={onOpenGroup}
-                onOpenBot={onOpenBot}
-              />)}
-            </div>}
+          : <>
+              <div className="arkme-contact-directory-list" role="list">
+                {visibleItems.map(item => <DirectoryItemRow
+                  key={item.kind === 'group' ? item.sourceRef
+                    : item.kind === 'bot' ? item.bot.botRef
+                      : item.kind === 'unmarked-speaker' ? item.candidateRef
+                        : item.kind === 'manual-speaker' ? item.speakerKey
+                        : item.kind === 'team' ? item.teamRef : item.contactRef}
+                  item={item}
+                  selected={itemIsSelected(item, state.selection)}
+                  onSelect={onSelect}
+                  onOpenGroup={onOpenGroup}
+                  onOpenBot={onOpenBot}
+                />)}
+              </div>
+              {isTeams && !searching && hasOverflowTeams && onToggleTeamsExpandedAll && <button
+                type="button"
+                className="arkme-contact-directory-more arkme-team-overflow-toggle"
+                data-team-overflow-toggle={teamsTruncated ? 'expand' : 'collapse'}
+                onClick={() => { onToggleTeamsExpandedAll(teamsTruncated) }}
+              >{teamsTruncated ? teamText('展开全部 {v0} 个团队', { v0: teamTotal }) : teamText('收起部分团队')}</button>}
+              {isTeams && !searching && onTeamQuickAction && <TeamDirectoryQuickActions variant="inline" onAction={onTeamQuickAction} />}
+            </>}
       </CollapsibleDirectorySection>
     })}
     {searchStatus !== undefined && <div className="arkme-contact-directory-empty" role="status">{searchStatus}</div>}
@@ -229,6 +263,7 @@ export function ContactDirectorySurface({
   expandedSections,
   onSelectionChange,
   onExpandedChange,
+  onTeamsChanged,
   onOpenGroup,
   onOpenBot,
   onStateChange,
@@ -251,9 +286,15 @@ export function ContactDirectorySurface({
   )
   const [search, setSearch] = useState({ accountKey, value: '', expanded: {} as Partial<Record<ArkmeDirectorySectionKind, boolean>> })
   const [presenceExpiryTick, setPresenceExpiryTick] = useState(0)
+  const [teamActionState, setTeamActionState] = useState<{ accountKey: string; mode: TeamDirectoryActionMode | undefined }>({ accountKey, mode: undefined })
+  const [teamsOverflowState, setTeamsOverflowState] = useState<{ accountKey: string; expanded: boolean; collapsedForTeamRef?: string }>({ accountKey, expanded: false })
+  const teamActionMode = teamActionState.accountKey === accountKey ? teamActionState.mode : undefined
+  const teamsExpandedAll = teamsOverflowState.accountKey === accountKey ? teamsOverflowState.expanded : false
+  const teamsCollapsedForRef = teamsOverflowState.accountKey === accountKey ? teamsOverflowState.collapsedForTeamRef : undefined
   const searchValue = search.accountKey === accountKey ? search.value : ''
   const query = normalizeDirectorySearch(searchValue)
   const directoryRef = useRef<HTMLElement>(null)
+  const pendingTeamsRefreshRef = useRef(false)
   const pageCursorsRef = useRef<Partial<Record<ArkmeDirectorySectionKind, Set<string>>>>({})
   const staleRestartsRef = useRef<Partial<Record<ArkmeDirectorySectionKind, number>>>({})
   const stateRef = useRef(state)
@@ -297,7 +338,10 @@ export function ContactDirectorySurface({
     staleRestartsRef.current = {}
     contactsLoadedAtRef.current = 0
     preserveContactsSelectionRef.current = false
+    pendingTeamsRefreshRef.current = false
     setSearch({ accountKey, value: '', expanded: {} })
+    setTeamActionState({ accountKey, mode: undefined })
+    setTeamsOverflowState({ accountKey, expanded: false })
     const hadSelection = stateRef.current.selection.kind !== 'none'
     commit({ type: 'reset-account', accountKey })
     if (hadSelection) onSelectionChangeRef.current({ kind: 'none' })
@@ -376,7 +420,13 @@ export function ContactDirectorySurface({
   }, [active, accountKey, commit])
 
   useEffect(() => subscribeTeamMessageChanges((account, receiptOnly) => {
-    if (account === accountKey && active && !receiptOnly) load('teams', 'replace', true)
+    if (account !== accountKey || receiptOnly) return
+    if (active) {
+      pendingTeamsRefreshRef.current = false
+      load('teams', 'replace', true)
+    } else {
+      pendingTeamsRefreshRef.current = true
+    }
   }), [accountKey, active, load])
 
   useEffect(() => {
@@ -462,15 +512,23 @@ export function ContactDirectorySurface({
     wasActiveRef.current = active
     if (!active) return
     const contactsAdded = contactsAddedRevisionRef.current !== contactsAddedRevision
+    const pendingTeamsRefresh = pendingTeamsRefreshRef.current
     if (!contactsAdded && !resumingStaleDirectory) {
       // A recording mark may create an identity while Contacts stays mounted but hidden.
       if (resumingDirectory) load('manual-speakers', 'replace', true)
+      if (pendingTeamsRefresh) {
+        pendingTeamsRefreshRef.current = false
+        load('teams', 'replace', true)
+      }
       return
     }
+    pendingTeamsRefreshRef.current = false
     contactsAddedRevisionRef.current = contactsAddedRevision
     // Adding a contact does not remove the current detail, even when it lives on a later page.
     if (contactsAdded) preserveContactsSelectionRef.current = true
-    const sections = resumingStaleDirectory ? CONTACT_DIRECTORY_SECTION_ORDER : ['contacts'] as const
+    const sections: readonly ArkmeDirectorySectionKind[] = resumingStaleDirectory
+      ? CONTACT_DIRECTORY_SECTION_ORDER
+      : pendingTeamsRefresh ? ['contacts', 'teams'] : ['contacts']
     for (const section of sections) load(section, 'replace', true)
   }, [active, cacheFresh, load, contactsAddedRevision])
 
@@ -537,13 +595,40 @@ export function ContactDirectorySurface({
     commit({ type: 'set-expanded', section, expanded })
     onExpandedChange?.(section, expanded)
   }
+  const ensureTeamsExpanded = () => {
+    if (query !== '') {
+      setSearch(current => ({ ...current, expanded: { ...current.expanded, teams: true } }))
+      return
+    }
+    if (!stateRef.current.sections.teams.expanded) {
+      commit({ type: 'set-expanded', section: 'teams', expanded: true })
+      onExpandedChange?.('teams', true)
+    }
+  }
   const handleSelect = (selection: ArkmeDirectorySelection) => {
     commit({ type: 'select', selection })
     onSelectionChangeRef.current(selection)
   }
+  const handleTeamSelect = (selection: ArkmeDirectorySelection) => {
+    if (selection.kind === 'team') ensureTeamsExpanded()
+    handleSelect(selection)
+  }
+  const handleTeamsChanged = () => {
+    ensureTeamsExpanded()
+    onTeamsChanged?.()
+    invalidateTeamMessages(accountKey, false, { kind: 'team.directory.changed' })
+  }
 
   const accountState = applyContactProfileUpdates(directoryStateForAccount(state, accountKey), contactProfiles)
   const visibleState = selection === undefined ? accountState : { ...accountState, selection }
+  const visibleSelectedTeamRef = visibleState.selection.kind === 'team' ? visibleState.selection.teamRef : undefined
+  useEffect(() => {
+    setTeamsOverflowState(current => {
+      if (current.accountKey !== accountKey || current.collapsedForTeamRef === undefined
+        || current.collapsedForTeamRef === visibleSelectedTeamRef) return current
+      return { accountKey, expanded: current.expanded }
+    })
+  }, [accountKey, visibleSelectedTeamRef])
   const projection = projectDirectorySearch(visibleState, query, search.accountKey === accountKey ? search.expanded : {})
   return <div className="arkme-contact-directory-surface">
     <ContactDirectoryToolbar value={searchValue} onChange={value => {
@@ -557,10 +642,26 @@ export function ContactDirectorySurface({
       countLabels={projection.countLabels}
       searchStatus={projection.status}
       searching={query !== ''}
+      teamsExpandedAll={teamsExpandedAll}
+      teamsCollapsedForRef={teamsCollapsedForRef}
+      onToggleTeamsExpandedAll={currentlyTruncated => {
+        if (currentlyTruncated) {
+          setTeamsOverflowState({ accountKey, expanded: true })
+          if (stateRef.current.sections.teams.hasMore) load('teams', 'append')
+        } else {
+          const currentSelectedTeamRef = visibleState.selection.kind === 'team' ? visibleState.selection.teamRef : undefined
+          setTeamsOverflowState({
+            accountKey,
+            expanded: false,
+            ...(currentSelectedTeamRef === undefined ? {} : { collapsedForTeamRef: currentSelectedTeamRef }),
+          })
+        }
+      }}
+      onTeamQuickAction={mode => { setTeamActionState({ accountKey, mode }) }}
       onToggle={handleToggle}
       onRetry={section => { delete staleRestartsRef.current[section]; load(section, 'replace', true) }}
       onLoadMore={section => { load(section, 'append') }}
-      teamActions={<TeamDirectoryActions key={accountKey} accountKey={accountKey} onChanged={() => { invalidateTeamMessages(accountKey, false, {kind:'team.directory.changed'}) }} onSelect={handleSelect} />}
+      teamActions={<TeamDirectoryActions key={accountKey} accountKey={accountKey} mode={teamActionMode} onModeChange={mode => { setTeamActionState({ accountKey, mode }) }} onChanged={handleTeamsChanged} onSelect={handleTeamSelect} />}
       onSelect={handleSelect}
       onOpenGroup={onOpenGroup}
       onOpenBot={onOpenBot}

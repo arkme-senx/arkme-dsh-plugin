@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v65
+# 跨端功能契约与避坑索引 v66
 
-> 最新编辑时间：2026-12-10 11:37 (UTC-08:00)
+> 最新编辑时间：2026-12-10 11:54 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **联系人列表团队层级扁平化（默认展开 + 0/1/N 自适应 + 一键创建/加入/直达详情）** | 🟠 183/183 单测 + 3 轮跨模型评审 CLEAN APPROVE + 真实浏览器 0/1/7 团队实测通过，待发版（`feat/c20261210-contacts-team-flatten`） | v1 | [contacts-team-flatten.md](./contacts-team-flatten.md) | `src/client/redesign/contacts/ContactDirectorySurface.tsx`, `src/client/redesign/contacts/TeamDirectoryActions.tsx`, `src/client/redesign/contacts/contact-directory-state.ts`, `src/client/redesign/contacts/contacts-tab-store.ts`, `src/client/redesign/contacts/CollapsibleDirectorySection.tsx` | 2026-12-10 08:25 |
 | **桌面端在线状态与消息触达可达性（对话列表 + 联系人列表 + 群聊成员列表）** | 🚀 2 轮交叉评审收敛 + 469 条专项/回归单测全绿 + Chrome 浅/深色验真，正在合入 `master` 发布（`feat/c20261210-desktop-online-presence`） | v2 | [online-presence.md](./online-presence.md) | `src/presence.ts`, `src/client/ArkmePresenceDot.tsx`, `src/client/group-member-presence-store.ts`, `src/services/source-service.ts`, `src/services/contact-directory-service.ts`, `src/services/chat-service.ts` | 2026-12-10 08:27 |
 | **桌面端对话「Arko有想法」侧边栏详情直达与私密多轮追问对齐** | 🟠 359 条单测 + 构建 + Chromium 5 步真实桌面 Web E2E 通过，已合入 `dev` 待发布（`feat/c20261210-arko-chat-thought-detail`） | v3 | [arko-companion-thought.md](./arko-companion-thought.md) | `src/record-thought-contract.ts`, `src/services/chat-thought-service.ts`, `src/services/thought-realtime-service.ts`, `src/client/ArkoThoughtEntryButton.tsx`, `src/client/RecordThoughts.tsx`, `src/client/ArkmeNoteDetails.tsx`, `src/client/thought-continuations.ts` | 2026-12-10 08:00 |
 | **桌面端（主窗 + 小程序窗 + 全局快捷窗 + 主对话）与 `web.jiwo.cc` 统一 Arko 浮窗、截屏分享（含长屏/整页截图与纵滑预览）、Markdown、自由缩放、附件粘贴与失败告警卡/草稿恢复** | 🟠 Phase 2 R1–R2 评审 + 自审收敛 + 39/39 单测 + 真实 Chromium 长图 E2E 通过，已合入 `dev` / 待发 `master`（`feat/c20261210-long-screenshot`） | v5 | [arko-desktop-floating-companion.md](./arko-desktop-floating-companion.md) | `src/client/ArkmeFloatingArkoCompanion.tsx`, `src/client/arko-long-screenshot.ts`, `src/client/ArkmeArkoSurface.tsx`, `src/client/ArkmeArkoThreadPane.tsx`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/client/standalone-shell.tsx`, `src/services/arko-service.ts`, `src/arko-turn-contract.ts` | 2026-12-10 11:37 |

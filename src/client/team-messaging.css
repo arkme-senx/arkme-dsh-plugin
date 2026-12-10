@@ -102,3 +102,65 @@
 .arkme-team-message-channel-conversations:focus-visible {outline:2px solid var(--dsw-alias-state-business-primary,#8295e8);outline-offset:2px}
 .arkme-team-message-channel-dialog .team-channel-link-row {flex-wrap:wrap}
 .arkme-team-message-channel-dialog .team-channel-link-row input {flex:1 1 180px}
+
+.arkme-team-empty-card {
+  margin: 4px 8px 6px;
+  padding: 10px 10px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--dsw-alias-border-l1, #e7e9ee);
+  background: var(--dsw-alias-bg-layer-1, #f7f8fa);
+  display: grid;
+  gap: 8px;
+}
+.arkme-team-empty-hint {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary, #68707c);
+  font-size: 12px;
+  line-height: 17px;
+}
+.arkme-team-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.arkme-team-quick-actions.is-inline {
+  padding: 6px 8px 2px;
+}
+.arkme-contact-directory button.arkme-team-quick-btn {
+  flex: 1 1 92px;
+  min-width: 0;
+  min-height: 31px;
+  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid var(--dsw-alias-border-l2, #dcdfe6);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base, #fff);
+  color: var(--dsw-alias-label-primary, #1f2329);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.arkme-contact-directory button.arkme-team-quick-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover, #f1f2f5);
+}
+.arkme-contact-directory button.arkme-team-quick-btn.is-primary {
+  border-color: transparent;
+  background: var(--dsw-alias-button-primary-fill, #202124);
+  color: var(--dsw-alias-label-primary-inverted, #fff);
+}
+.arkme-contact-directory button.arkme-team-quick-btn.is-primary:hover {
+  opacity: .9;
+}
+.arkme-contact-directory button.arkme-team-quick-btn:focus-visible {
+  outline: 2px solid var(--arkme-focus, #657bea);
+  outline-offset: 2px;
+}
+.arkme-contact-directory button.arkme-team-overflow-toggle {
+  font-size: 12px;
+  font-weight: 500;
+}

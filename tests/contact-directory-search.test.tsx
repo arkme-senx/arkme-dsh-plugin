@@ -67,7 +67,7 @@ describe('contact directory search', () => {
     expect(props.onExpandedChange).not.toHaveBeenCalled()
     await search(renderer, '')
     expect(sections(renderer).map(node => node.props.section.total)).toEqual([1, 1, 1, 1, 2])
-    expect(sections(renderer).map(node => node.props.section.expanded)).toEqual([false, false, false, false, true])
+    expect(sections(renderer).map(node => node.props.section.expanded)).toEqual([false, false, true, false, true])
     expect(props.onSelectionChange).not.toHaveBeenCalled()
   })
 
