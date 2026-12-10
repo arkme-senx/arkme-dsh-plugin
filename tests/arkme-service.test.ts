@@ -5330,7 +5330,7 @@ describe('ArkmeService', () => {
       content: '帮我总结今天的快记',
       extra: '{}',
       client_turn_uid: '11111111-1111-4111-8111-111111111111',
-      client_capabilities: ['dsh.arko.v1', 'appearance_theme.v1'],
+      client_capabilities: ['dsh.arko.v1', 'screen_screenshot_share.v1', 'appearance_theme.v1'],
     })
     expect(requests[2]?.body).not.toHaveProperty('model_route_key')
     expect(requests.every(request => request.authorization === 'Bearer access')).toBe(true)
