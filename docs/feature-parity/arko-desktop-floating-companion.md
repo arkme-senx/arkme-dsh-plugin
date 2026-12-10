@@ -1,7 +1,7 @@
-# 跨端功能契约：桌面端（主窗 + 小程序窗 + 全局快捷窗）与 `web.jiwo.cc` 统一 Arko 浮窗与截屏分享 v2
+# 跨端功能契约：桌面端（主窗 + 小程序窗 + 全局快捷窗）与 `web.jiwo.cc` 统一 Arko 浮窗与截屏分享 v3
 
-> 最新编辑时间：2026-12-10 06:42 (UTC-08:00)  
-> 状态：`🔵 Phase 1.5 体验升级自测中` ｜ 分支：`feat/c20261210-arko-float-p1-polish`
+> 最新编辑时间：2026-12-10 10:03 (UTC-08:00)  
+> 状态：`🧪 R3 交叉评审 APPROVE + 单测/类型通过，待集成测试` ｜ 分支：`fix/c20261210-arko-float-error-draft`
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
@@ -19,6 +19,9 @@
    - 展开抽屉支持上边、内侧边、顶角对角线自由拖拽调整宽高并持久化至 `localStorage`（按 `surface` 隔离，窗口缩放自动 clamp，支持双击手柄与顶栏 `↺` 恢复默认）；
    - 输入框升级为多行 `<textarea>`（`Enter` 发送、`Shift+Enter` 换行），支持选图（1–9 张 ≤20 MiB）、单文件（≤100 MiB，严格对齐 `jotmo-intelligent` 白名单并与图片互斥）、`Cmd/Ctrl+V` 直接粘贴剪贴板截图及拖拽上传；单文件轮次经 `arkoAsk`/`arkoPrepareTurn`/`arkoResumeTurn` 透传 `inputFileRef`（执行 `withReferences` 固定），仅向 `/api/v1/qa/new-msg-v4` 传 `input_attachment: { type: 'file', file_asset_uid }` 与能力 `dsh.arko.input-attachment.v1`。
 4. **服务端准入急停门禁**：启动后查询 `arko.companion.eligibility`（`GET /api/v1/companion/live/eligibility?domain=desktop|web`），命中 `killSwitch` 立即隐藏。
+5. **发送失败告警卡、模型切换直达与防重复发送守卫（严禁裸灰气泡「参数错误」）**：
+   - 任何 `status === 'failed'` 助手回合（含空内容与流式部分内容后失败）统一通过 `formatFloatingArkoError` 渲染红色告警卡（`role="alert"` / `data-arko-float-error-bubble="true"`），兜底翻译裸 `1001 参数错误`；命中识图/模型能力错误码（`1206`、`arko-images-unavailable`、`image_input_unsupported` 等）时在非快捷窗提供 `去切换模型` 按钮直达 `arkmeUi.openDshSettings('arkme-models')`；
+   - **严格区分接收前失败 vs 接收后失败**：仅 `catch` 侧确认服务端未落库的接收前失败自动恢复输入框文字与暂存附件（`draftRef` 同步防快失败漏恢复、`isComposerMatchingSnapshot` 顺序无关匹配、预览 Blob URL 经 `shouldRevokeAttachmentPreviewUrl` 保护不提前吊销）并提供一次性 `重试`（发起新发送时 `clearStaleRetryPayloads` 清除旧 `retryPayload` 与 `draftRestored`）；服务端已接收的 `run.status === 'failed'` 或流式中断错误（`arko-stream-network-error` / `arko-stream-empty` / `arko-stream-cancelled`）严禁附加原始 `retryPayload` 或恢复草稿，统一引导 `前往完整对话 ↗` 防重复写入用户消息。
 
 ## 2. 核心源码锚点
 

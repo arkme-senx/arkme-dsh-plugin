@@ -1,13 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import { isAllowedArkoInputFileMime, isValidArkoPendingTurn, sameArkoTurnIntent } from '../src/arko-turn-contract.js'
+import { ArkmeClientError } from '../src/sdk/index.js'
 import { sanitizeDesktopCompanionScreenContext } from '../src/services/arko-service.js'
 import {
   buildDesktopCompanionScreenContext,
   buildDesktopScreenshotClientResult,
+  clearStaleRetryPayloads,
   extractChatTargetsFromSourcePage,
+  formatFloatingArkoError,
   generateScreenshotUuid,
+  isComposerMatchingSnapshot,
   parseDesktopScreenshotAction,
   parseDesktopScreenshotActionFromRaw,
+  shouldRestoreComposerAfterFailedSend,
+  shouldRevokeAttachmentPreviewUrl,
   waitForFileSendDelivery,
 } from '../src/client/ArkmeFloatingArkoCompanion.js'
 
@@ -286,5 +292,143 @@ describe('desktop & miniapp floating Arko companion', () => {
       ...baseTurn,
       inputFile: { ...validFile, fileRef: 'arkme-file-v1.44444444-4444-4444-8444-444444444444' },
     })).toBe(false)
+  })
+
+  it('formats floating Arko errors into actionable messages instead of bare 参数错误', () => {
+    const bareImageErr = formatFloatingArkoError(
+      new ArkmeClientError({ code: 'arkme-code-1001', message: '参数错误', retryable: false }),
+      { hasImages: true },
+    )
+    expect(bareImageErr.message).not.toBe('参数错误')
+    expect(bareImageErr.message).toContain('识图')
+    expect(bareImageErr.suggestModelSettings).toBe(true)
+    expect(bareImageErr.canRetry).toBe(true)
+
+    const visionUnsupported = formatFloatingArkoError(
+      new ArkmeClientError({
+        code: 'arkme-code-1206',
+        message: '当前所选模型暂不支持识图，请前往「设置 → 模型」切换支持图片的模型后重试',
+        retryable: false,
+      }),
+      { hasImages: true },
+    )
+    expect(visionUnsupported.title).toBe('当前模型暂不支持识图')
+    expect(visionUnsupported.suggestModelSettings).toBe(true)
+    expect(visionUnsupported.canRetry).toBe(true)
+
+    const sizeLimit = formatFloatingArkoError(
+      new ArkmeClientError({
+        code: 'arkme-code-1207',
+        message: '当前自提供模型每次最多接收 8 张图片，合计不超过 4 MB',
+        retryable: false,
+      }),
+      { hasImages: true },
+    )
+    expect(sizeLimit.title).toBe('图片未能发送成功')
+    expect(sizeLimit.suggestModelSettings).toBe(false)
+    expect(sizeLimit.canRetry).toBe(true)
+
+    const accountChanged = formatFloatingArkoError(
+      new ArkmeClientError({ code: 'arko-account-changed', message: '账号已切换，本次发送已取消', retryable: false }),
+      { hasImages: true },
+    )
+    expect(accountChanged.canRetry).toBe(false)
+    expect(accountChanged.suggestModelSettings).toBe(false)
+
+    // Non-image bare 参数错误 must not misleadingly point to model settings
+    const bareTextErr = formatFloatingArkoError(
+      new ArkmeClientError({ code: 'arkme-code-1001', message: '参数错误', retryable: false }),
+      { hasImages: false },
+    )
+    expect(bareTextErr.message).not.toBe('参数错误')
+    expect(bareTextErr.suggestModelSettings).toBe(false)
+
+    // Generic English messages containing "model" (e.g. upstream timeout) must not be misclassified as vision unsupported
+    const upstreamTimeout = formatFloatingArkoError(
+      new Error('Model request timed out'),
+      { hasImages: true },
+    )
+    expect(upstreamTimeout.title).toBe('图片未能发送成功')
+    expect(upstreamTimeout.suggestModelSettings).toBe(false)
+
+    // Structured post-acceptance run errorCode (passed as plain object) still triggers model settings CTA
+    const runVisionCode = formatFloatingArkoError(
+      { code: 'image_input_unsupported', message: '运行失败' },
+      { hasImages: true },
+    )
+    expect(runVisionCode.title).toBe('当前模型暂不支持识图')
+    expect(runVisionCode.suggestModelSettings).toBe(true)
+
+    // Post-acceptance stream disconnect must NOT offer raw retryPayload (avoids duplicating persisted turns)
+    const streamDisconnected = formatFloatingArkoError(
+      new ArkmeClientError({ code: 'arko-stream-network-error', message: '无法连接 Arko 流', retryable: true }),
+      { hasImages: true },
+    )
+    expect(streamDisconnected.canRetry).toBe(false)
+    expect(streamDisconnected.suggestOpenMainChat).toBe(true)
+    expect(streamDisconnected.message).toContain('完整对话')
+  })
+
+  it('handles order-independent retry snapshot matching, draft restoration, stale retry clearing, and preview URL retention', () => {
+    // Order-independent fileRef comparison (e.g. file added before image vs snapshot [...images, file])
+    expect(isComposerMatchingSnapshot(
+      '帮我看一下',
+      [{ fileRef: 'file-1' }, { fileRef: 'img-1' }],
+      '帮我看一下',
+      [{ fileRef: 'img-1' }, { fileRef: 'file-1' }],
+    )).toBe(true)
+    expect(isComposerMatchingSnapshot(
+      '帮我看一下',
+      [{ fileRef: 'img-1' }, { fileRef: 'img-2' }],
+      '帮我看一下',
+      [{ fileRef: 'img-1' }, { fileRef: 'file-1' }],
+    )).toBe(false)
+    expect(isComposerMatchingSnapshot(
+      '改了文案',
+      [{ fileRef: 'img-1' }],
+      '帮我看一下',
+      [{ fileRef: 'img-1' }],
+    )).toBe(false)
+
+    // Composer restoration on fast-fail pre-acceptance errors (after synchronous ref reset)
+    expect(shouldRestoreComposerAfterFailedSend({
+      clearedComposer: true,
+      currentDraft: '',
+      currentAttachmentsCount: 0,
+      sentText: '帮我看图',
+      sentAttachmentsCount: 1,
+    })).toBe(true)
+    expect(shouldRestoreComposerAfterFailedSend({
+      clearedComposer: true,
+      currentDraft: '用户已经开始打新字',
+      currentAttachmentsCount: 0,
+      sentText: '帮我看图',
+      sentAttachmentsCount: 1,
+    })).toBe(false)
+    expect(shouldRestoreComposerAfterFailedSend({
+      clearedComposer: false,
+      currentDraft: '',
+      currentAttachmentsCount: 0,
+      sentText: '帮我看图',
+      sentAttachmentsCount: 1,
+    })).toBe(false)
+
+    // Preview URL must not be revoked while any turn badge still references it
+    expect(shouldRevokeAttachmentPreviewUrl('blob:img-1', [
+      { attachments: [{ previewUrl: 'blob:img-1' }] },
+    ])).toBe(false)
+    expect(shouldRevokeAttachmentPreviewUrl('blob:img-2', [
+      { attachments: [{ previewUrl: 'blob:img-1' }] },
+    ])).toBe(true)
+    expect(shouldRevokeAttachmentPreviewUrl(undefined, [])).toBe(false)
+
+    // Stale retryPayloads and draftRestored hints are cleared from older failed turns once a new turn / retry starts
+    const cleared = clearStaleRetryPayloads([
+      { id: 'a-1', retryPayload: { text: 'old', attachments: [] }, draftRestored: true },
+      { id: 'a-2', retryPayload: undefined, draftRestored: false },
+    ])
+    expect(cleared[0]?.retryPayload).toBeUndefined()
+    expect(cleared[0]?.draftRestored).toBeUndefined()
+    expect(cleared[1]?.retryPayload).toBeUndefined()
   })
 })
