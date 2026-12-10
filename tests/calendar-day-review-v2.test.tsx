@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import renderer, { act, type ReactTestRenderer } from 'react-test-renderer'
-import { DAY_REVIEW_SOURCES, parseDayReviewResult, parseDayReviewState, reviewKinds } from '../src/calendar-day-review.js'
+import { DAY_REVIEW_SOURCES, formatDayReviewMarkdown, parseDayReviewMonthQuery, parseDayReviewMonthStatus, parseDayReviewResult, parseDayReviewState, reviewKinds } from '../src/calendar-day-review.js'
 import { CalendarDayReviewService } from '../src/services/calendar-day-review-service.js'
-import { dayReviewWriteTool } from '../src/tools/business/calendar/day-review.js'
+import { dayReviewReadTool, dayReviewWriteTool } from '../src/tools/business/calendar/day-review.js'
 import { ArkmeCalendarDayReview } from '../src/client/ArkmeCalendarDayReview.js'
 import { callArkme } from '../src/client/api.js'
 
@@ -361,6 +361,138 @@ describe('calendar day review V2 full-data support', () => {
     for (let i = 0; i < 3; i++) {
       const st = await svc.state(query)
       expect(st.availableSourceKinds).toEqual(['chat', 'location', 'self', 'call', 'audio'])
+    }
+  })
+
+  it('supports month-status across parser, host service (with legacy fallback), and read tool', async () => {
+    const mq = parseDayReviewMonthQuery({ accountScope: 'prod:11', month: '2026-12', timezone: 'Asia/Shanghai' })
+    expect(mq).toEqual({ accountScope: 'prod:11', month: '2026-12', timezone: 'Asia/Shanghai' })
+    expect(() => parseDayReviewMonthQuery({ accountScope: 'prod:11', month: '2026-13', timezone: 'Asia/Shanghai' })).toThrow()
+
+    const parsed = parseDayReviewMonthStatus({
+      schema_version: 1,
+      scope: 'calendar_day',
+      month: '2026-12',
+      time_zone: 'Asia/Shanghai',
+      days: [
+        { date: '2026-12-03', status: 'ready', has_result: true, running: false, latest_result_id: 'r3', generated_at: 1796284800000 },
+        { date: '2026-12-01', status: 'running', has_result: true, running: true, latest_result_id: 'r1', generated_at: 1796100000000 },
+      ],
+    }, mq)
+    expect(parsed.supported).toBe(true)
+    expect(parsed.days.map(d => d.date)).toEqual(['2026-12-01', '2026-12-03'])
+
+    const baseCaps = {
+      supported: true, schema_version: 1, scope: 'calendar_day', resume: true, freshness_v1: true,
+      durable_jobs: true, source_navigation: true, idempotent_create: true,
+      source_kinds: ['chat', 'location', 'self', 'call', 'audio'],
+    }
+    const post = vi.fn()
+      .mockResolvedValueOnce({ ...baseCaps }) // legacy without month_status_v1 -> graceful unsupported
+      .mockResolvedValueOnce({ ...baseCaps, month_status_v1: true })
+      .mockResolvedValueOnce({
+        schema_version: 1, scope: 'calendar_day', month: '2026-12', time_zone: 'Asia/Shanghai',
+        days: [{ date: '2026-12-03', status: 'ready', has_result: true, running: false, latest_result_id: 'r3', generated_at: 1796284800000 }],
+      })
+    const runtime = {
+      config: { environment: 'prod' },
+      subscribeAccountScope: () => () => {},
+      requireSession: async () => ({ userId: '11', accessToken: 'tok' }),
+      authenticatedIntelligentPost: post,
+    }
+    const svc = new CalendarDayReviewService(runtime as never, {} as never, {} as never, {} as never, {} as never, {} as never)
+
+    const fallback = await svc.monthStatus(mq)
+    expect(fallback).toEqual({ supported: false, month: '2026-12', timezone: 'Asia/Shanghai', days: [] })
+
+    const live = await svc.monthStatus(mq)
+    expect(live.supported).toBe(true)
+    expect(live.days).toHaveLength(1)
+    expect(live.days[0]?.latestResultId).toBe('r3')
+
+    const readPort = { dayReviewMonthStatus: vi.fn(async () => live) }
+    const tool = dayReviewReadTool.create(readPort as never)
+    const out = await tool.execute({ account_scope: 'prod:11', month: '2026-12', timezone: 'Asia/Shanghai', action: 'month_status' }, { signal: new AbortController().signal } as never)
+    expect(readPort.dayReviewMonthStatus).toHaveBeenCalledWith(mq, expect.any(AbortSignal))
+    expect(String(out)).toContain('2026-12-03')
+  })
+
+  it('renders split overview, Ask Arko, Copy Markdown, +Arrangement on todos, and emits live month status', async () => {
+    const start = Date.parse('2026-12-03T16:55:00+08:00')
+    const end = Date.parse('2026-12-03T17:13:00+08:00')
+    const v2State = parseDayReviewState({
+      ...envelope,
+      supported: true,
+      job: null,
+      freshness: 'unchanged',
+      versions: [{ id: 'res-v2', generated_at: end }],
+      result: {
+        ...envelope,
+        id: 'res-v2',
+        snapshot_id: 'snap-v2',
+        generated_at: end,
+        model_name: 'deepseek-v4-flash',
+        engine_version: 'v2',
+        source_kinds: [...DAY_REVIEW_SOURCES],
+        coverage: DAY_REVIEW_SOURCES.map(kind => ({ kind, status: 'complete', count: 1 })),
+        sources: [{ ref: 'src-audio', kind: 'audio', label: '16:55 · 录音' }],
+        summary: [{ section_title: '一、今日概览', text: '全天主线清晰。', source_refs: ['src-audio'] }],
+        timeline: [{
+          title: '接待谭军演示新版App',
+          text: '陪谭军现场演示。',
+          source_refs: ['src-audio'],
+          start_at: start,
+          end_at: end,
+          parallel_actions: ['17:02 打开小程序对话待办'],
+          self_active: true,
+          details: { scene: '办公', roles: ['我', '谭军'], events: [], mood: '', todos: ['跟进录音提速'], quotes: [], other_info: [] },
+        }],
+      },
+    }, query)
+    v2State.availableSourceKinds = [...DAY_REVIEW_SOURCES]
+
+    vi.mocked(callArkme).mockImplementation(async (op: string) => {
+      if (op === 'calendar.day-review.state') return v2State
+      if (op === 'calendar.day-review.prompts') return { supported: false, snapshotReuse: false }
+      return {}
+    })
+
+    const onAskArko = vi.fn()
+    const onCreateArrangement = vi.fn()
+    const onStatusChange = vi.fn()
+    const writeText = vi.fn(async () => {})
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+
+    try {
+      await act(async () => {
+        tree = renderer.create(<ArkmeCalendarDayReview query={query} view="overview" onAskArko={onAskArko} onCreateArrangement={onCreateArrangement} onStatusChange={onStatusChange} />)
+      })
+
+      const full = textOf(tree!)
+      expect(full).toContain('一、今日概览')
+      expect(full).toContain('接待谭军演示新版App')
+      expect(onStatusChange).toHaveBeenCalledWith(expect.objectContaining({ date: '2026-12-03', status: 'ready', hasResult: true, latestResultId: 'res-v2' }))
+
+      const findBtn = (label: string) => tree!.root.findAllByType('button').find(b => b.children.join('').trim() === label)
+      await act(async () => { findBtn('复制 Markdown')!.props.onClick() })
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining('接待谭军演示新版App'))
+      expect(formatDayReviewMarkdown(v2State.result!, query.bucketDate, query.timezone)).toContain('跟进录音提速')
+
+      const summaryTodoOnly = {
+        ...v2State.result!,
+        summary: [{ sectionTitle: '五、待办清单', text: '本周重点跟进事项', sourceRefs: ['src-audio'], details: { scene: '', roles: [], events: [], mood: '', todos: ['核对 iOS 真机全数据回放'], quotes: [], otherInfo: [] } }],
+        timeline: [],
+      }
+      expect(formatDayReviewMarkdown(summaryTodoOnly, query.bucketDate, query.timezone)).toContain('- [ ] 核对 iOS 真机全数据回放')
+      expect(formatDayReviewMarkdown({ ...summaryTodoOnly, summaryMarkdown: '## 总结\n摘要正文' }, query.bucketDate, query.timezone)).toContain('- [ ] 核对 iOS 真机全数据回放')
+
+      await act(async () => { findBtn('问 Arko')!.props.onClick() })
+      expect(onAskArko).toHaveBeenCalledWith('day-review:2026-12-03:res-v2', expect.stringContaining('2026-12-03'))
+
+      await act(async () => { findBtn('+ 转安排')!.props.onClick() })
+      expect(onCreateArrangement).toHaveBeenCalledWith('跟进录音提速')
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 })

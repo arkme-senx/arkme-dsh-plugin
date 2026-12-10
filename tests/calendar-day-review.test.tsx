@@ -63,9 +63,8 @@ describe('calendar review interaction', () => {
   })
   it('does not enter reconciliation when the confirmation window was blocked before submission', async () => {
     await mount()
-    await act(async () => button('更新回顾').props.onClick())
     vi.mocked(callArkme).mockRejectedValueOnce(new ArkmeClientError({ code: 'day-review-human-required', message: '确认页未打开，本次操作尚未提交', retryable: false }))
-    await act(async () => button('确认并生成').props.onClick())
+    await act(async () => button('更新回顾').props.onClick())
     expect(content()).toContain('本次操作尚未提交')
     expect(content()).not.toContain('提交结果尚未确认')
     expect(content()).not.toContain('核对提交')
@@ -171,9 +170,8 @@ describe('calendar review interaction', () => {
   })
   it('keeps the previous result on failed updates and reuses an uncertain submission id', async () => {
     await mount()
-    await act(async () => button('更新回顾').props.onClick())
     vi.mocked(callArkme).mockRejectedValueOnce(new Error('网络断开'))
-    await act(async () => button('确认并生成').props.onClick())
+    await act(async () => button('更新回顾').props.onClick())
     const first = vi.mocked(callArkme).mock.calls.find(x => x[0] === 'calendar.day-review.create')![1]
     expect(content()).toContain('讨论了录音存储方案')
     expect(content()).toContain('提交结果尚未确认')
@@ -400,7 +398,6 @@ describe('calendar review interaction', () => {
       await act(async () => view!.update(<ArkmeCalendarDayReview query={query} view="summary" refreshVersion={1} />))
     } else {
       await act(async () => button(action === 'generate' ? '更新回顾' : '继续生成').props.onClick())
-      if (action === 'generate') await act(async () => button('确认并生成').props.onClick())
       await act(async () => vi.advanceTimersByTimeAsync(5000))
     }
     expect(reads()).toBe(before + 1)
@@ -415,33 +412,37 @@ describe('calendar review interaction', () => {
   })
 })
 
+const openModelPicker = async () => {
+ if (!button('切换模型')) await act(async () => button('生成设置').props.onClick())
+ await act(async () => button('切换模型').props.onClick())
+}
 it('opens the existing model dialog, cancels without billing, and defaults to official DeepSeek', async()=>{
  await mount()
- await act(async()=>button('更新回顾').props.onClick())
+ await openModelPicker()
  expect(content()).toContain('DeepSeek V4.1 Flash（官方）')
  expect(vi.mocked(callArkme).mock.calls.filter(c=>c[0]==='calendar.day-review.create')).toHaveLength(0)
  await act(async()=>view!.root.findByProps({'aria-label':'关闭模型面板'}).props.onClick())
  expect(vi.mocked(callArkme).mock.calls.filter(c=>c[0]==='calendar.day-review.create')).toHaveLength(0)
- await act(async()=>button('更新回顾').props.onClick())
+ await openModelPicker()
  await act(async()=>button('确认并生成').props.onClick())
  expect(vi.mocked(callArkme).mock.calls.find(c=>c[0]==='calendar.day-review.create')?.[1]).toMatchObject({modelCode:'deepseek-v4-flash'})
 })
 it('a model catalog failure keeps the prior result and does not create an uncertain payment', async()=>{
  await mount();vi.mocked(callArkme).mockRejectedValueOnce(new Error('模型目录暂不可用'))
- await act(async()=>button('更新回顾').props.onClick())
+ await openModelPicker()
  expect(content()).toContain('模型目录暂不可用');expect(content()).toContain('讨论了录音存储方案');expect(content()).not.toContain('核对提交')
  expect(vi.mocked(callArkme).mock.calls.filter(c=>c[0]==='calendar.day-review.create')).toHaveLength(0)
 })
 it('requires an explicit choice when the default model is unavailable', async()=>{
  await mount()
  vi.mocked(callArkme).mockResolvedValueOnce({...modelCatalog,models:modelCatalog.models.filter(m=>m.code!=='deepseek-v4-flash')})
- await act(async()=>button('更新回顾').props.onClick())
+ await openModelPicker()
  expect(button('确认并生成').props.disabled).toBe(true)
  expect(vi.mocked(callArkme).mock.calls.filter(c=>c[0]==='calendar.day-review.create')).toHaveLength(0)
 })
 it.each(['qwen-flash','qwen3.8-flash'])('submits the user-selected %s through the unified model picker', async code=>{
  await mount()
- await act(async()=>button('更新回顾').props.onClick())
+ await openModelPicker()
  const label=modelCatalog.models.find(m=>m.code===code)!.displayName
  await act(async()=>view!.root.findAllByProps({role:'option'}).find(option=>option.findAllByType('span').some(span => span.children.includes(label)))!.props.onClick())
  await act(async()=>button('确认并生成').props.onClick())
@@ -456,7 +457,7 @@ it.each(['summary', 'timeline'] as const)('uses the shared picker and frozen acc
    models: [{code: userAlias, displayName: '我的 API', route: userRoute, catalogRoute: userAlias, origin: 'user-provided'}],
  } : current())
  await act(async () => { view = create(<ArkmeCalendarDayReview query={query} view={mode}/>) })
- await act(async () => button('更新回顾').props.onClick())
+ await openModelPicker()
  expect(view!.root.findByProps({role: 'dialog'}).props['aria-label']).toBe('选择日回顾生成模型')
  expect(content()).toContain('日历日回顾')
  expect(content()).toContain('用户自提供')

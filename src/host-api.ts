@@ -2364,6 +2364,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'recordings.speech-statistics.occurrences': return await service.recordingSpeechOccurrences(params, requestSignal)
     case 'recordings.speech-statistics.source': return await service.recordingSpeechSource(params, requestSignal)
     case 'calendar.day-review.state': return await service.dayReviewState(params, requestSignal)
+    case 'calendar.day-review.month-status': return await service.dayReviewMonthStatus(params, requestSignal)
     case 'calendar.day-review.create': return await service.createDayReview(params, requestSignal)
     case 'calendar.day-review.result': return await service.dayReviewResult(params, requestSignal)
     case 'calendar.day-review.source': return await service.dayReviewSource(params, requestSignal)

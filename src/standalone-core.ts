@@ -113,6 +113,8 @@ export interface StandaloneCoreOptions {
   maxWebSessions?: number
   /** Idle eviction timeout in milliseconds for inactive browser-session runtimes in webMode (defaults to 30 minutes). */
   webSessionIdleTimeoutMs?: number
+  /** Grace period in milliseconds before pausing upstream IM SSE after the last browser WS disconnects in webMode (defaults to 45 seconds). */
+  webRealtimePauseIdleMs?: number
   /** Optional custom fetch implementation (primarily for deterministic testing). */
   fetchImpl?: FetchLike
   /** Optional custom session store for desktop mode (primarily for cross-platform testing). */
@@ -188,6 +190,7 @@ const PRE_DELIVERY_CONNECT_ERROR_CODES = new Set([
 
 const DEFAULT_MAX_WEB_SESSIONS = 32
 const DEFAULT_WEB_SESSION_IDLE_MS = 30 * 60_000
+const DEFAULT_WEB_REALTIME_PAUSE_IDLE_MS = 45_000
 const WEB_SID_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 
 function shouldForwardOperationToDsh(operation: unknown): boolean {
@@ -627,6 +630,7 @@ function createArkmeCoreRuntime(params: {
   allowNonLoopback: boolean
   allowedOrigins?: readonly string[]
   webMode: boolean
+  webRealtimePauseIdleMs?: number
   boundSid?: string
   cookieSecret?: string | Buffer
   secureCookies: boolean
@@ -647,6 +651,7 @@ function createArkmeCoreRuntime(params: {
     allowNonLoopback,
     allowedOrigins,
     webMode,
+    webRealtimePauseIdleMs,
     boundSid,
     cookieSecret,
     secureCookies,
@@ -660,13 +665,57 @@ function createArkmeCoreRuntime(params: {
   let closed = false
   let stopChatRealtime: (() => void) | undefined
   let activeChatRealtimeUserId: number | undefined
+  let webChatPausedForIdle = false
+  let webChatPauseTimer: ReturnType<typeof setTimeout> | undefined
   let resetCloudRemoteConnection: () => void = () => undefined
   let realtimeEventsRef: ArkmeRealtimeEvents | undefined
   let serviceRef: ArkmeService | undefined
 
+  const rawPauseIdleMs = webRealtimePauseIdleMs ?? DEFAULT_WEB_REALTIME_PAUSE_IDLE_MS
+  const pauseIdleMs = Number.isFinite(rawPauseIdleMs)
+    ? Math.max(0, Math.trunc(rawPauseIdleMs))
+    : DEFAULT_WEB_REALTIME_PAUSE_IDLE_MS
+
+  const clearWebChatPauseTimer = () => {
+    if (webChatPauseTimer !== undefined) {
+      clearTimeout(webChatPauseTimer)
+      webChatPauseTimer = undefined
+    }
+  }
+
+  const ensureWebChatRealtimeRunning = () => {
+    if (closed || !webMode || activeChatRealtimeUserId === undefined || !serviceRef) return
+    clearWebChatPauseTimer()
+    webChatPausedForIdle = false
+    if (!stopChatRealtime) {
+      // Detach from any active HTTP AsyncLocalStorage so background polling/refresh loops
+      // never inherit a finished request's cookies or closed ServerResponse.
+      stopChatRealtime = runOutsideWebCookieContext(() => serviceRef!.startChatRealtime())
+    }
+  }
+
+  const scheduleWebChatRealtimePause = () => {
+    if (closed || !webMode || !stopChatRealtime) return
+    if ((realtimeEventsRef?.clientCount() ?? 0) > 0) return
+    clearWebChatPauseTimer()
+    webChatPauseTimer = setTimeout(() => {
+      webChatPauseTimer = undefined
+      if (closed || !webMode) return
+      if ((realtimeEventsRef?.clientCount() ?? 0) > 0) return
+      webChatPausedForIdle = true
+      if (stopChatRealtime) {
+        stopChatRealtime()
+        stopChatRealtime = undefined
+      }
+    }, pauseIdleMs)
+    webChatPauseTimer.unref()
+  }
+
   const syncWebSessionLifecycle = (session: ArkmeSessionCredentials | undefined) => {
     if (closed || !webMode) return
     if (session === undefined) {
+      clearWebChatPauseTimer()
+      webChatPausedForIdle = false
       if (stopChatRealtime) {
         stopChatRealtime()
         stopChatRealtime = undefined
@@ -676,7 +725,10 @@ function createArkmeCoreRuntime(params: {
       realtimeEventsRef?.disconnectAll(4001, 'Session ended')
       return
     }
-    if (activeChatRealtimeUserId !== undefined && activeChatRealtimeUserId !== session.userId) {
+    const accountChanged = activeChatRealtimeUserId !== session.userId
+    if (activeChatRealtimeUserId !== undefined && accountChanged) {
+      clearWebChatPauseTimer()
+      webChatPausedForIdle = false
       if (stopChatRealtime) {
         stopChatRealtime()
         stopChatRealtime = undefined
@@ -685,10 +737,14 @@ function createArkmeCoreRuntime(params: {
       realtimeEventsRef?.disconnectAll(4002, 'Account switched')
     }
     activeChatRealtimeUserId = session.userId
-    if (!stopChatRealtime && serviceRef) {
-      // Detach from any active HTTP AsyncLocalStorage so background polling/refresh loops
-      // never inherit a finished request's cookies or closed ServerResponse.
-      stopChatRealtime = runOutsideWebCookieContext(() => serviceRef!.startChatRealtime())
+    const hasWsClient = (realtimeEventsRef?.clientCount() ?? 0) > 0
+    // Avoid bouncing an already idle-paused runtime back on during background HTTP token refreshes
+    // when zero browser WS tabs are open; initial login or account switch still starts eagerly.
+    if (hasWsClient || accountChanged || !webChatPausedForIdle) {
+      ensureWebChatRealtimeRunning()
+      if (!hasWsClient) {
+        scheduleWebChatRealtimePause()
+      }
     }
   }
 
@@ -974,6 +1030,13 @@ function createArkmeCoreRuntime(params: {
     ...(webSessionStore
       ? {
         authorizeUpgrade: async () => (await webSessionStore.read()) !== undefined,
+        onClientsChanged: (count: number) => {
+          if (count > 0) {
+            ensureWebChatRealtimeRunning()
+          } else {
+            scheduleWebChatRealtimePause()
+          }
+        },
       }
       : {}),
   })
@@ -1039,6 +1102,7 @@ function createArkmeCoreRuntime(params: {
   const close = async (cleanupStateDir = false): Promise<void> => {
     if (closed) return
     closed = true
+    clearWebChatPauseTimer()
     startupAbort.abort()
     if (stopChatRealtime) {
       stopChatRealtime()
@@ -1327,6 +1391,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       allowNonLoopback,
       ...(allowedOrigins ? { allowedOrigins } : {}),
       webMode: true,
+      ...(options.webRealtimePauseIdleMs !== undefined ? { webRealtimePauseIdleMs: options.webRealtimePauseIdleMs } : {}),
       boundSid: sid,
       cookieSecret: cookieSecret!,
       secureCookies,

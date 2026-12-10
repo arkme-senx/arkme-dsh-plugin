@@ -5145,6 +5145,7 @@ export type ArkmePluginOperation =
   | 'recordings.speech-statistics.occurrences'
   | 'recordings.speech-statistics.source'
   | 'calendar.day-review.state'
+  | 'calendar.day-review.month-status'
   | 'calendar.day-review.confirmation'
   | 'calendar.day-review.create'
   | 'calendar.day-review.result'
