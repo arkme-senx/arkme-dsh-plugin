@@ -77,7 +77,6 @@ const expectedPublicMethods = [
   'dayReviewConfirmationAccount', 'dayReviewState', 'dayReviewMonthStatus', 'createDayReview', 'dayReviewResult', 'dayReviewSource', 'dayReviewModels', 'dayReviewPrompts', 'dayReviewEvidence', 'reconcileDayReview', 'resumeDayReview',
   'recordingSpeakerConsistency', 'recordingSpeakerEvidence', 'speakerDirectorySimilar', 'speakerDirectoryVoiceSamples',
   'executeTeamApp', 'fetchTeamMedia', 'personalRecordDetail', // composition retains the existing byte-delivery seam
-  'resolveMiniAppTeamGrantRefs', 'resolveMiniAppTeamGrantRefGroups', 'projectMiniAppGrantedTeamRefs', // Team-scoped miniapp grant resolution & projection.
   'teamSnapshotCapabilities','freezeTeamMetadata','readTeamMessageSnapshot','editTeamMessage','readTeamEditReceipt','freezeTeamEditMetadata',
   'teamHistory','readTeamHistoryExportChunk',
   'listTeamConversations','readTeamExtensions','readTeamMessages','readTeamMentionCandidates','sendTeamMessage','teamMessageTasks','updateTeamSend',
@@ -132,7 +131,7 @@ const expectedPublicMethods = [
   'onMemoryChanged', 'memorySearch', 'memoryWriteFacts', 'memoryDelete', 'memoryCorrect', 'memorySummarySnapshot', 'aiLetterUnread', 'listAiLetters', 'markAiLettersRead', 'aiVideoResolveSelection', 'aiVideoPreflight', 'aiVideoCreate', 'aiVideoStatus',
   'aiVideoList', 'queryFileAssets', 'textAiVideoPreflight', 'textAiVideoCreate',
   'checkArkmeIdAvailability', 'setArkmeIdOnce', 'createTopic', 'renameTopic', 'dissolveTopic', 'topicDissolveStatus', 'activeTopicDissolve', 'moveTopicHierarchy', 'listSources', 'setBotDirectoryPin', 'setChatDirectoryPin', 'conversationDirectoryVisibilitySnapshot', 'setConversationDirectoryVisibility', 'cachedSourceMembers', 'pageSourceMembers', 'sourceMembersPresentation', 'listSourceMembers', 'sourceMemberRecords',
-  'dshBetaCommunityEntryState', 'dshRemoteGet', 'dshRemotePost', 'editArrangement', 'privateInteractionSummary', 'queryPrivateInteractions', 'privateInteractionDirectory', 'interwovenMoments', 'interwovenMomentDetail',
+  'dshBetaCommunityEntryState', 'dshRemoteGet', 'dshRemotePost', 'editArrangement', 'privateInteractionSummary', 'queryPrivateInteractions', 'privateInteractionDirectory', 'interwovenMoments', 'interwovenMomentDetail', 'projectMiniAppGrantedTeamRefs',
   'relatedQuickNotesFromMessage', 'relatedQuickNotesFromMoment', 'relatedQuickNoteDetail',
   'joinDSHBetaCommunity', 'inspectGroupAiPolish', 'inspectGroupAiPolishByName',
   'listGroupAiPolishModels', 'updateGroupAiPolishOwnerOptions', 'deleteGroupAiPolishRule', 'previewGroupAiPolishText',
@@ -145,7 +144,7 @@ const expectedPublicMethods = [
   'userBanStatus', 'banPrivateChatUser', 'unbanPrivateChatUser',
   'memberEvents', 'memberEventProfile', 'memberEventPrivateChat',
   'openPrivateChatFromUser', 'openPrivateChatFromContact', 'officialAuthorProfile', 'openOfficialAuthorPrivateChat', 'openPrivateChatFromWorldAuthor', 'openPrivateChatFromMember', 'readSource', 'readSourceAround', 'messageReadReceiptSummaries', 'messageReadReceiptDetail', 'messageSnapshotDetail', 'saveMessageLocation', 'sharedRecordingDetail', 'relatedRecordingEligibility', 'relatedRecordings',
-  'recordRelatedRecordingsToolEvent', 'shareRelatedRecording', 'withdrawRelatedRecording', 'reportMessage', 'withdrawGroupMessage', 'copySourceMessageLink', 'createAgentArrangement', 'copyMessageActionsLink', 'copyNativeChatLink', 'resolveMessageCopyLink', 'extendMessageCopyLink', 'sourceMessageExtensionContext', 'extendSourceMessage', 'forwardSourceMessages', 'forwardMessageActions', 'forwardNativeChat',
+  'recordRelatedRecordingsToolEvent', 'shareRelatedRecording', 'withdrawRelatedRecording', 'reportMessage', 'withdrawGroupMessage', 'copySourceMessageLink', 'createAgentArrangement', 'copyMessageActionsLink', 'copyNativeChatLink', 'resolveMessageCopyLink', 'resolveMiniAppTeamGrantRefs', 'resolveMiniAppTeamGrantRefGroups', 'extendMessageCopyLink', 'sourceMessageExtensionContext', 'extendSourceMessage', 'forwardSourceMessages', 'forwardMessageActions', 'forwardNativeChat',
   'sendSourceText', 'retryGroupAiPolish',
   'sendSourceRich', 'favoriteStickers', 'addFavoriteSticker', 'manageFavoriteSticker', 'sendFavoriteSticker', 'sendPackSticker', 'stickerPackDetail', 'stickerPackMarketList', 'stickerPackVisibilityUpdate', 'stickerPackSubscriptionsList', 'stickerPackSubscriptionsMutate', 'stickerPackAuthorList', 'stickerPackDerivativesList', 'stickerWorkshopJobQuery', 'longArticleDetail', 'ownLongArticle', 'updateLongArticle', 'getLongArticleDraft',
   'putLongArticleDraft', 'removeLongArticleDraft', 'recordEditHistoryPage', 'recordReeditEditor', 'prepareRecordReedit', 'commitRecordReedit',

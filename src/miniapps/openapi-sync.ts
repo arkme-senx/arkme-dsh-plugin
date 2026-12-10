@@ -285,6 +285,7 @@ export type MiniAppErrorCode =
   | 'team_access_denied'
   | 'miniapp_team_write_forbidden'
   | 'miniapp_team_delete_forbidden'
+  | 'popup_blocked'
 
 ${renderArrangementInterfacesDTS(snap)}
 
@@ -787,6 +788,8 @@ export interface ArkmeMiniAppSDK {
     shareMiniApp(): Promise<{ shared: boolean; extension_id: string }>
     /** Save or share a frontend-rendered PNG/JPEG data URL via native iOS sheet. */
     saveImage(params: { data_url: string; filename?: string }): Promise<{ saved: boolean }>
+    /** Open a trusted Jotmo task collection form (\`/f/<code>\`) via host navigation (no permission required). */
+    openTaskForm?(params: { code: string }): Promise<{ opened: boolean; code?: string; url?: string }>
     close(): Promise<{ closed: boolean }>
   }
   ai: {
@@ -948,6 +951,14 @@ export interface ArkmeMiniAppSDK {
       /** Team AI Ops operational mutations such as alert triage, nickname, and device toggle (requires team_agent:write, range=selected_teams|all). */
       mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
       /** High-sensitivity Team AI governance mutations such as SOP policies, invites, and cost calibration (requires team_agent:manage, range=selected_teams|all). */
+      manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
+    teamIntake: {
+      /** Read-only Team Intake & Knowledge Hub queries (requires team_intake:read, range=selected_teams|all). */
+      query(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Team Intake collaborative triage mutations such as confirming, updating, transitioning, and merging items (requires team_intake:write + team_intake:read, range=selected_teams|all). */
+      mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** High-sensitivity Team Intake administration mutations such as projects, knowledge docs, intake specs, form bindings, and connector tokens (requires team_intake:manage + team_intake:read, range=selected_teams|all; team admins only). */
       manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
     }
   }

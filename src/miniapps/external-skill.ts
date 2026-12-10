@@ -53,11 +53,12 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 
 | 能力域 | 权限 Scope | 常用方法 | 关键边界 |
 | :--- | :--- | :--- | :--- |
-| **原生 UI（免声明权限）** | 无需声明 | \`mp.ui.toast / setTitle / getTheme / shareMiniApp / saveImage / close\` | \`shareMiniApp()\` 零参数；\`saveImage\` data_url ≤ 200 KiB |
+| **原生 UI（免声明权限）** | 无需声明 | \`mp.ui.toast / setTitle / getTheme / shareMiniApp / saveImage / openTaskForm / close\` | \`shareMiniApp()\` 零参数；\`saveImage\` data_url ≤ 200 KiB；\`openTaskForm({ code })\` 仅接受 \`^[A-Za-z0-9_-]{4,64}$\` |
 | **私有 KV 存储** | \`storage:private\` | \`mp.storage.get / set / remove / listKeys / getMeta / commitMigration\` | 单值 ≤ 64 KiB，总计 ≤ 1 MiB / 500 keys |
 | **结构化多端同步集合** | \`storage:private\` | \`mp.collection.upsert / delete / query / sync / resync\` | 适合账本/打卡/清单/存档；写操作带 \`expected_version\` 与 \`idempotency_key\` |
 | **团队共享结构化集合** | \`storage:team\` | \`mp.teamCollection.upsert / delete / query / sync / resync\` | \`default_range\` 支持 \`selected_teams\`（推荐最小授权）或 \`all\`；可在 \`manifest.json#team_storage.collections\`（≤16 集合）声明 \`write_policy\`（\`admin_only\` / \`creator_or_admin\` / \`any_member\`）与 \`delete_policy\`（\`admin_only\` / \`creator_only\` / \`creator_or_admin\` / \`any_member\`）；可与 \`team_agent:*\` 共存，严禁与 \`room:*\` / \`conversation:state\` 共存 |
 | **团队 AI 作战看板** | \`team_agent:read\` / \`write\` / \`manage\` | \`mp.data.teamAgent.query / mutate / manage\` | \`default_range\` 支持 \`selected_teams\`（按团队勾选）或 \`all\`；\`selected_teams\` 模式下非 \`teams/list\` 请求须携带已授权 \`team_id\` |
+| **团队需求中枢与知识库** | \`team_intake:read\` / \`write\` / \`manage\` | \`mp.data.teamIntake.query / mutate / manage\` | \`default_range\` 支持 \`selected_teams\`（按团队勾选）或 \`all\`；\`write\`/\`manage\` 须同时声明 \`read\`；可与 \`storage:team\` 共存，禁止与 \`room:*\`/\`conversation:*\` 共存 |
 | **安排（日程/待办）** | \`arrangement:read\` / \`write\` / \`delete\` | \`mp.data.arrangement.query / batchGet / create / update / transition / delete\` | 批量 1..10 条；每项须带 \`item_id\` + 幂等键/CAS 版本；删改 >5 条会弹原生确认 |
 | **记录、统计与日历** | \`topic:read\` / \`record:read\` / \`record:write\` | \`mp.data.topic.*\` / \`mp.data.record.*\` / \`mp.data.stats.*\` / \`mp.data.calendar.buckets\` | 私密主题与上锁记录服务端强制过滤 |
 | **快记与只读人物** | \`quick_note:read\` / \`write\` / \`person:read\` | \`mp.data.quickNote.*\` / \`mp.data.person.resolve\` | \`person:read\` 须声明 \`default_range: "all"\` 且零 PII |
