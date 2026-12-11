@@ -43,7 +43,7 @@ describe('RecordingSnapshotDialog & DeviceWearSessionsDialog Track-A UI', () => 
     document.body.innerHTML = ''
   })
 
-  it('renders Track-A hardware telemetry + firmware alongside #1616 origin provenance', async () => {
+  it('renders Track-A hardware telemetry alongside #1616 origin provenance without coupling engineering firmware', async () => {
     const day = new Date(2026, 10, 18).getTime()
     const item: PublicRecordingImportHistoryItem = {
       taskKey: 't1', sessionRef: 's1', ownership: 'self', fileName: 'pendant_seg.opus',
@@ -91,7 +91,10 @@ describe('RecordingSnapshotDialog & DeviceWearSessionsDialog Track-A UI', () => 
     })
 
     const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="录音详情"]')!
-    expect(dialog.textContent).toContain('吊坠 A1F8 (2658DB36AE42A1F8) · v2.5.1')
+    expect(dialog.textContent).toContain('吊坠 A1F8 (2658DB36AE42A1F8)')
+    expect(dialog.textContent).not.toContain('v2.5.1')
+    expect(dialog.textContent).not.toContain('2.5.1')
+    expect(dialog.textContent).not.toContain('mV')
     expect(dialog.textContent).toContain('充电盒 Wi-Fi 自动同步 · 硬件身份已校验 · 全天候录音')
     expect(dialog.textContent).toContain('音频大小')
     expect(dialog.textContent).toContain('2.5 MB')
@@ -140,14 +143,14 @@ describe('RecordingSnapshotDialog & DeviceWearSessionsDialog Track-A UI', () => 
     expect(dialog.textContent).not.toContain('所属连续佩戴')
   })
 
-  it('renders DeviceWearSessionsDialog with 0 B storage, omitted absent battery, and truncated notice', async () => {
+  it('renders DeviceWearSessionsDialog with Host-safe suffix, 0 B storage, omitted absent battery, zero firmware/raw SN, and truncated notice', async () => {
     mock.call.mockResolvedValue({
       days: 14,
       truncated: true,
       sessions: [
         {
-          recorder_id: '2658DB36AE426580',
-          firmware_version: '2.5.1',
+          cycle_id: 'wear-cycle-v1.opaqueKey0000000000000001',
+          recorder_suffix: '6580',
           start_at: 1_765_321_416_000,
           end_at: 1_765_358_952_000,
           duration_ms: 37_536_000,
@@ -155,7 +158,6 @@ describe('RecordingSnapshotDialog & DeviceWearSessionsDialog Track-A UI', () => 
           audio_bytes: 24_000_000,
           remaining_storage_bytes: 0,
           end_status: 'storage_full',
-          session_ids: ['s1'],
         },
       ],
     })
@@ -173,14 +175,16 @@ describe('RecordingSnapshotDialog & DeviceWearSessionsDialog Track-A UI', () => 
     expect(dialog.textContent).toContain('存储空间已满结束')
     expect(dialog.textContent).toContain('共 12 段录音')
     expect(dialog.textContent).toContain('吊坠 6580')
-    expect(dialog.textContent).toContain('v2.5.1')
+    expect(dialog.textContent).not.toContain('v2.5.1')
+    expect(dialog.textContent).not.toContain('2658DB36AE426580')
+    expect(dialog.textContent).not.toContain('mV')
     expect(dialog.textContent).toContain('记录较多，仅展示最近部分')
   })
 
   it('renders empty state and error retry cleanly in DeviceWearSessionsDialog', async () => {
     mock.call.mockRejectedValueOnce(new Error('network boom'))
     await act(async () => {
-      root.render(<DeviceWearSessionsDialog accountKey="test:42" recorderId="2658DB36AE426580" onClose={() => {}} />)
+      root.render(<DeviceWearSessionsDialog accountKey="test:42" onClose={() => {}} />)
     })
     const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="佩戴与续航记录"]')!
     expect(dialog.textContent).toContain('network boom')
@@ -195,7 +199,7 @@ describe('RecordingSnapshotDialog & DeviceWearSessionsDialog Track-A UI', () => 
   it('renders calm truncation notice instead of empty claim when sessions=[] and truncated=true', async () => {
     mock.call.mockResolvedValueOnce({ days: 14, sessions: [], truncated: true })
     await act(async () => {
-      root.render(<DeviceWearSessionsDialog accountKey="test:42" recorderId="2658DB36AE426580" onClose={() => {}} />)
+      root.render(<DeviceWearSessionsDialog accountKey="test:42" onClose={() => {}} />)
     })
     const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="佩戴与续航记录"]')!
     expect(dialog.textContent).toContain('记录较多，仅展示最近部分')

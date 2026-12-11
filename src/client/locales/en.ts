@@ -2960,7 +2960,6 @@ PC 手动上传|PC Manual Upload
 已暂停|Paused
 已结束|Ended
 佩戴与续航记录|Wear & Battery History
-近 14 天|Last 14 days
 近 14 天 · 全部录音硬件|Last 14 days · All recorders
 关闭佩戴与续航记录|Close wear & battery history
 读取佩戴与续航记录失败|Failed to load wear & battery history

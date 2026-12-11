@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备续航与快照 Track-A/Track-B 解耦、Host 身份隔离与展示契约)
 import type { ArkmeRecordingOriginSummary, ArkmeRecordingUploadChannel } from './recording-origin-shared.js'
 
 /** Immutable facts captured once; absent historical facts remain unknown. */
@@ -9,7 +10,6 @@ export interface RecordingDevice {
   upload_channel?: ArkmeRecordingUploadChannel
   source_tag?: string
   serial_number?: string
-  firmware_version?: string
 }
 export interface RecordingUploadLocation {
   status: 'available' | 'denied' | 'disabled' | 'unsupported' | 'timeout' | 'failed' | 'interrupted'
@@ -69,9 +69,10 @@ export interface RecordingSnapshotInput {
   recording_device?: RecordingDevice
   upload_location?: RecordingUploadLocation
 }
+/** Host-projected Track-A wear cycle safe for Browser/Tool/SDK: never leaks raw 16-hex SN, Mongo session_ids, firmware_version, or raw mV. */
 export interface DeviceWearSession {
-  recorder_id: string
-  firmware_version?: string
+  cycle_id: string
+  recorder_suffix?: string
   start_at: number
   end_at: number
   duration_ms: number
@@ -81,11 +82,9 @@ export interface DeviceWearSession {
   end_battery_pct?: number
   remaining_storage_bytes?: number
   end_status?: RecordingCaptureEndStatus
-  session_ids: string[]
 }
 export interface DeviceWearSessionsInput {
   accountKey: string
-  recorderId?: string
   days?: number
   limit?: number
 }
@@ -95,19 +94,11 @@ export interface DeviceWearSessionsResponse {
   truncated?: boolean
 }
 
-export function normalizeFirmwareVersion(raw?: string): string | undefined {
-  const trimmed = raw?.trim()
-  if (!trimmed) return undefined
-  return /^[vV]/.test(trimmed) ? trimmed : `v${trimmed}`
-}
-
 /** Hardware identity is provided by Audio's accepted capture projection. */
 export function recordingDeviceLabel(device: RecordingDevice | undefined, missing: string): string {
   const name = device?.name?.trim() || missing
   const serial = device?.serial_number?.trim()
-  if (!serial) return name
-  const fw = normalizeFirmwareVersion(device?.firmware_version)
-  return fw ? `${name}\nSN：${serial} · ${fw}` : `${name}\nSN：${serial}`
+  return serial ? `${name}\nSN：${serial}` : name
 }
 
 /** Binary byte size formatter aligned with iOS RecordingByteSizeFormatter (Track A). */

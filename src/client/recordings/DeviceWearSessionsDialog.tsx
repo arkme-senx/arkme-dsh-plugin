@@ -1,8 +1,8 @@
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：佩戴与续航历史 Track-A 呈现与 Host 身份隔离契约)
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { BatteryHighIcon as BatteryHigh } from '@phosphor-icons/react/dist/csr/BatteryHigh'
 import {
-  normalizeFirmwareVersion,
   recordingBatteryRangeLabel,
   recordingByteSizeLabel,
   recordingCaptureEndStatusLabel,
@@ -23,11 +23,9 @@ import { recordingAudioDurationLabel } from './recording-audio-duration.js'
  */
 export function DeviceWearSessionsDialog({
   accountKey,
-  recorderId,
   onClose,
 }: {
   accountKey: string
-  recorderId?: string
   onClose(): void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -51,7 +49,6 @@ export function DeviceWearSessionsDialog({
     void withArkmeReadDeadline(
       signal => callArkme<DeviceWearSessionsResponse>('recordings.wear-sessions.list', {
         accountKey,
-        ...(recorderId ? { recorderId } : {}),
         days: 14,
         limit: 20,
       }, signal),
@@ -69,7 +66,7 @@ export function DeviceWearSessionsDialog({
       },
     )
     return () => controller.abort()
-  }, [accountKey, recorderId, attempt])
+  }, [accountKey, attempt])
 
   const formatRange = (startAt: number, endAt: number) => {
     const locale = arkmeIntlLocale()
@@ -114,7 +111,7 @@ export function DeviceWearSessionsDialog({
           <BatteryHigh size={20} weight="regular" style={{ color: theme.secondary }} />
           <h2 style={{ margin: 0, fontSize: 18 }}>{tr('佩戴与续航记录')}</h2>
           <span style={{ fontSize: 12, color: theme.secondary }}>
-            {recorderId ? tr('近 14 天') : tr('近 14 天 · 全部录音硬件')}
+            {tr('近 14 天 · 全部录音硬件')}
           </span>
         </div>
         <button
@@ -175,19 +172,17 @@ export function DeviceWearSessionsDialog({
 
       {!error && sessions && sessions.length > 0 && (
         <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {sessions.map((item, idx) => {
+          {sessions.map((item) => {
             const battery = recordingBatteryRangeLabel(item.start_battery_pct, item.end_battery_pct)
             const audioSize = item.audio_bytes > 0 ? recordingByteSizeLabel(item.audio_bytes) : undefined
             const remaining = item.remaining_storage_bytes !== undefined
               ? recordingByteSizeLabel(item.remaining_storage_bytes)
               : undefined
             const endStatusKey = recordingCaptureEndStatusLabel(item.end_status)
-            const fw = normalizeFirmwareVersion(item.firmware_version)
-            const shortSn = item.recorder_id ? item.recorder_id.slice(-4).toUpperCase() : ''
-            const key = item.session_ids?.[0] ?? `${item.recorder_id}-${item.start_at}-${idx}`
+            const shortSn = item.recorder_suffix?.trim().toUpperCase() || ''
             return (
               <li
-                key={key}
+                key={item.cycle_id}
                 style={{
                   padding: '12px 14px',
                   borderRadius: 10,
@@ -233,7 +228,6 @@ export function DeviceWearSessionsDialog({
                 <div style={{ fontSize: 12, color: theme.secondary, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                   <span>{tr('共 {count} 段录音', { count: String(item.segment_count) })}</span>
                   {shortSn && <span>· {tr('吊坠 {sn}', { sn: shortSn })}</span>}
-                  {fw && <span>· {fw}</span>}
                 </div>
               </li>
             )

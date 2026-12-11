@@ -6,7 +6,7 @@ function fixture() {
   let userId = 42
   const post = vi.fn(async () => ({ status: 'unknown' }))
   const job = vi.fn(async () => ({ sessionId: 'audio-id' }))
-  const runtime = { config: { environment: 'test', interwovenMomentsEnabled: true }, subscribeAccountScope: () => () => {}, requireSession: async () => ({ userId }), authenticatedAudioPost: post, stateStore: { getRecordingImportJob: job } } as unknown as ServiceRuntime
+  const runtime = { config: { environment: 'test', interwovenMomentsEnabled: true }, subscribeAccountScope: () => () => {}, requireSession: async () => ({ userId }), authenticatedAudioPost: post, stateStore: { getRecordingImportJob: job, uniqueCode: async () => 'test-unique-code-host-key' } } as unknown as ServiceRuntime
   const service = new RecordingService(runtime, {} as RecordingServiceDependencies)
   const openSession = vi.spyOn(service as any, 'openRecordingImportSessionRef').mockImplementation(async (ref) => {
     if (ref === 'foreign') throw new Error('foreign account ref')
@@ -152,14 +152,14 @@ it('enforces strict plain-object field whitelist on inbound/outbound recording_d
     undefined,
     { bypassCache: true },
   )
-  // Outbound whitelist preserves serial_number and firmware_version while stripping device_uid and unknown internal keys.
+  // Outbound whitelist preserves verified serial_number while stripping firmware_version, device_uid, and unknown internal keys.
   expect(res.recording_device).toEqual({
     platform: 'desktop',
     name: 'Studio Mac',
     upload_channel: 'pc_direct',
     serial_number: '2658DB36AE426580',
-    firmware_version: '2.5.1',
   })
+  expect((res.recording_device as Record<string, unknown>)?.firmware_version).toBeUndefined()
 
   // 2. Host-owned job (recordingKind=1 or 3) unconditionally suppresses inbound browser recording_device
   // even when upload_location is omitted, falling back to read-only get-recording-snapshot.
@@ -178,37 +178,65 @@ it('enforces strict plain-object field whitelist on inbound/outbound recording_d
     { bypassCache: true },
   )
 })
-it('queries device wear sessions through Audio with clamped bounds and account-scope guard', async () => {
+it('projects device wear sessions across Host boundary with opaque cycle_id, collision-safe suffix, and zero raw SN/session_ids/firmware leak', async () => {
   const f = fixture()
   f.post.mockResolvedValueOnce({
     days: 14,
     truncated: true,
-    sessions: [{
-      recorder_id: '2658DB36AE426580',
-      firmware_version: '2.5.1',
-      start_at: 1_765_321_416_000,
-      end_at: 1_765_358_952_000,
-      duration_ms: 37_536_000,
-      segment_count: 21,
-      audio_bytes: 48_000_000,
-      start_battery_pct: 94,
-      end_battery_pct: 20,
-      remaining_storage_bytes: 207_826_944,
-      end_status: 'docked',
-      session_ids: ['507f1f77bcf86cd799439011'],
-    }],
+    sessions: [
+      {
+        recorder_id: '2658DB36AE426580',
+        firmware_version: '2.5.1',
+        start_at: 1_765_321_416_000,
+        end_at: 1_765_358_952_000,
+        duration_ms: 37_536_000,
+        segment_count: 21,
+        audio_bytes: 48_000_000,
+        start_battery_pct: 94,
+        end_battery_pct: 20,
+        remaining_storage_bytes: 207_826_944,
+        end_status: 'docked',
+        session_ids: ['507f1f77bcf86cd799439011', '507f1f77bcf86cd799439012'],
+      },
+      {
+        // Second cycle for the SAME pendant must not false-collide into a wider suffix.
+        recorder_id: '2658DB36AE426580',
+        firmware_version: '2.5.1',
+        start_at: 1_765_200_000_000,
+        end_at: 1_765_203_600_000,
+        duration_ms: 3_600_000,
+        segment_count: 2,
+        audio_bytes: 6_000_000,
+        end_status: 'docked',
+        session_ids: ['507f1f77bcf86cd799439013'],
+      },
+    ],
   } as any)
-  const result = await f.service.deviceWearSessions({ accountKey: 'test:42', recorderId: ' 2658DB36AE426580 ', days: 99, limit: 100 })
+  const result = await f.service.deviceWearSessions({ accountKey: 'test:42', days: 99, limit: 100 })
   expect(f.post).toHaveBeenCalledWith(
     '/api/v1/audio/device-wear-sessions',
-    { recorder_id: '2658DB36AE426580', days: 30, limit: 50 },
+    { days: 30, limit: 50 },
     { userId: 42 },
     undefined,
     { bypassCache: true },
   )
-  expect(result.sessions).toHaveLength(1)
+  expect(result.sessions).toHaveLength(2)
+  expect(result.sessions[0]?.cycle_id).toMatch(/^wear-cycle-v1\.[A-Za-z0-9_-]{24}$/)
+  expect(result.sessions[0]?.cycle_id).not.toBe(result.sessions[1]?.cycle_id)
+  expect(result.sessions[0]?.recorder_suffix).toBe('6580')
+  expect(result.sessions[1]?.recorder_suffix).toBe('6580')
   expect(result.sessions[0]?.end_status).toBe('docked')
   expect(result.truncated).toBe(true)
+  const serialized = JSON.stringify(result)
+  expect(serialized).not.toContain('2658DB36AE426580')
+  expect(serialized).not.toContain('507f1f77bcf86cd799439011')
+  expect(serialized).not.toContain('recorder_id')
+  expect(serialized).not.toContain('session_ids')
+  expect(serialized).not.toContain('firmware_version')
+  expect(serialized).not.toContain('2.5.1')
+
+  // Cycle ID is deterministic and independent of segment list mutations; colliding last-4 suffixes
+  // across distinct pendants expand to 6 chars (never full 16-hex).
   f.post.mockResolvedValueOnce({
     days: 14,
     sessions: [
@@ -217,21 +245,38 @@ it('queries device wear sessions through Audio with clamped bounds and account-s
       {
         recorder_id: '2658DB36AE426580',
         start_at: 1_765_321_416_000,
-        end_at: 1_765_325_016_000,
-        duration_ms: 3_600_000,
-        segment_count: 2,
-        audio_bytes: 1_024,
+        end_at: 1_765_358_952_000,
+        duration_ms: 37_536_000,
+        segment_count: 21,
+        audio_bytes: 48_000_000,
         start_battery_pct: 999,
         end_status: 'unknown_future_enum',
-        session_ids: ['s1', 123],
+        session_ids: ['different-segment-id'],
+      },
+      {
+        recorder_id: '9999AABBCCDD6580',
+        start_at: 1_765_300_000_000,
+        end_at: 1_765_303_600_000,
+        duration_ms: 3_600_000,
+        segment_count: 1,
+        audio_bytes: 1_024,
+        session_ids: ['other-pendant-session'],
       },
     ],
   } as any)
-  const sanitized = await f.service.deviceWearSessions({ accountKey: 'test:42' })
-  expect(sanitized.sessions).toHaveLength(1)
-  expect(sanitized.sessions[0]?.start_battery_pct).toBeUndefined()
-  expect(sanitized.sessions[0]?.end_status).toBeUndefined()
-  expect(sanitized.sessions[0]?.session_ids).toEqual(['s1'])
+  const colliding = await f.service.deviceWearSessions({ accountKey: 'test:42' })
+  expect(colliding.sessions).toHaveLength(2)
+  expect(colliding.sessions[0]?.cycle_id).toBe(result.sessions[0]?.cycle_id)
+  expect(colliding.sessions[0]?.start_battery_pct).toBeUndefined()
+  expect(colliding.sessions[0]?.end_status).toBeUndefined()
+  expect(colliding.sessions[0]?.recorder_suffix).toBe('426580')
+  expect(colliding.sessions[1]?.recorder_suffix).toBe('DD6580')
+  const collidingSerialized = JSON.stringify(colliding)
+  expect(collidingSerialized).not.toContain('2658DB36AE426580')
+  expect(collidingSerialized).not.toContain('9999AABBCCDD6580')
+  expect(collidingSerialized).not.toContain('different-segment-id')
+  expect(collidingSerialized).not.toContain('other-pendant-session')
+
   await expect(f.service.deviceWearSessions({ accountKey: 'test:99' })).rejects.toThrow('账号已切换')
   f.post.mockImplementationOnce(async () => { f.changeAccount(); return { days: 14, sessions: [] } as any })
   await expect(f.service.deviceWearSessions({ accountKey: 'test:42' })).rejects.toThrow('账号已切换')

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备续航与快照 Track-A/Track-B 解耦与呈现契约)
 import { MapPinIcon as MapPin } from '@phosphor-icons/react/dist/csr/MapPin'
 import { MicrophoneIcon as Microphone } from '@phosphor-icons/react/dist/csr/Microphone'
 import { PlayIcon as Play } from '@phosphor-icons/react/dist/csr/Play'
@@ -16,7 +17,6 @@ import mapCss from '../location-quick-view.css?inline'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  normalizeFirmwareVersion,
   recordingBatteryRangeLabel,
   recordingByteSizeLabel,
   recordingCaptureEndStatusLabel,
@@ -90,13 +90,10 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
         ? <Microphone size={22} weight="regular" />
         : <OriginKindIcon kind="legacy_unknown" size={22} />
   const ownerSerial = origin?.originKind === 'pendant' ? data?.recording_device?.serial_number?.trim() : undefined
-  const ownerFw = (origin?.originKind === 'pendant' || origin?.originKind === 'legacy_hardware')
-    ? normalizeFirmwareVersion(data?.recording_device?.firmware_version)
-    : undefined
   const extraTag = origin ? distinctOriginSourceTag(origin) : undefined
   const localizedOriginName = origin ? localizedOriginDisplayName(origin) : undefined
   const deviceLabel = origin
-    ? `${localizedOriginName}${ownerSerial && !localizedOriginName!.includes(ownerSerial) ? ` (${ownerSerial})` : ''}${ownerFw && !localizedOriginName!.includes(ownerFw) ? ` · ${ownerFw}` : ''}${extraTag ? ` · ${extraTag}` : ''}`
+    ? `${localizedOriginName}${ownerSerial && !localizedOriginName!.includes(ownerSerial) ? ` (${ownerSerial})` : ''}${extraTag ? ` · ${extraTag}` : ''}`
     : localSourceTag
       ? localSourceTag
       : data?.recording_device?.upload_channel === 'pc_import'

@@ -1,20 +1,16 @@
 import { expect, it } from 'vitest'
 import {
-  normalizeFirmwareVersion,
   recordingBatteryRangeLabel,
   recordingByteSizeLabel,
   recordingCaptureEndStatusLabel,
   recordingDeviceLabel,
 } from '../src/recording-snapshot.js'
 
-it('shows the full hardware SN and optional firmware beneath the recorder name', () => {
+it('shows the verified hardware SN beneath the recorder name without coupling engineering firmware', () => {
   expect(recordingDeviceLabel({ platform: 'recorder', name: 'Arkme 录音器', serial_number: '2658DB36AE426580' }, '未记录'))
     .toBe('Arkme 录音器\nSN：2658DB36AE426580')
-  expect(recordingDeviceLabel({ platform: 'recorder', name: 'Arkme 录音器', serial_number: '2658DB36AE426580', firmware_version: '2.5.1' }, '未记录'))
-    .toBe('Arkme 录音器\nSN：2658DB36AE426580 · v2.5.1')
-  expect(recordingDeviceLabel({ platform: 'recorder', name: 'Arkme 录音器', serial_number: '2658DB36AE426580', firmware_version: 'v2.5.1' }, '未记录'))
-    .toBe('Arkme 录音器\nSN：2658DB36AE426580 · v2.5.1')
-  expect(normalizeFirmwareVersion('  ')).toBeUndefined()
+  expect(recordingDeviceLabel({ platform: 'recorder', name: 'Arkme 录音器', serial_number: '2658DB36AE426580', firmware_version: '2.5.1' } as any, '未记录'))
+    .toBe('Arkme 录音器\nSN：2658DB36AE426580')
 })
 
 it('preserves old device names and missing values', () => {

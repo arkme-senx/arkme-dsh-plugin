@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/recording-fast-load-cache.md (跨端对齐必读：录音持久缓存、单次概览与横轴秒跳)
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备续航与快照 Track-A/Track-B 解耦与 Host 边界隔离)
 import { RecordingCacheStore, recordingCalendarCacheKey, recordingDayCacheKey } from '../recording-cache-store.js'
 import { recordingTimeZone } from '../recording-import-time.js'
 import { ImportTaskOutbox, type ImportTask } from '../recording-import-task-outbox.js'
@@ -30,6 +31,7 @@ import {
   type RecordingOriginBinding,
   type RecordingOriginSealer,
 } from '../recording-origin.js'
+import { computePendantShortSuffixMap } from '../recording-origin-shared.js'
 import { recordingPlaybackLocator, type RecordingPlaybackLocator } from '../recording-playback-ref.js'
 import { RecordingTranscriptVersions, isPartialRetainedTranscript, type RetainedTranscriptItem, type RetainedTranscriptOverviewItem, type RetainedTranscriptRange } from './recording-transcript-versions.js'
 import { RecordingReadOwner, type RecordingReadView, type RecordingDayReadCursor, type RecordingOwnerFragment, type RecordingOwnerDayPage, type RecordingOwnerFact } from './recording-read-owner.js'
@@ -242,10 +244,25 @@ function optionalNonNegativeNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
-function parseDeviceWearSession(raw: unknown): import('../recording-snapshot.js').DeviceWearSession | undefined {
+interface RawDeviceWearSession {
+  recorderId: string
+  startAt: number
+  endAt: number
+  durationMs: number
+  segmentCount: number
+  audioBytes: number
+  startBatteryPct?: number
+  endBatteryPct?: number
+  remainingStorageBytes?: number
+  endStatus?: import('../recording-snapshot.js').RecordingCaptureEndStatus
+}
+
+function parseRawDeviceWearSession(raw: unknown): RawDeviceWearSession | undefined {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const obj = raw as Record<string, unknown>
-  const recorderId = typeof obj.recorder_id === 'string' ? obj.recorder_id.trim() : ''
+  const recorderId = typeof obj.recorder_id === 'string'
+    ? obj.recorder_id.trim().replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+    : ''
   const startAt = optionalNonNegativeNumber(obj.start_at)
   const endAt = optionalNonNegativeNumber(obj.end_at)
   const durationMs = optionalNonNegativeNumber(obj.duration_ms)
@@ -256,12 +273,6 @@ function parseDeviceWearSession(raw: unknown): import('../recording-snapshot.js'
   if (!recorderId || startAt === undefined || endAt === undefined || durationMs === undefined || segmentCount === undefined || audioBytes === undefined) {
     return undefined
   }
-  const sessionIds = Array.isArray(obj.session_ids)
-    ? obj.session_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
-    : []
-  const firmwareVersion = typeof obj.firmware_version === 'string' && obj.firmware_version.trim() !== ''
-    ? obj.firmware_version.trim()
-    : undefined
   const endStatus = typeof obj.end_status === 'string'
     && VALID_CAPTURE_END_STATUSES.has(obj.end_status as import('../recording-snapshot.js').RecordingCaptureEndStatus)
     ? (obj.end_status as import('../recording-snapshot.js').RecordingCaptureEndStatus)
@@ -270,18 +281,16 @@ function parseDeviceWearSession(raw: unknown): import('../recording-snapshot.js'
   const endBatteryPct = optionalBatteryPct(obj.end_battery_pct)
   const remainingStorageBytes = optionalNonNegativeNumber(obj.remaining_storage_bytes)
   return {
-    recorder_id: recorderId,
-    ...(firmwareVersion ? { firmware_version: firmwareVersion } : {}),
-    start_at: startAt,
-    end_at: endAt,
-    duration_ms: durationMs,
-    segment_count: segmentCount,
-    audio_bytes: audioBytes,
-    ...(startBatteryPct !== undefined ? { start_battery_pct: startBatteryPct } : {}),
-    ...(endBatteryPct !== undefined ? { end_battery_pct: endBatteryPct } : {}),
-    ...(remainingStorageBytes !== undefined ? { remaining_storage_bytes: remainingStorageBytes } : {}),
-    ...(endStatus ? { end_status: endStatus } : {}),
-    session_ids: sessionIds,
+    recorderId,
+    startAt,
+    endAt,
+    durationMs,
+    segmentCount,
+    audioBytes,
+    ...(startBatteryPct !== undefined ? { startBatteryPct } : {}),
+    ...(endBatteryPct !== undefined ? { endBatteryPct } : {}),
+    ...(remainingStorageBytes !== undefined ? { remainingStorageBytes } : {}),
+    ...(endStatus ? { endStatus } : {}),
   }
 }
 
@@ -400,8 +409,6 @@ function sanitizeRecordingDevicePayload(
     if (sourceTag) out.source_tag = sourceTag
     const serialNumber = cleanRecordingDeviceString(value.serial_number, 64)
     if (serialNumber) out.serial_number = serialNumber
-    const firmwareVersion = cleanRecordingDeviceString(value.firmware_version, 64)
-    if (firmwareVersion) out.firmware_version = firmwareVersion
   }
   return Object.keys(out).length > 0 ? out as unknown as import('../recording-snapshot.js').RecordingDevice : undefined
 }
@@ -622,9 +629,6 @@ export class RecordingService {
       throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
     }
     const body: Record<string, unknown> = {}
-    if (typeof input.recorderId === 'string' && input.recorderId.trim()) {
-      body.recorder_id = input.recorderId.trim()
-    }
     if (typeof input.days === 'number' && Number.isFinite(input.days) && input.days > 0) {
       body.days = Math.min(30, Math.trunc(input.days))
     }
@@ -643,11 +647,47 @@ export class RecordingService {
     }
     const obj = objectValue(raw)
     const days = typeof obj.days === 'number' && Number.isFinite(obj.days) ? obj.days : (input.days ?? 14)
-    const sessions = Array.isArray(obj.sessions)
+    const parsedRows = Array.isArray(obj.sessions)
       ? obj.sessions
-        .map(parseDeviceWearSession)
-        .filter((item): item is import('../recording-snapshot.js').DeviceWearSession => item !== undefined)
+        .map(parseRawDeviceWearSession)
+        .filter((item): item is RawDeviceWearSession => item !== undefined)
       : []
+    const sessions: import('../recording-snapshot.js').DeviceWearSession[] = []
+    if (parsedRows.length > 0) {
+      const wearKey = await this.recordingRefKey('arkme-recording-wear-cycle-v1')
+      if ((await this.runtime.requireSession()).userId !== session.userId) {
+        throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
+      }
+      // Compute collision-safe short display suffixes (4 -> 6 -> 8 chars) over unique recorders
+      // so full 16-hex hardware serials never cross the Host -> Browser/Tool/SDK boundary.
+      const uniqueRecorders = [...new Set(parsedRows.map(row => row.recorderId))]
+      const suffixMap = computePendantShortSuffixMap(uniqueRecorders, id => id, id => id, () => 4)
+      const seenCycleIds = new Map<string, number>()
+      for (const row of parsedRows) {
+        const digest = createHmac('sha256', wearKey)
+          .update(`${this.runtime.config.environment}\0${String(session.userId)}\0${row.recorderId}\0${String(row.startAt)}\0${String(row.endAt)}`)
+          .digest('base64url')
+          .slice(0, 24)
+        const baseId = `wear-cycle-v1.${digest}`
+        const dupCount = seenCycleIds.get(baseId) ?? 0
+        seenCycleIds.set(baseId, dupCount + 1)
+        const cycleId = dupCount === 0 ? baseId : `${baseId}-${String(dupCount)}`
+        const recorderSuffix = suffixMap.get(row.recorderId)
+        sessions.push({
+          cycle_id: cycleId,
+          ...(recorderSuffix ? { recorder_suffix: recorderSuffix } : {}),
+          start_at: row.startAt,
+          end_at: row.endAt,
+          duration_ms: row.durationMs,
+          segment_count: row.segmentCount,
+          audio_bytes: row.audioBytes,
+          ...(row.startBatteryPct !== undefined ? { start_battery_pct: row.startBatteryPct } : {}),
+          ...(row.endBatteryPct !== undefined ? { end_battery_pct: row.endBatteryPct } : {}),
+          ...(row.remainingStorageBytes !== undefined ? { remaining_storage_bytes: row.remainingStorageBytes } : {}),
+          ...(row.endStatus ? { end_status: row.endStatus } : {}),
+        })
+      }
+    }
     return {
       days,
       sessions,

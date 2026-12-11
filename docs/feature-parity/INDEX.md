@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v57
+# 跨端功能契约与避坑索引 v58
 
-> 最新编辑时间：2026-12-10 18:38 (UTC+08:00)
+> 最新编辑时间：2026-12-12 01:45 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| 桌面端录音设备续航与快照呈现（Track-A 电量/存储/结束方式/连续佩戴弹窗、Host 边界 HMAC `cycle_id` + 碰撞安全短尾号隔离与去固件耦合） | 🟠 已完成独立深审 R1 收敛（Host 零裸 SN/ObjectID 透传 + Track-A 去固件耦合），待第 2 轮测试服复验（`agy/c20261210-recording-device-snapshot`） | v1 | [recording-device-snapshot.md](./recording-device-snapshot.md) | `src/recording-snapshot.ts`, `src/services/recording-service.ts`, `src/client/recordings/RecordingSnapshotDialog.tsx`, `src/client/recordings/DeviceWearSessionsDialog.tsx` | 2026-12-12 |
 | 桌面端录音来源追溯、Host 加密令牌隔离与多源筛选 | 🟢 四端真机 E2E 与单测验收完成，已 Rebase `origin/dev@2da516e2b`，待 `jotmo-audio` 先行上线后合入 `dev`（`codex/c20261203-audio-source-traceability`） | v2 | [audio-source-traceability.md](./audio-source-traceability.md) | `src/recording-origin.ts`, `src/recording-device.ts`, `src/client/recordings/useRecordingOriginFilter.ts`, `src/client/recordings/recording-origin-presentation.ts` | 2026-12-10 |
 | Arkme 插件客户端内热刷新支撑（首选端口复用、受控忙碌探针与跨平台原子停机） | 本地单测、类型检查与真实 Electron 热刷新 E2E 通过，待 macOS/Windows 打包实机验收 | v1 | [runtime-inplace-refresh.md](./runtime-inplace-refresh.md) | `src/standalone-core.ts`, `src/local-recorder/owner.ts`, `src/realtime-dictation-socket.ts`, `src/services/recording-service.ts`, `src/arkme-service.ts`, `src/client/app-update-store.ts`, `src/client/standalone-shell.tsx`, `src/client/recordings/ArkmeDirectRecording.tsx`, `src/client/recordings/direct-recording-store.ts` | 2026-12-09 20:30 |
 | 桌面端小程序自适应宽屏布局（`display.layout="responsive"`、双模式容器、单 iframe 无损缩放、UI Kit 响应式原语与宽屏自动体检） | 🔵 本地实现与验证中（`codex/c20261209-miniapp-desktop-responsive`） | v1 | [miniapp-desktop-responsive.md](./miniapp-desktop-responsive.md) | `src/miniapps/types.ts`, `src/miniapps/validator.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/miniapp-player-layout.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/miniapps/audit.ts`, `src/miniapps/blueprints.ts` | 2026-12-09 03:00 |
