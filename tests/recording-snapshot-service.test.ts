@@ -182,6 +182,7 @@ it('queries device wear sessions through Audio with clamped bounds and account-s
   const f = fixture()
   f.post.mockResolvedValueOnce({
     days: 14,
+    truncated: true,
     sessions: [{
       recorder_id: '2658DB36AE426580',
       firmware_version: '2.5.1',
@@ -207,6 +208,7 @@ it('queries device wear sessions through Audio with clamped bounds and account-s
   )
   expect(result.sessions).toHaveLength(1)
   expect(result.sessions[0]?.end_status).toBe('docked')
+  expect(result.truncated).toBe(true)
   f.post.mockResolvedValueOnce({
     days: 14,
     sessions: [

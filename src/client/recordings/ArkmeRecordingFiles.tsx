@@ -362,16 +362,18 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
   useEffect(() => { onCountChange?.({ dateStamp, count: files.length, complete, loading: active && (loading || currentLoading) }) }, [dateStamp, files.length, complete, active, loading, currentLoading, onCountChange])
 
   return <section ref={section} aria-label={tr('音频文件')} style={{ minWidth: 0, fontSize: 13 }}>
-    <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
-      <button
-        ref={wearHistoryTrigger}
-        type="button"
-        style={button}
-        onClick={() => setShowingWearHistory(true)}
-      >
-        {tr('佩戴与续航记录')}
-      </button>
-    </div>
+    {accountKey && (
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+        <button
+          ref={wearHistoryTrigger}
+          type="button"
+          style={button}
+          onClick={() => setShowingWearHistory(true)}
+        >
+          {tr('佩戴与续航记录')}
+        </button>
+      </div>
+    )}
     {notice && <p role="status" style={note}>{notice}</p>}
     {storage.error && <p role="alert" style={note}>{tr('读取录音存储失败，请重试')}<button type="button" style={{ ...button, marginLeft: 8 }} onClick={storage.retry}>{tr('重试读取存储')}</button></p>}
     {currentWarning && <p role="status" style={note}>{currentWarning}{currentReadFailed && <button type="button" style={{ ...button, marginLeft: 8 }} disabled={loading || currentLoading || busy} onClick={() => setRevision(value => value + 1)}>{tr('重试')}</button>}</p>}

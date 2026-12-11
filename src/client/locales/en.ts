@@ -2968,4 +2968,5 @@ PC 手动上传|PC Manual Upload
 录音上传完成后，将按每次离盒佩戴自动汇总时长、电量与存储情况。|Once uploaded, recordings are grouped by each off-dock wear cycle to summarize duration, battery, and storage.
 共 {count} 段录音|{count} recordings
 吊坠 {sn}|Pendant {sn}
+记录较多，仅展示最近部分|Showing the most recent sessions due to high volume
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

@@ -32,6 +32,7 @@ export function DeviceWearSessionsDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [sessions, setSessions] = useState<DeviceWearSession[]>()
+  const [truncated, setTruncated] = useState(false)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const timeZone = useArkmeDisplayTimeZone()
@@ -46,6 +47,7 @@ export function DeviceWearSessionsDialog({
     const controller = new AbortController()
     setError('')
     setSessions(undefined)
+    setTruncated(false)
     void withArkmeReadDeadline(
       signal => callArkme<DeviceWearSessionsResponse>('recordings.wear-sessions.list', {
         accountKey,
@@ -58,6 +60,7 @@ export function DeviceWearSessionsDialog({
       res => {
         if (!controller.signal.aborted) {
           setSessions(Array.isArray(res?.sessions) ? res.sessions : [])
+          setTruncated(res?.truncated === true)
         }
       },
       reason => {
@@ -228,6 +231,11 @@ export function DeviceWearSessionsDialog({
             )
           })}
         </ul>
+      )}
+      {!error && sessions && sessions.length > 0 && truncated && (
+        <p style={{ margin: '12px 0 0', fontSize: 12, color: theme.secondary, textAlign: 'center' }}>
+          {tr('记录较多，仅展示最近部分')}
+        </p>
       )}
     </dialog>,
     document.body,

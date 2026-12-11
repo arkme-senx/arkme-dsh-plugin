@@ -648,7 +648,11 @@ export class RecordingService {
         .map(parseDeviceWearSession)
         .filter((item): item is import('../recording-snapshot.js').DeviceWearSession => item !== undefined)
       : []
-    return { days, sessions }
+    return {
+      days,
+      sessions,
+      ...(obj.truncated === true ? { truncated: true } : {}),
+    }
   }
 
   async recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal): Promise<import('../recording-file-storage.js').RecordingFileStoragePage> {

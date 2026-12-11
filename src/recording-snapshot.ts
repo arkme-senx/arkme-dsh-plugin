@@ -92,6 +92,7 @@ export interface DeviceWearSessionsInput {
 export interface DeviceWearSessionsResponse {
   days: number
   sessions: DeviceWearSession[]
+  truncated?: boolean
 }
 
 export function normalizeFirmwareVersion(raw?: string): string | undefined {
