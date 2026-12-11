@@ -191,4 +191,14 @@ describe('RecordingSnapshotDialog & DeviceWearSessionsDialog Track-A UI', () => 
     expect(dialog.textContent).toContain('暂无佩戴与续航记录')
     expect(dialog.textContent).not.toContain('记录较多，仅展示最近部分')
   })
+
+  it('renders calm truncation notice instead of empty claim when sessions=[] and truncated=true', async () => {
+    mock.call.mockResolvedValueOnce({ days: 14, sessions: [], truncated: true })
+    await act(async () => {
+      root.render(<DeviceWearSessionsDialog accountKey="test:42" recorderId="2658DB36AE426580" onClose={() => {}} />)
+    })
+    const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="佩戴与续航记录"]')!
+    expect(dialog.textContent).toContain('记录较多，仅展示最近部分')
+    expect(dialog.textContent).not.toContain('暂无佩戴与续航记录')
+  })
 })

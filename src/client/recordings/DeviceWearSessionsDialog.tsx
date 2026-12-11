@@ -158,10 +158,18 @@ export function DeviceWearSessionsDialog({
 
       {!error && sessions && sessions.length === 0 && (
         <div style={{ padding: '24px 12px', textAlign: 'center' }}>
-          <p style={{ margin: '0 0 6px', fontSize: 14, color: theme.text }}>{tr('暂无佩戴与续航记录')}</p>
-          <p style={{ margin: 0, fontSize: 12, color: theme.secondary }}>
-            {tr('录音上传完成后，将按每次离盒佩戴自动汇总时长、电量与存储情况。')}
-          </p>
+          {truncated ? (
+            <p style={{ margin: 0, fontSize: 13, color: theme.secondary }}>
+              {tr('记录较多，仅展示最近部分')}
+            </p>
+          ) : (
+            <>
+              <p style={{ margin: '0 0 6px', fontSize: 14, color: theme.text }}>{tr('暂无佩戴与续航记录')}</p>
+              <p style={{ margin: 0, fontSize: 12, color: theme.secondary }}>
+                {tr('录音上传完成后，将按每次离盒佩戴自动汇总时长、电量与存储情况。')}
+              </p>
+            </>
+          )}
         </div>
       )}
 
