@@ -67,6 +67,14 @@ import { LogoutFeedback } from './logout-feedback.js'
 import { OfficialNotificationService } from './services/official-notification-service.js'
 import type { ArkmeOfficialNotificationRead } from './official-notification-contract.js'
 import { MiniAppNotificationService } from './services/miniapp-notification-service.js'
+import { DocsService } from './services/docs-service.js'
+import type {
+  ArkmeDocsLinkPreview,
+  ArkmeDocsNotificationPage,
+  ArkmeDocsNotificationSummary,
+  ArkmeDocsOpenInput,
+  ArkmeDocsOpenResult,
+} from './docs-contract.js'
 import type {
   ArkmeMiniAppNotificationReadInput,
   ArkmeMiniAppNotificationRuleDeleteInput,
@@ -671,6 +679,7 @@ export class ArkmeService {
   private readonly recordingWorkflowService: RecordingWorkflowService
   private readonly officialNotifications: OfficialNotificationService
   private readonly miniAppNotifications: MiniAppNotificationService
+  private readonly docs: DocsService
   private readonly archives: ArchiveService
   private readonly source: SourceService
   private readonly conversationDirectoryVisibility: ConversationDirectoryVisibilityService
@@ -1015,6 +1024,7 @@ export class ArkmeService {
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
     this.officialNotifications = new OfficialNotificationService(this.runtime)
     this.miniAppNotifications = new MiniAppNotificationService(this.runtime)
+    this.docs = new DocsService(this.runtime)
     this.archives = new ArchiveService(this.runtime, this.source)
     this.recordDeletion = new RecordDeletionService(this.runtime, this.source, undefined,
       async userId => this.fileTransfers ? this.fileTransfers.retainedSendUids(userId) : [])
@@ -2010,6 +2020,7 @@ recordingAnalysisV1: true,
     this.relatedQuickNote.dispose()
     this.world.dispose()
     this.linkMetadata.dispose()
+    this.docs.dispose()
     this.activityLedger.dispose()
   }
 
@@ -2657,6 +2668,25 @@ recordingAnalysisV1: true,
   }
   deleteMiniAppNotificationRule(input: ArkmeMiniAppNotificationRuleDeleteInput, signal?: AbortSignal) {
     return this.miniAppNotifications.deleteRule(input, signal)
+  }
+
+  prepareDocsOpen(input: ArkmeDocsOpenInput = {}, options: { handoffOrigin?: string } = {}): Promise<ArkmeDocsOpenResult> {
+    return this.docs.prepareOpenUrl(input, options)
+  }
+  completeDocsSsoHandoff(params: { nonce: string; state: string; returnTo?: string; signal?: AbortSignal }): Promise<{ redirectUrl: string }> {
+    return this.docs.completeSsoHandoff(params)
+  }
+  previewDocsLink(url: string, signal?: AbortSignal): Promise<ArkmeDocsLinkPreview | null> {
+    return this.docs.previewLink(url, signal)
+  }
+  docsNotificationSummary(signal?: AbortSignal, accountKey?: string): Promise<ArkmeDocsNotificationSummary> {
+    return this.docs.notificationSummary(signal, accountKey)
+  }
+  listDocsNotifications(input: { unreadOnly?: boolean; limit?: number; accountKey?: string } = {}, signal?: AbortSignal): Promise<ArkmeDocsNotificationPage> {
+    return this.docs.listNotifications(input, signal)
+  }
+  markDocsNotificationsRead(input: { notificationIds?: readonly string[]; threadId?: string; markAll?: boolean; accountKey?: string } = {}, signal?: AbortSignal): Promise<{ updatedCount: number }> {
+    return this.docs.markNotificationsRead(input, signal)
   }
 
   async listArchives(cursor?: string, signal?: AbortSignal): Promise<ArkmeArchivePage> {

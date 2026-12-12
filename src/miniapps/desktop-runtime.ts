@@ -75,16 +75,13 @@ export function resolveMiniAppTaskFormUrl(code: unknown, environment: 'prod' | '
   return `${origin}/f/${code}`
 }
 
-export function openTrustedTaskFormExternalUrl(
+export function launchSystemBrowserUrl(
   url: string,
   options?: {
     platform?: NodeJS.Platform
     execCommand?: (file: string, args: readonly string[]) => Promise<void>
   },
 ): Promise<void> {
-  if (!MINIAPP_TRUSTED_TASK_FORM_URL_RE.test(url)) {
-    return Promise.reject(new Error('拒绝打开非受信任的收集表单 URL'))
-  }
   const platform = options?.platform ?? process.platform
   const cmd = platform === 'darwin'
     ? { file: '/usr/bin/open', args: [url] as const }
@@ -103,6 +100,19 @@ export function openTrustedTaskFormExternalUrl(
       resolve()
     })
   })
+}
+
+export function openTrustedTaskFormExternalUrl(
+  url: string,
+  options?: {
+    platform?: NodeJS.Platform
+    execCommand?: (file: string, args: readonly string[]) => Promise<void>
+  },
+): Promise<void> {
+  if (!MINIAPP_TRUSTED_TASK_FORM_URL_RE.test(url)) {
+    return Promise.reject(new Error('拒绝打开非受信任的收集表单 URL'))
+  }
+  return launchSystemBrowserUrl(url, options)
 }
 const MAX_ZIP_FILES = ARKME_MINIAPP_LIMITS.maxExtractedFiles
 const MAX_ZIP_EXTRACTED_BYTES = ARKME_MINIAPP_LIMITS.maxExtractedBytes

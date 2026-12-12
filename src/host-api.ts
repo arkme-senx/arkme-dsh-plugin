@@ -1026,6 +1026,7 @@ export interface ArkmeHostApiOptions {
   teamService?: TeamServicePort
   teamCodex?: TeamCodexService
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime | (() => ArkmeDesktopMiniAppRuntime | undefined)
+  openDocsExternalUrl?: (url: string) => void | Promise<void>
 }
 
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {
@@ -1141,6 +1142,9 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if (['link.metadata', 'share.preview'].includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', '网址名称解析必须从当前 DSH 页面发起', false, 403)
       }
+      if (['docs.open', 'docs.link.preview', 'docs.notifications.summary', 'docs.notifications.list', 'docs.notifications.mark-read'].includes(request.operation) && origin === undefined) {
+        throw new ArkmePluginError('origin-required', '文档操作必须从当前 DSH 页面发起', false, 403)
+      }
       if (['user-ban.ban', 'user-ban.unban'].includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', '封禁操作必须从当前 DSH 页面发起', false, 403)
       }
@@ -1254,6 +1258,19 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         activeMiniAppDesktopRuntime,
         options.extensionRuntime,
         options.cloudMarketClient?.(),
+        !options.allowNonLoopback
+          && options.openDocsExternalUrl !== undefined
+          && isLoopback(req.socket.remoteAddress)
+          && origin !== undefined
+          && [`localhost:${String(options.expectedPort)}`, `127.0.0.1:${String(options.expectedPort)}`].includes(req.headers.host ?? '')
+          && (() => {
+            try { return new URL(origin).host === req.headers.host } catch { return false }
+          })()
+          ? {
+              handoffOrigin: `http://127.0.0.1:${String(options.expectedPort)}`,
+              openExternal: options.openDocsExternalUrl,
+            }
+          : undefined,
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1316,6 +1333,10 @@ export async function dispatchArkmeHostOperation(
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime,
   extensionRuntime?: ArkmeExtensionRuntimeInvoker,
   cloudMarketClient?: ArkmeCloudMarketClient,
+  docsOpenHandoff?: {
+    handoffOrigin?: string
+    openExternal?: (url: string) => void | Promise<void>
+  },
 ): Promise<unknown> {
   const marketReader = (): ArkmeExtensionManager | ArkmeCloudMarketClient =>
     extensionManager ?? cloudMarketClient ?? requireExtensionManager(undefined)
@@ -1381,6 +1402,71 @@ export async function dispatchArkmeHostOperation(
       service, stringParam(params, 'url'), requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager ?? cloudMarketClient,
     )
     case 'share.preview': return await service.resolveSharePreview(stringParam(params, 'url'), requestSignal)
+    case 'docs.link.preview': return await service.previewDocsLink(stringParam(params, 'url'), requestSignal)
+    case 'docs.open': {
+      const readOpt = (key: string): string | undefined => {
+        const val = params[key]
+        if (val === undefined || val === '') return undefined
+        if (typeof val !== 'string') throw new ArkmePluginError('docs-input-invalid', '文档参数无效', false, 400)
+        return val
+      }
+      const url = readOpt('url')
+      const path = readOpt('path')
+      const teamJotmoId = readOpt('teamJotmoId')
+      const nodeId = readOpt('nodeId')
+      const threadId = readOpt('threadId')
+      const result = await service.prepareDocsOpen(
+        {
+          ...(url ? { url } : {}),
+          ...(path ? { path } : {}),
+          ...(teamJotmoId ? { teamJotmoId } : {}),
+          ...(nodeId ? { nodeId } : {}),
+          ...(threadId ? { threadId } : {}),
+        },
+        docsOpenHandoff?.handoffOrigin ? { handoffOrigin: docsOpenHandoff.handoffOrigin } : {},
+      )
+      if (docsOpenHandoff?.openExternal) {
+        await docsOpenHandoff.openExternal(result.url)
+        return { ...result, openedInBrowser: true }
+      }
+      return result
+    }
+    case 'docs.notifications.summary': {
+      const accountKey = typeof params.accountKey === 'string' && params.accountKey.trim() !== '' ? params.accountKey.trim() : undefined
+      return await service.docsNotificationSummary(requestSignal, accountKey)
+    }
+    case 'docs.notifications.list': {
+      const accountKey = typeof params.accountKey === 'string' && params.accountKey.trim() !== '' ? params.accountKey.trim() : undefined
+      const limit = params.limit === undefined ? undefined : numberParam(params, 'limit', 30)
+      return await service.listDocsNotifications(
+        {
+          ...(booleanParam(params, 'unreadOnly') ? { unreadOnly: true } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(accountKey ? { accountKey } : {}),
+        },
+        requestSignal,
+      )
+    }
+    case 'docs.notifications.mark-read': {
+      const accountKey = typeof params.accountKey === 'string' && params.accountKey.trim() !== '' ? params.accountKey.trim() : undefined
+      const threadId = typeof params.threadId === 'string' && params.threadId.trim() !== '' ? params.threadId.trim() : undefined
+      const notificationIds = Array.isArray(params.notificationIds)
+        ? params.notificationIds.filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+        : undefined
+      const markAll = booleanParam(params, 'markAll')
+      if (!notificationIds?.length && !threadId && !markAll) {
+        throw new ArkmePluginError('docs-input-invalid', '必须提供要标为已读的通知参数', false, 400)
+      }
+      return await service.markDocsNotificationsRead(
+        {
+          ...(notificationIds?.length ? { notificationIds } : {}),
+          ...(threadId ? { threadId } : {}),
+          ...(markAll ? { markAll: true } : {}),
+          ...(accountKey ? { accountKey } : {}),
+        },
+        requestSignal,
+      )
+    }
     case 'source.link-metadata.resolve': {
       const url = stringParam(params, 'url')
       return await resolveArkmeLinkMetadata(

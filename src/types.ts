@@ -5,6 +5,15 @@ import type { ArkmeTeamAvatar } from './team-profile-contract.js'
 import type { RecordOwnerId } from './record-owner-id.js'
 export type { ArkmeLinkMetadata } from './link-metadata.js'
 export type {
+  ArkmeDocsLinkPreview,
+  ArkmeDocsLinkTarget,
+  ArkmeDocsNotification,
+  ArkmeDocsNotificationPage,
+  ArkmeDocsNotificationSummary,
+  ArkmeDocsOpenInput,
+  ArkmeDocsOpenResult,
+} from './docs-contract.js'
+export type {
   ArkmeRecordingOriginKind,
   ArkmeRecordingOriginProvenance,
   ArkmeRecordingOriginSummary,
@@ -4807,7 +4816,7 @@ export type ArkmeChatClientEvent = {
 } | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -5520,6 +5529,11 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'provider.instance'
   | 'link.metadata'
   | 'share.preview'
+  | 'docs.open'
+  | 'docs.link.preview'
+  | 'docs.notifications.summary'
+  | 'docs.notifications.list'
+  | 'docs.notifications.mark-read'
   | 'directory.contact.profile'
   | 'directory.contact.remark.update'
   | 'directory.contact.world'

@@ -103,7 +103,12 @@ import type { DynamicCordisRunnerLike } from './extensions/types.js'
 import { ArkmeStateStore } from './state-store.js'
 import { registerArkmeExtensionTools } from './tools/extensions/index.js'
 import { registerArkmeMiniAppTools } from './tools/miniapps/index.js'
-import { ArkmeDesktopMiniAppRuntime, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
+import {
+  ArkmeDesktopMiniAppRuntime,
+  launchSystemBrowserUrl,
+  openTrustedTaskFormExternalUrl,
+} from './miniapps/desktop-runtime.js'
+import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { ensureDshProcessPathHydrated } from './login-shell-path.js'
 import { registerArkmeTools } from './tools/index.js'
 import type { ArkmeToolProfile } from './tools/index.js'
@@ -142,6 +147,8 @@ export interface Config {
   openApiBaseUrl: string
   openApiMcpEnabled: boolean
   extensionPublishBaseUrl: string
+  docsBaseUrl?: string
+  docsApiBaseUrl?: string
   extensionArtifactDirectory: string
   extensionTrustedSigningKeys: string
   extensionShareDiscoveryEnabled: boolean
@@ -205,6 +212,8 @@ export const Config: Schema<Config> = Schema.object({
   audioBaseUrl: Schema.string().default('https://jotmo-audio.senguo.me'),
   openApiBaseUrl: Schema.string().default(''),
   openApiMcpEnabled: Schema.boolean().default(true),
+  docsBaseUrl: Schema.string().default(''),
+  docsApiBaseUrl: Schema.string().default(''),
   extensionPublishBaseUrl: Schema.string().default(''),
   extensionArtifactDirectory: Schema.string().default(''),
   extensionTrustedSigningKeys: Schema.string().default(ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
@@ -984,6 +993,7 @@ export function apply(ctx: Context, config: Config): void {
     openApiMcpController,
     teamService,
     teamCodex,
+    openDocsExternalUrl: launchSystemBrowserUrl,
   })
   const gameAssetHandler = createGameAssetHandler(`${config.routePath}/game`)
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: `${config.routePath}/game`, handler: gameAssetHandler }), 'dsh-arkme: independent game assets')
@@ -1022,6 +1032,10 @@ export function apply(ctx: Context, config: Config): void {
   const extensionIconReadHandler = createArkmeExtensionIconReadHandler(extensionIconOptions)
   const extensionPreviewUploadHandler = createArkmeExtensionPreviewUploadHandler(extensionIconOptions)
   const extensionPreviewReadHandler = createArkmeExtensionPreviewReadHandler(extensionIconOptions)
+  const docsSsoCompleteHandler = createArkmeDocsSsoCompleteHandler(service, {
+    expectedPort: webPort,
+    allowNonLoopback: config.allowNonLoopback,
+  })
   const realtimeEvents = new ArkmeRealtimeEvents(service, {
     expectedPort: webPort,
     allowNonLoopback: config.allowNonLoopback,
@@ -1179,6 +1193,11 @@ export function apply(ctx: Context, config: Config): void {
   }), 'dsh-arkme: local BFF route')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    path: `${config.routePath}/docs-sso/complete`,
+    handler: docsSsoCompleteHandler,
+  }), 'dsh-arkme: desktop docs SSO loopback relay')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
     path: ARKME_HARNESS_EMBED_PATH,
     handler: harnessEmbedHandler,
   }), 'dsh-arkme: core-only DeepSeek Harness iframe route')
@@ -1289,6 +1308,12 @@ export function resolveArkmeConfig(ctx: Context, config: Config): Config {
     openApiBaseUrl: (config.openApiBaseUrl.trim() === ''
       ? config.environment === 'prod' ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me'
       : config.openApiBaseUrl).replace(/\/+$/, ''),
+    docsBaseUrl: ((config.docsBaseUrl ?? '').trim() === ''
+      ? config.environment === 'prod' ? 'https://docs.jotmo.cc' : 'https://jotmo-docs.senguo.me'
+      : config.docsBaseUrl!.trim()).replace(/\/+$/, ''),
+    docsApiBaseUrl: ((config.docsApiBaseUrl ?? '').trim() === ''
+      ? config.environment === 'prod' ? 'https://docs-api.jotmo.cc' : 'https://jotmo-docs-api.senguo.me'
+      : config.docsApiBaseUrl!.trim()).replace(/\/+$/, ''),
     shareWebsite: config.shareWebsite.trim() === ''
       ? config.environment === 'prod' ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me'
       : config.shareWebsite,
@@ -1318,6 +1343,8 @@ function validateConfig(ctx: Context, config: Config): void {
       ...(config.memoryCoreBaseUrl ? [config.memoryCoreBaseUrl] : []),
       config.audioBaseUrl,
       config.openApiBaseUrl,
+      ...(config.docsBaseUrl ? [config.docsBaseUrl] : []),
+      ...(config.docsApiBaseUrl ? [config.docsApiBaseUrl] : []),
       config.shareWebsite,
       ...(config.dshRemoteRealtimeBaseUrl.trim() !== '' ? [config.dshRemoteRealtimeBaseUrl] : []),
     ].filter(origin => new URL(origin).hostname.endsWith('.senguo.me'))
@@ -1358,6 +1385,8 @@ function validateConfig(ctx: Context, config: Config): void {
     ...(config.memoryCoreBaseUrl ? [['memoryCoreBaseUrl', config.memoryCoreBaseUrl] as const] : []),
     ['audioBaseUrl', config.audioBaseUrl],
     ['openApiBaseUrl', config.openApiBaseUrl],
+    ...(config.docsBaseUrl ? [['docsBaseUrl', config.docsBaseUrl] as const] : []),
+    ...(config.docsApiBaseUrl ? [['docsApiBaseUrl', config.docsApiBaseUrl] as const] : []),
     ['shareWebsite', config.shareWebsite],
     ...(config.dshRemoteRealtimeBaseUrl.trim() !== ''
       ? [['dshRemoteRealtimeBaseUrl', config.dshRemoteRealtimeBaseUrl] as const]
