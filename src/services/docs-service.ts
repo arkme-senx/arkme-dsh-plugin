@@ -243,10 +243,10 @@ export class DocsService {
 
     const { data } = await this.postWithSessionRefresh<Record<string, unknown>>(
       this.runtime.config.authBaseUrl,
-      '/api/public/v1/auth/web-sso-code',
+      '/api/v1/auth/web-sso-code',
       {
         audience: 'docs',
-        redirect_origin: entry.docsOrigin,
+        redirect_uri: `${entry.docsOrigin}/sso`,
       },
       session,
       params.signal,
@@ -360,8 +360,8 @@ export class DocsService {
     const op = (async () => {
       const { data: ssoData, session: activeSession } = await this.postWithSessionRefresh<Record<string, unknown>>(
         this.runtime.config.authBaseUrl,
-        '/api/public/v1/auth/web-sso-code',
-        { audience: 'docs', redirect_origin: docsOrigin },
+        '/api/v1/auth/web-sso-code',
+        { audience: 'docs', redirect_uri: `${docsOrigin}/sso` },
         session,
         signal,
       )

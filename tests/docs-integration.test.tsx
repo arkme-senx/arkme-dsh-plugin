@@ -155,7 +155,7 @@ describe('DocsService security, SSO handoff & HTTP boundary', () => {
   it('completes single-use loopback SSO handoff and rejects replay or account switches', async () => {
     const { service, postCalls, setPostHandler, switchAccount } = createDocsServiceHarness(42, 'prod')
     setPostHandler((_baseUrl, path) => {
-      if (path === '/api/public/v1/auth/web-sso-code') return { code: 'sso_code_xyz' }
+      if (path === '/api/v1/auth/web-sso-code') return { code: 'sso_code_xyz' }
       return {}
     })
 
@@ -184,8 +184,8 @@ describe('DocsService security, SSO handoff & HTTP boundary', () => {
     expect(callbackUrl.searchParams.get('return_to')).toBe('/?node=doc_9')
     expect(postCalls[0]).toMatchObject({
       baseUrl: 'https://auth.example.com',
-      path: '/api/public/v1/auth/web-sso-code',
-      body: { audience: 'docs', redirect_origin: 'https://docs.jotmo.cc' },
+      path: '/api/v1/auth/web-sso-code',
+      body: { audience: 'docs', redirect_uri: 'https://docs.jotmo.cc/sso' },
       successCodes: [200],
     })
 
@@ -207,7 +207,7 @@ describe('DocsService security, SSO handoff & HTTP boundary', () => {
 
   it('deduplicates concurrent ensureDocsToken calls into one exchange and sends distinct mark-read bodies', async () => {
     const postSpy = vi.fn(async (_base: string, path: string, body: Record<string, unknown>) => {
-      if (path === '/api/public/v1/auth/web-sso-code') {
+      if (path === '/api/v1/auth/web-sso-code') {
         await new Promise(resolve => setTimeout(resolve, 10))
         return { code: 'single_flight_code' }
       }
@@ -255,7 +255,7 @@ describe('DocsService security, SSO handoff & HTTP boundary', () => {
 
     const svc = new DocsService(runtime)
     await Promise.all([svc.notificationSummary(), svc.listNotifications({ limit: 30 })])
-    expect(postSpy.mock.calls.filter(c => c[1] === '/api/public/v1/auth/web-sso-code')).toHaveLength(1)
+    expect(postSpy.mock.calls.filter(c => c[1] === '/api/v1/auth/web-sso-code')).toHaveLength(1)
     expect(postSpy.mock.calls.filter(c => c[1] === '/api/public/v1/auth/sso/exchange')).toHaveLength(1)
 
     await Promise.all([
@@ -770,7 +770,7 @@ describe('DSH client docs cards, left rail entry, and mention notifications', ()
     let currentUid = 11
     let currentRt = 'rt_11'
     const postSpy = vi.fn(async (_base: string, path: string) => {
-      if (path === '/api/public/v1/auth/web-sso-code') return { code: 'c1' }
+      if (path === '/api/v1/auth/web-sso-code') return { code: 'c1' }
       if (path === '/api/public/v1/auth/sso/exchange') return { access_token: 'tok_11' }
       if (path === '/api/v1/docs/notifications/summary') {
         currentUid = 22
