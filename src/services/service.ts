@@ -186,6 +186,8 @@ export interface ArkmeServiceConfig {
   selfCalendarViewsEnabled?: boolean
   recordingWorkbenchEnabled?: boolean
   chatMemberJoinEventsEnabled?: boolean
+  docsBaseUrl?: string
+  docsApiBaseUrl?: string
   shareWebsite?: string
   richMediaRenderEnabled?: boolean
   markdownQuickNotesEnabled?: boolean

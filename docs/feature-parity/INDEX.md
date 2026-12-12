@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v66
+# 跨端功能契约与避坑索引 v67
 
-> 最新编辑时间：2026-12-10 11:54 (UTC-08:00)
+> 最新编辑时间：2026-12-12 10:02 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端 DSH 即我文档入口、免扫码回环 SSO、聊天富协作卡片与 `@同事` 通知聚合** | 🔵 本地实现与专项单测推进中（`feat/docs-phase25`） | v1 | [docs-workspace-integration.md](./docs-workspace-integration.md) | `src/docs-contract.ts`, `src/docs-sso-routes.ts`, `src/services/docs-service.ts`, `src/host-api.ts`, `src/client/{docs-open.ts,docs-link-preview-client.ts,docs-notification-store.ts,ArkmeDocsLinkCard.tsx,ArkmeNotificationCenter.tsx,ArkmeProductNavigation.tsx,redesign/contacts/TeamDetailPane.tsx}` | 2026-12-12 10:02 |
 | **联系人列表团队层级扁平化（默认展开 + 0/1/N 自适应 + 一键创建/加入/直达详情）** | 🟠 183/183 单测 + 3 轮跨模型评审 CLEAN APPROVE + 真实浏览器 0/1/7 团队实测通过，待发版（`feat/c20261210-contacts-team-flatten`） | v1 | [contacts-team-flatten.md](./contacts-team-flatten.md) | `src/client/redesign/contacts/ContactDirectorySurface.tsx`, `src/client/redesign/contacts/TeamDirectoryActions.tsx`, `src/client/redesign/contacts/contact-directory-state.ts`, `src/client/redesign/contacts/contacts-tab-store.ts`, `src/client/redesign/contacts/CollapsibleDirectorySection.tsx` | 2026-12-10 08:25 |
 | **桌面端在线状态与消息触达可达性（对话列表 + 联系人列表 + 群聊成员列表）** | 🚀 2 轮交叉评审收敛 + 469 条专项/回归单测全绿 + Chrome 浅/深色验真，正在合入 `master` 发布（`feat/c20261210-desktop-online-presence`） | v2 | [online-presence.md](./online-presence.md) | `src/presence.ts`, `src/client/ArkmePresenceDot.tsx`, `src/client/group-member-presence-store.ts`, `src/services/source-service.ts`, `src/services/contact-directory-service.ts`, `src/services/chat-service.ts` | 2026-12-10 08:27 |
 | **桌面端对话「Arko有想法」侧边栏详情直达与私密多轮追问对齐** | 🟠 359 条单测 + 构建 + Chromium 5 步真实桌面 Web E2E 通过，已合入 `dev` 待发布（`feat/c20261210-arko-chat-thought-detail`） | v3 | [arko-companion-thought.md](./arko-companion-thought.md) | `src/record-thought-contract.ts`, `src/services/chat-thought-service.ts`, `src/services/thought-realtime-service.ts`, `src/client/ArkoThoughtEntryButton.tsx`, `src/client/RecordThoughts.tsx`, `src/client/ArkmeNoteDetails.tsx`, `src/client/thought-continuations.ts` | 2026-12-10 08:00 |

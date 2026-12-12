@@ -10,6 +10,7 @@ const backgroundReadOperations = new Set([
   'world.interactions.list', 'world.replies', 'ai-letter.unread', 'ai-letter.list',
   'official-notifications.summary', 'official-notifications.list',
   'miniapps.notifications.summary', 'miniapps.notifications.list', 'miniapps.notifications.rules.list',
+  'docs.notifications.summary', 'docs.notifications.list',
   'private-interaction.directory', 'private-interaction.summary', 'image.read', 'team.app.image', 'team.app.attention',
   'provider.capabilities', 'settings.background-sound.get', 'team.app.snapshot.capabilities',
   'calendar.buckets', 'calendar.chat-statistics', 'group.bots', 'bots.list',

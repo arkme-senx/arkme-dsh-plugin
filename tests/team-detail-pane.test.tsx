@@ -437,7 +437,7 @@ describe('TeamDetailPane', () => {
     await act(async()=>{renderer=create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA}/>);await tick()})
     const members=renderer!.root.findByProps({className:'arkme-team-member-list'})
     const features=renderer!.root.findByProps({className:'arkme-team-feature-list'})
-    expect(features.findAllByType('button').map(text)).toEqual(['Codex 同步›','团队消息通道›','团队内部群›','团队的世界›','对外私聊›','AI 作战看板›','团队需求中枢›'])
+    expect(features.findAllByType('button').map(text)).toEqual(['Codex 同步›','团队消息通道›','团队内部群›','团队的世界›','对外私聊›','AI 作战看板›','团队需求中枢›','团队文档›'])
     expect(text(renderer!.root)).not.toContain('查看团队对话')
     expect(text(renderer!.root)).not.toContain('接收外部消息')
     expect(mocks.callArkme.mock.calls.map(call=>call[0])).toEqual(['team.app.members'])
@@ -727,5 +727,18 @@ describe('TeamDetailPane', () => {
       else (globalThis as { window?: unknown }).window = prevWindow
       vi.restoreAllMocks()
     }
+  })
+
+  it('launches 团队文档 via docs.open with teamJotmoId', async () => {
+    mocks.callArkme.mockImplementation(async (operation, params) => {
+      if (operation === 'team.app.members') return page(params?.teamRef ?? teamRefA, '团队 A')
+      if (operation === 'docs.open') return { url: 'https://docs.jotmo.cc/sso?dsh_handoff=1', openedInBrowser: true }
+      return {}
+    })
+    await act(async () => { renderer = create(<TeamDetailPane accountKey="prod:42" teamRef={teamRefA} />); await tick() })
+    const docsBtn = renderer!.root.findByProps({ 'data-team-feature': 'team-docs' })
+    expect(text(docsBtn)).toBe('团队文档›')
+    await act(async () => { docsBtn.props.onClick(); await tick() })
+    expect(mocks.callArkme).toHaveBeenCalledWith('docs.open', { teamJotmoId: 'team_a' })
   })
 })

@@ -9,6 +9,7 @@ import worldIcon from '../../assets/notification-icons/global-linear.svg'
 import aiIcon from '../../assets/notification-icons/sms-linear.svg'
 import recordingIcon from '../../assets/notification-icons/microphone-linear.svg'
 import miniAppIcon from '../../assets/notification-icons/miniapp-linear.svg'
+import docsIcon from '../../assets/notification-icons/docs-linear.svg'
 import { ArkmeArrangementContent } from './ArkmeArrangementContent.js'
 import { ArkmeRecordingNotificationDetail } from './ArkmeRecordingNotificationDetail.js'
 import { ArkmeOfficialNotificationDetail } from './ArkmeOfficialNotificationDetail.js'
@@ -19,7 +20,7 @@ import { tr } from './locale.js'
 
 // Keep the sender identities aligned with Flutter's MobileUnifiedNotificationPage.
 const notificationIcons: Record<ArkmeNotificationKind, string> = {
-  official: officialIcon, arrangement: arrangementIcon, miniapp: miniAppIcon,
+  official: officialIcon, arrangement: arrangementIcon, miniapp: miniAppIcon, docs: docsIcon,
   world: worldIcon, subscription: worldIcon, ai: aiIcon, recording: recordingIcon, 'recording-favorite': recordingIcon,
 }
 
@@ -86,6 +87,13 @@ export function ArkmeNotificationMessage({ item, scope, category, timeLabel, onO
               disabled={busy}
               onClick={() => onOpen(item)}
             >{isPlatformCapabilityNotice(item.miniApp) ? tr('查看可升级小程序') : tr('打开小程序')} →</button></div>}
+            {!readOnly && item.docsNotification && <div><button
+              type="button"
+              className="arkme-notification-link"
+              data-arkme-docs-notification-action="true"
+              disabled={busy}
+              onClick={() => onOpen(item)}
+            >{tr('查看文档定位')} →</button></div>}
             {!readOnly && item.subscription?.kind === 'subscriber' && <WorldSubscriberNoticeActions account={scope} notice={item.subscription} />}
           </>}
         </div>
