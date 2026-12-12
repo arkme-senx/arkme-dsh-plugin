@@ -5,6 +5,7 @@ import {TeamProfileEditor} from './TeamProfileEditor.js'
 import {TeamFeatureLinks} from './TeamFeatureLinks.js'
 import type {ArkmeTeamProfile} from '../../../team-profile-contract.js'
 import { ChatCircle } from '@phosphor-icons/react/dist/icons/ChatCircle'
+import { FileText } from '@phosphor-icons/react/dist/icons/FileText'
 import { Globe } from '@phosphor-icons/react/dist/icons/Globe'
 import { UsersThree } from '@phosphor-icons/react/dist/icons/UsersThree'
 import { TeamInternalGroupDialog } from '../../TeamInternalGroupDialog.js'
@@ -26,6 +27,7 @@ import { ArkmeUserAvatar } from '../../ArkmeAvatar.js'
 import { TeamCodexSyncDialog } from './TeamCodexSyncDialog.js'
 import { TeamMemberCodexEntry } from './TeamMemberCodexEntry.js'
 import { arkmeUi } from '../../ui-controller.js'
+import { openDocsTarget } from '../../docs-open.js'
 import {
   buildTeamAiActivityWebUrl,
   resolveTeamAiMiniAppExtensionId,
@@ -401,6 +403,23 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
               <span>{tr('团队需求中枢')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
             </button>
           )}
+          <button
+            type="button"
+            className="arkme-team-feature"
+            data-team-feature="team-docs"
+            disabled={!page.team.jotmoId}
+            onClick={() => {
+              if (page.team.jotmoId) {
+                void openDocsTarget(
+                  { teamJotmoId: page.team.jotmoId },
+                  { onError: err => setState(current => ({ ...current, message: err.message })) },
+                )
+              }
+            }}
+          >
+            <span className="arkme-team-feature-icon" aria-hidden="true"><FileText size={22} /></span>
+            <span>{tr('团队文档')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
+          </button>
       </TeamFeatureLinks>
       {aiBoardFallbackUrl && (
         <div className="arkme-team-features-container">

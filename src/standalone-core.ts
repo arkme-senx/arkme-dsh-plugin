@@ -19,7 +19,8 @@ import {
   ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
   resolveExtensionTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
-import { ArkmeDesktopMiniAppRuntime, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
+import { ArkmeDesktopMiniAppRuntime, launchSystemBrowserUrl, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
+import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
@@ -319,6 +320,8 @@ function defaultCoreConfig(environment: 'prod' | 'test', stateDirectory: string,
     teamBaseUrl: isProd ? 'https://team.jotmo.cc' : 'https://jotmo-team.senguo.me',
     memoryCoreBaseUrl: isProd ? 'https://memory-core.jotmo.cc' : 'https://jotmo-memory-core.senguo.me',
     openApiBaseUrl: isProd ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me',
+    docsBaseUrl: isProd ? 'https://docs.jotmo.cc' : 'https://jotmo-docs.senguo.me',
+    docsApiBaseUrl: isProd ? 'https://docs-api.jotmo.cc' : 'https://jotmo-docs-api.senguo.me',
     shareWebsite: isProd ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me',
     extensionPublishBaseUrl: isProd ? 'https://extension-publish.jotmo.cc' : '',
     dshRemoteRealtimeBaseUrl: isProd ? 'https://realtime.jotmo.cc' : 'https://jotmo-realtime.senguo.me',
@@ -1027,6 +1030,7 @@ function createArkmeCoreRuntime(params: {
     remoteUnavailableReason: () => webMode ? 'Web 端仅支持连接已在线的远端电脑 DSH' : '本机 DSH 引擎尚未启动或暂不可用',
     teamService,
     ...(teamCodex ? { teamCodex } : {}),
+    ...(!webMode ? { openDocsExternalUrl: params.openExternalUrl ?? launchSystemBrowserUrl } : {}),
   })
   const richMediaOptions = {
     expectedPort: boundPort,
@@ -1071,6 +1075,13 @@ function createArkmeCoreRuntime(params: {
     { kind: 'exact', path: `${routePath}/voiceprint/enroll`, handler: createArkmeVoiceprintEnrollmentHandler(service, { expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}) }) },
     { kind: 'exact', path: `${routePath}/extension-icon`, handler: createArkmeExtensionIconReadHandler({ expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}), manager: () => cloudMarketClient }) },
     { kind: 'exact', path: `${routePath}/extension-preview`, handler: createArkmeExtensionPreviewReadHandler({ expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}), manager: () => cloudMarketClient }) },
+    ...(!webMode
+      ? [{
+        kind: 'exact' as const,
+        path: `${routePath}/docs-sso/complete`,
+        handler: createArkmeDocsSsoCompleteHandler(service, { expectedPort: boundPort, allowNonLoopback }),
+      }]
+      : []),
   ]
   let activeRecordingUploadRequests = 0
   if (localRecorder) {
