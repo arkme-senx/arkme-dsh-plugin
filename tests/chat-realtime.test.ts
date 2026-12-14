@@ -760,3 +760,79 @@ it('routes t=24 joins once as roster invalidation, separate from t=27 history an
     expect(notices[0]?.hint).toBeUndefined()
   } finally { stop(); release() }
 })
+
+describe('SSE Last-Event-ID resume protocol', () => {
+  it('sends Last-Event-ID across reconnects and rotate frames, emits resumed=true only when server confirms X-Jotmo-SSE-Resumed: 1, and clears cursor on account switch', async () => {
+    const encoder = new TextEncoder()
+    const seenLastEventIds: Array<string | undefined> = []
+    const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = []
+    let currentUserId = 10001
+    let attempt = 0
+
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      attempt += 1
+      const headers = new Headers(init?.headers)
+      seenLastEventIds.push(headers.get('last-event-id') ?? undefined)
+      const responseHeaders: Record<string, string> = {
+        'Content-Type': 'text/event-stream',
+        'X-Jotmo-SSE-Resume-Version': '1',
+      }
+      if (attempt === 1) {
+        responseHeaders['X-Jotmo-SSE-Cursor'] = 'inst-a:10'
+        responseHeaders['X-Jotmo-SSE-Resumed'] = '0'
+      } else if (attempt === 2) {
+        responseHeaders['X-Jotmo-SSE-Resumed'] = '1'
+      } else {
+        responseHeaders['X-Jotmo-SSE-Resumed'] = '0'
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controllers.push(controller)
+          init?.signal?.addEventListener('abort', () => {
+            try { controller.error(new DOMException('aborted', 'AbortError')) } catch { /* already closed */ }
+          }, { once: true })
+        },
+      }), { status: 200, headers: responseHeaders })
+    })
+
+    const runtime = new ArkmeChatRealtimeRuntime({
+      imBaseUrl: 'https://im.test',
+      readSession: async () => ({ userId: currentUserId, accessToken: `tok-${currentUserId}`, refreshToken: 'ref' }),
+      fetchImpl,
+      retryBaseMs: 5,
+      random: () => 0,
+    })
+
+    const connectedNotices: Array<{ resumed?: boolean; connectionUserId?: number }> = []
+    const unsub = runtime.subscribe(notice => {
+      if (notice.cause === 'reconcile') {
+        connectedNotices.push({ resumed: notice.resumed === true, connectionUserId: notice.connectionUserId })
+      }
+    })
+    const stop = runtime.start()
+    try {
+      await vi.waitFor(() => expect(connectedNotices).toHaveLength(1))
+      expect(seenLastEventIds[0]).toBeUndefined()
+      expect(connectedNotices[0]).toEqual({ resumed: false, connectionUserId: 10001 })
+
+      // Deliver a frame with id + a graceful rotate frame with a newer id, then close stream.
+      controllers[0]?.enqueue(encoder.encode('id: inst-a:11\ndata: {"t":17,"event_uid":"e-11","chat_session_uid":"c-1","rel_uid":"r-11","latest_seq":11,"sender_user_id":2,"event_at":1000}\n\n'))
+      controllers[0]?.enqueue(encoder.encode('event: rotate\nid: inst-a:12\ndata: \n\n'))
+      controllers[0]?.close()
+
+      await vi.waitFor(() => expect(connectedNotices).toHaveLength(2))
+      expect(seenLastEventIds[1]).toBe('inst-a:12')
+      expect(connectedNotices[1]).toEqual({ resumed: true, connectionUserId: 10001 })
+
+      // Switching user accounts must NOT send the previous user's cursor.
+      currentUserId = 20002
+      runtime.reconnect()
+      await vi.waitFor(() => expect(connectedNotices).toHaveLength(3))
+      expect(seenLastEventIds[2]).toBeUndefined()
+      expect(connectedNotices[2]).toEqual({ resumed: false, connectionUserId: 20002 })
+    } finally {
+      unsub()
+      stop()
+    }
+  })
+})

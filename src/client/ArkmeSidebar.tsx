@@ -3732,8 +3732,9 @@ export function ArkmeSurface({
       } catch (caught) {
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
         if (caught instanceof ArkmeClientError && caught.body.code === 'source-read-pending') {
-          // The Host owns recovery. Only its read-ack event may confirm the directory watermark.
-          arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
+          // The Host durably persisted this read intent for background recovery.
+          // Retain the optimistic unread badge reduction (confirmed readSequence stays server-authoritative
+          // until the Host emits read-ack) so switching conversations never bounces the badge back under proxy jitter.
           if (activeSourceKeyRef.current === conversationKey) showMessageActionStatus(tr('已保存阅读位置，联网后同步已读状态'))
           return
         }
@@ -4430,7 +4431,9 @@ export function ArkmeSurface({
     firstUnreadRequest.current = request
     try {
       const cached = conversationCacheRef.current.getTimeline(conversationKey)
-      const local = !cached?.cache?.stale ? findCachedConversationFirstUnread(cached?.unified, after) : undefined
+      // buildConversationUnreadCoverage checks contiguous sequences from `after + 1`, so an already-cached
+      // first unread remains valid even when newer tail messages marked the window stale.
+      const local = findCachedConversationFirstUnread(cached?.unified, after)
       const first = local ?? await withArkmeReadDeadline(async signal => {
         const legacy = () => findConversationFirstUnread(after, current.latestSequence,
           afterSequence => callArkme<ArkmeTimelinePage>('source.timeline', {
@@ -5046,7 +5049,15 @@ export function ArkmeSurface({
     if (sourceIsChat && unreadEntryAttempt.current !== visibleUnreadLocateKey) {
       unreadEntryAttempt.current = visibleUnreadLocateKey
       const readState = getConversationReadSource()
-      if (!target && (!hasCachedTimeline || conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom !== false)
+      // Small unread sequence spans (<= 20) always fit inside the standard 40-item latest page.
+      // Skipping the extra remote locateFirstUnread + timeline-around serial round trips avoids
+      // multi-second proxy stalls and lets visible messages clear unread immediately.
+      const unreadSequenceSpan = readState?.latestSequence !== undefined && readState.readSequence !== undefined
+        ? readState.latestSequence - readState.readSequence
+        : undefined
+      const needsRemoteUnreadLocate = unreadSequenceSpan === undefined || unreadSequenceSpan > 20
+      if (!target && needsRemoteUnreadLocate
+        && (!hasCachedTimeline || conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom !== false)
         && readState?.unreadCount && readState.readSequence !== undefined
         && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
         const continueEntry = () => {
@@ -9073,13 +9084,13 @@ export function ArkmeSurface({
   const unreadCoverage = useMemo(() => {
     if (!visibleReadScope || confirmedReadSequence === undefined
       || unifiedWindow?.sources.find(status => status.source === 'messages')?.status !== 'ready'
-      || !unifiedWindow.windowTokens.length || timelineCache?.stale) return undefined
+      || !unifiedWindow.windowTokens.length) return undefined
     const coveredThrough = marker && marker.through <= confirmedReadSequence
       ? Math.max(confirmedReadSequence, marker.sequence - 1) : confirmedReadSequence
     return { ...buildConversationUnreadCoverage(displayRows.flatMap(row =>
       row.kind === 'message' && 'readSequence' in row && typeof row.readSequence === 'number' ? [{ readSequence: row.readSequence, item: row.item }] : []),
     coveredThrough), through: confirmedReadSequence }
-  }, [visibleReadScope, displayRows, unifiedWindow, confirmedReadSequence, timelineCache?.stale, marker])
+  }, [visibleReadScope, displayRows, unifiedWindow, confirmedReadSequence, marker])
 
   const loadedTailReadSequence = useMemo(() => !readLoadedTail ? 0 : displayRows.reduce((sequence, row) =>
     row.kind === 'message' && isIncomingForRead(row.item) && 'readSequence' in row && typeof row.readSequence === 'number' && Number.isSafeInteger(row.readSequence)

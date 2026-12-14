@@ -27,6 +27,7 @@ import { HARNESS_LAYOUT_MODULES, type HarnessLayoutPart } from './harness-conver
 import { harnessConversationLayoutAsset, readHarnessConversationLayout } from './harness-conversation-layout-assets.js'
 import { readInstalledPluginVersion } from './plugin-update.js'
 import { DshConnectionDiagnostics } from './dsh-remote/connection-diagnostics.js'
+import { createArkmePooledFetch, tryConfigureIpv4FirstDns } from './services/http-transport.js'
 import { createDesktopLifecycleReader } from './services/desktop-attention-bridge.js'
 import { homedir } from 'node:os'
 import { readFileSync, realpathSync } from 'node:fs'
@@ -347,11 +348,14 @@ export function apply(ctx: Context, config: Config): void {
   const rawSessionStore = createArkmeSessionStore(`${config.keychainServicePrefix}.${config.environment}`)
   const sessionStore = new ObservedArkmeSessionStore(rawSessionStore)
   const pendingSessionStore = createArkmeSessionStore(`${config.keychainServicePrefix}.${config.environment}.pending-binding`)
+  tryConfigureIpv4FirstDns()
+  const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
+  const ownedPooledFetch = !fetchMocked ? createArkmePooledFetch() : undefined
   const service: ArkmeService = new ArkmeService(
     { ...config, ...(appVersion === undefined ? {} : { appVersion }), fileStateDirectory: join(stateDirectory, 'files'), recordingImportDirectory: join(stateDirectory, 'recording-imports') },
     sessionStore,
     localDatabase,
-    fetch,
+    ownedPooledFetch ?? fetch,
     pendingSessionStore,
     undefined,
     undefined,
@@ -1151,6 +1155,7 @@ export function apply(ctx: Context, config: Config): void {
     await service.activityLedger.persistPending()
     await localRecorder.dispose()
     service.dispose()
+    ownedPooledFetch?.dispose()
     localDatabase.close()
     extensionStore.close()
     ownedExtensionStore.close()

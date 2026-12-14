@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ArkmeSessionStore } from '../../src/keychain-store.js'
-import { ProfileService } from '../../src/services/profile-service.js'
+import { PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, ProfileService } from '../../src/services/profile-service.js'
 import { ArkmePluginError, ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../../src/services/service.js'
 import type { ArkmeUserProfile, ArkmeUserProfileSnapshot } from '../../src/types.js'
 
@@ -232,4 +232,42 @@ it('refreshes reaction names within the requested age without disabling batch ca
     expect((await service.publicProfileSummariesByUserIds([7], session, undefined, 5000)).get(7)?.displayName).toBe('兔老大')
     expect(request).toHaveBeenCalledTimes(2)
   } finally { clock.mockRestore() }
+})
+
+it('caches missing public profiles for 10 minutes even under shorter caller maxAgeMillis and honors avatar 10-minute TTL', async () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const request = vi.fn()
+    .mockResolvedValueOnce({ items: [{ user_id: 7, nick_name: '有效用户' }] })
+    .mockResolvedValueOnce({ items: [{ user_id: 7, nick_name: '刷新后用户' }, { user_id: 99, nick_name: '稍后出现' }] })
+  const service = new ProfileService({ config, authenticatedAuthPost: request } as unknown as ServiceRuntime)
+  const session = { userId: 42, accessToken: 'access', refreshToken: 'refresh' }
+  try {
+    const first = await service.publicProfileSummariesByUserIds([7, 99], session, undefined, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS)
+    expect(first.get(7)?.displayName).toBe('有效用户')
+    expect(first.has(99)).toBe(false)
+    expect(request).toHaveBeenCalledTimes(1)
+
+    // 5 minutes later: user 99 stays negative-cached even when caller requests 60s maxAgeMillis,
+    // and user 7 stays cached under PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS (10 min).
+    clock.mockReturnValue(1_000_000 + 5 * 60 * 1000)
+    const cachedMissing = await service.publicProfileSummariesByUserIds([99], session, undefined, 60_000)
+    expect(cachedMissing.has(99)).toBe(false)
+    expect(request).toHaveBeenCalledTimes(1)
+
+    const cachedAvatar = await service.publicProfileSummariesByUserIds([7, 99], session, undefined, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS)
+    expect(cachedAvatar.get(7)?.displayName).toBe('有效用户')
+    expect(cachedAvatar.has(99)).toBe(false)
+    expect(request).toHaveBeenCalledTimes(1)
+
+    // Past 10 minutes: both positive and negative entries expire and re-query cleanly.
+    clock.mockReturnValue(1_000_000 + PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS + 1)
+    const refreshed = await service.publicProfileSummariesByUserIds([7, 99], session, undefined, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS)
+    expect(refreshed.get(7)?.displayName).toBe('刷新后用户')
+    expect(refreshed.get(99)?.displayName).toBe('稍后出现')
+    expect(request).toHaveBeenCalledTimes(2)
+  } finally {
+    warn.mockRestore()
+    clock.mockRestore()
+  }
 })

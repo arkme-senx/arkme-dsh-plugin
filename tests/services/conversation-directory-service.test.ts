@@ -24,7 +24,7 @@ function setup(load: (cursor?: string) => Promise<ArkmeSourceList>, cached?: Ark
   let userId = 1
   const write = vi.fn(async (_userId: number, _page: ArkmeSourceList) => undefined)
   const emitted: ArkmeSourceList[] = []
-  const source = { listSources: vi.fn(async (_directory, options) => { expect(options.limit).toBe(20); return await load(options.cursor) }),
+  const source = { listSources: vi.fn(async (_directory, options) => { expect(options.limit).toBe(50); return await load(options.cursor) }),
     chatDirectorySourceKey: vi.fn(async (_userId: number, uid: string) => `key-${uid}`),
     openSourceRef: vi.fn(async (ref: string) => ({ userId, ownerRef: ref.startsWith('ref-') ? ref.slice(4) : ref })),
     hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items),
@@ -1653,5 +1653,43 @@ describe('authoritative full-scan pruning', () => {
       latestActivityKind: 'message_recalled',
       authoritativePreviewRevision: 1,
     })
+  })
+
+  it('caps eager avatar hydration to the top 50 conversations across pages and bounds concurrency to 4', async () => {
+    // Server returns /api/v1/chats/list in descending activity order across limit=50 pages.
+    const firstPageItems = Array.from({ length: 50 }, (_, index) => {
+      const id = 80 - index
+      return row(id, { activeAtMillis: id * 1000, avatarRef: `avatar-ref-${id}` })
+    })
+    const secondPageItems = Array.from({ length: 30 }, (_, index) => {
+      const id = 30 - index
+      return row(id, { activeAtMillis: id * 1000, avatarRef: `avatar-ref-${id}` })
+    })
+    let inFlight = 0
+    let maxInFlight = 0
+    const warmedRefs: string[] = []
+    const test = setup(async cursor => (cursor === undefined
+      ? page(firstPageItems, 'page-2')
+      : page(secondPageItems)))
+    test.warmAvatar.mockImplementation(async (avatarRef: string) => {
+      warmedRefs.push(avatarRef)
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise(resolve => setTimeout(resolve, 2))
+      inFlight -= 1
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+    await vi.waitFor(() => expect(warmedRefs).toHaveLength(50), { timeout: 3_000 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(warmedRefs).toHaveLength(50)
+    expect(maxInFlight).toBeLessThanOrEqual(4)
+    expect(maxInFlight).toBeGreaterThanOrEqual(1)
+    expect(warmedRefs).toContain('avatar-ref-80')
+    expect(warmedRefs).toContain('avatar-ref-31')
+    expect(warmedRefs).not.toContain('avatar-ref-30')
+    expect(warmedRefs).not.toContain('avatar-ref-1')
   })
 })

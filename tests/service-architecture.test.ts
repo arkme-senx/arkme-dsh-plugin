@@ -230,7 +230,7 @@ const expectedServiceFiles = [
   'mention-metadata-codec.ts',
   'record-reedit-submissions.ts',
 
-  'service.ts', 'auth-service.ts', 'profile-service.ts', 'bot-service.ts', 'bot-conversation-service.ts', 'source-service.ts',
+  'service.ts', 'http-transport.ts', 'auth-service.ts', 'profile-service.ts', 'bot-service.ts', 'bot-conversation-service.ts', 'source-service.ts',
   'conversation-directory-service.ts', 'conversation-list-preference-service.ts', 'conversation-directory-visibility-service.ts',
   'chat-sender-display-reader.ts', 'chat-service.ts', 'chat-realtime-service.ts', 'group-service.ts', 'group-ai-polish-service.ts', 'group-team-mention.ts', 'group-representation.ts',
   'member-event-service.ts', 'official-notification-service.ts', 'miniapp-notification-service.ts', 'docs-service.ts', 'creation-context-service.ts', 'offline-context-service.ts',
