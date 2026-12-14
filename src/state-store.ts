@@ -813,6 +813,25 @@ export class ArkmeStateStore {
     })
   }
 
+  async updatePendingSendAt(
+    userId: number,
+    recordUid: string,
+    expectedSendAtMillis: number,
+    nextSendAtMillis: number,
+  ): Promise<boolean> {
+    let updated = false
+    await this.update(state => {
+      const key = String(userId)
+      const current = state.pendingByUser[key] ?? []
+      const index = current.findIndex(item => item.recordUid === recordUid && item.sendAtMillis === expectedSendAtMillis)
+      if (index === -1) return
+      current[index] = { ...current[index]!, sendAtMillis: nextSendAtMillis }
+      state.pendingByUser[key] = current
+      updated = true
+    })
+    return updated
+  }
+
   async getLongArticleDraft(userId: number, sourceRef: string, itemUid?: string, draftScope?:string): Promise<ArkmeLongArticleDraft | undefined> {
     return await this.read(state => {
       const draft = state.longArticleDraftsByUser[String(userId)]?.[longArticleDraftKey(sourceRef, itemUid, draftScope)]

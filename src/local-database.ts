@@ -941,6 +941,24 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.secureDatabaseFiles()
   }
 
+  async updatePendingSendAt(
+    userId: number,
+    recordUid: string,
+    expectedSendAtMillis: number,
+    nextSendAtMillis: number,
+  ): Promise<boolean> {
+    await this.ensureMigrated(userId)
+    const result = this.database.prepare(`
+      UPDATE record_cache
+      SET send_at_millis = ?, updated_at_millis = ?
+      WHERE user_id = ? AND record_uid = ? AND sync_state IN ('pending', 'failed') AND send_at_millis = ?
+    `).run(nextSendAtMillis, Date.now(), userId, recordUid, expectedSendAtMillis)
+    const updated = Number(result.changes) > 0
+    if (updated) this.bumpRevision(userId)
+    this.secureDatabaseFiles()
+    return updated
+  }
+
   async discardPending(userId: number, pending: ArkmePendingWrite): Promise<void> {
     await this.ensureMigrated(userId)
     const result = this.database.prepare(`

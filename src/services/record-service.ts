@@ -1657,7 +1657,12 @@ export class RecordService {
       if(previous.textContent!==normalizedText || JSON.stringify(previous.excerpt)!==JSON.stringify(excerpt) || changedExcerptTime) {
         throw new ArkmePluginError('record-intent-conflict','发送内容已冻结，请核对原请求',false,409)
       }
-      return this.sendPending(session,previous)
+      const prepared = options.sendAtMillis === undefined
+        ? await this.refreshStalePendingSendAt(session.userId, previous)
+        : { pending: previous, refreshed: false }
+      return this.sendPending(session, prepared.pending, {
+        allowDetailReconcile: prepared.refreshed || prepared.pending.sendAtMillis !== prepared.pending.createdAtMillis,
+      })
     }
     const now = options.sendAtMillis ?? Date.now()
     const recordDurationMillis = Math.max(0, Math.trunc(options.recordDurationMillis ?? 0))
@@ -1897,6 +1902,26 @@ export class RecordService {
 
   private static readonly STALE_RETRY_SEND_AT_MS = 5 * 60 * 1000
 
+  private async refreshStalePendingSendAt(
+    userId: number,
+    pending: ArkmePendingWrite,
+  ): Promise<{ pending: ArkmePendingWrite; refreshed: boolean }> {
+    const now = Date.now()
+    if (pending.excerpt?.kind === 'forward' || now - pending.sendAtMillis <= RecordService.STALE_RETRY_SEND_AT_MS) {
+      return { pending, refreshed: false }
+    }
+    if (this.runtime.stateStore.updatePendingSendAt) {
+      const updated = await this.runtime.stateStore.updatePendingSendAt(userId, pending.recordUid, pending.sendAtMillis, now)
+      if (updated) return { pending: { ...pending, sendAtMillis: now }, refreshed: true }
+      const latest = (await this.runtime.stateStore.listPending(userId)).find(item => item.recordUid === pending.recordUid)
+      if (latest !== undefined) return { pending: latest, refreshed: latest.sendAtMillis !== pending.sendAtMillis }
+      return { pending, refreshed: false }
+    }
+    const target = { ...pending, sendAtMillis: now }
+    await this.runtime.stateStore.putPending(userId, target)
+    return { pending: target, refreshed: true }
+  }
+
   async retryPending(recordUid: string): Promise<ArkmeCreateTextResult> {
     const session = await this.runtime.requireSession()
     const pending = (await this.runtime.stateStore.listPending(session.userId))
@@ -1904,18 +1929,16 @@ export class RecordService {
     if (pending === undefined) {
       throw new ArkmePluginError('outbox-entry-not-found', '待重试内容不存在', false, 404)
     }
-    const now = Date.now()
-    let target = pending
-    if (pending.excerpt?.kind !== 'forward' && now - pending.sendAtMillis > RecordService.STALE_RETRY_SEND_AT_MS) {
-      target = { ...pending, sendAtMillis: now }
-      await this.runtime.stateStore.putPending(session.userId, target)
-    }
-    return await this.sendPending(session, target)
+    const prepared = await this.refreshStalePendingSendAt(session.userId, pending)
+    return await this.sendPending(session, prepared.pending, {
+      allowDetailReconcile: prepared.refreshed || prepared.pending.sendAtMillis !== prepared.pending.createdAtMillis,
+    })
   }
 
   private async sendPending(
     session: ArkmeSessionCredentials,
     pending: ArkmePendingWrite,
+    options?: { allowDetailReconcile?: boolean },
   ): Promise<ArkmeCreateTextResult> {
     try {
       const captureContext = pending.captureContext === undefined
@@ -1947,13 +1970,19 @@ export class RecordService {
       ) } catch(error) {
         // Legacy notes lack a Record create anchor. Forwarded excerpts must
         // use the owner's immutable command receipt, including its send time.
-        if (!pending.excerpt || pending.excerpt.kind === 'forward' || !isRecordCreateRejection(error)) throw error
+        const canReconcile = pending.excerpt?.kind !== 'forward'
+          && (Boolean(pending.excerpt) || options?.allowDetailReconcile === true)
+        if (!canReconcile || !isRecordCreateRejection(error)) throw error
         const existing=await this.runtime.authenticatedPost<Record<string,unknown>>('/api/v1/records/detail',{record_uid:pending.recordUid},session,undefined,{bypassCache:true,cacheMs:0,lane:'interactive-read'})
         const core=objectValue(existing.record_core),excerpt=readRecordExcerpt(objectValue(core.content_payload).excerpt,stringValue(core.text_content))
         if(core.record_uid!==pending.recordUid||Number(core.owner_user_id)!==session.userId||Number(core.status)!==1||Number(core.content_access_state??existing.content_access_state)!==1||arkmePrivacyLockedRecord(existing)||core.text_content!==pending.textContent||JSON.stringify(excerpt)!==JSON.stringify(pending.excerpt))throw error
         const at=Number(core.send_at)
         if(!Number.isSafeInteger(at)||at<=0)throw error
-        await this.runtime.stateStore.putPending(session.userId,{...pending,sendAtMillis:at})
+        if (this.runtime.stateStore.updatePendingSendAt) {
+          await this.runtime.stateStore.updatePendingSendAt(session.userId, pending.recordUid, pending.sendAtMillis, at)
+        } else {
+          await this.runtime.stateStore.putPending(session.userId,{...pending,sendAtMillis:at})
+        }
         data={record_uid:pending.recordUid,status:core.status}
       }
       const result = {

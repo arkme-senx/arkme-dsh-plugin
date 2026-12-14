@@ -903,44 +903,168 @@ describe('RecordService', () => {
     expect(pending).toEqual([])
   })
 
-  it('refreshes stale send_at (>5m) on offline retry while preserving createdAtMillis and short-retry send_at', async () => {
-    const sessions: ArkmeSessionStore = {
-      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
-      async write() {}, async delete() {},
-    }
-    let pending: ArkmePendingWrite[] = [{
-      recordUid: 'stale-uid-1',
-      textContent: 'delayed offline note',
-      createdAtMillis: 1_700_000_000_000,
-      sendAtMillis: 1_700_000_000_000,
-      attempts: 1,
-    }]
-    const stateStore = {
-      async listPending() { return structuredClone(pending) },
-      async putPending(_userId: number, item: ArkmePendingWrite) {
-        pending = [...pending.filter(entry => entry.recordUid !== item.recordUid), structuredClone(item)]
-      },
-      async markAttempt() {},
-      async markSynced(_userId: number, recordUid: string) {
-        pending = pending.filter(entry => entry.recordUid !== recordUid)
-      },
-    } as StateStore
-    const sentBodies: Record<string, unknown>[] = []
-    const fetchImpl = vi.fn(async (_input, init) => {
-      sentBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
-      return new Response(JSON.stringify({ code: 0, data: { record_uid: 'stale-uid-1', status: 1 } }), { status: 200 })
-    }) as typeof fetch
-    const runtime = new ServiceRuntime(config, sessions, stateStore, fetchImpl)
-    const profile = new ProfileService(runtime)
-    const media = new MediaService(runtime, profile, {
-      async openWorldImageRef() { throw new Error('unexpected') },
-    }, { recordUid() { return '' } })
-    const service = new RecordService(runtime, media, { async openSourceRef() { throw new Error('unexpected') } })
+  it('refreshes stale send_at (>5m) on offline retry while preserving createdAtMillis, exact-5m boundary, and forward excerpts', async () => {
+    vi.useFakeTimers()
+    try {
+      const baseTime = 1_700_000_000_000
+      const retryTime = baseTime + 5 * 60 * 1000 + 1
+      vi.setSystemTime(retryTime)
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      let pending: ArkmePendingWrite[] = [
+        {
+          recordUid: 'stale-uid-1',
+          textContent: 'delayed offline note',
+          createdAtMillis: baseTime,
+          sendAtMillis: baseTime,
+          attempts: 1,
+        },
+        {
+          recordUid: 'exact-5m-uid',
+          textContent: 'exact 5m note',
+          createdAtMillis: retryTime - 5 * 60 * 1000,
+          sendAtMillis: retryTime - 5 * 60 * 1000,
+          attempts: 1,
+        },
+        {
+          recordUid: 'forward-uid',
+          textContent: 'quoted body\nmy comment',
+          excerpt: {
+            kind: 'forward',
+            text: 'quoted body',
+            note_start: 12,
+            source: { kind: 'web', label: 'example.com', url: 'https://example.com' },
+          },
+          createdAtMillis: baseTime,
+          sendAtMillis: baseTime,
+          attempts: 1,
+        },
+      ]
+      const updatedCalls: Array<{ uid: string; expected: number; next: number }> = []
+      const stateStore = {
+        async listPending() { return structuredClone(pending) },
+        async putPending(_userId: number, item: ArkmePendingWrite) {
+          pending = [...pending.filter(entry => entry.recordUid !== item.recordUid), structuredClone(item)]
+        },
+        async updatePendingSendAt(_userId: number, recordUid: string, expected: number, next: number) {
+          updatedCalls.push({ uid: recordUid, expected, next })
+          const idx = pending.findIndex(entry => entry.recordUid === recordUid && entry.sendAtMillis === expected)
+          if (idx === -1) return false
+          pending[idx] = { ...pending[idx]!, sendAtMillis: next }
+          return true
+        },
+        async markAttempt() {},
+        async markSynced(_userId: number, recordUid: string) {
+          pending = pending.filter(entry => entry.recordUid !== recordUid)
+        },
+      } as StateStore
+      const sentBodies: Record<string, unknown>[] = []
+      const fetchImpl = vi.fn(async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        sentBodies.push(body)
+        return new Response(JSON.stringify({ code: 0, data: { record_uid: body.record_uid, status: 1 } }), { status: 200 })
+      }) as typeof fetch
+      const runtime = new ServiceRuntime(config, sessions, stateStore, fetchImpl)
+      const profile = new ProfileService(runtime)
+      const media = new MediaService(runtime, profile, {
+        async openWorldImageRef() { throw new Error('unexpected') },
+      }, { recordUid() { return '' } })
+      const service = new RecordService(runtime, media, { async openSourceRef() { throw new Error('unexpected') } })
 
-    const beforeRetry = Date.now()
-    await expect(service.retryPending('stale-uid-1')).resolves.toEqual({ recordUid: 'stale-uid-1', status: 1 })
-    expect(sentBodies).toHaveLength(1)
-    expect(Number(sentBodies[0].send_at)).toBeGreaterThanOrEqual(beforeRetry)
+      await expect(service.retryPending('stale-uid-1')).resolves.toEqual({ recordUid: 'stale-uid-1', status: 1 })
+      await expect(service.retryPending('exact-5m-uid')).resolves.toEqual({ recordUid: 'exact-5m-uid', status: 1 })
+      await expect(service.retryPending('forward-uid')).resolves.toEqual({ recordUid: 'forward-uid', status: 1 })
+
+      expect(updatedCalls).toEqual([{ uid: 'stale-uid-1', expected: baseTime, next: retryTime }])
+      expect(sentBodies.map(b => [b.record_uid, b.send_at])).toEqual([
+        ['stale-uid-1', retryTime],
+        ['exact-5m-uid', retryTime - 5 * 60 * 1000],
+        ['forward-uid', baseTime],
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refreshes stale send_at via createText existing-pending path and reconciles lost-response conflicts via detail', async () => {
+    vi.useFakeTimers()
+    try {
+      const baseTime = 1_700_000_000_000
+      const retryTime = baseTime + 10 * 60 * 1000
+      vi.setSystemTime(retryTime)
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      const recordUid = 'ccfe56ca-4d7a-4c95-b383-fce1c65a635b'
+      let pending: ArkmePendingWrite[] = [{
+        recordUid,
+        textContent: 'lost response note',
+        createdAtMillis: baseTime,
+        sendAtMillis: baseTime,
+        attempts: 1,
+      }]
+      const sendAtHistory: number[] = []
+      const stateStore = {
+        async listPending() { return structuredClone(pending) },
+        async putPending(_userId: number, item: ArkmePendingWrite) {
+          pending = [...pending.filter(entry => entry.recordUid !== item.recordUid), structuredClone(item)]
+        },
+        async updatePendingSendAt(_userId: number, uid: string, expected: number, next: number) {
+          const idx = pending.findIndex(entry => entry.recordUid === uid && entry.sendAtMillis === expected)
+          if (idx === -1) return false
+          pending[idx] = { ...pending[idx]!, sendAtMillis: next }
+          sendAtHistory.push(next)
+          return true
+        },
+        async markAttempt() {},
+        async markSynced(_userId: number, uid: string) {
+          pending = pending.filter(entry => entry.recordUid !== uid)
+        },
+      } as StateStore
+      const requestedUrls: string[] = []
+      const fetchImpl = vi.fn(async (input) => {
+        const url = String(input)
+        requestedUrls.push(url)
+        if (url.endsWith('/api/v1/records/create')) {
+          return new Response(JSON.stringify({ code: 40001, msg: 'record core version conflict' }), { status: 200 })
+        }
+        if (url.endsWith('/api/v1/records/detail')) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              record_core: {
+                record_uid: recordUid,
+                owner_user_id: 42,
+                status: 1,
+                content_access_state: 1,
+                text_content: 'lost response note',
+                send_at: baseTime,
+              },
+            },
+          }), { status: 200 })
+        }
+        throw new Error(`unexpected url ${url}`)
+      }) as typeof fetch
+      const runtime = new ServiceRuntime(config, sessions, stateStore, fetchImpl)
+      const profile = new ProfileService(runtime)
+      const media = new MediaService(runtime, profile, {
+        async openWorldImageRef() { throw new Error('unexpected') },
+      }, { recordUid() { return '' } })
+      const service = new RecordService(runtime, media, { async openSourceRef() { throw new Error('unexpected') } })
+
+      await expect(service.createText(recordUid, 'lost response note')).resolves.toEqual({ recordUid, status: 1 })
+      expect(requestedUrls).toEqual([
+        'https://record.test/api/v1/records/create',
+        'https://record.test/api/v1/records/detail',
+      ])
+      expect(sendAtHistory).toEqual([retryTime, baseTime])
+      expect(pending).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('keeps an accepted record synced when post-commit tag projection sync fails', async () => {
