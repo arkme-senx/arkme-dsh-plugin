@@ -1986,7 +1986,7 @@ export class RecordService {
         } else {
           await this.runtime.stateStore.putPending(session.userId,{...pending,sendAtMillis:at})
         }
-        if (options?.allowDetailReconcile === true && at !== pending.sendAtMillis) {
+        if (options?.allowDetailReconcile === true) {
           // Replay /api/v1/records/create with the authoritative server send_at so
           // jotmo-record's idempotent completion pipeline finishes all read projections.
           data = await this.createPersonalRecord<Record<string, unknown>>(

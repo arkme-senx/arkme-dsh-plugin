@@ -1216,7 +1216,7 @@ it('refreshes stale sendAtMillis (>5m) when retrying a failed send_to_self plain
       } as never,
       source: { openSourceRef: async () => ({ kind: 'send_to_self' }), sourceScopeKey: async () => 'self' } as never,
       media: {} as never,
-      chat: { sendSourceRich } as never,
+      chat: { sendSourceRich, confirmSourceSend: vi.fn(async () => false) } as never,
     })!
     const command = {
       sourceRef: 'source',
@@ -1237,9 +1237,49 @@ it('refreshes stale sendAtMillis (>5m) when retrying a failed send_to_self plain
     const finalTask = (await owner.tasks()).find(t => t.taskRef === queued.taskRef)!
     expect(finalTask.state).toBe('sent')
     expect(finalTask.createdAtMillis).toBe(baseTime)
+    expect(finalTask.content.sendAtMillis).toBe(baseTime)
     // Idempotent re-call with original sendAtMillis does not throw file-send-conflict
     const replay = await owner.enqueue(command)
     expect(replay.taskRef).toBe(queued.taskRef)
+
+    // When server already saved the record (e.g. 50001 partial projection failure),
+    // >5m retry preserves original baseTime so idempotent create replay avoids 40001 conflict.
+    now = baseTime
+    const partialSentTimes: number[] = []
+    let partialAttempt = 0
+    const partialOwner = createArkmeFileTransfers({
+      directory: await mkdtemp(join(tmpdir(), 'arkme-file-transfer-50001-')),
+      maxUploadBytes: 1024 * 1024,
+      runtime: {
+        orderedChatSendsReady: () => true,
+        runOrderedChatSends: async (actions: Array<() => Promise<void>>) => { for (const action of actions) await action() },
+        requireSession: async () => ({ userId: 42 }),
+        stateStore: { recordReeditFileRefs: async () => [], arkoFileRefs: async () => [] },
+      } as never,
+      source: { openSourceRef: async () => ({ kind: 'send_to_self' }), sourceScopeKey: async () => 'self' } as never,
+      media: {} as never,
+      chat: {
+        sendSourceRich: vi.fn(async (_sourceRef: string, content: { sendAtMillis?: number }) => {
+          partialAttempt += 1
+          if (typeof content.sendAtMillis === 'number') partialSentTimes.push(content.sendAtMillis)
+          if (partialAttempt === 1) throw new ArkmePluginError('arkme-code-50001', 'projection busy', true, 502)
+          return { sourceRef: 'source', itemUid: 'record-50001', status: 1, localState: 'synced' as const }
+        }),
+        confirmSourceSend: vi.fn(async () => ({ sourceRef: 'source', itemUid: 'record-50001', status: 1, localState: 'synced' as const })),
+      } as never,
+    })!
+    const partialTask = await partialOwner.enqueue({
+      sourceRef: 'source',
+      recordUid: '22fe56ca-4d7a-4c95-b383-fce1c65a635b',
+      relationUid: '33fe56ca-4d7a-4c95-b383-fce1c65a635b',
+      fileRefs: [],
+      content: { textContent: '50001 partial note', sendAtMillis: baseTime },
+    })
+    await partialOwner.settled()
+    now = retryTime
+    await partialOwner.retry(partialTask.taskRef)
+    await partialOwner.settled()
+    expect(partialSentTimes).toEqual([baseTime, baseTime])
   } finally {
     clock.mockRestore()
   }

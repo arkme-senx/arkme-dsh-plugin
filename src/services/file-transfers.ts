@@ -844,14 +844,10 @@ export class FileTransfers {
       const prior = findPrior()
       const content = { ...normalizedInput.content, sendAtMillis: input.content.sendAtMillis ?? prior?.content.sendAtMillis ?? Date.now() }
       if (prior) {
-        const compareContent = (value: ArkmeFileSendInput['content']) =>
-          this.isRefreshableSelfPlainTextTask(prior) && prior.content.sendAtMillis !== undefined
-            ? { ...value, sendAtMillis: prior.content.sendAtMillis }
-            : value
         if ((prior.sourceRef !== input.sourceRef && (!sourceKey || prior.sourceKey !== sourceKey)) || prior.relationUid !== input.relationUid || JSON.stringify(prior.fileRefs) !== JSON.stringify(input.fileRefs)
           || (prior.contentDigest === undefined
-            ? JSON.stringify(prior.content) !== JSON.stringify(compareContent(prior.retryAttempts === undefined ? input.content : content))
-            : prior.contentDigest !== this.contentDigest(compareContent(content)))
+            ? JSON.stringify(prior.content) !== JSON.stringify(prior.retryAttempts === undefined ? input.content : content)
+            : prior.contentDigest !== this.contentDigest(content))
           || JSON.stringify(prior.attachmentOrder) !== JSON.stringify(input.attachmentOrder)
           || JSON.stringify(prior.backgroundSound) !== JSON.stringify(backgroundSound)
           || (prior.state !== 'sent' && JSON.stringify(prior.location) !== JSON.stringify(input.location))) throw fail('file-send-conflict', '发送标识已用于另一份内容')
@@ -1260,15 +1256,24 @@ export class FileTransfers {
         }
         await this.assertUser(userId, controller.signal)
         delete task.awaitingPipeline
+        task.state = 'sending'; await this.saveTask(userId, state, task)
+        let sendTask: StoredSendTask = task
         const sendNow = Date.now()
         if (
           this.isRefreshableSelfPlainTextTask(task)
           && typeof task.content.sendAtMillis === 'number'
           && sendNow - task.content.sendAtMillis > FileTransfers.STALE_RETRY_SEND_AT_MS
+          && this.ports.reconcile !== undefined
         ) {
-          task.content = { ...task.content, sendAtMillis: sendNow }
+          try {
+            const confirmedAbsent = await this.ports.reconcile(task, controller.signal) === null
+            if (confirmedAbsent) {
+              sendTask = { ...task, content: { ...task.content, sendAtMillis: sendNow } }
+            }
+          } catch {
+            // Keep original sendAtMillis when server acceptance cannot be ruled out.
+          }
         }
-        task.state = 'sending'; await this.saveTask(userId, state, task)
         const assets = task.files.map(file => file.asset!)
         const assetByRef = new Map(task.fileRefs.map((ref, index) => [ref, assets[index]!]))
         const backgroundSound = task.backgroundSound === undefined ? undefined : {
@@ -1276,7 +1281,7 @@ export class FileTransfers {
           amplitudes: [...task.backgroundSound.amplitudes],
         }
         try {
-          ownerOutcome = await this.ports.send(task, assets, backgroundSound, userId, controller.signal)
+          ownerOutcome = await this.ports.send(sendTask, assets, backgroundSound, userId, controller.signal)
 
         } catch {
           // A port contract violation must fail closed because the owner may have accepted the write.
