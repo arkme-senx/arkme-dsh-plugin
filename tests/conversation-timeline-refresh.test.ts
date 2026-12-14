@@ -246,3 +246,43 @@ describe('cache-first adjacent pages', () => {
     expect(remote).not.toHaveBeenCalled()
   })
 })
+
+describe('unified tokenless slice refresh avoids duplicate initial read', () => {
+  it('returns an incomplete initial unified response once instead of falling through to a second initial read', async () => {
+    const localSlice = {
+      protocolVersion: 3 as const,
+      events: [{ kind: 'message' as const, source: 'messages' as const, eventId: 'e1', item: record(1) }],
+      sources: [],
+      windowTokens: [],
+      complete: false,
+      hasMore: false,
+      olderHasMore: false,
+      newerHasMore: false,
+    }
+    const incompleteServerPage: ArkmeTimelinePage = {
+      ...page([record(2), record(1)]),
+      unified: {
+        protocolVersion: 3 as const,
+        events: [
+          { kind: 'message' as const, source: 'messages' as const, eventId: 'e1', item: record(1) },
+          { kind: 'message' as const, source: 'messages' as const, eventId: 'e2', item: record(2) },
+        ],
+        sources: [{ source: 'world_public', status: 'gap' }],
+        windowTokens: ['tok-1'],
+        complete: false,
+        hasMore: false,
+        olderHasMore: false,
+        newerHasMore: false,
+      },
+    }
+    const read = vi.fn().mockResolvedValue(incompleteServerPage)
+    const result = await readConversationTimelineWindow(
+      { items: [record(1)], mode: 'latest', unified: localSlice },
+      read,
+      new AbortController().signal,
+      () => true,
+    )
+    expect(result).toBe(incompleteServerPage)
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+})

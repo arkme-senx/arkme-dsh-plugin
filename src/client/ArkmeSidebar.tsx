@@ -4169,13 +4169,33 @@ export function ArkmeSurface({
       const cached = conversationCacheRef.current.getTimeline(sourceKey)
       let canonical = rebuilt || direction === 'refresh' || intent === 'newer-refresh' || restoredLocalTimeline ? page.unified : mergeUnifiedTimelineWindow(cached?.unified, page.unified,
         cursor?.unified?.mode ?? 'initial')
-      // A local body commit may lead the structure endpoint. Keep its explicitly
-      // partial latest tail until that endpoint actually reaches the same frontier.
-      const keepingLocalTail = cached?.mode === 'latest' && cached.unified?.windowTokens.length === 0
+      const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).removedItemKeys)
+      messageMerge.removeOccurrences(sourceKey, removedKeys)
+      liveTimelineTail.remove(removedKeys)
+      messageMerge.forget(sourceKey, (cached?.items ?? []).filter(item => removedKeys.has(item.timelineItemKey ?? '')).map(item => item.itemUid))
+      const cachedTailMessages = cached?.mode === 'latest' && (direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh')
+        ? (cached.unified?.events ?? []).flatMap(event => event.kind === 'message'
+          && !removedKeys.has(event.item.timelineItemKey ?? '')
+          ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : [])
+        : []
+      // A local body commit may lead the structure endpoint. When the server returned a
+      // complete anchored window (`windowTokens.length > 0`) that `liveTimelineTail` can
+      // bridge contiguously to the local frontier, adopt the server's `windowTokens` and
+      // cursors instead of staying stuck in a tokenless local slice (`mode=initial` loop).
+      let keepingLocalTail = false
+      const wantsLocalTailKeep = cached?.mode === 'latest' && cached.unified?.windowTokens.length === 0
         && !cached.unified.complete && !canonical.newerHasMore && (direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh')
         && unifiedTimelineMessageSequence(cached.unified) > unifiedTimelineMessageSequence(canonical)
-      if (keepingLocalTail) canonical = cached.unified!
-      const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).removedItemKeys)
+      if (wantsLocalTailKeep) {
+        const cachedEffectiveSequence = Math.max(0, ...cachedTailMessages.map(item => item.sequence ?? 0))
+        const bridged = canonical.windowTokens.length > 0 && canonical.complete && cachedTailMessages.length > 0
+          ? liveTimelineTail.receive(removeUnifiedTimelineItems(canonical, removedKeys), cachedTailMessages)
+          : undefined
+        if (!bridged || unifiedTimelineMessageSequence(bridged) < cachedEffectiveSequence) {
+          keepingLocalTail = true
+          canonical = cached.unified!
+        }
+      }
       const recall = recentRecall.current
       if (recall?.sourceKey === sourceKey && recall.generation === generation && recall.windowRevision === windowRevision) {
         const observed = page.unified.events.some(event => event.kind === 'notice'
@@ -4185,15 +4205,10 @@ export function ArkmeSurface({
         // A read between the deletion hint and the canonical notice can omit the row entirely.
         else canonical = projectChatRecall(canonical, recall.notice)
       }
-      messageMerge.removeOccurrences(sourceKey, removedKeys)
-      liveTimelineTail.remove(removedKeys)
-      messageMerge.forget(sourceKey, (cached?.items ?? []).filter(item => removedKeys.has(item.timelineItemKey ?? '')).map(item => item.itemUid))
-      if (cached?.mode === 'latest' && (direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh')) {
+      if (!wantsLocalTailKeep && cachedTailMessages.length > 0) {
         // A previously confirmed tail can also lead a later structure read.
         // Reuse the bounded contiguous overlay instead of letting rows regress.
-        liveTimelineTail.receive(canonical, (cached.unified?.events ?? []).flatMap(event => event.kind === 'message'
-          && !removedKeys.has(event.item.timelineItemKey ?? '')
-          ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : []))
+        liveTimelineTail.receive(canonical, cachedTailMessages)
       }
       const unified = liveTimelineTail.reconcile(removeUnifiedTimelineItems(canonical, removedKeys), direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh' || rebuilt ? liveReadRevision : -1)
       if (unified.events.length > MAX_ACTIVE_TIMELINE_EVENTS || unified.windowTokens.length > MAX_ACTIVE_TIMELINE_TOKENS) {
@@ -4207,7 +4222,7 @@ export function ArkmeSurface({
       )
       const unifiedMessageSequence = unifiedTimelineMessageSequence(unified)
       const cachedHistory = (direction === 'older' || direction === 'newer') && page.cache?.origin === 'local' && cached !== undefined
-      const effectiveCache = keepingLocalTail || cachedHistory ? cached.cache
+      const effectiveCache = keepingLocalTail || cachedHistory ? cached?.cache
         : !liveTimelineTail.hasPending ? page.cache : { origin: 'network' as const, persistence: 'deferred' as const, stale: true }
       const authoritativeLatestTail = !unified.newerHasMore && unified.complete && unified.windowTokens.length > 0
         && effectiveCache?.stale !== true
@@ -4429,6 +4444,8 @@ export function ArkmeSurface({
     const generation = timelineGenerationRef.current
     const request = new AbortController()
     firstUnreadRequest.current = request
+    const locateBudget = AbortSignal.timeout(5_000)
+    const locateSignal = AbortSignal.any([request.signal, locateBudget])
     try {
       const cached = conversationCacheRef.current.getTimeline(conversationKey)
       // buildConversationUnreadCoverage checks contiguous sequences from `after + 1`, so an already-cached
@@ -4450,7 +4467,7 @@ export function ArkmeSurface({
           if (caught instanceof ArkmeClientError && caught.body.code === 'chat-unread-locate-unsupported') return await legacy()
           throw caught
         }
-      }, request.signal)
+      }, locateSignal)
       if (request.signal.aborted || generation !== timelineGenerationRef.current || !activeConversationRef.current
         || cacheAccountKeyRef.current !== authenticatedAccountKey || arkmeUi.getSnapshot().conversationTarget
         || arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).syncReset?.access === 'restricted') return false
@@ -4460,6 +4477,7 @@ export function ArkmeSurface({
         undefined, false, false, undefined, undefined, true)
       return true
     } catch (caught) {
+      if (locateBudget.aborted && !request.signal.aborted) return false
       if (!isArkmeRequestAbort(caught, request.signal)) throw caught
       return false
     } finally {
@@ -5022,7 +5040,15 @@ export function ArkmeSurface({
         const isCurrent = () => generation === timelineGenerationRef.current && activeConversationRef.current
           && arkmeUi.getSnapshot().conversationUnreadSelection === unreadSelection
         const openUnread = async () => {
-          if (await locateFirstUnread() || !isCurrent()) return
+          let located = false
+          try {
+            located = await locateFirstUnread()
+          } catch (caught) {
+            // Fall back to latest timeline on transient/content-pending unread-locate errors
+            // instead of stranding the user on an empty error screen.
+            if (!isCurrent() || invalidatesTimelineAccess(caught)) throw caught
+          }
+          if (located || !isCurrent()) return
           await loadTimeline(undefined, false, 40, 'return-to-latest')
         }
         void openUnread().catch(caught => {

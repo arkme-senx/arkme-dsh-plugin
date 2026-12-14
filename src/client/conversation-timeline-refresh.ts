@@ -124,7 +124,7 @@ export async function readConversationTimelineWindow(
     signal.throwIfAborted()
     const latest = await readPage()
     signal.throwIfAborted()
-    if (latest.unified?.complete && followsLatest()) return latest
+    if (latest.unified && followsLatest() && (latest.unified.complete || snapshot.unified.windowTokens.length === 0)) return latest
     // A partial source must not erase known events; retain the ordinary atomic
     // reconciliation, also when the user changed their reading intent.
   }
