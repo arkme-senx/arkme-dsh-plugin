@@ -34,7 +34,7 @@ import type {
   ArkmeTopicHierarchyMoveResult,
   ArkmeTopicRenameResult,
 } from '../types.js'
-import { ProfileService, type ArkmePublicProfile } from './profile-service.js'
+import { ProfileService, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, type ArkmePublicProfile } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
 import {
   CHAT_SESSION_CONVERSATION_LIST_ENTITY,
@@ -2270,7 +2270,7 @@ export class SourceService {
     }
     let profiles: ReadonlyMap<number, ArkmePublicProfile>
     try {
-      profiles = await this.profile.publicProfileSummariesByUserIds([...targetUserIds], session, signal)
+      profiles = await this.profile.publicProfileSummariesByUserIds([...targetUserIds], session, signal, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, 'background-read')
     } catch (error) {
       // A failed profile read is not an authoritative avatar deletion. Callers
       // may have seeded the rows with their last successful presentation.

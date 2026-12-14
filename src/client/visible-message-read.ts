@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, type RefObject } from 'react'
+// PARITY_SPEC: docs/feature-parity/desktop-proxy-im-latency.md (跨端对齐必读：高延迟/全局代理下的传输连接复用、SSE续传与未读即时消除约定)
+import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
 import { useConversationScrollFrame } from './conversation-scroll-frame.js'
 import { arkmeVisibleReadIntentAllowed, subscribeArkmeReadIntentAvailability } from './read-intent-visibility.js'
 
@@ -30,13 +31,48 @@ export function useVisibleMessageRead(
   onRead: (sequence: number) => void,
   loadedTailSequence = 0,
 ): () => void {
-  const measure = useConversationScrollFrame(scope ?? '', () => {
+  const onReadRef = useRef(onRead)
+  onReadRef.current = onRead
+  const pendingObservedRef = useRef<{ scope: string; sequence: number; onRead: (sequence: number) => void } | undefined>()
+
+  const sampleCurrentViewport = useCallback((): void => {
     const node = viewport.current
     if (!scope || !node || !arkmeVisibleReadIntentAllowed(node.ownerDocument)) return
     const sequence = visibleMessageReadSequence(node, loadedTailSequence)
-    if (sequence > 0) onRead(sequence)
+    if (sequence <= 0) return
+    const current = pendingObservedRef.current
+    pendingObservedRef.current = {
+      scope,
+      sequence: current?.scope === scope ? Math.max(current.sequence, sequence) : sequence,
+      onRead: onReadRef.current,
+    }
+  }, [scope, viewport, loadedTailSequence])
+
+  const flushPendingObserved = useCallback((): void => {
+    const pending = pendingObservedRef.current
+    if (!scope || pending?.scope !== scope) return
+    pendingObservedRef.current = undefined
+    if (pending.sequence > 0) pending.onRead(pending.sequence)
+  }, [scope])
+
+  const scheduleMeasure = useConversationScrollFrame(scope ?? '', () => {
+    sampleCurrentViewport()
+    flushPendingObserved()
   })
+
+  const measure = useCallback(() => {
+    sampleCurrentViewport()
+    scheduleMeasure()
+  }, [sampleCurrentViewport, scheduleMeasure])
+
   useLayoutEffect(() => { if (scope && viewport.current) measure() }, [scope, rows, measure, viewport, loadedTailSequence])
+  // Flush any synchronously sampled visibility for the outgoing conversation before switching away,
+  // avoiding lost read intent when useConversationScrollFrame cancels a pending rAF without touching replacement DOM.
+  useLayoutEffect(() => {
+    if (!scope) return
+    return () => { flushPendingObserved() }
+  }, [scope, flushPendingObserved])
+
   const node = viewport.current
   const list = content.current
   useEffect(() => {

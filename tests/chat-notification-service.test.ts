@@ -640,4 +640,82 @@ describe('Arkme Chat message notification projection', () => {
     unsubscribe()
     stop()
   }, 10_000)
+
+  it('skips full directory/unread reconcile when SSE reconnect resumes with X-Jotmo-SSE-Resumed: 1, and falls back to full reconcile on X-Jotmo-SSE-Resumed: 0', async () => {
+    const sessions = new MemorySessionStore()
+    sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+    const sseControllers: Array<ReadableStreamDefaultController<Uint8Array>> = []
+    let sseAttempt = 0
+    let listRequests = 0
+    let unreadRequests = 0
+    const seenLastEventIds: Array<string | null> = []
+
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      if (url === 'https://im.test/api/v1/sse/chat/noty') {
+        sseAttempt += 1
+        seenLastEventIds.push(new Headers(init?.headers).get('last-event-id'))
+        const headers: Record<string, string> = {
+          'Content-Type': 'text/event-stream',
+          'X-Jotmo-SSE-Resume-Version': '1',
+          'X-Jotmo-SSE-Cursor': `inst:${sseAttempt * 10}`,
+          'X-Jotmo-SSE-Resumed': sseAttempt === 2 ? '1' : '0',
+        }
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            sseControllers.push(controller)
+            init?.signal?.addEventListener('abort', () => {
+              try { controller.error(new DOMException('aborted', 'AbortError')) } catch { /* already closed */ }
+            }, { once: true })
+          },
+        }), { status: 200, headers })
+      }
+      if (url.endsWith('/api/v1/chats/unread-snapshot')) {
+        unreadRequests += 1
+        return unreadSummary(0)
+      }
+      if (url.endsWith('/api/v1/chats/list')) {
+        listRequests += 1
+        return json({ items: [privateBundle(8, 0)], has_more: false })
+      }
+      throw new Error(`unexpected URL ${url}`)
+    })
+
+    const service = new ArkmeService(config, sessions, new MinimalStateStore(), fetchImpl)
+    const reconcileEvents: Array<{ resumed?: boolean; refresh?: string }> = []
+    const unsubscribe = service.subscribeChatRealtime(event => {
+      if (event.type === 'reconcile') {
+        reconcileEvents.push({ resumed: event.resumed, refresh: event.refresh })
+      }
+    })
+    const stop = service.startChatRealtime()
+    try {
+      await vi.waitFor(() => {
+        expect(sseControllers).toHaveLength(1)
+        expect(listRequests).toBe(1)
+      })
+
+      // 1st reconnect: server confirms lossless resume -> must NOT re-scan chats/list or unread-snapshot.
+      sseControllers[0]?.close()
+      await vi.waitFor(() => expect(sseControllers).toHaveLength(2), { timeout: 3_000 })
+      await vi.waitFor(() => {
+        expect(reconcileEvents.some(event => event.resumed === true)).toBe(true)
+      }, { timeout: 3_000 })
+      expect(seenLastEventIds[1]).toBe('inst:10')
+      expect(listRequests).toBe(1)
+      expect(unreadRequests).toBe(0)
+      expect(reconcileEvents.at(-1)).toEqual({ resumed: true, refresh: 'none' })
+
+      // 2nd reconnect: server returns X-Jotmo-SSE-Resumed: 0 (cursor expired) -> must run full reconcile.
+      sseControllers[1]?.close()
+      await vi.waitFor(() => {
+        expect(sseControllers).toHaveLength(3)
+        expect(listRequests).toBeGreaterThanOrEqual(2)
+      }, { timeout: 3_000 })
+      expect(reconcileEvents.at(-1)?.resumed).not.toBe(true)
+    } finally {
+      unsubscribe()
+      stop()
+    }
+  }, 10_000)
 })

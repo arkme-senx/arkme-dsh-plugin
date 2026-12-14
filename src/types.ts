@@ -4737,6 +4737,8 @@ export type ArkmeChatClientEvent = {
   type: 'reconcile'
   revision: number
   connected: boolean
+  /** True when the server resumed from Last-Event-ID without missing events; skips full reconcile storms. */
+  resumed?: boolean
   refresh?: 'none' | 'if-stale' | 'force'
   connectionGeneration: number
   /** Latest server-owned full attention summary for Browser SSE reconnects. */

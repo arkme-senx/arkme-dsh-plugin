@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-proxy-im-latency.md (跨端对齐必读：高延迟/全局代理下的传输连接复用、SSE续传与未读即时消除约定)
 import { setTimeout as delay } from 'node:timers/promises'
 import { retainNewerArkmeChatActivity, stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { projectArkmeConversationAttention } from '../conversation-attention.js'
@@ -22,7 +23,9 @@ const ABSENT_DETAIL_CONCURRENCY = 4
 const MAX_REFRESH_RETRIES = 5
 const MAX_PAGE_RATE_LIMIT_RETRIES = 2
 const MAX_PAGE_RATE_LIMIT_DELAY_MS = 30_000
-const PAGE_SIZE = 20
+const PAGE_SIZE = 50
+const EAGER_AVATAR_HYDRATION_LIMIT = 50
+const AVATAR_WARM_CONCURRENCY = 4
 const MAX_ROWS = 20_000
 const keyOf = (source: ArkmeSourceItem) => source.sourceKey ?? source.sourceRef
 const isDirectChat = (item: ArkmeSourceItem): boolean =>
@@ -735,6 +738,7 @@ export class ConversationDirectoryService {
       let first = true
       let visibilityFailed = false
       let absentVerificationFailed = false
+      let eagerAvatarsQueued = 0
       do {
         stage = 'source-page'
         signal.throwIfAborted()
@@ -805,7 +809,13 @@ export class ConversationDirectoryService {
         this.phase = 'syncing'
         this.apply(pageItems, visibility.items, atRevision, false, itemRevisions)
         if (first) { first = false; ready() }
-        for (const item of pageItems) if (this.sources.has(keyOf(item))) this.avatars.set(keyOf(item), item)
+        for (const item of pageItems) {
+          if (eagerAvatarsQueued >= EAGER_AVATAR_HYDRATION_LIMIT) break
+          if (this.sources.has(keyOf(item))) {
+            this.avatars.set(keyOf(item), item)
+            eagerAvatarsQueued += 1
+          }
+        }
         this.startAvatars(generation)
         if (!page.hasMore) break
         cursor = page.nextCursor!; visited.add(cursor)
@@ -833,10 +843,7 @@ export class ConversationDirectoryService {
       const previousAvatarWork = this.avatarWork
       const avatarWork = (async () => {
         await previousAvatarWork
-        for (const ref of refs) {
-          signal.throwIfAborted()
-          await this.warmAvatar(ref, signal).catch(() => undefined)
-        }
+        await this.warmAvatarsBounded(refs, signal)
       })().catch(() => undefined).finally(() => {
         if (this.avatarWork !== avatarWork) return
         this.avatarWork = undefined
@@ -1000,10 +1007,7 @@ export class ConversationDirectoryService {
           return updated
         }), [], this.revision, true)
         const refs = new Set(hydrated.flatMap(item => [item.avatarRef, ...(item.avatarRefs ?? [])]).filter((ref): ref is string => ref !== undefined && ref.trim() !== ''))
-        for (const ref of refs) {
-          signal.throwIfAborted()
-          await this.warmAvatar(ref, signal).catch(() => undefined)
-        }
+        await this.warmAvatarsBounded(refs, signal)
         if (refs.size > 0 && generation === this.generation) {
           this.revision++
           const page = this.snapshot([], [])
@@ -1013,6 +1017,20 @@ export class ConversationDirectoryService {
     })().catch(() => { /* Decorations keep their last good snapshot and retry on the next directory sync. */ })
       .finally(() => { if (this.avatarWork === pending) this.avatarWork = undefined })
     this.avatarWork = pending
+  }
+
+  private async warmAvatarsBounded(refs: ReadonlySet<string>, signal: AbortSignal): Promise<void> {
+    if (refs.size === 0) return
+    const list = [...refs]
+    let nextIndex = 0
+    const workerCount = Math.min(AVATAR_WARM_CONCURRENCY, list.length)
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextIndex < list.length) {
+        signal.throwIfAborted()
+        const ref = list[nextIndex++]!
+        await this.warmAvatar(ref, signal).catch(() => undefined)
+      }
+    }))
   }
 
   async rememberBots(items: ArkmeBotSummary[], expectedUserId: number): Promise<void> {

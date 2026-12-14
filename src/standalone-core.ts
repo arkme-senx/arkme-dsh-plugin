@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
+import { createArkmePooledFetch, tryConfigureIpv4FirstDns } from './services/http-transport.js'
 import { setHarnessNodeModulesPath } from './services/sharp-loader.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
@@ -662,8 +663,13 @@ function createArkmeCoreRuntime(params: {
     cookieSecret,
     secureCookies,
     screenshotEditor,
-    fetchImpl,
+    fetchImpl: providedFetchImpl,
   } = params
+
+  tryConfigureIpv4FirstDns()
+  const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
+  const ownedPooledFetch = providedFetchImpl === undefined && !fetchMocked ? createArkmePooledFetch() : undefined
+  const fetchImpl = providedFetchImpl ?? ownedPooledFetch
 
   const stateStore = new ArkmeStateStore(stateDirectory)
   const localDatabase = new ArkmeLocalDatabase(stateDirectory, stateStore)
@@ -1147,6 +1153,7 @@ function createArkmeCoreRuntime(params: {
     if (localRecorder) await localRecorder.dispose().catch(() => undefined)
     await service.activityLedger.persistPending()
     service.dispose()
+    ownedPooledFetch?.dispose()
     localDatabase.close()
     if (startupScavengeTask) await startupScavengeTask
     await stateStore.close().catch(() => undefined)
