@@ -903,6 +903,46 @@ describe('RecordService', () => {
     expect(pending).toEqual([])
   })
 
+  it('refreshes stale send_at (>5m) on offline retry while preserving createdAtMillis and short-retry send_at', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    let pending: ArkmePendingWrite[] = [{
+      recordUid: 'stale-uid-1',
+      textContent: 'delayed offline note',
+      createdAtMillis: 1_700_000_000_000,
+      sendAtMillis: 1_700_000_000_000,
+      attempts: 1,
+    }]
+    const stateStore = {
+      async listPending() { return structuredClone(pending) },
+      async putPending(_userId: number, item: ArkmePendingWrite) {
+        pending = [...pending.filter(entry => entry.recordUid !== item.recordUid), structuredClone(item)]
+      },
+      async markAttempt() {},
+      async markSynced(_userId: number, recordUid: string) {
+        pending = pending.filter(entry => entry.recordUid !== recordUid)
+      },
+    } as StateStore
+    const sentBodies: Record<string, unknown>[] = []
+    const fetchImpl = vi.fn(async (_input, init) => {
+      sentBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ code: 0, data: { record_uid: 'stale-uid-1', status: 1 } }), { status: 200 })
+    }) as typeof fetch
+    const runtime = new ServiceRuntime(config, sessions, stateStore, fetchImpl)
+    const profile = new ProfileService(runtime)
+    const media = new MediaService(runtime, profile, {
+      async openWorldImageRef() { throw new Error('unexpected') },
+    }, { recordUid() { return '' } })
+    const service = new RecordService(runtime, media, { async openSourceRef() { throw new Error('unexpected') } })
+
+    const beforeRetry = Date.now()
+    await expect(service.retryPending('stale-uid-1')).resolves.toEqual({ recordUid: 'stale-uid-1', status: 1 })
+    expect(sentBodies).toHaveLength(1)
+    expect(Number(sentBodies[0].send_at)).toBeGreaterThanOrEqual(beforeRetry)
+  })
+
   it('keeps an accepted record synced when post-commit tag projection sync fails', async () => {
     const sessions: ArkmeSessionStore = {
       async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },

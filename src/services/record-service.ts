@@ -1895,6 +1895,8 @@ export class RecordService {
     return await this.runtime.stateStore.listPending(session.userId)
   }
 
+  private static readonly STALE_RETRY_SEND_AT_MS = 5 * 60 * 1000
+
   async retryPending(recordUid: string): Promise<ArkmeCreateTextResult> {
     const session = await this.runtime.requireSession()
     const pending = (await this.runtime.stateStore.listPending(session.userId))
@@ -1902,7 +1904,13 @@ export class RecordService {
     if (pending === undefined) {
       throw new ArkmePluginError('outbox-entry-not-found', '待重试内容不存在', false, 404)
     }
-    return await this.sendPending(session, pending)
+    const now = Date.now()
+    let target = pending
+    if (pending.excerpt?.kind !== 'forward' && now - pending.sendAtMillis > RecordService.STALE_RETRY_SEND_AT_MS) {
+      target = { ...pending, sendAtMillis: now }
+      await this.runtime.stateStore.putPending(session.userId, target)
+    }
+    return await this.sendPending(session, target)
   }
 
   private async sendPending(
