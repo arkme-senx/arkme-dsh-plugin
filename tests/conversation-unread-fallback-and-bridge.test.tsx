@@ -2174,4 +2174,101 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     expect(arkmeUi.getSnapshot().conversationTarget).toBeUndefined()
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
   })
+
+  it('promotes same-generation realtime invalidation refresh during stale backoff into return-to-latest without issuing historical around (R11-001)', async () => {
+    vi.useFakeTimers()
+    const preemptSource: ArkmeSourceItem = {
+      sourceRef: 'source-stale-preempt-refresh',
+      sourceKey: 'chat:stale-preempt-refresh',
+      kind: 'group_chat',
+      displayName: '实时失效合并接管群',
+      activeAtMillis: 190_000,
+      unreadCount: 80,
+      readSequence: 10,
+      latestSequence: 90,
+    }
+    const oldHistoryMsg5 = makeMessage(5)
+    const latestMsg90 = makeMessage(90)
+    let aroundCalls = 0
+    let latestCalls = 0
+    let resolveViewportRead: ((value: unknown) => void) | undefined
+
+    arkmeChatDirectory.publish([preemptSource])
+    arkmeUi.selectSource(preemptSource)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [preemptSource], hasMore: false })
+      }
+      if (operation === 'conversation.viewport.read') {
+        return new Promise(resolve => { resolveViewportRead = resolve })
+      }
+      if (operation === 'source.timeline-around' || params?.cursor?.unified?.mode === 'around') {
+        aroundCalls += 1
+        return Promise.resolve(makeUnifiedPage(preemptSource, [oldHistoryMsg5], { hasMore: true, olderCursor: 'older:5' }))
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return Promise.reject(new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false }))
+      }
+      if (operation === 'source.timeline') {
+        latestCalls += 1
+        if (latestCalls === 1) {
+          return Promise.reject(new ArkmeClientError({
+            code: 'chat-timeline-stale',
+            message: 'stale',
+            retryable: true,
+            recovery: { owner: 'host' },
+          } as never))
+        }
+        return Promise.resolve(makeUnifiedPage(preemptSource, [latestMsg90], { hasMore: true, olderCursor: 'older:90' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 90 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, preemptSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(20)
+    })
+
+    // 1st readable syncReset triggers return-to-latest, hits retryable chat-timeline-stale,
+    // and enters backoff while real historical viewport DTO arrives.
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: preemptSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      resolveViewportRead?.([[preemptSource.sourceKey!, {
+        scrollTop: 320,
+        stickToBottom: false,
+        anchorId: `message:${oldHistoryMsg5.itemUid}`,
+        messageAnchor: {
+          itemUid: oldHistoryMsg5.itemUid,
+          recordOwnerUserId: oldHistoryMsg5.recordOwnerUserId,
+        },
+      }]])
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    expect(latestCalls).toBe(1)
+    expect(aroundCalls).toBe(0)
+
+    // A same-generation realtime invalidation (message edit/restore, NO 2nd syncReset) arrives
+    // during the stale retry backoff window and triggers the timelineChangeRevision refresh effect.
+    await act(async () => {
+      arkmeChatTimelineDelta.invalidateWindows([preemptSource.sourceKey!])
+      await vi.advanceTimersByTimeAsync(200)
+    })
+
+    expect(aroundCalls).toBe(0)
+    expect(latestCalls).toBe(2)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg90.itemUid })).toHaveLength(1)
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+  })
 })

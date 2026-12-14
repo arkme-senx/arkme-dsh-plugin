@@ -3871,6 +3871,22 @@ export function ArkmeSurface({
     )
     const liveReadRevision = liveTimelineTail.readRevision
     const interwovenRevision = arkmeInterwovenInvalidation.getSnapshotForSource(sourceKey,source.canonicalChatSourceKey).revision
+    const pendingSyncResetLatest = pendingUnreadSyncResetLatestRef.current
+    const ownsSyncResetLatest = sourceIsChat && cursor === undefined && intent !== 'newer-refresh'
+      && pendingSyncResetLatest?.key === sourceKey && pendingSyncResetLatest.generation === generation
+      && arkmeUi.getSnapshot().conversationTarget === undefined
+    if (ownsSyncResetLatest) {
+      intent = 'return-to-latest'
+      const activeLatest = timelineRequestsRef.current.get('initial')
+      if (activeLatest?.returnToLatest && !activeLatest.controller.signal.aborted) {
+        const covered = activeLatest.invalidationRevision >= invalidationRevision
+          && activeLatest.interwovenRevision >= interwovenRevision
+          && activeLatest.latestSequence >= latestKnownSequence
+          && activeLatest.projectionRevision >= sourceProjectionRevision
+        if (!covered) timelineRefreshScheduler.request()
+        return
+      }
+    }
     let refreshWindow = intent === 'refresh' || intent === 'background' || intent === 'foreground' || intent === 'newer-refresh'
       ? conversationCacheRef.current.getTimeline(sourceKey) : undefined
     if ((intent === 'refresh' || intent === 'background' || intent === 'foreground') && firstUnreadRequest.current) return
@@ -4166,6 +4182,9 @@ export function ArkmeSurface({
           aroundSequenceRange: undefined, aiPolishSettings: undefined, nextCursor: undefined, newerCursor: undefined,
         })
         setTimelineError(errorMessage(caught))
+        if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
         throw caught
       }
       // A failed background checkpoint cannot invalidate already confirmed rows.
@@ -4185,6 +4204,9 @@ export function ArkmeSurface({
       }
       if (!deferredLocalEntry || !isTimelineTransportFailure(caught)) {
         entryTrace?.('failed')
+        if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
         throw caught
       }
       // The browser may have an active interface while the upstream is unreachable.
@@ -4346,6 +4368,9 @@ export function ArkmeSurface({
       }
       setTimelineLoadingKey(current => current === sourceKey ? '' : current)
       setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
+      if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
+        pendingUnreadSyncResetLatestRef.current = undefined
+      }
       if (intent === 'return-to-latest') setHighlightedTargetUid('')
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && direction === 'newer' && (intent !== 'newer-refresh' || mode === 'latest' && !unified.newerCursor) && !unified.newerHasMore && unified.complete
