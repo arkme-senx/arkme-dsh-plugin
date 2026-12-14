@@ -1067,4 +1067,263 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
     expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
   })
+
+  it('preserves unread fallback guard in session-only standalone bootstrap when oversized content exceeds 2MB', async () => {
+    vi.useFakeTimers()
+    const oversizedSource: ArkmeSourceItem = {
+      sourceRef: 'source-oversized-guard',
+      sourceKey: 'chat:oversized-guard',
+      kind: 'group_chat',
+      displayName: '超限快照守卫群',
+      activeAtMillis: 100_000,
+      unreadCount: 90,
+      readSequence: 10,
+      latestSequence: 100,
+    }
+    arkmeChatDirectory.publish([oversizedSource])
+    const oldHistoryMsg5 = makeMessage(5)
+    const oversizedMsg80 = makeMessage(80, { textContent: 'A'.repeat(2_200_000) })
+    const latestMsg100 = makeMessage(100)
+    arkmeUi.showConversationTarget(oversizedSource, oldHistoryMsg5.itemUid, oldHistoryMsg5.sendAtMillis, oldHistoryMsg5.recordOwnerUserId)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [oversizedSource], hasMore: false })
+      }
+      if (operation === 'source.timeline-around') {
+        const page = makeUnifiedPage(oversizedSource, [oldHistoryMsg5], { hasMore: true, olderCursor: 'older:5' })
+        return Promise.resolve({
+          ...page,
+          unified: { ...page.unified!, newerHasMore: true, newerCursor: 'newer:5' },
+          anchorItemUid: oldHistoryMsg5.itemUid,
+          anchorIndex: 0,
+          anchorSequence: 5,
+          olderHasMore: true,
+          newerHasMore: true,
+          newerCursor: { unified: { mode: 'newer', cursor: 'newer:5' } },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        })
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(oversizedSource, [oversizedMsg80, latestMsg100], { hasMore: true, olderCursor: 'older:80' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 100 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, oversizedSource))
+    })
+
+    const mainBody = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? mainBody : null,
+      })
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const bottomButton = renderer!.root.find(node => node.type === 'button'
+      && typeof node.props['aria-label'] === 'string'
+      && node.props['aria-label'].includes('向下浏览未读消息'))
+    await act(async () => {
+      bottomButton.props.onClick()
+      await vi.advanceTimersByTimeAsync(5_200)
+    })
+
+    mainBody.scrollTop = 100
+    mainBody.scrollHeight = 1400
+    const auth = arkmeAuthStore.getSnapshot().auth!
+    const accountKey = `${auth.environment}:${auth.userId}`
+    const bootstrap = readConversationWindowBootstrap(accountKey, oversizedSource.sourceKey!, oversizedSource)
+    expect(bootstrap?.content).toBeUndefined()
+    expect(bootstrap?.unreadFallbackGuard).toEqual({ through: 10 })
+
+    // Standalone window receives session-only bootstrap (content dropped due to >2MB) and loads latest
+    // from Host after skipping unread locate; guard must still block cross-gap source.mark-read.
+    const compactMsg80 = makeMessage(80)
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [oversizedSource], hasMore: false })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return Promise.resolve({ source: oversizedSource, items: [], hasMore: false })
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(oversizedSource, [compactMsg80, latestMsg100], { hasMore: true, olderCursor: 'older:80' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 100 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, oversizedSource))
+    })
+
+    let standaloneRenderer: ReactTestRenderer | undefined
+    const standaloneBody = createBodyMock(() => standaloneRenderer)
+    try {
+      await act(async () => {
+        standaloneRenderer = create(
+          <ArkmeSurface productChrome={false} ownsQrLogin={false} conversationBootstrap={bootstrap} />,
+          {
+            createNodeMock: element => element.props.className === 'arkme-conversation-body' ? standaloneBody : null,
+          },
+        )
+        await vi.advanceTimersByTimeAsync(300)
+      })
+      expect(standaloneRenderer!.root.findAllByProps({ 'data-arkme-message-item-uid': compactMsg80.itemUid })).toHaveLength(1)
+      expect(standaloneRenderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg100.itemUid })).toHaveLength(1)
+      expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+    } finally {
+      if (standaloneRenderer) {
+        await act(async () => { standaloneRenderer!.unmount() })
+      }
+    }
+  })
+
+  it('recovers to guarded latest without stalling on skeleton when readable syncReset and anchor deletion interleave with in-flight Phase 2 around', async () => {
+    vi.useFakeTimers()
+    const resetSource: ArkmeSourceItem = {
+      sourceRef: 'source-around-sync-reset',
+      sourceKey: 'chat:around-sync-reset',
+      kind: 'group_chat',
+      displayName: '同步重置回退群',
+      activeAtMillis: 60_000,
+      unreadCount: 40,
+      readSequence: 10,
+      latestSequence: 50,
+    }
+    arkmeChatDirectory.publish([resetSource])
+    arkmeUi.selectSource(resetSource, false, { seekUnread: true })
+
+    const firstUnreadItem = makeMessage(11)
+    const latestMsg50 = makeMessage(50)
+    let aroundStarted = false
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return Promise.resolve({ source: resetSource, items: [firstUnreadItem], hasMore: false })
+      }
+      if (operation === 'source.timeline-around') {
+        aroundStarted = true
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        })
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(resetSource, [latestMsg50], { hasMore: true, olderCursor: 'older:50' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 50 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, resetSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(100)
+    })
+    expect(aroundStarted).toBe(true)
+
+    // Interleave a readable syncReset + anchor deletion while Phase 2 `around` is still in flight.
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: resetSource.sourceKey!,
+        reset: 'accessible',
+        changes: [{
+          itemKey: firstUnreadItem.timelineItemKey!,
+          revision: 1,
+          version: 2,
+        }],
+      }])
+      await vi.advanceTimersByTimeAsync(400)
+    })
+
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg50.itemUid })).toHaveLength(1)
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+  })
+
+  it('bridges two consecutive local body commits onto a tokened auxiliary-gap window without dropping windowTokens or issuing cursorless initial', async () => {
+    vi.useFakeTimers()
+    const bridgeSource: ArkmeSourceItem = {
+      sourceRef: 'source-consecutive-local-bridge',
+      sourceKey: 'chat:consecutive-local-bridge',
+      kind: 'group_chat',
+      displayName: '连续本地桥接群',
+      activeAtMillis: 70_000,
+      unreadCount: 0,
+      readSequence: 10,
+      latestSequence: 10,
+    }
+    arkmeChatDirectory.publish([bridgeSource])
+    arkmeUi.selectSource(bridgeSource)
+
+    const msg10 = makeMessage(10)
+    const msg11 = makeMessage(11)
+    const msg12 = makeMessage(12)
+    let localItems: ArkmeTimelineItem[] = [msg10]
+    const networkModes: Array<string> = []
+
+    mocks.localTimeline.mockImplementation(() => Promise.resolve(makeUnifiedPage(bridgeSource, localItems, {
+      windowTokens: [],
+      gapSources: ['moments'],
+      cache: { origin: 'local', persistence: 'durable', stale: true },
+    })))
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'source.timeline') {
+        const mode = params?.cursor?.unified?.mode ?? 'initial'
+        networkModes.push(mode)
+        if (mode === 'refresh') {
+          return Promise.resolve(makeUnifiedPage(bridgeSource, [msg10, msg11, msg12], {
+            windowTokens: ['tok-server'],
+            gapSources: ['moments'],
+          }))
+        }
+        return Promise.resolve(makeUnifiedPage(bridgeSource, [msg10], {
+          windowTokens: ['tok-server'],
+          gapSources: ['moments'],
+        }))
+      }
+      return Promise.resolve(defaultOperationResponse(operation, bridgeSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    expect(networkModes).toEqual(['initial'])
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': msg10.itemUid })).toHaveLength(1)
+
+    // Commit #1: local SQLite body seq=11 arrives on tokened auxiliary-gap window.
+    localItems = [msg10, msg11]
+    await act(async () => {
+      arkmeChatTimelineDelta.localCacheUpdated([bridgeSource.sourceKey!])
+      await vi.advanceTimersByTimeAsync(100)
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': msg11.itemUid })).toHaveLength(1)
+
+    // Commit #2: next contiguous local SQLite body seq=12 arrives before scheduled refresh fires.
+    localItems = [msg10, msg11, msg12]
+    await act(async () => {
+      arkmeChatTimelineDelta.localCacheUpdated([bridgeSource.sourceKey!])
+      await vi.advanceTimersByTimeAsync(1500)
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': msg12.itemUid })).toHaveLength(1)
+    // Scheduled refresh must stay on token `refresh` and never regress to a second cursorless `initial`.
+    expect(networkModes.filter(mode => mode === 'initial')).toHaveLength(1)
+    expect(networkModes).toContain('refresh')
+  })
 })

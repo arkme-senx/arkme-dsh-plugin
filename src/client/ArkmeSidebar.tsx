@@ -46,7 +46,7 @@ import { cancelConversationFollow, followConversationBottom, scrollConversationT
 import { usePrivateMessageDnd } from './private-message-dnd.js'
 import { CopyLinkSnapshotContent } from './CopyLinkSnapshotContent.js'
 import { recordingShareTitle } from '../recording-forward-presentation.js'
-import { registerConversationWindowContent, readConversationWindowContent, restoreConversationWindowContent, type ConversationWindowBootstrap } from './conversation-window-bootstrap.js'
+import { registerConversationWindowContent, readConversationWindowContent, restoreConversationWindowContent, restoreConversationWindowUnreadFallbackGuard, type ConversationWindowBootstrap } from './conversation-window-bootstrap.js'
 import { ArkmeComposerInputStats, useArkmeComposerInputTimePreference } from './ArkmeComposerInputStats.js'
 import { OfflineContextMessageLink, useOfflineContextMessageLinks } from './offline-context/OfflineContextMessageLink.js'
 import { ArkmeMessageSelectionBar } from './ArkmeMessageSelectionBar.js'
@@ -4965,9 +4965,15 @@ export function ArkmeSurface({
       conversationCacheRef.current.clear()
       appliedTimelineInvalidationsRef.current.clear()
       cacheAccountKeyRef.current = authenticatedAccountKey
-      if (conversationBootstrap && conversationBootstrap.accountKey === authenticatedAccountKey && conversationBootstrap.sourceKey === conversationKey
-        && conversationBootstrap.content) {
-        restoreConversationWindowContent(conversationCacheRef.current, conversationKey, conversationBootstrap.content)
+      if (conversationBootstrap && conversationBootstrap.accountKey === authenticatedAccountKey && conversationBootstrap.sourceKey === conversationKey) {
+        if (conversationBootstrap.content) {
+          restoreConversationWindowContent(conversationCacheRef.current, conversationKey, conversationBootstrap.content)
+        }
+        restoreConversationWindowUnreadFallbackGuard(
+          conversationCacheRef.current,
+          conversationKey,
+          conversationBootstrap.unreadFallbackGuard ?? conversationBootstrap.content?.unreadFallbackGuard,
+        )
       }
     }
     const sourceKey = authenticated && conversationKey !== '' ? conversationKey : undefined
@@ -4975,6 +4981,30 @@ export function ArkmeSurface({
       appliedSyncResets.current.add(syncReset)
       conversationCacheRef.current.forgetTimeline(sourceKey)
       liveTimelineTail.clear()
+      const uiSnapshot = arkmeUi.getSnapshot()
+      const activeTarget = uiSnapshot.conversationTarget
+      const selectedKey = uiSnapshot.selectedSource ? arkmeSourceIdentityKey(uiSnapshot.selectedSource) : ''
+      if (activeTarget?.firstUnread && selectedKey === sourceKey) {
+        const resetScope = `${authenticatedAccountKey}:${sourceKey}`
+        setUnreadMarker(undefined)
+        if (syncReset.access === 'restricted') {
+          conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, undefined)
+          unreadFallbackGuardRef.current = undefined
+          setUnreadFallbackGuard(undefined)
+        } else {
+          // A readable sync reset aborted the in-flight Phase 2 `around` read.
+          // Consume the stale unread target and arm the fallback guard so entry
+          // immediately loads a bounded latest page instead of stalling on a skeleton.
+          unreadEntryAttempt.current = resetScope
+          const through = activeTarget.unreadLocate?.through ?? getConversationReadSource()?.readSequence
+          const stored = through !== undefined ? { through } : {}
+          conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, stored)
+          const next = { scope: resetScope, ...stored }
+          unreadFallbackGuardRef.current = next
+          setUnreadFallbackGuard(next)
+        }
+        arkmeUi.consumeConversationTarget(activeTarget.revision)
+      }
     }
     const cachedTimeline = sourceKey === undefined
       ? undefined
@@ -5136,7 +5166,7 @@ export function ArkmeSurface({
       let nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
       if (!nativeItems.length) return
       const projected = cached.unified && liveTimelineTail.receive(cached.unified, unified.events.flatMap(event => event.kind === 'message'
-        ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : []))
+        ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : []), { allowAuxiliaryGap: true })
       if (projected === cached.unified && Math.max(0, ...nativeItems.map(item => item.sequence ?? 0))
         <= (cached.unified ? unifiedTimelineMessageSequence(cached.unified) : Math.max(0, ...cached.items.map(item => item.sequence ?? 0)))) return
       if (projected && projected !== cached.unified) unified = projected

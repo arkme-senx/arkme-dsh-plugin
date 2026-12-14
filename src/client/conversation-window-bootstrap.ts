@@ -19,6 +19,7 @@ export interface ConversationWindowBootstrap {
   sourceKey: string
   auth: { status: 'authenticated'; environment: ArkmeAuthSnapshot['environment']; userId: number }
   config?: ArkmeClientConfig
+  unreadFallbackGuard?: { readonly through?: number | undefined }
   content?: ConversationWindowContentSnapshot
 }
 let provider: { accountKey: string; read(sourceKey: string): ConversationWindowContentSnapshot | undefined } | undefined
@@ -41,11 +42,13 @@ export function readConversationWindowBootstrap(accountKey: string, sourceKey: s
     const avatars = arkmeAvatarImages.snapshot?.(accountKey, refs) ?? []
     if (avatars.length) content = {...content, avatars}
   }
+  const unreadFallbackGuard = content?.unreadFallbackGuard
   const value: ConversationWindowBootstrap = {
     version: 1, accountKey, sourceKey,
     // Do not copy QR attempts or any future credential fields from the auth object.
     auth: { status: 'authenticated', environment: auth.environment, userId: auth.userId },
     ...(config?.environment === auth.environment ? { config } : {}),
+    ...(unreadFallbackGuard ? { unreadFallbackGuard } : {}),
     ...(content ? { content } : {}),
   }
   // Match the desktop broker limit. Oversized projections fall back to the existing local Host cache.
@@ -74,17 +77,23 @@ export function readConversationWindowContent(cache: ArkmeConversationMemoryCach
     ...(interwovenState ? { interwovenState } : {}),
     ...(unreadFallbackGuard ? { unreadFallbackGuard } : {}) }
 }
+export function restoreConversationWindowUnreadFallbackGuard(
+  cache: ArkmeConversationMemoryCache,
+  sourceKey: string,
+  guard: { readonly through?: number | undefined } | undefined,
+): void {
+  if (guard === undefined || typeof guard !== 'object' || guard === null) return
+  const through = guard.through
+  cache.setUnreadFallbackGuard(sourceKey,
+    typeof through === 'number' && Number.isSafeInteger(through) && through >= 0 ? { through } : {})
+}
 export function restoreConversationWindowContent(cache: ArkmeConversationMemoryCache, sourceKey: string, content: ConversationWindowContentSnapshot): void {
   // Transferring a projection does not make it a new authoritative read.
   cache.storeTimeline(sourceKey, { ...content.timeline, fetchedAtMillis: 0 })
   if (content.viewport) cache.storeViewport(sourceKey, content.viewport)
   if (content.moments) cache.storeInterwovenMoments(sourceKey, content.moments)
   if (content.interwovenState) cache.storeInterwovenState(sourceKey, content.interwovenState)
-  if (content.unreadFallbackGuard !== undefined && typeof content.unreadFallbackGuard === 'object' && content.unreadFallbackGuard !== null) {
-    const through = content.unreadFallbackGuard.through
-    cache.setUnreadFallbackGuard(sourceKey,
-      typeof through === 'number' && Number.isSafeInteger(through) && through >= 0 ? { through } : {})
-  }
+  restoreConversationWindowUnreadFallbackGuard(cache, sourceKey, content.unreadFallbackGuard)
 }
 export function validConversationWindowBootstrap(value: ConversationWindowBootstrap | undefined, accountKey: string, sourceKey: string): value is ConversationWindowBootstrap {
   return value?.version === 1 && value.accountKey === accountKey && value.sourceKey === sourceKey
