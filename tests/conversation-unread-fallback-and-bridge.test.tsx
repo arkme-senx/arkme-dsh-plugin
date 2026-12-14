@@ -598,4 +598,135 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     expect(postAdoptionCalls[0]?.cursor?.unified?.windowTokens).toContain('tok-server-100')
     expect(postAdoptionCalls.some(call => (call?.cursor?.unified?.mode ?? 'initial') === 'initial')).toBe(false)
   })
+
+  it('guards cross-gap mark-read when bottom unread button times out from historical around view and falls back to latest', async () => {
+    vi.useFakeTimers()
+    const historySource: ArkmeSourceItem = {
+      sourceRef: 'source-bottom-unread-timeout',
+      sourceKey: 'chat:bottom-unread-timeout',
+      kind: 'group_chat',
+      displayName: '底部未读按钮超时群',
+      activeAtMillis: 100_000,
+      unreadCount: 90,
+      readSequence: 10,
+      latestSequence: 100,
+    }
+    arkmeChatDirectory.publish([historySource])
+    const historyMsg5 = makeMessage(5)
+    const latestMsg100 = makeMessage(100)
+    // Open historical message from search (`around` mode with newerHasMore=true).
+    arkmeUi.showConversationTarget(historySource, historyMsg5.itemUid, historyMsg5.sendAtMillis, historyMsg5.recordOwnerUserId)
+
+    let firstUnreadCalls = 0
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'source.timeline-around') {
+        const page = makeUnifiedPage(historySource, [historyMsg5], { hasMore: true, olderCursor: 'older:5' })
+        return Promise.resolve({
+          ...page,
+          unified: { ...page.unified!, newerHasMore: true, newerCursor: 'newer:5' },
+          anchorItemUid: historyMsg5.itemUid,
+          anchorIndex: 0,
+          anchorSequence: 5,
+          olderHasMore: true,
+          newerHasMore: true,
+          newerCursor: { unified: { mode: 'newer', cursor: 'newer:5' } },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        firstUnreadCalls += 1
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        })
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(historySource, [latestMsg100], { hasMore: true, olderCursor: 'older:100' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 100 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, historySource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    // Historical msg-5 is mounted, and the bottom unread button is visible.
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': historyMsg5.itemUid })).toHaveLength(1)
+    const bottomButton = renderer!.root.find(node => node.type === 'button'
+      && typeof node.props['aria-label'] === 'string'
+      && node.props['aria-label'].includes('向下浏览未读消息'))
+
+    // Click bottom unread button -> Phase 1 hangs and hits 5s timeout -> falls back to latest [100].
+    await act(async () => {
+      bottomButton.props.onClick()
+      await vi.advanceTimersByTimeAsync(5_200)
+    })
+
+    expect(firstUnreadCalls).toBe(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg100.itemUid })).toHaveLength(1)
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+    expect(arkmeChatDirectory.unreadCount(historySource.sourceRef)).toBe(90)
+  })
+
+  it('exits skeleton loading state when return-to-latest receives retryable chat-timeline-stale and scheduled retries exhaust', async () => {
+    vi.useFakeTimers()
+    const staleSource: ArkmeSourceItem = {
+      sourceRef: 'source-stale-exhaust',
+      sourceKey: 'chat:stale-exhaust',
+      kind: 'group_chat',
+      displayName: '陈旧重试耗尽群',
+      activeAtMillis: 50_000,
+      unreadCount: 15,
+      readSequence: 10,
+      latestSequence: 25,
+    }
+    arkmeChatDirectory.publish([staleSource])
+    arkmeUi.selectSource(staleSource, false, { seekUnread: true })
+
+    const firstUnreadItem = makeMessage(11)
+    let latestAttempts = 0
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return Promise.resolve({ source: staleSource, items: [firstUnreadItem], hasMore: false })
+      }
+      if (operation === 'source.timeline-around') {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        })
+      }
+      if (operation === 'source.timeline') {
+        latestAttempts += 1
+        return Promise.reject(new ArkmeClientError({ code: 'chat-timeline-stale', message: '时间线数据已过期，请重新加载', retryable: true }))
+      }
+      return Promise.resolve(defaultOperationResponse(operation, staleSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await Promise.resolve()
+    })
+
+    // Advance past Phase 2 timeout (5s) + scheduled retry backoff exhaustion.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(45_000)
+    })
+
+    expect(latestAttempts).toBeGreaterThanOrEqual(2)
+    const renderedText = JSON.stringify(renderer!.toJSON())
+    expect(renderedText).toContain('时间线数据已过期，请重新加载')
+    expect(renderedText).toContain('重新加载')
+    expect(renderedText).not.toContain('正在加载会话内容')
+  })
 })

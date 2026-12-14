@@ -4532,10 +4532,14 @@ export function ArkmeSurface({
       if (!activeConversation || !authenticated) return
       const generation = timelineGenerationRef.current
       void loadTimeline(undefined, true, 40, 'refresh').catch(caught => {
-        if (generation === timelineGenerationRef.current) setTimelineError(errorMessage(caught))
+        if (generation === timelineGenerationRef.current) {
+          setTimelineLoadingKey(current => current === conversationKey ? '' : current)
+          setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
+          setTimelineError(errorMessage(caught))
+        }
       })
     }
-  }, [activeConversation, authenticated, loadTimeline])
+  }, [activeConversation, authenticated, conversationKey, loadTimeline])
 
   useEffect(() => {
     if (!activeConversation || source === undefined || authenticatedUserId === undefined) return
@@ -10729,7 +10733,20 @@ export function ArkmeSurface({
                 unreadFallbackHasGap
                 || (viewport && visibleMessageReadSequence(viewport) <= (getConversationReadSource()?.readSequence ?? 0))
               )) {
-                if (await locateFirstUnread()) return
+                const readBeforeLocate = getConversationReadSource()?.readSequence
+                let located = false
+                try {
+                  located = await locateFirstUnread()
+                } catch (caught) {
+                  if (generation !== timelineGenerationRef.current || !activeConversationRef.current) return
+                  if (invalidatesTimelineAccess(caught)) {
+                    setTimelineError(errorMessage(caught))
+                    return
+                  }
+                }
+                if (located) return
+                if (generation !== timelineGenerationRef.current || !activeConversationRef.current) return
+                activateUnreadFallbackGuard(visibleUnreadLocateKey, readBeforeLocate)
               }
               if (generation === timelineGenerationRef.current && activeConversationRef.current) await returnToLatest()
             }}
