@@ -3020,7 +3020,7 @@ describe('ArkmeService', () => {
             },
             current_member: { user_id: 10001, role: 1, status: 1 },
             current_policy: { mute_state: 2, notify_state: 2 },
-            sort_active_at: 195, unread_snapshot: { unread_count: 1, has_unread_attention: '1', unread_attention_count: 1 },
+            sort_active_at: 195, unread_snapshot: { unread_count: 1, has_unread_attention: '1', unread_attention_count: 1, unread_attention_kind: 'all' },
           },
         ],
         has_more: false,
@@ -3179,6 +3179,7 @@ describe('ArkmeService', () => {
         isMuted: true,
         unreadCount: 1,
         hasUnreadMention: true,
+        unreadMentionKind: 'all',
       },
     ])
     const privateRef = sources.items[0]!.sourceRef

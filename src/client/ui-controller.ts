@@ -30,7 +30,7 @@ function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourc
     && left.accessKind===right.accessKind && left.teamWorkspace?.ref===right.teamWorkspace?.ref && left.teamWorkspace?.jotmoId===right.teamWorkspace?.jotmoId
     && left.peerMemberType === right.peerMemberType
     && left.latestPreview === right.latestPreview && left.activeAtMillis === right.activeAtMillis
-    && left.unreadCount === right.unreadCount && left.hasUnreadMention === right.hasUnreadMention
+    && left.unreadCount === right.unreadCount && left.hasUnreadMention === right.hasUnreadMention && left.unreadMentionKind === right.unreadMentionKind
     && left.badgeUnreadCount === right.badgeUnreadCount
     && left.notificationAllowed === right.notificationAllowed
     && left.directMessageAdmissionApplicable === right.directMessageAdmissionApplicable
