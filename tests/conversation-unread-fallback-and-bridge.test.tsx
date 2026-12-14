@@ -1700,7 +1700,7 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     }
   })
 
-  it('takes over cold-start unread entry with guard and single return-to-latest when readable syncReset arrives during viewport hydration before Phase 1 starts', async () => {
+  it('takes over cold-start unread entry with guard and single return-to-latest across consecutive readable syncResets with real historical viewport DTO', async () => {
     vi.useFakeTimers()
     const hydrateSource: ArkmeSourceItem = {
       sourceRef: 'source-hydrate-reset',
@@ -1712,28 +1712,46 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
       readSequence: 10,
       latestSequence: 90,
     }
+    const oldHistoryMsg5 = makeMessage(5)
     const latestMsg90 = makeMessage(90)
     let firstUnreadCalls = 0
+    let aroundCalls = 0
     let latestCalls = 0
     let resolveViewportRead: ((value: unknown) => void) | undefined
+    let resolveSecondLatest: ((value: unknown) => void) | undefined
 
     arkmeChatDirectory.publish([hydrateSource])
     arkmeUi.selectSource(hydrateSource)
 
-    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
       if (operation === 'sources.list') {
         return Promise.resolve({ directory: 'root', items: [hydrateSource], hasMore: false })
       }
       if (operation === 'conversation.viewport.read') {
         return new Promise(resolve => { resolveViewportRead = resolve })
       }
+      if (operation === 'source.timeline-around' || params?.cursor?.unified?.mode === 'around') {
+        aroundCalls += 1
+        return Promise.resolve(makeUnifiedPage(hydrateSource, [oldHistoryMsg5], { hasMore: true, olderCursor: 'older:5' }))
+      }
       if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
         firstUnreadCalls += 1
         return Promise.resolve({ source: hydrateSource, items: [], hasMore: false })
       }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return Promise.reject(new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false }))
+      }
       if (operation === 'source.timeline') {
         latestCalls += 1
-        return Promise.resolve(makeUnifiedPage(hydrateSource, [latestMsg90], { hasMore: true, olderCursor: 'older:90' }))
+        const callIndex = latestCalls
+        return new Promise((resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+          if (callIndex === 2) {
+            resolveSecondLatest = resolve
+          }
+        })
       }
       if (operation === 'source.mark-read') {
         return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 90 })
@@ -1751,21 +1769,200 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     })
     expect(firstUnreadCalls).toBe(0)
 
-    // Readable syncReset arrives while cold entry is still awaiting viewportPersistence.hydrate.
+    // 1st readable syncReset arrives while viewportPersistence.hydrate is still pending;
+    // then hydrate resolves with a REAL historical viewport tuple (stickToBottom: false + messageAnchor).
     await act(async () => {
       arkmeChatTimelineDelta.applySyncProjections([{
         sourceKey: hydrateSource.sourceKey!,
         reset: 'accessible',
         changes: [],
       }])
-      resolveViewportRead?.({ entries: [] })
-      await vi.advanceTimersByTimeAsync(400)
+      resolveViewportRead?.([[hydrateSource.sourceKey!, {
+        scrollTop: 240,
+        stickToBottom: false,
+        anchorId: `message:${oldHistoryMsg5.itemUid}`,
+        messageAnchor: {
+          itemUid: oldHistoryMsg5.itemUid,
+          recordOwnerUserId: oldHistoryMsg5.recordOwnerUserId,
+        },
+      }]])
+      await vi.advanceTimersByTimeAsync(40)
+    })
+    expect(latestCalls).toBe(1)
+    expect(aroundCalls).toBe(0)
+
+    // 2nd readable syncReset arrives BEFORE the 1st return-to-latest request commits (R9-001):
+    // must hand off return-to-latest to the new generation instead of falling back to around(oldHistoryMsg5).
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: hydrateSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      await vi.advanceTimersByTimeAsync(40)
+    })
+    expect(latestCalls).toBe(2)
+    expect(aroundCalls).toBe(0)
+
+    await act(async () => {
+      resolveSecondLatest?.(makeUnifiedPage(hydrateSource, [latestMsg90], { hasMore: true, olderCursor: 'older:90' }))
+      await vi.advanceTimersByTimeAsync(200)
     })
 
     expect(firstUnreadCalls).toBe(0)
-    expect(latestCalls).toBeGreaterThanOrEqual(1)
+    expect(aroundCalls).toBe(0)
+    expect(latestCalls).toBe(2)
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg90.itemUid })).toHaveLength(1)
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
     expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+  })
+
+  it('preserves a newer explicit conversation target (without recordOwnerUserId) when readable syncReset arrives during viewport hydration', async () => {
+    vi.useFakeTimers()
+    const explicitSource: ArkmeSourceItem = {
+      sourceRef: 'source-hydrate-explicit-target',
+      sourceKey: 'chat:hydrate-explicit-target',
+      kind: 'group_chat',
+      displayName: '显式定位优先群',
+      activeAtMillis: 170_000,
+      unreadCount: 50,
+      readSequence: 10,
+      latestSequence: 60,
+    }
+    const targetMsg55 = makeMessage(55)
+    const latestMsg60 = makeMessage(60)
+    let resolveViewportRead: ((value: unknown) => void) | undefined
+    let resolveTimeline: ((value: unknown) => void) | undefined
+
+    arkmeChatDirectory.publish([explicitSource])
+    arkmeUi.selectSource(explicitSource)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [explicitSource], hasMore: false })
+      }
+      if (operation === 'conversation.viewport.read') {
+        return new Promise(resolve => { resolveViewportRead = resolve })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return Promise.reject(new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false }))
+      }
+      if (operation === 'source.timeline') {
+        return new Promise(resolve => { resolveTimeline = resolve })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, explicitSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(20)
+    })
+
+    // User initiates an explicit message locate WITHOUT recordOwnerUserId (e.g. from Explore)
+    // for the same conversation while viewport hydration is still in flight (R9-002).
+    await act(async () => {
+      arkmeUi.showConversationTarget(explicitSource, targetMsg55.itemUid, targetMsg55.sendAtMillis)
+    })
+    const targetRevision = arkmeUi.getSnapshot().conversationTarget?.revision
+    expect(targetRevision).toBeDefined()
+
+    // Readable syncReset arrives right after in a separate commit: must NOT wipe the explicit target!
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: explicitSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      resolveViewportRead?.([])
+      await vi.advanceTimersByTimeAsync(40)
+    })
+
+    expect(arkmeUi.getSnapshot().conversationTarget?.revision).toBe(targetRevision)
+    expect(arkmeUi.getSnapshot().conversationTarget?.itemUid).toBe(targetMsg55.itemUid)
+
+    // Once the timeline page resolves containing the target message, the target locates cleanly.
+    await act(async () => {
+      resolveTimeline?.(makeUnifiedPage(explicitSource, [targetMsg55, latestMsg60], { hasMore: true, olderCursor: 'older:55' }))
+      await vi.advanceTimersByTimeAsync(300)
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': targetMsg55.itemUid })).toHaveLength(1)
+  })
+
+  it('preserves a newer explicit conversation target WITH recordOwnerUserId when readable syncReset arrives during viewport hydration', async () => {
+    vi.useFakeTimers()
+    const explicitOwnerSource: ArkmeSourceItem = {
+      sourceRef: 'source-hydrate-explicit-owner',
+      sourceKey: 'chat:hydrate-explicit-owner',
+      kind: 'group_chat',
+      displayName: '带所有者显式定位优先群',
+      activeAtMillis: 175_000,
+      unreadCount: 50,
+      readSequence: 10,
+      latestSequence: 60,
+    }
+    const targetMsg25 = makeMessage(25)
+    let resolveViewportRead: ((value: unknown) => void) | undefined
+    let aroundCalls = 0
+    let latestCalls = 0
+
+    arkmeChatDirectory.publish([explicitOwnerSource])
+    arkmeUi.selectSource(explicitOwnerSource)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [explicitOwnerSource], hasMore: false })
+      }
+      if (operation === 'conversation.viewport.read') {
+        return new Promise(resolve => { resolveViewportRead = resolve })
+      }
+      if (operation === 'source.timeline-around') {
+        aroundCalls += 1
+        const page = makeUnifiedPage(explicitOwnerSource, [targetMsg25], { hasMore: true, olderCursor: 'older:25' })
+        return Promise.resolve({
+          ...page,
+          anchorItemUid: targetMsg25.itemUid,
+          anchorIndex: 0,
+          anchorSequence: 25,
+          olderHasMore: true,
+          newerHasMore: true,
+          newerCursor: { unified: { mode: 'newer', cursor: 'newer:25' } },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return Promise.reject(new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false }))
+      }
+      if (operation === 'source.timeline') {
+        latestCalls += 1
+        return Promise.resolve(makeUnifiedPage(explicitOwnerSource, [makeMessage(60)], { hasMore: true, olderCursor: 'older:60' }))
+      }
+      return Promise.resolve(defaultOperationResponse(operation, explicitOwnerSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(20)
+    })
+
+    // User initiates an explicit message locate WITH recordOwnerUserId + readable syncReset in the same turn.
+    await act(async () => {
+      arkmeUi.showConversationTarget(explicitOwnerSource, targetMsg25.itemUid, targetMsg25.sendAtMillis, targetMsg25.recordOwnerUserId)
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: explicitOwnerSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      resolveViewportRead?.([])
+      await vi.advanceTimersByTimeAsync(200)
+    })
+
+    expect(aroundCalls).toBe(1)
+    expect(latestCalls).toBe(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': targetMsg25.itemUid })).toHaveLength(1)
   })
 })
