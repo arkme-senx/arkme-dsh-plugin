@@ -1195,13 +1195,20 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.secureDatabaseFiles()
   }
 
-  async markSynced(userId: number, recordUid: string, status: number): Promise<void> {
+  async markSynced(userId: number, recordUid: string, status: number, sendAtMillis?: number): Promise<void> {
     await this.ensureMigrated(userId)
-    const result = this.database.prepare(`
-      UPDATE record_cache
-      SET sync_state = 'synced', status = ?, last_error = NULL, updated_at_millis = ?
-      WHERE user_id = ? AND record_uid = ?
-    `).run(status, Date.now(), userId, recordUid)
+    const now = Date.now()
+    const result = sendAtMillis !== undefined && Number.isSafeInteger(sendAtMillis) && sendAtMillis > 0
+      ? this.database.prepare(`
+          UPDATE record_cache
+          SET sync_state = 'synced', status = ?, send_at_millis = ?, last_error = NULL, updated_at_millis = ?
+          WHERE user_id = ? AND record_uid = ? AND sync_state IN ('pending', 'failed')
+        `).run(status, sendAtMillis, now, userId, recordUid)
+      : this.database.prepare(`
+          UPDATE record_cache
+          SET sync_state = 'synced', status = ?, last_error = NULL, updated_at_millis = ?
+          WHERE user_id = ? AND record_uid = ?
+        `).run(status, now, userId, recordUid)
     if (Number(result.changes) > 0) this.bumpRevision(userId)
     this.secureDatabaseFiles()
   }

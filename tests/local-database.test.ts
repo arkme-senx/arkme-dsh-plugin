@@ -396,10 +396,11 @@ it('conditionally updates pending send_at_millis without resurrecting synced rec
     sendAtMillis: refreshed,
   }])
 
-  await db.markSynced(userId, 'pending-cas-1', 1)
+  await db.markSynced(userId, 'pending-cas-1', 1, created)
   expect(await db.updatePendingSendAt(userId, 'pending-cas-1', refreshed, refreshed + 600_000)).toBe(false)
+  await db.markSynced(userId, 'pending-cas-1', 1, refreshed + 600_000)
   expect(await db.listPending(userId)).toEqual([])
   expect((await db.cachedSnapshot(userId)).items.find(item => item.recordUid === 'pending-cas-1'))
-    .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: refreshed })
+    .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: created })
   db.close()
 })

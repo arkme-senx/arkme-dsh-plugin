@@ -1948,24 +1948,26 @@ export class RecordService {
       const ownText=pending.textContent.slice(noteStart)
       const hashTags = arkmeHashTagPayload(ownText).map(tag=>({...tag,start_index:tag.start_index+noteStart}))
       const senderSnapshot = await this.currentSenderSnapshot?.(session)
+      const createBody = (sendAt: number) => ({
+        record_uid: pending.recordUid,
+        template_kind: 1,
+        title: '',
+        text_content: pending.textContent,
+        ...(senderSnapshot === undefined ? {} : { sender_snapshot: senderSnapshot }),
+        ...(Math.max(0, Math.trunc(pending.recordDurationMillis ?? 0)) === 0
+          ? {}
+          : { record_duration_millis: Math.max(0, Math.trunc(pending.recordDurationMillis ?? 0)) }),
+        ...(captureContext === undefined || Object.keys(captureContext).length === 0
+          ? {}
+          : { capture_context: captureContext }),
+        ...(hashTags.length===0 && !pending.excerpt ? {} : {content_payload:{payload_kind:1,schema_version:1,text_state:1,text_format:'plain',...(hashTags.length?{hash_tags:hashTags}:{}),...(pending.excerpt?{excerpt:pending.excerpt}:{})}}),
+        send_at: sendAt,
+      })
+      let confirmedSendAt = pending.sendAtMillis
       let data:Record<string,unknown>
       try { data = await this.createPersonalRecord<Record<string, unknown>>(
         '/api/v1/records/create',
-        {
-          record_uid: pending.recordUid,
-          template_kind: 1,
-          title: '',
-          text_content: pending.textContent,
-          ...(senderSnapshot === undefined ? {} : { sender_snapshot: senderSnapshot }),
-          ...(Math.max(0, Math.trunc(pending.recordDurationMillis ?? 0)) === 0
-            ? {}
-            : { record_duration_millis: Math.max(0, Math.trunc(pending.recordDurationMillis ?? 0)) }),
-          ...(captureContext === undefined || Object.keys(captureContext).length === 0
-            ? {}
-            : { capture_context: captureContext }),
-          ...(hashTags.length===0 && !pending.excerpt ? {} : {content_payload:{payload_kind:1,schema_version:1,text_state:1,text_format:'plain',...(hashTags.length?{hash_tags:hashTags}:{}),...(pending.excerpt?{excerpt:pending.excerpt}:{})}}),
-          send_at: pending.sendAtMillis,
-        },
+        createBody(pending.sendAtMillis),
         session,
       ) } catch(error) {
         // Legacy notes lack a Record create anchor. Forwarded excerpts must
@@ -1978,19 +1980,30 @@ export class RecordService {
         if(core.record_uid!==pending.recordUid||Number(core.owner_user_id)!==session.userId||Number(core.status)!==1||Number(core.content_access_state??existing.content_access_state)!==1||arkmePrivacyLockedRecord(existing)||core.text_content!==pending.textContent||JSON.stringify(excerpt)!==JSON.stringify(pending.excerpt))throw error
         const at=Number(core.send_at)
         if(!Number.isSafeInteger(at)||at<=0)throw error
+        confirmedSendAt = at
         if (this.runtime.stateStore.updatePendingSendAt) {
           await this.runtime.stateStore.updatePendingSendAt(session.userId, pending.recordUid, pending.sendAtMillis, at)
         } else {
           await this.runtime.stateStore.putPending(session.userId,{...pending,sendAtMillis:at})
         }
-        data={record_uid:pending.recordUid,status:core.status}
+        if (options?.allowDetailReconcile === true && at !== pending.sendAtMillis) {
+          // Replay /api/v1/records/create with the authoritative server send_at so
+          // jotmo-record's idempotent completion pipeline finishes all read projections.
+          data = await this.createPersonalRecord<Record<string, unknown>>(
+            '/api/v1/records/create',
+            createBody(at),
+            session,
+          )
+        } else {
+          data={record_uid:pending.recordUid,status:core.status}
+        }
       }
       const result = {
         recordUid: stringValue(data.record_uid) || pending.recordUid,
         status: numberValue(data.status),
       }
       await this.syncCreatedRecordTags(result.recordUid, ownText, session.userId, undefined, undefined, noteStart)
-      await this.runtime.stateStore.markSynced(session.userId, pending.recordUid, result.status)
+      await this.runtime.stateStore.markSynced(session.userId, pending.recordUid, result.status, confirmedSendAt)
       return result
     } catch (error) {
       if (pending.excerpt?.kind === 'forward' && isRecordCreateRejection(error)) {

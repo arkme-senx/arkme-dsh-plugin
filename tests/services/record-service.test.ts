@@ -1007,6 +1007,7 @@ describe('RecordService', () => {
         attempts: 1,
       }]
       const sendAtHistory: number[] = []
+      const syncedCalls: Array<{ uid: string; status: number; sendAtMillis?: number }> = []
       const stateStore = {
         async listPending() { return structuredClone(pending) },
         async putPending(_userId: number, item: ArkmePendingWrite) {
@@ -1020,16 +1021,21 @@ describe('RecordService', () => {
           return true
         },
         async markAttempt() {},
-        async markSynced(_userId: number, uid: string) {
+        async markSynced(_userId: number, uid: string, status: number, sendAtMillis?: number) {
+          syncedCalls.push({ uid, status, sendAtMillis })
           pending = pending.filter(entry => entry.recordUid !== uid)
         },
       } as StateStore
-      const requestedUrls: string[] = []
-      const fetchImpl = vi.fn(async (input) => {
+      const requests: Array<{ url: string; sendAt?: unknown }> = []
+      const fetchImpl = vi.fn(async (input, init) => {
         const url = String(input)
-        requestedUrls.push(url)
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        requests.push({ url, sendAt: body.send_at })
         if (url.endsWith('/api/v1/records/create')) {
-          return new Response(JSON.stringify({ code: 40001, msg: 'record core version conflict' }), { status: 200 })
+          if (Number(body.send_at) !== baseTime) {
+            return new Response(JSON.stringify({ code: 40001, msg: 'record core version conflict' }), { status: 200 })
+          }
+          return new Response(JSON.stringify({ code: 0, data: { record_uid: recordUid, status: 1 } }), { status: 200 })
         }
         if (url.endsWith('/api/v1/records/detail')) {
           return new Response(JSON.stringify({
@@ -1056,11 +1062,13 @@ describe('RecordService', () => {
       const service = new RecordService(runtime, media, { async openSourceRef() { throw new Error('unexpected') } })
 
       await expect(service.createText(recordUid, 'lost response note')).resolves.toEqual({ recordUid, status: 1 })
-      expect(requestedUrls).toEqual([
-        'https://record.test/api/v1/records/create',
-        'https://record.test/api/v1/records/detail',
+      expect(requests).toEqual([
+        { url: 'https://record.test/api/v1/records/create', sendAt: retryTime },
+        { url: 'https://record.test/api/v1/records/detail', sendAt: undefined },
+        { url: 'https://record.test/api/v1/records/create', sendAt: baseTime },
       ])
       expect(sendAtHistory).toEqual([retryTime, baseTime])
+      expect(syncedCalls).toEqual([{ uid: recordUid, status: 1, sendAtMillis: baseTime }])
       expect(pending).toEqual([])
     } finally {
       vi.useRealTimers()

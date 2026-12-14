@@ -1187,3 +1187,60 @@ it('binds same-name pending previews by attachment identity after remote reorder
   expect(block.localFileRef).toBe(b.fileRef)
   expect(block.sortOrder).toBe(0)
 })
+
+it('refreshes stale sendAtMillis (>5m) when retrying a failed send_to_self plain-text queue task', async () => {
+  const baseTime = 1_700_000_000_000
+  const retryTime = baseTime + 6 * 60 * 1000
+  let now = baseTime
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+  try {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-file-transfer-stale-sendat-'))
+    let attempt = 0
+    const sentTimes: number[] = []
+    const sendSourceRich = vi.fn(async (_sourceRef: string, content: { sendAtMillis?: number }) => {
+      attempt += 1
+      if (typeof content.sendAtMillis === 'number') sentTimes.push(content.sendAtMillis)
+      if (attempt === 1) {
+        throw new ArkmePluginError('network-offline', '网络已断开', true, 503)
+      }
+      return { sourceRef: 'source', itemUid: 'record-stale-1', status: 1, localState: 'synced' as const }
+    })
+    const owner = createArkmeFileTransfers({
+      directory: dir,
+      maxUploadBytes: 1024 * 1024,
+      runtime: {
+        orderedChatSendsReady: () => true,
+        runOrderedChatSends: async (actions: Array<() => Promise<void>>) => { for (const action of actions) await action() },
+        requireSession: async () => ({ userId: 42 }),
+        stateStore: { recordReeditFileRefs: async () => [], arkoFileRefs: async () => [] },
+      } as never,
+      source: { openSourceRef: async () => ({ kind: 'send_to_self' }), sourceScopeKey: async () => 'self' } as never,
+      media: {} as never,
+      chat: { sendSourceRich } as never,
+    })!
+    const command = {
+      sourceRef: 'source',
+      recordUid: 'ccfe56ca-4d7a-4c95-b383-fce1c65a635b',
+      relationUid: '11fe56ca-4d7a-4c95-b383-fce1c65a635b',
+      fileRefs: [],
+      content: { textContent: 'offline quick note', sendAtMillis: baseTime },
+    }
+    const queued = await owner.enqueue(command)
+    await owner.settled()
+    expect(sentTimes).toEqual([baseTime])
+
+    now = retryTime
+    await owner.retry(queued.taskRef)
+    await owner.settled()
+
+    expect(sentTimes).toEqual([baseTime, retryTime])
+    const finalTask = (await owner.tasks()).find(t => t.taskRef === queued.taskRef)!
+    expect(finalTask.state).toBe('sent')
+    expect(finalTask.createdAtMillis).toBe(baseTime)
+    // Idempotent re-call with original sendAtMillis does not throw file-send-conflict
+    const replay = await owner.enqueue(command)
+    expect(replay.taskRef).toBe(queued.taskRef)
+  } finally {
+    clock.mockRestore()
+  }
+})

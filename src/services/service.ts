@@ -104,7 +104,7 @@ arkoFileRefs(userId:number):Promise<string[]>
   updatePendingSendAt?(userId: number, recordUid: string, expectedSendAtMillis: number, nextSendAtMillis: number): Promise<boolean>
   discardPending(userId: number, pending: ArkmePendingWrite): Promise<void>
   markAttempt(userId: number, recordUid: string, error: string): Promise<void>
-  markSynced(userId: number, recordUid: string, status: number): Promise<void>
+  markSynced(userId: number, recordUid: string, status: number, sendAtMillis?: number): Promise<void>
   listExtensionReviewOperations(userId: number): Promise<ArkmeExtensionReviewOperation[]>
   putExtensionReviewOperation(userId: number, operation: ArkmeExtensionReviewOperation): Promise<void>
   markExtensionReviewOperation(
