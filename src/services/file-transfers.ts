@@ -1019,16 +1019,6 @@ export class FileTransfers {
     this.activateRecovery(userId, state); this.armRecovery(userId, state)
     return this.publicTask(task)
   }
-  private static readonly STALE_RETRY_SEND_AT_MS = 5 * 60 * 1000
-
-  private isRefreshableSelfPlainTextTask(task: StoredSendTask): boolean {
-    return task.fileRefs.length === 0
-      && task.content.representation === undefined
-      && !(task.content.assets?.length)
-      && task.content.backgroundSound === undefined
-      && (task.sourceKey?.startsWith('send_to_self:') === true || task.sourceKey?.startsWith('default_category:') === true)
-  }
-
   private contentDigest(content: ArkmeFileSendInput['content']): string {
     return createHash('sha256').update(JSON.stringify(content)).digest('hex')
   }
@@ -1257,23 +1247,6 @@ export class FileTransfers {
         await this.assertUser(userId, controller.signal)
         delete task.awaitingPipeline
         task.state = 'sending'; await this.saveTask(userId, state, task)
-        let sendTask: StoredSendTask = task
-        const sendNow = Date.now()
-        if (
-          this.isRefreshableSelfPlainTextTask(task)
-          && typeof task.content.sendAtMillis === 'number'
-          && sendNow - task.content.sendAtMillis > FileTransfers.STALE_RETRY_SEND_AT_MS
-          && this.ports.reconcile !== undefined
-        ) {
-          try {
-            const confirmedAbsent = await this.ports.reconcile(task, controller.signal) === null
-            if (confirmedAbsent) {
-              sendTask = { ...task, content: { ...task.content, sendAtMillis: sendNow } }
-            }
-          } catch {
-            // Keep original sendAtMillis when server acceptance cannot be ruled out.
-          }
-        }
         const assets = task.files.map(file => file.asset!)
         const assetByRef = new Map(task.fileRefs.map((ref, index) => [ref, assets[index]!]))
         const backgroundSound = task.backgroundSound === undefined ? undefined : {
@@ -1281,7 +1254,7 @@ export class FileTransfers {
           amplitudes: [...task.backgroundSound.amplitudes],
         }
         try {
-          ownerOutcome = await this.ports.send(sendTask, assets, backgroundSound, userId, controller.signal)
+          ownerOutcome = await this.ports.send(task, assets, backgroundSound, userId, controller.signal)
 
         } catch {
           // A port contract violation must fail closed because the owner may have accepted the write.
