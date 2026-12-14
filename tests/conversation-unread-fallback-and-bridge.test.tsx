@@ -1608,4 +1608,164 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
     expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
   })
+
+  it('preserves an already-active unread fallback guard in cache and standalone bootstrap across a readable syncReset with no locate in flight', async () => {
+    vi.useFakeTimers()
+    const settledSource: ArkmeSourceItem = {
+      sourceRef: 'source-settled-guard-reset',
+      sourceKey: 'chat:settled-guard-reset',
+      kind: 'group_chat',
+      displayName: '已生效守卫重置群',
+      activeAtMillis: 150_000,
+      unreadCount: 90,
+      readSequence: 10,
+      latestSequence: 100,
+    }
+    arkmeChatDirectory.publish([settledSource])
+    arkmeUi.selectSource(settledSource, false, { seekUnread: true })
+
+    const latestMsg80 = makeMessage(80)
+    const latestMsg100 = makeMessage(100)
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [settledSource], hasMore: false })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return Promise.reject(new ArkmeClientError({ code: 'upstream-503', message: 'busy', retryable: true }))
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(settledSource, [latestMsg80, latestMsg100], { hasMore: true, olderCursor: 'older:80' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 100 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, settledSource))
+    })
+
+    const mainBody = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? mainBody : null,
+      })
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    // Main window now has settled fallback [80, 100] + active guard { through: 10 }, with NO locate in flight.
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg80.itemUid })).toHaveLength(1)
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+
+    // Readable syncReset arrives while no Phase 1/2 locate or unreadSelection is in flight.
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: settledSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      await vi.advanceTimersByTimeAsync(200)
+    })
+
+    const auth = arkmeAuthStore.getSnapshot().auth!
+    const accountKey = `${auth.environment}:${auth.userId}`
+    const bootstrap = readConversationWindowBootstrap(accountKey, settledSource.sourceKey!, settledSource)
+    expect(bootstrap?.unreadFallbackGuard).toEqual({ through: 10 })
+
+    // Offline standalone window receives the bootstrap and loads latest tail without running firstUnread;
+    // the preserved guard must still block cross-gap source.mark-read.
+    const originalOnLine = Object.getOwnPropertyDescriptor(navigator, 'onLine')
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false })
+    mocks.localTimeline.mockImplementation(() => Promise.resolve(makeUnifiedPage(settledSource, [latestMsg80, latestMsg100], {
+      hasMore: true,
+      olderCursor: 'older:80',
+      windowTokens: ['tok-host'],
+    })))
+    let standaloneRenderer: ReactTestRenderer | undefined
+    const standaloneBody = createBodyMock(() => standaloneRenderer)
+    try {
+      await act(async () => {
+        standaloneRenderer = create(
+          <ArkmeSurface productChrome={false} ownsQrLogin={false} conversationBootstrap={bootstrap} />,
+          {
+            createNodeMock: element => element.props.className === 'arkme-conversation-body' ? standaloneBody : null,
+          },
+        )
+        await vi.advanceTimersByTimeAsync(300)
+      })
+      expect(standaloneRenderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg80.itemUid })).toHaveLength(1)
+      expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+    } finally {
+      if (originalOnLine) Object.defineProperty(navigator, 'onLine', originalOnLine)
+      else Object.defineProperty(navigator, 'onLine', { configurable: true, value: true })
+      if (standaloneRenderer) {
+        await act(async () => { standaloneRenderer!.unmount() })
+      }
+    }
+  })
+
+  it('takes over cold-start unread entry with guard and single return-to-latest when readable syncReset arrives during viewport hydration before Phase 1 starts', async () => {
+    vi.useFakeTimers()
+    const hydrateSource: ArkmeSourceItem = {
+      sourceRef: 'source-hydrate-reset',
+      sourceKey: 'chat:hydrate-reset',
+      kind: 'group_chat',
+      displayName: '视口水合重置群',
+      activeAtMillis: 160_000,
+      unreadCount: 80,
+      readSequence: 10,
+      latestSequence: 90,
+    }
+    const latestMsg90 = makeMessage(90)
+    let firstUnreadCalls = 0
+    let latestCalls = 0
+    let resolveViewportRead: ((value: unknown) => void) | undefined
+
+    arkmeChatDirectory.publish([hydrateSource])
+    arkmeUi.selectSource(hydrateSource)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [hydrateSource], hasMore: false })
+      }
+      if (operation === 'conversation.viewport.read') {
+        return new Promise(resolve => { resolveViewportRead = resolve })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        firstUnreadCalls += 1
+        return Promise.resolve({ source: hydrateSource, items: [], hasMore: false })
+      }
+      if (operation === 'source.timeline') {
+        latestCalls += 1
+        return Promise.resolve(makeUnifiedPage(hydrateSource, [latestMsg90], { hasMore: true, olderCursor: 'older:90' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 90 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, hydrateSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      // Advance 20ms (inside the 120ms viewportPersistence.hydrate window, BEFORE Phase 1 starts).
+      await vi.advanceTimersByTimeAsync(20)
+    })
+    expect(firstUnreadCalls).toBe(0)
+
+    // Readable syncReset arrives while cold entry is still awaiting viewportPersistence.hydrate.
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: hydrateSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      resolveViewportRead?.({ entries: [] })
+      await vi.advanceTimersByTimeAsync(400)
+    })
+
+    expect(firstUnreadCalls).toBe(0)
+    expect(latestCalls).toBeGreaterThanOrEqual(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg90.itemUid })).toHaveLength(1)
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+  })
 })

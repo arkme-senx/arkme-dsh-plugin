@@ -3211,6 +3211,7 @@ export function ArkmeSurface({
     setUnreadFallbackGuard(undefined)
   }, [conversationKey])
   const unreadEntryAttempt = useRef<string>()
+  const unreadEntryInFlightRef = useRef<{ scope: string; generation: number }>()
   const firstUnreadRequest = useRef<AbortController>()
   const unreadSelectionInFlight = useRef<typeof ui.conversationUnreadSelection>()
   const pendingUnreadSyncResetLatestRef = useRef<{ key: string; generation: number }>()
@@ -4987,19 +4988,30 @@ export function ArkmeSurface({
     const sourceKey = authenticated && conversationKey !== '' ? conversationKey : undefined
     if (sourceKey && syncReset && !appliedSyncResets.current.has(syncReset)) {
       appliedSyncResets.current.add(syncReset)
+      const resetScope = `${authenticatedAccountKey}:${sourceKey}`
+      const priorGuard = restoredBootstrapGuard
+        ?? conversationCacheRef.current.getUnreadFallbackGuard(sourceKey)
+        ?? (unreadFallbackGuardRef.current?.scope === resetScope
+          ? (unreadFallbackGuardRef.current.through !== undefined ? { through: unreadFallbackGuardRef.current.through } : {})
+          : undefined)
       conversationCacheRef.current.forgetTimeline(sourceKey)
       liveTimelineTail.clear()
-      if (restoredBootstrapGuard !== undefined && syncReset.access !== 'restricted') {
-        restoreConversationWindowUnreadFallbackGuard(conversationCacheRef.current, sourceKey, restoredBootstrapGuard)
+      if (priorGuard !== undefined && syncReset.access !== 'restricted') {
+        restoreConversationWindowUnreadFallbackGuard(conversationCacheRef.current, sourceKey, priorGuard)
+        const restored = conversationCacheRef.current.getUnreadFallbackGuard(sourceKey)
+        const next = restored !== undefined ? { scope: resetScope, ...restored } : undefined
+        unreadFallbackGuardRef.current = next
+        setUnreadFallbackGuard(next)
       }
       const uiSnapshot = arkmeUi.getSnapshot()
       const activeTarget = uiSnapshot.conversationTarget
       const selectedKey = uiSnapshot.selectedSource ? arkmeSourceIdentityKey(uiSnapshot.selectedSource) : ''
+      const hadUnreadEntryInFlight = unreadEntryInFlightRef.current?.scope === resetScope
       const hadFirstUnreadPhase1 = firstUnreadRequest.current !== undefined
       const hadFirstUnreadPhase2 = activeTarget?.firstUnread === true && selectedKey === sourceKey
       const hadUnreadSelection = uiSnapshot.conversationUnreadSelection?.sourceKey === sourceKey
-      if (hadFirstUnreadPhase1 || hadFirstUnreadPhase2 || hadUnreadSelection) {
-        const resetScope = `${authenticatedAccountKey}:${sourceKey}`
+      unreadEntryInFlightRef.current = undefined
+      if (hadUnreadEntryInFlight || hadFirstUnreadPhase1 || hadFirstUnreadPhase2 || hadUnreadSelection) {
         firstUnreadRequest.current?.abort()
         firstUnreadRequest.current = undefined
         unreadSelectionInFlight.current = undefined
@@ -5013,11 +5025,12 @@ export function ArkmeSurface({
           unreadFallbackGuardRef.current = undefined
           setUnreadFallbackGuard(undefined)
         } else {
-          // Readable syncReset interrupted unread locate (Phase 1 or Phase 2, cold or history):
+          // Readable syncReset interrupted unread locate (viewport hydrate, Phase 1, or Phase 2):
           // consume old unread targets/requests, arm the fallback guard, and hand off to a
           // single bounded `return-to-latest` load that ignores any stale history viewport.
           unreadEntryAttempt.current = resetScope
           const through = (hadFirstUnreadPhase2 ? activeTarget.unreadLocate?.through : undefined)
+            ?? priorGuard?.through
             ?? getConversationReadSource()?.readSequence
           const stored = through !== undefined ? { through } : {}
           conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, stored)
@@ -5026,6 +5039,10 @@ export function ArkmeSurface({
           setUnreadFallbackGuard(next)
           pendingUnreadSyncResetLatestRef.current = { key: sourceKey, generation: timelineGenerationRef.current }
         }
+      } else if (syncReset.access === 'restricted') {
+        conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, undefined)
+        unreadFallbackGuardRef.current = undefined
+        setUnreadFallbackGuard(undefined)
       }
     }
     const cachedTimeline = sourceKey === undefined
@@ -5299,20 +5316,29 @@ export function ArkmeSurface({
             setForegroundReadRevision(value => value + 1)
           }
         }
+        unreadEntryInFlightRef.current = { scope: visibleUnreadLocateKey, generation }
         const enter = async () => {
-          // Cold entry must check durable history before choosing a new unread boundary.
-          if (!hasCachedTimeline) {
-            await withArkmeReadDeadline(signal => viewportPersistence.hydrate(signal), AbortSignal.timeout(120)).catch(() => undefined)
-          }
-          if (generation !== timelineGenerationRef.current || arkmeUi.getSnapshot().conversationTarget) return
-          if (conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom === false) {
-            continueEntry()
-          } else if (!await locateFirstUnread()) {
-            activateUnreadFallbackGuard(visibleUnreadLocateKey, readState.readSequence)
-            continueEntry()
+          try {
+            // Cold entry must check durable history before choosing a new unread boundary.
+            if (!hasCachedTimeline) {
+              await withArkmeReadDeadline(signal => viewportPersistence.hydrate(signal), AbortSignal.timeout(120)).catch(() => undefined)
+            }
+            if (generation !== timelineGenerationRef.current || arkmeUi.getSnapshot().conversationTarget) return
+            if (conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom === false) {
+              continueEntry()
+            } else if (!await locateFirstUnread()) {
+              if (generation !== timelineGenerationRef.current || arkmeUi.getSnapshot().conversationTarget) return
+              activateUnreadFallbackGuard(visibleUnreadLocateKey, readState.readSequence)
+              continueEntry()
+            }
+          } finally {
+            if (unreadEntryInFlightRef.current?.generation === generation) {
+              unreadEntryInFlightRef.current = undefined
+            }
           }
         }
         void enter().catch(() => {
+          if (generation !== timelineGenerationRef.current || arkmeUi.getSnapshot().conversationTarget) return
           activateUnreadFallbackGuard(visibleUnreadLocateKey, readState.readSequence)
           continueEntry()
         })
@@ -9393,6 +9419,7 @@ export function ArkmeSurface({
   useEffect(() => () => {
     firstUnreadRequest.current?.abort()
     firstUnreadRequest.current = undefined
+    unreadEntryInFlightRef.current = undefined
     unreadLocateReadScope.current = undefined
     unreadFallbackGuardRef.current = undefined
     unreadEntryAttempt.current = undefined
