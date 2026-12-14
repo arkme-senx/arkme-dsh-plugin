@@ -1,4 +1,4 @@
-import { refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
+import { isUnifiedTimelineWindowLimitError, refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
 import type { ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
 import { ArkmeClientError } from './api.js'
 import { isArkmeTransientReadFailure } from './read-retry.js'
@@ -164,12 +164,13 @@ export async function readConversationTimelineWindow(
       return await refreshUnifiedTimelineWindow(snapshot.unified, readPage, signal,
         snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor)
     } catch (error) {
-      if (messagesReadyWithAuxiliaryGap
-        && error instanceof ArkmeClientError
-        && error.body.code === 'chat-timeline-window-limit'
-        && followsLatest?.() === true) {
+      const isWindowLimit = isUnifiedTimelineWindowLimitError(error)
+        || (error instanceof ArkmeClientError && error.body.code === 'chat-timeline-window-limit')
+      if (messagesReadyWithAuxiliaryGap && isWindowLimit && followsLatest?.() === true) {
         signal.throwIfAborted()
-        return await readPage()
+        const rebuilt = await readPage()
+        signal.throwIfAborted()
+        if (followsLatest() === true) return rebuilt
       }
       throw error
     }

@@ -140,6 +140,7 @@ export class ArkmeConversationMemoryCache {
   private readonly viewports = new Map<string, ArkmeConversationViewportSnapshot>()
   private readonly recency = new Map<string, true>()
   private readonly appliedTimelineDeltas = new Map<string, WeakSet<ArkmeTimelineItem>>()
+  private readonly unreadFallbackGuards = new Map<string, { readonly through?: number | undefined }>()
 
   private readonly timelineBytes = new Map<string, number>()
   constructor(private readonly maxSources = 20, private readonly viewportStore?: {
@@ -164,6 +165,19 @@ export class ArkmeConversationMemoryCache {
     const snapshot = this.timelines.get(conversationKey)
     if (snapshot !== undefined) this.touch(conversationKey)
     return snapshot
+  }
+
+  getUnreadFallbackGuard(conversationKey: string): { readonly through?: number | undefined } | undefined {
+    return this.unreadFallbackGuards.get(conversationKey)
+  }
+
+  setUnreadFallbackGuard(conversationKey: string, guard: { readonly through?: number | undefined } | undefined): void {
+    if (guard === undefined) {
+      this.unreadFallbackGuards.delete(conversationKey)
+      return
+    }
+    this.unreadFallbackGuards.set(conversationKey, guard)
+    this.touch(conversationKey)
   }
 
   storeTimeline(
@@ -264,6 +278,7 @@ export class ArkmeConversationMemoryCache {
     this.timelines.delete(conversationKey)
     this.timelineBytes.delete(conversationKey)
     this.appliedTimelineDeltas.delete(conversationKey)
+    this.unreadFallbackGuards.delete(conversationKey)
   }
 
   forgetTimelinesMatching(predicate: (conversationKey: string) => boolean): void {
@@ -283,6 +298,7 @@ export class ArkmeConversationMemoryCache {
     this.viewports.clear()
     this.recency.clear()
     this.appliedTimelineDeltas.clear()
+    this.unreadFallbackGuards.clear()
   }
 
   private touch(conversationKey: string): void {
@@ -296,6 +312,7 @@ export class ArkmeConversationMemoryCache {
       this.timelines.delete(oldest)
       this.timelineBytes.delete(oldest)
       this.appliedTimelineDeltas.delete(oldest)
+      this.unreadFallbackGuards.delete(oldest)
       this.interwovenMoments.delete(oldest)
       this.interwovenStates.delete(oldest)
       this.interwovenRefreshRevisions.delete(oldest)

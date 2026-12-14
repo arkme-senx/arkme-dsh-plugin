@@ -729,4 +729,165 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     expect(renderedText).toContain('重新加载')
     expect(renderedText).not.toContain('正在加载会话内容')
   })
+
+  it('preserves unread fallback guard across switching away and reopening a cached fallback window via notification', async () => {
+    vi.useFakeTimers()
+    const historySource: ArkmeSourceItem = {
+      sourceRef: 'source-reopen-guard',
+      sourceKey: 'chat:reopen-guard',
+      kind: 'group_chat',
+      displayName: '重入保卫群',
+      activeAtMillis: 100_000,
+      unreadCount: 90,
+      readSequence: 10,
+      latestSequence: 100,
+    }
+    const otherSource: ArkmeSourceItem = {
+      sourceRef: 'source-other-chat',
+      sourceKey: 'chat:other-chat',
+      kind: 'group_chat',
+      displayName: '其他群',
+      activeAtMillis: 90_000,
+      unreadCount: 0,
+      readSequence: 5,
+      latestSequence: 5,
+    }
+    arkmeChatDirectory.publish([historySource, otherSource])
+    const historyMsg5 = makeMessage(5)
+    const latestMsg80 = makeMessage(80)
+    const latestMsg100 = makeMessage(100)
+    const otherMsg5 = makeMessage(5, { itemUid: 'other-5', timelineEventId: 'other-5', timelineItemKey: 'key:other-5' })
+
+    arkmeUi.showConversationTarget(historySource, historyMsg5.itemUid, historyMsg5.sendAtMillis, historyMsg5.recordOwnerUserId)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [historySource, otherSource], hasMore: false })
+      }
+      if (operation === 'source.timeline-around') {
+        const page = makeUnifiedPage(historySource, [historyMsg5], { hasMore: true, olderCursor: 'older:5' })
+        return Promise.resolve({
+          ...page,
+          unified: { ...page.unified!, newerHasMore: true, newerCursor: 'newer:5' },
+          anchorItemUid: historyMsg5.itemUid,
+          anchorIndex: 0,
+          anchorSequence: 5,
+          olderHasMore: true,
+          newerHasMore: true,
+          newerCursor: { unified: { mode: 'newer', cursor: 'newer:5' } },
+        })
+      }
+      if (operation === 'source.timeline' && params?.sourceRef === otherSource.sourceRef) {
+        return Promise.resolve(makeUnifiedPage(otherSource, [otherMsg5], { hasMore: false }))
+      }
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        })
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(historySource, [latestMsg80, latestMsg100], { hasMore: true, olderCursor: 'older:80' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 100 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, historySource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const bottomButton = renderer!.root.find(node => node.type === 'button'
+      && typeof node.props['aria-label'] === 'string'
+      && node.props['aria-label'].includes('向下浏览未读消息'))
+    await act(async () => {
+      bottomButton.props.onClick()
+      await vi.advanceTimersByTimeAsync(5_200)
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg80.itemUid })).toHaveLength(1)
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+
+    // Scroll up inside the fallback latest window to save a non-bottom viewport, switch away, then reopen via notification.
+    body.scrollTop = 100
+    body.scrollHeight = 1400
+    await act(async () => {
+      arkmeUi.selectSource(otherSource)
+      await vi.advanceTimersByTimeAsync(100)
+    })
+    await act(async () => {
+      arkmeUi.activateNotificationSource(historySource)
+      await vi.advanceTimersByTimeAsync(200)
+    })
+
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg80.itemUid })).toHaveLength(1)
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+    expect(arkmeChatDirectory.unreadCount(historySource.sourceRef)).toBe(90)
+  })
+
+  it('falls back to latest and exits skeleton when Phase 2 around returns an unavailable placeholder for the first unread anchor', async () => {
+    vi.useFakeTimers()
+    const unavailableSource: ArkmeSourceItem = {
+      sourceRef: 'source-around-unavailable',
+      sourceKey: 'chat:around-unavailable',
+      kind: 'group_chat',
+      displayName: '占位回退群',
+      activeAtMillis: 50_000,
+      unreadCount: 40,
+      readSequence: 10,
+      latestSequence: 50,
+    }
+    arkmeChatDirectory.publish([unavailableSource])
+    arkmeUi.selectSource(unavailableSource, false, { seekUnread: true })
+
+    const firstUnreadItem = makeMessage(11)
+    const latestMsg50 = makeMessage(50)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return Promise.resolve({ source: unavailableSource, items: [firstUnreadItem], hasMore: false })
+      }
+      if (operation === 'source.timeline-around') {
+        const placeholder = makeMessage(11, { status: 0, textContent: '' })
+        const page = makeUnifiedPage(unavailableSource, [placeholder], { hasMore: true, olderCursor: 'older:11' })
+        page.unified!.events[0] = {
+          ...page.unified!.events[0]!,
+          contentStatus: 'unavailable',
+        }
+        return Promise.resolve({
+          ...page,
+          anchorItemUid: placeholder.itemUid,
+          anchorIndex: 0,
+          anchorSequence: 11,
+          olderHasMore: true,
+          newerHasMore: true,
+        })
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(unavailableSource, [latestMsg50], { hasMore: true, olderCursor: 'older:50' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 50 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, unavailableSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(500)
+    })
+
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg50.itemUid })).toHaveLength(1)
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+  })
 })
