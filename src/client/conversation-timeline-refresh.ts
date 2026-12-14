@@ -109,6 +109,29 @@ export interface ConversationTimelineReadWindow {
   readonly aroundSequenceRange?: { readonly minimumSequence: number; readonly maximumSequence: number }
 }
 
+export function maxContiguousUnreadSequence(
+  sequences: readonly number[],
+  through: number,
+): number {
+  const sorted = Array.from(new Set(sequences.filter(seq => Number.isSafeInteger(seq) && seq > through))).sort((a, b) => a - b)
+  let cursor = through
+  for (const seq of sorted) {
+    if (seq === cursor + 1) cursor = seq
+    else break
+  }
+  return cursor
+}
+
+export function isAuthoritativeUnreadCoverageWindow(
+  unified: import('../unified-chat-timeline.js').ArkmeUnifiedTimelineWindow | undefined,
+  cache: ArkmeTimelinePage['cache'] | undefined,
+): boolean {
+  return unified !== undefined
+    && unified.windowTokens.length > 0
+    && !cache?.stale
+    && unified.sources.find(status => status.source === 'messages')?.status === 'ready'
+}
+
 /** Refresh the loaded records, not the navigation window. Apply only after all reads succeed. */
 export async function readConversationTimelineWindow(
   snapshot: ConversationTimelineReadWindow,
@@ -121,10 +144,15 @@ export async function readConversationTimelineWindow(
   // every previously visited page makes latency and response bytes grow forever.
   // Check again after I/O: a reader may have scrolled into history meanwhile.
   if (snapshot.unified && snapshot.mode !== 'around' && followsLatest?.()) {
-    signal.throwIfAborted()
-    const latest = await readPage()
-    signal.throwIfAborted()
-    if (latest.unified && followsLatest() && (latest.unified.complete || snapshot.unified.windowTokens.length === 0)) return latest
+    const messagesReadyWithAuxiliaryGap = snapshot.unified.windowTokens.length > 0
+      && !snapshot.unified.complete
+      && snapshot.unified.sources.find(status => status.source === 'messages')?.status === 'ready'
+    if (!messagesReadyWithAuxiliaryGap) {
+      signal.throwIfAborted()
+      const latest = await readPage()
+      signal.throwIfAborted()
+      if (latest.unified && followsLatest() && (latest.unified.complete || snapshot.unified.windowTokens.length === 0)) return latest
+    }
     // A partial source must not erase known events; retain the ordinary atomic
     // reconciliation, also when the user changed their reading intent.
   }

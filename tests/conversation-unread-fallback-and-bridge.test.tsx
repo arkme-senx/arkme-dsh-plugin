@@ -242,7 +242,7 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     vi.restoreAllMocks()
   })
 
-  it('falls back to latest timeline on unread-locate 503 without auto-marking skipped unread messages as read', async () => {
+  it('falls back to latest timeline on explicit seekUnread 503 without auto-marking skipped, tokenless, or middle-gap unread messages as read', async () => {
     const unreadSource: ArkmeSourceItem = {
       sourceRef: 'source-unread-gap',
       sourceKey: 'chat:unread-gap',
@@ -254,15 +254,20 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
       latestSequence: 50,
     }
     arkmeChatDirectory.publish([unreadSource])
-    arkmeUi.selectSource(unreadSource, { seekUnread: true })
+    arkmeUi.selectSource(unreadSource, false, { seekUnread: true })
 
-    const latestItem = makeMessage(50)
+    // Middle gap ([11, 50]) + tokenless/hasMore=false sparse slice ([50]) must both stay guarded.
+    const msg11 = makeMessage(11)
+    const msg50 = makeMessage(50)
     mocks.callArkme.mockImplementation(async (operation: string, params?: any) => {
       if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
         throw new ArkmeClientError({ code: 'chat-timeline-content-pending', message: 'content pending', retryable: true })
       }
       if (operation === 'source.timeline') {
-        return makeUnifiedPage(unreadSource, [latestItem], { hasMore: true, olderCursor: 'older:50' })
+        return makeUnifiedPage(unreadSource, [msg11, msg50], {
+          hasMore: false,
+          windowTokens: ['tok-50'],
+        })
       }
       if (operation === 'source.mark-read') {
         return { effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 50 }
@@ -278,7 +283,7 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     })
     await act(async () => {
       await vi.waitFor(() => {
-        expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestItem.itemUid })).toHaveLength(1)
+        expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': msg50.itemUid })).toHaveLength(1)
       }, { timeout: 2500 })
       await new Promise(resolve => setTimeout(resolve, 40))
     })
@@ -287,7 +292,104 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     expect(arkmeChatDirectory.unreadCount(unreadSource.sourceRef)).toBe(40)
   })
 
-  it('enforces a shared 5s budget across firstUnread and source.timeline-around and falls back to latest without marking skipped unread', async () => {
+  it('keeps unread fallback guard active on tokenless local sparse slice (hasMore=false, windowTokens=[]) and when around returns 2001 missing anchor', async () => {
+    // Subcase A: tokenless local sparse slice after unread-locate 503 with hasMore=false and only seq 50.
+    const sparseSource: ArkmeSourceItem = {
+      sourceRef: 'source-tokenless-sparse',
+      sourceKey: 'chat:tokenless-sparse',
+      kind: 'group_chat',
+      displayName: '本地稀疏回退群',
+      activeAtMillis: 50_000,
+      unreadCount: 40,
+      readSequence: 10,
+      latestSequence: 50,
+    }
+    arkmeChatDirectory.publish([sparseSource])
+    arkmeUi.selectSource(sparseSource, false, { seekUnread: true })
+
+    const msg50 = makeMessage(50)
+    mocks.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        throw new ArkmeClientError({ code: 'arkme-timeout', message: 'timeout', retryable: true })
+      }
+      if (operation === 'source.timeline') {
+        return makeUnifiedPage(sparseSource, [msg50], {
+          hasMore: false,
+          windowTokens: [],
+          complete: false,
+          cache: { origin: 'local', persistence: 'sqlite', stale: true },
+        })
+      }
+      if (operation === 'source.mark-read') {
+        return { effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 50 }
+      }
+      return defaultOperationResponse(operation, sparseSource)
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+    })
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': msg50.itemUid })).toHaveLength(1)
+      }, { timeout: 2500 })
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+
+    // Subcase B: around returns arkme-code-2001 (missing anchor message, NOT session access denial) -> fallback with read guard intact.
+    act(() => { renderer!.unmount(); renderer = undefined })
+    mocks.callArkme.mockReset()
+    const around2001Source: ArkmeSourceItem = {
+      sourceRef: 'source-around-2001',
+      sourceKey: 'chat:around-2001',
+      kind: 'group_chat',
+      displayName: '锚点缺失群',
+      activeAtMillis: 50_000,
+      unreadCount: 40,
+      readSequence: 10,
+      latestSequence: 50,
+    }
+    arkmeChatDirectory.publish([around2001Source])
+    arkmeUi.selectSource(around2001Source, false, { seekUnread: true })
+    const firstUnreadItem = makeMessage(11)
+
+    mocks.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return { source: around2001Source, items: [firstUnreadItem], hasMore: false }
+      }
+      if (operation === 'source.timeline-around') {
+        throw new ArkmeClientError({ code: 'arkme-code-2001', message: 'anchor missing', retryable: false })
+      }
+      if (operation === 'source.timeline') {
+        return makeUnifiedPage(around2001Source, [msg50], { hasMore: true, olderCursor: 'older:50' })
+      }
+      if (operation === 'source.mark-read') {
+        return { effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 50 }
+      }
+      return defaultOperationResponse(operation, around2001Source)
+    })
+
+    const body2 = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body2 : null,
+      })
+    })
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': msg50.itemUid })).toHaveLength(1)
+      }, { timeout: 2500 })
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+    expect(arkmeChatDirectory.unreadCount(around2001Source.sourceRef)).toBe(40)
+  })
+
+  it('shares one atomic 5s deadline across Phase 1 (4s) and Phase 2 (aborts at 5s total) and falls back without marking skipped unread', async () => {
     vi.useFakeTimers()
     const unreadSource: ArkmeSourceItem = {
       sourceRef: 'source-around-timeout',
@@ -300,21 +402,30 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
       latestSequence: 50,
     }
     arkmeChatDirectory.publish([unreadSource])
-    arkmeUi.selectSource(unreadSource, { seekUnread: true })
+    arkmeUi.selectSource(unreadSource, false, { seekUnread: true })
 
     const firstUnreadItem = makeMessage(11)
     const latestItem = makeMessage(50)
-    let aroundAborted = false
+    let aroundStartedAt: number | undefined
+    let aroundAbortedAt: number | undefined
     let latestRequests = 0
+    const startNow = Date.now()
 
     mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
       if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
-        return Promise.resolve({ source: unreadSource, items: [firstUnreadItem], hasMore: false })
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => resolve({ source: unreadSource, items: [firstUnreadItem], hasMore: false }), 4_000)
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        })
       }
       if (operation === 'source.timeline-around') {
+        aroundStartedAt = Date.now() - startNow
         return new Promise((_resolve, reject) => {
           signal?.addEventListener('abort', () => {
-            aroundAborted = true
+            aroundAbortedAt = Date.now() - startNow
             reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
           }, { once: true })
         })
@@ -335,21 +446,85 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
         createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
       })
       await Promise.resolve()
-      await Promise.resolve()
     })
 
-    expect(latestRequests).toBe(0)
+    // Advance 4,050ms: Phase 1 finishes at 4,000ms and Phase 2 starts with ~1,000ms remaining.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(5_100)
+      await vi.advanceTimersByTimeAsync(4_050)
+    })
+    expect(aroundStartedAt).toBeDefined()
+    expect(aroundAbortedAt).toBeUndefined()
+    expect(latestRequests).toBe(0)
+
+    // Advance only 1,050ms more (5,100ms total — far less than 4,000 + 5,000 = 9,000ms!).
+    // Phase 2 must abort at the shared 5,000ms deadline, NOT get a fresh 5,000ms window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_050)
     })
 
-    expect(aroundAborted).toBe(true)
+    expect(aroundAbortedAt).toBeDefined()
+    expect(aroundAbortedAt!).toBeLessThanOrEqual(5_050)
     expect(latestRequests).toBe(1)
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestItem.itemUid })).toHaveLength(1)
     expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
   })
 
-  it('adopts an anchored server window with auxiliary gap while bridging a contiguous leading local tail', async () => {
+  it('exits skeleton loading state and surfaces retry error when return-to-latest fallback also fails after Phase 2 timeout', async () => {
+    vi.useFakeTimers()
+    const unreadSource: ArkmeSourceItem = {
+      sourceRef: 'source-fallback-fail',
+      sourceKey: 'chat:fallback-fail',
+      kind: 'group_chat',
+      displayName: '回退失败群',
+      activeAtMillis: 50_000,
+      unreadCount: 15,
+      readSequence: 10,
+      latestSequence: 25,
+    }
+    arkmeChatDirectory.publish([unreadSource])
+    arkmeUi.selectSource(unreadSource, false, { seekUnread: true })
+
+    const firstUnreadItem = makeMessage(11)
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return Promise.resolve({ source: unreadSource, items: [firstUnreadItem], hasMore: false })
+      }
+      if (operation === 'source.timeline-around') {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        })
+      }
+      if (operation === 'source.timeline') {
+        return new Promise((_resolve, reject) => {
+          setTimeout(() => {
+            reject(new ArkmeClientError({ code: 'chat-timeline-content-pending', message: '正文同步中，请稍后重试', retryable: true }))
+          }, 100)
+        })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, unreadSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await Promise.resolve()
+    })
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000)
+    })
+
+    const renderedText = JSON.stringify(renderer!.toJSON())
+    expect(renderedText).toContain('正文同步中，请稍后重试')
+    expect(renderedText).toContain('重新加载')
+    expect(renderedText).not.toContain('正在加载会话内容')
+  })
+
+  it('adopts an anchored server window with auxiliary gap while bridging a contiguous leading local tail and refreshes via token without extra initial read', async () => {
     vi.useFakeTimers()
     const chatSource: ArkmeSourceItem = {
       sourceRef: 'source-bridge-gap',
@@ -378,7 +553,7 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     mocks.callArkme.mockImplementation(async (operation: string, params?: any) => {
       if (operation === 'source.timeline') {
         remoteCalls.push(params)
-        if (remoteCalls.length <= 2) {
+        if (remoteCalls.length === 1) {
           return makeUnifiedPage(chatSource, [msg100], {
             windowTokens: ['tok-server-100'],
             complete: false,
@@ -409,14 +584,18 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': msg100.itemUid })).toHaveLength(1)
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': msg101.itemUid })).toHaveLength(1)
 
-    // Subsequent calibration refresh reconciles with the adopted server windowTokens (`mode: 'refresh'`) instead of looping on `mode: 'initial'`.
+    const callsBeforeOnline = remoteCalls.length
+    // Subsequent calibration refresh must use `mode: 'refresh'` with adopted `tok-server-100`
+    // directly without issuing an extra cursorless (`initial`) read first.
     await act(async () => {
       window.dispatchEvent(new Event('online'))
       await vi.advanceTimersByTimeAsync(100)
     })
-    const refreshCall = remoteCalls.find(call => call?.cursor?.unified?.mode === 'refresh')
-    expect(refreshCall).toBeDefined()
-    expect(refreshCall?.cursor?.unified?.windowTokens).toContain('tok-server-100')
-    expect(remoteCalls.some(call => call?.cursor?.unified?.mode === 'initial')).toBe(false)
+    const postAdoptionCalls = remoteCalls.slice(callsBeforeOnline)
+    expect(postAdoptionCalls.length).toBeGreaterThanOrEqual(1)
+    const firstPostAdoptionMode = postAdoptionCalls[0]?.cursor?.unified?.mode ?? 'initial'
+    expect(firstPostAdoptionMode).toBe('refresh')
+    expect(postAdoptionCalls[0]?.cursor?.unified?.windowTokens).toContain('tok-server-100')
+    expect(postAdoptionCalls.some(call => (call?.cursor?.unified?.mode ?? 'initial') === 'initial')).toBe(false)
   })
 })
