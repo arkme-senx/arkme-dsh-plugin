@@ -68,6 +68,7 @@ import { ArkmeClientError } from '../src/client/api.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { arkmeChatDirectory, arkmeChatTimelineDelta, arkmeInterwovenInvalidation } from '../src/client/chat-directory-store.js'
 import { arkmeConversationMembers } from '../src/client/conversation-members-store.js'
+import { readConversationWindowBootstrap } from '../src/client/conversation-window-bootstrap.js'
 import { arkmeMessageReadReceipts } from '../src/client/message-read-receipt-store.js'
 import { arkmeUi } from '../src/client/ui-controller.js'
 
@@ -883,6 +884,182 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
       renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
         createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
       })
+      await vi.advanceTimersByTimeAsync(500)
+    })
+
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg50.itemUid })).toHaveLength(1)
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+  })
+
+  it('preserves unread fallback guard across standalone conversation window bootstrap after scroll-up and prevents gap-skipping mark-read', async () => {
+    vi.useFakeTimers()
+    const historySource: ArkmeSourceItem = {
+      sourceRef: 'source-standalone-guard',
+      sourceKey: 'chat:standalone-guard',
+      kind: 'group_chat',
+      displayName: '独立窗口守卫群',
+      activeAtMillis: 100_000,
+      unreadCount: 90,
+      readSequence: 10,
+      latestSequence: 100,
+    }
+    arkmeChatDirectory.publish([historySource])
+    const oldHistoryMsg5 = makeMessage(5)
+    const latestMsg80 = makeMessage(80)
+    const latestMsg100 = makeMessage(100)
+    arkmeUi.showConversationTarget(historySource, oldHistoryMsg5.itemUid, oldHistoryMsg5.sendAtMillis, oldHistoryMsg5.recordOwnerUserId)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [historySource], hasMore: false })
+      }
+      if (operation === 'source.timeline-around') {
+        const page = makeUnifiedPage(historySource, [oldHistoryMsg5], { hasMore: true, olderCursor: 'older:5' })
+        return Promise.resolve({
+          ...page,
+          unified: { ...page.unified!, newerHasMore: true, newerCursor: 'newer:5' },
+          anchorItemUid: oldHistoryMsg5.itemUid,
+          anchorIndex: 0,
+          anchorSequence: 5,
+          olderHasMore: true,
+          newerHasMore: true,
+          newerCursor: { unified: { mode: 'newer', cursor: 'newer:5' } },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        })
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(historySource, [latestMsg80, latestMsg100], { hasMore: true, olderCursor: 'older:80' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 100 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, historySource))
+    })
+
+    const mainBody = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? mainBody : null,
+      })
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const bottomButton = renderer!.root.find(node => node.type === 'button'
+      && typeof node.props['aria-label'] === 'string'
+      && node.props['aria-label'].includes('向下浏览未读消息'))
+    await act(async () => {
+      bottomButton.props.onClick()
+      await vi.advanceTimersByTimeAsync(5_200)
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg80.itemUid })).toHaveLength(1)
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+
+    // Scroll up inside the guarded fallback window so the standalone window bootstrap carries a history viewport.
+    mainBody.scrollTop = 100
+    mainBody.scrollHeight = 1400
+    const auth = arkmeAuthStore.getSnapshot().auth!
+    const accountKey = `${auth.environment}:${auth.userId}`
+    const bootstrap = readConversationWindowBootstrap(accountKey, historySource.sourceKey!, historySource)
+    expect(bootstrap?.content?.unreadFallbackGuard).toEqual({ through: 10 })
+    expect(bootstrap?.content?.viewport?.stickToBottom).toBe(false)
+
+    // Mount an independent conversation window seeded by the bootstrap snapshot (fresh in-memory cache).
+    let standaloneRenderer: ReactTestRenderer | undefined
+    const standaloneBody = createBodyMock(() => standaloneRenderer)
+    try {
+      await act(async () => {
+        standaloneRenderer = create(
+          <ArkmeSurface productChrome={false} ownsQrLogin={false} conversationBootstrap={bootstrap} />,
+          {
+            createNodeMock: element => element.props.className === 'arkme-conversation-body' ? standaloneBody : null,
+          },
+        )
+        await vi.advanceTimersByTimeAsync(300)
+      })
+      expect(standaloneRenderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg80.itemUid })).toHaveLength(1)
+      expect(standaloneRenderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg100.itemUid })).toHaveLength(1)
+      expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+      expect(arkmeChatDirectory.unreadCount(historySource.sourceRef)).toBe(90)
+    } finally {
+      if (standaloneRenderer) {
+        await act(async () => { standaloneRenderer!.unmount() })
+      }
+    }
+  })
+
+  it('falls back to guarded latest and exits skeleton when Phase 2 around anchor is deleted by committed sync projection before around returns', async () => {
+    vi.useFakeTimers()
+    const syncDeleteSource: ArkmeSourceItem = {
+      sourceRef: 'source-around-sync-deleted',
+      sourceKey: 'chat:around-sync-deleted',
+      kind: 'group_chat',
+      displayName: '同步删除回退群',
+      activeAtMillis: 50_000,
+      unreadCount: 40,
+      readSequence: 10,
+      latestSequence: 50,
+    }
+    arkmeChatDirectory.publish([syncDeleteSource])
+    arkmeUi.selectSource(syncDeleteSource, false, { seekUnread: true })
+
+    const firstUnreadItem = makeMessage(11)
+    const latestMsg50 = makeMessage(50)
+    let resolveAround: ((page: any) => void) | undefined
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'source.timeline' && params?.cursor?.firstUnread) {
+        return Promise.resolve({ source: syncDeleteSource, items: [firstUnreadItem], hasMore: false })
+      }
+      if (operation === 'source.timeline-around') {
+        const page = makeUnifiedPage(syncDeleteSource, [firstUnreadItem], { hasMore: true, olderCursor: 'older:11' })
+        return new Promise(resolve => {
+          resolveAround = () => resolve({
+            ...page,
+            anchorItemUid: firstUnreadItem.itemUid,
+            anchorIndex: 0,
+            anchorSequence: 11,
+            olderHasMore: true,
+            newerHasMore: true,
+          })
+        })
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve(makeUnifiedPage(syncDeleteSource, [latestMsg50], { hasMore: true, olderCursor: 'older:50' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 50 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, syncDeleteSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    expect(resolveAround).toBeDefined()
+
+    // Interleave a committed sync deletion for the Phase 2 anchor before `source.timeline-around` resolves.
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: syncDeleteSource.sourceKey!,
+        changes: [{
+          itemKey: firstUnreadItem.timelineItemKey!,
+          revision: 1,
+          version: 2,
+        }],
+      }])
+      resolveAround!(undefined)
       await vi.advanceTimersByTimeAsync(500)
     })
 

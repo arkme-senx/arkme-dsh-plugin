@@ -11,6 +11,7 @@ export interface ConversationWindowContentSnapshot {
   viewport?: ArkmeConversationViewportSnapshot
   moments?: ArkmeInterwovenMention[]
   interwovenState?: ArkmeInterwovenState
+  unreadFallbackGuard?: { readonly through?: number | undefined }
 }
 export interface ConversationWindowBootstrap {
   version: 1
@@ -68,8 +69,10 @@ export function readConversationWindowContent(cache: ArkmeConversationMemoryCach
   const viewport = cache.getViewport(sourceKey)
   const moments = cache.getInterwovenMoments(sourceKey)
   const interwovenState = cache.getInterwovenState(sourceKey)
+  const unreadFallbackGuard = cache.getUnreadFallbackGuard(sourceKey)
   return { timeline, ...(viewport ? { viewport } : {}), ...(moments ? { moments } : {}),
-    ...(interwovenState ? { interwovenState } : {}) }
+    ...(interwovenState ? { interwovenState } : {}),
+    ...(unreadFallbackGuard ? { unreadFallbackGuard } : {}) }
 }
 export function restoreConversationWindowContent(cache: ArkmeConversationMemoryCache, sourceKey: string, content: ConversationWindowContentSnapshot): void {
   // Transferring a projection does not make it a new authoritative read.
@@ -77,6 +80,11 @@ export function restoreConversationWindowContent(cache: ArkmeConversationMemoryC
   if (content.viewport) cache.storeViewport(sourceKey, content.viewport)
   if (content.moments) cache.storeInterwovenMoments(sourceKey, content.moments)
   if (content.interwovenState) cache.storeInterwovenState(sourceKey, content.interwovenState)
+  if (content.unreadFallbackGuard !== undefined && typeof content.unreadFallbackGuard === 'object' && content.unreadFallbackGuard !== null) {
+    const through = content.unreadFallbackGuard.through
+    cache.setUnreadFallbackGuard(sourceKey,
+      typeof through === 'number' && Number.isSafeInteger(through) && through >= 0 ? { through } : {})
+  }
 }
 export function validConversationWindowBootstrap(value: ConversationWindowBootstrap | undefined, accountKey: string, sourceKey: string): value is ConversationWindowBootstrap {
   return value?.version === 1 && value.accountKey === accountKey && value.sourceKey === sourceKey
