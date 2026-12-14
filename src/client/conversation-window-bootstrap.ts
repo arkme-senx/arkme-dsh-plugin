@@ -22,11 +22,19 @@ export interface ConversationWindowBootstrap {
   unreadFallbackGuard?: { readonly through?: number | undefined }
   content?: ConversationWindowContentSnapshot
 }
-let provider: { accountKey: string; read(sourceKey: string): ConversationWindowContentSnapshot | undefined } | undefined
+let provider: {
+  accountKey: string
+  read(sourceKey: string): ConversationWindowContentSnapshot | undefined
+  readGuard?: ((sourceKey: string) => { readonly through?: number | undefined } | undefined) | undefined
+} | undefined
 
 /** The surface remains the cache owner; opening a window only copies its current projection. */
-export function registerConversationWindowContent(accountKey: string, read: NonNullable<typeof provider>['read']): () => void {
-  const entry = { accountKey, read }
+export function registerConversationWindowContent(
+  accountKey: string,
+  read: NonNullable<typeof provider>['read'],
+  readGuard?: NonNullable<typeof provider>['readGuard'],
+): () => void {
+  const entry = { accountKey, read, readGuard }
   provider = entry
   return () => { if (provider === entry) provider = undefined }
 }
@@ -35,6 +43,10 @@ export function readConversationWindowBootstrap(accountKey: string, sourceKey: s
   if (auth?.status !== 'authenticated' || auth.userId === undefined || `${auth.environment}:${auth.userId}` !== accountKey) return
   let content: ConversationWindowContentSnapshot | undefined
   try { content = provider?.accountKey === accountKey ? provider.read(sourceKey) : undefined } catch { /* Optional warm cache; keep the local-session fallback. */ }
+  let unreadFallbackGuard = content?.unreadFallbackGuard
+  if (unreadFallbackGuard === undefined) {
+    try { unreadFallbackGuard = provider?.accountKey === accountKey ? provider.readGuard?.(sourceKey) : undefined } catch { /* Optional guard metadata. */ }
+  }
   if (content) {
     const refs = [source?.avatarRef, ...(source?.avatarRefs ?? []), ...(source?.groupAvatar?.slots.map(slot => slot.avatarRef) ?? []),
       content.selfAvatarRef, ...content.timeline.items.flatMap(item => [item.avatarRef, item.selfRole?.avatarRef])]
@@ -42,7 +54,6 @@ export function readConversationWindowBootstrap(accountKey: string, sourceKey: s
     const avatars = arkmeAvatarImages.snapshot?.(accountKey, refs) ?? []
     if (avatars.length) content = {...content, avatars}
   }
-  const unreadFallbackGuard = content?.unreadFallbackGuard
   const value: ConversationWindowBootstrap = {
     version: 1, accountKey, sourceKey,
     // Do not copy QR attempts or any future credential fields from the auth object.

@@ -3141,6 +3141,9 @@ export function ArkmeSurface({
       }
       const content = readConversationWindowContent(conversationCacheRef.current, sourceKey)
       return content && selfProfile?.avatarRef.trim() ? {...content, selfAvatarRef: selfProfile.avatarRef.trim()} : content
+    }, sourceKey => {
+      if (cacheAccountKeyRef.current !== authenticatedAccountKey) return undefined
+      return conversationCacheRef.current.getUnreadFallbackGuard(sourceKey)
     })
   }, [active, authenticatedAccountKey, conversationKey, selfProfile?.avatarRef])
   const timelineGenerationRef = useRef(0)
@@ -3210,6 +3213,7 @@ export function ArkmeSurface({
   const unreadEntryAttempt = useRef<string>()
   const firstUnreadRequest = useRef<AbortController>()
   const unreadSelectionInFlight = useRef<typeof ui.conversationUnreadSelection>()
+  const pendingUnreadSyncResetLatestRef = useRef<{ key: string; generation: number }>()
   const pendingConversationTargetLocateRef = useRef<{
     sourceKey: string
     itemUid: string
@@ -3256,6 +3260,7 @@ export function ArkmeSurface({
     conversationTargetAbortRef.current?.abort()
     conversationTargetAbortRef.current = undefined
     pendingConversationTargetLocateRef.current = undefined
+    pendingUnreadSyncResetLatestRef.current = undefined
     setHighlightedTargetUid('')
     interwovenGenerationRef.current += 1
     interwovenRequestRef.current?.abort()
@@ -4958,9 +4963,11 @@ export function ArkmeSurface({
     conversationTargetAbortRef.current?.abort()
     conversationTargetAbortRef.current = undefined
     pendingConversationTargetLocateRef.current = undefined
+    pendingUnreadSyncResetLatestRef.current = undefined
     setHighlightedTargetUid('')
     viewportPersistence.setScope(authenticatedAccountKey, conversationWindowRequested() ? `conversation:${conversationKey}` : 'main')
     const accountChanged = cacheAccountKeyRef.current !== authenticatedAccountKey
+    let restoredBootstrapGuard: { readonly through?: number | undefined } | undefined
     if (accountChanged) {
       conversationCacheRef.current.clear()
       appliedTimelineInvalidationsRef.current.clear()
@@ -4969,10 +4976,11 @@ export function ArkmeSurface({
         if (conversationBootstrap.content) {
           restoreConversationWindowContent(conversationCacheRef.current, conversationKey, conversationBootstrap.content)
         }
+        restoredBootstrapGuard = conversationBootstrap.unreadFallbackGuard ?? conversationBootstrap.content?.unreadFallbackGuard
         restoreConversationWindowUnreadFallbackGuard(
           conversationCacheRef.current,
           conversationKey,
-          conversationBootstrap.unreadFallbackGuard ?? conversationBootstrap.content?.unreadFallbackGuard,
+          restoredBootstrapGuard,
         )
       }
     }
@@ -4981,29 +4989,43 @@ export function ArkmeSurface({
       appliedSyncResets.current.add(syncReset)
       conversationCacheRef.current.forgetTimeline(sourceKey)
       liveTimelineTail.clear()
+      if (restoredBootstrapGuard !== undefined && syncReset.access !== 'restricted') {
+        restoreConversationWindowUnreadFallbackGuard(conversationCacheRef.current, sourceKey, restoredBootstrapGuard)
+      }
       const uiSnapshot = arkmeUi.getSnapshot()
       const activeTarget = uiSnapshot.conversationTarget
       const selectedKey = uiSnapshot.selectedSource ? arkmeSourceIdentityKey(uiSnapshot.selectedSource) : ''
-      if (activeTarget?.firstUnread && selectedKey === sourceKey) {
+      const hadFirstUnreadPhase1 = firstUnreadRequest.current !== undefined
+      const hadFirstUnreadPhase2 = activeTarget?.firstUnread === true && selectedKey === sourceKey
+      const hadUnreadSelection = uiSnapshot.conversationUnreadSelection?.sourceKey === sourceKey
+      if (hadFirstUnreadPhase1 || hadFirstUnreadPhase2 || hadUnreadSelection) {
         const resetScope = `${authenticatedAccountKey}:${sourceKey}`
+        firstUnreadRequest.current?.abort()
+        firstUnreadRequest.current = undefined
+        unreadSelectionInFlight.current = undefined
         setUnreadMarker(undefined)
+        if (hadFirstUnreadPhase2) arkmeUi.consumeConversationTarget(activeTarget.revision)
+        if (hadUnreadSelection && uiSnapshot.conversationUnreadSelection) {
+          arkmeUi.consumeConversationUnreadSelection(uiSnapshot.conversationUnreadSelection)
+        }
         if (syncReset.access === 'restricted') {
           conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, undefined)
           unreadFallbackGuardRef.current = undefined
           setUnreadFallbackGuard(undefined)
         } else {
-          // A readable sync reset aborted the in-flight Phase 2 `around` read.
-          // Consume the stale unread target and arm the fallback guard so entry
-          // immediately loads a bounded latest page instead of stalling on a skeleton.
+          // Readable syncReset interrupted unread locate (Phase 1 or Phase 2, cold or history):
+          // consume old unread targets/requests, arm the fallback guard, and hand off to a
+          // single bounded `return-to-latest` load that ignores any stale history viewport.
           unreadEntryAttempt.current = resetScope
-          const through = activeTarget.unreadLocate?.through ?? getConversationReadSource()?.readSequence
+          const through = (hadFirstUnreadPhase2 ? activeTarget.unreadLocate?.through : undefined)
+            ?? getConversationReadSource()?.readSequence
           const stored = through !== undefined ? { through } : {}
           conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, stored)
           const next = { scope: resetScope, ...stored }
           unreadFallbackGuardRef.current = next
           setUnreadFallbackGuard(next)
+          pendingUnreadSyncResetLatestRef.current = { key: sourceKey, generation: timelineGenerationRef.current }
         }
-        arkmeUi.consumeConversationTarget(activeTarget.revision)
       }
     }
     const cachedTimeline = sourceKey === undefined
@@ -5203,6 +5225,18 @@ export function ArkmeSurface({
     if (sourceIsChat && (timelineStateKey !== conversationKey || firstUnreadRequest.current
       || target && (target.firstUnread || target.systemRef || target.contextRef || recordOwnerId(target.recordOwnerUserId) !== 0))) return
     const generation = timelineGenerationRef.current
+    if (sourceIsChat && pendingUnreadSyncResetLatestRef.current?.key === conversationKey
+      && pendingUnreadSyncResetLatestRef.current.generation === generation) {
+      pendingUnreadSyncResetLatestRef.current = undefined
+      void loadTimeline(undefined, false, 40, 'return-to-latest').catch(caught => {
+        if (generation === timelineGenerationRef.current) {
+          setTimelineLoadingKey(current => current === conversationKey ? '' : current)
+          setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
+          setTimelineError(errorMessage(caught))
+        }
+      })
+      return
+    }
     const unreadSelection = ui.conversationUnreadSelection
     if (sourceIsChat && unreadSelection?.sourceKey === conversationKey) {
       if (unreadSelectionInFlight.current === unreadSelection) return
