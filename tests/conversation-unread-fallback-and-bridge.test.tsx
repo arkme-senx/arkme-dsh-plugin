@@ -209,6 +209,18 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
       clientHeight: 600,
       getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
       querySelectorAll: (selector: string) => {
+        if (selector === '[data-arkme-message-item-uid]') {
+          return getRenderer()?.root
+            .findAll(node => typeof node.type === 'string' && node.props['data-arkme-message-item-uid'] !== undefined)
+            .map(row => ({
+              dataset: {
+                arkmeMessageItemUid: row.props['data-arkme-message-item-uid'],
+                arkmeMessageOwnerId: row.props['data-arkme-message-owner-id'],
+                arkmeMessageSequence: row.props['data-arkme-message-sequence'],
+              },
+              getBoundingClientRect: () => ({ top: 200, bottom: 240, height: 40 }),
+            })) ?? []
+        }
         if (selector !== '[data-arkme-read-sequence]') return []
         return getRenderer()?.root
           .findAll(node => typeof node.type === 'string' && node.props['data-arkme-read-sequence'] !== undefined)
@@ -1964,5 +1976,202 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     expect(aroundCalls).toBe(1)
     expect(latestCalls).toBe(0)
     expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': targetMsg25.itemUid })).toHaveLength(1)
+  })
+
+  it('retains syncReset return-to-latest handoff across retryable chat-timeline-stale backoff and a second readable syncReset without issuing historical around', async () => {
+    vi.useFakeTimers()
+    const staleResetSource: ArkmeSourceItem = {
+      sourceRef: 'source-stale-backoff-reset',
+      sourceKey: 'chat:stale-backoff-reset',
+      kind: 'group_chat',
+      displayName: '冲突退避重置群',
+      activeAtMillis: 180_000,
+      unreadCount: 80,
+      readSequence: 10,
+      latestSequence: 90,
+    }
+    const oldHistoryMsg5 = makeMessage(5)
+    const latestMsg90 = makeMessage(90)
+    let aroundCalls = 0
+    let latestCalls = 0
+    let resolveViewportRead: ((value: unknown) => void) | undefined
+
+    arkmeChatDirectory.publish([staleResetSource])
+    arkmeUi.selectSource(staleResetSource)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [staleResetSource], hasMore: false })
+      }
+      if (operation === 'conversation.viewport.read') {
+        return new Promise(resolve => { resolveViewportRead = resolve })
+      }
+      if (operation === 'source.timeline-around' || params?.cursor?.unified?.mode === 'around') {
+        aroundCalls += 1
+        return Promise.resolve(makeUnifiedPage(staleResetSource, [oldHistoryMsg5], { hasMore: true, olderCursor: 'older:5' }))
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return Promise.reject(new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false }))
+      }
+      if (operation === 'source.timeline') {
+        latestCalls += 1
+        if (latestCalls === 1) {
+          return Promise.reject(new ArkmeClientError({
+            code: 'chat-timeline-stale',
+            message: 'stale',
+            retryable: true,
+            recovery: { owner: 'host' },
+          } as never))
+        }
+        return Promise.resolve(makeUnifiedPage(staleResetSource, [latestMsg90], { hasMore: true, olderCursor: 'older:90' }))
+      }
+      if (operation === 'source.mark-read') {
+        return Promise.resolve({ effectiveReadSequence: params.readSequence, unreadCount: 0, latestSequence: 90 })
+      }
+      return Promise.resolve(defaultOperationResponse(operation, staleResetSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(20)
+    })
+
+    // 1st readable syncReset triggers return-to-latest, which fails with retryable chat-timeline-stale
+    // and queues backoff retry while real historical viewport DTO arrives.
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: staleResetSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      resolveViewportRead?.([[staleResetSource.sourceKey!, {
+        scrollTop: 320,
+        stickToBottom: false,
+        anchorId: `message:${oldHistoryMsg5.itemUid}`,
+        messageAnchor: {
+          itemUid: oldHistoryMsg5.itemUid,
+          recordOwnerUserId: oldHistoryMsg5.recordOwnerUserId,
+        },
+      }]])
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    expect(latestCalls).toBe(1)
+    expect(aroundCalls).toBe(0)
+
+    // 2nd readable syncReset arrives DURING the stale retry backoff window before the retry fires (R10-001).
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: staleResetSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      await vi.advanceTimersByTimeAsync(1_500)
+    })
+
+    expect(aroundCalls).toBe(0)
+    expect(latestCalls).toBeGreaterThanOrEqual(2)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': latestMsg90.itemUid })).toHaveLength(1)
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
+    expect(mocks.callArkme.mock.calls.filter(([op]) => op === 'source.mark-read')).toHaveLength(0)
+  })
+
+  it('re-issues an in-flight explicit around target after readable syncReset, locates the row, consumes the target, and exits loading', async () => {
+    vi.useFakeTimers()
+    const inFlightExplicitSource: ArkmeSourceItem = {
+      sourceRef: 'source-inflight-explicit-reset',
+      sourceKey: 'chat:inflight-explicit-reset',
+      kind: 'group_chat',
+      displayName: '在途显式定位重置群',
+      activeAtMillis: 185_000,
+      unreadCount: 50,
+      readSequence: 10,
+      latestSequence: 60,
+    }
+    const targetMsg25 = makeMessage(25)
+    let resolveViewportRead: ((value: unknown) => void) | undefined
+    let aroundCalls = 0
+    let firstAroundAborted = false
+    let resolveSecondAround: ((value: unknown) => void) | undefined
+
+    arkmeChatDirectory.publish([inFlightExplicitSource])
+    arkmeUi.selectSource(inFlightExplicitSource)
+
+    mocks.callArkme.mockImplementation((operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'sources.list') {
+        return Promise.resolve({ directory: 'root', items: [inFlightExplicitSource], hasMore: false })
+      }
+      if (operation === 'conversation.viewport.read') {
+        return new Promise(resolve => { resolveViewportRead = resolve })
+      }
+      if (operation === 'source.timeline-around') {
+        aroundCalls += 1
+        const callIndex = aroundCalls
+        return new Promise((resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            if (callIndex === 1) firstAroundAborted = true
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+          if (callIndex === 2) {
+            resolveSecondAround = resolve
+          }
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.cacheOnly) {
+        return Promise.reject(new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false }))
+      }
+      return Promise.resolve(defaultOperationResponse(operation, inFlightExplicitSource))
+    })
+
+    const body = createBodyMock(() => renderer)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+      })
+      await vi.advanceTimersByTimeAsync(20)
+    })
+
+    // Step 1: explicit target WITH recordOwnerUserId starts `source.timeline-around` #1 (remains in flight).
+    await act(async () => {
+      arkmeUi.showConversationTarget(inFlightExplicitSource, targetMsg25.itemUid, targetMsg25.sendAtMillis, targetMsg25.recordOwnerUserId)
+      await vi.advanceTimersByTimeAsync(20)
+    })
+    expect(aroundCalls).toBe(1)
+    expect(firstAroundAborted).toBe(false)
+
+    // Step 2: readable syncReset arrives in a LATER commit while around #1 is in flight (R10-002).
+    // Must abort #1 and re-issue #2 in the new generation instead of hanging with aroundRequested=true.
+    await act(async () => {
+      arkmeChatTimelineDelta.applySyncProjections([{
+        sourceKey: inFlightExplicitSource.sourceKey!,
+        reset: 'accessible',
+        changes: [],
+      }])
+      resolveViewportRead?.([])
+      await vi.advanceTimersByTimeAsync(40)
+    })
+    expect(firstAroundAborted).toBe(true)
+    expect(aroundCalls).toBe(2)
+
+    // Step 3: resolve around #2 -> target row renders, target is consumed, loading exits cleanly.
+    const page2 = makeUnifiedPage(inFlightExplicitSource, [targetMsg25], { hasMore: true, olderCursor: 'older:25' })
+    await act(async () => {
+      resolveSecondAround?.({
+        ...page2,
+        anchorItemUid: targetMsg25.itemUid,
+        anchorIndex: 0,
+        anchorSequence: 25,
+        olderHasMore: true,
+        newerHasMore: true,
+        newerCursor: { unified: { mode: 'newer', cursor: 'newer:25' } },
+      })
+      await vi.advanceTimersByTimeAsync(300)
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': targetMsg25.itemUid })).toHaveLength(1)
+    expect(body.scrollTo).toHaveBeenCalled()
+    expect(arkmeUi.getSnapshot().conversationTarget).toBeUndefined()
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('正在加载会话内容')
   })
 })

@@ -2630,7 +2630,7 @@ export function ArkmeSurface({
     if (transient) pendingMessageHighlightRef.current = afterMessageVisible(body, row, highlight)
     else highlight()
   }, [quoteNavigation.located])
-  const conversationTargetPagingRef = useRef({ revision: 0, pages: 0, aroundRequested: false })
+  const conversationTargetPagingRef = useRef({ revision: 0, generation: 0, pages: 0, aroundRequested: false })
   const conversationTargetLocatedRevisionRef = useRef(0)
   const conversationTargetAbortRef = useRef<AbortController>()
   const [error, setError] = useState(initialAuth?.status === 'binding-required' ? t('error.binding.required') : '')
@@ -3260,6 +3260,12 @@ export function ArkmeSurface({
     timelineRequestsRef.current.clear()
     conversationTargetAbortRef.current?.abort()
     conversationTargetAbortRef.current = undefined
+    conversationTargetPagingRef.current = {
+      revision: 0,
+      generation: timelineGenerationRef.current,
+      pages: 0,
+      aroundRequested: false,
+    }
     pendingConversationTargetLocateRef.current = undefined
     const priorUnreadEntryInFlight = unreadEntryInFlightRef.current
     const priorPendingSyncResetLatest = pendingUnreadSyncResetLatestRef.current
@@ -4550,7 +4556,28 @@ export function ArkmeSurface({
     scheduledTimelineRefreshRef.current = () => {
       if (!activeConversation || !authenticated) return
       const generation = timelineGenerationRef.current
-      void loadTimeline(undefined, true, 40, 'refresh').catch(caught => {
+      const pendingLatest = pendingUnreadSyncResetLatestRef.current
+      const retryingSyncResetLatest = pendingLatest?.key === conversationKey && pendingLatest.generation === generation
+      if (retryingSyncResetLatest && arkmeUi.getSnapshot().conversationTarget) {
+        pendingUnreadSyncResetLatestRef.current = undefined
+        return
+      }
+      if (retryingSyncResetLatest && timelineRequestsRef.current.get('initial')?.returnToLatest) return
+      void loadTimeline(
+        undefined,
+        !retryingSyncResetLatest,
+        40,
+        retryingSyncResetLatest ? 'return-to-latest' : 'refresh',
+      ).then(() => {
+        if (retryingSyncResetLatest
+          && pendingUnreadSyncResetLatestRef.current === pendingLatest
+          && conversationCacheRef.current.getTimeline(conversationKey) !== undefined) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
+      }).catch(caught => {
+        if (retryingSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingLatest) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
         if (generation === timelineGenerationRef.current) {
           setTimelineLoadingKey(current => current === conversationKey ? '' : current)
           setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
@@ -4599,9 +4626,11 @@ export function ArkmeSurface({
   useEffect(() => {
     const target = ui.conversationTarget
     if (!activeConversation || !authenticated || source === undefined || target === undefined
-      || timelineStateKey !== conversationKey) return
+      || timelineStateKey !== conversationKey
+      || arkmeUi.getSnapshot().conversationTarget?.revision !== target.revision) return
     if (conversationTargetLocatedRevisionRef.current === target.revision) return
-    if (conversationTargetPagingRef.current.revision !== target.revision) {
+    if (conversationTargetPagingRef.current.revision !== target.revision
+      || conversationTargetPagingRef.current.generation !== timelineGenerationRef.current) {
       unreadLocateReadScope.current = undefined
       // A newer locate wins even when its row is already loaded (no around request).
       const returning = timelineRequestsRef.current.get('initial')
@@ -4616,7 +4645,12 @@ export function ArkmeSurface({
       }
       conversationTargetAbortRef.current?.abort()
       conversationTargetAbortRef.current = undefined
-      conversationTargetPagingRef.current = { revision: target.revision, pages: 0, aroundRequested: false }
+      conversationTargetPagingRef.current = {
+        revision: target.revision,
+        generation: timelineGenerationRef.current,
+        pages: 0,
+        aroundRequested: false,
+      }
       newerPreloadRef.current = new ConversationHistoryPreload()
       if (pendingConversationTargetLocateRef.current?.revision !== target.revision) {
         pendingConversationTargetLocateRef.current = undefined
@@ -4941,9 +4975,10 @@ export function ArkmeSurface({
         arkmeUi.consumeConversationTarget(target.revision)
       })
       .finally(() => {
-        if (conversationTargetPagingRef.current.revision === target.revision) setLoadingOlder(false)
+        if (conversationTargetPagingRef.current.revision === target.revision
+          && conversationTargetPagingRef.current.generation === timelineGenerationRef.current) setLoadingOlder(false)
       })
-  }, [activeConversation, activateUnreadFallbackGuard, authenticated, authenticatedAccountKey, clearUnreadFallbackGuard, conversationKey, hasMore, items, interwovenMoments, loadTimeline, prepareTimelineReactions, loadingOlder, nextCursor, source, sourceIsChat, sourceProjectionRevision, timelineStateKey, ui.conversationTarget, visibleUnreadLocateKey, finishCalendarNavigation, getConversationReadSource, ownsCalendarNavigation, openLocatedDetail, timelineRefreshScheduler])
+  }, [activeConversation, activateUnreadFallbackGuard, authenticated, authenticatedAccountKey, clearUnreadFallbackGuard, conversationKey, hasMore, items, interwovenMoments, loadTimeline, prepareTimelineReactions, loadingOlder, nextCursor, source, sourceIsChat, sourceProjectionRevision, syncReset, timelineStateKey, ui.conversationTarget, visibleUnreadLocateKey, finishCalendarNavigation, getConversationReadSource, ownsCalendarNavigation, openLocatedDetail, timelineRefreshScheduler])
 
   useEffect(() => {
     const pending = pendingExtensionParentDetailRef.current
@@ -4970,6 +5005,12 @@ export function ArkmeSurface({
     timelineRequestsRef.current.clear()
     conversationTargetAbortRef.current?.abort()
     conversationTargetAbortRef.current = undefined
+    conversationTargetPagingRef.current = {
+      revision: 0,
+      generation: timelineGenerationRef.current,
+      pages: 0,
+      aroundRequested: false,
+    }
     pendingConversationTargetLocateRef.current = undefined
     const priorUnreadEntryInFlight = unreadEntryInFlightRef.current
     const priorPendingSyncResetLatest = pendingUnreadSyncResetLatestRef.current
@@ -5272,7 +5313,8 @@ export function ArkmeSurface({
       const handoff = { ...pendingLatest, started: true }
       pendingUnreadSyncResetLatestRef.current = handoff
       void loadTimeline(undefined, false, 40, 'return-to-latest').then(() => {
-        if (pendingUnreadSyncResetLatestRef.current === handoff) {
+        if (pendingUnreadSyncResetLatestRef.current === handoff
+          && conversationCacheRef.current.getTimeline(conversationKey) !== undefined) {
           pendingUnreadSyncResetLatestRef.current = undefined
         }
       }).catch(caught => {
