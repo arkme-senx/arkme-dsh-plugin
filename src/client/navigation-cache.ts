@@ -138,6 +138,8 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
       ? { badgeUnreadCount: Math.max(0, Math.trunc(item.badgeUnreadCount)) }
       : {}),
     ...(typeof item.notificationAllowed === 'boolean' ? { notificationAllowed: item.notificationAllowed } : {}),
+    ...(item.hasUnreadMention === true && (item.unreadMentionKind === 'all' || item.unreadMentionKind === 'direct')
+      ? { unreadMentionKind: item.unreadMentionKind } : {}),
     ...(typeof item.hasUnreadMention === 'boolean' ? { hasUnreadMention: item.hasUnreadMention } : {}),
     ...(typeof item.isMuted === 'boolean' ? { isMuted: item.isMuted } : {}),
     ...(typeof item.isPinned === 'boolean' ? { isPinned: item.isPinned } : {}),

@@ -144,6 +144,8 @@ import { arkmeRichBackgroundSound, arkmeBackgroundSoundContent } from '../record
 import { arkmeHashTagContentPayload, arkmeHashTagPayload } from '../hashtag.js'
 import {
   arkmeChatConversationPreview,
+  chatUnreadMentionKind,
+  chatUnreadMentionState,
   SourceService,
   type ArkmePrivateChatViewerLabel,
   type ArkmeSourceRefPayload,
@@ -6732,6 +6734,11 @@ nextPublic = next
         const responseUserId = numberValue(data.user_id)
         const snapshot = objectValue(data.unread_snapshot)
         // The snapshot is read after the cursor write and can include another device's newer read.
+        const attention = chatUnreadMentionState(snapshot) === undefined ? data : snapshot
+        const hasUnreadMention = chatUnreadMentionState(attention)
+        const mention = source.kind === 'group_chat' && hasUnreadMention !== undefined
+          ? { hasUnreadMention, unreadMentionKind: hasUnreadMention ? chatUnreadMentionKind(attention) : undefined }
+          : undefined
         const effectiveReadSequence = numberValue(snapshot.read_seq ?? data.effective_read_seq)
         const readAt = numberValue(data.read_at)
         const sessionLastSequence = numberValue(data.session_last_seq)
@@ -6755,7 +6762,7 @@ nextPublic = next
             ...cached,
             ...((cached.readSequence ?? 0) <= effectiveReadSequence && (cached.latestSequence ?? 0) <= sessionLastSequence
               ? { readSequence: effectiveReadSequence, latestSequence: sessionLastSequence, unreadCount,
-                  ...(unreadCount <= 0 ? { hasUnreadMention: false } : {}) }
+                  ...(unreadCount <= 0 ? { hasUnreadMention: false, unreadMentionKind: undefined } : mention) }
               : {}),
           })
         }
@@ -6768,10 +6775,11 @@ nextPublic = next
           effectiveReadSequence,
           unreadCount,
           latestSequence: sessionLastSequence,
+          ...(mention ? { mention } : {}),
         })
         void this.realtime.refreshAttentionSummary()
         confirmedSequence = effectiveReadSequence
-        return { sourceRef, effectiveReadSequence, unreadCount, latestSequence: sessionLastSequence }
+        return { sourceRef, effectiveReadSequence, unreadCount, latestSequence: sessionLastSequence, ...(mention ? { mention } : {}) }
       } finally { finishRead(confirmedSequence) }
     }
   async chatSourceFromBundle(

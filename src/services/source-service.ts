@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/group-unread-mention.md (跨端对齐必读：群聊未读提及优先级与旧接口兼容)
 import {recordOwnerId, type RecordOwnerId} from '../record-owner-id.js'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
 import {
@@ -238,7 +239,12 @@ function backendBooleanValue(value: unknown): boolean | undefined {
   return undefined
 }
 
-function chatUnreadMentionState(unread: Record<string, unknown>): boolean | undefined {
+export function chatUnreadMentionKind(unread: Record<string, unknown>): ArkmeSourceItem['unreadMentionKind'] {
+  const kind = unread.unread_attention_kind ?? unread.unreadAttentionKind
+  return kind === 'all' || kind === 'direct' ? kind : undefined
+}
+
+export function chatUnreadMentionState(unread: Record<string, unknown>): boolean | undefined {
   const explicit = backendBooleanValue(unread.has_unread_attention ?? unread.hasUnreadAttention)
   if (explicit !== undefined) return explicit
   const rawCount = unread.unread_attention_count ?? unread.unreadAttentionCount
@@ -1991,7 +1997,7 @@ export class SourceService {
           ? false
           : backendMentionState === undefined && !latestPreviewMentionsViewer
             ? undefined
-            : backendMentionState === true || latestPreviewMentionsViewer
+            : backendMentionState ?? latestPreviewMentionsViewer
       const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
       const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
       const counterpartUserId = numberValue(counterpart.user_id)
@@ -2050,6 +2056,7 @@ export class SourceService {
         activeAtMillis: previewProjection.activeAtMillis,
         ...attention,
         ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
+        ...(hasUnreadMention ? { unreadMentionKind: chatUnreadMentionKind(unread) } : {}),
         readSequence: numberValue(unread.read_seq),
         isPinned,
         privacyLocked: previewProjection.privacyLocked,
@@ -2650,7 +2657,7 @@ export class SourceService {
         ? false
         : backendMentionState === undefined && !latestMentionsViewer
           ? cached?.hasUnreadMention
-          : backendMentionState === true || latestMentionsViewer
+          : backendMentionState ?? latestMentionsViewer
     const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
     const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
     const directPresenceEligible = sessionKind === 1
@@ -2709,6 +2716,8 @@ export class SourceService {
       ...attention,
       ...(Number.isSafeInteger(unread.read_seq) && Number(unread.read_seq) >= 0 ? { readSequence: Number(unread.read_seq) } : {}),
       ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
+      ...(hasUnreadMention ? { unreadMentionKind: backendMentionState === undefined
+        ? cached?.unreadMentionKind : chatUnreadMentionKind(unread) } : {}),
       isPinned,
       ...(explicitPrivacyLocked === undefined ? {} : { privacyLocked: explicitPrivacyLocked }),
       chatPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),

@@ -167,7 +167,7 @@ export function groupInteractionCoverageKey(
   const unread = objectValue(snapshot.unread_snapshot)
   const policy = objectValue(snapshot.current_policy)
   if (unread.session_last_seq !== sequence || !Number.isSafeInteger(unread.read_seq)) return undefined
-  return JSON.stringify([sequence, unread.read_seq, unread.unread_attention_count, policy.update_at])
+  return JSON.stringify([sequence, unread.read_seq, unread.unread_attention_count, unread.has_unread_attention, unread.unread_attention_kind, policy.update_at])
 }
 
 function notificationTimelineItem(

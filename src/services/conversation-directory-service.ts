@@ -1,13 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { retainNewerArkmeChatActivity, stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { projectArkmeConversationAttention } from '../conversation-attention.js'
-import type { ArkmeBotSummary, ArkmeChatClientEvent, ArkmeConversationDirectoryVisibilityItem, ArkmeSourceItem, ArkmeSourceList, ArkmeTimelinePage } from '../types.js'
+import type { ArkmeBotSummary, ArkmeChatClientEvent, ArkmeConversationDirectoryVisibilityItem, ArkmeSourceItem, ArkmeSourceList, ArkmeSourceReadResult, ArkmeTimelinePage } from '../types.js'
 import { projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, resolveChatBundlePrivacyLocked } from '../message-preview.js'
 import type { ChatSyncUnreadPreview } from '../chat-message-sync.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
-import { arkmeTimelineConversationPreview, projectChatBundlePreview, type SourceService } from './source-service.js'
+import { arkmeTimelineConversationPreview, chatUnreadMentionState, chatUnreadMentionKind, projectChatBundlePreview, type SourceService } from './source-service.js'
 import type { ConversationDirectoryVisibilityService } from './conversation-directory-visibility-service.js'
 import { ArkmePluginError, objectValue, type ServiceRuntime } from './service.js'
 import type { ArkmeChatPolicyUpdatedHint, ArkmeConversationListPreferenceUpdatedHint } from '../chat-realtime.js'
@@ -131,6 +131,14 @@ function extractBundleSequence(bundle: Record<string, unknown>): number | undefi
   return undefined
 }
 
+function snapshotMention(current: ArkmeSourceItem, unread: Record<string, unknown>, count: number) {
+  if (current.kind !== 'group_chat') return {}
+  const hasUnreadMention = count > 0 && chatUnreadMentionState(unread)
+  return hasUnreadMention === undefined ? {} : {
+    hasUnreadMention, unreadMentionKind: hasUnreadMention ? chatUnreadMentionKind(unread) : undefined,
+  }
+}
+
 function projectAuthoritativeDisplaySnapshot(
   current: ArkmeSourceItem,
   bundle: Record<string, unknown>,
@@ -174,6 +182,7 @@ function projectAuthoritativeDisplaySnapshot(
     ...(latestSequence === undefined ? {} : { latestSequence }),
     ...(readSequence === undefined ? {} : { readSequence }),
     ...projectArkmeChatAttentionFromMuted(unreadCount, isMuted === true),
+    ...snapshotMention(current, unread, unreadCount),
     ...(isPinned === undefined ? {} : { isPinned }),
     privacyLocked: false,
     ...(updatedAt === undefined ? {} : {
@@ -276,6 +285,7 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
       'unreadCount',
       'badgeUnreadCount',
       'hasUnreadMention',
+      'unreadMentionKind',
     ] as const) {
       if (previous[field] !== undefined) Object.assign(merged, { [field]: previous[field] })
       else delete merged[field]
@@ -385,14 +395,21 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   // Message sequence and read cursor are separate server facts; restored relations can
   // change unread counts without changing the last message sequence.
   const readSequence = Math.max(previous.readSequence ?? 0, incoming.readSequence ?? 0)
+  if (!stale && incoming.hasUnreadMention !== undefined) merged.unreadMentionKind = incoming.unreadMentionKind
   if (readSequence > 0) {
     merged.readSequence = readSequence
     if ((merged.latestSequence ?? 0) <= readSequence) merged.unreadCount = 0
     else if ((incoming.readSequence ?? 0) < (previous.readSequence ?? 0)
-      && (incoming.latestSequence ?? 0) <= (previous.latestSequence ?? 0)) merged.unreadCount = previous.unreadCount
+      && (incoming.latestSequence ?? 0) <= (previous.latestSequence ?? 0)) {
+      merged.unreadCount = previous.unreadCount
+      if (previous.hasUnreadMention === undefined) delete merged.hasUnreadMention
+      else merged.hasUnreadMention = previous.hasUnreadMention
+      merged.unreadMentionKind = previous.unreadMentionKind
+    }
   }
   Object.assign(merged, projectArkmeChatAttentionFromMuted(merged.unreadCount, merged.isMuted === true))
   if (merged.unreadCount === 0) merged.hasUnreadMention = false
+  if (!merged.hasUnreadMention) delete merged.unreadMentionKind
   // A sparse realtime source carries no authoritative avatar deletion.
   if (!incoming.avatarRef && previous.avatarRef !== undefined) merged.avatarRef = previous.avatarRef
   if (!incoming.avatarRefs?.length && previous.avatarRefs !== undefined) merged.avatarRefs = previous.avatarRefs
@@ -415,13 +432,13 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   return retainNewerArkmeChatActivity(previous, policyProjected)
 }
 
-function projectReadAck(source: ArkmeSourceItem, ack: { effectiveReadSequence: number; unreadCount: number; latestSequence?: number }): ArkmeSourceItem {
+function projectReadAck(source: ArkmeSourceItem, ack: Omit<ArkmeSourceReadResult, 'sourceRef'>): ArkmeSourceItem {
   if ((source.readSequence ?? 0) > ack.effectiveReadSequence) return source
   const latestSequence = Math.max(ack.effectiveReadSequence, ack.latestSequence ?? 0)
   return { ...source, readSequence: Math.max(source.readSequence ?? 0, ack.effectiveReadSequence),
     ...((source.latestSequence ?? 0) <= latestSequence ? {
       ...(ack.latestSequence === undefined ? {} : { latestSequence }), unreadCount: ack.unreadCount,
-      badgeUnreadCount: source.isMuted ? 0 : ack.unreadCount, ...(ack.unreadCount === 0 ? { hasUnreadMention: false } : {}),
+      badgeUnreadCount: source.isMuted ? 0 : ack.unreadCount, ...(ack.unreadCount === 0 ? { hasUnreadMention: false, unreadMentionKind: undefined } : ack.mention),
     } : {}) }
 }
 
@@ -438,7 +455,7 @@ export class ConversationDirectoryService {
   private restrictedSources = new Set<string>()
   private readonly pendingAccessVersions = new Map<string, number>()
   private cachedDirectoryRestored = false
-  private pendingReadAcks = new Map<string, { effectiveReadSequence: number; unreadCount: number; latestSequence?: number }>()
+  private pendingReadAcks = new Map<string, Omit<ArkmeSourceReadResult, 'sourceRef'>>()
   private visibilityMutations = new Map<string, number>()
   private sources = new Map<string, ArkmeSourceItem>()
   private mutations = new Map<string, number>()
@@ -1741,6 +1758,7 @@ export class ConversationDirectoryService {
         latestSequence: latest,
         readSequence: read,
         ...projectArkmeChatAttentionFromMuted(count, current.isMuted === true),
+        ...snapshotMention(current, unread, count),
       }
       rows.push(effectivePrivacyLocked === true ? stripPrivacyLockedChatPreview(nextRow) : nextRow)
     }

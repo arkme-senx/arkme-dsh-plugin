@@ -825,6 +825,21 @@ describe('ArkmeChatDirectoryStore', () => {
     expect(listener).toHaveBeenCalledOnce()
   })
 
+  it('updates mention kind independently of the last message and count', () => {
+    const store = new ArkmeChatDirectoryStore()
+    const source = { sourceRef: 'g', kind: 'group_chat' as const, displayName: '群',
+      activeAtMillis: 10, unreadCount: 2, hasUnreadMention: true, latestSequence: 8 }
+    store.publish([{ ...source, unreadMentionKind: 'direct' }])
+    store.updateReadAck('g', undefined, 7, 1, 8, { hasUnreadMention: true, unreadMentionKind: 'all' })
+    expect(store.getSnapshot().sources[0]?.unreadMentionKind).toBe('all')
+    store.markReadOptimistic(store.getSnapshot().sources[0]!, undefined, 8)
+    expect(store.getSnapshot().sources[0]?.hasUnreadMention).toBe(false)
+    store.rejectOptimisticRead('g', undefined, 8)
+    expect(store.getSnapshot().sources[0]?.unreadMentionKind).toBe('all')
+    store.upsert({ ...source, readSequence: 7, unreadCount: 1 })
+    expect(store.getSnapshot().sources[0]?.unreadMentionKind).toBeUndefined()
+  })
+
   it('keeps read acknowledgements authoritative over stale realtime projections', () => {
     const store = new ArkmeChatDirectoryStore()
     const source = {

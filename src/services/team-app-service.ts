@@ -45,7 +45,7 @@ import {
   normalizePreviewDisplayText,
   resolveArkmeMessagePreview,
 } from '../message-preview.js'
-import type { SourceService, ArkmeGroupAvatarSnapshotProjection } from './source-service.js'
+import { chatUnreadMentionKind, chatUnreadMentionState, type SourceService, type ArkmeGroupAvatarSnapshotProjection } from './source-service.js'
 import type { TeamMemberCandidatePort, TeamMemberCandidatePage, TeamMemberCandidateSource, TeamMemberAddResult } from '../team-member-add-contract.js'
 import { remapLongArticleAssets } from '../long-article-content.js'
 import { sharedAttachments, sharedAttachmentAt, sharedContentBlock, sharedForwardPreview } from '../team-external-chat-presentation.js'
@@ -928,12 +928,14 @@ export class TeamAppService {
     const senderName = str(relation.display_name_snapshot)
     const sender = representation ? `${senderName || '群成员'} [${representation.name}]` : senderName
     const omitSenderPrefix = activityWon || isArkmeMutedPreviewText(preview)
+    const hasUnreadMention = num(unread.unread_count) > 0 && chatUnreadMentionState(unread) === true
     const latestPreviewState = normalizeLatestPreviewState(presentation.latest_preview_state ?? presentation.latestPreviewState)
     return {
       ...source,
       unreadCount: num(unread.unread_count),
       badgeUnreadCount: num(unread.unread_count),
-      hasUnreadMention: unread.has_unread_attention === true,
+      hasUnreadMention,
+      unreadMentionKind: hasUnreadMention ? chatUnreadMentionKind(unread) : undefined,
       latestPreview: preview ? (!omitSenderPrefix && sender ? `${sender}：${preview}` : preview) : '',
       ...(latestPreviewState === undefined ? {} : { latestPreviewState }),
       latestSequence: num(unread.session_last_seq),

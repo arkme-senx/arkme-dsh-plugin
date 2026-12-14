@@ -3727,7 +3727,7 @@ export function ArkmeSurface({
           readSequence,
         })
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
-        arkmeChatDirectory.updateReadAck(source.sourceRef, source.sourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence)
+        arkmeChatDirectory.updateReadAck(source.sourceRef, source.sourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention)
         if (source.kind === 'group_chat') void refreshTeamDirectory(authenticatedAccountKey, false, true)
       } catch (caught) {
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return

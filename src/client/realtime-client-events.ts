@@ -372,6 +372,7 @@ export function useArkmeRealtimeClientEvents(
             update.effectiveReadSequence,
             update.unreadCount,
             update.latestSequence,
+            update.mention,
           )
           return
         }
