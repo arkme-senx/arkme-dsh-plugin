@@ -249,10 +249,20 @@ describe('cache-first adjacent pages', () => {
 
 describe('unified tokenless slice refresh avoids duplicate initial read', () => {
   it('returns an incomplete initial unified response once instead of falling through to a second initial read', async () => {
+    const item1 = record(1)
+    const item2 = record(2)
     const localSlice = {
-      protocolVersion: 3 as const,
-      events: [{ kind: 'message' as const, source: 'messages' as const, eventId: 'e1', item: record(1) }],
-      sources: [],
+      protocolVersion: 2 as const,
+      events: [{
+        kind: 'message' as const,
+        source: 'messages' as const,
+        eventId: 'msg:1',
+        occurredAtMillis: item1.sendAtMillis,
+        orderTie: 'msg:1',
+        contentStatus: 'available' as const,
+        item: item1,
+      }],
+      sources: [{ source: 'messages' as const, status: 'ready' as const, itemCount: 1 }],
       windowTokens: [],
       complete: false,
       hasMore: false,
@@ -260,14 +270,33 @@ describe('unified tokenless slice refresh avoids duplicate initial read', () => 
       newerHasMore: false,
     }
     const incompleteServerPage: ArkmeTimelinePage = {
-      ...page([record(2), record(1)]),
+      ...page([item2, item1]),
       unified: {
-        protocolVersion: 3 as const,
+        protocolVersion: 2 as const,
         events: [
-          { kind: 'message' as const, source: 'messages' as const, eventId: 'e1', item: record(1) },
-          { kind: 'message' as const, source: 'messages' as const, eventId: 'e2', item: record(2) },
+          {
+            kind: 'message' as const,
+            source: 'messages' as const,
+            eventId: 'msg:1',
+            occurredAtMillis: item1.sendAtMillis,
+            orderTie: 'msg:1',
+            contentStatus: 'available' as const,
+            item: item1,
+          },
+          {
+            kind: 'message' as const,
+            source: 'messages' as const,
+            eventId: 'msg:2',
+            occurredAtMillis: item2.sendAtMillis,
+            orderTie: 'msg:2',
+            contentStatus: 'available' as const,
+            item: item2,
+          },
         ],
-        sources: [{ source: 'world_public', status: 'gap' }],
+        sources: [
+          { source: 'messages' as const, status: 'ready' as const, itemCount: 2 },
+          { source: 'world_public' as const, status: 'gap' as const, itemCount: 0 },
+        ],
         windowTokens: ['tok-1'],
         complete: false,
         hasMore: false,
@@ -277,7 +306,7 @@ describe('unified tokenless slice refresh avoids duplicate initial read', () => 
     }
     const read = vi.fn().mockResolvedValue(incompleteServerPage)
     const result = await readConversationTimelineWindow(
-      { items: [record(1)], mode: 'latest', unified: localSlice },
+      { items: [item1], mode: 'latest', unified: localSlice },
       read,
       new AbortController().signal,
       () => true,
