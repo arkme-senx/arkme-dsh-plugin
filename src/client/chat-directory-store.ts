@@ -1380,6 +1380,7 @@ export interface ArkmeChatTimelineSourceDeltaSnapshot {
   items: import('../types.js').ArkmeTimelineItem[]
   removedItemKeys: string[]
   invalidationRevision: number
+  windowMutationRevision: number
   latestSequence?: number
 }
 
@@ -1388,6 +1389,7 @@ const EMPTY_CHAT_TIMELINE_SOURCE_DELTA: ArkmeChatTimelineSourceDeltaSnapshot = {
   items: [],
   removedItemKeys: [],
   invalidationRevision: 0,
+  windowMutationRevision: 0,
 }
 const MAX_SCOPED_REALTIME_SOURCES = 256
 const MAX_TIMELINE_REMOVED_ITEM_KEYS = 512
@@ -1442,7 +1444,7 @@ export class ArkmeChatTimelineDeltaStore {
     for (const sourceKey of new Set([...this.sourceSnapshots.keys(), ...sourceKeys])) {
       if (!sourceKey) continue
       const previous = this.getSnapshotForSource(sourceKey)
-      this.sourceSnapshots.set(sourceKey, { ...previous, revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 })
+      this.sourceSnapshots.set(sourceKey, { ...previous, revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1, windowMutationRevision: previous.windowMutationRevision + 1 })
     }
     retainNewestMapEntries(this.sourceSnapshots)
     this.snapshot = { ...this.snapshot, revision: this.snapshot.revision + 1 }
@@ -1477,7 +1479,7 @@ export class ArkmeChatTimelineDeltaStore {
       this.sourceSnapshots.delete(sourceKey)
       this.sourceSnapshots.set(sourceKey, {
         ...previous, syncChanges: next, syncChangeBytes: bytes,
-        ...(overflow ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 } : {}),
+        ...(overflow ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1, windowMutationRevision: previous.windowMutationRevision + 1 } : {}),
         ...(reset ? { syncReset: { access: reset }, items: [], removedItemKeys: [] } : {}),
       })
       if (reset) this.changeCursorsBySource.delete(sourceKey)
@@ -1489,7 +1491,7 @@ export class ArkmeChatTimelineDeltaStore {
       if (!source.syncChangeBytes || !source.syncChanges) continue
       const tombstones = new Map([...source.syncChanges].filter(([, change]) => !change.item))
       this.sourceSnapshots.set(key, { ...source, syncChanges: tombstones, syncChangeBytes: 0,
-        revision: source.revision + 1, invalidationRevision: source.invalidationRevision + 1 })
+        revision: source.revision + 1, invalidationRevision: source.invalidationRevision + 1, windowMutationRevision: source.windowMutationRevision + 1 })
       bytes -= source.syncChangeBytes
     }
     this.retainChangeCursorsForKnownSources()
@@ -1534,6 +1536,7 @@ export class ArkmeChatTimelineDeltaStore {
         items: [...visibleItems],
         removedItemKeys,
         invalidationRevision: previous?.invalidationRevision ?? 0,
+        windowMutationRevision: previous?.windowMutationRevision ?? 0,
         ...(update.source.latestSequence === undefined ? {} : { latestSequence: update.source.latestSequence }),
       })
     }
@@ -1590,6 +1593,7 @@ export class ArkmeChatTimelineDeltaStore {
       removedItemKeys: boundedRemovedItemKeys,
       invalidationRevision: previous.invalidationRevision
         + (change.changeKind === 'deleted' ? 0 : 1),
+      windowMutationRevision: previous.windowMutationRevision + 1,
       latestSequence: Math.max(previous.latestSequence ?? 0, change.throughSequence),
     })
     retainNewestMapEntries(this.sourceSnapshots)
@@ -1640,26 +1644,54 @@ export interface ArkmeInterwovenInvalidationSnapshot {
   revision: number
 }
 
+export interface ArkmeInterwovenSourceInvalidationSnapshot extends ArkmeInterwovenInvalidationSnapshot {
+  windowMutationRevision: number
+}
+
 /** Realtime frames are invalidation hints only; interwoven content always comes from its owner read endpoint. */
 export class ArkmeInterwovenInvalidationStore {
   private snapshot: ArkmeInterwovenInvalidationSnapshot = { revision: 0 }
   private accountScopeKey: string | undefined
   private nextScopedRevision = 0
   private globalRevision = 0
+  private globalWindowMutationRevision = 0
   private readonly sourceRevisions = new Map<string, number>()
-  private readonly sourceSnapshots = new Map<string, { globalRevision: number; sourceRevision: number; snapshot: ArkmeInterwovenInvalidationSnapshot }>()
+  private readonly sourceWindowMutationRevisions = new Map<string, number>()
+  private readonly sourceSnapshots = new Map<string, {
+    globalRevision: number
+    sourceRevision: number
+    globalWindowMutationRevision: number
+    sourceWindowMutationRevision: number
+    snapshot: ArkmeInterwovenSourceInvalidationSnapshot
+  }>()
   private readonly groupAccessListeners = new Set<(restricted: ReadonlySet<string>) => void>()
   private readonly restrictedGroups = new Set<string>()
   private readonly directoryListeners = new Set<(peers?: readonly string[], revalidate?: boolean, reason?: string, sourceKey?: string) => void>()
   private readonly listeners = new Set<() => void>()
   readonly getSnapshot = (): ArkmeInterwovenInvalidationSnapshot => this.snapshot
-  readonly getSnapshotForSource = (sourceKey: string, canonicalChatSourceKey?:string): ArkmeInterwovenInvalidationSnapshot => {
+  readonly getSnapshotForSource = (sourceKey: string, canonicalChatSourceKey?:string): ArkmeInterwovenSourceInvalidationSnapshot => {
     const sourceRevision = Math.max(this.sourceRevisions.get(sourceKey) ?? 0, canonicalChatSourceKey ? this.sourceRevisions.get(canonicalChatSourceKey) ?? 0 : 0)
+    const sourceWindowMutationRevision = Math.max(
+      this.sourceWindowMutationRevisions.get(sourceKey) ?? 0,
+      canonicalChatSourceKey ? this.sourceWindowMutationRevisions.get(canonicalChatSourceKey) ?? 0 : 0,
+    )
     const cached = this.sourceSnapshots.get(sourceKey)
-    if (cached?.globalRevision === this.globalRevision && cached.sourceRevision === sourceRevision) return cached.snapshot
-    const snapshot = { revision: Math.max(this.globalRevision, sourceRevision) }
+    if (cached?.globalRevision === this.globalRevision
+      && cached.sourceRevision === sourceRevision
+      && cached.globalWindowMutationRevision === this.globalWindowMutationRevision
+      && cached.sourceWindowMutationRevision === sourceWindowMutationRevision) return cached.snapshot
+    const snapshot: ArkmeInterwovenSourceInvalidationSnapshot = {
+      revision: Math.max(this.globalRevision, sourceRevision),
+      windowMutationRevision: Math.max(this.globalWindowMutationRevision, sourceWindowMutationRevision),
+    }
     this.sourceSnapshots.delete(sourceKey)
-    this.sourceSnapshots.set(sourceKey, { globalRevision: this.globalRevision, sourceRevision, snapshot })
+    this.sourceSnapshots.set(sourceKey, {
+      globalRevision: this.globalRevision,
+      sourceRevision,
+      globalWindowMutationRevision: this.globalWindowMutationRevision,
+      sourceWindowMutationRevision,
+      snapshot,
+    })
     retainNewestMapEntries(this.sourceSnapshots)
     return snapshot
   }
@@ -1673,7 +1705,9 @@ export class ArkmeInterwovenInvalidationStore {
     this.accountScopeKey = normalized
     this.nextScopedRevision = 0
     this.globalRevision = 0
+    this.globalWindowMutationRevision = 0
     this.sourceRevisions.clear()
+    this.sourceWindowMutationRevisions.clear()
     this.restrictedGroups.clear()
     this.sourceSnapshots.clear()
     this.snapshot = { revision: this.snapshot.revision + 1 }
@@ -1704,14 +1738,22 @@ export class ArkmeInterwovenInvalidationStore {
     for (const listener of this.directoryListeners) listener(undefined, false, reason)
   }
   invalidate(sourceKey?: string, interactionPeers?: readonly string[], revalidate = false, reason = 'unscoped'): void {
+    const isTailSessionDelta = reason === 'session-delta-unscoped' || reason === 'group-session-delta-unscoped'
     if (sourceKey === undefined || sourceKey.trim() === '') {
-      this.globalRevision = ++this.nextScopedRevision
+      const revision = ++this.nextScopedRevision
+      this.globalRevision = revision
+      if (!isTailSessionDelta) this.globalWindowMutationRevision = revision
       this.sourceSnapshots.clear()
     } else {
       const normalized = sourceKey.trim()
       const revision = ++this.nextScopedRevision
       this.sourceRevisions.delete(normalized)
       this.sourceRevisions.set(normalized, revision)
+      if (!isTailSessionDelta) {
+        this.sourceWindowMutationRevisions.delete(normalized)
+        this.sourceWindowMutationRevisions.set(normalized, revision)
+        retainNewestMapEntries(this.sourceWindowMutationRevisions)
+      }
       this.sourceSnapshots.delete(normalized)
       retainNewestMapEntries(this.sourceRevisions)
     }
