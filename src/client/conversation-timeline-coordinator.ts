@@ -56,7 +56,7 @@ function emptySourceWatermarkState(): SourceWatermarkState {
 
 export interface MemberProfileReconcileResult {
   readonly hasPending: boolean
-  readonly shouldSchedule: boolean
+  readonly canSchedule: boolean
   readonly cleared: boolean
 }
 
@@ -141,7 +141,7 @@ export class ConversationTimelineWatermarkTracker {
     const existing = this.peek(sourceKey)
     const hadPending = (existing?.pendingMemberProfileEventIds.size ?? 0) > 0
     if (!hadPending && !params.memberProfilesPending) {
-      return { hasPending: false, shouldSchedule: false, cleared: false }
+      return { hasPending: false, canSchedule: false, cleared: false }
     }
     const state = this.touch(sourceKey)
     const pending = state.pendingMemberProfileEventIds
@@ -185,17 +185,25 @@ export class ConversationTimelineWatermarkTracker {
     if (pending.size === 0) {
       state.memberProfileRetries = 0
     }
-    let shouldSchedule = false
-    if (params.memberProfilesPending && state.memberProfileRetries < MAX_MEMBER_PROFILE_RETRIES) {
-      state.memberProfileRetries += 1
-      shouldSchedule = true
-    }
+    const canSchedule = params.memberProfilesPending && state.memberProfileRetries < MAX_MEMBER_PROFILE_RETRIES
 
     return {
       hasPending: pending.size > 0,
-      shouldSchedule,
+      canSchedule,
       cleared,
     }
+  }
+
+  /**
+   * Consumes one member-profile compensation retry slot only when the caller actually schedules
+   * a member-profile follow-up refresh (never when another refresh branch handles or preempts it).
+   */
+  consumeMemberProfileRetry(sourceKey: string): boolean {
+    const state = this.peek(sourceKey)
+    if (state === undefined || state.pendingMemberProfileEventIds.size === 0) return false
+    if (state.memberProfileRetries >= MAX_MEMBER_PROFILE_RETRIES) return false
+    state.memberProfileRetries += 1
+    return true
   }
 
   clearPendingMemberProfiles(sourceKey: string): void {

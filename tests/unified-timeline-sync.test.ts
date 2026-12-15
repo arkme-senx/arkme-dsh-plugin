@@ -32,7 +32,7 @@ function setup(unavailable = false, readbackMissing = false, createPort?: (port:
       case 'invalidate-all': store.invalidateAll(); break
       case 'retire-all-windows': store.retireAllWindows(); break
       case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
-      case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.hints); break
+      case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
       case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
       case 'read': result = readbackMissing ? undefined : store.read(command.scope, command.request, command.anchorId, command.latest); break
       case 'write': {
@@ -896,7 +896,9 @@ it('persists unconfirmed window retirement across Host restart when worker rejec
     const port: TimelineCachePort = {
       isClosed: false,
       async call<T>(command: TimelineCacheCommand): Promise<T> {
-        if (rejectRetire && command.kind === 'retire-windows') throw new Error('worker rejected retire-windows')
+        if (rejectRetire && (command.kind === 'retire-windows' || command.kind === 'retire-all-windows')) {
+          throw new Error('worker rejected retire-windows')
+        }
         let result: unknown
         switch (command.kind) {
           case 'sync': result = store.sync(command.command); break
@@ -904,7 +906,7 @@ it('persists unconfirmed window retirement across Host restart when worker rejec
           case 'invalidate-all': store.invalidateAll(); break
           case 'retire-all-windows': store.retireAllWindows(); break
           case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
-          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.hints); break
+          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
           case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
           case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
           case 'write': {
@@ -1115,7 +1117,7 @@ it('revalidates unconfirmed projections across restart when BOTH pending-marker 
           case 'invalidate-all': store.invalidateAll(); break
           case 'retire-all-windows': store.retireAllWindows(); break
           case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
-          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.hints); break
+          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
           case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
           case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
           case 'write': {
@@ -1209,5 +1211,267 @@ it('revalidates unconfirmed projections across restart when BOTH pending-marker 
   } finally {
     host4.owner.dispose()
     host4.store.close()
+  }
+})
+
+it('rejects a late succeeding old-generation continuation and preserves a newer around window across repeated 2002s (R5-001)', async () => {
+  const { directory, owner, post } = setup()
+  const scope = JSON.stringify(['test', 1, 'chat'])
+  const windowInvalid = () => new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' })
+
+  // 1. Old initial window (gen1, t1) commits, then fresh around window (gen2, t2 > t1) commits.
+  post.mockResolvedValueOnce(response('gen1-initial', {
+    timeline_items: [{ event_id: 'event-gen1-init', kind: 'wechat_import', source: 'wechat_import', occurred_at: 100, order_tie: 'event-gen1-init', content_status: 'available', payload: { text_content: 'gen1-initial' } }],
+    newer_has_more: true,
+    newer_cursor: 'gen1-cur-1',
+    window_token: 'win-gen1-1',
+  }))
+  const gen1 = await owner.read('ref')
+  const gen1Cursor = gen1.unified!.newerCursor!
+
+  post.mockResolvedValueOnce(response('gen2-around', {
+    timeline_items: [{ event_id: 'event-gen2-around', kind: 'wechat_import', source: 'wechat_import', occurred_at: 200, order_tie: 'event-gen2-around', content_status: 'available', payload: { text_content: 'gen2-around' } }],
+    newer_has_more: true,
+    newer_cursor: 'gen2-cur-1',
+    window_token: 'win-gen2-1',
+  }))
+  const gen2 = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2 })
+  const gen2Anchor = gen2.unified!.events[0]!.eventId
+  const gen2Cursor = gen2.unified!.newerCursor!
+
+  // 2. Also commit a higher-ticket gen1 continuation BEFORE 2002 arrives (t_early > t2) to prove generation-based
+  // deletion removes ALL gen1 pages regardless of ticket order while keeping gen2 intact.
+  post.mockResolvedValueOnce(response('gen1-early-cont', {
+    timeline_items: [{ event_id: 'event-gen1-early', kind: 'wechat_import', source: 'wechat_import', occurred_at: 110, order_tie: 'event-gen1-early', content_status: 'available', payload: { text_content: 'gen1-early-cont' } }],
+    newer_has_more: true,
+    newer_cursor: 'gen1-cur-2',
+    window_token: 'win-gen1-2',
+  }))
+  const gen1Early = await owner.read('ref', { mode: 'newer', cursor: gen1Cursor })
+  const gen1Cursor2 = gen1Early.unified!.newerCursor!
+
+  // 3. Start TWO concurrent gen1 requests AFTER gen2: req1 (t3) hits 2002, while req2 (t4 > t3 > t2) succeeds late!
+  const req1Gate = Promise.withResolvers<ReturnType<typeof response>>()
+  const req2Gate = Promise.withResolvers<ReturnType<typeof response>>()
+  post
+    .mockImplementationOnce(() => req1Gate.promise)
+    .mockImplementationOnce(() => req2Gate.promise)
+
+  const req1 = owner.read('ref', { mode: 'newer', cursor: gen1Cursor })
+  const req2 = owner.read('ref', { mode: 'newer', cursor: gen1Cursor2 })
+  await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(5))
+
+  // req1 gets 2002 -> retires gen1 (deleting BOTH gen1-init and gen1-early-cont) while keeping gen2 untouched & stale=false!
+  req1Gate.reject(windowInvalid())
+  await expect(req1).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+
+  // req2 (holding higher ticket t4 > t3 > t2 from gen1) SUCCEEDS late -> MUST be rejected as chat-timeline-stale and NEVER commit!
+  req2Gate.resolve(response('gen1-late-success', {
+    timeline_items: [{ event_id: 'event-gen1-late', kind: 'wechat_import', source: 'wechat_import', occurred_at: 120, order_tie: 'event-gen1-late', content_status: 'available', payload: { text_content: 'gen1-late-success' } }],
+    newer_has_more: true,
+    newer_cursor: 'gen1-cur-3',
+    window_token: 'win-gen1-3',
+  }))
+  await expect(req2).rejects.toMatchObject({ code: 'chat-timeline-stale' })
+
+  // A second late gen1 2002 MUST STILL preserve gen2!
+  post.mockRejectedValueOnce(windowInvalid())
+  await expect(owner.read('ref', { mode: 'newer', cursor: gen1Cursor2 })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+
+  // Verify SQLite directly: zero gen1 pages survive, req2 never persisted as stale=false, and gen2 is untouched & fresh.
+  await expect(owner.read('ref', { mode: 'newer', cursor: gen1Cursor2, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+  const reopenedAfterGen1 = new UnifiedTimelineCache(directory)
+  try {
+    expect(reopenedAfterGen1.read(scope, '', undefined, true)).toBeUndefined()
+    expect(reopenedAfterGen1.read(scope, '', gen1Early.unified!.events[0]!.eventId)).toBeUndefined()
+    const preservedGen2 = reopenedAfterGen1.read(scope, '', gen2Anchor)
+    expect(preservedGen2?.unified?.newerCursor).toBe(gen2Cursor)
+    expect(preservedGen2?.cache?.stale).toBe(false)
+  } finally { reopenedAfterGen1.close() }
+
+  // 4. A gen2 continuation commits cleanly, and a later genuine 2002 on gen2 retires ALL gen2 pages!
+  post.mockResolvedValueOnce(response('gen2-cont', {
+    timeline_items: [{ event_id: 'event-gen2-cont', kind: 'wechat_import', source: 'wechat_import', occurred_at: 210, order_tie: 'event-gen2-cont', content_status: 'available', payload: { text_content: 'gen2-cont' } }],
+    newer_has_more: false,
+    newer_cursor: 'gen2-cur-2',
+    window_token: 'win-gen2-2',
+  }))
+  const gen2Cont = await owner.read('ref', { mode: 'newer', cursor: gen2Cursor })
+  expect(gen2Cont.cache?.persistence).toBe('committed')
+
+  post.mockRejectedValueOnce(windowInvalid())
+  await expect(owner.read('ref', { mode: 'newer', cursor: gen2Cont.unified!.newerCursor! })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+
+  const reopenedAfterGen2 = new UnifiedTimelineCache(directory)
+  try {
+    expect(reopenedAfterGen2.read(scope, '', gen2Anchor)).toBeUndefined()
+    expect(reopenedAfterGen2.read(scope, '', gen2Cont.unified!.events[0]!.eventId)).toBeUndefined()
+  } finally { reopenedAfterGen2.close() }
+})
+
+it('retires both conversation A and B across restart even if a partial legacy journal only listed A and B failed while worker rejected (R5-002)', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'arkme timeline multi-scope-fail '))
+  const legacyJournalPath = join(directory, 'timeline-pending-retirements.json')
+  const scopeA = JSON.stringify(['test', 1, 'chat-a'])
+  const scopeB = JSON.stringify(['test', 1, 'chat-b'])
+  const worldCard = (id: string) => ({
+    event_id: `world-${id}`,
+    kind: 'world_public',
+    source: 'world_public',
+    occurred_at: 150,
+    order_tie: `world-${id}`,
+    content_status: 'available',
+    payload: { record_uid: `rec-${id}`, nick_name: '好友' },
+  })
+  const makeHost = (initialRejectRetire: boolean) => {
+    let rejectRetire = initialRejectRetire
+    const store = new UnifiedTimelineCache(directory)
+    const post = vi.fn(async (_route?: string, body?: { chat_session_uid?: string }) => response('default', { chat_session_uid: body?.chat_session_uid ?? 'chat-a' }))
+    const commands: string[] = []
+    const port: TimelineCachePort = {
+      isClosed: false,
+      async call<T>(command: TimelineCacheCommand): Promise<T> {
+        commands.push(command.kind)
+        if (rejectRetire && (command.kind === 'retire-windows' || command.kind === 'retire-all-windows')) {
+          throw new Error('worker rejected retirement')
+        }
+        let result: unknown
+        switch (command.kind) {
+          case 'sync': result = store.sync(command.command); break
+          case 'reserve': result = store.reserve(); break
+          case 'invalidate-all': store.invalidateAll(); break
+          case 'retire-all-windows': store.retireAllWindows(); break
+          case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
+          case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
+          case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
+          case 'write': {
+            const access = { restored: false }
+            const accepted = store.write(command.scope, command.request, command.page, command.options, access)
+            const page = accepted && command.readBack ? store.read(command.scope, command.request) : undefined
+            result = access.restored && command.readBack ? { restoredAccess: true, page } : accepted && command.readBack ? page : accepted
+            break
+          }
+          case 'invalidate': store.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly); break
+          case 'invalidate-source': store.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly); break
+        }
+        return result as T
+      },
+      close() {},
+    }
+    const owner = new UnifiedChatTimelineService(
+      { config: { environment: 'test', fileStateDirectory: directory }, stateStore: { uniqueCode: async () => 'secret' },
+        requireSession: async () => ({ userId: 1 }), authenticatedChatPost: post } as never,
+      {
+        openSourceRef: async (ref: string) => ({ kind: 'private_chat', ownerRef: ref === 'ref-b' ? 'chat-b' : 'chat-a' }),
+        sourceItem: async (src: { ownerRef: string }) => ({ sourceRef: src.ownerRef === 'chat-b' ? 'ref-b' : 'ref-a', sourceKey: `key-${src.ownerRef}`, kind: 'private_chat' }),
+        chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation,
+      } as never,
+      { projectChatTimelineItems: async () => [] } as never, {} as never, () => port,
+    )
+    return { owner, store, post, commands, setRejectRetire: (value: boolean) => { rejectRetire = value } }
+  }
+  const seedSyncedBodies = async (owner: UnifiedChatTimelineService) => {
+    const { epoch } = await owner.sync<import('../src/chat-message-sync.js').ChatSyncPlan>({ action: 'begin', account: 'test:1' })
+    const makeSession = (uid: string, scope: string, sourceKey: string, msgId: string) => ({
+      uid, kind: 1, membership: 1, accessible: true, complete: true,
+      position: { cursor: 10, initialized: true, membership_version: 1 }, cacheRequired: false, scope, sourceKey,
+      work: [{ id: msgId, revision: 1, version: 1, state: 'available' as const, sequence: 1, unread: true, eventId: `ev:${msgId}`, itemKey: `k:${msgId}` }],
+    })
+    const sessions = [makeSession('chat-a', scopeA, 'key-chat-a', 'a-1'), makeSession('chat-b', scopeB, 'key-chat-b', 'b-1')]
+    const manifestPage = { manifest: true, checkpoint: 'cp-ab', hasMore: false, retry: false, sessions }
+    await owner.sync({ action: 'manifest', account: 'test:1', epoch, expectedCheckpoint: '', page: manifestPage, ticket: await owner.syncTicket(), now: 0 })
+    await owner.sync({ action: 'freeze', account: 'test:1', epoch })
+    await owner.sync({
+      action: 'commit', account: 'test:1', epoch, expectedCheckpoint: 'cp-ab', ticket: await owner.syncTicket(), now: 0,
+      page: {
+        ...manifestPage, manifest: false,
+        sessions: sessions.map(s => ({
+          ...s,
+          work: s.work.map(w => ({
+            ...w,
+            event: {
+              eventId: w.eventId, kind: 'message' as const, source: 'messages' as const, occurredAtMillis: 100, orderTie: w.id, contentStatus: 'available' as const,
+              item: { itemUid: w.id, sequence: 1, recordOwnerUserId: 2, recordVersion: 1, timelineItemKey: w.itemKey, textContent: `body-${w.id}` } as never,
+            },
+          })),
+        })),
+      },
+    })
+  }
+  cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
+
+  // 1. Host 1 commits synced native bodies and projections for BOTH A and B.
+  const host1 = makeHost(false)
+  let cursorA = ''
+  let cursorB = ''
+  try {
+    await seedSyncedBodies(host1.owner)
+    host1.post
+      .mockResolvedValueOnce(response('a-init', {
+        chat_session_uid: 'chat-a',
+        timeline_items: [
+          { event_id: 'ev-a-old', kind: 'wechat_import', source: 'wechat_import', occurred_at: 120, order_tie: 'ev-a-old', content_status: 'available', payload: { text_content: 'a-init' } },
+          worldCard('a'),
+        ],
+        newer_cursor: 'cur-a-old',
+        window_token: 'win-a-old',
+      }))
+      .mockResolvedValueOnce(response('b-init', {
+        chat_session_uid: 'chat-b',
+        timeline_items: [
+          { event_id: 'ev-b-old', kind: 'wechat_import', source: 'wechat_import', occurred_at: 120, order_tie: 'ev-b-old', content_status: 'available', payload: { text_content: 'b-init' } },
+          worldCard('b'),
+        ],
+        newer_cursor: 'cur-b-old',
+        window_token: 'win-b-old',
+      }))
+    cursorA = (await host1.owner.read('ref-a')).unified!.newerCursor!
+    cursorB = (await host1.owner.read('ref-b')).unified!.newerCursor!
+
+    // Worker starts rejecting retirements; A gets 2002, then a partial legacy journal containing ONLY A sits on disk,
+    // and B also gets 2002 while worker still rejects.
+    host1.setRejectRetire(true)
+    const windowInvalid = () => new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' })
+    host1.post.mockRejectedValueOnce(windowInvalid()).mockRejectedValueOnce(windowInvalid())
+    await expect(host1.owner.read('ref-a', { mode: 'newer', cursor: cursorA })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+    writeFileSync(legacyJournalPath, JSON.stringify([{ scope: scopeA, cursors: [cursorA], windowTokens: [], requestKeys: [] }]))
+    await expect(host1.owner.read('ref-b', { mode: 'newer', cursor: cursorB })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+  } finally {
+    host1.owner.dispose()
+    host1.store.close()
+  }
+
+  // 2. Host 2 restarts (worker STILL rejecting): MUST NOT trust the partial legacy journal that only listed A;
+  // BOTH A and B projections & stale cursors are blocked while synced native bodies remain readable!
+  const host2 = makeHost(true)
+  try {
+    await expect(host2.owner.read('ref-a', { mode: 'newer', cursor: cursorA, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    await expect(host2.owner.read('ref-b', { mode: 'newer', cursor: cursorB, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    const offlineA = await host2.owner.read('ref-a', { cacheOnly: true })
+    const offlineB = await host2.owner.read('ref-b', { cacheOnly: true })
+    expect(offlineA.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineA.unified?.newerCursor).toBeUndefined()
+    expect(offlineA.items.map(i => i.itemUid)).toEqual(['a-1'])
+    expect(offlineB.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineB.unified?.newerCursor).toBeUndefined()
+    expect(offlineB.items.map(i => i.itemUid)).toEqual(['b-1'])
+  } finally {
+    host2.owner.dispose()
+    host2.store.close()
+  }
+
+  // 3. Host 3 restarts with healthy worker: runs retire-all-windows for BOTH A and B, removes stale legacy journal, preserves native bodies!
+  const host3 = makeHost(false)
+  try {
+    const offlineB = await host3.owner.read('ref-b', { cacheOnly: true })
+    expect(offlineB.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineB.items.map(i => i.itemUid)).toEqual(['b-1'])
+    expect(existsSync(legacyJournalPath)).toBe(false)
+    expect(host3.store.read(scopeA, '', undefined, true)).toBeUndefined()
+    expect(host3.store.read(scopeB, '', undefined, true)).toBeUndefined()
+  } finally {
+    host3.owner.dispose()
+    host3.store.close()
   }
 })

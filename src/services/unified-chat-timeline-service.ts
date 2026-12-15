@@ -1,16 +1,16 @@
 import { measureConversationReadPhase, noteConversationRead } from '../conversation-read-diagnostics.js'
 import { isSystemTimelineAnchorSource, systemTimelineAnchorCodec } from './system-timeline-anchor.js'
 import type { OfflineContextService } from './offline-context-service.js'
-import { TimelineCacheWorker, type TimelineCachePort, type TimelineCacheCommand, type TimelineWindowRetirementHints } from '../timeline-cache-port.js'
+import { TimelineCacheWorker, type TimelineCachePort, type TimelineCacheCommand } from '../timeline-cache-port.js'
 import { reconcileUnifiedTimeline } from '../unified-timeline-reconcile.js'
 import { TIMELINE_CACHE_FILE } from '../unified-timeline-cache.js'
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { securePrivateDirectorySync, securePrivateFileSync } from '../private-filesystem.js'
 import { mergeLocalTimelinePage, type LocalWindowBookmark } from './local-timeline-window.js'
 import { TimelineTokenCodec } from './timeline-token.js'
 import { chatTimelineEventId } from './timeline-event-id.js'
-import { createHmac } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 import type { ChatSyncCommand, ChatSyncDisplayEdge, ChatSyncLocalPage } from '../chat-message-sync.js'
 import { recallChatCodec, recallPolicyEvent } from './conversation-recall-service.js'
 import { recordOwnerId } from '../record-owner-id.js'
@@ -71,20 +71,20 @@ export class UnifiedChatTimelineService {
   private readOrder = 0
   private readonly knownSources = new Map<string, { scope: string; canonical?:string; userId: number; revision: number; refreshRevision: number; grantedAt: number; deniedAt: number }>()
   private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void> }>()
-  private readonly pendingWindowRetirements = new Map<string, { scope: string; ticket?: number; cursors: string[]; windowTokens: string[]; requestKeys: string[] }>()
+  private readonly retiredGenerations = new Set<string>()
   private invalidating: Promise<void> | undefined
   private readonly unsubscribe: (() => void) | undefined
-  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.pendingWindowRetirements.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
+  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
   reset(): void { this.epoch++; this.knownSources.clear() }
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
     private readonly chat: ChatService, private readonly interwoven: InterwovenService,
     private readonly createCache: (directory: string) => TimelineCachePort = directory => new TimelineCacheWorker(directory),
     private readonly offlineContexts?: Pick<OfflineContextService, 'timelineReference' | 'timelineAnchor' | 'messageAnchor' | 'messageReference'>) {
     this.unsubscribe = runtime.subscribeAccountScope?.(() => this.reset())
-    this.loadPendingWindowRetirements()
+    this.loadProjectionCleanState()
   }
 
-  private pendingRetirementsPath(): string | undefined {
+  private legacyPendingRetirementsPath(): string | undefined {
     return this.runtime.config.fileStateDirectory ? join(this.runtime.config.fileStateDirectory, 'timeline-pending-retirements.json') : undefined
   }
   private projectionsCleanPath(): string | undefined {
@@ -95,108 +95,76 @@ export class UnifiedChatTimelineService {
     if (!dir) return false
     return existsSync(join(dir, 'timeline', TIMELINE_CACHE_FILE)) || existsSync(join(dir, TIMELINE_CACHE_FILE))
   }
+  private hasPendingWindowRetirements(): boolean {
+    for (const { command } of this.pendingInvalidations.values()) {
+      if (command.kind === 'retire-windows') return true
+    }
+    return false
+  }
+  private noteRetiredGeneration(scope: string, generation: string): void {
+    const key = JSON.stringify([scope, generation])
+    this.retiredGenerations.delete(key)
+    this.retiredGenerations.add(key)
+    while (this.retiredGenerations.size > 512) {
+      const oldest = this.retiredGenerations.values().next().value
+      if (oldest === undefined) break
+      this.retiredGenerations.delete(oldest)
+    }
+  }
+  private isWindowGenerationRetired(scope: string, generation: string): boolean {
+    if (this.retiredGenerations.has(JSON.stringify([scope, generation]))) return true
+    for (const { command } of this.pendingInvalidations.values()) {
+      if (command.kind === 'retire-windows' && command.scope === scope
+        && (command.generation === undefined || command.generation === generation)) {
+        return true
+      }
+    }
+    return false
+  }
   private markProjectionsClean(): void {
     if (this.projectionsMarkedClean) return
     const filePath = this.projectionsCleanPath()
     const directory = this.runtime.config.fileStateDirectory
     if (!filePath || !directory || !existsSync(directory)) return
     try {
+      const legacyPath = this.legacyPendingRetirementsPath()
+      if (legacyPath && existsSync(legacyPath)) {
+        rmSync(legacyPath, { force: true })
+        if (existsSync(legacyPath)) return
+      }
       securePrivateDirectorySync(directory)
       writeFileSync(filePath, '1', { mode: 0o600 })
       securePrivateFileSync(filePath)
       this.projectionsMarkedClean = true
     } catch {
-      // If clean sentinel cannot be persisted, next startup will conservatively revalidate projections.
+      // If clean confirmation cannot be persisted, next startup conservatively runs retire-all-windows.
     }
   }
   private clearProjectionsClean(): void {
     this.projectionsMarkedClean = false
     const filePath = this.projectionsCleanPath()
     if (!filePath) return
-    try { rmSync(filePath, { force: true }) } catch { /* Best-effort unlink; journal write also runs below. */ }
-  }
-  private loadPendingWindowRetirements(): void {
-    const filePath = this.pendingRetirementsPath()
-    if (!filePath) return
-    let raw: string
-    try { raw = readFileSync(filePath, 'utf8') }
-    catch (error) {
-      if ((error as { code?: string })?.code === 'ENOENT') {
-        const cleanPath = this.projectionsCleanPath()
-        if (cleanPath && existsSync(cleanPath)) {
-          this.projectionsMarkedClean = true
-        } else if (this.hasExistingTimelineDatabase()) {
-          // A previous Host exited without confirming clean projection retirement (e.g. marker write + worker failure).
-          // Revalidate projections via retire-all-windows while keeping independently synced native message bodies readable.
-          this.retireAllPending++
-        }
-        return
-      }
-      this.retireAllPending++
-      return
-    }
     try {
-      const parsed = JSON.parse(raw) as unknown
-      if (!Array.isArray(parsed)) { this.retireAllPending++; return }
-      for (const entry of parsed) {
-        if (!entry || typeof entry !== 'object') { this.retireAllPending++; return }
-        const scope = (entry as { scope?: unknown }).scope
-        if (typeof scope !== 'string' || !scope) { this.retireAllPending++; return }
-        const ticketValue = (entry as { ticket?: unknown }).ticket
-        const ticket = typeof ticketValue === 'number' && Number.isSafeInteger(ticketValue) && ticketValue > 0 ? ticketValue : undefined
-        const cursors = Array.isArray((entry as { cursors?: unknown }).cursors)
-          ? (entry as { cursors: unknown[] }).cursors.filter((value): value is string => typeof value === 'string' && value.length > 0).slice(0, 32)
-          : []
-        const windowTokens = Array.isArray((entry as { windowTokens?: unknown }).windowTokens)
-          ? (entry as { windowTokens: unknown[] }).windowTokens.filter((value): value is string => typeof value === 'string' && value.length > 0).slice(0, 64)
-          : []
-        const requestKeys = Array.isArray((entry as { requestKeys?: unknown }).requestKeys)
-          ? (entry as { requestKeys: unknown[] }).requestKeys.filter((value): value is string => typeof value === 'string' && value.length > 0).slice(0, 32)
-          : []
-        const record = { scope, ...(ticket === undefined ? {} : { ticket }), cursors, windowTokens, requestKeys }
-        this.pendingWindowRetirements.set(scope, record)
-        this.pendingInvalidations.set(JSON.stringify(['retire-windows', scope]), { command: this.windowRetirementCommand(record) })
-      }
-    } catch {
+      rmSync(filePath, { force: true })
+      if (!existsSync(filePath)) return
+    } catch { /* Fall through to overwrite sentinel in place when unlink is denied. */ }
+    try { writeFileSync(filePath, '0', { mode: 0o600 }) } catch { /* Best-effort sentinel invalidation. */ }
+  }
+  private loadProjectionCleanState(): void {
+    const cleanPath = this.projectionsCleanPath()
+    if (!cleanPath) return
+    const legacyPath = this.legacyPendingRetirementsPath()
+    const hasLegacyJournal = legacyPath !== undefined && existsSync(legacyPath)
+    let confirmedClean = false
+    if (!hasLegacyJournal) {
+      try { confirmedClean = readFileSync(cleanPath, 'utf8') === '1' } catch { confirmedClean = false }
+    }
+    if (confirmedClean) {
+      this.projectionsMarkedClean = true
+    } else if (this.hasExistingTimelineDatabase()) {
+      // Projections lack a verified clean confirmation (missing/invalid sentinel or leftover legacy journal).
+      // Retire all projections once before opening projection reads while keeping synced native bodies readable.
       this.retireAllPending++
-    }
-  }
-  private persistPendingWindowRetirements(): void {
-    const filePath = this.pendingRetirementsPath()
-    const directory = this.runtime.config.fileStateDirectory
-    if (!filePath || !directory) return
-    try {
-      if (!this.pendingWindowRetirements.size) {
-        rmSync(filePath, { force: true })
-        return
-      }
-      if (!existsSync(directory)) return
-      securePrivateDirectorySync(directory)
-      const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-      try {
-        writeFileSync(tempPath, JSON.stringify([...this.pendingWindowRetirements.values()]), { mode: 0o600 })
-        securePrivateFileSync(tempPath)
-        renameSync(tempPath, filePath)
-        securePrivateFileSync(filePath)
-      } catch (error) {
-        try { rmSync(tempPath, { force: true }) } catch { /* ignore temp cleanup failure */ }
-        throw error
-      }
-    } catch {
-      // Clean sentinel was already unlinked; if SQLite retirement also fails, next startup runs retire-all-windows.
-    }
-  }
-  private windowRetirementCommand(record: { scope: string; ticket?: number; cursors: string[]; windowTokens: string[]; requestKeys: string[] }): TimelineCacheCommand {
-    const hints: TimelineWindowRetirementHints = {
-      ...(record.cursors.length ? { cursors: [...record.cursors] } : {}),
-      ...(record.windowTokens.length ? { windowTokens: [...record.windowTokens] } : {}),
-      ...(record.requestKeys.length ? { requestKeys: [...record.requestKeys] } : {}),
-    }
-    return {
-      kind: 'retire-windows',
-      scope: record.scope,
-      ...(record.ticket === undefined ? {} : { ticket: record.ticket }),
-      ...(hints.cursors || hints.windowTokens || hints.requestKeys ? { hints } : {}),
     }
   }
 
@@ -276,7 +244,7 @@ export class UnifiedChatTimelineService {
 
   private async queueInvalidation(sourceKey: string, timelineItemKey: string | undefined, terminal: boolean, refreshOnly: boolean,
     denial?: { scope: string; userId: number; order: number; ticket: number | undefined; settle: (accepted: boolean, provisional?: boolean) => void | Promise<void> },
-    retireWindow?: { scope: string; ticket: number | undefined; cursor?: string; windowTokens?: readonly string[]; requestKey?: string }): Promise<void> {
+    retireWindow?: { scope: string; ticket: number | undefined; generation?: string }): Promise<void> {
     if (this.disposed) return
     const known = this.knownSources.get(sourceKey)
     if (known) {
@@ -285,7 +253,7 @@ export class UnifiedChatTimelineService {
       this.runtime.invalidateKey?.(this.runtime.requestScope(known.userId), 'unified-timeline:')
     }
     const key = retireWindow !== undefined
-      ? JSON.stringify(['retire-windows', retireWindow.scope])
+      ? JSON.stringify(['retire-windows', retireWindow.scope, retireWindow.generation ?? null])
       : JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
     if (!this.pendingInvalidations.has(key) && this.pendingInvalidations.size >= 512) {
       // Arrival hints can be coalesced away; they must not erase durable bodies
@@ -299,7 +267,7 @@ export class UnifiedChatTimelineService {
         for (const [id, { command }] of this.pendingInvalidations) {
           if (command.kind !== 'deny-scope') this.pendingInvalidations.delete(id)
         }
-        this.pendingWindowRetirements.clear()
+        this.clearProjectionsClean()
         this.invalidateAll++; this.epoch++
       }
     }
@@ -308,17 +276,18 @@ export class UnifiedChatTimelineService {
       command = { kind: 'deny-scope', scope: denial.scope, identity: { account: `${this.runtime.config.environment}:${denial.userId}`, sourceKey }, ...(denial.ticket === undefined ? {} : { ticket: denial.ticket }) }
     } else if (retireWindow !== undefined) {
       this.clearProjectionsClean()
-      const existing = this.pendingWindowRetirements.get(retireWindow.scope)
-      const mergedTicket = existing?.ticket !== undefined && retireWindow.ticket !== undefined
-        ? Math.max(existing.ticket, retireWindow.ticket)
-        : retireWindow.ticket ?? existing?.ticket
-      const cursors = [...new Set([...(existing?.cursors ?? []), ...(retireWindow.cursor ? [retireWindow.cursor] : [])])].slice(-32)
-      const windowTokens = [...new Set([...(existing?.windowTokens ?? []), ...(retireWindow.windowTokens ?? [])])].slice(-64)
-      const requestKeys = [...new Set([...(existing?.requestKeys ?? []), ...(retireWindow.requestKey ? [retireWindow.requestKey] : [])])].slice(-32)
-      const record = { scope: retireWindow.scope, ...(mergedTicket === undefined ? {} : { ticket: mergedTicket }), cursors, windowTokens, requestKeys }
-      this.pendingWindowRetirements.set(retireWindow.scope, record)
-      this.persistPendingWindowRetirements()
-      command = this.windowRetirementCommand(record)
+      if (retireWindow.generation !== undefined) this.noteRetiredGeneration(retireWindow.scope, retireWindow.generation)
+      const existing = this.pendingInvalidations.get(key)?.command
+      const existingTicket = existing?.kind === 'retire-windows' ? existing.ticket : undefined
+      const mergedTicket = existingTicket !== undefined && retireWindow.ticket !== undefined
+        ? Math.max(existingTicket, retireWindow.ticket)
+        : retireWindow.ticket ?? existingTicket
+      command = {
+        kind: 'retire-windows',
+        scope: retireWindow.scope,
+        ...(mergedTicket === undefined ? {} : { ticket: mergedTicket }),
+        ...(retireWindow.generation === undefined ? {} : { generation: retireWindow.generation }),
+      }
     } else {
       command = { ...(known ? { kind: 'invalidate' as const, scope: known.scope } : { kind: 'invalidate-source' as const, sourceKey }),
         ...(timelineItemKey ? { timelineItemKey } : {}), terminal, ...(refreshOnly ? { refreshOnly: true } : {}) }
@@ -350,23 +319,20 @@ export class UnifiedChatTimelineService {
             if (this.invalidateAll === invalidation) {
               this.invalidateAll = 0
               this.retireAllPending = 0
-              this.pendingWindowRetirements.clear()
-              this.persistPendingWindowRetirements()
-              this.markProjectionsClean()
+              if (!this.hasPendingWindowRetirements()) this.markProjectionsClean()
             }
             continue
           }
           if (this.retireAllPending) {
             const pendingAll = this.retireAllPending
+            const snapshotRetirements = [...this.pendingInvalidations.entries()].filter(([, entry]) => entry.command.kind === 'retire-windows')
             await this.callStorage(cache, { kind: 'retire-all-windows' })
             if (this.retireAllPending === pendingAll) {
               this.retireAllPending = 0
-              for (const [id, { command }] of this.pendingInvalidations) {
-                if (command.kind === 'retire-windows') this.pendingInvalidations.delete(id)
+              for (const [id, entry] of snapshotRetirements) {
+                if (this.pendingInvalidations.get(id) === entry) this.pendingInvalidations.delete(id)
               }
-              this.pendingWindowRetirements.clear()
-              this.persistPendingWindowRetirements()
-              this.markProjectionsClean()
+              if (!this.hasPendingWindowRetirements()) this.markProjectionsClean()
             }
             continue
           }
@@ -374,12 +340,8 @@ export class UnifiedChatTimelineService {
           const accepted = await this.callStorage(cache, queued.command)
           if (this.pendingInvalidations.get(id) === queued) {
             this.pendingInvalidations.delete(id)
-            if (queued.command.kind === 'retire-windows') {
-              this.pendingWindowRetirements.delete(queued.command.scope)
-              this.persistPendingWindowRetirements()
-              if (!this.pendingWindowRetirements.size && !this.retireAllPending) {
-                this.markProjectionsClean()
-              }
+            if (queued.command.kind === 'retire-windows' && !this.retireAllPending && !this.hasPendingWindowRetirements()) {
+              this.markProjectionsClean()
             }
             if (queued.settle) notifications.push(() => queued.settle!(accepted !== false))
           }
@@ -534,25 +496,51 @@ export class UnifiedChatTimelineService {
     const confirmsAccess = mode === 'initial' || mode === 'refresh'
     const ticketPromise = cache && (durable || confirmsAccess) ? this.callStorage<number>(cache, { kind: 'reserve' }).catch(() => undefined) : undefined
     await assertCurrent()
-    let joinProfileTimedOut = false
-    const readPage = async (pageQuery: ArkmeUnifiedTimelineQuery): Promise<ArkmeTimelinePage> => {
-    const mode = pageQuery.mode ?? 'initial'
-    // A continuation belongs to the wire protocol that issued it. Published v2
-    // tokens contained the upstream string directly; their personal scope is unchanged.
-    const open = (token: string, purpose: string): { protocol: WireProtocol; token: string } => {
+    // A continuation belongs to the wire protocol and window generation that issued it.
+    // Published v2 tokens contained the upstream string directly; legacy v3 tokens used a 3-tuple.
+    const open = (token: string, purpose: string): { protocol: WireProtocol; token: string; generation?: string } => {
       const value = codec.open(token, purpose)
       let parsed: unknown
       try { parsed = JSON.parse(value) } catch { /* Opaque published v2 token. */ }
       if (Array.isArray(parsed) && parsed[0] === 'wire') {
-        if (parsed.length !== 3 || ![2, 3].includes(parsed[1]) || typeof parsed[2] !== 'string' || !parsed[2]) throw invalid()
-        return { protocol: parsed[1] as WireProtocol, token: parsed[2] }
+        if ((parsed.length !== 3 && parsed.length !== 4)
+          || ![2, 3].includes(parsed[1])
+          || typeof parsed[2] !== 'string' || !parsed[2]
+          || (parsed.length === 4 && (typeof parsed[3] !== 'string' || !parsed[3] || parsed[3].length > 64))) {
+          throw invalid()
+        }
+        return { protocol: parsed[1] as WireProtocol, token: parsed[2], ...(parsed.length === 4 ? { generation: parsed[3] as string } : {}) }
       }
       return { protocol: source.groupDelegation ? 3 : 2, token: value }
     }
+    let windowGeneration: string
+    let retirementGeneration: string | undefined
+    if (mode === 'initial' || mode === 'around') {
+      windowGeneration = randomBytes(9).toString('base64url')
+      retirementGeneration = undefined
+    } else {
+      const openedInputs = [
+        ...(query.cursor ? [open(query.cursor, mode)] : []),
+        ...(query.windowTokens?.map(token => open(token, 'window')) ?? []),
+        ...(query.reconcile && query.newerCursor ? [open(query.newerCursor, 'newer')] : []),
+      ]
+      const generations = new Set(openedInputs.map(entry => entry.generation ?? ''))
+      if (generations.size > 1) throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
+      windowGeneration = [...generations][0] ?? ''
+      retirementGeneration = windowGeneration
+    }
+    let joinProfileTimedOut = false
+    const readPage = async (pageQuery: ArkmeUnifiedTimelineQuery): Promise<ArkmeTimelinePage> => {
+    const mode = pageQuery.mode ?? 'initial'
     const cursor = pageQuery.cursor ? open(pageQuery.cursor, mode) : undefined
     const windows = pageQuery.windowTokens?.map(token => open(token, 'window'))
     const protocols = new Set([...(cursor ? [cursor.protocol] : []), ...(windows?.map(w => w.protocol) ?? [])])
-    if (protocols.size > 1 || source.groupDelegation && protocols.has(2)) throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
+    const pageGenerations = new Set([...(cursor ? [cursor.generation ?? ''] : []), ...(windows?.map(w => w.generation ?? '') ?? [])])
+    if (protocols.size > 1 || source.groupDelegation && protocols.has(2)
+      || pageGenerations.size > 1
+      || pageGenerations.size === 1 && !pageGenerations.has(windowGeneration)) {
+      throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
+    }
     let protocol: WireProtocol = cursor?.protocol ?? windows?.[0]?.protocol ?? 3
     const body = { chat_session_uid: source.ownerRef, mode, limit: pageQuery.limit ?? 40,
       ...(cursor ? { cursor: cursor.token } : {}),
@@ -611,16 +599,14 @@ export class UnifiedChatTimelineService {
           await this.queueInvalidation(sourceKey, undefined, false, false, undefined, {
             scope,
             ticket,
-            requestKey,
-            ...(pageQuery.cursor ? { cursor: pageQuery.cursor } : {}),
-            ...(pageQuery.windowTokens?.length ? { windowTokens: pageQuery.windowTokens } : {}),
+            ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
           })
         }
         throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
       }
       throw error
     }
-    const seal = (value: string, purpose: string) => codec.seal(JSON.stringify(['wire', protocol, value]), purpose)
+    const seal = (value: string, purpose: string) => codec.seal(JSON.stringify(windowGeneration ? ['wire', protocol, value, windowGeneration] : ['wire', protocol, value]), purpose)
     const { data, sources, events } = parseUnifiedTimelineResponse(raw, source.ownerRef, protocol)
     // Only missing/protected and recall are access verdicts; incomplete reads cannot replace a committed window.
     if (events.some(event => {
@@ -771,12 +757,16 @@ export class UnifiedChatTimelineService {
     let result = query.reconcile ? await reconcileUnifiedTimeline(query, readPage, signal) : await readPage(query)
     const ticket = await ticketPromise
     await assertCurrent()
+    if (this.isWindowGenerationRetired(scope, windowGeneration)) {
+      throw new ArkmePluginError('chat-timeline-stale', '会话已有更新，请重试', true, 409)
+    }
     const persistPage = durable && !joinProfileTimedOut
     let committed = false, restored = false
     if (persistPage && ticket !== undefined) {
       let persisted: ArkmeTimelinePage | { restoredAccess: true; page: ArkmeTimelinePage | undefined } | false | undefined
       try { persisted = await measureConversationReadPhase('cache-commit', () => this.callStorage<typeof persisted>(cache!, { kind: 'write', scope, request: requestKey, page: result, readBack: true,
         options: { ticket, confirmAccess: confirmsAccess, latest: (mode === 'initial' || query.reconcile === true && !!query.newerCursor) && !result.unified!.newerHasMore,
+          generation: windowGeneration,
           ...(query.reconcile ? { refreshTokens: query.windowTokens! } : {}) } })) } catch { /* The previous committed window survives. */ }
       if (persisted === false) throw new ArkmePluginError('chat-timeline-stale', '会话已有更新，请重试', true, 409)
       if (persisted && 'restoredAccess' in persisted) {
@@ -786,7 +776,7 @@ export class UnifiedChatTimelineService {
       if (persisted) {
         committed = true
         result = persisted
-        if (!this.retireAllPending && !this.pendingWindowRetirements.size) this.markProjectionsClean()
+        if (!this.retireAllPending && !this.hasPendingWindowRetirements()) this.markProjectionsClean()
       }
     }
     await assertCurrent()

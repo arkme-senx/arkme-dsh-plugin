@@ -4493,12 +4493,14 @@ export function ArkmeSurface({
         pendingUnreadSyncResetLatestRef.current = undefined
       }
       if (intent === 'return-to-latest') setHighlightedTargetUid('')
+      let scheduledNewerTailCatchup = false
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && direction === 'newer' && (intent !== 'newer-refresh' || mode === 'latest' && !unified.newerCursor) && !unified.newerHasMore && unified.complete
         && latestAfterRead > unifiedMessageSequence
         && (newerTailCatchupRef.current?.sourceKey !== sourceKey || newerTailCatchupRef.current.sequence < latestAfterRead)) {
         newerTailCatchupRef.current = { sourceKey, sequence: latestAfterRead }
         timelineRefreshScheduler.request(250)
+        scheduledNewerTailCatchup = true
       }
       const latestDeltaAfterRead = arkmeChatTimelineDelta.getSnapshotForSource(sourceKey)
       const latestInterwovenAfterRead = arkmeInterwovenInvalidation.getSnapshotForSource(sourceKey, source.canonicalChatSourceKey)
@@ -4526,17 +4528,20 @@ export function ArkmeSurface({
         && (direction === 'refresh' && !authoritativeRead
           || direction === 'newer'
           || direction === 'older' && !cachedHistory
-          || memberProfilesState?.shouldSchedule === true)) {
+          || memberProfilesState?.canSchedule === true)) {
         const reconcile = pendingTimelineReconcile(sourceKey, source.canonicalChatSourceKey, tailOnlyHistoricalWindow)
         const shouldRetryAfterPaging = reconcile.deltaPending || (reconcile.interwovenPending && reconcile.interwovenScheduled)
+        let scheduled = false
         if (direction === 'refresh' && !authoritativeRead ? reconcile.pending : (direction === 'newer' || direction === 'older') && shouldRetryAfterPaging) {
           const pageCursor = direction === 'newer' ? unified.newerCursor : unified.olderCursor
-          timelineRefreshScheduler.retry(direction === 'refresh'
+          scheduled = timelineRefreshScheduler.retry(direction === 'refresh'
             ? reconcile.retryKey
             : `${reconcile.retryKey}:${direction}:${pageCursor ?? 'end'}`)
-        } else if (memberProfilesState?.shouldSchedule) {
+        }
+        if (!scheduled && !scheduledNewerTailCatchup && memberProfilesState?.canSchedule
+          && timelineWatermarksRef.current.consumeMemberProfileRetry(scopeKey)) {
           // Member-profile retry budget is owned by ConversationTimelineWatermarkTracker per window;
-          // use the scheduler purely to coalesce the follow-up refresh without sharing its retry slot.
+          // consume a slot only when member-profile compensation is actually scheduled.
           timelineRefreshScheduler.request()
         }
       }
@@ -5138,7 +5143,8 @@ export function ArkmeSurface({
         })
         if (aroundNeedsRefresh) {
           void loadTimeline(undefined, true, 40, 'refresh').catch(caught => { setTimelineError(errorMessage(caught)) })
-        } else if (aroundMemberProfiles?.shouldSchedule) {
+        } else if (aroundMemberProfiles?.canSchedule
+          && timelineWatermarksRef.current.consumeMemberProfileRetry(aroundScopeKey)) {
           timelineRefreshScheduler.request()
         }
       }).catch(caught => {
