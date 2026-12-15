@@ -1385,4 +1385,267 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     expect(fallbackRefreshCalls).toBeGreaterThanOrEqual(1)
     expect(renderedText(renderer!.toJSON())).toContain('recovered-after-around-fail')
   })
+
+  it.each(['rebuilds-around-nearest-with-row', 'preserves-window-when-row-omitted', 'bottom-stuck-uses-initial'] as const)('recovers safely on chat-timeline-window-invalid during refresh (%s) (R5-003/R5-004)', async scenario => {
+    const caughtUpGroup: ArkmeSourceItem = { ...group, latestSequence: 101, unreadCount: 0, readSequence: 101 }
+    arkmeChatDirectory.publish([caughtUpGroup])
+    arkmeUi.showConversationTarget(caughtUpGroup, 'msg-100', 1_700_000_100_000, 7)
+
+    const { ArkmeClientError } = await import('../../src/client/api.js')
+    const worldCard: ArkmeUnifiedTimelineEvent = {
+      kind: 'world-public',
+      eventId: 'world-card-100',
+      source: 'world_public',
+      occurredAtMillis: 1_700_000_100_500,
+      orderTie: 'world-card-100',
+      windowToken: 'tok-around-expired',
+      contentStatus: 'available',
+      recordRef: 'rec-world-100',
+      authorName: 'author',
+    }
+    const timelineModesSeen: string[] = []
+    const aroundAnchorUids: string[] = []
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: caughtUpGroup, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makeAroundPage(caughtUpGroup, [makeMessage(10, 'oldest-10'), makeMessage(100, 'near-100'), makeMessage(101, 'near-101')], {
+          newerHasMore: false,
+          newerCursor: 'after-101',
+          windowTokens: ['tok-around-expired'],
+          extraEvents: [worldCard],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline') {
+        const reqMode = params?.cursor?.unified?.mode ?? 'initial'
+        timelineModesSeen.push(reqMode)
+        if (reqMode === 'refresh') {
+          throw new ArkmeClientError({ code: 'chat-timeline-window-invalid', message: 'window expired', retryable: false })
+        }
+        if (reqMode === 'around') {
+          aroundAnchorUids.push(String(params.cursor.unified.itemUid))
+          return makeAroundPage(caughtUpGroup, [makeMessage(100, 'near-100'), makeMessage(101, 'near-101'), makeMessage(102, 'recovered-102')], {
+            newerHasMore: false,
+            newerCursor: 'after-102',
+            windowTokens: ['tok-rebuilt-around'],
+            extraEvents: scenario === 'rebuilds-around-nearest-with-row' ? [worldCard] : [],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        if (reqMode === 'initial') {
+          return makeAroundPage(caughtUpGroup, [makeMessage(100, 'near-100'), makeMessage(101, 'near-101'), makeMessage(102, 'initial-tail-102')], {
+            newerHasMore: false,
+            newerCursor: 'after-102',
+            windowTokens: ['tok-rebuilt-initial'],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        throw new Error(`unexpected timeline mode: ${reqMode}`)
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock()
+    if (scenario === 'bottom-stuck-uses-initial') {
+      body.scrollTop = 1000
+      body.scrollHeight = 1600
+      body.clientHeight = 600
+      body.ownerDocument.hasFocus = () => true
+      body.querySelectorAll = () => []
+    } else {
+      body.querySelectorAll = () => [{
+        dataset: { arkmeConversationRow: 'world-card-100' },
+        getBoundingClientRect: () => ({ top: 20, bottom: 120, height: 100 }),
+      }]
+    }
+
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    await act(async () => {
+      arkmeChatTimelineDelta.invalidateWindows([caughtUpGroup.sourceKey!])
+      await new Promise(resolve => setTimeout(resolve, 100))
+    })
+
+    if (scenario === 'bottom-stuck-uses-initial') {
+      expect(timelineModesSeen).toEqual(['refresh', 'initial'])
+      expect(aroundAnchorUids).toEqual([])
+      expect(renderedText(renderer!.toJSON())).toContain('initial-tail-102')
+    } else if (scenario === 'rebuilds-around-nearest-with-row') {
+      expect(timelineModesSeen).toEqual(['refresh', 'around'])
+      // Must pick nearest neighbor (msg-101 or msg-100), NEVER oldest-10!
+      expect(aroundAnchorUids).not.toContain('msg-10')
+      expect(['msg-100', 'msg-101']).toContain(aroundAnchorUids[0])
+      expect(renderedText(renderer!.toJSON())).toContain('recovered-102')
+    } else {
+      // Rebuilt window omitted world-card-100 -> readConversationTimelineEntry rejected -> existing cached window preserved!
+      expect(timelineModesSeen).toEqual(['refresh', 'around'])
+      expect(aroundAnchorUids).not.toContain('msg-10')
+      expect(renderedText(renderer!.toJSON())).toContain('oldest-10')
+      expect(renderedText(renderer!.toJSON())).not.toContain('recovered-102')
+    }
+  })
+
+  it('escalates arkme-code-2001 during foreground-entry tail check to authoritative refresh and clears revoked chat window (R1-002)', async () => {
+    const caughtUpGroup: ArkmeSourceItem = { ...group, latestSequence: 101, unreadCount: 0, readSequence: 101 }
+    const otherGroup: ArkmeSourceItem = {
+      ...group,
+      sourceRef: 'source-group-other',
+      sourceKey: 'chat:group-other',
+      displayName: '其他群',
+      latestSequence: 10,
+      unreadCount: 0,
+      readSequence: 10,
+    }
+    arkmeChatDirectory.publish([caughtUpGroup, otherGroup])
+    arkmeUi.selectSource(caughtUpGroup)
+
+    const { ArkmeClientError } = await import('../../src/client/api.js')
+    const timelineModesSeen: string[] = []
+    let revoked = false
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: caughtUpGroup, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline') {
+        if (params?.sourceRef === otherGroup.sourceRef) {
+          return makeAroundPage(otherGroup, [makeMessage(10, 'other-chat-msg')], {
+            newerHasMore: false,
+            newerCursor: 'after-10',
+            windowTokens: ['tok-other'],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        const reqMode = params?.cursor?.unified?.mode ?? 'initial'
+        if (!revoked && reqMode === 'initial') {
+          return makeAroundPage(caughtUpGroup, [makeMessage(100, 'secret-group-body-100'), makeMessage(101)], {
+            newerHasMore: false,
+            newerCursor: 'after-101',
+            windowTokens: ['tok-revoked-1'],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        timelineModesSeen.push(reqMode)
+        if (reqMode === 'newer' || reqMode === 'refresh' || reqMode === 'initial') {
+          throw new ArkmeClientError({ code: 'arkme-code-2001', message: '你已不在该群聊中', retryable: false })
+        }
+        throw new Error(`unexpected timeline mode: ${reqMode}`)
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock()
+    body.scrollTop = 1000
+    body.ownerDocument.hasFocus = () => true
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(renderedText(renderer!.toJSON())).toContain('secret-group-body-100')
+
+    // Switch away to another conversation, then membership is revoked while latestSequence advances to 102.
+    await act(async () => {
+      arkmeUi.selectSource(otherGroup)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    revoked = true
+    await act(async () => {
+      arkmeChatDirectory.publish([{ ...caughtUpGroup, latestSequence: 102 }, otherGroup])
+      arkmeUi.selectSource({ ...caughtUpGroup, latestSequence: 102 })
+      await new Promise(resolve => setTimeout(resolve, 80))
+    })
+
+    // Re-entering fires foreground-entry `intent === 'tail'` (`mode=newer`), whose 2001 MUST escalate
+    // immediately through authoritative `refresh`, clearing all rendered messages.
+    expect(timelineModesSeen[0]).toBe('newer')
+    expect(timelineModesSeen.length).toBeGreaterThanOrEqual(2)
+    expect(renderedText(renderer!.toJSON())).not.toContain('secret-group-body-100')
+    expect(renderedText(renderer!.toJSON())).toContain('你已不在该群聊中')
+  })
+
+  it('does not deadlock loadingNewer when an in-flight newer page is aborted by a failing conversation target locate (R1-003)', async () => {
+    arkmeChatDirectory.publish([group])
+    arkmeUi.showConversationTarget(group, 'msg-100', 1_700_000_100_000, 7)
+
+    const { ArkmeReadTimeoutError } = await import('../../src/client/read-deadline.js')
+    const firstNewerDeferred = deferred<ReturnType<typeof makeAroundPage>>()
+    let firstNewerSignal: AbortSignal | undefined
+    let aroundCalls = 0
+    let newerCalls = 0
+    state.callArkme.mockImplementation(async (operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        aroundCalls += 1
+        if (aroundCalls === 1) {
+          return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101)], {
+            newerHasMore: true,
+            newerCursor: 'after-101',
+            windowTokens: ['tok-around-initial'],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        // Second locate fails after aborting in-flight newer paging and incrementing windowRevision!
+        throw new ArkmeReadTimeoutError('locate failed')
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        newerCalls += 1
+        if (newerCalls === 1) {
+          firstNewerSignal = signal
+          return firstNewerDeferred.promise
+        }
+        return makeAroundPage(group, [makeMessage(102, 'resumed-after-locate-fail-102')], {
+          newerHasMore: true,
+          newerCursor: 'after-102',
+          windowTokens: ['tok-newer-102'],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock()
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    // 1. Start an in-flight bottom newer page.
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(newerCalls).toBe(1)
+    expect(firstNewerSignal?.aborted).toBe(false)
+
+    // 2. User triggers another search/calendar locate while newer is in flight -> aborts newer, bumps windowRevision, and fails.
+    await act(async () => {
+      arkmeUi.showConversationTarget(group, 'msg-50', 1_700_000_050_000, 7)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(firstNewerSignal?.aborted).toBe(true)
+    await act(async () => {
+      const abortErr = new Error('aborted')
+      abortErr.name = 'AbortError'
+      firstNewerDeferred.reject(abortErr)
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    // 3. Bottom newer paging must NOT be deadlocked by stale loadingNewer=true; intersecting bottom loads msg-102 cleanly.
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(newerCalls).toBe(2)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'msg-102' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('resumed-after-locate-fail-102')
+  })
 })

@@ -1,0 +1,293 @@
+import { describe, expect, it, vi } from 'vitest'
+import {
+  ConversationTimelineWatermarkTracker,
+  planWindowInvalidRecovery,
+} from '../../src/client/conversation-timeline-coordinator.js'
+import { readConversationTimelineEntry } from '../../src/client/conversation-timeline-refresh.js'
+import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../../src/unified-chat-timeline.js'
+import type { ArkmeSourceItem, ArkmeTimelineItem, ArkmeTimelinePage } from '../../src/types.js'
+
+const source: ArkmeSourceItem = {
+  sourceRef: 'src-coord',
+  sourceKey: 'group_chat:coord',
+  kind: 'group_chat',
+  displayName: '测试群',
+  activeAtMillis: 1000,
+  unreadCount: 0,
+  latestSequence: 200,
+}
+
+function makeMessageEvent(sequence: number, ownerId: number | undefined = 7): ArkmeUnifiedTimelineEvent {
+  const item: ArkmeTimelineItem = {
+    itemUid: `msg-${sequence}`,
+    sequence,
+    ...(ownerId !== undefined ? { recordOwnerUserId: ownerId } : {}),
+    senderName: 'peer',
+    isMe: false,
+    status: 1,
+    sendAtMillis: 1_700_000_000_000 + sequence * 1000,
+    title: '',
+    textContent: `body-${sequence}`,
+    timelineEventId: `msg-${sequence}`,
+    timelineOrderTie: String(sequence).padStart(12, '0'),
+    timelineItemKey: `key-${sequence}`,
+  }
+  return {
+    kind: 'message',
+    eventId: item.itemUid,
+    source: 'messages',
+    occurredAtMillis: item.sendAtMillis,
+    orderTie: item.timelineOrderTie!,
+    windowToken: 'tok-1',
+    contentStatus: 'available',
+    item,
+  }
+}
+
+function makeWorldPublicEvent(eventId: string, occurredAtMillis: number): ArkmeUnifiedTimelineEvent {
+  return {
+    kind: 'world-public',
+    eventId,
+    source: 'world_public',
+    occurredAtMillis,
+    orderTie: eventId,
+    windowToken: 'tok-1',
+    contentStatus: 'available',
+    recordRef: `rec-${eventId}`,
+    authorName: 'author',
+  }
+}
+
+function makeWindow(
+  events: ArkmeUnifiedTimelineEvent[],
+  opts: {
+    complete?: boolean
+    newerHasMore?: boolean
+    windowTokens?: string[]
+  } = {},
+): ArkmeUnifiedTimelineWindow {
+  return {
+    protocolVersion: 2,
+    events,
+    sources: CHAT_TIMELINE_SOURCES.map(src => ({ source: src, status: 'ready' as const, itemCount: 0 })),
+    complete: opts.complete ?? true,
+    windowTokens: opts.windowTokens ?? ['tok-1'],
+    hasMore: false,
+    olderHasMore: false,
+    newerHasMore: opts.newerHasMore ?? false,
+    newerCursor: 'after-tail',
+  }
+}
+
+describe('ConversationTimelineWatermarkTracker', () => {
+  it('separates unified delta, legacy delta, windowMutation, and interwoven watermarks without cross-dimension drift', () => {
+    const tracker = new ConversationTimelineWatermarkTracker()
+    const key = 'test:42:group_chat:coord'
+
+    // Tail-only publish advances revision to 5 while invalidationRevision and windowMutationRevision stay 0.
+    const tailOnlyDelta = { revision: 5, invalidationRevision: 0, windowMutationRevision: 0 }
+    const tailOnlyInterwoven = { revision: 5, windowMutationRevision: 0 }
+    expect(tracker.isForegroundInvalidated(key, true, tailOnlyDelta)).toBe(false)
+    expect(tracker.hasPendingDeltaRevision(key, true, true, tailOnlyDelta.windowMutationRevision)).toBe(false)
+    expect(tracker.hasPendingDeltaRevision(key, true, false, tailOnlyDelta.revision)).toBe(true)
+
+    // Historical around authoritative read commits mutations (0) but does NOT acknowledge tail revisions.
+    tracker.commitUnifiedRead(key, {
+      direction: 'around',
+      tailOnly: true,
+      authoritative: true,
+      deltaStart: tailOnlyDelta,
+      interwovenStart: tailOnlyInterwoven,
+    })
+    expect(tracker.hasPendingDeltaRevision(key, true, false, tailOnlyDelta.revision)).toBe(true)
+    expect(tracker.shouldScheduleInterwovenDebounce(key, false, tailOnlyInterwoven.revision)).toBe(true)
+
+    // Non-authoritative (stale / partial gap) read must NOT advance any watermark.
+    const mutatedDelta = { revision: 6, invalidationRevision: 1, windowMutationRevision: 1 }
+    const mutatedInterwoven = { revision: 6, windowMutationRevision: 1 }
+    tracker.commitUnifiedRead(key, {
+      direction: 'refresh',
+      tailOnly: true,
+      authoritative: false,
+      deltaStart: mutatedDelta,
+      interwovenStart: mutatedInterwoven,
+    })
+    expect(tracker.isForegroundInvalidated(key, true, mutatedDelta)).toBe(true)
+    expect(tracker.hasPendingWindowMutation(key, mutatedDelta, mutatedInterwoven)).toBe(true)
+
+    // Retry key stays strictly bound to windowMutationRevision so pure tail revisions never reset retry budget.
+    const r1 = tracker.evaluateReconcile(key, false, { revision: 6, windowMutationRevision: 1 }, { revision: 6, windowMutationRevision: 1 })
+    const r2 = tracker.evaluateReconcile(key, false, { revision: 99, windowMutationRevision: 1 }, { revision: 88, windowMutationRevision: 1 })
+    expect(r1.retryKey).toBe(r2.retryKey)
+    expect(r1.pending).toBe(true)
+    expect(r1.hasPendingWindowMutation).toBe(true)
+
+    // Final newer page reaching live tail does NOT swallow unapplied window mutation.
+    tracker.commitUnifiedRead(key, {
+      direction: 'newer',
+      tailOnly: false,
+      authoritative: true,
+      deltaStart: mutatedDelta,
+      interwovenStart: mutatedInterwoven,
+    })
+    expect(tracker.hasPendingDeltaRevision(key, true, false, mutatedDelta.revision)).toBe(true)
+    expect(tracker.shouldScheduleInterwovenDebounce(key, false, mutatedInterwoven.revision)).toBe(true)
+
+    // Authoritative refresh commits all watermarks and clears pending status.
+    tracker.commitUnifiedRead(key, {
+      direction: 'refresh',
+      tailOnly: false,
+      authoritative: true,
+      deltaStart: mutatedDelta,
+      interwovenStart: mutatedInterwoven,
+    })
+    expect(tracker.evaluateReconcile(key, false, mutatedDelta, mutatedInterwoven).pending).toBe(false)
+    expect(tracker.isForegroundInvalidated(key, true, mutatedDelta)).toBe(false)
+
+    // Legacy read tracks invalidationRevision independently without being masked by unified revision.
+    expect(tracker.isForegroundInvalidated(key, false, mutatedDelta)).toBe(true)
+    tracker.commitLegacyRead(key, { authoritative: true, deltaStart: mutatedDelta })
+    expect(tracker.isForegroundInvalidated(key, false, mutatedDelta)).toBe(false)
+  })
+
+  it('bounds tracked sources with LRU eviction and clears cleanly on account switch', () => {
+    const tracker = new ConversationTimelineWatermarkTracker()
+    for (let i = 0; i < 140; i += 1) {
+      tracker.markInterwovenScheduled(`acc:src-${i}`, true, 1)
+    }
+    expect(tracker.size).toBe(128)
+    tracker.clear()
+    expect(tracker.size).toBe(0)
+  })
+})
+
+describe('planWindowInvalidRecovery', () => {
+  it('picks nearest anchorable message for non-anchorable visible row while preserving original anchorId verification (R5-003)', async () => {
+    const worldCard = makeWorldPublicEvent('world-public-95', 1_700_000_095_500)
+    const events: ArkmeUnifiedTimelineEvent[] = [
+      makeMessageEvent(10),
+      makeMessageEvent(20),
+      makeMessageEvent(95),
+      worldCard,
+      makeMessageEvent(96),
+    ]
+    const recoveryWindow = { mode: 'around' as const, unified: makeWindow(events, { newerHasMore: false }) }
+    const plan = planWindowInvalidRecovery({
+      recoveryWindow,
+      savedReading: undefined,
+      liveReading: { scrollTop: 400, stickToBottom: false, anchorId: 'world-public-95' },
+    })
+
+    expect(plan.kind).toBe('around')
+    if (plan.kind !== 'around') throw new Error('expected around plan')
+    // Must pick nearest anchorable neighbor (msg-96 or msg-95), NEVER the oldest message (msg-10),
+    // and MUST keep anchorId as 'world-public-95' so readConversationTimelineEntry verifies it.
+    expect(plan.viewport.messageAnchor?.itemUid).toBe('msg-96')
+    expect(plan.viewport.anchorId).toBe('world-public-95')
+
+    // When rebuilt window includes 'world-public-95', recovery succeeds.
+    const readWithCard = vi.fn(async (): Promise<ArkmeTimelinePage> => ({
+      source,
+      items: [],
+      unified: makeWindow([makeMessageEvent(95), worldCard, makeMessageEvent(96)]),
+      hasMore: false,
+    }))
+    const recovered = await readConversationTimelineEntry(plan.viewport, readWithCard, new AbortController().signal)
+    expect(recovered.unified?.events.some(e => e.eventId === 'world-public-95')).toBe(true)
+
+    // When rebuilt window omits 'world-public-95', readConversationTimelineEntry rejects to preserve existing window.
+    const readWithoutCard = vi.fn(async (): Promise<ArkmeTimelinePage> => ({
+      source,
+      items: [],
+      unified: makeWindow([makeMessageEvent(95), makeMessageEvent(96)]),
+      hasMore: false,
+    }))
+    await expect(readConversationTimelineEntry(plan.viewport, readWithoutCard, new AbortController().signal))
+      .rejects.toThrow('已保留阅读位置')
+  })
+
+  it('recovers stuck-at-bottom caught-up around as initial instead of jumping to oldest message (R5-004)', () => {
+    const recoveryWindow = {
+      mode: 'around' as const,
+      unified: makeWindow([makeMessageEvent(10), makeMessageEvent(99), makeMessageEvent(100)], { newerHasMore: false }),
+    }
+    expect(planWindowInvalidRecovery({
+      recoveryWindow,
+      savedReading: undefined,
+      liveReading: { scrollTop: 1000, stickToBottom: true },
+    })).toEqual({ kind: 'initial' })
+
+    // Live DOM scrolled back to bottom overrides stale savedReading from earlier scrolled-up state.
+    expect(planWindowInvalidRecovery({
+      recoveryWindow,
+      savedReading: { scrollTop: 50, stickToBottom: false, anchorId: 'message:msg-10' },
+      liveReading: { scrollTop: 1000, stickToBottom: true, anchorId: 'message:msg-100' },
+    })).toEqual({ kind: 'initial' })
+  })
+
+  it('anchors at newest end instead of oldest index 0 when stuck at bottom of un-caught-up historical around without anchorId', () => {
+    const recoveryWindow = {
+      mode: 'around' as const,
+      unified: makeWindow([makeMessageEvent(10), makeMessageEvent(50), makeMessageEvent(99)], { newerHasMore: true }),
+    }
+    const plan = planWindowInvalidRecovery({
+      recoveryWindow,
+      savedReading: undefined,
+      liveReading: { scrollTop: 1000, stickToBottom: true },
+    })
+    expect(plan.kind).toBe('around')
+    if (plan.kind !== 'around') throw new Error('expected around plan')
+    expect(plan.viewport.messageAnchor?.itemUid).toBe('msg-99')
+    expect(plan.viewport.anchorId).toBe('message:msg-99')
+  })
+
+  it('uses systemRef on member-join and member-event cards when no message anchor is present (R1-005)', () => {
+    const memberJoin: ArkmeUnifiedTimelineEvent = {
+      kind: 'member-join',
+      eventId: 'mj-1',
+      systemRef: 'sys-ref-member-join-1',
+      source: 'team_membership',
+      occurredAtMillis: 1_700_000_050_000,
+      orderTie: 'mj-1',
+      windowToken: 'tok-1',
+      contentStatus: 'available',
+      item: {
+        eventId: 'mj-1',
+        action: 'join',
+        occurredAtMillis: 1_700_000_050_000,
+        invitees: [{ name: 'Alice' }],
+      },
+    }
+    const recoveryWindow = {
+      mode: 'around' as const,
+      unified: makeWindow([memberJoin], { newerHasMore: true }),
+    }
+    const plan = planWindowInvalidRecovery({
+      recoveryWindow,
+      savedReading: { scrollTop: 120, stickToBottom: false, anchorId: 'mj-1' },
+      liveReading: undefined,
+    })
+    expect(plan.kind).toBe('around')
+    if (plan.kind !== 'around') throw new Error('expected around plan')
+    expect(plan.viewport.systemRef).toBe('sys-ref-member-join-1')
+    expect(plan.viewport.anchorId).toBe('mj-1')
+  })
+
+  it('returns preserve-error when visible anchorId is missing from window or no anchorable event exists', () => {
+    const recoveryWindow = {
+      mode: 'around' as const,
+      unified: makeWindow([makeWorldPublicEvent('world-only', 1000)], { newerHasMore: false }),
+    }
+    expect(planWindowInvalidRecovery({
+      recoveryWindow,
+      savedReading: { scrollTop: 100, stickToBottom: false, anchorId: 'world-only' },
+      liveReading: undefined,
+    }).kind).toBe('preserve-error')
+
+    expect(planWindowInvalidRecovery({
+      recoveryWindow: { mode: 'around', unified: makeWindow([makeMessageEvent(10)], { newerHasMore: false }) },
+      savedReading: { scrollTop: 100, stickToBottom: false, anchorId: 'message:msg-gone' },
+      liveReading: undefined,
+    }).kind).toBe('preserve-error')
+  })
+})

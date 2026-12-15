@@ -736,3 +736,26 @@ it('keeps newly rejoined foreground events when sync confirms membership and cle
     else await expect(cached()).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
   }
 })
+
+it.each(['arkme-code-2001', 'arkme-code-1004'])('denies persistent local cache when reconcile refresh succeeds but internal newer tail sub-request returns %s (R2-002)', async code => {
+  const { directory, owner, post } = setup()
+  const first = await owner.read('ref')
+  expect(first.cache?.persistence).toBe('committed')
+  expect((await owner.read('ref', { cacheOnly: true })).unified?.events).toHaveLength(1)
+  // Outer refresh succeeds, then membership is revoked before the internal newer tail sub-request runs.
+  post.mockResolvedValueOnce(response('refresh-page-before-revocation'))
+    .mockRejectedValueOnce(new ArkmePluginError(code, '会话不可读取', false, 403))
+  await expect(owner.read('ref', {
+    mode: 'refresh',
+    windowTokens: first.unified!.windowTokens,
+    reconcile: true,
+    newerCursor: first.unified!.newerCursor,
+  })).rejects.toMatchObject({ code })
+  expect(await owner.restrictedSources(1, ['source-key'])).toEqual(['source-key'])
+  await expect(owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+  owner.reset()
+  await expect(owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+  const reopened = new UnifiedTimelineCache(directory)
+  try { expect(reopened.read(JSON.stringify(['test', 1, 'chat']), '', undefined, true)).toBeUndefined() }
+  finally { reopened.close() }
+})

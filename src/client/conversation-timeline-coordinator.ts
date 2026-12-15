@@ -1,0 +1,457 @@
+import type { ArkmeUnifiedTimelineEvent } from '../unified-chat-timeline.js'
+import type {
+  ArkmeChatTimelineSourceDeltaSnapshot,
+  ArkmeInterwovenSourceInvalidationSnapshot,
+} from './chat-directory-store.js'
+import type {
+  ArkmeConversationTimelineSnapshot,
+  ArkmeConversationViewportSnapshot,
+} from './conversation-memory-cache.js'
+import { conversationViewportAroundCursor } from './conversation-timeline-refresh.js'
+
+const MAX_TRACKED_WATERMARK_SOURCES = 128
+
+export type TimelineWatermarkReadDirection = 'initial' | 'refresh' | 'around' | 'older' | 'newer'
+
+export interface TimelineReconcileStatus {
+  readonly pending: boolean
+  readonly deltaPending: boolean
+  readonly interwovenPending: boolean
+  readonly interwovenScheduled: boolean
+  readonly hasPendingWindowMutation: boolean
+  readonly retryKey: string
+}
+
+interface SourceWatermarkState {
+  appliedUnifiedDelta: number
+  appliedLegacyDelta: number
+  appliedDeltaMutation: number
+  appliedInterwoven: number
+  scheduledInterwoven: number
+  appliedInterwovenMutation: number
+  scheduledInterwovenMutation: number
+}
+
+function emptySourceWatermarkState(): SourceWatermarkState {
+  return {
+    appliedUnifiedDelta: 0,
+    appliedLegacyDelta: 0,
+    appliedDeltaMutation: 0,
+    appliedInterwoven: 0,
+    scheduledInterwoven: 0,
+    appliedInterwovenMutation: 0,
+    scheduledInterwovenMutation: 0,
+  }
+}
+
+/**
+ * Single source of truth for per-conversation timeline invalidation and mutation watermarks.
+ * Keeps unified delta (`revision`), legacy delta (`invalidationRevision`), window-mutation
+ * (`windowMutationRevision`), and interwoven committed vs scheduled watermarks strictly separated.
+ */
+export class ConversationTimelineWatermarkTracker {
+  private readonly sources = new Map<string, SourceWatermarkState>()
+
+  clear(): void {
+    this.sources.clear()
+  }
+
+  get size(): number {
+    return this.sources.size
+  }
+
+  private peek(sourceKey: string): SourceWatermarkState | undefined {
+    return this.sources.get(sourceKey)
+  }
+
+  private touch(sourceKey: string): SourceWatermarkState {
+    const existing = this.sources.get(sourceKey)
+    if (existing !== undefined) {
+      this.sources.delete(sourceKey)
+      this.sources.set(sourceKey, existing)
+      return existing
+    }
+    const created = emptySourceWatermarkState()
+    this.sources.set(sourceKey, created)
+    while (this.sources.size > MAX_TRACKED_WATERMARK_SOURCES) {
+      const oldest = this.sources.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.sources.delete(oldest)
+    }
+    return created
+  }
+
+  isForegroundInvalidated(
+    sourceKey: string,
+    isUnified: boolean,
+    delta: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'windowMutationRevision' | 'invalidationRevision'>,
+  ): boolean {
+    const state = this.peek(sourceKey)
+    if (isUnified) {
+      return delta.windowMutationRevision > (state?.appliedDeltaMutation ?? 0)
+    }
+    return delta.invalidationRevision > (state?.appliedLegacyDelta ?? 0)
+  }
+
+  hasPendingWindowMutation(
+    sourceKey: string,
+    delta: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'windowMutationRevision'>,
+    interwoven?: Pick<ArkmeInterwovenSourceInvalidationSnapshot, 'windowMutationRevision'>,
+  ): boolean {
+    const state = this.peek(sourceKey)
+    return delta.windowMutationRevision > (state?.appliedDeltaMutation ?? 0)
+      || (interwoven?.windowMutationRevision ?? 0) > (state?.appliedInterwovenMutation ?? 0)
+  }
+
+  hasPendingDeltaRevision(
+    sourceKey: string,
+    isUnified: boolean,
+    tailOnly: boolean,
+    revision: number,
+  ): boolean {
+    const state = this.peek(sourceKey)
+    if (!isUnified) {
+      return revision > (state?.appliedLegacyDelta ?? 0)
+    }
+    if (tailOnly) {
+      return revision > (state?.appliedDeltaMutation ?? 0)
+    }
+    return revision > (state?.appliedUnifiedDelta ?? 0)
+  }
+
+  shouldScheduleInterwovenDebounce(
+    sourceKey: string,
+    tailOnly: boolean,
+    effectiveRevision: number,
+  ): boolean {
+    const state = this.peek(sourceKey)
+    const applied = tailOnly ? (state?.appliedInterwovenMutation ?? 0) : (state?.appliedInterwoven ?? 0)
+    const scheduled = tailOnly ? (state?.scheduledInterwovenMutation ?? 0) : (state?.scheduledInterwoven ?? 0)
+    return effectiveRevision > Math.max(applied, scheduled)
+  }
+
+  isInterwovenRevisionPending(sourceKey: string, tailOnly: boolean, revision: number): boolean {
+    const state = this.peek(sourceKey)
+    const applied = tailOnly ? (state?.appliedInterwovenMutation ?? 0) : (state?.appliedInterwoven ?? 0)
+    return revision > applied
+  }
+
+  markInterwovenScheduled(sourceKey: string, tailOnly: boolean, revision: number): void {
+    const state = this.touch(sourceKey)
+    if (tailOnly) {
+      state.scheduledInterwovenMutation = Math.max(state.scheduledInterwovenMutation, revision)
+    } else {
+      state.scheduledInterwoven = Math.max(state.scheduledInterwoven, revision)
+    }
+  }
+
+  markLiveTailProjected(
+    sourceKey: string,
+    delta: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'revision' | 'windowMutationRevision'>,
+  ): void {
+    const state = this.touch(sourceKey)
+    if (delta.windowMutationRevision <= state.appliedDeltaMutation) {
+      state.appliedUnifiedDelta = Math.max(state.appliedUnifiedDelta, delta.revision)
+    }
+  }
+
+  commitUnifiedRead(
+    sourceKey: string,
+    params: {
+      readonly direction: TimelineWatermarkReadDirection
+      readonly tailOnly: boolean
+      readonly authoritative: boolean
+      readonly deltaStart: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'revision' | 'windowMutationRevision'>
+      readonly interwovenStart: Pick<ArkmeInterwovenSourceInvalidationSnapshot, 'revision' | 'windowMutationRevision'>
+    },
+  ): void {
+    if (!params.authoritative) return
+    const state = this.touch(sourceKey)
+    const { direction, tailOnly, deltaStart, interwovenStart } = params
+    if (direction === 'initial' || direction === 'refresh' || direction === 'around') {
+      state.appliedDeltaMutation = Math.max(state.appliedDeltaMutation, deltaStart.windowMutationRevision)
+      state.appliedInterwovenMutation = Math.max(state.appliedInterwovenMutation, interwovenStart.windowMutationRevision)
+      state.scheduledInterwovenMutation = Math.max(state.scheduledInterwovenMutation, interwovenStart.windowMutationRevision)
+      if (!tailOnly) {
+        state.appliedUnifiedDelta = Math.max(state.appliedUnifiedDelta, deltaStart.revision)
+        state.appliedInterwoven = Math.max(state.appliedInterwoven, interwovenStart.revision)
+        state.scheduledInterwoven = Math.max(state.scheduledInterwoven, interwovenStart.revision)
+      }
+      return
+    }
+    if (direction === 'newer' && !tailOnly) {
+      // Reaching the live tail via newer satisfies pure tail arrivals, but must never
+      // acknowledge an unapplied window-level mutation or interwoven invalidation.
+      if (deltaStart.windowMutationRevision <= state.appliedDeltaMutation) {
+        state.appliedUnifiedDelta = Math.max(state.appliedUnifiedDelta, deltaStart.revision)
+      }
+      if (interwovenStart.windowMutationRevision <= state.appliedInterwovenMutation) {
+        state.appliedInterwoven = Math.max(state.appliedInterwoven, interwovenStart.revision)
+        state.scheduledInterwoven = Math.max(state.scheduledInterwoven, interwovenStart.revision)
+      }
+    }
+  }
+
+  commitLegacyRead(
+    sourceKey: string,
+    params: {
+      readonly authoritative: boolean
+      readonly deltaStart: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'invalidationRevision' | 'windowMutationRevision'>
+    },
+  ): void {
+    if (!params.authoritative) return
+    const state = this.touch(sourceKey)
+    state.appliedLegacyDelta = Math.max(state.appliedLegacyDelta, params.deltaStart.invalidationRevision)
+    state.appliedDeltaMutation = Math.max(state.appliedDeltaMutation, params.deltaStart.windowMutationRevision)
+  }
+
+  evaluateReconcile(
+    sourceKey: string,
+    tailOnly: boolean,
+    latestDelta: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'revision' | 'windowMutationRevision'>,
+    latestInterwoven: Pick<ArkmeInterwovenSourceInvalidationSnapshot, 'revision' | 'windowMutationRevision'>,
+  ): TimelineReconcileStatus {
+    const state = this.peek(sourceKey)
+    const deltaTarget = tailOnly ? latestDelta.windowMutationRevision : latestDelta.revision
+    const deltaApplied = tailOnly ? (state?.appliedDeltaMutation ?? 0) : (state?.appliedUnifiedDelta ?? 0)
+    const interwovenTarget = tailOnly ? latestInterwoven.windowMutationRevision : latestInterwoven.revision
+    const interwovenApplied = tailOnly ? (state?.appliedInterwovenMutation ?? 0) : (state?.appliedInterwoven ?? 0)
+    const interwovenScheduled = tailOnly ? (state?.scheduledInterwovenMutation ?? 0) : (state?.scheduledInterwoven ?? 0)
+    const deltaPending = deltaTarget > deltaApplied
+    const interwovenPending = interwovenTarget > interwovenApplied
+    const hasPendingWindowMutation = latestDelta.windowMutationRevision > (state?.appliedDeltaMutation ?? 0)
+      || latestInterwoven.windowMutationRevision > (state?.appliedInterwovenMutation ?? 0)
+    return {
+      pending: deltaPending || interwovenPending,
+      deltaPending,
+      interwovenPending,
+      interwovenScheduled: interwovenTarget <= interwovenScheduled,
+      hasPendingWindowMutation,
+      // Key retries strictly on window-level mutation revisions so live tail message arrivals
+      // cannot keep resetting retry budgets during persistent upstream outages.
+      retryKey: `${sourceKey}:reconcile:${tailOnly ? 'm' : 'r'}:${latestDelta.windowMutationRevision}:${latestInterwoven.windowMutationRevision}`,
+    }
+  }
+
+  needsCatchupAfterUnifiedRead(
+    sourceKey: string,
+    params: {
+      readonly tailOnly: boolean
+      readonly deltaStart: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'revision' | 'windowMutationRevision'>
+      readonly interwovenStart: Pick<ArkmeInterwovenSourceInvalidationSnapshot, 'revision' | 'windowMutationRevision'>
+      readonly latestDelta: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'revision' | 'windowMutationRevision'>
+      readonly latestInterwoven: Pick<ArkmeInterwovenSourceInvalidationSnapshot, 'revision' | 'windowMutationRevision'>
+    },
+  ): boolean {
+    const state = this.peek(sourceKey)
+    const { tailOnly, deltaStart, interwovenStart, latestDelta, latestInterwoven } = params
+    const deltaCatchup = tailOnly
+      ? latestDelta.windowMutationRevision > Math.max(state?.appliedDeltaMutation ?? 0, deltaStart.windowMutationRevision)
+      : latestDelta.revision > Math.max(state?.appliedUnifiedDelta ?? 0, deltaStart.revision)
+    const interwovenCatchup = tailOnly
+      ? latestInterwoven.windowMutationRevision > interwovenStart.windowMutationRevision
+      : latestInterwoven.revision > interwovenStart.revision
+    return deltaCatchup || interwovenCatchup
+  }
+
+  needsRefreshAfterAround(
+    sourceKey: string,
+    params: {
+      readonly isUnified: boolean
+      readonly tailOnly: boolean
+      readonly latestDelta: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'revision' | 'invalidationRevision' | 'windowMutationRevision'>
+      readonly latestInterwoven: Pick<ArkmeInterwovenSourceInvalidationSnapshot, 'revision' | 'windowMutationRevision'>
+    },
+  ): boolean {
+    const state = this.peek(sourceKey)
+    if (!params.isUnified) {
+      return params.latestDelta.invalidationRevision > (state?.appliedLegacyDelta ?? 0)
+    }
+    const deltaNeeds = params.tailOnly
+      ? params.latestDelta.windowMutationRevision > (state?.appliedDeltaMutation ?? 0)
+      : params.latestDelta.revision > (state?.appliedUnifiedDelta ?? 0)
+    const interwovenNeeds = params.tailOnly
+      ? params.latestInterwoven.windowMutationRevision > (state?.appliedInterwovenMutation ?? 0)
+      : params.latestInterwoven.revision > (state?.appliedInterwoven ?? 0)
+    return deltaNeeds || interwovenNeeds
+  }
+
+  needsRefreshAfterAroundFailure(
+    sourceKey: string,
+    params: {
+      readonly cachedIsLegacy: boolean
+      readonly cachedTailOnly: boolean
+      readonly latestDelta: Pick<ArkmeChatTimelineSourceDeltaSnapshot, 'revision' | 'invalidationRevision' | 'windowMutationRevision'>
+    },
+  ): boolean {
+    const state = this.peek(sourceKey)
+    if (params.cachedIsLegacy) {
+      return params.latestDelta.invalidationRevision > (state?.appliedLegacyDelta ?? 0)
+    }
+    if (params.cachedTailOnly) {
+      return params.latestDelta.windowMutationRevision > (state?.appliedDeltaMutation ?? 0)
+    }
+    return params.latestDelta.revision > (state?.appliedUnifiedDelta ?? 0)
+  }
+}
+
+export type WindowInvalidRecoveryPlan =
+  | { readonly kind: 'initial' }
+  | { readonly kind: 'around'; readonly viewport: ArkmeConversationViewportSnapshot }
+  | { readonly kind: 'preserve-error'; readonly message: string }
+
+const WINDOW_EXPIRED_PRESERVE_ERROR = '阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位'
+
+function eventMatchesAnchorId(event: ArkmeUnifiedTimelineEvent, anchorId: string): boolean {
+  const canonicalId = event.kind === 'message'
+    ? `message:${event.eventId}`
+    : event.kind === 'moment'
+      ? `moment:${event.item.momentId}`
+      : event.eventId
+  return canonicalId === anchorId
+    || (event.kind === 'message' && event.item.timelineItemKey !== undefined && `message:${event.item.timelineItemKey}` === anchorId)
+}
+
+interface AnchorableEventLocator {
+  readonly anchorId: string
+  readonly messageAnchor?: { readonly itemUid: string; readonly recordOwnerUserId: number | string }
+  readonly contextRef?: string
+  readonly systemRef?: string
+}
+
+function eventAroundLocator(event: ArkmeUnifiedTimelineEvent): AnchorableEventLocator | undefined {
+  if (event.kind === 'message' && event.item.recordOwnerUserId !== undefined) {
+    return {
+      anchorId: `message:${event.eventId}`,
+      messageAnchor: { itemUid: event.item.itemUid, recordOwnerUserId: event.item.recordOwnerUserId },
+    }
+  }
+  if (event.kind === 'offline-context' && event.entryRef) {
+    return {
+      anchorId: event.eventId,
+      contextRef: event.entryRef,
+    }
+  }
+  if (event.systemRef) {
+    return {
+      anchorId: event.eventId,
+      systemRef: event.systemRef,
+    }
+  }
+  return undefined
+}
+
+function findNearestAnchorableEvent(
+  events: readonly ArkmeUnifiedTimelineEvent[],
+  targetIndex: number,
+): AnchorableEventLocator | undefined {
+  for (let offset = 0; offset < events.length; offset += 1) {
+    const forward = targetIndex + offset
+    if (forward >= 0 && forward < events.length) {
+      const locator = eventAroundLocator(events[forward]!)
+      if (locator !== undefined) return locator
+    }
+    if (offset > 0) {
+      const backward = targetIndex - offset
+      if (backward >= 0 && backward < events.length) {
+        const locator = eventAroundLocator(events[backward]!)
+        if (locator !== undefined) return locator
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Plans safe recovery from `chat-timeline-window-invalid` without losing the user's visible row
+ * or jumping a bottom-stuck reader back to the oldest message in the window.
+ *
+ * When the visible row is not directly anchorable (e.g. a `world_public` card or `moment`),
+ * selects the nearest anchorable neighbor by index distance while keeping `viewport.anchorId`
+ * pointing to the original visible row so `readConversationTimelineEntry` verifies its presence
+ * before committing the rebuilt window.
+ */
+export function planWindowInvalidRecovery(params: {
+  readonly recoveryWindow: Pick<ArkmeConversationTimelineSnapshot, 'unified' | 'mode'> | undefined
+  readonly savedReading: ArkmeConversationViewportSnapshot | undefined
+  readonly liveReading: ArkmeConversationViewportSnapshot | undefined
+}): WindowInvalidRecoveryPlan {
+  const { recoveryWindow, savedReading, liveReading } = params
+  if (recoveryWindow === undefined || recoveryWindow.unified === undefined) return { kind: 'initial' }
+  const unified = recoveryWindow.unified
+
+  const liveMatchesRestoredBottom = liveReading?.stickToBottom === true
+    && !(savedReading?.stickToBottom === false && savedReading.scrollTop > 0 && liveReading.scrollTop === 0)
+  const reading = liveMatchesRestoredBottom
+    ? liveReading
+    : liveReading?.anchorId
+      ? (savedReading && savedReading.anchorId === liveReading.anchorId
+        ? { ...savedReading, ...liveReading }
+        : liveReading)
+      : savedReading?.anchorId
+        ? savedReading
+        : liveReading ?? savedReading
+  const isScrolledUp = reading?.stickToBottom === false && Boolean(reading.anchorId)
+  const isHistoricalAround = recoveryWindow.mode === 'around' && unified.newerHasMore
+
+  // A reader stuck at the live latest edge (or unfocused with no visible reading anchor in a caught-up window)
+  // should rebuild the latest window directly instead of jumping back to an older history anchor.
+  if (!isScrolledUp && !isHistoricalAround) {
+    return { kind: 'initial' }
+  }
+
+  const baseReading: ArkmeConversationViewportSnapshot = reading ?? { scrollTop: 0, stickToBottom: false }
+  const originalAnchorId = reading?.anchorId
+
+  if (reading !== undefined && conversationViewportAroundCursor({ ...reading, stickToBottom: false }) !== undefined) {
+    return {
+      kind: 'around',
+      viewport: { ...reading, stickToBottom: false },
+    }
+  }
+
+  const events = unified.events
+  if (originalAnchorId) {
+    const targetIndex = events.findIndex(event => eventMatchesAnchorId(event, originalAnchorId))
+    if (targetIndex < 0) {
+      return { kind: 'preserve-error', message: WINDOW_EXPIRED_PRESERVE_ERROR }
+    }
+    const locator = findNearestAnchorableEvent(events, targetIndex)
+    if (locator === undefined) {
+      return { kind: 'preserve-error', message: WINDOW_EXPIRED_PRESERVE_ERROR }
+    }
+    return {
+      kind: 'around',
+      viewport: {
+        ...baseReading,
+        stickToBottom: false,
+        // Keep the user's actual visible row identity so readConversationTimelineEntry
+        // verifies it still exists in the rebuilt window before replacing the cached view.
+        anchorId: originalAnchorId,
+        ...(locator.messageAnchor ? { messageAnchor: locator.messageAnchor } : {}),
+        ...(locator.contextRef ? { contextRef: locator.contextRef } : {}),
+        ...(locator.systemRef ? { systemRef: locator.systemRef } : {}),
+      },
+    }
+  }
+
+  // No DOM anchorId available while in an un-caught-up historical around window:
+  // pick from the bottom edge when stickToBottom is true (never jump to oldest index 0),
+  // or from the middle otherwise.
+  const startIndex = reading?.stickToBottom === true ? Math.max(0, events.length - 1) : Math.floor(events.length / 2)
+  const locator = findNearestAnchorableEvent(events, startIndex)
+  if (locator === undefined) {
+    return { kind: 'preserve-error', message: WINDOW_EXPIRED_PRESERVE_ERROR }
+  }
+  return {
+    kind: 'around',
+    viewport: {
+      ...baseReading,
+      stickToBottom: false,
+      anchorId: locator.anchorId,
+      ...(locator.messageAnchor ? { messageAnchor: locator.messageAnchor } : {}),
+      ...(locator.contextRef ? { contextRef: locator.contextRef } : {}),
+      ...(locator.systemRef ? { systemRef: locator.systemRef } : {}),
+    },
+  }
+}
