@@ -34,51 +34,74 @@ export function useVisibleMessageRead(
   const onReadRef = useRef(onRead)
   onReadRef.current = onRead
   const pendingObservedRef = useRef<{ scope: string; sequence: number; onRead: (sequence: number) => void } | undefined>()
+  const previousScopeRef = useRef<string | undefined>(undefined)
 
-  const sampleCurrentViewport = useCallback((): void => {
+  const clearPendingForScope = useCallback((targetScope: string | undefined): void => {
+    if (targetScope !== undefined && pendingObservedRef.current?.scope === targetScope) {
+      pendingObservedRef.current = undefined
+    }
+  }, [])
+
+  // Returns true when scope/DOM is mounted and foreground read intent is allowed (even if no row is readable yet).
+  const sampleCurrentViewport = useCallback((): boolean => {
     const node = viewport.current
-    if (!scope || !node || !arkmeVisibleReadIntentAllowed(node.ownerDocument)) return
+    if (!scope || !node) return false
+    if (!arkmeVisibleReadIntentAllowed(node.ownerDocument)) {
+      clearPendingForScope(scope)
+      return false
+    }
     const sequence = visibleMessageReadSequence(node, loadedTailSequence)
-    if (sequence <= 0) return
+    if (sequence <= 0) return true
     const current = pendingObservedRef.current
     pendingObservedRef.current = {
       scope,
       sequence: current?.scope === scope ? Math.max(current.sequence, sequence) : sequence,
       onRead: onReadRef.current,
     }
-  }, [scope, viewport, loadedTailSequence])
+    return true
+  }, [scope, viewport, loadedTailSequence, clearPendingForScope])
 
-  const flushPendingObserved = useCallback((): void => {
+  const flushPendingForScope = useCallback((targetScope: string | undefined): void => {
     const pending = pendingObservedRef.current
-    if (!scope || pending?.scope !== scope) return
+    if (!targetScope || pending?.scope !== targetScope) return
     pendingObservedRef.current = undefined
+    const ownerDoc = viewport.current?.ownerDocument ?? (typeof document === 'undefined' ? undefined : document)
+    if (ownerDoc !== undefined && !arkmeVisibleReadIntentAllowed(ownerDoc)) return
     if (pending.sequence > 0) pending.onRead(pending.sequence)
-  }, [scope])
+  }, [viewport])
 
   const scheduleMeasure = useConversationScrollFrame(scope ?? '', () => {
-    sampleCurrentViewport()
-    flushPendingObserved()
+    if (!sampleCurrentViewport()) return
+    flushPendingForScope(scope)
   })
 
   const measure = useCallback(() => {
-    sampleCurrentViewport()
+    if (!sampleCurrentViewport()) return
     scheduleMeasure()
   }, [sampleCurrentViewport, scheduleMeasure])
 
-  useLayoutEffect(() => { if (scope && viewport.current) measure() }, [scope, rows, measure, viewport, loadedTailSequence])
-  // Flush any synchronously sampled visibility for the outgoing conversation before switching away,
-  // avoiding lost read intent when useConversationScrollFrame cancels a pending rAF without touching replacement DOM.
+  // Flush synchronously sampled visibility ONLY on active conversation switches (chat:A -> chat:B)
+  // before the replacement conversation cancels the pending rAF, without touching replacement DOM.
+  // Transitioning to inactive (scope -> undefined) drops pending intent instead of marking read.
   useLayoutEffect(() => {
-    if (!scope) return
-    return () => { flushPendingObserved() }
-  }, [scope, flushPendingObserved])
+    const previousScope = previousScopeRef.current
+    previousScopeRef.current = scope
+    if (previousScope !== undefined && previousScope !== scope) {
+      if (scope !== undefined) flushPendingForScope(previousScope)
+      else clearPendingForScope(previousScope)
+    }
+  }, [scope, flushPendingForScope, clearPendingForScope])
+
+  useLayoutEffect(() => { if (scope && viewport.current) measure() }, [scope, rows, measure, viewport, loadedTailSequence])
 
   const node = viewport.current
   const list = content.current
   useEffect(() => {
     if (!scope || typeof window === 'undefined' || typeof document === 'undefined') return
+    const handleBlur = () => { clearPendingForScope(scope) }
     const stop = subscribeArkmeReadIntentAvailability(measure)
     window.addEventListener?.('focus', measure)
+    window.addEventListener?.('blur', handleBlur)
     document.addEventListener?.('visibilitychange', measure)
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(measure)
     if (viewport.current) observer?.observe(viewport.current)
@@ -87,8 +110,9 @@ export function useVisibleMessageRead(
       stop()
       observer?.disconnect()
       window.removeEventListener?.('focus', measure)
+      window.removeEventListener?.('blur', handleBlur)
       document.removeEventListener?.('visibilitychange', measure)
     }
-  }, [scope, node, list, viewport, content, measure])
+  }, [scope, node, list, viewport, content, measure, clearPendingForScope])
   return measure
 }

@@ -82,14 +82,74 @@ describe('visible-message-read exit flush and optimistic unread retention', () =
     })
 
     expect(reads).toEqual([{ scope: 'chat:A', sequence: 12 }])
+
+    // Transitioning to inactive (scope -> undefined) must cancel pending read intent without marking read.
+    await act(async () => {
+      renderer.update(<Harness scope={undefined as unknown as string} rows={[999]} />)
+    })
+    expect(reads).toEqual([{ scope: 'chat:A', sequence: 12 }])
     await act(async () => {
       renderer.unmount()
     })
-    // Unmounting chat:B flushes chat:B's synchronously sampled sequence (999).
-    expect(reads).toEqual([
-      { scope: 'chat:A', sequence: 12 },
-      { scope: 'chat:B', sequence: 999 },
-    ])
+    expect(reads).toEqual([{ scope: 'chat:A', sequence: 12 }])
+  })
+
+  it('drops pending read intent on window blur or document hidden without marking read', async () => {
+    const queuedFrames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      queuedFrames.push(cb)
+      return queuedFrames.length
+    })
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+
+    const firstViewport = createViewportWithRows([21, 22])
+    const sharedViewportRef: { current: HTMLElement | null } = { current: firstViewport }
+    const contentNode = document.createElement('div')
+    const reads: Array<{ scope: string; sequence: number }> = []
+
+    function Harness({ scope, rows }: { scope: string; rows: number[] }) {
+      const contentRef = useRef<HTMLElement>(contentNode)
+      useVisibleMessageRead(
+        scope,
+        sharedViewportRef as React.RefObject<HTMLElement>,
+        contentRef,
+        rows,
+        sequence => { reads.push({ scope, sequence }) },
+      )
+      return null
+    }
+
+    let renderer!: ReactTestRenderer
+    await act(async () => {
+      renderer = create(<Harness scope="chat:A" rows={[21, 22]} />)
+    })
+
+    // Window blur before rAF must clear pendingObservedRef so switching scopes or firing rAF does not mark read.
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    await act(async () => {
+      window.dispatchEvent(new Event('blur'))
+      for (const frame of queuedFrames.splice(0)) frame(0)
+    })
+    await act(async () => {
+      renderer.update(<Harness scope="chat:B" rows={[30]} />)
+    })
+    expect(reads).toEqual([])
+
+    // Restoring focus, sampling chat:B, then hiding document must also discard pending read intent.
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      for (const frame of queuedFrames.splice(0)) frame(0)
+    })
+    await act(async () => {
+      renderer.update(<Harness scope="chat:C" rows={[40]} />)
+    })
+    expect(reads).toEqual([])
+    await act(async () => { renderer.unmount() })
   })
 
   it('keeps optimistic unread badge cleared on source-read-pending while preserving server-confirmed readSequence until read-ack', () => {
