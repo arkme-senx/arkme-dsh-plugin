@@ -42,3 +42,24 @@ it('cancels stale traversal before publishing or starting another branch',async(
  await expect(loadWorldCommentPage(start,async ref=>{calls++;controller.abort();return {items:[item('child',ref)],hasMore:false}},controller.signal)).rejects.toMatchObject({name:'AbortError'})
  expect(calls).toBe(1)
 })
+it('skips probing confirmed leaf replies when extendCount is explicitly 0', async () => {
+ const reads: string[] = []
+ const read = async (ref: string): Promise<ArkmeWorldRepliesPage> => {
+  reads.push(ref)
+  if (ref === 'post') {
+   return {
+    items: [
+     { ...item('leaf-1', 'post'), extendCount: 0 },
+     { ...item('leaf-2', 'post'), extendCount: 0 },
+     { ...item('branch-1', 'post'), extendCount: 1 },
+    ],
+    hasMore: false,
+   }
+  }
+  if (ref === 'branch-1') return { items: [{ ...item('child-1', 'branch-1'), extendCount: 0 }], hasMore: false }
+  return { items: [], hasMore: false }
+ }
+ const page = await loadWorldCommentPage(start, read, new AbortController().signal)
+ expect(page.items.map(x => x.interactionRef)).toEqual(['leaf-1', 'leaf-2', 'branch-1', 'child-1'])
+ expect(reads).toEqual(['post', 'branch-1'])
+})
