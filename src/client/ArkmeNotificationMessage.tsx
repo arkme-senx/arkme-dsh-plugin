@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/world-notification-fast-jump-and-identity.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { WorldSubscriberNoticeActions } from './WorldSubscriptions.js'
 import { useEffect, useState } from 'react'
 import { isPlatformCapabilityNotice } from '../miniapp-notification-contract.js'
@@ -14,8 +15,10 @@ import { ArkmeArrangementContent } from './ArkmeArrangementContent.js'
 import { ArkmeRecordingNotificationDetail } from './ArkmeRecordingNotificationDetail.js'
 import { ArkmeOfficialNotificationDetail } from './ArkmeOfficialNotificationDetail.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
+import { phoneDefaultAvatarBackground } from './ArkmeAvatar.js'
 import { callArkme } from './api.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
+import { cachedWorldImageDataUrl, loadWorldImageDataUrl, subscribeWorldImageInvalidation } from './world-image-cache.js'
 import { tr } from './locale.js'
 
 // Keep the sender identities aligned with Flutter's MobileUnifiedNotificationPage.
@@ -24,10 +27,71 @@ const notificationIcons: Record<ArkmeNotificationKind, string> = {
   world: worldIcon, subscription: worldIcon, ai: aiIcon, recording: recordingIcon, 'recording-favorite': recordingIcon,
 }
 
-function NotificationAvatar({ kind }: { kind: ArkmeNotificationKind }) {
-  const mask = `url(data:image/svg+xml;base64,${notificationIcons[kind]})`
+function WorldNotificationActorAvatar({ item }: { item: ArkmeNotificationItem }) {
+  const imageRef = item.worldAvatarRef?.trim() ?? ''
+  const [source, setSource] = useState(() => (imageRef ? cachedWorldImageDataUrl(imageRef) ?? '' : ''))
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    if (!imageRef) { setSource(''); setFailed(false); return }
+    const cached = cachedWorldImageDataUrl(imageRef)
+    setSource(cached ?? '')
+    setFailed(false)
+    let active = true
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    const unsubscribe = subscribeWorldImageInvalidation(imageRef, () => {
+      if (active) { setSource(''); setFailed(true) }
+    })
+    const loadWithSingleRetry = (attempt: number): void => {
+      void loadWorldImageDataUrl(imageRef)
+        .then(dataUrl => { if (active) { setSource(dataUrl); setFailed(false) } })
+        .catch(() => {
+          if (!active) return
+          if (attempt === 0) {
+            retryTimer = setTimeout(() => {
+              if (active) loadWithSingleRetry(1)
+            }, 600)
+            return
+          }
+          setFailed(true)
+        })
+    }
+    if (cached === undefined) {
+      loadWithSingleRetry(0)
+    }
+    return () => {
+      active = false
+      if (retryTimer !== undefined) clearTimeout(retryTimer)
+      unsubscribe()
+    }
+  }, [imageRef])
+
+  const phoneFallback = item.worldAvatarFallback?.kind === 'phone_default' ? item.worldAvatarFallback : undefined
+  const label = item.worldAuthorName?.trim() || tr('即我用户')
+  const badgeMask = `url(data:image/svg+xml;base64,${worldIcon})`
+  const showImage = imageRef !== '' && source !== '' && !failed
+  return <span className="arkme-notification-avatar-wrap" aria-hidden="true">
+    <span
+      className="arkme-notification-avatar arkme-notification-avatar--actor"
+      data-notification-world-avatar={showImage ? 'image' : phoneFallback ? 'phone-default' : 'initial'}
+      style={showImage ? undefined : phoneFallback ? { background: phoneDefaultAvatarBackground(phoneFallback.colorIndex), color: '#fff', fontWeight: 700 } : undefined}
+    >
+      {showImage
+        ? <img className="arkme-notification-avatar-img" src={source} alt={tr('{v0}的头像', { v0: label })} onError={() => setFailed(true)} />
+        : <span>{phoneFallback?.label || label.slice(0, 1)}</span>}
+    </span>
+    <span className="arkme-notification-avatar-badge">
+      <span className="arkme-notification-avatar-badge-icon" data-notification-icon="world" style={{ maskImage: badgeMask, WebkitMaskImage: badgeMask }} />
+    </span>
+  </span>
+}
+
+function NotificationAvatar({ item }: { item: ArkmeNotificationItem }) {
+  if (item.kind === 'world' && Boolean(item.worldInteractionRef) && (item.worldAvatarRef || item.worldAvatarFallback || item.worldAuthorName)) {
+    return <WorldNotificationActorAvatar item={item} />
+  }
+  const mask = `url(data:image/svg+xml;base64,${notificationIcons[item.kind]})`
   return <span className="arkme-notification-avatar" aria-hidden="true">
-    <span className="arkme-notification-avatar-icon" data-notification-icon={kind} style={{ maskImage: mask, WebkitMaskImage: mask }} />
+    <span className="arkme-notification-avatar-icon" data-notification-icon={item.kind} style={{ maskImage: mask, WebkitMaskImage: mask }} />
   </span>
 }
 
@@ -66,7 +130,7 @@ export function ArkmeNotificationMessage({ item, scope, category, timeLabel, onO
     {timeLabel && <time className="arkme-notification-time" dateTime={new Date(item.atMillis).toISOString()}>{timeLabel}</time>}
     <div className="arkme-notification-message-row" data-notification-id={item.id}>
       <div className="arkme-notification-identity">
-        <NotificationAvatar kind={item.kind} />
+        <NotificationAvatar item={item} />
         <div className="arkme-notification-sender">{category}</div>
       </div>
       <div className="arkme-notification-message-content">

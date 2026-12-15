@@ -64,14 +64,159 @@ describe('WorldService', () => {
       opened = runtime.authenticatedTeamPost('/api/v1/team/conversations/open', { public_ref: 'official-channel' }, session)
       await vi.advanceTimersByTimeAsync(0)
       expect(starts).toContain('/api/v1/team/conversations/open')
-      expect(runtime.requestStats()['interactive-read:world']?.started).toBe(8)
-      // Only the pre-existing feed read uses the legacy World default lane.
-      expect(runtime.requestStats()['write:world']?.started).toBe(1)
+      expect(runtime.requestStats()['interactive-read:world']?.started).toBe(9)
+      // All World feed and interaction reads run on interactive-read, leaving write:world completely untouched.
+      expect(runtime.requestStats()['write:world']?.started ?? 0).toBe(0)
       await opened
     } finally {
       await vi.advanceTimersByTimeAsync(1_000)
       await opened
       world.dispose(); runtime.dispose(); vi.useRealTimers()
+    }
+  })
+
+  it('keeps notification target, replies, and summary on interactive-read, seals notification locators against ref eviction, and uses 即我用户 fallback', async () => {
+    let userId = 42
+    const session = () => ({ userId, accessToken: 'access', refreshToken: 'refresh' })
+    const runtime = new ServiceRuntime(config, {
+      async read() { return session() }, async write() {}, async delete() {},
+    }, { async uniqueCode() { return 'world-notice-locator-secret' } } as StateStore, async (input, init) => {
+      const path = new URL(String(input)).pathname
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (path.endsWith('/world-interaction/notifications')) {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [{
+              comment_uid: 'comment-44375',
+              sequence: 22,
+              at: 1797319381333,
+              reply_to_comment: false,
+              publication: {
+                record_uid: 'comment-44375',
+                parent_record_uid: 'root-post-1',
+                principal: { kind: 'person', user_id: 44375, name: '', avatar: 'phone_avatar://v1/4/38' },
+                text_content: '好听',
+                images: [], videos: [], voices: [],
+              },
+            }],
+            has_more: false,
+            before_sequence: 22,
+          },
+        }))
+      }
+      if (path.endsWith('/world/thread')) {
+        expect(body.record_uid).toBe('comment-44375')
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [
+              { record_uid: 'root-post-1', principal: { kind: 'person', user_id: 42, name: '原作者' }, text_content: '原文', images: [], videos: [], voices: [] },
+              { record_uid: 'comment-44375', parent_record_uid: 'root-post-1', principal: { kind: 'person', user_id: 44375, name: 'Arkme用户', avatar: 'phone_avatar://v1/4/38' }, text_content: '好听', images: [], videos: [], voices: [] },
+            ],
+          },
+        }))
+      }
+      if (path.endsWith('/world/query')) {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [
+              { record_uid: 'comment-44375', parent_record_uid: 'root-post-1', principal: { kind: 'person', user_id: 44375, name: '', avatar: 'phone_avatar://v1/4/38' }, text_content: '好听', images: [], videos: [], voices: [], extend_count: 0 },
+              { record_uid: 'comment-other', parent_record_uid: 'root-post-1', principal: { kind: 'person', user_id: 88, name: '小王' }, text_content: '赞', images: [], videos: [], voices: [] },
+            ],
+            has_more: false,
+          },
+        }))
+      }
+      if (path.endsWith('/world-interaction/summary')) {
+        return new Response(JSON.stringify({ code: 200, data: { unread_count: 1, seen_through_sequence: 22 } }))
+      }
+      if (path.endsWith('/external-index-policy/get')) {
+        return new Response(JSON.stringify({ code: 200, data: { allow_external_index: true, policies: {} } }))
+      }
+      throw new Error(`unexpected path: ${path}`)
+    })
+    const world = new WorldService(runtime, {} as never, {} as never, {} as never)
+    try {
+      const page = await world.worldCommentNotifications()
+      expect(page.items).toHaveLength(1)
+      expect(page.items[0]?.authorName).toBe('即我用户')
+      expect(page.items[0]?.avatarFallback).toEqual({ kind: 'phone_default', colorIndex: 4, label: '38' })
+      expect(page.items[0]?.interactionRef.startsWith('arkme-world-notice-v1.')).toBe(true)
+
+      // Deterministic locator: refreshing notification center produces identical interactionRef & stable row id.
+      const refreshedPage = await world.worldCommentNotifications()
+      expect(refreshedPage.items[0]?.interactionRef).toBe(page.items[0]?.interactionRef)
+
+      // Even after clearing in-memory worldRecordRefs (simulating 4096 eviction or >15m open inbox),
+      // the sealed notification locator still resolves through full server /world/thread authorization.
+      ;(world as unknown as { worldRecordRefs: Map<string, unknown> }).worldRecordRefs.clear()
+      const target = await world.worldNotificationTarget(page.items[0]!.interactionRef)
+      expect(target.root.textContent).toBe('原文')
+      expect(target.path).toHaveLength(1)
+      expect(target.path[0]?.authorName).toBe('即我用户')
+
+      const replies = await world.listWorldReplies(target.root.recordRef)
+      expect(replies.items[0]?.extendCount).toBe(0)
+      expect(replies.items[1]?.extendCount).toBeUndefined()
+
+      await world.worldInteractionSummary()
+      expect(runtime.requestStats()['write:world']?.started ?? 0).toBe(0)
+      expect(runtime.requestStats()['interactive-read:world']?.started).toBeGreaterThanOrEqual(4)
+
+      // Account switch must reject sealed notification locator.
+      userId = 99
+      await expect(world.worldNotificationTarget(page.items[0]!.interactionRef)).rejects.toMatchObject({ code: 'world-record-ref-invalid' })
+    } finally {
+      world.dispose(); runtime.dispose()
+    }
+  })
+
+  it('isolates caller AbortSignal on shared extensionPublicationShare in-flight lookup', async () => {
+    let releaseShare!: () => void
+    const shareGate = new Promise<void>(resolve => { releaseShare = resolve })
+    let shareCalls = 0
+    const runtime = new ServiceRuntime({ ...config, extensionPublishBaseUrl: 'https://extension.test' }, {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {},
+      async delete() {},
+    }, { async uniqueCode() { return 'world-share-abort-secret' } } as StateStore, async input => {
+      const path = new URL(String(input)).pathname
+      if (path.endsWith('/extensions/detail')) {
+        shareCalls += 1
+        await shareGate
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            extension: {
+              share: {
+                ref: 'extshare_0123456789abcdef0123456789abcdef',
+                url: 'https://jiwo.cc/share/extshare_0123456789abcdef0123456789abcdef',
+              },
+            },
+          },
+        }))
+      }
+      throw new Error(`unexpected path: ${path}`)
+    })
+    const world = new WorldService(runtime, {} as never, {} as never, {} as never)
+    try {
+      const caller1 = new AbortController()
+      const caller2 = new AbortController()
+      const fn = (world as unknown as {
+        extensionPublicationShare: (id: string, signal?: AbortSignal, lane?: 'interactive-read' | 'background-read') => Promise<{ ref: string; url: string } | undefined>
+      }).extensionPublicationShare.bind(world)
+
+      const p1 = fn('mp-demo-ext', caller1.signal, 'interactive-read')
+      const p2 = fn('mp-demo-ext', caller2.signal, 'interactive-read')
+      caller1.abort(new DOMException('caller1 cancelled', 'AbortError'))
+      await expect(p1).rejects.toThrow(/caller1 cancelled|Aborted/)
+      releaseShare()
+      await expect(p2).resolves.toMatchObject({ ref: 'extshare_0123456789abcdef0123456789abcdef' })
+      expect(shareCalls).toBe(1)
+    } finally {
+      world.dispose(); runtime.dispose()
     }
   })
 
