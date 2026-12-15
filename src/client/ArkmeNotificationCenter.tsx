@@ -36,6 +36,7 @@ import type {
   ArkmeAiLetterItem,
   ArkmeAiLetterPage,
   ArkmeAiLetterUnread,
+  ArkmeWorldAvatarFallback,
   ArkmeWorldInteractionSummary,
 } from '../types.js'
 import { callArkme } from './api.js'
@@ -62,6 +63,10 @@ export interface ArkmeNotificationItem {
   aiLetter?: ArkmeAiLetterItem
   subscription?: WorldSubscriptionNotice
   worldInteractionRef?: string
+  worldAvatarRef?: string
+  worldAvatarFallback?: ArkmeWorldAvatarFallback
+  worldAuthorName?: string
+  worldTeamAuthor?: boolean
 }
 
 interface NotificationSnapshot {
@@ -144,9 +149,16 @@ function worldItem(item: WorldNotificationInteraction): ArkmeNotificationItem {
   return {
     id: `world:${item.interactionRef}`, kind: 'world',
     title: tr(item.unavailable ? '世界回复已不可访问' : item.replyToComment ? '{name} 回复了你的评论' : '{name} 回复了你的世界', { name: item.authorName || tr('有人') }),
-    preview: item.textContent || tr('查看世界互动'),
+    preview: item.unavailable ? tr('这条回复已不可访问') : item.textContent || tr('查看世界互动'),
     atMillis: item.publishedAtMillis || item.createdAtMillis,
-    unread: false, ...(item.unavailable ? {} : { worldInteractionRef: item.interactionRef }),
+    unread: false,
+    ...(item.unavailable ? {} : {
+      worldInteractionRef: item.interactionRef,
+      ...(item.avatarRef ? { worldAvatarRef: item.avatarRef } : {}),
+      ...(item.avatarFallback ? { worldAvatarFallback: item.avatarFallback } : {}),
+      ...(item.authorName ? { worldAuthorName: item.authorName } : {}),
+      ...(item.teamAuthor ? { worldTeamAuthor: true } : {}),
+    }),
   }
 }
 

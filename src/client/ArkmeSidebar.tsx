@@ -10845,7 +10845,8 @@ export function ArkmeSurface({
           <ArkmeWorldSurface
             accountScope={authenticatedAccountKey}
             active={!ui.worldTeamTarget}
-            key={`world:${auth?.environment}:${auth?.userId}:${ui.worldNavigationRevision ?? 0}:${ui.worldInteractionRef ?? ''}`}
+            key={`world:${auth?.environment}:${auth?.userId}`}
+            navigationRevision={ui.worldNavigationRevision ?? 0}
             initialScope={ui.worldInitialScope ?? 'all'}
             actorName={selfProfile?.displayName || selfProfile?.nickname || '我'} actorAvatarRef={selfProfile?.avatarRef}
             {...(ui.worldInteractionRef === undefined ? {} : { notificationRef: ui.worldInteractionRef })}

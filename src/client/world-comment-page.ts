@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/world-notification-fast-jump-and-identity.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { ArkmeWorldInteractionItem, ArkmeWorldRepliesPage } from '../types.js'
 
 export interface WorldCommentContinuation {
@@ -33,8 +34,10 @@ export async function loadWorldCommentPage(
       }
       for (const item of page.items) {
         items.set(item.interactionRef, item)
-        // The publication owner permits at most 32 ancestors.
-        if (task.path.length < 32) next.push({ parentRef: item.interactionRef, path: [...task.path, item.interactionRef] })
+        // The publication owner permits at most 32 ancestors. Skip probing confirmed leaf replies (extendCount === 0).
+        if (task.path.length < 32 && item.extendCount !== 0) {
+          next.push({ parentRef: item.interactionRef, path: [...task.path, item.interactionRef] })
+        }
       }
       if (page.hasMore) {
         if (!page.nextCursor || page.nextCursor === task.cursor) throw new Error('评论分页未推进，请重试')

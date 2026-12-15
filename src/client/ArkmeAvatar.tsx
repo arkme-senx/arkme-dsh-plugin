@@ -43,10 +43,15 @@ interface AvatarLayoutSlot {
   sizeFactor: number
 }
 
-const PHONE_DEFAULT_COLORS = [
+export const PHONE_DEFAULT_COLORS = [
   '#2BB673', '#2F80ED', '#F2994A', '#EB5757', '#9B51E0', '#00A6A6',
   '#6FCF97', '#56CCF2', '#F2C94C', '#BB6BD9', '#4F4F4F', '#27AE60',
 ] as const
+
+export function phoneDefaultAvatarBackground(colorIndex: number): string {
+  const index = Math.abs(Math.trunc(colorIndex)) % PHONE_DEFAULT_COLORS.length
+  return PHONE_DEFAULT_COLORS[index] ?? PHONE_DEFAULT_COLORS[0]
+}
 
 const GROUP_AVATAR_LAYOUTS: Readonly<Record<number, readonly AvatarLayoutSlot[]>> = {
   1: [{ left: .04, top: .04, sizeFactor: .92 }],
