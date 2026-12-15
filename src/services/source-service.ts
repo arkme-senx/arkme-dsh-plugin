@@ -191,6 +191,10 @@ export function arkmeGroupBotBindingBody(
 
 function groupOwnerProjection(kind: ArkmeSourceKind, bundle: Record<string, unknown>, viewer: number): Pick<ArkmeSourceItem, 'viewerIsGroupOwner'> {
   if (kind !== 'group_chat') return {}
+  const caps = bundle.capabilities && typeof bundle.capabilities === 'object' ? objectValue(bundle.capabilities) : undefined
+  if (caps && typeof caps.has_governance_access === 'boolean') {
+    return { viewerIsGroupOwner: caps.has_governance_access }
+  }
   if (bundle.access_kind === 'team_delegation' || bundle.current_member === null) return { viewerIsGroupOwner: false }
   const member = objectValue(bundle.current_member)
   if (String(recordOwnerId(member.user_id)) !== String(viewer)) return {}

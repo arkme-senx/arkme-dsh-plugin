@@ -9,7 +9,7 @@ import { ArkmeActionMenu } from './ArkmeDshMenu.js'
 import { ArkmeNewLongArticleDialog } from './ArkmeNewLongArticleDialog.js'
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 
-import type { ArkmeBotSummary, ArkmeSourceItem } from '../types.js'
+import type { ArkmeBotSummary, ArkmeSourceItem, ArkmeTeam } from '../types.js'
 import arkmeBotIconBase64 from '../../assets/icons/cpu-linear.svg'
 import arkmeGroupIconBase64 from '../../assets/icons/profile-2user-linear.svg'
 import arkmeUserAddIconBase64 from '../../assets/icons/user-add-linear.svg'
@@ -299,8 +299,21 @@ export function ArkmeGroupCreateDialog({ onClose, onSourceCreated, onBusyChange,
   useArkmeLocale()
   const [name, setName] = useState('')
   const [isPublic, setPublic] = useState(true), [introduction, setIntroduction] = useState(''), [browsing, setBrowsing] = useState(false)
+  const [manageableTeams, setManageableTeams] = useState<ArkmeTeam[]>([])
+  const [ownerTeamRef, setOwnerTeamRef] = useState('')
   const requestUid = useRef(crypto.randomUUID()), submitting = useRef(false), active = useRef(true)
   useEffect(() => { active.current = true; return () => { active.current = false } }, [])
+  useEffect(() => {
+    const controller = new AbortController()
+    void Promise.resolve(callArkme<ArkmeTeam[]>('team.app.teams', {}, controller.signal))
+      .then(teams => {
+        if (!controller.signal.aborted && Array.isArray(teams)) {
+          setManageableTeams(teams.filter(t => t.currentUserRole === 'owner' || t.currentUserRole === 'admin'))
+        }
+      })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [accountScope])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const firstInput = useRef<HTMLInputElement>(null)
@@ -333,6 +346,7 @@ export function ArkmeGroupCreateDialog({ onClose, onSourceCreated, onBusyChange,
         title: normalizedName,
         clientMutationId: requestUid.current,
         isPublic, introduction,
+        ...(ownerTeamRef ? { ownerTeamRef } : {}),
         ...(accountScope ? { accountScope } : {}),
       })
       if (!active.current) return
@@ -372,8 +386,15 @@ export function ArkmeGroupCreateDialog({ onClose, onSourceCreated, onBusyChange,
           onKeyDown={event => { if (event.key === 'Enter') void submit() }}
         />
       </label>
+      {manageableTeams.length > 0 && <label style={style.label}>{tr('群主身份')}
+        <select aria-label={tr('群主身份')} value={ownerTeamRef} disabled={busy} style={style.input} onChange={event => setOwnerTeamRef(event.target.value)}>
+          <option value="">{tr('我（个人）')}</option>
+          {manageableTeams.map(team => <option key={team.teamRef} value={team.teamRef}>{tr('团队：{v0}', { v0: team.name })}</option>)}
+        </select>
+        {ownerTeamRef !== '' && <span style={{ fontSize: 12, color: arkmeTheme.secondary }}>{tr('以团队名义建群后，团队成员均可在团队工作区参与，创建者与管理员共同管理群聊。')}</span>}
+      </label>}
       <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '12px 0', fontSize: 14 }}><input type="checkbox" checked={isPublic} disabled={busy} onChange={event => setPublic(event.currentTarget.checked)} />{tr('公开群聊')}</label>
-      <p style={{ ...style.label, marginBottom: 12 }}>{tr('公开群可以被其他用户发现，并显示在你创建的公开群中。')}</p>
+      <p style={{ ...style.label, marginBottom: 12 }}>{tr(ownerTeamRef ? '公开群可被发现，并展示在所属团队主页的公开群聊中。' : '公开群可以被其他用户发现，并显示在你创建的公开群中。')}</p>
       <label style={style.label}>{tr('群介绍（选填）')}<textarea aria-label={tr('群介绍')} value={introduction} disabled={busy} maxLength={1000} style={{ ...style.input, height: 84, padding: '9px 12px', resize: 'vertical' }} onChange={event => setIntroduction(event.currentTarget.value)} /></label>
       <p style={{ ...style.label, textAlign: 'right' }}>{Array.from(introduction).length}/500</p>
       {accountScope && <button type="button" data-arkme-feedback="neutral" style={{ ...style.button, marginTop: 4 }} disabled={busy} onClick={() => setBrowsing(true)}>{tr('浏览公开群聊')}</button>}
