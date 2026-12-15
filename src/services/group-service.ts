@@ -1,4 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队建群、能力驱动群设置与同归属转让默认转全历史)
 import { patchChatPolicy } from './chat-policy.js'
+import type { GroupGovernanceActingAs, GroupGovernanceCapabilities, GroupOwnerDisplay, GroupOwnerTransferInput, GroupOwnerTransferResult } from '../team-group-contract.js'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
@@ -77,6 +79,64 @@ function chatMemberStatus(value: unknown): ArkmeGroupMemberStatus {
   return 'unknown'
 }
 
+function parseGroupOwnerDisplay(raw: unknown): GroupOwnerDisplay | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = objectValue(raw)
+  if (obj.kind !== 'team' && obj.kind !== 'user') return undefined
+  const userId = numberValue(obj.user_id)
+  const teamId = stringValue(obj.team_id).trim()
+  const jotmoId = stringValue(obj.jotmo_id).trim()
+  const avatarUrl = stringValue(obj.avatar_url).trim()
+  return {
+    kind: obj.kind,
+    ...(userId > 0 ? { userId } : {}),
+    ...(teamId !== '' ? { teamId } : {}),
+    name: stringValue(obj.name).trim(),
+    ...(jotmoId !== '' ? { jotmoId } : {}),
+    ...(avatarUrl !== '' ? { avatarUrl } : {}),
+  }
+}
+
+function parseGroupActingAs(raw: unknown): GroupGovernanceActingAs | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = objectValue(raw)
+  if (obj.kind !== 'team' && obj.kind !== 'personal') return undefined
+  const teamId = stringValue(obj.team_id).trim()
+  const teamName = stringValue(obj.team_name).trim()
+  const teamJotmoId = stringValue(obj.team_jotmo_id).trim()
+  const teamRole = numberValue(obj.team_role)
+  const roleLabel = stringValue(obj.role_label).trim()
+  return {
+    kind: obj.kind,
+    ...(teamId !== '' ? { teamId } : {}),
+    ...(teamName !== '' ? { teamName } : {}),
+    ...(teamJotmoId !== '' ? { teamJotmoId } : {}),
+    ...(teamRole > 0 ? { teamRole } : {}),
+    ...(roleLabel !== '' ? { roleLabel } : {}),
+  }
+}
+
+function parseGroupCapabilities(raw: unknown): GroupGovernanceCapabilities | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = objectValue(raw)
+  if (typeof obj.can_rename !== 'boolean' && typeof obj.has_governance_access !== 'boolean') return undefined
+  return {
+    canViewConfig: obj.can_view_config === true,
+    canEditConfig: obj.can_edit_config === true,
+    canRename: obj.can_rename === true,
+    canManageMembers: obj.can_manage_members === true,
+    canManageTeams: obj.can_manage_teams === true,
+    canManageApprovals: obj.can_manage_approvals === true,
+    canManageAIPolishRules: obj.can_manage_ai_polish_rules === true,
+    canManageAIPolishModel: obj.can_manage_ai_polish_model === true,
+    canViewLeaveEvents: obj.can_view_leave_events === true,
+    canWithdrawOthers: obj.can_withdraw_others === true,
+    canTransferOwner: obj.can_transfer_owner === true,
+    canDissolve: obj.can_dissolve === true,
+    hasGovernanceAccess: obj.has_governance_access === true,
+  }
+}
+
 export class GroupService {
   constructor(
     private readonly runtime: ServiceRuntime,
@@ -84,6 +144,7 @@ export class GroupService {
     private readonly profile: ProfileService,
     private readonly inviteSender?: GroupInviteTextSender,
     private readonly attentionInvalidated?: () => void,
+    private readonly resolveTeamId?: (teamRef: string, actorUserId: number) => Promise<string>,
   ) {}
 
   private async openGroupSource(ref:string,session:ArkmeSessionCredentials):Promise<ArkmeSourceRefPayload> {
@@ -399,7 +460,7 @@ export class GroupService {
   async createGroup(
     title: string,
     clientMutationId: string,
-    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string; memberUserIds?: readonly number[] } = {},
+    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string; memberUserIds?: readonly number[]; ownerTeamRef?: string } = {},
   ): Promise<ArkmeSourceItem> {
     const normalizedTitle = title.trim()
     if (normalizedTitle === '' || Array.from(normalizedTitle).length > 80) {
@@ -413,6 +474,11 @@ export class GroupService {
     if (memberUserIds.length > 99 || memberUserIds.some(id => !Number.isSafeInteger(id) || id <= 0 || id === session.userId)) throw new ArkmePluginError('group-members-invalid', '群成员无效，请重新选择', false, 400)
     if (options.accountScope !== undefined && options.accountScope !== `${this.runtime.config.environment}:${session.userId}`) throw new ArkmePluginError('group-create-account-changed', '账号已切换，请重新打开创建群聊', false, 409)
     if (Array.from(options.introduction ?? '').length > 500) throw new ArkmePluginError('group-introduction-invalid', '群介绍最多 500 个字符', false, 400)
+    let ownerTeamId: string | undefined
+    if (options.ownerTeamRef !== undefined && options.ownerTeamRef.trim() !== '') {
+      if (!this.resolveTeamId) throw new ArkmePluginError('group-owner-team-unavailable', '当前环境不支持以团队身份建群', false, 501)
+      ownerTeamId = await this.resolveTeamId(options.ownerTeamRef.trim(), session.userId)
+    }
     let data: Record<string, unknown>
     try {
       data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
@@ -420,6 +486,7 @@ export class GroupService {
         {
           chat_session_uid: clientMutationId,
           title: normalizedTitle,
+          ...(ownerTeamId ? { owner_kind: 'team', owner_team_id: ownerTeamId } : {}),
           ...(options.isPublic === undefined ? {} : { is_public: options.isPublic }),
           ...(options.introduction === undefined ? {} : { introduction: options.introduction.trim() }),
           member_user_ids: memberUserIds,
@@ -444,8 +511,32 @@ export class GroupService {
       const current = await this.runtime.requireSession()
       if (options.accountScope !== `${this.runtime.config.environment}:${current.userId}`) throw new ArkmePluginError('group-create-account-changed', '账号已切换，请刷新后确认创建结果', false, 409)
     }
-    const source = await this.source.chatSourceFromBundle(data, session, undefined, [])
-    this.source.setChatSourceByKey(`${String(session.userId)}:${clientMutationId}`, source)
+    const rawAccessRef = stringValue(data.access_ref).trim()
+    const rawDelegation = data.delegation && typeof data.delegation === 'object' ? objectValue(data.delegation) : undefined
+    let source: ArkmeSourceItem
+    if (ownerTeamId && rawAccessRef && rawDelegation) {
+      const ownerDisplay = parseGroupOwnerDisplay(data.owner_display)
+      source = await this.source.sourceItem({
+        version: 1,
+        userId: session.userId,
+        kind: 'group_chat',
+        ownerRef: clientMutationId,
+        displayName: normalizedTitle,
+        groupDelegation: {
+          accessRef: rawAccessRef,
+          teamId: ownerTeamId,
+          membershipKind: 'owner',
+          membershipRevision: Math.max(1, numberValue(rawDelegation.revision)),
+          groupMembershipUid: stringValue(rawDelegation.membership_uid).trim() || `team-owner-${clientMutationId}-${ownerTeamId}`,
+          groupMembershipRevision: Math.max(1, numberValue(rawDelegation.revision)),
+          visibleFromSeq: Math.max(1, numberValue(rawDelegation.visible_from_seq)),
+          workspace: { ref: options.ownerTeamRef!.trim(), jotmoId: ownerDisplay?.jotmoId ?? '' },
+        },
+      })
+    } else {
+      source = await this.source.chatSourceFromBundle(data, session, undefined, [])
+      this.source.setChatSourceByKey(`${String(session.userId)}:${clientMutationId}`, source)
+    }
     return source
   }
 
@@ -551,13 +642,26 @@ export class GroupService {
     const selfRole = chatMemberRole(currentMember.role)
     const selfStatus = chatMemberStatus(currentMember.status)
     const active = selfStatus === 'active'
+    const ownerDisplay = parseGroupOwnerDisplay(data.owner_display)
+    const actingAs = parseGroupActingAs(data.acting_as)
+    const capabilities = parseGroupCapabilities(data.capabilities)
+    const teamCount = Math.max(0, Math.trunc(numberValue(data.team_count)))
+    const canRename = capabilities ? capabilities.canRename : (active && selfRole === 'owner')
+    const canDissolve = capabilities ? capabilities.canDissolve : (active && selfRole === 'owner')
+    const canTransferOwner = capabilities ? capabilities.canTransferOwner : (active && selfRole === 'owner')
+    const canLeave = active && (ownerDisplay?.kind === 'team' ? true : selfRole !== 'owner')
     return {
       target,
       selfRole,
       selfStatus,
-      canRename: active && selfRole === 'owner',
-      canDissolve: active && selfRole === 'owner',
-      canLeave: active && selfRole !== 'owner',
+      canRename,
+      canDissolve,
+      canLeave,
+      ...(capabilities || ownerDisplay?.kind === 'team' || canTransferOwner ? { canTransferOwner } : {}),
+      ...(ownerDisplay ? { ownerDisplay } : {}),
+      ...(actingAs ? { actingAs } : {}),
+      ...(capabilities ? { capabilities } : {}),
+      ...(teamCount > 0 ? { teamCount } : {}),
       messageDnd,
       chatNotificationPolicyUpdatedAtMillis: numberValue(objectValue(data.current_policy).update_at),
     }
@@ -597,6 +701,7 @@ export class GroupService {
       { chat_session_uid: source.ownerRef, title: normalizedTitle, update_at: Date.now() },
       session,
       signal,
+      ...(source.groupDelegation ? [{ chatAccessRef: source.groupDelegation.accessRef, bypassCache: true }] as const : [] as const),
     )
     const nextSource = await this.source.chatSourceFromBundle(data, session, this.source.cachedChatSourceByKey(`${String(session.userId)}:${source.ownerRef}`), [])
     try {
@@ -638,11 +743,66 @@ export class GroupService {
       { chat_session_uid: source.ownerRef, update_at: Date.now() },
       session,
       signal,
+      ...(source.groupDelegation ? [{ chatAccessRef: source.groupDelegation.accessRef, bypassCache: true }] as const : [] as const),
     )
     this.runtime.invalidateMemberCache?.()
     await this.runtime.stateStore.clearConversationMembers?.(session.userId, source.ownerRef).catch(() => undefined)
     this.source.invalidateSourceListCache(session.userId, 'root')
     return { status: 'ok' }
+  }
+
+  async transferGroupOwner(
+    sourceRef: string,
+    input: GroupOwnerTransferInput,
+    signal?: AbortSignal,
+  ): Promise<GroupOwnerTransferResult> {
+    const session = await this.runtime.requireSession()
+    const source = await this.openGroupSource(sourceRef, session)
+    if (source.kind !== 'group_chat') {
+      throw new ArkmePluginError('group-source-invalid', '仅支持群聊转让群主', false)
+    }
+    if (input.targetOwnerKind !== 'team' && input.targetOwnerKind !== 'user') {
+      throw new ArkmePluginError('group-transfer-invalid', '目标群主类型无效', false, 400)
+    }
+    let targetTeamId: string | undefined
+    if (input.targetOwnerKind === 'team') {
+      if (!input.targetTeamRef?.trim() || !this.resolveTeamId) {
+        throw new ArkmePluginError('group-transfer-invalid', '请选择要转入的团队', false, 400)
+      }
+      targetTeamId = await this.resolveTeamId(input.targetTeamRef.trim(), session.userId)
+    }
+    const shareHistoryWithTeam = input.shareHistoryWithTeam !== false
+    const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+      '/api/v1/chats/governance/owner/transfer',
+      {
+        chat_session_uid: source.ownerRef,
+        target_owner_kind: input.targetOwnerKind,
+        ...(targetTeamId ? { target_team_id: targetTeamId } : {}),
+        share_history_with_team: shareHistoryWithTeam,
+        keep_personal_membership: input.keepPersonalMember !== false,
+        keep_team_membership: input.keepOldTeamMember !== false,
+      },
+      session,
+      signal,
+      ...(source.groupDelegation ? [{ chatAccessRef: source.groupDelegation.accessRef, bypassCache: true }] as const : [] as const),
+    )
+    this.runtime.invalidateMemberCache?.()
+    this.source.invalidateSourceListCache(session.userId, 'root')
+    const ownerDisplay = parseGroupOwnerDisplay(data.owner_display) ?? {
+      kind: input.targetOwnerKind,
+      ...(targetTeamId ? { teamId: targetTeamId } : { userId: session.userId }),
+      name: source.displayName || '群主',
+    }
+    let updatedSource: ArkmeSourceItem | undefined
+    if (data.session && typeof data.session === 'object') {
+      try {
+        updatedSource = await this.source.chatSourceFromBundle(data, session, undefined, [])
+        if (!source.groupDelegation) {
+          this.source.setChatSourceByKey(`${String(session.userId)}:${source.ownerRef}`, updatedSource)
+        }
+      } catch { /* best-effort source refresh */ }
+    }
+    return { status: 'ok', ownerDisplay, ...(updatedSource ? { source: updatedSource } : {}) }
   }
 
   async reportGroup(sourceRef: string, reason: string, signal?: AbortSignal): Promise<ArkmeGroupCommandResult> {

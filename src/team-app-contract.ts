@@ -6,7 +6,7 @@ import type { TeamMemberCodexSync } from './team-member-codex-sync.js'
 
 /** Built-in App transport. SDK and Tools expose the typed TeamMessagePort. */
 export type TeamAppOperation = `team.app.${
-  'external.list' | 'external.mine' | 'external.share' | 'external.unshare' | 'external.page' | 'directory' | 'teams' | 'members' | 'member.remove' | 'leave' | 'create' | 'create.check' | 'join'
+  'external.list' | 'external.mine' | 'external.share' | 'external.unshare' | 'external.page' | 'directory' | 'teams' | 'members' | 'member.remove' | 'member.set-role' | 'leave' | 'create' | 'create.check' | 'join'
   | 'source' | 'channel' | 'channel.configure' | 'official' | 'open' | 'conversations' | 'timeline'
   | 'snapshot.capabilities' | 'snapshot.seal' | 'snapshot.read' | 'snapshot.receipt'
   | 'history' | 'history.chunk' | 'extensions' | 'copy-link' | 'report' | 'preflight' | 'locate' | 'send.enqueue' | 'send.tasks' | 'send.retry-task' | 'send.cancel-task' | 'send' | 'send.status' | 'edit' | 'delete' | 'recall' | 'cancel' | 'home.visibility' | 'read' | 'receipts' | 'receipt-summaries' | 'read-states' | 'block'
@@ -18,7 +18,7 @@ export type TeamAppOperation = `team.app.${
   | 'attention' | 'join.status' | 'applications' | 'application.decide' | 'image' | 'image-cache.batch' | 'image-manifest'
   | 'mark.capabilities' | 'mark.list' | 'mark.change' | 'official.membership'
   | 'visitor.private.open' | 'person.private.open' | 'visitor.world-target' | 'person.world-target' | 'people.remarks' | 'outbound.open'
-  | 'group.context' | 'group.join' | 'group.directory' | 'group.request' | 'group.join-context' | 'group.command' | 'group.status' | 'group.participants' | 'group.approvals'
+  | 'group.context' | 'group.join' | 'group.directory' | 'group.invites' | 'group.request' | 'group.join-context' | 'group.command' | 'group.status' | 'group.participants' | 'group.approvals'
   | 'workspace' | 'workspace.folders' | 'workspace.request' | 'sources.cards' | 'sources.occurrences' | 'sources.locate'
   | 'internal-group.prepare'
   | 'public-card' | 'member-candidates' | 'members.add' | 'members.add-recover' | 'members.add-retry' | 'members.add-ack'
@@ -118,7 +118,7 @@ export interface TeamMembers {
   /** Present only for an authorized Team-side conversation-scoped read. */
   visitor?: TeamIdentity
   membershipRevision: number; canAddMembers: boolean
-  team: ArkmeTeam; items: Array<ArkmeTeamMember & { key: string; canRemove: boolean; codexSync?: TeamMemberCodexSync; personKey?: string; personRef?: string; isMe?: boolean }>; totalCount: number; hasMore: boolean; nextPageCursor?: string
+  team: ArkmeTeam; items: Array<ArkmeTeamMember & { key: string; canRemove: boolean; canSetRole?: boolean; codexSync?: TeamMemberCodexSync; personKey?: string; personRef?: string; isMe?: boolean }>; totalCount: number; hasMore: boolean; nextPageCursor?: string
   /** Optional presentation has its own lifecycle; unavailable is not an empty avatar. */
   avatarState?: 'pending' | 'ready' | 'unavailable'
 }

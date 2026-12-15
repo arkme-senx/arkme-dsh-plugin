@@ -47,8 +47,8 @@ export function GroupTeamsSection({accountKey,source,teams,canManage,leaveAvaila
    const recovered=retained.recovered?await callArkme<TeamGroupCommandResult>('team.app.group.status',{requestUid:retained.command.requestUid,expectedAccountKey:accountKey},signal):undefined
    const result=recovered&&recovered.state!=='not_found'?recovered:await callArkme<TeamGroupCommandResult>('team.app.group.command',{...retained.command,expectedAccountKey:accountKey},signal)
    signal.throwIfAborted()
-   const expected={leave:'left',remove:'removed',approve:'joined',reject:'rejected'}[target.action as Exclude<TeamGroupCommandAction,'join'>]
-   if(result.state!==expected)throw new Error(tr('操作结果尚未确认，请使用原操作重试'))
+   const expected:Record<string,string>={leave:'left',remove:'removed',approve:'joined',reject:'rejected',invite:'invited',accept_invite:'joined',decline_invite:'rejected'}
+   if(result.state!==expected[target.action])throw new Error(tr('操作结果尚未确认，请使用原操作重试'))
    localStorage.removeItem(retained.key)
    setTarget(undefined);arkmeInterwovenInvalidation.invalidate(source.sourceKey??source.sourceRef, undefined, false, 'team-group-command');refresh();retry(n=>n+1);invalidateTeamWorkspace(accountKey,source.canonicalChatSourceKey)
   } catch(e){if(!signal.aborted)setError(e instanceof Error?e.message:tr('操作失败，请重试'))}
@@ -58,9 +58,9 @@ export function GroupTeamsSection({accountKey,source,teams,canManage,leaveAvaila
  return <>
   {teams.map(team=><div key={team.key} style={{display:'flex',alignItems:'center'}}>
    <button type="button" data-arkme-feedback="neutral" data-arkme-group-team-row style={{...styles.memberRow,flex:1,minWidth:0}} onClick={()=>setPublicTeam(team)}>
-    <ArkmeTeamAvatar name={team.name} size={32}/><span style={styles.memberMain}><span style={styles.memberNameLine}><span style={styles.memberName}>{team.name}</span><span style={styles.badge}>{tr('团队')}</span></span><span style={{display:'block',minHeight:16,fontSize:12,lineHeight:'16px',color:arkmeTheme.secondary}}>@{team.jotmoId}</span></span>
+    <ArkmeTeamAvatar name={team.name} size={32}/><span style={styles.memberMain}><span style={styles.memberNameLine}><span style={styles.memberName}>{team.name}</span><span style={styles.badge}>{tr(team.isOwner ? '团队群主' : '团队')}</span></span><span style={{display:'block',minHeight:16,fontSize:12,lineHeight:'16px',color:arkmeTheme.secondary}}>@{team.jotmoId}</span></span>
    </button>
-   {(canManage||leaveAvailable&&team.canLeave)&&<ArkmeDshRowActionsMenu open={menu===team.key} label={tr('{v0}的团队操作',{v0:team.name})} onToggle={()=>setMenu(menu===team.key?'':team.key)} onClose={()=>setMenu('')}
+   {!team.isOwner&&(canManage||leaveAvailable&&team.canLeave)&&<ArkmeDshRowActionsMenu open={menu===team.key} label={tr('{v0}的团队操作',{v0:team.name})} onToggle={()=>setMenu(menu===team.key?'':team.key)} onClose={()=>setMenu('')}
     items={[...(leaveAvailable&&team.canLeave?[{id:'leave',label:tr('团队退出群聊')}]:[]),...(canManage?[{id:'remove',label:tr('将团队移出群聊')}]:[])]}
     onSelect={action=>choose({...team,action:action as 'leave'|'remove'})}/>}
   </div>)}

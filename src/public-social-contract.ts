@@ -1,4 +1,5 @@
 import type { ArkmeSourceItem } from './types.js'
+import type { GroupOwnerDisplay, GroupTeamJoinPolicy } from './team-group-contract.js'
 
 export type PublicSocialTab = 'groups' | 'people'
 export interface PublicGroup {
@@ -6,6 +7,8 @@ export interface PublicGroup {
   title: string
   introduction: string
   ownerUserId: number
+  ownerDisplay?: GroupOwnerDisplay
+  teamJoinPolicy?: GroupTeamJoinPolicy
   hasJoined: boolean
   joinMode: 1 | 2 | 3
   joinRequest?: { requestUid: string; status: 1 | 2 | 3 }
@@ -24,6 +27,7 @@ export interface PublicGroupQuery {
   query?: string
   cursor?: string
   userId?: number
+  ownerTeamId?: string
   relation?: 'created' | 'joined'
 }
 export interface PublicPeopleQuery { accountScope: string; query?: string; cursor?: number }
@@ -52,10 +56,10 @@ export function publicGroupJoinLabel(group: PublicGroup): string {
 
 export interface PublicJoinRequest { requestRef: string; displayName: string; status: 1; requestAt: number }
 export interface PublicJoinRequestPage { items: PublicJoinRequest[]; hasMore: boolean; nextCursor?: string }
-export interface PublicSocialReadInput { operation: 'groups' | 'people' | 'person' | 'settings' | 'requests'; accountScope?: string; reference?: string; query?: string; cursor?: string }
-export interface PublicSocialWriteInput { operation: 'join' | 'chat' | 'listing' | 'group' | 'showcase' | 'resolve'; accountScope: string; reference?: string; requestId?: string; requestRef?: string; enabled?: boolean; introduction?: string }
+export interface PublicSocialReadInput { operation: 'groups' | 'people' | 'person' | 'settings' | 'requests'; accountScope?: string; reference?: string; ownerTeamRef?: string; query?: string; cursor?: string }
+export interface PublicSocialWriteInput { operation: 'join' | 'chat' | 'listing' | 'group' | 'showcase' | 'resolve'; accountScope: string; reference?: string; requestId?: string; requestRef?: string; joinAsTeamRef?: string; inviteNote?: string; enabled?: boolean; introduction?: string }
 export type PublicSocialReadResult =
- | { operation: 'groups'; accountScope: string; hasMore: boolean; nextCursor?: string; items: Array<{ reference: string; title: string; introduction: string; hasJoined: boolean; joinMode: 1 | 2 | 3; approvalStatus?: number | undefined }> }
+ | { operation: 'groups'; accountScope: string; hasMore: boolean; nextCursor?: string; items: Array<{ reference: string; title: string; introduction: string; hasJoined: boolean; joinMode: 1 | 2 | 3; approvalStatus?: number | undefined; ownerDisplay?: GroupOwnerDisplay; teamJoinPolicy?: GroupTeamJoinPolicy }> }
  | { operation: 'people'; accountScope: string; hasMore: boolean; nextCursor?: string; items: Array<{ reference: string; displayName: string; introduction: string; isSelf: boolean }> }
  | { operation: 'person'; accountScope: string; displayName: string; introduction: string; isListed: boolean }
  | { operation: 'settings'; accountScope: string; isPublic: boolean; isShown: boolean; canManage: boolean; introduction: string }

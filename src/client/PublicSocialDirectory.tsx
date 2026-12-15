@@ -1,7 +1,7 @@
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { IdentityCopyLinkButton } from './IdentityCopyLinkButton.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ArkmeSourceItem } from '../types.js'
+import type { ArkmeSourceItem, ArkmeTeam } from '../types.js'
 import { publicGroupJoinLabel, type PublicGroup, type PublicGroupJoinResult, type PublicGroupPage, type PublicPeoplePage, type PublicPerson, type PublicSocialTab } from '../public-social-contract.js'
 import { callArkme } from './api.js'
 import { tr, useArkmeLocale } from './locale.js'
@@ -27,7 +27,16 @@ export function PublicSocialDirectory({ accountScope, mode, currentUserId, profi
   const [selected, setSelected] = useState<string | number | undefined>(initialGroupUid)
   const [loading, setLoading] = useState(true), [busy, setBusy] = useState<string | number>(), [error, setError] = useState(''), [notice, setNotice] = useState('')
   const [editorOpen, setEditorOpen] = useState(false), [ownListing, setOwnListing] = useState<PublicPerson>()
+  const [manageableTeams, setManageableTeams] = useState<ArkmeTeam[]>([]), [joinAsTeamRef, setJoinAsTeamRef] = useState('')
   const read = useRef<AbortController>(), write = useRef<AbortController>(), requestIds = useRef(new Map<string, string>())
+  useEffect(() => {
+    if (mode !== 'groups' || selected === undefined) return
+    const controller = new AbortController()
+    void Promise.resolve(callArkme<ArkmeTeam[]>('team.app.teams', {}, controller.signal))
+      .then(list => { if (!controller.signal.aborted && Array.isArray(list)) setManageableTeams(list.filter(t => t.currentUserRole === 'owner' || t.currentUserRole === 'admin')) })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [accountScope, mode, selected])
   const load = useCallback((next?: string | number) => {
     read.current?.abort(); const controller = new AbortController(); read.current = controller
     setLoading(true); setError('')
@@ -56,21 +65,29 @@ export function PublicSocialDirectory({ accountScope, mode, currentUserId, profi
     void callArkme<PublicPerson>('social.people.read', { accountScope }, controller.signal).then(value => { if (!controller.signal.aborted) setOwnListing(value) }).catch(() => {})
     return () => controller.abort()
   }, [accountScope, mode])
-  const join = (group: PublicGroup) => {
-    if (write.current || group.joinMode === 2 && group.joinRequest?.status === 1 && !group.hasJoined) return
-    let requestUid = group.joinRequest?.status !== 3 ? group.joinRequest?.requestUid : undefined
-    requestUid ??= requestIds.current.get(group.chatSessionUid)
-    if (!requestUid || group.joinRequest?.status === 3 && requestUid === group.joinRequest.requestUid) requestUid = crypto.randomUUID()
-    requestIds.current.set(group.chatSessionUid, requestUid)
+  const join = (group: PublicGroup, teamRefOverride?: string) => {
+    const asTeam = teamRefOverride ?? ''
+    if (write.current || (!asTeam && group.joinMode === 2 && group.joinRequest?.status === 1 && !group.hasJoined)) return
+    let requestUid = !asTeam && group.joinRequest?.status !== 3 ? group.joinRequest?.requestUid : undefined
+    requestUid ??= !asTeam ? requestIds.current.get(group.chatSessionUid) : undefined
+    if (!requestUid || (!asTeam && group.joinRequest?.status === 3 && requestUid === group.joinRequest.requestUid)) requestUid = crypto.randomUUID()
+    if (!asTeam) requestIds.current.set(group.chatSessionUid, requestUid)
     const controller = new AbortController(); write.current = controller; setBusy(group.chatSessionUid); setError(''); setNotice('')
-    const operation = group.hasJoined ? 'social.groups.open' : 'social.groups.join'
-    void callArkme<PublicGroupJoinResult | ArkmeSourceItem>(operation, { accountScope, chatSessionUid: group.chatSessionUid, ...(group.hasJoined ? {} : { requestUid }) }, controller.signal).then(async response => {
+    const operation = !asTeam && group.hasJoined ? 'social.groups.open' : 'social.groups.join'
+    void callArkme<PublicGroupJoinResult | ArkmeSourceItem>(operation, {
+      accountScope,
+      chatSessionUid: group.chatSessionUid,
+      ...(!asTeam && group.hasJoined ? {} : { requestUid }),
+      ...(asTeam ? { joinAsTeamRef: asTeam } : {}),
+    }, controller.signal).then(async response => {
       if (controller.signal.aborted) return
-      if (group.hasJoined) { if (activeRef.current) await onSourceActivated?.(response as ArkmeSourceItem); return }
+      if (!asTeam && group.hasJoined) { if (activeRef.current) await onSourceActivated?.(response as ArkmeSourceItem); return }
       const result = response as PublicGroupJoinResult
-      requestIds.current.delete(group.chatSessionUid)
+      if (!asTeam) requestIds.current.delete(group.chatSessionUid)
       setGroups(items => items.map(item => item.chatSessionUid === group.chatSessionUid ? result.group : item))
-      if (result.source) { if (activeRef.current) await onSourceActivated?.(result.source) }
+      if (asTeam) {
+        setNotice(result.status === 'joined' ? tr('团队已加入群聊，可在团队工作区查看和参与。') : tr('团队入群申请已提交，等待群主审批。'))
+      } else if (result.source) { if (activeRef.current) await onSourceActivated?.(result.source) }
       else setNotice(tr('入群申请已提交，可以刷新查看审批状态。'))
     }).catch(e => { if (!controller.signal.aborted) setError(errorText(e)) }).finally(() => { if (write.current === controller) { write.current = undefined; if (!controller.signal.aborted) setBusy(undefined) } })
   }
@@ -106,7 +123,7 @@ export function PublicSocialDirectory({ accountScope, mode, currentUserId, profi
         {loading && empty && <p role="status" style={s.notice}>{tr('正在读取公开目录…')}</p>}
         {!loading && !error && empty && <p style={s.notice}>{tr(query ? '没有找到匹配的结果' : mode === 'groups' ? '暂时没有可展示的公开群聊' : '暂时没有用户公开展示，欢迎先展示自己')}</p>}
         {mode === 'groups' ? groups.map(group => <article key={group.chatSessionUid} style={{ ...s.row, ...(selected === group.chatSessionUid ? s.rowSelected : {}) }}>
-          <span style={s.avatar} aria-hidden>群</span><div style={s.identity}><h2 style={s.name}>{group.title}</h2><p style={s.description}>{group.introduction || tr('暂无群介绍')}</p><div style={s.actions}><button type="button" style={s.button} onClick={() => setSelected(group.chatSessionUid)} aria-label={tr('查看群聊：{v0}', { v0: group.title })}>{tr('查看详情')}</button>{groupAction(group)}</div></div>
+          <span style={s.avatar} aria-hidden>群</span><div style={s.identity}><h2 style={s.name}>{group.title}{group.ownerDisplay?.kind === 'team' && <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 500, opacity: .75 }}>[{tr('团队群')}]</span>}</h2><p style={s.description}>{group.introduction || tr('暂无群介绍')}</p><div style={s.actions}><button type="button" style={s.button} onClick={() => setSelected(group.chatSessionUid)} aria-label={tr('查看群聊：{v0}', { v0: group.title })}>{tr('查看详情')}</button>{groupAction(group)}</div></div>
         </article>) : people.map(person => <article key={person.userId} style={{ ...s.row, ...(selected === person.userId ? s.rowSelected : {}) }}>
           <span style={s.avatar}>{person.avatarUrl ? <img src={person.avatarUrl} alt="" referrerPolicy="no-referrer" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : (person.displayName || tr('即我用户')).slice(0, 1)}</span>
           <div style={s.identity}><h2 style={s.name}>{person.displayName || tr('即我用户')}</h2><p style={s.description}>{person.introduction || tr('愿意认识新朋友')}</p><div style={s.actions}><button type="button" style={s.button} onClick={() => setSelected(person.userId)} aria-label={tr('查看用户：{v0}', { v0: person.displayName || tr('即我用户') })}>{tr('查看详情')}</button>{personAction(person)}</div></div>
@@ -114,7 +131,14 @@ export function PublicSocialDirectory({ accountScope, mode, currentUserId, profi
         {hasMore && <button type="button" style={s.button} disabled={loading} onClick={() => load(cursor)}>{tr(loading ? '加载中…' : '加载更多')}</button>}
       </div>
       {(selectedGroup || selectedPerson) && <aside style={s.detail} aria-label={tr('公开资料详情')}><ArkmeCloseButton type="button" style={{ ...s.button, float: 'right' }} onClick={() => setSelected(undefined)} aria-label={tr('关闭详情')} />
-        {selectedGroup ? <><h2 style={s.name}>{selectedGroup.title}</h2><p style={s.description}>{selectedGroup.introduction || tr('暂无群介绍')}</p><p style={s.secondary}>{tr(selectedGroup.joinMode === 2 ? '加入此群需要审批' : '此群允许直接加入')}</p>{groupAction(selectedGroup)}{selectedGroup.joinRequest?.status === 1 && <p style={s.secondary}>{tr('申请正在等待审批，刷新后可查看最新状态。')}</p>}</> : selectedPerson && <><h2 style={s.name}>{selectedPerson.displayName || tr('即我用户')}</h2><p style={s.description}>{selectedPerson.introduction || tr('愿意认识新朋友')}</p><div style={s.actions}>{onOpenWorld && <button type="button" style={s.button} onClick={() => onOpenWorld(selectedPerson)}>{tr('看看 TA 的世界')}</button>}{personAction(selectedPerson)}<IdentityCopyLinkButton accountScope={accountScope} target={{ kind: 'person', userId: selectedPerson.userId }} label="复制个人链接" /></div></>}
+        {selectedGroup ? <><h2 style={s.name}>{selectedGroup.title}</h2>{selectedGroup.ownerDisplay?.kind === 'team' && <p style={s.secondary}>{tr('群主团队：{v0}', { v0: selectedGroup.ownerDisplay.name })}</p>}<p style={s.description}>{selectedGroup.introduction || tr('暂无群介绍')}</p><p style={s.secondary}>{tr(selectedGroup.joinMode === 2 ? '加入此群需要审批' : '此群允许直接加入')}</p>{groupAction(selectedGroup)}{manageableTeams.length > 0 && selectedGroup.teamJoinPolicy !== 'disabled' && <div style={{ marginTop: 12, display: 'grid', gap: 6 }}>
+          <label style={{ fontSize: 12, opacity: .8 }}>{tr('或以团队身份加入')}
+            <select value={joinAsTeamRef || manageableTeams[0]!.teamRef} style={{ ...s.input, marginTop: 4, width: '100%' }} onChange={e => setJoinAsTeamRef(e.target.value)}>
+              {manageableTeams.map(t => <option key={t.teamRef} value={t.teamRef}>{t.name}</option>)}
+            </select>
+          </label>
+          <button type="button" style={s.button} disabled={busy !== undefined} onClick={() => join(selectedGroup, joinAsTeamRef || manageableTeams[0]!.teamRef)}>{tr('以该团队加入群聊')}</button>
+        </div>}{selectedGroup.joinRequest?.status === 1 && <p style={s.secondary}>{tr('申请正在等待审批，刷新后可查看最新状态。')}</p>}</> : selectedPerson && <><h2 style={s.name}>{selectedPerson.displayName || tr('即我用户')}</h2><p style={s.description}>{selectedPerson.introduction || tr('愿意认识新朋友')}</p><div style={s.actions}>{onOpenWorld && <button type="button" style={s.button} onClick={() => onOpenWorld(selectedPerson)}>{tr('看看 TA 的世界')}</button>}{personAction(selectedPerson)}<IdentityCopyLinkButton accountScope={accountScope} target={{ kind: 'person', userId: selectedPerson.userId }} label="复制个人链接" /></div></>}
       </aside>}
     </div>
     {editorOpen && active && <PublicPersonListingDialog accountScope={accountScope} onClose={() => setEditorOpen(false)} onSaved={person => { setOwnListing(person); load(); setNotice(tr(person.isListed ? '公开展示已保存' : '已下架我的展示')) }} />}

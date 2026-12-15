@@ -50,12 +50,13 @@ function ScopedTeamGroupJoinPanel({ accountKey, source }: { accountKey: string; 
   useArkmeLocale()
   const context = useTeamGroupContext<TeamGroupJoinContext>(accountKey, source.sourceRef,true,'join')
   const [selected, setSelected] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState(''), [result, setResult] = useState<TeamGroupCommandResult>()
+  const [externalJotmoId, setExternalJotmoId] = useState(''), [externalNote, setExternalNote] = useState(''), [inviteBusy, setInviteBusy] = useState(false), [inviteStatus, setInviteStatus] = useState('')
   const pending=result?.state==='pending'||result?.state==='joined'&&result.accessStatus==='available'
   const attemptKey=teamGroupJoinAttemptKey(accountKey,source.sourceKey??source.conversationRef??source.sourceRef)
   const [storageError,setStorageError]=useState(false)
   const inFlight = useRef<AbortController>(), requestUid = useRef(''), expectedRevision=useRef<number>()
   useEffect(() => () => inFlight.current?.abort(), [])
-  const teams = context.value?.teams ?? [], team = teams.find(value => value.jotmoId === selected)
+  const teams = (context.value?.teams ?? []).filter(value => value.canManageTeam !== false), team = teams.find(value => value.jotmoId === selected)
   useEffect(()=>{
     if(!context.value||selected)return
     try {
@@ -110,6 +111,26 @@ function ScopedTeamGroupJoinPanel({ accountKey, source }: { accountKey: string; 
     } catch(e){if(!controller.signal.aborted)setError(errorText(e))}
     finally{if(inFlight.current===controller)inFlight.current=undefined;if(!controller.signal.aborted)setBusy(false)}
   }
+  const sendExternalInvite = async () => {
+    const clean = externalJotmoId.trim().replace(/^@+/, '')
+    if (!clean || inviteBusy || busy) return
+    setInviteBusy(true); setError(''); setInviteStatus('')
+    try {
+      const next = await callArkme<TeamGroupCommandResult>('team.app.group.command', {
+        expectedAccountKey: accountKey,
+        sourceRef: source.sourceRef,
+        action: 'invite',
+        targetTeamJotmoId: clean,
+        ...(externalNote.trim() ? { inviteNote: externalNote.trim() } : {}),
+        requestUid: crypto.randomUUID(),
+        expectedRevision: 0,
+      })
+      setInviteStatus(next.state === 'joined' ? tr('该团队已加入本群。') : tr('已向 @{v0} 发送团队入群邀请，等待对方团队管理员确认。', { v0: clean }))
+      setExternalJotmoId(''); setExternalNote('')
+      invalidateTeamWorkspace(accountKey, source.canonicalChatSourceKey)
+    } catch (e) { setError(errorText(e)) }
+    finally { setInviteBusy(false) }
+  }
   return <section aria-label={tr('添加团队成员')} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
     <div style={{ padding: '12px 16px', overflowY: 'auto', flex: 1, minHeight: 0 }}>
       <p style={styles.hint}>{tr('团队作为一个成员加入「{v0}」，获授权的团队成员可从加入时起查看和参与群聊。', { v0: source.displayName })}</p>
@@ -125,10 +146,24 @@ function ScopedTeamGroupJoinPanel({ accountKey, source }: { accountKey: string; 
           <span style={{ flex: 1, minWidth: 0, textAlign: 'left' }}><strong style={styles.name}>{value.name}</strong><small style={styles.hint}>@{value.jotmoId}{value.joined?` · ${tr('已加入')}`:''}</small></span>
           <span aria-hidden style={{ color: selected === value.jotmoId ? arkmeTheme.accent : arkmeTheme.secondary }}>{selected === value.jotmoId ? '●' : '○'}</span>
         </button>)}</div>
-        {teams.length === 0 && <p>{tr('你尚未加入团队')}</p>}
+        {teams.length === 0 && <p style={styles.hint}>{tr((context.value?.teams ?? []).length === 0 ? '你尚未加入团队' : '暂无可由你直接代表入群的团队（需为团队创建者或管理员）')}</p>}
         {!result&&requestUid.current&&<p role="status">{tr('此前的入群申请已保留，可核对结果或重试原申请。')}<button type="button" style={styles.link} disabled={busy} onClick={()=>{void readStatus()}}>{tr('核对此前申请')}</button></p>}
-        {result&&<div role="status" style={styles.notice}>{result.state==='not_found'?tr('暂未查到原申请，可重试同一申请。'):result.state==='pending'?tr('已提交入群申请，等待群管理员审批。'):result.accessStatus==='available'?tr('团队已加入群聊，可从团队工作区查看和参与。'):result.accessStatus==='unknown'?tr('申请结果已保存，当前访问资格暂时无法核验，请重试查询。'):tr('本次申请已处理，团队当前未加入群聊。')}
+        {result&&<div role="status" style={styles.notice}>{result.state==='not_found'?tr('暂未查到原申请，可重试同一申请。'):result.state==='pending'?tr('已提交入群申请，等待群管理员审批。'):result.state==='invited'?tr('已发送邀请，等待对方团队管理员确认。'):result.accessStatus==='available'?tr('团队已加入群聊，可从团队工作区查看和参与。'):result.accessStatus==='unknown'?tr('申请结果已保存，当前访问资格暂时无法核验，请重试查询。'):tr('本次申请已处理，团队当前未加入群聊。')}
           {(result.state==='pending'||result.accessStatus==='unknown')&&<button type="button" style={styles.link} disabled={busy} onClick={()=>{void readStatus()}}>{tr('刷新结果')}</button>}
+        </div>}
+        {context.value?.canInviteExternalTeam && <div style={{ marginTop: 16, paddingTop: 12, borderTop: `1px solid ${arkmeTheme.borderSoft}` }}>
+          <strong style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>{tr('邀请外部团队入群')}</strong>
+          <p style={styles.hint}>{tr('输入对方团队即我号，邀请发送后由对方团队创建者或管理员确认加入。')}</p>
+          <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
+            <input type="text" value={externalJotmoId} disabled={inviteBusy} placeholder={tr('外部团队即我号（如 partner_team）')} aria-label={tr('外部团队即我号')}
+              style={{ height: 36, padding: '0 10px', borderRadius: 8, border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.input, color: arkmeTheme.text, font: 'inherit', fontSize: 13 }}
+              onChange={e => setExternalJotmoId(e.target.value)} />
+            <input type="text" value={externalNote} disabled={inviteBusy} placeholder={tr('邀请说明（选填）')} aria-label={tr('邀请说明')}
+              style={{ height: 36, padding: '0 10px', borderRadius: 8, border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.input, color: arkmeTheme.text, font: 'inherit', fontSize: 13 }}
+              onChange={e => setExternalNote(e.target.value)} />
+            <div><button type="button" disabled={inviteBusy || !externalJotmoId.trim()} style={{ ...styles.button, opacity: inviteBusy || !externalJotmoId.trim() ? .5 : 1 }} onClick={() => { void sendExternalInvite() }}>{tr(inviteBusy ? '发送中…' : '发送团队入群邀请')}</button></div>
+            {inviteStatus && <div role="status" style={styles.notice}>{inviteStatus}</div>}
+          </div>
         </div>}
       </>}
       {error && <p role="alert" style={{ color: arkmeTheme.danger }}>{error}</p>}
