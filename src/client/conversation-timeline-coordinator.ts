@@ -1,4 +1,4 @@
-import type { ArkmeUnifiedTimelineEvent } from '../unified-chat-timeline.js'
+import type { ArkmeUnifiedTimelineEvent, ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
 import type {
   ArkmeChatTimelineSourceDeltaSnapshot,
   ArkmeInterwovenSourceInvalidationSnapshot,
@@ -297,7 +297,12 @@ export class ConversationTimelineWatermarkTracker {
 
 export type WindowInvalidRecoveryPlan =
   | { readonly kind: 'initial' }
-  | { readonly kind: 'around'; readonly viewport: ArkmeConversationViewportSnapshot }
+  | {
+    readonly kind: 'around'
+    readonly viewport: ArkmeConversationViewportSnapshot
+    /** Nearest anchorable neighbor fallback when the visible row itself was a non-anchorable card (e.g. world_public). */
+    readonly fallbackAnchorId?: string
+  }
   | { readonly kind: 'preserve-error'; readonly message: string }
 
 const WINDOW_EXPIRED_PRESERVE_ERROR = '阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位'
@@ -310,6 +315,13 @@ function eventMatchesAnchorId(event: ArkmeUnifiedTimelineEvent, anchorId: string
       : event.eventId
   return canonicalId === anchorId
     || (event.kind === 'message' && event.item.timelineItemKey !== undefined && `message:${event.item.timelineItemKey}` === anchorId)
+}
+
+export function unifiedWindowContainsAnchor(
+  unified: Pick<ArkmeUnifiedTimelineWindow, 'events'> | undefined,
+  anchorId: string,
+): boolean {
+  return unified?.events.some(event => eventMatchesAnchorId(event, anchorId)) === true
 }
 
 interface AnchorableEventLocator {
@@ -425,13 +437,14 @@ export function planWindowInvalidRecovery(params: {
       viewport: {
         ...baseReading,
         stickToBottom: false,
-        // Keep the user's actual visible row identity so readConversationTimelineEntry
-        // verifies it still exists in the rebuilt window before replacing the cached view.
+        // Keep the user's actual visible row identity first; if the non-anchorable row was filtered
+        // out (e.g. private chat subscription scope change), the caller can fall back to `fallbackAnchorId`.
         anchorId: originalAnchorId,
         ...(locator.messageAnchor ? { messageAnchor: locator.messageAnchor } : {}),
         ...(locator.contextRef ? { contextRef: locator.contextRef } : {}),
         ...(locator.systemRef ? { systemRef: locator.systemRef } : {}),
       },
+      ...(locator.anchorId !== originalAnchorId ? { fallbackAnchorId: locator.anchorId } : {}),
     }
   }
 

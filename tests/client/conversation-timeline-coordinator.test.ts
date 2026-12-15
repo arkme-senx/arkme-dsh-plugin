@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   ConversationTimelineWatermarkTracker,
   planWindowInvalidRecovery,
+  unifiedWindowContainsAnchor,
 } from '../../src/client/conversation-timeline-coordinator.js'
 import { readConversationTimelineEntry } from '../../src/client/conversation-timeline-refresh.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../../src/unified-chat-timeline.js'
@@ -181,9 +182,12 @@ describe('planWindowInvalidRecovery', () => {
     expect(plan.kind).toBe('around')
     if (plan.kind !== 'around') throw new Error('expected around plan')
     // Must pick nearest anchorable neighbor (msg-96 or msg-95), NEVER the oldest message (msg-10),
-    // and MUST keep anchorId as 'world-public-95' so readConversationTimelineEntry verifies it.
+    // keep anchorId as 'world-public-95' first, and expose fallbackAnchorId='message:msg-96' for filtered cards.
     expect(plan.viewport.messageAnchor?.itemUid).toBe('msg-96')
     expect(plan.viewport.anchorId).toBe('world-public-95')
+    expect(plan.fallbackAnchorId).toBe('message:msg-96')
+    expect(unifiedWindowContainsAnchor(makeWindow([makeMessageEvent(95), makeMessageEvent(96)]), 'world-public-95')).toBe(false)
+    expect(unifiedWindowContainsAnchor(makeWindow([makeMessageEvent(95), makeMessageEvent(96)]), 'message:msg-96')).toBe(true)
 
     // When rebuilt window includes 'world-public-95', recovery succeeds.
     const readWithCard = vi.fn(async (): Promise<ArkmeTimelinePage> => ({

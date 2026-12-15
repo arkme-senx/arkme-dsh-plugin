@@ -759,3 +759,30 @@ it.each(['arkme-code-2001', 'arkme-code-1004'])('denies persistent local cache w
   try { expect(reopened.read(JSON.stringify(['test', 1, 'chat']), '', undefined, true)).toBeUndefined() }
   finally { reopened.close() }
 })
+
+it.each([
+  ['newer', 'arkme-code-2001'],
+  ['newer', 'arkme-code-1004'],
+  ['older', 'arkme-code-2001'],
+  ['older', 'arkme-code-1004'],
+] as const)('denies persistent local cache and reports restricted access when direct %s paging returns %s (R1-001)', async (mode, code) => {
+  const { directory, owner, post } = setup()
+  const access = vi.fn()
+  owner.onTimelineAccess = access
+  post.mockResolvedValueOnce(response('old', { older_has_more: true, older_cursor: 'older-1' }))
+  const first = await owner.read('ref')
+  expect(first.cache?.persistence).toBe('committed')
+  expect((await owner.read('ref', { cacheOnly: true })).unified?.events).toHaveLength(1)
+
+  const cursor = mode === 'newer' ? first.unified!.newerCursor : first.unified!.olderCursor
+  post.mockRejectedValueOnce(new ArkmePluginError(code, '会话不可读取', false, code === 'arkme-code-2001' ? 404 : 403))
+  await expect(owner.read('ref', { mode, cursor: cursor! })).rejects.toMatchObject({ code })
+  expect(access).toHaveBeenCalledWith(1, 'source-key', 'restricted')
+  expect(await owner.restrictedSources(1, ['source-key'])).toEqual(['source-key'])
+  await expect(owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+  owner.reset()
+  await expect(owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+  const reopened = new UnifiedTimelineCache(directory)
+  try { expect(reopened.read(JSON.stringify(['test', 1, 'chat']), '', undefined, true)).toBeUndefined() }
+  finally { reopened.close() }
+})

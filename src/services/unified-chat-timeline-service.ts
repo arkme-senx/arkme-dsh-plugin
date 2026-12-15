@@ -395,10 +395,10 @@ export class UnifiedChatTimelineService {
         raw = await post()
       }
     } catch (error) {
-      // The chat membership gate is authoritative on a conversation read (including the internal
-      // newer tail sub-request of a `reconcile` refresh). An around lookup can return NotFound
-      // for one message, so it cannot revoke a whole scope.
-      if (error instanceof ArkmePluginError && (mode === 'initial' || mode === 'refresh' || query.reconcile === true)
+      // The chat membership gate is authoritative on every conversation-scoped timeline read
+      // (initial/refresh/older/newer and reconcile sub-requests). Only an `around` lookup can
+      // return 2001 for an individual missing target, so only `around` is exempt from scope denial.
+      if (error instanceof ArkmePluginError && mode !== 'around'
         && ['arkme-code-1004', 'arkme-code-2001'].includes(error.code)) {
         const current = await this.runtime.requireSession()
         if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order
