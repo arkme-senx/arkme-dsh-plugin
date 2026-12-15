@@ -1,13 +1,13 @@
-# 跨端功能契约与避坑索引 v73
+# 跨端功能契约与避坑索引 v74
 
-> 最新编辑时间：2026-12-15 18:10 (UTC+08:00)
+> 最新编辑时间：2026-12-15 22:16 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **团队群主、团队加群、群主转让单行提示、未知类型兼容与团队头像叠加** | ✅ 已合入 `dev`（PR `#1666`） | v2 | [team-group-owner.md](./team-group-owner.md) | `src/team-group-contract.ts`, `src/services/{group-representation,unified-chat-timeline-service,team-app-service,group-service}.ts`, `src/client/{TeamRepresentationBadge,ArkmeSidebar}.tsx` | 2026-12-15 22:16 |
 | **桌面端世界评论通知极速直达与真实头像昵称对齐** | 🧪 本地单测与评审收敛验证中（`codex/c20261215-world-notif-perf-identity`） | v1 | [world-notification-fast-jump-and-identity.md](./world-notification-fast-jump-and-identity.md) | `src/services/world-service.ts`, `src/client/world-comment-page.ts`, `src/client/ArkmeWorldSurface.tsx`, `src/client/ArkmeNotificationMessage.tsx`, `src/client/ArkmeNotificationCenter.tsx` | 2026-12-15 18:10 |
-| **团队群主、团队加群、同归属转让（默认转全历史）与团队管理员设角色** | 🔵 本地实现与验证中（`codex/c20261215-dsh-team-group-owner`） | v1 | [team-group-owner.md](./team-group-owner.md) | `src/team-group-contract.ts`, `src/services/{team-app-service,group-service,public-social-service,source-service}.ts`, `src/tools/business/{groups,conversation,contacts}/*`, `src/sdk/index.ts`, `src/client/{ArkmeQuickAdd,ArkmeGroupChatControls,TeamGroupControls,GroupTeamsSection,TeamWorkspaceDirectory,PublicSocialDirectory,redesign/contacts/TeamDetailPane}.tsx` | 2026-12-15 13:20 |
 | **全局代理 / 高延迟网络下 IM 连接复用、SSE 无损续传与未读即时消除** | ✅ 已上线 `v3.0.119`（PR `#1654`/`#1656`/`#1657`） | v2 | [desktop-proxy-im-latency.md](./desktop-proxy-im-latency.md) | `src/services/http-transport.ts`, `src/services/service.ts`, `src/chat-realtime.ts`, `src/services/chat-realtime-service.ts`, `src/services/conversation-directory-service.ts`, `src/client/visible-message-read.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-15 11:32 |
 | **群聊未读提及与全员提醒** | 本地开发 | v1 | [group-unread-mention.md](group-unread-mention.md) | `source-service.ts`、`ArkmeVirtualWorkspace.tsx` | 2026-12-14 |
 | **桌面端 DSH 即我文档入口、免扫码回环 SSO、聊天富协作卡片与 `@同事` 通知聚合** | 🔵 本地实现与专项单测推进中（`feat/docs-phase25`） | v1 | [docs-workspace-integration.md](./docs-workspace-integration.md) | `src/docs-contract.ts`, `src/docs-sso-routes.ts`, `src/services/docs-service.ts`, `src/host-api.ts`, `src/client/{docs-open.ts,docs-link-preview-client.ts,docs-notification-store.ts,ArkmeDocsLinkCard.tsx,ArkmeNotificationCenter.tsx,ArkmeProductNavigation.tsx,redesign/contacts/TeamDetailPane.tsx}` | 2026-12-12 10:02 |

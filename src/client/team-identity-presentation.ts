@@ -4,7 +4,7 @@ import { arkmeTheme } from './arkme-theme.js'
 // Shared geometry from the existing identity-menu badge and public-team link.
 export const teamIdentityBadgeStyle: CSSProperties = {
   boxSizing: 'border-box', position: 'absolute', right: -2, bottom: -2, display: 'grid', placeItems: 'center',
-  width: 14, height: 14, borderRadius: '50%', border: `2px solid ${arkmeTheme.base}`,
+  width: 15, height: 15, borderRadius: '50%', overflow: 'hidden', border: `1.5px solid ${arkmeTheme.base}`,
   background: arkmeTheme.accentSoft, color: arkmeTheme.accent,
 }
 export const teamIdentityLinkStyle: CSSProperties = {

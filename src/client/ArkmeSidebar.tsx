@@ -10020,7 +10020,7 @@ export function ArkmeSurface({
                   : null
                 const messageAvatar = personalMessageAvatar && item.representation
                   ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start' }}>
-                    {personalMessageAvatar}<TeamRepresentationBadge value={item.representation} compact />
+                    {personalMessageAvatar}<TeamRepresentationBadge value={item.representation} compact side={presentationIsMe ? 'left' : 'right'} />
                   </span> : personalMessageAvatar
                 const selectionAnchor = arkmeMessageSelectionAnchor(item)
                 const isHighlighted = highlightedTargetUid === row.id || recordReeditHighlightUid === item.itemUid

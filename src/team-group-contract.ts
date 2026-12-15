@@ -76,7 +76,7 @@ export interface TeamPublicCard {
 }
 
 export interface TeamRepresentationSelection {teamRef:string;membershipKind:'owner'|'member';membershipRevision:number;groupJoinAt:number;groupMembershipUid?:string;groupMembershipRevision?:number}
-export interface TeamRepresentationDisplay {name:string;jotmoId:string}
+export interface TeamRepresentationDisplay {name:string;jotmoId:string;avatarUrl?:string}
 export interface TeamRepresentationSnapshot extends TeamRepresentationSelection, TeamRepresentationDisplay {}
 export interface TeamGroupIdentity {team:ArkmeTeam;selection:TeamRepresentationSelection}
 export interface TeamRepresentationSendOptions {representation?:TeamRepresentationSelection;sendAtMillis?:number}
