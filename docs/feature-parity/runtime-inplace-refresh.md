@@ -1,6 +1,6 @@
-# Arkme 运行环境客户端内热刷新契约 v1
+# Arkme 运行环境客户端内热刷新契约 v2
 
-> 最后更新：2026-12-04  
+> 最新编辑时间：2026-12-15 11:32 (UTC+08:00)  
 > 关联代码：`arkme-dsh-client`（`src/runtime-inplace-refresh.ts`、`src/main.ts`、`src/runtime-update-notice.ts`、`src/standalone-core-supervisor.ts`、`src/call-window.ts`、`src/preload.cts`、`src/runtime/state.ts`、`src/runtime/manager.ts`）、`arkme-dsh-plugin`（`src/standalone-core.ts`、`src/local-recorder/owner.ts`、`src/realtime-dictation-socket.ts`、`src/services/recording-service.ts`、`src/client/app-update-store.ts`、`src/client/standalone-shell.tsx`、`src/client/recordings/ArkmeDirectRecording.tsx`、`src/client/recordings/direct-recording-store.ts`、`src/client/recordings/direct-recording-journal.ts`）
 
 ## 1. 触发条件、双向兼容与边界说明
@@ -34,7 +34,7 @@
   - 若刷新期间发生 `render-process-gone`，主进程暂缓并发调用 `scheduleMainRendererRecovery()` 并记录 `deferredMainRendererCrashDuringRefresh`；若刷新早退（如 `acquire` 失败、停 DSH/停 Core 被拒）且同一崩溃文档未恢复且无退出/重置/壳更新安装，`endRefreshPhase()` 自动重放受控渲染进程恢复，避免页面卡死在崩溃态；
   - 若刷新中止且未切到新文档，`finally` 自动发送 `release` 解锁；
 - `StandaloneCoreSupervisor.getBusyStatus()`（`GET /_arkme-core/busy-status`，`x-arkme-core-control-token` 鉴权，Web 模式一律 `403`）严格区分 `idle / busy / unsupported / error`：
-  - `busy`：覆盖录音笔串口发现/准备/同步/导入（`LocalRecorderOwner.hasActiveWork()` 含 `preparing`）、录音流式上传接收与后台导入队列（`recording-import`）、实时听写 WebSocket 会话（`realtime-dictation`）以及正在执行中的桌面端非后台只读 API/写请求与代理请求（`active-request`；`supportsBackgroundRead()` 显式后台只读轮询与 `GET`/`HEAD` 静态/媒体只读路由不计入阻塞，且客户端在仅命中瞬态 `active-request` 时于预检与条件停机处执行有界 3s 可取消等待，长任务仍立即阻塞）；
+  - `busy`：覆盖录音笔串口发现/准备/同步/导入（`LocalRecorderOwner.hasActiveWork()` 含 `preparing`）、录音流式上传接收与后台导入队列（`recording-import`）、实时听写 WebSocket 会话（`realtime-dictation`）以及正在执行中的桌面端非后台只读 API/写请求与代理写/普通 RPC 请求（`active-request`；`supportsBackgroundRead()` 显式后台只读轮询（含经 `/arkme-self/api` 转发至 DSH 的后台只读请求）、本地及 DSH 代理的 `GET`/`HEAD`/`OPTIONS` 只读/事件流路由，以及上游返回 `Content-Type: text/event-stream` 的代理长连接流均**绝不**计入阻塞，避免连接本地 DSH 引擎时因长连 SSE 触发永久 `active-request` 死锁；客户端在仅命中瞬态 `active-request` 时于预检与条件停机处执行有界 3s 可取消等待，真实长任务仍立即阻塞）；
   - `unsupported`（仅严格 `404`）：降级 `fallbackToRestart: true`；
   - `error`（`500`、超时、畸形 JSON 或 Core 未运行）：**fail-closed** 拒绝刷新；
 - 草稿通过 `conversationWindows.prepareToClose()` 落盘，遇 `ConversationDraftSaveError` 立即阻塞。
@@ -45,7 +45,7 @@
 - **DSH 严格停止屏障**：先停止 DSH `controller`（不吞 `stop("restart")` 异常、不提前清空句柄），经 `assertPreviousHarnessExited()` 确认后才继续。
 - **跨平台优雅停止、防迟到请求体与退出确认**：
   - `standalone-core` 提供桌面独占、受控令牌鉴权的 `POST /_arkme-core/shutdown`（返回 `{ ok: true, shuttingDown: true }`），支持 `{ onlyIfIdle: true }`：
-    - `onlyIfIdle: true`（热刷新停机路径）同步检查 `desktopRuntime.busyStatus()` 与 `activeDesktopHandlers > 0`（覆盖本地业务 handler 与代理转发至 DSH 的响应），只要存在任何忙碌原因或在途请求立即返回 `409 Conflict`（含 `active-request` 等原因）且**不**锁存 `shuttingDown`、保持 Core 存活；仅在完全空闲且 `activeDesktopHandlers === 0` 时同步锁存 `shuttingDown = true`，拒绝后续新 HTTP/WS（`503`），并在 `POST /arkme-self/api` 的 `readRequestBody()` 完成后二次校验 `shuttingDown`（返回 `503` 禁止派发新业务），确保进入 `desktopRuntime.close()` 时无在途 handler 与数据库/stateStore 关闭竞争。
+    - `onlyIfIdle: true`（热刷新停机路径）同步检查 `desktopRuntime.busyStatus()` 与 `activeDesktopHandlers > 0`（覆盖本地非后台只读业务 handler 以及代理转发至 DSH 的非 `GET`/`HEAD`/`OPTIONS`、非 `isBackgroundRead`、非 `text/event-stream` 请求响应；DSH `GET`/SSE 长连接与后台只读请求不计入，且响应头确认为 `text/event-stream` 时立即释放计数，客户端提前断开时同步 `destroy()` 上游代理连接避免半开泄漏），只要存在任何忙碌原因或在途受保护请求立即返回 `409 Conflict`（含 `active-request` 等原因）且**不**锁存 `shuttingDown`、保持 Core 存活；仅在完全空闲且 `activeDesktopHandlers === 0` 时同步锁存 `shuttingDown = true`，拒绝后续新 HTTP/WS（`503`），并在 `POST /arkme-self/api` 的 `readRequestBody()` 完成后二次校验 `shuttingDown`（返回 `503` 禁止派发新业务），确保进入 `desktopRuntime.close()` 时无在途 handler 与数据库/stateStore 关闭竞争。
     - `onlyIfIdle: false`（应用正常退出路径）同步锁存 `shuttingDown = true` 后，在 `close()` 中尽力等待最多 1.5s 排空已在途的桌面端 handler，再执行 `desktopRuntime.close()`（flush `activityLedger`、关闭 SQLite/串口/WS/HTTP server 与 `closeAllConnections()`）并退出。
   - `StandaloneCoreSupervisor.stop()` 校验 `{ ok: true, shuttingDown: true }` ACK，共享/串行等待停止任务，强杀后等待真实 `exit` 确认；未确认时清空 `readyInfo`、保留 `child` 句柄并抛错。候选启动失败清理（`stopStandaloneCoreAfterFailureStrict()`）严禁吞掉 `stop()` 异常；只要存在未退出子进程（`hasUnexitedChild === true`），禁止回收候选目录或并发启动回退版 Core。
   - `onExit` 回调在 `runtimeRefreshActive === true` 期间同样即时清理已退出 Core 引用并记录 `deferredCoreCrashDuringRefresh`：若刷新在停机前早期中止且 Core 已崩溃，编排器按 `recovery-failed` 汇报（不再误报 `blocked`），并在 `endRefreshPhase()` 重放受控崩溃恢复流程；提交/延迟确认后同样复核 `isCoreRunning()`，避免丢弃崩溃事件并误报成功。

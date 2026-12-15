@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -521,6 +521,18 @@ async function readRequestBody(req: IncomingMessage, maxBytes = MAX_HOST_API_REQ
   return Buffer.concat(chunks)
 }
 
+function isEventStreamHeaderValue(value: string | string[] | undefined): boolean {
+  if (value === undefined) return false
+  const first = Array.isArray(value) ? value[0] : value
+  if (first === undefined) return false
+  return first.split(';', 1)[0]!.trim().toLowerCase() === 'text/event-stream'
+}
+
+function shouldTrackDesktopHttpMethod(method: string | undefined): boolean {
+  const normalized = (method ?? 'GET').toUpperCase()
+  return normalized !== 'GET' && normalized !== 'HEAD' && normalized !== 'OPTIONS'
+}
+
 function proxyHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -528,6 +540,7 @@ function proxyHttpRequest(
   bufferedBody?: Buffer,
   onUpstreamError?: (error: NodeJS.ErrnoException) => boolean,
   extraHeaders?: Readonly<Record<string, string>>,
+  onUpstreamResponse?: (upstreamRes: IncomingMessage) => void,
 ): void {
   const safeReqUrl = (req.url ?? '/').replace(/^\/+/, '/')
   const targetUrl = new URL(safeReqUrl, target.origin)
@@ -554,6 +567,20 @@ function proxyHttpRequest(
     delete headers['transfer-encoding']
   }
 
+  const clientSocket = req.socket ?? undefined
+  if (res.destroyed || res.writableEnded || clientSocket?.destroyed) {
+    return
+  }
+
+  let clientAborted = false
+  let activeUpstreamRes: IncomingMessage | undefined
+  let cleanupClientListeners = () => {}
+  const abortClientResponse = () => {
+    cleanupClientListeners()
+    if (!res.writableEnded && !res.destroyed) {
+      res.destroy()
+    }
+  }
   const upstream = httpRequest({
     protocol: targetUrl.protocol,
     hostname: targetUrl.hostname,
@@ -562,18 +589,56 @@ function proxyHttpRequest(
     path: `${targetUrl.pathname}${targetUrl.search}`,
     headers,
   }, upstreamRes => {
+    activeUpstreamRes = upstreamRes
+    upstreamRes.on('error', () => {
+      abortClientResponse()
+    })
+    upstreamRes.on('close', () => {
+      if (!upstreamRes.complete) {
+        abortClientResponse()
+      }
+    })
+    if (clientAborted || res.destroyed || res.writableEnded || clientSocket?.destroyed) {
+      upstreamRes.destroy()
+      return
+    }
+    onUpstreamResponse?.(upstreamRes)
     const responseHeaders: Record<string, string | string[] | undefined> = { ...upstreamRes.headers }
     delete responseHeaders['x-frame-options']
     res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders)
     upstreamRes.pipe(res)
   })
+  const onClientClose = () => {
+    if (res.writableFinished) return
+    clientAborted = true
+    cleanupClientListeners()
+    if (bufferedBody === undefined) req.unpipe(upstream)
+    activeUpstreamRes?.destroy()
+    if (!upstream.destroyed) upstream.destroy()
+  }
+  const onResponseFinish = () => {
+    cleanupClientListeners()
+  }
+  cleanupClientListeners = () => {
+    res.off('close', onClientClose)
+    res.off('finish', onResponseFinish)
+    clientSocket?.off('close', onClientClose)
+  }
+  res.once('close', onClientClose)
+  res.once('finish', onResponseFinish)
+  clientSocket?.once('close', onClientClose)
   upstream.on('error', (error: NodeJS.ErrnoException) => {
+    if (clientAborted) return
     if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-      if (onUpstreamError?.(error) === true) return
+      if (onUpstreamError?.(error) === true) {
+        cleanupClientListeners()
+        return
+      }
+      cleanupClientListeners()
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ ok: false, error: { code: 'dsh-engine-unavailable', message: `DSH 引擎暂不可用：${error.message}`, retryable: true } }))
-    } else if (!res.writableEnded && !res.destroyed) {
-      res.end()
+    } else {
+      abortClientResponse()
     }
   })
   if (bufferedBody !== undefined) upstream.end(bufferedBody)
@@ -1259,7 +1324,9 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     }
   }
 
-  const trackProxiedDesktopResponse = (res: ServerResponse): void => {
+  const trackProxiedDesktopResponse = (req: IncomingMessage, res: ServerResponse): (() => void) => {
+    const clientSocket = req.socket ?? undefined
+    if (res.writableEnded || res.destroyed || clientSocket?.destroyed) return () => {}
     activeDesktopHandlers += 1
     let settled = false
     const release = () => {
@@ -1267,6 +1334,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       settled = true
       res.off('finish', release)
       res.off('close', release)
+      clientSocket?.off('close', release)
       activeDesktopHandlers = Math.max(0, activeDesktopHandlers - 1)
       if (activeDesktopHandlers === 0) {
         for (const notify of desktopDrainWaiters) notify()
@@ -1275,6 +1343,8 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     }
     res.once('finish', release)
     res.once('close', release)
+    clientSocket?.once('close', release)
+    return release
   }
 
   const waitForDesktopHandlersToDrain = (timeoutMs = 1_500): Promise<boolean> => {
@@ -1806,10 +1876,12 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 const extraHeaders = typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && boundPort > 0
                   ? { [FRAME_ANCESTOR_ORIGIN_HEADER]: `http://127.0.0.1:${boundPort}` }
                   : undefined
-                trackProxiedDesktopResponse(res)
+                const releaseProxyTracking = isBackgroundRead ? undefined : trackProxiedDesktopResponse(req, res)
                 proxyHttpRequest(req, res, dshTarget, rawBody, error => {
                   if (shuttingDown || !canFallbackOperationToCloud(parsedOp, error)) return false
-                  void invokeLocalReplay().catch(fallbackError => {
+                  const replayPromise = invokeLocalReplay()
+                  releaseProxyTracking?.()
+                  void replayPromise.catch(fallbackError => {
                     if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
                         ok: false,
@@ -1822,7 +1894,11 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                     }
                   })
                   return true
-                }, extraHeaders)
+                }, extraHeaders, upstreamRes => {
+                  if (releaseProxyTracking && isEventStreamHeaderValue(upstreamRes.headers['content-type'])) {
+                    releaseProxyTracking()
+                  }
+                })
                 return
               }
             } else {
@@ -1859,8 +1935,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
             return
           }
           try {
-            const matchedMethod = (req.method ?? 'GET').toUpperCase()
-            if (!webMode && matchedMethod !== 'GET' && matchedMethod !== 'HEAD') {
+            if (!webMode && shouldTrackDesktopHttpMethod(req.method)) {
               await runTrackedDesktopHandler(() => Promise.resolve(matched(req, res)))
             } else {
               await matched(req, res)
@@ -1881,8 +1956,14 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
             respondShuttingDown(res)
             return
           }
-          trackProxiedDesktopResponse(res)
-          proxyHttpRequest(req, res, dshTarget)
+          const releaseProxyTracking = shouldTrackDesktopHttpMethod(req.method)
+            ? trackProxiedDesktopResponse(req, res)
+            : undefined
+          proxyHttpRequest(req, res, dshTarget, undefined, undefined, undefined, upstreamRes => {
+            if (releaseProxyTracking && isEventStreamHeaderValue(upstreamRes.headers['content-type'])) {
+              releaseProxyTracking()
+            }
+          })
           return
         }
 
