@@ -14,6 +14,7 @@ export function stripPrivacyLockedChatPreview(source: ArkmeSourceItem): ArkmeSou
   delete next.worldSubscriptionAlertAtMillis
   delete next.worldSubscriptionAlertUnreadCount
   delete next.hasUnreadMention
+  delete next.unreadMentionKind
   if (next.latestPreviewUnavailable !== undefined) next.latestPreviewUnavailable = false
   return next
 }

@@ -2,7 +2,7 @@ import type { ChatSyncProjection } from '../chat-message-sync.js'
 import { retainNewerArkmeChatActivity, stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { mergeBotDirectorySnapshots } from '../bot-chat-directory-projection.js'
 import { projectArkmeConversationAttention } from '../conversation-attention.js'
-import type { ArkmeChatPinProjection, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
+import type { ArkmeChatPinProjection, ArkmeSourceItem, ArkmeSourceList, ArkmeSourceReadResult } from '../types.js'
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { reconcileArkmeProviderInstance } from './provider-instance-runtime.js'
 import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
@@ -59,9 +59,11 @@ export interface ArkmeChatDirectorySourceUpdate {
   sourceKey?: string
 }
 
+type DirectoryReadAck = ArkmeSourceReadResult & { sourceKey?: string }
+
 type ArkmeChatDirectoryMutation =
   | { type: 'upsert'; source: ArkmeSourceItem; sourceKey?: string; restoreRemoved?: boolean }
-  | { type: 'read-ack'; sourceRef: string; sourceKey?: string; effectiveReadSequence: number; unreadCount: number; latestSequence?: number }
+  | ({ type: 'read-ack' } & DirectoryReadAck)
 
 interface ArkmeChatReadTarget {
   sourceRef: string
@@ -73,6 +75,7 @@ interface ArkmeChatReadWatermark {
   effectiveReadSequence: number
   unreadCount: number
   latestSequence?: number
+  mention?: NonNullable<ArkmeSourceReadResult['mention']>
   optimistic?: true
 }
 
@@ -90,7 +93,12 @@ function normalizedSequence(value: number | undefined): number {
 
 function projectSourceAttention(source: ArkmeSourceItem, unreadCount = source.unreadCount): ArkmeSourceItem {
   if (source.kind !== 'private_chat' && source.kind !== 'group_chat') return source
-  return { ...source, ...projectArkmeChatAttentionFromMuted(unreadCount, source.isMuted === true) }
+  const projected = { ...source, ...projectArkmeChatAttentionFromMuted(unreadCount, source.isMuted === true) }
+  if (unreadCount === 0 && projected.hasUnreadMention) {
+    projected.hasUnreadMention = false
+    delete projected.unreadMentionKind
+  }
+  return projected
 }
 
 function normalizedSourceKey(value: string | undefined): string | undefined {
@@ -124,7 +132,7 @@ function findSourceIndex(
 function recordReadWatermark(
   watermarks: Map<string, ArkmeChatReadWatermark>,
   indexes: ArkmeChatDirectoryIndexes,
-  mutation: ArkmeChatReadTarget & { unreadCount: number; latestSequence?: number },
+  mutation: DirectoryReadAck,
 ): void {
   rememberSourceKey(indexes, mutation.sourceRef, mutation.sourceKey)
   const effectiveReadSequence = normalizedSequence(mutation.effectiveReadSequence)
@@ -132,7 +140,7 @@ function recordReadWatermark(
   const key = identityForSource(indexes, mutation.sourceRef, mutation.sourceKey)
   const unreadCount = normalizedCount(mutation.unreadCount)
   mergeReadWatermark(watermarks, key, {
-    effectiveReadSequence, unreadCount, latestSequence: normalizedSequence(mutation.latestSequence) || effectiveReadSequence,
+    effectiveReadSequence, unreadCount, ...(mutation.mention ? { mention: mutation.mention } : {}), latestSequence: normalizedSequence(mutation.latestSequence) || effectiveReadSequence,
   })
 }
 
@@ -282,6 +290,7 @@ function mergeSourceProjection(
           }
         })(),
       }
+  merged.unreadMentionKind = stale || source.hasUnreadMention === undefined ? existing?.unreadMentionKind : source.unreadMentionKind
   if (!stale) {
     const incomingCarriesVerifiedPreview = source.previewClearedUnverified !== true && (
       source.privacyLocked === true
@@ -363,7 +372,9 @@ function mergeSourceProjection(
     merged.unreadCount = existing.unreadCount
     if (existing.hasUnreadMention === undefined) delete merged.hasUnreadMention
     else merged.hasUnreadMention = existing.hasUnreadMention
+    merged.unreadMentionKind = existing.unreadMentionKind
   }
+  if (!merged.hasUnreadMention) delete merged.unreadMentionKind
   const policyProjected = retainNewerArkmeChatPolicy(existing, merged)
   const activityProjected = authoritativePreviewReplacement
     ? (policyProjected.privacyLocked === true ? stripPrivacyLockedChatPreview(policyProjected) : policyProjected)
@@ -421,6 +432,7 @@ const DIRECTORY_SOURCE_SCALAR_FIELDS: Record<DirectorySourceScalarField, true> =
   badgeUnreadCount: true,
   notificationAllowed: true,
   hasUnreadMention: true,
+  unreadMentionKind: true,
   isMuted: true,
   isPinned: true,
   privacyLocked: true,
@@ -511,16 +523,18 @@ function mergeReadWatermark(
 }
 
 /** Unread belongs to the ACK's server frontier, which may precede or lead the directory. */
-function applyReadAckProjection(source: ArkmeSourceItem, target: ArkmeChatReadTarget & { unreadCount: number; latestSequence?: number }): ArkmeSourceItem {
+function applyReadAckProjection(source: ArkmeSourceItem, target: DirectoryReadAck): ArkmeSourceItem {
   const effectiveReadSequence = normalizedSequence(target.effectiveReadSequence)
   const frontier = normalizedSequence(target.latestSequence)
   const latestSequence = frontier >= effectiveReadSequence ? frontier : effectiveReadSequence
   if (normalizedSequence(source.latestSequence) > latestSequence || (source.readSequence ?? -1) > effectiveReadSequence) return source
   const unreadCount = normalizedCount(target.unreadCount)
-  const hasUnreadMention = unreadCount <= 0 && source.hasUnreadMention !== undefined ? false : source.hasUnreadMention
+  const mention = target.mention?.hasUnreadMention ?? source.hasUnreadMention
+  const hasUnreadMention = unreadCount <= 0 && mention !== undefined ? false : mention
+  const unreadMentionKind = hasUnreadMention ? (target.mention ? target.mention.unreadMentionKind : source.unreadMentionKind) : undefined
   const advanceFrontier = frontier >= effectiveReadSequence && frontier > normalizedSequence(source.latestSequence)
-  return !advanceFrontier && source.readSequence === effectiveReadSequence && source.unreadCount === unreadCount && source.hasUnreadMention === hasUnreadMention ? source
-    : projectSourceAttention({ ...source, readSequence: effectiveReadSequence, unreadCount, ...(advanceFrontier ? { latestSequence: frontier } : {}),
+  return !advanceFrontier && source.readSequence === effectiveReadSequence && source.unreadCount === unreadCount && source.hasUnreadMention === hasUnreadMention && source.unreadMentionKind === unreadMentionKind ? source
+    : projectSourceAttention({ ...source, readSequence: effectiveReadSequence, unreadCount, unreadMentionKind, ...(advanceFrontier ? { latestSequence: frontier } : {}),
       ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }) })
 }
 
@@ -612,6 +626,7 @@ export class ArkmeChatDirectoryStore {
   private readonly readWatermarks = new Map<string, ArkmeChatReadWatermark>()
   private readonly optimisticReadWatermarks = new Map<string, ArkmeChatReadWatermark>()
   private readonly optimisticUnreadBackups = new Map<string, {
+    unreadMentionKind: ArkmeSourceItem['unreadMentionKind']
     unreadCount: number; hasUnreadMention: boolean | undefined; latestSequence: number | undefined; readSequence: number | undefined
   }>()
   private readonly sourceKeysByRef = new Map<string, string>()
@@ -1172,6 +1187,7 @@ export class ArkmeChatDirectoryStore {
     const previous = this.optimisticUnreadBackups.get(identity)
     const backup = previous && previous.latestSequence === currentSource.latestSequence && previous.readSequence === currentSource.readSequence
       ? previous : { unreadCount: normalizedCount(currentSource.unreadCount), hasUnreadMention: currentSource.hasUnreadMention,
+          unreadMentionKind: currentSource.unreadMentionKind,
           latestSequence: currentSource.latestSequence, readSequence: currentSource.readSequence }
     if (existing && existing.effectiveReadSequence >= effectiveReadSequence) return false
     const unreadCount = frontier <= effectiveReadSequence ? 0
@@ -1213,7 +1229,7 @@ export class ArkmeChatDirectoryStore {
       if (backup === undefined) return source
       if (identityForSource(indexes, source.sourceRef, source.sourceKey) !== identity) return source
       if (source.latestSequence !== backup.latestSequence || source.readSequence !== backup.readSequence) return source
-      const restored = { ...source, unreadCount: backup.unreadCount }
+      const restored = { ...source, unreadCount: backup.unreadCount, unreadMentionKind: backup.unreadMentionKind }
       if (backup.hasUnreadMention === undefined) delete restored.hasUnreadMention
       else restored.hasUnreadMention = backup.hasUnreadMention
       return projectSourceAttention(restored)
@@ -1227,9 +1243,10 @@ export class ArkmeChatDirectoryStore {
     return true
   }
 
-  updateReadAck(sourceRef: string, sourceKey: string | undefined, effectiveReadSequence: number, unreadCount: number, latestSequence?: number): void {
+  updateReadAck(sourceRef: string, sourceKey: string | undefined, effectiveReadSequence: number, unreadCount: number, latestSequence?: number, mention?: ArkmeSourceReadResult['mention']): void {
     const mutation = {
       type: 'read-ack' as const,
+      ...(mention ? { mention } : {}),
       sourceRef,
       ...(sourceKey === undefined ? {} : { sourceKey }),
       effectiveReadSequence,
@@ -1312,7 +1329,7 @@ export class ArkmeChatDirectoryStore {
     }
   }
 
-  private clearOptimisticRead(target: ArkmeChatReadTarget & { unreadCount: number; latestSequence?: number }): void {
+  private clearOptimisticRead(target: DirectoryReadAck): void {
     const identity = identityForSource({ sourceKeysByRef: this.sourceKeysByRef }, target.sourceRef, target.sourceKey)
     const optimistic = this.optimisticReadWatermarks.get(identity)
     if (optimistic === undefined) return
@@ -1321,8 +1338,10 @@ export class ArkmeChatDirectoryStore {
       if (target.latestSequence === optimistic.latestSequence
         && target.effectiveReadSequence >= (this.readWatermarks.get(identity)?.effectiveReadSequence ?? 0)) {
         const unreadCount = normalizedCount(target.unreadCount)
+        const mention = target.mention ?? this.optimisticUnreadBackups.get(identity)
         this.optimisticUnreadBackups.set(identity, { unreadCount, latestSequence: target.latestSequence,
-          readSequence: target.effectiveReadSequence, hasUnreadMention: unreadCount > 0 && this.optimisticUnreadBackups.get(identity)?.hasUnreadMention === true })
+          readSequence: target.effectiveReadSequence, hasUnreadMention: unreadCount > 0 && mention?.hasUnreadMention === true,
+          unreadMentionKind: unreadCount > 0 ? mention?.unreadMentionKind : undefined })
       }
       return
     }
@@ -1330,7 +1349,7 @@ export class ArkmeChatDirectoryStore {
     this.optimisticUnreadBackups.delete(identity)
   }
 
-  private sourcesWithReadAckUnread(target: ArkmeChatReadTarget & { unreadCount: number; latestSequence?: number }): ArkmeSourceItem[] {
+  private sourcesWithReadAckUnread(target: DirectoryReadAck): ArkmeSourceItem[] {
     const indexes = { sourceKeysByRef: this.sourceKeysByRef }
     const identity = identityForSource(indexes, target.sourceRef, target.sourceKey)
     return this.snapshot.sources.map(source => {

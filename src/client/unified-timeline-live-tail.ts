@@ -78,7 +78,7 @@ export class UnifiedTimelineLiveTail {
   get readRevision(): number { return this.revision }
   get hasPending(): boolean { return this.pending.size > 0 }
 
-  receive(window: ArkmeUnifiedTimelineWindow, items: readonly ArkmeTimelineItem[]): ArkmeUnifiedTimelineWindow {
+  receive(window: ArkmeUnifiedTimelineWindow, items: readonly ArkmeTimelineItem[], options?: { allowAuxiliaryGap?: boolean }): ArkmeUnifiedTimelineWindow {
     // Attachment completion edits an existing occurrence without advancing its sequence.
     const visible = new Map(window.events.flatMap(event => event.kind === 'message' ? [[event.eventId, event.item] as const] : []))
     const changes = new Map<string, ChatSyncProjection['changes'][number]>()
@@ -95,7 +95,10 @@ export class UnifiedTimelineLiveTail {
       }
     }
     if (changes.size) window = projectCommittedChatWindow(window, changes)
-    if (!window.complete || window.newerHasMore) return window
+    const frontierReady = !window.newerHasMore && (window.complete
+      || (options?.allowAuxiliaryGap === true && window.windowTokens.length > 0
+        && window.sources.some(source => source.source === 'messages' && source.status === 'ready')))
+    if (!frontierReady) return window
     const messages = window.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
     let sequence = Math.max(0, ...messages.map(item => item.sequence ?? 0))
     // Without a confirmed frontier we cannot prove that a tail is gap-free.

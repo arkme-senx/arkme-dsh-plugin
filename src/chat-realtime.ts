@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-proxy-im-latency.md (跨端对齐必读：高延迟/全局代理下的传输连接复用、SSE续传与未读即时消除约定)
 import type { ArkmeSessionCredentials } from './keychain-store.js'
 import type { ArkmeChatRealtimeState } from './types.js'
 import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
@@ -6,6 +7,10 @@ export const ARKME_CHAT_SSE_PATH = '/api/v1/sse/chat/noty'
 export const ARKME_RUNTIME_INSTANCE_ID_HEADER = 'X-Jotmo-Runtime-Instance-Id'
 export const ARKME_SSE_IDENTITY_VERSION_HEADER = 'X-Jotmo-SSE-Identity-Version'
 export const ARKME_SSE_IDENTITY_VERSION = '2'
+export const ARKME_SSE_RESUME_VERSION_HEADER = 'X-Jotmo-SSE-Resume-Version'
+export const ARKME_SSE_RESUMED_HEADER = 'X-Jotmo-SSE-Resumed'
+export const ARKME_SSE_CURSOR_HEADER = 'X-Jotmo-SSE-Cursor'
+export const ARKME_SSE_LAST_EVENT_ID_HEADER = 'Last-Event-ID'
 export const ARKME_TEAM_HINT_VERSION_HEADER = 'X-Jotmo-Team-Hint-Version'
 export const ARKME_RECALL_POLICY_VERSION_HEADER = 'X-Jotmo-Recall-Policy-Version'
 export const ARKME_CHAT_RECEIVE_BIZ_TYPE = 17
@@ -28,7 +33,8 @@ export interface ArkmeMemberInvalidationHint {
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 75_000
-const DEFAULT_LEASE_DURATION_MS = 9 * 60_000 + 30_000
+// Allow jotmo-im's 10m graceful `event: rotate` with rotateCursor to finish before client safety abort.
+const DEFAULT_LEASE_DURATION_MS = 10 * 60_000 + 15_000
 const DEFAULT_IDLE_POLL_MS = 2_000
 const DEFAULT_RETRY_BASE_MS = 1_000
 const DEFAULT_MAX_RETRY_MS = 15_000
@@ -129,6 +135,8 @@ export interface ArkmeChatRealtimeNotice {
   connectionUserId?: number
   connectionSignal?: AbortSignal
   connectionStartedAtMillis?: number
+  /** True when jotmo-im confirmed gapless resume via X-Jotmo-SSE-Resumed: 1. */
+  resumed?: boolean
   projectionInvalidation?: ArkmeProjectionInvalidatedHint
   conversationListPreferenceUpdated?: ArkmeConversationListPreferenceUpdatedHint
   memberJoined?: ArkmeMemberInvalidationHint
@@ -540,6 +548,8 @@ export class ArkmeChatRealtimeRuntime {
   private forceReconnectRequested = false
   private lastEventAtMillis: number | undefined
   private lastIdentityVersion = ''
+  private lastCursorUserId: number | undefined
+  private lastCursor: string | undefined
   private readonly seenEventUids = new Set<string>()
   private readonly listeners = new Set<(notice: ArkmeChatRealtimeNotice) => void>()
 
@@ -583,6 +593,8 @@ export class ArkmeChatRealtimeRuntime {
 
   stop(): void {
     this.restartRequested = false
+    this.lastCursorUserId = undefined
+    this.lastCursor = undefined
     this.rootController?.abort()
     this.connectionController?.abort()
     this.waitController?.abort()
@@ -622,8 +634,14 @@ export class ArkmeChatRealtimeRuntime {
       if (session === undefined) {
         this.connected = false
         blockedAccessToken = undefined
+        this.lastCursorUserId = undefined
+        this.lastCursor = undefined
         await this.wait(this.idlePollMs, signal)
         continue
+      }
+      if (this.lastCursorUserId !== undefined && this.lastCursorUserId !== session.userId) {
+        this.lastCursorUserId = undefined
+        this.lastCursor = undefined
       }
       if (blockedAccessToken === session.accessToken) {
         this.connected = false
@@ -704,6 +722,9 @@ export class ArkmeChatRealtimeRuntime {
     let leaseTimer: ReturnType<typeof setTimeout> | undefined
     let acceptedAtMillis: number | undefined
     try {
+      const resumeCursor = !this.options.receiveStream && this.lastCursorUserId === session.userId
+        ? this.lastCursor
+        : undefined
       const response = await this.fetchImpl(new URL(this.options.receiveStream?.path ?? ARKME_CHAT_SSE_PATH, this.options.imBaseUrl), {
         method: this.options.receiveStream ? 'GET' : 'POST',
         headers: {
@@ -714,6 +735,7 @@ export class ArkmeChatRealtimeRuntime {
           [ARKME_RUNTIME_INSTANCE_ID_HEADER]: ARKME_RUNTIME_INSTANCE_ID,
           [ARKME_TEAM_HINT_VERSION_HEADER]: '3',
           ...(this.options.receiveStream ? {} : { [ARKME_RECALL_POLICY_VERSION_HEADER]: '1' }),
+          ...(resumeCursor === undefined ? {} : { [ARKME_SSE_LAST_EVENT_ID_HEADER]: resumeCursor }),
           Usersource: '3',
         },
         ...(this.options.receiveStream ? {} : { body: '{}' }),
@@ -746,28 +768,63 @@ export class ArkmeChatRealtimeRuntime {
       const recallPolicyHints = Number.isSafeInteger(recallPolicyHeader) && recallPolicyHeader >= 1
       const connectionStartedAtMillis = Number.isFinite(responseDateMillis) && responseDateMillis > 0
         ? responseDateMillis : undefined
+      const resumed = !this.options.receiveStream
+        && resumeCursor !== undefined
+        && (response.headers.get(ARKME_SSE_RESUMED_HEADER) ?? '').trim() === '1'
+      const headerCursor = !this.options.receiveStream
+        ? (response.headers.get(ARKME_SSE_CURSOR_HEADER) ?? '').trim()
+        : ''
+      if (!this.options.receiveStream) {
+        if (headerCursor !== '') {
+          this.lastCursorUserId = session.userId
+          this.lastCursor = headerCursor
+        } else if (!resumed) {
+          this.lastCursorUserId = undefined
+          this.lastCursor = undefined
+        }
+      }
       this.connected = true
       this.lastAcceptedAccessToken = session.accessToken
       this.connectionGeneration += 1
       this.advanceRevision('reconcile', {
         connectionUserId: session.userId,
         connectionSignal: controller.signal,
+        ...(resumed ? { resumed: true } : {}),
         ...(connectionStartedAtMillis === undefined ? {} : { connectionStartedAtMillis }),
       })
       leaseTimer = setTimeout(() => controller.abort(new Error('chat SSE lease rotation')), this.leaseDurationMs)
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
+      let pendingFrameId: string | undefined
+      const handleLine = (line: string): void => {
+        if (!this.options.receiveStream) {
+          if (line === '') {
+            if (pendingFrameId !== undefined) {
+              this.lastCursorUserId = session.userId
+              this.lastCursor = pendingFrameId
+              pendingFrameId = undefined
+            }
+            return
+          }
+          if (line.startsWith('id:')) {
+            const candidate = line.slice(3).trim()
+            if (candidate !== '') pendingFrameId = candidate
+            return
+          }
+        }
+        this.acceptLine(line, session.userId, controller.signal, connectionStartedAtMillis, scopedTeamHints, recallPolicyHints)
+      }
       while (!controller.signal.aborted) {
         const next = await readWithTimeout(reader, this.inactivityTimeoutMs, controller)
         if (next.done) break
         buffer += decoder.decode(next.value, { stream: true })
         const lines = buffer.split(/\r?\n/)
         buffer = lines.pop() ?? ''
-        for (const line of lines) this.acceptLine(line, session.userId, controller.signal, connectionStartedAtMillis, scopedTeamHints, recallPolicyHints)
+        for (const line of lines) handleLine(line)
       }
       buffer += decoder.decode()
-      if (buffer !== '') this.acceptLine(buffer, session.userId, controller.signal, connectionStartedAtMillis, scopedTeamHints, recallPolicyHints)
+      if (buffer !== '') handleLine(buffer)
       await reader.cancel().catch(() => undefined)
     } finally {
       controller.abort()
@@ -916,6 +973,7 @@ export class ArkmeChatRealtimeRuntime {
       connectionUserId?: number
       connectionSignal?: AbortSignal
       connectionStartedAtMillis?: number
+      resumed?: boolean
       conversationListPreferenceUpdated?: ArkmeConversationListPreferenceUpdatedHint
       memberJoined?: ArkmeMemberInvalidationHint
       memberEvent?: ArkmeMemberInvalidationHint
@@ -936,6 +994,7 @@ export class ArkmeChatRealtimeRuntime {
       connectionUserId,
       connectionSignal,
       connectionStartedAtMillis,
+      resumed,
       conversationListPreferenceUpdated,
       memberEvent,
       memberJoined,
@@ -957,6 +1016,7 @@ export class ArkmeChatRealtimeRuntime {
       ...(connectionUserId === undefined ? {} : { connectionUserId }),
       ...(connectionSignal === undefined ? {} : { connectionSignal }),
       ...(connectionStartedAtMillis === undefined ? {} : { connectionStartedAtMillis }),
+      ...(resumed === undefined ? {} : { resumed }),
       ...(policyUpdated === undefined ? {} : { policyUpdated }),
       ...(hint === undefined ? {} : { hint }),
       ...(readCursorAdvanced === undefined ? {} : { readCursorAdvanced }),

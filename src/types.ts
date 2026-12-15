@@ -2095,6 +2095,7 @@ export interface ArkmeSourceItem {
   /** Whether new-message notifications are allowed for this conversation. */
   notificationAllowed?: boolean
   hasUnreadMention?: boolean
+  unreadMentionKind?: 'all' | 'direct' | undefined
   /** Effective chat notification state. True when mute is on or push notifications are disabled. */
   isMuted?: boolean
   /** Server-persisted conversation pin state for private and group chats. */
@@ -3298,6 +3299,7 @@ export interface ArkmeSourceReadResult {
   sourceRef: string
   effectiveReadSequence: number
   unreadCount: number
+  mention?: { hasUnreadMention: boolean; unreadMentionKind?: ArkmeSourceItem['unreadMentionKind'] }
   /** Server frontier at which unreadCount was computed; optional for older Hosts. */
   latestSequence?: number
 }
@@ -4735,6 +4737,8 @@ export type ArkmeChatClientEvent = {
   type: 'reconcile'
   revision: number
   connected: boolean
+  /** True when the server resumed from Last-Event-ID without missing events; skips full reconcile storms. */
+  resumed?: boolean
   refresh?: 'none' | 'if-stale' | 'force'
   connectionGeneration: number
   /** Latest server-owned full attention summary for Browser SSE reconnects. */
@@ -4845,6 +4849,7 @@ export type ArkmeChatClientEvent = {
   sourceKey?: string
   effectiveReadSequence: number
   unreadCount: number
+  mention?: NonNullable<ArkmeSourceReadResult['mention']>
   latestSequence?: number
 } | {
   type: 'read-receipts-invalidated'

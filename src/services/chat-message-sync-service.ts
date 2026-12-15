@@ -78,7 +78,9 @@ export class ChatMessageSyncService {
       void this.timeline.sync({ action: 'ack', account: this.progress.accountKey, sourceKey: event.sourceKey, through: event.effectiveReadSequence }).catch(() => undefined)
       this.wake(5000, 'realtime')
     }
-    if (event.type === 'reconcile' && event.connected) this.wake(0)
+    if (event.type === 'reconcile' && event.connected) {
+      if (!event.resumed) this.wake(0)
+    }
     // One trailing account check per bounded burst, never one request per message.
     else if (event.type === 'sessions-delta' || event.type === 'timeline-changed' || event.type === 'members-invalidated') this.wake(5000, 'realtime')
   }

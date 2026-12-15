@@ -1,0 +1,242 @@
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { brotliCompressSync, gzipSync } from 'node:zlib'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  createArkmePooledFetch,
+  extractTransportErrorCode,
+  isArkmePooledFetch,
+  isTransientSocketResetError,
+} from '../../src/services/http-transport.js'
+
+function listen(server: http.Server): Promise<string> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address() as AddressInfo
+      resolve(`http://127.0.0.1:${address.port}`)
+    })
+  })
+}
+
+function closeServer(server: http.Server): Promise<void> {
+  return new Promise(resolve => {
+    server.closeAllConnections?.()
+    server.close(() => resolve())
+  })
+}
+
+describe('ArkmePooledFetch (Node native dual-pool HTTP transport)', () => {
+  const servers: http.Server[] = []
+  const transports: Array<ReturnType<typeof createArkmePooledFetch>> = []
+
+  afterEach(async () => {
+    for (const transport of transports.splice(0)) transport.dispose()
+    for (const server of servers.splice(0)) await closeServer(server)
+  })
+
+  it('reuses keep-alive sockets across consecutive requests and exposes stats', async () => {
+    const clientPorts: number[] = []
+    const server = http.createServer((req, res) => {
+      clientPorts.push(req.socket.remotePort ?? 0)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, count: clientPorts.length }))
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch({ idleSocketTimeoutMs: 5_000 })
+    transports.push(transport)
+    expect(isArkmePooledFetch(transport)).toBe(true)
+
+    const r1 = await transport.fetchPool('interactive', `${baseUrl}/ping`, { method: 'POST', body: '{}' })
+    expect(await r1.json()).toEqual({ ok: true, count: 1 })
+    const r2 = await transport.fetchPool('interactive', `${baseUrl}/ping`, { method: 'POST', body: '{}' })
+    expect(await r2.json()).toEqual({ ok: true, count: 2 })
+
+    expect(clientPorts).toHaveLength(2)
+    expect(clientPorts[0]).toBe(clientPorts[1])
+    expect(transport.stats().interactive).toEqual({ requests: 2, reused: 1, staleRetries: 0 })
+  })
+
+  it('isolates interactive sockets from saturated background pool', async () => {
+    let releaseBackground!: () => void
+    const bgGate = new Promise<void>(resolve => { releaseBackground = resolve })
+    let bgArrived!: () => void
+    const bgStarted = new Promise<void>(resolve => { bgArrived = resolve })
+
+    const server = http.createServer(async (req, res) => {
+      if (req.url === '/bg') {
+        bgArrived()
+        await bgGate
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"lane":"bg"}')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"lane":"fg"}')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch({
+      interactiveMaxSockets: 4,
+      backgroundMaxSockets: 1,
+    })
+    transports.push(transport)
+
+    const bg1 = transport.fetchPool('background', `${baseUrl}/bg`, { method: 'GET' })
+    const bg2 = transport.fetchPool('background', `${baseUrl}/bg`, { method: 'GET' })
+    await bgStarted
+
+    // Interactive request must complete immediately even though background pool is completely saturated.
+    const fg = await transport.fetchPool('interactive', `${baseUrl}/fg`, { method: 'GET' })
+    expect(await fg.json()).toEqual({ lane: 'fg' })
+
+    releaseBackground()
+    expect(await (await bg1).json()).toEqual({ lane: 'bg' })
+    expect(await (await bg2).json()).toEqual({ lane: 'bg' })
+  })
+
+  it('transparently decompresses gzip and brotli responses and strips encoding headers', async () => {
+    const payload = JSON.stringify({ items: Array.from({ length: 100 }, (_, i) => `msg-${i}`) })
+    const server = http.createServer((req, res) => {
+      expect(req.headers['accept-encoding']).toContain('gzip')
+      if (req.url === '/gzip') {
+        const compressed = gzipSync(Buffer.from(payload, 'utf8'))
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+          'content-length': String(compressed.byteLength),
+        })
+        res.end(compressed)
+        return
+      }
+      const compressed = brotliCompressSync(Buffer.from(payload, 'utf8'))
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'content-encoding': 'br',
+        'content-length': String(compressed.byteLength),
+      })
+      res.end(compressed)
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch()
+    transports.push(transport)
+
+    const gzipped = await transport.fetchPool('interactive', `${baseUrl}/gzip`, { method: 'POST', body: '{}' })
+    expect(gzipped.headers.get('content-encoding')).toBeNull()
+    expect(await gzipped.text()).toBe(payload)
+
+    const brotli = await transport.fetchPool('interactive', `${baseUrl}/br`, { method: 'POST', body: '{}' })
+    expect(brotli.headers.get('content-encoding')).toBeNull()
+    expect(await brotli.text()).toBe(payload)
+  })
+
+  it('retries once on stale keep-alive reset for idempotent requests, but never retries non-idempotent writes', async () => {
+    let attempts = 0
+    const server = http.createServer((req, res) => {
+      attempts += 1
+      if (req.url === '/reset-second' && attempts === 2) {
+        req.socket.destroy()
+        return
+      }
+      if (req.url === '/reset-write' && attempts === 4) {
+        req.socket.destroy()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ attempts }))
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch()
+    transports.push(transport)
+
+    // Warm the socket first.
+    const warm = await transport.fetchPool('interactive', `${baseUrl}/reset-second`, {
+      method: 'POST', body: '{}', retryOnStaleSocket: true,
+    })
+    expect(await warm.json()).toEqual({ attempts: 1 })
+
+    // Second request hits socket reset on reused socket -> retries transparently and succeeds on attempt 3.
+    const retried = await transport.fetchPool('interactive', `${baseUrl}/reset-second`, {
+      method: 'POST', body: '{}', retryOnStaleSocket: true,
+    })
+    expect(await retried.json()).toEqual({ attempts: 3 })
+    expect(transport.stats().interactive.staleRetries).toBe(1)
+
+    // Fourth request is non-idempotent (retryOnStaleSocket: false) -> must NOT retry.
+    await expect(transport.fetchPool('interactive', `${baseUrl}/reset-write`, {
+      method: 'POST', body: '{}', retryOnStaleSocket: false,
+    })).rejects.toThrow()
+    expect(attempts).toBe(4)
+    expect(transport.stats().interactive.staleRetries).toBe(1)
+  })
+
+  it('evicts idle keep-alive sockets after idleSocketTimeoutMs', async () => {
+    const ports: number[] = []
+    const server = http.createServer((req, res) => {
+      ports.push(req.socket.remotePort ?? 0)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch({ idleSocketTimeoutMs: 60 })
+    transports.push(transport)
+
+    await (await transport.fetchPool('interactive', `${baseUrl}/a`)).text()
+    await new Promise(resolve => setTimeout(resolve, 140))
+    await (await transport.fetchPool('interactive', `${baseUrl}/b`)).text()
+
+    expect(ports).toHaveLength(2)
+    expect(ports[0]).not.toBe(ports[1])
+  })
+
+  it('delegates SSE event-stream requests to fallbackFetch instead of pooling them', async () => {
+    const fallback = vi.fn(async () => new Response('data: \n\n', {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    }))
+    const transport = createArkmePooledFetch({ fallbackFetch: fallback as unknown as typeof fetch })
+    transports.push(transport)
+
+    const res = await transport('https://im.example.test/api/v1/sse/chat/noty', {
+      method: 'POST',
+      headers: { Accept: 'text/event-stream' },
+      body: '{}',
+    })
+    expect(res.status).toBe(200)
+    expect(fallback).toHaveBeenCalledTimes(1)
+    expect(transport.stats().interactive.requests).toBe(0)
+  })
+
+  it('aborts in-flight requests promptly when AbortSignal triggers', async () => {
+    const server = http.createServer((_req, _res) => {
+      // Intentionally never respond.
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch()
+    transports.push(transport)
+
+    const controller = new AbortController()
+    const pending = transport.fetchPool('interactive', `${baseUrl}/hang`, { signal: controller.signal })
+    setTimeout(() => controller.abort(), 30)
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
+  it('extracts nested transport error codes and identifies transient resets', () => {
+    const err = new TypeError('fetch failed', { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) })
+    expect(extractTransportErrorCode(err)).toBe('ECONNRESET')
+    expect(isTransientSocketResetError(err)).toBe(true)
+    expect(isTransientSocketResetError(new Error('socket hang up'))).toBe(true)
+    expect(isTransientSocketResetError(new Error('invalid json'))).toBe(false)
+  })
+})

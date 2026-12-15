@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/group-unread-mention.md (跨端对齐必读：群聊未读提及优先级与旧接口兼容)
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { ConversationActionFeedbackContext, useConversationActionFeedback } from './use-conversation-action-feedback.js'
 import { TeamEntryRemovalContext, teamRemovalActions, teamRemovalEvidence, teamRemovalKey } from './TeamEntryRemovalFeedback.js'
@@ -724,7 +725,7 @@ export function arkmeRootChatPreviewParts(source: ArkmeSourceItem): { mentionPre
   const preview = compactVisiblePreviewText(source.latestPreview ?? '')
     || (isArkmeOfficialAuthor(source) ? OFFICIAL_AUTHOR_PREVIEW : '')
   const mentionPrefix = source.kind === 'group_chat' && source.hasUnreadMention === true && preview !== '' && preview !== '已隐藏'
-    ? '[有人@我] '
+    ? (source.unreadMentionKind === 'all' ? '[@所有人] ' : '[有人@我] ')
     : ''
   return { mentionPrefix, preview }
 }

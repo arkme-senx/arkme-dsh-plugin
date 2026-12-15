@@ -167,7 +167,7 @@ export function groupInteractionCoverageKey(
   const unread = objectValue(snapshot.unread_snapshot)
   const policy = objectValue(snapshot.current_policy)
   if (unread.session_last_seq !== sequence || !Number.isSafeInteger(unread.read_seq)) return undefined
-  return JSON.stringify([sequence, unread.read_seq, unread.unread_attention_count, policy.update_at])
+  return JSON.stringify([sequence, unread.read_seq, unread.unread_attention_count, unread.has_unread_attention, unread.unread_attention_kind, policy.update_at])
 }
 
 function notificationTimelineItem(
@@ -405,8 +405,28 @@ export class ChatRealtimeService {
       return
     }
     if (notice.cause === 'reconcile') {
-      void this.selfRoleInvalidation?.().catch(() => undefined)
       const generation = notice.state.connectionGeneration
+      const canSkipBaselineReconcile = notice.resumed === true
+        && notice.connectionUserId !== undefined
+        && this.notificationBaselineUserId === notice.connectionUserId
+        && this.notificationBaselineGeneration > 0
+        && this.notificationBaselineOwnerGeneration === this.attentionOwnerGeneration
+      if (canSkipBaselineReconcile) {
+        this.notificationBaselineGeneration = generation
+        this.connectionBaselineRetryCount = 0
+        if (this.connectionBaselineRetryTimer !== undefined) clearTimeout(this.connectionBaselineRetryTimer)
+        this.connectionBaselineRetryTimer = undefined
+        console.info('dsh-arkme: sse_resumed', { connectionGeneration: generation })
+        this.emitChatClientEvent({
+          type: 'reconcile', revision: this.nextChatClientRevision(), connected: notice.state.connected,
+          resumed: true,
+          connectionGeneration: generation,
+          refresh: 'none',
+        })
+        if (this.pendingChatProjections.size > 0) this.scheduleProjectionFlush(0)
+        return
+      }
+      void this.selfRoleInvalidation?.().catch(() => undefined)
       if (notice.connectionUserId !== undefined) this.activateAttentionOwner(notice.connectionUserId)
       this.notificationBaselineGeneration = 0
       this.notificationBaselineUserId = undefined
