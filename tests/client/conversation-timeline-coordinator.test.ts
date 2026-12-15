@@ -7,7 +7,12 @@ import {
   unifiedWindowSourceAuthoritative,
 } from '../../src/client/conversation-timeline-coordinator.js'
 import { readConversationTimelineEntry } from '../../src/client/conversation-timeline-refresh.js'
-import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../../src/unified-chat-timeline.js'
+import {
+  CHAT_TIMELINE_SOURCES,
+  unifiedTimelineEventRowId,
+  type ArkmeUnifiedTimelineEvent,
+  type ArkmeUnifiedTimelineWindow,
+} from '../../src/unified-chat-timeline.js'
 import type { ArkmeSourceItem, ArkmeTimelineItem, ArkmeTimelinePage } from '../../src/types.js'
 
 const source: ArkmeSourceItem = {
@@ -336,5 +341,89 @@ describe('planWindowInvalidRecovery', () => {
       anchorId: 'message:msg-101',
       anchorOffset: 180,
     })
+
+    // Recalled notice events render as `message:<eventId>` and must be recognized as surviving live anchors (R3-003).
+    const recallNotice: ArkmeUnifiedTimelineEvent = {
+      kind: 'notice',
+      eventId: 'recall-101',
+      source: 'messages',
+      occurredAtMillis: 1_700_000_101_000,
+      orderTie: '000000000101',
+      windowToken: 'tok-rebuilt',
+      contentStatus: 'available',
+      text: '对方撤回了一条消息',
+      recall: { own: false, timelineItemKey: 'key-101' },
+    }
+    expect(unifiedTimelineEventRowId(recallNotice)).toBe('message:recall-101')
+    const recallWindow = makeWindow([makeMessageEvent(100), recallNotice, makeMessageEvent(102)], { newerHasMore: true })
+    expect(unifiedWindowContainsAnchor(recallWindow, 'message:recall-101')).toBe(true)
+    expect(resolveRebuiltViewport({
+      rebuiltWindow: recallWindow,
+      liveViewport: { scrollTop: 1120, stickToBottom: false, anchorId: 'message:recall-101', anchorOffset: 35 },
+      plannedViewport: { scrollTop: 300, stickToBottom: false, anchorId: 'message:msg-100', anchorOffset: 40 },
+      measureAnchorOffset: () => undefined,
+    })).toEqual({
+      scrollTop: 1120,
+      stickToBottom: false,
+      anchorId: 'message:recall-101',
+      anchorOffset: 35,
+    })
+
+    // Scrolling up during an initial fallback rebuild must not yank the user back to stickToBottom=true (R3-006).
+    expect(resolveRebuiltViewport({
+      rebuiltWindow,
+      liveViewport: { scrollTop: 240, stickToBottom: false, anchorId: 'message:msg-50', anchorOffset: 20 },
+      plannedViewport: { scrollTop: 0, stickToBottom: true },
+    })).toEqual({ scrollTop: 240, stickToBottom: false })
+  })
+
+  it('tracks pending member-profile event IDs per window so unrelated clean pages do not reset retry budgets (R3-004)', () => {
+    const tracker = new ConversationTimelineWatermarkTracker()
+    const join102: ArkmeUnifiedTimelineEvent = {
+      kind: 'member-join',
+      eventId: 'join-102',
+      source: 'group_metadata',
+      occurredAtMillis: 1_700_000_102_000,
+      orderTie: 'join-102',
+      windowToken: 'tok-1',
+      contentStatus: 'available',
+      item: { eventId: 'join-102', action: 'join', occurredAtMillis: 1_700_000_102_000, invitees: [{ displayName: '群成员', isSelf: false }] },
+    }
+    const windowWithJoin = makeWindow([makeMessageEvent(100), join102], { newerHasMore: true })
+    expect(tracker.reconcileMemberProfiles('s', {
+      replacesWindow: false,
+      pageEvents: makeWindow([join102]),
+      windowEvents: windowWithJoin,
+      memberProfilesPending: true,
+    })).toEqual({ hasPending: true, shouldSchedule: true, cleared: false })
+
+    // Unrelated clean adjacent page does NOT cover join-102 -> must keep pending and NOT signal cleared!
+    expect(tracker.reconcileMemberProfiles('s', {
+      replacesWindow: false,
+      pageEvents: makeWindow([makeMessageEvent(103)]),
+      windowEvents: makeWindow([makeMessageEvent(100), join102, makeMessageEvent(103)]),
+      memberProfilesPending: false,
+    })).toEqual({ hasPending: true, shouldSchedule: false, cleared: false })
+
+    // Refresh with group_metadata gap also keeps join-102 pending.
+    const gapPage: ArkmeUnifiedTimelineWindow = {
+      ...makeWindow([makeMessageEvent(100)]),
+      complete: false,
+      sources: CHAT_TIMELINE_SOURCES.map(source => ({ source, status: source === 'group_metadata' ? 'gap' : 'ready', itemCount: 0 })),
+    }
+    expect(tracker.reconcileMemberProfiles('s', {
+      replacesWindow: true,
+      pageEvents: gapPage,
+      windowEvents: windowWithJoin,
+      memberProfilesPending: false,
+    })).toEqual({ hasPending: true, shouldSchedule: false, cleared: false })
+
+    // Authoritative replacement with group_metadata ready clears pending state cleanly.
+    expect(tracker.reconcileMemberProfiles('s', {
+      replacesWindow: true,
+      pageEvents: windowWithJoin,
+      windowEvents: windowWithJoin,
+      memberProfilesPending: false,
+    })).toEqual({ hasPending: false, shouldSchedule: false, cleared: true })
   })
 })

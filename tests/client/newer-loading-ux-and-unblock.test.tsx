@@ -2281,4 +2281,257 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     expect(renderedText(renderer!.toJSON())).toContain('对方发布了一条新的公开快记')
     expect(renderedText(renderer!.toJSON())).not.toContain('gap-rebuilt-102')
   })
+
+  it('preserves live recalled-message row and offset when user scrolls to a recalled row while around recovery is in flight (R3-003)', async () => {
+    arkmeChatDirectory.publish([group])
+    arkmeUi.showConversationTarget(group, 'msg-100', 1_700_000_100_000, 7)
+
+    const { ArkmeClientError } = await import('../../src/client/api.js')
+    const aroundPending = deferred<ReturnType<typeof makeAroundPage>>()
+    const recallNotice: ArkmeUnifiedTimelineEvent = {
+      kind: 'notice',
+      eventId: 'recall-101',
+      source: 'messages',
+      occurredAtMillis: 1_700_000_101_000,
+      orderTie: '000000000101',
+      windowToken: 'tok-recall-old',
+      contentStatus: 'available',
+      text: '对方撤回了一条消息',
+      recall: { own: false, timelineItemKey: 'key-101' },
+    }
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makeAroundPage(group, [makeMessage(99), makeMessage(100, 'pre-recall-100')], {
+          newerHasMore: true,
+          newerCursor: 'expired-recall-cursor',
+          windowTokens: ['tok-recall-old'],
+          extraEvents: [recallNotice],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        throw new ArkmeClientError({ code: 'chat-timeline-window-invalid', message: 'window expired', retryable: false })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'around') {
+        return aroundPending.promise
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const row100 = {
+      dataset: { arkmeConversationRow: 'message:msg-100', arkmeMessageItemUid: 'msg-100', arkmeMessageOwnerId: '7' },
+      getBoundingClientRect: () => ({ top: 40, bottom: 100, height: 60 }),
+    }
+    const recallRow = {
+      dataset: { arkmeConversationRow: 'message:recall-101' },
+      getBoundingClientRect: () => ({ top: 35, bottom: 95, height: 60 }),
+    }
+    const body = createBodyMock()
+    body.scrollTop = 300
+    body.scrollHeight = 2000
+
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    body.querySelectorAll = () => [row100] as any
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    // While around recovery is in flight, user scrolls to recalled row (virtual list unmounted row100).
+    body.scrollTop = 1120
+    body.querySelectorAll = () => [recallRow] as any
+
+    await act(async () => {
+      aroundPending.resolve(makeAroundPage(group, [makeMessage(100, 'pre-recall-100'), makeMessage(102, 'rebuilt-after-recall-102')], {
+        newerHasMore: true,
+        newerCursor: 'fresh-recall-cursor',
+        windowTokens: ['tok-recall-rebuilt'],
+        extraEvents: [{ ...recallNotice, windowToken: 'tok-recall-rebuilt' }],
+        cache: { origin: 'network', persistence: 'committed', stale: false },
+      }))
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+    expect(renderedText(renderer!.toJSON())).toContain('rebuilt-after-recall-102')
+    // Must stay anchored on the recalled message row at scrollTop=1120, NOT yanked back to unmounted row100 (scrollTop=300)!
+    expect(body.scrollTop).toBe(1120)
+  })
+
+  it('does not reset member-profile compensation retry budget when unrelated clean adjacent pages interleave with pending pages (R3-004)', async () => {
+    arkmeChatDirectory.publish([group])
+    arkmeUi.showConversationTarget(group, 'msg-100', 1_700_000_100_000, 7)
+
+    const makeJoin = (id: string, seq: number): ArkmeUnifiedTimelineEvent => ({
+      kind: 'member-join',
+      eventId: id,
+      source: 'group_metadata',
+      occurredAtMillis: 1_700_000_000_000 + seq * 1000,
+      orderTie: id,
+      windowToken: `tok-${id}`,
+      contentStatus: 'available',
+      item: { eventId: id, action: 'join', occurredAtMillis: 1_700_000_000_000 + seq * 1000, invitees: [{ displayName: '群成员', isSelf: false }] },
+    })
+
+    let newerCall = 0
+    let refreshCalls = 0
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101)], {
+          newerHasMore: true,
+          newerCursor: 'after-101',
+          windowTokens: ['tok-around-interleave'],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        newerCall += 1
+        if (newerCall === 1) {
+          return makeAroundPage(group, [makeMessage(102)], {
+            newerHasMore: true,
+            newerCursor: 'after-102',
+            windowTokens: ['tok-102'],
+            extraEvents: [makeJoin('join-102', 102)],
+            cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+          })
+        }
+        if (newerCall === 2) {
+          // Unrelated clean newer page with NO member_join events -> must NOT reset the exhausted retry budget!
+          return makeAroundPage(group, [makeMessage(103, 'clean-middle-103')], {
+            newerHasMore: true,
+            newerCursor: 'after-103',
+            windowTokens: ['tok-103'],
+            cache: { origin: 'network', persistence: 'committed', stale: false },
+          })
+        }
+        return makeAroundPage(group, [makeMessage(104)], {
+          newerHasMore: true,
+          newerCursor: 'after-104',
+          windowTokens: ['tok-104'],
+          extraEvents: [makeJoin('join-104', 104)],
+          cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
+        refreshCalls += 1
+        return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101), makeMessage(102)], {
+          newerHasMore: true,
+          newerCursor: `after-${101 + newerCall}`,
+          windowTokens: [`tok-refresh-${refreshCalls}`],
+          extraEvents: [makeJoin('join-102', 102)],
+          cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock()
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    // 1. Page 1 hits memberProfilesPending=true and exhausts both bounded compensation refreshes (refreshCalls=2).
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 750))
+    })
+    expect(refreshCalls).toBe(2)
+
+    // 2. Clean unrelated newer page 2 merges into the window while join-102 is still unhydrated.
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    })
+    expect(renderedText(renderer!.toJSON())).toContain('clean-middle-103')
+
+    // 3. Another pending newer page 3 arrives -> retry budget MUST stay exhausted (still 2, NEVER reopened!).
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 450))
+    })
+    expect(newerCall).toBe(3)
+    expect(refreshCalls).toBe(2)
+  })
+
+  it('schedules bounded member-profile hydration when standalone around target locate returns memberProfilesPending=true with zero invalidations (R3-005)', async () => {
+    arkmeChatDirectory.publish([group])
+    arkmeUi.showConversationTarget(group, 'msg-100', 1_700_000_100_000, 7)
+
+    const makeJoinNotice = (name: string): ArkmeUnifiedTimelineEvent => ({
+      kind: 'member-join',
+      eventId: 'join-around-100',
+      source: 'group_metadata',
+      occurredAtMillis: 1_700_000_100_500,
+      orderTie: 'join-around-100',
+      windowToken: 'tok-around-join-100',
+      contentStatus: 'available',
+      item: {
+        eventId: 'join-around-100',
+        action: 'join',
+        occurredAtMillis: 1_700_000_100_500,
+        invitees: [{ displayName: name, isSelf: false }],
+      },
+    })
+
+    let refreshCalls = 0
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101)], {
+          newerHasMore: true,
+          newerCursor: 'after-101',
+          windowTokens: ['tok-around-pending'],
+          extraEvents: [makeJoinNotice('群成员')],
+          cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
+        refreshCalls += 1
+        if (refreshCalls === 1) {
+          return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101)], {
+            newerHasMore: true,
+            newerCursor: 'after-101',
+            windowTokens: ['tok-around-still-pending'],
+            extraEvents: [makeJoinNotice('群成员')],
+            cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+          })
+        }
+        return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101)], {
+          newerHasMore: true,
+          newerCursor: 'after-101',
+          windowTokens: ['tok-around-hydrated'],
+          extraEvents: [makeJoinNotice('Bob')],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock()
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(renderedText(renderer!.toJSON())).toContain('群成员')
+
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 750)) })
+    expect(refreshCalls).toBe(2)
+    expect(renderedText(renderer!.toJSON())).toContain('Bob')
+  })
 })

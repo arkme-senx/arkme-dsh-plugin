@@ -76,7 +76,7 @@ import { ConversationReadAckQueue } from './conversation-read-ack-queue.js'
 import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import { ConversationViewportPersistence } from './conversation-viewport-persistence.js'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
-import { mergeUnifiedTimelineWindow, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
+import { mergeUnifiedTimelineWindow, unifiedTimelineEventRowId, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
 import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS } from './unified-timeline-window.js'
 import { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 export { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
@@ -4243,6 +4243,7 @@ export function ArkmeSurface({
           messageMerge.forget(sourceKey, conversationCacheRef.current.getTimeline(sourceKey)?.items.map(item => item.itemUid) ?? [])
         }
         conversationCacheRef.current.forgetTimeline(sourceKey)
+        timelineWatermarksRef.current.clearPendingMemberProfiles(watermarkScopeKey(sourceKey))
         liveTimelineTail.clear()
         setInterwovenMoments([])
         setTimelineView(current => current.sourceKey !== sourceKey ? current : {
@@ -4508,7 +4509,16 @@ export function ArkmeSurface({
         latestDelta: latestDeltaAfterRead,
         latestInterwoven: latestInterwovenAfterRead,
       })
-      if (!cachedHistory && page.cache?.memberProfilesPending !== true && authoritativeRead) {
+      const replacesWindow = direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh' || rebuilt
+      const memberProfilesState = !cachedHistory
+        ? timelineWatermarksRef.current.reconcileMemberProfiles(scopeKey, {
+          replacesWindow,
+          pageEvents: page.unified,
+          windowEvents: unified,
+          memberProfilesPending: page.cache?.memberProfilesPending === true,
+        })
+        : undefined
+      if (memberProfilesState?.cleared) {
         timelineRefreshScheduler.clearRetry(`${sourceKey}:member-profiles:`)
       }
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
@@ -4519,7 +4529,7 @@ export function ArkmeSurface({
         && (direction === 'refresh' && !authoritativeRead
           || direction === 'newer'
           || direction === 'older' && !cachedHistory
-          || !cachedHistory && page.cache?.memberProfilesPending === true)) {
+          || memberProfilesState?.shouldSchedule === true)) {
         const reconcile = pendingTimelineReconcile(sourceKey, source.canonicalChatSourceKey, tailOnlyHistoricalWindow)
         const shouldRetryAfterPaging = reconcile.deltaPending || (reconcile.interwovenPending && reconcile.interwovenScheduled)
         if (direction === 'refresh' && !authoritativeRead ? reconcile.pending : (direction === 'newer' || direction === 'older') && shouldRetryAfterPaging) {
@@ -4527,7 +4537,7 @@ export function ArkmeSurface({
           timelineRefreshScheduler.retry(direction === 'refresh'
             ? reconcile.retryKey
             : `${reconcile.retryKey}:${direction}:${pageCursor ?? 'end'}`)
-        } else if (!cachedHistory && page.cache?.memberProfilesPending === true) {
+        } else if (memberProfilesState?.shouldSchedule) {
           // Member-join profile lookup timed out on fast `newer` or compensation `refresh`;
           // schedule a bounded refresh keyed independently of pagination cursors so paging does not
           // reset the retry budget and ordinary auxiliary source gaps never trigger extra refreshes.
@@ -5116,6 +5126,17 @@ export function ArkmeSurface({
           setTimelineLoadingKey(current => current === conversationKey ? '' : current)
           setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
         }
+        const aroundMemberProfiles = page.unified
+          ? timelineWatermarksRef.current.reconcileMemberProfiles(aroundScopeKey, {
+            replacesWindow: true,
+            pageEvents: page.unified,
+            windowEvents: snapshot.unified,
+            memberProfilesPending: page.cache?.memberProfilesPending === true,
+          })
+          : undefined
+        if (aroundMemberProfiles?.cleared) {
+          timelineRefreshScheduler.clearRetry(`${conversationKey}:member-profiles:`)
+        }
         const aroundNeedsRefresh = timelineWatermarksRef.current.needsRefreshAfterAround(aroundScopeKey, {
           isUnified: Boolean(page.unified),
           tailOnly: aroundTailOnly,
@@ -5124,6 +5145,9 @@ export function ArkmeSurface({
         })
         if (aroundNeedsRefresh) {
           void loadTimeline(undefined, true, 40, 'refresh').catch(caught => { setTimelineError(errorMessage(caught)) })
+        } else if (aroundMemberProfiles?.shouldSchedule) {
+          const reconcile = pendingTimelineReconcile(conversationKey, source.canonicalChatSourceKey, aroundTailOnly)
+          timelineRefreshScheduler.retry(`${conversationKey}:member-profiles:${reconcile.retryKey}`)
         }
       }).catch(caught => {
         const budgetTimedOut = aroundBudget !== undefined && aroundBudget.signal.aborted && !controller.signal.aborted
@@ -8195,13 +8219,14 @@ export function ArkmeSurface({
               const item = messageByEvent.get(event.eventId)
                 ?? (event.item.status === 1 && occurrence && (occurrence.recordVersion ?? occurrence.version ?? 0) >= (event.item.recordVersion ?? event.item.version ?? 0) ? occurrence : undefined)
                 ?? bindSentFileTaskLocals(source ? recordMutations.project(event.item, source, selfSources)! : event.item, fileTasks.tasks)
-              return { kind: 'message' as const, id: `message:${event.eventId}`, renderKey: conversationMessageRenderKey(item.timelineEventId ? item : { ...item, timelineEventId: event.eventId }), occurredAtMillis: event.occurredAtMillis,
+              return { kind: 'message' as const, id: unifiedTimelineEventRowId(event), renderKey: conversationMessageRenderKey(item.timelineEventId ? item : { ...item, timelineEventId: event.eventId }), occurredAtMillis: event.occurredAtMillis,
                 readSequence: event.contentStatus === 'available' && event.item.status === 1 ? event.item.sequence : undefined, item }
             }
-            return event.kind === 'world-public' || event.kind === 'offline-context' ? { ...event, id: event.eventId }
-            : event.kind === 'moment' ? { kind: 'moment' as const, id: `moment:${event.item.momentId}`, occurredAtMillis: event.occurredAtMillis, item: event.item }
-              : event.kind === 'member-event' || event.kind === 'member-join' ? { ...event, id: event.eventId }
-                : { kind: 'notice' as const, id: event.kind === 'notice' && event.recall ? `message:${event.eventId}` : event.eventId,
+            const rowId = unifiedTimelineEventRowId(event)
+            return event.kind === 'world-public' || event.kind === 'offline-context' ? { ...event, id: rowId }
+            : event.kind === 'moment' ? { kind: 'moment' as const, id: rowId, occurredAtMillis: event.occurredAtMillis, item: event.item }
+              : event.kind === 'member-event' || event.kind === 'member-join' ? { ...event, id: rowId }
+                : { kind: 'notice' as const, id: rowId,
                   occurredAtMillis: event.occurredAtMillis, systemRef: event.systemRef,
                   ...(event === pendingRecall ? { recallPending: true as const } : {}),
                   ...(event.kind === 'notice' && event.retryable ? { retryContent: true as const } : {}),

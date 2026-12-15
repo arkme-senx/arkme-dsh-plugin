@@ -5,12 +5,17 @@ import type { ArkmeTimelinePage } from './types.js'
 import type { TimelineCacheCommit } from './unified-timeline-cache.js'
 import type { ChatSyncCommand } from './chat-message-sync.js'
 
+export interface TimelineWindowRetirementHints {
+  cursors?: string[]
+  windowTokens?: string[]
+}
+
 export type TimelineCacheCommand = { kind: 'reserve' | 'close' | 'invalidate-all' }
   | { kind: 'sync'; command: ChatSyncCommand }
   | { kind: 'read'; scope: string; request: string; anchorId?: string; latest?: boolean }
   | { kind: 'write'; scope: string; request: string; page: ArkmeTimelinePage; options: TimelineCacheCommit; readBack?: true }
   | { kind: 'deny-scope'; scope: string; ticket?: number; identity?: { account: string; sourceKey: string } }
-  | { kind: 'retire-windows'; scope: string }
+  | { kind: 'retire-windows'; scope: string; ticket?: number; hints?: TimelineWindowRetirementHints }
   | { kind: 'confirm-access'; scope: string; ticket: number }
   | { kind: 'invalidate'; scope: string; timelineItemKey?: string; terminal?: boolean; refreshOnly?: boolean }
   | { kind: 'invalidate-source'; sourceKey: string; timelineItemKey?: string; terminal?: boolean; refreshOnly?: boolean }

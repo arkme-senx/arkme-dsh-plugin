@@ -1,4 +1,9 @@
-import type { ArkmeUnifiedTimelineEvent, ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
+import {
+  unifiedTimelineEventMatchesAnchorId,
+  unifiedTimelineEventRowId,
+  type ArkmeUnifiedTimelineEvent,
+  type ArkmeUnifiedTimelineWindow,
+} from '../unified-chat-timeline.js'
 import type {
   ArkmeChatTimelineSourceDeltaSnapshot,
   ArkmeInterwovenSourceInvalidationSnapshot,
@@ -30,6 +35,7 @@ interface SourceWatermarkState {
   scheduledInterwoven: number
   appliedInterwovenMutation: number
   scheduledInterwovenMutation: number
+  pendingMemberProfileEventIds: Set<string>
 }
 
 function emptySourceWatermarkState(): SourceWatermarkState {
@@ -41,7 +47,20 @@ function emptySourceWatermarkState(): SourceWatermarkState {
     scheduledInterwoven: 0,
     appliedInterwovenMutation: 0,
     scheduledInterwovenMutation: 0,
+    pendingMemberProfileEventIds: new Set<string>(),
   }
+}
+
+export interface MemberProfileReconcileResult {
+  readonly hasPending: boolean
+  readonly shouldSchedule: boolean
+  readonly cleared: boolean
+}
+
+const PENDING_MEMBER_PROFILE_SENTINEL = '__pending_member_profile__'
+
+function memberJoinEventIds(unified: Pick<ArkmeUnifiedTimelineWindow, 'events'> | undefined): string[] {
+  return unified?.events.flatMap(event => event.kind === 'member-join' ? [event.eventId] : []) ?? []
 }
 
 /**
@@ -101,6 +120,73 @@ export class ConversationTimelineWatermarkTracker {
     const state = this.peek(sourceKey)
     return delta.windowMutationRevision > (state?.appliedDeltaMutation ?? 0)
       || (interwoven?.windowMutationRevision ?? 0) > (state?.appliedInterwovenMutation ?? 0)
+  }
+
+  /**
+   * Tracks per-window unhydrated `member-join` event IDs so unrelated adjacent `older`/`newer`
+   * pages never reset the compensation retry budget while a pending row remains in the window.
+   */
+  reconcileMemberProfiles(
+    sourceKey: string,
+    params: {
+      readonly replacesWindow: boolean
+      readonly pageEvents: Pick<ArkmeUnifiedTimelineWindow, 'events' | 'sources'> | undefined
+      readonly windowEvents: Pick<ArkmeUnifiedTimelineWindow, 'events'> | undefined
+      readonly memberProfilesPending: boolean
+    },
+  ): MemberProfileReconcileResult {
+    const existing = this.peek(sourceKey)
+    const hadPending = (existing?.pendingMemberProfileEventIds.size ?? 0) > 0
+    if (!hadPending && !params.memberProfilesPending) {
+      return { hasPending: false, shouldSchedule: false, cleared: false }
+    }
+    const state = this.touch(sourceKey)
+    const pending = state.pendingMemberProfileEventIds
+    const pageJoinIds = memberJoinEventIds(params.pageEvents)
+    const windowJoinIds = new Set(memberJoinEventIds(params.windowEvents))
+    const groupMetadataGap = params.pageEvents?.sources.some(
+      source => source.source === 'group_metadata' && source.status === 'gap',
+    ) === true
+
+    if (params.replacesWindow) {
+      if (params.memberProfilesPending) {
+        pending.clear()
+        if (pageJoinIds.length > 0) {
+          for (const id of pageJoinIds) pending.add(id)
+        } else {
+          pending.add(PENDING_MEMBER_PROFILE_SENTINEL)
+        }
+      } else if (!groupMetadataGap) {
+        pending.clear()
+      } else {
+        for (const id of [...pending]) {
+          if (id !== PENDING_MEMBER_PROFILE_SENTINEL && !windowJoinIds.has(id)) pending.delete(id)
+        }
+      }
+    } else {
+      for (const id of [...pending]) {
+        if (id !== PENDING_MEMBER_PROFILE_SENTINEL && !windowJoinIds.has(id)) pending.delete(id)
+      }
+      if (params.memberProfilesPending) {
+        if (pageJoinIds.length > 0) {
+          for (const id of pageJoinIds) pending.add(id)
+        } else {
+          pending.add(PENDING_MEMBER_PROFILE_SENTINEL)
+        }
+      } else {
+        for (const id of pageJoinIds) pending.delete(id)
+      }
+    }
+
+    return {
+      hasPending: pending.size > 0,
+      shouldSchedule: params.memberProfilesPending,
+      cleared: hadPending && pending.size === 0,
+    }
+  }
+
+  clearPendingMemberProfiles(sourceKey: string): void {
+    this.peek(sourceKey)?.pendingMemberProfileEventIds.clear()
   }
 
   hasPendingDeltaRevision(
@@ -309,21 +395,11 @@ export type WindowInvalidRecoveryPlan =
 
 const WINDOW_EXPIRED_PRESERVE_ERROR = '阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位'
 
-function eventMatchesAnchorId(event: ArkmeUnifiedTimelineEvent, anchorId: string): boolean {
-  const canonicalId = event.kind === 'message'
-    ? `message:${event.eventId}`
-    : event.kind === 'moment'
-      ? `moment:${event.item.momentId}`
-      : event.eventId
-  return canonicalId === anchorId
-    || (event.kind === 'message' && event.item.timelineItemKey !== undefined && `message:${event.item.timelineItemKey}` === anchorId)
-}
-
 export function unifiedWindowContainsAnchor(
   unified: Pick<ArkmeUnifiedTimelineWindow, 'events'> | undefined,
   anchorId: string,
 ): boolean {
-  return unified?.events.some(event => eventMatchesAnchorId(event, anchorId)) === true
+  return unified?.events.some(event => unifiedTimelineEventMatchesAnchorId(event, anchorId)) === true
 }
 
 /**
@@ -381,6 +457,9 @@ export function resolveRebuiltViewport(params: {
       ...(liveOffset === undefined ? {} : { anchorOffset: liveOffset }),
     }
   }
+  if (!plannedViewport?.anchorId && liveViewport?.stickToBottom === false && Boolean(liveViewport.anchorId)) {
+    return { scrollTop: liveViewport.scrollTop, stickToBottom: false }
+  }
   return plannedViewport
 }
 
@@ -394,19 +473,19 @@ interface AnchorableEventLocator {
 function eventAroundLocator(event: ArkmeUnifiedTimelineEvent): AnchorableEventLocator | undefined {
   if (event.kind === 'message' && event.item.recordOwnerUserId !== undefined) {
     return {
-      anchorId: `message:${event.eventId}`,
+      anchorId: unifiedTimelineEventRowId(event),
       messageAnchor: { itemUid: event.item.itemUid, recordOwnerUserId: event.item.recordOwnerUserId },
     }
   }
   if (event.kind === 'offline-context' && event.entryRef) {
     return {
-      anchorId: event.eventId,
+      anchorId: unifiedTimelineEventRowId(event),
       contextRef: event.entryRef,
     }
   }
   if (event.systemRef) {
     return {
-      anchorId: event.eventId,
+      anchorId: unifiedTimelineEventRowId(event),
       systemRef: event.systemRef,
     }
   }
@@ -484,7 +563,7 @@ export function planWindowInvalidRecovery(params: {
 
   const events = unified.events
   if (originalAnchorId) {
-    const targetIndex = events.findIndex(event => eventMatchesAnchorId(event, originalAnchorId))
+    const targetIndex = events.findIndex(event => unifiedTimelineEventMatchesAnchorId(event, originalAnchorId))
     if (targetIndex < 0) {
       return { kind: 'preserve-error', message: WINDOW_EXPIRED_PRESERVE_ERROR }
     }

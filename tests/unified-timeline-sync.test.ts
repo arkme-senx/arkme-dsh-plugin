@@ -31,7 +31,7 @@ function setup(unavailable = false, readbackMissing = false, createPort?: (port:
       case 'reserve': result = store.reserve(); break
       case 'invalidate-all': store.invalidateAll(); break
       case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
-      case 'retire-windows': store.retireWindows(command.scope); break
+      case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.hints); break
       case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
       case 'read': result = readbackMissing ? undefined : store.read(command.scope, command.request, command.anchorId, command.latest); break
       case 'write': {
@@ -870,4 +870,173 @@ it('retires stale SQLite projection pages and filtered world_public cards on cha
     expect(aroundCached?.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
     expect(aroundCached?.unified?.newerCursor).toBe(recovered.unified!.newerCursor)
   } finally { reopened.close() }
+})
+
+it('persists unconfirmed window retirement across Host restart when worker rejects retire-windows while keeping synced native messages readable (R3-001)', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'arkme timeline retire-restart '))
+  const scope = JSON.stringify(['test', 1, 'chat'])
+  const worldCardItem = {
+    event_id: 'world-private-restart',
+    kind: 'world_public',
+    source: 'world_public',
+    occurred_at: 150,
+    order_tie: 'world-private-restart',
+    content_status: 'available',
+    payload: { record_uid: 'rec-world-restart', nick_name: '好友' },
+  }
+  const worldReadySources = (worldCount: number) => CHAT_TIMELINE_SOURCES.map(source => ({
+    source,
+    status: 'ready' as const,
+    item_count: source === 'world_public' ? worldCount : source === 'wechat_import' ? 1 : 0,
+  }))
+  const makeHost = (rejectRetire: boolean) => {
+    const store = new UnifiedTimelineCache(directory)
+    const post = vi.fn(async () => response())
+    const port: TimelineCachePort = {
+      isClosed: false,
+      async call<T>(command: TimelineCacheCommand): Promise<T> {
+        if (rejectRetire && command.kind === 'retire-windows') throw new Error('worker rejected retire-windows')
+        let result: unknown
+        switch (command.kind) {
+          case 'sync': result = store.sync(command.command); break
+          case 'reserve': result = store.reserve(); break
+          case 'invalidate-all': store.invalidateAll(); break
+          case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.hints); break
+          case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
+          case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
+          case 'write': {
+            const access = { restored: false }
+            const accepted = store.write(command.scope, command.request, command.page, command.options, access)
+            const page = accepted && command.readBack ? store.read(command.scope, command.request) : undefined
+            result = access.restored && command.readBack ? { restoredAccess: true, page } : accepted && command.readBack ? page : accepted
+            break
+          }
+          case 'invalidate': store.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly); break
+          case 'invalidate-source': store.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly); break
+        }
+        return result as T
+      },
+      close() {},
+    }
+    const owner = new UnifiedChatTimelineService(
+      { config: { environment: 'test', fileStateDirectory: directory }, stateStore: { uniqueCode: async () => 'secret' },
+        requireSession: async () => ({ userId: 1 }), authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ sourceRef: 'ref', sourceKey: 'source-key', kind: 'private_chat' }),
+        chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation } as never,
+      { projectChatTimelineItems: async () => [] } as never, {} as never, () => port,
+    )
+    return { owner, store, post }
+  }
+  cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
+
+  // Host 1: commits synced native messages + old world_public window, then fails to persist retire-windows to SQLite.
+  const host1 = makeHost(true)
+  let oldCursor = ''
+  try {
+    await commitPinnedMessages(host1.owner, 2, 1, [100, 200])
+    host1.post.mockResolvedValueOnce(response('old-initial', {
+      timeline_items: [
+        { event_id: 'event-old', kind: 'wechat_import', source: 'wechat_import', occurred_at: 120, order_tie: 'event-old', content_status: 'available', payload: { text_content: 'old-initial' } },
+        worldCardItem,
+      ],
+      sources: worldReadySources(1),
+      newer_has_more: false,
+      newer_cursor: 'old-cursor-restart',
+      window_token: 'win-restart-1',
+    }))
+    const initial = await host1.owner.read('ref')
+    oldCursor = initial.unified!.newerCursor!
+    host1.post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
+    await expect(host1.owner.read('ref', { mode: 'newer', cursor: oldCursor })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+  } finally {
+    host1.owner.dispose()
+    host1.store.close()
+  }
+
+  // Host 2 (restarted while worker STILL rejects retire-windows): old projection and old cursor remain blocked,
+  // while independently synced native message bodies are still readable offline!
+  const host2 = makeHost(true)
+  try {
+    await expect(host2.owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    const offlineBodies = await host2.owner.read('ref', { cacheOnly: true })
+    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineBodies.unified?.newerCursor).toBeUndefined()
+    expect(offlineBodies.items.map(item => item.itemUid)).toEqual(['1', '2'])
+  } finally {
+    host2.owner.dispose()
+    host2.store.close()
+  }
+
+  // Host 3 (restarted with healthy worker): drains persisted retirement to SQLite and clears the stale projection on disk.
+  const host3 = makeHost(false)
+  try {
+    const offlineBodies = await host3.owner.read('ref', { cacheOnly: true })
+    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineBodies.unified?.newerCursor).toBeUndefined()
+    expect(offlineBodies.items.map(item => item.itemUid)).toEqual(['1', '2'])
+  } finally {
+    host3.owner.dispose()
+    host3.store.close()
+  }
+
+  const reopened = new UnifiedTimelineCache(directory)
+  try { expect(reopened.read(scope, '', undefined, true)).toBeUndefined() }
+  finally { reopened.close() }
+})
+
+it('preserves a freshly committed around window when a late stale-cursor chat_timeline_window_invalid arrives after rebuild (R3-002)', async () => {
+  const { directory, owner, post } = setup()
+  const scope = JSON.stringify(['test', 1, 'chat'])
+  post.mockResolvedValueOnce(response('old-1', { newer_has_more: true, newer_cursor: 'stale-cur-1', window_token: 'win-stale-1' }))
+  const first = await owner.read('ref')
+  const staleCur1 = first.unified!.newerCursor!
+
+  post.mockResolvedValueOnce(response('old-2', { newer_has_more: true, newer_cursor: 'stale-cur-2', window_token: 'win-stale-2' }))
+  const second = await owner.read('ref', { mode: 'newer', cursor: staleCur1 })
+  const staleCur2 = second.unified!.newerCursor!
+
+  // Start two concurrent stale-cursor reads before rebuild: req1 fails first, rebuild commits fresh window, then req2 fails late.
+  let resolveReq2!: (error: Error) => void
+  const req2Gate = new Promise<never>((_resolve, reject) => { resolveReq2 = reject })
+  const windowInvalid = () => new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' })
+
+  post
+    .mockRejectedValueOnce(windowInvalid())
+    .mockImplementationOnce(() => req2Gate)
+    .mockResolvedValueOnce(response('fresh-around', {
+      timeline_items: [{ event_id: 'event-fresh-gen2', kind: 'wechat_import', source: 'wechat_import', occurred_at: 210, order_tie: 'event-fresh-gen2', content_status: 'available', payload: { text_content: 'fresh-around' } }],
+      newer_has_more: true,
+      newer_cursor: 'fresh-cur-1',
+      window_token: 'win-fresh-gen2',
+    }))
+
+  const req1 = owner.read('ref', { mode: 'newer', cursor: staleCur1 })
+  const req2 = owner.read('ref', { mode: 'newer', cursor: staleCur2 })
+  await expect(req1).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+
+  const recovered = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2 })
+  expect(recovered.cache?.persistence).toBe('committed')
+  const freshAnchor = recovered.unified!.events[0]!.eventId
+  const freshCursor = recovered.unified!.newerCursor!
+
+  // Late failure from req2 (and even a post-rebuild stale cursor call) MUST NOT retire the freshly committed around window.
+  resolveReq2(windowInvalid())
+  await expect(req2).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+  post.mockRejectedValueOnce(windowInvalid())
+  await expect(owner.read('ref', { mode: 'newer', cursor: staleCur1 })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+
+  const reopened = new UnifiedTimelineCache(directory)
+  try {
+    const cachedFresh = reopened.read(scope, '', freshAnchor)
+    expect(cachedFresh?.unified?.newerCursor).toBe(freshCursor)
+    expect(cachedFresh?.cache?.stale).toBe(false)
+  } finally { reopened.close() }
+
+  // A subsequent genuine invalidation against the NEW generation's cursor DOES retire the gen2 window.
+  post.mockRejectedValueOnce(windowInvalid())
+  await expect(owner.read('ref', { mode: 'newer', cursor: freshCursor })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+  const reopenedAfterGen2 = new UnifiedTimelineCache(directory)
+  try { expect(reopenedAfterGen2.read(scope, '', freshAnchor)).toBeUndefined() }
+  finally { reopenedAfterGen2.close() }
 })
